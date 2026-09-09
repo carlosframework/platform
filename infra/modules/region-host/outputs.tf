@@ -32,3 +32,8 @@ output "store_user_boundary_arn" {
   description = "ARN of the permissions boundary store users are created under. Set it as CARLOS_STORE_USER_BOUNDARY on the console, which refuses to boot with a storage backend and no boundary. Null when store_bucket_prefix is empty."
   value       = var.store_bucket_prefix == "" ? null : aws_iam_policy.store_user_boundary[0].arn
 }
+
+output "vpc_cidr" {
+  description = "CIDR of the VPC the host lives in — the value for CARLOS_RELAY_DENY_CIDRS on a box that runs the relay."
+  value       = data.aws_vpc.host.cidr_block
+}

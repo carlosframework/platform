@@ -33,12 +33,26 @@ type servedBy struct {
 // capacity, and "where is this instance" is the question, not "who is its
 // write home" (that is the home map's question, internal/edge).
 type edgesFilePlacementView struct {
-	V         int                        `json:"v"`
-	Box       string                     `json:"box"`
-	EIP       string                     `json:"eip"`
-	Region    string                     `json:"region"`
-	Placement string                     `json:"placement"`
-	Hosts     map[string]json.RawMessage `json:"hosts"`
+	V         int    `json:"v"`
+	Box       string `json:"box"`
+	EIP       string `json:"eip"`
+	Region    string `json:"region"`
+	Placement string `json:"placement"`
+	// DataBucket is the box's CARLOS_HIBERNATE_BUCKET, verbatim
+	// (internal/host/edgesfile.go writes it from that env and omits the key
+	// entirely when it is unset). It carries the move lane's actual
+	// coordinates, and doubles as positive hosting evidence from a writer
+	// too old to publish HibernationConfigured.
+	DataBucket string `json:"data_bucket"`
+	// HibernationConfigured is the box's own answer to "is my hibernation
+	// activator wired" (internal/host/edgesfile.go). A POINTER because
+	// absent and false are different facts and the difference is the whole
+	// point: absent is a writer that predates the field, whose capability is
+	// UNKNOWN, while false is a box that published the field and said no.
+	// Reading absence as no is what made an earlier version withdraw healthy
+	// regions mid-roll — see placements.
+	HibernationConfigured *bool                      `json:"hibernation_configured"`
+	Hosts                 map[string]json.RawMessage `json:"hosts"`
 }
 
 // loadEdgesJoin folds every readable edges file into host → the boxes that
@@ -96,24 +110,120 @@ func readEdgesFiles(ctx context.Context, s release.Store) []edgesFilePlacementVi
 	return out
 }
 
-// armedPlacements folds the fleet's edges files into every published
-// placement code and whether it can take an instance today (issue #329):
-// armed means some box publishing the code also has a dial address (an
-// EIP — a box nothing can reach is not a landing target), so set[code]
-// false is a region that EXISTS but cannot land one, which the regions
-// endpoint (#346) shows and the create door refuses alike. The second
-// return reports whether ANY file carried a placement code at all: false
-// means the fleet predates the field (or the read failed) and the create
-// gate stays DORMANT — the door then accepts what it always accepted, so
-// rolling boxes and console in either order is safe.
-func armedPlacements(ctx context.Context, s release.Store) (set map[string]bool, published bool) {
-	set = map[string]bool{}
+// placementCapability is what one placement code's boxes can do, folded
+// across every box publishing that code. Three separate facts, because the
+// three doors that consult them are asking three different questions, and
+// conflating those is how a static site came to be refused for want of an
+// activator it never needed.
+type placementCapability struct {
+	// Reachable: some box publishing this code has a dial address. A box
+	// nothing can reach is not a landing target for anything.
+	Reachable bool
+	// Hosting: some reachable box publishing this code has its hibernation
+	// activator configured. Only a SOCKET-BACKED INSTANCE needs this — a
+	// static route is served from bucket bytes by every edge, and an
+	// addr-backed service proxies to a process the platform never spawns.
+	Hosting bool
+	// Staging: some reachable box publishing this code publishes actual
+	// data-bucket COORDINATES, which is the move door's requirement and is
+	// strictly stronger than Hosting. internal/host's moveTargets drops any
+	// target whose file carries no data_bucket, and runMoveRound then
+	// reports "target region %s publishes no data bucket yet — waiting" for
+	// as long as the record lives. A door admitting such a move promises
+	// something the worker refuses forever.
+	Staging bool
+}
+
+// placements folds the fleet's edges files into each published placement
+// code's capability (issue #329, discussion #110). The second return reports
+// whether ANY file carried a placement code at all: false means the fleet
+// predates the field (or the read failed) and the create gate stays DORMANT,
+// accepting what it always accepted, so rolling boxes and console in either
+// order is safe.
+//
+// The hosting question is answered PER BOX, from that box's own
+// hibernation_configured field, and is never inferred across boxes. That
+// distinction is what discussion #110's review paid for. An earlier version
+// keyed hosting on data_bucket alone — and because an absent data_bucket is
+// exactly what an OLD WRITER and a bucket-less new box both produce, it had
+// to decide when silence meant "no". It decided by asking whether any OTHER
+// box had spoken, so the first box in a fleet to adopt a bucket-publishing
+// build withdrew every region that had not yet rolled, all of them healthy:
+// minutes for an uninterrupted fleet-wide roll, hours at one box an hour,
+// unbounded if a roll stalled. One writer's upgrade cannot establish another
+// writer's capabilities.
+//
+// So each file answers only for itself, and UNKNOWN is not NO:
+//
+//	hibernation_configured present → that box's own answer, believed
+//	absent                         → a writer predating the field: unknown,
+//	                                 and it keeps the eligibility it had
+//	                                 before the field existed
+//
+// That last line is what makes a box roll safe in either direction, and it
+// is deliberately generous. A genuinely unconfigured box on an old build
+// stays eligible until it rolls and says so, so a create into it can still
+// strand — but that is the bug we already had, whereas refusing creates into
+// regions that host perfectly well would be a new one, caused BY the fix.
+//
+// None of these three is a promise that a wake will SUCCEED. A box whose IAM
+// role cannot reach the bucket it names, or whose CARLOS_HIBERNATE_REGION is
+// wrong, publishes hibernation_configured true and fails every lease. This
+// is configuration, which is all an edges file can honestly carry.
+func placements(ctx context.Context, s release.Store) (caps map[string]placementCapability, published bool) {
+	caps = map[string]placementCapability{}
 	for _, f := range readEdgesFiles(ctx, s) {
 		if f.Placement == "" {
 			continue
 		}
 		published = true
-		set[f.Placement] = set[f.Placement] || f.EIP != ""
+		c := caps[f.Placement]
+		// Every capability below is gated on reachability: a box with no
+		// dial address contributes nothing, however well configured it is.
+		// The code is still RECORDED, so an unreachable region reads as
+		// known-and-unarmed rather than as absent.
+		if f.EIP == "" {
+			caps[f.Placement] = c
+			continue
+		}
+		// Unknown is not no. An absent hibernation_configured with no
+		// data_bucket is a writer that predates the field, and it keeps the
+		// eligibility it had before the field existed.
+		hosting := true
+		if f.HibernationConfigured != nil {
+			hosting = *f.HibernationConfigured
+		}
+		c.Reachable = true
+		c.Hosting = c.Hosting || hosting
+		c.Staging = c.Staging || f.DataBucket != ""
+		caps[f.Placement] = c
 	}
-	return set, published
+	return caps, published
+}
+
+// armedPlacements is the picker answer in the shape its callers have always
+// taken: code -> "can take an instance right now", which is Reachable AND
+// Hosting.
+func armedPlacements(ctx context.Context, s release.Store) (set map[string]bool, published bool) {
+	caps, published := placements(ctx, s)
+	return hostingSet(caps), published
+}
+
+// hostingSet and reachableSet project a capability map onto the one axis a
+// particular refusal is about, so the list a caller is handed names regions
+// that would actually satisfy the bar they just failed.
+func hostingSet(caps map[string]placementCapability) map[string]bool {
+	set := make(map[string]bool, len(caps))
+	for code, c := range caps {
+		set[code] = c.Reachable && c.Hosting
+	}
+	return set
+}
+
+func reachableSet(caps map[string]placementCapability) map[string]bool {
+	set := make(map[string]bool, len(caps))
+	for code, c := range caps {
+		set[code] = c.Reachable
+	}
+	return set
 }

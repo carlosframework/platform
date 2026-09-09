@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/applog"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -38,6 +41,24 @@ func seedLogChunks(t *testing.T, fx *consoleFixture, now time.Time) []applog.Rec
 		t.Fatal(err)
 	}
 	key := applog.ChunkKey(release.OpsAccount, "titogo", "box1", applog.HourOf(recs[0].TS), recs[0].Seq, len(body))
+	if _, err := fx.rel.Put(context.Background(), key, body, ""); err != nil {
+		t.Fatal(err)
+	}
+	return recs
+}
+
+func seedManyLogRecords(t *testing.T, fx *consoleFixture, now time.Time, n int) []applog.Record {
+	t.Helper()
+	recs := make([]applog.Record, n)
+	for i := range recs {
+		recs[i] = applog.Record{TS: now.Add(time.Duration(i) * time.Millisecond), Box: "box-many",
+			Host: "titogo.example.com", Stream: applog.StreamApp, Msg: fmt.Sprintf("line %d", i), Seq: uint64(1000 + i)}
+	}
+	body, err := applog.EncodeChunk(recs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := applog.ChunkKey(release.OpsAccount, "titogo", "box-many", applog.HourOf(recs[0].TS), recs[0].Seq, len(body))
 	if _, err := fx.rel.Put(context.Background(), key, body, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -151,10 +172,127 @@ func TestAPILogsRefusals(t *testing.T) {
 	_ = fmt.Sprintf("%v", resp)
 }
 
+func TestAppLogsDataUsesBrowserSessionAndFilters(t *testing.T) {
+	fx, _ := instanceFixture(t, "code-logs-browser-data")
+	seedLogChunks(t, fx, time.Now().UTC())
+	fx.setUser("alice@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-logs-browser-data-signin")
+
+	status, _, body := get(t, c, fx.u("/apps/titogo/logs/data?host=titogo.example.com&level=error"))
+	if status != http.StatusOK {
+		t.Fatalf("browser logs data = %d: %s", status, body)
+	}
+	var resp appLogsDataResponse
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatalf("browser logs JSON: %v: %s", err, body)
+	}
+	if len(resp.Lines) != 1 || !strings.Contains(resp.Lines[0].Msg, "wake failed") || resp.Lines[0].Tone != "error" {
+		t.Fatalf("filtered browser lines = %+v", resp.Lines)
+	}
+	status, _, body = get(t, c, fx.u("/apps/titogo/logs/data?host=deleted.example.com"))
+	if status != http.StatusOK || !strings.Contains(body, `"lines":[]`) {
+		t.Fatalf("historical host filter broadened = %d: %s", status, body)
+	}
+	status, _, body = get(t, c, fx.u("/apps/titogo/logs/data?text=wake%5B"))
+	if status != http.StatusOK || !strings.Contains(body, `"lines":[]`) {
+		t.Fatalf("browser text search was treated as a regular expression = %d: %s", status, body)
+	}
+	assertNonMember404(t, fx, "/apps/titogo/logs/data")
+}
+
+func TestAppLogsDataCursorPaginationAndRefusals(t *testing.T) {
+	fx, _ := instanceFixture(t, "code-logs-browser-cursor")
+	now := time.Now().UTC()
+	recs := seedLogChunks(t, fx, now)
+	fx.setUser("alice@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-logs-browser-cursor-signin")
+
+	read := func(query string) (int, http.Header, appLogsDataResponse, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, fx.u("/apps/titogo/logs/data?"+query), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, headers, body := res.StatusCode, res.Header, string(b)
+		var out appLogsDataResponse
+		if status == http.StatusOK {
+			if err := json.Unmarshal([]byte(body), &out); err != nil {
+				t.Fatalf("decode logs data: %v: %s", err, body)
+			}
+		}
+		return status, headers, out, body
+	}
+
+	status, headers, out, body := read("cursor=" + url.QueryEscape(applog.EncodeCursor(recs[0])))
+	if status != http.StatusOK || len(out.Lines) != 1 || !strings.Contains(out.Lines[0].Msg, "wake failed") {
+		t.Fatalf("cursor read = %d %+v: %s", status, out, body)
+	}
+	if headers.Get("Cache-Control") != "no-store" {
+		t.Fatalf("logs data Cache-Control = %q", headers.Get("Cache-Control"))
+	}
+	last := applog.EncodeCursor(recs[1])
+	_, _, out, _ = read("cursor=" + url.QueryEscape(last))
+	if len(out.Lines) != 0 || out.Cursor != last || out.Gap {
+		t.Fatalf("empty cursor read = %+v", out)
+	}
+	expired := applog.EncodeCursor(applog.Record{TS: now.Add(-2 * time.Hour), Box: "old", Seq: 1})
+	_, _, out, _ = read("since=1h&cursor=" + url.QueryEscape(expired))
+	if !out.Gap || len(out.Lines) != 0 {
+		t.Fatalf("expired cursor did not report a gap: %+v", out)
+	}
+	_, _, out, _ = read("cursor=not-a-cursor")
+	if !out.Gap {
+		t.Fatalf("invalid cursor did not report a gap: %+v", out)
+	}
+
+	seedManyLogRecords(t, fx, now.Add(-2*time.Minute), appLogsPageCap+1)
+	_, _, out, _ = read("limit=999")
+	if len(out.Lines) != appLogsPageCap || !out.Truncated || out.Gap {
+		t.Fatalf("bounded page = %d lines, truncated=%v gap=%v", len(out.Lines), out.Truncated, out.Gap)
+	}
+	for _, query := range []string{"since=bad", "level=loud"} {
+		status, _, _, _ := read(query)
+		if status != http.StatusBadRequest {
+			t.Errorf("%s = %d, want 400", query, status)
+		}
+	}
+	fx.srv.cfg.Releases = nil
+	status, headers, _, _ = read("")
+	if status != http.StatusServiceUnavailable || headers.Get("Cache-Control") != "no-store" {
+		t.Fatalf("bucketless logs data = %d, Cache-Control %q", status, headers.Get("Cache-Control"))
+	}
+}
+
 // TestAppLogsPage: the console tab renders the same timeline — filters as
 // GET params, member-gated like every app page, honest empty state.
 func TestAppLogsPage(t *testing.T) {
 	fx, _ := instanceFixture(t, "code-logs-page")
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []registry.Route{
+		{Host: "legacy.example.com", Kind: "instance", App: "titogo", Account: "bab"},
+		{Host: "foreign.example.com", Kind: "instance", App: "titogo", Account: "other"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.Close(); err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now().UTC()
 	seedLogChunks(t, fx, now)
 	fx.setUser("paul@keymail.dev")
@@ -170,10 +308,41 @@ func TestAppLogsPage(t *testing.T) {
 			t.Errorf("page missing %q", want)
 		}
 	}
+	for _, want := range []string{"All instances", "Search logs", "All levels", "Follow live", "Pause"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page missing approved copy %q", want)
+		}
+	}
+	if !strings.Contains(body, `option value="legacy.example.com"`) || strings.Contains(body, `option value="foreign.example.com"`) {
+		t.Fatalf("instance filter did not include only the account's legacy routes")
+	}
 	// Stream filter narrows.
 	status, _, body = get(t, c, fx.u("/apps/titogo/logs?stream=platform"))
 	if status != http.StatusOK || strings.Contains(body, "listening on socket") || !strings.Contains(body, "wake failed") {
 		t.Fatalf("stream filter page: %d", status)
+	}
+	// Instance, severity and text filters compose on the browser page too.
+	status, _, body = get(t, c, fx.u("/apps/titogo/logs?host=titogo.example.com&level=error&text=wake"))
+	if status != http.StatusOK || strings.Contains(body, "listening on socket") || !strings.Contains(body, "wake failed") {
+		t.Fatalf("composed browser filters: %d", status)
+	}
+	if !strings.Contains(body, `option value="titogo.example.com" selected`) {
+		t.Fatalf("browser host filter was not retained: %s", body)
+	}
+	status, _, body = get(t, c, fx.u("/apps/titogo/logs?host=deleted.example.com"))
+	if status != http.StatusOK || strings.Contains(body, "wake failed") {
+		t.Fatalf("historical browser host broadened: %d", status)
+	}
+	stamp := url.QueryEscape(now.Add(-30 * time.Minute).Format(time.RFC3339))
+	status, _, body = get(t, c, fx.u("/apps/titogo/logs?since="+stamp+"&grep=wake&follow=1"))
+	if status != http.StatusOK || !strings.Contains(body, `selected>`+now.Add(-30*time.Minute).Format(time.RFC3339)+`</option>`) ||
+		!strings.Contains(body, `type="hidden" name="grep" value="wake"`) ||
+		!strings.Contains(body, `name="text" value=""`) || !strings.Contains(body, `setFollowing(true); poll();`) {
+		t.Fatalf("non-preset/legacy/follow state was not retained = %d: %s", status, body)
+	}
+	status, _, body = get(t, c, fx.u("/apps/titogo/logs?cursor=hand-written"))
+	if status != http.StatusOK || !strings.Contains(body, `<option value="1h" selected>hour</option>`) {
+		t.Fatalf("page cursor without since lost the bounded default window = %d: %s", status, body)
 	}
 	// Window with nothing in it: the honest empty state, still a 200.
 	status, _, body = get(t, c, fx.u("/apps/titogo/logs?since=1ns"))

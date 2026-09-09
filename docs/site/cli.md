@@ -23,6 +23,26 @@ credentials gets their work done. With `CARLOS_DEPLOYMENT_BUCKET` or
 `CARLOS_DEPLOYMENT_DIR` set, they write to the bucket directly. That is the
 operator's path. Where a command only works one way, its section says so.
 
+## Describing changes
+
+Add a short description to a mutation with `--message`. Commands sent through the console record it alongside the exact Activity operation and target.
+
+```sh
+carlos deploy --message "Fix invoice total rounding" ./app-linux-arm64
+```
+
+This applies to `ship`, `deploy`, `promote`, `rollback`, `restart`, `instances create`, `instances delete`, `features set`, `env set`, `env unset`, and `env exec-delivery`. A `deploy` command uses one description for both `ship` and `promote`.
+
+In an interactive terminal, these commands ask for a description by default. Automation never receives a prompt. `restart --dry-run` also never prompts. Use `--no-prompt` to skip the question. To disable the default prompt, add this to `.carlos/config`:
+
+```json
+{"message_prompt":"off"}
+```
+
+An explicit `--message` still works with either setting. An empty description is valid. Messages must be valid UTF-8, contain no control characters such as line breaks or tabs, and be no longer than 240 Unicode characters. Never include secrets.
+
+Release `--label` and release notes describe the release separately from a mutation message.
+
 ## Your apps
 
 Everything from claiming a name to watching a deploy land. None of it needs
@@ -84,6 +104,19 @@ the route row and which therefore reports the new build before the process has
 actually restarted. Both are checked against what the console echoes back, so a
 write that silently failed is an error rather than a quiet lie.
 
+`carlos apps build-probe` sets that same probe on an app that already exists,
+which is the common case: most apps were claimed before anyone thought about
+it.
+
+```sh
+carlos apps build-probe --app docs /api/version
+```
+
+Pass `-` instead of a path to clear it and go back to watching the header. It
+is worth setting on anything you deploy often. Without it, a green deploy tells
+you the release was adopted, not that the process running the old one ever
+restarted — and those look identical from outside.
+
 ### carlos ship
 
 Publishes a release. The artifact is hashed, stored under its content
@@ -133,10 +166,18 @@ and the console refuses it by name, so the flag never quietly does nothing.
 ### carlos deploy
 
 Ship, promote, and then wait until the app's URL actually serves the new
-build. It watches the `X-Carlos-Version` header on the live host and does not
-report success until that header names what you shipped, over a 2xx. Reach
-for this one by default; ship and promote separately when you want the gap
-between them.
+build. Reach for this one by default; ship and promote separately when you
+want the gap between them.
+
+What it watches is worth knowing, because the two answers differ. If the app
+declares a build probe, deploy asks the app's own process which build it is
+running, and `live` means the process cycled. If it does not, deploy watches
+the `X-Carlos-Version` header — and the edge stamps that from the route row
+the moment adoption moves the symlink, whether or not anything restarted. So
+a probe-less deploy can print `live` over a process still running the old
+binary, and it says so while it waits. Set one with
+[carlos apps build-probe](/docs/cli#carlos-apps); it is a single command per
+app.
 
 ```sh
 carlos deploy --app hello ./hello
@@ -158,9 +199,62 @@ having no instances to resolve a channel from.
 carlos deploy --app website --kind static --host www.example.com ./dist
 ```
 
+### carlos canary
+
+Deploy onto a host and a channel belonging to this branch alone, so nothing
+the app already serves changes. It creates the canary's instance record if
+it needs to, ships, promotes, and then waits on the canary URL's own
+`X-Carlos-Version` — the same proof [carlos deploy](/docs/cli#carlos-deploy)
+demands, pointed somewhere that cannot disturb production.
+
+```sh
+carlos canary --app jam ./jam
+```
+
+The name defaults to the current git branch, slugified; `--name` overrides
+it. A branch called `new-queue` gives you the channel `canary/new-queue` and
+the host `new-queue.jam.<your account>.<apps domain>`. Since the same string
+has to be both a channel segment and a hostname label, an explicit `--name`
+is checked rather than quietly repaired — lowercase letters, digits and
+dashes.
+
+Promotion into a canary is never refused, on any app, from any rung. Nor
+does a canary cost you a rung: canary channels sit outside every pipeline, so
+a build that has been on one still enters the pipeline as a fresh build.
+Canary, then promote to your entry channel, and the ladder is untouched.
+
+**If your app carries config, reach for `--environment`.** A canary is a
+second instance standing alongside a live one, and config in CARLOS is
+per-app: with no bundle of its own the canary serves the app's default one,
+where every origin-shaped value names the app's *main* host. Anything keyed
+to that single scalar — the `Origin` header the app compares against,
+magic-link URLs, a WebAuthn RP ID, the cookie `Secure` flag — refuses
+requests on the canary host, so the canary serves GETs perfectly and fails
+every form submission. The verb says so when you leave the flag off.
+
+```sh
+carlos env --app jam --environment jam-canary JAM_ORIGIN=https://new-queue.jam.bab.oncarlos.com
+carlos canary --app jam --environment jam-canary ./jam
+```
+
+```sh
+carlos canary ls --app jam
+carlos canary rm --app jam --name new-queue
+```
+
+`ls` shows each canary's host, what it is serving, which config bundle it is
+bound to, and what is left of its seven-day lease — refreshed every time you re-promote, so an active canary
+never expires and a forgotten one starts saying so. `rm` deletes the
+instance record: the host stops being served and the process goes away. The
+channel itself remains, followed by nothing, and lapses at the end of its
+lease; there is no pointer to delete.
+
+One thing this is not: traffic splitting. A canary is a URL, not a
+percentage of production traffic on the app's own hostname.
+
 ### carlos restart
 
-Cycles an app's processes with no new version and no config change. This is
+Cycles running processes with no new version and no config change. This is
 the answer to a wedged instance.
 
 ```sh
@@ -173,6 +267,55 @@ seconds. Long-running tenants come back within seconds. Exec-backed instances
 stop within seconds and respawn on their next request, which for an idle app
 may be a while. Nothing is stuck: the instance comes back with the next
 request that needs it. Hibernating instances are left asleep.
+
+#### Restarting less than the whole app
+
+An app is not always a small thing. One app can own a relay, a router, a
+tunnel and every customer instance — so "restart the app" can mean cycling all
+of production to pick up one credential that reached one route. Two flags
+narrow it:
+
+```sh
+carlos restart --app titogo --host bill.example.com
+carlos restart --app titogo --environment relay
+```
+
+`--host` cycles exactly that route. `--environment` cycles every route reading
+that named config bundle, which is the one to reach for after a
+[carlos secrets set](/docs/cli#carlos-secrets) or
+[carlos env set](/docs/cli#carlos-env) on the same `--environment`: a bundle is
+delivered to an environment, so "restart what reads this" is the request that
+follows it.
+
+Both narrowed forms print the routes they addressed — host, environment, the
+unit that owns the process where there is one, and which of them were asleep
+and so left alone. `--app` on its own still prints the single line it always
+has; `--dry-run` is how you see its set.
+
+```sh
+carlos restart --app titogo --environment relay --dry-run
+```
+
+A dry run resolves the selector, names every route it would cycle, and stops
+there. Nothing is written and nothing restarts.
+
+Precedence, when you give both: `--host` wins, but only after the console
+checks that the host really does read that environment. If it does not, the
+command refuses rather than picking one — one of the two flags is a typo, and
+this is not a verb to guess on. A selector that matches nothing is refused the
+same way, and the refusal lists the hosts or environments the app actually
+has. Nothing is ever widened back to the whole app.
+
+Two limits worth knowing. The console resolves the selector against its own
+box's registry, and it refuses a selector nothing there matches — so on a
+multi-box fleet you can only ask for a `--host` or an `--environment` that at
+least one route on the console's own box reads, and the printed set is what
+that box can see. A request it does accept is a bucket object every box
+converges on, and each box applies the same selector to its own routes; those
+other routes are cycled without appearing in the list. And a console or a box
+that predates these flags does not understand a narrowed request: the console
+answers that it has no such door, and a box that has not been rolled yet simply
+does nothing. Neither one turns it into a restart of everything.
 
 ### carlos schedule
 
@@ -278,9 +421,23 @@ carlos env set --app hello LOG_LEVEL=debug
 ```
 
 Values land in the app's default bundle. `--environment <name>` writes a named
-bundle instead, layered on top of the default when config is materialized,
-and `carlos route --environment` is what binds a route to one.
+bundle instead, layered on top of the default when config is materialized.
 `carlos env environments --app hello` lists the bundle names an app has.
+
+Binding a route to a bundle is a different verb depending on the route.
+[carlos instances set-environment](/docs/cli#carlos-instances) is the one to
+reach for: on a provisioned route the binding lives in the instance record,
+and the reconciler converges the row from that record every pass — so
+`carlos route --environment`, the box-local operator form, is reverted within
+seconds and refuses such a row by name. `carlos instances create` takes
+`--environment` too, which is how a route is born on the right bundle rather
+than moved onto it.
+
+Some routes are ones carlos proxies to without owning the process behind them.
+Setting config for one of those writes the file and stops there. The program
+carries on with the old values until its own supervisor restarts it. `set` and
+`unset` say so, naming the routes it applies to, and say when they could not
+work it out rather than staying quiet about it.
 
 ### carlos secrets
 
@@ -295,13 +452,19 @@ Sealing uses a public key; the private half lives on the box that decrypts
 them and never leaves it, in either mode. `carlos secrets genkey` mints the
 pair, and it is always local to your terminal.
 
+An empty value is refused rather than stored. A command substitution that
+produced nothing looks exactly like a real value at the point you type it, and
+a stored empty secret usually surfaces much later as a feature quietly not
+working. Use `carlos env set` for a value that is meant to be empty.
+
 ### carlos instances
 
 An app's instances are the places it actually runs. `carlos instances enable`
 is the app's opt-in to provisioning, and until it is set the API refuses to
-create anything. After that, `create`, `list`, `delete` and `set-upstreams`
-work on records through the console, and the box's reconcile pass turns a
-record into a live route.
+create anything. After that, `create`, `list`, `delete`, `set-upstreams`,
+`set-channel` and `set-environment` work on records through the console, and
+the box's reconcile pass turns a record into a live route. A password in
+front of an instance's hostname is `carlos gate`.
 
 ```sh
 carlos instances enable --app hello
@@ -311,6 +474,20 @@ carlos instances list --app hello
 `--health <slug>` narrows the listing to one state: `running`, `asleep`,
 `not-responding` and the rest. That is usually what you want when something
 is wrong.
+
+`--environment <e>` on `create`, and `set-environment` on a route that
+already exists, bind one instance to one of the app's named config bundles.
+This matters most for a route standing **alongside** a live one. Config is
+per-app, so a second instance inherits the default bundle, and for anything
+the app keys off a single origin — the `Origin` header it compares against,
+magic-link URLs, a WebAuthn RP ID, the cookie `Secure` flag — that bundle
+names the *other* host. The result is a host that serves every GET perfectly
+and refuses every POST. Write the bundle with `carlos env --environment`,
+bind it here, then restart the instance to pick the values up.
+
+```sh
+carlos instances set-environment --app jam --host new-queue.jam.bab.oncarlos.com --environment jam-canary
+```
 
 Typed on a box with no sub-verb, `carlos instances` does something different:
 it lists that box's own registry routes, backing and owning unit included.
@@ -345,9 +522,12 @@ point them at the steering hostname the app's Settings page names.
 ### carlos routes
 
 The app's routes on this deployment: where each one sends traffic, which
-channel it follows, and which config environment it is bound to. That last
-column is the one worth knowing about, because it decides which sealed
-secrets the route's process is delivered.
+channel it follows, which config environment it is bound to, and how often
+its database is replicated off the box. The environment column is the one
+worth knowing about, because it decides which sealed secrets the route's
+process is delivered. The replication column reads `default` until somebody
+sets a rung with `carlos route --replication`; the default syncs on every
+change.
 
 ```sh
 carlos routes --app hello
@@ -389,6 +569,27 @@ restart, no environment edit, no root-owned file on an edge box. Setting is
 an admin-role write and every change is audited under the app's Activity;
 the app's own instance credential can read the flags but never set them.
 
+### carlos gate
+
+Puts one shared password in front of an app's hostnames — for a static site
+or a prototype that should not be world-readable. Visitors see a plain page
+asking for the password and stay signed in for a week; the app behind it
+never sees the cookie.
+
+```sh
+carlos gate set --app site
+carlos gate list --app site
+carlos gate clear --app site
+```
+
+`set` reads the password from `--password` or, without it, one line from
+stdin, so it need not land in your shell history. Without `--host` the
+change applies to every instance of the app; name one to narrow it. Changing
+or clearing the password signs every visitor out at once. Custom domains
+attached to the app are gated along with the platform hostname. This is a
+curtain in front of the whole hostname, not accounts for the app's own
+users; an app with real sign-in keeps doing that itself.
+
 ### carlos logs
 
 The app's own stdout and stderr, merged with the platform's events about it:
@@ -402,6 +603,38 @@ carlos logs --app hello --since 1h -f
 `-f` follows, polling every two seconds until you interrupt it. `--grep` takes
 an RE2 pattern, `--stream app` drops the platform commentary, and `--host`
 narrows to one instance.
+
+### carlos errors
+
+One row per distinct error, newest first, with how many times it happened
+in the window and where. Two sources need no wiring at all: log lines the
+app tagged `error` (or `warn`, if you set the level) and responses of 500
+or above that the edge saw. Server-side and browser hooks come later.
+
+```sh
+carlos errors --app hello --since 24h
+carlos errors --app hello --fp 3f2a9c1b5e7d0a4c
+carlos errors --app hello --set-level warn
+```
+
+`--fp` expands one group to its occurrences. `--level warn` widens a single
+read without changing the setting; `--set-level` changes it for the app.
+The same view is the Errors tab on the app's dashboard.
+
+### carlos analytics
+
+Page views, daily visitors, bytes served, top pages, top referers and named
+events, counted at the edge as it serves your app: no JavaScript, no cookie,
+no stored IP. Off until you turn it on, for one app or for the whole account.
+
+```sh
+carlos analytics --app hello --set-count edge
+carlos analytics --app hello --range 7d
+```
+
+`--range` is `today`, `7d` or `30d`; multi-day visitor totals are daily
+visitors summed. The same view is the Analytics tab on the app's dashboard,
+and the switch is on the Settings tab too.
 
 ### carlos store
 
@@ -455,6 +688,157 @@ deployment-operator address on `CARLOS_STORE_OPERATORS`; a non-member still
 receives the same 404 as everyone else. `approvals`, `approve` and `decline`
 require both the fleet-operator role and that allowlist entry, but the operator
 does not need membership in the account being reviewed.
+
+#### carlos store scan
+
+Virus scanning over the objects in an app's store. **Off by default and
+opt-in**: a deployment that sets nothing has no engine and runs no sweep. The
+verbs that need an engine — `grant`, `sweep`, `enforce on` — refuse with a
+sentence naming the variable that would wire one up. The rest keep working
+without one, deliberately; see below.
+
+```sh
+carlos store scan request --app hello --plaintext
+carlos store scan status --app hello
+```
+
+`request` is the member's verb, and it takes an attestation you cannot skip:
+either `--plaintext` or `--client-encrypted`. **A scanner cannot read
+ciphertext.** If your app encrypts objects before uploading them — which is
+the default posture across this family of platforms — then no engine can say
+anything about their contents, and a result claiming they are clean would be a
+true-looking sentence about bytes nobody examined. Attesting
+`--client-encrypted` records that honestly: the store is marked not
+applicable, no sweep runs, and `status` says so instead of showing coverage.
+There is no default answer because neither one is safe to guess.
+
+The remaining verbs belong to a deployment operator on
+`CARLOS_STORE_OPERATORS`, the same list `carlos store grant` uses:
+
+| verb | what it does |
+| --- | --- |
+| `grant --app <a>` | turn the engine on for this store |
+| `revoke --app <a>` | turn it off, and clear enforcement |
+| `sweep --app <a>` | run one budget of scanning now, instead of waiting for the hourly pass |
+| `enforce --app <a> on` | deny the app's own credentials read access to any object the engine tagged infected |
+| `enforce --app <a> off` | lift that denial |
+
+`revoke` and `enforce off` work even when no engine is configured. That is
+deliberate: unsetting the engine on a deployment with an enforcing store would
+otherwise leave the denial in place with no way to clear it.
+
+**What `status` will and will not claim.** The coverage line always names two
+numbers — how many objects were scanned, and how many were not. They are not
+complements. An object too large to stream past the engine was never judged at
+all, and a bucket full of them could report zero infections while nothing had
+actually been looked at. A sweep still in progress says so and says which
+numbers are stale; a first sweep that has not finished claims no coverage at
+all. Signature-database age is printed, and called out when it is old, because
+a clean verdict from three-month-old definitions is a weaker claim than a
+fresh one. The engine's database version is reported as what it is **now** —
+a verdict is kept for as long as an object's bytes do not change, so a store
+that has been quiet for months can show full coverage made up entirely of older
+judgements. `status` prints how many verdicts this sweep actually reached and
+how many it carried forward, so the two are never confused.
+
+**Enabled is not enforcing.** With scanning on but enforcement off, infected
+objects are recorded and still readable. `carlos store status` says which of
+the two you have.
+
+The operator side is six environment variables on the console:
+
+| variable | default | meaning |
+| --- | --- | --- |
+| `CARLOS_STORE_SCANNER` | unset | `clamav` is the only engine this build accepts. Unset means no scanning at all. |
+| `CARLOS_CLAMD_SOCKET` | `/run/clamav/clamd.ctl` | the unix socket to reach `clamd` on |
+| `CARLOS_CLAMD_MAX_BYTES` | 25 MB | objects larger than this are recorded as skipped without being fetched; mirror `clamd`'s own `StreamMaxLength` |
+| `CARLOS_CLAMD_MAX_SIG_AGE` | 168h | how old the signature database may get before `scan status` warns |
+| `CARLOS_STORE_SCAN_BUDGET` | 60s | how much scanning one app gets per hourly tick |
+| `CARLOS_STORE_SCAN_INTERVAL` | 24h | the floor before a *completed* sweep is run again. A sweep still in progress ignores it — that is how a bucket bigger than one budget ever finishes. |
+
+The budget arithmetic is worth stating rather than discovering. An hourly tick
+at 60s is 24 minutes of scanning per app per day; at a few hundred objects a
+minute over `clamd`'s INSTREAM, a million-object bucket takes months, not days.
+The default is honest for small and medium stores. A deployment with large ones
+raises the budget or shortens the tick, and `scan status` says when a sweep has
+spanned more than one tick rather than implying its numbers are current.
+
+Setting `CARLOS_STORE_SCANNER` without `CARLOS_STORE_BACKEND` is refused at
+boot — a scanner with no object stores to scan is a misconfiguration, and one
+loud failure beats a pass that silently finds nothing forever.
+
+Wiring an engine is not the same as switching scanning on. The deployment-wide
+switch is `carlos system antivirus` — see [carlos system](#carlos-system).
+
+### carlos relay
+
+A STUN and TURN relay the platform runs for your app's WebRTC calls, so a
+browser can find its public address and, when two networks cannot reach
+each other directly, relay through the deployment instead of a third party.
+
+```sh
+carlos relay enable --app meet
+carlos relay status --app meet
+```
+
+`enable` turns it on for one app and delivers `CARLOS_RELAY` to the app's
+config: a base64-wrapped JSON list of regions, each with its ICE server URLs,
+a key and a username suffix. The app mints a TURN credential per call from
+the key (see the relay design spec, §2). `status` shows what was issued,
+which routes have picked it up, and the health of each region's relay,
+none of which needs box access. `disable` removes it; every allocation the
+app holds ends on the relays' next authority read, within a minute.
+`adopted --host <route>` is how a member tells the platform that a
+TCP-address route it restarted by hand now runs the new key — `status` names
+the routes waiting on that, since they are the one shape this platform
+cannot restart for you. `rotate --region <r>` is the operator's verb after
+staging a new master; `keygen` prints one. `serve` is the unit's entry point
+and not a thing to run by hand.
+
+`keygen` prints one line — a key id, a key, and `-` for "no retirement date"
+— for a region's master key. Stage that line in `/etc/carlos/relay-masters`
+on the region's boxes, mode 0640, root-owned, group `carlos`. The console
+needs the same key in a different shape: set its
+`CARLOS_RELAY_MASTERS_<REGION>` secret to `<kid>:<key>[,<kid>:<key>]`, the
+list form being what a rotation needs while two masters are live. The region
+name is uppercased with hyphens as underscores, since variable names refuse
+hyphens. The key is printed once and stored nowhere by this command. Adding
+a master to that secret issues nothing on its own — `rotate` is what moves
+the region onto it, and it refuses until every live relay there reports the
+new key id, so a rotation cannot mint credentials nothing can verify.
+
+Know what that console copy exposes before you stage it. The console holds
+every region's master as sealed config so it can derive an app's keys.
+Sealed config is decryptable on every host, so a compromised host can read
+every region's master and, with a master, mint credentials for any app in
+that region, present and future, until the operator rotates. Per-region
+masters mean a relay box holds only its own region's, and rotating one
+region recovers that region.
+
+Four console variables turn the relay on for a deployment.
+`CARLOS_RELAY_REGIONS` is a comma-separated list of the regions that run
+one, in the order an app hands them to the browser; unset means this
+deployment has no relay, and `enable` refuses with a sentence naming the
+variable. `CARLOS_RELAY_OPERATORS` is the addresses allowed to run
+`rotate`. `CARLOS_RELAY_MASTERS_<REGION>` carries the masters themselves as
+`<kid>:<key>[,<kid>:<key>]`, the region uppercased with hyphens as
+underscores. `CARLOS_PLATFORM_DOMAIN` is the domain under which
+`relay.<region>.` resolves; unset, it defaults to the apps domain with its
+first label dropped, which is an inference to verify against your own DNS
+rather than assume. The rest is infrastructure: the `A` record for
+`relay.<region>.<domain>` and the security group's `relay = true` are staged
+in the deployment's Terraform, region by region. Arm platform boxes only —
+a fleet box is the customer's own hardware, and a master staged there mints
+credentials for every app in the region.
+
+`serve` is what `carlos-relay.service` execs. The unit only starts on a box
+that has a masters file, so a box with no key never listens; a box with one
+answers STUN to anyone and TURN to credentials an enabled app minted. It
+reads its configuration from `/etc/carlos/host.env`:
+`CARLOS_RELAY_PUBLIC_IP` (the address it advertises, when IMDS cannot say),
+`CARLOS_RELAY_DENY_CIDRS` (peer ranges it refuses, on top of the private
+ones it always refuses), `CARLOS_AWS_REGION`, `CARLOS_RELAY_MASTERS_PATH`,
+and the `CARLOS_RELAY_LIMIT_*` family.
 
 ### carlos email
 
@@ -685,6 +1069,36 @@ carlos route --host hello.example.com --channel edge
 when idle. `--backing` and `--unit` are two answers to one question — who owns
 this route's process — so the command will not let you write both.
 
+`--replication` picks how often the route's database is copied off the box:
+`stream` syncs on every change, about once a second; `batched` at most every
+five minutes; `daily` at wake and then once a day. The rung you pick is a
+trade, and it is the loss window you are trading. `daily` on a box that dies
+loses up to a day of writes. What it buys is real money on a large database
+that is written rarely — a 600 MB file compacted a few times a day costs the
+same in traffic whether or not anything changed, and that traffic was 97% of
+one day's replica writes across a whole fleet before anyone could turn it
+down.
+
+```sh
+carlos route --host hello.example.com --replication batched
+```
+
+`--replication -` puts the route back on the default, which behaves exactly
+like `stream`. It only applies to routes that hibernate and whose row names a
+database: those are the ones the activator replicates, and everything else on
+the box is covered by the box's own replicator at its own interval. The
+command refuses both cases rather than writing a setting nothing would read —
+a route that does not hibernate, and one that hibernates with no `--db` path
+on it, which the box replicator cannot tell apart from any other file and so
+sweeps up anyway. A change takes effect the next time the instance wakes.
+
+The rung lives only as long as the sleeping does. Stopping a route from
+hibernating clears it — with `carlos route --hibernate=false`, and equally
+when an instance record turns hibernation off and the box converges — because
+from that moment the box replicator owns the database and the rung would name
+an interval nothing honours. The command says so when it clears one. Turning
+hibernation back on starts from the default again.
+
 Repointing the channel is the half to be careful with. Adoption converges a
 route onto whatever its channel currently points at, so moving the channel
 changes what production serves on the next pass; the command resolves the
@@ -743,12 +1157,90 @@ its stale readings.
 carlos status --live
 ```
 
+`--instances` answers the other question an operator has about a fleet: who is
+using what, right now. One row per awake instance across every box, with the
+account and app it belongs to and what it is consuming.
+
+```sh
+carlos status --instances --account bac
+```
+
+It goes through the console rather than the status bucket, so it needs no AWS
+credentials — which is the point of it existing. Operator only: a token
+without the fleet-operator bit gets the same bare 404 an unknown route gets,
+so it learns neither the rows nor whether it holds the bit. The path itself is
+not a secret — a wrong-method request gets a 405 from the router, like every
+other route here — but the answer is, because it names other people's
+accounts.
+
+Two things it cannot see, both printed under the table. A sleeping instance
+has no process and so no reading, so it does not appear. And the readings are
+fleet-wide while the account each one is attributed to comes from the
+console's own box's route registry, so on a multi-box deployment an instance
+running elsewhere can show up under `(platform)` rather than under its tenant.
+
 `--dry-run <dir>` is the self-hoster's leak check. It builds a throwaway fleet
 stuffed with fixture secrets, runs it through the real publish path into a
 scratch directory, reads every published object back, and fails if any
 fixture escaped. Run it before you ever point this binary at a real bucket.
 Neither mode publishes anything: the public status page is written by each
 box's own agent tick.
+
+### carlos system
+
+Two things that are true of the deployment rather than of one app: the
+platform's own release channel, and the deployment-wide settings an operator
+owns.
+
+#### The platform's own binary
+
+`update` promotes a public release (or, with `--file`, a binary you built) to
+`canary` or `stable`; every box on that channel fetches it through its normal
+store, verifies it against the signed pointer, installs it, restarts its edge,
+and rolls back to the previous binary if the new one does not come up and stay
+up. `status` shows each box's platform, channel, running build, the channel's
+target, and the last apply outcome with its reason. `rollback` points a channel
+back at the release before this one, and every box on it rolls back the same
+way it rolled forward. All three talk to your console; you need to be an owner
+of the ops account.
+
+```sh
+carlos system update --channel canary
+carlos system status --channel canary
+carlos system update --channel stable --spread 10m
+carlos system rollback --channel stable
+```
+
+A box is put on canary with `CARLOS_SYSTEM_CHANNEL=canary` in its host.env.
+Boxes that have not reported a platform yet count as stable. `carlos system
+apply` is the root oneshot behind `carlos-system-update.service`; it is not
+for operators. The console is an app — update it with `carlos deploy --app
+console`.
+
+#### Deployment-wide object scanning
+
+```sh
+carlos system antivirus status
+carlos system antivirus enable
+carlos system antivirus disable
+```
+
+`antivirus status` answers "is object scanning actually working here" without
+logging into a box. It reports **wiring** and **policy** separately, because
+they fail separately: an engine can be wired with scanning switched off, and
+scanning can be switched on with the engine unreachable. It also prints the
+signature-database version and warns when it is stale.
+
+`enable` and `disable` are the switch. It lives in a record rather than in the
+unit file, so turning scanning on or off takes effect on the next tick with no
+restart — and `disable` stops every path, including `carlos store scan sweep`,
+not just the hourly pass. `enable` is refused when no engine is wired: a record
+claiming enabled with nothing behind it would report health for a deployment
+where no scan can run.
+
+Deployment operators only (`CARLOS_STORE_OPERATORS`). Enabling scans nothing by
+itself — a member still requests scanning for their app and an operator still
+grants it per store.
 
 ## On the host
 
@@ -813,17 +1305,10 @@ carlos ops restore-verify
 
 ## Everything else
 
-`carlos help` belongs to all three roles above; `carlos canary` belongs
-to none of them yet.
+`carlos help` belongs to all three roles above.
 
 ### carlos help
 
 Prints the command list, grouped the way this page is. It goes to stdout and
 exits 0, so `carlos help | less` works. A bare `carlos` with no arguments
 prints the same text on stderr and exits 2, because that one is a mistake.
-
-### carlos canary
-
-Reserved, and not implemented: typing it exits with `not implemented`.
-Canary releases today are ordinary channels named `canary/<something>`,
-promoted with [carlos promote](/docs/cli#carlos-promote) like any other rung.

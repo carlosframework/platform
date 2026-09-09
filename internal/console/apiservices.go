@@ -225,6 +225,12 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 			jsonError(w, http.StatusConflict, "a credential named "+name+" already exists in this account")
 			return
 		}
+		if errors.Is(err, ErrAccountScopedService) {
+			jsonError(w, http.StatusBadRequest,
+				"a service-role credential must name one app (--app): it is held by an app at runtime, "+
+					"and an account-wide one would reach every app in the account")
+			return
+		}
 		log.Printf("console: service create %s/%s: %v", acct.Sqid, name, err)
 		jsonError(w, http.StatusInternalServerError, "could not mint the credential — try again")
 		return

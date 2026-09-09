@@ -84,8 +84,8 @@ func (s *Server) renderConfirm(w http.ResponseWriter, r *http.Request, addr, raw
 // backTab maps the action forms' back field onto the tab a cancel link (and
 // nothing else) should land on. Only values the redirects themselves honor.
 func backTab(r *http.Request) string {
-	if r.FormValue("back") == "releases" {
-		return "releases"
+	if tab := releaseBackTab(r); tab != "" {
+		return tab
 	}
 	return ""
 }

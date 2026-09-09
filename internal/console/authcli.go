@@ -469,6 +469,13 @@ func (s *Server) registerCLIRoutes() {
 	// (/api/cli/) from the identity routes above (/auth/cli/), which must not
 	// move now that CLIs depend on them.
 	s.cliRoute("GET /api/cli/apps", svcrole.Allow(svcrole.Publish, svcrole.Instance, svcrole.Operate), s.handleAPIApps)
+	// The fleet-wide live tenancy read (discussion #11). An EMPTY role set:
+	// no service credential of any role reaches it, because the answer names
+	// every account's instances on every box, and that is an operator's view
+	// rather than any workload's. The operator check itself is inside the
+	// handler, since cliRoute's role set can only narrow SERVICE principals
+	// and a person always passes through it.
+	s.cliRoute("GET /api/cli/status/instances", svcrole.Set{}, s.handleAPIStatusInstances)
 	// The literal `new` mirrors the browser door (/a/{sqid}/apps/new); no
 	// bare POST .../{app} route exists to collide with, and the mux prefers
 	// the literal if one ever does.
@@ -482,6 +489,13 @@ func (s *Server) registerCLIRoutes() {
 	// promote and rollback, and the only one whose subject is a running
 	// process rather than a pointer.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/restart", svcrole.Allow(svcrole.Operate), s.handleAPIRestart)
+	// The NARROWED form (discussion #16): one route, or everything reading one
+	// config environment, plus the dry run that shows the set first. A
+	// SEPARATE path rather than a body on the door above, and deliberately so:
+	// that one reads no body, so a console predating this would answer a
+	// narrowed request by cycling the whole app. Here it answers 404 and the
+	// CLI says why. Same role — the subject is still a running process.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/restart/scope", svcrole.Allow(svcrole.Operate), s.handleAPIRestartScope)
 	// `carlos schedule` (apischedule.go, scheduled-work spec §8): declare
 	// recurring work, take it back, and make it fire now. The RESTART class,
 	// not the publish one — operating a running app rather than moving a
@@ -579,6 +593,22 @@ func (s *Server) registerCLIRoutes() {
 	// The logs read (`carlos logs`, apilogs.go) — same gate, same 404
 	// discipline, and an app token may read its own app's logs.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/logs", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPILogs)
+	// The errors read (`carlos errors`, apierrors.go) — the logs door's twin,
+	// over the same window from the other end: the same gate, the same roles,
+	// and an app token may read its own app's errors for the same reason it
+	// may read its own logs.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/errors", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPIErrors)
+	// The analytics read (`carlos analytics`, apianalytics.go) — the third of
+	// the same family, on the same footing: an app token that may read every
+	// line of its own logs is not learning anything new from a count of its
+	// own page views. The SETTING that decides whether those counts exist is
+	// the telemetry PUT below, and that stays Operate-only.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/analytics", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPIAnalytics)
+	// The telemetry SETTINGS write, Operate only and deliberately narrower
+	// than the read beside it: this decides what counts as an error for the
+	// app's owner, and a credential the app itself holds must not be able to
+	// widen or narrow what its owner is shown.
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/telemetry", svcrole.Allow(svcrole.Operate), s.handleAPITelemetryPut)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceCreate)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceGet)
 	// PATCH is the multi-upstream repoint (issue #152): the two fields of a
@@ -622,6 +652,30 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainGet)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/domains", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainAttach)
 	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainDetach)
+	// The prefix-map publish (path-based routing): replace the WHOLE map of
+	// leading path segments a claimed hostname splits its traffic by. The
+	// tenant's own platform is the writer and the source of truth — it
+	// regenerates the map from its database and republishes it — which is
+	// why there is no per-prefix verb and no CLI writer at all.
+	//
+	// `Publish` AND `Instance`, matching the READ of the same state on
+	// handleAPIDomainGet above. An earlier revision made this Publish-only on
+	// the reasoning that a flip is deployment-shaped; the objection that
+	// carried is internal coherence — as Publish-only, an Instance credential
+	// could read a hostname's published prefix map and not write it, and this
+	// file's own header names titogo's router, calling the domains family
+	// with its CARLOS_INSTANCE_TOKEN, as the caller this door exists for.
+	//
+	// Widening crosses no tenancy boundary. The door is already owner-gated
+	// on account and app (domainsGate) and guarded by
+	// refuseServiceControlPlane, so an Instance token can only ever publish
+	// its OWN app's map, naming targets the reconcile pass then re-checks
+	// against the same account (aliases.go). It is not in
+	// TestInstanceRoleMatchesTodaysAppTokenReach's legacy map, because
+	// nothing reached it before service principals existed — see
+	// exemptFromLegacyPin, where the deliberate grant is recorded. Design
+	// spec §7.
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/domains/{host}/paths", svcrole.Allow(svcrole.Publish, svcrole.Instance), s.handleAPIDomainPaths)
 	// App feature flags (apifeatures.go, #347). The read carries Instance
 	// because the app IS the consumer — its router reads its own switches
 	// with the CARLOS_INSTANCE_TOKEN, the same credential and the same
@@ -687,6 +741,12 @@ func (s *Server) registerCLIRoutes() {
 	// Placement lives under the apps family, not fleets: its subject is an
 	// APP, and a target fleet name is only ever the request body's data.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/place", svcrole.Allow(svcrole.Admin), s.handleAPIPlace)
+	// The build probe on an EXISTING app (discussion #13). An empty role set:
+	// the probe is what the deploy watch trusts instead of the header, so a
+	// credential that could rewrite it could make its own deploys report
+	// success over a process that never restarted — which is the exact bug
+	// the probe exists to prevent, handed to the wrong caller.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/build-probe", svcrole.Set{}, s.handleAPIBuildProbe)
 	// The object-storage API (apistore.go, issue #55) — declare a store, read
 	// what became of it, and drive the walks that make it real. Beside the
 	// config routes on purpose: a store's credentials are DELIVERED as config,
@@ -710,6 +770,60 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/accounts/{account}/store/approve", svcrole.Set{}, s.handleAPIStoreApprove)
 	s.cliRoute("POST /api/cli/accounts/{account}/store/decline", svcrole.Set{}, s.handleAPIStoreDecline)
 	s.cliRoute("GET /api/cli/store/approvals", svcrole.Set{}, s.handleAPIStoreApprovals)
+	// The scan family (internal/console/apiscan.go). `scan` itself is the
+	// member's request-and-status pair; grant, revoke, sweep and enforce are
+	// operator verbs. Literal segments again, so no app or host name reaches
+	// them.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan", svcrole.Allow(svcrole.Admin), s.handleAPIScanRequest)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/store/scan", svcrole.Allow(svcrole.Admin), s.handleAPIScanStatus)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/grant", svcrole.Allow(svcrole.Admin), s.handleAPIScanGrant)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/revoke", svcrole.Allow(svcrole.Admin), s.handleAPIScanRevoke)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/sweep", svcrole.Allow(svcrole.Admin), s.handleAPIScanSweep)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/enforce", svcrole.Allow(svcrole.Admin), s.handleAPIScanEnforce)
+	// The relay family (internal/console/apirelay.go, relay spec §5): the
+	// platform STUN/TURN relay's app-facing doors. enable/status/disable are
+	// the member's own verbs — declaring, inspecting and ending the app's own
+	// relay estate is not an authority over anything but that app, unlike the
+	// object store's grant. adopted is the member's cutover ack for a
+	// TCP-address route this platform cannot restart. Literal segments under
+	// .../relay, same as store's, so no app or host name can reach them.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/relay", svcrole.Allow(svcrole.Admin), s.handleAPIRelayEnable)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/relay", svcrole.Allow(svcrole.Admin), s.handleAPIRelayGet)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/relay/disable", svcrole.Allow(svcrole.Admin), s.handleAPIRelayDisable)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/relay/adopted", svcrole.Allow(svcrole.Admin), s.handleAPIRelayAdopted)
+	// rotate is the ONE relay door with no {account} segment: it moves a
+	// REGION's issuer pointer and re-issues every app enabled there, an
+	// authority over the deployment's key material (RelayOperators, server.go)
+	// rather than over any one tenant's app. apiRelayOperator is its whole
+	// gate.
+	s.cliRoute("POST /api/cli/relay/rotate", svcrole.Allow(svcrole.Admin), s.handleAPIRelayRotate)
+	// `carlos system` (apisystemupdate.go and apisystem.go, spec §5) — the
+	// deployment-wide doors. No {account} segment, so no service credential
+	// can be scoped to them at all. Two families sit here: the operator's
+	// promote of the PLATFORM's own binary (what is running where, roll the
+	// fleet forward onto a signed public release or a local build, and roll
+	// it back), and the deployment-wide antivirus policy.
+	//
+	// Every one of them is the ZERO Set, and for the sharpest version of the
+	// escalation cut in this file: the subject is the substrate every tenant
+	// runs inside. A credential that reached the update doors could point
+	// every box in the deployment at a binary of its choosing, which is not a
+	// widening of any workload's authority — it is the end of the boundary
+	// the roles are drawn inside. An empty Set shuts them to every
+	// credential, and closedDoors pins that shut.
+	//
+	// The person check itself is in the handlers, because cliRoute's Set can
+	// only narrow SERVICE principals and a person always passes through it.
+	// The update doors want the deployment OWNER (apiSystemOwner); the
+	// antivirus doors want an address on CARLOS_STORE_OPERATORS
+	// (apiSystemOperator).
+	s.cliRoute("GET /api/cli/system/status", svcrole.Set{}, s.handleAPISystemStatus)
+	s.cliRoute("POST /api/cli/system/update", svcrole.Set{}, s.handleAPISystemUpdate)
+	s.cliRoute("GET /api/cli/system/jobs/{id}", svcrole.Set{}, s.handleAPISystemJob)
+	s.cliRoute("PUT /api/cli/system/upload", svcrole.Set{}, s.handleAPISystemUpload)
+	s.cliRoute("POST /api/cli/system/rollback", svcrole.Set{}, s.handleAPISystemRollback)
+	s.cliRoute("GET /api/cli/system/antivirus", svcrole.Set{}, s.handleAPISystemAntivirusGet)
+	s.cliRoute("POST /api/cli/system/antivirus", svcrole.Set{}, s.handleAPISystemAntivirusSet)
 }
 
 // clientIP is who the rate limiter counts against.
@@ -793,16 +907,49 @@ func readJSON(w http.ResponseWriter, r *http.Request, out any) bool {
 // its own 413 rather than hiding inside "malformed JSON body" — the caller's
 // fix (split the request, shorten the value) is nothing like a JSON fix.
 func readJSONLimit(w http.ResponseWriter, r *http.Request, out any, limit int64) bool {
+	return decodeJSONBody(w, r, out, limit, false)
+}
+
+// readJSONStrictLimit is readJSONLimit that also refuses a field the struct
+// does not declare, with a 400 that NAMES it.
+//
+// It is for the doors where an unrecognised key would otherwise be dropped and
+// the request acted on as if it had not been sent — which, at a door whose job
+// is to NARROW something, silently widens it. The narrowed restart door
+// (apirestartscope.go) is the case it was written for: a client that renames
+// `host` to `hosts` would, without this, POST a body with no selector in it
+// and be answered by a restart of every route the app owns. A door that exists
+// because another door widens must not itself widen on a typo.
+//
+// The unknown-field check is a prefix match on encoding/json's own message
+// because the package gives no typed error for it; the message is stable and
+// already names the field, which is the whole thing the caller needs.
+func readJSONStrictLimit(w http.ResponseWriter, r *http.Request, out any, limit int64) bool {
+	return decodeJSONBody(w, r, out, limit, true)
+}
+
+// decodeJSONBody is the shared body of the two above: content type, byte cap,
+// decode, and one refusal per failure shape.
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, out any, limit int64, strict bool) bool {
 	ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
 	if strings.TrimSpace(strings.ToLower(ct)) != "application/json" {
 		jsonError(w, http.StatusUnsupportedMediaType, "send a JSON body with Content-Type: application/json")
 		return false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	if err := json.NewDecoder(r.Body).Decode(out); err != nil {
+	dec := json.NewDecoder(r.Body)
+	if strict {
+		dec.DisallowUnknownFields()
+	}
+	if err := dec.Decode(out); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			jsonError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return false
+		}
+		if strict && strings.HasPrefix(err.Error(), "json: unknown field ") {
+			jsonError(w, http.StatusBadRequest, err.Error()+
+				" — this door refuses a body it does not fully understand rather than acting on the part it does")
 			return false
 		}
 		jsonError(w, http.StatusBadRequest, "malformed JSON body")

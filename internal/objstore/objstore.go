@@ -68,6 +68,49 @@ type Provisioned struct {
 	At        time.Time `json:"at"`
 }
 
+// ScanRequested is the MEMBER's half of scanning: they asked for it, and they
+// attested what kind of objects the store holds.
+//
+// Encrypted means CLIENT-SIDE encrypted — the objects reach the store as
+// ciphertext, so a scanner cannot read them, every object would scan clean
+// forever, and no coverage is claimed (spec §2.2). Server-side encryption
+// (SSE-S3, SSE-KMS, on by default for every AWS bucket) is NOT this: it is
+// transparent to a credentialled reader and scans perfectly well. The platform
+// cannot tell the two apart by looking, which is why this is an attestation
+// and not a detection.
+type ScanRequested struct {
+	At        time.Time `json:"at"`
+	By        string    `json:"by"`
+	Encrypted bool      `json:"encrypted"`
+}
+
+// ScanEnabled is the OPERATOR's half. Enabling calls out to the deployment's
+// own cloud account and, on a metered engine, starts a bill — the same test
+// that puts the store grant behind CARLOS_STORE_OPERATORS.
+type ScanEnabled struct {
+	Engine string    `json:"engine"` // "clamav" | "guardduty"
+	At     time.Time `json:"at"`
+	By     string    `json:"by"`
+}
+
+// ScanBlock is the scanning half of the record — the same three-author shape
+// the store itself has.
+//
+// It holds NO sweep rollup. Counts live in the scan.json sidecar, whose single
+// writer is the sweep, so a walk writing once per page over minutes never
+// contends with the doors that write this object.
+//
+// Enforce holds the DenyTag ITSELF rather than a bool. Grant takes a
+// Provisioner and has no Scanner to ask for the tag, so the record must carry
+// everything the policy writer needs — which is also what lets `scan enforce
+// off` clear a deny on a deployment with no engine built. A bool here would
+// mean unsetting CARLOS_STORE_SCANNER left every enforcing store unrepairable.
+type ScanBlock struct {
+	Requested *ScanRequested `json:"requested,omitempty"`
+	Enabled   *ScanEnabled   `json:"enabled,omitempty"`
+	Enforce   *DenyTag       `json:"enforce,omitempty"`
+}
+
 // Record is apps/<acct>/<app>/store.json — three blocks for three actors
 // (member declares, operator grants, console provisions). The secret key is
 // never here; it exists only sealed inside config.json.
@@ -80,12 +123,17 @@ type Provisioned struct {
 // silently stops seeing backend estate; the mirror test in walk_test.go
 // (TestPurgeGuardSeesOurRecord) exists to fail loudly if that ever happens.
 // Additive changes are safe; these two names are not free to move.
+//
+// `scanning` is such an additive change: release's local struct ignores keys
+// it has never heard of, which TestPurgeGuardIgnoresScanningBlock asserts
+// directly. That freedom does NOT extend to `grant` and `provisioned`.
 type Record struct {
 	Schema      int          `json:"schema"`
 	App         string       `json:"app"`
 	Declared    *Declared    `json:"declared,omitempty"`
 	Grant       *GrantBlock  `json:"grant,omitempty"`
 	Provisioned *Provisioned `json:"provisioned,omitempty"`
+	Scanning    *ScanBlock   `json:"scanning,omitempty"`
 }
 
 func Key(acct, app string) string { return release.AppPrefix(acct, app) + "store.json" }

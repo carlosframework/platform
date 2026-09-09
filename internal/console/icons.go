@@ -50,6 +50,7 @@ import "html/template"
 // a review in this repo has already flagged template.HTML on bucket-derived
 // text as a Critical finding, and that judgement stands.
 const (
+	iconExternalLink template.HTML = iconOpen + `<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg>`
 	// iconOpen is the shared opening tag: no width or height, so the icon
 	// sizes from the CSS .icon rule (1em) and tracks the text beside it.
 	iconOpen = `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" ` +
@@ -112,6 +113,7 @@ const (
 // icons maps each Lucide slug to its vendored markup. Slugs are the Lucide
 // names so the mapping back to lucide.dev stays obvious.
 var icons = map[string]template.HTML{
+	"external-link":  iconExternalLink,
 	"chevron-down":   iconChevronDown,
 	"check":          iconCheck,
 	"plus":           iconPlus,

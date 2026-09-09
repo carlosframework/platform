@@ -33,21 +33,55 @@ func HourBefore(hour string, cutoff time.Time) bool {
 	return t.Add(time.Hour).Sub(cutoff.UTC()) <= 0 && HourOf(cutoff) != hour
 }
 
-// Prefix is the app's whole log subtree — under release.AppPrefix on
-// purpose (spec §3): logs are the app's data, so the owner gate maps onto
-// the prefix and app trash/purge sweeps them for free.
-func Prefix(acct, app string) string { return release.AppPrefix(acct, app) + "logs/" }
+// Family names one chunk family under an app — the path segment after
+// apps/<sqid>/<app>/. logs/ is the original; errors/ and analytics/ are
+// the siblings the errors-and-analytics spec adds (§3.2). The key shape
+// below the family segment is identical for every family, which is what
+// lets one prune loop, one store-door grant and one reader serve all three.
+type Family string
 
-// BoxPrefix is one box's subtree within an app's logs — the unit of
-// write-side ownership: each box prunes only what it wrote.
-func BoxPrefix(acct, app, box string) string { return Prefix(acct, app) + box + "/" }
+const (
+	FamilyLogs      Family = "logs"
+	FamilyErrors    Family = "errors"
+	FamilyAnalytics Family = "analytics"
+)
 
-// HourPrefix is one UTC hour within a box's subtree.
-func HourPrefix(acct, app, box, hour string) string {
-	return BoxPrefix(acct, app, box) + hour + "/"
+// FamilyPrefix is the app's whole subtree for one family — under
+// release.AppPrefix on purpose (spec §3): it is the app's data, so the
+// owner gate maps onto the prefix and app trash/purge sweeps it for free.
+func FamilyPrefix(fam Family, acct, app string) string {
+	return release.AppPrefix(acct, app) + string(fam) + "/"
 }
 
-// ChunkKey names one flushed chunk: seq is the first record's per-box
+// FamilyBoxPrefix is one box's subtree within a family — the unit of
+// write-side ownership: each box prunes only what it wrote.
+func FamilyBoxPrefix(fam Family, acct, app, box string) string {
+	return FamilyPrefix(fam, acct, app) + box + "/"
+}
+
+// FamilyHourPrefix is one UTC hour within a box's subtree.
+func FamilyHourPrefix(fam Family, acct, app, box, hour string) string {
+	return FamilyBoxPrefix(fam, acct, app, box) + hour + "/"
+}
+
+// FamilyChunkKey names one flushed chunk in any family. See ChunkKey for
+// why seq and size live in the key.
+func FamilyChunkKey(fam Family, acct, app, box, hour string, seq uint64, size int) string {
+	return fmt.Sprintf("%s%016d-%d.jsonl.gz", FamilyHourPrefix(fam, acct, app, box, hour), seq, size)
+}
+
+// Prefix is the app's whole log subtree: FamilyPrefix for logs.
+func Prefix(acct, app string) string { return FamilyPrefix(FamilyLogs, acct, app) }
+
+// BoxPrefix is one box's subtree within an app's logs.
+func BoxPrefix(acct, app, box string) string { return FamilyBoxPrefix(FamilyLogs, acct, app, box) }
+
+// HourPrefix is one UTC hour within a box's log subtree.
+func HourPrefix(acct, app, box, hour string) string {
+	return FamilyHourPrefix(FamilyLogs, acct, app, box, hour)
+}
+
+// ChunkKey names one flushed log chunk: seq is the first record's per-box
 // sequence number, zero-padded (16 digits — seq is milliseconds-based, see
 // NewSink) so lexical listing order is numeric order, and size is the
 // object's own byte length. Size lives IN the key on purpose:
@@ -56,7 +90,7 @@ func HourPrefix(acct, app, box, hour string) string {
 // costs every implementation. Chunks are written once and never appended
 // or rewritten (spec §3).
 func ChunkKey(acct, app, box, hour string, seq uint64, size int) string {
-	return fmt.Sprintf("%s%016d-%d.jsonl.gz", HourPrefix(acct, app, box, hour), seq, size)
+	return FamilyChunkKey(FamilyLogs, acct, app, box, hour, seq, size)
 }
 
 // ChunkKeySize recovers the byte size a ChunkKey carries, false for any key
@@ -82,8 +116,9 @@ func ChunkKeySize(key string) (int64, bool) {
 	return n, true
 }
 
-// EncodeChunk renders records as gzipped JSONL, one record per line.
-func EncodeChunk(recs []Record) ([]byte, error) {
+// EncodeJSONL renders any record shape as gzipped JSONL, one per line —
+// the chunk codec every family shares.
+func EncodeJSONL[T any](recs []T) ([]byte, error) {
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
 	enc := json.NewEncoder(zw)
@@ -98,20 +133,20 @@ func EncodeChunk(recs []Record) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// DecodeChunk parses a chunk, skipping malformed lines rather than failing
+// DecodeJSONL parses a chunk, skipping malformed lines rather than failing
 // the whole object — one corrupt line must not cost the member the rest of
 // the hour. Corrupt gzip is an error: that is a broken object, not a line.
-func DecodeChunk(b []byte) ([]Record, error) {
+func DecodeJSONL[T any](b []byte) ([]T, error) {
 	zr, err := gzip.NewReader(bytes.NewReader(b))
 	if err != nil {
 		return nil, err
 	}
 	defer zr.Close()
-	var out []Record
+	var out []T
 	sc := bufio.NewScanner(zr)
 	sc.Buffer(nil, 1<<20) // lines are capped well below this at the tee
 	for sc.Scan() {
-		var r Record
+		var r T
 		if json.Unmarshal(sc.Bytes(), &r) != nil {
 			continue
 		}
@@ -122,3 +157,9 @@ func DecodeChunk(b []byte) ([]Record, error) {
 	}
 	return out, nil
 }
+
+// EncodeChunk renders log records: EncodeJSONL over Record.
+func EncodeChunk(recs []Record) ([]byte, error) { return EncodeJSONL(recs) }
+
+// DecodeChunk parses a log chunk: DecodeJSONL over Record.
+func DecodeChunk(b []byte) ([]Record, error) { return DecodeJSONL[Record](b) }

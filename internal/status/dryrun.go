@@ -32,19 +32,22 @@ const dryRunOptInApp = "demoapp"
 // registry and probes. None of these substrings may appear in ANY object
 // DryRun publishes. "prod-secret" is listed both whole and as a bare prefix
 // so a leak that only carries part of the hostname (e.g. truncated in some
-// future summary field) still trips the scan. "0.73"/"0.95" are the exact
-// literal fractions fed into the probes — if either ever showed up verbatim
-// in published JSON, a raw ratio escaped banding somewhere upstream of the
-// digit-in-band-fields check below (which catches band words carrying ANY
-// digit, not just these two).
+// future summary field) still trips the scan. The fixture fractions are
+// checked as JSON numbers separately: timestamps can legitimately contain
+// the same digits in their fractional seconds.
 var dryRunNeedles = []string{
 	"prod-secret.example.com", // fixture hostname
 	"prod-secret",             // hostname's leak-prone substring on its own
 	"example.com",             // the fixture domain generally
 	"ip-10-0-0-7",             // fixture machine id
-	"0.73",                    // fixture MemFrac, verbatim
-	"0.95",                    // fixture DiskFrac, verbatim
 }
+
+const (
+	dryRunMemFrac  = 0.73
+	dryRunDiskFrac = 0.95
+)
+
+var dryRunFractionNeedles = []float64{dryRunMemFrac, dryRunDiskFrac}
 
 // dryRunMetricsNeedles are the distinctive raw values Task 5's BoxMetrics
 // carries — real numbers and strings that Box.Metrics is the ONE deliberate
@@ -153,7 +156,7 @@ func dryRunFixtures() ([]registry.Route, Probes) {
 		},
 	}
 
-	memFrac, diskFrac := 0.73, 0.95
+	memFrac, diskFrac := dryRunMemFrac, dryRunDiskFrac
 	lag := int64(120)
 	adopting := true     // a known reading, so adoption_running publishes non-null and gets scanned
 	configPath := true   // ditto for config_path_running (issue #44)
@@ -249,6 +252,37 @@ func scanBandFieldsForDigits(v interface{}) []string {
 	}
 	walk(v)
 	return bad
+}
+
+func scanForNumericLeaks(v interface{}, banned []float64) []string {
+	seen := map[float64]bool{}
+	var walk func(interface{})
+	walk = func(v interface{}) {
+		switch t := v.(type) {
+		case map[string]interface{}:
+			for _, value := range t {
+				walk(value)
+			}
+		case []interface{}:
+			for _, value := range t {
+				walk(value)
+			}
+		case float64:
+			for _, needle := range banned {
+				if t == needle {
+					seen[needle] = true
+				}
+			}
+		}
+	}
+	walk(v)
+	var found []string
+	for _, needle := range banned {
+		if seen[needle] {
+			found = append(found, fmt.Sprintf("%g", needle))
+		}
+	}
+	return found
 }
 
 // DryRun runs the real publish pipeline into a DirStore rooted at dir, then
@@ -372,6 +406,9 @@ func DryRun(dir string, out io.Writer) error {
 		// fields.
 		var decoded interface{}
 		if err := json.Unmarshal(body, &decoded); err == nil {
+			if leaks := scanForNumericLeaks(decoded, dryRunFractionNeedles); len(leaks) > 0 {
+				return fmt.Errorf("dry run: %s leaked %v", key, leaks)
+			}
 			if bad := scanBandFieldsForDigits(decoded); len(bad) > 0 {
 				return fmt.Errorf("dry run: %s: band field carries a digit: %v", key, bad)
 			}

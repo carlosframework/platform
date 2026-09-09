@@ -9,11 +9,31 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
+
+func TestInstanceDeleteCarriesActivityMessageHeader(t *testing.T) {
+	var gotMessage string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMessage = r.Header.Get("X-Carlos-Message")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	err := newTestSession(ts.URL).instanceDelete(context.Background(), apiAcct{Seg: "bab"},
+		"titogo", "web.example.test", "retire the old web copy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotMessage != "retire the old web copy" {
+		t.Fatalf("message header = %q", gotMessage)
+	}
+}
 
 func TestInstancesEnableWritesManifest(t *testing.T) {
 	ctx := context.Background()

@@ -64,10 +64,18 @@ import (
 // raises the tenant's daily cap — the bound the tenant sends inside. A
 // credential must no more raise its own sending cap than rewrite the
 // manifest it runs under.
+//
+// systemDoors is the `carlos system` family (apisystem.go), and it is the
+// widest subject of the four: the PLATFORM's own binary on every box in the
+// deployment. A credential reaching one of these could point the whole fleet
+// at a binary of its choosing, which is not a wider version of any workload's
+// authority — it is the end of the boundary the roles are drawn inside. One
+// substring covers all seven doors, and no role may ever reach any of them.
 var (
 	mintDoors   = []string{"/instance-token", "/api/cli/services/", "/email/credentials"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
-	policyDoors = []string{"/instances-manifest", "/{app}/routes", "/email/pause"}
+	policyDoors = []string{"/instances-manifest", "/{app}/routes", "/email/pause", "/build-probe"}
+	systemDoors = []string{"/api/cli/system/"}
 )
 
 // closedDoors is the exact set of /api/cli/ patterns registered with the zero
@@ -81,6 +89,12 @@ var (
 // Only an equality catches both; "no empty Sets" catches neither, and "these
 // are empty" catches only the first.
 var closedDoors = []string{
+	// Deployment-wide scanning policy. There is no {account} to scope a
+	// service credential to, and enabling it starts reading tenant bytes
+	// across every store on the deployment — an owner's decision, not a
+	// credential's.
+	"GET /api/cli/system/antivirus",
+	"POST /api/cli/system/antivirus",
 	// A credential may never mint a credential, including itself. This is
 	// the escalation cut of spec §3.
 	"POST /api/cli/apps/{account}/{app}/instance-token",
@@ -92,6 +106,15 @@ var closedDoors = []string{
 	// the registration says so where the role table can be read.
 	"GET /api/cli/apps/{account}/{app}/routes",
 	"PUT /api/cli/apps/{account}/{app}/instances-manifest",
+	// The fleet-wide live tenancy read (discussion #11). Shut to every
+	// credential for a reason that is about the door's SUBJECT rather than
+	// any role: the answer names every account's instances on every box.
+	// There is no app-scoped reading of it — narrowing it to the caller's
+	// own account would be a different door answering a different question —
+	// so no service role can be the right holder, whatever roles exist
+	// later. The operator check itself is in the handler, because cliRoute's
+	// Set only narrows service principals and a person always passes it.
+	"GET /api/cli/status/instances",
 	// Enrolling a BOX into a fleet, and rotating or detaching one, is a
 	// human act with a machine's credentials as its output. Same cut.
 	"POST /api/cli/fleets/{account}/new",
@@ -139,6 +162,23 @@ var closedDoors = []string{
 	// whose rules it never met. Shut for the same reason the manifest door
 	// is — an app may not rewrite the bounds it runs inside.
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/channel",
+	// The build probe is what `carlos deploy`'s watch TRUSTS in place of the
+	// X-Carlos-Version header — the header being the thing that reports a
+	// release before any process has restarted. A credential that could
+	// repoint the probe could therefore make its own deploys report success
+	// over a process that never cycled, which is the precise failure the
+	// probe exists to prevent. Setting it is a person's one-time act.
+	"POST /api/cli/apps/{account}/{app}/build-probe",
+	// `carlos system` (apisystem.go): what the whole deployment RUNS. The
+	// same cut as the mint and fleet doors, taken over the substrate every
+	// tenant sits inside rather than over one account's credentials, so it
+	// is shut to every role including admin. The owner check is in the
+	// handlers, because a person passes cliRoute's Set regardless.
+	"GET /api/cli/system/status",
+	"POST /api/cli/system/update",
+	"GET /api/cli/system/jobs/{id}",
+	"PUT /api/cli/system/upload",
+	"POST /api/cli/system/rollback",
 }
 
 // TestEveryCLIDoorNamesItsRoles is the default-deny guarantee for the
@@ -182,14 +222,16 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 
 // TestNoRoleReachesAMintFleetOrPolicyDoor is the escalation cut: a credential
 // must never be able to mint or rotate a credential — including itself —
-// must never enrol a box, and must never rewrite the policy that bounds what
-// its own app may be brought up as.
+// must never enrol a box, must never rewrite the policy that bounds what its
+// own app may be brought up as, and must never move the platform binary the
+// whole deployment runs (systemDoors).
 func TestNoRoleReachesAMintFleetOrPolicyDoor(t *testing.T) {
 	s := newConsoleFixture(t).srv
 	var families []string
 	families = append(families, mintDoors...)
 	families = append(families, fleetDoors...)
 	families = append(families, policyDoors...)
+	families = append(families, systemDoors...)
 	for pattern, set := range s.cliRoles {
 		for _, closed := range families {
 			if !strings.Contains(pattern, closed) {
@@ -239,9 +281,43 @@ func TestNoRoleReachesAMintFleetOrPolicyDoor(t *testing.T) {
 // credential that may already CREATE and DELETE instances (both in `want`)
 // is not gaining authority by relocating one. TestAPIInstanceMoveVerbs
 // pins what the doors themselves refuse.
+//
+// PUT .../domains/{host}/paths is the seventh, and on the same footing: path
+// routing did not exist before service principals, so listing it in `want`
+// would make the legacy map lie. The instance role reaches it DELIBERATELY,
+// to match the READ of the same state (GET .../domains/{host}, exempted
+// above) — an app's router that may read its own published prefix map with
+// its CARLOS_INSTANCE_TOKEN is the writer this door was built for, and a
+// credential that may already attach and detach that hostname is not gaining
+// authority by saying how its traffic splits. The door is owner-gated on
+// account and app and refuses a control-plane app outright, so an instance
+// token can only ever publish its OWN app's map.
+// TestAPIDomainPathsReachesPublishAndInstance pins the contract itself.
+//
+// GET .../errors is the eighth (spec 2026-09-07 §3.6). It did not exist
+// before service principals, so listing it in `want` would make the legacy
+// map lie. The instance role reaches it DELIBERATELY, to match the logs door
+// pinned in `want` below: the errors window is the same records read from the
+// other end, and a credential that may read EVERY line of its own app's logs
+// gains nothing by reading the error-level ones grouped. The telemetry PUT
+// registered beside it is Operate-only and no instance credential reaches it
+// — TestAPITelemetryPutSetsLogLevel pins that refusal.
+// GET .../analytics is the ninth (spec 2026-09-07 §3.6), and it stands on
+// the errors door's footing exactly. It did not exist before service
+// principals, so listing it in `want` would make the legacy map lie. The
+// instance role reaches it DELIBERATELY, for the reason the logs door in
+// `want` is reached: the counts are the app's own traffic, aggregated and
+// stripped of addresses, and a credential that may read every line of its
+// own app's logs is not learning anything new from a tally of its own page
+// views. The telemetry PUT that decides whether those counts are collected
+// at all is Operate-only and no instance credential reaches it —
+// TestAPITelemetryPutSetsAnalytics pins that half.
 var exemptFromLegacyPin = map[string]bool{
-	"GET /api/cli/apps": true,
+	"GET /api/cli/apps":                                            true,
+	"GET /api/cli/apps/{account}/{app}/errors":                     true,
+	"GET /api/cli/apps/{account}/{app}/analytics":                  true,
 	"GET /api/cli/apps/{account}/{app}/domains/{host}":             true,
+	"PUT /api/cli/apps/{account}/{app}/domains/{host}/paths":       true,
 	"GET /api/cli/apps/{account}/{app}/features":                   true,
 	"GET /api/cli/apps/{account}/{app}/regions":                    true,
 	"GET /api/cli/apps/{account}/{app}/instances/{host}/move":      true,
@@ -665,6 +741,7 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 			"{label}", "box1",
 			"{name}", "hub",
 			"{host}", "web.go.tito.io",
+			"{id}", "deadbeefdeadbeef",
 		).Replace(path)
 		if strings.Contains(u, "{") {
 			t.Fatalf("closedDoors entry %q has a wildcard this test does not fill", pattern)
@@ -682,8 +759,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 21 {
-		t.Errorf("walked %d closed doors, want all %d (and 21 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, and four store-entitlement doors)",
+	if seen != len(closedDoors) || seen != 30 {
+		t.Errorf("walked %d closed doors, want all %d (and 30 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, five system doors, two deployment-wide antivirus, and four store-entitlement doors)",
 			seen, len(closedDoors))
 	}
 }

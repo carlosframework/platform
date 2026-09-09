@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -53,7 +54,7 @@ func TestAttachClaimIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if *before != *after {
+	if !reflect.DeepEqual(before, after) {
 		t.Fatalf("object changed on idempotent re-attach: before=%+v after=%+v", before, after)
 	}
 }
@@ -117,7 +118,7 @@ func TestAttachClaimOtherOwnerRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if *before != *after {
+	if !reflect.DeepEqual(before, after) {
 		t.Fatalf("object changed on refused attach: before=%+v after=%+v", before, after)
 	}
 }

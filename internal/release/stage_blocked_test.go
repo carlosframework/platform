@@ -1,13 +1,85 @@
 package release
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 )
+
+// An already-staged release still needs a privileged pass when the agent's
+// sandbox refuses the live symlink swap. The old build must remain recorded
+// and running until that pass can complete the adoption.
+func TestPassRelaysBlockedLiveSwapForStagedRelease(t *testing.T) {
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("requires Unix directory permissions enforced for a non-root user")
+	}
+	ctx := context.Background()
+	s := NewDirStore(t.TempDir())
+	priv, pub := testKeys(t)
+	opt := t.TempDir()
+	reg := testRegistry(t)
+	t.Cleanup(func() { reg.Close() })
+	const host = "blocked.example.com"
+	for _, ver := range []string{"v1", "v2"} {
+		shipRelease(t, s, "bab", "myapp", ver, adoptPlatform, []byte(ver))
+	}
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	addRoute(t, reg, host, "myapp", "canary/x", false)
+	if err := Pass(ctx, reg, s, pub, opt, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureStaged(ctx, s, opt, "bab", "myapp", "v2", host); err != nil {
+		t.Fatal(err)
+	}
+	if err := Promote(ctx, s, priv, "bab", "myapp", "canary/x", "v2"); err != nil {
+		t.Fatal(err)
+	}
+	live := filepath.Dir(LiveLink(opt, host))
+	t.Cleanup(func() { os.Chmod(live, 0o755) })
+	if err := os.Chmod(live, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	var requests, restarts int
+	restart := func(string) error { restarts++; return nil }
+	request := func(gotHost, ver string, err error) {
+		requests++
+		if gotHost != host || ver != "v2" || !errors.Is(err, os.ErrPermission) {
+			t.Errorf("relay = (%q, %q, %v), want blocked v2 live swap", gotHost, ver, err)
+		}
+	}
+	if err := Pass(ctx, reg, s, pub, opt, restart, OnStageBlocked(request)); err != nil {
+		t.Fatal(err)
+	}
+	if requests != 1 || restarts != 0 {
+		t.Fatalf("requests=%d restarts=%d, want 1 and 0", requests, restarts)
+	}
+	if ver, err := LiveVersion(opt, host); err != nil || ver != "v1" {
+		t.Fatalf("live version = %q, %v; want v1", ver, err)
+	}
+	if rt, err := reg.Get(host); err != nil || rt == nil || rt.Version != "v1" {
+		t.Fatalf("registry route = %+v, %v; want v1", rt, err)
+	}
+
+	// Model the requested privileged pass: once the live directory is
+	// writable, the same staged release adopts normally.
+	if err := os.Chmod(live, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := Pass(ctx, reg, s, pub, opt, restart, OnStageBlocked(request)); err != nil {
+		t.Fatal(err)
+	}
+	if ver, err := LiveVersion(opt, host); err != nil || ver != "v2" || requests != 1 || restarts != 1 {
+		t.Fatalf("after retry: version=%q err=%v requests=%d restarts=%d", ver, err, requests, restarts)
+	}
+}
 
 // stageBlocked is deliberately narrow: it must match "this uid cannot write
 // the version store" and nothing else. A callback that fired on any staging

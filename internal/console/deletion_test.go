@@ -486,7 +486,7 @@ func seedStore(t *testing.T, fx *consoleFixture, fake *objstore.MemProvisioner, 
 	}
 	fake.Buckets[bucket]["customer/data.bin"] = []byte("the customer's objects")
 	user := objstore.UserName(fx.sqid, app)
-	arn, err := fake.EnsureUser(ctx, user, objstore.UserPath, "arn:aws:s3:::"+bucket)
+	arn, err := fake.EnsureUser(ctx, user, objstore.UserPath, "arn:aws:s3:::"+bucket, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

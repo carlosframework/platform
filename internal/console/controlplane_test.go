@@ -55,7 +55,7 @@ func TestControlPlaneAppRefusesTrash(t *testing.T) {
 	// And WHERE to clear it. A CLI caller has no page in front of them, so a
 	// refusal that names the flag without naming the card strands exactly the
 	// operator it just stopped.
-	if !strings.Contains(msg, "/a/bab/apps/console/settings") {
+	if !strings.Contains(msg, "/a/bab/apps/console/settings/advanced") {
 		t.Fatalf("refusal %q does not point at the settings card that can clear the flag", msg)
 	}
 	present, err := fx.st.HasAppIn(OpsAccountID, "console")
@@ -343,7 +343,7 @@ func TestOwnerClearsTheControlPlaneFlag(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	// The page has to OFFER it, or the door might as well not exist.
-	if _, _, page := get(t, c, fx.u("/apps/console/settings")); !strings.Contains(page, "/apps/console/control-plane/clear") {
+	if _, _, page := get(t, c, fx.u("/apps/console/settings/advanced")); !strings.Contains(page, "/apps/console/control-plane/clear") {
 		t.Fatalf("the settings page offers no way to clear the flag:\n%s", page)
 	}
 	status, loc, body := postGated(t, fx, c, fx.u("/apps/console/control-plane/clear"),
@@ -356,7 +356,7 @@ func TestOwnerClearsTheControlPlaneFlag(t *testing.T) {
 		t.Fatalf("AppFlags after a confirmed clear = %v %v, want false", cp, err)
 	}
 	// The card is state-driven: with the flag gone, so is the button.
-	if _, _, page := get(t, c, fx.u("/apps/console/settings")); strings.Contains(page, "/apps/console/control-plane/clear") {
+	if _, _, page := get(t, c, fx.u("/apps/console/settings/advanced")); strings.Contains(page, "/apps/console/control-plane/clear") {
 		t.Fatalf("the clear form is still offered on an app that is no longer flagged:\n%s", page)
 	}
 	// And the verb that was refused now works — the whole point of the door.
@@ -439,7 +439,7 @@ func TestOwnerSetsTheControlPlaneFlagWithoutAPasskey(t *testing.T) {
 	c := signInPaul(t, fx)
 	csrf := sessionToken(t, fx, c)
 
-	if _, _, page := get(t, c, fx.u("/apps/titogo/settings")); !strings.Contains(page, "/apps/titogo/control-plane/set") {
+	if _, _, page := get(t, c, fx.u("/apps/titogo/settings/advanced")); !strings.Contains(page, "/apps/titogo/control-plane/set") {
 		t.Fatalf("the settings page offers no way to set the flag:\n%s", page)
 	}
 	status, loc, body := postForm(t, c, fx.u("/apps/titogo/control-plane/set"),
@@ -447,7 +447,7 @@ func TestOwnerSetsTheControlPlaneFlagWithoutAPasskey(t *testing.T) {
 	if status != http.StatusSeeOther {
 		t.Fatalf("set the flag = %d -> %q:\n%s", status, loc, body)
 	}
-	if loc != fx.path("/apps/titogo/settings") {
+	if loc != fx.path("/apps/titogo/settings/advanced") {
 		t.Fatalf("set redirected to %q, want the settings tab — a Keymail redirect means setting grew a passkey it must not have", loc)
 	}
 	if cp, _, err := fx.st.AppFlags(OpsAccountID, "titogo"); err != nil || !cp {
@@ -492,7 +492,7 @@ func TestMemberCannotSetTheControlPlaneFlag(t *testing.T) {
 	signUp(t, fx, owner, "code-cp-set-owner-probe")
 	status, loc, _ = postForm(t, owner, fx.u("/apps/titogo/control-plane/set"),
 		url.Values{"csrf": {sessionToken(t, fx, owner)}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/titogo/settings") {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/titogo/settings/advanced") {
 		t.Fatalf("the OWNER on the same URL = %d -> %q, want the handler's redirect — the member's 404 may just be a missing route", status, loc)
 	}
 	if cp, _, err := fx.st.AppFlags(OpsAccountID, "titogo"); err != nil || !cp {
@@ -519,7 +519,7 @@ func TestControlPlaneAppRefusesStoreDestroy(t *testing.T) {
 	if status != http.StatusSeeOther {
 		t.Fatalf("destroy a control-plane app's store = %d -> %q:\n%s", status, loc, body)
 	}
-	if loc != fx.path("/apps/console/settings") {
+	if loc != fx.path("/apps/console/settings/storage") {
 		t.Fatalf("refusal redirected to %q, want the settings tab — a Keymail redirect means the guard ran too late", loc)
 	}
 	if rec := storedRecord(t, fx, "console"); rec == nil {
@@ -531,7 +531,7 @@ func TestControlPlaneAppRefusesStoreDestroy(t *testing.T) {
 	}
 	status, loc, body = postGated(t, fx, c, fx.u("/apps/console/store/destroy"),
 		url.Values{"csrf": {csrf}, "confirm": {"console"}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/console/settings") {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/console/settings/storage") {
 		t.Fatalf("destroy after clearing the flag = %d -> %q:\n%s", status, loc, body)
 	}
 	if rec := storedRecord(t, fx, "console"); rec != nil {
@@ -925,7 +925,7 @@ func TestControlPlaneAppRefusesInstanceDelete(t *testing.T) {
 	if !strings.Contains(out, "control plane") {
 		t.Fatalf("refusal %q does not name the flag the operator has to clear", out)
 	}
-	if !strings.Contains(out, "/a/bab/apps/console/settings") {
+	if !strings.Contains(out, "/a/bab/apps/console/settings/advanced") {
 		t.Fatalf("refusal %q does not point at the settings card that can clear the flag", out)
 	}
 	// The record survived. This is the assertion the door exists for: the
@@ -1128,7 +1128,7 @@ func TestControlPlaneAppRefusesDomainDetach(t *testing.T) {
 	if !strings.Contains(out, "control plane") {
 		t.Fatalf("refusal %q does not name the flag the operator has to clear", out)
 	}
-	if !strings.Contains(out, "/a/bab/apps/kass/settings") {
+	if !strings.Contains(out, "/a/bab/apps/kass/settings/advanced") {
 		t.Fatalf("refusal %q does not point at the settings card that can clear the flag", out)
 	}
 	claimOf(t, fx, host)
@@ -1181,7 +1181,7 @@ func TestControlPlaneAppRefusesBrowserDomainDetach(t *testing.T) {
 	if !strings.Contains(body, "control plane") {
 		t.Fatalf("browser refusal does not name the flag:\n%s", body)
 	}
-	if !strings.Contains(body, "/a/bab/apps/kass/settings") {
+	if !strings.Contains(body, "/a/bab/apps/kass/settings/advanced") {
 		t.Fatalf("browser refusal does not point at the settings card that can clear the flag:\n%s", body)
 	}
 	claimOf(t, fx, host)
@@ -1192,7 +1192,7 @@ func TestControlPlaneAppRefusesBrowserDomainDetach(t *testing.T) {
 	}
 	if status, loc, body := postForm(t, c, fx.u("/apps/kass/domains/detach"),
 		url.Values{"csrf": {csrf}, "host": {host}, "confirm": {host}}); status != http.StatusSeeOther ||
-		loc != fx.path("/apps/kass/settings") {
+		loc != fx.path("/apps/kass/settings/domains") {
 		t.Fatalf("browser detach once the flag is cleared = %d -> %q, want 303 -> settings:\n%s", status, loc, body)
 	}
 	claimAbsent(t, fx, host)
@@ -1277,4 +1277,99 @@ func TestControlPlaneAppRefusesAServiceDomainAttach(t *testing.T) {
 		t.Fatalf("a SERVICE attaching once the flag is cleared = %d %s, want 200", status, out)
 	}
 	claimOf(t, fx, "other.example.com")
+}
+
+// TestControlPlaneAppRefusesAServicePathPublish is the prefix-map door's place
+// in this family. A published prefix map splits a hostname's traffic by leading
+// URL segment, and the reconcile pass admits any target route in the same
+// account — so a map on the CONTROL PLANE's own hostname hands a slice of the
+// console's URL space (`/admin`, `/api`) to whatever else that account runs.
+// That is not a decision a CI credential should be able to take.
+//
+// Service-only, like the attach above and unlike detach: a PERSON publishing a
+// prefix map for the control plane is an ordinary operator act. BOTH service
+// roles the route admits are exercised (Publish and Instance — see
+// TestAPIDomainPathsReachesPublishAndInstance), because this guard, not the
+// role table, is what keeps either of them off the console's own hostname.
+func TestControlPlaneAppRefusesAServicePathPublish(t *testing.T) {
+	const host = "docs.example.com"
+	fx, person := cpDetachFixture(t, "code-cp-paths", host)
+	u := fx.ts.URL + "/api/cli/apps/bab/kass/domains/" + host + "/paths"
+	body := pathsBody(t, map[string]string{"paulca": "kass.carlosapp.dev"})
+
+	svc := serviceToken(t, fx.st, OpsAccountID, "ci", "kass", svcrole.Publish)
+	status, _, out := rawReq(t, http.MethodPut, u, svc, body)
+	if status != http.StatusForbidden {
+		t.Fatalf("a SERVICE publishing paths for the control plane = %d %s, want 403", status, out)
+	}
+	if !strings.Contains(out, "a person must") {
+		t.Fatalf("refusal %q does not say a person is the principal this needs", out)
+	}
+	if c := claimOf(t, fx, host); len(c.Paths) != 0 {
+		t.Fatalf("claim paths = %v, want none — a refused publish must not land", c.Paths)
+	}
+
+	// The other role the door admits, refused identically: an app's router
+	// holding a CARLOS_INSTANCE_TOKEN reaches this handler (that is the
+	// widening in spec §7) and meets the same guard.
+	inst := serviceToken(t, fx.st, OpsAccountID, "router", "kass", svcrole.Instance)
+	instStatus, _, instOut := rawReq(t, http.MethodPut, u, inst, body)
+	if instStatus != status || instOut != out {
+		t.Fatalf("an INSTANCE publishing paths for the control plane = %d %s, want the same %d %s a PUBLISH gets",
+			instStatus, instOut, status, out)
+	}
+	if c := claimOf(t, fx, host); len(c.Paths) != 0 {
+		t.Fatalf("claim paths = %v, want none — a refused publish must not land", c.Paths)
+	}
+
+	// The guard sits BEFORE the hostname is normalized, so its answer cannot
+	// vary with host SHAPE: a flagged app refuses a malformed host and a valid
+	// one with the identical status and the identical body. Were the order
+	// reversed, the 400 "invalid hostname" would reach a prober first and this
+	// door would report whether a name is well-formed before reporting that
+	// the app is off limits — a small oracle, but the same class as the ones
+	// the domains family is built to close.
+	//
+	// Only shapes that actually REACH the handler are comparable here. A
+	// segment of "." or ".." is collapsed by net/http's own path cleaning
+	// before routing, so it lands on a different pattern entirely (405) and
+	// says nothing about this guard's ordering. The percent-encoded traversal
+	// does reach it, which is the case the normalization below the guard
+	// exists for.
+	for _, bad := range []string{"not a host", "no-dot", "%2e%2e%2fclaims", "UPPER.example.com."} {
+		badStatus, _, badOut := rawReq(t, http.MethodPut,
+			fx.ts.URL+"/api/cli/apps/bab/kass/domains/"+bad+"/paths", svc, body)
+		if badStatus != status || badOut != out {
+			t.Fatalf("host %q answered %d %q; the flagged-app refusal must be constant across host shapes (%d %q)",
+				bad, badStatus, badOut, status, out)
+		}
+	}
+
+	// A non-member still meets the family's byte-identical 404, never the
+	// refusal: the guard sits after domainsGate, so it is not an oracle for
+	// which accounts hold a control-plane app.
+	eve := cliToken(t, fx, "eve@keymail.dev", "code-cp-paths-eve")
+	eveStatus, eveH, eveOut := rawReq(t, http.MethodPut, u, eve, body)
+	assertNotFound(t, "non-member path publish on a flagged app", canonicalNotFound(t), eveStatus, eveH, eveOut)
+
+	// The half that must keep working: a person publishes.
+	if status, _, out := rawReq(t, http.MethodPut, u, person, body); status != http.StatusOK {
+		t.Fatalf("a PERSON publishing paths for the control plane = %d %s, want 200", status, out)
+	}
+	if c := claimOf(t, fx, host); c.Paths["paulca"] != "kass.carlosapp.dev" {
+		t.Fatalf("claim paths = %v, want the person's publish to have landed", c.Paths)
+	}
+
+	// The control: with the flag cleared, the identical service call lands.
+	// The flag is the only variable between these two outcomes.
+	if err := fx.st.SetAppControlPlane(OpsAccountID, "kass", false); err != nil {
+		t.Fatal(err)
+	}
+	cleared := pathsBody(t, map[string]string{"bigcorp": "kass.carlosapp.dev"})
+	if status, _, out := rawReq(t, http.MethodPut, u, svc, cleared); status != http.StatusOK {
+		t.Fatalf("a SERVICE publishing once the flag is cleared = %d %s, want 200", status, out)
+	}
+	if c := claimOf(t, fx, host); c.Paths["bigcorp"] != "kass.carlosapp.dev" {
+		t.Fatalf("claim paths = %v, want the service's publish to have landed once the flag was cleared", c.Paths)
+	}
 }

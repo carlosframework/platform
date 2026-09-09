@@ -24,7 +24,7 @@ type Manifest struct {
 	Vars   map[string]Var `json:"vars"`
 	// ExecDelivery is the app's opt-in for issue #18's third SyncExec
 	// eligibility case: a TCP-addr exec route (Backing == "", Socket == "",
-	// Addr != "") whose process carlos does not spawn or own — an
+	// Addr or Addrs set) whose process carlos does not spawn or own — an
 	// app-supervised instance family (titogo's router fleet is the
 	// motivating case). "" (the zero value, omitted from JSON) means not
 	// opted in; ExecDeliveryFile ("file") means SyncExec writes this app's

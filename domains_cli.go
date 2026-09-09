@@ -12,11 +12,12 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"time"
 )
 
-const domainsUsage = `usage: carlos domains <attach|detach|list> [flags]
+const domainsUsage = `usage: carlos domains <attach|detach|list|paths> [flags]
 
   attach --app <a> [--route <r>] [--wildcard] [--catchall] [flags] <hostname>
                   claim a customer's hostname for the app, pointed at
@@ -29,6 +30,11 @@ const domainsUsage = `usage: carlos domains <attach|detach|list> [flags]
   list   --app <a> [flags]
                   this app's hostname claims, joined to the fleet's own
                   readings sweep (DNS/CERT-EXPIRES/WILDCARD/CATCHALL/DELEGATION)
+  paths  --app <a> [flags] <hostname>
+                  the leading path segments this hostname's traffic is split
+                  by, as PUBLISHED. Read-only: the platform that owns the
+                  hostname republishes the whole map, so there is no verb
+                  here that writes one.
 
   --account    <a>       account (sqid or name; default "ops")
   --account-id <id>      account sqid, matched as a sqid ONLY
@@ -49,6 +55,9 @@ const domainsDetachUsage = `usage: carlos domains detach --app <a> [--account <a
 const domainsListUsage = `usage: carlos domains list --app <a> [--account <a>] [--account-id <id>] [--console <origin>]
 `
 
+const domainsPathsUsage = `usage: carlos domains paths --app <a> [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
+`
+
 // runDomains dispatches the domains sub-verbs. attach/detach/list are
 // positional words, not flags, and must never reach fs.Parse — the same
 // shape runInstances uses for its own sub-verbs.
@@ -63,6 +72,9 @@ func runDomains(args []string) {
 			return
 		case "list":
 			runDomainsList(args[1:])
+			return
+		case "paths":
+			runDomainsPaths(args[1:])
 			return
 		}
 	}
@@ -258,6 +270,62 @@ func runDomainsList(args []string) {
 			r.Host, r.Route, state, dns, cert, wildcard, catchall, delegation, guidance)
 	}
 	w.Flush()
+}
+
+// runDomainsPaths prints one hostname's PUBLISHED prefix map — the leading
+// path segments its traffic is split by, and the route each is served by.
+//
+// This is desired state, and the distinction from `carlos routes` is the whole
+// reason the verb exists. `carlos routes` prints the route_paths rows a box
+// derived, and the reconcile pass silently drops any entry whose target is not
+// a route of the same account on that box. So a prefix that appears HERE and
+// not there is a flip the platform published and the deployment refused —
+// which is the state an operator debugs, and which no other surface shows. The
+// footer says so rather than leaving the reader to know it.
+//
+// READ-ONLY, and there is deliberately no sibling that writes: the platform
+// that owns the hostname regenerates this map from its own database and
+// republishes it wholesale, so a CLI writer would be a second writer of state
+// whose source of truth is elsewhere, and the two would drift the first time
+// anyone used it.
+func runDomainsPaths(args []string) {
+	fs := flag.NewFlagSet("domains paths", flag.ExitOnError)
+	app := appFlag(fs, "app the hostname belongs to")
+	consoleFlag := fs.String("console", "", "console to read through (default: the only logged-in one)")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, domainsPathsUsage)
+	fs.Parse(args)
+	host := strings.TrimSpace(fs.Arg(0))
+	if host == "" || fs.NArg() > 1 {
+		log.Fatal(domainsPathsUsage)
+	}
+	sess := requireAPISession("paths", *consoleFlag)
+	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, domainsPathsUsage)
+	paths, err := sess.domainPaths(context.Background(), acct, app2, host)
+	if err != nil {
+		log.Fatalf("domains paths: %v", err)
+	}
+	if len(paths) == 0 {
+		mutedf(stdout, "%s splits no traffic by path", host)
+		return
+	}
+	// Sorted by prefix: a map has no order, and a listing that reshuffles
+	// between calls is one nobody can diff.
+	prefixes := make([]string, 0, len(paths))
+	for p := range paths {
+		prefixes = append(prefixes, p)
+	}
+	sort.Strings(prefixes)
+	w := newTable(stdout)
+	fmt.Fprintln(w, "PREFIX\tTARGET")
+	for _, p := range prefixes {
+		fmt.Fprintf(w, "/%s\t%s\n", p, paths[p])
+	}
+	w.Flush()
+	mutedf(stdout, "(published desired state; \"carlos routes --app %s\" shows which of these a box is actually serving)", app2)
 }
 
 // printDomainRecords prints the records the member must create, grouped by

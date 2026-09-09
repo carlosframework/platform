@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -39,7 +40,13 @@ const DefaultEnvDir = "/etc/carlos/apps"
 // manifests (pipelines design §4a): keying on (acct, app) alone would render
 // whichever route was seen first into both files. Distinct environments cost
 // one extra resolve each, still one pass over the routes.
-func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, envDir string, restart func(host string) error) error {
+//
+// ack, if non-nil, is called once per unit-backed route this pass actually
+// converges (wrote a changed file and attempted a restart) with that
+// route's config-adoption acknowledgement (spec §5, configack.go) — nil
+// means no acks, the shape every test and the exec-only loops that never
+// touch /etc/carlos/apps use.
+func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, envDir string, restart func(host string) error, ack func(ConfigAck)) error {
 	routes, err := reg.List()
 	if err != nil {
 		return err
@@ -165,7 +172,7 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 			fmt.Printf("  %s: exec-backed — config delivered by the agent's in-process loop to /data/<host>.config.env, not this pass\n", rt.Host)
 			continue
 		}
-		syncHost(rt, m, r.defaultMissing, priv, envDir, restart)
+		syncHost(rt, m, r.defaultMissing, priv, envDir, restart, ack)
 	}
 	// An empty route list is never authority to delete anything:
 	// registry.Open silently creates an empty database when handed a wrong
@@ -328,7 +335,12 @@ func UnitConfigApps(routes []registry.Route) [][2]string {
 //
 // defaultMissing says the merged view is a bound environment's bundle ALONE
 // because the app has no config.json — see the guard below.
-func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string, restart func(host string) error) {
+//
+// ack, if non-nil, is called once this route's file has actually changed
+// and a restart was attempted — never on the "up to date" early return,
+// since nothing was delivered on that pass and the ack already on file (if
+// any) from a previous pass still describes what the route is running.
+func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string, restart func(host string) error, ack func(ConfigAck)) {
 	// The host is joined into a root-written path; a registry row carrying
 	// a separator must never place a file outside envDir. Same trust level
 	// as release's live/<host> symlinks, but this one is one line to pin.
@@ -431,11 +443,40 @@ func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.Pr
 		fmt.Printf("  %s: rename %s: %v\n", rt.Host, path, err)
 		return
 	}
-	// No rt.Hibernate special case on purpose: try-restart is a no-op on an
-	// inactive unit, so a hibernated route's file converges without waking it.
-	if err := restart(rt.Host); err != nil {
-		fmt.Printf("  %s: config updated but restart failed: %v\n", rt.Host, err)
-		return
+	// The config-adoption ack (spec §5): built from what THIS pass actually
+	// rendered and did, not re-derived later from the file on disk — the
+	// route's shape, the relay identities (if any) it just wrote, and
+	// whether the restart below woke a real process or found a hibernating
+	// one with nothing to wake.
+	a := ConfigAck{Host: rt.Host, Shape: shapeOf(rt), At: time.Now()}
+	if suffixes, err := relaySuffixesFromRelayVar(m, priv); err != nil {
+		// A CARLOS_RELAY entry that fails to decode is loud on its own —
+		// RenderEnv already refused this render if the failure were a
+		// decrypt error shared by every var, so this is specific to the
+		// relay var (a corrupt or foreign-shaped value) and must not stop
+		// the ack the rest of the route earned.
+		fmt.Printf("  %s: config updated, but CARLOS_RELAY could not be read for the config-ack: %v\n", rt.Host, err)
+	} else {
+		a.RelaySuffixes = suffixes
 	}
-	fmt.Printf("  %s: config updated, restarted\n", rt.Host)
+	// No rt.Hibernate special case in the restart CALL itself: try-restart
+	// is a no-op on an inactive unit, so a hibernated route's file converges
+	// without waking it. The ack still has to say so, though — an inactive
+	// unit's try-restart returns success with nothing actually restarted,
+	// and reporting that as an ordinary "restarted" would tell a member
+	// their sleeping route already runs a key it will only pick up on wake.
+	switch err := restart(rt.Host); {
+	case err != nil:
+		fmt.Printf("  %s: config updated but restart failed: %v\n", rt.Host, err)
+		a.RestartError = err.Error()
+	case rt.Hibernate:
+		a.Hibernating = true
+		fmt.Printf("  %s: config updated, hibernating — delivered on wake\n", rt.Host)
+	default:
+		a.Restarted = true
+		fmt.Printf("  %s: config updated, restarted\n", rt.Host)
+	}
+	if ack != nil {
+		ack(a)
+	}
 }

@@ -32,7 +32,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/analytics"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/ledger"
@@ -719,6 +721,18 @@ func notFoundErr() error {
 	return errors.New("not found: check --account and --app, and that your token's address is a member")
 }
 
+// hasJSONError reports whether a body carries the {"error": "..."} shape —
+// the difference between a door's own diagnosis and the mux's byte-identical
+// text/plain refusal. apiErrorFromBody asks it to decide which message to
+// give; a caller with a better sentence for the second case (relayRotate)
+// asks the same question rather than string-matching the answer.
+func hasJSONError(body []byte) bool {
+	var e struct {
+		Error string `json:"error"`
+	}
+	return json.Unmarshal(body, &e) == nil && e.Error != ""
+}
+
 // apiErrorFromBody turns a non-2xx status and its raw body into an error.
 // The JSON {"error": "..."} shape is tried FIRST, whatever the status code —
 // several doors (promote's unshipped-version 404, rollback's no-history 409)
@@ -882,12 +896,14 @@ func proposedFromBody(body []byte) error {
 // console's promote door reads it strictly after its own rules decision
 // (handleAPIPromote's doc comment), so sending it is never itself a bypass
 // of anything this call site doesn't already ask for.
-func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, channel string, hotfix bool) (apiPromoteResult, error) {
+func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, channel string, hotfix bool, messages ...string) (apiPromoteResult, error) {
+	message := firstMutationMessage(messages)
 	in := struct {
 		Version string `json:"version"`
 		Channel string `json:"channel"`
 		Hotfix  bool   `json:"hotfix,omitempty"`
-	}{version, channel, hotfix}
+		Message string `json:"message,omitempty"`
+	}{version, channel, hotfix, message}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/promote"), in)
 	if err != nil {
 		return apiPromoteResult{}, err
@@ -994,10 +1010,12 @@ func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string
 // longer stay error-or-nil — *apiProposedError is a real, expected return
 // alongside a genuine failure, and runRollback tells them apart with
 // errors.As.
-func (s *apiSession) rollback(ctx context.Context, a apiAcct, app, channel string) error {
+func (s *apiSession) rollback(ctx context.Context, a apiAcct, app, channel string, messages ...string) error {
+	message := firstMutationMessage(messages)
 	in := struct {
 		Channel string `json:"channel"`
-	}{channel}
+		Message string `json:"message,omitempty"`
+	}{channel, message}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/rollback"), in)
 	if err != nil {
 		return err
@@ -1034,8 +1052,12 @@ type apiRestartResult struct {
 // app that isn't there — there is nothing in the response to tell them apart.
 // So the message names BOTH, shortest fix first, the same way restoreApp
 // widens its own 404 rather than inventing certainty it doesn't have.
-func (s *apiSession) restart(ctx context.Context, a apiAcct, app string) (apiRestartResult, error) {
-	status, body, err := s.postJSON(ctx, apiPath(a, app, "/restart"), struct{}{})
+func (s *apiSession) restart(ctx context.Context, a apiAcct, app string, messages ...string) (apiRestartResult, error) {
+	message := firstMutationMessage(messages)
+	in := struct {
+		Message string `json:"message,omitempty"`
+	}{message}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/restart"), in)
 	if err != nil {
 		return apiRestartResult{}, err
 	}
@@ -1049,6 +1071,70 @@ func (s *apiSession) restart(ctx context.Context, a apiAcct, app string) (apiRes
 	var res apiRestartResult
 	if err := json.Unmarshal(body, &res); err != nil {
 		return apiRestartResult{}, fmt.Errorf("restart: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// apiRestartScopeRoute is one route a narrowed restart addressed — the
+// console's answer to "what exactly is about to stop". Hibernate is not
+// decoration: a hibernating route is named AND left asleep, and an operator
+// who sees it listed with no explanation would read that as a failure.
+type apiRestartScopeRoute struct {
+	Host        string `json:"host"`
+	Environment string `json:"environment"`
+	Unit        string `json:"unit"`
+	Hibernate   bool   `json:"hibernate"`
+}
+
+// apiRestartScopeResult is what the narrowed door answers with. Requested is
+// FALSE for a dry run and true otherwise, so the CLI never has to infer from
+// its own flags what the console did — the console says.
+type apiRestartScopeResult struct {
+	Account string `json:"account"`
+	App     string `json:"app"`
+	Scope   struct {
+		Kind  string `json:"kind"`
+		Value string `json:"value"`
+	} `json:"scope"`
+	DryRun    bool                   `json:"dry_run"`
+	Requested bool                   `json:"requested"`
+	Routes    []apiRestartScopeRoute `json:"routes"`
+}
+
+// restartScoped asks the console to cycle ONE route, or everything reading one
+// config environment — or, with dryRun, to say what that would be and touch
+// nothing (discussion #16).
+//
+// A separate path from restart() above, not a body on it, and the 404 message
+// is where that shows. The old door reads no body at all: a narrowed request
+// sent there would be answered by restarting every instance the app owns,
+// which is the accident this exists to prevent. So the CLI asks a path an old
+// console does not serve, gets net/http's byte-identical "404 page not found",
+// and says all three things it could mean — shortest fix first — the way
+// restart() widens its own.
+func (s *apiSession) restartScoped(ctx context.Context, a apiAcct, app, host, environment string, dryRun bool, messages ...string) (apiRestartScopeResult, error) {
+	message := firstMutationMessage(messages)
+	in := struct {
+		Host        string `json:"host"`
+		Environment string `json:"environment"`
+		DryRun      bool   `json:"dry_run"`
+		Message     string `json:"message,omitempty"`
+	}{host, environment, dryRun, message}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/restart/scope"), in)
+	if err != nil {
+		return apiRestartScopeResult{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return apiRestartScopeResult{}, fmt.Errorf("%w — or this console predates narrowed restarts "+
+				"(--host, --environment, --dry-run), in which case redeploy the console first; "+
+				"`carlos restart --app` still works on it, but cycles every instance the app has", notFoundErr())
+		}
+		return apiRestartScopeResult{}, apiErrorFromBody(status, body)
+	}
+	var res apiRestartScopeResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiRestartScopeResult{}, fmt.Errorf("restart: unreadable response: %w", err)
 	}
 	return res, nil
 }
@@ -1205,11 +1291,13 @@ func (s *apiSession) features(ctx context.Context, a apiAcct, app string) (apiFe
 	return decodeFeatures(status, body, err)
 }
 
-func (s *apiSession) setFeatures(ctx context.Context, a apiAcct, app string, set map[string]string, unset []string) (apiFeaturesResult, error) {
+func (s *apiSession) setFeatures(ctx context.Context, a apiAcct, app string, set map[string]string, unset []string, messages ...string) (apiFeaturesResult, error) {
+	message := firstMutationMessage(messages)
 	in := struct {
-		Set   map[string]string `json:"set,omitempty"`
-		Unset []string          `json:"unset,omitempty"`
-	}{set, unset}
+		Set     map[string]string `json:"set,omitempty"`
+		Unset   []string          `json:"unset,omitempty"`
+		Message string            `json:"message,omitempty"`
+	}{set, unset, message}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/features"), in)
 	return decodeFeatures(status, body, err)
 }
@@ -1556,15 +1644,19 @@ type apiStoreProvisioned struct {
 }
 
 type apiStoreReply struct {
-	App           string                `json:"app"`
-	Backend       string                `json:"backend"`
-	Declared      *apiStoreDeclared     `json:"declared"`
-	Grant         *apiStoreGrantBlock   `json:"grant"`
-	Provisioned   *apiStoreProvisioned  `json:"provisioned"`
-	EnvNames      []string              `json:"env_names"`
-	PendingFinish bool                  `json:"pending_finish"`
-	MissingVars   []string              `json:"missing_vars"`
-	Entitlement   *objstore.Entitlement `json:"entitlement"`
+	App           string               `json:"app"`
+	Backend       string               `json:"backend"`
+	Declared      *apiStoreDeclared    `json:"declared"`
+	Grant         *apiStoreGrantBlock  `json:"grant"`
+	Provisioned   *apiStoreProvisioned `json:"provisioned"`
+	EnvNames      []string             `json:"env_names"`
+	PendingFinish bool                 `json:"pending_finish"`
+	MissingVars   []string             `json:"missing_vars"`
+	// Scanning is nil on every store that never opted in — which is all of
+	// them by default — so an older console that does not send it renders
+	// exactly as it always did.
+	Scanning    *apiScanBlock         `json:"scanning,omitempty"`
+	Entitlement *objstore.Entitlement `json:"entitlement"`
 }
 
 const storeProvisionHTTPTimeout = 75 * time.Second
@@ -1588,6 +1680,43 @@ func decodeStoreAccountReply(action string, status int, body []byte, err error) 
 	var out apiStoreAccountReply
 	if err := json.Unmarshal(body, &out); err != nil {
 		return apiStoreAccountReply{}, fmt.Errorf("store %s: unreadable response: %w", action, err)
+	}
+	return out, nil
+}
+
+// ---- deployment-wide system settings (system.go) ----------------------
+
+// apiSystemAntivirusReply reports WIRING and POLICY as separate fields on
+// purpose: an engine can be wired with scanning off, and scanning can be on
+// with the engine unreachable, and an operator debugging "nothing is scanning"
+// needs to know which half is missing.
+type apiSystemAntivirusReply struct {
+	Wired   bool   `json:"wired"`
+	Enabled bool   `json:"enabled"`
+	Engine  string `json:"engine,omitempty"` // the engine the RECORD names
+	At      string `json:"at,omitempty"`
+	By      string `json:"by,omitempty"`
+	// EngineWired is what the wired engine calls itself, which can differ from
+	// the record's name — that difference is engine drift, and it is why the
+	// two are separate fields rather than one.
+	EngineWired            string `json:"engine_wired,omitempty"`
+	EngineError            string `json:"engine_error,omitempty"`
+	RecordError            string `json:"record_error,omitempty"`
+	Signature              string `json:"signature,omitempty"`
+	MaxSignatureAgeSeconds int64  `json:"max_signature_age_seconds,omitempty"`
+}
+
+func (s *apiSession) systemAntivirusStatus(ctx context.Context) (apiSystemAntivirusReply, error) {
+	status, body, err := s.getJSON(ctx, "/api/cli/system/antivirus")
+	if err != nil {
+		return apiSystemAntivirusReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiSystemAntivirusReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiSystemAntivirusReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiSystemAntivirusReply{}, fmt.Errorf("system antivirus status: unreadable response: %w", err)
 	}
 	return out, nil
 }
@@ -1622,6 +1751,27 @@ func (s *apiSession) storeApply(ctx context.Context, a apiAcct, note string) (ap
 	return out, nil
 }
 
+// systemAntivirusSet sends enabled explicitly — never omitted. The door
+// refuses a body that says neither, because there is no safe default for a
+// switch that decides whether tenant bytes get read.
+func (s *apiSession) systemAntivirusSet(ctx context.Context, on bool) (apiSystemAntivirusReply, error) {
+	in := struct {
+		Enabled bool `json:"enabled"`
+	}{on}
+	status, body, err := s.postJSON(ctx, "/api/cli/system/antivirus", in)
+	if err != nil {
+		return apiSystemAntivirusReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiSystemAntivirusReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiSystemAntivirusReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiSystemAntivirusReply{}, fmt.Errorf("system antivirus: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
 func (s *apiSession) storeApprove(ctx context.Context, account string) (apiStoreAccountReply, error) {
 	status, body, err := s.postJSON(ctx, "/api/cli/accounts/"+url.PathEscape(account)+"/store/approve", struct{}{})
 	return decodeStoreAccountReply("approve", status, body, err)
@@ -1647,6 +1797,135 @@ func (s *apiSession) storeApprovals(ctx context.Context) (apiStoreApprovalsReply
 		return apiStoreApprovalsReply{}, fmt.Errorf("store approvals: unreadable response: %w", err)
 	}
 	return out, nil
+}
+
+// ---- store scanning (scan.go) ----------------------------------------
+
+// The scan reply's blocks, mirrored here rather than imported from
+// internal/objstore, the way apiStoreProvisioned mirrors its own: this binary
+// decodes what the console sent, and a shared struct would make a server-side
+// field rename a client compile error instead of a wire question.
+
+type apiScanRequested struct {
+	At        time.Time `json:"at"`
+	By        string    `json:"by"`
+	Encrypted bool      `json:"encrypted,omitempty"`
+}
+
+type apiScanEnabled struct {
+	Engine string    `json:"engine"`
+	At     time.Time `json:"at"`
+	By     string    `json:"by"`
+}
+
+type apiScanEnforce struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+type apiScanBlock struct {
+	Requested *apiScanRequested `json:"requested,omitempty"`
+	Enabled   *apiScanEnabled   `json:"enabled,omitempty"`
+	Enforce   *apiScanEnforce   `json:"enforce,omitempty"`
+}
+
+// apiSweep is one reconciliation pass. Scanned and Unscanned are NOT
+// complements — skipped, denied and failed objects were never judged — which
+// is why the status line has to name two numbers.
+type apiSweep struct {
+	StartedAt time.Time `json:"started_at"`
+	At        time.Time `json:"at"`
+	Engine    string    `json:"engine"`
+	Signature string    `json:"signature,omitempty"`
+	Objects   int64     `json:"objects"`
+	Scanned   int64     `json:"scanned"`
+	Infected  int64     `json:"infected"`
+	Skipped   int64     `json:"skipped"`
+	Denied    int64     `json:"denied"`
+	Failed    int64     `json:"failed"`
+	Unscanned int64     `json:"unscanned"`
+	// Fresh and Reused split Scanned by WHEN the verdict was reached. A clean
+	// tag is kept while the object's bytes do not change, so a rollup can be
+	// built almost entirely from old judgements against an older database.
+	Fresh  int64  `json:"fresh"`
+	Reused int64  `json:"reused"`
+	Bytes  int64  `json:"bytes"`
+	After  string `json:"after,omitempty"`
+}
+
+type apiScanCoverage struct {
+	NotApplicable bool      `json:"not_applicable,omitempty"`
+	Current       *apiSweep `json:"current,omitempty"`
+	LastComplete  *apiSweep `json:"last_complete,omitempty"`
+}
+
+type apiScanReply struct {
+	App                    string           `json:"app"`
+	Backend                string           `json:"backend"`
+	Engine                 string           `json:"engine"`
+	EngineError            string           `json:"engine_error,omitempty"`
+	Signature              string           `json:"signature,omitempty"`
+	MaxSignatureAgeSeconds int64            `json:"max_signature_age_seconds"`
+	Scanning               *apiScanBlock    `json:"scanning"`
+	Coverage               *apiScanCoverage `json:"coverage"`
+}
+
+// scanCall is every scan door's round trip: they all answer the same shape, so
+// there is one decoder and one place a reply could be misread.
+func (s *apiSession) scanCall(ctx context.Context, verb, path string, in any) (apiScanReply, error) {
+	var status int
+	var body []byte
+	var err error
+	if in == nil {
+		status, body, err = s.getJSON(ctx, path)
+	} else {
+		status, body, err = s.postJSON(ctx, path, in)
+	}
+	if err != nil {
+		return apiScanReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiScanReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiScanReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiScanReply{}, fmt.Errorf("%s: unreadable response: %w", verb, err)
+	}
+	return out, nil
+}
+
+// scanStatus reads what is claimed about this store's objects.
+func (s *apiSession) scanStatus(ctx context.Context, a apiAcct, app string) (apiScanReply, error) {
+	return s.scanCall(ctx, "store scan status", apiPath(a, app, "/store/scan"), nil)
+}
+
+// scanRequest records the member's request AND their attestation. encrypted is
+// sent explicitly, never omitted: the server refuses a body without it,
+// because there is no safe default for "can a scanner read these bytes".
+func (s *apiSession) scanRequest(ctx context.Context, a apiAcct, app string, encrypted bool) (apiScanReply, error) {
+	in := struct {
+		Encrypted bool `json:"encrypted"`
+	}{encrypted}
+	return s.scanCall(ctx, "store scan request", apiPath(a, app, "/store/scan"), in)
+}
+
+func (s *apiSession) scanGrant(ctx context.Context, a apiAcct, app string) (apiScanReply, error) {
+	return s.scanCall(ctx, "store scan grant", apiPath(a, app, "/store/scan/grant"), struct{}{})
+}
+
+func (s *apiSession) scanRevoke(ctx context.Context, a apiAcct, app string) (apiScanReply, error) {
+	return s.scanCall(ctx, "store scan revoke", apiPath(a, app, "/store/scan/revoke"), struct{}{})
+}
+
+func (s *apiSession) scanSweep(ctx context.Context, a apiAcct, app string) (apiScanReply, error) {
+	return s.scanCall(ctx, "store scan sweep", apiPath(a, app, "/store/scan/sweep"), struct{}{})
+}
+
+func (s *apiSession) scanEnforce(ctx context.Context, a apiAcct, app string, on bool) (apiScanReply, error) {
+	in := struct {
+		On bool `json:"on"`
+	}{on}
+	return s.scanCall(ctx, "store scan enforce", apiPath(a, app, "/store/scan/enforce"), in)
 }
 
 // storeCreate asks the console to declare (or re-declare) a store for app,
@@ -1774,6 +2053,170 @@ func (s *apiSession) storeRotate(ctx context.Context, a apiAcct, app string, fin
 	var out apiStoreReply
 	if err := json.Unmarshal(body, &out); err != nil {
 		return apiStoreReply{}, fmt.Errorf("store rotate: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// ---- the STUN/TURN relay (relay.go's member and operator verbs) -----------
+//
+// The reply shapes mirror internal/console/apirelay.go's JSON exactly, and
+// they are redeclared here rather than imported for apiStoreReply's own
+// reason: this binary decodes what the console sent, and sharing a struct
+// would turn a server-side field rename into a client compile error instead
+// of the wire question it actually is.
+//
+// NOTHING KEY-SHAPED CROSSES THESE. The only identity in the reply is the
+// username suffix the console issued per region — account, app, incarnation
+// and kid — which is the same public half the app's own CARLOS_RELAY carries
+// and the thing a member matches a failing call against. The key exists only
+// sealed in the app's config bundle, and this CLI never sees it.
+
+type apiRelayRoute struct {
+	Host     string `json:"host"`
+	Shape    string `json:"shape"` // unit | socket-exec | tcp-exec-file | no-delivery | unknown
+	Delivery string `json:"delivery"`
+	AckedAt  string `json:"acked_at,omitempty"`
+	Cutover  bool   `json:"cutover"`
+	// ConfigAckAt and ConfigAckShape echo config sync's own per-route
+	// acknowledgement (spec §5, internal/appconfig/configack.go) when one
+	// names the identities currently issued — distinct from AckedAt/Cutover
+	// above, which are a MEMBER's own `carlos relay adopted`. Neither this
+	// CLI's printRelayStatus nor anything else here reads these fields
+	// today: Delivery already carries the full sentence either state earns
+	// (see internal/console/apirelay.go's relayMatchingAck); they exist so
+	// a future consumer of the wire reply is not left inventing the ack's
+	// own timestamp out of Delivery's prose.
+	ConfigAckAt    string `json:"config_acked_at,omitempty"`
+	ConfigAckShape string `json:"config_ack_shape,omitempty"`
+}
+
+type apiRelayRegion struct {
+	Region       string   `json:"region"`
+	Box          string   `json:"box"`
+	HeartbeatAge string   `json:"heartbeat_age"`
+	Current      bool     `json:"current"`
+	LeaseLive    bool     `json:"lease_live"`
+	Listeners    []string `json:"listeners"`
+	Kids         []string `json:"kids"`
+	Stale        bool     `json:"stale"`
+	// The relay's own last two errors: why it stopped reading. Printed on a
+	// stale row, because the state without the reason is not actionable.
+	MastersError   string `json:"masters_error,omitempty"`
+	AuthorityError string `json:"authority_error,omitempty"`
+}
+
+type apiRelayReply struct {
+	App            string            `json:"app"`
+	Enabled        bool              `json:"enabled"`
+	Incarnation    string            `json:"incarnation,omitempty"`
+	Regions        []string          `json:"regions,omitempty"`
+	Op             int64             `json:"op"`
+	Phase          string            `json:"phase,omitempty"`
+	Issued         map[string]string `json:"issued,omitempty"`
+	Routes         []apiRelayRoute   `json:"routes,omitempty"`
+	RegionStatus   []apiRelayRegion  `json:"region_status,omitempty"`
+	DisablePending []string          `json:"disable_pending,omitempty"`
+}
+
+// apiRelayRotateReply is rotate's own answer: a region and a kid, not an
+// app's record.
+type apiRelayRotateReply struct {
+	Region              string `json:"region"`
+	Kid                 string `json:"kid"`
+	Apps                int    `json:"apps"`
+	RetireNoEarlierThan string `json:"retire_no_earlier_than"`
+}
+
+// relayCall is the four app-scoped verbs' one round trip — they all answer
+// with the same record shape, so writing the decode four times would only
+// create four places for it to drift. in == nil is the GET.
+func (s *apiSession) relayCall(ctx context.Context, verb, path string, in any) (apiRelayReply, error) {
+	var (
+		status int
+		body   []byte
+		err    error
+	)
+	if in == nil {
+		status, body, err = s.getJSON(ctx, path)
+	} else {
+		status, body, err = s.postJSON(ctx, path, in)
+	}
+	if err != nil {
+		return apiRelayReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiRelayReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiRelayReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiRelayReply{}, fmt.Errorf("%s: unreadable response: %w", verb, err)
+	}
+	return out, nil
+}
+
+// relayEnable turns the relay on for app, in regions or — with none named —
+// every region the deployment arms, in the console's own order. The list is
+// omitted entirely when empty, so a bare `carlos relay enable` sends the
+// literal `{}` the door documents as its default rather than a null the
+// server would have to guess at.
+func (s *apiSession) relayEnable(ctx context.Context, a apiAcct, app string, regions []string) (apiRelayReply, error) {
+	in := struct {
+		Regions []string `json:"regions,omitempty"`
+	}{regions}
+	return s.relayCall(ctx, "relay enable", apiPath(a, app, "/relay"), in)
+}
+
+// relayGet is `carlos relay status`. Its 404 is a real diagnosis ("the relay
+// has never been enabled..."), not the membership gate's byte-identical one,
+// and apiErrorFromBody surfaces it verbatim like any other server sentence.
+func (s *apiSession) relayGet(ctx context.Context, a apiAcct, app string) (apiRelayReply, error) {
+	return s.relayCall(ctx, "relay status", apiPath(a, app, "/relay"), nil)
+}
+
+func (s *apiSession) relayDisable(ctx context.Context, a apiAcct, app string) (apiRelayReply, error) {
+	return s.relayCall(ctx, "relay disable", apiPath(a, app, "/relay/disable"), struct{}{})
+}
+
+// relayAdopted tells the console that host — a TCP-address route this
+// platform cannot restart — now runs the identities it last issued.
+func (s *apiSession) relayAdopted(ctx context.Context, a apiAcct, app, host string) (apiRelayReply, error) {
+	in := struct {
+		Host string `json:"host"`
+	}{host}
+	return s.relayCall(ctx, "relay adopted", apiPath(a, app, "/relay/adopted"), in)
+}
+
+// relayRotate is the operator's verb, and the ONE call in this file with no
+// account or app in its path: it moves a REGION's issuer pointer. The path is
+// therefore a literal, not an apiPath — there is no account segment for
+// apiPath to escape into it. A caller who is not on CARLOS_RELAY_OPERATORS
+// meets the mux's own 404 rather than a 403, so this client cannot tell
+// "not allowed" from "no such console door", and does not try to.
+func (s *apiSession) relayRotate(ctx context.Context, region string) (apiRelayRotateReply, error) {
+	in := struct {
+		Region string `json:"region"`
+	}{region}
+	status, body, err := s.postJSON(ctx, "/api/cli/relay/rotate", in)
+	if err != nil {
+		return apiRelayRotateReply{}, err
+	}
+	if status != http.StatusOK {
+		// A 404 with no JSON body is either gate: a console too old to have
+		// this door, or apiRelayOperator refusing an address that is not on
+		// CARLOS_RELAY_OPERATORS — deliberately indistinguishable on the
+		// wire, so the message states both possibilities rather than
+		// notFoundErr()'s advice to check --account and --app, two flags this
+		// verb does not have. Saying both leaks nothing: a caller who is on
+		// the list finds out by the call succeeding.
+		if status == http.StatusNotFound && !hasJSONError(body) {
+			return apiRelayRotateReply{}, errors.New(
+				"no such door on this console, or your address is not on CARLOS_RELAY_OPERATORS")
+		}
+		return apiRelayRotateReply{}, apiErrorFromBody(status, body)
+	}
+	var out apiRelayRotateReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiRelayRotateReply{}, fmt.Errorf("relay rotate: unreadable response: %w", err)
 	}
 	return out, nil
 }
@@ -2007,6 +2450,7 @@ type apiConfigApply struct {
 	Set          map[string]appconfig.Var `json:"set,omitempty"`
 	Unset        []string                 `json:"unset,omitempty"`
 	ExecDelivery *string                  `json:"exec_delivery,omitempty"`
+	Message      string                   `json:"message,omitempty"`
 }
 
 // configApply sends one PUT to the console's config door — a set, an unset,
@@ -2016,22 +2460,60 @@ type apiConfigApply struct {
 // the server's count of unsets ACTUALLY present, never the argument count —
 // the same rule unsetVars already follows for direct mode (a count of
 // arguments reads as success for a typo'd key).
-func (s *apiSession) configApply(ctx context.Context, a apiAcct, app string, req apiConfigApply) (int, error) {
+func (s *apiSession) configApply(ctx context.Context, a apiAcct, app string, req apiConfigApply) (apiConfigApplyResult, error) {
 	status, body, err := s.putJSON(ctx, apiPath(a, app, "/config"), req)
 	if err != nil {
-		return 0, err
+		return apiConfigApplyResult{}, err
 	}
 	if status != http.StatusOK {
-		return 0, apiErrorFromBody(status, body)
+		return apiConfigApplyResult{}, apiErrorFromBody(status, body)
 	}
 	var res struct {
-		Result  string `json:"result"`
-		Removed int    `json:"removed"`
+		Result  string            `json:"result"`
+		Removed int               `json:"removed"`
+		Restart *apiConfigRestart `json:"restart"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return 0, fmt.Errorf("config: unreadable response: %w", err)
+		return apiConfigApplyResult{}, fmt.Errorf("config: unreadable response: %w", err)
 	}
-	return res.Removed, nil
+	return apiConfigApplyResult{Removed: res.Removed, Restart: res.Restart}, nil
+}
+
+// apiConfigApplyResult is one config write's answer — a struct rather than
+// a bare count for the reason apiPromoteResult is one: a second thing worth
+// returning arrived, and growing a third return value would have meant
+// touching every call site to ignore it.
+type apiConfigApplyResult struct {
+	// Removed is how many vars the unset half ACTUALLY removed, which is
+	// not necessarily how many were asked for.
+	Removed int
+	// Restart is what the write landed on that will not read it, and it
+	// has three states, all meaningful. NIL means the console never
+	// mentioned it — a console older than this field, whose silence must
+	// not be rendered as "nothing to restart", because it is not a claim
+	// at all (the same precedent apiRetentionResult.Eligible sets for a
+	// console that could not compute a number). Present with Known false
+	// means the console looked and could not tell. Present with Known true
+	// means these are the routes, and an empty Hosts there really does mean
+	// none.
+	Restart *apiConfigRestart
+}
+
+// apiConfigRestart mirrors the console's own restart notice across the wire
+// (internal/console/apiconfig.go). Additive: an older console omits it
+// entirely and a newer one may add fields this binary ignores.
+type apiConfigRestart struct {
+	Known      bool                   `json:"known"`
+	Hosts      []apiConfigRestartHost `json:"hosts"`
+	Unresolved []string               `json:"unresolved"`
+}
+
+// apiConfigRestartHost is one delivered-to route. Unit decides which remedy
+// the renderer offers, so it is carried rather than derived: a plain
+// TCP-addr route is one `carlos restart` cannot cycle at all.
+type apiConfigRestartHost struct {
+	Host string `json:"host"`
+	Unit string `json:"unit"`
 }
 
 // configSync asks the console to touch app's generation object — the remote
@@ -2212,13 +2694,17 @@ func (s *apiSession) pendingList(ctx context.Context, a apiAcct, app string) ([]
 // interpreting a non-200 as an error itself — getJSON's plumbing with the
 // method swapped, for the instance-record retire door (issue #66), the one
 // DELETE this client speaks.
-func (s *apiSession) deleteJSON(ctx context.Context, path string) (int, []byte, error) {
+func (s *apiSession) deleteJSON(ctx context.Context, path string, messages ...string) (int, []byte, error) {
+	message := firstMutationMessage(messages)
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, s.c.base+path, nil)
 	if err != nil {
 		return 0, nil, err
 	}
 	if s.c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.c.token)
+	}
+	if message != "" {
+		req.Header.Set("X-Carlos-Message", message)
 	}
 	res, err := s.c.httpc.Do(req)
 	if err != nil {
@@ -2355,6 +2841,22 @@ type apiInstanceRecord struct {
 	// on a pre-steering console's response too — the field predates it, not
 	// a proof steering is off.
 	Steering string `json:"steering"`
+	// Environment is the named config bundle this route binds to ("" = the
+	// app's default bundle). The list door has always carried it — the row
+	// embeds provision.Record — but nothing on this side decoded it until
+	// the binding became something a member could set (2026-09-04), and a
+	// column the CLI cannot read is a column the CLI cannot show is wrong.
+	Environment string `json:"environment"`
+	// Gated says whether the host has a password gate (spec
+	// 2026-09-07-password-gate-design §5.4). The hash itself never leaves
+	// the console. A POINTER because absent and false are different facts
+	// here: nil means the console predates the field and has told us
+	// nothing, while false is its word that the host is open. Decoding the
+	// silence as "open" would have `carlos gate list` print a reassuring
+	// OPEN for hosts it knows nothing about — the one wrong answer this
+	// column can give, since the person reading it is checking whether
+	// something private is exposed.
+	Gated *bool `json:"gated"`
 }
 
 // apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)
@@ -2391,15 +2893,18 @@ type instanceProbeReq struct {
 // upstream (kind defaults to "instance", which needs no addr at all), and
 // probe nil means unprobed — the same "absent, not zero" contract the wire
 // carries for every optional field on this door.
-func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel, kind string, addrs []string, probe *instanceProbeReq) (apiInstanceRecord, error) {
+func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel, kind, environment string, addrs []string, probe *instanceProbeReq, messages ...string) (apiInstanceRecord, error) {
+	message := firstMutationMessage(messages)
 	in := struct {
-		Host    string            `json:"host"`
-		Region  string            `json:"region,omitempty"`
-		Channel string            `json:"channel,omitempty"`
-		Kind    string            `json:"kind,omitempty"`
-		Addrs   []string          `json:"addrs,omitempty"`
-		Probe   *instanceProbeReq `json:"probe,omitempty"`
-	}{host, region, channel, kind, addrs, probe}
+		Host        string            `json:"host"`
+		Region      string            `json:"region,omitempty"`
+		Channel     string            `json:"channel,omitempty"`
+		Kind        string            `json:"kind,omitempty"`
+		Environment string            `json:"environment,omitempty"`
+		Addrs       []string          `json:"addrs,omitempty"`
+		Probe       *instanceProbeReq `json:"probe,omitempty"`
+		Message     string            `json:"message,omitempty"`
+	}{host, region, channel, kind, environment, addrs, probe, message}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances"), in)
 	if err != nil {
 		return apiInstanceRecord{}, err
@@ -2481,6 +2986,42 @@ func (s *apiSession) instanceSetUpstreams(ctx context.Context, a apiAcct, app, h
 // steering is always sent (never omitted): unlike addrs/probe there is no
 // "leave it alone" spelling this verb needs — every invocation states the
 // value the caller wants, "latency" or "" (off).
+// instanceSetEnvironment rebinds one route to a named config bundle —
+// `carlos instances set-environment`, over the same PATCH door
+// set-upstreams and set-steering use.
+//
+// environment is always sent, never omitted, for the same reason steering
+// is: every invocation states the value the caller wants. "" is a real
+// request — return this route to the app's default bundle — and not a
+// "leave it alone", which is why the field carries no omitempty and why
+// this signature takes a plain string rather than a pointer. The CLI's own
+// flag handling is what refuses an invocation that named nothing.
+//
+// This is the door that closes the gap `carlos canary` opened. Config is
+// per-app, so a canary route created without it inherits the default bundle
+// — including the single origin the app's framework compares against — and
+// every POST to the canary host fails closed while every GET looks fine.
+func (s *apiSession) instanceSetEnvironment(ctx context.Context, a apiAcct, app, host, environment string) (apiInstanceRecord, error) {
+	in := struct {
+		Environment string `json:"environment"`
+	}{environment}
+	status, body, err := s.patchJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status == http.StatusAccepted {
+		return apiInstanceRecord{}, proposedFromBody(body)
+	}
+	if status != http.StatusOK {
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("instances set-environment: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
 func (s *apiSession) instanceSetSteering(ctx context.Context, a apiAcct, app, host, steering string) (apiInstanceRecord, error) {
 	in := struct {
 		Steering string `json:"steering"`
@@ -2495,6 +3036,31 @@ func (s *apiSession) instanceSetSteering(ctx context.Context, a apiAcct, app, ho
 	var out apiInstanceRecord
 	if err := json.Unmarshal(body, &out); err != nil {
 		return apiInstanceRecord{}, fmt.Errorf("steering: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// instanceSetGate sets ("" clears) one instance's password gate through
+// the console, which hashes it; the plaintext crosses the wire once, over
+// TLS. A console older than the field answers 400 "nothing to update",
+// which is reported as exactly that.
+func (s *apiSession) instanceSetGate(ctx context.Context, a apiAcct, app, host, password string) (apiInstanceRecord, error) {
+	in := struct {
+		Gate string `json:"gate"`
+	}{password}
+	status, body, err := s.patchJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusBadRequest && strings.Contains(string(body), "nothing to update") {
+			return apiInstanceRecord{}, fmt.Errorf("this console does not know about password gates yet — it needs a newer carlos")
+		}
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("gate: unreadable response: %w", err)
 	}
 	return out, nil
 }
@@ -2555,24 +3121,41 @@ type apiRouteRow struct {
 	Unit        string `json:"unit"`
 	Backing     string `json:"backing"`
 	Provisioned bool   `json:"provisioned"`
+	Replication string `json:"replication"`
 }
 
-// routeList reads one app's routes on the console's own box (issue #64).
-func (s *apiSession) routeList(ctx context.Context, a apiAcct, app string) ([]apiRouteRow, error) {
+// apiRoutePathRow is one path route of the same answer: a leading URL
+// segment on Host served by the route at Target rather than by Host's own
+// route. Additive like every field above — a console that predates path
+// routing sends no `paths` key and this decodes as an empty list, which is
+// the same thing it means on a console that has one and no rows in it.
+type apiRoutePathRow struct {
+	Host   string `json:"host"`
+	Prefix string `json:"prefix"`
+	Target string `json:"target"`
+}
+
+// routeList reads one app's routes on the console's own box (issue #64), and
+// the path routes hanging off them. Two returns rather than one joined
+// structure: a path row is a pointer at a route, not a kind of route, and
+// flattening them into one list would make every existing caller's loop
+// start having to ask which it was looking at.
+func (s *apiSession) routeList(ctx context.Context, a apiAcct, app string) ([]apiRouteRow, []apiRoutePathRow, error) {
 	status, body, err := s.getJSON(ctx, apiPath(a, app, "/routes"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if status != http.StatusOK {
-		return nil, apiErrorFromBody(status, body)
+		return nil, nil, apiErrorFromBody(status, body)
 	}
 	var res struct {
-		Routes []apiRouteRow `json:"routes"`
+		Routes []apiRouteRow     `json:"routes"`
+		Paths  []apiRoutePathRow `json:"paths"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, fmt.Errorf("routes: unreadable response: %w", err)
+		return nil, nil, fmt.Errorf("routes: unreadable response: %w", err)
 	}
-	return res.Routes, nil
+	return res.Routes, res.Paths, nil
 }
 
 // apiLogsResponse is the console's logs answer (internal/console/apilogs.go)
@@ -2610,10 +3193,110 @@ func (s *apiSession) logsGet(ctx context.Context, a apiAcct, app string, query u
 	return res, nil
 }
 
+// apiErrorsResponse is the console's errors answer (spec
+// 2026-09-07-errors-and-analytics-design.md §3.6) — groups and records are
+// apperr's own wire shapes, decoded as-is.
+type apiErrorsResponse struct {
+	Groups    []apperr.Group  `json:"groups"`
+	Records   []apperr.Record `json:"records"`
+	Truncated bool            `json:"truncated"`
+	LogLevel  string          `json:"log_level"`
+	Sources   []string        `json:"sources"`
+}
+
+// errorsGet reads one window of an app's error groups (or, with
+// query["fp"] set, one group's occurrences). query carries the filter
+// params exactly as the endpoint speaks them; apiPath may already hold a
+// query (exact=sqid), hence the separator dance.
+func (s *apiSession) errorsGet(ctx context.Context, a apiAcct, app string, query url.Values) (apiErrorsResponse, error) {
+	path := apiPath(a, app, "/errors")
+	if enc := query.Encode(); enc != "" {
+		if strings.Contains(path, "?") {
+			path += "&" + enc
+		} else {
+			path += "?" + enc
+		}
+	}
+	var res apiErrorsResponse
+	status, body, err := s.getJSON(ctx, path)
+	if err != nil {
+		return res, err
+	}
+	if status != http.StatusOK {
+		return res, apiErrorFromBody(status, body)
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return res, fmt.Errorf("errors: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// apiAnalyticsResponse is the console's analytics answer — days, pages,
+// referers, and events are the wire shapes decoded as-is.
+type apiAnalyticsResponse struct {
+	Range          string                 `json:"range"`
+	From           string                 `json:"from"`
+	To             string                 `json:"to"`
+	On             bool                   `json:"on"`
+	Count          string                 `json:"count"`
+	CountFrom      string                 `json:"count_from"`
+	PV             int64                  `json:"pv"`
+	Visitors       int64                  `json:"visitors"`
+	Bytes          int64                  `json:"bytes"`
+	Bots           int64                  `json:"bots"`
+	Pages          map[string]int64       `json:"pages"`
+	Referers       map[string]int64       `json:"referers"`
+	Events         map[string]int64       `json:"events"`
+	PagesApprox    bool                   `json:"pages_approx"`
+	ReferersApprox bool                   `json:"referers_approx"`
+	EventsApprox   bool                   `json:"events_approx"`
+	Days           []analytics.DaySummary `json:"days"`
+	Dropped        analytics.Dropped      `json:"dropped"`
+}
+
+// analyticsGet reads an app's analytics for the given range. query carries
+// the filter params exactly as the endpoint speaks them.
+func (s *apiSession) analyticsGet(ctx context.Context, a apiAcct, app string, query url.Values) (apiAnalyticsResponse, error) {
+	path := apiPath(a, app, "/analytics")
+	if enc := query.Encode(); enc != "" {
+		if strings.Contains(path, "?") {
+			path += "&" + enc
+		} else {
+			path += "?" + enc
+		}
+	}
+	var res apiAnalyticsResponse
+	status, body, err := s.getJSON(ctx, path)
+	if err != nil {
+		return res, err
+	}
+	if status != http.StatusOK {
+		return res, apiErrorFromBody(status, body)
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return res, fmt.Errorf("analytics: unreadable response: %w", err)
+	}
+	return res, nil
+}
+
+// telemetryPut sets an app's telemetry settings: the errors log level and
+// the analytics switches, either or both in one body — PUT
+// /api/cli/apps/{account}/{app}/telemetry.
+func (s *apiSession) telemetryPut(ctx context.Context, a apiAcct, app string, body any) error {
+	status, resp, err := s.putJSON(ctx, apiPath(a, app, "/telemetry"), body)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, resp)
+	}
+	return nil
+}
+
 // instanceDelete retires one instance record. Idempotent server-side (the
 // caller's goal is "not there"), so a 200 is the only success shape.
-func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host string) error {
-	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)))
+func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host string, messages ...string) error {
+	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), messages...)
 	if err != nil {
 		return err
 	}
@@ -2717,7 +3400,7 @@ func (e *domainListError) Unwrap() error { return e.err }
 // are omitted from the body, so a console that predates the fields never
 // sees them. route and kind together are the door's 400 — an alias target
 // and a first-route mint are two different instructions.
-func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, route, kind, channel string, wildcard, catchall *bool) (created bool, resolvedRoute string, err error) {
+func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, route, kind, channel string, wildcard, catchall *bool, messages ...string) (created bool, resolvedRoute string, err error) {
 	in := struct {
 		Host     string `json:"host"`
 		Route    string `json:"route,omitempty"`
@@ -2725,7 +3408,8 @@ func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, rou
 		Channel  string `json:"channel,omitempty"`
 		Wildcard *bool  `json:"wildcard,omitempty"`
 		Catchall *bool  `json:"catchall,omitempty"`
-	}{host, route, kind, channel, wildcard, catchall}
+		Message  string `json:"message,omitempty"`
+	}{host, route, kind, channel, wildcard, catchall, firstMutationMessage(messages)}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/domains"), in)
 	if err != nil {
 		return false, "", err
@@ -2750,7 +3434,7 @@ func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, rou
 // holds — the door's own quiet-in-both-directions neutrality (spec §5), not
 // distinguished here either.
 func (s *apiSession) domainDetach(ctx context.Context, a apiAcct, app, host string) (removed bool, err error) {
-	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/domains/"+url.PathEscape(host)))
+	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/domains/"+url.PathEscape(host)), "")
 	if err != nil {
 		return false, err
 	}
@@ -2787,6 +3471,34 @@ func (s *apiSession) domainList(ctx context.Context, a apiAcct, app string) ([]a
 	return res.Domains, nil
 }
 
+// domainPaths reads ONE hostname's published prefix map off the per-host
+// claim door. Published, not derived: this is the map the owning platform
+// PUT, which is a different fact from the route_paths rows `carlos routes`
+// prints. The reconcile pass drops an entry whose target is not a
+// same-account route on the box, so a prefix present here and absent there is
+// a refused flip — the one thing an operator debugging a migration needs to
+// see, and invisible everywhere else.
+//
+// A console that predates path routing sends no `paths` key, which decodes as
+// an empty map: "this hostname splits no traffic" is the same answer such a
+// deployment would give if asked, so there is nothing to distinguish.
+func (s *apiSession) domainPaths(ctx context.Context, a apiAcct, app, host string) (map[string]string, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/domains/"+url.PathEscape(host)))
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Paths map[string]string `json:"paths"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("domains paths: unreadable response: %w", err)
+	}
+	return res.Paths, nil
+}
+
 // shipTimeout bounds ship's own context — generous on purpose. The console
 // gives itself up to 10 minutes to read the request body and 2 minutes to
 // store it (internal/console/apicli.go), well past the 30s absolute Timeout
@@ -2811,7 +3523,8 @@ const shipTimeout = 15 * time.Minute
 // unknown-inside-a-known ones the strict decoder already reported and
 // ignored. nil (no --capabilities) omits the key entirely, so the meta part's
 // bytes stay byte-identical to what this verb sent yesterday.
-func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, label, notes string, files map[string]string, capsSet *caps.Set) (apiShipResult, error) {
+func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, label, notes string, files map[string]string, capsSet *caps.Set, messages ...string) (apiShipResult, error) {
+	message := firstMutationMessage(messages)
 	ctx, cancel := context.WithTimeout(ctx, shipTimeout)
 	defer cancel()
 
@@ -2835,8 +3548,9 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 			Kind         string          `json:"kind"`
 			Label        string          `json:"label,omitempty"`
 			Notes        string          `json:"notes,omitempty"`
+			Message      string          `json:"message,omitempty"`
 			Capabilities json.RawMessage `json:"capabilities,omitempty"`
-		}{version, kind, label, notes, capsRaw})
+		}{version, kind, label, notes, message, capsRaw})
 		if err != nil {
 			return err
 		}
@@ -3122,6 +3836,38 @@ func (s *apiSession) place(ctx context.Context, a apiAcct, app, target string) e
 		return apiErrorFromBody(status, body)
 	}
 	return nil
+}
+
+// setBuildProbe stamps (or, with "", clears) an existing app's build-probe
+// path — the path `carlos deploy` polls INSTEAD of the X-Carlos-Version
+// header, which reports the adopted release rather than the running process.
+//
+// It returns what the console echoes back, which is what the store actually
+// holds: this is the field the deploy watch trusts, so a write that silently
+// failed has to be a loud error rather than a quiet lie. Same discipline the
+// claim door's own echo has.
+func (s *apiSession) setBuildProbe(ctx context.Context, a apiAcct, app, probe string) (string, error) {
+	in := struct {
+		BuildProbe string `json:"build_probe"`
+	}{probe}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/build-probe"), in)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			return "", fmt.Errorf("not found — either %s is not an app in this account, "+
+				"or this console predates `carlos apps build-probe` (deploy a console built from current main)", app)
+		}
+		return "", apiErrorFromBody(status, body)
+	}
+	var out struct {
+		BuildProbe string `json:"build_probe"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", fmt.Errorf("apps build-probe: unreadable response: %w", err)
+	}
+	return out.BuildProbe, nil
 }
 
 // ---- service credentials (services.go's `carlos services` verbs) ---------

@@ -509,8 +509,8 @@ func TestEconomicsAccountsPageThreadsPeriod(t *testing.T) {
 // TestEconomicsAccountsPageShowsAccountName (account-names batch): a row for
 // an account with a known console name renders the NAME as primary text
 // with the sqid muted+small beside it (class="small", the existing
-// secondary-text treatment — apps.html's StableAge span is the precedent;
-// there is no separate ".muted" CSS class, only the ".small" rule, which
+// secondary-text treatment; there is no separate ".muted" CSS class, only
+// the ".small" rule, which
 // already carries var(--muted)). A usage-only ghost row — real traffic under
 // a sqid with no accounts-table row at all, same shape as
 // TestEconomicsAccountsPageTierFormOnlyForConsoleRows — renders the bare

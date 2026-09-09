@@ -293,6 +293,7 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 		Channel: rec.Channel, Environment: rec.Environment,
 		Hibernate: rec.HibernateOrDefault(), StatusNamed: rec.StatusNamedOrDefault(),
 		Steering:    rec.Steering,
+		Gate:        rec.Gate,
 		Provisioned: true, Seed: seed, Status: "ready",
 	}
 	if rec.DerivesPaths() {
@@ -420,6 +421,11 @@ func shapeMatches(existing, want registry.Route) bool {
 // columns there (the original message did app/kind/addr) leaves every
 // refusal over any OTHER column looking identical and undiagnosable to the
 // operator the refusal message exists for.
+//
+// `replication` is box-scoped and inexpressible in a record exactly like
+// Backing/Tunnel/Caps, and is DELIBERATELY not listed here — see the
+// asymmetry note above the removal loop below for why refusing adoption over
+// it would cost the fleet the backfill and buy nothing.
 func shapeMismatch(existing, want registry.Route) string {
 	switch {
 	case existing.Backing != "":
@@ -613,8 +619,8 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			readFailed = true
 			continue
 		}
-		var rec Record
-		if err := json.Unmarshal(raw, &rec); err != nil {
+		rec, err := DecodeRecord(raw)
+		if err != nil {
 			log.Printf("provision: skipping record %s: malformed: %v", key, err)
 			protect[host] = true
 			continue
@@ -808,13 +814,37 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			convergeOwned(reg, existing, rec, cfg.DryRun)
 			// Absent means "this record does not speak to hibernation" —
 			// never a derivation stamped over an operator's own setting.
+			//
+			// Converging hibernation OFF also drops the route's replication
+			// rung, inside registry.SetHibernate — a rung is read only on
+			// the activator's wake path, so on a route the record has just
+			// stopped hibernating it would describe nothing that happens
+			// while `carlos routes` went on printing it. A record cannot
+			// express the rung (it is box-scoped, like caps and tunnel), so
+			// this pass cannot restore one either; the drop is LOGGED with
+			// the flip rather than left for an operator to notice, because
+			// it is the one operator-typed value a converge tick can
+			// silently spend.
 			if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate {
+				dropped := ""
+				if !*rec.Hibernate && existing.Replication != "" {
+					dropped = fmt.Sprintf(" (replication %q cleared: only a hibernating route's rung is read)", existing.Replication)
+				}
 				if cfg.DryRun {
-					log.Printf("provision: dry-run: would converge %s hibernate %v -> %v", rec.Host, existing.Hibernate, *rec.Hibernate)
+					log.Printf("provision: dry-run: would converge %s hibernate %v -> %v%s", rec.Host, existing.Hibernate, *rec.Hibernate, dropped)
 				} else if err := reg.SetHibernate(rec.Host, *rec.Hibernate); err != nil {
 					log.Printf("provision: converge hibernate on %s: %v", rec.Host, err)
 				} else {
-					log.Printf("provision: converged %s hibernate %v -> %v", rec.Host, existing.Hibernate, *rec.Hibernate)
+					log.Printf("provision: converged %s hibernate %v -> %v%s", rec.Host, existing.Hibernate, *rec.Hibernate, dropped)
+				}
+			}
+			if existing.Gate != rec.Gate {
+				if cfg.DryRun {
+					log.Printf("provision: dry-run: would converge %s gate %s -> %s", rec.Host, gateWord(existing.Gate), gateWord(rec.Gate))
+				} else if err := reg.SetGate(rec.Host, rec.Gate); err != nil {
+					log.Printf("provision: converge gate on %s: %v", rec.Host, err)
+				} else {
+					log.Printf("provision: converged %s gate %s -> %s", rec.Host, gateWord(existing.Gate), gateWord(rec.Gate))
 				}
 			}
 			// seedIsKnown guards against stamping a transient manifest-read
@@ -919,6 +949,29 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// one unattended record-deletion away from registry.Delete's grant purge.
 	// That asymmetry predates this pass's adoption step; it is stated here so
 	// the adoption guard is not mistaken for a standing guarantee.
+	//
+	// `replication` (discussion #10) is the same KIND of column — box-scoped,
+	// operator-typed, inexpressible in a record — and is deliberately exempt
+	// from shapeMismatch rather than added to it. The three that are listed
+	// there are listed for a reason that does not hold for this one: each
+	// grants or relocates AUTHORITY over a route's process (a capability, a
+	// process owner, an ingress path), and adoption is itself an authority
+	// transfer, so handing bucket control a row that already carries one is
+	// the thing worth stopping to look at. A replication rung grants nothing.
+	// It names how often a database is copied off the box, and it survives
+	// adoption unchanged: adoption's own write is SetProvisioned, the owned
+	// branch converges through narrow setters that never touch this column,
+	// and the one path that DOES clear it — registry.SetHibernate, when a
+	// record turns hibernation off — is the honest answer rather than a loss,
+	// since a non-hibernating route's rung is read by nobody.
+	//
+	// Listing it would mean an operator who tuned a large sleeping tenant's
+	// rung had, by that act, opted the route out of the backfill this pass
+	// exists to perform — permanently and invisibly, until someone thought to
+	// clear a column to let a record adopt a row. That is the exact opposite
+	// trade from the other three: it would strand precisely the hibernating
+	// tenants the ladder was built for, in exchange for guarding an authority
+	// this column does not carry.
 	if !readFailed {
 		for _, rt := range routes {
 			if !rt.Provisioned || !cfg.inScope(rt.Region, rt.Pool, everywhereRoute(rt)) {
@@ -957,6 +1010,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		}
 	}
 	return nil
+}
+
+// gateWord renders a gate column for a log line: "open" or "set", never the
+// hash — it has no business in a journal.
+func gateWord(hash string) string {
+	if hash == "" {
+		return "open"
+	}
+	return "set"
 }
 
 // knownAccounts lists accounts/ and materializes the sqid set this pass
@@ -1064,8 +1126,8 @@ func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
 		if err != nil {
 			return nil, fmt.Errorf("provision: read record %s: %w", key, err)
 		}
-		var rec Record
-		if err := json.Unmarshal(raw, &rec); err != nil {
+		rec, err := DecodeRecord(raw)
+		if err != nil {
 			log.Printf("provision: skipping record %s: malformed: %v", key, err)
 			continue
 		}

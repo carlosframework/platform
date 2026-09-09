@@ -13,8 +13,10 @@ import (
 	"github.com/carlosframework/platform/internal/cliflag"
 
 	"embed"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -59,17 +61,77 @@ const socketsGroup = "carlos-sockets"
 const tmpfilesConf = "d /run/carlos 2750 " + serviceUser + " " + socketsGroup + " -\n" +
 	"d /run/carlos/apps 0750 " + serviceUser + " " + serviceUser + " -\n"
 
+// journaldConfName is the journald drop-in every box gets (discussion #111).
+//
+// The name matches the one placed by hand on the flagship during the
+// 2026-09-06 relief, and must keep matching it: drop-ins are read in name
+// order and the LAST assignment wins, so a differently-named file would sit
+// beside the hand-placed one and whichever sorted later would decide the cap.
+// Same name means this file supersedes it on every box that has it, and the
+// hand-placed copy can be deleted or left alone with the same result.
+const journaldConfName = "50-cap.conf"
+
+// journaldConf caps the journal. Uncapped, journald's default is 10% of the
+// filesystem — 2 GB of a 20 GB root, of which the flagship had spent 1.2 GB
+// by the time it filled. A cap is not a fix for a chatty box, it is the
+// difference between a chatty box losing old log lines and a chatty box
+// losing the ability to accept a push.
+//
+// Both halves are set explicitly. SystemMaxUse governs /var/log/journal, the
+// persistent journal, which is the one that filled; RuntimeMaxUse governs
+// /run/log/journal, which is tmpfs — so its default 10% is 10% of RAM, and on
+// a small box a journal storm there is memory pressure rather than disk. One
+// drop-in that leaves the volatile half at the default would have to be
+// reasoned about again the first time that matters.
+const journaldConf = "# Written by carlos bootstrap (discussion #111). Do not edit by hand:\n" +
+	"# the next bootstrap or self-update apply rewrites this file.\n" +
+	"[Journal]\n" +
+	"SystemMaxUse=256M\n" +
+	"RuntimeMaxUse=64M\n"
+
 // enabledUnits are what a live bootstrap turns on: the always-on front door,
-// the hourly adoption timer, and the three path units that let the sandboxed
+// the hourly adoption timer, and the path units that let the sandboxed
 // agent ask a root pass for the halves it cannot do itself: carlos-adopt.path
 // (config fast convergence, issue #44), carlos-stage.path (release staging
-// — the agent sees a promotion in seconds but cannot write /opt) and
+// — the agent sees a promotion in seconds but cannot write /opt),
 // carlos-restart.path (a member's `carlos restart`, issue #113 — the agent
-// bounces its own exec children but cannot cycle a unit). The litestream + restore-verify units install
+// bounces its own exec children but cannot cycle a unit) and
+// carlos-system-update.path (the platform self-update relay, spec §4 — the
+// agent can fetch and verify a candidate but cannot write /opt or /etc).
+// carlos-system-recover.service is enabled (not armed by a path — it also
+// runs Before=carlos-edge.service on every boot, and on the update oneshot's
+// own OnFailure=) so recovery from an interrupted self-update never depends
+// on a marker file surviving a crash. The litestream + restore-verify units install
 // everywhere but stay inert until an operator stages /data/litestream.env and
 // generates /etc/litestream.yml (`carlos ops litestream`) — a box with no
-// replication bucket is unaffected.
-var enabledUnits = []string{"carlos-edge.service", "carlos-adopt.timer", "carlos-adopt.path", "carlos-stage.path", "carlos-restart.path"}
+// replication bucket is unaffected. carlos-relay.service (relay spec §3) is
+// enabled AND started fleet-wide, unlike the edge: its
+// ConditionPathExists=/etc/carlos/relay-masters makes the start a no-op on
+// every box the operator has not armed with a region master.
+//
+// relayUnitName is spelled once because two places must agree on it: this
+// list and the systemctl plan's start set.
+const relayUnitName = "carlos-relay.service"
+
+var enabledUnits = []string{"carlos-edge.service", relayUnitName, "carlos-adopt.timer", "carlos-adopt.path", "carlos-stage.path", "carlos-restart.path",
+	"carlos-system-update.path", "carlos-system-recover.service"}
+
+// inertUnits are installed everywhere and deliberately never armed by
+// bootstrap or by a self-update apply: restore-verify until an operator
+// stages litestream, hibernate-verify by long-standing choice.
+var inertUnits = []string{"carlos-restore-verify.timer", "carlos-hibernate-verify.timer"}
+
+// bootstrapPlan is what `bootstrap -root <dir> -plan-json` prints: the
+// arming list of THIS binary, so a self-update apply arms what the new
+// binary's bootstrap would arm and never a list an older binary remembers.
+type bootstrapPlan struct {
+	Enabled []string `json:"enabled"`
+	Inert   []string `json:"inert"`
+}
+
+func currentBootstrapPlan() bootstrapPlan {
+	return bootstrapPlan{Enabled: append([]string(nil), enabledUnits...), Inert: append([]string(nil), inertUnits...)}
+}
 
 // systemctlPlan is the exact systemctl sequence a live bootstrap runs — and
 // the same sequence a staging run (-root <dir>) PRINTS instead of running, so
@@ -87,12 +149,19 @@ var enabledUnits = []string{"carlos-edge.service", "carlos-adopt.timer", "carlos
 // already-running timer or path unit is a no-op, which keeps bootstrap
 // idempotent.
 //
-// Services are deliberately NOT started. carlos-edge needs its binary at
-// /opt/carlos/carlos and /etc/carlos/host.env staged first — neither of which
-// bootstrap can do for the operator, which is why it ends by telling them to.
-// Starting timers is safe in a way starting services is not: a timer that
-// fires before the binary lands just fails one adoption pass and tries again
-// on the next tick.
+// Services are deliberately NOT started, with one exception. carlos-edge
+// needs its binary at /opt/carlos/carlos and /etc/carlos/host.env staged
+// first — neither of which bootstrap can do for the operator, which is why
+// it ends by telling them to. Starting timers is safe in a way starting
+// services is not: a timer that fires before the binary lands just fails one
+// adoption pass and tries again on the next tick.
+//
+// carlos-relay.service is the exception (relay spec §3). It carries
+// ConditionPathExists=/etc/carlos/relay-masters, so on a box the operator
+// has not armed with a region master the start is a no-op systemd records as
+// a failed condition, not a failure — which is what makes starting it safe
+// fleet-wide. On a box that IS armed, starting it here is what saves a
+// reboot.
 func systemctlPlan(units []string) [][]string {
 	plan := [][]string{
 		{"daemon-reload"},
@@ -100,7 +169,7 @@ func systemctlPlan(units []string) [][]string {
 	}
 	var armed []string
 	for _, u := range units {
-		if strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path") {
+		if strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path") || u == relayUnitName {
 			armed = append(armed, u)
 		}
 	}
@@ -110,23 +179,35 @@ func systemctlPlan(units []string) [][]string {
 	return plan
 }
 
+// journaldReload is the one systemctl call that makes a freshly written
+// journald drop-in take effect. Kept out of systemctlPlan on purpose: that
+// plan is "enable these units and arm the triggers among them", and it is
+// also what the self-update relay's arm step and ensureSystemUnits run over
+// narrow unit lists — neither of which should be bouncing the box's logging
+// daemon. Both places that install the drop-in call this explicitly instead.
+var journaldReload = []string{"restart", "systemd-journald"}
+
 // RunBootstrap is the `carlos bootstrap` verb. Idempotent — safe to re-run
 // (which is also how a box enrolls a new socket consumer after the fact).
 func RunBootstrap(args []string) {
 	fs := flag.NewFlagSet("bootstrap", flag.ExitOnError)
 	root := fs.String("root", "/", "install root; a staging dir writes files only (no user creation, no systemctl)")
 	offcloud := fs.Bool("offcloud", false, "off-cloud box: require a staged 0600 credentials file instead of an EC2 instance profile")
+	planJSON := fs.Bool("plan-json", false, "with -root: print the arming plan as JSON on stdout instead of the human summary")
 	var consumers repeatableFlag
 	fs.Var(&consumers, "socket-consumer", "host-app user to enroll in the "+socketsGroup+" group (repeatable); members may dial every instance socket on the box")
 	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
+	if *planJSON && filepath.Clean(*root) == "/" {
+		log.Fatal("bootstrap: -plan-json is for a staging root")
+	}
 	if *offcloud {
 		if err := bootstrapOffcloud(*root, consumers); err != nil {
 			log.Fatalf("bootstrap: %v", err)
 		}
 		return
 	}
-	if err := bootstrap(*root, consumers); err != nil {
+	if err := bootstrapWith(*root, consumers, *planJSON); err != nil {
 		log.Fatalf("bootstrap: %v", err)
 	}
 }
@@ -179,7 +260,19 @@ func bootstrapOffcloud(root string, consumers []string) error {
 // A non-"/" root is the staging/test path: files only, with the privileged
 // steps printed instead of run.
 func bootstrap(root string, consumers []string) error {
+	return bootstrapWith(root, consumers, false)
+}
+
+// bootstrapWith is bootstrap's body, plus the -plan-json staging path: when
+// planJSON is set (staging root only — RunBootstrap refuses it with -root /),
+// every "wrote"/"created" line below is redirected to stderr so the JSON
+// plan currentBootstrapPlan() prints is alone on stdout.
+func bootstrapWith(root string, consumers []string, planJSON bool) error {
 	live := filepath.Clean(root) == "/"
+	out := io.Writer(os.Stdout)
+	if planJSON {
+		out = os.Stderr
+	}
 	if live {
 		// Validate consumer users BEFORE any mutation (the offcloud
 		// precondition's discipline): a typo in -socket-consumer must leave
@@ -202,6 +295,10 @@ func bootstrap(root string, consumers []string) error {
 	dirs := []dir{
 		{dataDir, 0o750},
 		{filepath.Join(dataDir, "acme"), 0o750},
+		// The relay's one writable state dir (carlos-relay.service's
+		// ReadWritePaths). Created on every box, armed or not, so the unit
+		// never fails for want of a directory the moment a master lands.
+		{filepath.Join(dataDir, "relay"), 0o750},
 		// Setgid: sockets bound inside inherit the dir's group — the
 		// consumers group, once a live run (or the tmpfiles line) sets it.
 		// See socketsGroup/tmpfilesConf.
@@ -220,6 +317,10 @@ func bootstrap(root string, consumers []string) error {
 		// root before dropping to the unit's DynamicUser, so 0600 root works).
 		{filepath.Join(root, "etc", "carlos", "apps"), 0o755},
 		{unitDir, 0o755},
+		// The journal cap's drop-in dir. systemd creates it on demand for a
+		// hand-placed file, but nothing creates it on a fresh box, and the
+		// write below would fail ENOENT if this line were missing.
+		{filepath.Join(root, "etc", "systemd", "journald.conf.d"), 0o755},
 		{filepath.Join(root, "etc", "tmpfiles.d"), 0o755},
 		{filepath.Join(root, "etc", "sysusers.d"), 0o755},
 	}
@@ -232,6 +333,45 @@ func bootstrap(root string, consumers []string) error {
 		if err := os.Chmod(d.path, d.mode); err != nil {
 			return fmt.Errorf("chmod %s: %v", d.path, err)
 		}
+	}
+
+	// The registry file, created here and by nothing else on a fresh box.
+	//
+	// It has to exist BEFORE the units below are armed, because four of them
+	// (carlos-adopt, -stage, -restart, -config-sync) run `carlos adopt` as
+	// root and open this same file — and on a fresh box adopt's .path and
+	// .timer can fire before the edge has ever started. Whoever creates the
+	// file owns it, and an edge running as serviceUser cannot write a
+	// root-owned registry: that is discussion #8, three region boxes left
+	// unstartable on 2026-08-31. Creating it here puts it inside the
+	// `chown -R /data` that privilegedPlan already runs, so it is
+	// serviceUser's before anything can race for it.
+	//
+	// An empty file is a valid empty SQLite database — the first opener
+	// (edge or adopt) runs the migrations into it. Deliberately NOT opened
+	// as a registry here: on a re-run over a live box this must not touch
+	// the schema of a database the running edge holds open, and "the file
+	// exists, owned by the right user" is the whole job.
+	//
+	// One constraint this puts on the deploy side: a STAGING run takes this
+	// branch too. `carlos bootstrap -root <dir>` is how a live box refreshes
+	// its unit files (pinfra's update-platform-binary.sh stages into
+	// /tmp/carlos-unitstage), so a staging tree now contains a 0-byte
+	// data/registry.db. Harmless while that script copies only etc/ out of
+	// the tree — and destructive the day anything rsyncs the whole tree over
+	// /, because a 0-byte file would land on top of the live registry and
+	// empty it. The script lives in the private platform-infrastructure repo;
+	// whoever widens what it copies has to exclude data/.
+	regPath := filepath.Join(dataDir, "registry.db")
+	if _, err := os.Stat(regPath); os.IsNotExist(err) {
+		f, err := os.OpenFile(regPath, os.O_CREATE|os.O_WRONLY, 0o640)
+		if err != nil {
+			return fmt.Errorf("create %s: %v", regPath, err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("create %s: %v", regPath, err)
+		}
+		fmt.Fprintf(out, "  created %s\n", regPath)
 	}
 
 	names, err := unitNames()
@@ -247,7 +387,7 @@ func bootstrap(root string, consumers []string) error {
 		if err := os.WriteFile(path, content, 0o644); err != nil {
 			return fmt.Errorf("write %s: %v", path, err)
 		}
-		fmt.Printf("  wrote %s\n", path)
+		fmt.Fprintf(out, "  wrote %s\n", path)
 	}
 
 	// On a live root the privileged plan runs BEFORE the tmpfiles conf is
@@ -277,15 +417,32 @@ func bootstrap(root string, consumers []string) error {
 	if err := os.WriteFile(sysusersPath, []byte("g "+socketsGroup+" -\n"), 0o644); err != nil {
 		return fmt.Errorf("write %s: %v", sysusersPath, err)
 	}
-	fmt.Printf("  wrote %s\n", sysusersPath)
+	fmt.Fprintf(out, "  wrote %s\n", sysusersPath)
+
+	// The journal cap (discussion #111). Written on every root, live or
+	// staging, because a staging root is how a live box refreshes its etc/
+	// tree — both the self-update apply (systemapply.go's installUnits) and
+	// pinfra's update-platform-binary.sh stage with `bootstrap -root <dir>`
+	// and copy named files out of it. The apply path names this one; the
+	// pinfra script copies only units, sysusers and tmpfiles today, so a box
+	// updated by hand gets the cap on its next self-update or bootstrap
+	// rather than on that script's next run.
+	journaldPath := filepath.Join(root, "etc", "systemd", "journald.conf.d", journaldConfName)
+	if err := os.WriteFile(journaldPath, []byte(journaldConf), 0o644); err != nil {
+		return fmt.Errorf("write %s: %v", journaldPath, err)
+	}
+	fmt.Fprintf(out, "  wrote %s\n", journaldPath)
 
 	tmpfilesPath := filepath.Join(root, "etc", "tmpfiles.d", "carlos.conf")
 	if err := os.WriteFile(tmpfilesPath, []byte(tmpfilesConf), 0o644); err != nil {
 		return fmt.Errorf("write %s: %v", tmpfilesPath, err)
 	}
-	fmt.Printf("  wrote %s\n", tmpfilesPath)
+	fmt.Fprintf(out, "  wrote %s\n", tmpfilesPath)
 
 	if !live {
+		if planJSON {
+			return json.NewEncoder(os.Stdout).Encode(currentBootstrapPlan())
+		}
 		fmt.Printf("bootstrap: staged under %s — on a real box (--root /) it would also:\n", root)
 		// Printed, never run: a staging root is how a LIVE box refreshes its
 		// unit files (pinfra's update-platform-binary.sh stages into
@@ -298,6 +455,7 @@ func bootstrap(root string, consumers []string) error {
 		for _, args := range systemctlPlan(enabledUnits) {
 			fmt.Printf("  systemctl %s\n", strings.Join(args, " "))
 		}
+		fmt.Printf("  systemctl %s\n", strings.Join(journaldReload, " "))
 		return nil
 	}
 
@@ -305,6 +463,15 @@ func bootstrap(root string, consumers []string) error {
 		if err := systemctl(args...); err != nil {
 			return err
 		}
+	}
+	// A journald drop-in is inert until journald re-reads its configuration,
+	// and journald re-reads it only on restart — so a bootstrap that writes
+	// the cap and stops leaves a box whose journal is capped from its next
+	// reboot, which on a long-lived box is never. Non-fatal: the cap is a
+	// safety margin, and refusing to finish bootstrap over it would be a
+	// worse outcome than an uncapped journal on one box.
+	if err := systemctl(journaldReload...); err != nil {
+		fmt.Printf("bootstrap: could not restart systemd-journald (%v) — the journal cap in %s takes effect at the next restart\n", err, journaldConfName)
 	}
 	fmt.Printf("bootstrap: units installed, %s enabled (timers and path units armed, not just symlinked)\n", strings.Join(enabledUnits, " + "))
 	fmt.Println("  next: copy the carlos binary to /opt/carlos/carlos, stage /etc/carlos/host.env, then: systemctl start carlos-edge")

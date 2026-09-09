@@ -54,6 +54,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -208,10 +209,15 @@ type Proc interface {
 // Replication classes — the registry's routes.replication vocabulary
 // ("" | stream | batched | daily), mapped to litestream sync intervals by
 // replicationSyncInterval.
+//
+// Aliases, not copies: internal/registry owns the vocabulary now that
+// `carlos route --replication` writes the column against it (discussion
+// #10), and two independent spellings of the same three strings is exactly
+// how a setter and a reader drift into disagreeing about what `daily` means.
 const (
-	replicationStream  = "stream"  // change-driven ~1s sync — loss window seconds
-	replicationBatched = "batched" // sync at most every 5m — loss window minutes
-	replicationDaily   = "daily"   // sync at wake + every 24h — loss window up to a day
+	replicationStream  = registry.ReplicationStream  // change-driven ~1s sync — loss window seconds
+	replicationBatched = registry.ReplicationBatched // sync at most every 5m — loss window minutes
+	replicationDaily   = registry.ReplicationDaily   // sync at wake + every 24h — loss window up to a day
 )
 
 // replicationSyncInterval maps a class to the litestream replica sync
@@ -254,9 +260,12 @@ type actEntry struct {
 	route registry.Route
 	state actState
 
-	ready   chan struct{} // waking: closed when the wake resolves; then check err
-	err     error         // waking: the wake's outcome
-	stopped chan struct{} // stopping: closed when the stop completes
+	ready            chan struct{} // waking: closed when the wake resolves; then check err
+	err              error         // waking: the wake's outcome
+	stopped          chan struct{} // stopping: closed when the stop completes
+	wakeCancel       context.CancelFunc
+	stopOutcome      *stopObservation
+	sidecarUncertain bool
 
 	// Activity tracking: an instance is idle only when nothing is in flight
 	// AND the idle window has passed since the last request finished. In-flight
@@ -366,8 +375,10 @@ func (e *errLeaseHeld) Error() string {
 var errWakeTimeout = errors.New("timed out waiting for instance wake")
 
 // Service is the activator (Eleven's activatorSvc). It structurally satisfies
-// the edge package's Activator interface — internal/edge is deliberately not
-// imported: the dependency points edge→activator only.
+// the edge package's Activator interface — the edge never imports this
+// package: the dependency points activator→edge only (backend_exec.go takes
+// edge.Cache and edge.ListenControl; serve calls edge.MarkAnswered), and the
+// seam back is the interface the edge declares for itself.
 type Service struct {
 	cfg     Config
 	backend Backend
@@ -388,8 +399,11 @@ type Service struct {
 	// codepath was touched at all. Single-box v1 drops the field; it re-enters
 	// with the mesh port.
 
-	mu      sync.Mutex
-	entries map[string]*actEntry
+	mu                sync.Mutex
+	entries           map[string]*actEntry
+	fences            map[string]uint64
+	tokenPreparations map[string]chan struct{}
+	stopHistory       map[string]*stopObservation
 
 	sweepStop chan struct{}
 	sweepDone chan struct{}
@@ -446,6 +460,10 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool) (rel
 	defer deadline.Stop()
 	for {
 		a.mu.Lock()
+		if a.fences[rt.Host] != 0 {
+			a.mu.Unlock()
+			return nil, ErrFenced
+		}
 		e := a.entries[rt.Host]
 		if e == nil {
 			// Asleep → kick off ONE wake; this request and any latecomers all
@@ -541,6 +559,10 @@ func (a *Service) BeginSidecarRequest(ctx context.Context, rt registry.Route) er
 	defer deadline.Stop()
 	for {
 		a.mu.Lock()
+		if a.fences[rt.Host] != 0 {
+			a.mu.Unlock()
+			return ErrFenced
+		}
 		e := a.entries[rt.Host]
 		if e == nil {
 			a.mu.Unlock()
@@ -620,7 +642,17 @@ func (a *Service) releaseFunc(e *actEntry, stamp bool) func() {
 func (a *Service) wake(e *actEntry) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	a.mu.Lock()
+	e.wakeCancel = cancel
+	if a.fences[e.host] != 0 {
+		cancel()
+	}
+	a.mu.Unlock()
+	wakeStart := a.now()
 	w, err := a.doWake(ctx, e.route)
+	if w != nil {
+		w.wakeTook = a.now().Sub(wakeStart)
+	}
 
 	// The member-facing record of this wake (spec §5): composed here, where
 	// the route and the whole error are in hand — the journal line below the
@@ -628,21 +660,23 @@ func (a *Service) wake(e *actEntry) {
 	if err != nil {
 		emitEvent(a.Logs, e.route, "error", memberSafeWakeReason(err))
 	} else {
-		msg := "instance woke"
-		if w.spawnVersion != "" {
-			msg += " (version " + w.spawnVersion + ")"
-		}
-		emitEvent(a.Logs, e.route, "info", msg)
+		emitEvent(a.Logs, e.route, "info", wakeEventMessage(w))
 	}
 
 	a.mu.Lock()
 	if err != nil {
 		e.err = err
+		outcome := &stopObservation{uncertain: true}
+		if w != nil && w.stopOutcome != nil {
+			outcome = w.stopOutcome
+		}
+		a.rememberStopLocked(e.host, outcome)
 		delete(a.entries, e.host) // next request retries from scratch
 	} else {
 		e.state = actAwake
 		e.rep, e.proc = w.rep, w.proc
 		e.sidecar, e.sidecarWanted = w.sidecar, w.sidecarWanted
+		e.sidecarUncertain = w.sidecarUncertain
 		e.sidecarStarted = a.now()
 		e.sidecarBackoff = 0
 		e.sidecarRetryAt = time.Time{} // a wake-time spawn failure retries on the next sweep
@@ -654,7 +688,10 @@ func (a *Service) wake(e *actEntry) {
 		// cycle. Fresh wake, so it can't be stale yet.
 		e.spawnVersion = w.spawnVersion
 		e.staleSince = time.Time{}
-		if a.OnWake != nil {
+		if a.fences[e.host] != 0 {
+			a.beginStopLocked(e)
+		}
+		if a.OnWake != nil && a.fences[e.host] == 0 {
 			// Fire-and-forget, off this goroutine: e.host is read once here,
 			// before this goroutine can be reused for anything else — the
 			// hook must never share e.host's own goroutine's fate (a wedged
@@ -668,20 +705,76 @@ func (a *Service) wake(e *actEntry) {
 	close(e.ready)
 }
 
+// wakeEventMessage is the member-facing wake line, split out so the one thing
+// an app can actually scrape has a test of its own.
+//
+// It carries the wake's timing because an instance cannot time its own wake:
+// the activator execs the binary, the process starts, opens SQLite, runs its
+// migrations and parses its templates, and only THEN can the app's own code
+// observe anything. So a cold-start budget's most important number is the one
+// the app structurally cannot produce, and every app on the platform meets
+// the same wall (discussion #6).
+//
+// Two figures, because one would not settle the question the budget is
+// really asking. `spawn` is Backend.Start alone — exec to the socket
+// accepting, which is the app's OWN boot and none of the platform's work.
+// The total around it is the lease, the restore, the seed and replication.
+// An app reading "woke in 1.4s (spawn 1.2s)" knows its boot is the problem;
+// reading "woke in 1.4s (spawn 200ms)" knows it is not, which is the
+// distinction #6 says cannot be made at all today.
+//
+// Rounded to a millisecond: this is a log line a person reads and a script
+// greps, and microseconds of a multi-hundred-millisecond wake are noise that
+// makes both harder.
+func wakeEventMessage(w *wokenInstance) string {
+	msg := "instance woke"
+	if w == nil {
+		return msg
+	}
+	if w.wakeTook > 0 {
+		msg += " in " + w.wakeTook.Round(time.Millisecond).String()
+		if w.spawnTook > 0 {
+			msg += " (spawn " + w.spawnTook.Round(time.Millisecond).String() + ")"
+		}
+	}
+	if w.spawnVersion != "" {
+		msg += " (version " + w.spawnVersion + ")"
+	}
+	return msg
+}
+
 // wokenInstance is a successful wake's yield. sidecar is nil when the host has
 // none staged — or when the spawn failed, which is deliberately not an error:
 // members > bots, so a host whose sidecar won't start still serves (the
 // sweeper retries via sidecarWanted).
 type wokenInstance struct {
-	rep           Rep
-	proc          Proc
-	sidecar       Proc
-	sidecarWanted bool
-	spawnVersion  string // live/<host> target read at exec — for build convergence
+	stopOutcome      *stopObservation
+	sidecarUncertain bool
+	rep              Rep
+	proc             Proc
+	sidecar          Proc
+	sidecarWanted    bool
+	spawnVersion     string // live/<host> target read at exec — for build convergence
+	// spawnTook is how long Backend.Start took: exec to the socket accepting,
+	// which is the instance's OWN boot and nothing of the platform's. wakeTook
+	// is the whole wake around it, filled in by wake() rather than here
+	// because the caller owns the clock that bounds it.
+	//
+	// They exist because an instance cannot time its own wake — almost all of
+	// it happens before the app's code can observe anything — so the figure
+	// an app most wants for a cold-start budget is the one it structurally
+	// cannot produce (discussion #6). Reported on the wake event, where
+	// `carlos logs` already carries the line.
+	spawnTook time.Duration
+	wakeTook  time.Duration
 }
 
 func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance, error) {
 	host := rt.Host
+	w := &wokenInstance{stopOutcome: &stopObservation{}}
+	if ctx.Err() != nil || !a.wakeAllowed(host) {
+		return w, ErrFenced
+	}
 
 	// 1. The lease first: everything after this line is done as the prefix's
 	// single writer. Contention is not retried here — on one box it means a
@@ -689,14 +782,22 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 	// the TTL instead of stalling its request.
 	lease, err := a.backend.Acquire(ctx, rt)
 	if err != nil {
+		if lease != nil {
+			w.stopOutcome.uncertain = true
+			w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+		}
 		var held *errLeaseHeld
 		if errors.As(err, &held) {
 			log.Printf("activator: LEASE HELD for %s by %q — a previous incarnation hasn't released; refusing to wake (retry after %s)",
 				host, held.holder, held.retryAfter)
 		}
-		return nil, err
+		return w, err
 	}
 
+	if ctx.Err() != nil || !a.wakeAllowed(host) {
+		w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+		return w, ErrFenced
+	}
 	// 2. Restore the DB from S3 when the local copy is gone — the restore must
 	// happen *under* the lock (restoring without it could later shadow newer
 	// S3 state written by the true holder). When it's still on disk it is the
@@ -704,8 +805,8 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 	// what we ourselves checkpointed at the last sleep.
 	fresh, err := a.backend.Restore(ctx, rt)
 	if err != nil {
-		_ = lease.Release(ctx)
-		return nil, fmt.Errorf("restore %s: %w", host, err)
+		w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+		return w, fmt.Errorf("restore %s: %w", host, err)
 	}
 
 	// 3. First-boot seed, strictly between the restore and the spawn — so it
@@ -716,35 +817,61 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 	// can never run over recovered data. A seed that fails fails the WHOLE
 	// wake (the Start-failure precedent: release the lease, surface the
 	// error) — a half-seeded instance must not serve.
+	if ctx.Err() != nil || !a.wakeAllowed(host) {
+		w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+		return w, ErrFenced
+	}
 	if fresh && rt.Seed != "" {
+		w.stopOutcome.uncertain = true
 		if err := a.backend.Seed(ctx, rt); err != nil {
-			_ = lease.Release(ctx)
-			return nil, fmt.Errorf("seed %s: %w", host, err)
+			w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+			return w, fmt.Errorf("seed %s: %w", host, err)
 		}
+		w.stopOutcome.uncertain = false
 	}
 
 	// 4. Spawn before replication starts: a fresh instance creates its own DB
 	// on boot, so waiting for the socket guarantees the file exists for
 	// litestream to open. Writes that land in the gap are picked up by the
 	// replica's first sync.
+	// Timed, because this is the half an app CANNOT see. Backend.Start execs
+	// the binary and waits until its socket accepts, so it contains the whole
+	// of the instance's own boot — opening SQLite, running migrations,
+	// parsing templates — and none of the platform's lease, restore or
+	// replication work. An app measuring its own TTFB starts the clock after
+	// all of it (discussion #6).
+	if ctx.Err() != nil || !a.wakeAllowed(host) {
+		w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+		return w, ErrFenced
+	}
+	w.stopOutcome.uncertain = true
+	spawnStart := a.now()
 	proc, spawnVer, err := a.backend.Start(ctx, rt)
+	spawnTook := a.now().Sub(spawnStart)
+	w.proc = proc
 	if err != nil {
-		_ = lease.Release(ctx)
-		return nil, fmt.Errorf("start %s: %w", host, err)
+		if proc != nil {
+			a.cleanupFailedWake(ctx, w, lease)
+		} else {
+			w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+		}
+		return w, fmt.Errorf("start %s: %w", host, err)
 	}
 
+	if ctx.Err() != nil || !a.wakeAllowed(host) {
+		a.cleanupFailedWake(ctx, w, lease)
+		return w, ErrFenced
+	}
 	// 5. Trade the held lease for running replication, at the route's
 	// replication-class sync interval (the per-plan durability ladder).
 	// The DB path rides the route; when empty the backend defaults it to
 	// <DataDir>/<host>.db internally (Eleven defaulted here via a package
 	// global — base dirs are backend fields now).
 	rep, err := lease.Replicate(ctx, rt.DBPath, replicationSyncInterval(rt.Replication))
+	w.rep = rep
 	if err != nil {
-		stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
-		defer cancel()
-		_ = proc.Stop(stopCtx)
-		_ = lease.Release(ctx)
-		return nil, fmt.Errorf("replicate %s: %w", host, err)
+		a.cleanupFailedWake(ctx, w, lease)
+		return w, fmt.Errorf("replicate %s: %w", host, err)
 	}
 
 	// 6. Co-spawn the sidecar, last — only once the instance is healthy and
@@ -752,11 +879,21 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 	// marked requests pass through the edge while we're awake). A spawn
 	// failure is loud but never fails the wake: members come before bots, and
 	// the sweeper retries with backoff.
-	w := &wokenInstance{rep: rep, proc: proc, spawnVersion: spawnVer}
+	w.rep, w.spawnVersion, w.spawnTook = rep, spawnVer, spawnTook
+	w.stopOutcome = nil
+	if ctx.Err() != nil || !a.wakeAllowed(host) {
+		return w, nil
+	}
 	if a.backend.HasSidecar(rt) {
 		w.sidecarWanted = true
 		if sc, err := a.backend.StartSidecar(ctx, rt); err != nil {
-			log.Printf("activator: SIDECAR for %s failed to start: %v — serving without it (the sweep retries)", host, err)
+			w.sidecarUncertain = true
+			w.sidecar = sc
+			if sc == nil {
+				log.Printf("activator: SIDECAR for %s failed to start: %v — serving without it (the sweep retries)", host, err)
+			} else {
+				log.Printf("activator: SIDECAR for %s failed to start: %v — retaining returned process", host, err)
+			}
 		} else {
 			w.sidecar = sc
 		}
@@ -823,6 +960,7 @@ func (a *Service) Bounce(host string) bool {
 // the entry. The local DB stays in place — it's the warm cache for the next
 // wake; S3 is the durable truth under the lease.
 func (a *Service) stop(e *actEntry) {
+	outcome := &stopObservation{sidecarStop: e.sidecar == nil, sidecarExited: e.sidecar == nil, uncertain: e.sidecarUncertain}
 	// The deliberate-stop marker for the member's timeline: hibernation,
 	// convergence cycling, bounce, shutdown all pass through here, so an
 	// "exited" line WITHOUT this line before it reads as what it is — a
@@ -837,7 +975,9 @@ func (a *Service) stop(e *actEntry) {
 	// first, the schedule the next-due probe reads can't shift under it.
 	if e.sidecar != nil {
 		scCtx, scCancel := context.WithTimeout(context.Background(), sidecarStopTimeout)
-		if err := e.sidecar.Stop(scCtx); err != nil {
+		err := e.sidecar.Stop(scCtx)
+		outcome.sidecarStop, outcome.sidecarExited = err == nil, e.sidecar.Exited()
+		if err != nil {
 			log.Printf("activator: stop sidecar %s: %v", e.host, err)
 		}
 		scCancel()
@@ -873,7 +1013,12 @@ func (a *Service) stop(e *actEntry) {
 	// Separate budgets: a SIGTERM drain that runs long must not eat the final
 	// checkpoint's time — the S3 sync is the part that makes sleep durable.
 	procCtx, cancelProc := context.WithTimeout(context.Background(), actStopTimeout)
-	err = e.proc.Stop(procCtx)
+	if e.proc != nil {
+		err = e.proc.Stop(procCtx)
+		outcome.mainStop, outcome.mainExited = err == nil, e.proc.Exited()
+	} else {
+		err = ErrStopUnproven
+	}
 	cancelProc()
 	if err != nil {
 		log.Printf("activator: stop %s: %v", e.host, err)
@@ -883,10 +1028,18 @@ func (a *Service) stop(e *actEntry) {
 	// a local checkpoint.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := e.rep.Close(ctx); err != nil {
+	repErr := ErrStopUnproven
+	if e.rep != nil {
+		repErr = e.rep.Close(ctx)
+	}
+	outcome.replicaClosed = repErr == nil
+	if err := repErr; err != nil {
 		log.Printf("activator: final checkpoint %s: %v", e.host, err)
 	}
 	a.mu.Lock()
+	outcome.uncertain = !outcome.complete()
+	e.stopOutcome = outcome
+	a.rememberStopLocked(e.host, outcome)
 	delete(a.entries, e.host)
 	a.mu.Unlock()
 	close(e.stopped)
@@ -952,6 +1105,9 @@ func (a *Service) sweepOnce() {
 	a.mu.Lock()
 	cycled := 0 // build-convergence cycles started this tick (rate-limited)
 	for _, e := range a.entries {
+		if a.fences[e.host] != 0 {
+			continue
+		}
 		if e.state != actAwake {
 			continue
 		}
@@ -1039,8 +1195,13 @@ func (a *Service) sweepOnce() {
 			e.sidecarRetryAt = now.Add(e.sidecarBackoff)
 			sc, err := a.backend.StartSidecar(context.Background(), e.route)
 			if err != nil {
-				log.Printf("activator: SIDECAR restart for %s failed: %v (next attempt in %s)", e.host, err, e.sidecarBackoff)
-				e.sidecar = nil
+				e.sidecarUncertain = true
+				if sc == nil {
+					log.Printf("activator: SIDECAR restart for %s failed: %v (next attempt in %s)", e.host, err, e.sidecarBackoff)
+				} else {
+					log.Printf("activator: SIDECAR restart for %s failed: %v — retaining returned process", e.host, err)
+				}
+				e.sidecar = sc
 				continue
 			}
 			log.Printf("activator: sidecar for %s was down — restarted (backoff now %s)", e.host, e.sidecarBackoff)
@@ -1066,6 +1227,9 @@ func (a *Service) sweepOnce() {
 		// The registry's DueInstances is deliberately broader (no hibernate
 		// filter), so the gate lives here, with the machine it protects.
 		if !rt.Hibernate || rt.Status != "ready" {
+			continue
+		}
+		if a.fences[rt.Host] != 0 {
 			continue
 		}
 		if _, live := a.entries[rt.Host]; live {
@@ -1205,6 +1369,13 @@ func (a *Service) ServeScheduled(w http.ResponseWriter, r *http.Request, rt regi
 }
 
 func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler, stamp bool) bool {
+	a.mu.Lock()
+	fenced := a.fences[rt.Host] != 0
+	a.mu.Unlock()
+	if fenced {
+		maintenanceResponse(w, r)
+		return true
+	}
 	// Per-host gating: only a hibernate-flagged instance is activator-managed;
 	// unflagged instances and sibling services are the edge's to proxy
 	// straight — the deploy-safety property that lets the bucket env ship
@@ -1230,10 +1401,17 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 		// could spoof.
 		r.Header.Del(SidecarHeader)
 		if err := a.BeginSidecarRequest(r.Context(), rt); err != nil {
+			if errors.Is(err, ErrFenced) {
+				maintenanceResponse(w, r)
+				return true
+			}
 			if errors.Is(err, context.Canceled) {
 				return true // the sidecar hung up while queued on a wake
 			}
 			w.Header().Set("Retry-After", "5")
+			// Ours, not the app's: the edge must not file this 503 as an
+			// edge error (edge/answered.go; spec 2026-09-07 §3.2).
+			edge.MarkAnswered(r)
 			http.Error(w, "instance is asleep; sidecar requests do not wake it", http.StatusServiceUnavailable)
 			return true
 		}
@@ -1251,17 +1429,25 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 	if err != nil {
 		var held *errLeaseHeld
 		switch {
+		case errors.Is(err, ErrFenced):
+			maintenanceResponse(w, r)
 		case errors.As(err, &held):
 			retry := int(held.retryAfter/time.Second) + 1
 			w.Header().Set("Retry-After", strconv.Itoa(retry))
+			edge.MarkAnswered(r)
 			http.Error(w, "instance is waking elsewhere; retry shortly", http.StatusServiceUnavailable)
 		case errors.Is(err, errWakeTimeout):
 			w.Header().Set("Retry-After", "5")
+			edge.MarkAnswered(r)
 			http.Error(w, "instance is waking; retry shortly", http.StatusServiceUnavailable)
 		case errors.Is(err, context.Canceled):
 			// The client hung up while queued; nothing to write.
 		default:
+			// The wake failure is already the member's platform log error
+			// (this log line, shipped by logsink.go); marking it keeps the
+			// edge from filing the same failure a second time.
 			log.Printf("activator: wake %s: %v", rt.Host, err)
+			edge.MarkAnswered(r)
 			http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
 		}
 		return true

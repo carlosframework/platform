@@ -34,8 +34,10 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/textproto"
+	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -47,7 +49,9 @@ import (
 
 	"golang.org/x/crypto/acme/autocert"
 
+	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -91,6 +95,11 @@ type Edge struct {
 	// processes woken per request. Nil keeps the proxy-only behavior; with it
 	// set, unflagged routes are still proxied straight (the flag is per host).
 	act Activator
+	// gate is the password curtain (internal/gate) for routes whose row
+	// carries a gate hash. Always constructed: the check is one string
+	// compare on up.route.Gate for every ungated host, and the limiter it
+	// carries is shared across the box's gated hosts.
+	gate *gate.Gate
 	// fallbackURL, when set, is where requests for unknown hosts are redirected
 	// (e.g. the apex marketing site) instead of a bare 404 — a wildcard DNS
 	// record then makes typo'd or retired subdomains land somewhere useful. Note
@@ -120,6 +129,19 @@ type Edge struct {
 	// tunnelLoop attaches via the ready hook — serving may already be
 	// underway.
 	usageMeter atomic.Pointer[UsageMeter]
+	// errSink, when set, receives edge-observed errors (an upstream 5xx)
+	// — spec 2026-09-07 §3.2. Nil disables emission; nothing else changes.
+	errSink atomic.Pointer[errorSinkRef]
+	// analyticsMeter, when set, receives one observation per completed
+	// response for an app whose analytics are switched on (analytics.go,
+	// spec 2026-09-07 §3.3), and analyticsOn is that switch map keyed
+	// sqid+"/"+app. Both are atomic for the same reason usageMeter is: the
+	// agent role arms the meter after construction, and the telemetry pass
+	// replaces the switch map while serving is underway. Nil meter or nil
+	// map = the edge observes nothing, which is every `carlos edge` box and
+	// every app nobody has switched on.
+	analyticsMeter atomic.Pointer[analyticsMeterRef]
+	analyticsOn    atomic.Pointer[map[string]bool]
 	// tunnels, when non-nil, is the reverse-channel hub (tunnel.go): remote
 	// hosts register on its reserved hostname and routes with Tunnel set are
 	// proxied over the channel they name. nil = tunnel serving not configured
@@ -254,12 +276,24 @@ type upstream struct {
 	// the flag exists so wildcard parent derivation (currentHosts) never
 	// treats a customer hostname as a platform host.
 	alias bool
+	// paths, when non-nil, splits this hostname's traffic by leading URL
+	// segment: a bare first segment ("paulca") mapped to the HOSTNAME of the
+	// route that serves it, resolved against the same live map at request
+	// time. Nil for every host that does not use prefix routing, which is
+	// every host on the platform until a claim publishes a map — the nil
+	// check in lookupUpstreamPath is the entire cost this feature imposes on
+	// everyone else.
+	//
+	// Hostnames rather than resolved upstreams, deliberately: an upstream
+	// captured here would be a stale copy of the target's entry the moment
+	// the target's route changed within the same map build.
+	paths map[string]string
 }
 
 // New builds an Edge over reg and performs the startup reload. act may be nil
 // (no hibernation).
 func New(reg *registry.Registry, act Activator) (*Edge, error) {
-	e := &Edge{reg: reg, act: act, probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv()}
+	e := &Edge{reg: reg, act: act, gate: gate.New(), probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv()}
 	if err := e.Reload(); err != nil {
 		return nil, err
 	}
@@ -307,6 +341,44 @@ func (e *Edge) EnableTunnels(hub *TunnelHub) {
 // hook); the bare `carlos edge` role never calls it, so pure-proxy edges
 // meter nothing. Safe to call after serving has started (atomic).
 func (e *Edge) EnableUsage(m *UsageMeter) { e.usageMeter.Store(m) }
+
+// ErrorSink is where the edge files an error it observed on the serving
+// path. apperr.Sink satisfies it; the interface lives here so this package
+// depends on the contract, not the buffer.
+type ErrorSink interface {
+	Add(acct, app string, r apperr.Record)
+}
+
+type errorSinkRef struct{ ErrorSink }
+
+// EnableErrors wires the error sink in. Called once at startup by the
+// agent; nil is a valid no-op.
+func (e *Edge) EnableErrors(s ErrorSink) {
+	if s == nil {
+		e.errSink.Store(nil)
+		return
+	}
+	e.errSink.Store(&errorSinkRef{s})
+}
+
+// emitEdgeError files one edge-observed 5xx for rt. The path is sanitised
+// (query and token segments off) before it becomes the record's name.
+func (e *Edge) emitEdgeError(rt registry.Route, r *http.Request, status int) {
+	ref := e.errSink.Load()
+	if ref == nil {
+		return
+	}
+	path := apperr.SanitizePath(r.URL.Path)
+	ref.Add(release.RouteAccount(rt), rt.App, apperr.Record{
+		Host:    rt.Host,
+		Source:  apperr.SourceEdge,
+		Kind:    apperr.KindHTTP,
+		Name:    fmt.Sprintf("%d %s %s", status, r.Method, path),
+		Path:    path,
+		Status:  status,
+		Release: rt.Version,
+	})
+}
 
 // armStoreDoor builds (or clears) the fleet store door from whatever is
 // configured now. Called from both EnableStatic and EnableTunnels because the
@@ -579,7 +651,68 @@ func (e *Edge) Reload() error {
 		if hib {
 			managed[t.Host] = true
 		}
+		// A hibernate-flagged instance route on a box with no activator has
+		// nothing on this box that would ever spawn its process: the row is
+		// real and the socket path is derived, but only an armed activator
+		// starts the child that binds it, so a request that reaches this
+		// route here falls into unixProxy's dial and comes back as the
+		// stdlib ReverseProxy's bare, bodiless 502 — a status that reads as
+		// "your backend is broken" about a backend nothing here will start.
+		//
+		// Diagnostic only, and deliberately careful about what it claims. It
+		// says what this box knows — an eligible route, no activator — and
+		// not that every request 502s, because it cannot see whether
+		// something else is answering: a process started outside the
+		// platform could be bound to that socket already. The one deployment
+		// shape it was written for is a box whose /etc/carlos/host.env was
+		// hand-assembled and never given CARLOS_HIBERNATE_BUCKET, which the
+		// region-host bring-up docs make easy to do.
+		//
+		// The advice names both roles rather than guessing which one is
+		// running, because the fix differs and only one of them has one:
+		// `carlos edge` standalone passes a nil activator regardless of the
+		// environment (RunWithActivator), so an unconditional "set this
+		// variable" would send that operator after something that cannot
+		// help them. Saying both costs one clause and is true either way.
+		//
+		// Throttled: a standing condition, true on every reload for as long
+		// as the row and the missing activator both exist. Keyed per host —
+		// a value the box itself controls, per logThrottled's rule. Not a
+		// refusal to serve: dropping the route would only trade a 502 for a
+		// 404, and the row may yet be served once an activator arms.
+		if e.act == nil && t.Kind == "instance" && t.Hibernate && !viaTunnel {
+			e.logThrottled("no-activator "+t.Host, fmt.Sprintf(
+				"route %s is a hibernating instance but this box has no activator, so nothing here will create %s or start its process. If this box runs `carlos agent`, set CARLOS_HIBERNATE_BUCKET in /etc/carlos/host.env and restart carlos-edge; `carlos edge` on its own never runs instances.",
+				t.Host, t.Socket))
+		}
 		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib}
+	}
+	// Path routes, folded BEFORE aliases so an alias of a prefix-routed
+	// hostname inherits its map along with everything else it copies — an
+	// alias is meant to be indistinguishable from its primary, and a
+	// hostname that routed by prefix under one name but not the other would
+	// be a trap.
+	//
+	// Targets are recorded as hostnames, not resolved here: every route is
+	// already in m by this point, but resolving now would freeze a copy of
+	// the target's entry, and the target's own row may still be rewritten by
+	// the alias fold below.
+	paths, err := e.reg.ListPaths()
+	if err != nil {
+		return err
+	}
+	for _, p := range paths {
+		up, ok := m[p.Host]
+		if !ok {
+			// The hostname has no route on this box. The reconcile pass
+			// should not have produced this row; nothing to attach it to.
+			continue
+		}
+		if up.paths == nil {
+			up.paths = make(map[string]string)
+		}
+		up.paths[p.Prefix] = p.Target
+		m[p.Host] = up
 	}
 	// Attached hostnames (#151): each alias resolves to the primary's OWN
 	// entry — same proxy value, same route (so activator keying, version
@@ -849,13 +982,15 @@ func (e *Edge) deploymentHost(host string) bool {
 	return e.Allowed(host) || e.homes.Load().KnownHost(host)
 }
 
-// lookupUpstream resolves host to its upstream entry — the request-routing
-// lookup ServeHTTP uses (NOT Allowed's autocert HostPolicy — see the comment
-// there). An exact match (a real route, or a plain #151 alias landed in the
-// same map) always wins; on a miss, a one-label wildcard key folds in:
-// "*.<parent>" is the shape Task 3's reconcile pass derives from a claim's
-// catch-all row, and it lands in the SAME map as every other alias
-// (up.alias = true, primary's route + proxy verbatim) so this fallback
+// lookupIn resolves host to its upstream entry within a given map — the
+// HOST half of the request-routing lookup (NOT Allowed's autocert HostPolicy
+// — see the comment there). ServeHTTP does not call it directly: it calls
+// lookupUpstreamPath, which wraps this and then resolves a leading path
+// segment for the hostnames that carry a prefix map. An exact match (a real route, or a plain #151
+// alias landed in the same map) always wins; on a miss, a one-label wildcard
+// key folds in: "*.<parent>" is the shape Task 3's reconcile pass derives
+// from a claim's catch-all row, and it lands in the SAME map as every other
+// alias (up.alias = true, primary's route + proxy verbatim) so this fallback
 // resolves to the primary's own entry — the identical map value the
 // #151/#152 agreed rule requires, not a value that merely behaves the same.
 // A wildcard matches exactly one label, mirroring the TLS cert: host[i:]
@@ -863,8 +998,7 @@ func (e *Edge) deploymentHost(host string) bool {
 // (a.b.woodstar.app) composes "*.b.woodstar.app" and misses, and the apex
 // itself (woodstar.app) composes "*.app" — never its own "*.woodstar.app" —
 // so it can never match its own wildcard.
-func (e *Edge) lookupUpstream(host string) (upstream, bool) {
-	m := e.current()
+func lookupIn(m map[string]upstream, host string) (upstream, bool) {
 	if up, ok := m[host]; ok {
 		return up, true
 	}
@@ -874,6 +1008,204 @@ func (e *Edge) lookupUpstream(host string) (upstream, bool) {
 		}
 	}
 	return upstream{}, false
+}
+
+// lookupUpstream resolves a hostname alone. Kept as the primitive because not
+// every caller is answering "where does this REQUEST go" — the :80->:443
+// routability check in httpFallbackHandler asks only whether this box serves
+// the hostname at all, and giving that question a path would make a
+// hostname's routability depend on which URL happened to ask.
+func (e *Edge) lookupUpstream(host string) (upstream, bool) {
+	return lookupIn(e.current(), host)
+}
+
+// lookupUpstreamPath resolves a request: the hostname exactly as
+// lookupUpstream does, then — only for a hostname carrying a prefix map — the
+// first path segment.
+//
+// Both lookups read ONE snapshot of the map. Calling lookupUpstream and then
+// current() again would let a reload land between them and resolve a prefix
+// against a different table than the host came from.
+//
+// Every miss falls through to the hostname's own route rather than failing:
+// an unlisted prefix, a dangling target, a request for "/". A prefix map is a
+// migration in progress, and the un-migrated answer is always the safe one.
+//
+// ATTRIBUTION: a path hit returns the TARGET's upstream entry wholesale, so
+// everything downstream that reads up.route reads the target's row, not the
+// requested hostname's. Four consequences, named here because this is where a
+// reader will look for them:
+//
+//  1. Usage metering bills the TARGET's route, account and app (the
+//     UsageMeter wrap in ServeHTTP keys on up.route.Host). Correct: the
+//     target's backend did the work and burned the bytes. Pinned by
+//     TestPathRoutedRequestMetersAgainstTheTarget — a later "fix" that
+//     attributes to the requested hostname would double-count nothing and
+//     bill the wrong app.
+//  2. The X-Carlos-Version response header reports the TARGET's release.
+//     Correct: it names the code that produced the response.
+//  3. Purge tenancy is the TARGET's app and account (purgeModifier is built
+//     from up.route), while the response CACHE keys on the REQUESTED host.
+//     Those two disagree, and closing that is what the path-routing branch
+//     in resolvePurgeHost exists for — see below.
+//  4. Activator keying and hibernation are the TARGET's (up.hibernating and
+//     up.route come from the same entry), so a request for a flipped prefix
+//     wakes the target instance, not the requested hostname's. Correct: the
+//     target is the process that has to be awake to answer.
+//
+// How (3) is closed, and what an app must do. The cache keys on the requested
+// host (CacheKey{Host: host} in ServeHTTP) while purgeModifier is built from
+// the target's route, so a path-routed app emitting a bare Carlos-Purge still
+// purges under go.tito.io while its entry is stored under ti.to, and drops
+// nothing. The fix is the documented escape hatch: name the hostname the
+// request arrived on, Carlos-Purge-Host: ti.to. resolvePurgeHost used to
+// refuse that — it required the override to name a host in the SAME app, and
+// path routing exists precisely to cross an app boundary — and now allows it
+// when a prefix on the named host selects this route. Account is still
+// required. Aliases never hit any of this: an alias key maps to the primary's
+// own route, so the app comparison passes trivially.
+//
+// So an app can emit Carlos-Purge-Host set to the Host header it received,
+// unconditionally, from shared code. The inbound Host is preserved end to end,
+// so on an ordinary request that equals rt.Host and takes resolvePurgeHost's
+// own-host branch; on a path-routed one it names the front hostname and takes
+// the path-routing branch. Nothing in the app has to know which it is.
+func (e *Edge) lookupUpstreamPath(host, urlPath string) (upstream, bool) {
+	m := e.current()
+	up, ok := lookupIn(m, host)
+	if !ok || up.paths == nil {
+		return up, ok
+	}
+	// BOTH FORMS, cleaned first. The prefix map is consulted for the
+	// path.Clean'd first segment and then, if that missed and the two differ,
+	// for the raw one. When both name a prefix, the cleaned one wins.
+	//
+	// Neither form alone is safe, and they fail in OPPOSITE directions. The
+	// invariant being protected is one-way: during a reversible dual-run
+	// migration, the app an account was flipped AWAY from must never answer
+	// for that account. Serving a not-yet-flipped account from the NEW app is
+	// the benign direction — at worst a 404 while the migration runs.
+	//
+	//   - RAW alone misses "//paulca/foo". Rails and most other backends
+	//     collapse that to "/paulca/foo" and serve it, so the request falls
+	//     through to the legacy app, which then answers for a flipped
+	//     account. One character, silent.
+	//   - CLEANED alone misses "/paulca/../bob", which resolves to "bob". A
+	//     backend that does NOT collapse ".." — or that routes on the first
+	//     segment with a glob like "/:account/*rest" — then serves paulca's
+	//     page from the legacy app. The same bypass, reached the other way.
+	//
+	// Taking a hit from either form closes both: "//paulca/foo" hits on the
+	// cleaned form, "/paulca/../bob" hits on the raw one, and a flipped
+	// account reaches its new app whatever the backend does with the odd
+	// shape. The cost is that "/paulca/../bob" reaches the NEW app carrying
+	// "/paulca/../bob", which a normalising target resolves to "/bob" and
+	// 404s — an account it was not given. Benign direction, and deliberate.
+	//
+	// Residue, measured rather than assumed. None of it crosses the
+	// invariant above, and it is written down so nobody has to re-derive it:
+	//
+	//   - "/%2e%2e/bob": r.URL.Path is already percent-DECODED, so this
+	//     cleans to "/bob" and matches "bob". The upstream receives the raw
+	//     "/%2e%2e/bob" and will most likely 404 it. Harmless.
+	//   - "/paulca%2ffoo": decodes to "/paulca/foo", so both forms match
+	//     "paulca" and the request reaches paulca's new app — while a strict
+	//     backend treats the upstream path as the SINGLE segment
+	//     "paulca/foo". A mis-flip toward the NEW app: the safe direction.
+	//   - A prefix literally named "." or ".." cannot exist: validPathPrefix
+	//     (internal/domains/claims.go) refuses both, so the raw form of
+	//     "/../bob" ("..") can never match anything.
+	//
+	// Do not collapse this back to a single form. Whichever one you keep,
+	// you reopen the bypass the other one closes.
+	//
+	// The scope of the guarantee, stated so it is not over-read: the two
+	// forms model percent-decoding and dot-segment removal, and the
+	// invariant holds across every combination of a backend doing or not
+	// doing those two. It is NOT a claim that no normalisation exists. A
+	// backend that folds case ("/PAULCA/foo"), strips servlet-style path
+	// parameters ("/paulca;jsessionid=x/foo"), accepts backslash
+	// separators, strips trailing dots, or double-decodes could resolve a
+	// path neither form matches into a flipped account's subtree. Rails
+	// does none of these — Rack keeps ";" in PATH_INFO and routing is
+	// case-sensitive — so Tito is not exposed, but a future consumer with
+	// different normalisation would need this reasoning redone rather than
+	// inherited.
+	//
+	// No guard is needed for the empty segment ("/", "//", ""): validPathPrefix
+	// refuses an empty prefix, so no row can be keyed on one and both lookups
+	// below simply miss, falling through to the host's own route.
+	seg := firstSegmentClean(urlPath)
+	raw := firstSegment(urlPath)
+	target, ok := up.paths[seg]
+	if !ok && raw != seg {
+		target, ok = up.paths[raw]
+	}
+	if !ok {
+		return up, true
+	}
+	// m[target], not lookupIn(m, target): the TARGET is resolved exactly,
+	// while the host half above also accepts a one-label wildcard key. The
+	// asymmetry is deliberate and it is documented rather than removed —
+	// route_paths targets are hostnames the reconcile pass verified against a
+	// real local route (aliases.go), and a real route is always an exact key,
+	// so a target reachable ONLY through "*.parent" cannot be produced by any
+	// supported writer. If one ever were, it would miss here and fall through
+	// to the host's own route, which is this function's safe direction
+	// anyway.
+	tu, ok := m[target]
+	if !ok {
+		return up, true
+	}
+	// ONE HOP, deliberately: if tu itself carries a prefix map, it is NOT
+	// re-resolved against this request's path. A prefix selects a route, and
+	// the selected route's own map belongs to ITS hostname's traffic, not to
+	// this one's. Do not add recursion here — chaining buys nothing the
+	// publisher cannot express by pointing the prefix at the final target
+	// directly, and it would introduce a cycle to detect.
+	return tu, true
+}
+
+// firstSegment returns the first path segment of an absolute URL path,
+// without slashes, splitting the path EXACTLY as it arrived:
+// "/paulca/awesomeconf" -> "paulca". "" for "/", for the empty string, and
+// for anything not starting with "/".
+//
+// Returning the segment rather than testing a string prefix is what makes
+// matching segment-bounded: "/paulcarson" yields "paulcarson", which is not
+// equal to "paulca", so a longer account name can never be dragged across a
+// migration by a shorter one.
+//
+// This is the RAW half of the matcher. See lookupUpstreamPath's match block
+// for why both halves exist and why neither is safe alone.
+func firstSegment(p string) string {
+	if p == "" || p[0] != '/' {
+		return ""
+	}
+	p = p[1:]
+	if i := strings.IndexByte(p, '/'); i >= 0 {
+		p = p[:i]
+	}
+	return p
+}
+
+// firstSegmentClean is firstSegment over the path.Clean'd path, so leading
+// empty segments and dot segments resolve before the split:
+//
+//	"//paulca/foo"   -> "paulca"   (leading empty segments collapse)
+//	"/./paulca"      -> "paulca"   (dot segment collapses)
+//	"/paulca/../bob" -> "bob"      (".." resolves)
+//	"/paulca/.."     -> ""         (resolves to "/", the host's own root)
+//	"/paulca/"       -> "paulca"   (a trailing slash is not a second segment)
+//
+// This is the CLEANED half of the matcher; the raw half is firstSegment.
+func firstSegmentClean(p string) string {
+	if p == "" || p[0] != '/' {
+		return ""
+	}
+	// Clean of a rooted path is rooted, and is "/" when everything resolves
+	// away — so the slice below is always safe and yields "" for the root.
+	return firstSegment(path.Clean(p))
 }
 
 func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -927,7 +1259,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// nothing else.
 	r, hopped := e.acceptHop(r, host)
 
-	up, ok := e.lookupUpstream(host)
+	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
 	if !ok {
 		if hopped {
 			// A PROVEN hop from a sibling edge, for a host that has moved (or
@@ -951,15 +1283,77 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Meter every route this box serves except the platform's own status
-	// host (not billable) — wrapping w here, once, before the upgrade/cache
-	// branching below, is what makes all three dispatch shapes (hibernating,
-	// cacheable, plain) plus the upgrade path count through this single
-	// site: the defer fires after whichever branch actually served the
-	// request. Deliberately placed after the tunnel-hostname and store-door
-	// returns above (edge.go:531-544) — that hostname isn't a registry
-	// route, so up.route isn't defined yet there, and neither one is
-	// billable traffic.
+	// A login POST re-resolves its upstream by the path in `next`, not by
+	// its own (spec §4.2). On a hostname that routes by path prefix,
+	// lookupUpstreamPath keys on the first segment; "/.carlos/gate" has no
+	// segment that can ever be a prefix, so a login POST falls through to
+	// the FRONT host's route — the password would be judged by the wrong
+	// row (or proxied to an app that never asked for it, which the
+	// ungated-route branch below then refuses), and the cookie would be
+	// signed for the wrong host. `next` is the path the visitor was refused
+	// on, so resolving by it lands on the route that put up the page. On a
+	// host with no prefix map it resolves to the same route either way.
+	//
+	// Placed AFTER the lookup above and its !ok branch, which stay
+	// byte-for-byte what they were, because this reads the request BODY: a
+	// host this box does not serve may be backhauled to the box that homes
+	// it (e.backhaul, above), and that reverse-proxies this very request —
+	// draining its body here would send the home box a ContentLength it
+	// cannot fill, and the hop would 502. Nothing is read until the host is
+	// known to be ours. Placed before the meter so every step below,
+	// billing included, sees one settled up.
+	//
+	// A body that will not parse — over gate.MaxFormBody, or malformed — is
+	// answered 413 here and never reaches Admit, so it spends no limiter
+	// token and no bcrypt comparison. Refusing junk must not cost a real
+	// visitor their attempts.
+	loginPost := r.Method == http.MethodPost && r.URL.Path == gate.LoginPath
+	if loginPost {
+		r.Body = http.MaxBytesReader(w, r.Body, gate.MaxFormBody)
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+			return
+		}
+		// Resolve on the PATH of `next`, never on the raw string. The 401
+		// page's next is SafeNext(r.URL.RequestURI()), so it carries the
+		// query the visitor was refused on and it is percent-ENCODED —
+		// while the prefix map is keyed on decoded segments, the way
+		// r.URL.Path arrives for an ordinary request. Splitting the raw
+		// string makes firstSegment("/paulca?tab=1") "paulca?tab=1", which
+		// matches nothing and drops the login onto the FRONT route: the
+		// wrong hash judges the password and the cookie is signed for the
+		// wrong host. Parsing first drops the query and the fragment and
+		// decodes the segments, so both shapes land where the refusal did.
+		//
+		// A miss cannot happen — SafeNext yields a path on this host, and
+		// the worst case "/" resolves to the host's own route, the one
+		// already in up — but keeping the first up is the honest answer if
+		// the table changed underneath.
+		next := gate.SafeNext(r.PostForm.Get("next"))
+		lookupPath := "/"
+		if u, err := url.ParseRequestURI(next); err == nil && u.Path != "" {
+			lookupPath = u.Path
+		}
+		if target, hit := e.lookupUpstreamPath(host, lookupPath); hit {
+			up = target
+		}
+	}
+
+	// Observe every route this box serves except the platform's own status
+	// host (not billable, and not a member's app) — wrapping w here, once,
+	// before the upgrade/cache branching below, is what makes all three
+	// dispatch shapes (hibernating, cacheable, plain) plus the upgrade path
+	// pass through this single site: the defer fires after whichever branch
+	// actually served the request. Deliberately placed after the
+	// tunnel-hostname and store-door returns above (edge.go:531-544) — that
+	// hostname isn't a registry route, so up.route isn't defined yet there,
+	// and neither one is billable traffic.
+	//
+	// The observing writer is installed UNCONDITIONALLY now (spec
+	// 2026-09-07 §3.3) — the usage meter is one of its two consumers, the
+	// errors sink the other — because a box that meters nothing still has
+	// errors to file. Meter and sink are each nil-safe, so a pure-proxy
+	// `carlos edge` pays one wrapper and no more.
 	//
 	// hopped is the ATTRIBUTION half of the backhaul egress ruling
 	// (2026-08-24): a request that arrived over a verified hop is metered
@@ -971,10 +1365,50 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// about the wrapper stack moves for this — recorder above the
 	// compressor, this counter below it — because the annotation changes
 	// WHAT is written at drain, never WHERE the bytes are counted.
-	if m := e.usageMeter.Load(); m != nil && up.route.Kind != "status" {
-		var bytes int64
-		w = &countingWriter{ResponseWriter: w, n: &bytes}
-		defer func() { m.Record(up.route, 1, bytes, hopped) }()
+	var bytes int64
+	ob := &countingWriter{ResponseWriter: w, n: &bytes}
+	w = ob
+	var answered *bool
+	if up.hibernating {
+		// The activator marks the wake-path 503s it writes itself
+		// (MarkAnswered, answered.go); those are already the member's
+		// platform log error and are not filed again as edge errors
+		// (spec §3.2, "exactly once").
+		r, answered = WithAnswerFlag(r)
+	}
+	if up.route.Kind != "status" {
+		defer func() {
+			if m := e.usageMeter.Load(); m != nil {
+				m.Record(up.route, 1, bytes, hopped)
+			}
+			if ob.status >= 500 && (answered == nil || !*answered) {
+				e.emitEdgeError(up.route, r, ob.status)
+			}
+			e.observeAnalytics(up.route, r, ob, bytes)
+		}()
+	}
+
+	// The password gate (internal/gate; spec 2026-09-07-password-gate-design
+	// §4.1). Placed HERE and the neighbours are load-bearing: after the
+	// meter, so the login page's bytes bill to the route that caused them;
+	// before the upgrade branch, so a WebSocket handshake is gated; before
+	// the cache check, so a cache hit is only ever served to a request that
+	// already passed (the LRU keys on host and path, not on cookies); and
+	// before the activator, so a stranger — a crawler, a scanner, a guessed
+	// hostname — never wakes a sleeping instance. Admit strips the cookie
+	// on the way through, so the app never sees it.
+	//
+	// A login POST that lands on an UNGATED route is a 404 and is never
+	// proxied (spec §4.2): the form is only ever rendered by a gated route,
+	// so this is a stray or a probe, and forwarding a field named
+	// "password" to an app that never asked for it is the one outcome to
+	// rule out. Every other method leaves the path ordinary.
+	if loginPost && up.route.Gate == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if up.route.Gate != "" && !e.gate.Admit(w, r, up.route.Host, up.route.Gate) {
+		return
 	}
 
 	// A Connection: Upgrade request (a WebSocket handshake, typically GET)

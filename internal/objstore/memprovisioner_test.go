@@ -13,7 +13,7 @@ func TestMemProvisionerIdempotence(t *testing.T) {
 		if region, err := p.EnsureBucket(ctx, "b1"); err != nil || region != "eu-west-1" {
 			t.Fatalf("EnsureBucket #%d: %q %v", i, region, err)
 		}
-		if arn, err := p.EnsureUser(ctx, "u1", "/carlos-store/", "arn:aws:s3:::b1"); err != nil || arn == "" {
+		if arn, err := p.EnsureUser(ctx, "u1", "/carlos-store/", "arn:aws:s3:::b1", nil); err != nil || arn == "" {
 			t.Fatalf("EnsureUser #%d: %v", i, err)
 		}
 	}

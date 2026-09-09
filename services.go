@@ -30,7 +30,7 @@ import (
 
 const servicesUsage = `usage: carlos services <create|ls|rotate|revoke> [flags]
 
-  create --role <publish|instance|operate|admin> [--app <app>] [--account <sqid|name>] <name>
+  create --role <publish|instance|operate|service|admin> [--app <app>] [--account <sqid|name>] <name>
                   mint a credential a SERVER holds, bound to this account —
                   not to you. Unlike your own CLI token, its reach is fixed
                   at mint: adding you to another account later does not widen
@@ -154,14 +154,14 @@ func validServiceHandle(handle string) error {
 
 func runServicesCreate(args []string) {
 	fs := flag.NewFlagSet("services create", flag.ExitOnError)
-	role := fs.String("role", "", "role: publish, instance, operate or admin (required)")
+	role := fs.String("role", "", "role: publish, instance, operate, service or admin (required)")
 	app := appFlag(fs, "bind the credential to one app (default: account-wide)")
 	acctRaw := fs.String("account", "", "account (sqid or name) to mint the credential in (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := fs.String("console", "", "console to create it through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	const usageMsg = "usage: carlos services create --role <publish|instance|operate|admin> [--app <app>] " +
+	const usageMsg = "usage: carlos services create --role <publish|instance|operate|service|admin> [--app <app>] " +
 		"[--account <sqid|name>] [--account-id <sqid>] [--console <origin>] <name>"
 	if fs.NArg() != 1 || strings.TrimSpace(*role) == "" {
 		log.Fatal(usageMsg)

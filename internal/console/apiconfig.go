@@ -289,6 +289,7 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 	// signed, so a console with no signing key writes them just as well.
 	var req struct {
 		Environment string `json:"environment"`
+		Message     string `json:"message"`
 		Set         map[string]struct {
 			Kind     string `json:"kind"`
 			Value    string `json:"value"`
@@ -303,6 +304,10 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 		ExecDelivery *string `json:"exec_delivery"`
 	}
 	if !readJSONLimit(w, r, &req, configPutMaxBytes) {
+		return
+	}
+	message, ok := checkedActivityMessage(w, req.Message)
+	if !ok {
 		return
 	}
 	if len(req.Set) == 0 && len(req.Unset) == 0 && req.ExecDelivery == nil {
@@ -442,8 +447,10 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 		// review, MINOR 9): a row claiming three removals when nothing was
 		// there would mislead exactly the person reading rows to find out
 		// what happened.
-		s.audit(acct, app, addr, "config",
-			fmt.Sprintf("config: %d set, %d unset (%s) (cli)", len(sets), removed, bundle))
+		s.auditActivity(acct, app, addr, Activity{
+			Action: "config", TargetType: "environment", Target: bundle, Message: message,
+			Detail: fmt.Sprintf("config: %d set, %d unset (%s) (cli)", len(sets), removed, bundle),
+		})
 		// Box-consumed (carlos-deploy §3): the fast loop's config-sync leg
 		// renders this bundle onto every route that references it. Announced
 		// per successful write rather than once at the end, for the same
@@ -469,7 +476,91 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 		s.audit(acct, app, addr, "exec-delivery", "exec-delivery "+*req.ExecDelivery+" ("+bundle+") (cli)")
 		s.bumpSerial(ctx)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"result": "ok", "removed": removed})
+	out := map[string]any{"result": "ok", "removed": removed}
+	// Whether this write landed on a process that will never read it
+	// (discussion #16). Computed AFTER both writes, because it describes
+	// what they left behind, and only when something actually changed: an
+	// unset of keys that were not there removed nothing and moved no file,
+	// so there is nothing for anyone to restart over.
+	if len(sets) > 0 || removed > 0 || req.ExecDelivery != nil {
+		out["restart"] = s.configRestartNotice(ctx, acct.Sqid, app, envName, writtenKeys(sets, req.Unset))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// apiConfigRestart is the config door's answer to "did that reach
+// anything?" — the wire half of appconfig.AwaitingRestart.
+//
+// Known is the field that carries the whole point. A console with no
+// registry, or one whose registry will not open, has not looked and must
+// not answer with an empty list: "nothing needs restarting" and "I could
+// not tell" rendering identically is the failure discussion #16 reported,
+// and answering it with a second instance of itself would be worse than
+// saying nothing. The CLI renders the two differently, and a client that
+// predates the field sees no `restart` key at all — see apimode.go, where
+// the field is a pointer for exactly that third state.
+type apiConfigRestart struct {
+	Known bool `json:"known"`
+	// Hosts got a file that nothing will bounce. Unit, when set, is the
+	// systemd unit that owns the process — the difference between an
+	// operator who can be pointed at a command and one who has to reach
+	// for their own supervisor.
+	Hosts []apiConfigRestartHost `json:"hosts,omitempty"`
+	// Unresolved got neither a yes nor a no: their bundle would not read,
+	// or the bundle they are bound to is missing.
+	Unresolved []string `json:"unresolved,omitempty"`
+}
+
+type apiConfigRestartHost struct {
+	Host string `json:"host"`
+	Unit string `json:"unit,omitempty"`
+}
+
+// configRestartNotice resolves the notice for one config write, or reports
+// that it could not.
+//
+// SCOPE: the console reads its OWN box's registry, so in a multi-box fleet
+// the other boxes' routes are not represented here — the same blind spot
+// handleAPIRoutes documents at the top of apiroutes.go, and internal/
+// fleetapi (#145) is the eventual fix. The CLI says what it looked at
+// rather than letting a short list read as a complete one.
+func (s *Server) configRestartNotice(ctx context.Context, acct, app, envName string, keys []string) apiConfigRestart {
+	if s.cfg.Registry == "" {
+		// Opening "" would hand sqlite a throwaway temp DB and answer
+		// "no routes" having created a file to say it — handleAPIRoutes'
+		// twin guard, and the same reasoning.
+		return apiConfigRestart{}
+	}
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		log.Printf("console: api config: registry %s: %v", s.cfg.Registry, err)
+		return apiConfigRestart{}
+	}
+	routes, err := reg.List()
+	if err != nil {
+		log.Printf("console: api config: registry list: %v", err)
+		return apiConfigRestart{}
+	}
+	p := appconfig.AwaitingRestart(ctx, s.cfg.Releases, routes, acct, app, envName, keys)
+	out := apiConfigRestart{Known: true, Unresolved: p.Unresolved}
+	for _, h := range p.Hosts {
+		out.Hosts = append(out.Hosts, apiConfigRestartHost{Host: h.Host, Unit: h.Unit})
+	}
+	return out
+}
+
+// writtenKeys is the var names one config write touched, set and unset
+// together — what AwaitingRestart needs to tell whether a default-bundle
+// write can have changed anything a BOUND route resolves to. Sets and
+// unsets are one list because the shadowing question does not care which
+// it was: a key the route's own bundle states is a key this write did not
+// move for that route, whichever way it moved elsewhere.
+func writtenKeys(sets map[string]appconfig.Var, unset []string) []string {
+	out := make([]string, 0, len(sets)+len(unset))
+	for k := range sets {
+		out = append(out, k)
+	}
+	return append(out, unset...)
 }
 
 // handleAPIConfigSync answers `carlos env sync`: touch the app's generation

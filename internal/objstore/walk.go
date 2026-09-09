@@ -172,6 +172,32 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 			return nil, err
 		}
 	}
+	// 2. the principal and its policy. EnsureUser runs UNCONDITIONALLY, before
+	// the idempotence short-circuit below — the same fix internal/mail's walk
+	// made as "C2", for the same reason.
+	//
+	// EnsureUser is the ONLY place this user's policy is written
+	// (PutUserPolicy overwrites wholesale), and the deny in it is recomputed
+	// from the CURRENT record on every call. Behind the short-circuit, turning
+	// enforcement on for an already-provisioned store — which is every store
+	// it would ever be turned on for — changed the record and nothing else,
+	// forever. There is no other convergence path: Rotate never writes a
+	// policy either.
+	//
+	// It needs only the bucket ARN string, resolved above, not an existing
+	// bucket, so EnsureBucket stays behind the short-circuit. EnsureUser is
+	// cheap to re-run (idempotent CreateUser, one PutUserPolicy); it is the
+	// reap-and-mint below that spends IAM's two-key ceiling, and THAT is what
+	// the short-circuit still has to gate.
+	var deny *DenyTag
+	if rec.Scanning != nil {
+		deny = rec.Scanning.Enforce
+	}
+	user := UserName(acct, app)
+	arn, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, deny)
+	if err != nil {
+		return nil, fmt.Errorf("objstore: ensure user %s: %w", user, err)
+	}
 	// Idempotence short-circuit: "healthy" means the record says provisioned
 	// with THIS deployment's endpoint AND every delivered var is present, of
 	// the right kind, in config.json. Anything less and the walk runs, because
@@ -188,15 +214,10 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 			return rec, nil
 		}
 	}
-	// 2–3. backend resources
+	// 3. the bucket
 	region, err := p.EnsureBucket(ctx, bucket)
 	if err != nil {
 		return nil, fmt.Errorf("objstore: ensure bucket %s: %w", bucket, err)
-	}
-	user := UserName(acct, app)
-	arn, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket)
-	if err != nil {
-		return nil, fmt.Errorf("objstore: ensure user %s: %w", user, err)
 	}
 	// 4. key. Reap first: reaching here means delivery is missing, so any
 	// existing CURRENT key is either undelivered (its secret died with a
@@ -436,7 +457,7 @@ func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app
 // it as trivially deletable would erase the only record naming that estate,
 // which is precisely the failure §9's ordering rule exists to prevent. Only a
 // record with NO grant at all — declared, never acted on — dies trivially.
-func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app string) error {
+func Teardown(ctx context.Context, s release.Store, p Provisioner, sc Scanner, acct, app string) error {
 	rec, _, err := Get(ctx, s, acct, app)
 	if err != nil {
 		return err
@@ -478,6 +499,24 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app str
 		bucket, user = rec.Provisioned.Bucket, rec.Provisioned.IAMUser
 	default:
 		bucket = rec.Grant.Bucket
+	}
+	// The scanner goes BEFORE the bucket, while the record that names it still
+	// exists. A Malware Protection plan (and its managed EventBridge rule)
+	// outlives the bucket it protects, counting against a non-adjustable
+	// 25-buckets-per-region quota, and once the record is gone nothing names
+	// it any more — the read-first, delete-last failure this walk's ordering
+	// exists to prevent.
+	//
+	// A nil scanner over an enabled record REFUSES, for the same reason a nil
+	// provisioner does above: a teardown that cannot reach the engine must not
+	// go on to delete the only record of what it should have disabled.
+	if rec.Scanning != nil && rec.Scanning.Enabled != nil && bucket != "" {
+		if sc == nil {
+			return fmt.Errorf("objstore: %s/%s has scanning enabled and this deployment has no scanner configured (CARLOS_STORE_SCANNER)", acct, app)
+		}
+		if err := sc.EnsureDisabled(ctx, bucket); err != nil {
+			return fmt.Errorf("objstore: disable scanning on %s: %w", bucket, err)
+		}
 	}
 	// A grant block with no bucket cannot come from the walk (Grant resolves
 	// and validates a name before writing the block), so there is nothing
@@ -539,6 +578,15 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app str
 		if _, err := appconfig.Apply(ctx, s, acct, app, nil, unsets); err != nil {
 			return fmt.Errorf("objstore: remove store config for %s/%s: %w", acct, app, err)
 		}
+	}
+	// The scan sidecar, before the record. It is the only other object under
+	// this app's prefix that this package writes, and an orphan left behind
+	// makes the app NAME unusable: the claim gate refuses a name whose prefix
+	// still holds any key, and the box-side auto-purge never reaches it
+	// because the tombstone goes last. Delete is idempotent on an absent key,
+	// so a store that was never swept costs one no-op.
+	if err := s.Delete(ctx, ScanKey(acct, app)); err != nil {
+		return fmt.Errorf("objstore: delete scan sidecar for %s/%s: %w", acct, app, err)
 	}
 	// Last (§9). Everything it named is gone.
 	return deleteRecordIfUnchanged(ctx, s, acct, app, startKeyID, startBucket)

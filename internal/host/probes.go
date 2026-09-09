@@ -83,6 +83,20 @@ func restartPathActive() *bool {
 	return parseIsActive(string(out))
 }
 
+// systemUpdatePathUnit is the unit whose liveness IS "an agent's fetched
+// platform candidate reaches a root apply" (spec §4): the path unit watching
+// /data/system-update-requested. Installed and armed by bootstrap alongside
+// the other path units (see enabledUnits).
+const systemUpdatePathUnit = "carlos-system-update.path"
+
+// systemUpdatePathActive asks the same question restartPathActive asks, about
+// the self-update relay: an unarmed path here means an agent that fetched and
+// verified a new build touches its marker and nothing ever picks it up.
+func systemUpdatePathActive() *bool {
+	out, _ := exec.Command("systemctl", "is-active", systemUpdatePathUnit).Output()
+	return parseIsActive(string(out))
+}
+
 // parseIsActive maps systemd's is-active vocabulary onto the tri-state the
 // status page publishes. "unknown" — systemd's answer when it has no such unit
 // loaded — is a genuine false: a box with no adoption timer adopts nothing.

@@ -38,14 +38,25 @@ const (
 	// Operate is runtime work with no release authority: restart, config,
 	// logs.
 	Operate Role = "operate"
-	// Admin is the union of the three above plus ledgers, store and place.
+	// Service is an app calling a platform SERVICE at runtime — work the
+	// platform performs for the app, on the app's own data, that costs the
+	// deployment resources. Scanning an object is the first; PDF rendering is
+	// the next.
+	//
+	// It is deliberately NOT Instance. That role is defined by observation of
+	// its call sites rather than by its name, and a token minted to read logs
+	// must not silently gain the ability to spend the deployment's CPU.
+	// TestInstanceRoleMatchesTodaysAppTokenReach pins Instance to exactly the
+	// doors it reaches today, and this role exists so that pin can hold.
+	Service Role = "service"
+	// Admin is the union of the four above plus ledgers, store and place.
 	// It is NOT "everything harmless": store grant mints a path-scoped IAM
 	// user, which is a real handover.
 	Admin Role = "admin"
 )
 
 // catalogue is the whole vocabulary, in the order All returns it.
-var catalogue = []Role{Publish, Instance, Operate, Admin}
+var catalogue = []Role{Publish, Instance, Operate, Service, Admin}
 
 // All returns the catalogue. The slice is copied so a caller cannot edit the
 // vocabulary by writing through it.

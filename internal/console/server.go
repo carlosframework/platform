@@ -22,6 +22,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,10 +39,12 @@ import (
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/publicrelease"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/svcrole"
+	"github.com/carlosframework/platform/internal/telemetry"
 	"github.com/carlosframework/platform/internal/usage"
 	"github.com/carlosframework/platform/internal/version"
 )
@@ -117,10 +120,23 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// healthSlug: the Running tab's health-filter links and the hidden
 	// carried-filter field both need a health word's URL form (listquery.go).
 	"healthSlug": healthSlug,
+	"healthTone": healthTone,
+	"instanceRowPage": func(p page, row InstanceRow) any {
+		return struct {
+			Page page
+			Row  InstanceRow
+		}{p, row}
+	},
 	// logLines: the Logs tab's window folded into the terminal pane's lines
 	// (logsview.go). The padding is computed across the whole window, so it
 	// has to be one call over all the records, not one per row.
 	"logLines": logLines,
+	// sortedKV: the Analytics tab's three top-key tables (analyticsview.go).
+	// A Go template ranges a map in key order, which would sort a top-pages
+	// table alphabetically — the one order that hides which page is the
+	// popular one. This puts the biggest first and leaves the overflow
+	// bucket last, wherever its count happens to land.
+	"sortedKV": sortedKV,
 	// bytesOrDash renders a byte count in the smallest unit that keeps it
 	// readable; nil (no reading, from a unit that reported CPU but not
 	// memory/IO that tick) is "—", never a fabricated 0 B.
@@ -446,6 +462,9 @@ type Config struct {
 	// (view.go) — the same cached handle every reader here already uses.
 	Registry string
 	Releases release.Store // the deployment bucket
+	// SystemFeed is where `carlos system update` fetches a public release
+	// from. Zero value = the vendor feed; tests point it at a stub.
+	SystemFeed publicrelease.Feed
 	// Bucket is that same deployment bucket's NAME — CARLOS_DEPLOYMENT_BUCKET,
 	// the one bucket relationship this console can state as fact.
 	// /fleet/architecture draws the box -> bucket edge from it (archgraph.go's
@@ -519,6 +538,44 @@ type Config struct {
 	// create buckets and mint keys refuse. The console holds the identity
 	// that MINTS app credentials and never an app's own.
 	StoreProvisioner objstore.Provisioner
+	// StoreScanner is the virus-scanning engine, built at boot from
+	// CARLOS_STORE_SCANNER. nil is the ordinary shape — scanning is opt-in and
+	// off by default — and it means the sweep never runs and the operator
+	// doors that enable an engine refuse. It does NOT stop a member RECORDING
+	// a request, for the same reason a nil StoreProvisioner does not stop a
+	// declaration: a member cannot see whether their deployment has one.
+	//
+	// Teardown needs it too. A store with scanning enabled must have its
+	// engine released before its bucket goes, so a nil scanner over an enabled
+	// record is a refusal rather than a skip.
+	StoreScanner objstore.Scanner
+	// ScanSeedFromDeprecatedEnv says the retired CARLOS_STORE_SCANNER supplied
+	// this deployment's clamd address. The first scan-pass tick then seeds
+	// system/antivirus.json enabled, once, carrying forward an intent the
+	// operator already expressed.
+	//
+	// Read at the first tick rather than at boot because cmd/console builds
+	// the Scanner before it opens the release store, so there is nowhere to
+	// write when the decision is made.
+	ScanSeedFromDeprecatedEnv bool
+	// ScanBudget bounds how much scanning ONE app gets per tick
+	// (CARLOS_STORE_SCAN_BUDGET, default 60s). The arithmetic matters and is
+	// stated in the spec: an hourly tick at 60s is 24 minutes of scanning per
+	// app per day, so at a few hundred objects a minute over INSTREAM a
+	// million-object bucket takes months. The default is honest for small and
+	// medium stores; a deployment with large ones raises it or shortens the
+	// tick.
+	ScanBudget time.Duration
+	// ScanInterval is the floor before a COMPLETED sweep is started again
+	// (CARLOS_STORE_SCAN_INTERVAL, default 24h). A sweep still in flight
+	// ignores it — that is how a bucket bigger than one budget finishes.
+	ScanInterval time.Duration
+	// ScanMaxSigAge is how old an engine's signature database may be before
+	// `store scan status` warns (CARLOS_CLAMD_MAX_SIG_AGE, default 168h). A
+	// clean verdict from three-month-old signatures is not the same claim as
+	// a fresh one, and an audit answer that cannot tell them apart is worth
+	// less than it looks.
+	ScanMaxSigAge time.Duration
 	// StoreDeployment is the deployment-wide half of every store: which
 	// backend, which region and endpoint buckets are made in, and the prefix
 	// minted bucket names carry. Threaded into every walk so this config is
@@ -584,6 +641,38 @@ type Config struct {
 	// unaffected either way: it calls mail.SetPaused directly, never
 	// through this door.
 	MailOperators []string
+	// RelayRegions are the AWS regions this deployment runs a STUN/TURN
+	// relay in (CARLOS_RELAY_REGIONS, comma-separated), IN THE ORDER an
+	// enabled app's CARLOS_RELAY lists them — the order every browser will
+	// try them in, so it is the operator's list verbatim, not a set. Empty
+	// is a legal deployment and the one this platform has had until now:
+	// `carlos relay enable` refuses with a sentence naming the variable,
+	// and no relay background loop starts at all.
+	//
+	// These are AWS region names (eu-west-1), not placement codes (ie,
+	// fleet/x): they are the vocabulary of the relay hostnames
+	// (relay.<region>.<platform domain>) and of the per-region master
+	// secrets, and an app may sit in several placements at once (relay
+	// spec §5, step 3).
+	RelayRegions []string
+	// RelayOperators are the addresses allowed to drive `carlos relay
+	// rotate` (CARLOS_RELAY_OPERATORS) — the operator verb that moves a
+	// region's issuer pointer to a freshly staged master and re-issues
+	// every enabled app's key. Its own list for the same reason
+	// StoreOperators is: rotating a region's master is an authority over
+	// the DEPLOYMENT's key material, not over any one tenant's app, and a
+	// deployment may want to grant it to different people. Empty is
+	// fail-closed — nobody may rotate.
+	RelayOperators []string
+	// PlatformDomain is the domain relay hostnames are built under
+	// (CARLOS_PLATFORM_DOMAIN; flagship: "oncarlos.com"), so an enabled
+	// app is handed stun:relay.<region>.<PlatformDomain>:3478 and its two
+	// TURN siblings. Optional: unset falls back to AppsDomain, with a
+	// leading "apps." label stripped when the apps domain is a subdomain
+	// of the platform's own — see relayDomain(). Set it explicitly
+	// wherever the two differ by anything but that label; the relay's DNS
+	// names are operator-managed and this console cannot discover them.
+	PlatformDomain string
 }
 
 // Server is the console's http.Handler.
@@ -642,6 +731,12 @@ type Server struct {
 	// (sizeProvisionedStore, economicspass.go); tests inject a fake so a
 	// sweep can be proven to degrade ("unswept") without live AWS.
 	storeSizer func(ctx context.Context, p *objstore.Provisioned) (int64, error)
+
+	// storeListerFor is the scan pass's test seam for listing a provisioned
+	// bucket, the same shape and for the same reason as storeSizer above: the
+	// sweep is driven against a MemProvisioner's buckets with no S3 and no
+	// credentials.
+	storeListerFor func(ctx context.Context, p *objstore.Provisioned) (objstore.ObjectLister, error)
 	// ceCosts is billPass's test/fake seam for Cost Explorer (cepull.go,
 	// economicspass.go): nil means "use the real, lazily-built CE client"
 	// (s.realCECosts); tests inject a fake so a pull can be proven to
@@ -732,6 +827,34 @@ type Server struct {
 	// TTL can be proven without a bucket, the same way storeSizer and
 	// ceCosts stand in for AWS above.
 	foldEdgeIPs func(ctx context.Context) []string
+	// The `carlos system` promote's in-memory registries (apisystem.go):
+	// systemJobs is the running/finished update jobs an operator polls,
+	// systemRunning is "<component>/<channel>" -> the id of the job holding
+	// that channel's one in-flight slot, and systemUploads is the single
+	// upload slot a `--file` promote parks its bytes in between the PUT that
+	// carries them and the job that consumes them. All three are
+	// process-lifetime and deliberately NOT durable: a console restart loses
+	// a job's step list, and re-running the promote is the recovery, because
+	// every step of it is idempotent.
+	systemMu      sync.Mutex
+	systemJobs    map[string]*systemJob
+	systemRunning map[string]string
+	systemUploads map[string]systemUpload
+
+	// The relay writer's three fields (relayops.go). relayHolder is this
+	// PROCESS's identity in control/relay-writer.json, drawn once at
+	// construction; relayHeld is whether the lease is currently ours, read
+	// before every relay bucket write by requireRelayLease; relayAppLocks
+	// serialises operations on one app ("<sqid>/<app>" -> *sync.Mutex)
+	// inside the holder, which is the second half of spec §5's one-writer
+	// rule — the lease keeps two CONSOLES apart, this keeps two handlers
+	// of the same console apart.
+	relayHolder   string
+	relayHeld     atomic.Bool
+	relayAppLocks sync.Map
+	// relayNow is the relay paths' clock seam: nil means time.Now. Tests
+	// drive lease expiry with it; nothing in production sets it.
+	relayNow func() time.Time
 }
 
 // edgeFoldTTL is how long one fold of the deployment's edges files stands
@@ -923,6 +1046,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		steeringHost:   normalizeSteeringHost(cfg.SteeringHost),
 		lookupCNAME:    net.DefaultResolver.LookupCNAME,
 		storeWalks:     newStoreWalkLocks(),
+		// This process's identity in the relay writer lease. Random rather
+		// than derived from the host: two consoles on one box during a
+		// deploy overlap are two writers, and they must be able to tell
+		// each other apart (relayops.go).
+		relayHolder: relayHolderID(),
 	}
 	if s.km != nil {
 		s.sendApp = s.km.SendApp
@@ -985,6 +1113,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/fleet/byo", s.handleFleetBYO)
 	s.mux.HandleFunc("GET /a/{sqid}/team", s.handleTeam)
 	s.mux.HandleFunc("GET /a/{sqid}/settings", s.handleAccountSettings)
+	s.mux.HandleFunc("POST /a/{sqid}/errors/level", s.handleAccountErrorLevel)
+	s.mux.HandleFunc("POST /a/{sqid}/analytics/setting", s.handleAccountAnalyticsSetting)
 	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
 	// "new" must be a reserved app name (claimApp): an app so named could
 	// never be viewed.
@@ -992,10 +1122,29 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/new", s.handleNewApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/deployments", s.handleAppReleases)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/account-review", s.handleAppAccountReview)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances/{host}", s.handleAppInstance)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/restart", s.handleAppRestart)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/instances/{host}/restart", s.handleInstanceRestart)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs/data", s.handleAppLogsData)
+	// The Errors tab and its two setting doors (errorsview.go): the tab is
+	// member-readable like every other app tab; the level is the owner's,
+	// at app and account level, and both POSTs go through the console gate
+	// (CSRF, then owner, then the byte-identical 404).
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/errors", s.handleAppErrors)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/errors/level", s.handleAppErrorLevel)
+	// The Analytics tab (analyticsview.go) and the switch beside it. The tab
+	// is member-readable like every other app tab; the switch rides the same
+	// gate the errors level does at both levels, and bumps the serial where
+	// the errors level does not: a box acts on whether the edge counts.
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/analytics", s.handleAppAnalytics)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/analytics/setting", s.handleAppAnalyticsSetting)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings/{section}", s.handleAppSettings)
 	// The pipeline settings page (pipelinepage.go, release pipelines v2 §5):
 	// GET renders the current (or default) channel list as an editable
 	// form; POST goes through the same guarded path the API PUT does.
@@ -1016,6 +1165,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// The app Settings writes (appsettings.go): owner-only, and delete/move
 	// behind passkey step-up besides.
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/place", s.handleAppPlace)
+	// The password-gate form (appsettings.go's handleAppGate): member-gated,
+	// unlike the owner-only writes above it.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/gate", s.handleAppGate)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
@@ -1165,11 +1317,23 @@ type page struct {
 	StorePending      *int
 	StoreQueueUnknown bool
 
-	Title   string
-	Address string // signed-in address, "" when signed out
-	CSRF    string // the session token, double-submitted on the signout POST
-	Error   string
-	Welcome bool // one-shot "account created" banner
+	InstanceDetail         *instanceDetail
+	InstanceGroups         []instanceGroup
+	InstanceChannels       []string
+	InstanceUnknownChannel bool
+	InstanceListURL        string
+	DeploymentTargets      []deploymentTarget
+
+	Title              string
+	Address            string // signed-in address, "" when signed out
+	CSRF               string // the session token, double-submitted on the signout POST
+	Error              string
+	Welcome            bool // one-shot "account created" banner
+	BrowserRestartCopy BrowserRestartCopy
+	StatusCopy         StatusCopy
+
+	AccountReview AccountReview
+	MismatchCopy  MismatchCopy
 
 	ActiveNav string // account nav section this page sits in: "apps" | "fleet" | "team" | "settings"
 
@@ -1199,6 +1363,7 @@ type page struct {
 	PromoteChannels []string
 	Instances       *InstanceReport // app page: the app's self-report, nil when unpolled
 	Events          []Event         // app page: recent console actions, newest first
+	ActivityCopy    activityCopy    // app activity: reviewed labels and validation copy
 	CanPromote      bool            // a signing key is configured on this host
 
 	// Pending is the app page's pending-changes card (release pipelines v2
@@ -1216,6 +1381,11 @@ type page struct {
 	// templates (Edge → Production, Full ladder) are worth offering.
 	PipelineRows      []PipelineFormRow
 	PipelineIsDefault bool
+	SettingsSection   string // app Settings sub-page selected by the URL
+	SettingsRenameTo  string // retained draft after a General form refusal
+	SettingsDomain    string // retained Domains attach draft
+	SettingsChannel   string // retained Domains attach draft
+	SettingsNav       []SettingsSectionLink
 
 	// App page: how a canary channel gets a URL, rendered as commands the
 	// reader can actually run from where they are reading. Computed
@@ -1263,16 +1433,19 @@ type page struct {
 	MetricAlerts []AlertRow
 
 	// /fleet/architecture (archgraph.go): the deployment's map. Arch is nil
-	// only on paths this handler never takes; ArchSVG is pre-rendered in Go
-	// rather than assembled in the template because the layout has to be
-	// deterministic and testable as a whole.
+	// on every other page, and the template's {{with .Arch}} is what keeps
+	// this page's blocks off them.
+	//
+	// There is no pre-rendered SVG here: an estate is drawn as one picture
+	// per region band and the number of bands is a property of the estate,
+	// so the template ranges over Arch.CARLOS.Bands / Arch.Rest.Bands and
+	// each band renders itself.
 	//
 	// ArchBoxesUnread is why the box list is empty: an empty Boxes with a
 	// failed fleet/host read behind it must say "could not be read", never
 	// "no box has reported". The distinction cannot be made from Boxes
 	// alone — both cases are len 0 — so the handler carries it here.
 	Arch            *ArchView
-	ArchSVG         template.HTML
 	ArchBoxesUnread bool
 
 	// /fleet/economics: the operator unit-economics dashboard (Task 13),
@@ -1305,7 +1478,8 @@ type page struct {
 	Flow FlowView
 
 	// App Instances: the one table — routes joined with their readings.
-	InstanceRows []InstanceRow
+	InstanceRows  []InstanceRow
+	CanRestartApp bool
 
 	// App Instances: the search/health-filter/cursor controls (Task 8) —
 	// InstancePage is the computed page (rows, counts, links, pager),
@@ -1317,11 +1491,60 @@ type page struct {
 	// App Logs (apilogs.go's sibling page): the merged timeline plus the
 	// filter state the form re-renders with. Empty LogRows with LogsErr ""
 	// is the normal nothing-logged-yet state, never an error.
-	LogRows      []applog.Record
-	LogStream    string
-	LogSince     string
-	LogTruncated bool
-	LogsErr      string
+	LogRows       []applog.Record
+	LogStream     string
+	LogSince      string
+	LogHost       string
+	LogLevel      string
+	LogGrep       string
+	LogLegacyGrep string
+	LogFollow     bool
+	LogHosts      []string
+	LogCopy       appLogsCopy
+	LogWidenURL   string
+	LogCursor     string
+	LogTruncated  bool
+	LogsErr       string
+
+	// App Errors (errorsview.go's page, apierrors.go's sibling): the
+	// assembled window plus the filter state the form re-renders with. Empty
+	// ErrWin with ErrsErr "" is the normal nothing-failed-yet state, never an
+	// error.
+	ErrWin    errorsWindow
+	ErrSince  string // "1h" | "24h" | "168h", or any duration a URL named
+	ErrSource string
+	ErrLevel  string // "" = the setting
+	ErrHost   string
+	ErrFP     string // expanded group
+	ErrsErr   string
+	// ErrLevelSetting is the resolved log level for the two SETTINGS pages
+	// (app and account), which is where the level is changed rather than
+	// read past. Zero everywhere else.
+	//
+	// ErrLevelUnread says the resolve FAILED, so the zero Resolved beside it
+	// must not be shown as if the defaults were the setting: a form
+	// pre-selecting "error" over a level that is really "warn" invites an
+	// owner to save a change they did not mean to make. The section then
+	// says it could not be read, and offers no form at all.
+	ErrLevelSetting telemetry.Resolved
+	ErrLevelUnread  bool
+
+	// AnalyticsSetting is the same resolved object, under the name the
+	// Analytics section of those two pages reads it by — telemetry.Resolve
+	// returns both halves at once, so the pages fill these from the ONE call
+	// they already make. AnalyticsUnread carries the same refusal to show
+	// defaults as if they were the setting.
+	AnalyticsSetting telemetry.Resolved
+	AnalyticsUnread  bool
+
+	// App Analytics (analyticsview.go's tab, apianalytics.go's sibling): the
+	// assembled window plus the range the form re-renders with. A zero
+	// AnalyticsWin with AnalyticsErr "" is the normal nothing-counted-yet
+	// state, never an error — and the window carries its own resolved
+	// setting, because the tab has to say whether counting is on.
+	AnalyticsWin   analyticsWindow
+	AnalyticsRange string // "today" | "7d" | "30d"
+	AnalyticsErr   string
 
 	// Action confirm interstitial (confirm.go): what is about to happen,
 	// carried fields and all. Nil everywhere except the confirm page.
@@ -1395,11 +1618,21 @@ type page struct {
 	ServiceSecret *ServiceSecretView
 }
 
+type SettingsSectionLink struct {
+	Key, Label, Href string
+	Current          bool
+}
+
+type appLogsCopy struct {
+	Instance, AllInstances, Search, AllLevels, Follow, Pause, Widen, FollowError, Refreshed string
+}
+
 // IsOwner is the template's one permission question.
 func (p page) IsOwner() bool { return p.Role == RoleOwner }
 
 // appRow is one line of the "your apps" table: the app, where it's running,
-// whether anything the REGISTRY tracks needs attention, and what's live.
+// whether anything the REGISTRY tracks needs attention, and what its owned
+// routes report serving.
 // The verdict here is registry-scope by design — process liveness only
 // exists in the per-app metrics sweep, which is too heavy to run across a
 // whole account's list. So the healthy word is "Deployed", never "All
@@ -1411,12 +1644,14 @@ type appRow struct {
 	URL          string // apex host, "" when no routes
 	Verdict      string // ok | attention | notdeployed | unknown
 	VerdictLabel string // Deployed | Needs attention | Not deployed yet | Can't tell right now
-	Stable       string // live version, "" when none
-	StableAge    string // humanAge of its promotion, "" when unknown
-	CanaryN      int    // count of canary/* channels
+	Deployment   DeploymentStatus
+	CanaryN      int // count of canary/* channels
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
+	p.StatusCopy = approvedStatusCopy
+	p.BrowserRestartCopy = approvedBrowserRestartCopy
+	p.MismatchCopy = approvedMismatchCopy
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := templates.ExecuteTemplate(w, name, p); err != nil {
@@ -2323,6 +2558,21 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 	if role == RoleOwner {
 		s.servicePane(&p, acct)
 	}
+	// The account's own Errors log level. Resolved with an EMPTY app name on
+	// purpose: AppKey(sqid, "") names a key no app ever writes, so the app
+	// layer contributes nothing and what comes back is the account setting
+	// or the default — which is exactly what this page sets. A failed read
+	// is said rather than defaulted (see ErrLevelUnread), and never fails
+	// the page.
+	if res, err := telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, ""); err != nil {
+		log.Printf("console: account telemetry %s: %v", acct.Sqid, err)
+		p.ErrLevelUnread = true
+	} else {
+		p.ErrLevelSetting = res
+	}
+	// The analytics switch is the OTHER half of that same resolved object —
+	// one settings file, one read — under the name its own section uses.
+	p.AnalyticsSetting, p.AnalyticsUnread = p.ErrLevelSetting, p.ErrLevelUnread
 	s.render(w, http.StatusOK, "account_settings", p)
 }
 
@@ -2403,8 +2653,32 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	p.ActiveTab = tab
 	p.ActiveNav = "apps"
 	p.Detail = &views[0]
+	if review, all, err := s.appAccountReview(addr, acct, app); err != nil {
+		log.Printf("console: account review %s/%s: %v", acct.Sqid, app, err)
+	} else {
+		p.AccountReview = review
+		p.AccountReview.NoInstances = review.Owned == 0 && hasPublishedChannel(p.Detail.Channels)
+		for _, group := range review.Groups {
+			for _, host := range group.Hosts {
+				p.Detail.Mismatched = append(p.Detail.Mismatched, MismatchedRoute{Host: host, Account: group.Account.Sqid})
+			}
+		}
+		p.Detail.AllMismatched = all
+		if all {
+			p.Detail.RouteAccount = review.Groups[0].Account.Sqid
+		}
+	}
 	s.applyPipelineView(r.Context(), p.Detail, acct)
 	return p, acct, true
+}
+
+func hasPublishedChannel(channels []ChannelView) bool {
+	for _, channel := range channels {
+		if channel.Err == "" && channel.Version != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // applyPipelineView is the one place a single app's view becomes
@@ -2542,7 +2816,17 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels)
+	if strings.HasSuffix(r.URL.Path, "/deployments") {
+		p.DeploymentTargets = assembleDeploymentTargets(p.Detail, acct.Sqid)
+		if pcs, err := s.store.PendingChangesFor(acct.ID, p.AppName, time.Now()); err != nil {
+			log.Printf("console: pending changes %s/%s: %v", acct.Sqid, p.AppName, err)
+		} else if len(pcs) > 0 {
+			p.Pending = s.pendingChangeViews(pcs, s.pendingPipeline(r.Context(), acct, p.AppName))
+		}
+		s.render(w, http.StatusOK, "app_deployments", p)
+		return
+	}
+	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels, p.Detail.Routes, acct.Sqid)
 	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels, p.Detail.Pipeline)
 	versions, err := Versions(s.cfg.Releases, acct.Sqid, p.AppName)
 	if err != nil {
@@ -2615,14 +2899,24 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
+	p.Instances = s.instances.Report(r.Context(), ownedInstanceRoutes(p.Detail.Routes, acct.Sqid))
 	p.AppMetrics = s.appResourceMetrics(r.Context(), p.Detail, acct)
 	q := parseInstanceQuery(r.URL.Query())
 	rows := assembleInstanceRows(p.Detail, acct, p.AppMetrics)
+	for _, row := range rows {
+		if row.Restartable {
+			p.CanRestartApp = true
+			break
+		}
+	}
 	pg := pageInstanceRows(rows, q, instancePageSize)
 	p.InstanceRows = pg.Rows
 	p.InstancePage = pg
 	p.InstanceQuery = q
+	p.InstanceChannels = instanceChannels(rows)
+	p.InstanceUnknownChannel = q.Channel != "" && !hasInstanceChannel(p.InstanceChannels, q.Channel)
+	p.InstanceGroups = groupInstanceRows(pg.Rows, p.Detail.Channels, pg.Matching)
+	p.InstanceListURL = p.Nav + "/apps/" + p.AppName + "/instances" + instanceQuerySuffix(q)
 	// Placement (Task 6): where this app runs, and where else it could. Soft
 	// like everything else on this tab — a failed read costs the section's
 	// certainty (AppPlacementKnown) and a flash, never the page.
@@ -2647,6 +2941,13 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 // CLI (`carlos logs`) is the door for more, and the page says so.
 const appLogsPageCap = 200
 
+// appErrorsPageCap bounds the Errors tab the same way, on both of its
+// shapes: the number of GROUPS in the table, and the number of OCCURRENCE
+// cards in an expanded group. readErrors collects up to logsCollectCap
+// records per family, so without this a busy app's tab is a page nobody can
+// read and a render nobody asked for. `carlos errors` is the door for more.
+const appErrorsPageCap = 200
+
 // handleAppLogs renders the app's merged log timeline — the same window the
 // CLI reads (apilogs.go), tailed to the newest appLogsPageCap records, with
 // stream and window filters as plain GET params so a view is a URL.
@@ -2656,19 +2957,64 @@ func (s *Server) handleAppLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	p.LogStream = q.Get("stream")
-	if p.LogStream != "" && !applog.ValidStream(p.LogStream) {
-		p.LogStream = ""
+	p.LogCopy = appLogsCopy{
+		Instance: "Instances", AllInstances: "All instances", Search: "Search logs",
+		AllLevels: "All levels", Follow: "Follow live", Pause: "Pause",
+		Widen:       "Show the last 24 hours",
+		FollowError: "Live updates failed. Follow live again to retry.", Refreshed: "Updated",
 	}
+	p.LogStream = q.Get("stream")
 	p.LogSince = q.Get("since")
-	if _, err := time.ParseDuration(p.LogSince); err != nil {
+	if p.LogSince == "" {
 		p.LogSince = "1h"
 	}
-	f := applog.Filter{Stream: p.LogStream}
-	d, _ := time.ParseDuration(p.LogSince)
-	f.Since = time.Now().Add(-d)
-
+	p.LogHost = q.Get("host")
+	p.LogLevel = q.Get("level")
+	p.LogGrep = q.Get("text")
+	p.LogLegacyGrep = q.Get("grep")
+	p.LogFollow = q.Get("follow") == "1"
+	widen, _ := url.ParseQuery(q.Encode())
+	widen.Set("since", "24h")
+	widen.Del("cursor")
+	widen.Del("follow")
+	p.LogWidenURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/logs?" + widen.Encode()
+	now := time.Now()
+	f, _, bad := browserLogsFilterFromQuery(r, now)
+	// Cursor is a data-endpoint concern. A hand-written page URL carrying one
+	// must not turn the page's normal one-hour default into an all-history read.
+	if f.Since.IsZero() {
+		f.Since = now.Add(-logsDefaultWindow)
+	}
+	if bad != "" {
+		p.LogsErr = bad
+	}
+	seenHosts := map[string]bool{}
+	if p.LogHost != "" {
+		seenHosts[p.LogHost] = true
+		p.LogHosts = append(p.LogHosts, p.LogHost)
+	}
+	for _, rt := range p.Detail.Routes {
+		if rt.Account == acct.Sqid && !seenHosts[rt.Host] {
+			seenHosts[rt.Host] = true
+			p.LogHosts = append(p.LogHosts, rt.Host)
+		}
+	}
 	if s.cfg.Releases != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+		recs, _, err := provision.ListRecords(ctx, s.cfg.Releases, acct.Sqid, p.AppName, instanceListMax)
+		cancel()
+		if err == nil {
+			for _, rec := range recs {
+				if !seenHosts[rec.Host] {
+					seenHosts[rec.Host] = true
+					p.LogHosts = append(p.LogHosts, rec.Host)
+				}
+			}
+		}
+	}
+	sort.Strings(p.LogHosts)
+
+	if s.cfg.Releases != nil && bad == "" {
 		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 		defer cancel()
 		recs, trimmed, err := applog.ReadWindow(ctx, s.cfg.Releases, acct.Sqid, p.AppName, f, logsCollectCap)
@@ -2682,8 +3028,123 @@ func (s *Server) handleAppLogs(w http.ResponseWriter, r *http.Request) {
 			p.LogTruncated = true
 		}
 		p.LogRows = recs
+		if n := len(recs); n > 0 {
+			p.LogCursor = applog.EncodeCursor(recs[n-1])
+		}
 	}
 	s.render(w, http.StatusOK, "app_logs", p)
+}
+
+type appLogsDataLine struct {
+	Time   string `json:"time"`
+	Stream string `json:"stream"`
+	Host   string `json:"host,omitempty"`
+	Msg    string `json:"msg"`
+	Fields string `json:"fields,omitempty"`
+	Tone   string `json:"tone,omitempty"`
+}
+
+type appLogsDataResponse struct {
+	Lines     []appLogsDataLine `json:"lines"`
+	Truncated bool              `json:"truncated"`
+	Gap       bool              `json:"gap,omitempty"`
+	Cursor    string            `json:"cursor,omitempty"`
+}
+
+// handleAppLogsData is the browser's follow endpoint. It uses the session and
+// app-membership gate, then the API reader's filter/cursor semantics; browser
+// JavaScript never receives or manufactures a bearer credential.
+func (s *Server) handleAppLogsData(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	_, _, acct, _, app, ok := s.accountApp(w, r)
+	if !ok {
+		return
+	}
+	now := time.Now()
+	f, limit, bad := browserLogsFilterFromQuery(r, now)
+	if bad != "" {
+		jsonError(w, http.StatusBadRequest, bad)
+		return
+	}
+	if s.cfg.Releases == nil {
+		jsonError(w, http.StatusServiceUnavailable, "could not read the logs")
+		return
+	}
+	cursorText := r.URL.Query().Get("cursor")
+	cur, hasCursor := applog.DecodeCursor(cursorText)
+	if cursorText != "" && !hasCursor {
+		writeJSON(w, http.StatusOK, appLogsDataResponse{Lines: []appLogsDataLine{}, Gap: true})
+		return
+	}
+	if hasCursor {
+		if !f.Since.IsZero() && cur.TS.Before(f.Since) {
+			writeJSON(w, http.StatusOK, appLogsDataResponse{Lines: []appLogsDataLine{}, Gap: true})
+			return
+		}
+		cursorSince := cur.TS.Add(-time.Second)
+		if f.Since.IsZero() || cursorSince.After(f.Since) {
+			f.Since = cursorSince
+		}
+	}
+	limit = min(limit, appLogsPageCap)
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	recs, trimmed, err := applog.ReadWindow(ctx, s.cfg.Releases, acct.Sqid, app, f, logsCollectCap)
+	if err != nil {
+		log.Printf("console: app logs data %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the logs")
+		return
+	}
+	resp := appLogsDataResponse{Gap: trimmed && hasCursor}
+	if hasCursor {
+		var after []applog.Record
+		for _, rec := range recs {
+			if cur.Before(rec) {
+				after = append(after, rec)
+			}
+		}
+		if len(after) > limit {
+			after = after[:limit]
+			resp.Truncated = true
+		}
+		recs = after
+	} else if len(recs) > limit {
+		recs = recs[len(recs)-limit:]
+		resp.Truncated = true
+	}
+	for _, line := range logLines(recs) {
+		resp.Lines = append(resp.Lines, appLogsDataLine{
+			Time: line.Time, Stream: line.Stream, Host: line.Host,
+			Msg: line.Msg, Fields: line.Fields, Tone: line.Tone,
+		})
+	}
+	if n := len(recs); n > 0 {
+		resp.Cursor = applog.EncodeCursor(recs[n-1])
+	} else {
+		resp.Cursor = cursorText
+	}
+	if resp.Lines == nil {
+		resp.Lines = []appLogsDataLine{}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// browserLogsFilterFromQuery keeps the CLI's filter parser as the one source
+// of validation while making the console's search box literal. A stale
+// console URL carrying grep continues to use its original regular expression.
+func browserLogsFilterFromQuery(r *http.Request, now time.Time) (applog.Filter, int, string) {
+	text := r.URL.Query().Get("text")
+	if text == "" {
+		return logsFilterFromQuery(r, now)
+	}
+	r2 := r.Clone(r.Context())
+	u := *r.URL
+	q := u.Query()
+	q.Set("grep", regexp.QuoteMeta(text))
+	q.Del("text")
+	u.RawQuery = q.Encode()
+	r2.URL = &u
+	return logsFilterFromQuery(r2, now)
 }
 
 // handleAppActivity is the console's own audit trail for this app.
@@ -2692,9 +3153,31 @@ func (s *Server) handleAppActivity(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	p.ActivityCopy = activityText
 	if events, err := s.store.Events(acct.ID, p.AppName, activityCap); err != nil {
 		log.Printf("console: events %s: %v", p.AppName, err)
 	} else {
+		// Only link targets this account's assembled view proves still exist.
+		// Deleted instances and same-named routes owned by another account stay
+		// plain text; an activity link must never cross the membership boundary.
+		instances := make(map[string]bool)
+		for _, route := range p.Detail.Routes {
+			if route.Account == acct.Sqid && !route.Platform {
+				instances[route.Host] = true
+			}
+		}
+		for i := range events {
+			if events[i].TargetType == "release" && events[i].Target != "" {
+				events[i].TargetURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/releases#version-" + url.QueryEscape(events[i].Target)
+			}
+			if events[i].TargetType == "channel" && events[i].Target != "" {
+				events[i].TargetURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/deployments"
+			}
+			if events[i].TargetType == "instance" && instances[events[i].Target] {
+				events[i].TargetURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) +
+					"/instances/" + url.PathEscape(events[i].Target)
+			}
+		}
 		p.Events = events
 	}
 	s.render(w, http.StatusOK, "app_activity", p)
@@ -2708,8 +3191,74 @@ func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	p.Settings = s.assembleSettings(r.Context(), &p, acct)
+	section := r.PathValue("section")
+	if section == "" {
+		section = "general"
+	}
+	if !appSettingsSections[section] {
+		http.NotFound(w, r)
+		return
+	}
+	if section == "pipeline" {
+		s.handlePipelineSettingsPage(w, r, p, acct)
+		return
+	}
+	setAppSettingsSection(&p, section)
+	s.populateAppSettings(r, &p, acct)
 	s.render(w, http.StatusOK, "app_settings", p)
+}
+
+func setAppSettingsSection(p *page, section string) {
+	p.SettingsSection = section
+	for _, item := range []struct{ key, label string }{
+		{"general", "General"},
+		{"domains", "Domains"},
+		{"pipeline", "Release pipeline"},
+		{"storage", "Storage"},
+		{"email", "Email"},
+		{"features", "Feature flags"},
+		{"advanced", "Advanced"},
+		{"delete", "Delete"},
+	} {
+		href := p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/settings"
+		if item.key != "general" {
+			href += "/" + item.key
+		}
+		p.SettingsNav = append(p.SettingsNav, SettingsSectionLink{
+			Key: item.key, Label: item.label, Href: href, Current: item.key == section,
+		})
+	}
+}
+
+func (s *Server) populateAppSettings(r *http.Request, p *page, acct *Account) {
+	p.Settings = s.assembleSettings(r.Context(), p, acct)
+	// The Errors log level this app resolves to, and where it comes from —
+	// the one setting the tab itself cannot change. A failed read is said
+	// rather than defaulted (see ErrLevelUnread), and never fails a page
+	// that is mostly about something else.
+	if res, err := telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName); err != nil {
+		log.Printf("console: telemetry %s/%s: %v", acct.Sqid, p.AppName, err)
+		p.ErrLevelUnread = true
+	} else {
+		p.ErrLevelSetting = res
+	}
+	// The analytics switch is the OTHER half of that same resolved object —
+	// one settings file, one read — under the name its own section uses.
+	p.AnalyticsSetting, p.AnalyticsUnread = p.ErrLevelSetting, p.ErrLevelUnread
+}
+
+func (s *Server) renderAppSettingsForm(w http.ResponseWriter, r *http.Request, status int, section, msg string, drafts map[string]string) {
+	p, acct, ok := s.appPage(w, r, "settings")
+	if !ok {
+		return
+	}
+	setAppSettingsSection(&p, section)
+	p.FlashErr = msg
+	p.SettingsRenameTo = drafts["rename"]
+	p.SettingsDomain = drafts["domain"]
+	p.SettingsChannel = drafts["channel"]
+	s.populateAppSettings(r, &p, acct)
+	s.render(w, status, "app_settings", p)
 }
 
 // activityCap bounds the activity tab's own listing.
@@ -2720,6 +3269,14 @@ const activityCap = 50 // the activity tab has the room the overview strip never
 func (s *Server) audit(acct *Account, app, addr, action, detail string) {
 	if err := s.store.RecordEvent(acct.ID, app, addr, action, detail, time.Now()); err != nil {
 		log.Printf("console: audit %s %s: %v", action, app, err)
+	}
+}
+
+// auditActivity records server-derived structure separately from optional
+// caller context. Authorisation and mutation must already have succeeded.
+func (s *Server) auditActivity(acct *Account, app, addr string, activity Activity) {
+	if err := s.store.RecordActivity(acct.ID, app, addr, activity, time.Now()); err != nil {
+		log.Printf("console: audit %s %s: %v", activity.Action, app, err)
 	}
 }
 
@@ -3075,8 +3632,8 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
-		if r.FormValue("back") == "releases" {
-			dest += "/releases"
+		if tab := releaseBackTab(r); tab != "" {
+			dest += "/" + tab
 		}
 		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
@@ -3190,7 +3747,7 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("ok", channel+" already serves "+version+tagSuffix(res)+" — nothing to do.")
 		return
 	}
-	s.audit(acct, app, addr, "promote", "promoted "+version+" to "+channel)
+	s.auditActivity(acct, app, addr, Activity{Action: "promote", TargetType: "channel", Target: channel, Detail: "promoted " + version + " to " + channel})
 	msg := "Promoted " + version + " to " + channel + tagSuffix(res) + "."
 	// Whether this app bakes at all is the production flag's business (bake
 	// controls spec §2): a non-production app's boxes adopt a held channel
@@ -3313,8 +3870,8 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
-		if r.FormValue("back") == "releases" {
-			dest += "/releases"
+		if tab := releaseBackTab(r); tab != "" {
+			dest += "/" + tab
 		}
 		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
@@ -3416,7 +3973,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		back("err", "Rollback failed: "+err.Error())
 		return
 	}
-	s.audit(acct, app, addr, "rollback", "rolled back "+channel+" to "+target)
+	s.auditActivity(acct, app, addr, Activity{Action: "rollback", TargetType: "channel", Target: channel, Detail: "rolled back " + channel + " to " + target})
 	s.bumpSerial(ctx)
 	back("ok", "Rolled back "+channel+" to "+target+".")
 }
@@ -3652,8 +4209,8 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
-		if r.FormValue("back") == "releases" {
-			dest += "/releases"
+		if tab := releaseBackTab(r); tab != "" {
+			dest += "/" + tab
 		}
 		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
@@ -3698,7 +4255,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 		back("err", "Creating the canary failed: "+err.Error())
 		return
 	}
-	s.audit(acct, app, addr, "canary-create", "created canary "+name+" at "+version)
+	s.auditActivity(acct, app, addr, Activity{Action: "canary-create", TargetType: "channel", Target: "canary/" + name, Detail: "created canary " + name + " at " + version})
 	// A channel pointer like any other: a route already following canary/<name>
 	// (attach-then-create is a real order) adopts it on the announced pass.
 	s.bumpSerial(ctx)
@@ -3792,8 +4349,8 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		dest := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app)
-		if r.FormValue("back") == "releases" {
-			dest += "/releases"
+		if tab := releaseBackTab(r); tab != "" {
+			dest += "/" + tab
 		}
 		http.Redirect(w, r, dest, http.StatusSeeOther)
 	}
@@ -3836,7 +4393,7 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 		back("err", "Retiring the canary failed: "+err.Error())
 		return
 	}
-	s.audit(acct, app, addr, "canary-retire", "retired canary "+name)
+	s.auditActivity(acct, app, addr, Activity{Action: "canary-retire", TargetType: "channel", Target: "canary/" + name, Detail: "retired canary " + name})
 	back("ok", "Retired canary "+name+" — its channel pointer is gone; shipped releases are untouched.")
 }
 
@@ -3895,36 +4452,30 @@ func summarize(v AppView, acct string) appRow {
 			mine = append(mine, rt)
 		}
 	}
-	row := appRow{App: v.App, URL: apexHost(mine)}
+	deployment := observedDeployment(v.Routes, acct)
+	row := appRow{App: v.App, URL: apexHost(mine), Deployment: deployment}
 	attention := false
 	for _, rt := range mine {
-		if rt.Status == "failed" {
+		if !rt.Platform && rt.Status == "failed" {
 			attention = true
 		}
 	}
-	stableErr := false
 	for _, ch := range v.Channels {
-		if ch.Name == "stable" {
-			if ch.Err != "" {
-				stableErr = true
-				continue
-			}
-			row.Stable = ch.Version
-			if !ch.PromotedAt.IsZero() {
-				row.StableAge = humanAge(time.Since(ch.PromotedAt))
-			}
-		}
 		if ch.Err == "" && strings.HasPrefix(ch.Name, "canary/") {
 			row.CanaryN++
 		}
 	}
 	switch {
-	case stableErr:
-		row.Verdict, row.VerdictLabel = "unknown", "Can't tell right now"
+	case !deployment.HasRoutes():
+		row.Verdict, row.VerdictLabel = "notdeployed", "Not deployed yet"
 	case attention:
 		row.Verdict, row.VerdictLabel = "attention", "Needs attention"
-	case row.Stable == "":
-		row.Verdict, row.VerdictLabel = "notdeployed", "Not deployed yet"
+	case deployment.ReportableCount == 0:
+		row.Verdict, row.VerdictLabel = "ok", "Deployed"
+	case !deployment.HasReportedVersion():
+		row.Verdict, row.VerdictLabel = "unknown", "Can't tell right now"
+	case deployment.UnknownCount > 0:
+		row.Verdict, row.VerdictLabel = "unknown", "Can't tell right now"
 	default:
 		row.Verdict, row.VerdictLabel = "ok", "Deployed"
 	}

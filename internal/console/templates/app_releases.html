@@ -2,40 +2,29 @@
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
-{{if .Detail.AccountMismatch}}
-{{if .Detail.AllMismatched}}
-<p class="banner error">
-  <strong>This app is not deploying.</strong> Every one of its addresses reads
-  releases from another account, but this page writes them to
-  <code>{{.Account.Sqid}}</code> — so a promote here succeeds and reaches
-  nothing. Affected: {{range $i, $m := .Detail.Mismatched}}{{if $i}}, {{end}}<code>{{$m.Host}}</code> (reads <code>{{$m.Account}}</code>){{end}}.
-  Finish the move on this app's
-  <a href="{{.Nav}}/apps/{{.AppName}}/settings">Settings</a> page.
-  <span class="small">If it is the routes that are in the wrong account, move
-  those back instead — whichever of the two is right, they have to agree.</span>
-</p>
-{{else}}
-<p class="banner">
-  {{len .Detail.Mismatched}} address{{if gt (len .Detail.Mismatched) 1}}es{{end}} on this app
-  read{{if eq (len .Detail.Mismatched) 1}}s{{end}} releases from another account and won't
-  follow promotes made here: {{range $i, $m := .Detail.Mismatched}}{{if $i}}, {{end}}<code>{{$m.Host}}</code> (reads <code>{{$m.Account}}</code>){{end}}.
-  The rest deploy normally. Fix on
-  <a href="{{.Nav}}/apps/{{.AppName}}/settings">Settings</a>.
-</p>
-{{end}}
-{{end}}
+<nav class="tabs" aria-label="{{.DeploymentsCopy.Title}}">
+  <a href="{{.Nav}}/apps/{{.AppName}}/deployments">{{.DeploymentsCopy.Title}}</a>
+  <a href="{{.Nav}}/apps/{{.AppName}}/releases" aria-current="page">{{.DeploymentsCopy.History}}</a>
+</nav>
+<h2>{{.DeploymentsCopy.History}}</h2>
+{{template "accountreviewbanner" .}}
 
 {{with .ReleaseSummary}}
 <section class="pagehead" aria-label="Release status">
-  {{if .HasLive}}
-  <p>Live: <code>{{.LiveVersion}}</code> <span class="small">— promoted {{ago .LivePromotedAt}}{{if .LiveActor}} by {{.LiveActor}}{{end}}</span></p>
-  {{else if .LiveErr}}
-  <p>We can't tell what's live right now — it usually recovers on its own; check again shortly.</p>
+  <h2>{{$.StatusCopy.ObservedLabel}}</h2>
+  {{if not .Deployment.HasRoutes}}
+  <p>{{$.StatusCopy.NoInstances}}</p>
+  {{else if not .Deployment.HasReportable}}
+  <p>—</p>
+  {{else if not .Deployment.HasReportedVersion}}
+  <p>{{$.StatusCopy.NoVersion}}</p>
   {{else}}
-  <p>Nothing is live yet.</p>
+  <p>{{.Deployment.ReportingText}}</p>
+  <ul>{{range .Deployment.Versions}}<li><code>{{.Version}}</code></li>{{end}}</ul>
+  {{if .Deployment.UnknownCount}}<p>{{$.StatusCopy.Partial}}</p>{{end}}
   {{end}}
   {{if .NextVersion}}
-  <p>Next up: <code>{{.NextVersion}}</code> on beta — {{if .NextBakedUntil.IsZero}}ready to go live now{{else}}goes live {{until .NextBakedUntil}}{{end}}.</p>
+  <p>{{.CandidateText}}</p>
   {{if and $.CanPromote $.IsOwner}}
   <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/promote">
     <input type="hidden" name="csrf" value="{{$.CSRF}}">
@@ -62,7 +51,7 @@
 <table>
   <tr><th>Version</th><th>Label</th><th>Kind</th><th>Built</th>{{if and .CanPromote (not .Detail.OneChannelPipeline)}}<th>Promote</th>{{end}}</tr>
   {{range .Versions}}
-  <tr>
+  <tr id="version-{{.Version}}">
     <td><code>{{.Version}}</code>{{if .Tag}} <span class="chip chip-env">{{.Tag}}</span>{{end}}</td>
     {{if .Err}}
     <td colspan="3" class="error">{{.Err}}</td>

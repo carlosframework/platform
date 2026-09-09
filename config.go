@@ -53,13 +53,37 @@ type cliConfig struct {
 	// UpdateCheck: "off" disables the once-a-day newer-release hint
 	// (update.go). Any other value — including absent — leaves it on.
 	UpdateCheck string `json:"update_check"`
+	// MessagePrompt: "off" suppresses the optional mutation-description
+	// question. Any other value, including absent, leaves it enabled.
+	MessagePrompt string `json:"message_prompt"`
+}
+
+func configMessagePrompt() (string, error) {
+	cfg, _, err := walkConfig(func(c cliConfig) bool { return c.MessagePrompt != "" })
+	return cfg.MessagePrompt, err
 }
 
 // walkConfig finds the nearest .carlos/config (cwd upward, then global)
 // that pick() accepts, returning it with its path. The zero config and ""
 // mean "no file said anything". Every per-key default walk (account, app,
 // update_check) is this walk with a different pick.
+//
+// CARLOS_CONFIG, when set, skips this discovery entirely: the named file is
+// the only one consulted, whether or not pick() accepts it. This is the
+// override configDefault documents in the same terms as CARLOS_CREDENTIALS
+// (auth.go credentialsPath) — for tests, and for anyone keeping their
+// config somewhere other than $HOME's discovery path.
 func walkConfig(pick func(cliConfig) bool) (cliConfig, string, error) {
+	if p := os.Getenv("CARLOS_CONFIG"); p != "" {
+		cfg, err := loadConfig(p)
+		if err != nil {
+			return cliConfig{}, "", err
+		}
+		if !pick(cfg) {
+			return cliConfig{}, "", nil
+		}
+		return cfg, p, nil
+	}
 	if dir, werr := os.Getwd(); werr == nil {
 		for {
 			path := filepath.Join(dir, ".carlos", "config")
@@ -164,7 +188,22 @@ func loadConfigFile(path string) (string, error) {
 // rule — the global default arriving one step early, same answer. The
 // explicit global check after the walk is for working directories outside
 // $HOME entirely.
+//
+// CARLOS_CONFIG, when set, names the one file consulted and skips discovery
+// entirely — see walkConfig's identical override, which every other
+// per-key default (account, app, update_check) already goes through. An
+// unset CARLOS_CONFIG leaves this walk exactly as it was.
 func configDefault() (console, source string, err error) {
+	if p := os.Getenv("CARLOS_CONFIG"); p != "" {
+		c, err := loadConfigFile(p)
+		if err != nil {
+			return "", "", err
+		}
+		if c == "" {
+			return "", "", nil
+		}
+		return c, p, nil
+	}
 	if dir, werr := os.Getwd(); werr == nil {
 		for {
 			path := filepath.Join(dir, ".carlos", "config")

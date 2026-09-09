@@ -154,6 +154,32 @@ func (s *store) Get(ctx context.Context, key string) ([]byte, string, error) {
 	}
 }
 
+// Open streams one object. Unlike Get it does not buffer the body, which
+// is what a 25 MiB platform binary on a Pi needs; the 404 mapping is the
+// same as Get's so callers can errors.Is(err, os.ErrNotExist).
+func (s *store) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	req, err := s.newRequest(ctx, http.MethodGet, s.objectURL(key), nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, "", errorf("open %s: %w", key, err)
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return resp.Body, resp.Header.Get("ETag"), nil
+	case http.StatusNotFound:
+		resp.Body.Close()
+		return nil, "", fmt.Errorf("fleetapi: %s: %w", key, os.ErrNotExist)
+	default:
+		resp.Body.Close()
+		return nil, "", errorf("open %s: unexpected status %d", key, resp.StatusCode)
+	}
+}
+
+var _ release.Opener = (*store)(nil)
+
 // Put mirrors the door's CAS mapping exactly (storedoor.go's
 // putPrecondition / F4): ifMatch == "" sends If-None-Match: * (create-only,
 // the contract's only form of an unconditional-looking write), a non-empty

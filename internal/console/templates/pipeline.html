@@ -3,6 +3,11 @@
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
 
+<div class="settings-layout">
+<nav class="settings-nav" aria-label="Settings sections">
+  {{range .SettingsNav}}<a href="{{.Href}}"{{if .Current}} aria-current="page"{{end}}>{{.Label}}</a>{{end}}
+</nav>
+<div class="settings-content">
 <h2>Release pipeline</h2>
 <p class="small">The ordered list of channels a release moves through — the first is where
 <code>carlos deploy</code> lands. Each channel can ask for a passkey and a number of members
@@ -57,4 +62,6 @@ from scratch with the row below. Nothing is written until you press Save.</p>
 bypasses the order but never the rules. An edit that touches a channel the SAVED pipeline
 already guards with change approvals becomes a proposal here too, at the quorum that channel
 already demands.</p>
+</div>
+</div>
 {{template "bottom" .}}{{end}}
