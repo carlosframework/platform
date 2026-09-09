@@ -22,6 +22,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1112,11 +1113,13 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/new", s.handleNewApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/account-review", s.handleAppAccountReview)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances/{host}", s.handleAppInstance)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/restart", s.handleAppRestart)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/instances/{host}/restart", s.handleInstanceRestart)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs/data", s.handleAppLogsData)
 	// The Errors tab and its two setting doors (errorsview.go): the tab is
 	// member-readable like every other app tab; the level is the owner's,
 	// at app and account level, and both POSTs go through the console gate
@@ -1131,6 +1134,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/analytics/setting", s.handleAppAnalyticsSetting)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings/{section}", s.handleAppSettings)
 	// The pipeline settings page (pipelinepage.go, release pipelines v2 §5):
 	// GET renders the current (or default) channel list as an editable
 	// form; POST goes through the same guarded path the API PUT does.
@@ -1311,6 +1315,9 @@ type page struct {
 	Welcome            bool // one-shot "account created" banner
 	BrowserRestartCopy BrowserRestartCopy
 
+	AccountReview AccountReview
+	MismatchCopy  MismatchCopy
+
 	ActiveNav string // account nav section this page sits in: "apps" | "fleet" | "team" | "settings"
 
 	ActiveTab string // app pages: "overview" | "releases" | "instances" | "activity" | "settings"
@@ -1339,6 +1346,7 @@ type page struct {
 	PromoteChannels []string
 	Instances       *InstanceReport // app page: the app's self-report, nil when unpolled
 	Events          []Event         // app page: recent console actions, newest first
+	ActivityCopy    activityCopy    // app activity: reviewed labels and validation copy
 	CanPromote      bool            // a signing key is configured on this host
 
 	// Pending is the app page's pending-changes card (release pipelines v2
@@ -1356,6 +1364,11 @@ type page struct {
 	// templates (Edge → Production, Full ladder) are worth offering.
 	PipelineRows      []PipelineFormRow
 	PipelineIsDefault bool
+	SettingsSection   string // app Settings sub-page selected by the URL
+	SettingsRenameTo  string // retained draft after a General form refusal
+	SettingsDomain    string // retained Domains attach draft
+	SettingsChannel   string // retained Domains attach draft
+	SettingsNav       []SettingsSectionLink
 
 	// App page: how a canary channel gets a URL, rendered as commands the
 	// reader can actually run from where they are reading. Computed
@@ -1461,11 +1474,20 @@ type page struct {
 	// App Logs (apilogs.go's sibling page): the merged timeline plus the
 	// filter state the form re-renders with. Empty LogRows with LogsErr ""
 	// is the normal nothing-logged-yet state, never an error.
-	LogRows      []applog.Record
-	LogStream    string
-	LogSince     string
-	LogTruncated bool
-	LogsErr      string
+	LogRows       []applog.Record
+	LogStream     string
+	LogSince      string
+	LogHost       string
+	LogLevel      string
+	LogGrep       string
+	LogLegacyGrep string
+	LogFollow     bool
+	LogHosts      []string
+	LogCopy       appLogsCopy
+	LogWidenURL   string
+	LogCursor     string
+	LogTruncated  bool
+	LogsErr       string
 
 	// App Errors (errorsview.go's page, apierrors.go's sibling): the
 	// assembled window plus the filter state the form re-renders with. Empty
@@ -1579,6 +1601,15 @@ type page struct {
 	ServiceSecret *ServiceSecretView
 }
 
+type SettingsSectionLink struct {
+	Key, Label, Href string
+	Current          bool
+}
+
+type appLogsCopy struct {
+	Instance, AllInstances, Search, AllLevels, Follow, Pause, Widen, FollowError, Refreshed string
+}
+
 // IsOwner is the template's one permission question.
 func (p page) IsOwner() bool { return p.Role == RoleOwner }
 
@@ -1602,6 +1633,7 @@ type appRow struct {
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
 	p.BrowserRestartCopy = approvedBrowserRestartCopy
+	p.MismatchCopy = approvedMismatchCopy
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := templates.ExecuteTemplate(w, name, p); err != nil {
@@ -2589,8 +2621,32 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	p.ActiveTab = tab
 	p.ActiveNav = "apps"
 	p.Detail = &views[0]
+	if review, all, err := s.appAccountReview(addr, acct, app); err != nil {
+		log.Printf("console: account review %s/%s: %v", acct.Sqid, app, err)
+	} else {
+		p.AccountReview = review
+		p.AccountReview.NoInstances = review.Owned == 0 && hasPublishedChannel(p.Detail.Channels)
+		for _, group := range review.Groups {
+			for _, host := range group.Hosts {
+				p.Detail.Mismatched = append(p.Detail.Mismatched, MismatchedRoute{Host: host, Account: group.Account.Sqid})
+			}
+		}
+		p.Detail.AllMismatched = all
+		if all {
+			p.Detail.RouteAccount = review.Groups[0].Account.Sqid
+		}
+	}
 	s.applyPipelineView(r.Context(), p.Detail, acct)
 	return p, acct, true
+}
+
+func hasPublishedChannel(channels []ChannelView) bool {
+	for _, channel := range channels {
+		if channel.Err == "" && channel.Version != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // applyPipelineView is the one place a single app's view becomes
@@ -2864,19 +2920,64 @@ func (s *Server) handleAppLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	p.LogStream = q.Get("stream")
-	if p.LogStream != "" && !applog.ValidStream(p.LogStream) {
-		p.LogStream = ""
+	p.LogCopy = appLogsCopy{
+		Instance: "Instances", AllInstances: "All instances", Search: "Search logs",
+		AllLevels: "All levels", Follow: "Follow live", Pause: "Pause",
+		Widen:       "Show the last 24 hours",
+		FollowError: "Live updates failed. Follow live again to retry.", Refreshed: "Updated",
 	}
+	p.LogStream = q.Get("stream")
 	p.LogSince = q.Get("since")
-	if _, err := time.ParseDuration(p.LogSince); err != nil {
+	if p.LogSince == "" {
 		p.LogSince = "1h"
 	}
-	f := applog.Filter{Stream: p.LogStream}
-	d, _ := time.ParseDuration(p.LogSince)
-	f.Since = time.Now().Add(-d)
-
+	p.LogHost = q.Get("host")
+	p.LogLevel = q.Get("level")
+	p.LogGrep = q.Get("text")
+	p.LogLegacyGrep = q.Get("grep")
+	p.LogFollow = q.Get("follow") == "1"
+	widen, _ := url.ParseQuery(q.Encode())
+	widen.Set("since", "24h")
+	widen.Del("cursor")
+	widen.Del("follow")
+	p.LogWidenURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/logs?" + widen.Encode()
+	now := time.Now()
+	f, _, bad := browserLogsFilterFromQuery(r, now)
+	// Cursor is a data-endpoint concern. A hand-written page URL carrying one
+	// must not turn the page's normal one-hour default into an all-history read.
+	if f.Since.IsZero() {
+		f.Since = now.Add(-logsDefaultWindow)
+	}
+	if bad != "" {
+		p.LogsErr = bad
+	}
+	seenHosts := map[string]bool{}
+	if p.LogHost != "" {
+		seenHosts[p.LogHost] = true
+		p.LogHosts = append(p.LogHosts, p.LogHost)
+	}
+	for _, rt := range p.Detail.Routes {
+		if rt.Account == acct.Sqid && !seenHosts[rt.Host] {
+			seenHosts[rt.Host] = true
+			p.LogHosts = append(p.LogHosts, rt.Host)
+		}
+	}
 	if s.cfg.Releases != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+		recs, _, err := provision.ListRecords(ctx, s.cfg.Releases, acct.Sqid, p.AppName, instanceListMax)
+		cancel()
+		if err == nil {
+			for _, rec := range recs {
+				if !seenHosts[rec.Host] {
+					seenHosts[rec.Host] = true
+					p.LogHosts = append(p.LogHosts, rec.Host)
+				}
+			}
+		}
+	}
+	sort.Strings(p.LogHosts)
+
+	if s.cfg.Releases != nil && bad == "" {
 		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 		defer cancel()
 		recs, trimmed, err := applog.ReadWindow(ctx, s.cfg.Releases, acct.Sqid, p.AppName, f, logsCollectCap)
@@ -2890,8 +2991,123 @@ func (s *Server) handleAppLogs(w http.ResponseWriter, r *http.Request) {
 			p.LogTruncated = true
 		}
 		p.LogRows = recs
+		if n := len(recs); n > 0 {
+			p.LogCursor = applog.EncodeCursor(recs[n-1])
+		}
 	}
 	s.render(w, http.StatusOK, "app_logs", p)
+}
+
+type appLogsDataLine struct {
+	Time   string `json:"time"`
+	Stream string `json:"stream"`
+	Host   string `json:"host,omitempty"`
+	Msg    string `json:"msg"`
+	Fields string `json:"fields,omitempty"`
+	Tone   string `json:"tone,omitempty"`
+}
+
+type appLogsDataResponse struct {
+	Lines     []appLogsDataLine `json:"lines"`
+	Truncated bool              `json:"truncated"`
+	Gap       bool              `json:"gap,omitempty"`
+	Cursor    string            `json:"cursor,omitempty"`
+}
+
+// handleAppLogsData is the browser's follow endpoint. It uses the session and
+// app-membership gate, then the API reader's filter/cursor semantics; browser
+// JavaScript never receives or manufactures a bearer credential.
+func (s *Server) handleAppLogsData(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	_, _, acct, _, app, ok := s.accountApp(w, r)
+	if !ok {
+		return
+	}
+	now := time.Now()
+	f, limit, bad := browserLogsFilterFromQuery(r, now)
+	if bad != "" {
+		jsonError(w, http.StatusBadRequest, bad)
+		return
+	}
+	if s.cfg.Releases == nil {
+		jsonError(w, http.StatusServiceUnavailable, "could not read the logs")
+		return
+	}
+	cursorText := r.URL.Query().Get("cursor")
+	cur, hasCursor := applog.DecodeCursor(cursorText)
+	if cursorText != "" && !hasCursor {
+		writeJSON(w, http.StatusOK, appLogsDataResponse{Lines: []appLogsDataLine{}, Gap: true})
+		return
+	}
+	if hasCursor {
+		if !f.Since.IsZero() && cur.TS.Before(f.Since) {
+			writeJSON(w, http.StatusOK, appLogsDataResponse{Lines: []appLogsDataLine{}, Gap: true})
+			return
+		}
+		cursorSince := cur.TS.Add(-time.Second)
+		if f.Since.IsZero() || cursorSince.After(f.Since) {
+			f.Since = cursorSince
+		}
+	}
+	limit = min(limit, appLogsPageCap)
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	recs, trimmed, err := applog.ReadWindow(ctx, s.cfg.Releases, acct.Sqid, app, f, logsCollectCap)
+	if err != nil {
+		log.Printf("console: app logs data %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the logs")
+		return
+	}
+	resp := appLogsDataResponse{Gap: trimmed && hasCursor}
+	if hasCursor {
+		var after []applog.Record
+		for _, rec := range recs {
+			if cur.Before(rec) {
+				after = append(after, rec)
+			}
+		}
+		if len(after) > limit {
+			after = after[:limit]
+			resp.Truncated = true
+		}
+		recs = after
+	} else if len(recs) > limit {
+		recs = recs[len(recs)-limit:]
+		resp.Truncated = true
+	}
+	for _, line := range logLines(recs) {
+		resp.Lines = append(resp.Lines, appLogsDataLine{
+			Time: line.Time, Stream: line.Stream, Host: line.Host,
+			Msg: line.Msg, Fields: line.Fields, Tone: line.Tone,
+		})
+	}
+	if n := len(recs); n > 0 {
+		resp.Cursor = applog.EncodeCursor(recs[n-1])
+	} else {
+		resp.Cursor = cursorText
+	}
+	if resp.Lines == nil {
+		resp.Lines = []appLogsDataLine{}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// browserLogsFilterFromQuery keeps the CLI's filter parser as the one source
+// of validation while making the console's search box literal. A stale
+// console URL carrying grep continues to use its original regular expression.
+func browserLogsFilterFromQuery(r *http.Request, now time.Time) (applog.Filter, int, string) {
+	text := r.URL.Query().Get("text")
+	if text == "" {
+		return logsFilterFromQuery(r, now)
+	}
+	r2 := r.Clone(r.Context())
+	u := *r.URL
+	q := u.Query()
+	q.Set("grep", regexp.QuoteMeta(text))
+	q.Del("text")
+	u.RawQuery = q.Encode()
+	r2.URL = &u
+	return logsFilterFromQuery(r2, now)
 }
 
 // handleAppActivity is the console's own audit trail for this app.
@@ -2900,9 +3116,31 @@ func (s *Server) handleAppActivity(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	p.ActivityCopy = activityText
 	if events, err := s.store.Events(acct.ID, p.AppName, activityCap); err != nil {
 		log.Printf("console: events %s: %v", p.AppName, err)
 	} else {
+		// Only link targets this account's assembled view proves still exist.
+		// Deleted instances and same-named routes owned by another account stay
+		// plain text; an activity link must never cross the membership boundary.
+		instances := make(map[string]bool)
+		for _, route := range p.Detail.Routes {
+			if route.Account == acct.Sqid {
+				instances[route.Host] = true
+			}
+		}
+		for i := range events {
+			if events[i].TargetType == "release" && events[i].Target != "" {
+				events[i].TargetURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/releases#version-" + url.QueryEscape(events[i].Target)
+			}
+			if events[i].TargetType == "channel" && events[i].Target != "" {
+				events[i].TargetURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/deployments"
+			}
+			if events[i].TargetType == "instance" && instances[events[i].Target] {
+				events[i].TargetURL = p.Base + "/apps/" + url.PathEscape(p.AppName) +
+					"/instances/" + url.PathEscape(events[i].Target)
+			}
+		}
 		p.Events = events
 	}
 	s.render(w, http.StatusOK, "app_activity", p)
@@ -2916,7 +3154,47 @@ func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	p.Settings = s.assembleSettings(r.Context(), &p, acct)
+	section := r.PathValue("section")
+	if section == "" {
+		section = "general"
+	}
+	if !appSettingsSections[section] {
+		http.NotFound(w, r)
+		return
+	}
+	if section == "pipeline" {
+		s.handlePipelineSettingsPage(w, r, p, acct)
+		return
+	}
+	setAppSettingsSection(&p, section)
+	s.populateAppSettings(r, &p, acct)
+	s.render(w, http.StatusOK, "app_settings", p)
+}
+
+func setAppSettingsSection(p *page, section string) {
+	p.SettingsSection = section
+	for _, item := range []struct{ key, label string }{
+		{"general", "General"},
+		{"domains", "Domains"},
+		{"pipeline", "Release pipeline"},
+		{"storage", "Storage"},
+		{"email", "Email"},
+		{"features", "Feature flags"},
+		{"advanced", "Advanced"},
+		{"delete", "Delete"},
+	} {
+		href := p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/settings"
+		if item.key != "general" {
+			href += "/" + item.key
+		}
+		p.SettingsNav = append(p.SettingsNav, SettingsSectionLink{
+			Key: item.key, Label: item.label, Href: href, Current: item.key == section,
+		})
+	}
+}
+
+func (s *Server) populateAppSettings(r *http.Request, p *page, acct *Account) {
+	p.Settings = s.assembleSettings(r.Context(), p, acct)
 	// The Errors log level this app resolves to, and where it comes from —
 	// the one setting the tab itself cannot change. A failed read is said
 	// rather than defaulted (see ErrLevelUnread), and never fails a page
@@ -2930,7 +3208,20 @@ func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
 	// The analytics switch is the OTHER half of that same resolved object —
 	// one settings file, one read — under the name its own section uses.
 	p.AnalyticsSetting, p.AnalyticsUnread = p.ErrLevelSetting, p.ErrLevelUnread
-	s.render(w, http.StatusOK, "app_settings", p)
+}
+
+func (s *Server) renderAppSettingsForm(w http.ResponseWriter, r *http.Request, status int, section, msg string, drafts map[string]string) {
+	p, acct, ok := s.appPage(w, r, "settings")
+	if !ok {
+		return
+	}
+	setAppSettingsSection(&p, section)
+	p.FlashErr = msg
+	p.SettingsRenameTo = drafts["rename"]
+	p.SettingsDomain = drafts["domain"]
+	p.SettingsChannel = drafts["channel"]
+	s.populateAppSettings(r, &p, acct)
+	s.render(w, status, "app_settings", p)
 }
 
 // activityCap bounds the activity tab's own listing.
@@ -2941,6 +3232,14 @@ const activityCap = 50 // the activity tab has the room the overview strip never
 func (s *Server) audit(acct *Account, app, addr, action, detail string) {
 	if err := s.store.RecordEvent(acct.ID, app, addr, action, detail, time.Now()); err != nil {
 		log.Printf("console: audit %s %s: %v", action, app, err)
+	}
+}
+
+// auditActivity records server-derived structure separately from optional
+// caller context. Authorisation and mutation must already have succeeded.
+func (s *Server) auditActivity(acct *Account, app, addr string, activity Activity) {
+	if err := s.store.RecordActivity(acct.ID, app, addr, activity, time.Now()); err != nil {
+		log.Printf("console: audit %s %s: %v", activity.Action, app, err)
 	}
 }
 
@@ -3411,7 +3710,7 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		back("ok", channel+" already serves "+version+tagSuffix(res)+" — nothing to do.")
 		return
 	}
-	s.audit(acct, app, addr, "promote", "promoted "+version+" to "+channel)
+	s.auditActivity(acct, app, addr, Activity{Action: "promote", TargetType: "channel", Target: channel, Detail: "promoted " + version + " to " + channel})
 	msg := "Promoted " + version + " to " + channel + tagSuffix(res) + "."
 	// Whether this app bakes at all is the production flag's business (bake
 	// controls spec §2): a non-production app's boxes adopt a held channel
@@ -3637,7 +3936,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		back("err", "Rollback failed: "+err.Error())
 		return
 	}
-	s.audit(acct, app, addr, "rollback", "rolled back "+channel+" to "+target)
+	s.auditActivity(acct, app, addr, Activity{Action: "rollback", TargetType: "channel", Target: channel, Detail: "rolled back " + channel + " to " + target})
 	s.bumpSerial(ctx)
 	back("ok", "Rolled back "+channel+" to "+target+".")
 }
@@ -3919,7 +4218,7 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 		back("err", "Creating the canary failed: "+err.Error())
 		return
 	}
-	s.audit(acct, app, addr, "canary-create", "created canary "+name+" at "+version)
+	s.auditActivity(acct, app, addr, Activity{Action: "canary-create", TargetType: "channel", Target: "canary/" + name, Detail: "created canary " + name + " at " + version})
 	// A channel pointer like any other: a route already following canary/<name>
 	// (attach-then-create is a real order) adopts it on the announced pass.
 	s.bumpSerial(ctx)
@@ -4057,7 +4356,7 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 		back("err", "Retiring the canary failed: "+err.Error())
 		return
 	}
-	s.audit(acct, app, addr, "canary-retire", "retired canary "+name)
+	s.auditActivity(acct, app, addr, Activity{Action: "canary-retire", TargetType: "channel", Target: "canary/" + name, Detail: "retired canary " + name})
 	back("ok", "Retired canary "+name+" — its channel pointer is gone; shipped releases are untouched.")
 }
 

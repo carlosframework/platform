@@ -695,11 +695,16 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Version string `json:"version"`
 		Channel string `json:"channel"`
+		Message string `json:"message"`
 		// Hotfix is spec §5's order bypass, and it is read nowhere above the
 		// rules decision below — see this handler's doc comment.
 		Hotfix bool `json:"hotfix"`
 	}
 	if !readJSON(w, r, &req) {
+		return
+	}
+	message, ok := checkedActivityMessage(w, req.Message)
+	if !ok {
 		return
 	}
 	channel := strings.TrimSpace(req.Channel)
@@ -853,7 +858,10 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	s.audit(acct, app, addr, "promote", "promoted "+version+" to "+channel+" (cli)")
+	s.auditActivity(acct, app, addr, Activity{
+		Action: "promote", TargetType: "channel", Target: channel, Message: message,
+		Detail: "promoted " + version + " to " + channel + " (cli)",
+	})
 	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"result": "promoted", "from": res.From, "to": res.To, "noop": false,
@@ -942,8 +950,13 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Channel string `json:"channel"`
+		Message string `json:"message"`
 	}
 	if !readJSON(w, r, &req) {
+		return
+	}
+	message, ok := checkedActivityMessage(w, req.Message)
+	if !ok {
 		return
 	}
 	channel := strings.TrimSpace(req.Channel)
@@ -1023,7 +1036,10 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusConflict, err.Error())
 		return
 	}
-	s.audit(acct, app, addr, "rollback", "rolled back "+channel+" to "+target+" (cli)")
+	s.auditActivity(acct, app, addr, Activity{
+		Action: "rollback", TargetType: "channel", Target: channel, Message: message,
+		Detail: "rolled back " + channel + " to " + target + " (cli)",
+	})
 	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]string{"result": "rolled back"})
 }
@@ -1095,6 +1111,18 @@ func (s *Server) handleAPIRestart(w http.ResponseWriter, r *http.Request) {
 			"no deployment bucket on this host — this console cannot request a restart")
 		return
 	}
+	var req struct {
+		Message string `json:"message"`
+	}
+	// The original restart door had no request body. Keep accepting those
+	// clients; a body is present only when a newer caller supplies context.
+	if r.ContentLength != 0 && !readJSON(w, r, &req) {
+		return
+	}
+	message, ok := checkedActivityMessage(w, req.Message)
+	if !ok {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	if err := s.requestAppRestart(ctx, acct.Sqid, app); err != nil {
@@ -1107,7 +1135,10 @@ func (s *Server) handleAPIRestart(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not request the restart — nothing was cycled; try again")
 		return
 	}
-	s.audit(acct, app, addr, "restart", "requested a restart (cli)")
+	s.auditActivity(acct, app, addr, Activity{
+		Action: "restart", TargetType: "app", Target: app, Message: message,
+		Detail: "requested a restart (cli)",
+	})
 	// The request is in the bucket; this is what makes boxes LOOK at it — they
 	// read restart generations only when the serial moves. The difference
 	// between "seconds" and "up to an hour" for the one verb people type when
@@ -1590,8 +1621,9 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		// both optional and both metadata rather than content — a re-ship of
 		// the same bytes tolerates a different value for either, the same
 		// way it already tolerates a different BuiltAt.
-		Label string `json:"label,omitempty"`
-		Notes string `json:"notes,omitempty"`
+		Label   string `json:"label,omitempty"`
+		Notes   string `json:"notes,omitempty"`
+		Message string `json:"message,omitempty"`
 		// Capabilities is the app's declaration (internal/caps), ADDITIVE:
 		// absent from every request a CLI shipped before this field existed,
 		// and absent from every request that does not pass -capabilities. It
@@ -1610,6 +1642,10 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	// notes-specific refusal below.
 	if err := json.NewDecoder(io.LimitReader(first, apiShipMetaMaxBytes)).Decode(&meta); err != nil {
 		jsonError(w, http.StatusBadRequest, "malformed meta part")
+		return
+	}
+	message, ok := checkedActivityMessage(w, meta.Message)
+	if !ok {
 		return
 	}
 	if meta.Kind != "binary" && meta.Kind != "static" {
@@ -1922,7 +1958,10 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not store the release — try again")
 		return
 	}
-	s.audit(acct, app, addr, "ship", "shipped "+ver+" (cli)")
+	s.auditActivity(acct, app, addr, Activity{
+		Action: "ship", TargetType: "release", Target: ver, Message: message,
+		Detail: "shipped " + ver + " (cli)",
+	})
 
 	out := make(map[string]any, len(artifacts))
 	for name, a := range artifacts {
