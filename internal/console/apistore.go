@@ -335,11 +335,11 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 				// plausibly the operator's grant landing. Re-read and re-ask; this
 				// door deliberately does not retry, because the thing it would be
 				// overwriting is the half it doesn't own.
-				jsonError(w, http.StatusConflict, "the store record changed underneath you — try again")
+				jsonError(w, http.StatusConflict, "the store record changed underneath you. try again")
 				return
 			}
 			log.Printf("console: api store create %s/%s: %v", acct.Sqid, app, err)
-			jsonError(w, http.StatusBadGateway, "could not record the store — nothing was declared; try again")
+			jsonError(w, http.StatusBadGateway, "could not record the store. nothing was declared; try again")
 			return
 		}
 		// Audited, unlike a read: this is the request an operator will act on by
@@ -398,7 +398,7 @@ func (s *Server) handleAPIStoreGet(w http.ResponseWriter, r *http.Request) {
 	out, err := s.storeReply(ctx, acct, app, rec)
 	if err != nil {
 		log.Printf("console: api store delivery %s/%s: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusBadGateway, "could not read the store's status — try again")
+		jsonError(w, http.StatusBadGateway, "could not read the store's status. try again")
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -619,7 +619,7 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 		// The operator's verb never invents the member's half: the env prefix
 		// is the member's choice and there is nothing to deliver into.
 		jsonError(w, http.StatusConflict,
-			"no store is declared for this app — run `carlos store create` first")
+			"no store is declared for this app. run `carlos store create` first")
 		return
 	case err != nil:
 		// Logged, not returned: a backend error carries bucket names, ARNs,

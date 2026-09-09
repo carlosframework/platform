@@ -55,11 +55,11 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 		pub, acct.Sqid, app, e.Decision.By, objstore.GrantSourceAccountApproval, "", time.Now())
 	switch {
 	case errors.Is(err, objstore.ErrNotDeclared):
-		jsonError(w, http.StatusConflict, "no store is declared for this app — run `carlos store create` first")
+		jsonError(w, http.StatusConflict, "no store is declared for this app. run `carlos store create` first")
 		return
 	case err != nil:
 		log.Printf("console: api store provision %s/%s: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusBadGateway, "could not provision the store — re-run `carlos store create` to resume; after destroying a store, its bucket name may take time to become available again")
+		jsonError(w, http.StatusBadGateway, "could not provision the store. re-run `carlos store create` to resume; after destroying a store, its bucket name may take time to become available again")
 		return
 	}
 	s.audit(acct, app, actor, "store-provision", "provisioned a store in bucket "+storeBucketName(rec)+" (cli)")
@@ -71,11 +71,11 @@ func (s *Server) storeProvisionApproval(ctx context.Context, w http.ResponseWrit
 	e, _, err := objstore.GetEntitlement(ctx, s.cfg.Releases, acct.Sqid)
 	if err != nil {
 		log.Printf("console: api store provision %s: read entitlement: %v", acct.Sqid, err)
-		jsonError(w, http.StatusBadGateway, "could not read the storage application — try again")
+		jsonError(w, http.StatusBadGateway, "could not read the storage application. try again")
 		return nil, false
 	}
 	if !e.Approved() {
-		jsonError(w, http.StatusForbidden, "this account is not approved for object storage — `carlos store apply`")
+		jsonError(w, http.StatusForbidden, "this account is not approved for object storage. run `carlos store apply` to ask for it")
 		return nil, false
 	}
 	return e, true

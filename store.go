@@ -414,10 +414,10 @@ func printStoreCreate(w io.Writer, res apiStoreReply) {
 			if res.Entitlement.Approved() {
 				verb = "create"
 			}
-			warnf(w, "credentials are not fully delivered: %s — re-run `carlos store %s --app %s` to repair",
+			warnf(w, "credentials are not fully delivered: %s. re-run `carlos store %s --app %s` to repair",
 				strings.Join(res.MissingVars, ", "), verb, res.App)
 		} else {
-			mutedf(w, "credentials are sealed into the app's config — running instances pick them up within seconds")
+			mutedf(w, "credentials are sealed into the app's config. running instances pick them up within seconds")
 		}
 		return
 	}
@@ -452,7 +452,7 @@ func printStoreGrant(w io.Writer, res apiStoreReply) {
 	p := res.Provisioned
 	fmt.Fprintf(w, "%s %s — bucket %s in %s, user %s\n",
 		c.ok("store granted for"), res.App, p.Bucket, p.Region, p.IAMUser)
-	mutedf(w, "credentials are sealed into the app's config — running instances pick them up within seconds")
+	mutedf(w, "credentials are sealed into the app's config. running instances pick them up within seconds")
 }
 
 // printStoreRotate answers both `carlos store rotate` and `carlos store
@@ -516,9 +516,9 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 			p.Bucket, p.Region, p.IAMUser, p.KeyID, p.At.Format(time.RFC3339))
 	} else {
 		if res.Entitlement.Approved() {
-			mutedf(w, "  nothing is provisioned yet — re-run carlos store create --app %s", res.App)
+			mutedf(w, "  nothing is provisioned yet. re-run carlos store create --app %s", res.App)
 		} else {
-			mutedf(w, "  nothing is provisioned yet — waiting on a deployment operator (carlos store grant --app %s)", res.App)
+			mutedf(w, "  nothing is provisioned yet. waiting on a deployment operator (carlos store grant --app %s)", res.App)
 		}
 	}
 
@@ -539,7 +539,7 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 		if res.Entitlement.Approved() {
 			verb = "create"
 		}
-		warnf(w, "drift: %s not yet delivered to this app's config — re-run `carlos store %s --app %s` to "+
+		warnf(w, "drift: %s not yet delivered to this app's config. re-run `carlos store %s --app %s` to "+
 			"repair (this rotates the credential)", strings.Join(res.MissingVars, ", "), verb, res.App)
 	}
 }
@@ -548,13 +548,13 @@ func printStoreEntitlement(w io.Writer, entitlement *objstore.Entitlement) {
 	switch {
 	case entitlement.Approved():
 	case entitlement.Declined():
-		warnf(w, "object storage was declined: %s — the account owner may apply again",
+		warnf(w, "object storage was declined: %s. the account owner may apply again",
 			entitlement.Decision.Reason)
 	case entitlement.Pending():
 		mutedf(w, "applied by %s on %s, waiting for a deployment operator",
 			entitlement.Applied.By, entitlement.Applied.At.Format(time.RFC3339))
 	default:
-		mutedf(w, "this account is not approved for object storage — `carlos store apply`")
+		mutedf(w, "this account is not approved for object storage. run `carlos store apply` to ask for it")
 	}
 }
 

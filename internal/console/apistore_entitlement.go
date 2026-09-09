@@ -61,7 +61,7 @@ func (s *Server) handleAPIStoreApply(w http.ResponseWriter, r *http.Request) {
 	e, etag, err := objstore.GetEntitlement(ctx, s.cfg.Releases, acct.Sqid)
 	if err != nil {
 		log.Printf("console: api store apply %s: read entitlement: %v", acct.Sqid, err)
-		jsonError(w, http.StatusBadGateway, "could not read the storage application — try again")
+		jsonError(w, http.StatusBadGateway, "could not read the storage application. try again")
 		return
 	}
 	if e != nil && e.Approved() {
@@ -71,11 +71,11 @@ func (s *Server) handleAPIStoreApply(w http.ResponseWriter, r *http.Request) {
 	e = &objstore.Entitlement{Applied: &objstore.Applied{By: p.Address, At: time.Now(), Note: strings.TrimSpace(req.Note)}}
 	if _, err := objstore.PutEntitlement(ctx, s.cfg.Releases, acct.Sqid, e, etag); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
-			jsonError(w, http.StatusConflict, "the storage application changed — try again")
+			jsonError(w, http.StatusConflict, "the storage application changed. try again")
 			return
 		}
 		log.Printf("console: api store apply %s: write entitlement: %v", acct.Sqid, err)
-		jsonError(w, http.StatusBadGateway, "could not save the storage application — try again")
+		jsonError(w, http.StatusBadGateway, "could not save the storage application. try again")
 		return
 	}
 	s.audit(acct, "", p.Address, "store-apply", e.Applied.Note)
@@ -155,7 +155,7 @@ func (s *Server) handleAPIStoreDecision(w http.ResponseWriter, r *http.Request, 
 	e, etag, err := objstore.GetEntitlement(ctx, s.cfg.Releases, acct.Sqid)
 	if err != nil {
 		log.Printf("console: api store decision %s: read entitlement: %v", acct.Sqid, err)
-		jsonError(w, http.StatusBadGateway, "could not read the storage application — try again")
+		jsonError(w, http.StatusBadGateway, "could not read the storage application. try again")
 		return
 	}
 	if e == nil || e.Applied == nil {
@@ -168,11 +168,11 @@ func (s *Server) handleAPIStoreDecision(w http.ResponseWriter, r *http.Request, 
 	}
 	if _, err := objstore.PutEntitlement(ctx, s.cfg.Releases, acct.Sqid, e, etag); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
-			jsonError(w, http.StatusConflict, "the storage application changed — try again")
+			jsonError(w, http.StatusConflict, "the storage application changed. try again")
 			return
 		}
 		log.Printf("console: api store decision %s: write entitlement: %v", acct.Sqid, err)
-		jsonError(w, http.StatusBadGateway, "could not save the storage decision — try again")
+		jsonError(w, http.StatusBadGateway, "could not save the storage decision. try again")
 		return
 	}
 	detail := reason
@@ -198,7 +198,7 @@ func (s *Server) handleAPIStoreApprovals(w http.ResponseWriter, r *http.Request)
 	keys, err := s.cfg.Releases.List(ctx, "store/entitlements/")
 	if err != nil {
 		log.Printf("console: api store approvals: list entitlements: %v", err)
-		jsonError(w, http.StatusBadGateway, "could not list storage applications — try again")
+		jsonError(w, http.StatusBadGateway, "could not list storage applications. try again")
 		return
 	}
 	applications := make([]*objstore.Entitlement, 0)
@@ -214,7 +214,7 @@ func (s *Server) handleAPIStoreApprovals(w http.ResponseWriter, r *http.Request)
 		acct, err := s.store.AccountBySqid(acctID)
 		if err != nil {
 			log.Printf("console: api store approvals: account lookup %s: %v", acctID, err)
-			jsonError(w, http.StatusBadGateway, "could not list storage applications — try again")
+			jsonError(w, http.StatusBadGateway, "could not list storage applications. try again")
 			return
 		}
 		if acct == nil {
@@ -223,7 +223,7 @@ func (s *Server) handleAPIStoreApprovals(w http.ResponseWriter, r *http.Request)
 		e, _, err := objstore.GetEntitlement(ctx, s.cfg.Releases, acctID)
 		if err != nil {
 			log.Printf("console: api store approvals: read %s: %v", key, err)
-			jsonError(w, http.StatusBadGateway, "could not list storage applications — try again")
+			jsonError(w, http.StatusBadGateway, "could not list storage applications. try again")
 			return
 		}
 		if e != nil && e.Pending() {
