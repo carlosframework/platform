@@ -2,12 +2,14 @@ package usage
 
 // AppStorage is one app's occupancy on one day: deployment-bucket bytes
 // under the app's prefix, plus its tenant object-store bucket when one is
-// provisioned. StoreUnswept marks a store the pass could not size (bad
+// provisioned. StoreProvisioned distinguishes an empty provisioned store from
+// no store; StoreUnswept marks a store the pass could not size (bad
 // credentials, endpoint down) — the dashboard must show "unswept", never 0.
 type AppStorage struct {
-	BucketBytes  int64 `json:"bucket_bytes"`
-	StoreBytes   int64 `json:"store_bytes,omitempty"`
-	StoreUnswept bool  `json:"store_unswept,omitempty"`
+	BucketBytes      int64 `json:"bucket_bytes"`
+	StoreBytes       int64 `json:"store_bytes,omitempty"`
+	StoreUnswept     bool  `json:"store_unswept,omitempty"`
+	StoreProvisioned bool  `json:"store_provisioned"`
 }
 
 // StorageDay is usage/storage/<date>.json, keyed "<acct>/<app>".

@@ -187,6 +187,9 @@ func TestStoragePassSizesAppsAndDegradesStores(t *testing.T) {
 	if app.StoreUnswept {
 		t.Fatal("app with no provisioned store came back StoreUnswept")
 	}
+	if app.StoreProvisioned {
+		t.Fatal("app with no provisioned store came back StoreProvisioned")
+	}
 
 	// Idempotence: a second run the same day must not error or rewrite.
 	before := string(raw)
@@ -196,6 +199,40 @@ func TestStoragePassSizesAppsAndDegradesStores(t *testing.T) {
 	after, _, _ := fx.rel.Get(ctx, usage.StorageDayKey("2026-08-11"))
 	if string(after) != before {
 		t.Fatal("second storage pass rewrote the day")
+	}
+}
+
+func TestStoragePassMarksEmptyStoreProvisioned(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+
+	rec := &objstore.Record{
+		Provisioned: &objstore.Provisioned{
+			Bucket: "test-empty-tenant-bucket",
+			Region: "us-east-1",
+		},
+	}
+	if _, err := objstore.Put(ctx, fx.rel, fixtureAcct, fixtureApp, rec, ""); err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.storeSizer = func(context.Context, *objstore.Provisioned) (int64, error) {
+		return 0, nil
+	}
+
+	if err := fx.srv.storagePass(ctx, "2026-08-12"); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := fx.rel.Get(ctx, usage.StorageDayKey("2026-08-12"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var day usage.StorageDay
+	if err := json.Unmarshal(raw, &day); err != nil {
+		t.Fatal(err)
+	}
+	app := day.Apps[fixtureAcct+"/"+fixtureApp]
+	if !app.StoreProvisioned || app.StoreBytes != 0 || app.StoreUnswept {
+		t.Fatalf("empty provisioned store = %+v", app)
 	}
 }
 
@@ -235,6 +272,9 @@ func TestStoragePassMarksUnreachableStoreUnswept(t *testing.T) {
 	app := day.Apps[fixtureAcct+"/"+fixtureApp]
 	if !app.StoreUnswept {
 		t.Fatalf("app with unreachable store = %+v, want StoreUnswept", app)
+	}
+	if !app.StoreProvisioned {
+		t.Fatalf("app with unreachable provisioned store = %+v, want StoreProvisioned", app)
 	}
 	if app.StoreBytes != 0 {
 		t.Fatalf("app.StoreBytes = %d, want 0 when unswept", app.StoreBytes)

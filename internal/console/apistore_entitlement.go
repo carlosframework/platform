@@ -58,28 +58,35 @@ func (s *Server) handleAPIStoreApply(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
 	defer cancel()
+	e, status, msg := s.applyStoreEntitlement(ctx, acct, p.Address, req.Note)
+	if msg != "" {
+		jsonError(w, status, msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, storeEntitlementReply{Account: acct.Sqid, Entitlement: tenantEntitlement(e, ctx)})
+}
+
+// Browser and CLI mutations share the CAS, audit and notification path.
+func (s *Server) applyStoreEntitlement(ctx context.Context, acct *Account, addr, note string) (*objstore.Entitlement, int, string) {
 	e, etag, err := objstore.GetEntitlement(ctx, s.cfg.Releases, acct.Sqid)
 	if err != nil {
 		log.Printf("console: api store apply %s: read entitlement: %v", acct.Sqid, err)
-		jsonError(w, http.StatusBadGateway, "could not read the storage application. try again")
-		return
+		return nil, http.StatusBadGateway, "could not read the storage application. try again"
 	}
 	if e != nil && e.Approved() {
-		writeJSON(w, http.StatusOK, storeEntitlementReply{Account: acct.Sqid, Entitlement: tenantEntitlement(e, ctx)})
-		return
+		return e, http.StatusOK, ""
 	}
-	e = &objstore.Entitlement{Applied: &objstore.Applied{By: p.Address, At: time.Now(), Note: strings.TrimSpace(req.Note)}}
+	e = &objstore.Entitlement{Applied: &objstore.Applied{By: addr, At: time.Now(), Note: strings.TrimSpace(note)}}
 	if _, err := objstore.PutEntitlement(ctx, s.cfg.Releases, acct.Sqid, e, etag); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
-			jsonError(w, http.StatusConflict, "the storage application changed. try again")
-			return
+			return nil, http.StatusConflict, "the storage application changed. try again"
 		}
 		log.Printf("console: api store apply %s: write entitlement: %v", acct.Sqid, err)
-		jsonError(w, http.StatusBadGateway, "could not save the storage application. try again")
-		return
+		return nil, http.StatusBadGateway, "could not save the storage application. try again"
 	}
-	s.audit(acct, "", p.Address, "store-apply", e.Applied.Note)
-	writeJSON(w, http.StatusOK, storeEntitlementReply{Account: acct.Sqid, Entitlement: tenantEntitlement(e, ctx)})
+	s.audit(acct, "", addr, "store-apply", e.Applied.Note)
+	go s.notifyStoreEntitlement(acct.Sqid, e)
+	return e, http.StatusOK, ""
 }
 
 func (s *Server) storeEntitlementOperator(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -152,15 +159,22 @@ func (s *Server) handleAPIStoreDecision(w http.ResponseWriter, r *http.Request, 
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
 	defer cancel()
+	e, status, msg := s.decideStoreEntitlement(ctx, acct, addr, approved, reason)
+	if msg != "" {
+		jsonError(w, status, msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, storeOperatorEntitlementReply{Account: acct.Sqid, Entitlement: e})
+}
+
+func (s *Server) decideStoreEntitlement(ctx context.Context, acct *Account, addr string, approved bool, reason string) (*objstore.Entitlement, int, string) {
 	e, etag, err := objstore.GetEntitlement(ctx, s.cfg.Releases, acct.Sqid)
 	if err != nil {
 		log.Printf("console: api store decision %s: read entitlement: %v", acct.Sqid, err)
-		jsonError(w, http.StatusBadGateway, "could not read the storage application. try again")
-		return
+		return nil, http.StatusBadGateway, "could not read the storage application. try again"
 	}
 	if e == nil || e.Applied == nil {
-		jsonError(w, http.StatusConflict, "this account has not applied for object storage")
-		return
+		return nil, http.StatusConflict, "this account has not applied for object storage"
 	}
 	e.Decision = &objstore.Decision{Approved: approved, By: addr, At: time.Now(), Reason: reason}
 	if approved {
@@ -168,12 +182,10 @@ func (s *Server) handleAPIStoreDecision(w http.ResponseWriter, r *http.Request, 
 	}
 	if _, err := objstore.PutEntitlement(ctx, s.cfg.Releases, acct.Sqid, e, etag); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
-			jsonError(w, http.StatusConflict, "the storage application changed. try again")
-			return
+			return nil, http.StatusConflict, "the storage application changed. try again"
 		}
 		log.Printf("console: api store decision %s: write entitlement: %v", acct.Sqid, err)
-		jsonError(w, http.StatusBadGateway, "could not save the storage decision. try again")
-		return
+		return nil, http.StatusBadGateway, "could not save the storage decision. try again"
 	}
 	detail := reason
 	action := "store-decline"
@@ -182,7 +194,8 @@ func (s *Server) handleAPIStoreDecision(w http.ResponseWriter, r *http.Request, 
 		action = "store-approve"
 	}
 	s.audit(acct, "", addr, action, detail)
-	writeJSON(w, http.StatusOK, storeOperatorEntitlementReply{Account: acct.Sqid, Entitlement: e})
+	go s.notifyStoreEntitlement(acct.Sqid, e)
+	return e, http.StatusOK, ""
 }
 
 func (s *Server) handleAPIStoreApprovals(w http.ResponseWriter, r *http.Request) {
@@ -195,11 +208,19 @@ func (s *Server) handleAPIStoreApprovals(w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
 	defer cancel()
+	applications, err := s.pendingStoreApplications(ctx)
+	if err != nil {
+		jsonError(w, http.StatusBadGateway, "could not list storage applications. try again")
+		return
+	}
+	writeJSON(w, http.StatusOK, storeApprovalsReply{Applications: applications})
+}
+
+func (s *Server) pendingStoreApplications(ctx context.Context) ([]*objstore.Entitlement, error) {
 	keys, err := s.cfg.Releases.List(ctx, "store/entitlements/")
 	if err != nil {
 		log.Printf("console: api store approvals: list entitlements: %v", err)
-		jsonError(w, http.StatusBadGateway, "could not list storage applications. try again")
-		return
+		return nil, err
 	}
 	applications := make([]*objstore.Entitlement, 0)
 	for _, key := range keys {
@@ -214,8 +235,7 @@ func (s *Server) handleAPIStoreApprovals(w http.ResponseWriter, r *http.Request)
 		acct, err := s.store.AccountBySqid(acctID)
 		if err != nil {
 			log.Printf("console: api store approvals: account lookup %s: %v", acctID, err)
-			jsonError(w, http.StatusBadGateway, "could not list storage applications. try again")
-			return
+			return nil, err
 		}
 		if acct == nil {
 			continue
@@ -223,8 +243,7 @@ func (s *Server) handleAPIStoreApprovals(w http.ResponseWriter, r *http.Request)
 		e, _, err := objstore.GetEntitlement(ctx, s.cfg.Releases, acctID)
 		if err != nil {
 			log.Printf("console: api store approvals: read %s: %v", key, err)
-			jsonError(w, http.StatusBadGateway, "could not list storage applications. try again")
-			return
+			return nil, err
 		}
 		if e != nil && e.Pending() {
 			e.Account = acctID
@@ -237,5 +256,5 @@ func (s *Server) handleAPIStoreApprovals(w http.ResponseWriter, r *http.Request)
 		}
 		return applications[i].Applied.At.Before(applications[j].Applied.At)
 	})
-	writeJSON(w, http.StatusOK, storeApprovalsReply{Applications: applications})
+	return applications, nil
 }

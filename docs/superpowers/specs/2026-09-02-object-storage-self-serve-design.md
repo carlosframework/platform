@@ -441,9 +441,17 @@ follows the app. All of this is accepted and stated rather than fixed.
 
 ## 11. The risk this accepts, deliberately
 
-"Unlimited, metered" means **AWS's soft limit of ~100 buckets per account
-becomes the deployment's real ceiling**, hit at provision time as a raw AWS
-error in front of whichever tenant declares next.
+"Unlimited, metered" means **AWS's per-account bucket limit becomes the
+deployment's real ceiling**, hit at provision time as a raw AWS error in front
+of whichever tenant declares next.
+
+**(correction, 2026-09-09)** This section was written against a limit of ~100.
+AWS's default is now **10,000** buckets per account, raisable far beyond that
+on request, so the ceiling is nowhere near as close as the paragraph below
+assumes. The surfacing is still worth having — an operator approving an
+account should see the size of the estate they are adding to — but it is now
+an inventory figure rather than a hazard light, and nothing here should be
+read as urgent.
 
 **(decision) Do not gate on it. Surface it.** The approvals view shows how many
 buckets the deployment has minted, so an operator can see the number before
