@@ -852,6 +852,14 @@ func TestAPIInstanceListHealthAndFilters(t *testing.T) {
 	if got := hostsOf(unknown); !slices.Equal(got, order) {
 		t.Errorf("health=nonsense = %v, want everything — an unknown word is no filter", got)
 	}
+	stable, _ := get(t, "?channel=stable")
+	if got := hostsOf(stable); !slices.Equal(got, order) || stable.Total != len(order) {
+		t.Errorf("channel=stable = %v total %d, want all stable records", got, stable.Total)
+	}
+	missing, _ := get(t, "?channel=retired")
+	if got := hostsOf(missing); len(got) != 0 || missing.Total != 0 {
+		t.Errorf("channel=retired widened to %v total %d", got, missing.Total)
+	}
 
 	// 5) ADDITIVE: the OLD client's shape still parses, and every field a
 	//    record already had is byte-identical. The keys the wire gained are

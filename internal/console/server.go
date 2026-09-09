@@ -119,6 +119,13 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// healthSlug: the Running tab's health-filter links and the hidden
 	// carried-filter field both need a health word's URL form (listquery.go).
 	"healthSlug": healthSlug,
+	"healthTone": healthTone,
+	"instanceRowPage": func(p page, row InstanceRow) any {
+		return struct {
+			Page page
+			Row  InstanceRow
+		}{p, row}
+	},
 	// logLines: the Logs tab's window folded into the terminal pane's lines
 	// (logsview.go). The padding is computed across the whole window, so it
 	// has to be one call over all the records, not one per row.
@@ -1106,6 +1113,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances/{host}", s.handleAppInstance)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
 	// The Errors tab and its two setting doors (errorsview.go): the tab is
 	// member-readable like every other app tab; the level is the owner's,
@@ -1288,6 +1296,12 @@ func normalizeHost(host string) string {
 
 // page is the one bag every template reads from; unused fields are ignored.
 type page struct {
+	InstanceDetail         *instanceDetail
+	InstanceGroups         []instanceGroup
+	InstanceChannels       []string
+	InstanceUnknownChannel bool
+	InstanceListURL        string
+
 	Title   string
 	Address string // signed-in address, "" when signed out
 	CSRF    string // the session token, double-submitted on the signout POST
@@ -2782,7 +2796,7 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	p.Instances = s.instances.Report(r.Context(), p.Detail.Routes)
+	p.Instances = s.instances.Report(r.Context(), ownedInstanceRoutes(p.Detail.Routes, acct.Sqid))
 	p.AppMetrics = s.appResourceMetrics(r.Context(), p.Detail, acct)
 	q := parseInstanceQuery(r.URL.Query())
 	rows := assembleInstanceRows(p.Detail, acct, p.AppMetrics)
@@ -2790,6 +2804,10 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	p.InstanceRows = pg.Rows
 	p.InstancePage = pg
 	p.InstanceQuery = q
+	p.InstanceChannels = instanceChannels(rows)
+	p.InstanceUnknownChannel = q.Channel != "" && !hasInstanceChannel(p.InstanceChannels, q.Channel)
+	p.InstanceGroups = groupInstanceRows(pg.Rows, p.Detail.Channels, pg.Matching)
+	p.InstanceListURL = p.Nav + "/apps/" + p.AppName + "/instances" + instanceQuerySuffix(q)
 	// Placement (Task 6): where this app runs, and where else it could. Soft
 	// like everything else on this tab — a failed read costs the section's
 	// certainty (AppPlacementKnown) and a flash, never the page.
