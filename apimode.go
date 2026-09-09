@@ -3315,7 +3315,7 @@ func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, rou
 // holds — the door's own quiet-in-both-directions neutrality (spec §5), not
 // distinguished here either.
 func (s *apiSession) domainDetach(ctx context.Context, a apiAcct, app, host string) (removed bool, err error) {
-	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/domains/"+url.PathEscape(host)))
+	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/domains/"+url.PathEscape(host)), "")
 	if err != nil {
 		return false, err
 	}

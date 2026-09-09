@@ -1,0 +1,187 @@
+package host
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+type fakeLister struct {
+	routes []registry.Route
+	err    error
+}
+
+func (f fakeLister) List() ([]registry.Route, error) { return f.routes, f.err }
+
+func stageSweepVersion(t *testing.T, optDir, acct, ver, app string, age time.Duration) {
+	t.Helper()
+	p := release.VersionPath(optDir, acct, ver, app)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	when := time.Now().Add(-age)
+	if err := os.Chtimes(p, when, when); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func staged(t *testing.T, optDir, ver string) bool {
+	t.Helper()
+	_, err := os.Stat(filepath.Join(optDir, "versions", ver))
+	return err == nil
+}
+
+// PrevVersion is a pin with no grace: a rollback is wanted precisely when the
+// new build has been running long enough for the grace to have expired.
+func TestSweepStagedVersionsPinsPrevVersion(t *testing.T) {
+	opt := t.TempDir()
+	stageSweepVersion(t, opt, "acct1", "v3", "blog", 48*time.Hour)
+	stageSweepVersion(t, opt, "acct1", "v2", "blog", 48*time.Hour)
+	stageSweepVersion(t, opt, "acct1", "v1", "blog", 48*time.Hour)
+
+	reg := fakeLister{routes: []registry.Route{{Host: "blog.example.com", Version: "v3", PrevVersion: "v2"}}}
+	sweepStagedVersions(reg, opt, 6*time.Hour, time.Now())
+
+	if !staged(t, opt, "v3") {
+		t.Error("v3 (Version) was removed")
+	}
+	if !staged(t, opt, "v2") {
+		t.Error("v2 (PrevVersion) was removed — the rollback target is a pin")
+	}
+	if staged(t, opt, "v1") {
+		t.Error("v1 survived; it is pinned by nothing and older than the grace")
+	}
+}
+
+// A route with no version at all must not pin the empty string into
+// something the sweep then matches.
+func TestSweepStagedVersionsIgnoresEmptyVersions(t *testing.T) {
+	opt := t.TempDir()
+	stageSweepVersion(t, opt, "acct1", "v1", "blog", 48*time.Hour)
+	reg := fakeLister{routes: []registry.Route{{Host: "pending.example.com"}}}
+	sweepStagedVersions(reg, opt, 6*time.Hour, time.Now())
+	if staged(t, opt, "v1") {
+		t.Error("v1 survived a pin set that should be empty")
+	}
+}
+
+// An unlistable registry means an incomplete pin set, and an incomplete pin
+// set is how a running app loses its binary. Delete nothing.
+func TestSweepStagedVersionsDeletesNothingWhenRegistryFails(t *testing.T) {
+	opt := t.TempDir()
+	stageSweepVersion(t, opt, "acct1", "v1", "blog", 48*time.Hour)
+	sweepStagedVersions(fakeLister{err: errors.New("database is locked")}, opt, 6*time.Hour, time.Now())
+	if !staged(t, opt, "v1") {
+		t.Error("swept with an unreadable registry")
+	}
+}
+
+// Likewise for an unreadable live dir.
+func TestSweepStagedVersionsDeletesNothingWhenLivePinsFail(t *testing.T) {
+	opt := t.TempDir()
+	stageSweepVersion(t, opt, "acct1", "v1", "blog", 48*time.Hour)
+	if err := os.MkdirAll(filepath.Join(opt, "live"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(opt, "live", "stray"), []byte("not a link"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sweepStagedVersions(fakeLister{}, opt, 6*time.Hour, time.Now())
+	if !staged(t, opt, "v1") {
+		t.Error("swept with an unreadable live dir")
+	}
+}
+
+// The live link is believed over the registry: PointLive succeeding and
+// SetVersions then failing on a full /data is the incident's own state, and
+// the link is the only record of what is running.
+func TestSweepStagedVersionsBelievesLiveLinkOverRegistry(t *testing.T) {
+	opt := t.TempDir()
+	stageSweepVersion(t, opt, release.OpsAccount, "v2", "edge", 48*time.Hour)
+	if err := release.PointLive(opt, "edge.example.com", release.OpsAccount, "v2", "edge"); err != nil {
+		t.Fatal(err)
+	}
+	// The registry still says v1 — the version write never landed.
+	reg := fakeLister{routes: []registry.Route{{Host: "edge.example.com", Version: "v1"}}}
+	sweepStagedVersions(reg, opt, 6*time.Hour, time.Now())
+	if !staged(t, opt, "v2") {
+		t.Fatal("the running version was removed because the registry had not caught up")
+	}
+}
+
+func TestVersionSweepGrace(t *testing.T) {
+	env := func(v string) func(string) string {
+		return func(k string) string {
+			if k == versionSweepGraceEnv {
+				return v
+			}
+			return ""
+		}
+	}
+	if got := versionSweepGrace(env("")); got != release.DefaultSweepGrace {
+		t.Errorf("unset = %s, want %s", got, release.DefaultSweepGrace)
+	}
+	if got := versionSweepGrace(env("30m")); got != 30*time.Minute {
+		t.Errorf("30m = %s", got)
+	}
+	// Garbage and negatives fall back rather than sweeping with a zero grace.
+	for _, bad := range []string{"soon", "-1h"} {
+		if got := versionSweepGrace(env(bad)); got != release.DefaultSweepGrace {
+			t.Errorf("%q = %s, want the default %s", bad, got, release.DefaultSweepGrace)
+		}
+	}
+}
+
+// The pass lock is what makes the sweep safe against a concurrent
+// carlos-stage.service, so it has to actually exclude.
+func TestLockAdoptPassExcludes(t *testing.T) {
+	dd := t.TempDir()
+	unlock, err := lockAdoptPass(dd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := make(chan struct{})
+	go func() {
+		second, err := lockAdoptPass(dd)
+		if err == nil {
+			second()
+		}
+		close(held)
+	}()
+	select {
+	case <-held:
+		t.Fatal("a second pass took the lock while the first held it")
+	case <-time.After(100 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second pass never got the lock after the first released it")
+	}
+}
+
+// The adopt lock and the restart marks lock are different files: RunAdopt
+// holds the first for the whole pass and restartPass takes the second inside
+// it, so sharing an inode would deadlock every pass that restarts anything.
+func TestAdoptAndRestartLocksAreDistinct(t *testing.T) {
+	dd := t.TempDir()
+	unlock, err := lockAdoptPass(dd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	inner, err := lockRestartMarks(restartMarksPath(dd))
+	if err != nil {
+		t.Fatalf("restart marks lock blocked by the pass lock: %v", err)
+	}
+	inner()
+}

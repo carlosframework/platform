@@ -619,8 +619,8 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			readFailed = true
 			continue
 		}
-		var rec Record
-		if err := json.Unmarshal(raw, &rec); err != nil {
+		rec, err := DecodeRecord(raw)
+		if err != nil {
 			log.Printf("provision: skipping record %s: malformed: %v", key, err)
 			protect[host] = true
 			continue
@@ -1126,8 +1126,8 @@ func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
 		if err != nil {
 			return nil, fmt.Errorf("provision: read record %s: %w", key, err)
 		}
-		var rec Record
-		if err := json.Unmarshal(raw, &rec); err != nil {
+		rec, err := DecodeRecord(raw)
+		if err != nil {
 			log.Printf("provision: skipping record %s: malformed: %v", key, err)
 			continue
 		}

@@ -55,7 +55,7 @@ func TestControlPlaneAppRefusesTrash(t *testing.T) {
 	// And WHERE to clear it. A CLI caller has no page in front of them, so a
 	// refusal that names the flag without naming the card strands exactly the
 	// operator it just stopped.
-	if !strings.Contains(msg, "/a/bab/apps/console/settings") {
+	if !strings.Contains(msg, "/a/bab/apps/console/settings/advanced") {
 		t.Fatalf("refusal %q does not point at the settings card that can clear the flag", msg)
 	}
 	present, err := fx.st.HasAppIn(OpsAccountID, "console")
@@ -343,7 +343,7 @@ func TestOwnerClearsTheControlPlaneFlag(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	// The page has to OFFER it, or the door might as well not exist.
-	if _, _, page := get(t, c, fx.u("/apps/console/settings")); !strings.Contains(page, "/apps/console/control-plane/clear") {
+	if _, _, page := get(t, c, fx.u("/apps/console/settings/advanced")); !strings.Contains(page, "/apps/console/control-plane/clear") {
 		t.Fatalf("the settings page offers no way to clear the flag:\n%s", page)
 	}
 	status, loc, body := postGated(t, fx, c, fx.u("/apps/console/control-plane/clear"),
@@ -356,7 +356,7 @@ func TestOwnerClearsTheControlPlaneFlag(t *testing.T) {
 		t.Fatalf("AppFlags after a confirmed clear = %v %v, want false", cp, err)
 	}
 	// The card is state-driven: with the flag gone, so is the button.
-	if _, _, page := get(t, c, fx.u("/apps/console/settings")); strings.Contains(page, "/apps/console/control-plane/clear") {
+	if _, _, page := get(t, c, fx.u("/apps/console/settings/advanced")); strings.Contains(page, "/apps/console/control-plane/clear") {
 		t.Fatalf("the clear form is still offered on an app that is no longer flagged:\n%s", page)
 	}
 	// And the verb that was refused now works — the whole point of the door.
@@ -439,7 +439,7 @@ func TestOwnerSetsTheControlPlaneFlagWithoutAPasskey(t *testing.T) {
 	c := signInPaul(t, fx)
 	csrf := sessionToken(t, fx, c)
 
-	if _, _, page := get(t, c, fx.u("/apps/titogo/settings")); !strings.Contains(page, "/apps/titogo/control-plane/set") {
+	if _, _, page := get(t, c, fx.u("/apps/titogo/settings/advanced")); !strings.Contains(page, "/apps/titogo/control-plane/set") {
 		t.Fatalf("the settings page offers no way to set the flag:\n%s", page)
 	}
 	status, loc, body := postForm(t, c, fx.u("/apps/titogo/control-plane/set"),
@@ -447,7 +447,7 @@ func TestOwnerSetsTheControlPlaneFlagWithoutAPasskey(t *testing.T) {
 	if status != http.StatusSeeOther {
 		t.Fatalf("set the flag = %d -> %q:\n%s", status, loc, body)
 	}
-	if loc != fx.path("/apps/titogo/settings") {
+	if loc != fx.path("/apps/titogo/settings/advanced") {
 		t.Fatalf("set redirected to %q, want the settings tab — a Keymail redirect means setting grew a passkey it must not have", loc)
 	}
 	if cp, _, err := fx.st.AppFlags(OpsAccountID, "titogo"); err != nil || !cp {
@@ -492,7 +492,7 @@ func TestMemberCannotSetTheControlPlaneFlag(t *testing.T) {
 	signUp(t, fx, owner, "code-cp-set-owner-probe")
 	status, loc, _ = postForm(t, owner, fx.u("/apps/titogo/control-plane/set"),
 		url.Values{"csrf": {sessionToken(t, fx, owner)}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/titogo/settings") {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/titogo/settings/advanced") {
 		t.Fatalf("the OWNER on the same URL = %d -> %q, want the handler's redirect — the member's 404 may just be a missing route", status, loc)
 	}
 	if cp, _, err := fx.st.AppFlags(OpsAccountID, "titogo"); err != nil || !cp {
@@ -519,7 +519,7 @@ func TestControlPlaneAppRefusesStoreDestroy(t *testing.T) {
 	if status != http.StatusSeeOther {
 		t.Fatalf("destroy a control-plane app's store = %d -> %q:\n%s", status, loc, body)
 	}
-	if loc != fx.path("/apps/console/settings") {
+	if loc != fx.path("/apps/console/settings/storage") {
 		t.Fatalf("refusal redirected to %q, want the settings tab — a Keymail redirect means the guard ran too late", loc)
 	}
 	if rec := storedRecord(t, fx, "console"); rec == nil {
@@ -531,7 +531,7 @@ func TestControlPlaneAppRefusesStoreDestroy(t *testing.T) {
 	}
 	status, loc, body = postGated(t, fx, c, fx.u("/apps/console/store/destroy"),
 		url.Values{"csrf": {csrf}, "confirm": {"console"}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/console/settings") {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/console/settings/storage") {
 		t.Fatalf("destroy after clearing the flag = %d -> %q:\n%s", status, loc, body)
 	}
 	if rec := storedRecord(t, fx, "console"); rec != nil {
@@ -925,7 +925,7 @@ func TestControlPlaneAppRefusesInstanceDelete(t *testing.T) {
 	if !strings.Contains(out, "control plane") {
 		t.Fatalf("refusal %q does not name the flag the operator has to clear", out)
 	}
-	if !strings.Contains(out, "/a/bab/apps/console/settings") {
+	if !strings.Contains(out, "/a/bab/apps/console/settings/advanced") {
 		t.Fatalf("refusal %q does not point at the settings card that can clear the flag", out)
 	}
 	// The record survived. This is the assertion the door exists for: the
@@ -1128,7 +1128,7 @@ func TestControlPlaneAppRefusesDomainDetach(t *testing.T) {
 	if !strings.Contains(out, "control plane") {
 		t.Fatalf("refusal %q does not name the flag the operator has to clear", out)
 	}
-	if !strings.Contains(out, "/a/bab/apps/kass/settings") {
+	if !strings.Contains(out, "/a/bab/apps/kass/settings/advanced") {
 		t.Fatalf("refusal %q does not point at the settings card that can clear the flag", out)
 	}
 	claimOf(t, fx, host)
@@ -1181,7 +1181,7 @@ func TestControlPlaneAppRefusesBrowserDomainDetach(t *testing.T) {
 	if !strings.Contains(body, "control plane") {
 		t.Fatalf("browser refusal does not name the flag:\n%s", body)
 	}
-	if !strings.Contains(body, "/a/bab/apps/kass/settings") {
+	if !strings.Contains(body, "/a/bab/apps/kass/settings/advanced") {
 		t.Fatalf("browser refusal does not point at the settings card that can clear the flag:\n%s", body)
 	}
 	claimOf(t, fx, host)
@@ -1192,7 +1192,7 @@ func TestControlPlaneAppRefusesBrowserDomainDetach(t *testing.T) {
 	}
 	if status, loc, body := postForm(t, c, fx.u("/apps/kass/domains/detach"),
 		url.Values{"csrf": {csrf}, "host": {host}, "confirm": {host}}); status != http.StatusSeeOther ||
-		loc != fx.path("/apps/kass/settings") {
+		loc != fx.path("/apps/kass/settings/domains") {
 		t.Fatalf("browser detach once the flag is cleared = %d -> %q, want 303 -> settings:\n%s", status, loc, body)
 	}
 	claimAbsent(t, fx, host)

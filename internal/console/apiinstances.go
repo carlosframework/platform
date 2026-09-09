@@ -410,6 +410,9 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		if q.Q != "" && !strings.Contains(rec.Host, q.Q) {
 			continue
 		}
+		if q.Channel != "" && rec.Channel != q.Channel {
+			continue
+		}
 		if q.Health != "" && h != q.Health {
 			continue
 		}
@@ -544,6 +547,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		Host    string `json:"host"`
 		Region  string `json:"region"`
 		Channel string `json:"channel"`
+		Message string `json:"message"`
 		// The route SHAPE fields (route-records design §3, HA design §II).
 		// All optional, all defaulting to the exact route this door minted
 		// before they existed, and all gated by provision.ValidateShape
@@ -581,6 +585,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		Health      *provision.Health `json:"probe"`
 	}
 	if !readJSON(w, r, &req) {
+		return
+	}
+	message, ok := checkedActivityMessage(w, req.Message)
+	if !ok {
 		return
 	}
 	host := strings.TrimSpace(req.Host)
@@ -667,10 +675,31 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// deployment's home", which always exists); and the whole gate is
 	// dormant until some box publishes a placement code, so a console rolled
 	// ahead of its fleet changes nothing.
+	//
+	// The gate has TWO bars, and which one applies depends on what is being
+	// created. Every kind needs the region to be REACHABLE — a box nothing
+	// can dial homes nothing. Only a socket-backed instance additionally
+	// needs the region to HOST, because only that kind is spawned by an
+	// activator: a static route is served from bucket bytes by every armed
+	// edge with no process at all, and an addr-backed service proxies to a
+	// process the platform never starts. Gating those two on hosting would
+	// refuse a perfectly serveable static site in a region for want of a
+	// hibernation bucket it would never have used. The predicate is
+	// provision.Record's own (DerivesPaths), asked of a probe record rather
+	// than restated here, so it cannot drift from what reconcile will mint.
 	if placed == "" && region != "" {
-		if set, published := armedPlacements(ctx, s.cfg.Releases); published && !set[region] {
+		probe := provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs}
+		caps, published := placements(ctx, s.cfg.Releases)
+		switch {
+		case !published:
+			// Dormant: the fleet predates the placement field.
+		case !caps[region].Reachable:
 			jsonError(w, http.StatusBadRequest,
-				"region "+region+" is not armed in this deployment — armed: "+armedCodes(set))
+				"region "+region+" is not armed in this deployment — armed: "+armedCodes(reachableSet(caps)))
+			return
+		case probe.DerivesPaths() && !caps[region].Hosting:
+			jsonError(w, http.StatusBadRequest,
+				"region "+region+" is reachable but cannot host an instance — no box there has its hibernation activator configured. Regions that can: "+armedCodes(hostingSet(caps)))
 			return
 		}
 	}
@@ -774,7 +803,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// (TTL 60) written HERE, after the record write and before the
 	// response, behind an interface the deployment configures (nil =
 	// wildcard-covered). Recorded, not built.
-	s.audit(acct, app, principal, "instance-create", "created instance "+host+" (cli)")
+	s.auditActivity(acct, app, principal, Activity{
+		Action: "instance-create", TargetType: "instance", Target: host, Message: message,
+		Detail: "created instance " + host + " (cli)",
+	})
 	// The record is what a box's reconcile leg mints a route from, so this is
 	// a box-consumed write (carlos-deploy §3): announce it, and the instance
 	// is serving seconds after signup instead of on the hour.
@@ -1192,6 +1224,10 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	message, ok := checkedActivityMessage(w, r.Header.Get(activityMessageHeader))
+	if !ok {
+		return
+	}
 	// The eighth destructive door, and the one with the shortest fuse:
 	// deleting a control-plane app's record is how the provisioning
 	// reconciler's removal phase is TOLD to retire the console's route, so a
@@ -1237,7 +1273,10 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 	// idempotency makes "deleted" and "already gone" indistinguishable from
 	// the store, and the fact worth recording is that this principal asked
 	// for this host to stop existing.
-	s.audit(acct, app, principal, "instance-delete", "deleted instance "+host+" (cli)")
+	s.auditActivity(acct, app, principal, Activity{
+		Action: "instance-delete", TargetType: "instance", Target: host, Message: message,
+		Detail: "deleted instance " + host + " (cli)",
+	})
 	// Retiring a route is reconcile's work too, and the direction people want
 	// FAST: the announcement is what takes the route down in seconds.
 	s.bumpSerial(ctx)

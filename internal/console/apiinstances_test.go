@@ -852,6 +852,14 @@ func TestAPIInstanceListHealthAndFilters(t *testing.T) {
 	if got := hostsOf(unknown); !slices.Equal(got, order) {
 		t.Errorf("health=nonsense = %v, want everything — an unknown word is no filter", got)
 	}
+	stable, _ := get(t, "?channel=stable")
+	if got := hostsOf(stable); !slices.Equal(got, order) || stable.Total != len(order) {
+		t.Errorf("channel=stable = %v total %d, want all stable records", got, stable.Total)
+	}
+	missing, _ := get(t, "?channel=retired")
+	if got := hostsOf(missing); len(got) != 0 || missing.Total != 0 {
+		t.Errorf("channel=retired widened to %v total %d", got, missing.Total)
+	}
 
 	// 5) ADDITIVE: the OLD client's shape still parses, and every field a
 	//    record already had is byte-identical. The keys the wire gained are
@@ -1739,9 +1747,28 @@ func TestAPIInstanceDelete(t *testing.T) {
 		t.Fatalf("the manifest was destroyed by a traversal delete: %v", err)
 	}
 
-	status, _, out := rawReq(t, http.MethodDelete, u+"/acme.go.tito.io", token, "")
+	req, err := http.NewRequest(http.MethodDelete, u+"/acme.go.tito.io", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set(activityMessageHeader, "retire the old web copy")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outBytes, err := io.ReadAll(res.Body)
+	res.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, out := res.StatusCode, string(outBytes)
 	if status != http.StatusOK || !strings.Contains(out, "deleted") {
 		t.Fatalf("delete = %d %s, want 200 deleted", status, out)
+	}
+	events, err := fx.st.Events(OpsAccountID, "titogo", 1)
+	if err != nil || len(events) != 1 || events[0].Message != "retire the old web copy" {
+		t.Fatalf("delete activity = %+v, %v", events, err)
 	}
 	if _, _, err := fx.rel.Get(context.Background(),
 		provision.RecordKey("bab", "titogo", "acme.go.tito.io")); err == nil {

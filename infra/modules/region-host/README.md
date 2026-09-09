@@ -29,6 +29,30 @@ meant to be.
    AWS_REGION=eu-west-1
    ```
 
+   That is enough to make the box an **edge**: it will terminate TLS, adopt
+   releases, converge routes and serve static sites. It is not enough to run
+   an app. If this region is to **host instances**, it also needs its own
+   data bucket — the one `tofu apply` already made and granted the host role:
+
+   ```sh
+   CARLOS_HIBERNATE_BUCKET=carlos-myco-ie-123456789012
+   CARLOS_HIBERNATE_REGION=eu-west-1
+   CARLOS_HIBERNATE_PREFIX=instances
+   ```
+
+   Without those, the hibernation activator never arms, and nothing on the
+   box ever starts an instance's process. The failure is quiet from the
+   box's side — the record is accepted, the route is minted and the binary
+   is staged, and only the request finds out — so the box now publishes
+   what it was told as `hibernation_configured` in its edges file, and the
+   console refuses instance creates into a region whose boxes report false
+   rather than accepting one that would strand. Add the variables and
+   restart `carlos-edge` and the region arms itself within a minute or two.
+
+   `CARLOS_HIBERNATE_REGION` is the AWS region of the **data bucket**, and
+   like `AWS_REGION` above it is a real AWS region name, not a placement
+   code.
+
    `AWS_REGION` is the one that bites. It must name the region the
    **deployment bucket** lives in, not the region this box is in. The AWS Go
    SDK does not follow S3's cross-region redirects, so a box in Sydney
@@ -64,7 +88,9 @@ half never leaves your secret store and never touches a box. There is
 nothing region-specific to create, copy or rotate when you add a region.
 
 What a region does need is in the four steps above and nothing more: the
-binary, `host.env`, `carlos bootstrap`, start the edge.
+binary, `host.env`, `carlos bootstrap`, start the edge. The only thing that
+is easy to leave out is the hibernation block in step 2 — and leaving it out
+is what makes a region an edge that cannot host.
 
 ## Arming the root passes
 

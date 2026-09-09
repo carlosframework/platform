@@ -102,10 +102,15 @@ func (s *Server) handleAPIFeaturesSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Set   map[string]string `json:"set"`
-		Unset []string          `json:"unset"`
+		Set     map[string]string `json:"set"`
+		Unset   []string          `json:"unset"`
+		Message string            `json:"message"`
 	}
 	if !readJSON(w, r, &in) {
+		return
+	}
+	message, ok := checkedActivityMessage(w, in.Message)
+	if !ok {
 		return
 	}
 	if len(in.Set) == 0 && len(in.Unset) == 0 {
@@ -145,7 +150,10 @@ func (s *Server) handleAPIFeaturesSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if changed {
-		s.audit(acct, app, principal, "features", featuresAuditDetail(in.Set, in.Unset))
+		s.auditActivity(acct, app, principal, Activity{
+			Action: "features", TargetType: "app", Target: app, Message: message,
+			Detail: featuresAuditDetail(in.Set, in.Unset),
+		})
 	}
 	resp := featuresResponse(acct.Sqid, app, rec)
 	resp.Changed = &changed

@@ -218,6 +218,11 @@ func TestServerRelaysBothLegs(t *testing.T) {
 	}
 
 	id := Identity{"abc", "meet"}
+	// Socket delivery can finish before the forwarding goroutine records bytes.
+	waitFor(t, func() bool {
+		in, out, _ := meter.totals(id)
+		return in >= 4 && out >= 4
+	})
 	in, out, _ := meter.totals(id)
 	if in < 4 {
 		t.Fatalf("in = %d, want at least the 4 bytes forwarded to the peer", in)

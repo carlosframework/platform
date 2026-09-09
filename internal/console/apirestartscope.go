@@ -103,6 +103,7 @@ func (s *Server) handleAPIRestartScope(w http.ResponseWriter, r *http.Request) {
 		Host        string `json:"host"`
 		Environment string `json:"environment"`
 		DryRun      bool   `json:"dry_run"`
+		Message     string `json:"message"`
 	}
 	// STRICT, and that is a safety property rather than pedantry: a key this
 	// door does not declare — `"hosts"` for `"host"`, a field a future client
@@ -110,6 +111,10 @@ func (s *Server) handleAPIRestartScope(w http.ResponseWriter, r *http.Request) {
 	// it, which resolves to the whole app. A door that exists because the other
 	// door widens must not widen on a typo of its own.
 	if !readJSONStrictLimit(w, r, &req, restartScopeMaxBytes) {
+		return
+	}
+	message, ok := checkedActivityMessage(w, req.Message)
+	if !ok {
 		return
 	}
 	host := strings.TrimSpace(req.Host)
@@ -217,7 +222,17 @@ func (s *Server) handleAPIRestartScope(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not request the restart — nothing was cycled; try again")
 		return
 	}
-	s.audit(acct, app, addr, "restart", restartAuditWords(scope))
+	targetType := "instance"
+	if scope.Kind == release.RestartScopeEnvironment {
+		targetType = "environment"
+	}
+	s.auditActivity(acct, app, addr, Activity{
+		Action:     "restart",
+		TargetType: targetType,
+		Target:     scope.Value,
+		Message:    message,
+		Detail:     restartAuditWords(scope),
+	})
 	// The request is in the bucket; this is what makes boxes LOOK at it — they
 	// read restart requests only when the serial moves.
 	s.bumpSerial(ctx)

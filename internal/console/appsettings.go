@@ -46,8 +46,34 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
+// appSettingsSections is the closed set accepted after /settings/. Keeping
+// this server-side means a typo gets the same 404 as any other unknown app
+// page, rather than rendering an empty settings shell.
+var appSettingsSections = map[string]bool{
+	"general":  true,
+	"domains":  true,
+	"pipeline": true,
+	"storage":  true,
+	"email":    true,
+	"features": true,
+	"advanced": true,
+	"delete":   true,
+}
+
+func appSettingsURL(acct, app, section string) string {
+	base := "/a/" + url.PathEscape(acct) + "/apps/" + url.PathEscape(app) + "/settings"
+	if section == "" || section == "general" {
+		return base
+	}
+	return base + "/" + section
+}
+
 // SettingsView is what the Settings tab knows beyond the shared AppView.
 type SettingsView struct {
+	// NoBucket distinguishes a console deliberately running without a
+	// deployment store from a transient read failure.
+	NoBucket bool
+
 	// CanRename: nothing outside the console database knows this name yet.
 	// RenameBlocked carries the reason when it is false.
 	CanRename     bool
@@ -76,19 +102,25 @@ type SettingsView struct {
 	// and a zero card when there is genuinely no store, which is what the
 	// "ask for one" line renders from.
 	Store *StoreCard
+	// StoreUnavailable distinguishes a failed read from a genuinely absent
+	// record, so the section remains present and does not claim there is no
+	// store during a transient failure.
+	StoreUnavailable bool
 
 	// Mail is the app's tenant email as this page sees it (issue #240) —
 	// object storage's sibling primitive, same declare -> provision ->
 	// deliver -> rotate shape, and the same error discipline as Store: nil
 	// on a read failure, a zero card when there is genuinely no record.
-	Mail *MailCard
+	Mail            *MailCard
+	MailUnavailable bool
 
 	// Features is the app's feature flags as the platform serves them
 	// (#347, apifeatures.go) — read-only here; the write is the audited,
 	// admin-gated CLI door. Same error discipline as Store: nil on a read
 	// failure (the page says nothing rather than "none set" about a record
 	// it could not parse), a zero card when there genuinely are none.
-	Features *FeaturesCard
+	Features            *FeaturesCard
+	FeaturesUnavailable bool
 
 	// Domains is this page's OWN Domains & TLS rows (settingsDomains): a
 	// copy of AppView.Domains with a placeholder row appended for any of
@@ -257,6 +289,7 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 	}
 	sv.Gates, sv.GatesUnavailable = s.settingsGates(ctx, acct, p.AppName)
 	if s.cfg.Releases == nil {
+		sv.NoBucket = true
 		sv.RenameBlocked = "No deployment bucket on this host, so the never-shipped check cannot run."
 		return sv
 	}
@@ -273,6 +306,9 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 	sv.Store = s.storeCard(ctx, acct, p.AppName)
 	sv.Mail = s.mailCard(ctx, acct, p.AppName)
 	sv.Features = s.featuresCard(ctx, acct, p.AppName)
+	sv.StoreUnavailable = sv.Store == nil
+	sv.MailUnavailable = sv.Mail == nil
+	sv.FeaturesUnavailable = sv.Features == nil
 	if ra := p.Detail.RouteAccount; ra != "" && p.Detail.AllMismatched {
 		sv.MismatchTarget = ra
 		if target, err := s.store.AccountBySqid(ra); err == nil && target != nil {
@@ -553,7 +589,7 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "general"), http.StatusSeeOther)
 	}
 	// The control plane keeps its name (controlplane.go): the fleet's release
 	// keys, its channels and the units that exec them are all written in it.
@@ -569,15 +605,18 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 	// the mux prefers the literal, so no console page could ever show it.
 	to := normalizeAppName(r.FormValue("to"))
 	if !release.ValidApp(to) {
-		back("err", "App names are lowercase letters, digits and dashes.")
+		s.renderAppSettingsForm(w, r, http.StatusUnprocessableEntity, "general",
+			"App names are lowercase letters, digits and dashes.", map[string]string{"rename": r.FormValue("to")})
 		return
 	}
 	if to == "new" {
-		back("err", "That name is reserved.")
+		s.renderAppSettingsForm(w, r, http.StatusUnprocessableEntity, "general",
+			"That name is reserved.", map[string]string{"rename": r.FormValue("to")})
 		return
 	}
 	if to == app {
-		back("err", "That is already this app's name.")
+		s.renderAppSettingsForm(w, r, http.StatusUnprocessableEntity, "general",
+			"That is already this app's name.", map[string]string{"rename": r.FormValue("to")})
 		return
 	}
 	if s.cfg.Releases == nil {
@@ -652,7 +691,7 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(acct, to, addr, "rename", "renamed "+app+" to "+to)
 	s.setFlash(w, "ok", "Renamed "+app+" to "+to+".")
-	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(to)+"/settings", http.StatusSeeOther)
+	http.Redirect(w, r, appSettingsURL(acct.Sqid, to, "general"), http.StatusSeeOther)
 }
 
 // renameAdvice maps RenameAppIn's refusals onto the sentence a person can
@@ -688,7 +727,7 @@ func (s *Server) handleAppGate(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings",
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "domains"),
 			http.StatusSeeOther)
 	}
 	if s.cfg.Releases == nil {
@@ -777,7 +816,7 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "delete"), http.StatusSeeOther)
 	}
 	// Outright, before the typed name and long before the passkey: the flag
 	// is the guard, and no gesture answers it (controlplane.go).
@@ -901,7 +940,7 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	// ownership gate and is entitled to know what went wrong.
 	fail := func(msg string) {
 		s.setFlash(w, "err", msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "storage"), http.StatusSeeOther)
 	}
 	// The sixth destructive door, and the one whose ceremony is closest to
 	// enough without being it: owner, CSRF, the typed BUCKET name and a
@@ -998,7 +1037,7 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	// bump that stands until the hourly floor comes round.
 	s.bumpSerial(ctx)
 	s.setFlash(w, "ok", flash)
-	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+	http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "storage"), http.StatusSeeOther)
 }
 
 // storeConfirmWord is what a person must type to destroy a store: the BUCKET
@@ -1039,7 +1078,7 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
-		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings", http.StatusSeeOther)
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "general"), http.StatusSeeOther)
 	}
 	// The control plane does not change accounts: its releases are read from
 	// one account's prefix by every box in the fleet (controlplane.go).
@@ -1047,7 +1086,11 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 		back("err", msg)
 		return
 	}
-	target, agreed, err := s.routeAccountFor(app)
+	target, agreed, err := s.routeAccountFor(addr, acct, app)
+	if errors.Is(err, errMoveTargetUnavailable) {
+		http.NotFound(w, r)
+		return
+	}
 	if err != nil {
 		back("err", "Could not read the routes — nothing was moved. Try again.")
 		return
@@ -1129,45 +1172,38 @@ func moveAdvice(err error, destName string) string {
 	return "Try again."
 }
 
-// routeAccountFor reads what the ROUTES say the app's account is, and whether
-// they say it with one voice: the first non-platform route's stamped account,
-// plus agreed=false the moment any other non-platform route names a different
-// one. Both are read fresh at action time, so the move never trusts a stale
-// page.
-//
-// The Settings card only offers the move when AllMismatched (assembleSettings),
-// and under AllMismatched every non-platform route disagrees with the viewed
-// account — so the first route is provably also the first MISMATCHED one, and
-// the target here is the same account Assemble's mismatchedByApp[app][0].Account
-// is. But a target alone cannot police the door: outside that gate the first
-// route may be the ONLY one disagreeing, and moving to it would re-home the
-// record away from where most of the app's hosts actually deploy from. agreed
-// is what the handler refuses on — an app whose routes contradict each other
-// has no single account to move to, and the routes are the repair, not the
-// record. An app with no non-platform routes at all agrees vacuously (target
-// ""), which the handler's own nothing-to-move refusal then catches.
-func (s *Server) routeAccountFor(app string) (target string, agreed bool, err error) {
-	reg, err := openRegistry(s.cfg.Registry)
+var errMoveTargetUnavailable = errors.New("move target unavailable to this viewer")
+
+// routeAccountFor recomputes the viewer-safe diagnostic at action time. It
+// grants a target only when every relevant route points to one accessible
+// account which does not already claim its own same-named app.
+func (s *Server) routeAccountFor(address string, source *Account, app string) (target string, agreed bool, err error) {
+	review, all, err := s.appAccountReview(address, source, app)
 	if err != nil {
 		return "", false, err
 	}
-	routes, err := reg.List()
-	if err != nil {
-		return "", false, err
+	if all {
+		target := review.Groups[0].Account.Sqid
+		reg, err := openRegistry(s.cfg.Registry)
+		if err != nil {
+			return "", false, err
+		}
+		routes, err := reg.List()
+		if err != nil {
+			return "", false, err
+		}
+		for _, rt := range routes {
+			if rt.App == app && !rt.Platform && release.RouteAccount(rt) != target {
+				return "", false, nil
+			}
+		}
+		return target, true, nil
 	}
-	var seen bool
-	for _, rt := range routes {
-		if rt.App != app || rt.Platform {
-			continue
-		}
-		acct := release.RouteAccount(rt)
-		if !seen {
-			target, seen = acct, true
-			continue
-		}
-		if acct != target {
-			return target, false, nil
-		}
+	if review.blocked {
+		return "", false, errMoveTargetUnavailable
 	}
-	return target, true, nil
+	if review.Count == 0 && !review.blocked {
+		return source.Sqid, true, nil
+	}
+	return "", false, nil
 }

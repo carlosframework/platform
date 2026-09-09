@@ -110,6 +110,25 @@ func armedCodes(set map[string]bool) string {
 	return strings.Join(codes, ", ")
 }
 
+// stagingCodes is armedCodes for the move door's stricter bar: the regions
+// that publish a staging bucket, which is the set a move can actually name.
+// A separate renderer rather than a flag on armedCodes, because a refusal
+// that listed "armed" regions a move still could not use would send the
+// caller round the same loop again.
+func stagingCodes(caps map[string]placementCapability) string {
+	codes := make([]string, 0, len(caps))
+	for c, cap := range caps {
+		if cap.Reachable && cap.Staging {
+			codes = append(codes, c)
+		}
+	}
+	slices.Sort(codes)
+	if len(codes) == 0 {
+		return "(none)"
+	}
+	return strings.Join(codes, ", ")
+}
+
 // homeRegionIn/Out translate between the home region's NAME (Config's
 // CONSOLE_HOME_REGION, what pickers and callers speak — issue #346) and the
 // record's "" (the unconstrained value the fleet's reconcile has always
@@ -184,13 +203,27 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 	// The armed gate is MANDATORY for moves — unlike create there is no
 	// dormant path, because a move needs a live target box to restore on;
 	// a deployment with no armed placements cannot be a move target at all.
-	set, armed := armedPlacements(r.Context(), s.cfg.Releases)
-	if !armed {
+	//
+	// And the bar here is STAGING, not merely hosting: the requirement is
+	// unconditional and is the target's published data-bucket coordinates,
+	// because that is precisely what the worker on the other side demands.
+	// internal/host's moveTargets skips any target whose edges file carries
+	// no data_bucket, and runMoveRound then answers "target region %s
+	// publishes no data bucket yet — waiting" on every pass, forever. Before
+	// this the door accepted such a target on reachability alone and the
+	// move wedged in preparing with no way out but a manual cancel — the
+	// door and the worker disagreeing about the same fact, which is the
+	// failure this whole family of gates exists to prevent. Unknown is not
+	// an acceptable answer for a move the way it is for a create: a create
+	// into an unconfigured box strands one instance, while a move stakes a
+	// LIVE instance's residence on a lane that does not exist.
+	caps, published := placements(r.Context(), s.cfg.Releases)
+	if !published {
 		jsonError(w, http.StatusBadRequest, "this deployment publishes no armed regions — nothing to move to")
 		return
 	}
-	if !set[to] {
-		jsonError(w, http.StatusBadRequest, "region "+to+" is not armed in this deployment — armed: "+armedCodes(set))
+	if !caps[to].Reachable || !caps[to].Staging {
+		jsonError(w, http.StatusBadRequest, "region "+to+" cannot take a move in this deployment — it publishes no staging bucket. Regions that can: "+stagingCodes(caps))
 		return
 	}
 	s.moveTransition(w, r, acct, app, host, provision.MoveRequest(to, time.Now()), http.StatusAccepted)

@@ -22,14 +22,14 @@ func TestAppSettingsGateSetAndClear(t *testing.T) {
 	csrf := sessionToken(t, fx, c)
 
 	// The page shows the host as open, with a form.
-	_, _, body := get(t, c, fx.u("/apps/titogo/settings"))
+	_, _, body := get(t, c, fx.u("/apps/titogo/settings/domains"))
 	if !strings.Contains(body, "Password gate") || !strings.Contains(body, "pw.go.tito.io") || !strings.Contains(body, "Open") {
 		t.Fatalf("settings page lacks the gate section: %s", body)
 	}
 
 	status, loc, _ := postForm(t, c, fx.u("/apps/titogo/gate"),
 		url.Values{"csrf": {csrf}, "host": {"pw.go.tito.io"}, "action": {"set"}, "password": {"correct horse"}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/titogo/settings") {
+	if status != http.StatusSeeOther || loc != fx.path("/apps/titogo/settings/domains") {
 		t.Fatalf("set = %d -> %q", status, loc)
 	}
 	rec, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "pw.go.tito.io")
@@ -39,7 +39,7 @@ func TestAppSettingsGateSetAndClear(t *testing.T) {
 	if !strings.HasPrefix(rec.Gate, "$2a$10$") {
 		t.Fatalf("stored gate = %q", rec.Gate)
 	}
-	_, _, body = get(t, c, fx.u("/apps/titogo/settings"))
+	_, _, body = get(t, c, fx.u("/apps/titogo/settings/domains"))
 	if !strings.Contains(body, "Password set on pw.go.tito.io.") || !strings.Contains(body, "Turn off") {
 		t.Fatalf("after set: %s", body)
 	}
@@ -50,7 +50,7 @@ func TestAppSettingsGateSetAndClear(t *testing.T) {
 	// A short password is refused with the rule, and nothing changes.
 	postForm(t, c, fx.u("/apps/titogo/gate"),
 		url.Values{"csrf": {csrf}, "host": {"pw.go.tito.io"}, "action": {"set"}, "password": {"short"}})
-	_, _, body = get(t, c, fx.u("/apps/titogo/settings"))
+	_, _, body = get(t, c, fx.u("/apps/titogo/settings/domains"))
 	if !strings.Contains(body, "at least 8 characters") {
 		t.Fatalf("short password not refused on the page: %s", body)
 	}

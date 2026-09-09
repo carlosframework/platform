@@ -226,6 +226,11 @@ func (s *Store) migrate() error {
 		// ops, which is where every pre-accounts app lived — so no history is
 		// lost and none of it lands in somebody else's account.
 		`ALTER TABLE audit ADD COLUMN account_id INTEGER NOT NULL DEFAULT 1;`,
+		// Structured activity is additive to the original prose-only detail.
+		// Empty fields mean an old row; Detail remains its lossless fallback.
+		`ALTER TABLE audit ADD COLUMN target_type TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE audit ADD COLUMN target TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE audit ADD COLUMN message TEXT NOT NULL DEFAULT '';`,
 		// Trash state for apps (30-day cooloff; the row IS the name
 		// reservation, so it survives trash and dies at purge) and tombstone
 		// MEMORY for accounts: a marked account row is never re-materialized,
@@ -1822,12 +1827,20 @@ func (s *Store) TakeConfirmation(rawToken string, now time.Time) (string, bool) 
 // ---- audit (recent activity) ------------------------------------------------
 
 // Event is one audit row: something an owner did to an app through the
-// console. The audit is the console's own record of its own mutations —
-// platform state stays in the registry and the bucket, and promotions made
-// with the CLI never appear here.
+// console, in the browser or through its API. Platform state stays in the
+// registry and the bucket; direct-bucket mutations do not enter this trail.
 type Event struct {
-	App, Address, Action, Detail string
-	CreatedAt                    time.Time
+	App, Address, Action, TargetType, Target, Message, Detail string
+	TargetURL                                                 string
+	CreatedAt                                                 time.Time
+}
+
+// Activity is the structured half of an audit row. Action and target are
+// chosen by the server after it has authorised and applied the mutation;
+// Message is optional context supplied by the person making it. Detail is
+// retained for rows and callers which predate the structured shape.
+type Activity struct {
+	Action, TargetType, Target, Message, Detail string
 }
 
 // RecordEvent appends one audit row. Callers treat it as best-effort:
@@ -1838,15 +1851,24 @@ type Event struct {
 // other's actions — including the other account's member addresses, which is
 // a membership leak dressed up as a convenience.
 func (s *Store) RecordEvent(accountID int64, app, address, action, detail string, now time.Time) error {
-	_, err := s.db.Exec(`INSERT INTO audit (account_id, app, address, action, detail, created_at)
-VALUES (?, ?, ?, ?, ?, ?)`, accountID, app, address, action, detail, now.Unix())
+	return s.RecordActivity(accountID, app, address, Activity{Action: action, Detail: detail}, now)
+}
+
+// RecordActivity appends a structured audit row. The account and app remain
+// separate arguments so callers cannot accidentally move either into
+// user-controlled metadata.
+func (s *Store) RecordActivity(accountID int64, app, address string, activity Activity, now time.Time) error {
+	_, err := s.db.Exec(`INSERT INTO audit
+  (account_id, app, address, action, target_type, target, message, detail, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, accountID, app, address, activity.Action,
+		activity.TargetType, activity.Target, activity.Message, activity.Detail, now.Unix())
 	return err
 }
 
 // Events returns one account's audit rows for an app, newest first, capped at
 // limit.
 func (s *Store) Events(accountID int64, app string, limit int) ([]Event, error) {
-	rows, err := s.db.Query(`SELECT app, address, action, detail, created_at
+	rows, err := s.db.Query(`SELECT app, address, action, target_type, target, message, detail, created_at
 FROM audit WHERE account_id = ? AND app = ? ORDER BY id DESC LIMIT ?`, accountID, app, limit)
 	if err != nil {
 		return nil, err
@@ -1856,7 +1878,8 @@ FROM audit WHERE account_id = ? AND app = ? ORDER BY id DESC LIMIT ?`, accountID
 	for rows.Next() {
 		var e Event
 		var ts int64
-		if err := rows.Scan(&e.App, &e.Address, &e.Action, &e.Detail, &ts); err != nil {
+		if err := rows.Scan(&e.App, &e.Address, &e.Action, &e.TargetType, &e.Target,
+			&e.Message, &e.Detail, &ts); err != nil {
 			return nil, err
 		}
 		e.CreatedAt = time.Unix(ts, 0).UTC()

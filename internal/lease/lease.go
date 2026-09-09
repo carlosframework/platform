@@ -92,80 +92,6 @@ func (e *HeldError) Error() string {
 	return fmt.Sprintf("lease already held until %s", e.ExpiresAt.Format(time.RFC3339))
 }
 
-// renewer keeps a held lease alive on a ticker. A failed renewal is recorded
-// and renewal stops — leadership is lost and the owner must stand down;
-// retrying could fence with a new claimant who took over after expiry.
-type renewer struct {
-	leaser *lss3.Leaser
-
-	mu    sync.Mutex
-	lease *litestream.Lease
-	err   error // set if a renewal ever fails (leadership lost)
-
-	cancel context.CancelFunc
-	done   chan struct{}
-}
-
-func startRenewer(leaser *lss3.Leaser, lease *litestream.Lease) *renewer {
-	ctx, cancel := context.WithCancel(context.Background())
-	rn := &renewer{leaser: leaser, lease: lease, cancel: cancel, done: make(chan struct{})}
-	// Renew at a third of the lease's OWN TTL, not the package constant: the
-	// leaser is the one that stamps expiry (leaser.TTL), so reading the
-	// interval off it keeps renewal and expiry in step for any TTL. In
-	// production leaser.TTL is always LeaseTTL, so this is LeaseTTL/3 as
-	// before; under a test's short TTL it is what makes "stopped renewing"
-	// distinguishable from "never renewed at all". The fallback only guards
-	// NewTicker's panic on a non-positive duration.
-	renewEvery := leaser.TTL / 3
-	if renewEvery <= 0 {
-		renewEvery = LeaseTTL / 3
-	}
-	go func() {
-		defer close(rn.done)
-		t := time.NewTicker(renewEvery)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				rn.mu.Lock()
-				cur := rn.lease
-				rn.mu.Unlock()
-				renewed, err := rn.leaser.RenewLease(ctx, cur)
-				rn.mu.Lock()
-				if err != nil {
-					rn.err = err
-				} else {
-					rn.lease = renewed
-				}
-				rn.mu.Unlock()
-				if err != nil {
-					return
-				}
-			}
-		}
-	}()
-	return rn
-}
-
-// Err reports whether a renewal has failed (leadership lost).
-func (rn *renewer) Err() error {
-	rn.mu.Lock()
-	defer rn.mu.Unlock()
-	return rn.err
-}
-
-// stop halts renewal and returns the most recent lease (for release, or to
-// hand renewal duty to a successor renewer).
-func (rn *renewer) stop() *litestream.Lease {
-	rn.cancel()
-	<-rn.done
-	rn.mu.Lock()
-	defer rn.mu.Unlock()
-	return rn.lease
-}
-
 // Held is an acquired single-writer lease that is not yet coupled to
 // replication. The wake path needs this split: the DB restore must happen
 // *under* the lock (restoring without it could later shadow newer S3 state
@@ -173,9 +99,14 @@ func (rn *renewer) stop() *litestream.Lease {
 // file exists. Renewal runs from acquisition, so a slow restore can't silently
 // outlive the TTL.
 type Held struct {
-	leaser *lss3.Leaser
-	region string // the leaser's client keeps its region private; carry it for Replicate
-	rn     *renewer
+	leaser        *lss3.Leaser
+	region        string // the leaser's client keeps its region private; carry it for Replicate
+	rn            *renewer
+	mu            sync.Mutex
+	busy          bool
+	spent         bool
+	poison        error
+	replicaClient litestream.ReplicaClient // private local-replica test seam
 }
 
 // Acquire claims the single-writer lease at s3://bucket/prefix/lock.json
@@ -212,6 +143,7 @@ func acquireTTL(ctx context.Context, bucket, prefix, region string, ttl time.Dur
 	leaser.Path = prefix // lock lives at <prefix>/lock.json, colocated with the replica
 	leaser.TTL = ttl
 
+	started := time.Now()
 	lease, err := leaser.AcquireLease(ctx)
 	if err != nil {
 		// A *litestream.LeaseExistsError means someone else holds it —
@@ -222,15 +154,86 @@ func acquireTTL(ctx context.Context, bucket, prefix, region string, ttl time.Dur
 		}
 		return nil, fmt.Errorf("acquire lease: %w", err)
 	}
-	return &Held{leaser: leaser, region: region, rn: startRenewer(leaser, lease)}, nil
+	rn := startRenewer(leaser, lease, started, marginForTTL(ttl))
+	if err := rn.Err(); err != nil {
+		cur := rn.stop()
+		relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = leaser.ReleaseLease(relCtx, cur)
+		return nil, err
+	}
+	return &Held{leaser: leaser, region: region, rn: rn}, nil
 }
 
-// Err reports whether lease renewal has failed (leadership lost).
-func (h *Held) Err() error { return h.rn.Err() }
+// Err refuses a spent or failed handle as well as lost ownership.
+func (h *Held) Err() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.spent {
+		return ErrSpent
+	}
+	if h.poison != nil {
+		return h.poison
+	}
+	return h.rn.Err()
+}
 
-// Release stops renewal and releases the lease — the bail-out when a wake
-// fails between acquisition and replication.
+// Lost closes once on renewal failure or the safety deadline. Healthy transfer
+// and explicit release do not close it. A worker must recheck Err/SafeUntil and
+// prove its process tree stopped before the deadline; notification is not proof.
+func (h *Held) Lost() <-chan struct{} { return h.rn.lost }
+
+// SafeUntil retains Go's monotonic clock component. It must not be serialized
+// and later treated as ownership evidence; callers must keep checking health.
+func (h *Held) SafeUntil() (time.Time, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.spent {
+		return time.Time{}, ErrSpent
+	}
+	if h.poison != nil {
+		return time.Time{}, h.poison
+	}
+	return h.rn.SafeUntil()
+}
+
+func (h *Held) begin(release bool) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.spent {
+		return ErrSpent
+	}
+	if h.busy {
+		return ErrBusy
+	}
+	if !release {
+		if h.poison != nil {
+			return h.poison
+		}
+		if err := h.rn.Err(); err != nil {
+			return err
+		}
+	}
+	h.busy = true
+	return nil
+}
+func (h *Held) finish(spent bool, poison error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.busy = false
+	h.spent = spent
+	if poison != nil {
+		h.poison = poison
+	}
+}
+
+// Release is the only operation allowed after a failed checkpoint. A failed
+// remote release still spends this handle; it cannot authorize more work.
 func (h *Held) Release(ctx context.Context) error {
+	if err := h.begin(true); err != nil {
+		return err
+	}
+	defer h.finish(true, nil)
 	lease := h.rn.stop()
 	if lease == nil {
 		return nil
@@ -252,36 +255,47 @@ func (h *Held) Release(ctx context.Context) error {
 // litestream's 1s default (the stream class): idle ticks make zero S3 calls,
 // so stream's request bill is change-driven, not clock-driven.
 func (h *Held) Replicate(ctx context.Context, dbPath string, syncInterval time.Duration) (*Replicator, error) {
-	if err := h.rn.Err(); err != nil {
-		return nil, fmt.Errorf("lease already lost: %w", err)
+	if err := h.begin(false); err != nil {
+		return nil, err
 	}
+	transferred := false
+	defer func() { h.finish(transferred, nil) }()
+	opCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(h.rn.ctx, cancel)
+	defer stop()
+	defer cancel()
+	store, db := h.newStore(dbPath, syncInterval)
+	if err := store.Open(opCtx); err != nil {
+		cancel()
+		closeErr := store.Close(opCtx)
+		return nil, errors.Join(fmt.Errorf("open litestream store: %w", err), closeErr)
+	}
+	if err := h.rn.Err(); err != nil {
+		cancel()
+		closeErr := store.Close(opCtx)
+		return nil, errors.Join(err, closeErr)
+	}
+	transferred = true
+	return &Replicator{leaser: h.leaser, store: store, db: db, rn: h.rn}, nil
+}
 
+func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.Store, *litestream.DB) {
 	db := litestream.NewDB(dbPath)
-	// The activator's replication state lives in its OWN meta directory —
-	// litestream derives ".<db>-litestream" beside the DB by default, which any
-	// other litestream process over the same file (the box-wide backup
-	// replicator, before or after a handover) also uses. Sharing corrupts LTX
-	// state even SEQUENTIALLY: the fleet-wide flip left a dozen hosts in an
-	// error loop until their meta dirs were cleared by hand. A distinct
-	// namespace ends the class.
+	// Preserve the activator namespace: sharing the default metadata directory
+	// with another replicator corrupts shadow state even across sequential runs.
 	db.SetMetaPath(filepath.Join(filepath.Dir(dbPath), ".activator-"+filepath.Base(dbPath)+"-litestream"))
 	db.MonitorInterval = dbMonitorInterval
-	client := newReplicaClient(h.leaser.Bucket, h.leaser.Path, h.region)
+	client := h.replicaClient
+	if client == nil {
+		client = newReplicaClient(h.leaser.Bucket, h.leaser.Path, h.region)
+	}
 	db.Replica = litestream.NewReplicaWithClient(db, client)
 	if syncInterval > 0 {
 		db.Replica.SyncInterval = syncInterval
 	}
-
 	store := litestream.NewStore([]*litestream.DB{db}, compactionLevels)
 	store.L0RetentionCheckInterval = l0RetentionCheckInterval
-	if err := store.Open(ctx); err != nil {
-		return nil, fmt.Errorf("open litestream store: %w", err)
-	}
-
-	// Hand renewal to the replicator. The handoff gap between stopping one
-	// renewer and starting the next is microseconds against a 30s TTL.
-	lease := h.rn.stop()
-	return &Replicator{leaser: h.leaser, store: store, db: db, rn: startRenewer(h.leaser, lease)}, nil
+	return store, db
 }
 
 // Replicator couples an exclusive S3 lease with a running litestream
@@ -289,10 +303,15 @@ func (h *Held) Replicate(ctx context.Context, dbPath string, syncInterval time.D
 // acquired *before* replication starts and renewed on a ticker; Close stops
 // replication and releases the lease.
 type Replicator struct {
-	leaser *lss3.Leaser
-	store  *litestream.Store
-	db     *litestream.DB
-	rn     *renewer
+	leaser        *lss3.Leaser
+	store         *litestream.Store
+	db            *litestream.DB
+	rn            *renewer
+	mu            sync.Mutex
+	busy          bool
+	spent         bool
+	poison        error
+	replicaClient litestream.ReplicaClient // private local-replica test seam
 }
 
 // ReplicateWithLease acquires the single-writer lease at
@@ -323,6 +342,12 @@ func (r *Replicator) SyncAndWait(ctx context.Context) error {
 
 // Err reports whether lease renewal has failed (leadership lost).
 func (r *Replicator) Err() error { return r.rn.Err() }
+
+func (r *Replicator) SafeUntil() (time.Time, error) { return r.rn.SafeUntil() }
+
+// Lost is the same loss notification channel held before replication began.
+// Normal Close does not signal loss; SafeUntil refuses the stopped handle.
+func (r *Replicator) Lost() <-chan struct{} { return r.rn.lost }
 
 // Abandon stops lease renewal and replication WITHOUT the final sync or the
 // lease release — the wreckage a crashed box leaves behind: lock.json simply

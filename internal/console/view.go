@@ -106,19 +106,11 @@ func (v AppView) RollbackChannels() []ChannelView {
 	return out
 }
 
-// MismatchedRoute is one route whose stamped account disagrees with the
-// account whose page is being viewed: host plus where it actually reads
-// releases from. The banner names these — a warning that says WHICH routes
-// is a diagnostic; one that says "this app" is an alarm, and on tito
-// (2026-08-10) it was a false one.
+// MismatchedRoute is a viewer-safe account-review candidate assembled by the
+// server after authorization. Assemble itself exposes owned routes only.
 type MismatchedRoute struct{ Host, Account string }
 
-// AccountMismatch reports the half-migrated state that would otherwise be
-// silent: `carlos accounts migrate` re-stamped this app's routes onto another
-// account, and `console migrate-app` was never run, so the console promotes
-// into one account's bucket keys while every host reads another's. A promote
-// then flashes "Promoted" and deploys nothing, forever, with no error
-// anywhere. The page has to say so.
+// AccountMismatch reports whether the server found account-review candidates.
 func (v AppView) AccountMismatch() bool { return len(v.Mismatched) > 0 }
 
 // DomainView is one row of the app page's Domains table — the product
@@ -326,6 +318,7 @@ type CanaryView struct {
 type RouteView struct {
 	Host, Kind, Status, Version, Channel string
 	Hibernate                            bool
+	Restartable                          bool
 	// Account is what the ROUTE says its account is (release.RouteAccount:
 	// the stamped account, or the ops account when unstamped). Routes are
 	// grouped by app NAME here, and app names are unique per account rather
@@ -539,58 +532,22 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 	if err != nil {
 		return nil, err
 	}
-	// byApp is keyed on app NAME with no account filter, so two accounts that
-	// happen to name an app the same way share these buckets — pre-existing
-	// (Host/Version/Channel/Status already cross that boundary, which is why
-	// the RouteAccount mismatch machinery below exists) and gated: the app
-	// page runs session → membership → HasAppIn → byte-identical 404 before
-	// reaching here, so this is not a non-member leak. Recorded because the
-	// blast radius grew rather than the gate weakening (2026-08-02 review,
-	// MINOR 8): the Environment chip now shows one tenant's bundle NAMES to
-	// the other, and prodWiredCanaryHosts' stable-environment set reads
-	// across the same boundary, so one tenant's stable route can make
-	// another's canary badge prod-wired. Capabilities joined that list
-	// (2026-08-03 review, I4): Caps is the ladder's "granted: host-role,
-	// port:25" line, which says which privileged ports and which box
-	// authority an operator has handed one tenant's route — the most
-	// sensitive thing this bleed has carried so far. The fix is at this
-	// source — filter by release.RouteAccount(rt) == acct — not further
-	// downstream.
-	//
-	// That whole-view filter stays a separate change, because it also decides
-	// what the half-migrated AccountMismatch banner reads from. Until then,
-	// Caps ALONE is scoped here, at the one place a RouteView is built: a
-	// route belonging to another account arrives with Caps blank, so the
-	// ladder renders no granted line for it (ladder.go copies this field
-	// verbatim, and `{{if .Caps}}` in ladder.html renders nothing for ""),
-	// while every other cross-account field keeps behaving exactly as it did.
-	// Scoping it HERE rather than in handleApp is not a style choice: Ladder
-	// is assembled inside this function, so a post-Assemble blank in the
-	// handler would leave every LadderRoute's copy untouched — which is the
-	// only place Caps renders at all.
+	// Routes are scoped here, before any downstream view is assembled. App names
+	// are account-local, so grouping by name first would mix legitimate sibling
+	// apps and leak their host, environment, capability and health details into
+	// one another's pages. Account-review candidates are derived separately by
+	// the server, after it knows the viewer's memberships.
 	byApp := map[string][]RouteView{}
 	domainsByApp := map[string][]DomainView{}
-	// What the ROUTES say each app's account is, at route granularity. A
-	// disagreement with the account being viewed is the half-migrated state
-	// (see AccountMismatch); platform-minted routes are excluded because
-	// they are aliases that reconciliation re-stamps on its own schedule, so
-	// a lagging one is noise rather than a stuck deploy. routableByApp is
-	// the denominator AllMismatched needs: every non-platform route counted,
-	// so "all of them mismatch" can be told apart from "some of them".
-	mismatchedByApp := map[string][]MismatchedRoute{}
-	routableByApp := map[string]int{}
 	for _, rt := range routes {
+		rtAcct := release.RouteAccount(rt)
+		if rtAcct != acct {
+			continue
+		}
 		ch := rt.Channel
 		if ch == "" {
 			ch = "stable" // registry contract: empty channel means stable
 		}
-		if rt.App != "" && !rt.Platform {
-			routableByApp[rt.App]++
-			if a := release.RouteAccount(rt); a != acct {
-				mismatchedByApp[rt.App] = append(mismatchedByApp[rt.App], MismatchedRoute{Host: rt.Host, Account: a})
-			}
-		}
-		rtAcct := release.RouteAccount(rt)
 		// The scoped guard described above: grants render only on rows the
 		// viewing account owns. Fails closed — a route whose stamped account
 		// disagrees with the account being viewed (the half-migrated state)
@@ -611,6 +568,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 			Environment: rt.Environment,
 			Caps:        capsFor,
 			Unit:        rt.Unit, Backing: rt.Backing, Provisioned: rt.Provisioned,
+			Restartable: release.Adoptable(rt),
 		})
 		domainsByApp[rt.App] = append(domainsByApp[rt.App], domainView(rt, dns))
 	}
@@ -625,11 +583,6 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 		}
 		seen[app] = true
 		channels := assembleChannels(ctx, s, pub, acct, app, now)
-		mm := mismatchedByApp[app]
-		mismatch := ""
-		if len(mm) > 0 {
-			mismatch = mm[0].Account
-		}
 		pv := assembleProduction(ctx, s, pub, acct, app, channels, byApp[app], now)
 		if pv.Err == "" && !pv.On {
 			// No production flag (or off): nothing bakes, so no estimate. An
@@ -654,11 +607,8 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 			// AppView.Pipeline's doc comment — so appPage (server.go) is
 			// where a single app's view gets pipeline-aware, and rebuilds
 			// Ladder from the corrected Channels once it has one.
-			Ladder:        assembleLadder(channels, byApp[app], nil, now),
-			Production:    pv,
-			RouteAccount:  mismatch,
-			Mismatched:    mm,
-			AllMismatched: len(mm) > 0 && len(mm) == routableByApp[app],
+			Ladder:     assembleLadder(channels, byApp[app], nil, now),
+			Production: pv,
 		})
 	}
 	return out, nil

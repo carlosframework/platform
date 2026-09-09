@@ -668,6 +668,8 @@ func unitMemSeries(samples []metrics.Sample, unit string) []*float64 {
 // host has moved); the app page must not print it, because which box a
 // tenant sits on is not an owner's business.
 type InstanceMetrics struct {
+	ObservedAt time.Time
+
 	Host     string // the route host — how owners name their instances
 	Box      string
 	CPUFrac  *float64
@@ -766,12 +768,13 @@ func (s *Server) OwnerAppMetrics(ctx context.Context, hosts []string, unitByHost
 			}
 			at[host] = box.At
 			found[host] = InstanceMetrics{
-				Host:     host,
-				Box:      box.Box,
-				CPUFrac:  u.CPUFrac,
-				MemBytes: u.MemBytes,
-				SparkCPU: u.SparkCPU,
-				SparkMem: u.SparkMem,
+				Host:       host,
+				ObservedAt: box.At,
+				Box:        box.Box,
+				CPUFrac:    u.CPUFrac,
+				MemBytes:   u.MemBytes,
+				SparkCPU:   u.SparkCPU,
+				SparkMem:   u.SparkMem,
 			}
 		}
 	}

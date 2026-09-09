@@ -544,12 +544,12 @@ func (s *Server) executePendingPromote(ctx context.Context, acct *Account, app, 
 		// flash must say what the confirmer approved, in the house voice the
 		// direct rollback door already uses — never "promoted vX" for a
 		// build nobody asked to promote.
-		s.audit(acct, app, actor, "rollback", fmt.Sprintf("rolled back %s to %s (proposed by %s, %d confirmations)",
-			p.Channel, p.Version, pc.Proposer, len(pc.Confirms)))
+		s.auditActivity(acct, app, actor, Activity{Action: "rollback", TargetType: "channel", Target: p.Channel, Detail: fmt.Sprintf("rolled back %s to %s (proposed by %s, %d confirmations)",
+			p.Channel, p.Version, pc.Proposer, len(pc.Confirms))})
 		return "Rolled back " + p.Channel + " to " + p.Version + tagSuffix(res) + ".", nil
 	}
-	s.audit(acct, app, actor, "promote", fmt.Sprintf("promoted %s to %s (proposed by %s, %d confirmations)",
-		p.Version, p.Channel, pc.Proposer, len(pc.Confirms)))
+	s.auditActivity(acct, app, actor, Activity{Action: "promote", TargetType: "channel", Target: p.Channel, Detail: fmt.Sprintf("promoted %s to %s (proposed by %s, %d confirmations)",
+		p.Version, p.Channel, pc.Proposer, len(pc.Confirms))})
 	return "Promoted " + p.Version + " to " + p.Channel + tagSuffix(res) + ".", nil
 }
 

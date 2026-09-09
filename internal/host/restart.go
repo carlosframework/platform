@@ -321,18 +321,7 @@ func restartMarkKey(acct, app string) string { return acct + "|" + app }
 // darwin flock, Windows refuses (see flock_windows.go — refusing dispatches
 // nothing, which is the safe answer on a platform that never runs a pass).
 func lockRestartMarks(path string) (unlock func(), err error) {
-	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		return nil, err
-	}
-	if err := lockFileEx(f); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return func() {
-		unlockFile(f)
-		f.Close()
-	}, nil
+	return lockExclusive(path + ".lock")
 }
 
 // newRestartMarks is an empty memory: both maps non-nil, so every caller can
