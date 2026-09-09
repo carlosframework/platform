@@ -2,6 +2,7 @@
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
+{{template "lognav" .}}
 
 <h2>Analytics</h2>
 {{if .AnalyticsErr}}<p class="banner error">{{.AnalyticsErr}}</p>{{end}}
