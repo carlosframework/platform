@@ -4,6 +4,10 @@
 {{template "appnav" .}}
 
 <h2>Instances</h2>
+{{if .CanRestartApp}}<form method="post" action="{{.Base}}/apps/{{.AppName}}/restart" class="inline">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <button type="submit" class="btn-sm">{{.BrowserRestartCopy.Button}}</button>
+</form>{{end}}
 {{if or .InstanceRows .InstanceQuery.Q .InstanceQuery.Health .InstanceQuery.Channel}}
 <form method="get" class="listctl">
   <input type="search" name="q" value="{{.InstanceQuery.Q}}" placeholder="Filter addresses" aria-label="Filter addresses">

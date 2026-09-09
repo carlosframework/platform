@@ -318,6 +318,7 @@ type CanaryView struct {
 type RouteView struct {
 	Host, Kind, Status, Version, Channel string
 	Hibernate                            bool
+	Restartable                          bool
 	// Account is what the ROUTE says its account is (release.RouteAccount:
 	// the stamped account, or the ops account when unstamped). Routes are
 	// grouped by app NAME here, and app names are unique per account rather
@@ -567,6 +568,7 @@ func Assemble(regPath string, s release.Store, pub ed25519.PublicKey, acct strin
 			Environment: rt.Environment,
 			Caps:        capsFor,
 			Unit:        rt.Unit, Backing: rt.Backing, Provisioned: rt.Provisioned,
+			Restartable: release.Adoptable(rt),
 		})
 		domainsByApp[rt.App] = append(domainsByApp[rt.App], domainView(rt, dns))
 	}

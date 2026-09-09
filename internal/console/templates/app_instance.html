@@ -5,6 +5,11 @@
 <p><a href="{{.InstanceListURL}}">Instances</a></p>
 {{with .InstanceDetail}}
 <h2 class="instance-address">{{.Row.Host}} <a class="instance-open" href="https://{{.Row.Host}}" aria-label="{{$.InstanceCopy.Open}} {{.Row.Host}}">{{icon "external-link"}}</a></h2>
+<p><a href="{{$.Nav}}/apps/{{$.AppName}}/logs?host={{.Row.Host}}">Logs</a></p>
+{{if .Row.Restartable}}<form method="post" action="{{$.Base}}/apps/{{$.AppName}}/instances/{{.Row.Host}}/restart">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <button type="submit" class="btn-sm">{{$.BrowserRestartCopy.Button}}</button>
+</form>{{end}}
 <dl class="instance-facts">
   <dt>Health</dt><dd>{{.Row.HealthWord}}</dd>
   <dt>{{$.InstanceCopy.LastReading}}</dt><dd>{{if .Row.Metrics.ObservedAt.IsZero}}—{{else}}<time title="{{fmtTime .Row.Metrics.ObservedAt}}">{{ago .Row.Metrics.ObservedAt}}</time>{{end}}</dd>
