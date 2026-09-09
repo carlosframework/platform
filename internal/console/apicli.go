@@ -1097,7 +1097,7 @@ func (s *Server) handleAPIRestart(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if err := release.TouchRestartGen(ctx, s.cfg.Releases, acct.Sqid, app); err != nil {
+	if err := s.requestAppRestart(ctx, acct.Sqid, app); err != nil {
 		// Logged, not returned: a store error carries bucket names, endpoints
 		// and request ids. The caller gets the fixed sentence every other
 		// bucket failure here gets, and a retry is safe — the touch is

@@ -1114,6 +1114,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances/{host}", s.handleAppInstance)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/restart", s.handleAppRestart)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/instances/{host}/restart", s.handleInstanceRestart)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
 	// The Errors tab and its two setting doors (errorsview.go): the tab is
 	// member-readable like every other app tab; the level is the owner's,
@@ -1302,11 +1304,12 @@ type page struct {
 	InstanceUnknownChannel bool
 	InstanceListURL        string
 
-	Title   string
-	Address string // signed-in address, "" when signed out
-	CSRF    string // the session token, double-submitted on the signout POST
-	Error   string
-	Welcome bool // one-shot "account created" banner
+	Title              string
+	Address            string // signed-in address, "" when signed out
+	CSRF               string // the session token, double-submitted on the signout POST
+	Error              string
+	Welcome            bool // one-shot "account created" banner
+	BrowserRestartCopy BrowserRestartCopy
 
 	ActiveNav string // account nav section this page sits in: "apps" | "fleet" | "team" | "settings"
 
@@ -1445,7 +1448,8 @@ type page struct {
 	Flow FlowView
 
 	// App Instances: the one table — routes joined with their readings.
-	InstanceRows []InstanceRow
+	InstanceRows  []InstanceRow
+	CanRestartApp bool
 
 	// App Instances: the search/health-filter/cursor controls (Task 8) —
 	// InstancePage is the computed page (rows, counts, links, pager),
@@ -1597,6 +1601,7 @@ type appRow struct {
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
+	p.BrowserRestartCopy = approvedBrowserRestartCopy
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := templates.ExecuteTemplate(w, name, p); err != nil {
@@ -2800,8 +2805,19 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	p.AppMetrics = s.appResourceMetrics(r.Context(), p.Detail, acct)
 	q := parseInstanceQuery(r.URL.Query())
 	rows := assembleInstanceRows(p.Detail, acct, p.AppMetrics)
+	for _, row := range rows {
+		if row.Restartable {
+			p.CanRestartApp = true
+			break
+		}
+	}
 	pg := pageInstanceRows(rows, q, instancePageSize)
 	p.InstanceRows = pg.Rows
+	for i := range p.InstanceRows {
+		if p.InstanceRows[i].Restartable {
+			p.InstanceRows[i].RestartURL = p.Base + "/apps/" + url.PathEscape(p.AppName) + "/instances/" + url.PathEscape(p.InstanceRows[i].Host) + "/restart"
+		}
+	}
 	p.InstancePage = pg
 	p.InstanceQuery = q
 	p.InstanceChannels = instanceChannels(rows)
