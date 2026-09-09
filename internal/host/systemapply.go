@@ -31,6 +31,7 @@ import (
 
 const (
 	systemEdgeUnit      = "carlos-edge"
+	systemRelayUnit     = "carlos-relay"
 	systemLockFile      = "lock"
 	systemMaxRequest    = 4 << 10
 	systemGateWait      = 20 * time.Second
@@ -382,6 +383,7 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 	if err := a.restartEdge(); err != nil {
 		return fail("restart", err)
 	}
+	a.restartRelay()
 	j.Phase = systemPhaseRestarted
 	if err := a.journal(j); err != nil {
 		return fail("journal", err)
@@ -596,6 +598,31 @@ func (a *systemApplier) restartEdge() error {
 	return err
 }
 
+// restartRelay mirrors restartEdge for the relay (relay spec §3), with one
+// difference that decides its shape: the relay is optional. A box with no
+// /etc/carlos/relay-masters must not be handed a relay it never asked for.
+//
+// What keeps that promise is the unit's own ConditionPathExists, not the
+// verb: on an unarmed box `restart` starts nothing, because the condition
+// fails and systemd records the unit as skipped — which is exactly what
+// bootstrap already relies on when it starts the unit outright. So the verb
+// here is `restart`, the same one restartEdge uses, and `try-restart` is
+// wrong for a reason that only shows up on a bad day: reset-failed turns a
+// crash-looped relay from failed into inactive, and try-restart does nothing
+// at all to an inactive unit. A relay that died at boot would then stay down
+// until the NEXT platform update happened to run arm(), with the box's
+// heartbeat the only sign.
+//
+// The error is still logged and swallowed. A relay that will not start is not
+// a failure of the update — the edge, the binary and the gate are all fine —
+// and `carlos relay status` is where a dead region is meant to be read.
+func (a *systemApplier) restartRelay() {
+	a.ops.systemctl("reset-failed", systemRelayUnit)
+	if _, err := a.ops.systemctl("restart", systemRelayUnit); err != nil {
+		a.ops.logf("system apply: relay restart: %v", err)
+	}
+}
+
 // gate: within gateWait the edge is active, answers on loopback, and the
 // installed binary reports the target; then a soak across which NRestarts
 // stays 0 — step 9's reset-failed zeroed it, so anything above 0 is a
@@ -683,8 +710,11 @@ func (a *systemApplier) gateOnce(ctx context.Context, target string) error {
 	return nil
 }
 
-// arm is systemctlPlan verbatim: enable all, start timers and paths, never
-// a service — which is why apply can call it from inside itself.
+// arm is systemctlPlan verbatim: enable all, start timers and paths, and of
+// the services only carlos-relay, whose ConditionPathExists makes the start
+// a no-op on a box with no region master (relay spec §3). It starts nothing
+// else — in particular not the edge, which is running this very code — which
+// is why apply can call it from inside itself.
 func (a *systemApplier) arm(plan bootstrapPlan) error {
 	for _, args := range systemctlPlan(plan.Enabled) {
 		if _, err := a.ops.systemctl(args...); err != nil {
@@ -717,6 +747,7 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 	if err := a.restartEdge(); err != nil {
 		return failed("restart", err) // journal kept: the edge is still to come back
 	}
+	a.restartRelay()
 	if err := a.gate(ctx, j.PrevBuild); err != nil {
 		err := failed("previous build failed its gate too", err)
 		a.removeJournal()

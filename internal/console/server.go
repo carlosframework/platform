@@ -43,6 +43,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/svcrole"
+	"github.com/carlosframework/platform/internal/telemetry"
 	"github.com/carlosframework/platform/internal/usage"
 	"github.com/carlosframework/platform/internal/version"
 )
@@ -122,6 +123,12 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// (logsview.go). The padding is computed across the whole window, so it
 	// has to be one call over all the records, not one per row.
 	"logLines": logLines,
+	// sortedKV: the Analytics tab's three top-key tables (analyticsview.go).
+	// A Go template ranges a map in key order, which would sort a top-pages
+	// table alphabetically — the one order that hides which page is the
+	// popular one. This puts the biggest first and leaves the overflow
+	// bucket last, wherever its count happens to land.
+	"sortedKV": sortedKV,
 	// bytesOrDash renders a byte count in the smallest unit that keeps it
 	// readable; nil (no reading, from a unit that reported CPU but not
 	// memory/IO that tick) is "—", never a fabricated 0 B.
@@ -626,6 +633,38 @@ type Config struct {
 	// unaffected either way: it calls mail.SetPaused directly, never
 	// through this door.
 	MailOperators []string
+	// RelayRegions are the AWS regions this deployment runs a STUN/TURN
+	// relay in (CARLOS_RELAY_REGIONS, comma-separated), IN THE ORDER an
+	// enabled app's CARLOS_RELAY lists them — the order every browser will
+	// try them in, so it is the operator's list verbatim, not a set. Empty
+	// is a legal deployment and the one this platform has had until now:
+	// `carlos relay enable` refuses with a sentence naming the variable,
+	// and no relay background loop starts at all.
+	//
+	// These are AWS region names (eu-west-1), not placement codes (ie,
+	// fleet/x): they are the vocabulary of the relay hostnames
+	// (relay.<region>.<platform domain>) and of the per-region master
+	// secrets, and an app may sit in several placements at once (relay
+	// spec §5, step 3).
+	RelayRegions []string
+	// RelayOperators are the addresses allowed to drive `carlos relay
+	// rotate` (CARLOS_RELAY_OPERATORS) — the operator verb that moves a
+	// region's issuer pointer to a freshly staged master and re-issues
+	// every enabled app's key. Its own list for the same reason
+	// StoreOperators is: rotating a region's master is an authority over
+	// the DEPLOYMENT's key material, not over any one tenant's app, and a
+	// deployment may want to grant it to different people. Empty is
+	// fail-closed — nobody may rotate.
+	RelayOperators []string
+	// PlatformDomain is the domain relay hostnames are built under
+	// (CARLOS_PLATFORM_DOMAIN; flagship: "oncarlos.com"), so an enabled
+	// app is handed stun:relay.<region>.<PlatformDomain>:3478 and its two
+	// TURN siblings. Optional: unset falls back to AppsDomain, with a
+	// leading "apps." label stripped when the apps domain is a subdomain
+	// of the platform's own — see relayDomain(). Set it explicitly
+	// wherever the two differ by anything but that label; the relay's DNS
+	// names are operator-managed and this console cannot discover them.
+	PlatformDomain string
 }
 
 // Server is the console's http.Handler.
@@ -788,6 +827,21 @@ type Server struct {
 	systemJobs    map[string]*systemJob
 	systemRunning map[string]string
 	systemUploads map[string]systemUpload
+
+	// The relay writer's three fields (relayops.go). relayHolder is this
+	// PROCESS's identity in control/relay-writer.json, drawn once at
+	// construction; relayHeld is whether the lease is currently ours, read
+	// before every relay bucket write by requireRelayLease; relayAppLocks
+	// serialises operations on one app ("<sqid>/<app>" -> *sync.Mutex)
+	// inside the holder, which is the second half of spec §5's one-writer
+	// rule — the lease keeps two CONSOLES apart, this keeps two handlers
+	// of the same console apart.
+	relayHolder   string
+	relayHeld     atomic.Bool
+	relayAppLocks sync.Map
+	// relayNow is the relay paths' clock seam: nil means time.Now. Tests
+	// drive lease expiry with it; nothing in production sets it.
+	relayNow func() time.Time
 }
 
 // edgeFoldTTL is how long one fold of the deployment's edges files stands
@@ -978,6 +1032,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		delegationZone: normalizeDelegationZone(cfg.DelegationZone),
 		steeringHost:   normalizeSteeringHost(cfg.SteeringHost),
 		lookupCNAME:    net.DefaultResolver.LookupCNAME,
+		// This process's identity in the relay writer lease. Random rather
+		// than derived from the host: two consoles on one box during a
+		// deploy overlap are two writers, and they must be able to tell
+		// each other apart (relayops.go).
+		relayHolder: relayHolderID(),
 	}
 	if s.km != nil {
 		s.sendApp = s.km.SendApp
@@ -1037,6 +1096,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/fleet/byo", s.handleFleetBYO)
 	s.mux.HandleFunc("GET /a/{sqid}/team", s.handleTeam)
 	s.mux.HandleFunc("GET /a/{sqid}/settings", s.handleAccountSettings)
+	s.mux.HandleFunc("POST /a/{sqid}/errors/level", s.handleAccountErrorLevel)
+	s.mux.HandleFunc("POST /a/{sqid}/analytics/setting", s.handleAccountAnalyticsSetting)
 	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
 	// "new" must be a reserved app name (claimApp): an app so named could
 	// never be viewed.
@@ -1046,6 +1107,18 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
+	// The Errors tab and its two setting doors (errorsview.go): the tab is
+	// member-readable like every other app tab; the level is the owner's,
+	// at app and account level, and both POSTs go through the console gate
+	// (CSRF, then owner, then the byte-identical 404).
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/errors", s.handleAppErrors)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/errors/level", s.handleAppErrorLevel)
+	// The Analytics tab (analyticsview.go) and the switch beside it. The tab
+	// is member-readable like every other app tab; the switch rides the same
+	// gate the errors level does at both levels, and bumps the serial where
+	// the errors level does not: a box acts on whether the edge counts.
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/analytics", s.handleAppAnalytics)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/analytics/setting", s.handleAppAnalyticsSetting)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
 	// The pipeline settings page (pipelinepage.go, release pipelines v2 §5):
@@ -1068,6 +1141,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// The app Settings writes (appsettings.go): owner-only, and delete/move
 	// behind passkey step-up besides.
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/place", s.handleAppPlace)
+	// The password-gate form (appsettings.go's handleAppGate): member-gated,
+	// unlike the owner-only writes above it.
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/gate", s.handleAppGate)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
@@ -1372,6 +1448,46 @@ type page struct {
 	LogSince     string
 	LogTruncated bool
 	LogsErr      string
+
+	// App Errors (errorsview.go's page, apierrors.go's sibling): the
+	// assembled window plus the filter state the form re-renders with. Empty
+	// ErrWin with ErrsErr "" is the normal nothing-failed-yet state, never an
+	// error.
+	ErrWin    errorsWindow
+	ErrSince  string // "1h" | "24h" | "168h", or any duration a URL named
+	ErrSource string
+	ErrLevel  string // "" = the setting
+	ErrHost   string
+	ErrFP     string // expanded group
+	ErrsErr   string
+	// ErrLevelSetting is the resolved log level for the two SETTINGS pages
+	// (app and account), which is where the level is changed rather than
+	// read past. Zero everywhere else.
+	//
+	// ErrLevelUnread says the resolve FAILED, so the zero Resolved beside it
+	// must not be shown as if the defaults were the setting: a form
+	// pre-selecting "error" over a level that is really "warn" invites an
+	// owner to save a change they did not mean to make. The section then
+	// says it could not be read, and offers no form at all.
+	ErrLevelSetting telemetry.Resolved
+	ErrLevelUnread  bool
+
+	// AnalyticsSetting is the same resolved object, under the name the
+	// Analytics section of those two pages reads it by — telemetry.Resolve
+	// returns both halves at once, so the pages fill these from the ONE call
+	// they already make. AnalyticsUnread carries the same refusal to show
+	// defaults as if they were the setting.
+	AnalyticsSetting telemetry.Resolved
+	AnalyticsUnread  bool
+
+	// App Analytics (analyticsview.go's tab, apianalytics.go's sibling): the
+	// assembled window plus the range the form re-renders with. A zero
+	// AnalyticsWin with AnalyticsErr "" is the normal nothing-counted-yet
+	// state, never an error — and the window carries its own resolved
+	// setting, because the tab has to say whether counting is on.
+	AnalyticsWin   analyticsWindow
+	AnalyticsRange string // "today" | "7d" | "30d"
+	AnalyticsErr   string
 
 	// Action confirm interstitial (confirm.go): what is about to happen,
 	// carried fields and all. Nil everywhere except the confirm page.
@@ -2359,6 +2475,21 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 	if role == RoleOwner {
 		s.servicePane(&p, acct)
 	}
+	// The account's own Errors log level. Resolved with an EMPTY app name on
+	// purpose: AppKey(sqid, "") names a key no app ever writes, so the app
+	// layer contributes nothing and what comes back is the account setting
+	// or the default — which is exactly what this page sets. A failed read
+	// is said rather than defaulted (see ErrLevelUnread), and never fails
+	// the page.
+	if res, err := telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, ""); err != nil {
+		log.Printf("console: account telemetry %s: %v", acct.Sqid, err)
+		p.ErrLevelUnread = true
+	} else {
+		p.ErrLevelSetting = res
+	}
+	// The analytics switch is the OTHER half of that same resolved object —
+	// one settings file, one read — under the name its own section uses.
+	p.AnalyticsSetting, p.AnalyticsUnread = p.ErrLevelSetting, p.ErrLevelUnread
 	s.render(w, http.StatusOK, "account_settings", p)
 }
 
@@ -2683,6 +2814,13 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 // CLI (`carlos logs`) is the door for more, and the page says so.
 const appLogsPageCap = 200
 
+// appErrorsPageCap bounds the Errors tab the same way, on both of its
+// shapes: the number of GROUPS in the table, and the number of OCCURRENCE
+// cards in an expanded group. readErrors collects up to logsCollectCap
+// records per family, so without this a busy app's tab is a page nobody can
+// read and a render nobody asked for. `carlos errors` is the door for more.
+const appErrorsPageCap = 200
+
 // handleAppLogs renders the app's merged log timeline — the same window the
 // CLI reads (apilogs.go), tailed to the newest appLogsPageCap records, with
 // stream and window filters as plain GET params so a view is a URL.
@@ -2745,6 +2883,19 @@ func (s *Server) handleAppSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.Settings = s.assembleSettings(r.Context(), &p, acct)
+	// The Errors log level this app resolves to, and where it comes from —
+	// the one setting the tab itself cannot change. A failed read is said
+	// rather than defaulted (see ErrLevelUnread), and never fails a page
+	// that is mostly about something else.
+	if res, err := telemetry.Resolve(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName); err != nil {
+		log.Printf("console: telemetry %s/%s: %v", acct.Sqid, p.AppName, err)
+		p.ErrLevelUnread = true
+	} else {
+		p.ErrLevelSetting = res
+	}
+	// The analytics switch is the OTHER half of that same resolved object —
+	// one settings file, one read — under the name its own section uses.
+	p.AnalyticsSetting, p.AnalyticsUnread = p.ErrLevelSetting, p.ErrLevelUnread
 	s.render(w, http.StatusOK, "app_settings", p)
 }
 

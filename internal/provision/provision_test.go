@@ -995,3 +995,14 @@ func TestMoveFieldAbsentOnPreMoveRecords(t *testing.T) {
 		t.Fatalf("re-marshal grew a move key: %s", out)
 	}
 }
+
+func TestValidateShapeGate(t *testing.T) {
+	ok := Record{Kind: "static", Gate: "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"}
+	if err := ValidateShape(ok); err != nil {
+		t.Fatalf("bcrypt gate refused: %v", err)
+	}
+	bad := Record{Kind: "static", Gate: "hunter2"}
+	if err := ValidateShape(bad); err == nil || !strings.Contains(err.Error(), "gate") {
+		t.Fatalf("plaintext gate accepted: %v", err)
+	}
+}

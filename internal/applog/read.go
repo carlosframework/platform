@@ -8,31 +8,29 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// ReadWindow assembles one app's merged timeline from the bucket: every
-// box's chunks whose hour directories intersect [f.Since, f.Until], decoded,
-// filtered through f, merged in (ts, box, seq) order. Hour pruning happens
-// at the PREFIX level — an hour outside the window is never listed, which
-// is what makes a 1h read over 7d of history cheap (spec §3).
-//
-// collectCap bounds memory against a pathological window: past it the
-// OLDEST records go (the tail is what a log reader came for), and the
-// second return says so. Store errors fail the read — a partial answer
-// that looks whole is the one thing this must never produce.
-func ReadWindow(ctx context.Context, s release.Store, acct, app string, f Filter, collectCap int) ([]Record, bool, error) {
-	boxDirs, err := s.ListDirs(ctx, Prefix(acct, app))
+// ReadChunks walks every box's hour directories under prefix (a
+// FamilyPrefix) whose hours intersect [since, until], decodes each chunk as
+// T, keeps what passes keep, and returns one slice per box in listing
+// order. Hour pruning happens at the PREFIX level — an hour outside the
+// window is never listed, which is what makes a 1h read over 7d of history
+// cheap (spec §3). collectCap bounds memory per box: past it the OLDEST
+// records go and trimmed says so. Store errors fail the read — a partial
+// answer that looks whole is the one thing this must never produce.
+func ReadChunks[T any](ctx context.Context, s release.Store, prefix string, since, until time.Time, keep func(T) bool, collectCap int) ([][]T, bool, error) {
+	boxDirs, err := s.ListDirs(ctx, prefix)
 	if err != nil {
 		return nil, false, err
 	}
 	trimmed := false
-	perBox := make([][]Record, 0, len(boxDirs))
+	perBox := make([][]T, 0, len(boxDirs))
 	for _, boxDir := range boxDirs {
 		hourDirs, err := s.ListDirs(ctx, boxDir)
 		if err != nil {
 			return nil, false, err
 		}
-		var recs []Record
+		var recs []T
 		for _, hourDir := range hourDirs { // lexically sorted = chronological
-			if !hourIntersects(hourNameOfDir(hourDir), f.Since, f.Until) {
+			if !hourIntersects(HourNameOfDir(hourDir), since, until) {
 				continue
 			}
 			keys, err := s.List(ctx, hourDir)
@@ -44,12 +42,12 @@ func ReadWindow(ctx context.Context, s release.Store, acct, app string, f Filter
 				if err != nil {
 					return nil, false, err
 				}
-				chunk, err := DecodeChunk(body)
+				chunk, err := DecodeJSONL[T](body)
 				if err != nil {
 					return nil, false, err
 				}
 				for _, r := range chunk {
-					if f.Match(r) {
+					if keep(r) {
 						recs = append(recs, r)
 					}
 				}
@@ -60,6 +58,24 @@ func ReadWindow(ctx context.Context, s release.Store, acct, app string, f Filter
 			}
 		}
 		perBox = append(perBox, recs)
+	}
+	return perBox, trimmed, nil
+}
+
+// ReadWindow assembles one app's merged timeline from the bucket: every
+// box's chunks whose hour directories intersect [f.Since, f.Until], decoded,
+// filtered through f, merged in (ts, box, seq) order. Hour pruning happens
+// at the PREFIX level — an hour outside the window is never listed, which
+// is what makes a 1h read over 7d of history cheap (spec §3).
+//
+// collectCap bounds memory against a pathological window: past it the
+// OLDEST records go (the tail is what a log reader came for), and the
+// second return says so. Store errors fail the read — a partial answer
+// that looks whole is the one thing this must never produce.
+func ReadWindow(ctx context.Context, s release.Store, acct, app string, f Filter, collectCap int) ([]Record, bool, error) {
+	perBox, trimmed, err := ReadChunks[Record](ctx, s, Prefix(acct, app), f.Since, f.Until, f.Match, collectCap)
+	if err != nil {
+		return nil, false, err
 	}
 	merged := MergeRecords(perBox...)
 	if over := len(merged) - collectCap; over > 0 {
@@ -87,8 +103,8 @@ func hourIntersects(hour string, since, until time.Time) bool {
 	return true
 }
 
-// hourNameOfDir extracts the final path segment of a "/"-terminated prefix.
-func hourNameOfDir(dir string) string {
+// HourNameOfDir extracts the final path segment of a "/"-terminated prefix.
+func HourNameOfDir(dir string) string {
 	trimmed := strings.TrimSuffix(dir, "/")
 	if i := strings.LastIndexByte(trimmed, '/'); i >= 0 {
 		return trimmed[i+1:]

@@ -104,8 +104,16 @@ const journaldConf = "# Written by carlos bootstrap (discussion #111). Do not ed
 // on a marker file surviving a crash. The litestream + restore-verify units install
 // everywhere but stay inert until an operator stages /data/litestream.env and
 // generates /etc/litestream.yml (`carlos ops litestream`) — a box with no
-// replication bucket is unaffected.
-var enabledUnits = []string{"carlos-edge.service", "carlos-adopt.timer", "carlos-adopt.path", "carlos-stage.path", "carlos-restart.path",
+// replication bucket is unaffected. carlos-relay.service (relay spec §3) is
+// enabled AND started fleet-wide, unlike the edge: its
+// ConditionPathExists=/etc/carlos/relay-masters makes the start a no-op on
+// every box the operator has not armed with a region master.
+//
+// relayUnitName is spelled once because two places must agree on it: this
+// list and the systemctl plan's start set.
+const relayUnitName = "carlos-relay.service"
+
+var enabledUnits = []string{"carlos-edge.service", relayUnitName, "carlos-adopt.timer", "carlos-adopt.path", "carlos-stage.path", "carlos-restart.path",
 	"carlos-system-update.path", "carlos-system-recover.service"}
 
 // inertUnits are installed everywhere and deliberately never armed by
@@ -141,20 +149,19 @@ func currentBootstrapPlan() bootstrapPlan {
 // already-running timer or path unit is a no-op, which keeps bootstrap
 // idempotent.
 //
-// Services are deliberately NOT started. carlos-edge needs its binary at
-// /opt/carlos/carlos and /etc/carlos/host.env staged first — neither of which
-// bootstrap can do for the operator, which is why it ends by telling them to.
-// Starting timers is safe in a way starting services is not: a timer that
-// fires before the binary lands just fails one adoption pass and tries again
-// on the next tick.
-// journaldReload is the one systemctl call that makes a freshly written
-// journald drop-in take effect. Kept out of systemctlPlan on purpose: that
-// plan is "enable these units and arm the triggers among them", and it is
-// also what the self-update relay's arm step and ensureSystemUnits run over
-// narrow unit lists — neither of which should be bouncing the box's logging
-// daemon. Both places that install the drop-in call this explicitly instead.
-var journaldReload = []string{"restart", "systemd-journald"}
-
+// Services are deliberately NOT started, with one exception. carlos-edge
+// needs its binary at /opt/carlos/carlos and /etc/carlos/host.env staged
+// first — neither of which bootstrap can do for the operator, which is why
+// it ends by telling them to. Starting timers is safe in a way starting
+// services is not: a timer that fires before the binary lands just fails one
+// adoption pass and tries again on the next tick.
+//
+// carlos-relay.service is the exception (relay spec §3). It carries
+// ConditionPathExists=/etc/carlos/relay-masters, so on a box the operator
+// has not armed with a region master the start is a no-op systemd records as
+// a failed condition, not a failure — which is what makes starting it safe
+// fleet-wide. On a box that IS armed, starting it here is what saves a
+// reboot.
 func systemctlPlan(units []string) [][]string {
 	plan := [][]string{
 		{"daemon-reload"},
@@ -162,7 +169,7 @@ func systemctlPlan(units []string) [][]string {
 	}
 	var armed []string
 	for _, u := range units {
-		if strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path") {
+		if strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path") || u == relayUnitName {
 			armed = append(armed, u)
 		}
 	}
@@ -171,6 +178,14 @@ func systemctlPlan(units []string) [][]string {
 	}
 	return plan
 }
+
+// journaldReload is the one systemctl call that makes a freshly written
+// journald drop-in take effect. Kept out of systemctlPlan on purpose: that
+// plan is "enable these units and arm the triggers among them", and it is
+// also what the self-update relay's arm step and ensureSystemUnits run over
+// narrow unit lists — neither of which should be bouncing the box's logging
+// daemon. Both places that install the drop-in call this explicitly instead.
+var journaldReload = []string{"restart", "systemd-journald"}
 
 // RunBootstrap is the `carlos bootstrap` verb. Idempotent — safe to re-run
 // (which is also how a box enrolls a new socket consumer after the fact).
@@ -280,6 +295,10 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 	dirs := []dir{
 		{dataDir, 0o750},
 		{filepath.Join(dataDir, "acme"), 0o750},
+		// The relay's one writable state dir (carlos-relay.service's
+		// ReadWritePaths). Created on every box, armed or not, so the unit
+		// never fails for want of a directory the moment a master lands.
+		{filepath.Join(dataDir, "relay"), 0o750},
 		// Setgid: sockets bound inside inherit the dir's group — the
 		// consumers group, once a live run (or the tmpfiles line) sets it.
 		// See socketsGroup/tmpfilesConf.

@@ -188,3 +188,9 @@ variable "sibling_staging_arns" {
   type        = list(string)
   default     = []
 }
+
+variable "relay" {
+  description = "Open the platform STUN/TURN relay's ports (udp+tcp 3478, udp 49152-65535). Off by default; a box also needs /etc/carlos/relay-masters before the unit starts."
+  type        = bool
+  default     = false
+}

@@ -165,7 +165,9 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/analytics"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/cgroup"
@@ -232,8 +234,10 @@ func RunAgent(args []string) {
 	// it away is deliberate and cheap (neither branch makes a call), and it
 	// asks precisely the question logshipLoop will ask again for itself.
 	var logSink *applog.Sink
+	var errSink *apperr.Sink
 	if _, _, err := openStatusStore(context.Background(), os.Getenv); err == nil {
 		logSink = applog.NewSink(status.Label(readMachineID()), time.Now)
+		errSink = apperr.NewSink(status.Label(readMachineID()), time.Now)
 	}
 
 	cfg, err := activator.ConfigFromEnv()
@@ -383,6 +387,9 @@ func RunAgent(args []string) {
 	if logSink != nil {
 		go logshipLoop(logSink, status.Label(readMachineID()))
 	}
+	if errSink != nil {
+		go errshipLoop(errSink, status.Label(readMachineID()))
+	}
 	go statusLoop(reg)
 	// The memory early-warning (memory-pressure spec §2.4): per box, gated
 	// by CARLOS_HOST_METRICS — one log line and nothing else where unset.
@@ -433,7 +440,21 @@ func RunAgent(args []string) {
 		setUpstreamSource(e.UpstreamStates)
 		m := edge.NewUsageMeter()
 		e.EnableUsage(m)
-		go usageLoop(m.Drain)
+		// Same arming point as the meter: the edge observes an upstream 5xx
+		// on the serving path and files it here (spec 2026-09-07 §3.2), and
+		// errshipLoop above ships what this fills. Guarded, because a typed
+		// nil inside the interface would NOT be nil to the edge.
+		if errSink != nil {
+			e.EnableErrors(errSink)
+		}
+		// The analytics meter (spec 2026-09-07 §3.3): the edge counts
+		// pageviews per (account, app) while telemetryPass (fullPass and
+		// instancesLoop) keeps its switch map current, and usageLoop
+		// drains it into day objects on the same 5-minute tick as usage.
+		am := analytics.NewMeter(dataDir(), status.Label(readMachineID()), time.Now)
+		e.EnableAnalytics(am)
+		setAnalyticsSink(e.SetAnalyticsOn)
+		go usageLoop(m.Drain, am)
 	},
 		// Certificate issuance is a deployment-global duty, so it runs where
 		// the housekeeper runs (housekeeper.go). The gate goes DOWN into the
@@ -677,7 +698,28 @@ var configSyncMu sync.Mutex
 func syncExecSerialized(ctx context.Context, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service) error {
 	configSyncMu.Lock()
 	defer configSyncMu.Unlock()
-	return appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc), os.Getenv("PLATFORM_APPS_DOMAIN"))
+	return appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc), os.Getenv("PLATFORM_APPS_DOMAIN"), configAckFunc(ctx, store, "agent"))
+}
+
+// configAckFunc builds the callback config sync's two passes (the root
+// pass's appconfig.Sync and this agent's own appconfig.SyncExec, called
+// through syncExecSerialized above) invoke for a route they just converged
+// (relay spec §5, internal/appconfig/configack.go): it stamps this box's
+// label onto the ack — BoxLabel (metrics_loop.go) is the same identity
+// every other per-box artifact this platform writes uses, so a config-ack
+// and this box's heartbeat/metrics rows agree about which box they belong
+// to — and writes it. A write failure is logged, never returned: an ack is
+// best-effort telemetry for `carlos relay status`, not something config
+// delivery itself depends on, and failing the whole sync pass over it would
+// make a bucket blip on the ack object cost every OTHER route its config.
+func configAckFunc(ctx context.Context, store release.Store, logPrefix string) func(appconfig.ConfigAck) {
+	box := BoxLabel()
+	return func(a appconfig.ConfigAck) {
+		a.Box = box
+		if err := appconfig.WriteConfigAck(ctx, store, a); err != nil {
+			log.Printf("%s: config ack %s: %v", logPrefix, a.Host, err)
+		}
+	}
 }
 
 // reconcileMu serializes the two provisioning loops' Reconcile passes
@@ -1493,6 +1535,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		if err := reconcileSerialized(ctx, store, reg, provisionTickConfig(os.Getenv)); err != nil {
 			log.Printf("agent: fast converge reconcile: %v", err)
 		}
+		telemetryPass(ctx, store, reg)
 		runMovesPass(ctx, store)
 		// Folded once per pass and handed in, never re-read inside the
 		// loop: this leg runs on every serial bump (a seconds cadence),
@@ -1821,6 +1864,12 @@ func readPublicIP() string {
 	return ip
 }
 
+// ReadPublicIP is readPublicIP for callers outside this package — the relay
+// advertises the box's Elastic IP as its relay address and learns it exactly
+// as the edge does (relay spec §3, "Listeners"). Same contract: "" means
+// unknown, never an error.
+func ReadPublicIP() string { return readPublicIP() }
+
 // readPlacementRegion best-effort reads this box's AWS region from EC2
 // IMDSv2 (token PUT, then the placement/region leaf) — the same idiom and
 // the same "" on any failure contract as readPublicIP: not on EC2, IMDS
@@ -1840,6 +1889,13 @@ func readPlacementRegion() string {
 	}
 	return region
 }
+
+// ReadPlacementRegion is readPlacementRegion for callers outside this
+// package. The relay names its region in every heartbeat and checks it
+// against each app's region list, and it must be the SAME string the edges
+// file uses — hence the same probe, with the caller applying the same
+// CARLOS_AWS_REGION override edgesFileRegion applies.
+func ReadPlacementRegion() string { return readPlacementRegion() }
 
 // domainsLoop runs the domains reconcile pass forever on the STATUS tick's
 // cadence (5min + jitter), not the adopt loop's hour: the console's
@@ -1992,6 +2048,7 @@ func instancesLoop(reg *registry.Registry) {
 		if err := reconcileSerialized(ctx, store, reg, cfg); err != nil {
 			log.Printf("agent: instances pass: %v", err)
 		}
+		telemetryPass(ctx, store, reg)
 		runMovesPass(ctx, store)
 		deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())
 		if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes, &aliasClaimCache); err != nil {
@@ -2693,6 +2750,13 @@ func openDeployStore(ctx context.Context) (release.Store, error) {
 	return openDeployStoreEnv(ctx, os.Getenv)
 }
 
+// OpenDeployStore is openDeployStore for callers outside this package. The
+// relay reads its authority record and writes its heartbeat and metering to
+// the same store the agent adopts from, chosen by the same rule, so a box
+// that has moved onto the fleet door does not leave the relay behind on a
+// bucket it can no longer reach.
+func OpenDeployStore(ctx context.Context) (release.Store, error) { return openDeployStore(ctx) }
+
 // openDeployStoreEnv is openDeployStore with the environment injected — the
 // same getenv seam resolveStatusBucket already uses in this file, so the
 // selection rule can be tested without mutating process-wide env.
@@ -2971,7 +3035,7 @@ func RunAdopt(args []string) {
 		secretsPriv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
 		if err != nil {
 			log.Printf("adopt: config sync disabled: %v", err)
-		} else if err := appconfig.Sync(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restart); err != nil {
+		} else if err := appconfig.Sync(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restart, configAckFunc(ctx, store, "adopt")); err != nil {
 			log.Printf("adopt: config sync: %v", err)
 		}
 	}
