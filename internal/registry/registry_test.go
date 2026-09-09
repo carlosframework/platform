@@ -77,6 +77,7 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		Hibernate: true, Canary: true, Replication: "batched",
 		NextDue: 4200, Backing: BackingUnit, Unit: "console.service",
 		Steering:  "latency",
+		Gate:      "$2a$10$distinct",
 		CreatedAt: 1700000000,
 	}
 	if err := reg.Upsert(want); err != nil {
@@ -2523,4 +2524,80 @@ func TestSnapshotChurnColsExist(t *testing.T) {
 			t.Errorf("snapshotChurnCols names %q, which is not in routeCols", col)
 		}
 	}
+}
+
+// Gate round-trips through Upsert (TestUpsertRoundTripsAllColumns is the
+// column-shift canary; this pins the column's own semantics), a full-row
+// Upsert with an empty gate PRESERVES a set one, and SetGate is the one
+// door that clears it.
+func TestGateColumnPreservedByUpsertClearedBySetGate(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "g.example.com", Kind: "static", Status: "ready", Gate: "$2a$10$hash"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustRoute(t, reg, "g.example.com").Gate; got != "$2a$10$hash" {
+		t.Fatalf("Gate after upsert = %q", got)
+	}
+	// A writer that knows nothing about the column must not open the host.
+	if err := reg.Upsert(Route{Host: "g.example.com", Kind: "static", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustRoute(t, reg, "g.example.com").Gate; got != "$2a$10$hash" {
+		t.Fatalf("Gate after a gate-less upsert = %q, want it preserved", got)
+	}
+	if err := reg.SetGate("g.example.com", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustRoute(t, reg, "g.example.com").Gate; got != "" {
+		t.Fatalf("Gate after SetGate(\"\") = %q, want cleared", got)
+	}
+	if err := reg.SetGate("g.example.com", "$2a$10$other"); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustRoute(t, reg, "g.example.com").Gate; got != "$2a$10$other" {
+		t.Fatalf("Gate after SetGate = %q", got)
+	}
+}
+
+func TestSetGateErrorsOnUnmatchedHost(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.SetGate("nope.example.com", "$2a$10$hash"); err == nil {
+		t.Fatal("SetGate on an unmatched host: want error, got nil")
+	}
+}
+
+// The edge reloads only when Fingerprint moves; a gate set or cleared with
+// the column left out would take effect on the next unrelated reload — an
+// operator turning the password off and watching the page keep asking.
+func TestFingerprintSeesGateChanges(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "g.example.com", Kind: "static", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	fp1, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetGate("g.example.com", "$2a$10$hash"); err != nil {
+		t.Fatal(err)
+	}
+	fp2, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp1 == fp2 {
+		t.Fatal("gate change invisible to Fingerprint — the edge would keep serving the old answer")
+	}
+}
+
+func mustRoute(t *testing.T, reg *Registry, host string) Route {
+	t.Helper()
+	got, err := reg.Get(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatalf("no route %s", host)
+	}
+	return *got
 }

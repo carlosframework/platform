@@ -739,6 +739,13 @@ func metricsBoxLabel(getenv func(string) string, machineID string) string {
 	return status.Label(machineID)
 }
 
+// BoxLabel is metricsBoxLabel for callers outside this package — the relay
+// (`carlos relay serve`, relay spec §3) meters and heartbeats under the same
+// box label the metrics loop publishes under, so the two agree about which
+// box a row belongs to. A thin wrapper deliberately: the selection rule
+// stays in one place, tested there.
+func BoxLabel() string { return metricsBoxLabel(os.Getenv, readMachineID()) }
+
 // metricsLoop runs the metrics sampler's 60s tick forever, once armed — thin
 // and untested by the same convention as statusLoop/adoptLoop: everything
 // with behavior lives in sampler.tick, metricsFlush, alertTick, and

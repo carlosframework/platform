@@ -140,7 +140,7 @@ func (s *Server) handleAPIInstanceChannel(w http.ResponseWriter, r *http.Request
 		// Nothing changed: no write, no serial bump, no audit line. A serial
 		// that names no change sends every box in the fleet converging for
 		// nothing, and buries the tenant's audit log under no-ops.
-		writeJSON(w, http.StatusOK, rec)
+		writeJSON(w, http.StatusOK, recordView(*rec))
 		return
 	}
 	pipe, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
@@ -189,7 +189,7 @@ func (s *Server) handleAPIInstanceChannel(w http.ResponseWriter, r *http.Request
 	// column from this record, so announcing it is what makes the move take
 	// seconds instead of an hour.
 	s.bumpSerial(ctx)
-	writeJSON(w, http.StatusOK, rec)
+	writeJSON(w, http.StatusOK, recordView(*rec))
 }
 
 // isCanaryChannel reports whether a name is in the reserved canary

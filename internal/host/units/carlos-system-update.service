@@ -1,0 +1,42 @@
+# Root apply of a platform self-update (spec §6): re-verify the pointer,
+# copy the candidate into a root-owned dir, journal, swap the binary and
+# units, restart the edge, gate it, roll back to carlos.prev on failure.
+#
+# ExecStart goes through one line of shell so that when a journal is open
+# (a previous apply was cut off) and carlos.prev exists, the RECOVERY runs
+# from carlos.prev rather than from the candidate that did not work.
+#
+# Deliberately no filesystem-sandboxing directive and no dedicated run
+# account: it must write /opt/carlos and /etc/systemd/system, which only
+# root can do. StartLimitIntervalSec=0 because the path unit can fire in
+# bursts. TimeoutStartSec bounds a hung apply; OnFailure= makes a killed or
+# timed-out apply recover without waiting for a touch.
+[Unit]
+Description=carlos platform self-update (root apply)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+OnFailure=carlos-system-recover.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=15min
+EnvironmentFile=-/etc/carlos/host.env
+ExecStart=/bin/sh -c 'if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ]; then exec /opt/carlos/carlos.prev system apply; fi; exec /opt/carlos/carlos system apply'
+
+# --- hardening (the carlos-stage.service set) ---
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+MemoryMax=256M
+TasksMax=64

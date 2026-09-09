@@ -84,7 +84,7 @@ func newScheduleDeps(reg *registry.Registry, store release.Store, svc *activator
 		runner: &schedule.Runner{
 			Reg:     reg,
 			Deliver: &activatorDeliverer{svc: svc},
-			Token:   scheduleToken(dd),
+			Token:   scheduleToken(dd, svc),
 			Event:   event,
 			Box:     box,
 			Build:   version.Build,
@@ -157,9 +157,9 @@ func armSchedule(reg *registry.Registry, store release.Store, storeErr error, sv
 // The error is redacted: it reaches the row's last_status and from there the
 // bucket status object and `carlos schedule ls`, and a member must not learn
 // the box's filesystem layout from it.
-func scheduleToken(dd string) func(host string) (string, error) {
+func scheduleToken(dd string, svc *activator.Service) func(host string) (string, error) {
 	read := schedule.TokenFromEnvFile(dd)
-	return func(host string) (string, error) {
+	prepare := func(host string) (string, error) {
 		if err := activator.EnsureAdminToken(filepath.Join(dd, host+".env")); err != nil {
 			return "", errors.New(activator.RedactPaths(err.Error()))
 		}
@@ -168,6 +168,14 @@ func scheduleToken(dd string) func(host string) (string, error) {
 			return "", errors.New(activator.RedactPaths(err.Error()))
 		}
 		return tok, nil
+	}
+	return func(host string) (string, error) {
+		if svc == nil {
+			return prepare(host)
+		}
+		return svc.PrepareScheduledToken(host, func() (string, error) {
+			return prepare(host)
+		})
 	}
 }
 

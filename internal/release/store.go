@@ -100,6 +100,12 @@ func (p prefixStore) Get(ctx context.Context, key string) ([]byte, string, error
 	return p.Store.Get(ctx, p.full(key))
 }
 
+// Open is written out, not promoted: the embedded field is the interface,
+// and a promoted Open would forward the UNREBASED key past the prefix.
+func (p prefixStore) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	return OpenObject(ctx, p.Store, p.full(key))
+}
+
 func (p prefixStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
 	return p.Store.Put(ctx, p.full(key), body, ifMatch)
 }
@@ -188,6 +194,59 @@ var (
 	_ SizeLister = (*S3Store)(nil)
 )
 
+// Opener is the optional streaming read. Store.Get returns the whole object
+// in memory, which is fine for a pointer and wrong for a platform binary on
+// a box under MemoryHigh=70%. Implemented by every production store; a test
+// fake that only has Get still works through OpenObject. The etag may be ""
+// (DirStore cannot know it without reading the file).
+type Opener interface {
+	Open(ctx context.Context, key string) (io.ReadCloser, string, error)
+}
+
+var (
+	_ Opener = (*DirStore)(nil)
+	_ Opener = (*S3Store)(nil)
+	_ Opener = prefixStore{}
+)
+
+// OpenObject streams key from s, buffering through Get when s cannot stream.
+func OpenObject(ctx context.Context, s Store, key string) (io.ReadCloser, string, error) {
+	if o, ok := s.(Opener); ok {
+		return o.Open(ctx, key)
+	}
+	b, etag, err := s.Get(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	return io.NopCloser(bytes.NewReader(b)), etag, nil
+}
+
+// PageLister is the optional BOUNDED listing. List, ListMod and ListSizes all
+// return every key under a prefix, which is right for a sweep that wants the
+// whole picture and wrong for a queue drain that wants the oldest few.
+//
+// The scan queue is the caller. It caps how many items it handles per app per
+// tick, and without a bounded listing it would enumerate a flooded app's whole
+// queue every 30 seconds regardless of that cap — paying for the listing it
+// deliberately declined to act on.
+//
+// Optional and type-asserted, like ModLister and SizeLister above, NOT a Store
+// method: Store has eleven implementations across the real stores, the prefix
+// wrapper, fleetapi and seven test fakes, and a new method would break all of
+// them for one caller's benefit. Callers degrade to List.
+//
+// startAfter is EXCLUSIVE and keys come back sorted, so paging is
+// "startAfter = the last key I saw". limit <= 0 means no bound.
+type PageLister interface {
+	ListPage(ctx context.Context, prefix, startAfter string, limit int) ([]string, error)
+}
+
+// Both real stores answer ListPage; only fakes fall back.
+var (
+	_ PageLister = (*DirStore)(nil)
+	_ PageLister = (*S3Store)(nil)
+)
+
 // ---- DirStore ---------------------------------------------------------------
 
 // DirStore keeps objects as files under a root directory — the test double
@@ -239,6 +298,21 @@ func (d *DirStore) Get(_ context.Context, key string) ([]byte, string, error) {
 	return b, etagOf(b), nil
 }
 
+func (d *DirStore) Open(_ context.Context, key string) (io.ReadCloser, string, error) {
+	p, err := d.path(key)
+	if err != nil {
+		return nil, "", err
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, "", fmt.Errorf("dirstore: %s: %w", key, os.ErrNotExist)
+		}
+		return nil, "", err
+	}
+	return f, "", nil
+}
+
 func (d *DirStore) Put(_ context.Context, key string, body []byte, ifMatch string) (string, error) {
 	p, err := d.path(key)
 	if err != nil {
@@ -284,6 +358,26 @@ func (d *DirStore) List(ctx context.Context, prefix string) ([]string, error) {
 		out[i] = km.Key
 	}
 	return out, err
+}
+
+// ListPage is the bounded listing. It leans on ListMod being key-sorted, so
+// "after" and "limit" are a filter and a slice rather than a second walk.
+func (d *DirStore) ListPage(ctx context.Context, prefix, startAfter string, limit int) ([]string, error) {
+	kms, err := d.ListMod(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(kms))
+	for _, km := range kms {
+		if km.Key <= startAfter {
+			continue
+		}
+		out = append(out, km.Key)
+		if limit > 0 && len(out) == limit {
+			break
+		}
+	}
+	return out, nil
 }
 
 // ListMod is the listing with each file's mtime alongside, key-sorted.
@@ -505,6 +599,17 @@ func (s *S3Store) Get(ctx context.Context, key string) ([]byte, string, error) {
 	return b, aws.ToString(out.ETag), nil
 }
 
+func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	out, err := s.Client.GetObject(ctx, &awss3.GetObjectInput{Bucket: &s.Bucket, Key: &key})
+	if err != nil {
+		if s3NotFound(err) {
+			return nil, "", fmt.Errorf("s3store: %s: %w", key, os.ErrNotExist)
+		}
+		return nil, "", err
+	}
+	return out.Body, aws.ToString(out.ETag), nil
+}
+
 func (s *S3Store) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
 	in := &awss3.PutObjectInput{
 		Bucket:        &s.Bucket,
@@ -548,6 +653,50 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]string, error) {
 		out[i] = km.Key
 	}
 	return out, nil
+}
+
+// ListPage is the bounded listing, and unlike its siblings it does NOT
+// paginate: one request, at most limit keys, which is the whole point.
+//
+// S3 returns keys in lexicographic order and StartAfter is exclusive, so this
+// maps onto the API directly.
+func (s *S3Store) ListPage(ctx context.Context, prefix, startAfter string, limit int) ([]string, error) {
+	in := &awss3.ListObjectsV2Input{Bucket: &s.Bucket, Prefix: &prefix}
+	if startAfter != "" {
+		in.StartAfter = &startAfter
+	}
+	if limit <= 0 {
+		// "No bound" has to MEAN no bound. One ListObjectsV2 returns at most
+		// a thousand keys and reports IsTruncated; a version of this that
+		// ignored that would answer a caller asking for everything with the
+		// first page and no hint there was more — and DirStore, which really
+		// does return everything, would disagree with it silently. The
+		// bounded case below is deliberately still one request: that is the
+		// whole point of the interface.
+		var keys []string
+		p := awss3.NewListObjectsV2Paginator(s.Client, in)
+		for p.HasMorePages() {
+			page, err := p.NextPage(ctx)
+			if err != nil {
+				return nil, err
+			}
+			for _, o := range page.Contents {
+				keys = append(keys, aws.ToString(o.Key))
+			}
+		}
+		return keys, nil
+	}
+	n := int32(limit)
+	in.MaxKeys = &n
+	out, err := s.Client.ListObjectsV2(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(out.Contents))
+	for _, o := range out.Contents {
+		keys = append(keys, aws.ToString(o.Key))
+	}
+	return keys, nil
 }
 
 // ListMod is the listing keeping the LastModified S3 already sends with

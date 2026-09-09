@@ -443,7 +443,8 @@ An app's instances are the places it actually runs. `carlos instances enable`
 is the app's opt-in to provisioning, and until it is set the API refuses to
 create anything. After that, `create`, `list`, `delete`, `set-upstreams`,
 `set-channel` and `set-environment` work on records through the console, and
-the box's reconcile pass turns a record into a live route.
+the box's reconcile pass turns a record into a live route. A password in
+front of an instance's hostname is `carlos gate`.
 
 ```sh
 carlos instances enable --app hello
@@ -548,6 +549,27 @@ restart, no environment edit, no root-owned file on an edge box. Setting is
 an admin-role write and every change is audited under the app's Activity;
 the app's own instance credential can read the flags but never set them.
 
+### carlos gate
+
+Puts one shared password in front of an app's hostnames — for a static site
+or a prototype that should not be world-readable. Visitors see a plain page
+asking for the password and stay signed in for a week; the app behind it
+never sees the cookie.
+
+```sh
+carlos gate set --app site
+carlos gate list --app site
+carlos gate clear --app site
+```
+
+`set` reads the password from `--password` or, without it, one line from
+stdin, so it need not land in your shell history. Without `--host` the
+change applies to every instance of the app; name one to narrow it. Changing
+or clearing the password signs every visitor out at once. Custom domains
+attached to the app are gated along with the platform hostname. This is a
+curtain in front of the whole hostname, not accounts for the app's own
+users; an app with real sign-in keeps doing that itself.
+
 ### carlos logs
 
 The app's own stdout and stderr, merged with the platform's events about it:
@@ -561,6 +583,38 @@ carlos logs --app hello --since 1h -f
 `-f` follows, polling every two seconds until you interrupt it. `--grep` takes
 an RE2 pattern, `--stream app` drops the platform commentary, and `--host`
 narrows to one instance.
+
+### carlos errors
+
+One row per distinct error, newest first, with how many times it happened
+in the window and where. Two sources need no wiring at all: log lines the
+app tagged `error` (or `warn`, if you set the level) and responses of 500
+or above that the edge saw. Server-side and browser hooks come later.
+
+```sh
+carlos errors --app hello --since 24h
+carlos errors --app hello --fp 3f2a9c1b5e7d0a4c
+carlos errors --app hello --set-level warn
+```
+
+`--fp` expands one group to its occurrences. `--level warn` widens a single
+read without changing the setting; `--set-level` changes it for the app.
+The same view is the Errors tab on the app's dashboard.
+
+### carlos analytics
+
+Page views, daily visitors, bytes served, top pages, top referers and named
+events, counted at the edge as it serves your app: no JavaScript, no cookie,
+no stored IP. Off until you turn it on, for one app or for the whole account.
+
+```sh
+carlos analytics --app hello --set-count edge
+carlos analytics --app hello --range 7d
+```
+
+`--range` is `today`, `7d` or `30d`; multi-day visitor totals are daily
+visitors summed. The same view is the Analytics tab on the app's dashboard,
+and the switch is on the Settings tab too.
 
 ### carlos store
 
@@ -582,6 +636,157 @@ deployment's own cloud account, so it also wants an address on
 `CARLOS_STORE_OPERATORS`; that check runs after the account gate, so a
 stranger still meets the same 404 as everyone else rather than a 403 that
 would confirm the app exists.
+
+#### carlos store scan
+
+Virus scanning over the objects in an app's store. **Off by default and
+opt-in**: a deployment that sets nothing has no engine and runs no sweep. The
+verbs that need an engine — `grant`, `sweep`, `enforce on` — refuse with a
+sentence naming the variable that would wire one up. The rest keep working
+without one, deliberately; see below.
+
+```sh
+carlos store scan request --app hello --plaintext
+carlos store scan status --app hello
+```
+
+`request` is the member's verb, and it takes an attestation you cannot skip:
+either `--plaintext` or `--client-encrypted`. **A scanner cannot read
+ciphertext.** If your app encrypts objects before uploading them — which is
+the default posture across this family of platforms — then no engine can say
+anything about their contents, and a result claiming they are clean would be a
+true-looking sentence about bytes nobody examined. Attesting
+`--client-encrypted` records that honestly: the store is marked not
+applicable, no sweep runs, and `status` says so instead of showing coverage.
+There is no default answer because neither one is safe to guess.
+
+The remaining verbs belong to a deployment operator on
+`CARLOS_STORE_OPERATORS`, the same list `carlos store grant` uses:
+
+| verb | what it does |
+| --- | --- |
+| `grant --app <a>` | turn the engine on for this store |
+| `revoke --app <a>` | turn it off, and clear enforcement |
+| `sweep --app <a>` | run one budget of scanning now, instead of waiting for the hourly pass |
+| `enforce --app <a> on` | deny the app's own credentials read access to any object the engine tagged infected |
+| `enforce --app <a> off` | lift that denial |
+
+`revoke` and `enforce off` work even when no engine is configured. That is
+deliberate: unsetting the engine on a deployment with an enforcing store would
+otherwise leave the denial in place with no way to clear it.
+
+**What `status` will and will not claim.** The coverage line always names two
+numbers — how many objects were scanned, and how many were not. They are not
+complements. An object too large to stream past the engine was never judged at
+all, and a bucket full of them could report zero infections while nothing had
+actually been looked at. A sweep still in progress says so and says which
+numbers are stale; a first sweep that has not finished claims no coverage at
+all. Signature-database age is printed, and called out when it is old, because
+a clean verdict from three-month-old definitions is a weaker claim than a
+fresh one. The engine's database version is reported as what it is **now** —
+a verdict is kept for as long as an object's bytes do not change, so a store
+that has been quiet for months can show full coverage made up entirely of older
+judgements. `status` prints how many verdicts this sweep actually reached and
+how many it carried forward, so the two are never confused.
+
+**Enabled is not enforcing.** With scanning on but enforcement off, infected
+objects are recorded and still readable. `carlos store status` says which of
+the two you have.
+
+The operator side is six environment variables on the console:
+
+| variable | default | meaning |
+| --- | --- | --- |
+| `CARLOS_STORE_SCANNER` | unset | `clamav` is the only engine this build accepts. Unset means no scanning at all. |
+| `CARLOS_CLAMD_SOCKET` | `/run/clamav/clamd.ctl` | the unix socket to reach `clamd` on |
+| `CARLOS_CLAMD_MAX_BYTES` | 25 MB | objects larger than this are recorded as skipped without being fetched; mirror `clamd`'s own `StreamMaxLength` |
+| `CARLOS_CLAMD_MAX_SIG_AGE` | 168h | how old the signature database may get before `scan status` warns |
+| `CARLOS_STORE_SCAN_BUDGET` | 60s | how much scanning one app gets per hourly tick |
+| `CARLOS_STORE_SCAN_INTERVAL` | 24h | the floor before a *completed* sweep is run again. A sweep still in progress ignores it — that is how a bucket bigger than one budget ever finishes. |
+
+The budget arithmetic is worth stating rather than discovering. An hourly tick
+at 60s is 24 minutes of scanning per app per day; at a few hundred objects a
+minute over `clamd`'s INSTREAM, a million-object bucket takes months, not days.
+The default is honest for small and medium stores. A deployment with large ones
+raises the budget or shortens the tick, and `scan status` says when a sweep has
+spanned more than one tick rather than implying its numbers are current.
+
+Setting `CARLOS_STORE_SCANNER` without `CARLOS_STORE_BACKEND` is refused at
+boot — a scanner with no object stores to scan is a misconfiguration, and one
+loud failure beats a pass that silently finds nothing forever.
+
+Wiring an engine is not the same as switching scanning on. The deployment-wide
+switch is `carlos system antivirus` — see [carlos system](#carlos-system).
+
+### carlos relay
+
+A STUN and TURN relay the platform runs for your app's WebRTC calls, so a
+browser can find its public address and, when two networks cannot reach
+each other directly, relay through the deployment instead of a third party.
+
+```sh
+carlos relay enable --app meet
+carlos relay status --app meet
+```
+
+`enable` turns it on for one app and delivers `CARLOS_RELAY` to the app's
+config: a base64-wrapped JSON list of regions, each with its ICE server URLs,
+a key and a username suffix. The app mints a TURN credential per call from
+the key (see the relay design spec, §2). `status` shows what was issued,
+which routes have picked it up, and the health of each region's relay,
+none of which needs box access. `disable` removes it; every allocation the
+app holds ends on the relays' next authority read, within a minute.
+`adopted --host <route>` is how a member tells the platform that a
+TCP-address route it restarted by hand now runs the new key — `status` names
+the routes waiting on that, since they are the one shape this platform
+cannot restart for you. `rotate --region <r>` is the operator's verb after
+staging a new master; `keygen` prints one. `serve` is the unit's entry point
+and not a thing to run by hand.
+
+`keygen` prints one line — a key id, a key, and `-` for "no retirement date"
+— for a region's master key. Stage that line in `/etc/carlos/relay-masters`
+on the region's boxes, mode 0640, root-owned, group `carlos`. The console
+needs the same key in a different shape: set its
+`CARLOS_RELAY_MASTERS_<REGION>` secret to `<kid>:<key>[,<kid>:<key>]`, the
+list form being what a rotation needs while two masters are live. The region
+name is uppercased with hyphens as underscores, since variable names refuse
+hyphens. The key is printed once and stored nowhere by this command. Adding
+a master to that secret issues nothing on its own — `rotate` is what moves
+the region onto it, and it refuses until every live relay there reports the
+new key id, so a rotation cannot mint credentials nothing can verify.
+
+Know what that console copy exposes before you stage it. The console holds
+every region's master as sealed config so it can derive an app's keys.
+Sealed config is decryptable on every host, so a compromised host can read
+every region's master and, with a master, mint credentials for any app in
+that region, present and future, until the operator rotates. Per-region
+masters mean a relay box holds only its own region's, and rotating one
+region recovers that region.
+
+Four console variables turn the relay on for a deployment.
+`CARLOS_RELAY_REGIONS` is a comma-separated list of the regions that run
+one, in the order an app hands them to the browser; unset means this
+deployment has no relay, and `enable` refuses with a sentence naming the
+variable. `CARLOS_RELAY_OPERATORS` is the addresses allowed to run
+`rotate`. `CARLOS_RELAY_MASTERS_<REGION>` carries the masters themselves as
+`<kid>:<key>[,<kid>:<key>]`, the region uppercased with hyphens as
+underscores. `CARLOS_PLATFORM_DOMAIN` is the domain under which
+`relay.<region>.` resolves; unset, it defaults to the apps domain with its
+first label dropped, which is an inference to verify against your own DNS
+rather than assume. The rest is infrastructure: the `A` record for
+`relay.<region>.<domain>` and the security group's `relay = true` are staged
+in the deployment's Terraform, region by region. Arm platform boxes only —
+a fleet box is the customer's own hardware, and a master staged there mints
+credentials for every app in the region.
+
+`serve` is what `carlos-relay.service` execs. The unit only starts on a box
+that has a masters file, so a box with no key never listens; a box with one
+answers STUN to anyone and TURN to credentials an enabled app minted. It
+reads its configuration from `/etc/carlos/host.env`:
+`CARLOS_RELAY_PUBLIC_IP` (the address it advertises, when IMDS cannot say),
+`CARLOS_RELAY_DENY_CIDRS` (peer ranges it refuses, on top of the private
+ones it always refuses), `CARLOS_AWS_REGION`, `CARLOS_RELAY_MASTERS_PATH`,
+and the `CARLOS_RELAY_LIMIT_*` family.
 
 ### carlos email
 
@@ -928,6 +1133,62 @@ scratch directory, reads every published object back, and fails if any
 fixture escaped. Run it before you ever point this binary at a real bucket.
 Neither mode publishes anything: the public status page is written by each
 box's own agent tick.
+
+### carlos system
+
+Two things that are true of the deployment rather than of one app: the
+platform's own release channel, and the deployment-wide settings an operator
+owns.
+
+#### The platform's own binary
+
+`update` promotes a public release (or, with `--file`, a binary you built) to
+`canary` or `stable`; every box on that channel fetches it through its normal
+store, verifies it against the signed pointer, installs it, restarts its edge,
+and rolls back to the previous binary if the new one does not come up and stay
+up. `status` shows each box's platform, channel, running build, the channel's
+target, and the last apply outcome with its reason. `rollback` points a channel
+back at the release before this one, and every box on it rolls back the same
+way it rolled forward. All three talk to your console; you need to be an owner
+of the ops account.
+
+```sh
+carlos system update --channel canary
+carlos system status --channel canary
+carlos system update --channel stable --spread 10m
+carlos system rollback --channel stable
+```
+
+A box is put on canary with `CARLOS_SYSTEM_CHANNEL=canary` in its host.env.
+Boxes that have not reported a platform yet count as stable. `carlos system
+apply` is the root oneshot behind `carlos-system-update.service`; it is not
+for operators. The console is an app — update it with `carlos deploy --app
+console`.
+
+#### Deployment-wide object scanning
+
+```sh
+carlos system antivirus status
+carlos system antivirus enable
+carlos system antivirus disable
+```
+
+`antivirus status` answers "is object scanning actually working here" without
+logging into a box. It reports **wiring** and **policy** separately, because
+they fail separately: an engine can be wired with scanning switched off, and
+scanning can be switched on with the engine unreachable. It also prints the
+signature-database version and warns when it is stale.
+
+`enable` and `disable` are the switch. It lives in a record rather than in the
+unit file, so turning scanning on or off takes effect on the next tick with no
+restart — and `disable` stops every path, including `carlos store scan sweep`,
+not just the hourly pass. `enable` is refused when no engine is wired: a record
+claiming enabled with nothing behind it would report health for a deployment
+where no scan can run.
+
+Deployment operators only (`CARLOS_STORE_OPERATORS`). Enabling scans nothing by
+itself — a member still requests scanning for their app and an operator still
+grants it per store.
 
 ## On the host
 

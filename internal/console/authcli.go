@@ -593,6 +593,22 @@ func (s *Server) registerCLIRoutes() {
 	// The logs read (`carlos logs`, apilogs.go) — same gate, same 404
 	// discipline, and an app token may read its own app's logs.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/logs", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPILogs)
+	// The errors read (`carlos errors`, apierrors.go) — the logs door's twin,
+	// over the same window from the other end: the same gate, the same roles,
+	// and an app token may read its own app's errors for the same reason it
+	// may read its own logs.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/errors", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPIErrors)
+	// The analytics read (`carlos analytics`, apianalytics.go) — the third of
+	// the same family, on the same footing: an app token that may read every
+	// line of its own logs is not learning anything new from a count of its
+	// own page views. The SETTING that decides whether those counts exist is
+	// the telemetry PUT below, and that stays Operate-only.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/analytics", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPIAnalytics)
+	// The telemetry SETTINGS write, Operate only and deliberately narrower
+	// than the read beside it: this decides what counts as an error for the
+	// app's owner, and a credential the app itself holds must not be able to
+	// widen or narrow what its owner is shown.
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/telemetry", svcrole.Allow(svcrole.Operate), s.handleAPITelemetryPut)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceCreate)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceGet)
 	// PATCH is the multi-upstream repoint (issue #152): the two fields of a
@@ -746,6 +762,60 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/grant", svcrole.Allow(svcrole.Admin), s.handleAPIStoreGrant)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/rotate", svcrole.Allow(svcrole.Admin), s.handleAPIStoreRotate)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/rotate/finish", svcrole.Allow(svcrole.Admin), s.handleAPIStoreRotateFinish)
+	// The scan family (internal/console/apiscan.go). `scan` itself is the
+	// member's request-and-status pair; grant, revoke, sweep and enforce are
+	// operator verbs. Literal segments again, so no app or host name reaches
+	// them.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan", svcrole.Allow(svcrole.Admin), s.handleAPIScanRequest)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/store/scan", svcrole.Allow(svcrole.Admin), s.handleAPIScanStatus)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/grant", svcrole.Allow(svcrole.Admin), s.handleAPIScanGrant)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/revoke", svcrole.Allow(svcrole.Admin), s.handleAPIScanRevoke)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/sweep", svcrole.Allow(svcrole.Admin), s.handleAPIScanSweep)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/store/scan/enforce", svcrole.Allow(svcrole.Admin), s.handleAPIScanEnforce)
+	// The relay family (internal/console/apirelay.go, relay spec §5): the
+	// platform STUN/TURN relay's app-facing doors. enable/status/disable are
+	// the member's own verbs — declaring, inspecting and ending the app's own
+	// relay estate is not an authority over anything but that app, unlike the
+	// object store's grant. adopted is the member's cutover ack for a
+	// TCP-address route this platform cannot restart. Literal segments under
+	// .../relay, same as store's, so no app or host name can reach them.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/relay", svcrole.Allow(svcrole.Admin), s.handleAPIRelayEnable)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/relay", svcrole.Allow(svcrole.Admin), s.handleAPIRelayGet)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/relay/disable", svcrole.Allow(svcrole.Admin), s.handleAPIRelayDisable)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/relay/adopted", svcrole.Allow(svcrole.Admin), s.handleAPIRelayAdopted)
+	// rotate is the ONE relay door with no {account} segment: it moves a
+	// REGION's issuer pointer and re-issues every app enabled there, an
+	// authority over the deployment's key material (RelayOperators, server.go)
+	// rather than over any one tenant's app. apiRelayOperator is its whole
+	// gate.
+	s.cliRoute("POST /api/cli/relay/rotate", svcrole.Allow(svcrole.Admin), s.handleAPIRelayRotate)
+	// `carlos system` (apisystemupdate.go and apisystem.go, spec §5) — the
+	// deployment-wide doors. No {account} segment, so no service credential
+	// can be scoped to them at all. Two families sit here: the operator's
+	// promote of the PLATFORM's own binary (what is running where, roll the
+	// fleet forward onto a signed public release or a local build, and roll
+	// it back), and the deployment-wide antivirus policy.
+	//
+	// Every one of them is the ZERO Set, and for the sharpest version of the
+	// escalation cut in this file: the subject is the substrate every tenant
+	// runs inside. A credential that reached the update doors could point
+	// every box in the deployment at a binary of its choosing, which is not a
+	// widening of any workload's authority — it is the end of the boundary
+	// the roles are drawn inside. An empty Set shuts them to every
+	// credential, and closedDoors pins that shut.
+	//
+	// The person check itself is in the handlers, because cliRoute's Set can
+	// only narrow SERVICE principals and a person always passes through it.
+	// The update doors want the deployment OWNER (apiSystemOwner); the
+	// antivirus doors want an address on CARLOS_STORE_OPERATORS
+	// (apiSystemOperator).
+	s.cliRoute("GET /api/cli/system/status", svcrole.Set{}, s.handleAPISystemStatus)
+	s.cliRoute("POST /api/cli/system/update", svcrole.Set{}, s.handleAPISystemUpdate)
+	s.cliRoute("GET /api/cli/system/jobs/{id}", svcrole.Set{}, s.handleAPISystemJob)
+	s.cliRoute("PUT /api/cli/system/upload", svcrole.Set{}, s.handleAPISystemUpload)
+	s.cliRoute("POST /api/cli/system/rollback", svcrole.Set{}, s.handleAPISystemRollback)
+	s.cliRoute("GET /api/cli/system/antivirus", svcrole.Set{}, s.handleAPISystemAntivirusGet)
+	s.cliRoute("POST /api/cli/system/antivirus", svcrole.Set{}, s.handleAPISystemAntivirusSet)
 }
 
 // clientIP is who the rate limiter counts against.

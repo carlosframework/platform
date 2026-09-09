@@ -34,12 +34,15 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -110,6 +113,20 @@ type SettingsView struct {
 	// readyRouteHost skips Platform rows, so it still takes the
 	// first-route branch and still needs somewhere to type a channel.
 	NeedsChannel bool
+
+	// Gates is the password-gate section (spec §5.5): one row per instance
+	// record, with whether a password is set. GatesUnavailable carries the
+	// reason when the records could not be read (no bucket, a store error)
+	// and the section says so instead of rendering an empty list as "no
+	// instances".
+	Gates            []GateRow
+	GatesUnavailable string
+}
+
+// GateRow is one instance on the Settings page's password-gate section.
+type GateRow struct {
+	Host  string
+	Gated bool
 }
 
 // StoreCard is the Settings tab's view of apps/<acct>/<app>/store.json (issue
@@ -238,6 +255,7 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 	} else {
 		sv.NeedsChannel = route == ""
 	}
+	sv.Gates, sv.GatesUnavailable = s.settingsGates(ctx, acct, p.AppName)
 	if s.cfg.Releases == nil {
 		sv.RenameBlocked = "No deployment bucket on this host, so the never-shipped check cannot run."
 		return sv
@@ -265,6 +283,25 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 		}
 	}
 	return sv
+}
+
+// settingsGates lists the app's instance records for the password-gate
+// section. The hash never reaches the template: GateRow carries a bool.
+func (s *Server) settingsGates(ctx context.Context, acct *Account, app string) ([]GateRow, string) {
+	if s.cfg.Releases == nil {
+		return nil, "No deployment bucket on this host, so instance records cannot be read."
+	}
+	recs, _, err := provision.ListRecords(ctx, s.cfg.Releases, acct.Sqid, app, instanceListMax)
+	if err != nil {
+		log.Printf("console: settings gates %s/%s: %v", acct.Sqid, app, err)
+		return nil, "Instance records could not be read just now."
+	}
+	rows := make([]GateRow, 0, len(recs))
+	for _, rec := range recs {
+		rows = append(rows, GateRow{Host: rec.Host, Gated: rec.Gate != ""})
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Host < rows[j].Host })
+	return rows, ""
 }
 
 // FeaturesCard is the Settings page's read of the app's feature flags.
@@ -634,6 +671,92 @@ func renameAdvice(err error, to string) string {
 	}
 }
 
+// handleAppGate is the Settings page's password-gate form: set a password
+// on one instance host, or turn it off. Member-gated, matching the API
+// PATCH's door — the CLI already lets a member do this, and a form that
+// refuses what the CLI allows is a rule in the wrong place. CSRF first,
+// then the same read-mutate-validate-write-audit sequence as the PATCH,
+// against one field. The password is never logged, audited or echoed.
+func (s *Server) handleAppGate(w http.ResponseWriter, r *http.Request) {
+	addr, raw, acct, _, app, ok := s.accountApp(w, r)
+	if !ok {
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	back := func(kind, msg string) {
+		s.setFlash(w, kind, msg)
+		http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/apps/"+url.PathEscape(app)+"/settings",
+			http.StatusSeeOther)
+	}
+	if s.cfg.Releases == nil {
+		back("err", "No deployment bucket on this host, so the gate cannot be changed here.")
+		return
+	}
+	host := strings.TrimSpace(r.FormValue("host"))
+	if !provision.ValidHostShape(host) {
+		http.NotFound(w, r)
+		return
+	}
+	var hash string
+	switch r.FormValue("action") {
+	case "clear":
+	case "set":
+		p := r.FormValue("password")
+		if err := gate.CheckPassword(p); err != nil {
+			back("err", err.Error()+".")
+			return
+		}
+		h, err := gate.Hash(p)
+		if err != nil {
+			log.Printf("console: gate hash %s/%s/%s: %v", acct.Sqid, app, host, err)
+			back("err", "Could not set the password — try again.")
+			return
+		}
+		hash = h
+	default:
+		back("err", "Choose set or clear.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	rec, etag, err := provision.GetRecordETag(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	if errors.Is(err, os.ErrNotExist) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		log.Printf("console: gate read %s/%s/%s: %v", acct.Sqid, app, host, err)
+		back("err", "Could not read the instance — try again.")
+		return
+	}
+	rec.Gate = hash
+	if err := provision.ValidateShape(*rec); err != nil {
+		back("err", err.Error()+".")
+		return
+	}
+	if err := provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag); err != nil {
+		if errors.Is(err, release.ErrCASConflict) {
+			back("err", "The instance changed while this request was in flight — try again.")
+			return
+		}
+		log.Printf("console: gate write %s/%s/%s: %v", acct.Sqid, app, host, err)
+		back("err", "Could not update the instance — try again.")
+		return
+	}
+	if hash == "" {
+		s.audit(acct, app, addr, "gate", "cleared password gate on "+host+" (console)")
+		s.bumpSerial(ctx)
+		back("ok", "Password turned off on "+host+".")
+		return
+	}
+	s.audit(acct, app, addr, "gate", "set password gate on "+host+" (console)")
+	s.bumpSerial(ctx)
+	back("ok", "Password set on "+host+".")
+}
+
 // handleAppDelete puts the app in the trash: the deletion-policy marker in
 // the bucket, then this console's row — the same order and the same clock
 // discipline as the API door (handleAPITrashApp), behind the account-owner
@@ -831,6 +954,16 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 			"this deployment has to tear it down.")
 		return
 	}
+	// The same shape for the scanner. objstore.Teardown refuses a store whose
+	// scanning is enabled when it has no engine to release it with — without
+	// this pre-check that refusal arrives as the generic "Could not destroy"
+	// flash below, which tells the member nothing they can act on.
+	if rec.Scanning != nil && rec.Scanning.Enabled != nil && s.cfg.StoreScanner == nil {
+		fail("“" + app + "” has virus scanning enabled and this console has no scanner configured " +
+			"(CARLOS_STORE_SCANNER), so it cannot release the scanning engine — nothing was destroyed. " +
+			"An operator of this deployment has to tear it down.")
+		return
+	}
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
@@ -842,7 +975,7 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	// button says "Destroy store", and the success flash below names only
 	// the object store. Email teardown belongs to ownership.go's
 	// handlePurgeApp, which destroys the whole app and says so.
-	if err := objstore.Teardown(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app); err != nil {
+	if err := objstore.Teardown(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreScanner, acct.Sqid, app); err != nil {
 		log.Printf("console: store destroy %s/%s: %v", acct.Sqid, app, err)
 		if errors.Is(err, release.ErrCASConflict) {
 			fail("The store changed while you confirmed — nothing was destroyed; reload and try again.")

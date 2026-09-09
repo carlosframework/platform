@@ -414,7 +414,7 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		// and it must not be able to hold this handler open indefinitely.
 		tctx, cancel := context.WithTimeout(r.Context(), storeTeardownTimeout)
 		defer cancel()
-		if terr := objstore.Teardown(tctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app); terr != nil {
+		if terr := objstore.Teardown(tctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreScanner, acct.Sqid, app); terr != nil {
 			log.Printf("console: purge store teardown %s/%s: %v", acct.Sqid, app, terr)
 			fail("Could not tear down “" + app + "”'s object store — nothing was deleted; try again.")
 			return
@@ -469,6 +469,21 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: purge %s/%s: %v", acct.Sqid, app, err)
 		fail(purgeAdvice(err, app))
 		return
+	}
+	// The relay's authority record is DERIVED from the relay.json objects
+	// under apps/<sqid>/<app>/, and the sweep above just deleted this app's.
+	// Republish now so the app is out of every relay's authority at once
+	// (relay spec §5, "app deletion") rather than keeping its credentials
+	// valid until the five-minute reconcile. Only the lease holder may
+	// publish, and a failure here is a log line, not a failed purge: the
+	// bucket is already swept, and the next holder's unconditional rebuild —
+	// which lists records rather than hunting for unfinished ones — is
+	// exactly the repair for this case.
+	if s.relayHold() {
+		if err := s.relayPublishAggregate(r.Context()); err != nil {
+			log.Printf("console: purge %s/%s: relay aggregate (the reconcile republishes within five minutes): %v",
+				acct.Sqid, app, err)
+		}
 	}
 	// No bumpSerial here, deliberately: PurgeApp does delete box-parsed
 	// shapes (instance records, config objects) under apps/<sqid>/<app>/,

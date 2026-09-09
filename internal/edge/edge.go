@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/textproto"
+	"net/url"
 	"os"
 	"os/signal"
 	"path"
@@ -48,7 +49,9 @@ import (
 
 	"golang.org/x/crypto/acme/autocert"
 
+	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -92,6 +95,11 @@ type Edge struct {
 	// processes woken per request. Nil keeps the proxy-only behavior; with it
 	// set, unflagged routes are still proxied straight (the flag is per host).
 	act Activator
+	// gate is the password curtain (internal/gate) for routes whose row
+	// carries a gate hash. Always constructed: the check is one string
+	// compare on up.route.Gate for every ungated host, and the limiter it
+	// carries is shared across the box's gated hosts.
+	gate *gate.Gate
 	// fallbackURL, when set, is where requests for unknown hosts are redirected
 	// (e.g. the apex marketing site) instead of a bare 404 — a wildcard DNS
 	// record then makes typo'd or retired subdomains land somewhere useful. Note
@@ -121,6 +129,19 @@ type Edge struct {
 	// tunnelLoop attaches via the ready hook — serving may already be
 	// underway.
 	usageMeter atomic.Pointer[UsageMeter]
+	// errSink, when set, receives edge-observed errors (an upstream 5xx)
+	// — spec 2026-09-07 §3.2. Nil disables emission; nothing else changes.
+	errSink atomic.Pointer[errorSinkRef]
+	// analyticsMeter, when set, receives one observation per completed
+	// response for an app whose analytics are switched on (analytics.go,
+	// spec 2026-09-07 §3.3), and analyticsOn is that switch map keyed
+	// sqid+"/"+app. Both are atomic for the same reason usageMeter is: the
+	// agent role arms the meter after construction, and the telemetry pass
+	// replaces the switch map while serving is underway. Nil meter or nil
+	// map = the edge observes nothing, which is every `carlos edge` box and
+	// every app nobody has switched on.
+	analyticsMeter atomic.Pointer[analyticsMeterRef]
+	analyticsOn    atomic.Pointer[map[string]bool]
 	// tunnels, when non-nil, is the reverse-channel hub (tunnel.go): remote
 	// hosts register on its reserved hostname and routes with Tunnel set are
 	// proxied over the channel they name. nil = tunnel serving not configured
@@ -272,7 +293,7 @@ type upstream struct {
 // New builds an Edge over reg and performs the startup reload. act may be nil
 // (no hibernation).
 func New(reg *registry.Registry, act Activator) (*Edge, error) {
-	e := &Edge{reg: reg, act: act, probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv()}
+	e := &Edge{reg: reg, act: act, gate: gate.New(), probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv()}
 	if err := e.Reload(); err != nil {
 		return nil, err
 	}
@@ -320,6 +341,44 @@ func (e *Edge) EnableTunnels(hub *TunnelHub) {
 // hook); the bare `carlos edge` role never calls it, so pure-proxy edges
 // meter nothing. Safe to call after serving has started (atomic).
 func (e *Edge) EnableUsage(m *UsageMeter) { e.usageMeter.Store(m) }
+
+// ErrorSink is where the edge files an error it observed on the serving
+// path. apperr.Sink satisfies it; the interface lives here so this package
+// depends on the contract, not the buffer.
+type ErrorSink interface {
+	Add(acct, app string, r apperr.Record)
+}
+
+type errorSinkRef struct{ ErrorSink }
+
+// EnableErrors wires the error sink in. Called once at startup by the
+// agent; nil is a valid no-op.
+func (e *Edge) EnableErrors(s ErrorSink) {
+	if s == nil {
+		e.errSink.Store(nil)
+		return
+	}
+	e.errSink.Store(&errorSinkRef{s})
+}
+
+// emitEdgeError files one edge-observed 5xx for rt. The path is sanitised
+// (query and token segments off) before it becomes the record's name.
+func (e *Edge) emitEdgeError(rt registry.Route, r *http.Request, status int) {
+	ref := e.errSink.Load()
+	if ref == nil {
+		return
+	}
+	path := apperr.SanitizePath(r.URL.Path)
+	ref.Add(release.RouteAccount(rt), rt.App, apperr.Record{
+		Host:    rt.Host,
+		Source:  apperr.SourceEdge,
+		Kind:    apperr.KindHTTP,
+		Name:    fmt.Sprintf("%d %s %s", status, r.Method, path),
+		Path:    path,
+		Status:  status,
+		Release: rt.Version,
+	})
+}
 
 // armStoreDoor builds (or clears) the fleet store door from whatever is
 // configured now. Called from both EnableStatic and EnableTunnels because the
@@ -1224,15 +1283,77 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Meter every route this box serves except the platform's own status
-	// host (not billable) — wrapping w here, once, before the upgrade/cache
-	// branching below, is what makes all three dispatch shapes (hibernating,
-	// cacheable, plain) plus the upgrade path count through this single
-	// site: the defer fires after whichever branch actually served the
-	// request. Deliberately placed after the tunnel-hostname and store-door
-	// returns above (edge.go:531-544) — that hostname isn't a registry
-	// route, so up.route isn't defined yet there, and neither one is
-	// billable traffic.
+	// A login POST re-resolves its upstream by the path in `next`, not by
+	// its own (spec §4.2). On a hostname that routes by path prefix,
+	// lookupUpstreamPath keys on the first segment; "/.carlos/gate" has no
+	// segment that can ever be a prefix, so a login POST falls through to
+	// the FRONT host's route — the password would be judged by the wrong
+	// row (or proxied to an app that never asked for it, which the
+	// ungated-route branch below then refuses), and the cookie would be
+	// signed for the wrong host. `next` is the path the visitor was refused
+	// on, so resolving by it lands on the route that put up the page. On a
+	// host with no prefix map it resolves to the same route either way.
+	//
+	// Placed AFTER the lookup above and its !ok branch, which stay
+	// byte-for-byte what they were, because this reads the request BODY: a
+	// host this box does not serve may be backhauled to the box that homes
+	// it (e.backhaul, above), and that reverse-proxies this very request —
+	// draining its body here would send the home box a ContentLength it
+	// cannot fill, and the hop would 502. Nothing is read until the host is
+	// known to be ours. Placed before the meter so every step below,
+	// billing included, sees one settled up.
+	//
+	// A body that will not parse — over gate.MaxFormBody, or malformed — is
+	// answered 413 here and never reaches Admit, so it spends no limiter
+	// token and no bcrypt comparison. Refusing junk must not cost a real
+	// visitor their attempts.
+	loginPost := r.Method == http.MethodPost && r.URL.Path == gate.LoginPath
+	if loginPost {
+		r.Body = http.MaxBytesReader(w, r.Body, gate.MaxFormBody)
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+			return
+		}
+		// Resolve on the PATH of `next`, never on the raw string. The 401
+		// page's next is SafeNext(r.URL.RequestURI()), so it carries the
+		// query the visitor was refused on and it is percent-ENCODED —
+		// while the prefix map is keyed on decoded segments, the way
+		// r.URL.Path arrives for an ordinary request. Splitting the raw
+		// string makes firstSegment("/paulca?tab=1") "paulca?tab=1", which
+		// matches nothing and drops the login onto the FRONT route: the
+		// wrong hash judges the password and the cookie is signed for the
+		// wrong host. Parsing first drops the query and the fragment and
+		// decodes the segments, so both shapes land where the refusal did.
+		//
+		// A miss cannot happen — SafeNext yields a path on this host, and
+		// the worst case "/" resolves to the host's own route, the one
+		// already in up — but keeping the first up is the honest answer if
+		// the table changed underneath.
+		next := gate.SafeNext(r.PostForm.Get("next"))
+		lookupPath := "/"
+		if u, err := url.ParseRequestURI(next); err == nil && u.Path != "" {
+			lookupPath = u.Path
+		}
+		if target, hit := e.lookupUpstreamPath(host, lookupPath); hit {
+			up = target
+		}
+	}
+
+	// Observe every route this box serves except the platform's own status
+	// host (not billable, and not a member's app) — wrapping w here, once,
+	// before the upgrade/cache branching below, is what makes all three
+	// dispatch shapes (hibernating, cacheable, plain) plus the upgrade path
+	// pass through this single site: the defer fires after whichever branch
+	// actually served the request. Deliberately placed after the
+	// tunnel-hostname and store-door returns above (edge.go:531-544) — that
+	// hostname isn't a registry route, so up.route isn't defined yet there,
+	// and neither one is billable traffic.
+	//
+	// The observing writer is installed UNCONDITIONALLY now (spec
+	// 2026-09-07 §3.3) — the usage meter is one of its two consumers, the
+	// errors sink the other — because a box that meters nothing still has
+	// errors to file. Meter and sink are each nil-safe, so a pure-proxy
+	// `carlos edge` pays one wrapper and no more.
 	//
 	// hopped is the ATTRIBUTION half of the backhaul egress ruling
 	// (2026-08-24): a request that arrived over a verified hop is metered
@@ -1244,10 +1365,50 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// about the wrapper stack moves for this — recorder above the
 	// compressor, this counter below it — because the annotation changes
 	// WHAT is written at drain, never WHERE the bytes are counted.
-	if m := e.usageMeter.Load(); m != nil && up.route.Kind != "status" {
-		var bytes int64
-		w = &countingWriter{ResponseWriter: w, n: &bytes}
-		defer func() { m.Record(up.route, 1, bytes, hopped) }()
+	var bytes int64
+	ob := &countingWriter{ResponseWriter: w, n: &bytes}
+	w = ob
+	var answered *bool
+	if up.hibernating {
+		// The activator marks the wake-path 503s it writes itself
+		// (MarkAnswered, answered.go); those are already the member's
+		// platform log error and are not filed again as edge errors
+		// (spec §3.2, "exactly once").
+		r, answered = WithAnswerFlag(r)
+	}
+	if up.route.Kind != "status" {
+		defer func() {
+			if m := e.usageMeter.Load(); m != nil {
+				m.Record(up.route, 1, bytes, hopped)
+			}
+			if ob.status >= 500 && (answered == nil || !*answered) {
+				e.emitEdgeError(up.route, r, ob.status)
+			}
+			e.observeAnalytics(up.route, r, ob, bytes)
+		}()
+	}
+
+	// The password gate (internal/gate; spec 2026-09-07-password-gate-design
+	// §4.1). Placed HERE and the neighbours are load-bearing: after the
+	// meter, so the login page's bytes bill to the route that caused them;
+	// before the upgrade branch, so a WebSocket handshake is gated; before
+	// the cache check, so a cache hit is only ever served to a request that
+	// already passed (the LRU keys on host and path, not on cookies); and
+	// before the activator, so a stranger — a crawler, a scanner, a guessed
+	// hostname — never wakes a sleeping instance. Admit strips the cookie
+	// on the way through, so the app never sees it.
+	//
+	// A login POST that lands on an UNGATED route is a 404 and is never
+	// proxied (spec §4.2): the form is only ever rendered by a gated route,
+	// so this is a stray or a probe, and forwarding a field named
+	// "password" to an app that never asked for it is the one outcome to
+	// rule out. Every other method leaves the path ordinary.
+	if loginPost && up.route.Gate == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if up.route.Gate != "" && !e.gate.Admit(w, r, up.route.Host, up.route.Gate) {
+		return
 	}
 
 	// A Connection: Upgrade request (a WebSocket handshake, typically GET)

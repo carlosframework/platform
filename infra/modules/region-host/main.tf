@@ -37,6 +37,41 @@ data "aws_vpcs" "default" {
   }
 }
 
+# The VPC's own CIDR, for output vpc_cidr — CARLOS_RELAY_DENY_CIDRS needs it
+# so the relay never proxies traffic that is already inside the VPC.
+data "aws_vpc" "host" {
+  id = var.vpc_id != null ? var.vpc_id : one(data.aws_vpcs.default[0].ids)
+}
+
+locals {
+  # Inline, like the SG's other ingress: a standalone
+  # aws_vpc_security_group_ingress_rule would fight the in-line set and be
+  # stripped on every apply (see extra_ingress in variables.tf).
+  relay_ingress = var.relay ? [
+    {
+      description = "relay stun/turn udp"
+      from_port   = 3478
+      to_port     = 3478
+      protocol    = "udp"
+      cidr_blocks = ["0.0.0.0/0"]
+    },
+    {
+      description = "relay stun/turn tcp"
+      from_port   = 3478
+      to_port     = 3478
+      protocol    = "tcp"
+      cidr_blocks = ["0.0.0.0/0"]
+    },
+    {
+      description = "relay allocations"
+      from_port   = 49152
+      to_port     = 65535
+      protocol    = "udp"
+      cidr_blocks = ["0.0.0.0/0"]
+    },
+  ] : []
+}
+
 resource "aws_security_group" "host" {
   name        = var.name
   description = var.sg_description
@@ -73,6 +108,16 @@ resource "aws_security_group" "host" {
   }
   dynamic "ingress" {
     for_each = var.extra_ingress
+    content {
+      description = ingress.value.description
+      from_port   = ingress.value.from_port
+      to_port     = ingress.value.to_port
+      protocol    = ingress.value.protocol
+      cidr_blocks = ingress.value.cidr_blocks
+    }
+  }
+  dynamic "ingress" {
+    for_each = local.relay_ingress
     content {
       description = ingress.value.description
       from_port   = ingress.value.from_port

@@ -170,6 +170,25 @@ anything.
 
 ## Rules this repo has paid for
 
+- **A rule stated as an absence can only be checked by looking for the absent
+  thing, and cannot see a second door.** (2026-09-04, object-storage scanning.)
+  Every scan verdict rests on the app being unable to tag its own object, and
+  that was enforced by keeping `s3:PutObjectTagging` out of the app's Allow —
+  stated in capitals in `storePolicyJSON`, and asserted by a helper that
+  searched the policy for the string `"s3:PutObjectTagging"`. Correct, enforced,
+  and insufficient: **there are two ways to tag an object**, and the second —
+  `x-amz-tagging` on `PutObject` — names no action at all, so no search for an
+  action name could ever have found it. Against MinIO the pre-tagged upload
+  succeeded, and an explicit `Deny` on `s3:PutObjectTagging` did not close it;
+  only a `Deny` on `s3:PutObject` conditioned on `s3:RequestObjectTagKeys` did.
+  A second hole in the same property survived that fix: an app filling the
+  ten-tag budget with its own tags made its objects permanently *unmarkable*,
+  so the `enforce` Deny — which keys on the tag being present — never engaged.
+  So: **`s3:PutObjectTagging` must never be in the app's Allow, and its absence
+  is not the property.** The property is "this credential cannot put this tag,
+  by any route", it is asserted against a real server in
+  `TestDeliveredContractMinio`, and a policy change is not done until that test
+  has been watched to fail.
 - **When a storage shape changes, the consumer list is everything that PARSES
   the shape** — not everything that calls the API. (Learned three times.)
 - **A new `carlos` command is not done until `docs/site/cli.md` names it.**
@@ -278,6 +297,13 @@ anything.
   PR #10). Hibernating instances are never woken. Static routes carry
   `X-Carlos-Version` from the same roll (#112), so `carlos deploy -kind
   static -host <site>` verifies static sites too.
+- `carlos-system-update.path` relays the agent's platform self-update request
+  to `carlos system apply` (root; spec 2026-09-06-carlos-system-update-design.md
+  §6). `carlos-system-recover.service` runs once per boot, before the edge,
+  and on the apply's failure. Both must be armed; the last run of
+  `update-platform-binary.sh` does it, and the hourly `carlos adopt` pass
+  installs and arms them if it did not. A box follows `CARLOS_SYSTEM_CHANNEL`
+  (canary|stable, default stable) in host.env.
 - **`carlos restart --host` / `--environment` / `--dry-run`** (discussion
   #16): the same verb narrowed to one route, or to everything reading one
   config bundle — the shape that follows `carlos secrets set --environment

@@ -84,6 +84,44 @@ certificate itself and renews it, so nothing has to visit the domain
 first.</p>
 {{end}}
 
+<h2>Password gate</h2>
+<p class="small">One shared password in front of a hostname — for a static
+site or a prototype that should not be world-readable. Visitors see a plain
+page asking for it and stay signed in for a week. It is set per instance.</p>
+{{if .Settings.GatesUnavailable}}<p class="small">{{.Settings.GatesUnavailable}}</p>
+{{else if .Settings.Gates}}
+<div class="tablewrap">
+<table>
+  <tr><th>Host</th><th>State</th><th></th></tr>
+  {{range $i, $g := .Settings.Gates}}
+  <tr>
+    <td><code>{{$g.Host}}</code></td>
+    <td>{{if $g.Gated}}Password set{{else}}Open{{end}}</td>
+    <td>
+      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/gate" class="settings-row">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="host" value="{{$g.Host}}">
+        <input type="hidden" name="action" value="set">
+        <label class="visually-hidden" for="gate-pw-{{$i}}">Password for {{$g.Host}}</label>
+        <input type="password" id="gate-pw-{{$i}}" name="password" minlength="8" maxlength="72"
+          autocomplete="new-password" placeholder="password" required>
+        <button type="submit" class="btn-sm">{{if $g.Gated}}Change{{else}}Set password{{end}}</button>
+      </form>
+      {{if $g.Gated}}
+      <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/gate" class="settings-row">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="host" value="{{$g.Host}}">
+        <input type="hidden" name="action" value="clear">
+        <button type="submit" class="btn-sm btn-danger">Turn off</button>
+      </form>
+      {{end}}
+    </td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}<p class="small">No instances yet. A password gate is set per instance.</p>{{end}}
+
 {{if and .Settings .Settings.MismatchTarget}}
 <h2>Account</h2>
 <p>This app's hosts read releases from account
@@ -165,6 +203,55 @@ credentials — an operator of this deployment has to tear it down.</p>
 and delivers its credentials into this app's config.</p>
 {{end}}
 {{end}}{{end}}
+<h2>Errors</h2>
+{{if .ErrLevelUnread}}
+<p class="small">This app&rsquo;s Errors log level could not be read just now, so it is not shown
+and cannot be changed from here. Reload before concluding anything.</p>
+{{else if .IsOwner}}
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/errors/level" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>Log lines counted as errors:
+    <select name="level">
+      <option value="error"{{if eq .ErrLevelSetting.LogLevel "error"}} selected{{end}}>error and above</option>
+      <option value="warn"{{if eq .ErrLevelSetting.LogLevel "warn"}} selected{{end}}>warn and above</option>
+    </select>
+  </label>
+  <button type="submit" class="btn-sm">Save</button>
+  <span class="small">currently {{.ErrLevelSetting.LogLevel}}, from the {{.ErrLevelSetting.LogLevelFrom}}</span>
+</form>
+{{else}}
+<p class="small">Log lines at <code>{{.ErrLevelSetting.LogLevel}}</code> and above are counted as
+errors for this app, from the {{.ErrLevelSetting.LogLevelFrom}}. Only the account owner can
+change it.</p>
+{{end}}
+<p class="small">The <a href="{{.Base}}/apps/{{.Detail.App}}/errors">Errors tab</a> always lets you
+widen one look to warn without changing this.</p>
+
+<h2>Analytics</h2>
+{{if .AnalyticsUnread}}
+<p class="small">This app&rsquo;s analytics setting could not be read just now. Reload before
+concluding anything.</p>
+{{else if .IsOwner}}
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/analytics/setting" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>Count page views at the edge:
+    <select name="count">
+      <option value="off"{{if eq .AnalyticsSetting.Count "off"}} selected{{end}}>off</option>
+      <option value="edge"{{if eq .AnalyticsSetting.Count "edge"}} selected{{end}}>on (edge)</option>
+    </select>
+  </label>
+  <button type="submit" class="btn-sm">Save</button>
+  <span class="small">currently {{.AnalyticsSetting.Count}}, from the {{.AnalyticsSetting.CountFrom}}</span>
+</form>
+{{else}}
+<p class="small">Analytics counting is <code>{{.AnalyticsSetting.Count}}</code> for this app, from
+the {{.AnalyticsSetting.CountFrom}}. Only the account owner can change it.</p>
+{{end}}
+<p class="small">When on, the edge counts HTML page views and daily visitors as it serves them: no
+JavaScript, no cookie, no stored IP. A visitor is a salted hash that changes every day and cannot be
+joined across days. Whether that needs consent where your visitors are is your call, which is why it
+is off until you turn it on.</p>
+
 {{if .Settings}}{{with .Settings.Features}}
 <h2>Feature flags</h2>
 {{if .Flags}}

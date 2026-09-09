@@ -2,6 +2,7 @@ package console
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -810,6 +811,40 @@ func TestDoorsForReadsTheGate(t *testing.T) {
 					t.Errorf("doorsFor(%q) names the closed door %s", r, closed)
 				}
 			}
+		}
+	}
+}
+
+// A Service credential must name one app.
+//
+// apiAccountAppBy binds a principal to its app only when p.App != "", so an
+// account-scoped credential reaches every app in the account. That is
+// tolerable for a role a person mints for their own tooling; it is not for one
+// an APP holds at runtime to spend the deployment's CPU on its own data.
+//
+// The refusal lives in NewServicePrincipal rather than a handler because there
+// are two mint doors — this one and the browser form, which explicitly offers
+// an account-wide credential — and a handler check would leave one open. This
+// test drives the store directly for that reason.
+func TestServiceCredentialCannotBeAccountScoped(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+
+	_, err := fx.st.NewServicePrincipal(OpsAccountID, "svc-wide", "", svcrole.Service, "op@keymail.dev", now)
+	if !errors.Is(err, ErrAccountScopedService) {
+		t.Fatalf("account-scoped Service credential = %v, want ErrAccountScopedService", err)
+	}
+
+	// Bound to an app, it mints.
+	if _, err := fx.st.NewServicePrincipal(OpsAccountID, "svc-app", "kass", svcrole.Service, "op@keymail.dev", now); err != nil {
+		t.Fatalf("app-scoped Service credential: %v", err)
+	}
+
+	// Every other role still mints account-wide — this refusal is about
+	// Service alone, not a new rule for the whole vocabulary.
+	for _, r := range []svcrole.Role{svcrole.Publish, svcrole.Instance, svcrole.Operate, svcrole.Admin} {
+		if _, err := fx.st.NewServicePrincipal(OpsAccountID, "svc-"+string(r), "", r, "op@keymail.dev", now); err != nil {
+			t.Fatalf("account-scoped %s credential: %v", r, err)
 		}
 	}
 }
