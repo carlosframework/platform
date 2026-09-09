@@ -1343,7 +1343,6 @@ func TestRecentActivity(t *testing.T) {
 		"paul@keymail.dev",
 		"promoted v3 to edge", "rolled back stable to v1",
 		"created canary rc at v1", "retired canary rc",
-		"CLI promotions don",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("activity missing %q in:\n%s", want, body)
@@ -1382,7 +1381,7 @@ func TestActivityTab(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("GET activity tab = %d", status)
 	}
-	for _, want := range []string{`aria-current="page">Activity</a>`, "CLI promotions don"} {
+	for _, want := range []string{`aria-current="page">Activity</a>`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("activity tab missing %q", want)
 		}

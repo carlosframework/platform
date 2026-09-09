@@ -276,6 +276,31 @@ func TestAuditEvents(t *testing.T) {
 	}
 }
 
+func TestStructuredActivityRoundTrip(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Date(2026, 9, 8, 9, 30, 0, 0, time.UTC)
+	want := Activity{
+		Action: "instance-create", TargetType: "instance",
+		Target: "web.example.test", Message: "add the public web copy",
+		Detail: "created instance web.example.test (cli)",
+	}
+	if err := s.RecordActivity(OpsAccountID, "kass", "paul@keymail.dev", want, now); err != nil {
+		t.Fatal(err)
+	}
+	events, err := s.Events(OpsAccountID, "kass", 1)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("Events = %+v, %v", events, err)
+	}
+	got := events[0]
+	if got.Action != want.Action || got.TargetType != want.TargetType || got.Target != want.Target ||
+		got.Message != want.Message || got.Detail != want.Detail {
+		t.Fatalf("event = %+v, want activity %+v", got, want)
+	}
+	if !got.CreatedAt.Equal(now) {
+		t.Fatalf("CreatedAt = %v, want %v", got.CreatedAt, now)
+	}
+}
+
 func TestOperatorRoundTrip(t *testing.T) {
 	s := openTestStore(t)
 	if op, err := s.IsOperator("paul@keymail.dev"); err != nil || op {

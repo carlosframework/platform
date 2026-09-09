@@ -289,6 +289,7 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 	// signed, so a console with no signing key writes them just as well.
 	var req struct {
 		Environment string `json:"environment"`
+		Message     string `json:"message"`
 		Set         map[string]struct {
 			Kind     string `json:"kind"`
 			Value    string `json:"value"`
@@ -303,6 +304,10 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 		ExecDelivery *string `json:"exec_delivery"`
 	}
 	if !readJSONLimit(w, r, &req, configPutMaxBytes) {
+		return
+	}
+	message, ok := checkedActivityMessage(w, req.Message)
+	if !ok {
 		return
 	}
 	if len(req.Set) == 0 && len(req.Unset) == 0 && req.ExecDelivery == nil {
@@ -442,8 +447,10 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 		// review, MINOR 9): a row claiming three removals when nothing was
 		// there would mislead exactly the person reading rows to find out
 		// what happened.
-		s.audit(acct, app, addr, "config",
-			fmt.Sprintf("config: %d set, %d unset (%s) (cli)", len(sets), removed, bundle))
+		s.auditActivity(acct, app, addr, Activity{
+			Action: "config", TargetType: "environment", Target: bundle, Message: message,
+			Detail: fmt.Sprintf("config: %d set, %d unset (%s) (cli)", len(sets), removed, bundle),
+		})
 		// Box-consumed (carlos-deploy §3): the fast loop's config-sync leg
 		// renders this bundle onto every route that references it. Announced
 		// per successful write rather than once at the end, for the same
