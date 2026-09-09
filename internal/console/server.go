@@ -22,6 +22,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1113,9 +1114,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/deployments", s.handleAppReleases)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/account-review", s.handleAppAccountReview)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances/{host}", s.handleAppInstance)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs/data", s.handleAppLogsData)
 	// The Errors tab and its two setting doors (errorsview.go): the tab is
 	// member-readable like every other app tab; the level is the owner's,
 	// at app and account level, and both POSTs go through the console gate
@@ -1310,6 +1313,9 @@ type page struct {
 	Error   string
 	Welcome bool // one-shot "account created" banner
 
+	AccountReview AccountReview
+	MismatchCopy  MismatchCopy
+
 	ActiveNav string // account nav section this page sits in: "apps" | "fleet" | "team" | "settings"
 
 	ActiveTab string // app pages: "overview" | "releases" | "instances" | "activity" | "settings"
@@ -1459,11 +1465,20 @@ type page struct {
 	// App Logs (apilogs.go's sibling page): the merged timeline plus the
 	// filter state the form re-renders with. Empty LogRows with LogsErr ""
 	// is the normal nothing-logged-yet state, never an error.
-	LogRows      []applog.Record
-	LogStream    string
-	LogSince     string
-	LogTruncated bool
-	LogsErr      string
+	LogRows       []applog.Record
+	LogStream     string
+	LogSince      string
+	LogHost       string
+	LogLevel      string
+	LogGrep       string
+	LogLegacyGrep string
+	LogFollow     bool
+	LogHosts      []string
+	LogCopy       appLogsCopy
+	LogWidenURL   string
+	LogCursor     string
+	LogTruncated  bool
+	LogsErr       string
 
 	// App Errors (errorsview.go's page, apierrors.go's sibling): the
 	// assembled window plus the filter state the form re-renders with. Empty
@@ -1577,6 +1592,10 @@ type page struct {
 	ServiceSecret *ServiceSecretView
 }
 
+type appLogsCopy struct {
+	Instance, AllInstances, Search, AllLevels, Follow, Pause, Widen, FollowError, Refreshed string
+}
+
 // IsOwner is the template's one permission question.
 func (p page) IsOwner() bool { return p.Role == RoleOwner }
 
@@ -1599,6 +1618,7 @@ type appRow struct {
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
+	p.MismatchCopy = approvedMismatchCopy
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := templates.ExecuteTemplate(w, name, p); err != nil {
@@ -2586,8 +2606,32 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	p.ActiveTab = tab
 	p.ActiveNav = "apps"
 	p.Detail = &views[0]
+	if review, all, err := s.appAccountReview(addr, acct, app); err != nil {
+		log.Printf("console: account review %s/%s: %v", acct.Sqid, app, err)
+	} else {
+		p.AccountReview = review
+		p.AccountReview.NoInstances = review.Owned == 0 && hasPublishedChannel(p.Detail.Channels)
+		for _, group := range review.Groups {
+			for _, host := range group.Hosts {
+				p.Detail.Mismatched = append(p.Detail.Mismatched, MismatchedRoute{Host: host, Account: group.Account.Sqid})
+			}
+		}
+		p.Detail.AllMismatched = all
+		if all {
+			p.Detail.RouteAccount = review.Groups[0].Account.Sqid
+		}
+	}
 	s.applyPipelineView(r.Context(), p.Detail, acct)
 	return p, acct, true
+}
+
+func hasPublishedChannel(channels []ChannelView) bool {
+	for _, channel := range channels {
+		if channel.Err == "" && channel.Version != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // applyPipelineView is the one place a single app's view becomes
@@ -2860,19 +2904,64 @@ func (s *Server) handleAppLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	p.LogStream = q.Get("stream")
-	if p.LogStream != "" && !applog.ValidStream(p.LogStream) {
-		p.LogStream = ""
+	p.LogCopy = appLogsCopy{
+		Instance: "Instances", AllInstances: "All instances", Search: "Search logs",
+		AllLevels: "All levels", Follow: "Follow live", Pause: "Pause",
+		Widen:       "Show the last 24 hours",
+		FollowError: "Live updates failed. Follow live again to retry.", Refreshed: "Updated",
 	}
+	p.LogStream = q.Get("stream")
 	p.LogSince = q.Get("since")
-	if _, err := time.ParseDuration(p.LogSince); err != nil {
+	if p.LogSince == "" {
 		p.LogSince = "1h"
 	}
-	f := applog.Filter{Stream: p.LogStream}
-	d, _ := time.ParseDuration(p.LogSince)
-	f.Since = time.Now().Add(-d)
-
+	p.LogHost = q.Get("host")
+	p.LogLevel = q.Get("level")
+	p.LogGrep = q.Get("text")
+	p.LogLegacyGrep = q.Get("grep")
+	p.LogFollow = q.Get("follow") == "1"
+	widen, _ := url.ParseQuery(q.Encode())
+	widen.Set("since", "24h")
+	widen.Del("cursor")
+	widen.Del("follow")
+	p.LogWidenURL = p.Nav + "/apps/" + url.PathEscape(p.AppName) + "/logs?" + widen.Encode()
+	now := time.Now()
+	f, _, bad := browserLogsFilterFromQuery(r, now)
+	// Cursor is a data-endpoint concern. A hand-written page URL carrying one
+	// must not turn the page's normal one-hour default into an all-history read.
+	if f.Since.IsZero() {
+		f.Since = now.Add(-logsDefaultWindow)
+	}
+	if bad != "" {
+		p.LogsErr = bad
+	}
+	seenHosts := map[string]bool{}
+	if p.LogHost != "" {
+		seenHosts[p.LogHost] = true
+		p.LogHosts = append(p.LogHosts, p.LogHost)
+	}
+	for _, rt := range p.Detail.Routes {
+		if rt.Account == acct.Sqid && !seenHosts[rt.Host] {
+			seenHosts[rt.Host] = true
+			p.LogHosts = append(p.LogHosts, rt.Host)
+		}
+	}
 	if s.cfg.Releases != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+		recs, _, err := provision.ListRecords(ctx, s.cfg.Releases, acct.Sqid, p.AppName, instanceListMax)
+		cancel()
+		if err == nil {
+			for _, rec := range recs {
+				if !seenHosts[rec.Host] {
+					seenHosts[rec.Host] = true
+					p.LogHosts = append(p.LogHosts, rec.Host)
+				}
+			}
+		}
+	}
+	sort.Strings(p.LogHosts)
+
+	if s.cfg.Releases != nil && bad == "" {
 		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 		defer cancel()
 		recs, trimmed, err := applog.ReadWindow(ctx, s.cfg.Releases, acct.Sqid, p.AppName, f, logsCollectCap)
@@ -2886,8 +2975,123 @@ func (s *Server) handleAppLogs(w http.ResponseWriter, r *http.Request) {
 			p.LogTruncated = true
 		}
 		p.LogRows = recs
+		if n := len(recs); n > 0 {
+			p.LogCursor = applog.EncodeCursor(recs[n-1])
+		}
 	}
 	s.render(w, http.StatusOK, "app_logs", p)
+}
+
+type appLogsDataLine struct {
+	Time   string `json:"time"`
+	Stream string `json:"stream"`
+	Host   string `json:"host,omitempty"`
+	Msg    string `json:"msg"`
+	Fields string `json:"fields,omitempty"`
+	Tone   string `json:"tone,omitempty"`
+}
+
+type appLogsDataResponse struct {
+	Lines     []appLogsDataLine `json:"lines"`
+	Truncated bool              `json:"truncated"`
+	Gap       bool              `json:"gap,omitempty"`
+	Cursor    string            `json:"cursor,omitempty"`
+}
+
+// handleAppLogsData is the browser's follow endpoint. It uses the session and
+// app-membership gate, then the API reader's filter/cursor semantics; browser
+// JavaScript never receives or manufactures a bearer credential.
+func (s *Server) handleAppLogsData(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	_, _, acct, _, app, ok := s.accountApp(w, r)
+	if !ok {
+		return
+	}
+	now := time.Now()
+	f, limit, bad := browserLogsFilterFromQuery(r, now)
+	if bad != "" {
+		jsonError(w, http.StatusBadRequest, bad)
+		return
+	}
+	if s.cfg.Releases == nil {
+		jsonError(w, http.StatusServiceUnavailable, "could not read the logs")
+		return
+	}
+	cursorText := r.URL.Query().Get("cursor")
+	cur, hasCursor := applog.DecodeCursor(cursorText)
+	if cursorText != "" && !hasCursor {
+		writeJSON(w, http.StatusOK, appLogsDataResponse{Lines: []appLogsDataLine{}, Gap: true})
+		return
+	}
+	if hasCursor {
+		if !f.Since.IsZero() && cur.TS.Before(f.Since) {
+			writeJSON(w, http.StatusOK, appLogsDataResponse{Lines: []appLogsDataLine{}, Gap: true})
+			return
+		}
+		cursorSince := cur.TS.Add(-time.Second)
+		if f.Since.IsZero() || cursorSince.After(f.Since) {
+			f.Since = cursorSince
+		}
+	}
+	limit = min(limit, appLogsPageCap)
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	recs, trimmed, err := applog.ReadWindow(ctx, s.cfg.Releases, acct.Sqid, app, f, logsCollectCap)
+	if err != nil {
+		log.Printf("console: app logs data %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the logs")
+		return
+	}
+	resp := appLogsDataResponse{Gap: trimmed && hasCursor}
+	if hasCursor {
+		var after []applog.Record
+		for _, rec := range recs {
+			if cur.Before(rec) {
+				after = append(after, rec)
+			}
+		}
+		if len(after) > limit {
+			after = after[:limit]
+			resp.Truncated = true
+		}
+		recs = after
+	} else if len(recs) > limit {
+		recs = recs[len(recs)-limit:]
+		resp.Truncated = true
+	}
+	for _, line := range logLines(recs) {
+		resp.Lines = append(resp.Lines, appLogsDataLine{
+			Time: line.Time, Stream: line.Stream, Host: line.Host,
+			Msg: line.Msg, Fields: line.Fields, Tone: line.Tone,
+		})
+	}
+	if n := len(recs); n > 0 {
+		resp.Cursor = applog.EncodeCursor(recs[n-1])
+	} else {
+		resp.Cursor = cursorText
+	}
+	if resp.Lines == nil {
+		resp.Lines = []appLogsDataLine{}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// browserLogsFilterFromQuery keeps the CLI's filter parser as the one source
+// of validation while making the console's search box literal. A stale
+// console URL carrying grep continues to use its original regular expression.
+func browserLogsFilterFromQuery(r *http.Request, now time.Time) (applog.Filter, int, string) {
+	text := r.URL.Query().Get("text")
+	if text == "" {
+		return logsFilterFromQuery(r, now)
+	}
+	r2 := r.Clone(r.Context())
+	u := *r.URL
+	q := u.Query()
+	q.Set("grep", regexp.QuoteMeta(text))
+	q.Del("text")
+	u.RawQuery = q.Encode()
+	r2.URL = &u
+	return logsFilterFromQuery(r2, now)
 }
 
 // handleAppActivity is the console's own audit trail for this app.

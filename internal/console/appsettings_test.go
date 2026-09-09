@@ -549,7 +549,7 @@ func TestAppMoveConfirmsThenMovesTheRecord(t *testing.T) {
 }
 
 // Moving the record into an account the viewer does not belong to would strand
-// the app for them — refused, with the operator path named instead.
+// the app for them. The refusal must not disclose that account as a move target.
 func TestAppMoveRefusesANonMemberOfTheTarget(t *testing.T) {
 	fx := newConsoleFixture(t)
 	const destID = 4343
@@ -560,16 +560,13 @@ func TestAppMoveRefusesANonMemberOfTheTarget(t *testing.T) {
 	c := signInPaul(t, fx)
 	csrf := sessionToken(t, fx, c)
 
-	status, loc, body := postGated(t, fx, c, fx.u("/apps/kass/move"),
+	status, _, body := postGated(t, fx, c, fx.u("/apps/kass/move"),
 		url.Values{"csrf": {csrf}, "confirmed": {"1"}})
-	if status != http.StatusSeeOther || loc != fx.path("/apps/kass/settings") {
-		t.Fatalf("move into a stranger account = %d -> %q:\n%s", status, loc, body)
+	ghostStatus, _, ghostBody := get(t, c, fx.ts.URL+"/definitely-not-a-page")
+	if status != http.StatusNotFound || status != ghostStatus || body != ghostBody {
+		t.Fatalf("move into a stranger account = %d %q; unrouted = %d %q", status, body, ghostStatus, ghostBody)
 	}
 	notACard(t, body)
-	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page,
-		"You are not a member of Third (cghi)") {
-		t.Fatalf("no non-membership refusal flash:\n%s", page)
-	}
 	if has, err := fx.st.HasAppIn(OpsAccountID, "kass"); err != nil || !has {
 		t.Fatalf("HasAppIn(ops) = %v %v, want the record where it was", has, err)
 	}

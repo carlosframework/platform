@@ -140,6 +140,9 @@ console does not know{{else}}You are not a member of that account{{end}} —
 the operator path is <code>console migrate-app --app {{.Detail.App}} --to
 {{.Settings.MismatchTarget}}</code> on the console's box.</p>
 {{end}}
+{{else if .AccountReview.NoInstances}}
+<h2>Account</h2>
+<p>{{.MismatchCopy.NoInstances}} <a href="{{.Nav}}/apps/{{.Detail.App}}/instances">Instances</a></p>
 {{else}}{{if .IsOwner}}
 <h2>Account</h2>
 <p class="small">This app deploys from {{.Account.Name}}. Moving an app to a

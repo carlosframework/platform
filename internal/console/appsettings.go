@@ -1047,7 +1047,11 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 		back("err", msg)
 		return
 	}
-	target, agreed, err := s.routeAccountFor(app)
+	target, agreed, err := s.routeAccountFor(addr, acct, app)
+	if errors.Is(err, errMoveTargetUnavailable) {
+		http.NotFound(w, r)
+		return
+	}
 	if err != nil {
 		back("err", "Could not read the routes — nothing was moved. Try again.")
 		return
@@ -1129,45 +1133,38 @@ func moveAdvice(err error, destName string) string {
 	return "Try again."
 }
 
-// routeAccountFor reads what the ROUTES say the app's account is, and whether
-// they say it with one voice: the first non-platform route's stamped account,
-// plus agreed=false the moment any other non-platform route names a different
-// one. Both are read fresh at action time, so the move never trusts a stale
-// page.
-//
-// The Settings card only offers the move when AllMismatched (assembleSettings),
-// and under AllMismatched every non-platform route disagrees with the viewed
-// account — so the first route is provably also the first MISMATCHED one, and
-// the target here is the same account Assemble's mismatchedByApp[app][0].Account
-// is. But a target alone cannot police the door: outside that gate the first
-// route may be the ONLY one disagreeing, and moving to it would re-home the
-// record away from where most of the app's hosts actually deploy from. agreed
-// is what the handler refuses on — an app whose routes contradict each other
-// has no single account to move to, and the routes are the repair, not the
-// record. An app with no non-platform routes at all agrees vacuously (target
-// ""), which the handler's own nothing-to-move refusal then catches.
-func (s *Server) routeAccountFor(app string) (target string, agreed bool, err error) {
-	reg, err := openRegistry(s.cfg.Registry)
+var errMoveTargetUnavailable = errors.New("move target unavailable to this viewer")
+
+// routeAccountFor recomputes the viewer-safe diagnostic at action time. It
+// grants a target only when every relevant route points to one accessible
+// account which does not already claim its own same-named app.
+func (s *Server) routeAccountFor(address string, source *Account, app string) (target string, agreed bool, err error) {
+	review, all, err := s.appAccountReview(address, source, app)
 	if err != nil {
 		return "", false, err
 	}
-	routes, err := reg.List()
-	if err != nil {
-		return "", false, err
+	if all {
+		target := review.Groups[0].Account.Sqid
+		reg, err := openRegistry(s.cfg.Registry)
+		if err != nil {
+			return "", false, err
+		}
+		routes, err := reg.List()
+		if err != nil {
+			return "", false, err
+		}
+		for _, rt := range routes {
+			if rt.App == app && !rt.Platform && release.RouteAccount(rt) != target {
+				return "", false, nil
+			}
+		}
+		return target, true, nil
 	}
-	var seen bool
-	for _, rt := range routes {
-		if rt.App != app || rt.Platform {
-			continue
-		}
-		acct := release.RouteAccount(rt)
-		if !seen {
-			target, seen = acct, true
-			continue
-		}
-		if acct != target {
-			return target, false, nil
-		}
+	if review.blocked {
+		return "", false, errMoveTargetUnavailable
 	}
-	return target, true, nil
+	if review.Count == 0 && !review.blocked {
+		return source.Sqid, true, nil
+	}
+	return "", false, nil
 }
