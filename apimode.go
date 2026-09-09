@@ -887,12 +887,14 @@ func proposedFromBody(body []byte) error {
 // console's promote door reads it strictly after its own rules decision
 // (handleAPIPromote's doc comment), so sending it is never itself a bypass
 // of anything this call site doesn't already ask for.
-func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, channel string, hotfix bool) (apiPromoteResult, error) {
+func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, channel string, hotfix bool, messages ...string) (apiPromoteResult, error) {
+	message := firstMutationMessage(messages)
 	in := struct {
 		Version string `json:"version"`
 		Channel string `json:"channel"`
 		Hotfix  bool   `json:"hotfix,omitempty"`
-	}{version, channel, hotfix}
+		Message string `json:"message,omitempty"`
+	}{version, channel, hotfix, message}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/promote"), in)
 	if err != nil {
 		return apiPromoteResult{}, err
@@ -999,10 +1001,12 @@ func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string
 // longer stay error-or-nil — *apiProposedError is a real, expected return
 // alongside a genuine failure, and runRollback tells them apart with
 // errors.As.
-func (s *apiSession) rollback(ctx context.Context, a apiAcct, app, channel string) error {
+func (s *apiSession) rollback(ctx context.Context, a apiAcct, app, channel string, messages ...string) error {
+	message := firstMutationMessage(messages)
 	in := struct {
 		Channel string `json:"channel"`
-	}{channel}
+		Message string `json:"message,omitempty"`
+	}{channel, message}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/rollback"), in)
 	if err != nil {
 		return err
@@ -1039,8 +1043,12 @@ type apiRestartResult struct {
 // app that isn't there — there is nothing in the response to tell them apart.
 // So the message names BOTH, shortest fix first, the same way restoreApp
 // widens its own 404 rather than inventing certainty it doesn't have.
-func (s *apiSession) restart(ctx context.Context, a apiAcct, app string) (apiRestartResult, error) {
-	status, body, err := s.postJSON(ctx, apiPath(a, app, "/restart"), struct{}{})
+func (s *apiSession) restart(ctx context.Context, a apiAcct, app string, messages ...string) (apiRestartResult, error) {
+	message := firstMutationMessage(messages)
+	in := struct {
+		Message string `json:"message,omitempty"`
+	}{message}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/restart"), in)
 	if err != nil {
 		return apiRestartResult{}, err
 	}
@@ -1095,12 +1103,14 @@ type apiRestartScopeResult struct {
 // console does not serve, gets net/http's byte-identical "404 page not found",
 // and says all three things it could mean — shortest fix first — the way
 // restart() widens its own.
-func (s *apiSession) restartScoped(ctx context.Context, a apiAcct, app, host, environment string, dryRun bool) (apiRestartScopeResult, error) {
+func (s *apiSession) restartScoped(ctx context.Context, a apiAcct, app, host, environment string, dryRun bool, messages ...string) (apiRestartScopeResult, error) {
+	message := firstMutationMessage(messages)
 	in := struct {
 		Host        string `json:"host"`
 		Environment string `json:"environment"`
 		DryRun      bool   `json:"dry_run"`
-	}{host, environment, dryRun}
+		Message     string `json:"message,omitempty"`
+	}{host, environment, dryRun, message}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/restart/scope"), in)
 	if err != nil {
 		return apiRestartScopeResult{}, err
@@ -1272,11 +1282,13 @@ func (s *apiSession) features(ctx context.Context, a apiAcct, app string) (apiFe
 	return decodeFeatures(status, body, err)
 }
 
-func (s *apiSession) setFeatures(ctx context.Context, a apiAcct, app string, set map[string]string, unset []string) (apiFeaturesResult, error) {
+func (s *apiSession) setFeatures(ctx context.Context, a apiAcct, app string, set map[string]string, unset []string, messages ...string) (apiFeaturesResult, error) {
+	message := firstMutationMessage(messages)
 	in := struct {
-		Set   map[string]string `json:"set,omitempty"`
-		Unset []string          `json:"unset,omitempty"`
-	}{set, unset}
+		Set     map[string]string `json:"set,omitempty"`
+		Unset   []string          `json:"unset,omitempty"`
+		Message string            `json:"message,omitempty"`
+	}{set, unset, message}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/features"), in)
 	return decodeFeatures(status, body, err)
 }
@@ -2319,6 +2331,7 @@ type apiConfigApply struct {
 	Set          map[string]appconfig.Var `json:"set,omitempty"`
 	Unset        []string                 `json:"unset,omitempty"`
 	ExecDelivery *string                  `json:"exec_delivery,omitempty"`
+	Message      string                   `json:"message,omitempty"`
 }
 
 // configApply sends one PUT to the console's config door — a set, an unset,
@@ -2562,7 +2575,8 @@ func (s *apiSession) pendingList(ctx context.Context, a apiAcct, app string) ([]
 // interpreting a non-200 as an error itself — getJSON's plumbing with the
 // method swapped, for the instance-record retire door (issue #66), the one
 // DELETE this client speaks.
-func (s *apiSession) deleteJSON(ctx context.Context, path, message string) (int, []byte, error) {
+func (s *apiSession) deleteJSON(ctx context.Context, path string, messages ...string) (int, []byte, error) {
+	message := firstMutationMessage(messages)
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, s.c.base+path, nil)
 	if err != nil {
 		return 0, nil, err
@@ -2760,7 +2774,8 @@ type instanceProbeReq struct {
 // upstream (kind defaults to "instance", which needs no addr at all), and
 // probe nil means unprobed — the same "absent, not zero" contract the wire
 // carries for every optional field on this door.
-func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel, kind, environment string, addrs []string, probe *instanceProbeReq) (apiInstanceRecord, error) {
+func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel, kind, environment string, addrs []string, probe *instanceProbeReq, messages ...string) (apiInstanceRecord, error) {
+	message := firstMutationMessage(messages)
 	in := struct {
 		Host        string            `json:"host"`
 		Region      string            `json:"region,omitempty"`
@@ -2769,7 +2784,8 @@ func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, r
 		Environment string            `json:"environment,omitempty"`
 		Addrs       []string          `json:"addrs,omitempty"`
 		Probe       *instanceProbeReq `json:"probe,omitempty"`
-	}{host, region, channel, kind, environment, addrs, probe}
+		Message     string            `json:"message,omitempty"`
+	}{host, region, channel, kind, environment, addrs, probe, message}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances"), in)
 	if err != nil {
 		return apiInstanceRecord{}, err
@@ -3160,8 +3176,8 @@ func (s *apiSession) telemetryPut(ctx context.Context, a apiAcct, app string, bo
 
 // instanceDelete retires one instance record. Idempotent server-side (the
 // caller's goal is "not there"), so a 200 is the only success shape.
-func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host, message string) error {
-	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), message)
+func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host string, messages ...string) error {
+	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), messages...)
 	if err != nil {
 		return err
 	}
@@ -3265,7 +3281,7 @@ func (e *domainListError) Unwrap() error { return e.err }
 // are omitted from the body, so a console that predates the fields never
 // sees them. route and kind together are the door's 400 — an alias target
 // and a first-route mint are two different instructions.
-func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, route, kind, channel string, wildcard, catchall *bool) (created bool, resolvedRoute string, err error) {
+func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, route, kind, channel string, wildcard, catchall *bool, messages ...string) (created bool, resolvedRoute string, err error) {
 	in := struct {
 		Host     string `json:"host"`
 		Route    string `json:"route,omitempty"`
@@ -3273,7 +3289,8 @@ func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, rou
 		Channel  string `json:"channel,omitempty"`
 		Wildcard *bool  `json:"wildcard,omitempty"`
 		Catchall *bool  `json:"catchall,omitempty"`
-	}{host, route, kind, channel, wildcard, catchall}
+		Message  string `json:"message,omitempty"`
+	}{host, route, kind, channel, wildcard, catchall, firstMutationMessage(messages)}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/domains"), in)
 	if err != nil {
 		return false, "", err
@@ -3387,7 +3404,8 @@ const shipTimeout = 15 * time.Minute
 // unknown-inside-a-known ones the strict decoder already reported and
 // ignored. nil (no --capabilities) omits the key entirely, so the meta part's
 // bytes stay byte-identical to what this verb sent yesterday.
-func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, label, notes string, files map[string]string, capsSet *caps.Set) (apiShipResult, error) {
+func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, label, notes string, files map[string]string, capsSet *caps.Set, messages ...string) (apiShipResult, error) {
+	message := firstMutationMessage(messages)
 	ctx, cancel := context.WithTimeout(ctx, shipTimeout)
 	defer cancel()
 
@@ -3411,8 +3429,9 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 			Kind         string          `json:"kind"`
 			Label        string          `json:"label,omitempty"`
 			Notes        string          `json:"notes,omitempty"`
+			Message      string          `json:"message,omitempty"`
 			Capabilities json.RawMessage `json:"capabilities,omitempty"`
-		}{version, kind, label, notes, capsRaw})
+		}{version, kind, label, notes, message, capsRaw})
 		if err != nil {
 			return err
 		}

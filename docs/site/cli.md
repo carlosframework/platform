@@ -23,6 +23,26 @@ credentials gets their work done. With `CARLOS_DEPLOYMENT_BUCKET` or
 `CARLOS_DEPLOYMENT_DIR` set, they write to the bucket directly. That is the
 operator's path. Where a command only works one way, its section says so.
 
+## Describing changes
+
+Add a short description to a mutation with `--message`. Commands sent through the console record it alongside the exact Activity operation and target.
+
+```sh
+carlos deploy --message "Fix invoice total rounding" ./app-linux-arm64
+```
+
+This applies to `ship`, `deploy`, `promote`, `rollback`, `restart`, `instances create`, `instances delete`, `features set`, `env set`, `env unset`, and `env exec-delivery`. A `deploy` command uses one description for both `ship` and `promote`.
+
+In an interactive terminal, these commands ask for a description by default. Automation never receives a prompt. `restart --dry-run` also never prompts. Use `--no-prompt` to skip the question. To disable the default prompt, add this to `.carlos/config`:
+
+```json
+{"message_prompt":"off"}
+```
+
+An explicit `--message` still works with either setting. An empty description is valid. Messages must be valid UTF-8, contain no control characters such as line breaks or tabs, and be no longer than 240 Unicode characters. Never include secrets.
+
+Release `--label` and release notes describe the release separately from a mutation message.
+
 ## Your apps
 
 Everything from claiming a name to watching a deploy land. None of it needs
