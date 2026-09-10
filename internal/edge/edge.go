@@ -68,7 +68,7 @@ const (
 )
 
 // DefaultCacheMaxTTL is the ceiling every cached entry's TTL is clamped to,
-// however long the app's own max-age asks for. It is what makes spec decision
+// however long the app's own s-maxage or max-age asks for. It is what makes spec decision
 // 4 true — "a lost purge self-heals within a bounded window": without a
 // ceiling, an app setting max-age=31536000 turns one dropped purge call into a
 // permanently wrong page. Five minutes is short enough that a missed purge is
@@ -1533,8 +1533,9 @@ func (e *Edge) cacheMaxBody() int {
 }
 
 // maybeStore inspects a recorded response and caches it if it qualifies:
-// 2xx status, a Cache-Control that names a positive max-age, and none of the
-// per-visitor markers below. This cache is shared across every visitor of a
+// 2xx status, a Cache-Control that names a positive shared-cache lifetime
+// (s-maxage, else max-age — see parseMaxAge), and none of the per-visitor
+// markers below. This cache is shared across every visitor of a
 // host and caching is unconditional per route (not opt-in per app), so each
 // refusal here is the only thing standing between one visitor's response and
 // everyone else's:
@@ -1698,17 +1699,43 @@ func varyValue(r *http.Request, vary string) string {
 	return b.String()
 }
 
-// parseMaxAge extracts max-age from a Cache-Control header. Returns
-// ok=false for "no-store", "no-cache", "private", or a missing/malformed
-// max-age — any of which mean "don't cache this in a shared cache."
+// parseMaxAge extracts the freshness lifetime a SHARED cache should use from a
+// Cache-Control header. Returns ok=false for "no-store", "no-cache", "private",
+// or a missing/malformed lifetime — any of which mean "don't cache this in a
+// shared cache."
 //
-// The whole header is scanned before the max-age is honored, so a
+// s-maxage wins over max-age when both are present (RFC 9111 §5.2.2.10: it
+// overrides max-age for a shared cache, and a private cache ignores it). That
+// is the only directive pair an origin has for telling the two caches apart,
+// and it is what makes a purge effective end to end: "s-maxage=120, max-age=0"
+// asks the edge to hold the response for two minutes and every browser to
+// revalidate, so a purge here is not left with a client-side tail it cannot
+// reach. Reading only max-age left an origin one number for both caches — a
+// long one bought edge caching at the cost of stale browsers after a purge, a
+// short one freshened browsers by giving up the traffic the cache exists to
+// absorb, and the correct pair above read as max-age=0 and turned edge caching
+// off entirely (issue #403; tito PRO-4758/PRO-4759).
+//
+// max-age alone still means exactly what it did. Nothing can have depended on
+// s-maxage being ignored, because ignoring it is what made it unusable.
+//
+// The whole header is scanned before any lifetime is honored, so a
 // "max-age=600, private" (directives in either order, and "private" in its
 // field-name form private="Set-Cookie") is refused rather than cached because
-// max-age happened to come first.
+// max-age happened to come first — and, for the same reason, the two spellings
+// "s-maxage=120, max-age=0" and "max-age=0, s-maxage=120" mean the same thing.
+// A malformed argument on EITHER directive refuses the response whichever order
+// it arrives in, rather than falling back to the other one: an origin that
+// cannot state its lifetime is not asking for a guess.
+//
+// s-maxage is deliberately NOT read as an override of the Authorization
+// refusal in maybeStore, though RFC 9111 §3.5 permits that: making a response
+// to an authenticated request shareable stays an explicit "public", because
+// declining to cache is the safe direction and the origin already has the word
+// for it.
 func parseMaxAge(cc string) (time.Duration, bool) {
-	var ttl time.Duration
-	found := false
+	var ttl, shared time.Duration
+	found, sharedFound := false, false
 	for name, arg := range ccDirectives(cc) {
 		switch name {
 		case "no-store", "no-cache", "private":
@@ -1719,7 +1746,16 @@ func parseMaxAge(cc string) (time.Duration, bool) {
 				return 0, false
 			}
 			ttl, found = time.Duration(secs)*time.Second, true
+		case "s-maxage":
+			secs, err := strconv.Atoi(strings.TrimSpace(arg))
+			if err != nil {
+				return 0, false
+			}
+			shared, sharedFound = time.Duration(secs)*time.Second, true
 		}
+	}
+	if sharedFound {
+		return shared, true
 	}
 	if !found {
 		return 0, false
