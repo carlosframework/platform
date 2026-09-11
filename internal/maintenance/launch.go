@@ -194,7 +194,7 @@ func (c LaunchContext) valid() bool {
 		}
 		p := c.ClosedCheckpoint
 		completed, ok := canonicalStamp(p.CompletedAt)
-		if !ok || !completed.Before(deadline) || p.Version != 1 || !maintenanceguard.ValidID(p.PreparationID) || p.MainLength <= 0 || p.MainLength > 268435456 || !maintenanceguard.ValidDigest(p.MainSHA256) || !maintenanceguard.ValidDigest(p.EvidenceSHA256) {
+		if !ok || completed.After(deadline) || p.Version != 1 || !maintenanceguard.ValidID(p.PreparationID) || p.MainLength <= 0 || p.MainLength > 268435456 || !maintenanceguard.ValidDigest(p.MainSHA256) || !maintenanceguard.ValidDigest(p.EvidenceSHA256) {
 			return false
 		}
 		return p.EvidenceSHA256 == c.checkpointDigest()
@@ -210,9 +210,12 @@ func (c LaunchContext) CheckpointDigest() (string, error) {
 	}
 	return c.checkpointDigest(), nil
 }
-func (c LaunchContext) checkpointDigest() string {
+func (c LaunchContext) checkpointBytes() []byte {
 	p := c.ClosedCheckpoint
 	raw, _ := json.Marshal([]any{"carlos/closed-checkpoint/v1", c.Account, c.App, c.Host, c.OperationID, c.RequestID, c.AttemptID, c.RequestDigest, c.RecordIdentity, c.ArtifactDigest, c.EnvironmentEnvelopeDigest, c.GuardGeneration, c.InputSHA256, c.ExpectedStateSHA256, c.DatabasePath, c.DatabaseDevice, c.DatabaseInode, c.ExecutionDeadline, p.PreparationID, p.CompletedAt, p.MainLength, p.MainSHA256})
-	sum := sha256.Sum256(raw)
+	return raw
+}
+func (c LaunchContext) checkpointDigest() string {
+	sum := sha256.Sum256(c.checkpointBytes())
 	return hex.EncodeToString(sum[:])
 }

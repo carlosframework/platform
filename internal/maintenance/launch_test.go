@@ -2,6 +2,8 @@ package maintenance
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"os"
@@ -40,6 +42,13 @@ func TestLaunchExactIntegersAndIndependentCheckpointVector(t *testing.T) {
 	}
 	if !bytes.Contains(binding, []byte(`18446744073709551615`)) || !bytes.Contains(binding, []byte(`\u003chome\u003e\u0026`)) {
 		t.Fatal("independent vector lacks precision/escaping cases")
+	}
+	if !bytes.Equal(binding, c.checkpointBytes()) {
+		t.Fatal("Go binding differs from independent Python vector")
+	}
+	digest := sha256.Sum256(binding)
+	if hex.EncodeToString(digest[:]) != c.ClosedCheckpoint.EvidenceSHA256 {
+		t.Fatal("independent vector digest mismatch")
 	}
 	c.Version = 1
 	c.ExecutionKind = ""
@@ -97,22 +106,42 @@ func TestLaunchCheckpointCannotBeTransplanted(t *testing.T) {
 	raw, _ := EncodeLaunch(c)
 	var fields map[string]json.RawMessage
 	json.Unmarshal(raw, &fields)
-	for key, value := range fields {
+	for key := range fields {
 		if key == "closed_checkpoint" || key == "version" || key == "execution_kind" {
 			continue
 		}
 		t.Run(key, func(t *testing.T) {
 			var f map[string]json.RawMessage
 			json.Unmarshal(raw, &f)
-			var str string
-			if json.Unmarshal(value, &str) == nil {
-				f[key], _ = json.Marshal(str + "x")
-			} else {
-				f[key] = json.RawMessage("1")
+			var value any
+			switch key {
+			case "account":
+				value = "abc"
+			case "app":
+				value = "docs"
+			case "host":
+				value = "other.bds.oncarlos.com"
+			case "request_id", "attempt_id", "operation_id":
+				value = strings.Repeat("A", 43)
+			case "database_path":
+				value = "/other/home.db"
+			case "execution_deadline":
+				value = "2026-09-11T21:00:00Z"
+			case "guard_generation", "database_device", "database_inode":
+				value = 2
+			default:
+				value = strings.Repeat("a", 64)
 			}
+			f[key], _ = json.Marshal(value)
 			bad, _ := json.Marshal(f)
 			if _, err := DecodeLaunch(bad); err == nil {
-				t.Fatal("changed binding accepted")
+				t.Fatal("changed valid binding accepted with old evidence")
+			}
+			var changed LaunchContext
+			json.Unmarshal(bad, &changed)
+			changed.ClosedCheckpoint.EvidenceSHA256 = changed.checkpointDigest()
+			if _, err := EncodeLaunch(changed); err != nil {
+				t.Fatal("mutation was not valid independent of its evidence", err)
 			}
 		})
 	}
@@ -145,13 +174,12 @@ func TestLaunchSizeUTF8AndSurrogates(t *testing.T) {
 		t.Fatal("overflow bound", err, r.Len())
 	}
 	for _, path := range []string{`"/bad\ud800"`, `"/bad\udc00"`, `"/bad\ud800\u0001"`, `"/bad` + string([]byte{0xff}) + `"`} {
-		var f map[string]json.RawMessage
-		json.Unmarshal(raw, &f)
-		f["database_path"] = json.RawMessage(path)
-		bad, e := json.Marshal(f)
-		if e != nil {
-			continue
+		oldPath, _ := json.Marshal(c.DatabasePath)
+		bad := bytes.Replace(raw, oldPath, []byte(path), 1)
+		if bytes.Equal(bad, raw) {
+			t.Fatal("mutation missed path")
 		}
+
 		if _, err := DecodeLaunch(bad); err == nil {
 			t.Fatal("invalid string accepted")
 		}
@@ -173,3 +201,74 @@ func TestLaunchSizeUTF8AndSurrogates(t *testing.T) {
 type errReader struct{}
 
 func (errReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestNestedLaunchFieldsAreClosed(t *testing.T) {
+	raw, _ := launchFixture(t)
+	var top, fields map[string]json.RawMessage
+	json.Unmarshal(raw, &top)
+	original := top["closed_checkpoint"]
+	json.Unmarshal(original, &fields)
+	refuse := func(b json.RawMessage) {
+		t.Helper()
+		top["closed_checkpoint"] = b
+		bad, _ := json.Marshal(top)
+		if _, err := DecodeLaunch(bad); err == nil {
+			t.Fatal("ambiguous checkpoint accepted")
+		}
+	}
+	for key, value := range fields {
+		t.Run(key, func(t *testing.T) {
+			var f map[string]json.RawMessage
+			json.Unmarshal(original, &f)
+			delete(f, key)
+			bad, _ := json.Marshal(f)
+			refuse(bad)
+			f[strings.ToUpper(key)] = value
+			bad, _ = json.Marshal(f)
+			refuse(bad)
+			delete(f, strings.ToUpper(key))
+			f[key] = json.RawMessage("null")
+			bad, _ = json.Marshal(f)
+			refuse(bad)
+			prefix, _ := json.Marshal(key)
+			dup := append(append(append([]byte{'{'}, prefix...), ':'), value...)
+			dup = append(dup, ',')
+			dup = append(dup, bytes.TrimSpace(original)[1:]...)
+			refuse(dup)
+		})
+	}
+	var f map[string]json.RawMessage
+	json.Unmarshal(original, &f)
+	f["extra"] = json.RawMessage("1")
+	bad, _ := json.Marshal(f)
+	refuse(bad)
+}
+func TestLaunchNumericAndTimestampLexicalForms(t *testing.T) {
+	raw, c := launchFixture(t)
+	for _, key := range []string{"version", "guard_generation", "database_device", "database_inode"} {
+		for _, value := range []string{"0", "-0", "-1", "1.0", "1e0", "18446744073709551616"} {
+			var f map[string]json.RawMessage
+			json.Unmarshal(raw, &f)
+			f[key] = json.RawMessage(value)
+			bad, _ := json.Marshal(f)
+			if _, err := DecodeLaunch(bad); err == nil {
+				t.Fatal("noncanonical integer accepted", key, value)
+			}
+		}
+	}
+	for _, stamp := range []string{"2026-09-11T20:00:00+00:00", "2026-09-11T20:00:00.120Z", "2026-09-11t20:00:00Z", "2026-09-11T20:00:00z"} {
+		v := c
+		v.ExecutionDeadline = stamp
+		v.ClosedCheckpoint = &ClosedCheckpoint{}
+		*v.ClosedCheckpoint = *c.ClosedCheckpoint
+		v.ClosedCheckpoint.EvidenceSHA256 = v.checkpointDigest()
+		if _, err := EncodeLaunch(v); err == nil {
+			t.Fatal("noncanonical timestamp accepted", stamp)
+		}
+	}
+	c.ClosedCheckpoint.CompletedAt = c.ExecutionDeadline
+	c.ClosedCheckpoint.EvidenceSHA256 = c.checkpointDigest()
+	if _, err := EncodeLaunch(c); err != nil {
+		t.Fatal("equal completion/deadline refused", err)
+	}
+}
