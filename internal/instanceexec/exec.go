@@ -65,14 +65,15 @@ func RunExec(args []string) {
 // directory is the instance's own, so the instance can rewrite it. What
 // the checks guarantee is that whatever is executed is directly under
 // LiveDir (the platform's live links, root-written) and named for the host
-// in the file, so a rewritten file can execute only what the tenant could
+// in the file. The file's host must also match the instance the unit was
+// started for, so a rewritten file can execute only what the tenant could
 // execute anyway: its own binary with an argv and env it chose.
 func execLaunch(dataDir string, role instancectl.Role, iid string, execFn func(argv0 string, argv, env []string) error) error {
 	dir := filepath.Join(dataDir, "instances", iid)
 	raw, err := instancefs.ReadBeneath(dir, instancectl.LaunchFileName(role))
 	if err != nil {
 		if errors.Is(err, instancefs.ErrSymlink) || errors.Is(err, instancefs.ErrEscapes) {
-			return fmt.Errorf("%w: %v", errSymlinkOrEscape, err)
+			return fmt.Errorf("%w: %w", errSymlinkOrEscape, err)
 		}
 		return err
 	}
@@ -85,6 +86,9 @@ func execLaunch(dataDir string, role instancectl.Role, iid string, execFn func(a
 	}
 	if !provision.ValidHostShape(l.Host) {
 		return fmt.Errorf("launch file host %q is not a host", l.Host)
+	}
+	if provision.InstanceID(l.Host) != iid {
+		return fmt.Errorf("launch file host %q is not instance %s", l.Host, iid)
 	}
 	if len(l.Argv) == 0 {
 		return errors.New("launch file has no argv")
