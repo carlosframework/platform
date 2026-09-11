@@ -1,6 +1,6 @@
 package controlname
 
-import names "amadan.net/carlos/platform/launchctx/controlname"
+import names "amadan.net/carlos/platform.git/launchctx/controlname"
 
 func ValidAccount(s string) bool   { return names.ValidAccount(s) }
 func ValidApp(s string) bool       { return names.ValidApp(s) }

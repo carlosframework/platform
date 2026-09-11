@@ -3,7 +3,7 @@
 package maintenanceguard
 
 import (
-	"amadan.net/carlos/platform/launchctx/wireid"
+	"amadan.net/carlos/platform.git/launchctx/wireid"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"

@@ -11,8 +11,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"amadan.net/carlos/platform/launchctx/controlname"
-	"amadan.net/carlos/platform/launchctx/wireid"
+	"amadan.net/carlos/platform.git/launchctx/controlname"
+	"amadan.net/carlos/platform.git/launchctx/wireid"
 )
 
 const MaxLaunchBytes = 8192

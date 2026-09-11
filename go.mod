@@ -79,6 +79,6 @@ require (
 	modernc.org/memory v1.11.0 // indirect
 )
 
-require amadan.net/carlos/platform/launchctx v0.0.0
+require amadan.net/carlos/platform.git/launchctx v0.0.0
 
-replace amadan.net/carlos/platform/launchctx => ./launchctx
+replace amadan.net/carlos/platform.git/launchctx => ./launchctx
