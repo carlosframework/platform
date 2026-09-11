@@ -288,19 +288,26 @@ func parseShow(out string) map[string]string {
 }
 
 // handleSeed runs the seed oneshot once and returns its retained result.
-// Every cleanup `stop` runs on a context detached from the request (never
-// ctx itself): a client that disconnects, or whose request context is
-// cancelled for any other reason, must not leave the oneshot's cgroup
-// running behind a response nobody reads (final review, plan 2, item 4).
-// Before starting, and again right after, the unit's InvocationID is
-// read: if start left the SAME invocation in place, an earlier request's
-// stop never ran (its client context was cancelled before this fix
-// existed, or the agent restarted mid-seed), so this handler stops the
-// stale run and starts again rather than reading and returning someone
-// else's result. The order after that is show (the fields RemainAfterExit
-// retains), then stop, then wait for the cgroup to empty: a populated
-// cgroup after the wait is still reported as a 502 naming the unit, the
-// same as before this reordering.
+// The unit's InvocationID is read before and after the first `start`: if
+// start left the SAME invocation in place, an earlier request's stop
+// never ran (its client disconnected before this fix existed, or the
+// agent restarted mid-seed), so this handler stops the stale run and
+// starts again rather than reading and returning someone else's result.
+//
+// The request context ctx is used only up to and including that first
+// `start`. From the moment it returns, the unit is this server's
+// responsibility to clean up, whether or not the client that asked for
+// it is still connected: `start` is the blocking call, and production's
+// Systemctl is exec.CommandContext, which kills the systemctl process
+// outright when its context is cancelled. A client that hung up while
+// `start` was running would otherwise cancel every systemctl call after
+// it too: the very next `show` would fail, the handler would 502, and
+// the cleanup `stop` after it would never run (fix round 1, item 4). So
+// every call from here to the end of the handler runs on ONE context
+// (dctx) detached from the request instead. The order is show (the
+// fields RemainAfterExit retains), then stop, then wait for the cgroup
+// to empty: a populated cgroup after the wait is still reported as a 502
+// naming the unit.
 func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
 	req, err := parseRequest(r, nil, true)
 	if err != nil {
@@ -318,25 +325,36 @@ func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
 	// keeps the unit loaded with its result until the stop below.
 	invBefore := s.showValue(ctx, "InvocationID", unit)
 	startOut, startErr := s.Systemctl(ctx, "start", unit)
-	invAfter := s.showValue(ctx, "InvocationID", unit)
+
+	// See the handler doc comment: everything past this point belongs to
+	// the server, not the client, so it runs on a context of the server's
+	// own rather than one the client's disconnect can cancel.
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
+	invAfter := s.showValue(dctx, "InvocationID", unit)
 	if invBefore != "" && invBefore == invAfter {
-		s.stopDetached(ctx, unit)
-		startOut, startErr = s.Systemctl(ctx, "start", unit)
-		if retry := s.showValue(ctx, "InvocationID", unit); retry == "" || retry == invAfter {
+		s.stopUnit(dctx, unit)
+		startOut, startErr = s.Systemctl(dctx, "start", unit)
+		if retry := s.showValue(dctx, "InvocationID", unit); retry == "" || retry == invAfter {
+			// Still this server's unit to clean up even though the request
+			// is about to fail: leaving it running would strand the NEXT
+			// /seed on this same stale-invocation guard forever.
+			s.stopUnit(dctx, unit)
 			http.Error(w, "seed: "+unit+" would not leave its stale invocation "+invAfter, http.StatusBadGateway)
 			return
 		}
 	}
 
-	out, err := s.Systemctl(ctx, "show", "-p", "InvocationID,Result,ExecMainStatus,ExecMainCode", unit)
+	out, err := s.Systemctl(dctx, "show", "-p", "InvocationID,Result,ExecMainStatus,ExecMainCode", unit)
 	if err != nil {
 		http.Error(w, "show: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	m := parseShow(out)
-	s.stopDetached(ctx, unit)
-	wctx, cancel := context.WithTimeout(ctx, s.waitBudget())
-	defer cancel()
+	s.stopUnit(dctx, unit)
+	wctx, waitCancel := context.WithTimeout(dctx, s.waitBudget())
+	defer waitCancel()
 	if err := WaitCgroupEmpty(wctx, s.CgroupRoot, SliceName(req.host), unit, 50*time.Millisecond); err != nil {
 		http.Error(w, "seed: "+err.Error(), http.StatusBadGateway)
 		return
@@ -359,15 +377,13 @@ func (s *Server) showValue(ctx context.Context, prop, unit string) string {
 	return strings.TrimSpace(out)
 }
 
-// stopDetached issues `systemctl stop` for unit on a context that outlives
-// the request: context.WithoutCancel(ctx) keeps ctx's values (so logging
-// and tracing still see the request that triggered this) but not its
-// cancellation, bounded instead by its own 30-second timeout (final
-// review, plan 2, item 4).
-func (s *Server) stopDetached(ctx context.Context, unit string) {
-	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
-	if _, err := s.Systemctl(dctx, "stop", unit); err != nil {
+// stopUnit issues `systemctl stop` for unit on ctx, logging rather than
+// surfacing a failure to the caller: every call site in handleSeed is
+// already past the point where the unit is this server's responsibility,
+// not something a failed stop should turn into a different HTTP error for
+// the client.
+func (s *Server) stopUnit(ctx context.Context, unit string) {
+	if _, err := s.Systemctl(ctx, "stop", unit); err != nil {
 		s.logf("instance-control: stop %s: %v", unit, err)
 	}
 }

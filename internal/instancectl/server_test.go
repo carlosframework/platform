@@ -21,13 +21,35 @@ type fakeCtl struct {
 	// answers maps a leading argument pattern ("show -p InvocationID") to output.
 	answers map[string]string
 	fail    map[string]error
+	// onStart, if set, runs once, synchronously, the first time args[0] is
+	// "start", before run returns to its caller. A test uses it to
+	// simulate a client that disconnects the instant systemctl start
+	// answers (fix round 1, item 4).
+	onStart func()
 }
 
-func (f *fakeCtl) run(_ context.Context, args ...string) (string, error) {
+func (f *fakeCtl) run(ctx context.Context, args ...string) (string, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	line := strings.Join(args, " ")
 	f.calls = append(f.calls, line)
+	var hook func()
+	if len(args) > 0 && args[0] == "start" && f.onStart != nil {
+		hook, f.onStart = f.onStart, nil
+	}
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	// Production's Systemctl is exec.CommandContext, which fails outright
+	// once its context is done rather than completing anyway; the fake
+	// must behave the same way, or a test cannot tell a handler that used
+	// the request's context apart from one that used a detached one (fix
+	// round 1, item 4).
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for k, err := range f.fail {
 		if strings.HasPrefix(line, k) {
 			return "", err
@@ -201,31 +223,31 @@ func TestSeedFailsWhenTheCgroupStaysPopulated(t *testing.T) {
 	}
 }
 
-// TestSeedStopRunsDespiteACancelledClientContext proves the cleanup stop
-// uses a context detached from the request: even when the client's
-// context is already cancelled by the time systemctl would run "stop",
-// the stop call still reaches systemctl with a context that is NOT
-// cancelled (final review, plan 2, item 4). A fake that ignored ctx
-// entirely could not tell the two cases apart, so this fake asserts on
-// the context it is handed.
+// TestSeedStopRunsDespiteACancelledClientContext proves the WHOLE
+// post-start sequence (the second InvocationID read, show, the cleanup
+// stop, WaitCgroupEmpty) runs on a context detached from the request, not
+// only the final stop (fix round 1, item 4). fakeCtl.run now honours
+// ctx.Err(), and its onStart hook cancels the request context the instant
+// the first "start" answers, simulating a client that hung up right then.
+// Before this fix, "show" ran on the request context: a cancelled one
+// failed it outright, the handler 502'd there, and the cleanup stop after
+// it was never reached. Confirmed empirically: temporarily swapping in
+// commit 7576db8e's handleSeed (the pre-fix-round-1 version, which used
+// ctx throughout after start) and running just this test failed with
+// "status 502, body show: context canceled" and never reached a stop
+// call, exactly the reported bug. The swap was reverted immediately
+// after, see the report for both runs.
 func TestSeedStopRunsDespiteACancelledClientContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	ctl := &fakeCtl{answers: map[string]string{
-		"show -p InvocationID,Result,ExecMainStatus,ExecMainCode": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n",
-	}}
-	root := t.TempDir()
-	stoppedWithLiveContext := false
-	s := &Server{
-		Systemctl: func(c context.Context, args ...string) (string, error) {
-			out, err := ctl.run(c, args...)
-			if len(args) > 0 && args[0] == "start" {
-				cancel() // the client disconnected the instant start answered
-			}
-			if len(args) > 0 && args[0] == "stop" && c.Err() == nil {
-				stoppedWithLiveContext = true
-			}
-			return out, err
+	ctl := &fakeCtl{
+		answers: map[string]string{
+			"show -p InvocationID,Result,ExecMainStatus,ExecMainCode": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n",
 		},
+		onStart: cancel,
+	}
+	root := t.TempDir()
+	s := &Server{
+		Systemctl:  ctl.run,
 		PeerOK:     func(net.Conn) error { return nil },
 		CgroupRoot: filepath.Join(root, "cgroup"),
 		Logf:       t.Logf,
@@ -241,8 +263,15 @@ func TestSeedStopRunsDespiteACancelledClientContext(t *testing.T) {
 	r := httptest.NewRequest("POST", "/seed?host=h.example.com&memory_max=536870912", nil).WithContext(ctx)
 	w := httptest.NewRecorder()
 	s.handleSeed(w, r)
-	if !stoppedWithLiveContext {
-		t.Errorf("stop did not run on a context detached from the (cancelled) request:\n%s", ctl.joined())
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body %s, want 200 despite the cancelled client context", w.Code, w.Body.String())
+	}
+	var out SeedResponse
+	if err := json.NewDecoder(w.Body).Decode(&out); err != nil || out.InvocationID != "feed" || out.Result != "success" {
+		t.Errorf("response = %+v, %v", out, err)
+	}
+	if !strings.Contains(ctl.joined(), "stop carlos-instance-seed@h.example.com.service") {
+		t.Errorf("stop did not run despite the cancelled request context:\n%s", ctl.joined())
 	}
 }
 
