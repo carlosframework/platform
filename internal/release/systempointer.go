@@ -169,9 +169,7 @@ func signSystemPointer(sg Signer, p *SystemPointer) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	b64 := base64.StdEncoding.EncodeToString(payload)
-	sig := ed25519.Sign(sg.key, []byte(b64))
-	return json.MarshalIndent(signedWrapper{Payload: b64, Sig: base64.StdEncoding.EncodeToString(sig)}, "", "  ")
+	return signRootPayload(sg, payload)
 }
 
 // verifySystemPointer is the single parse site for system pointers, and so
