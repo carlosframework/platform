@@ -1,9 +1,10 @@
 # Isolated exec — every exec-backed instance in its own namespace
 
-**Date:** 2026-09-11 · **Status:** revision 12; codex verdict after
+**Date:** 2026-09-11 · **Status:** revision 13; codex verdict after
 round 11 is **accept with corrections**, and the one correction is
-applied here (54 findings over 11 rounds, all accepted; §13); awaiting
-Paul's review · **Requested by:** discussion
+applied here (54 findings over 11 rounds, all accepted; §13); a
+whole-branch final review (plan 2) found six further items, fixed in
+revision 13 (§13); awaiting Paul's review · **Requested by:** discussion
 #126 (Tito, with box evidence), approved in direction by Paul on
 2026-09-11
 
@@ -876,9 +877,11 @@ MemoryMax=64M
 The socket lives in `/run/carlos-control`, `0750 root:carlos`: any
 `carlos` process can connect (search on the directory), none can create,
 rename or replace anything in it. The unit is socket-activated and runs
-only while there is work. It is not in any instance's namespace:
+only while there is work. It is hidden from every instance's namespace
+by `InaccessiblePaths=` in the shared block (§4.2): a connect from
+inside one is impossible, and the peer check refuses everything else.
 `/run/carlos` inside an instance is an empty tmpfs with the instance's
-own directory bound in, and `/run/carlos-control` is not under it.
+own directory bound in.
 
 ### 5.3 Protocol
 
@@ -892,7 +895,7 @@ itself:
 | Verb | What it runs | Returns | Agent deadline |
 |---|---|---|---|
 | `POST /start?host=H&role=run\|sidecar&memory_max=N` | `systemctl set-property --runtime carlos-instances-<esc>.slice MemoryMax=N MemoryHigh=0.9N MemorySwapMax=N`; `systemctl start <unit>` (blocking: the start job completes) | 200 with `{invocation_id}` from `systemctl show -p InvocationID <unit>`, read immediately after the start returns; or 502 with systemctl's stderr | 30s |
-| `POST /seed?host=H&memory_max=N` | the same `set-property`; `systemctl start` on `carlos-instance-seed@<esc>.service` (blocking: a oneshot's start job completes when `ExecStart` exits, or fails at `TimeoutStartSec`); the unit is now `active (exited)` or `failed` and **stays loaded** (`RemainAfterExit=yes`, §4.2); `systemctl show -p InvocationID,Result,ExecMainStatus,ExecMainCode`; wait for the cgroup to be empty (§6.5's rule, applied by the service as root); `systemctl stop` (instant for an exited oneshot; clears it) | 200 with `{invocation_id, result, status, code}`, always complete | 150s: 120s seed budget plus `TimeoutStopSec` and slack (R3-5) |
+| `POST /seed?host=H&memory_max=N` | the same `set-property`; `systemctl start` on `carlos-instance-seed@<esc>.service` (blocking: a oneshot's start job completes when `ExecStart` exits, or fails at `TimeoutStartSec`); if the InvocationID it left is the SAME one that was running before this start, an earlier request's stop never ran, so the stale unit is stopped and started again; the unit is now `active (exited)` or `failed` and **stays loaded** (`RemainAfterExit=yes`, §4.2); `systemctl show -p InvocationID,Result,ExecMainStatus,ExecMainCode` reads the retained result; `systemctl stop` (instant for an exited oneshot; clears it), on a context detached from the request so a disconnected client cannot leave it running; then wait for the cgroup to be empty (§6.5's rule, applied by the service as root) | 200 with `{invocation_id, result, status, code}`, always complete | 150s: 120s seed budget plus `TimeoutStopSec` and slack (R3-5) |
 | `POST /stop?host=H&role=run\|seed\|sidecar` | `systemctl stop <unit>` (blocking; also cancels a pending start job) | 204 | 30s |
 | `POST /reset?host=H&role=…` | `systemctl reset-failed <unit>`, tolerating "not loaded" | 204 | 30s |
 | `POST /sweep` | `systemctl list-units --all` and `list-jobs` over the three templates' instances; `systemctl stop` each that is not `inactive` or has a job; wait for terminal state and empty cgroup on each | 200 with the list of unit names swept, or 502 naming the unit that would not terminate | 60s |
@@ -1662,8 +1665,14 @@ verdict line:
 
 - `/data` and `/run/carlos` list nothing but the probe's own bound
   directories, and `/var/cache` and `/var/lib` list nothing at all;
-- a write to `cgroup.kill` under any cgroup directory it can name
-  (its own included) fails with `EROFS`;
+- `access(W_OK)` on the edge's own delegated `cgroup.procs`
+  (`/sys/fs/cgroup/carlos.slice/carlos-edge.service/cgroup.procs`, chowned
+  to carlos by `Delegate=` on `carlos-edge.service`) answers `EROFS`,
+  never `EACCES` (the kernel checks DAC before the mount flag, so `EACCES`
+  there means the file is not delegated, not a pass) or `ENOENT` (the edge
+  unit is not loaded); and `/proc/self/mountinfo` shows `/sys/fs/cgroup`
+  itself carrying `ro`, so the `EROFS` answer is the mount flag's doing
+  and not some other cause;
 - `/etc/carlos` cannot be opened (`EACCES` or `ENOENT`, never a
   listing), and the fixture `/etc/carlos/probe-secret` cannot be read.
   The fixture is **not** written by the control service, whose
@@ -2106,3 +2115,4 @@ rollback runs the old binary).
   finding, every prior item resolved, **verdict accept with
   corrections**). The correction is applied in this revision:
   R11-1 the probe fixture comes from tmpfiles at bootstrap, and the control service verifies its ownership and mode before accepting a verdict (§3.2, §8.5).
+- R12 (final review, plan 2): cgroup-ro targets the edge's delegated cgroup.procs; DAC precedes the mount flag so a root-owned file answers EACCES.

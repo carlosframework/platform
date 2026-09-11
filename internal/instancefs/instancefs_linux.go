@@ -125,29 +125,37 @@ func WriteAtomic(dir, name string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-// MountNoSymfollow reports whether mountpoint is a mountpoint whose
-// options include nosymfollow, by reading /proc/self/mountinfo. A path
-// that is not a mountpoint is (false, nil).
-func MountNoSymfollow(mountpoint string) (bool, error) {
+// MountOptionOf reports whether mountpoint is a mountpoint whose per-mount
+// options include opt, by reading /proc/self/mountinfo. A path that is not
+// a mountpoint is (false, nil).
+func MountOptionOf(mountpoint, opt string) (bool, error) {
 	f, err := os.Open("/proc/self/mountinfo")
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
-	return mountNoSymfollow(f, mountpoint)
+	return mountOptionOf(f, mountpoint, opt)
 }
 
-// mountNoSymfollow is MountNoSymfollow's body, taking its mountinfo source
-// as an io.Reader so a test can feed it a fixture with stacked mount lines
+// MountNoSymfollow reports whether mountpoint carries nosymfollow. It
+// predates MountOptionOf and stays as a thin wrapper because most callers
+// only ever ask this one question and naming it directly reads better at
+// the call site than spelling the option out every time.
+func MountNoSymfollow(mountpoint string) (bool, error) {
+	return MountOptionOf(mountpoint, "nosymfollow")
+}
+
+// mountOptionOf is MountOptionOf's body, taking its mountinfo source as an
+// io.Reader so a test can feed it a fixture with stacked mount lines
 // instead of the live /proc/self/mountinfo.
 //
 // Stacked mounts at one mountpoint (a bind mount, then a later remount)
 // list oldest first in mountinfo, and the LAST line for a mountpoint is
 // the one actually in effect. Every line is therefore scanned to the end
 // and the last matching line's verdict remembered, rather than returning
-// on the first match: an earlier stacked mount carrying nosymfollow must
-// not outvote a later one that dropped it, or vice versa.
-func mountNoSymfollow(r io.Reader, mountpoint string) (bool, error) {
+// on the first match: an earlier stacked mount carrying opt must not
+// outvote a later one that dropped it, or vice versa.
+func mountOptionOf(r io.Reader, mountpoint, opt string) (bool, error) {
 	want := filepath.Clean(mountpoint)
 	sc := bufio.NewScanner(r)
 	verdict := false
@@ -157,7 +165,7 @@ func mountNoSymfollow(r io.Reader, mountpoint string) (bool, error) {
 		if !ok || mp != want {
 			continue
 		}
-		verdict = mountinfoLineHas(line, want, "nosymfollow")
+		verdict = mountinfoLineHas(line, want, opt)
 	}
 	return verdict, sc.Err()
 }

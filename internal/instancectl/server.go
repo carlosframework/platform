@@ -287,6 +287,20 @@ func parseShow(out string) map[string]string {
 	return m
 }
 
+// handleSeed runs the seed oneshot once and returns its retained result.
+// Every cleanup `stop` runs on a context detached from the request (never
+// ctx itself): a client that disconnects, or whose request context is
+// cancelled for any other reason, must not leave the oneshot's cgroup
+// running behind a response nobody reads (final review, plan 2, item 4).
+// Before starting, and again right after, the unit's InvocationID is
+// read: if start left the SAME invocation in place, an earlier request's
+// stop never ran (its client context was cancelled before this fix
+// existed, or the agent restarted mid-seed), so this handler stops the
+// stale run and starts again rather than reading and returning someone
+// else's result. The order after that is show (the fields RemainAfterExit
+// retains), then stop, then wait for the cgroup to empty: a populated
+// cgroup after the wait is still reported as a 502 naming the unit, the
+// same as before this reordering.
 func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
 	req, err := parseRequest(r, nil, true)
 	if err != nil {
@@ -299,35 +313,63 @@ func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "set-property: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+
 	// A oneshot's start job completes when ExecStart exits; RemainAfterExit
 	// keeps the unit loaded with its result until the stop below.
+	invBefore := s.showValue(ctx, "InvocationID", unit)
 	startOut, startErr := s.Systemctl(ctx, "start", unit)
+	invAfter := s.showValue(ctx, "InvocationID", unit)
+	if invBefore != "" && invBefore == invAfter {
+		s.stopDetached(ctx, unit)
+		startOut, startErr = s.Systemctl(ctx, "start", unit)
+		if retry := s.showValue(ctx, "InvocationID", unit); retry == "" || retry == invAfter {
+			http.Error(w, "seed: "+unit+" would not leave its stale invocation "+invAfter, http.StatusBadGateway)
+			return
+		}
+	}
+
 	out, err := s.Systemctl(ctx, "show", "-p", "InvocationID,Result,ExecMainStatus,ExecMainCode", unit)
 	if err != nil {
 		http.Error(w, "show: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	m := parseShow(out)
+	s.stopDetached(ctx, unit)
 	wctx, cancel := context.WithTimeout(ctx, s.waitBudget())
 	defer cancel()
 	if err := WaitCgroupEmpty(wctx, s.CgroupRoot, SliceName(req.host), unit, 50*time.Millisecond); err != nil {
-		// The cgroup never emptied: stop is the action that actually kills
-		// the survivors, so issue it before reporting the failure rather
-		// than leaving them running behind a 502.
-		if _, stopErr := s.Systemctl(ctx, "stop", unit); stopErr != nil {
-			s.logf("instance-control: %s: stop after seed timeout: %v", req.host, stopErr)
-		}
 		http.Error(w, "seed: "+err.Error(), http.StatusBadGateway)
 		return
-	}
-	if _, err := s.Systemctl(ctx, "stop", unit); err != nil {
-		s.logf("instance-control: %s: stop after seed: %v", req.host, err)
 	}
 	if startErr != nil && m["Result"] == "" {
 		http.Error(w, "start: "+strings.TrimSpace(startOut+" "+startErr.Error()), http.StatusBadGateway)
 		return
 	}
 	writeJSON(w, http.StatusOK, SeedResponse{InvocationID: m["InvocationID"], Result: m["Result"], Status: m["ExecMainStatus"], Code: m["ExecMainCode"]})
+}
+
+// showValue reads one systemd property's --value for unit, returning "" on
+// any error. It is a probe, not a hard failure path: the caller's own
+// later show call is what surfaces a real systemctl error to the client.
+func (s *Server) showValue(ctx context.Context, prop, unit string) string {
+	out, err := s.Systemctl(ctx, "show", "-p", prop, "--value", unit)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// stopDetached issues `systemctl stop` for unit on a context that outlives
+// the request: context.WithoutCancel(ctx) keeps ctx's values (so logging
+// and tracing still see the request that triggered this) but not its
+// cancellation, bounded instead by its own 30-second timeout (final
+// review, plan 2, item 4).
+func (s *Server) stopDetached(ctx context.Context, unit string) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if _, err := s.Systemctl(dctx, "stop", unit); err != nil {
+		s.logf("instance-control: stop %s: %v", unit, err)
+	}
 }
 
 func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
@@ -462,12 +504,18 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusServiceUnavailable, rep)
 }
 
-// Ready returns the last probe verdict. Before the first probe, or when
-// the last one could not be read, the box is not ready.
+// Ready returns the last probe verdict. Before the first probe has ever
+// run, there is no verdict to report, so a synthetic line names that
+// reason explicitly rather than answering with an empty Lines (final
+// review, plan 2, item 6): a caller reading /ready during startup should
+// see why, not a report that looks like every check silently passed.
 func (s *Server) Ready() (ProbeReport, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.report, s.probed && s.report.Ready
+	if !s.probed {
+		return ProbeReport{Lines: []VerdictLine{{Check: "probe", Verdict: "fail", Detail: "not yet run"}}}, false
+	}
+	return s.report, s.report.Ready
 }
 
 func (s *Server) waitBudget() time.Duration {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ func goodEnv(t *testing.T) probeEnv {
 	mk("proc/self")
 	return probeEnv{
 		dataRoot: data, runRoot: run, varCache: varCache, varLib: varLib, etcCarlos: etc, procRoot: proc,
+		controlDir:  filepath.Join(root, "run", "carlos-control"), // deliberately absent: Lstat fails
 		cgroupProcs: filepath.Join(root, "sys", "cgroup.procs"),
 		pid:         func() int { return 1 },
 		writable:    func(string) error { return syscall.EROFS },
@@ -50,6 +52,7 @@ func goodEnv(t *testing.T) probeEnv {
 		},
 		connectTCP:   func(string, time.Duration) error { return syscall.ETIMEDOUT },
 		mountNoSym:   func(string) (bool, error) { return true, nil },
+		mountOption:  func(string, string) (bool, error) { return true, nil },
 		symlinkCheck: func(string) error { return nil },
 	}
 }
@@ -68,7 +71,7 @@ func TestProbePassesOnAnIsolatedNamespace(t *testing.T) {
 	if !r.Ready {
 		t.Fatalf("not ready: %+v", r.Lines)
 	}
-	for _, c := range []string{"data-tree", "run-tree", "var-empty", "pid1", "cgroup-ro", "etc-carlos", "symlink-eloop", "nosymfollow", "imds-v4", "imds-v6", "loopback", "imds-tcp"} {
+	for _, c := range []string{"data-tree", "run-tree", "var-empty", "pid1", "cgroup-ro", "cgroup-ro-mount", "control-unreachable", "etc-carlos", "symlink-eloop", "nosymfollow", "imds-v4", "imds-v6", "loopback", "imds-tcp"} {
 		if v := verdict(r, c); v != "ok" {
 			t.Errorf("%s = %s", c, v)
 		}
@@ -92,6 +95,50 @@ func TestProbeFailsWhenCgroupfsIsWritable(t *testing.T) {
 	r := runChecks(e)
 	if r.Ready || verdict(r, "cgroup-ro") != "fail" {
 		t.Errorf("writable cgroupfs yet ready=%v", r.Ready)
+	}
+}
+
+// TestCgroupROVerdictDistinguishesTheThreeAnswers pins that DAC (checked
+// first by the kernel) and the mount flag are told apart, not merged into
+// one pass/fail: EACCES means the file is not delegated to carlos, ENOENT
+// means the edge unit is not loaded, and neither is the mount flag's own
+// answer (final review, plan 2, item 1).
+func TestCgroupROVerdictDistinguishesTheThreeAnswers(t *testing.T) {
+	cases := []struct {
+		err    error
+		detail string
+		ok     bool
+	}{
+		{syscall.EROFS, "", true},
+		{syscall.EACCES, "not delegated", false},
+		{syscall.ENOENT, "edge not loaded", false},
+		{nil, "writable", false},
+	}
+	for _, c := range cases {
+		detail, ok := cgroupROVerdict(c.err)
+		if detail != c.detail || ok != c.ok {
+			t.Errorf("cgroupROVerdict(%v) = %q, %v, want %q, %v", c.err, detail, ok, c.detail, c.ok)
+		}
+	}
+}
+
+func TestProbeFailsWhenTheCgroupMountLacksRO(t *testing.T) {
+	e := goodEnv(t)
+	e.mountOption = func(string, string) (bool, error) { return false, nil }
+	r := runChecks(e)
+	if r.Ready || verdict(r, "cgroup-ro-mount") != "fail" {
+		t.Errorf("cgroup mount without ro yet ready=%v", r.Ready)
+	}
+}
+
+func TestProbeFailsWhenTheControlSocketDirectoryIsVisible(t *testing.T) {
+	e := goodEnv(t)
+	if err := os.MkdirAll(e.controlDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	r := runChecks(e)
+	if r.Ready || verdict(r, "control-unreachable") != "fail" {
+		t.Errorf("visible control socket directory yet ready=%v", r.Ready)
 	}
 }
 
@@ -166,5 +213,30 @@ func TestProbeSymlinkCheckUsesARealSymlink(t *testing.T) {
 	e := goodEnv(t)
 	if !errors.Is(realSymlinkCheck(filepath.Join(e.dataRoot, "instances", "_probe")), errNotELOOP) {
 		t.Error("a followable symlink was not reported")
+	}
+}
+
+// TestRealSymlinkCheckReportsAPlantedName pins the review fix: a name the
+// check would have used is refused (EEXIST), reported as a failure naming
+// the planted entry, and left in place, rather than removed. A same-uid
+// tenant sharing this directory could otherwise have its own file deleted
+// by a probe run (final review, plan 2, item 5).
+func TestRealSymlinkCheckReportsAPlantedName(t *testing.T) {
+	dir := t.TempDir()
+	orig := randomName
+	t.Cleanup(func() { randomName = orig })
+	randomName = func() string { return "planted" }
+	if err := os.MkdirAll(filepath.Join(dir, "planted"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err := realSymlinkCheck(dir)
+	if err == nil {
+		t.Fatal("a colliding name was not reported")
+	}
+	if !strings.Contains(err.Error(), filepath.Join(dir, "planted")) {
+		t.Errorf("error does not name the planted entry: %v", err)
+	}
+	if fi, statErr := os.Stat(filepath.Join(dir, "planted")); statErr != nil || !fi.IsDir() {
+		t.Errorf("the planted entry was removed: %v, %v", fi, statErr)
 	}
 }

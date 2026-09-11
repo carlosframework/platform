@@ -38,6 +38,12 @@ func TestWriteExitRecordWritesTheFourVariables(t *testing.T) {
 	if rec.Invocation != "deadbeefdeadbeefdeadbeefdeadbeef" || rec.Result != "exit-code" || rec.Code != "exited" || rec.Status != "3" || !rec.At.Equal(now) {
 		t.Errorf("record = %+v", rec)
 	}
+	// 0600: the record is diagnostic detail about this instance's own exit,
+	// not something every reader of the instance directory needs (final
+	// review, plan 2, item 6).
+	if fi, err := os.Stat(filepath.Join(run, "instances", iid, "exit.run.deadbeefdeadbeefdeadbeefdeadbeef.json")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v, %v, want 0600", fi.Mode(), err)
+	}
 	// O_EXCL: a second write for the same invocation is refused and the
 	// first record stands.
 	env2 := envOf(map[string]string{"INVOCATION_ID": "deadbeefdeadbeefdeadbeefdeadbeef", "SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0"})

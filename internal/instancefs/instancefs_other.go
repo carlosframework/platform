@@ -21,6 +21,10 @@ func WriteAtomic(dir, name string, data []byte, perm os.FileMode) error {
 	return errors.ErrUnsupported
 }
 
-func MountNoSymfollow(mountpoint string) (bool, error) { return false, errors.ErrUnsupported }
+func MountOptionOf(mountpoint, opt string) (bool, error) { return false, errors.ErrUnsupported }
+
+func MountNoSymfollow(mountpoint string) (bool, error) {
+	return MountOptionOf(mountpoint, "nosymfollow")
+}
 
 func mountinfoLineHas(line, mountpoint, option string) bool { return false }

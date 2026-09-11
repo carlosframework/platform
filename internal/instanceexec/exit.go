@@ -72,7 +72,11 @@ func writeExitRecord(runDir string, role instancectl.Role, iid string, env func(
 	}
 	raw = append(raw, '\n')
 	dir := filepath.Join(runDir, "instances", iid)
-	f, err := instancefs.OpenBeneath(dir, instancectl.ExitRecordName(role, inv), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	// 0600: this record carries SERVICE_RESULT/EXIT_CODE/EXIT_STATUS from
+	// systemd, which is diagnostic detail about the instance's own process,
+	// not something every reader of the instance directory needs (final
+	// review, plan 2, item 6).
+	f, err := instancefs.OpenBeneath(dir, instancectl.ExitRecordName(role, inv), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return fmt.Errorf("record for invocation %s already exists", inv)

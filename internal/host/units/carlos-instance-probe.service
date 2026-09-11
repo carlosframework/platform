@@ -37,8 +37,12 @@ TemporaryFileSystem=/var/lib:ro
 # /etc/carlos/relay-masters is root:carlos 0640 for carlos-relay.service,
 # and an instance's Group=carlos would read it too (codex R10-1). An
 # instance gets its configuration through its launch file and needs
-# nothing from /etc/carlos.
-InaccessiblePaths=/etc/carlos
+# nothing from /etc/carlos. /run/carlos-control is the root control
+# service's socket directory (design §5.2): hiding it here too means a
+# connect from inside any instance's namespace is impossible outright,
+# not merely refused by the peer check on the far end (final review,
+# plan 2, item 3).
+InaccessiblePaths=/etc/carlos /run/carlos-control
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

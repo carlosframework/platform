@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -192,6 +193,125 @@ func TestSeedFailsWhenTheCgroupStaysPopulated(t *testing.T) {
 	if resp.StatusCode != 502 {
 		t.Errorf("status %d, want 502 while processes remain", resp.StatusCode)
 	}
+	// stop is issued (on the detached context) before the wait gives up, not
+	// only after: it is the action that actually kills the survivors (final
+	// review, plan 2, item 4).
+	if !strings.Contains(ctl.joined(), "stop carlos-instance-seed@h.example.com.service") {
+		t.Errorf("stop was not issued while the cgroup stayed populated: %s", ctl.joined())
+	}
+}
+
+// TestSeedStopRunsDespiteACancelledClientContext proves the cleanup stop
+// uses a context detached from the request: even when the client's
+// context is already cancelled by the time systemctl would run "stop",
+// the stop call still reaches systemctl with a context that is NOT
+// cancelled (final review, plan 2, item 4). A fake that ignored ctx
+// entirely could not tell the two cases apart, so this fake asserts on
+// the context it is handed.
+func TestSeedStopRunsDespiteACancelledClientContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	ctl := &fakeCtl{answers: map[string]string{
+		"show -p InvocationID,Result,ExecMainStatus,ExecMainCode": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n",
+	}}
+	root := t.TempDir()
+	stoppedWithLiveContext := false
+	s := &Server{
+		Systemctl: func(c context.Context, args ...string) (string, error) {
+			out, err := ctl.run(c, args...)
+			if len(args) > 0 && args[0] == "start" {
+				cancel() // the client disconnected the instant start answered
+			}
+			if len(args) > 0 && args[0] == "stop" && c.Err() == nil {
+				stoppedWithLiveContext = true
+			}
+			return out, err
+		},
+		PeerOK:     func(net.Conn) error { return nil },
+		CgroupRoot: filepath.Join(root, "cgroup"),
+		Logf:       t.Logf,
+	}
+	s.cgroupWaitBudget = time.Second
+	ev := filepath.Join(s.CgroupRoot, "carlos.slice", "carlos-instances.slice", "carlos-instances-h.example.com.slice", "carlos-instance-seed@h.example.com.service", "cgroup.events")
+	if err := os.MkdirAll(filepath.Dir(ev), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ev, []byte("populated 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", "/seed?host=h.example.com&memory_max=536870912", nil).WithContext(ctx)
+	w := httptest.NewRecorder()
+	s.handleSeed(w, r)
+	if !stoppedWithLiveContext {
+		t.Errorf("stop did not run on a context detached from the (cancelled) request:\n%s", ctl.joined())
+	}
+}
+
+// TestSeedStopsAndRestartsAStaleInvocation proves the stale-result guard:
+// when start leaves the SAME (non-empty) InvocationID in place, the
+// handler stops the abandoned run and starts again so it reads its own
+// result, never one left behind by a prior request (final review, plan 2,
+// item 4).
+func TestSeedStopsAndRestartsAStaleInvocation(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	invocation := "stale00000000000000000000000001"
+	starts := 0
+	root := t.TempDir()
+	systemctl := func(_ context.Context, args ...string) (string, error) {
+		mu.Lock()
+		calls = append(calls, strings.Join(args, " "))
+		mu.Unlock()
+		switch args[0] {
+		case "start":
+			starts++
+			if starts == 2 {
+				// The retry actually moves the invocation on, as a real
+				// systemd start would after the stale unit was stopped.
+				invocation = "fresh0000000000000000000000002"
+			}
+			return "", nil
+		case "show":
+			if len(args) >= 3 && args[2] == "InvocationID" {
+				return invocation + "\n", nil
+			}
+			return "InvocationID=" + invocation + "\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n", nil
+		default:
+			return "", nil
+		}
+	}
+	s := &Server{
+		Systemctl:  systemctl,
+		PeerOK:     func(net.Conn) error { return nil },
+		CgroupRoot: filepath.Join(root, "cgroup"),
+		Logf:       t.Logf,
+	}
+	s.cgroupWaitBudget = time.Second
+	ev := filepath.Join(s.CgroupRoot, "carlos.slice", "carlos-instances.slice", "carlos-instances-h.example.com.slice", "carlos-instance-seed@h.example.com.service", "cgroup.events")
+	if err := os.MkdirAll(filepath.Dir(ev), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ev, []byte("populated 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", "/seed?host=h.example.com&memory_max=536870912", nil)
+	w := httptest.NewRecorder()
+	s.handleSeed(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d, body %s", w.Code, w.Body.String())
+	}
+	if starts != 2 {
+		t.Errorf("starts = %d, want 2 (a stale invocation must trigger a stop and retry)", starts)
+	}
+	mu.Lock()
+	joined := strings.Join(calls, "\n")
+	mu.Unlock()
+	if !strings.Contains(joined, "stop carlos-instance-seed@h.example.com.service") {
+		t.Errorf("no stop issued for the stale invocation:\n%s", joined)
+	}
+	var out SeedResponse
+	if err := json.NewDecoder(w.Body).Decode(&out); err != nil || out.InvocationID != invocation {
+		t.Errorf("response = %+v, %v, want the FRESH invocation %s", out, err, invocation)
+	}
 }
 
 func TestStopResetAndTheirTolerances(t *testing.T) {
@@ -288,6 +408,26 @@ func TestSweepStopsOthersAndReportsAStuckUnitAsFailed(t *testing.T) {
 	calls := ctl.joined()
 	if !strings.Contains(calls, "stop carlos-instance@a.example.com.service") || !strings.Contains(calls, "stop carlos-instance@stuck.example.com.service") {
 		t.Errorf("both units were not stopped:\n%s", calls)
+	}
+}
+
+// TestReadyBeforeTheFirstProbeNamesTheReason pins that /ready answers with
+// an explicit "not yet run" line before RunProbe has ever completed, not
+// an empty Lines that could be misread as every check having passed
+// (final review, plan 2, item 6).
+func TestReadyBeforeTheFirstProbeNamesTheReason(t *testing.T) {
+	ctl := &fakeCtl{}
+	_, c := newServer(t, ctl)
+	resp, err := c.Get("http://unix/ready")
+	if err != nil || resp.StatusCode != 503 {
+		t.Fatalf("status: %v, %v", resp, err)
+	}
+	var got ProbeReport
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Ready || len(got.Lines) != 1 || got.Lines[0].Check != "probe" || got.Lines[0].Verdict != "fail" || got.Lines[0].Detail != "not yet run" {
+		t.Errorf("body = %+v", got)
 	}
 }
 

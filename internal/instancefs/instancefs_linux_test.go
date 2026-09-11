@@ -161,14 +161,35 @@ func TestMountNoSymfollowReadsMountinfo(t *testing.T) {
 	first := "36 35 98:0 /.instances /data/instances rw,nosuid,nodev,noexec,relatime - ext4 /dev/root rw"
 	last := "37 35 98:0 /.instances /data/instances rw,nosuid,nodev,noexec,nosymfollow,relatime - ext4 /dev/root rw"
 	stacked := strings.NewReader(first + "\n" + last + "\n")
-	got, err = mountNoSymfollow(stacked, "/data/instances")
+	got, err = mountOptionOf(stacked, "/data/instances", "nosymfollow")
 	if err != nil || !got {
 		t.Errorf("stacked mounts, last with nosymfollow: got %v, %v, want true, nil", got, err)
 	}
 
 	stackedReversed := strings.NewReader(last + "\n" + first + "\n")
-	got, err = mountNoSymfollow(stackedReversed, "/data/instances")
+	got, err = mountOptionOf(stackedReversed, "/data/instances", "nosymfollow")
 	if err != nil || got {
 		t.Errorf("stacked mounts, last WITHOUT nosymfollow: got %v, %v, want false, nil (the earlier nosymfollow line must not outvote the effective one)", got, err)
 	}
+}
+
+// TestMountOptionOfIsTheGeneralForm pins that MountNoSymfollow is now a
+// thin wrapper over MountOptionOf, not a separate implementation: asking
+// for an option other than nosymfollow (here "ro", the option the
+// cgroup-ro-mount probe check asks about) reads the same field.
+func TestMountOptionOfIsTheGeneralForm(t *testing.T) {
+	line := "36 35 98:0 / /sys/fs/cgroup ro,nosuid,nodev,noexec - cgroup2 cgroup2 rw"
+	got, err := mountOptionOf(strings.NewReader(line+"\n"), "/sys/fs/cgroup", "ro")
+	if err != nil || !got {
+		t.Errorf("MountOptionOf(/sys/fs/cgroup, ro): got %v, %v, want true, nil", got, err)
+	}
+	got, err = mountOptionOf(strings.NewReader(line+"\n"), "/sys/fs/cgroup", "nosymfollow")
+	if err != nil || got {
+		t.Errorf("MountOptionOf(/sys/fs/cgroup, nosymfollow) on a line without it: got %v, %v, want false, nil", got, err)
+	}
+	got, err = MountOptionOf("/", "ro")
+	if err != nil {
+		t.Fatalf("MountOptionOf(/, ro) against the live mountinfo: %v", err)
+	}
+	_ = got // / is not reliably ro or rw across test hosts; only the absence of an error matters here.
 }

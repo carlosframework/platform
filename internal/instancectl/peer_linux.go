@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -45,11 +46,20 @@ func peerCred(conn net.Conn) (*unix.Ucred, error) {
 // reach the socket at all. MainPID is asked of systemctl and cached for one
 // second, because the agent restarts and the pid changes.
 func productionPeerOK() func(net.Conn) error {
+	// A missing carlos user or an unparsable uid is fatal at startup, not a
+	// permanent refusal cached into the returned closure: socket activation
+	// restarts this service on the very next connection attempt, so a fix
+	// to the box (the user provisioned, say) takes effect on the next
+	// accept instead of requiring every already-running process to be
+	// found and killed by hand (final review, plan 2, item 6).
 	u, err := user.Lookup("carlos")
 	if err != nil {
-		return func(net.Conn) error { return fmt.Errorf("no carlos user: %v", err) }
+		log.Fatalf("instance-control: no carlos user: %v", err)
 	}
-	carlosUID, _ := strconv.Atoi(u.Uid)
+	carlosUID, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		log.Fatalf("instance-control: carlos uid %q: %v", u.Uid, err)
+	}
 	var mu sync.Mutex
 	var mainPID int
 	var lastErr error
