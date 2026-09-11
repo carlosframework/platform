@@ -1,7 +1,7 @@
 # Isolated exec — every exec-backed instance in its own namespace
 
-**Date:** 2026-09-11 · **Status:** revision 8, after codex rounds 1 to 7
-(19 + 14 + 7 + 4 + 3 + 1 + 1 findings, all accepted; §13) · **Requested by:** discussion
+**Date:** 2026-09-11 · **Status:** revision 9, after codex rounds 1 to 8
+(19 + 14 + 7 + 4 + 3 + 1 + 1 + 1 findings, all accepted; §13) · **Requested by:** discussion
 #126 (Tito, with box evidence), approved in direction by Paul on
 2026-09-11
 
@@ -951,10 +951,11 @@ which a symlink could otherwise still perform during this release.
 
 ## 6. The activator on units
 
-`internal/activator/activator.go` changes in exactly two places: the
-sidecar restart in `sweepOnce` (§6.7, codex R2-6) and the lease release
-in `stop` (§6.3, codex R2-5). `doWake` (`activator.go:772`), `Bounce`
-(`:946-956`) and the `Proc`/`Rep` seams (`:194-207`) keep their contracts.
+`internal/activator/activator.go` changes in exactly three places: the
+sidecar restart in `sweepOnce` (§6.7, codex R2-6), the lease release
+in `stop` (§6.3, codex R2-5), and the route the wake runs on (§6.8,
+codex R8-1). `doWake` (`activator.go:772`), `Bounce` (`:946-956`) and
+the `Proc`/`Rep` seams (`:194-207`) keep their contracts.
 `Exited()` stays a non-blocking read of a flag (R1-4); everything that
 talks to systemd runs in the proc's own goroutine or in the
 sidecar-start goroutine. The rest of the change is inside `ExecBackend`,
@@ -1276,7 +1277,33 @@ arrives during the start finds `sidecarStarting` and waits for the
 install step to see it. One test drives a stalled sidecar start while
 another host wakes and stops.
 
-### 6.8 What does not change
+### 6.8 The wake runs on the committed row, not on a copy (codex R8-1)
+
+The edge hands the activator the route it proxied for, and the
+activator copies it into the entry (`activator.go:481`); `doWake` then
+restores, seeds, spawns and replicates on that copy (`:806, :870`). The
+copy can be older than the registry: for the interval between a layout
+pass's row CAS and the edge's reload, the edge still holds the flat
+paths, and a request in that interval would carry a flat route to a
+host the registry already calls `nested`. On that copy the exec backend
+would classify the host `flat`, restore a second database at the
+vacated flat path, and run `childProc`, and `RetireExcept`
+(`activator.go:1260`) would keep the entry because its host name did
+not change.
+
+**The third `activator.go` change**: at the top of `doWake`, before
+`Acquire`, the activator **re-reads the row** (`reg.Get(host)`, one
+indexed read) and uses that row for the whole wake, restore through
+replication, storing it back into the entry. If the row's `DBPath` or
+`Socket` differ from the copy the edge supplied, the wake logs
+`route refreshed: <old> → <new>` and proceeds on the fresh one; if the
+host has no row, or the row is `fenced` or `conflict`, the wake refuses
+as §8.1 says. The exec backend's classification (§8.1) therefore always
+sees the committed row. One test delivers a saved flat route for a
+migrated host and asserts no flat artifact is created and no
+`childProc` starts.
+
+### 6.9 What does not change
 
 `Acquire`, `Restore` (including the `.corrupt` quarantine and
 `PurgeLocalDBArtifacts`, all keyed off `dbPath`), `lease.Replicate` (the
@@ -1447,8 +1474,11 @@ needed) and, per host in scope, in this order:
    a new sibling of `SetDBPath` (`registry.go:1057-1075`). Then journal
    `phase: "done"`.
 9. Remove the journal; log `layout: <host>: flat → nested` (or the
-   reverse); release the host to the activator. The edge picks the new
-   `Socket` up on its next registry poll (`edge.go:449-451`, ~2s).
+   reverse); **reload routing synchronously** (the agent owns the edge
+   and calls its `Reload()`, `edge.go:449-451`, and the activator's
+   `RetireExcept`/route refresh, rather than waiting for the 2s poll);
+   only then release the host to the activator. A request that copied
+   the old route before that reload is caught by §6.8 (codex R8-1).
 
 **Recovery is the journal, and it is exact, and it is checked** (R2-7,
 R3-1, R4 disposition). On agent start and at the top of every layout
@@ -2000,3 +2030,6 @@ rollback runs the old binary).
   R7-1 the startup sweep is `POST /sweep`, performed by the control service on the unit names systemd reports, so a hashed identifier without a row is still stopped (§5.3, §6.7);
   R5-2 the downgrade guard checks every row's path shape regardless of flags; unflagging a nested row is refused (§8.2);
   §10 aligned with the `conflict` rule.
+- **Round 8** (codex, `CODEX-FINDINGS-ISOLATED-EXEC-R8.md`, 1 new
+  finding, every prior item resolved, verdict request changes). Accepted:
+  R8-1 the wake re-reads the row before `Acquire` and runs on it; the layout pass reloads routing before releasing the fence (§6.8, §8.2).
