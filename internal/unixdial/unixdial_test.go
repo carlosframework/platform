@@ -128,6 +128,23 @@ func TestVerifyPeerRefusesAnEmptyNamePeer(t *testing.T) {
 	}
 }
 
+// TestVerifyPeerRequiresByteEqualBoundPath pins the review fix: the peer
+// name the kernel reports must equal the cleaned dialled path byte for
+// byte, not merely after being cleaned itself, and a peer name with a ".."
+// component is refused outright even when a naive clean-and-compare would
+// have accepted it.
+func TestVerifyPeerRequiresByteEqualBoundPath(t *testing.T) {
+	conn := nameOnlyConn{remote: &net.UnixAddr{Net: "unix", Name: "/x/../app.sock"}}
+	if err := verifyPeer(conn, "/app.sock"); !errors.Is(err, ErrPeerMismatch) {
+		t.Fatalf("verifyPeer(%q) = %v, want ErrPeerMismatch: a peer name with a .. component must never be accepted", "/x/../app.sock", err)
+	}
+
+	conn = nameOnlyConn{remote: &net.UnixAddr{Net: "unix", Name: "/app.sock"}}
+	if err := verifyPeer(conn, "/app.sock"); err != nil {
+		t.Fatalf("verifyPeer(%q) = %v, want nil: an exact byte-for-byte match must be accepted", "/app.sock", err)
+	}
+}
+
 func TestCheckedPassesConnectErrorsThrough(t *testing.T) {
 	path := short(t, "absent.sock")
 	_, err := Checked(context.Background(), &net.Dialer{}, path)

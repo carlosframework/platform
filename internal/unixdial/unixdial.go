@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"strings"
 
 	"github.com/carlosframework/platform/internal/controlsock"
 )
@@ -70,6 +71,17 @@ func Checked(ctx context.Context, d *net.Dialer, path string) (net.Conn, error) 
 // verifyPeer compares the peer address of a connected unix socket with the
 // dialled path. net's UnixConn fills RemoteAddr from getpeername(2) at
 // connect time, which is the listener's bound address.
+//
+// Only the DIALLED side is cleaned (want, below); the peer name the kernel
+// reports must equal want BYTE FOR BYTE. Cleaning got as well would let a
+// listener whose bound path merely normalizes to the same string (a
+// different-but-equivalent spelling of it) pass as a match, which is more
+// than getpeername() actually promised: the kernel reports the bind string
+// verbatim, not a normalized one, so an exact match is the only comparison
+// that means what this check claims to mean. A peer name containing a ".."
+// path component is refused outright for the same reason a relative bind
+// path already is: it is never a path this package's callers bind by, so
+// its presence means the socket was reached some other way than intended.
 func verifyPeer(conn net.Conn, dialled string) error {
 	ra := conn.RemoteAddr()
 	ua, ok := ra.(*net.UnixAddr)
@@ -78,8 +90,20 @@ func verifyPeer(conn net.Conn, dialled string) error {
 	}
 	want := filepath.Clean(dialled)
 	got := ua.Name
-	if got == "" || got[0] == '@' || filepath.Clean(got) != want {
+	if got == "" || got[0] == '@' || hasDotDotComponent(got) || got != want {
 		return fmt.Errorf("%w: dialled %s, listener is bound to %q", ErrPeerMismatch, want, got)
 	}
 	return nil
+}
+
+// hasDotDotComponent reports whether name has a ".." path component,
+// checked without cleaning it first: cleaning would resolve the very
+// traversal this exists to catch before it could ever be seen.
+func hasDotDotComponent(name string) bool {
+	for _, part := range strings.Split(name, string(filepath.Separator)) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
 }
