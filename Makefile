@@ -12,6 +12,7 @@ GOARCH ?=
 # The 30m timeout is above Go's 10m default because the root package's e2e
 # tests compile the carlos binary many times over.
 test:
+	cd launchctx && go vet ./... && go test ./... -count=1
 	go vet ./...
 	@fmt_out=$$(gofmt -l .); if [ -n "$$fmt_out" ]; then echo "gofmt needed:"; echo "$$fmt_out"; exit 1; fi; echo "gofmt -l .: clean"
 	go test ./... -count=1 -timeout 30m

@@ -3,8 +3,8 @@
 package maintenanceguard
 
 import (
+	"amadan.net/carlos/platform.git/launchctx/wireid"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -29,20 +29,8 @@ var (
 	contractRE     = regexp.MustCompile(`^[a-z][a-z0-9]*([.-][a-z0-9]+)*$`)
 )
 
-func ValidID(s string) bool {
-	if len(s) != 43 {
-		return false
-	}
-	b, e := base64.RawURLEncoding.Strict().DecodeString(s)
-	return e == nil && len(b) == 32 && base64.RawURLEncoding.EncodeToString(b) == s
-}
-func ValidDigest(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	b, e := hex.DecodeString(s)
-	return e == nil && len(b) == 32 && hex.EncodeToString(b) == s
-}
+func ValidID(s string) bool       { return wireid.ValidID(s) }
+func ValidDigest(s string) bool   { return wireid.ValidDigest(s) }
 func ValidContract(s string) bool { return len(s) > 0 && len(s) <= 64 && contractRE.MatchString(s) }
 func ValidContracts(set []string) bool {
 	if len(set) > MaxContracts {
