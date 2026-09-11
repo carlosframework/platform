@@ -11,6 +11,16 @@
 //     or at the control socket therefore yields a mismatch, and the
 //     connection is closed unused.
 //
+// The first check is purely lexical: it filepath.Cleans the dialled
+// string and compares it to the control directory, before any connect.
+// A relative path, or a symlinked parent directory that only resolves to
+// the control directory at connect time, is not caught here — it is
+// still caught by the second check, once getpeername() names the
+// control listener's real bound path after connect. A listener bound by
+// a relative path is refused by the second check for the same reason:
+// the kernel reports the bind string verbatim, and a relative name can
+// never filepath.Clean-equal the absolute path Checked was dialled with.
+//
 // Credentials are deliberately not consulted: a listener systemd created
 // and passed to a DynamicUser service reports root in SO_PEERCRED, and
 // that shape (carlos-app@.socket) must keep working (codex R4-1).
