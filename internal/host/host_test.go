@@ -1216,7 +1216,8 @@ func TestProbedUnitsAreTheOnesBootstrapArms(t *testing.T) {
 func TestBootstrapPlanJSONNamesWhatALiveRunArms(t *testing.T) {
 	p := currentBootstrapPlan()
 	want := map[string]bool{"carlos-edge.service": true, "carlos-adopt.timer": true, "carlos-adopt.path": true,
-		"carlos-stage.path": true, "carlos-restart.path": true, "carlos-system-update.path": true, "carlos-system-recover.service": true}
+		"carlos-stage.path": true, "carlos-restart.path": true, "carlos-system-update.path": true, "carlos-system-recover.service": true,
+		"data-instances.mount": true, "run-carlos-instances.mount": true, "run-carlos-logs.mount": true}
 	got := map[string]bool{}
 	for _, u := range p.Enabled {
 		got[u] = true
