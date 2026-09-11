@@ -206,7 +206,7 @@ func (m *Manager) PrepareStrict(host string, limit Limit) (out *Prepared, err er
 	if populated, e := strictPopulation(p.events); e != nil || populated {
 		return nil, ErrStrictRefused
 	}
-	high := highOf(limit.MemoryMax) / int64(os.Getpagesize()) * int64(os.Getpagesize())
+	high := HighOf(limit.MemoryMax) / int64(os.Getpagesize()) * int64(os.Getpagesize())
 	p.expected = map[string]string{"memory.max": strconv.FormatInt(limit.MemoryMax, 10), "memory.high": strconv.FormatInt(high, 10), "memory.swap.max": strconv.FormatInt(limit.MemoryMax, 10), "memory.oom.group": "1"}
 	for name := range p.expected {
 		p.limits[name], e = strictOpen(p.dir, name, unix.O_RDWR)

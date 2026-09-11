@@ -207,10 +207,7 @@ func parseRequest(r *http.Request, roles []Role, wantTier bool) (request, error)
 
 func (s *Server) setTier(ctx context.Context, host string, tier cgroup.Limit) error {
 	max := strconv.FormatInt(tier.MemoryMax, 10)
-	// Multiply before dividing: MemoryMax/10*9 truncates a step early and
-	// mis-rounds by up to a few bytes against the tier constants' expected
-	// MemoryHigh (536870912 -> 483183820, not 483183819).
-	high := strconv.FormatInt(tier.MemoryMax*9/10, 10)
+	high := strconv.FormatInt(cgroup.HighOf(tier.MemoryMax), 10)
 	_, err := s.Systemctl(ctx, "set-property", "--runtime", SliceName(host),
 		"MemoryMax="+max, "MemoryHigh="+high, "MemorySwapMax="+max)
 	return err
@@ -282,7 +279,7 @@ func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
 	m := parseShow(out)
 	wctx, cancel := context.WithTimeout(ctx, s.waitBudget())
 	defer cancel()
-	if err := WaitCgroupEmpty(wctx, s.CgroupRoot, SliceName(req.host), unit, 200*time.Millisecond); err != nil {
+	if err := WaitCgroupEmpty(wctx, s.CgroupRoot, SliceName(req.host), unit, 50*time.Millisecond); err != nil {
 		http.Error(w, "seed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -368,7 +365,7 @@ func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 		}
 		_, esc, _ := ParseUnitName(unit)
 		wctx, cancel := context.WithTimeout(ctx, s.waitBudget())
-		err := WaitCgroupEmpty(wctx, s.CgroupRoot, "carlos-instances-"+esc+".slice", unit, 200*time.Millisecond)
+		err := WaitCgroupEmpty(wctx, s.CgroupRoot, "carlos-instances-"+esc+".slice", unit, 50*time.Millisecond)
 		cancel()
 		if err != nil {
 			http.Error(w, "sweep: "+unit+": "+err.Error(), http.StatusBadGateway)
