@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,17 +18,26 @@ import (
 
 const resolveFlags = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS
 
-// openDir opens dir itself as a directory fd, also refusing symlinks in
-// dir's own components: the instance directory's parent is the agent's,
-// but the instance directory itself could have been swapped for a
-// symlink by a same-uid process before the mount option landed.
+// openDir opens dir itself as a directory fd, refusing a symlink at ANY
+// component of dir, not only its final one: the instance directory's
+// parent is the agent's, but a same-uid process could have swapped an
+// intermediate component for a symlink before the mount option landed,
+// and openat2's RESOLVE_NO_SYMLINKS catches that the way a plain
+// O_NOFOLLOW open (which only refuses a symlink at the leaf) would not.
+// RESOLVE_BENEATH is deliberately absent here: dir is an absolute path
+// handed in by the caller, not a name resolved beneath some other fd, so
+// there is no "beneath" for it to stay under.
 func openDir(dir string) (int, error) {
-	fd, err := unix.Open(dir, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	how := unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	}
+	fd, err := unix.Openat2(unix.AT_FDCWD, dir, &how)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
 			return -1, fmt.Errorf("%w: %s", ErrSymlink, dir)
 		}
-		return -1, &os.PathError{Op: "open", Path: dir, Err: err}
+		return -1, &os.PathError{Op: "openat2", Path: dir, Err: err}
 	}
 	return fd, nil
 }
@@ -124,14 +134,43 @@ func MountNoSymfollow(mountpoint string) (bool, error) {
 		return false, err
 	}
 	defer f.Close()
+	return mountNoSymfollow(f, mountpoint)
+}
+
+// mountNoSymfollow is MountNoSymfollow's body, taking its mountinfo source
+// as an io.Reader so a test can feed it a fixture with stacked mount lines
+// instead of the live /proc/self/mountinfo.
+//
+// Stacked mounts at one mountpoint (a bind mount, then a later remount)
+// list oldest first in mountinfo, and the LAST line for a mountpoint is
+// the one actually in effect. Every line is therefore scanned to the end
+// and the last matching line's verdict remembered, rather than returning
+// on the first match: an earlier stacked mount carrying nosymfollow must
+// not outvote a later one that dropped it, or vice versa.
+func mountNoSymfollow(r io.Reader, mountpoint string) (bool, error) {
 	want := filepath.Clean(mountpoint)
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
+	verdict := false
 	for sc.Scan() {
-		if mountinfoLineHas(sc.Text(), want, "nosymfollow") {
-			return true, nil
+		line := sc.Text()
+		mp, ok := mountinfoLineMountpoint(line)
+		if !ok || mp != want {
+			continue
 		}
+		verdict = mountinfoLineHas(line, want, "nosymfollow")
 	}
-	return false, sc.Err()
+	return verdict, sc.Err()
+}
+
+// mountinfoLineMountpoint returns field 5 of a mountinfo line (the
+// mountpoint, octal-escaped), unescaped, and whether the line has enough
+// fields to have one at all.
+func mountinfoLineMountpoint(line string) (string, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 6 {
+		return "", false
+	}
+	return unescapeMountinfo(fields[4]), true
 }
 
 // mountinfoLineHas parses one mountinfo line: field 5 is the mountpoint

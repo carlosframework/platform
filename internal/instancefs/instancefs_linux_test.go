@@ -54,6 +54,26 @@ func TestOpenBeneathRefusesASymlinkedDirectory(t *testing.T) {
 	}
 }
 
+// TestOpenBeneathRefusesASymlinkedDir pins the review fix: openDir must
+// refuse a symlink at dir itself, not only at an intermediate component
+// under it. A same-uid process that swaps the instance directory for a
+// symlink before the mount option lands must be caught the same way a
+// symlink deeper in the path already is.
+func TestOpenBeneathRefusesASymlinkedDir(t *testing.T) {
+	real := t.TempDir()
+	if err := os.WriteFile(filepath.Join(real, "x"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "linked-dir")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ReadBeneath(link, "x")
+	if !errors.Is(err, ErrSymlink) {
+		t.Fatalf("ReadBeneath(%q, \"x\"): err = %v, want ErrSymlink", link, err)
+	}
+}
+
 func TestOpenBeneathRefusesDotDotAndAbsolute(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"../x", "a/../../x", "/etc/passwd"} {
@@ -133,5 +153,22 @@ func TestMountNoSymfollowReadsMountinfo(t *testing.T) {
 	}
 	if mountinfoLineHas(line, "/data", "nosymfollow") {
 		t.Error("parser matched the wrong mountpoint")
+	}
+
+	// Stacked mounts at the same mountpoint list oldest first; the LAST
+	// line is the one actually in effect, so the verdict must follow it
+	// even when an earlier line at the same mountpoint disagrees.
+	first := "36 35 98:0 /.instances /data/instances rw,nosuid,nodev,noexec,relatime - ext4 /dev/root rw"
+	last := "37 35 98:0 /.instances /data/instances rw,nosuid,nodev,noexec,nosymfollow,relatime - ext4 /dev/root rw"
+	stacked := strings.NewReader(first + "\n" + last + "\n")
+	got, err = mountNoSymfollow(stacked, "/data/instances")
+	if err != nil || !got {
+		t.Errorf("stacked mounts, last with nosymfollow: got %v, %v, want true, nil", got, err)
+	}
+
+	stackedReversed := strings.NewReader(last + "\n" + first + "\n")
+	got, err = mountNoSymfollow(stackedReversed, "/data/instances")
+	if err != nil || got {
+		t.Errorf("stacked mounts, last WITHOUT nosymfollow: got %v, %v, want false, nil (the earlier nosymfollow line must not outvote the effective one)", got, err)
 	}
 }
