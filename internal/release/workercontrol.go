@@ -85,6 +85,9 @@ func (s WorkerAssignmentState) Valid() bool {
 	if s.Schema != 1 || s.Kind != "maintenance-assignment" || !s.Identity.Valid() || s.Revision <= 0 || s.Expires <= 0 {
 		return false
 	}
+	if (s.Compatibility != nil || s.Execution != nil) && s.Preflight == nil || s.Resume != nil && s.Execution == nil {
+		return false
+	}
 	for _, r := range []*maintenanceguard.Reference{s.Preflight, s.Compatibility, s.Execution, s.Resume} {
 		if r != nil && !workerRef(*r) {
 			return false
