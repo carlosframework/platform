@@ -1,7 +1,9 @@
 # Isolated exec — every exec-backed instance in its own namespace
 
-**Date:** 2026-09-11 · **Status:** revision 11, after codex rounds 1 to 10
-(19 + 14 + 7 + 4 + 3 + 1 + 1 + 1 + 2 + 1 findings, all accepted; §13) · **Requested by:** discussion
+**Date:** 2026-09-11 · **Status:** revision 12; codex verdict after
+round 11 is **accept with corrections**, and the one correction is
+applied here (54 findings over 11 rounds, all accepted; §13); awaiting
+Paul's review · **Requested by:** discussion
 #126 (Tito, with box evidence), approved in direction by Paul on
 2026-09-11
 
@@ -437,6 +439,7 @@ d /data/instances        0755 carlos carlos         -
 d /data/layout           0700 carlos carlos         -
 d /run/carlos/.instances 2750 carlos carlos-sockets -
 d /run/carlos/.logs      0700 carlos carlos         -
+f /etc/carlos/probe-secret 0640 root carlos       - probe
 d /run/carlos/instances 2750 carlos carlos-sockets -
 d /run/carlos/logs      0700 carlos carlos         -
 d /run/carlos-control   0750 root   carlos         -
@@ -1662,8 +1665,16 @@ verdict line:
 - a write to `cgroup.kill` under any cgroup directory it can name
   (its own included) fails with `EROFS`;
 - `/etc/carlos` cannot be opened (`EACCES` or `ENOENT`, never a
-  listing), and a fixture file the control service stages beforehand
-  as `root:carlos 0640` at `/etc/carlos/probe-secret` cannot be read;
+  listing), and the fixture `/etc/carlos/probe-secret` cannot be read.
+  The fixture is **not** written by the control service, whose
+  `ProtectSystem=strict` makes `/etc` read-only to it (codex R11-1); it
+  is a tmpfiles line (§3.2, `f /etc/carlos/probe-secret 0640 root
+  carlos - probe`) applied by bootstrap and by `update-platform-binary.sh`'s
+  `systemd-tmpfiles --create`, before any probe runs. The control
+  service, before it accepts a probe verdict, `stat`s the fixture and
+  requires `root:carlos 0640`; a missing or differently-owned fixture is
+  itself a `not ready` verdict line (`probe fixture absent`), never a
+  vacuous pass;
 - `/proc` lists only itself, and its own pid is 1;
 - a symlink it creates in its directory is refused with `ELOOP`, and
   `/proc/self/mountinfo` shows `nosymfollow` on both bound directories;
@@ -2091,3 +2102,7 @@ rollback runs the old binary).
 - **Round 10** (codex, `CODEX-FINDINGS-ISOLATED-EXEC-R10.md`, 1 new
   finding, every prior item resolved, verdict request changes). Accepted:
   R10-1 `InaccessiblePaths=/etc/carlos` in the templates and the probe; the audit extends to credential inputs a `carlos`-group process reads (§4.1, §8.5, §9).
+- **Round 11** (codex, `CODEX-FINDINGS-ISOLATED-EXEC-R11.md`, 1 new
+  finding, every prior item resolved, **verdict accept with
+  corrections**). The correction is applied in this revision:
+  R11-1 the probe fixture comes from tmpfiles at bootstrap, and the control service verifies its ownership and mode before accepting a verdict (§3.2, §8.5).
