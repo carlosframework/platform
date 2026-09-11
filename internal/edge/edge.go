@@ -55,6 +55,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/unixdial"
 )
 
 // Default cache sizing for EnableCache: 4096 entries is comfortably above a
@@ -2648,7 +2649,7 @@ func dialUnixWithRetry(ctx context.Context, d *net.Dialer, socketPath string) (n
 	const window = 13 * time.Second
 	deadline := time.Now().Add(window)
 	for {
-		conn, err := d.DialContext(ctx, "unix", socketPath)
+		conn, err := unixdial.Checked(ctx, d, socketPath)
 		if err == nil {
 			return conn, nil
 		}

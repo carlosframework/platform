@@ -26,6 +26,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/schedule"
+	"github.com/carlosframework/platform/internal/unixdial"
 )
 
 // spawnHealthTimeout bounds how long a spawned instance may take to bind its
@@ -918,7 +919,7 @@ func socketClient(socket string) *http.Client {
 		Timeout: 3 * time.Second,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+				return unixdial.Checked(ctx, &net.Dialer{}, socket)
 			},
 		},
 	}

@@ -26,6 +26,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -1027,9 +1028,15 @@ const MaxUnixPath = 107
 // channel (design §5). Deliberately NOT under SocketDir: an instance's
 // namespace replaces /run/carlos with an empty tmpfs, and nothing an
 // instance can reach must resolve to this path.
+//
+// Defined in internal/controlsock (a leaf package with no imports) and
+// re-exported here unchanged: provision already imports internal/release
+// (for the store), and internal/unixdial — imported by internal/release's
+// unix dial sites — needs this path without pulling provision (and so
+// release) back in.
 const (
-	ControlSocketDir  = "/run/carlos-control"
-	ControlSocketPath = ControlSocketDir + "/control.sock"
+	ControlSocketDir  = controlsock.Dir
+	ControlSocketPath = controlsock.Path
 )
 
 // InstanceID is the bounded per-host identifier every isolated-exec
@@ -1087,10 +1094,10 @@ func LogSocket(host, role string) string {
 // IsControlEndpoint reports whether path is the control channel or
 // anything else under its directory. The edge and the agent refuse to
 // dial such a path as an upstream (design §5.4): a registry row pointing
-// at it is refused before connect().
+// at it is refused before connect(). Delegates to internal/controlsock;
+// see the ControlSocketDir/ControlSocketPath comment above for why.
 func IsControlEndpoint(path string) bool {
-	clean := filepath.Clean(path)
-	return clean == ControlSocketDir || strings.HasPrefix(clean, ControlSocketDir+"/")
+	return controlsock.IsEndpoint(path)
 }
 
 // LongestSocketAddress is the longest unix socket path any helper here

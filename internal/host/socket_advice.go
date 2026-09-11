@@ -7,6 +7,7 @@
 package host
 
 import (
+	"context"
 	"log"
 	"math/rand/v2"
 	"net"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/unixdial"
 )
 
 // warnExternalSockets returns the in-scope routes whose socket is being
@@ -47,7 +49,9 @@ func warnExternalSockets(routes []registry.Route, serving func(socket string) bo
 // stale socket file nobody listens on refuses it — only the former is
 // "served". Same-box unix accept, so the timeout is generous.
 func socketServing(socket string) bool {
-	c, err := net.DialTimeout("unix", socket, 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	c, err := unixdial.Checked(ctx, &net.Dialer{}, socket)
 	if err != nil {
 		return false
 	}
