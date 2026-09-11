@@ -46,7 +46,11 @@ func (f *fakeCtl) joined() string {
 	return strings.Join(f.calls, "\n")
 }
 
-func newServer(t *testing.T, ctl *fakeCtl) (*Server, *http.Client) {
+// newServer starts a Server behind a real unix socket. Any configure hooks
+// run before the accept loop starts, so a test that wants a non-default
+// PeerOK (or anything else) sets it up front rather than racing Serve's
+// first Accept (codex review fix round 2 item 1).
+func newServer(t *testing.T, ctl *fakeCtl, configure ...func(*Server)) (*Server, *http.Client) {
 	t.Helper()
 	root := t.TempDir()
 	s := &Server{
@@ -57,6 +61,9 @@ func newServer(t *testing.T, ctl *fakeCtl) (*Server, *http.Client) {
 		FixtureOK:  func() error { return nil },
 		ProbeEvery: time.Hour,
 		Logf:       t.Logf,
+	}
+	for _, configure := range configure {
+		configure(s)
 	}
 	dir, err := os.MkdirTemp("", "ic")
 	if err != nil {
@@ -231,9 +238,56 @@ func TestSweepStopsEveryInstanceUnitAndJob(t *testing.T) {
 	if strings.Contains(got, "sidecar@a") {
 		t.Errorf("sweep stopped an inactive unit with no job: %v", out.Units)
 	}
+	if len(out.Failed) != 0 {
+		t.Errorf("nothing should have failed: %v", out.Failed)
+	}
 	calls := ctl.joined()
 	if !strings.Contains(calls, "stop carlos-instance@a.example.com.service") || !strings.Contains(calls, "stop carlos-instance@b.example.com.service") {
 		t.Errorf("stops not issued:\n%s", calls)
+	}
+}
+
+// TestSweepStopsOthersAndReportsAStuckUnitAsFailed proves a sweep never
+// aborts on the first unit whose cgroup won't empty: the other targets are
+// still stopped and reported swept, and the stuck one is reported failed
+// rather than losing the whole response (codex review fix round 2 item 3).
+func TestSweepStopsOthersAndReportsAStuckUnitAsFailed(t *testing.T) {
+	ctl := &fakeCtl{answers: map[string]string{
+		"list-units": "carlos-instance@a.example.com.service loaded active running carlos exec-backed instance a.example.com\n" +
+			"carlos-instance@stuck.example.com.service loaded active running carlos exec-backed instance stuck.example.com\n",
+		"list-jobs":                   "",
+		"show -p ActiveState --value": "inactive\n",
+	}}
+	s, c := newServer(t, ctl)
+	s.cgroupWaitBudget = 200 * time.Millisecond
+	ev := filepath.Join(s.CgroupRoot, "carlos.slice", "carlos-instances.slice", "carlos-instances-stuck.example.com.slice", "carlos-instance@stuck.example.com.service", "cgroup.events")
+	if err := os.MkdirAll(filepath.Dir(ev), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ev, []byte("populated 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resp := post(t, c, "/sweep")
+	if resp.StatusCode != 502 {
+		t.Fatalf("status %d, want 502 while a unit is stuck", resp.StatusCode)
+	}
+	var out SweepResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(out.Units, " ")
+	if !strings.Contains(got, "carlos-instance@a.example.com.service") {
+		t.Errorf("the other unit was not stopped and reported: %v", out.Units)
+	}
+	if strings.Contains(got, "stuck") {
+		t.Errorf("the stuck unit must not be reported as swept: %v", out.Units)
+	}
+	if _, ok := out.Failed["carlos-instance@stuck.example.com.service"]; !ok {
+		t.Errorf("the stuck unit is missing from failed: %v", out.Failed)
+	}
+	calls := ctl.joined()
+	if !strings.Contains(calls, "stop carlos-instance@a.example.com.service") || !strings.Contains(calls, "stop carlos-instance@stuck.example.com.service") {
+		t.Errorf("both units were not stopped:\n%s", calls)
 	}
 }
 
@@ -279,8 +333,9 @@ func TestReadyReflectsTheProbeVerdict(t *testing.T) {
 
 func TestPeerCheckClosesTheConnectionWithoutAResponse(t *testing.T) {
 	ctl := &fakeCtl{}
-	s, c := newServer(t, ctl)
-	s.PeerOK = func(net.Conn) error { return errors.New("not the agent") }
+	_, c := newServer(t, ctl, func(s *Server) {
+		s.PeerOK = func(net.Conn) error { return errors.New("not the agent") }
+	})
 	_, err := c.Get("http://unix/ready")
 	if err == nil {
 		t.Fatal("a refused peer got an HTTP response")

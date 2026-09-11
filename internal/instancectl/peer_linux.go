@@ -52,24 +52,38 @@ func productionPeerOK() func(net.Conn) error {
 	carlosUID, _ := strconv.Atoi(u.Uid)
 	var mu sync.Mutex
 	var mainPID int
+	var lastErr error
 	var at time.Time
 	edgePID := func() (int, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		if time.Since(at) < time.Second && mainPID > 0 {
-			return mainPID, nil
+		// Cache both a success and a failure for one second: while the
+		// edge has no MainPID yet (a restart window), every refused
+		// connect would otherwise re-exec systemctl under this mutex —
+		// the negative case needs the same cache the positive one always
+		// had (codex review fix round 2 item 5).
+		if time.Since(at) < time.Second {
+			if mainPID > 0 {
+				return mainPID, nil
+			}
+			if lastErr != nil {
+				return 0, lastErr
+			}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		out, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "MainPID", "--value", edgeUnit).Output()
 		if err != nil {
+			mainPID, lastErr, at = 0, err, time.Now()
 			return 0, err
 		}
 		pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
 		if err != nil || pid <= 0 {
-			return 0, fmt.Errorf("carlos-edge.service has no MainPID")
+			err = fmt.Errorf("carlos-edge.service has no MainPID")
+			mainPID, lastErr, at = 0, err, time.Now()
+			return 0, err
 		}
-		mainPID, at = pid, time.Now()
+		mainPID, lastErr, at = pid, nil, time.Now()
 		return pid, nil
 	}
 	return func(conn net.Conn) error {

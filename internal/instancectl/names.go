@@ -181,5 +181,6 @@ type SeedResponse struct {
 }
 
 type SweepResponse struct {
-	Units []string `json:"units"`
+	Units  []string          `json:"units"`
+	Failed map[string]string `json:"failed,omitempty"`
 }

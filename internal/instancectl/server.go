@@ -108,7 +108,7 @@ func Run(args []string) {
 // ones to the HTTP server one at a time through a listener that only ever
 // yields vetted connections.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
-	vetted := &vettedListener{Listener: ln, ok: s.PeerOK, logf: s.logf}
+	vetted := &vettedListener{Listener: ln, ok: s.peerOK, logf: s.logf}
 	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
@@ -127,6 +127,15 @@ type vettedListener struct {
 	net.Listener
 	ok   func(net.Conn) error
 	logf func(string, ...any)
+
+	// lastLog and suppressed rate-limit the refusal log to at most one
+	// line per second: a refusing peer that reconnects in a tight loop
+	// (the common shape while carlos-edge.service has no MainPID yet)
+	// would otherwise flood the log at the same rate. Accept is only ever
+	// called from the one goroutine net/http.Server.Serve runs its accept
+	// loop on, so these need no lock of their own.
+	lastLog    time.Time
+	suppressed int
 }
 
 func (v *vettedListener) Accept() (net.Conn, error) {
@@ -136,7 +145,7 @@ func (v *vettedListener) Accept() (net.Conn, error) {
 			return nil, err
 		}
 		if err := v.ok(c); err != nil {
-			v.logf("instance-control: refused connection: %v", err)
+			v.logRefusal(err)
 			c.Close()
 			continue
 		}
@@ -144,11 +153,33 @@ func (v *vettedListener) Accept() (net.Conn, error) {
 	}
 }
 
+func (v *vettedListener) logRefusal(err error) {
+	now := time.Now()
+	if !v.lastLog.IsZero() && now.Sub(v.lastLog) < time.Second {
+		v.suppressed++
+		return
+	}
+	if v.suppressed > 0 {
+		v.logf("instance-control: refused connection: %v (%d more refusals suppressed)", err, v.suppressed)
+	} else {
+		v.logf("instance-control: refused connection: %v", err)
+	}
+	v.lastLog = now
+	v.suppressed = 0
+}
+
 func (s *Server) logf(format string, args ...any) {
 	if s.Logf != nil {
 		s.Logf(format, args...)
 	}
 }
+
+// peerOK calls through s.PeerOK per connection (never captured into a
+// closure at Serve start) so a caller that sets PeerOK after Serve has
+// begun — a test, or a production reconfiguration — takes effect on the
+// very next Accept instead of being silently ignored (codex review,
+// fix round 2 item 1).
+func (s *Server) peerOK(c net.Conn) error { return s.PeerOK(c) }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -280,6 +311,12 @@ func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
 	wctx, cancel := context.WithTimeout(ctx, s.waitBudget())
 	defer cancel()
 	if err := WaitCgroupEmpty(wctx, s.CgroupRoot, SliceName(req.host), unit, 50*time.Millisecond); err != nil {
+		// The cgroup never emptied: stop is the action that actually kills
+		// the survivors, so issue it before reporting the failure rather
+		// than leaving them running behind a 502.
+		if _, stopErr := s.Systemctl(ctx, "stop", unit); stopErr != nil {
+			s.logf("instance-control: %s: stop after seed timeout: %v", req.host, stopErr)
+		}
 		http.Error(w, "seed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -358,22 +395,62 @@ func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 			targets[f[1]] = true
 		}
 	}
+	// Every target gets stopped and waited on; a stuck unit is recorded and
+	// the sweep continues to the rest rather than aborting on the first one
+	// (design §6.7, codex review fix round 2 item 3): a sweep exists to
+	// clear the box for the next thing, and giving up after unit one would
+	// leave every unit after it running.
 	var stopped []string
+	failed := map[string]string{}
 	for unit := range targets {
+		wctx, cancel := context.WithTimeout(ctx, s.waitBudget())
 		if _, err := s.Systemctl(ctx, "stop", unit); err != nil {
-			s.logf("instance-control: sweep: stop %s: %v", unit, err)
+			failed[unit] = "stop: " + err.Error()
+			cancel()
+			continue
+		}
+		// A unit that is still activating has no cgroup yet; wait for
+		// systemd to settle it to inactive or failed before trusting an
+		// absent cgroup as "swept" (codex review fix round 2 item 4).
+		if err := s.waitInactiveOrFailed(wctx, unit, 50*time.Millisecond); err != nil {
+			failed[unit] = err.Error()
+			cancel()
+			continue
 		}
 		_, esc, _ := ParseUnitName(unit)
-		wctx, cancel := context.WithTimeout(ctx, s.waitBudget())
 		err := WaitCgroupEmpty(wctx, s.CgroupRoot, "carlos-instances-"+esc+".slice", unit, 50*time.Millisecond)
 		cancel()
 		if err != nil {
-			http.Error(w, "sweep: "+unit+": "+err.Error(), http.StatusBadGateway)
-			return
+			failed[unit] = err.Error()
+			continue
 		}
 		stopped = append(stopped, unit)
 	}
+	if len(failed) > 0 {
+		writeJSON(w, http.StatusBadGateway, SweepResponse{Units: stopped, Failed: failed})
+		return
+	}
 	writeJSON(w, http.StatusOK, SweepResponse{Units: stopped})
+}
+
+// waitInactiveOrFailed polls a unit's ActiveState until systemd reports it
+// settled (inactive after a clean stop, failed after one that wasn't),
+// bounded by ctx.
+func (s *Server) waitInactiveOrFailed(ctx context.Context, unit string, every time.Duration) error {
+	var last string
+	for {
+		if out, err := s.Systemctl(ctx, "show", "-p", "ActiveState", "--value", unit); err == nil {
+			last = strings.TrimSpace(out)
+			if last == "inactive" || last == "failed" {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%s: ActiveState still %q", unit, last)
+		case <-time.After(every):
+		}
+	}
 }
 
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
@@ -407,10 +484,12 @@ func WaitCgroupEmpty(ctx context.Context, root, slice, unit string, every time.D
 	events := filepath.Join(root, parentSlices, slice, unit, "cgroup.events")
 	for {
 		b, err := os.ReadFile(events)
-		if errors.Is(err, os.ErrNotExist) {
+		switch {
+		case errors.Is(err, os.ErrNotExist):
 			return nil
-		}
-		if err == nil && strings.Contains(string(b), "populated 0") {
+		case err != nil:
+			return fmt.Errorf("%s: %w", unit, err)
+		case strings.Contains(string(b), "populated 0"):
 			return nil
 		}
 		select {
