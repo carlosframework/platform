@@ -266,6 +266,19 @@ func (p *Prepared) Start(cmd *exec.Cmd) error {
 	return nil
 }
 
+// Populated checks the retained group after the direct child has been reaped.
+func (p *Prepared) Populated() (bool, error) {
+	if p == nil || p.strictPreparedState == nil {
+		return false, ErrStrictState
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.identityOK(); e != nil {
+		return false, e
+	}
+	return strictPopulation(p.events)
+}
+
 // KillAndEmpty proves kernel population is zero before the caller's deadline.
 // Failure retains the pinned cleanup handle and permits another bounded attempt.
 func (p *Prepared) KillAndEmpty(ctx context.Context) error {
