@@ -30,7 +30,7 @@ import (
 // no separate files to copy. Ported from Eleven's deploy/systemd (renamed,
 // same hardening) and titogo's deploy/systemd (litestream + restore-verify).
 //
-//go:embed units/*.service units/*.timer units/*.socket units/*.path
+//go:embed units/*.service units/*.timer units/*.socket units/*.path units/*.slice units/*.mount
 var unitsFS embed.FS
 
 // serviceUser is the unprivileged account the edge unit runs as; bootstrap

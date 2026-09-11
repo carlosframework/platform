@@ -5,7 +5,11 @@
 # managed instances get their own units.
 [Unit]
 Description=carlos edge (TLS terminator, host router, activator, release adoption)
-After=network-online.target
+# The three nosymfollow mounts of the isolated-exec design (§3.2) are hard
+# requirements: an edge that starts without them would start unprotected,
+# so it does not start at all.
+Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
+After=network-online.target data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
 Wants=network-online.target
 
 [Service]
@@ -54,22 +58,13 @@ MemoryDenyWriteExecute=yes
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 SystemCallArchitectures=native
-# The outer wall (memory-pressure spec 2026-08-28 §2.2). Exec-backed
-# instances are this unit's children, so these DO cap the whole set of
-# awake instances at once — that is now the point: on 2026-08-28 the
-# flagship thrashed for 15 minutes with no swap, no ceiling and an OOM
-# killer that never fired, because nothing bounded the tree. Percentages
-# so one file fits a t4g.micro and a t4g.medium; 80% leaves what the
-# box's other units (keymail, console, ssm, litestream, journald) use.
-# Past High the kernel reclaims the tree (page cache first, then zram);
-# at Max the memcg OOM killer picks the highest-scoring PROCESS in the
-# tree. By RSS alone that would be the agent itself (~110 MB against
-# 20-60 MB tenant processes), so the agent writes oom_score_adj=+500 on
-# every exec child it starts (internal/cgroup ExecOOMScoreAdj) — a tenant
-# process is always the first pick. Per-instance caps below this
-# (carlos-exec@<host> memory.max, internal/cgroup) are the inner walls.
-MemoryHigh=70%
-MemoryMax=80%
+# The outer wall (memory-pressure spec 2026-08-28 §2.2) used to be two
+# MemoryHigh/MemoryMax lines here, bounding the agent plus its exec
+# children. Instances are sibling units now (isolated-exec design §4.3), so
+# the wall is carlos.slice's, which holds this unit and every instance and
+# bounds exactly what it bounded before. The oom_score_adj story is
+# unchanged: tenants carry OOMScoreAdjust=500 in their template.
+Slice=carlos.slice
 # systemd's default OOMPolicy=stop STOPS the whole service when the kernel
 # OOM-kills ANY process in the unit's cgroup tree (memory.events is
 # hierarchical, delegation or not). Restart=always would bring the edge

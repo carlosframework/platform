@@ -36,6 +36,7 @@ var expectedUnits = []string{
 	"carlos-edge.service",
 	"carlos-hibernate-verify.service",
 	"carlos-hibernate-verify.timer",
+	"carlos-instances.slice",
 	"carlos-litestream.service",
 	"carlos-relay.service",
 	"carlos-restart.path",
@@ -47,6 +48,10 @@ var expectedUnits = []string{
 	"carlos-system-recover.service",
 	"carlos-system-update.path",
 	"carlos-system-update.service",
+	"carlos.slice",
+	"data-instances.mount",
+	"run-carlos-instances.mount",
+	"run-carlos-logs.mount",
 }
 
 // requireUnixSockets skips a test when the sandbox forbids unix-socket
@@ -178,17 +183,32 @@ func TestBootstrapWritesUnitsToStagingDir(t *testing.T) {
 		// cgroup manager degrades to nil and every exec-backed tenant goes
 		// blind on the Instances page.
 		"Delegate=cpu memory io pids",
-		// The outer wall (memory-pressure spec §2.2): the edge tree is
-		// where every exec-backed tenant lives, so this is the one place a
-		// runaway tenant meets a ceiling before the kernel starts thrashing.
-		// OOMPolicy=continue is the line that keeps one tenant's OOM kill
-		// from becoming a whole-edge restart (systemd's default is stop).
-		"MemoryHigh=70%",
-		"MemoryMax=80%",
+		// The outer wall (memory-pressure spec §2.2) is now on carlos.slice
+		// (isolated-exec design §4.3). The edge is in the slice, so it still
+		// participates in the ceiling. OOMPolicy=continue is the line that
+		// keeps one tenant's OOM kill from becoming a whole-edge restart
+		// (systemd's default is stop).
+		"Slice=carlos.slice",
 		"OOMPolicy=continue",
 	} {
 		if !strings.Contains(string(edge), want) {
 			t.Errorf("carlos-edge.service: missing %q", want)
+		}
+	}
+
+	// The outer wall moved from the edge to carlos.slice (isolated-exec
+	// design §4.3): the slice bounds the edge and every awake instance
+	// as before, but instances are now sibling units instead of children.
+	slice, err := os.ReadFile(filepath.Join(unitDir, "carlos.slice"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"MemoryHigh=70%",
+		"MemoryMax=80%",
+	} {
+		if !strings.Contains(string(slice), want) {
+			t.Errorf("carlos.slice: missing %q", want)
 		}
 	}
 	// The counterpart of Delegate=: ProtectControlGroups would mount the

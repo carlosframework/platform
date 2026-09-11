@@ -9,7 +9,7 @@
 [Unit]
 Description=carlos litestream (replicate /data SQLite files to S3)
 Documentation=https://litestream.io
-After=network-online.target
+After=network-online.target data-instances.mount
 Wants=network-online.target
 
 [Service]
