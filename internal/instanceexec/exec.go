@@ -1,0 +1,105 @@
+// Package instanceexec holds the three programs that run INSIDE an isolated
+// instance's namespace, as carlos, launched by the template units of the
+// isolated-exec design: the trampoline (instance-exec, §6.2), the advisory
+// exit-record writer (instance-exit, §6.5) and the readiness probe
+// (instance-probe, §8.5). None of them is for operators; each is an
+// ExecStart= or ExecStopPost= of a unit.
+package instanceexec
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"github.com/carlosframework/platform/internal/cliflag"
+	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/instancefs"
+	"github.com/carlosframework/platform/internal/provision"
+)
+
+// LiveDir is where the adoption pass keeps each host's live symlink; the
+// trampoline execs nothing that is not directly under it.
+const LiveDir = "/opt/carlos/live"
+
+var errSymlinkOrEscape = errors.New("instance-exec: launch file refused")
+
+// dataDir is the agent's own resolver (host/agent.go), repeated here because
+// this program runs in a namespace where only the instance's directory is
+// bound, and it must agree with the agent on where that directory is.
+func dataDir() string {
+	if d := os.Getenv("CARLOS_DATA_DIR"); d != "" {
+		return d
+	}
+	return "/data"
+}
+
+// RunExec is `carlos instance-exec <role> <iid>`.
+func RunExec(args []string) {
+	fs := flag.NewFlagSet("instance-exec", flag.ExitOnError)
+	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exec <run|seed|sidecar> <instance-id>")
+	_ = fs.Parse(args)
+	if fs.NArg() != 2 {
+		fs.Usage()
+		os.Exit(2)
+	}
+	role, ok := instancectl.ParseRole(fs.Arg(0))
+	if !ok {
+		log.Fatalf("instance-exec: role %q is not run, seed or sidecar", fs.Arg(0))
+	}
+	if err := execLaunch(dataDir(), role, fs.Arg(1), syscall.Exec); err != nil {
+		log.Fatalf("instance-exec: %v", err)
+	}
+}
+
+// execLaunch reads launch.<role>.json from the instance directory through
+// instancefs (never through a symlink), validates it, and execs. It returns
+// only on refusal; a successful exec never returns.
+//
+// The validation is defence in depth: the agent wrote the file, but the
+// directory is the instance's own, so the instance can rewrite it. What
+// the checks guarantee is that whatever is executed is directly under
+// LiveDir (the platform's live links, root-written) and named for the host
+// in the file, so a rewritten file can execute only what the tenant could
+// execute anyway: its own binary with an argv and env it chose.
+func execLaunch(dataDir string, role instancectl.Role, iid string, execFn func(argv0 string, argv, env []string) error) error {
+	dir := filepath.Join(dataDir, "instances", iid)
+	raw, err := instancefs.ReadBeneath(dir, instancectl.LaunchFileName(role))
+	if err != nil {
+		if errors.Is(err, instancefs.ErrSymlink) || errors.Is(err, instancefs.ErrEscapes) {
+			return fmt.Errorf("%w: %v", errSymlinkOrEscape, err)
+		}
+		return err
+	}
+	var l instancectl.Launch
+	if err := json.Unmarshal(raw, &l); err != nil {
+		return fmt.Errorf("launch file: %v", err)
+	}
+	if l.Schema != instancectl.LaunchSchema {
+		return fmt.Errorf("launch file schema %d is not %d", l.Schema, instancectl.LaunchSchema)
+	}
+	if !provision.ValidHostShape(l.Host) {
+		return fmt.Errorf("launch file host %q is not a host", l.Host)
+	}
+	if len(l.Argv) == 0 {
+		return errors.New("launch file has no argv")
+	}
+	argv0 := l.Argv[0]
+	if !filepath.IsAbs(argv0) || filepath.Clean(argv0) != argv0 || filepath.Dir(argv0) != LiveDir {
+		return fmt.Errorf("argv[0] %q is not directly under %s", argv0, LiveDir)
+	}
+	if filepath.Base(argv0) != l.Host {
+		return fmt.Errorf("argv[0] %q is not the live link of host %s", argv0, l.Host)
+	}
+	for _, kv := range l.Env {
+		if k, _, ok := strings.Cut(kv, "="); !ok || k == "" {
+			return fmt.Errorf("launch file env entry %q is not KEY=value", kv)
+		}
+	}
+	return execFn(argv0, l.Argv, l.Env)
+}
