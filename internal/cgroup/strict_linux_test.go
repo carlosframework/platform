@@ -65,6 +65,31 @@ func strictContext(t *testing.T, d time.Duration) context.Context {
 	t.Cleanup(cancel)
 	return ctx
 }
+
+func TestStrictPopulationUsesRetainedIdentity(t *testing.T) {
+	p := strictFixture(t)
+	for _, populated := range []bool{false, true} {
+		value := "populated 0\nfrozen 0\n"
+		if populated {
+			value = "populated 1\nfrozen 0\n"
+		}
+		if e := strictWrite(p.events, value); e != nil {
+			t.Fatal(e)
+		}
+		if got, e := p.Populated(); e != nil || got != populated {
+			t.Fatal("incorrect population", got, e)
+		}
+	}
+	if e := os.Rename(p.dir.Name(), p.dir.Name()+".old"); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := p.Populated(); e == nil {
+		t.Fatal("replaced cgroup accepted")
+	}
+	if _, e := (&Prepared{}).Populated(); e == nil {
+		t.Fatal("empty handle accepted")
+	}
+}
 func TestStrictRejectsUnavailableManagerHostAndTier(t *testing.T) {
 	for _, m := range []*Manager{nil, {root: t.TempDir()}} {
 		for _, host := range []string{"ok.example", "../outside", "Upper.example", "", "a/b"} {

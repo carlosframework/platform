@@ -8,7 +8,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -20,13 +19,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var ErrRefused = errors.New("maintenance execution: refused")
-var ErrUncertain = errors.New("maintenance execution: process cleanup uncertain")
-
 const stopMargin = 2 * time.Second
 
 type containment interface {
 	Start(*exec.Cmd) error
+	Populated() (bool, error)
 	KillAndEmpty(context.Context) error
 }
 type ownership interface {
@@ -46,9 +43,12 @@ func Run(ctx context.Context, group *cgroup.Prepared, held *lease.Held, artifact
 }
 
 func run(ctx context.Context, group containment, held ownership, artifact *os.File, launch maintenance.LaunchContext, input maintenance.Input, environment []string) (result []byte, err error) {
-	if ctx == nil || ctx.Err() != nil || artifact == nil || launch.Version != 1 {
+	if ctx == nil || ctx.Err() != nil || artifact == nil || launch.Version != 1 || len(input.Arguments) > maintenance.MaxArguments || len(input.Stdin) > maintenance.MaxInputBytes {
 		return nil, ErrRefused
 	}
+	input.Arguments = append([]string(nil), input.Arguments...)
+	input.Stdin = append([]byte(nil), input.Stdin...)
+	defer clear(input.Stdin)
 	raw, e := maintenance.EncodeLaunch(launch)
 	if e != nil {
 		return nil, ErrRefused
@@ -102,9 +102,7 @@ func run(ctx context.Context, group containment, held ownership, artifact *os.Fi
 		return nil, ErrRefused
 	}
 	if e = group.Start(cmd); e != nil {
-		stopCtx, cancel := context.WithDeadline(context.Background(), until)
-		stopErr := group.KillAndEmpty(stopCtx)
-		cancel()
+		stopErr := stop(group, until)
 		if stopErr != nil {
 			return nil, ErrUncertain
 		}
@@ -119,9 +117,7 @@ func run(ctx context.Context, group containment, held ownership, artifact *os.Fi
 			return
 		}
 		pipes.close()
-		stopCtx, cancel := context.WithDeadline(context.Background(), until)
-		defer cancel()
-		if group.KillAndEmpty(stopCtx) != nil {
+		if stop(group, until) != nil {
 			err = ErrUncertain
 			result = nil
 		}
@@ -174,9 +170,13 @@ func run(ctx context.Context, group containment, held ownership, artifact *os.Fi
 			}
 		}
 		if failed || waited {
-			stopCtx, cancel := context.WithDeadline(context.Background(), until)
-			e := group.KillAndEmpty(stopCtx)
-			cancel()
+			if waited {
+				populated, e := group.Populated()
+				if e != nil || populated {
+					failed = true
+				}
+			}
+			e := stop(group, until)
 			if e != nil {
 				clear(result)
 				return nil, ErrUncertain
@@ -206,9 +206,7 @@ func run(ctx context.Context, group containment, held ownership, artifact *os.Fi
 		}
 	}
 	if !cleanupDone {
-		stopCtx, cancel := context.WithDeadline(context.Background(), until)
-		e := group.KillAndEmpty(stopCtx)
-		cancel()
+		e := stop(group, until)
 		if e != nil {
 			clear(result)
 			return nil, ErrUncertain
@@ -223,6 +221,20 @@ func run(ctx context.Context, group containment, held ownership, artifact *os.Fi
 		return nil, ErrRefused
 	}
 	return result, nil
+}
+
+func stop(group containment, until time.Time) error {
+	deadline := time.Now().Add(stopMargin)
+	if until.After(deadline) {
+		deadline = until
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	err := group.KillAndEmpty(ctx)
+	if err != nil || !time.Now().Before(until) {
+		return ErrUncertain
+	}
+	return nil
 }
 
 type pipeEvent struct {

@@ -13,6 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -44,7 +46,33 @@ func (g *fixtureGroup) Start(c *exec.Cmd) error {
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	return c.Start()
 }
-func (g *fixtureGroup) KillAndEmpty(context.Context) error {
+func (g *fixtureGroup) Populated() (bool, error) {
+	if g.cmd == nil || g.cmd.Process == nil {
+		return false, nil
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if _, err := strconv.Atoi(entry.Name()); err != nil {
+			continue
+		}
+		raw, err := os.ReadFile("/proc/" + entry.Name() + "/stat")
+		if err != nil {
+			continue
+		}
+		fields := strings.Fields(string(raw)[strings.LastIndexByte(string(raw), ')')+1:])
+		if len(fields) >= 3 && fields[2] == strconv.Itoa(g.cmd.Process.Pid) && fields[0] != "Z" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+func (g *fixtureGroup) KillAndEmpty(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	g.kills++
 	if g.cmd != nil && g.cmd.Process != nil {
 		unix.Kill(-g.cmd.Process.Pid, unix.SIGKILL)
@@ -72,6 +100,32 @@ func TestChildFixture(t *testing.T) {
 	if mode == "" {
 		return
 	}
+	if len(os.Environ()) != 2 || os.Getenv("GODEBUG") != "containermaxprocs=0,updatemaxprocs=0" {
+		os.Exit(15)
+	}
+	if cwd, err := os.Getwd(); err != nil || cwd != "/" {
+		os.Exit(16)
+	}
+	stderr, err := os.Stderr.Stat()
+	null, nullErr := os.Stat(os.DevNull)
+	if err != nil || nullErr != nil || !os.SameFile(stderr, null) {
+		os.Exit(17)
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		os.Exit(18)
+	}
+	for _, entry := range entries {
+		fd, err := strconv.Atoi(entry.Name())
+		if err != nil || fd <= 4 {
+			continue
+		}
+		target, err := os.Readlink("/proc/self/fd/" + entry.Name())
+		if errors.Is(err, os.ErrNotExist) || strings.HasPrefix(target, "anon_inode:") {
+			continue
+		}
+		os.Exit(19)
+	}
 	if mode == "blocked" {
 		time.Sleep(time.Minute)
 		return
@@ -83,6 +137,15 @@ func TestChildFixture(t *testing.T) {
 	}
 	if mode == "nonzero" {
 		os.Exit(7)
+	}
+	if mode == "descendant" {
+		child := exec.Command("/proc/self/exe", "-test.run=^TestChildFixture$")
+		child.Env = []string{"GODEBUG=containermaxprocs=0,updatemaxprocs=0", "MAINTENANCE_EXEC_FIXTURE=blocked"}
+		child.Dir = "/"
+		child.Stdout = os.Stdout
+		if child.Start() != nil {
+			os.Exit(14)
+		}
 	}
 	c, err := maintenance.ReadLaunch(os.NewFile(3, "context"))
 	if err != nil {
@@ -114,6 +177,7 @@ func TestChildFixture(t *testing.T) {
 }
 func executionFixture(t *testing.T) (*os.File, maintenance.LaunchContext, maintenance.Input, *fixtureGroup, *fixtureLease) {
 	t.Helper()
+	t.Setenv("MAINTENANCE_PARENT_ONLY", "must-not-reach-child")
 	src, err := os.Open("/proc/self/exe")
 	if err != nil {
 		t.Fatal(err)
@@ -153,9 +217,9 @@ func TestPinnedImageAndExactPrivateInput(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	out, err := run(t.Context(), g, l, pin, c, input, []string{"MAINTENANCE_EXEC_FIXTURE=success"})
+	out, err := run(t.Context(), g, l, pin, c, input, []string{"GODEBUG=containermaxprocs=0,updatemaxprocs=0", "MAINTENANCE_EXEC_FIXTURE=success"})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(err, g.cmd.ProcessState)
 	}
 	var result struct {
 		InputBytes int  `json:"input_bytes"`
@@ -180,7 +244,7 @@ func TestBlockedIOOverflowFailureAndLeaseLoss(t *testing.T) {
 				g.before = func() { go func() { time.Sleep(50 * time.Millisecond); l.lose() }() }
 			}
 			started := time.Now()
-			out, err := run(ctx, g, l, pin, c, input, []string{"MAINTENANCE_EXEC_FIXTURE=" + fixtureMode})
+			out, err := run(ctx, g, l, pin, c, input, []string{"GODEBUG=containermaxprocs=0,updatemaxprocs=0", "MAINTENANCE_EXEC_FIXTURE=" + fixtureMode})
 			if err == nil || len(out) != 0 || g.starts != 1 || g.kills == 0 {
 				t.Fatal("failure became success", err, g.starts, g.kills)
 			}
@@ -188,6 +252,77 @@ func TestBlockedIOOverflowFailureAndLeaseLoss(t *testing.T) {
 				t.Fatal("supervisor blocked")
 			}
 		})
+	}
+}
+
+func TestDescendantHoldingOutputPipe(t *testing.T) {
+	pin, c, input, g, l := executionFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	started := time.Now()
+	out, err := run(ctx, g, l, pin, c, input, []string{"GODEBUG=containermaxprocs=0,updatemaxprocs=0", "MAINTENANCE_EXEC_FIXTURE=descendant"})
+	if err != ErrRefused || len(out) != 0 || g.kills != 1 {
+		t.Fatal("surviving descendant was accepted", err, g.kills)
+	}
+	if time.Since(started) > 3*time.Second {
+		t.Fatal("waited for descendant instead of terminating it")
+	}
+}
+
+func TestExpiredLeaseStillTerminatesProcess(t *testing.T) {
+	pin, c, input, g, l := executionFixture(t)
+	l.until = time.Now().Add(2200 * time.Millisecond)
+	g.before = func() { time.Sleep(time.Until(l.until) + 10*time.Millisecond) }
+	out, err := run(t.Context(), g, l, pin, c, input, []string{"GODEBUG=containermaxprocs=0,updatemaxprocs=0", "MAINTENANCE_EXEC_FIXTURE=blocked"})
+	if err != ErrUncertain || len(out) != 0 || g.kills == 0 {
+		t.Fatal("expired lease skipped termination", err, g.kills)
+	}
+}
+
+func descriptorSnapshot(t *testing.T) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, entry := range entries {
+		target, err := os.Readlink("/proc/self/fd/" + entry.Name())
+		if errors.Is(err, os.ErrNotExist) || strings.HasPrefix(target, "anon_inode:") {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[entry.Name()] = target
+	}
+	return out
+}
+
+func TestParentDescriptorsClose(t *testing.T) {
+	for _, mode := range []string{"success", "blocked", "overflow", "nonzero", "descendant"} {
+		t.Run(mode, func(t *testing.T) {
+			pin, c, input, g, l := executionFixture(t)
+			before := descriptorSnapshot(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			_, err := run(ctx, g, l, pin, c, input, []string{"GODEBUG=containermaxprocs=0,updatemaxprocs=0", "MAINTENANCE_EXEC_FIXTURE=" + mode})
+			if (err == nil) != (mode == "success") {
+				t.Fatal("wrong result", err)
+			}
+			if !reflect.DeepEqual(before, descriptorSnapshot(t)) {
+				t.Fatal("parent descriptor set changed after execution")
+			}
+		})
+	}
+}
+
+func TestInputRemainsBoundAfterPreflight(t *testing.T) {
+	pin, c, input, g, l := executionFixture(t)
+	g.before = func() { input.Stdin[10] = 'b' }
+	out, err := run(t.Context(), g, l, pin, c, input, []string{"GODEBUG=containermaxprocs=0,updatemaxprocs=0", "MAINTENANCE_EXEC_FIXTURE=success"})
+	if err != nil || len(out) == 0 {
+		t.Fatal("child received input changed after validation", err)
 	}
 }
 func TestPreflightRefusesWithoutSpawn(t *testing.T) {
@@ -220,7 +355,7 @@ func TestFailedStartAndUncertainCleanup(t *testing.T) {
 	}
 	pin, c, input, g, l = executionFixture(t)
 	g.killErr = errors.New("synthetic private cleanup detail")
-	out, err := run(t.Context(), g, l, pin, c, input, []string{"MAINTENANCE_EXEC_FIXTURE=success"})
+	out, err := run(t.Context(), g, l, pin, c, input, []string{"GODEBUG=containermaxprocs=0,updatemaxprocs=0", "MAINTENANCE_EXEC_FIXTURE=success"})
 	if err != ErrUncertain || len(out) != 0 {
 		t.Fatal("uncertain cleanup accepted", err)
 	}
