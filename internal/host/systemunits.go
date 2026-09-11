@@ -11,7 +11,14 @@ import (
 // rather than repeated as a string literal at each call site below.
 const systemRecoverUnit = "carlos-system-recover.service"
 
-var systemUnitFiles = []string{"carlos-system-update.path", "carlos-system-update.service", systemRecoverUnit}
+// instanceControlSocket is the root instance-control channel's socket
+// (design §5.2). ensureSystemUnits arms it the same way it arms the
+// self-update units: this pass is the second belt for any unit a roll
+// script forgot, and a box with the socket unarmed has no isolated-exec
+// control channel at all.
+const instanceControlSocket = "carlos-instance-control.socket"
+
+var systemUnitFiles = []string{"carlos-system-update.path", "carlos-system-update.service", systemRecoverUnit, instanceControlSocket, "carlos-instance-control.service"}
 
 // ensureSystemUnits is the second belt of spec §7: a box the roll script
 // forgot to arm is armed within the hour by the root adopt pass. It
@@ -61,6 +68,10 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 	// with no systemctl at all, so the printed word is the answer and the
 	// exit status is ignored, exactly as probes.go has always done it.
 	active, activeErr := probe("is-active", systemUpdatePathUnit)
+	// The control socket's own is-active check, alongside the self-update
+	// path unit's: the same silent-systemctl-vs-unarmed-unit question, one
+	// more unit wide (design §5.2).
+	ctlActiveOut, ctlActiveErr := probe("is-active", instanceControlSocket)
 	// The is-enabled error is dropped on purpose: its cases are the words
 	// parseIsEnabled reads, and "no such unit file" is a perfectly good
 	// "not enabled" on the box we are here to fix.
@@ -70,8 +81,9 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 	// of, so no word at all means the question could not be asked — no
 	// binary, or an exec that failed outright.
 	isActive := parseIsActive(active)
-	if isActive == nil {
-		logf("adopt: system units: systemctl said nothing; not touching the self-update units: %v", activeErr)
+	ctlActive := parseIsActive(ctlActiveOut)
+	if isActive == nil || ctlActive == nil {
+		logf("adopt: system units: systemctl said nothing; not touching the self-update units: %v / %v", activeErr, ctlActiveErr)
 		return
 	}
 	isEnabled := parseIsEnabled(enabled)
@@ -81,7 +93,7 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 			missing = true
 		}
 	}
-	if !missing && *isActive && isEnabled != nil && *isEnabled {
+	if !missing && *isActive && isEnabled != nil && *isEnabled && *ctlActive {
 		return
 	}
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {
@@ -99,7 +111,7 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 			return
 		}
 	}
-	for _, args := range systemctlPlan([]string{systemUpdatePathUnit, systemRecoverUnit}) {
+	for _, args := range systemctlPlan([]string{systemUpdatePathUnit, systemRecoverUnit, instanceControlSocket}) {
 		if _, err := systemctl(args...); err != nil {
 			logf("adopt: system units: systemctl %s: %v", strings.Join(args, " "), err)
 			return

@@ -197,3 +197,157 @@ func TestEnabledUnitsIncludeTheMounts(t *testing.T) {
 		}
 	}
 }
+
+// The three tenant templates and the probe carry one namespace: byte-
+// identical hardening blocks, so a property proven by the probe is the
+// property a tenant gets (design §4.2, §8.5).
+func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
+	block := func(name string) string {
+		u := readUnit(t, name)
+		start := strings.Index(u, "# --- the namespace")
+		end := strings.Index(u, "# --- per-service resources")
+		if start < 0 || end < 0 || end < start {
+			t.Fatalf("%s: namespace block markers missing", name)
+		}
+		return u[start:end]
+	}
+	ref := block("carlos-instance@.service")
+	for _, name := range []string{"carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-probe.service"} {
+		if block(name) != ref {
+			t.Errorf("%s namespace block differs from carlos-instance@.service", name)
+		}
+	}
+	for _, want := range []string{
+		"ProtectSystem=strict", "TemporaryFileSystem=/data:ro", "TemporaryFileSystem=/run/carlos:ro",
+		"TemporaryFileSystem=/var/cache:ro", "TemporaryFileSystem=/var/lib:ro", "InaccessiblePaths=/etc/carlos",
+		"ProtectControlGroups=yes", "ProtectProc=invisible", "ProcSubset=pid", "PrivatePIDs=yes",
+		"RestrictNamespaces=yes", "NoNewPrivileges=yes", "CapabilityBoundingSet=",
+		"IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128", "MemoryDenyWriteExecute=yes",
+	} {
+		if !strings.Contains(ref, want) {
+			t.Errorf("namespace block lacks %q", want)
+		}
+	}
+	for name, wants := range map[string][]string{
+		"carlos-instance@.service": {"ExecStart=/opt/carlos/carlos instance-exec run %I", "ExecStopPost=/opt/carlos/carlos instance-exit run %I",
+			"BindPaths=/data/instances/%I /run/carlos/instances/%I", "StandardOutput=file:/run/carlos/logs/%I.run.sock",
+			"Slice=carlos-instances-%i.slice", "Restart=no", "KillMode=mixed", "TimeoutStopSec=20", "BindsTo=carlos-edge.service",
+			"Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount", "OOMScoreAdjust=500", "OOMPolicy=kill", "TasksMax=256", "Type=simple"},
+		"carlos-instance-seed@.service": {"Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=120", "ExecStart=/opt/carlos/carlos instance-exec seed %I",
+			"ExecStopPost=/opt/carlos/carlos instance-exit seed %I", "StandardOutput=file:/run/carlos/logs/%I.seed.sock"},
+		"carlos-instance-sidecar@.service": {"Type=simple", "ExecStart=/opt/carlos/carlos instance-exec sidecar %I",
+			"ExecStopPost=/opt/carlos/carlos instance-exit sidecar %I", "StandardOutput=file:/run/carlos/logs/%I.sidecar.sock"},
+		"carlos-instance-probe.service": {"Type=oneshot", "ExecStart=/opt/carlos/carlos instance-probe",
+			"BindPaths=/data/instances/_probe /run/carlos/instances/_probe", "StandardOutput=truncate:/run/carlos-control/probe.out"},
+	} {
+		u := readUnit(t, name)
+		for _, w := range wants {
+			if !strings.Contains(u, w) {
+				t.Errorf("%s lacks %q", name, w)
+			}
+		}
+		if strings.Contains(u, "ExecStopPost=+") {
+			t.Errorf("%s uses ExecStopPost=+: the plus prefix keeps the unit's tmpfs (codex R3-2)", name)
+		}
+		if name != "carlos-instance-probe.service" && !strings.Contains(u, "User=carlos") {
+			t.Errorf("%s does not run as carlos", name)
+		}
+	}
+}
+
+func TestControlUnitsShape(t *testing.T) {
+	s := readUnit(t, "carlos-instance-control.socket")
+	for _, want := range []string{"ListenStream=/run/carlos-control/control.sock", "SocketUser=carlos", "SocketGroup=carlos", "SocketMode=0600", "Accept=no", "WantedBy=sockets.target"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("socket unit lacks %q", want)
+		}
+	}
+	u := readUnit(t, "carlos-instance-control.service")
+	for _, want := range []string{"ExecStart=/opt/carlos/carlos instance-control", "Requires=carlos-instance-control.socket",
+		"data-instances.mount", "ProtectSystem=strict", "ReadWritePaths=/run/carlos-control", "RestrictAddressFamilies=AF_UNIX", "MemoryMax=64M"} {
+		if !strings.Contains(u, want) {
+			t.Errorf("control service lacks %q", want)
+		}
+	}
+	for _, never := range []string{"User=", "NoNewPrivileges"} {
+		if strings.Contains(u, never) {
+			t.Errorf("control service must run as root for systemctl; found %q", never)
+		}
+	}
+	have := map[string]bool{}
+	for _, e := range enabledUnits {
+		have[e] = true
+	}
+	if !have["carlos-instance-control.socket"] {
+		t.Error("enabledUnits lacks the control socket")
+	}
+	if have["carlos-instance-control.service"] || have["carlos-instance-probe.service"] || have["carlos-instance@.service"] {
+		t.Error("a template, the probe or the socket-activated service must not be enabled")
+	}
+	for _, want := range []string{"d /data/.instances/_probe 0700 carlos carlos -", "d /run/carlos/.instances/_probe 2750 carlos carlos-sockets -"} {
+		if !strings.Contains(tmpfilesConf, want+"\n") {
+			t.Errorf("tmpfilesConf lacks %q", want)
+		}
+	}
+}
+
+// The same-uid audit (design §9, codex R9-1, R9-2, R10-1): every tree a
+// carlos-uid unit writes, every carlos-owned cgroup, and every credential a
+// carlos-group process reads must be hidden from the tenant templates.
+func TestSameUIDAuditIsCoveredByTheTemplates(t *testing.T) {
+	ns := readUnit(t, "carlos-instance@.service")
+	hidden := func(path string) bool {
+		for _, line := range strings.Split(ns, "\n") {
+			for _, key := range []string{"TemporaryFileSystem=", "InaccessiblePaths="} {
+				if strings.HasPrefix(line, key) {
+					for _, p := range strings.Fields(strings.TrimPrefix(line, key)) {
+						p = strings.TrimSuffix(p, ":ro")
+						if path == p || strings.HasPrefix(path, p+"/") {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+	names, err := unitNames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		u := readUnit(t, name)
+		if !strings.Contains(u, "User=carlos") {
+			continue
+		}
+		for _, line := range strings.Split(u, "\n") {
+			for _, key := range []string{"ReadWritePaths=", "CacheDirectory=", "StateDirectory=", "RuntimeDirectory="} {
+				if !strings.HasPrefix(line, key) {
+					continue
+				}
+				for _, p := range strings.Fields(strings.TrimPrefix(line, key)) {
+					switch key {
+					case "CacheDirectory=":
+						p = "/var/cache/" + p
+					case "StateDirectory=":
+						p = "/var/lib/" + p
+					case "RuntimeDirectory=":
+						p = "/run/" + p
+					}
+					if !hidden(p) && !strings.HasPrefix(p, "/run/carlos/instances/") && !strings.HasPrefix(p, "/data/instances/") {
+						t.Errorf("%s writes %s, which the tenant template does not hide", name, p)
+					}
+				}
+			}
+		}
+		if strings.Contains(u, "Delegate=") && !strings.Contains(ns, "ProtectControlGroups=yes") {
+			t.Errorf("%s delegates a cgroup subtree and the template leaves cgroupfs writable", name)
+		}
+	}
+	// Credential inputs a carlos-group process reads (the second table).
+	for _, cred := range []string{"/etc/carlos/relay-masters"} {
+		if !hidden(cred) {
+			t.Errorf("credential input %s is not hidden from tenants", cred)
+		}
+	}
+}

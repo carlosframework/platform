@@ -1288,6 +1288,39 @@ build the process is not serving.
 root-side unit to run for it, since the agent can request a pass but cannot
 write to `/etc` or restart units itself.
 
+### carlos instance-control
+
+The root half of isolated exec. `carlos-instance-control.socket` activates
+it when the agent connects; it starts, stops and sweeps the
+`carlos-instance*@` units for the agent, sets each host's memory tier on
+its slice before a start, and runs the isolation probe at start and every
+five minutes. It accepts a connection only from the edge unit's own main
+process. Not for operators: there is nothing to type.
+
+### carlos instance-exec
+
+The first thing an isolated instance unit runs. It reads the launch file
+the agent wrote into the instance's directory and execs the host's live
+link with exactly the arguments and environment in it, refusing anything
+that is not the platform's own live link. `ExecStart=` of the three
+instance templates.
+
+### carlos instance-exit
+
+`ExecStopPost=` of the three instance templates. It leaves an advisory
+exit record in the instance's run directory from the four variables
+systemd provides; the agent proves termination from the unit's state and
+its cgroup, not from this file.
+
+### carlos instance-probe
+
+The isolation probe, run under the same namespace text as the instance
+templates. From inside it checks what a tenant would see: only its own
+directories, only its own pid, a read-only cgroupfs, no `/etc/carlos`, a
+symlink that is not followed, and a metadata service that a packet filter
+refuses. It prints a verdict; `carlos-instance-control` reads it and
+refuses to start isolated instances until every line passes.
+
 ### carlos ops
 
 Box operations, run by a timer or by an operator standing on the box.

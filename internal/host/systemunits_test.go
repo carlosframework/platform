@@ -51,7 +51,9 @@ func TestEnsureSystemUnitsInstallsAndArmsWhatIsMissing(t *testing.T) {
 	if strings.Contains(joined, "start carlos-system-recover.service") || strings.Contains(joined, "start carlos-system-update.service") {
 		t.Fatal("a service was started")
 	}
-	// All present and armed: no writes, no systemctl beyond the two checks.
+	// All present and armed: no writes, no systemctl beyond the three checks
+	// (is-active x2 — the self-update path unit and the control socket —
+	// plus is-enabled).
 	calls = nil
 	probe2 := func(args ...string) (string, error) {
 		calls = append(calls, strings.Join(args, " "))
@@ -64,7 +66,7 @@ func TestEnsureSystemUnitsInstallsAndArmsWhatIsMissing(t *testing.T) {
 		return "", nil
 	}
 	ensureSystemUnits(etc, lockPath, systemctl, probe2, t.Logf)
-	if len(calls) != 2 {
+	if len(calls) != 3 {
 		t.Fatalf("an armed box got %v", calls)
 	}
 }

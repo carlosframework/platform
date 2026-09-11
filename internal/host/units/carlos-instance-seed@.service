@@ -1,0 +1,99 @@
+# One isolated exec-backed instance (isolated-exec design §4.1). The
+# activator owns it exactly as it owned the exec child this replaces: lease,
+# restore, seed, replication, hibernation, control socket, logs. What
+# changed is that the process is a unit, still uid carlos, inside a mount
+# namespace in which nothing but the instance's own two directories exists,
+# on mounts where no symlink is ever followed. The instance name is the
+# escaped bounded identifier (%i); paths use the unescaped one (%I).
+[Unit]
+Description=carlos exec-backed instance %I (seed)
+# Stop-only coupling: when the edge stops (including the stop half of a
+# restart) this unit stops, and nothing starts it again but the agent.
+# PartOf= would propagate the RESTART and race the agent's own startup
+# (codex R1-7).
+BindsTo=carlos-edge.service
+Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
+After=carlos-edge.service data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# After ExecStart exits the unit stays active (exited) or failed, loaded,
+# with its InvocationID, Result and ExecMainStatus retained until the
+# control service stops it, so the seed's result can never be garbage-
+# collected before it is read (codex R2-4).
+TimeoutStartSec=120
+# Today's seed budget; a oneshot has no start timeout by default (codex R1-5).
+ExecStart=/opt/carlos/carlos instance-exec seed %I
+# Runs inside the same namespace, as carlos, after this invocation's
+# processes have been signalled: leaves an ADVISORY exit record in the
+# instance's own run directory (§6.5). Not "+": the "+" prefix drops User=
+# and the Private*/Protect* settings but keeps the explicit
+# TemporaryFileSystem=/BindPaths= mounts (codex R3-2), so nothing run from
+# here can see the host's /run/carlos anyway.
+ExecStopPost=/opt/carlos/carlos instance-exit seed %I
+User=carlos
+Group=carlos
+# One slice per host holds the instance, its seed and its sidecar, and
+# carries the tier (§4.3, §6.6). Slices referenced here are created on
+# demand; no per-host unit file exists.
+Slice=carlos-instances-%i.slice
+# The log stream: stdout and stderr connect to the agent's per-role
+# listener (§6.4). PID 1 opens this as root, outside the namespace, on the
+# nosymfollow logs mount, at a path no tenant mount contains.
+StandardOutput=file:/run/carlos/logs/%I.seed.sock
+StandardError=inherit
+# The instance's own two directories, the only writable data paths.
+BindPaths=/data/instances/%I /run/carlos/instances/%I
+ReadWritePaths=/data/instances/%I /run/carlos/instances/%I
+
+# --- the namespace (titogo@.service, 2026-07-31 design, on systemd 257) ---
+ProtectSystem=strict
+TemporaryFileSystem=/data:ro
+TemporaryFileSystem=/run/carlos:ro
+# Every other tree a carlos-uid unit writes on the box is hidden the same
+# way (codex R9-2): the restore drills' cache under /var/cache, and
+# /var/lib as a class. An instance needs nothing from either.
+TemporaryFileSystem=/var/cache:ro
+TemporaryFileSystem=/var/lib:ro
+# Root-written credentials a carlos-GROUP process may read live here:
+# /etc/carlos/relay-masters is root:carlos 0640 for carlos-relay.service,
+# and an instance's Group=carlos would read it too (codex R10-1). An
+# instance gets its configuration through its launch file and needs
+# nothing from /etc/carlos.
+InaccessiblePaths=/etc/carlos
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# /sys/fs/cgroup read-only: the edge's delegated subtree is carlos-owned,
+# and its cgroup.kill / cgroup.freeze would otherwise be one write away
+# for a same-uid tenant (codex R9-1).
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivatePIDs=yes
+RestrictNamespaces=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RemoveIPC=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# --- per-service resources; the tier lives on the host slice (§4.3) ---
+TasksMax=256
+# The kernel picks a tenant before it picks anything else in carlos.slice.
+OOMScoreAdjust=500
+# One OOM kill takes every process of THIS service (systemd sets
+# memory.oom.group on the service cgroup for OOMPolicy=kill). The sidecar
+# is a sibling service with its own family rule (§4.3).
+OOMPolicy=kill

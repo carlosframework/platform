@@ -76,6 +76,11 @@ const tmpfilesConf = "d /run/carlos 2750 " + serviceUser + " " + socketsGroup + 
 	"d /data/layout 0700 " + serviceUser + " " + serviceUser + " -\n" +
 	"d /run/carlos/.instances 2750 " + serviceUser + " " + socketsGroup + " -\n" +
 	"d /run/carlos/instances 2750 " + serviceUser + " " + socketsGroup + " -\n" +
+	// The readiness probe's own instance directory (design §8.5): a name
+	// no host can have, created every boot so the probe unit's bind
+	// sources exist before it starts.
+	"d /data/.instances/_probe 0700 " + serviceUser + " " + serviceUser + " -\n" +
+	"d /run/carlos/.instances/_probe 2750 " + serviceUser + " " + socketsGroup + " -\n" +
 	"d /run/carlos/.logs 0700 " + serviceUser + " " + serviceUser + " -\n" +
 	"d /run/carlos/logs 0700 " + serviceUser + " " + serviceUser + " -\n" +
 	// The root instance-control channel's directory (design §5.2): root's,
@@ -143,7 +148,10 @@ const relayUnitName = "carlos-relay.service"
 var enabledUnits = []string{"carlos-edge.service", relayUnitName, "carlos-adopt.timer", "carlos-adopt.path", "carlos-stage.path", "carlos-restart.path",
 	"carlos-system-update.path", "carlos-system-recover.service",
 	// The isolated-exec mounts (design §3.2): the edge Requires= them.
-	"data-instances.mount", "run-carlos-instances.mount", "run-carlos-logs.mount"}
+	"data-instances.mount", "run-carlos-instances.mount", "run-carlos-logs.mount",
+	// The root instance-control channel (design §5.2); socket-activated, so
+	// only the socket is enabled and started.
+	"carlos-instance-control.socket"}
 
 // inertUnits are installed everywhere and deliberately never armed by
 // bootstrap or by a self-update apply: restore-verify until an operator
@@ -353,6 +361,11 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 		{filepath.Join(dataDir, "layout"), 0o700},
 		{filepath.Join(runDir, ".instances"), 0o750 | os.ModeSetgid},
 		{filepath.Join(runDir, "instances"), 0o750 | os.ModeSetgid},
+		// The readiness probe's own instance directory (design §8.5): a
+		// name no host can have, created here so a staging root has it
+		// too (see tmpfilesConf for the modes and why both exist).
+		{filepath.Join(dataDir, ".instances", "_probe"), 0o700},
+		{filepath.Join(runDir, ".instances", "_probe"), 0o750 | os.ModeSetgid},
 		{filepath.Join(runDir, ".logs"), 0o700},
 		{filepath.Join(runDir, "logs"), 0o700},
 		// Root-owned on a live box (privilegedPlan chowns /run/carlos
