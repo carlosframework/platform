@@ -8,6 +8,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"log"
 	"math/rand/v2"
 	"net"
@@ -48,11 +49,21 @@ func warnExternalSockets(routes []registry.Route, serving func(socket string) bo
 // socketServing: the real probe. A live listener answers the dial; a
 // stale socket file nobody listens on refuses it — only the former is
 // "served". Same-box unix accept, so the timeout is generous.
+//
+// A path-mismatch refusal (the socket is a symlink to some OTHER
+// listener, or otherwise resolves to a path unixdial won't vouch for) is
+// logged rather than silently folded into "not served": the difference
+// between "nothing answers this socket" and "something answers it, but
+// not honestly" is exactly what an operator chasing issue #17 needs to
+// see named, not dropped on the floor.
 func socketServing(socket string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	c, err := unixdial.Checked(ctx, &net.Dialer{}, socket)
 	if err != nil {
+		if errors.Is(err, unixdial.ErrPeerMismatch) {
+			log.Printf("socket advice: %s: %v", socket, err)
+		}
 		return false
 	}
 	c.Close()
