@@ -278,12 +278,12 @@ scoped to the three instance templates and does not extend to
     <host>.db.corrupt                a quarantined restore, as today
 /data/layout/                       0700 carlos:carlos
     <host>.json                      the migration journal for a host in flight (§8.2)
-/run/carlos/instances/              bind mount of itself, nosymfollow; 2750 carlos:carlos-sockets
+/run/carlos/instances/              nosymfollow bind mount OF /run/carlos/.instances; 2750 carlos:carlos-sockets
 /run/carlos/instances/<iid>/        2750 carlos:carlos-sockets, created by the agent
     app.sock                         the instance's listener (rt.Socket); 0660 after health, as today
     app.sock.control                 the agent's control listener (rt.Socket + ".control"); 0600
     exit.<role>.<invocation>.json    the unit's advisory exit record (§6.5); tenant-writable, and treated so
-/run/carlos/logs/                   bind mount of itself, nosymfollow; 0700 carlos:carlos; NOT bound into any namespace
+/run/carlos/logs/                   nosymfollow bind mount OF /run/carlos/.logs; 0700 carlos:carlos; NOT bound into any namespace
     <iid>.run.sock                   the agent's log listener for the instance (§6.4)
     <iid>.seed.sock                  ... for the seed
     <iid>.sidecar.sock               ... for the sidecar
@@ -435,7 +435,7 @@ caller at all.
 
 ```
 d /data/.instances       0700 carlos carlos         -
-d /data/instances        0755 carlos carlos         -
+d /data/instances        0700 carlos carlos         -
 d /data/layout           0700 carlos carlos         -
 d /run/carlos/.instances 2750 carlos carlos-sockets -
 d /run/carlos/.logs      0700 carlos carlos         -

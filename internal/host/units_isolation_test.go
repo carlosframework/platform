@@ -127,7 +127,7 @@ func TestEmbeddedUnitsIncludeSlicesAndMounts(t *testing.T) {
 func TestTmpfilesCreatesTheInstanceTrees(t *testing.T) {
 	for _, want := range []string{
 		"d /data/.instances 0700 carlos carlos -",
-		"d /data/instances 0755 carlos carlos -",
+		"d /data/instances 0700 carlos carlos -",
 		"d /data/layout 0700 carlos carlos -",
 		"d /run/carlos/.instances 2750 carlos carlos-sockets -",
 		"d /run/carlos/instances 2750 carlos carlos-sockets -",

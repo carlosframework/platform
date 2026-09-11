@@ -67,7 +67,12 @@ const tmpfilesConf = "d /run/carlos 2750 " + serviceUser + " " + socketsGroup + 
 	// consumers group and setgid, exactly like /run/carlos above, so an
 	// enrolled router can still dial a migrated instance (issue #103).
 	"d /data/.instances 0700 " + serviceUser + " " + serviceUser + " -\n" +
-	"d /data/instances 0755 " + serviceUser + " " + serviceUser + " -\n" +
+	// /data/instances is a nosymfollow bind mount OF /data/.instances, so
+	// once the mount is active the two paths name ONE inode: a mode that
+	// differed between the two lines would flip back and forth on every
+	// tmpfiles run, since each write lands on the same inode the other
+	// line just set. Both are 0700 so re-runs converge instead of racing.
+	"d /data/instances 0700 " + serviceUser + " " + serviceUser + " -\n" +
 	"d /data/layout 0700 " + serviceUser + " " + serviceUser + " -\n" +
 	"d /run/carlos/.instances 2750 " + serviceUser + " " + socketsGroup + " -\n" +
 	"d /run/carlos/instances 2750 " + serviceUser + " " + socketsGroup + " -\n" +
@@ -341,7 +346,10 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 		// raw directories the mount units bind onto the undotted views;
 		// see tmpfilesConf for the modes and why both exist.
 		{filepath.Join(dataDir, ".instances"), 0o700},
-		{filepath.Join(dataDir, "instances"), 0o755},
+		// One inode once the bind is active (see tmpfilesConf): both this
+		// entry and the tmpfiles line for /data/instances must agree, or
+		// the mode flips on every tmpfiles run.
+		{filepath.Join(dataDir, "instances"), 0o700},
 		{filepath.Join(dataDir, "layout"), 0o700},
 		{filepath.Join(runDir, ".instances"), 0o750 | os.ModeSetgid},
 		{filepath.Join(runDir, "instances"), 0o750 | os.ModeSetgid},
