@@ -818,6 +818,90 @@ func TestServeHTTPClampsMaxAgeToCeiling(t *testing.T) {
 	}
 }
 
+// RFC 9111 §5.2.2.10: s-maxage overrides max-age for a SHARED cache, and a
+// private cache ignores it. That pair is the only way an origin can say "hold
+// this at the edge for two minutes, and have every browser revalidate" — which
+// is what makes a purge effective end to end rather than leaving a client-side
+// tail the purge channel cannot reach. Reading max-age alone turned exactly
+// that header ("s-maxage=120, max-age=0") into "don't cache at all", so the
+// origins trying hardest to stay purgeable were the ones that silently lost
+// edge caching (issue #403; tito PRO-4758/PRO-4759).
+func TestServeHTTPPrefersSMaxageOverMaxAge(t *testing.T) {
+	cases := []struct {
+		path string
+		cc   []string      // Cache-Control, one entry per header line
+		ttl  time.Duration // 0 = must not be cached at all
+	}{
+		{"/pair", []string{"s-maxage=120, max-age=0"}, 120 * time.Second},
+		{"/pair-reversed", []string{"max-age=0, s-maxage=120"}, 120 * time.Second},
+		{"/pair-split", []string{"s-maxage=120", "max-age=0"}, 120 * time.Second},
+		{"/pair-split-reversed", []string{"max-age=0", "s-maxage=120"}, 120 * time.Second},
+		{"/shared-only", []string{"s-maxage=120"}, 120 * time.Second},
+		{"/mixed-case", []string{"S-MaxAge=120, Max-Age=0"}, 120 * time.Second},
+		{"/spaced", []string{"s-maxage = 120 , max-age=0"}, 120 * time.Second},
+		{"/shared-shorter", []string{"s-maxage=30, max-age=600"}, 30 * time.Second},
+		{"/max-age-only", []string{"max-age=60"}, 60 * time.Second},
+		{"/clamped", []string{"s-maxage=31536000, max-age=0"}, DefaultCacheMaxTTL},
+		{"/shared-zero", []string{"s-maxage=0, max-age=600"}, 0},
+		{"/private", []string{"private, s-maxage=120"}, 0},
+		{"/no-store", []string{"no-store, s-maxage=120"}, 0},
+		{"/no-cache", []string{"s-maxage=120, no-cache"}, 0},
+		{"/malformed-shared", []string{"s-maxage=soon, max-age=600"}, 0},
+		{"/malformed-max-age", []string{"max-age=soon, s-maxage=120"}, 0},
+	}
+	byPath := map[string][]string{}
+	for _, c := range cases {
+		byPath[c.path] = c.cc
+	}
+	e := cacheProbeEdge(t, "smaxage.example.com", func(path string, h http.Header) {
+		for _, line := range byPath[path] {
+			h.Add("Cache-Control", line)
+		}
+	})
+	for _, c := range cases {
+		t.Run(c.path, func(t *testing.T) {
+			e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://smaxage.example.com"+c.path, nil))
+			resp, ok := e.cache.get(CacheKey{Host: "smaxage.example.com", Method: "GET", Path: c.path})
+			if c.ttl == 0 {
+				if ok {
+					t.Fatalf("Cache-Control %q was cached; it must be refused", c.cc)
+				}
+				return
+			}
+			if !ok {
+				t.Fatalf("Cache-Control %q was not cached; the edge should hold it for %s", c.cc, c.ttl)
+			}
+			if resp.TTL != c.ttl {
+				t.Fatalf("Cache-Control %q cached with TTL %s, want %s", c.cc, resp.TTL, c.ttl)
+			}
+		})
+	}
+}
+
+// The stored response is replayed to later visitors verbatim, so the browser
+// half of the pair has to survive the edge: an origin that said max-age=0
+// still gets a revalidating browser on a cache HIT, not the edge's own idea of
+// the client lifetime. Nothing rewrites Cache-Control on the way downstream —
+// which is the point of reading s-maxage rather than inventing a header.
+func TestServeHTTPCacheHitReplaysOriginCacheControl(t *testing.T) {
+	e := cacheProbeEdge(t, "replay.example.com", func(path string, h http.Header) {
+		h.Set("Cache-Control", "s-maxage=120, max-age=0")
+	})
+	get := func(label string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest("GET", "http://replay.example.com/page", nil))
+		if got := rec.Header().Get("Cache-Control"); got != "s-maxage=120, max-age=0" {
+			t.Fatalf("%s: Cache-Control = %q, want the origin's own header", label, got)
+		}
+	}
+	get("miss")
+	if !cachedAt(e, "replay.example.com", "/page") {
+		t.Fatal("s-maxage=120 should have been stored at the edge")
+	}
+	get("hit")
+}
+
 func TestServeHTTPRefusesVaryCookie(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "max-age=60")
