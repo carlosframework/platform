@@ -1,0 +1,15 @@
+//go:build !linux
+
+package instancectl
+
+import (
+	"errors"
+	"net"
+)
+
+func productionPeerOK() func(net.Conn) error {
+	return func(net.Conn) error { return errors.ErrUnsupported }
+}
+func activatedListener() (net.Listener, bool, error) { return nil, false, errors.ErrUnsupported }
+func bindControlSocket(string) (net.Listener, error) { return nil, errors.ErrUnsupported }
+func fixtureIsRootCarlos0640() error                 { return errors.ErrUnsupported }

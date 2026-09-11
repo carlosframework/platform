@@ -1,0 +1,477 @@
+package instancectl
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/cliflag"
+	"github.com/carlosframework/platform/internal/controlsock"
+	"github.com/carlosframework/platform/internal/provision"
+)
+
+// Server is the root instance-control service (design §5). It does four
+// things and nothing else: starts, stops and sweeps the three templates'
+// instances, sets a host slice's memory tier before a start, runs the
+// readiness probe, and answers /ready. Every systemctl argument it passes
+// is built from a validated host by UnitName/SliceName; nothing from a
+// request reaches systemctl as a string.
+type Server struct {
+	// Systemctl runs one systemctl invocation and returns its combined
+	// output; production is exec.Command, tests record.
+	Systemctl func(ctx context.Context, args ...string) (string, error)
+	// PeerOK is asked once per accepted connection, before a byte is read.
+	// Production requires SO_PEERCRED uid carlos and pid == MainPID of
+	// carlos-edge.service (design §5.4). A refused connection is closed
+	// with no response.
+	PeerOK func(conn net.Conn) error
+	// CgroupRoot is /sys/fs/cgroup; tests point it at a fixture tree.
+	CgroupRoot string
+	// ProbeOut is where the probe unit's StandardOutput=truncate: lands.
+	ProbeOut string
+	// FixtureOK verifies /etc/carlos/probe-secret is root:carlos 0640
+	// before a probe verdict is accepted (design §8.5, codex R11-1).
+	FixtureOK func() error
+	// ProbeEvery is the re-run cadence (five minutes in production).
+	ProbeEvery time.Duration
+	Logf       func(string, ...any)
+
+	// cgroupWaitBudget bounds a wait for an empty cgroup; tests shorten it.
+	cgroupWaitBudget time.Duration
+
+	mu     sync.Mutex
+	report ProbeReport
+	probed bool
+}
+
+const (
+	probeUnit    = "carlos-instance-probe.service"
+	edgeUnit     = "carlos-edge.service"
+	parentSlices = "carlos.slice/carlos-instances.slice"
+)
+
+// Run is `carlos instance-control`.
+func Run(args []string) {
+	fs := flag.NewFlagSet("instance-control", flag.ExitOnError)
+	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-control (socket-activated by carlos-instance-control.socket)")
+	_ = fs.Parse(args)
+	if os.Geteuid() != 0 {
+		log.Fatal("instance-control: this is the root service behind carlos-instance-control.socket; it is not for operators")
+	}
+	s := &Server{
+		Systemctl: func(ctx context.Context, args ...string) (string, error) {
+			out, err := exec.CommandContext(ctx, "systemctl", args...).CombinedOutput()
+			return string(out), err
+		},
+		PeerOK:     productionPeerOK(),
+		CgroupRoot: "/sys/fs/cgroup",
+		ProbeOut:   filepath.Join(controlsock.Dir, "probe.out"),
+		FixtureOK:  fixtureIsRootCarlos0640,
+		ProbeEvery: 5 * time.Minute,
+		Logf:       log.Printf,
+	}
+	ln, activated, err := activatedListener()
+	if err != nil {
+		log.Fatalf("instance-control: %v", err)
+	}
+	if !activated {
+		// Not socket-activated (a hand run): bind the path ourselves with
+		// the same ownership the socket unit gives it.
+		ln, err = bindControlSocket(controlsock.Path)
+		if err != nil {
+			log.Fatalf("instance-control: %v", err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.probeLoop(ctx)
+	if err := s.Serve(ctx, ln); err != nil {
+		log.Fatalf("instance-control: %v", err)
+	}
+}
+
+// Serve accepts connections, asks PeerOK about each, and hands the accepted
+// ones to the HTTP server one at a time through a listener that only ever
+// yields vetted connections.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	vetted := &vettedListener{Listener: ln, ok: s.PeerOK, logf: s.logf}
+	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		<-ctx.Done()
+		srv.Close()
+	}()
+	err := srv.Serve(vetted)
+	if errors.Is(err, http.ErrServerClosed) || ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+// vettedListener runs the peer check inside Accept so a refused peer is
+// closed before net/http ever reads from it.
+type vettedListener struct {
+	net.Listener
+	ok   func(net.Conn) error
+	logf func(string, ...any)
+}
+
+func (v *vettedListener) Accept() (net.Conn, error) {
+	for {
+		c, err := v.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if err := v.ok(c); err != nil {
+			v.logf("instance-control: refused connection: %v", err)
+			c.Close()
+			continue
+		}
+		return c, nil
+	}
+}
+
+func (s *Server) logf(format string, args ...any) {
+	if s.Logf != nil {
+		s.Logf(format, args...)
+	}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /start", s.handleStart)
+	mux.HandleFunc("POST /seed", s.handleSeed)
+	mux.HandleFunc("POST /stop", s.handleStop)
+	mux.HandleFunc("POST /reset", s.handleReset)
+	mux.HandleFunc("POST /sweep", s.handleSweep)
+	mux.HandleFunc("GET /ready", s.handleReady)
+	return mux
+}
+
+// request is the validated form of a verb's query: nothing else reaches a
+// unit name.
+type request struct {
+	host string
+	role Role
+	tier cgroup.Limit
+}
+
+func parseRequest(r *http.Request, roles []Role, wantTier bool) (request, error) {
+	q := r.URL.Query()
+	host := q.Get("host")
+	if !provision.ValidHostShape(host) {
+		return request{}, fmt.Errorf("host %q is not a host", host)
+	}
+	req := request{host: host}
+	if len(roles) > 0 {
+		role, ok := ParseRole(q.Get("role"))
+		if !ok {
+			return request{}, fmt.Errorf("role %q is not run, seed or sidecar", q.Get("role"))
+		}
+		allowed := false
+		for _, r := range roles {
+			allowed = allowed || r == role
+		}
+		if !allowed {
+			return request{}, fmt.Errorf("role %s is not valid for this verb", role)
+		}
+		req.role = role
+	}
+	if wantTier {
+		n, err := strconv.ParseInt(q.Get("memory_max"), 10, 64)
+		if err != nil {
+			return request{}, fmt.Errorf("memory_max %q is not a number", q.Get("memory_max"))
+		}
+		switch n {
+		case cgroup.TierDefault.MemoryMax, cgroup.TierChildren.MemoryMax:
+			req.tier = cgroup.Limit{MemoryMax: n}
+		default:
+			return request{}, fmt.Errorf("memory_max %d is not a platform tier", n)
+		}
+	}
+	return req, nil
+}
+
+func (s *Server) setTier(ctx context.Context, host string, tier cgroup.Limit) error {
+	max := strconv.FormatInt(tier.MemoryMax, 10)
+	// Multiply before dividing: MemoryMax/10*9 truncates a step early and
+	// mis-rounds by up to a few bytes against the tier constants' expected
+	// MemoryHigh (536870912 -> 483183820, not 483183819).
+	high := strconv.FormatInt(tier.MemoryMax*9/10, 10)
+	_, err := s.Systemctl(ctx, "set-property", "--runtime", SliceName(host),
+		"MemoryMax="+max, "MemoryHigh="+high, "MemorySwapMax="+max)
+	return err
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
+	req, err := parseRequest(r, []Role{RoleRun, RoleSidecar}, true)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	ctx := r.Context()
+	unit := UnitName(req.role, req.host)
+	if err := s.setTier(ctx, req.host, req.tier); err != nil {
+		http.Error(w, "set-property: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	if out, err := s.Systemctl(ctx, "start", unit); err != nil {
+		http.Error(w, "start: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
+		return
+	}
+	inv, err := s.Systemctl(ctx, "show", "-p", "InvocationID", "--value", unit)
+	if err != nil {
+		http.Error(w, "show: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	s.logf("instance-control: %s: started %s memory.max=%d", req.host, unit, req.tier.MemoryMax)
+	writeJSON(w, http.StatusOK, StartResponse{InvocationID: strings.TrimSpace(inv)})
+}
+
+// parseShow reads systemctl show's KEY=value lines.
+func parseShow(out string) map[string]string {
+	m := map[string]string{}
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		if k, v, ok := strings.Cut(sc.Text(), "="); ok {
+			m[k] = strings.TrimSpace(v)
+		}
+	}
+	return m
+}
+
+func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
+	req, err := parseRequest(r, nil, true)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	ctx := r.Context()
+	unit := UnitName(RoleSeed, req.host)
+	if err := s.setTier(ctx, req.host, req.tier); err != nil {
+		http.Error(w, "set-property: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	// A oneshot's start job completes when ExecStart exits; RemainAfterExit
+	// keeps the unit loaded with its result until the stop below.
+	startOut, startErr := s.Systemctl(ctx, "start", unit)
+	out, err := s.Systemctl(ctx, "show", "-p", "InvocationID,Result,ExecMainStatus,ExecMainCode", unit)
+	if err != nil {
+		http.Error(w, "show: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	m := parseShow(out)
+	wctx, cancel := context.WithTimeout(ctx, s.waitBudget())
+	defer cancel()
+	if err := WaitCgroupEmpty(wctx, s.CgroupRoot, SliceName(req.host), unit, 200*time.Millisecond); err != nil {
+		http.Error(w, "seed: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	if _, err := s.Systemctl(ctx, "stop", unit); err != nil {
+		s.logf("instance-control: %s: stop after seed: %v", req.host, err)
+	}
+	if startErr != nil && m["Result"] == "" {
+		http.Error(w, "start: "+strings.TrimSpace(startOut+" "+startErr.Error()), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, http.StatusOK, SeedResponse{InvocationID: m["InvocationID"], Result: m["Result"], Status: m["ExecMainStatus"], Code: m["ExecMainCode"]})
+}
+
+func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
+	req, err := parseRequest(r, []Role{RoleRun, RoleSeed, RoleSidecar}, false)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if out, err := s.Systemctl(r.Context(), "stop", UnitName(req.role, req.host)); err != nil {
+		http.Error(w, "stop: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
+	req, err := parseRequest(r, []Role{RoleRun, RoleSeed, RoleSidecar}, false)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if out, err := s.Systemctl(r.Context(), "reset-failed", UnitName(req.role, req.host)); err != nil && !strings.Contains(out+err.Error(), "not loaded") {
+		http.Error(w, "reset-failed: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleSweep stops every instance of the three templates that is not
+// inactive or has a job, keyed on the names systemd reports, so a unit
+// whose identifier is hashed and whose row is gone is still stopped
+// (design §6.7, codex R7-1).
+func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	targets := map[string]bool{}
+	out, err := s.Systemctl(ctx, "list-units", "--all", "--plain", "--no-legend", "--no-pager",
+		UnitPrefixRun+"*.service", UnitPrefixSeed+"*.service", UnitPrefixSidecar+"*.service")
+	if err != nil {
+		http.Error(w, "list-units: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 3 {
+			continue
+		}
+		if _, _, ok := ParseUnitName(f[0]); !ok {
+			continue
+		}
+		if f[2] != "inactive" {
+			targets[f[0]] = true
+		}
+	}
+	jobs, err := s.Systemctl(ctx, "list-jobs", "--plain", "--no-legend", "--no-pager")
+	if err != nil {
+		http.Error(w, "list-jobs: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	for _, line := range strings.Split(jobs, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		if _, _, ok := ParseUnitName(f[1]); ok {
+			targets[f[1]] = true
+		}
+	}
+	var stopped []string
+	for unit := range targets {
+		if _, err := s.Systemctl(ctx, "stop", unit); err != nil {
+			s.logf("instance-control: sweep: stop %s: %v", unit, err)
+		}
+		_, esc, _ := ParseUnitName(unit)
+		wctx, cancel := context.WithTimeout(ctx, s.waitBudget())
+		err := WaitCgroupEmpty(wctx, s.CgroupRoot, "carlos-instances-"+esc+".slice", unit, 200*time.Millisecond)
+		cancel()
+		if err != nil {
+			http.Error(w, "sweep: "+unit+": "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		stopped = append(stopped, unit)
+	}
+	writeJSON(w, http.StatusOK, SweepResponse{Units: stopped})
+}
+
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	rep, ready := s.Ready()
+	if ready {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeJSON(w, http.StatusServiceUnavailable, rep)
+}
+
+// Ready returns the last probe verdict. Before the first probe, or when
+// the last one could not be read, the box is not ready.
+func (s *Server) Ready() (ProbeReport, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.report, s.probed && s.report.Ready
+}
+
+func (s *Server) waitBudget() time.Duration {
+	if s.cgroupWaitBudget > 0 {
+		return s.cgroupWaitBudget
+	}
+	return 30 * time.Second
+}
+
+// WaitCgroupEmpty waits until the unit's cgroup under the host slice is
+// absent or reports "populated 0" in cgroup.events, polling every `every`,
+// bounded by ctx and the caller's budget (design §6.5, codex R2-5).
+func WaitCgroupEmpty(ctx context.Context, root, slice, unit string, every time.Duration) error {
+	events := filepath.Join(root, parentSlices, slice, unit, "cgroup.events")
+	for {
+		b, err := os.ReadFile(events)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err == nil && strings.Contains(string(b), "populated 0") {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("processes remain in %s", unit)
+		case <-time.After(every):
+		}
+	}
+}
+
+// probeLoop runs the probe at start and every ProbeEvery.
+func (s *Server) probeLoop(ctx context.Context) {
+	s.RunProbe(ctx)
+	t := time.NewTicker(s.ProbeEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.RunProbe(ctx)
+		}
+	}
+}
+
+// RunProbe starts the probe unit (a oneshot: start blocks until it exits),
+// reads the report it left, and stores the verdict. A fixture that is not
+// root:carlos 0640, a probe that could not be started, or a report that
+// could not be read all leave the box not ready, with the reason on a
+// verdict line; readiness is never the default.
+func (s *Server) RunProbe(ctx context.Context) {
+	set := func(r ProbeReport) {
+		s.mu.Lock()
+		s.report, s.probed = r, true
+		s.mu.Unlock()
+	}
+	if err := s.FixtureOK(); err != nil {
+		set(ProbeReport{Lines: []VerdictLine{{Check: "fixture", Verdict: "fail", Detail: err.Error()}}})
+		return
+	}
+	if out, err := s.Systemctl(ctx, "start", probeUnit); err != nil {
+		set(ProbeReport{Lines: []VerdictLine{{Check: "probe-unit", Verdict: "fail", Detail: strings.TrimSpace(out + " " + err.Error())}}})
+		return
+	}
+	b, err := os.ReadFile(s.ProbeOut)
+	if err != nil {
+		set(ProbeReport{Lines: []VerdictLine{{Check: "probe-output", Verdict: "fail", Detail: err.Error()}}})
+		return
+	}
+	var r ProbeReport
+	if err := json.Unmarshal(b, &r); err != nil {
+		set(ProbeReport{Lines: []VerdictLine{{Check: "probe-output", Verdict: "fail", Detail: err.Error()}}})
+		return
+	}
+	for _, l := range r.Lines {
+		if l.Verdict != "ok" {
+			s.logf("instance-control: probe: %s %s %s", l.Check, l.Verdict, l.Detail)
+		}
+	}
+	set(r)
+}

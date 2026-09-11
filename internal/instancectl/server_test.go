@@ -1,0 +1,298 @@
+package instancectl
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type fakeCtl struct {
+	mu    sync.Mutex
+	calls []string
+	// answers maps a leading argument pattern ("show -p InvocationID") to output.
+	answers map[string]string
+	fail    map[string]error
+}
+
+func (f *fakeCtl) run(_ context.Context, args ...string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	line := strings.Join(args, " ")
+	f.calls = append(f.calls, line)
+	for k, err := range f.fail {
+		if strings.HasPrefix(line, k) {
+			return "", err
+		}
+	}
+	for k, out := range f.answers {
+		if strings.HasPrefix(line, k) {
+			return out, nil
+		}
+	}
+	return "", nil
+}
+
+func (f *fakeCtl) joined() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return strings.Join(f.calls, "\n")
+}
+
+func newServer(t *testing.T, ctl *fakeCtl) (*Server, *http.Client) {
+	t.Helper()
+	root := t.TempDir()
+	s := &Server{
+		Systemctl:  ctl.run,
+		PeerOK:     func(net.Conn) error { return nil },
+		CgroupRoot: filepath.Join(root, "cgroup"),
+		ProbeOut:   filepath.Join(root, "probe.out"),
+		FixtureOK:  func() error { return nil },
+		ProbeEvery: time.Hour,
+		Logf:       t.Logf,
+	}
+	dir, err := os.MkdirTemp("", "ic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "c.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Skipf("cannot bind a unix socket here (%v); run with TMPDIR=/tmp/g outside the sandbox", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go s.Serve(ctx, ln) //nolint:errcheck
+	t.Cleanup(func() { ln.Close() })
+	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+	}}}
+	return s, client
+}
+
+func post(t *testing.T, c *http.Client, path string) *http.Response {
+	t.Helper()
+	resp, err := c.Post("http://unix"+path, "", nil)
+	if err != nil {
+		t.Fatalf("POST %s: %v", path, err)
+	}
+	return resp
+}
+
+func TestStartSetsTheTierThenStartsThenReadsTheInvocation(t *testing.T) {
+	ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "abc123\n"}}
+	_, c := newServer(t, ctl)
+	resp := post(t, c, "/start?host=bill-2.example.com&role=run&memory_max=536870912")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	var out StartResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.InvocationID != "abc123" {
+		t.Errorf("response = %+v, %v", out, err)
+	}
+	want := "set-property --runtime carlos-instances-bill\\x2d2.example.com.slice MemoryMax=536870912 MemoryHigh=483183820 MemorySwapMax=536870912\n" +
+		"start carlos-instance@bill\\x2d2.example.com.service\n" +
+		"show -p InvocationID --value carlos-instance@bill\\x2d2.example.com.service"
+	if got := ctl.joined(); got != want {
+		t.Errorf("systemctl calls:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestStartRefusesBadInputsWithoutCallingSystemctl(t *testing.T) {
+	ctl := &fakeCtl{}
+	_, c := newServer(t, ctl)
+	for _, q := range []string{
+		"host=Bad_Host&role=run&memory_max=536870912",
+		"host=h.example.com&role=exec&memory_max=536870912",
+		"host=h.example.com&role=run&memory_max=1",
+		"host=h.example.com&role=seed&memory_max=536870912", // seed is not a /start role
+		"role=run&memory_max=536870912",
+	} {
+		resp := post(t, c, "/start?"+q)
+		if resp.StatusCode != 400 {
+			t.Errorf("%s: status %d, want 400", q, resp.StatusCode)
+		}
+	}
+	if ctl.joined() != "" {
+		t.Errorf("systemctl was called: %s", ctl.joined())
+	}
+}
+
+func TestStartReportsSystemctlFailureAs502(t *testing.T) {
+	ctl := &fakeCtl{fail: map[string]error{"start ": errors.New("Job for carlos-instance@h.example.com.service failed")}}
+	_, c := newServer(t, ctl)
+	resp := post(t, c, "/start?host=h.example.com&role=sidecar&memory_max=1073741824")
+	if resp.StatusCode != 502 {
+		t.Errorf("status %d, want 502", resp.StatusCode)
+	}
+	if !strings.Contains(ctl.joined(), "MemoryMax=1073741824 MemoryHigh=966367641 MemorySwapMax=1073741824") {
+		t.Errorf("children tier not applied: %s", ctl.joined())
+	}
+}
+
+func TestSeedBlocksReadsTheRetainedResultWaitsAndStops(t *testing.T) {
+	ctl := &fakeCtl{answers: map[string]string{
+		"show -p InvocationID,Result,ExecMainStatus,ExecMainCode": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n",
+	}}
+	s, c := newServer(t, ctl)
+	// An empty cgroup: cgroup.events says populated 0.
+	ev := filepath.Join(s.CgroupRoot, "carlos.slice", "carlos-instances.slice", "carlos-instances-h.example.com.slice", "carlos-instance-seed@h.example.com.service", "cgroup.events")
+	if err := os.MkdirAll(filepath.Dir(ev), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ev, []byte("populated 0\nfrozen 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resp := post(t, c, "/seed?host=h.example.com&memory_max=536870912")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	var out SeedResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.InvocationID != "feed" || out.Result != "success" || out.Status != "0" || out.Code != "exited" {
+		t.Errorf("response = %+v, %v", out, err)
+	}
+	calls := ctl.joined()
+	for _, want := range []string{"set-property --runtime carlos-instances-h.example.com.slice", "start carlos-instance-seed@h.example.com.service", "show -p InvocationID,Result,ExecMainStatus,ExecMainCode carlos-instance-seed@h.example.com.service", "stop carlos-instance-seed@h.example.com.service"} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("missing %q in\n%s", want, calls)
+		}
+	}
+	if strings.Index(calls, "show -p") > strings.Index(calls, "stop ") {
+		t.Errorf("stop before show:\n%s", calls)
+	}
+}
+
+func TestSeedFailsWhenTheCgroupStaysPopulated(t *testing.T) {
+	ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID,Result": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n"}}
+	s, c := newServer(t, ctl)
+	s.cgroupWaitBudget = 200 * time.Millisecond
+	ev := filepath.Join(s.CgroupRoot, "carlos.slice", "carlos-instances.slice", "carlos-instances-h.example.com.slice", "carlos-instance-seed@h.example.com.service", "cgroup.events")
+	if err := os.MkdirAll(filepath.Dir(ev), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ev, []byte("populated 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resp := post(t, c, "/seed?host=h.example.com&memory_max=536870912")
+	if resp.StatusCode != 502 {
+		t.Errorf("status %d, want 502 while processes remain", resp.StatusCode)
+	}
+}
+
+func TestStopResetAndTheirTolerances(t *testing.T) {
+	ctl := &fakeCtl{fail: map[string]error{"reset-failed carlos-instance-sidecar@": errors.New("Unit carlos-instance-sidecar@h.example.com.service not loaded.")}}
+	_, c := newServer(t, ctl)
+	if resp := post(t, c, "/stop?host=h.example.com&role=seed"); resp.StatusCode != 204 {
+		t.Errorf("stop status %d", resp.StatusCode)
+	}
+	if resp := post(t, c, "/reset?host=h.example.com&role=sidecar"); resp.StatusCode != 204 {
+		t.Errorf("reset of an unloaded unit: status %d, want 204 (tolerated)", resp.StatusCode)
+	}
+	if resp := post(t, c, "/reset?host=h.example.com&role=nope"); resp.StatusCode != 400 {
+		t.Errorf("bad role: status %d", resp.StatusCode)
+	}
+	if !strings.Contains(ctl.joined(), "stop carlos-instance-seed@h.example.com.service") {
+		t.Errorf("stop not issued: %s", ctl.joined())
+	}
+}
+
+func TestSweepStopsEveryInstanceUnitAndJob(t *testing.T) {
+	ctl := &fakeCtl{answers: map[string]string{
+		"list-units": "carlos-instance@a.example.com.service loaded active running carlos exec-backed instance a.example.com\n" +
+			"carlos-instance-sidecar@a.example.com.service loaded inactive dead ...\n" +
+			"carlos-instance-seed@_aaaa\\x2d0123456789abcdef.service loaded activating start ...\n",
+		"list-jobs":                   "12 carlos-instance@b.example.com.service start waiting\n",
+		"show -p ActiveState --value": "inactive\n",
+	}}
+	s, c := newServer(t, ctl)
+	s.cgroupWaitBudget = time.Second
+	resp := post(t, c, "/sweep")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	var out SweepResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(out.Units, " ")
+	for _, want := range []string{"carlos-instance@a.example.com.service", "carlos-instance-seed@_aaaa\\x2d0123456789abcdef.service", "carlos-instance@b.example.com.service"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("sweep did not stop %s: %v", want, out.Units)
+		}
+	}
+	if strings.Contains(got, "sidecar@a") {
+		t.Errorf("sweep stopped an inactive unit with no job: %v", out.Units)
+	}
+	calls := ctl.joined()
+	if !strings.Contains(calls, "stop carlos-instance@a.example.com.service") || !strings.Contains(calls, "stop carlos-instance@b.example.com.service") {
+		t.Errorf("stops not issued:\n%s", calls)
+	}
+}
+
+func TestReadyReflectsTheProbeVerdict(t *testing.T) {
+	ctl := &fakeCtl{}
+	s, c := newServer(t, ctl)
+	// The fake "start carlos-instance-probe.service" writes the report the
+	// unit's StandardOutput=truncate: would.
+	report := ProbeReport{Ready: false, Lines: []VerdictLine{{Check: "pid1", Verdict: "fail", Detail: "pid=4242"}}}
+	ctl.answers = map[string]string{}
+	ctl.fail = map[string]error{}
+	writeReport := func(r ProbeReport) {
+		b, _ := json.Marshal(r)
+		if err := os.WriteFile(s.ProbeOut, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeReport(report)
+	s.RunProbe(context.Background())
+	resp, err := c.Get("http://unix/ready")
+	if err != nil || resp.StatusCode != 503 {
+		t.Fatalf("not-ready: %v %v", resp, err)
+	}
+	var got ProbeReport
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil || got.Ready || len(got.Lines) != 1 {
+		t.Errorf("body = %+v, %v", got, err)
+	}
+	writeReport(ProbeReport{Ready: true, Lines: []VerdictLine{{Check: "pid1", Verdict: "ok"}}})
+	s.RunProbe(context.Background())
+	if resp, err := c.Get("http://unix/ready"); err != nil || resp.StatusCode != 204 {
+		t.Fatalf("ready: %v %v", resp, err)
+	}
+	if !strings.Contains(ctl.joined(), "start carlos-instance-probe.service") {
+		t.Errorf("probe unit not started: %s", ctl.joined())
+	}
+	// A missing fixture is never a pass.
+	s.FixtureOK = func() error { return errors.New("probe fixture absent") }
+	s.RunProbe(context.Background())
+	if resp, _ := c.Get("http://unix/ready"); resp.StatusCode != 503 {
+		t.Errorf("fixture absent yet ready")
+	}
+}
+
+func TestPeerCheckClosesTheConnectionWithoutAResponse(t *testing.T) {
+	ctl := &fakeCtl{}
+	s, c := newServer(t, ctl)
+	s.PeerOK = func(net.Conn) error { return errors.New("not the agent") }
+	_, err := c.Get("http://unix/ready")
+	if err == nil {
+		t.Fatal("a refused peer got an HTTP response")
+	}
+	if ctl.joined() != "" {
+		t.Errorf("systemctl ran for a refused peer: %s", ctl.joined())
+	}
+}
+
+func TestWaitCgroupEmptyTreatsAnAbsentCgroupAsEmpty(t *testing.T) {
+	root := t.TempDir()
+	if err := WaitCgroupEmpty(context.Background(), root, "carlos-instances-h.slice", "carlos-instance@h.service", 10*time.Millisecond); err != nil {
+		t.Errorf("absent cgroup: %v", err)
+	}
+}
