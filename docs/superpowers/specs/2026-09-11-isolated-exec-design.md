@@ -1,7 +1,7 @@
 # Isolated exec — every exec-backed instance in its own namespace
 
-**Date:** 2026-09-11 · **Status:** revision 9, after codex rounds 1 to 8
-(19 + 14 + 7 + 4 + 3 + 1 + 1 + 1 findings, all accepted; §13) · **Requested by:** discussion
+**Date:** 2026-09-11 · **Status:** revision 10, after codex rounds 1 to 9
+(19 + 14 + 7 + 4 + 3 + 1 + 1 + 1 + 2 findings, all accepted; §13) · **Requested by:** discussion
 #126 (Tito, with box evidence), approved in direction by Paul on
 2026-09-11
 
@@ -609,11 +609,20 @@ StandardError=inherit
 ProtectSystem=strict
 TemporaryFileSystem=/data:ro
 TemporaryFileSystem=/run/carlos:ro
+# Every other tree a carlos-uid unit writes on the box is hidden the same
+# way (codex R9-2): the restore drills' cache under /var/cache, and
+# /var/lib as a class. An instance needs nothing from either.
+TemporaryFileSystem=/var/cache:ro
+TemporaryFileSystem=/var/lib:ro
 BindPaths=/data/instances/%I /run/carlos/instances/%I
 ReadWritePaths=/data/instances/%I /run/carlos/instances/%I
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+# /sys/fs/cgroup read-only: the edge's delegated subtree is carlos-owned,
+# and its cgroup.kill / cgroup.freeze would otherwise be one write away
+# for a same-uid tenant (codex R9-1).
+ProtectControlGroups=yes
 ProtectProc=invisible
 ProcSubset=pid
 PrivatePIDs=yes
@@ -687,6 +696,24 @@ Lines that are load-bearing and why:
   the path is in `/run/carlos/logs`, which no tenant mount contains, and
   that directory is on a `nosymfollow` mount, so a same-uid process
   outside any namespace cannot turn it into a symlink either.
+- **`ProtectControlGroups=yes`** (codex R9-1). `ProtectSystem=strict`
+  leaves kernel API filesystems alone and `ProtectKernelTunables=` leaves
+  `/sys/fs/cgroup` writable; the edge unit's `Delegate=` subtree,
+  including the `supervise/` cgroup the agent moves itself into
+  (`internal/cgroup/cgroup.go:172`), is created by `carlos` and its
+  `cgroup.kill` and `cgroup.freeze` are owner-writable. A same-uid
+  tenant with a writable cgroupfs could kill or freeze the agent with
+  no pid and no socket. Read-only cgroupfs closes that; an instance has
+  no business in cgroupfs at all.
+- **`TemporaryFileSystem=/var/cache:ro` and `/var/lib:ro`** (codex
+  R9-2). The isolation property is "no same-uid path on the box but its
+  own", and two trees outside `/data` and `/run/carlos` are written by
+  `carlos`-uid units: `carlos-hibernate-verify.service` and
+  `carlos-restore-verify.service` set `CacheDirectory=carlos-verify` and
+  restore every host's database into `/var/cache/carlos-verify` during a
+  drill (`internal/ops/ops.go:274`, `internal/lease/check.go:79`), and
+  `/var/lib` holds unit tenants' state. Both are hidden. §9 carries the
+  audit rule that found them, so the next such unit is caught at review.
 - **`/opt/carlos`** stays readable through `ProtectSystem=strict`; the
   trampoline and the live symlink are all the instance needs from it.
 
@@ -1614,7 +1641,9 @@ instance-probe`. From inside it asserts, and reports each as a separate
 verdict line:
 
 - `/data` and `/run/carlos` list nothing but the probe's own bound
-  directories;
+  directories, and `/var/cache` and `/var/lib` list nothing at all;
+- a write to `cgroup.kill` under any cgroup directory it can name
+  (its own included) fails with `EROFS`;
 - `/proc` lists only itself, and its own pid is 1;
 - a symlink it creates in its directory is refused with `ELOOP`, and
   `/proc/self/mountinfo` shows `nosymfollow` on both bound directories;
@@ -1746,6 +1775,7 @@ instance as an enrolled non-`carlos` uid
 - `internal/host/systemunits.go:34-83` (active check on the socket)
 - `update-platform-binary.sh:52-70` (pinfra): enables the new units by name before restarting the edge
 - `harden-host.sh` (pinfra) writes hardening drop-ins for `$TENANT_UNITS`; the instance templates carry their own and must not be listed there
+- **The same-uid audit** (codex R9-1, R9-2): every unit in `internal/host/units/` that runs as `User=carlos` or delegates a `carlos`-owned tree, and every path it writes, is a path an isolated instance must not see. Today: `carlos-edge.service` (`/data`, `/run/carlos`, its delegated cgroup subtree), `carlos-litestream.service` (`/data`), `carlos-hibernate-verify.service` and `carlos-restore-verify.service` (`/var/cache/carlos-verify`). A test over `unitsFS` lists every `User=carlos` unit's `ReadWritePaths=`, `CacheDirectory=`, `StateDirectory=`, `RuntimeDirectory=` and `Delegate=` and asserts each resulting tree is covered by a `TemporaryFileSystem=`, `InaccessiblePaths=` or `ProtectControlGroups=` line in the templates, so a future unit that writes somewhere new fails the build until the templates hide it
 
 **Tests that pin the flat layout** (§10): `internal/activator/activator_test.go` (20 fixture sites), `backend_exec_test.go` (4), `admintoken_test.go` (8, path-agnostic), `internal/appconfig/syncexec_test.go` (50), `internal/ops/ops_test.go` (52), `internal/provision/reconcile_test.go` (20), `internal/host/movespass_test.go` (1), `schedule_wiring_test.go` (1), `schedule_token_fence_test.go` (2), root `e2e_test.go` (24), `instances_e2e_test.go`, `config_e2e_test.go`, `deploy_e2e_test.go`. For this release they keep passing on the flat path; each gains a nested twin.
 
@@ -2033,3 +2063,7 @@ rollback runs the old binary).
 - **Round 8** (codex, `CODEX-FINDINGS-ISOLATED-EXEC-R8.md`, 1 new
   finding, every prior item resolved, verdict request changes). Accepted:
   R8-1 the wake re-reads the row before `Acquire` and runs on it; the layout pass reloads routing before releasing the fence (§6.8, §8.2).
+- **Round 9** (codex, `CODEX-FINDINGS-ISOLATED-EXEC-R9.md`, 2 new
+  findings, every prior item resolved, verdict request changes). Both accepted:
+  R9-1 `ProtectControlGroups=yes` in the templates and the probe; the probe writes `cgroup.kill` and expects `EROFS` (§4.1, §8.5);
+  R9-2 `/var/cache` and `/var/lib` hidden; the same-uid audit rule and its test added to §9 (§4.1, §8.5, §9).
