@@ -1,7 +1,6 @@
 package activator
 
 import (
-	"bufio"
 	"io"
 	"net"
 	"os"
@@ -16,15 +15,21 @@ import (
 // unit's StandardOutput=file: connects to this AF_UNIX socket once, at
 // exec, and every line is teed to the agent's own stdout (journald) and to
 // the app log sink, exactly as teeStd does for an exec child. One
-// connection per invocation is accepted; a second is closed unread. EOF
-// ends log collection and nothing else: it is never a sign the process is
-// gone (codex R1-4).
+// connection per listener is accepted; a second is closed unread. The
+// accepted flag never resets by design: a listener belongs to one
+// invocation, and a re-exec of the unit gets a fresh listener from
+// prepare. EOF ends log collection and nothing else: it is never a sign
+// the process is gone (codex R1-4).
 type logListener struct {
 	ln       net.Listener
 	emit     func(string)
 	accepted atomic.Bool
 	closed   atomic.Bool
-	wg       sync.WaitGroup
+	// conn is the one accepted connection, kept so Close can shut it and
+	// unblock the tee; wg covers the accept loop and the tee.
+	mu   sync.Mutex
+	conn net.Conn
+	wg   sync.WaitGroup
 }
 
 func listenLogs(path string, emit func(string)) (*logListener, error) {
@@ -49,29 +54,50 @@ func (l *logListener) accept() {
 			c.Close()
 			continue
 		}
+		l.mu.Lock()
+		if l.closed.Load() {
+			// Close ran between Accept and here; nothing may outlive it.
+			l.mu.Unlock()
+			c.Close()
+			continue
+		}
+		l.conn = c
+		l.wg.Add(1)
+		l.mu.Unlock()
 		go l.tee(c)
 	}
 }
 
 func (l *logListener) tee(c net.Conn) {
+	defer l.wg.Done()
 	defer c.Close()
 	var sink io.Writer = os.Stdout
 	if l.emit != nil {
 		sink = io.MultiWriter(os.Stdout, applog.NewLineWriter(execLogLineMax, l.emit))
 	}
-	r := bufio.NewReaderSize(c, execLogLineMax)
-	_, _ = io.Copy(sink, r)
+	// applog.LineWriter owns line assembly and the length cap, so no
+	// buffering layer is needed between the connection and the sink.
+	_, _ = io.Copy(sink, c)
 }
 
 // Exited always reports false: a log listener knows nothing about process
 // state, and this method exists so a caller cannot mistake it for one.
 func (l *logListener) Exited() bool { return false }
 
+// Close stops accepting, shuts the accepted connection so a blocked tee
+// returns, and waits for both goroutines. Nothing spawned by the listener
+// outlives Close: the process it belonged to is gone or being replaced,
+// and a late line must not reach the sink under the old invocation.
 func (l *logListener) Close() error {
 	if l.closed.Swap(true) {
 		return nil
 	}
 	err := l.ln.Close()
+	l.mu.Lock()
+	if l.conn != nil {
+		l.conn.Close()
+	}
+	l.mu.Unlock()
 	l.wg.Wait()
 	return err
 }
