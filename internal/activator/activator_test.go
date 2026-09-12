@@ -30,7 +30,10 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 
 	_ "modernc.org/sqlite"
@@ -2728,6 +2731,35 @@ func TestExecBackendNextDue(t *testing.T) {
 	due, err := b.NextDue(context.Background(), rt)
 	if err != nil || due != 42 {
 		t.Fatalf("NextDue = %d, %v; want 42", due, err)
+	}
+}
+
+// TestExecBackendNextDueRefusesAFIFOEnvFile pins NextDue's nested dispatch:
+// its env file lives on tenant-writable ground exactly like instanceEnv's
+// does, so a FIFO planted there must fail the read fast rather than block
+// the probe forever.
+func TestExecBackendNextDueRefusesAFIFOEnvFile(t *testing.T) {
+	b, rt := nestedBackend(t, &fakeControl{}, &fakeUnit{})
+	instDir := provision.InstanceDir(b.DataDir, rt.Host)
+	if err := os.MkdirAll(instDir, 0o755); err != nil {
+		t.Fatalf("mkdir instance dir: %v", err)
+	}
+	envPath := filepath.Join(instDir, rt.Host+".env")
+	if err := unix.Mkfifo(envPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.NextDue(context.Background(), rt)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("NextDue against a FIFO env file succeeded, want an error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("NextDue blocked on a FIFO env file instead of refusing it")
 	}
 }
 

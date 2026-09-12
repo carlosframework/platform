@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -524,11 +526,10 @@ func TestSeedUnitFailureStopsBeforeCleanupAndKeepsTheDBWhenProcessesRemain(t *te
 	}
 }
 
-// TestPrepareRemovesAStaleSocketFile covers the controller ruling that
-// restored prepare's stale-socket removal (fix round 1, item 2): a file
-// left behind at rt.Socket by an earlier, SIGKILLed invocation must not
-// survive into the next one, or every later wake's health check would fail
-// with nothing but a dial timeout.
+// TestPrepareRemovesAStaleSocketFile covers prepare's stale-socket removal:
+// a file left behind at rt.Socket by an earlier, SIGKILLed invocation must
+// not survive into the next one, or every later wake's health check would
+// fail with nothing but a dial timeout.
 func TestPrepareRemovesAStaleSocketFile(t *testing.T) {
 	ctl := &fakeControl{inv: "inv1"}
 	unit := &fakeUnit{}
@@ -549,6 +550,37 @@ func TestPrepareRemovesAStaleSocketFile(t *testing.T) {
 	}
 	if _, err := os.Stat(rt.Socket); !os.IsNotExist(err) {
 		t.Errorf("stale socket file was not removed by prepare: %v", err)
+	}
+}
+
+// TestPrepareRefusesAFIFOAtTheAdminTokenPath pins EnsureAdminTokenBeneath's
+// use from the nested prepare: the token file lives on the same
+// tenant-writable ground as everything else prepare touches, so a FIFO
+// planted at that name must fail prepare fast rather than hang it forever
+// behind the token mint's own read.
+func TestPrepareRefusesAFIFOAtTheAdminTokenPath(t *testing.T) {
+	ctl := &fakeControl{inv: "inv1"}
+	unit := &fakeUnit{}
+	b, rt := nestedBackend(t, ctl, unit)
+	instDir := provision.InstanceDir(b.DataDir, rt.Host)
+	if err := os.MkdirAll(instDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(instDir, rt.Host+".env"), 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, _, err := b.prepare(rt, instancectl.RoleRun)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("prepare against a FIFO'd admin token file succeeded, want an error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("prepare blocked on a FIFO'd admin token file instead of refusing it")
 	}
 }
 

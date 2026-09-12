@@ -43,7 +43,10 @@ func (b *ExecBackend) prepare(rt registry.Route, role instancectl.Role) (instanc
 	}
 	var env map[string]string
 	if role == instancectl.RoleRun || role == instancectl.RoleSeed {
-		if err := EnsureAdminToken(p.envFile); err != nil {
+		// p.dataDir is the instance directory here, tenant-writable ground
+		// (design §3.2), so the token file is minted and read through
+		// instancefs rather than a plain path-based open.
+		if err := EnsureAdminTokenBeneath(p.dataDir, rt.Host+".env"); err != nil {
 			return p, nil, nil, nil, fmt.Errorf("admin token for %s: %w", rt.Host, err)
 		}
 		var err error

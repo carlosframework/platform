@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -287,8 +288,12 @@ func runMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec prov
 		// §8.2) is fenced here exactly as Classify fences it for a wake: its
 		// DB may be mid-copy between the flat and nested paths, and neither
 		// location is safe to checkpoint or purge until the journal clears.
-		// Retried next pass, like every other not-yet-ready state above.
-		if _, err := os.Stat(provision.LayoutJournalPath(cfg.DataDir, rec.Host)); err == nil {
+		// Retried next pass, like every other not-yet-ready state above. A
+		// journal that cannot be read is not proof there isn't one, so only
+		// a definite ErrNotExist counts as "no journal": anything else
+		// fences rather than risks the move against a migration this box
+		// simply failed to see.
+		if _, err := os.Stat(provision.LayoutJournalPath(cfg.DataDir, rec.Host)); !errors.Is(err, fs.ErrNotExist) {
 			log.Printf("moves: %s: layout migration in flight; leaving the move for the next pass", rec.Host)
 			return nil
 		}

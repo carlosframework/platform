@@ -43,14 +43,21 @@ func openDir(dir string) (int, error) {
 }
 
 // OpenBeneath opens name under dir with openat2, following no symlink at
-// any component and never leaving dir. A read-only open also carries
-// O_NONBLOCK on the wire and is then checked with fstat: a FIFO with no
-// writer blocks open(2) indefinitely, and a tenant can plant one anywhere
-// under an instance directory the agent reads by contract (its own run
-// directory, its own env files). O_NONBLOCK is a no-op for opening a
-// regular file, so this changes nothing for the read paths that are
-// already the common case; a non-regular target is refused with
-// ErrNotRegular instead of hanging the caller forever.
+// any component and never leaving dir. Every open, whatever its flags,
+// carries O_NONBLOCK on the wire and is then checked with fstat: a FIFO
+// with no reader on the other end blocks a write-open indefinitely, and
+// one with no writer blocks a read-open indefinitely, and a tenant can
+// plant one anywhere under an instance directory the agent reads OR
+// writes by contract (its run directory, its env files, its admin token
+// file). O_NONBLOCK changes the two blocking cases without changing the
+// non-blocking ones: opening a regular file (the common case, and every
+// O_CREAT|O_EXCL caller's own fresh file) behaves identically either way,
+// a read-open of a FIFO with no writer now returns at once instead of
+// blocking, and a write-open of a FIFO with no reader answers ENXIO at
+// once instead of blocking. Whatever DOES come back with a valid fd (a
+// FIFO opened for read, or for write against an existing reader) is then
+// refused by the fstat check unless it is S_IFREG, so nothing non-regular
+// can be read or written through this function at all.
 func OpenBeneath(dir, name string, flag int, perm os.FileMode) (*os.File, error) {
 	rel, err := cleanRel(name)
 	if err != nil {
@@ -61,13 +68,8 @@ func OpenBeneath(dir, name string, flag int, perm os.FileMode) (*os.File, error)
 		return nil, err
 	}
 	defer unix.Close(dfd)
-	wireFlags := uint64(flag)
-	readOnly := flag == os.O_RDONLY
-	if readOnly {
-		wireFlags |= unix.O_NONBLOCK
-	}
 	how := unix.OpenHow{
-		Flags:   wireFlags | unix.O_CLOEXEC,
+		Flags:   uint64(flag) | unix.O_NONBLOCK | unix.O_CLOEXEC,
 		Mode:    uint64(perm.Perm()),
 		Resolve: resolveFlags,
 	}
@@ -82,16 +84,14 @@ func OpenBeneath(dir, name string, flag int, perm os.FileMode) (*os.File, error)
 		return nil, &os.PathError{Op: "openat2", Path: filepath.Join(dir, rel), Err: err}
 	}
 	path := filepath.Join(dir, rel)
-	if readOnly {
-		var st unix.Stat_t
-		if err := unix.Fstat(fd, &st); err != nil {
-			unix.Close(fd)
-			return nil, &os.PathError{Op: "fstat", Path: path, Err: err}
-		}
-		if st.Mode&unix.S_IFMT != unix.S_IFREG {
-			unix.Close(fd)
-			return nil, fmt.Errorf("%w: %s", ErrNotRegular, path)
-		}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		unix.Close(fd)
+		return nil, &os.PathError{Op: "fstat", Path: path, Err: err}
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		unix.Close(fd)
+		return nil, fmt.Errorf("%w: %s", ErrNotRegular, path)
 	}
 	return os.NewFile(uintptr(fd), path), nil
 }

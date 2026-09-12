@@ -66,7 +66,7 @@ func TestLogListenerTeesOneConnectionAndRefusesASecond(t *testing.T) {
 
 // Close must shut the accepted connection and wait for the tee: a line
 // written after Close returns must not reach the sink, and the tee
-// goroutine must not outlive the listener (task 3 review, item 1).
+// goroutine must not outlive the listener.
 func TestLogListenerCloseShutsTheConnectionAndWaitsForTheTee(t *testing.T) {
 	dir, err := os.MkdirTemp("", "ll")
 	if err != nil {

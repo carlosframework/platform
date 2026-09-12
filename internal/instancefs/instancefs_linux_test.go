@@ -222,6 +222,31 @@ func TestOpenBeneathRefusesAFIFOInsteadOfBlocking(t *testing.T) {
 	}
 }
 
+// TestOpenBeneathRefusesAWriteOpenOfAFIFO pins the write-side half of the
+// same fix: a write-open of a FIFO with no reader on the other end blocks
+// open(2) indefinitely too, and the admin token file this backs an append
+// onto is on the same tenant-writable ground as anything OpenBeneath reads.
+// O_NONBLOCK turns that into an immediate ENXIO instead.
+func TestOpenBeneathRefusesAWriteOpenOfAFIFO(t *testing.T) {
+	dir := t.TempDir()
+	if err := unix.Mkfifo(filepath.Join(dir, "token"), 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := OpenBeneath(dir, "token", os.O_WRONLY|os.O_APPEND, 0)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("write-open of a FIFO with no reader succeeded, want an error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("write-open blocked on a FIFO with no reader instead of refusing it")
+	}
+}
+
 func TestReadBeneathLimitRefusesALargeFile(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "big"), make([]byte, 4096), 0o600); err != nil {

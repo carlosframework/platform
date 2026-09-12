@@ -272,6 +272,33 @@ func TestMovesPassCutFencedByLayoutJournal(t *testing.T) {
 	}
 }
 
+// TestMovesPassCutFencedWhenTheJournalCannotBeRead pins the fail-closed
+// fix: a journal directory os.Stat cannot even resolve (ENOTDIR here, a
+// plain file sitting where "layout" should be a directory) is not proof
+// there is no journal, and must fence the cut exactly as a readable
+// journal does, not fail open and let it proceed.
+func TestMovesPassCutFencedWhenTheJournalCannotBeRead(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()), provision.MovePromoteReady(time.Now()), provision.MoveMarkCutting())
+	h.f.put("data-ie", "instances/"+host+"/generations/g/snapshot", "e1")
+	// A file where the journal's own parent directory should be: any stat
+	// under it fails with ENOTDIR, never ENOENT.
+	if err := writeFileForTest(filepath.Join(h.cfg.DataDir, "layout"), "not a directory"); err != nil {
+		t.Fatal(err)
+	}
+	h.quiet = true
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.f.ops) != 0 {
+		t.Fatalf("cut proceeded past an unreadable layout fence: %v", h.f.ops)
+	}
+	if got := h.read(t, host); got.Region != "ie" || got.Move.State != provision.MoveCutting {
+		t.Fatalf("cut state advanced past an unreadable layout fence: %+v", got)
+	}
+}
+
 // A cutting move for a nested row checkpoints the row's OWN DBPath, not the
 // legacy <DataDir>/<host>.db guess: a nested row's DB lives under
 // provision.InstanceDir and the flat guess names a file that was never

@@ -715,7 +715,18 @@ func (b *ExecBackend) waitSeedCgroupEmpty(ctx context.Context, rt registry.Route
 // same env file the spawn path hands the child (the activator holds it either
 // way).
 func (b *ExecBackend) NextDue(ctx context.Context, rt registry.Route) (int64, error) {
-	fileEnv, err := readEnvFile(b.pathsFor(rt).envFile)
+	paths := b.pathsFor(rt)
+	// A nested host's env file lives on tenant-writable ground (design
+	// §3.2), the same as instanceEnv's read of it: go through instancefs
+	// rather than a plain read, so a name planted there cannot be anything
+	// but a regular file, on pain of an error instead of a hang.
+	read := readEnvFile
+	if paths.layout == LayoutNested {
+		read = func(path string) (map[string]string, error) {
+			return readEnvFileBeneath(filepath.Dir(path), filepath.Base(path))
+		}
+	}
+	fileEnv, err := read(paths.envFile)
 	if err != nil {
 		return 0, fmt.Errorf("read env file: %w", err)
 	}
