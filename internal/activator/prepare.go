@@ -71,16 +71,21 @@ func (b *ExecBackend) prepare(rt registry.Route, role instancectl.Role) (instanc
 	}
 	var ctl *edge.ControlListener
 	if role == instancectl.RoleRun {
-		// No pre-emptive removal of a stale rt.Socket here (deviation from
-		// an earlier draft of this method): startChild does not do this
-		// for a flat host either — a leftover socket file fails the
-		// SUBSEQUENT bind with "address already in use", which
-		// memberSafeWakeReason already recognises as the stale-socket wake
-		// trap (#129) and reports as a diagnosis rather than a symptom.
-		// Removing it here would silently paper over exactly the case #129
-		// exists to surface: two invocations of the same host actually
-		// live at once. The two spawn paths stay consistent on this by
-		// construction rather than by a second copy of the same rule.
+		// Nothing is running: either this is the first invocation of this
+		// role for this host, or the unit is not active (Start would not
+		// have reached prepare otherwise) — so any file at rt.Socket is a
+		// leftover from an earlier invocation, most likely one that was
+		// SIGKILLed before its own bind was ever established. On the
+		// nested path the agent itself never binds this socket (the app
+		// does, inside its own namespace, once the trampoline execs it),
+		// so unlike startChild's flat spawn there is no "our own live
+		// process squatting on it" case this could ever race: removing it
+		// here is safe by construction, and leaving it in place would fail
+		// EVERY later wake's health check with nothing but a dial timeout —
+		// no member-facing diagnosis at all, unlike the flat path's #129
+		// handling, which at least turns the bind failure into a named
+		// error (memberSafeWakeReason).
+		_ = os.Remove(rt.Socket)
 		ctl = b.listenControl(rt, p.envFile)
 	}
 	logs, err := listenLogs(b.logSocket(rt.Host, role), b.logEmitter(rt))

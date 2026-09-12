@@ -570,8 +570,8 @@ func (c *capBuffer) String() string {
 // seedArgv and withoutVars calls seedChild uses, so the two cannot drift.
 func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route) error {
 	host := rt.Host
-	if b.Control == nil {
-		return fmt.Errorf("%s: instance control channel not configured", host)
+	if err := b.nestedGate(rt); err != nil {
+		return err
 	}
 	if err := b.ensureLiveLink(ctx, host); err != nil {
 		return err
@@ -600,31 +600,56 @@ func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route) error {
 	_, statErr := os.Stat(dbPath)
 	seedOwnsDB := seedCreatedTheDB(statErr)
 
-	sctx, cancel := context.WithTimeout(ctx, seedTimeout)
-	defer cancel()
 	log.Printf("activator: seeding %s: %s", host, strings.Join(argv, " "))
+	// The client already bounds a seed call at instancectl.DeadlineSeed —
+	// wrapping ctx any tighter here (seedTimeout, at 2m, is shorter) would
+	// guarantee the failure path on every seed that legitimately runs
+	// longer than that. Wrapping at the SAME deadline is redundant with the
+	// client's own timeout but harmless, and keeps this call visibly
+	// bounded without second-guessing how long a seed may take.
+	sctx, cancel := context.WithTimeout(ctx, instancectl.DeadlineSeed)
 	res, err := b.Control.Seed(sctx, host, b.tier(rt).MemoryMax)
+	cancel()
 	if err != nil {
-		if seedOwnsDB {
-			removeSeedDB(dbPath)
-		}
-		return fmt.Errorf("seed for %s: %w", host, err)
-	}
-	// §6.2: the result the control service reports is only trustworthy once
-	// the seed's cgroup is provably empty — systemd reporting the unit
-	// inactive is not the same fact as no process from it still running and
-	// possibly still writing the database this result is about to judge.
-	if err := b.waitSeedCgroupEmpty(ctx, rt); err != nil {
-		log.Printf("activator: %s: seed cgroup did not empty: %v", host, err)
+		return b.seedUnitFailed(ctx, rt, dbPath, seedOwnsDB, fmt.Errorf("seed for %s: %w", host, err))
 	}
 	if res.Result != "success" {
-		if seedOwnsDB {
-			removeSeedDB(dbPath)
-		}
-		return fmt.Errorf("seed for %s failed: exit %s (%s)", host, res.Status, res.Result)
+		return b.seedUnitFailed(ctx, rt, dbPath, seedOwnsDB, fmt.Errorf("seed for %s failed: exit %s (%s)", host, res.Status, res.Result))
 	}
 	log.Printf("activator: seeded %s", host)
 	return nil
+}
+
+// seedUnitFailed is seedUnit's shared failure tail (controller ruling, fix
+// round 1): on EITHER failure shape — Control.Seed itself errored, or it
+// answered with a non-success result — the seed unit is stopped and its
+// cgroup is proven empty BEFORE any database cleanup runs, never after.
+// The earlier ordering ran the cleanup on the bare result, which could race
+// a seed process SIGKILL hadn't actually reaped yet — exactly the class of
+// bug Stop's own ErrStillRunning discipline exists to rule out elsewhere.
+// removeSeedDB runs only when seedOwnsDB AND the wait proved the cgroup
+// empty; when it did not, nothing is removed and the returned error says
+// so, because a database is not safe to delete out from under a process
+// that might still be writing it.
+func (b *ExecBackend) seedUnitFailed(ctx context.Context, rt registry.Route, dbPath string, seedOwnsDB bool, cause error) error {
+	host := rt.Host
+	// Detached from ctx's own cancellation (it may already be why the seed
+	// failed) but still bounded, exactly like Stop's own stop call.
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), instancectl.DeadlineControl)
+	if err := b.Control.Stop(sctx, host, instancectl.RoleSeed); err != nil {
+		log.Printf("activator: %s: stop seed unit after failure: %v", host, err)
+	}
+	cancel()
+	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), actStopTimeout)
+	emptyErr := b.waitSeedCgroupEmpty(wctx, rt)
+	wcancel()
+	if emptyErr != nil {
+		return fmt.Errorf("%w (the seed's processes remain after stopping it; its database was left in place: %v)", cause, emptyErr)
+	}
+	if seedOwnsDB {
+		removeSeedDB(dbPath)
+	}
+	return cause
 }
 
 // waitSeedCgroupEmpty polls the seed unit's cgroup.events until it reports
@@ -978,13 +1003,8 @@ func (b *ExecBackend) normalizeSocketMode(rt registry.Route, proc Proc) {
 // than exec'd directly — the agent has no privilege to enter the tenant's
 // namespace, only the control service does.
 func (b *ExecBackend) startUnit(ctx context.Context, rt registry.Route) (Proc, string, error) {
-	if b.Control == nil {
-		return nil, "", fmt.Errorf("%s: instance control channel not configured", rt.Host)
-	}
-	if b.NestedOK != nil {
-		if err := b.NestedOK(); err != nil {
-			return nil, "", fmt.Errorf("%s: refusing to wake an isolated instance: %w", rt.Host, err)
-		}
+	if err := b.nestedGate(rt); err != nil {
+		return nil, "", err
 	}
 	if err := b.ensureLiveLink(ctx, rt.Host); err != nil {
 		return nil, "", err
@@ -1029,13 +1049,46 @@ func (b *ExecBackend) startUnit(ctx context.Context, rt registry.Route) (Proc, s
 		}
 	}
 	if err := waitHealthyCtx(ctx, rt.Socket, spawnHealthTimeout); err != nil {
+		// Set before the Stop call below, closing the same race Stop's own
+		// internal set leaves open by a few instructions: observe runs
+		// concurrently from the moment newUnitProc started it, and setting
+		// this here rather than waiting for it to happen inside up.Stop
+		// means the observer can never see a foreign invocation appear and
+		// fire its own redundant stop for a unit we already know we are
+		// about to stop (controller ruling, fix round 1).
+		up.stopRequested.Store(true)
 		stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
 		defer cancel()
-		_ = up.Stop(stopCtx)
+		if serr := up.Stop(stopCtx); serr != nil {
+			// The health error, not this one, is the wake's failure — the
+			// observer stands down on its own once the stop actually
+			// lands (stopRequested above), so an ErrStillRunning here
+			// just means it had not landed yet within actStopTimeout, not
+			// that the wake should be retried differently.
+			log.Printf("activator: %s: stop after failed health wait: %v", rt.Host, serr)
+		}
 		return nil, "", err
 	}
 	b.normalizeSocketMode(rt, up)
 	return up, spawnVer, nil
+}
+
+// nestedGate is the pre-flight check every nested spawn path runs first
+// (controller ruling, fix round 1): no root instance-control channel
+// configured, or the box itself is not fit to run an isolated instance
+// (NestedOK's own mounts and /ready check), refuses before anything else
+// runs. Shared so seedUnit and startSidecarUnit gate on NestedOK exactly
+// like startUnit does — before this ruling, only startUnit checked it.
+func (b *ExecBackend) nestedGate(rt registry.Route) error {
+	if b.Control == nil {
+		return fmt.Errorf("%s: instance control channel not configured", rt.Host)
+	}
+	if b.NestedOK != nil {
+		if err := b.NestedOK(); err != nil {
+			return fmt.Errorf("%s: refusing to wake an isolated instance: %w", rt.Host, err)
+		}
+	}
+	return nil
 }
 
 // instanceEnv composes the host's two EnvironmentFile layers, both optional
@@ -1220,8 +1273,8 @@ func (b *ExecBackend) startSidecarChild(_ context.Context, rt registry.Route) (P
 // single layer, read straight from its own file, never merged with the
 // instance's two-layer config.
 func (b *ExecBackend) startSidecarUnit(ctx context.Context, rt registry.Route) (Proc, error) {
-	if b.Control == nil {
-		return nil, fmt.Errorf("%s: instance control channel not configured", rt.Host)
+	if err := b.nestedGate(rt); err != nil {
+		return nil, err
 	}
 	p, _, logs, fileEnv, err := b.prepare(rt, instancectl.RoleSidecar)
 	if err != nil {

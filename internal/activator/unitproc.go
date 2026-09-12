@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -38,6 +40,12 @@ type unitProc struct {
 	exited      atomic.Bool
 	done        chan struct{}
 	closeOnce   atomic.Bool
+	// stopRequested is set before the FIRST Control.Stop this proc's owner
+	// ever issues for it (fix round 1, controller ruling): once true, the
+	// observer stops treating a differently-invoked or not-yet-invoked unit
+	// as a FOREIGN restart to stop on its own — it is instead the proof
+	// that our own invocation is already over (see observe).
+	stopRequested atomic.Bool
 }
 
 func (b *ExecBackend) newUnitProc(rt registry.Route, role instancectl.Role, p instancePaths, inv string, ctl *edge.ControlListener, logs *logListener) *unitProc {
@@ -55,6 +63,10 @@ func (p *unitProc) Exited() bool { return p.exited.Load() }
 // listener after the process is gone).
 func (p *unitProc) Stop(ctx context.Context) error {
 	if !p.Exited() {
+		// Set before the Control.Stop call, not after: observe polls
+		// concurrently, and a stop it cannot yet see as "requested" would
+		// still fire its own foreign-invocation stop for the same unit.
+		p.stopRequested.Store(true)
 		sctx, cancel := context.WithTimeout(ctx, instancectl.DeadlineControl)
 		err := p.b.Control.Stop(sctx, p.rt.Host, p.role)
 		cancel()
@@ -101,6 +113,7 @@ func (b *ExecBackend) observe(p *unitProc) {
 	}
 	foreignStopped := false
 	lastRemain := time.Time{}
+	lastEventsErr := time.Time{}
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		active, inv, err := state(ctx, p.unit)
@@ -117,7 +130,26 @@ func (b *ExecBackend) observe(p *unitProc) {
 		case active == "inactive" || active == "failed":
 			terminal = true
 		}
-		if foreign && !foreignStopped {
+
+		// A stop of OUR OWN invocation is outstanding (Stop was already
+		// called): systemd starts a fresh invocation of the same unit only
+		// once the previous one's stop job has fully completed, so seeing
+		// anything that is not provably that same old invocation — a
+		// different id, or none reported yet while the unit sits in a
+		// non-terminal ActiveState (mid-cycle to a fresh one) — is itself
+		// proof our invocation is over. No cgroup check is needed here:
+		// there is no "our process might still be running" left to
+		// disprove, because systemd's own state machine already disproved
+		// it by allowing a new invocation to begin (controller ruling, fix
+		// round 1).
+		if p.stopRequested.Load() && err == nil && !terminal && (foreign || inv == "") {
+			emitEvent(b.Logs, p.rt, "warn", "instance exited (status unknown: replaced after stop)")
+			p.exited.Store(true)
+			close(p.done)
+			return
+		}
+
+		if foreign && !foreignStopped && !p.stopRequested.Load() {
 			log.Printf("activator: %s: unit restarted outside the activator (invocation %s, ours %s); stopping it", p.rt.Host, inv, p.invocation)
 			sctx, scancel := context.WithTimeout(context.Background(), instancectl.DeadlineControl)
 			if err := b.Control.Stop(sctx, p.rt.Host, p.role); err != nil {
@@ -129,11 +161,31 @@ func (b *ExecBackend) observe(p *unitProc) {
 		if terminal || (foreign && foreignStopped) {
 			exists, populated, eerr := events(p.slice, p.unit)
 			if eerr != nil {
-				log.Printf("activator: %s: cgroup.events: %v", p.rt.Host, eerr)
+				// A read error is not evidence of anything — not exited,
+				// not still running, just unknown. Treating it as "cgroup
+				// empty" would let a still-running process's exit be
+				// reported anyway, exactly what this proof scheme exists
+				// to prevent (design §6.5); rate-limited the same way the
+				// "processes remain" line below is, since a persistent
+				// read failure would otherwise flood the log every poll.
+				if time.Since(lastEventsErr) > 2*time.Second {
+					log.Printf("activator: %s: cgroup.events: %v", p.rt.Host, eerr)
+					lastEventsErr = time.Now()
+				}
+				time.Sleep(poll)
+				continue
 			}
 			if !exists || !populated {
 				if terminal {
-					emitEvent(b.Logs, p.rt, exitLevel(p), exitLine(p))
+					rec, ok := p.readRecord()
+					emitEvent(b.Logs, p.rt, exitLevel(rec, ok), exitLine(rec, ok))
+					// The record is single-use (design §6.5): consumed
+					// exactly once into the member-facing line above, then
+					// cleared so it can never be misread as evidence for a
+					// LATER invocation of this same role (prepare only
+					// clears records left over from EARLIER invocations;
+					// this one is this invocation's own to remove).
+					p.removeRecord()
 				} else {
 					emitEvent(b.Logs, p.rt, "warn", "instance exited (status unknown: restarted outside the activator)")
 				}
@@ -153,13 +205,14 @@ func (b *ExecBackend) observe(p *unitProc) {
 	}
 }
 
-// exitLine reads the advisory record for this invocation and words the
-// event line as childProc does: a non-zero status is a warn line, a clean
-// exit is info, and no record is unknown. The record is tenant-writable
-// text (design §6.5, final review of plan 2), so every field that reaches
-// the line passes through recordToken first.
-func exitLine(p *unitProc) string {
-	rec, ok := p.readRecord()
+// exitLine words the event line from the advisory record observe already
+// read (fix round 1: read once, pass to both exitLine and exitLevel, so the
+// two can never disagree from reading the file twice with something
+// changing in between), the same way childProc does: a non-zero status is a
+// warn line, a clean exit is info, and no record is unknown. The record is
+// tenant-writable text (design §6.5, final review of plan 2), so every
+// field that reaches the line passes through recordToken first.
+func exitLine(rec instancectl.ExitRecord, ok bool) string {
 	switch {
 	case !ok:
 		return "instance exited (status unknown: no exit record)"
@@ -188,8 +241,9 @@ func recordToken(s string) string {
 	return s
 }
 
-func exitLevel(p *unitProc) string {
-	if rec, ok := p.readRecord(); ok && (rec.Result == "success" || (rec.Code == "exited" && rec.Status == "0")) {
+// exitLevel is exitLine's companion, from the same read (see exitLine).
+func exitLevel(rec instancectl.ExitRecord, ok bool) string {
+	if ok && (rec.Result == "success" || (rec.Code == "exited" && rec.Status == "0")) {
 		return "info"
 	}
 	return "warn"
@@ -205,6 +259,15 @@ func (p *unitProc) readRecord() (instancectl.ExitRecord, bool) {
 		return instancectl.ExitRecord{}, false
 	}
 	return rec, true
+}
+
+// removeRecord deletes this invocation's own advisory exit record (design
+// §6.5) after observe has consumed it into the member-facing event line.
+// Best-effort: a record that is already gone, or a filesystem that refuses
+// the remove, leaves nothing worse than what prepare's own stale-record
+// sweep would have cleared on the NEXT invocation anyway.
+func (p *unitProc) removeRecord() {
+	_ = os.Remove(filepath.Join(p.runDir, instancectl.ExitRecordName(p.role, p.invocation)))
 }
 
 // cgroupRoot is CgroupRoot with the nil default applied.
