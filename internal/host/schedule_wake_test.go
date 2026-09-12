@@ -238,7 +238,7 @@ func TestScheduledTickWakesASleepingInstanceAndItHibernatesAgain(t *testing.T) {
 	now := time.Now().UTC()
 	occurrence := now.Unix() - 5
 	r := &schedule.Runner{
-		Reg: reg, Deliver: &activatorDeliverer{svc: svc}, Token: scheduleToken(dd, svc),
+		Reg: reg, Deliver: &activatorDeliverer{svc: svc}, Token: scheduleToken(dd, svc, reg),
 		Now: func() time.Time { return now }, Timeout: 30 * time.Second,
 		Box: "box1", Build: "test",
 	}
@@ -257,7 +257,7 @@ func TestScheduledTickWakesASleepingInstanceAndItHibernatesAgain(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("the handler never ran — the tick did not wake the sleeping instance")
 	}
-	tok, err := scheduleToken(dd, svc)(host)
+	tok, err := scheduleToken(dd, svc, reg)(host)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,75 @@
+# The readiness probe (isolated-exec design §8.5): a oneshot under the SAME
+# namespace text as the tenant templates (the test pins the block byte for
+# byte), run by carlos-instance-control at its start and every five
+# minutes. From inside it asserts what a tenant would see and prints a
+# verdict; the unit's StandardOutput=truncate: lands it where the control
+# service reads it. It exits 0 whatever the verdict: the verdict is the
+# output. Its instance directory is _probe, a name no host can have; the
+# tmpfiles lines create it.
+[Unit]
+Description=carlos instance isolation probe
+Requires=data-instances.mount run-carlos-instances.mount
+After=data-instances.mount run-carlos-instances.mount
+
+[Service]
+Type=oneshot
+ExecStart=/opt/carlos/carlos instance-probe
+User=carlos
+Group=carlos
+Slice=carlos-instances.slice
+StandardOutput=truncate:/run/carlos-control/probe.out
+StandardError=journal
+TimeoutStartSec=30
+# The instance's own two directories, the only writable data paths.
+BindPaths=/data/instances/_probe /run/carlos/instances/_probe
+ReadWritePaths=/data/instances/_probe /run/carlos/instances/_probe
+
+# --- the namespace (titogo@.service, 2026-07-31 design, on systemd 257) ---
+ProtectSystem=strict
+TemporaryFileSystem=/data:ro
+TemporaryFileSystem=/run/carlos:ro
+# Every other tree a carlos-uid unit writes on the box is hidden the same
+# way (codex R9-2): the restore drills' cache under /var/cache, and
+# /var/lib as a class. An instance needs nothing from either.
+TemporaryFileSystem=/var/cache:ro
+TemporaryFileSystem=/var/lib:ro
+# Root-written credentials a carlos-GROUP process may read live here:
+# /etc/carlos/relay-masters is root:carlos 0640 for carlos-relay.service,
+# and an instance's Group=carlos would read it too (codex R10-1). An
+# instance gets its configuration through its launch file and needs
+# nothing from /etc/carlos. /run/carlos-control is the root control
+# service's socket directory (design §5.2): hiding it here too means a
+# connect from inside any instance's namespace is impossible outright,
+# not merely refused by the peer check on the far end (final review,
+# plan 2, item 3).
+InaccessiblePaths=/etc/carlos /run/carlos-control
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# /sys/fs/cgroup read-only: the edge's delegated subtree is carlos-owned,
+# and its cgroup.kill / cgroup.freeze would otherwise be one write away
+# for a same-uid tenant (codex R9-1).
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivatePIDs=yes
+RestrictNamespaces=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RemoveIPC=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# --- per-service resources; the tier lives on the host slice (§4.3) ---
+TasksMax=64
+MemoryMax=64M

@@ -379,6 +379,17 @@ func TestMaintenanceFailedBackendStartRemainsUnproven(t *testing.T) {
 		t.Fatal("hidden cleanup failure became proof", err)
 	}
 }
+
+// Before design §6.7 this restart ran synchronously under a.mu, so a fence
+// attempt that raced a stalled StartSidecar found the lock held and came
+// back ErrFenceNotInstalled without ever touching the entry. Moving the
+// call off a.mu means a stalled restart can't block anything else,
+// including FenceAndStop: it now installs its fence immediately. What
+// still bounds a short-context attempt is stop()'s own wait
+// (sidecarStopTimeout) for the stalled restart to land before it can act
+// on e.sidecar, so the outcome changes (ErrStopUnproven, fence installed)
+// but a stalled sidecar still keeps a checked stop from completing
+// instantly, which is the property this test exists to cover.
 func TestMaintenanceFenceSerializesSidecarSweepReplacement(t *testing.T) {
 	a, e, _, side, rep := maintenanceAwake(t)
 	gate, entered := make(chan struct{}), make(chan struct{})
@@ -388,23 +399,22 @@ func TestMaintenanceFenceSerializesSidecarSweepReplacement(t *testing.T) {
 	a.backend = &maintenanceBackend{fakeBackend: base, side: next, sideGate: gate, sideEntered: entered, rep: rep}
 	side.exited.Store(true)
 	e.sidecarWanted = true
-	sweep := make(chan struct{})
-	go func() { a.sweepOnce(); close(sweep) }()
+	// sweepOnce itself now returns immediately. The restart it launches
+	// runs in its own goroutine, which is what's actually gated below.
+	a.sweepOnce()
 	<-entered
-	if proof, err := a.FenceAndStop(maintenanceContext(t, 15*time.Millisecond), e.host, 1); err != ErrFenceNotInstalled || proof != nil {
+
+	if proof, err := a.FenceAndStop(maintenanceContext(t, 15*time.Millisecond), e.host, 1); err != ErrStopUnproven || proof != nil {
 		t.Fatal("blocked replacement yielded proof", err)
 	}
-	close(gate)
-	<-sweep
-	if !a.wakeAllowed(e.host) {
-		t.Fatal("timed-out admission attempt installed a fence")
+	if a.wakeAllowed(e.host) {
+		t.Fatal("fenced admission attempt failed to install its fence")
 	}
+	close(gate)
 	if proof, err := a.FenceAndStop(maintenanceContext(t, time.Second), e.host, 1); err != nil || !proof.Matches(e.host, 1) {
 		t.Fatal("replacement escaped checked stop", err)
 	}
-	if next.calls.Load() != 1 {
-		t.Fatal("replacement sidecar was not stopped")
-	}
+	waitFor(t, "the discarded replacement to be stopped", func() bool { return next.calls.Load() == 1 })
 	before := base.sidecarStartCount()
 	a.sweepOnce()
 	if base.sidecarStartCount() != before {
@@ -519,6 +529,9 @@ func TestMaintenanceFailedSidecarHandlesRemainOwned(t *testing.T) {
 				old.exited.Store(true)
 				a.entries[rt.Host] = &actEntry{host: rt.Host, route: rt, state: actAwake, proc: main, rep: rep, sidecar: old, sidecarWanted: true, lastActive: a.now()}
 				a.sweepOnce()
+				// The restart call runs off a.mu (design §6.7); give it a
+				// moment to land before inspecting what it installed.
+				waitFor(t, "sidecar restart to land", func() bool { return base.sidecarStartCount() == 1 && a.sidecarSettled(rt.Host) })
 			}
 			a.mu.Lock()
 			entry := a.entries[rt.Host]

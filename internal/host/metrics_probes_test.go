@@ -182,3 +182,58 @@ func TestListExecCgroupsFindsPerHostDirs(t *testing.T) {
 		t.Fatalf("empty root must scan nothing, got %+v", out)
 	}
 }
+
+// TestListCarlosUnitsFindsUnitsUnderCarlosSlice pins the review fix: once
+// carlos-edge.service moved into carlos.slice (isolated-exec design §4.3),
+// realUnitReadings must scan cgroupCarlosSliceDir as a second root or the
+// edge's metrics row silently vanishes. listCarlosUnits itself is root-
+// agnostic (it takes root as an argument precisely so callers can point it
+// at either slice), so this pins that a fixture shaped like the real
+// carlos.slice — a flat carlos-edge.service leaf holding memory.current, the
+// same file readUnitRaw actually reads — is discovered from that second
+// root, and that scanning it does not also resurface anything from a
+// system.slice-shaped root scanned separately.
+func TestListCarlosUnitsFindsUnitsUnderCarlosSlice(t *testing.T) {
+	root := t.TempDir()
+	carlosSlice := filepath.Join(root, "carlos.slice")
+	edgeDir := filepath.Join(carlosSlice, "carlos-edge.service")
+	if err := os.MkdirAll(edgeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(edgeDir, "memory.current"), []byte("12345\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := listCarlosUnits(carlosSlice)
+	if len(got) != 1 {
+		t.Fatalf("discovered %d units under carlos.slice, want 1: %+v", len(got), got)
+	}
+	if got[0].name != "carlos-edge.service" || got[0].dir != edgeDir {
+		t.Fatalf("got %+v, want name carlos-edge.service dir %s", got[0], edgeDir)
+	}
+
+	// A system.slice-shaped root scanned on its own must not also produce
+	// the edge: the two roots are independent, so an edge found only under
+	// carlos.slice must not be double-reported when both scans are combined
+	// the way realUnitReadings combines them.
+	systemSlice := filepath.Join(root, "system.slice")
+	if err := os.MkdirAll(systemSlice, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	systemGot := listCarlosUnits(systemSlice)
+	if len(systemGot) != 0 {
+		t.Fatalf("system.slice root found %+v, want none: the edge only lives under carlos.slice now", systemGot)
+	}
+
+	combined := append(append([]unitCgroup{}, systemGot...), got...)
+	seen := map[string]bool{}
+	for _, u := range combined {
+		if seen[u.name] {
+			t.Fatalf("unit %q double-reported when combining both scan roots: %+v", u.name, combined)
+		}
+		seen[u.name] = true
+	}
+	if !seen["carlos-edge.service"] {
+		t.Fatalf("carlos-edge.service missing from the combined scan: %+v", combined)
+	}
+}

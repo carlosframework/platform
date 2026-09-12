@@ -23,12 +23,16 @@ package activator
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/carlosframework/platform/internal/instancefs"
 )
 
 // adminTokenMu serializes minting across the process. Two callers can find
@@ -109,12 +113,46 @@ func wellFormedAdminToken(tok string) bool {
 // shape-checked, and a value that isn't the shape this mints is reported and
 // left exactly as it is.
 func EnsureAdminToken(path string) error {
+	return ensureAdminToken(filepath.Dir(path), filepath.Base(path), false)
+}
+
+// EnsureAdminTokenBeneath is EnsureAdminToken for a nested row's own env
+// file (design §3.2): the file lives on tenant-writable ground, so the read
+// and the append both go through instancefs.OpenBeneath instead of a plain
+// path-based open, refusing anything a tenant could plant there that is not
+// the regular file this contract expects (a FIFO the plain calls would
+// otherwise block on forever).
+//
+// EnsureAdminToken is expressed as a call into the same body (below) rather
+// than as a second copy of the mint-and-parse logic, because its own
+// os.ReadFile/os.OpenFile calls are byte-identical in behavior to going
+// through instancefs for a path no tenant can ever reach: nothing on the
+// flat path is ever a symlink or a special file in practice, and
+// instancefs adds only refusals, never a different outcome, for an
+// ordinary regular file. Splitting path into dir/name here, once, is what
+// lets both callers share every line after the read.
+func EnsureAdminTokenBeneath(dir, name string) error {
+	return ensureAdminToken(dir, name, true)
+}
+
+// ensureAdminToken is EnsureAdminToken's and EnsureAdminTokenBeneath's
+// shared body. beneath selects which pair of I/O primitives the read and
+// the append use; everything else, the parse, the mode check, the shape
+// check, the mint, is one piece of logic so the two callers cannot drift.
+func ensureAdminToken(dir, name string, beneath bool) error {
+	path := filepath.Join(dir, name)
 	adminTokenMu.Lock()
 	defer adminTokenMu.Unlock()
 	// Read the raw bytes once: they answer both questions this needs — is a
 	// token already there, and does the file end on a line boundary.
-	raw, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
+	var raw []byte
+	var err error
+	if beneath {
+		raw, err = instancefs.ReadBeneathLimit(dir, name, 1<<20)
+	} else {
+		raw, err = os.ReadFile(path)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
 	if tok := parseEnvBytes(raw)["CARLOS_ADMIN_TOKEN"]; tok != "" {
@@ -170,7 +208,12 @@ func EnsureAdminToken(path string) error {
 	}
 	// Append rather than rewrite: the instance owns this file, and a
 	// read-modify-write would race anything else editing it.
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+	var f *os.File
+	if beneath {
+		f, err = instancefs.OpenBeneath(dir, name, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+	} else {
+		f, err = os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+	}
 	if err != nil {
 		return fmt.Errorf("open %s: %w", path, err)
 	}

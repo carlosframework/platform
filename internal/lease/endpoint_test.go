@@ -10,9 +10,12 @@ package lease
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -259,5 +262,42 @@ func TestResolveRegion_PrefersAWSRegionEnv(t *testing.T) {
 	}
 	if got != "nbg1" {
 		t.Errorf("resolveRegion = %q, want %q (AWS_REGION must outrank the non-AWS default)", got, "nbg1")
+	}
+}
+
+// TestRestoreCreatesTheOutputPathsParentDirectory pins the review fix: a
+// nested row's instance directory does not exist before its first wake (it
+// is created by the spawn path, which runs after Restore), so Restore must
+// create OutputPath's parent itself rather than fail with ENOENT before the
+// spawn path ever gets a chance to.
+func TestRestoreCreatesTheOutputPathsParentDirectory(t *testing.T) {
+	fakeCreds(t)
+	// Every listing this exercises, the v0.3.x/LTX format comparison and
+	// the LTX restore plan itself, is a ListObjectsV2 call; answering all
+	// of them with an empty bucket makes Restore take the "no replica"
+	// path, the one every fresh nested row actually takes on its first wake.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>b</Name><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>`)
+	}))
+	defer srv.Close()
+	t.Setenv("CARLOS_S3_ENDPOINT", srv.URL)
+
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "instances", "h.example.com", "h.example.com.db")
+	if _, err := os.Stat(filepath.Dir(dbPath)); !os.IsNotExist(err) {
+		t.Fatalf("test setup: parent directory already exists")
+	}
+
+	restored, err := Restore(context.Background(), dbPath, "test-bucket", "inst/h.example.com", "")
+	if err != nil {
+		t.Fatalf("Restore into a path whose parent is absent: %v", err)
+	}
+	if restored {
+		t.Fatal("restored = true against an empty bucket, want false (nothing to restore)")
+	}
+	if fi, err := os.Stat(filepath.Dir(dbPath)); err != nil || !fi.IsDir() {
+		t.Fatalf("Restore did not create the output path's parent directory: %v", err)
 	}
 }

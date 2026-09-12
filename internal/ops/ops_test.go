@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 
 	_ "modernc.org/sqlite"
@@ -81,6 +82,41 @@ func TestConfigGenSkipsHibernatingRoutes(t *testing.T) {
 	}
 	if !strings.Contains(cfg, "region: eu-west-1") {
 		t.Fatalf("replica region missing:\n%s", cfg)
+	}
+}
+
+// TestFleetDBsDiscoversNestedDatabases pins the isolated-exec companion to
+// the flat glob above (design §7): a route's DBPath being "claimed" only
+// FILTERS what the glob already found. For a non-unit route it never adds
+// a path by itself, so a nested row's database, under
+// <dataDir>/instances/<id>/<host>.db, would stay invisible to replication
+// forever without the nested glob to find it in the first place.
+func TestFleetDBsDiscoversNestedDatabases(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := "nested.example.com"
+	nested := provision.NestedDBPath(dir, host)
+	if err := os.MkdirAll(provision.InstanceDir(dir, host), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nested, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Not hibernating: a resident, activator-managed nested row is exactly
+	// as replicable by this box-wide pass as a flat one.
+	if err := reg.Upsert(registry.Route{Host: host, DBPath: nested, Socket: provision.NestedSocket(host)}); err != nil {
+		t.Fatal(err)
+	}
+
+	dbs, err := FleetDBs(reg, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(dbs, nested) {
+		t.Fatalf("nested database missing from FleetDBs: %v, want %s", dbs, nested)
 	}
 }
 

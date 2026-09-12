@@ -1006,3 +1006,112 @@ func TestValidateShapeGate(t *testing.T) {
 		t.Fatalf("plaintext gate accepted: %v", err)
 	}
 }
+
+func TestInstanceIDShortHostsAreThemselves(t *testing.T) {
+	for _, h := range []string{"h", "bill.go.tito.io", strings.Repeat("a", 40)} {
+		if got := InstanceID(h); got != h {
+			t.Errorf("InstanceID(%q) = %q, want the host itself", h, got)
+		}
+	}
+}
+
+func TestInstanceIDLongHostsAreBoundedAndPrefixed(t *testing.T) {
+	long := strings.Repeat("a", 60) + ".example.com"
+	got := InstanceID(long)
+	if len(got) != MaxInstanceID {
+		t.Fatalf("InstanceID(long) = %q (%d bytes), want %d", got, len(got), MaxInstanceID)
+	}
+	if got[0] != '_' {
+		t.Errorf("InstanceID(long) = %q, want a leading underscore: no valid host has one", got)
+	}
+	if got[1:23] != long[:22] {
+		t.Errorf("InstanceID(long) = %q, want the host's first 22 bytes after the underscore", got)
+	}
+	if got[23] != '-' {
+		t.Errorf("InstanceID(long) = %q, want a dash before the hash", got)
+	}
+	if got != InstanceID(long) {
+		t.Error("InstanceID is not stable")
+	}
+	// Two long hosts sharing a 22-byte prefix get different identifiers.
+	other := strings.Repeat("a", 60) + ".example.org"
+	if InstanceID(other) == got {
+		t.Errorf("InstanceID(%q) == InstanceID(%q); the hash must separate them", long, other)
+	}
+}
+
+func TestInstanceIDDomainsNeverMeet(t *testing.T) {
+	// codex R6-1: the hashed form of one host must never equal any valid
+	// short host. A leading underscore is not a valid host label.
+	long := strings.Repeat("a", 31) + ".example.com"
+	if ValidHostShape(InstanceID(long)) {
+		t.Errorf("InstanceID(%q) = %q is a valid host shape; the domains overlap", long, InstanceID(long))
+	}
+}
+
+func TestNestedHelpersAreKeyedByInstanceID(t *testing.T) {
+	long := strings.Repeat("b", 50) + ".example.com"
+	iid := InstanceID(long)
+	if got, want := InstanceDir("/data", long), "/data/instances/"+iid; got != want {
+		t.Errorf("InstanceDir = %q, want %q", got, want)
+	}
+	if got, want := NestedDBPath("/data/", long), "/data/instances/"+iid+"/"+long+".db"; got != want {
+		t.Errorf("NestedDBPath = %q, want %q (file names keep the full host)", got, want)
+	}
+	if got, want := InstanceRunDir(long), "/run/carlos/instances/"+iid; got != want {
+		t.Errorf("InstanceRunDir = %q, want %q", got, want)
+	}
+	if got, want := NestedSocket(long), "/run/carlos/instances/"+iid+"/app.sock"; got != want {
+		t.Errorf("NestedSocket = %q, want %q", got, want)
+	}
+	if got, want := LogSocket(long, "sidecar"), "/run/carlos/logs/"+iid+".sidecar.sock"; got != want {
+		t.Errorf("LogSocket = %q, want %q", got, want)
+	}
+}
+
+func TestFlatDefaultsUnchangedThisRelease(t *testing.T) {
+	// Spec §8.1: nothing mints nested in this release. The flat helpers
+	// are what routeFor and `carlos add` still use.
+	if got := DefaultSocket("h"); got != "/run/carlos/h.sock" {
+		t.Errorf("DefaultSocket = %q", got)
+	}
+	if got := DefaultDBPath("/data", "h"); got != "/data/h.db" {
+		t.Errorf("DefaultDBPath = %q", got)
+	}
+}
+
+func TestLongestSocketAddressFitsSockaddrUn(t *testing.T) {
+	// codex R5-3: an 80-byte host overflowed the first draft's paths. The
+	// bound is computed, not assumed, over a 253-byte host.
+	if got := LongestSocketAddress(); got > MaxUnixPath {
+		t.Fatalf("longest socket address is %d bytes, over the %d-byte limit", got, MaxUnixPath)
+	}
+	host := strings.Repeat("c", 253)
+	for _, p := range []string{NestedSocket(host), NestedSocket(host) + ".control", LogSocket(host, "sidecar")} {
+		if len(p) > MaxUnixPath {
+			t.Errorf("%q is %d bytes", p, len(p))
+		}
+	}
+}
+
+func TestIsControlEndpoint(t *testing.T) {
+	for path, want := range map[string]bool{
+		ControlSocketPath:                   true,
+		"/run/carlos-control/anything":      true,
+		"/run/carlos-control":               true,
+		"/run/carlos/h.sock":                false,
+		"/run/carlos/instances/h/app.sock":  false,
+		"/run/carlos-controlx/control.sock": false,
+		"/run/titogo/example.sock":          false,
+	} {
+		if got := IsControlEndpoint(path); got != want {
+			t.Errorf("IsControlEndpoint(%q) = %v, want %v", path, got, want)
+		}
+	}
+}
+
+func TestLayoutJournalPath(t *testing.T) {
+	if got := LayoutJournalPath("/data/", "h.example.com"); got != "/data/layout/h.example.com.json" {
+		t.Errorf("LayoutJournalPath = %q", got)
+	}
+}

@@ -30,7 +30,7 @@ import (
 // no separate files to copy. Ported from Eleven's deploy/systemd (renamed,
 // same hardening) and titogo's deploy/systemd (litestream + restore-verify).
 //
-//go:embed units/*.service units/*.timer units/*.socket units/*.path
+//go:embed units/*.service units/*.timer units/*.socket units/*.path units/*.slice units/*.mount
 var unitsFS embed.FS
 
 // serviceUser is the unprivileged account the edge unit runs as; bootstrap
@@ -59,7 +59,39 @@ const socketsGroup = "carlos-sockets"
 // carlos:carlos, so consumer enrollment deliberately does not reach unit
 // tenants. other=0 on both dirs keeps every unenrolled uid out.
 const tmpfilesConf = "d /run/carlos 2750 " + serviceUser + " " + socketsGroup + " -\n" +
-	"d /run/carlos/apps 0750 " + serviceUser + " " + serviceUser + " -\n"
+	"d /run/carlos/apps 0750 " + serviceUser + " " + serviceUser + " -\n" +
+	// The isolated-exec trees (design §3.1, §3.2). Each protected view is
+	// a nosymfollow bind of the dotted raw directory beside it (the mount
+	// units); tmpfiles creates both every boot because /run is tmpfs and
+	// because the mounts are ordered after it. The socket trees keep the
+	// consumers group and setgid, exactly like /run/carlos above, so an
+	// enrolled router can still dial a migrated instance (issue #103).
+	"d /data/.instances 0700 " + serviceUser + " " + serviceUser + " -\n" +
+	// /data/instances is a nosymfollow bind mount OF /data/.instances, so
+	// once the mount is active the two paths name ONE inode: a mode that
+	// differed between the two lines would flip back and forth on every
+	// tmpfiles run, since each write lands on the same inode the other
+	// line just set. Both are 0700 so re-runs converge instead of racing.
+	"d /data/instances 0700 " + serviceUser + " " + serviceUser + " -\n" +
+	"d /data/layout 0700 " + serviceUser + " " + serviceUser + " -\n" +
+	"d /run/carlos/.instances 2750 " + serviceUser + " " + socketsGroup + " -\n" +
+	"d /run/carlos/instances 2750 " + serviceUser + " " + socketsGroup + " -\n" +
+	// The readiness probe's own instance directory (design §8.5): a name
+	// no host can have, created every boot so the probe unit's bind
+	// sources exist before it starts.
+	"d /data/.instances/_probe 0700 " + serviceUser + " " + serviceUser + " -\n" +
+	"d /run/carlos/.instances/_probe 2750 " + serviceUser + " " + socketsGroup + " -\n" +
+	"d /run/carlos/.logs 0700 " + serviceUser + " " + serviceUser + " -\n" +
+	"d /run/carlos/logs 0700 " + serviceUser + " " + serviceUser + " -\n" +
+	// The root instance-control channel's directory (design §5.2): root's,
+	// so no carlos process can create, rename or replace anything in it;
+	// group carlos with search so the agent can connect.
+	"d /run/carlos-control 0750 root " + serviceUser + " -\n" +
+	// The readiness probe's fixture (design §8.5, codex R11-1): a file
+	// root:carlos 0640 that an isolated instance must NOT be able to read.
+	// Written here, not by the control service, whose ProtectSystem=strict
+	// makes /etc read-only to it.
+	"f /etc/carlos/probe-secret 0640 root " + serviceUser + " - probe\n"
 
 // journaldConfName is the journald drop-in every box gets (discussion #111).
 //
@@ -114,7 +146,12 @@ const journaldConf = "# Written by carlos bootstrap (discussion #111). Do not ed
 const relayUnitName = "carlos-relay.service"
 
 var enabledUnits = []string{"carlos-edge.service", relayUnitName, "carlos-adopt.timer", "carlos-adopt.path", "carlos-stage.path", "carlos-restart.path",
-	"carlos-system-update.path", "carlos-system-recover.service"}
+	"carlos-system-update.path", "carlos-system-recover.service",
+	// The isolated-exec mounts (design §3.2): the edge Requires= them.
+	"data-instances.mount", "run-carlos-instances.mount", "run-carlos-logs.mount",
+	// The root instance-control channel (design §5.2); socket-activated, so
+	// only the socket is enabled and started.
+	"carlos-instance-control.socket"}
 
 // inertUnits are installed everywhere and deliberately never armed by
 // bootstrap or by a self-update apply: restore-verify until an operator
@@ -162,6 +199,12 @@ func currentBootstrapPlan() bootstrapPlan {
 // a failed condition, not a failure — which is what makes starting it safe
 // fleet-wide. On a box that IS armed, starting it here is what saves a
 // reboot.
+//
+// Socket and mount units are armed the same way (isolated-exec design
+// §8.6, codex R1-14): an enabled-but-unstarted socket is a control channel
+// nobody is listening on, and an enabled-but-unmounted bind is an instance
+// tree with no protection, until the next reboot. Starting either is
+// idempotent.
 func systemctlPlan(units []string) [][]string {
 	plan := [][]string{
 		{"daemon-reload"},
@@ -169,7 +212,8 @@ func systemctlPlan(units []string) [][]string {
 	}
 	var armed []string
 	for _, u := range units {
-		if strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path") || u == relayUnitName {
+		if strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path") ||
+			strings.HasSuffix(u, ".socket") || strings.HasSuffix(u, ".mount") || u == relayUnitName {
 			armed = append(armed, u)
 		}
 	}
@@ -306,6 +350,28 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 		// The carlos-app@ tenant sockets (see tmpfilesConf for the perms
 		// rationale).
 		{filepath.Join(runDir, "apps"), 0o750},
+		// The isolated-exec trees (design §3.1). The dotted names are the
+		// raw directories the mount units bind onto the undotted views;
+		// see tmpfilesConf for the modes and why both exist.
+		{filepath.Join(dataDir, ".instances"), 0o700},
+		// One inode once the bind is active (see tmpfilesConf): both this
+		// entry and the tmpfiles line for /data/instances must agree, or
+		// the mode flips on every tmpfiles run.
+		{filepath.Join(dataDir, "instances"), 0o700},
+		{filepath.Join(dataDir, "layout"), 0o700},
+		{filepath.Join(runDir, ".instances"), 0o750 | os.ModeSetgid},
+		{filepath.Join(runDir, "instances"), 0o750 | os.ModeSetgid},
+		// The readiness probe's own instance directory (design §8.5): a
+		// name no host can have, created here so a staging root has it
+		// too (see tmpfilesConf for the modes and why both exist).
+		{filepath.Join(dataDir, ".instances", "_probe"), 0o700},
+		{filepath.Join(runDir, ".instances", "_probe"), 0o750 | os.ModeSetgid},
+		{filepath.Join(runDir, ".logs"), 0o700},
+		{filepath.Join(runDir, "logs"), 0o700},
+		// Root-owned on a live box (privilegedPlan chowns /run/carlos
+		// recursively to the service user; this one sits BESIDE it, not
+		// under it, precisely so that chown never reaches it).
+		{filepath.Join(root, "run", "carlos-control"), 0o750},
 		// The version store + per-host live symlinks (release/versions.go).
 		// World-readable/executable so sandboxed instance units can exec their
 		// binary; only root (the adopt pass) writes here.

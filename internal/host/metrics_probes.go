@@ -48,6 +48,19 @@ func readLoadAvg() (l1, l5, l15 *float64) {
 // a temp-dir fixture instead of the live kernel.
 const cgroupSliceDir = "/sys/fs/cgroup/system.slice"
 
+// cgroupCarlosSliceDir is the second root listCarlosUnits and
+// listStampedUnits must scan: carlos-edge.service now lives in carlos.slice,
+// not system.slice, because the isolated-exec design (§4.3) moved the edge
+// there to share its memory wall with the exec-child instances it supervises
+// (see internal/host/units/carlos-edge.service's Slice=carlos.slice). On a
+// flat fleet — no tenant instances yet delegated their own cgroups — the
+// edge's own leaf is still the hierarchical total of everything under it,
+// delegated exec children included, so publishing that same
+// memory.current/cpu.stat/io.stat reading under the unchanged unit-name key
+// "carlos-edge.service" preserves the number operators already look at; only
+// the directory that number is read from has moved.
+const cgroupCarlosSliceDir = "/sys/fs/cgroup/carlos.slice"
+
 // unitCgroup is one discovered CARLOS unit: its systemd unit name (the key
 // everything downstream — sample maps, the console's activator.UnitName
 // match — uses) and the cgroup directory that unit's files actually live in.

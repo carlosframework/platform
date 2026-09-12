@@ -657,6 +657,12 @@ func realSampleProbes(execRoot string, stampedUnits func() []string) sampleProbe
 // second read is redundant, never contradictory.
 func realUnitReadings(execRoot string, stamped []string) map[string]unitRaw {
 	units := listCarlosUnits(cgroupSliceDir)
+	// carlos-edge.service moved to carlos.slice (isolated-exec design §4.3;
+	// see cgroupCarlosSliceDir's doc comment), so it is found only by also
+	// scanning that second root. system.slice is still scanned above for
+	// every other platform unit — litestream, adopt, relay and the rest —
+	// which have not moved.
+	units = append(units, listCarlosUnits(cgroupCarlosSliceDir)...)
 	units = append(units, listStampedUnits(cgroupSliceDir, stamped)...)
 	units = append(units, listExecCgroups(execRoot)...)
 	if len(units) == 0 {

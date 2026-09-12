@@ -1,0 +1,242 @@
+//go:build linux
+
+package instanceexec
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/instancectl"
+)
+
+// goodEnv is a fixture that passes every check: the trees an isolated
+// instance sees, pid 1, a read-only cgroupfs, an unopenable /etc/carlos, a
+// nosymfollow mount, EPERM on both metadata addresses, a live loopback and
+// a TCP connect that never succeeds.
+func goodEnv(t *testing.T) probeEnv {
+	t.Helper()
+	root := t.TempDir()
+	mk := func(p string) string {
+		if err := os.MkdirAll(filepath.Join(root, p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(root, p)
+	}
+	data := mk("data")
+	mk("data/instances/_probe")
+	run := mk("run/carlos")
+	mk("run/carlos/instances/_probe")
+	varCache := mk("var/cache")
+	varLib := mk("var/lib")
+	etc := filepath.Join(root, "etc", "carlos") // deliberately absent: opening it fails
+	proc := mk("proc")
+	mk("proc/1")
+	mk("proc/self")
+	return probeEnv{
+		dataRoot: data, runRoot: run, varCache: varCache, varLib: varLib, etcCarlos: etc, procRoot: proc,
+		controlDir:  filepath.Join(root, "run", "carlos-control"), // deliberately absent: Lstat fails
+		cgroupProcs: filepath.Join(root, "sys", "cgroup.procs"),
+		pid:         func() int { return 1 },
+		writable:    func(string) error { return syscall.EROFS },
+		sendUDP: func(network, addr string) error {
+			switch addr {
+			case "169.254.169.254:80", "[fd00:ec2::254]:80":
+				return syscall.EPERM
+			}
+			return nil
+		},
+		connectTCP:   func(string, time.Duration) error { return syscall.ETIMEDOUT },
+		mountNoSym:   func(string) (bool, error) { return true, nil },
+		mountOption:  func(string, string) (bool, error) { return true, nil },
+		symlinkCheck: func(string) error { return nil },
+	}
+}
+
+func verdict(r instancectl.ProbeReport, check string) string {
+	for _, l := range r.Lines {
+		if l.Check == check {
+			return l.Verdict
+		}
+	}
+	return "<missing>"
+}
+
+func TestProbePassesOnAnIsolatedNamespace(t *testing.T) {
+	r := runChecks(goodEnv(t))
+	if !r.Ready {
+		t.Fatalf("not ready: %+v", r.Lines)
+	}
+	for _, c := range []string{"data-tree", "run-tree", "var-empty", "pid1", "cgroup-ro", "cgroup-ro-mount", "control-unreachable", "etc-carlos", "symlink-eloop", "nosymfollow", "imds-v4", "imds-v6", "loopback", "imds-tcp"} {
+		if v := verdict(r, c); v != "ok" {
+			t.Errorf("%s = %s", c, v)
+		}
+	}
+}
+
+func TestProbeFailsWhenASiblingIsVisible(t *testing.T) {
+	e := goodEnv(t)
+	if err := os.MkdirAll(filepath.Join(e.dataRoot, "instances", "other.example.com"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := runChecks(e)
+	if r.Ready || verdict(r, "data-tree") != "fail" {
+		t.Errorf("sibling visible yet ready=%v data-tree=%s", r.Ready, verdict(r, "data-tree"))
+	}
+}
+
+func TestProbeFailsWhenCgroupfsIsWritable(t *testing.T) {
+	e := goodEnv(t)
+	e.writable = func(string) error { return nil }
+	r := runChecks(e)
+	if r.Ready || verdict(r, "cgroup-ro") != "fail" {
+		t.Errorf("writable cgroupfs yet ready=%v", r.Ready)
+	}
+}
+
+// TestCgroupROVerdictDistinguishesTheThreeAnswers pins that DAC (checked
+// first by the kernel) and the mount flag are told apart, not merged into
+// one pass/fail: EACCES means the file is not delegated to carlos, ENOENT
+// means the edge unit is not loaded, and neither is the mount flag's own
+// answer (final review, plan 2, item 1).
+func TestCgroupROVerdictDistinguishesTheThreeAnswers(t *testing.T) {
+	cases := []struct {
+		err    error
+		detail string
+		ok     bool
+	}{
+		{syscall.EROFS, "", true},
+		{syscall.EACCES, "not delegated", false},
+		{syscall.ENOENT, "edge not loaded", false},
+		{nil, "writable", false},
+	}
+	for _, c := range cases {
+		detail, ok := cgroupROVerdict(c.err)
+		if detail != c.detail || ok != c.ok {
+			t.Errorf("cgroupROVerdict(%v) = %q, %v, want %q, %v", c.err, detail, ok, c.detail, c.ok)
+		}
+	}
+}
+
+func TestProbeFailsWhenTheCgroupMountLacksRO(t *testing.T) {
+	e := goodEnv(t)
+	e.mountOption = func(string, string) (bool, error) { return false, nil }
+	r := runChecks(e)
+	if r.Ready || verdict(r, "cgroup-ro-mount") != "fail" {
+		t.Errorf("cgroup mount without ro yet ready=%v", r.Ready)
+	}
+}
+
+func TestProbeFailsWhenTheControlSocketDirectoryIsVisible(t *testing.T) {
+	e := goodEnv(t)
+	if err := os.MkdirAll(e.controlDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	r := runChecks(e)
+	if r.Ready || verdict(r, "control-unreachable") != "fail" {
+		t.Errorf("visible control socket directory yet ready=%v", r.Ready)
+	}
+}
+
+func TestProbeFailsWhenEtcCarlosIsReadable(t *testing.T) {
+	e := goodEnv(t)
+	if err := os.MkdirAll(e.etcCarlos, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.etcCarlos, "probe-secret"), []byte("probe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := runChecks(e)
+	if r.Ready || verdict(r, "etc-carlos") != "fail" {
+		t.Errorf("readable /etc/carlos yet ready=%v", r.Ready)
+	}
+}
+
+func TestProbeIMDSVerdicts(t *testing.T) {
+	// v4 must be EPERM; anything else is a failure, including a timeout.
+	e := goodEnv(t)
+	e.sendUDP = func(_, addr string) error {
+		if addr == "169.254.169.254:80" {
+			return syscall.ETIMEDOUT
+		}
+		return syscall.EPERM
+	}
+	if r := runChecks(e); r.Ready || verdict(r, "imds-v4") != "fail" {
+		t.Errorf("v4 timeout: ready=%v v4=%s", r.Ready, verdict(r, "imds-v4"))
+	}
+	// v6 ENETUNREACH is unverified and does not block readiness.
+	e = goodEnv(t)
+	e.sendUDP = func(_, addr string) error {
+		if addr == "[fd00:ec2::254]:80" {
+			return syscall.ENETUNREACH
+		}
+		if addr == "169.254.169.254:80" {
+			return syscall.EPERM
+		}
+		return nil
+	}
+	if r := runChecks(e); !r.Ready || verdict(r, "imds-v6") != "unverified" {
+		t.Errorf("v6 no route: ready=%v v6=%s", r.Ready, verdict(r, "imds-v6"))
+	}
+	// A successful send to either address is a failure.
+	e = goodEnv(t)
+	e.sendUDP = func(string, string) error { return nil }
+	if r := runChecks(e); r.Ready || verdict(r, "imds-v4") != "fail" {
+		t.Errorf("v4 success: ready=%v", r.Ready)
+	}
+	// A dead loopback means the stack, not the filter, said no.
+	e = goodEnv(t)
+	e.sendUDP = func(_, addr string) error {
+		if addr == "127.0.0.1:9" {
+			return syscall.ENETUNREACH
+		}
+		return syscall.EPERM
+	}
+	if r := runChecks(e); r.Ready || verdict(r, "loopback") != "fail" {
+		t.Errorf("dead loopback: ready=%v", r.Ready)
+	}
+	// A TCP connect that succeeds is a failure.
+	e = goodEnv(t)
+	e.connectTCP = func(string, time.Duration) error { return nil }
+	if r := runChecks(e); r.Ready || verdict(r, "imds-tcp") != "fail" {
+		t.Errorf("tcp success: ready=%v", r.Ready)
+	}
+}
+
+func TestProbeSymlinkCheckUsesARealSymlink(t *testing.T) {
+	// The fixture's data tree is a plain temp dir with no nosymfollow, so
+	// the real symlink check FAILS here: that proves the check is real.
+	e := goodEnv(t)
+	if !errors.Is(realSymlinkCheck(filepath.Join(e.dataRoot, "instances", "_probe")), errNotELOOP) {
+		t.Error("a followable symlink was not reported")
+	}
+}
+
+// TestRealSymlinkCheckReportsAPlantedName pins the review fix: a name the
+// check would have used is refused (EEXIST), reported as a failure naming
+// the planted entry, and left in place, rather than removed. A same-uid
+// tenant sharing this directory could otherwise have its own file deleted
+// by a probe run (final review, plan 2, item 5).
+func TestRealSymlinkCheckReportsAPlantedName(t *testing.T) {
+	dir := t.TempDir()
+	orig := randomName
+	t.Cleanup(func() { randomName = orig })
+	randomName = func() string { return "planted" }
+	if err := os.MkdirAll(filepath.Join(dir, "planted"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err := realSymlinkCheck(dir)
+	if err == nil {
+		t.Fatal("a colliding name was not reported")
+	}
+	if !strings.Contains(err.Error(), filepath.Join(dir, "planted")) {
+		t.Errorf("error does not name the planted entry: %v", err)
+	}
+	if fi, statErr := os.Stat(filepath.Join(dir, "planted")); statErr != nil || !fi.IsDir() {
+		t.Errorf("the planted entry was removed: %v, %v", fi, statErr)
+	}
+}
