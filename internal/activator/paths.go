@@ -28,7 +28,13 @@ func (b *ExecBackend) pathsFor(rt registry.Route) instancePaths {
 	p := instancePaths{layout: l, reason: reason, dataDir: b.DataDir, runDir: provision.SocketDir}
 	if l == LayoutNested {
 		p.dataDir = provision.InstanceDir(b.DataDir, rt.Host)
-		p.runDir = provision.InstanceRunDir(rt.Host)
+		if b.RunDirOverride != "" {
+			// Test-only: a test points the nested run dir at a temp dir
+			// rather than /run/carlos, exactly as it points DataDir at one.
+			p.runDir = filepath.Join(b.RunDirOverride, "instances", provision.InstanceID(rt.Host))
+		} else {
+			p.runDir = provision.InstanceRunDir(rt.Host)
+		}
 	}
 	p.dbPath = rt.DBPath
 	if p.dbPath == "" {
@@ -40,9 +46,15 @@ func (b *ExecBackend) pathsFor(rt registry.Route) instancePaths {
 	return p
 }
 
-// layoutInputs is the backend's LayoutInputs with DataDir filled in.
+// layoutInputs is the backend's LayoutInputs with DataDir filled in. A
+// non-empty RunDirOverride also steers the socket dir Classify tests
+// against, so a route built against the override dir still classifies as
+// nested through Task 2's sockets() helper.
 func (b *ExecBackend) layoutInputs() LayoutInputs {
 	in := b.Layout
 	in.DataDir = b.DataDir
+	if b.RunDirOverride != "" {
+		in.SocketDir = b.RunDirOverride
+	}
 	return in
 }
