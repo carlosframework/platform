@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -789,21 +790,43 @@ func (b *ExecBackend) instanceEnv(rt registry.Route) (map[string]string, error) 
 	return mergeEnv(cfgEnv, ownEnv), nil
 }
 
-// childEnv approximates a systemd unit's environment from inside the agent:
-// inherit the process env but strip every CARLOS_* var first, so the agent's
-// own config (hibernation, registry, tokens) can never leak into a child;
-// then layer the child's EnvironmentFile on top. A nil fileEnv (no env file,
-// like the unit's "-" prefix) yields just the cleaned inherit.
+// childEnv is the child's complete environment: the agent's own, minus
+// every CARLOS_* variable, with the instance's file values layered on top.
+// One entry per key, last value wins: os/exec deduplicates cmd.Env that
+// way, but the unit path hands this list to syscall.Exec, which passes
+// duplicates through, and a Go child then keeps the FIRST occurrence
+// (design §6.2, codex R1-16). Composing it deduplicated here keeps the
+// two spawn paths identical.
 func childEnv(fileEnv map[string]string) []string {
-	env := make([]string, 0, 32)
+	order := make([]string, 0, 32)
+	values := make(map[string]string, 32)
+	set := func(k, v string) {
+		if _, seen := values[k]; !seen {
+			order = append(order, k)
+		}
+		values[k] = v
+	}
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "CARLOS_") {
 			continue
 		}
-		env = append(env, kv)
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		set(k, v)
 	}
-	for k, v := range fileEnv {
-		env = append(env, k+"="+v)
+	keys := make([]string, 0, len(fileEnv))
+	for k := range fileEnv {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		set(k, fileEnv[k])
+	}
+	env := make([]string, 0, len(order))
+	for _, k := range order {
+		env = append(env, k+"="+values[k])
 	}
 	return env
 }

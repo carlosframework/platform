@@ -106,7 +106,7 @@ type purgeRequest struct {
 // ceiling alone, and their once-timers go through the console rather than
 // the socket, until that gets its own design.
 func ListenControl(socketPath, host string, cache *Cache, mount func(*http.ServeMux)) (*ControlListener, error) {
-	ln, err := secureUnixListen(socketPath)
+	ln, err := SecureUnixListen(socketPath)
 	if err != nil {
 		return nil, err
 	}

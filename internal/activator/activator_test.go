@@ -3995,3 +3995,22 @@ func TestChildProcStopClosesTheControlSocketWhenTheChildIsAlreadyGone(t *testing
 		t.Fatalf("control socket after Stop on an exited child: stat err = %v, want it unlinked", err)
 	}
 }
+
+func TestChildEnvKeepsOneEntryPerKeyLastWins(t *testing.T) {
+	t.Setenv("PATH", "/usr/bin")
+	env := childEnv(map[string]string{"PATH": "/tenant/bin", "A": "1"})
+	seen := map[string]string{}
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		if _, dup := seen[k]; dup {
+			t.Fatalf("duplicate key %s in %v", k, env)
+		}
+		seen[k] = v
+	}
+	if seen["PATH"] != "/tenant/bin" {
+		t.Errorf("PATH = %q, want the tenant's value to win over the inherited one", seen["PATH"])
+	}
+	if seen["A"] != "1" {
+		t.Errorf("A = %q", seen["A"])
+	}
+}
