@@ -55,6 +55,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -179,6 +180,16 @@ type DueStore interface {
 	EarliestTimers() (map[string]int64, error)
 }
 
+// RouteLookup is the registry read doWake performs before Acquire (design
+// §6.8): the edge hands a wake the route it had cached at request time, which
+// can be stale by the time the wake actually runs (a config edit landed in
+// between); doWake re-reads the committed row so it spawns against
+// whatever's really in the registry, not a snapshot. *registry.Registry
+// satisfies this directly with its own Get.
+type RouteLookup interface {
+	Get(host string) (*registry.Route, error)
+}
+
 // Lease is a held-but-not-yet-replicating lease (wake in progress; Eleven's
 // actLease).
 type Lease interface {
@@ -292,11 +303,29 @@ type actEntry struct {
 	// awake. All sidecar fields are written under a.mu in the awake state only
 	// (wake's attach, the sweeper's restart); a stop flips the state under the
 	// same lock first, so stop() owns them uncontended from then on.
-	sidecar        Proc          // the co-spawned `sidecar run` child; nil = none running
-	sidecarWanted  bool          // the host had a sidecar staged at wake time
-	sidecarStarted time.Time     // when the current sidecar spawned (backoff reset)
-	sidecarBackoff time.Duration // last restart delay (doubles, capped)
-	sidecarRetryAt time.Time     // earliest next restart attempt
+	sidecar         Proc          // the co-spawned `sidecar run` child; nil = none running
+	sidecarWanted   bool          // the host had a sidecar staged at wake time
+	sidecarStarted  time.Time     // when the current sidecar spawned (backoff reset)
+	sidecarBackoff  time.Duration // last restart delay (doubles, capped)
+	sidecarRetryAt  time.Time     // earliest next restart attempt
+	sidecarStarting bool          // a restart's backend.StartSidecar call is in flight, off a.mu (design §6.7)
+
+	// pendingStop marks a stop whose proc.Stop returned ErrStillRunning
+	// (design §6.3): termination is unproven, so stop() returned without
+	// releasing the lease or forgetting the entry, and the entry stays in
+	// stopping. sweepOnce polls proc.Exited() for every pendingStop entry
+	// and finishes the stop (finishStop) the moment it's proven.
+	pendingStop bool
+
+	// wakeGen counts this host's wakes, bumped each time an entry becomes
+	// awake (in wake()). A sidecar restart goroutine captures it before
+	// dropping a.mu (design §6.7) and re-checks it on the far side of the
+	// async StartSidecar call: a generation mismatch means the entry moved
+	// on (stopped and possibly rewoken) while the call was in flight, so
+	// the goroutine's result belongs to a wake that's no longer current and
+	// must be discarded (stopping whatever it started) rather than
+	// installed.
+	wakeGen uint64
 }
 
 // Sidecar restart pacing — Restart=always semantics without a supervisor: the
@@ -385,6 +414,13 @@ type Service struct {
 	due     DueStore
 	now     func() time.Time             // a seam for the unit tests' clock
 	liveVer func(string) (string, error) // live/<host> symlink target; a seam for tests
+
+	// Routes, when non-nil, is read by doWake before Acquire (design §6.8)
+	// to refresh the route against the registry's committed row rather than
+	// spawning against the copy the edge cached at request time. Nil (every
+	// test that doesn't wire it, and any caller that doesn't set it) keeps
+	// today's behaviour: the wake runs on the route it was handed.
+	Routes RouteLookup
 
 	// Logs, when non-nil, receives member-visible platform events (wake
 	// outcomes, restart bounces) for `carlos logs` — set before Start, like
@@ -674,6 +710,7 @@ func (a *Service) wake(e *actEntry) {
 		delete(a.entries, e.host) // next request retries from scratch
 	} else {
 		e.state = actAwake
+		e.wakeGen++ // this entry's sidecar-restart goroutines (design §6.7) key on this generation
 		e.rep, e.proc = w.rep, w.proc
 		e.sidecar, e.sidecarWanted = w.sidecar, w.sidecarWanted
 		e.sidecarUncertain = w.sidecarUncertain
@@ -774,6 +811,32 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 	w := &wokenInstance{stopOutcome: &stopObservation{}}
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
 		return w, ErrFenced
+	}
+
+	// 0. Refresh against the registry's committed row (design §6.8): the
+	// edge cached rt at request time, and a config edit (provision, a path
+	// change, a residence move) can land between that cache and this wake
+	// actually running. Spawning against a stale DBPath/Socket would boot
+	// the instance onto the wrong place on disk or bind the wrong socket, so
+	// the wake re-reads the row it's actually about to spawn and carries
+	// that forward — every step below reads rt, not the edge's copy.
+	if a.Routes != nil {
+		fresh, err := a.Routes.Get(rt.Host)
+		if err != nil {
+			return w, fmt.Errorf("%s: route lookup: %w", rt.Host, err)
+		}
+		if fresh == nil {
+			return w, fmt.Errorf("%s: no route", rt.Host)
+		}
+		if fresh.DBPath != rt.DBPath || fresh.Socket != rt.Socket {
+			log.Printf("activator: %s: route refreshed: db %q -> %q socket %q -> %q", rt.Host, rt.DBPath, fresh.DBPath, rt.Socket, fresh.Socket)
+		}
+		rt = *fresh
+		a.mu.Lock()
+		if e := a.entries[rt.Host]; e != nil {
+			e.route = rt
+		}
+		a.mu.Unlock()
 	}
 
 	// 1. The lease first: everything after this line is done as the prefix's
@@ -967,6 +1030,26 @@ func (a *Service) stop(e *actEntry) {
 	// crash.
 	emitEvent(a.Logs, e.route, "info", "instance stopping")
 
+	// A sidecar restart (sweepOnce) runs its backend.StartSidecar call off
+	// a.mu (design §6.7) and may still be in flight when a stop begins. Wait,
+	// bounded by sidecarStopTimeout, for it to land — either it installs a
+	// fresh e.sidecar in time and the co-stop below stops that one directly,
+	// or it doesn't and the restart goroutine's own generation check (it
+	// re-reads a.entries[host] on the far side of the call) finds this entry
+	// gone or stopping and stops whatever it started instead. Either way
+	// nothing is left orphaned; this wait only decides which of the two
+	// stops it.
+	deadline := time.Now().Add(sidecarStopTimeout)
+	for {
+		a.mu.Lock()
+		starting := e.sidecarStarting
+		a.mu.Unlock()
+		if !starting || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
 	// Co-stop, sidecar FIRST — before the next-due probe and the instance's
 	// own SIGTERM. Two reasons: the sidecar must never outlive its instance
 	// (an orphan's reconnect loop would be a standing wake source — the
@@ -1013,16 +1096,41 @@ func (a *Service) stop(e *actEntry) {
 	// Separate budgets: a SIGTERM drain that runs long must not eat the final
 	// checkpoint's time — the S3 sync is the part that makes sleep durable.
 	procCtx, cancelProc := context.WithTimeout(context.Background(), actStopTimeout)
+	defer cancelProc()
 	if e.proc != nil {
 		err = e.proc.Stop(procCtx)
+		if errors.Is(err, ErrStillRunning) {
+			// The lease is never released over an unproven termination
+			// (design §6.3, codex R2-5): stop() bails out here rather than
+			// falling through to the checkpoint and lease release below,
+			// leaving the entry in stopping with pendingStop set.
+			// sweepOnce polls proc.Exited() for it and calls finishStop —
+			// the rest of what this function would have done — the moment
+			// termination is actually proven.
+			log.Printf("activator: stop %s: %v; keeping the lease until termination is proven", e.host, err)
+			a.mu.Lock()
+			e.pendingStop = true
+			e.stopOutcome = outcome
+			a.mu.Unlock()
+			return
+		}
 		outcome.mainStop, outcome.mainExited = err == nil, e.proc.Exited()
 	} else {
 		err = ErrStopUnproven
 	}
-	cancelProc()
 	if err != nil {
 		log.Printf("activator: stop %s: %v", e.host, err)
 	}
+	a.finishStop(e, outcome)
+}
+
+// finishStop is stop()'s tail: the final checkpoint, lease release, and
+// forgetting the entry. Split out (design §6.3, codex R2-5) so sweepOnce can
+// run it once a pendingStop entry's proc.Exited() finally proves the
+// termination that stop() itself couldn't — outcome carries forward whatever
+// stop() had already observed (the sidecar co-stop, the due-time probe)
+// before it hit ErrStillRunning and returned.
+func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 	// Close = final sync + lease release. After a lost lease the release part
 	// fails harmlessly (someone else owns the lock); the sync still preserves
 	// a local checkpoint.
@@ -1033,8 +1141,8 @@ func (a *Service) stop(e *actEntry) {
 		repErr = e.rep.Close(ctx)
 	}
 	outcome.replicaClosed = repErr == nil
-	if err := repErr; err != nil {
-		log.Printf("activator: final checkpoint %s: %v", e.host, err)
+	if repErr != nil {
+		log.Printf("activator: final checkpoint %s: %v", e.host, repErr)
 	}
 	a.mu.Lock()
 	outcome.uncertain = !outcome.complete()
@@ -1103,6 +1211,24 @@ func (a *Service) sweepOnce() {
 		earliest = nil
 	}
 	a.mu.Lock()
+	// Finish stops that were left pending because proc.Stop returned
+	// ErrStillRunning (design §6.3, codex R2-5): termination wasn't proven
+	// at the time, so stop() kept the lease and returned without forgetting
+	// the entry. Checked before the idle pass below for the same reason it's
+	// a separate loop at all — a pendingStop entry is in actStopping, not
+	// actAwake, so the idle pass would never reach it.
+	for _, e := range a.entries {
+		if e.pendingStop && e.proc != nil && e.proc.Exited() {
+			e.pendingStop = false
+			outcome := e.stopOutcome
+			if outcome == nil {
+				outcome = &stopObservation{}
+			}
+			// The exit that unblocked this loop IS the proof stop() lacked.
+			outcome.mainStop, outcome.mainExited = true, true
+			go a.finishStop(e, outcome)
+		}
+	}
 	cycled := 0 // build-convergence cycles started this tick (rate-limited)
 	for _, e := range a.entries {
 		if a.fences[e.host] != 0 {
@@ -1193,20 +1319,71 @@ func (a *Service) sweepOnce() {
 				e.sidecarBackoff = min(e.sidecarBackoff*2, sidecarRestartMax)
 			}
 			e.sidecarRetryAt = now.Add(e.sidecarBackoff)
-			sc, err := a.backend.StartSidecar(context.Background(), e.route)
-			if err != nil {
-				e.sidecarUncertain = true
-				if sc == nil {
-					log.Printf("activator: SIDECAR restart for %s failed: %v (next attempt in %s)", e.host, err, e.sidecarBackoff)
-				} else {
-					log.Printf("activator: SIDECAR restart for %s failed: %v — retaining returned process", e.host, err)
-				}
-				e.sidecar = sc
-				continue
+			// The restart call itself runs off a.mu (design §6.7, codex
+			// R2-6): held under the lock, a stalled StartSidecar (a hung
+			// exec, a wedged control socket) would block every other host's
+			// wake and sweep behind it. sidecarStarting keeps a second
+			// attempt from launching while one is already in flight;
+			// wakeGen, re-checked on the far side, catches an entry that
+			// stopped (and possibly rewoke under a new generation) while
+			// the call was running, so a stale attempt's result is stopped
+			// rather than installed onto a wake it doesn't belong to.
+			if !e.sidecarStarting {
+				e.sidecarStarting = true
+				gen := e.wakeGen
+				host := e.host
+				route := e.route
+				backoff := e.sidecarBackoff
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), instancectl.DeadlineControl)
+					sc, err := a.backend.StartSidecar(ctx, route)
+					cancel()
+					a.mu.Lock()
+					defer a.mu.Unlock()
+					e := a.entries[host]
+					if e == nil || e.wakeGen != gen {
+						// The entry is gone (stopped and forgotten) or this
+						// host has moved on to a fresh wake under a new
+						// generation — that entry's own sidecarStarting, if
+						// any, belongs to a different attempt and is not
+						// this goroutine's to touch. Just stop whatever
+						// came back so it doesn't outlive the wake it
+						// doesn't belong to.
+						if sc != nil {
+							go sc.Stop(context.Background()) //nolint:errcheck
+						}
+						return
+					}
+					// Still the same entry and generation: this attempt owns
+					// its sidecarStarting flag regardless of what state the
+					// entry is in now — a stop may have begun while the call
+					// was in flight (stop() itself waits, bounded, for this
+					// to clear; leaving it set here would make that wait run
+					// the full sidecarStopTimeout for nothing).
+					e.sidecarStarting = false
+					if e.state != actAwake {
+						// Stopped mid-call: don't install onto a wake that's
+						// on its way out.
+						if sc != nil {
+							go sc.Stop(context.Background()) //nolint:errcheck
+						}
+						return
+					}
+					if err != nil {
+						e.sidecarUncertain = true
+						if sc == nil {
+							log.Printf("activator: SIDECAR restart for %s failed: %v (next attempt in %s)", host, err, backoff)
+						} else {
+							log.Printf("activator: SIDECAR restart for %s failed: %v — retaining returned process", host, err)
+						}
+						e.sidecar = sc
+						return
+					}
+					log.Printf("activator: sidecar for %s was down — restarted (backoff now %s)", host, backoff)
+					e.sidecar = sc
+					e.sidecarStarted = a.now()
+				}()
 			}
-			log.Printf("activator: sidecar for %s was down — restarted (backoff now %s)", e.host, e.sidecarBackoff)
-			e.sidecar = sc
-			e.sidecarStarted = now
 		}
 	}
 	// Due-time wakes: a request-less wake through the same singleflight state
