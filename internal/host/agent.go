@@ -171,10 +171,13 @@ import (
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/fleetapi"
+	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -304,10 +307,26 @@ func RunAgent(args []string) {
 		if logSink != nil { // a typed-nil in the interface would NOT be nil
 			eb.Logs = logSink
 		}
+		// The root instance-control channel (design §5.3) and the box facts
+		// a nested wake needs beyond the row (design §8.1, Task 6): the
+		// journal check and the peer list both read this SAME registry
+		// handle, so a nested row's classification here always agrees with
+		// what the rest of this process already knows about the box.
+		eb.Control = instancectl.NewClient(controlsock.Path)
+		eb.Layout = activator.LayoutInputs{
+			DataDir: dd,
+			Journal: func(host string) bool { _, err := os.Stat(provision.LayoutJournalPath(dd, host)); return err == nil },
+			Peers:   reg.List,
+		}
+		eb.NestedOK = nestedGate(instancefs.MountNoSymfollow, eb.Control.Ready)
 		svc = activator.New(*cfg, &activator.SplitBackend{
 			Exec: eb,
 			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
 		}, reg) // the registry satisfies activator.DueStore directly
+		// doWake's own re-read of the committed row before it spawns
+		// (design §6.8) — the registry satisfies RouteLookup with its own
+		// Get, exactly as DueStore above.
+		svc.Routes = reg
 		if fleetStore != nil {
 			// MUST be assigned before Start() below spawns the sweeper
 			// goroutine, which reads svc.OnWake on every successful wake from
@@ -329,6 +348,18 @@ func RunAgent(args []string) {
 			eb.Mirror = m
 		}
 		armMovesPass(*cfg, dd, reg, svc)
+		// The startup sweep (design §6.7): a leftover instance unit from a
+		// previous agent process — one this box's registry no longer holds
+		// a live wake for — is stopped before this process starts spawning
+		// its own. Best-effort, like every other startup duty here: a
+		// channel that never answers logs and moves on, and the box is no
+		// worse off than before this existed (a leftover unit that keeps
+		// running is exactly what an agent restart left before this pass).
+		if sw, err := eb.Control.Sweep(context.Background()); err != nil {
+			log.Printf("agent: instance sweep: %v (nested wakes refuse until the channel answers)", err)
+		} else if len(sw.Units) > 0 {
+			log.Printf("agent: swept %d instance unit(s) left from a previous agent: %v", len(sw.Units), sw.Units)
+		}
 		svc.Start()
 		act = svc
 		log.Printf("agent: hibernation activator armed (bucket %s, idle %s)", cfg.Bucket, cfg.Idle)
@@ -492,6 +523,30 @@ func RunAgent(args []string) {
 	// and releases the lock, so the next box (or this one, a second later)
 	// takes over immediately.
 	stopHousekeeper()
+}
+
+// nestedGate is what an isolated wake requires of the box (design §8.5,
+// §8.6): the three nosymfollow mounts a nested instance's tree depends on,
+// and a control service that reports ready. The answer is recomputed on
+// every wake (the mounts are cheap to read; /ready is one short request),
+// so a box that becomes ready needs no agent restart and a box that stops
+// being ready refuses the very next wake rather than the stale verdict a
+// once-at-startup check would give.
+func nestedGate(mounts func(string) (bool, error), ready func(context.Context) error) func() error {
+	return func() error {
+		for _, m := range []string{"/data/instances", "/run/carlos/instances", "/run/carlos/logs"} {
+			ok, err := mounts(m)
+			if err != nil {
+				return fmt.Errorf("%s: %v", m, err)
+			}
+			if !ok {
+				return fmt.Errorf("%s is not a nosymfollow mount", m)
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), instancectl.DeadlineReady)
+		defer cancel()
+		return ready(ctx)
+	}
 }
 
 // peekRegistryPath pre-parses the agent args for -registry (default

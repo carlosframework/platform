@@ -10,6 +10,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -239,6 +240,75 @@ func TestMovesPassSkipsWithoutTargetCoords(t *testing.T) {
 	}
 	if len(h.f.ops) != 0 {
 		t.Fatalf("mirrored toward an unknown target: %v", h.f.ops)
+	}
+}
+
+// A cutting move for a host whose layout migration is in flight (the
+// journal at provision.LayoutJournalPath) does nothing this round: its DB
+// may be mid-copy between the flat and nested paths, so neither checkpoint
+// nor the warm-cache purge is safe until the journal clears — the same fence
+// Classify applies to a wake, applied here to a cut.
+func TestMovesPassCutFencedByLayoutJournal(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()), provision.MovePromoteReady(time.Now()), provision.MoveMarkCutting())
+	h.f.put("data-ie", "instances/"+host+"/generations/g/snapshot", "e1")
+	journal := provision.LayoutJournalPath(h.cfg.DataDir, host)
+	if err := os.MkdirAll(filepath.Dir(journal), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileForTest(journal, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	h.quiet = true
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.f.ops) != 0 {
+		t.Fatalf("cut proceeded past the layout fence: %v", h.f.ops)
+	}
+	if got := h.read(t, host); got.Region != "ie" || got.Move.State != provision.MoveCutting {
+		t.Fatalf("cut state advanced past the layout fence: %+v", got)
+	}
+}
+
+// A cutting move for a nested row checkpoints the row's OWN DBPath, not the
+// legacy <DataDir>/<host>.db guess: a nested row's DB lives under
+// provision.InstanceDir and the flat guess names a file that was never
+// written for it.
+func TestMovesPassCutUsesRouteDBPath(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()), provision.MovePromoteReady(time.Now()), provision.MoveMarkCutting())
+	h.f.put("data-ie", "instances/"+host+"/generations/g/snapshot", "e1")
+	nested := provision.NestedDBPath(h.cfg.DataDir, host)
+	if err := os.MkdirAll(filepath.Dir(nested), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileForTest(nested, "stale"); err != nil {
+		t.Fatal(err)
+	}
+	h.cfg.Route = func(string) (*registry.Route, error) {
+		return &registry.Route{Host: host, DBPath: nested}, nil
+	}
+	h.quiet = true
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, op := range h.f.ops {
+		if op == "checkpoint "+filepath.Base(nested) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("checkpoint did not use the route's own DBPath: %v", h.f.ops)
+	}
+	if fileExistsForTest(nested) {
+		t.Fatal("the route's own DB survived the cut — the warm-cache trap did not follow DBPath")
+	}
+	if got := h.read(t, host); got.Region != "uk" || got.Move != nil {
+		t.Fatalf("after cut: region=%q move=%+v", got.Region, got.Move)
 	}
 }
 

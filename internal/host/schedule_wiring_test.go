@@ -121,7 +121,7 @@ func TestScheduleTokenMintsForASleepingInstance(t *testing.T) {
 	if _, err := os.Stat(envPath); !os.IsNotExist(err) {
 		t.Fatalf("fixture: env file already exists (%v)", err)
 	}
-	tok, err := scheduleToken(dd, nil)(host)
+	tok, err := scheduleToken(dd, nil, nil)(host)
 	if err != nil {
 		t.Fatalf("Token on a host with no env file: %v", err)
 	}
@@ -135,7 +135,7 @@ func TestScheduleTokenMintsForASleepingInstance(t *testing.T) {
 	if err := activator.EnsureAdminToken(envPath); err != nil {
 		t.Fatal(err)
 	}
-	again, err := scheduleToken(dd, nil)(host)
+	again, err := scheduleToken(dd, nil, nil)(host)
 	if err != nil || again != tok {
 		t.Fatalf("second read = %q (%v), want the first token %q", again, err, tok)
 	}
@@ -150,7 +150,7 @@ func TestScheduleTokenMintsForASleepingInstance(t *testing.T) {
 // filesystem layout.
 func TestScheduleTokenErrorCarriesNoAbsolutePath(t *testing.T) {
 	dd := filepath.Join(t.TempDir(), "missing-data-dir")
-	_, err := scheduleToken(dd, nil)("x.bab.oncarlos.com")
+	_, err := scheduleToken(dd, nil, nil)("x.bab.oncarlos.com")
 	if err == nil {
 		t.Fatal("Token succeeded with no data dir")
 	}

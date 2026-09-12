@@ -355,6 +355,17 @@ func FleetDBsWithSkipped(reg *registry.Registry, dataDir string) (dbs []string, 
 	if err != nil {
 		return nil, nil, err
 	}
+	// A nested row's DB lives one level down, under
+	// <dataDir>/instances/<id>/<host>.db (isolated-exec design §7): the flat
+	// glob above never walks into that directory, so its matches are folded
+	// in here before the claimed-files gate below, which already knows how
+	// to accept or skip each one — a nested row's DBPath was added to
+	// claimed by the very same loop that adds a flat row's.
+	nested, err := filepath.Glob(filepath.Join(dataDir, "instances", "*", "*.db"))
+	if err != nil {
+		return nil, nil, err
+	}
+	matches = append(matches, nested...)
 	// THE GLOB PROPOSES, THE REGISTRY DISPOSES. A *.db under dataDir is
 	// replicated when a route claims it, or when it is the box's own registry
 	// or console. Anything else is somebody's leftover, and streaming leftovers

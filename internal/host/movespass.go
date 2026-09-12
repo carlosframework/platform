@@ -97,6 +97,7 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 			rt, err := reg.Get(host)
 			return err == nil && rt != nil && rt.Provisioned
 		},
+		Route: reg.Get,
 		Checkpoint: func(ctx context.Context, dbPath string) error {
 			host := strings.TrimSuffix(filepath.Base(dbPath), ".db")
 			rep, err := lease.ReplicateWithLease(ctx, dbPath, hib.Bucket, activator.HibernatePrefix(hib.Prefix, host), hib.Region)
@@ -139,6 +140,12 @@ type moveCfg struct {
 	// each box has its OWN registry, so the sibling's Quiesced is
 	// trivially, wrongly true. The box that owns the route owns the move.
 	OwnsRoute func(host string) bool
+	// Route reads the row itself, so a cutting move can checkpoint the
+	// row's OWN DBPath (isolated-exec design §9) instead of guessing the
+	// legacy <DataDir>/<host>.db — the guess is wrong for a nested row,
+	// whose DB lives under provision.InstanceDir. Nil (a test with no
+	// registry in hand) keeps the guess, unchanged.
+	Route func(host string) (*registry.Route, error)
 	// Checkpoint re-replicates the LOCAL DB to the own bucket and waits
 	// (review round 1): the activator's stop logs — and swallows — a failed
 	// final checkpoint, because pre-move the local warm cache made that
@@ -276,13 +283,32 @@ func runMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec prov
 			}
 			return nil // the retire is in flight; the nudged pass re-enters here
 		}
+		// A host whose layout migration is in flight (isolated-exec design
+		// §8.2) is fenced here exactly as Classify fences it for a wake: its
+		// DB may be mid-copy between the flat and nested paths, and neither
+		// location is safe to checkpoint or purge until the journal clears.
+		// Retried next pass, like every other not-yet-ready state above.
+		if _, err := os.Stat(provision.LayoutJournalPath(cfg.DataDir, rec.Host)); err == nil {
+			log.Printf("moves: %s: layout migration in flight; leaving the move for the next pass", rec.Host)
+			return nil
+		}
 		// Step 3: prove the own replica carries the tail. The activator's
 		// stop SWALLOWS a failed final checkpoint (safe pre-move: the warm
 		// cache stood behind it; fatal here: step 5 deletes that cache).
 		// Re-checkpointing an already-synced DB is cheap and idempotent; a
 		// held lease (the child not fully released) or an S3 blip returns
 		// an error and the pass retries.
+		//
+		// dbPath defaults to the legacy flat guess and is overridden by the
+		// row's own DBPath when Route is wired (isolated-exec design §9): a
+		// nested row's DB never lived at the flat guess at all, so
+		// checkpointing and purging (step 5, below) must follow the row.
 		dbPath := filepath.Join(cfg.DataDir, rec.Host+".db")
+		if cfg.Route != nil {
+			if rt, err := cfg.Route(rec.Host); err == nil && rt != nil && rt.DBPath != "" {
+				dbPath = rt.DBPath
+			}
+		}
 		if cfg.Checkpoint != nil {
 			if _, statErr := os.Stat(dbPath); statErr == nil {
 				if err := cfg.Checkpoint(ctx, dbPath); err != nil {

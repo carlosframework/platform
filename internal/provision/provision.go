@@ -25,7 +25,6 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -420,7 +419,7 @@ func ValidateShape(rec Record) error {
 	if rec.Unit != "" && !registry.ValidUnitName(rec.Unit) {
 		return fmt.Errorf("unit %q: want a systemd service unit name (e.g. console.service)", rec.Unit)
 	}
-	if rec.Environment != "" && !appconfig.ValidEnvironmentName(rec.Environment) {
+	if rec.Environment != "" && !validEnvironmentName(rec.Environment) {
 		return fmt.Errorf("environment %q: want [a-z0-9-]{1,32}", rec.Environment)
 	}
 	if rec.KindOrDefault() == "static" {
@@ -551,6 +550,25 @@ var regionPoolRe = regexp.MustCompile(`^[a-z0-9-]{0,16}$`)
 
 func ValidRegion(region string) bool { return regionPoolRe.MatchString(region) }
 func ValidPool(pool string) bool     { return regionPoolRe.MatchString(pool) }
+
+// envNameRe is appconfig.ValidEnvironmentName's own shape (pipelines design
+// §4a), spelled out again here rather than imported: appconfig already
+// imports this package (LoadMerged reads a route's environment column),
+// so the reverse import would be a cycle. A record's Environment column
+// and a bundle's environment name are the SAME vocabulary; if the shape
+// in appconfig/environments.go ever changes, this copy must change with
+// it — it exists only because of the import direction, not because the
+// rule is provision's to define.
+var envNameRe = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
+
+// validEnvironmentName is appconfig.ValidEnvironmentName's check, duplicated
+// for the reason envNameRe's comment gives: "default" names the implicit
+// base bundle, never a named overlay, and "" is not a record's problem to
+// validate here (the field is optional; the caller above already gates on
+// rec.Environment != "").
+func validEnvironmentName(name string) bool {
+	return name != "default" && envNameRe.MatchString(name)
+}
 
 // GetManifest reads app's instances manifest. Not-found stays
 // os.ErrNotExist-wrapped (absence IS the "instances disabled" answer, not

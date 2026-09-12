@@ -44,6 +44,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/instancefs"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -51,6 +53,26 @@ import (
 // configEnvSuffix names sync's file namespace under dataDir. Everything
 // with this suffix belongs to sync; nothing else in dataDir does.
 const configEnvSuffix = ".config.env"
+
+// nestedRoute reports whether rt's DB and socket are exactly the nested
+// layout's defaults (isolated-exec design §8.1) — the same two-column test
+// activator.Classify makes, spelled out here rather than imported so this
+// package need not take a dependency on internal/activator for one
+// comparison.
+func nestedRoute(dataDir string, rt registry.Route) bool {
+	return rt.DBPath == provision.NestedDBPath(dataDir, rt.Host) && rt.Socket == provision.NestedSocket(rt.Host)
+}
+
+// ConfigEnvPath is where a route's rendered bundle lands: inside the
+// instance directory for a nested row (isolated-exec design §7), flat for
+// everything else, including opted-in addr routes whose supervisor reads
+// the flat path.
+func ConfigEnvPath(dataDir string, rt registry.Route) string {
+	if nestedRoute(dataDir, rt) {
+		return filepath.Join(provision.InstanceDir(dataDir, rt.Host), rt.Host+configEnvSuffix)
+	}
+	return filepath.Join(dataDir, rt.Host+configEnvSuffix)
+}
 
 // SyncExec resolves config once per distinct (Account, App, Environment)
 // among the box's exec-syncable routes and converges every such route's
@@ -462,7 +484,7 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		if c.v || !c.known {
 			continue
 		}
-		path := filepath.Join(dataDir, rt.Host+configEnvSuffix)
+		path := ConfigEnvPath(dataDir, rt)
 		if _, err := os.Stat(path); err != nil {
 			continue // nothing was ever staged for this route: nothing to warn about
 		}
@@ -869,7 +891,7 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 		fmt.Printf("  %q: not a bare hostname, refusing to derive a config file path from it\n", rt.Host)
 		return
 	}
-	path := filepath.Join(dataDir, rt.Host+configEnvSuffix)
+	path := ConfigEnvPath(dataDir, rt)
 	if m == nil {
 		if err := os.Remove(path); err != nil {
 			if !os.IsNotExist(err) {
@@ -918,15 +940,29 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 	if existed && bytes.Equal(cur, rendered) {
 		return // up to date — stay quiet on the periodic tick
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, rendered, 0o600); err != nil {
-		fmt.Printf("  %s: write %s: %v\n", rt.Host, path, err)
-		return
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp) // don't leave rendered secrets behind
-		fmt.Printf("  %s: rename %s: %v\n", rt.Host, path, err)
-		return
+	// A nested row's config file lives inside its own instance directory —
+	// tenant-owned ground (isolated-exec design §3.2) — so it is written
+	// through instancefs.WriteAtomic's O_EXCL temp name and openat2
+	// resolution rather than a predictable path.tmp: the same reasoning
+	// backend_exec.go's own writes into that directory follow. The flat
+	// directory is agent-owned throughout, so it keeps the plain
+	// temp-then-rename it always used.
+	if nestedRoute(dataDir, rt) {
+		if err := instancefs.WriteAtomic(filepath.Dir(path), filepath.Base(path), rendered, 0o600); err != nil {
+			fmt.Printf("  %s: write %s: %v\n", rt.Host, path, err)
+			return
+		}
+	} else {
+		tmp := path + ".tmp"
+		if err := os.WriteFile(tmp, rendered, 0o600); err != nil {
+			fmt.Printf("  %s: write %s: %v\n", rt.Host, path, err)
+			return
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			os.Remove(tmp) // don't leave rendered secrets behind
+			fmt.Printf("  %s: rename %s: %v\n", rt.Host, path, err)
+			return
+		}
 	}
 	fmt.Printf("  %s: config updated\n", rt.Host)
 	bounceErr := bounceLogged(rt.Host, bounce)
@@ -1020,5 +1056,55 @@ func reapConfigEnv(routes []registry.Route, dataDir string) {
 			continue
 		}
 		fmt.Printf("  %s: no route on this box, removed its config file\n", host)
+	}
+	reapNestedConfigEnv(live, dataDir)
+}
+
+// reapNestedConfigEnv is reapConfigEnv's nested half (isolated-exec design
+// §7): a nested row's rendered bundle lives inside its own instance
+// directory, one level under <dataDir>/instances, so a stale file there is
+// found by walking that tree rather than dataDir's own listing. The flat
+// directory's <host>.config / <host>.config.env name collision (reapConfigEnv's
+// own ambiguity guard, above) cannot happen inside an instance directory —
+// nothing in there is named after some OTHER host — so no such guard is
+// needed here.
+func reapNestedConfigEnv(live map[string]bool, dataDir string) {
+	root := filepath.Join(dataDir, "instances")
+	dirs, err := os.ReadDir(root)
+	if err != nil {
+		return // no nested layout on this box (or nothing has migrated yet)
+	}
+	for _, d := range dirs {
+		if !d.IsDir() {
+			continue
+		}
+		instDir := filepath.Join(root, d.Name())
+		ents, err := os.ReadDir(instDir)
+		if err != nil {
+			continue
+		}
+		for _, e := range ents {
+			if e.IsDir() {
+				continue
+			}
+			if strings.HasSuffix(e.Name(), configEnvSuffix+".tmp") {
+				if err := os.Remove(filepath.Join(instDir, e.Name())); err != nil {
+					fmt.Printf("  %s: remove stale config temp file: %v\n", e.Name(), err)
+				}
+				continue
+			}
+			if !strings.HasSuffix(e.Name(), configEnvSuffix) {
+				continue
+			}
+			host := strings.TrimSuffix(e.Name(), configEnvSuffix)
+			if live[host] {
+				continue
+			}
+			if err := os.Remove(filepath.Join(instDir, e.Name())); err != nil {
+				fmt.Printf("  %s: remove orphaned config file: %v\n", host, err)
+				continue
+			}
+			fmt.Printf("  %s: no route on this box, removed its config file\n", host)
+		}
 	}
 }

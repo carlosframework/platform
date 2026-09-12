@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/relay"
 	"github.com/carlosframework/platform/internal/release"
@@ -118,6 +119,96 @@ func TestSyncExecWritesConfigFileAndBouncesOnChange(t *testing.T) {
 	}
 	if len(bounced) != 0 {
 		t.Fatalf("unchanged pass bounced %v, want none", bounced)
+	}
+}
+
+// TestSyncExecWritesANestedRouteIntoItsInstanceDir pins the isolated-exec
+// half of config delivery (design §7): a route whose DB and socket are the
+// nested layout's defaults gets its rendered bundle inside its OWN instance
+// directory, never at the flat <dataDir>/<host>.config.env path a foreign or
+// flat row would use.
+func TestSyncExecWritesANestedRouteIntoItsInstanceDir(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	host := "inst.example.com"
+	// The nested layout's directory pre-exists here exactly as it would on
+	// a real box: the migration pass that flips a row's DBPath/Socket to
+	// the nested defaults is what creates it, before any route can
+	// classify as nested at all.
+	if err := os.MkdirAll(provision.InstanceDir(dd, host), 0o755); err != nil {
+		t.Fatalf("mkdir instance dir: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: host, Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", DBPath: provision.NestedDBPath(dd, host), Socket: provision.NestedSocket(host),
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	var bounced []string
+	bounce := func(h string) error { bounced = append(bounced, h); return nil }
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	nestedPath := filepath.Join(provision.InstanceDir(dd, host), host+".config.env")
+	got, err := os.ReadFile(nestedPath)
+	if err != nil {
+		t.Fatalf("read nested config env: %v", err)
+	}
+	if string(got) != "LOG_LEVEL=debug\n" {
+		t.Fatalf("config env = %q, want LOG_LEVEL=debug", got)
+	}
+	if fi, _ := os.Stat(nestedPath); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("nested config env mode = %v, want 0600", fi.Mode().Perm())
+	}
+	if _, err := os.Stat(filepath.Join(dd, host+".config.env")); !os.IsNotExist(err) {
+		t.Fatalf("a nested route's config also landed at the flat path, stat err = %v", err)
+	}
+	if len(bounced) != 1 || bounced[0] != host {
+		t.Fatalf("bounced = %v, want exactly [%s]", bounced, host)
+	}
+}
+
+// TestReapConfigEnvWalksInstanceDirs pins reapConfigEnv's nested half: a
+// stale config file inside a gone host's instance directory is removed, and
+// a live nested route's own file survives.
+func TestReapConfigEnvWalksInstanceDirs(t *testing.T) {
+	dd := t.TempDir()
+	reg := testRegistry(t)
+	live, gone := "live.example.com", "gone.example.com"
+	for _, host := range []string{live, gone} {
+		if err := os.MkdirAll(provision.InstanceDir(dd, host), 0o755); err != nil {
+			t.Fatalf("mkdir instance dir for %s: %v", host, err)
+		}
+		p := filepath.Join(provision.InstanceDir(dd, host), host+configEnvSuffix)
+		if err := os.WriteFile(p, []byte("A=1\n"), 0o600); err != nil {
+			t.Fatalf("stage %s: %v", host, err)
+		}
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: live, Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", DBPath: provision.NestedDBPath(dd, live), Socket: provision.NestedSocket(live),
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	routes, err := reg.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	reapConfigEnv(routes, dd)
+
+	livePath := filepath.Join(provision.InstanceDir(dd, live), live+configEnvSuffix)
+	if _, err := os.Stat(livePath); err != nil {
+		t.Fatalf("live nested route's config was reaped: %v", err)
+	}
+	gonePath := filepath.Join(provision.InstanceDir(dd, gone), gone+configEnvSuffix)
+	if _, err := os.Stat(gonePath); !os.IsNotExist(err) {
+		t.Fatalf("stale nested config survived reap, stat err = %v", err)
 	}
 }
 
