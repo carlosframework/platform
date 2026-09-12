@@ -54,6 +54,11 @@ func (e *NotReadyError) Error() string {
 	return "instance control: box not ready: " + strings.Join(fails, "; ")
 }
 
+// httpClient builds a fresh Transport per call rather than caching one on c.
+// DisableKeepAlives is what makes that the right trade: a pooled idle
+// connection nothing ever reuses (each call already builds its own client)
+// would just sit open, leaking one file descriptor per call instead of
+// closing when the response is read.
 func (c *Client) httpClient() *http.Client {
 	dial := c.Dial
 	if dial == nil {

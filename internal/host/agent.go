@@ -149,6 +149,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"math/rand/v2"
 	"net"
@@ -313,10 +314,17 @@ func RunAgent(args []string) {
 		// handle, so a nested row's classification here always agrees with
 		// what the rest of this process already knows about the box.
 		eb.Control = instancectl.NewClient(controlsock.Path)
-		eb.Layout = activator.LayoutInputs{
+		eb.LayoutFacts = activator.LayoutInputs{
 			DataDir: dd,
-			Journal: func(host string) bool { _, err := os.Stat(provision.LayoutJournalPath(dd, host)); return err == nil },
-			Peers:   reg.List,
+			// A journal that cannot be read is not proof there isn't one: an
+			// EACCES or EIO on /data/layout must fence the row rather than
+			// wake it as if nothing were in flight, so only a definite
+			// ErrNotExist counts as "no journal".
+			Journal: func(host string) bool {
+				_, err := os.Stat(provision.LayoutJournalPath(dd, host))
+				return !errors.Is(err, fs.ErrNotExist)
+			},
+			Peers: reg.List,
 		}
 		eb.NestedOK = nestedGate(instancefs.MountNoSymfollow, eb.Control.Ready)
 		svc = activator.New(*cfg, &activator.SplitBackend{

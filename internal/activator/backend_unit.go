@@ -306,6 +306,20 @@ func (b *SplitBackend) NextDue(ctx context.Context, rt registry.Route) (int64, e
 	return b.pick(rt).NextDue(ctx, rt)
 }
 func (b *SplitBackend) HasSidecar(rt registry.Route) bool { return b.pick(rt).HasSidecar(rt) }
+
+// Layout implements Classifier for the composed backend: a unit-backed row
+// is always today's flat unit shape (the exec-only layouts do not apply to
+// it), and an exec row defers to the exec side's own classification.
+func (b *SplitBackend) Layout(rt registry.Route) (Layout, string) {
+	if rt.Backing == registry.BackingUnit {
+		return LayoutFlat, ""
+	}
+	if c, ok := b.Exec.(Classifier); ok {
+		return c.Layout(rt)
+	}
+	return LayoutFlat, ""
+}
+
 func (b *SplitBackend) StartSidecar(ctx context.Context, rt registry.Route) (Proc, error) {
 	return b.pick(rt).StartSidecar(ctx, rt)
 }

@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -409,6 +410,15 @@ func Restore(ctx context.Context, dbPath, bucket, prefix, region string) (bool, 
 		return false, err
 	}
 	client := newReplicaClient(bucket, prefix, region)
+
+	// A nested row's instance directory may not exist yet the first time it
+	// wakes: the directory is created by the spawn path (isolated-exec
+	// design §3.1), which runs AFTER this restore. Without this, a fresh
+	// nested row's very first wake fails with ENOENT before it ever gets to
+	// create anything.
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		return false, fmt.Errorf("create %s: %w", filepath.Dir(dbPath), err)
+	}
 
 	// A nil *DB is litestream's own pattern for URL restores (the CLI does the
 	// same): Restore only needs the replica client and the output path.

@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestOpenBeneathReadsAPlainFile(t *testing.T) {
@@ -192,6 +195,31 @@ func TestMountOptionOfIsTheGeneralForm(t *testing.T) {
 		t.Fatalf("MountOptionOf(/, ro) against the live mountinfo: %v", err)
 	}
 	_ = got // / is not reliably ro or rw across test hosts; only the absence of an error matters here.
+}
+
+// TestOpenBeneathRefusesAFIFOInsteadOfBlocking pins the review fix: a FIFO
+// with no writer blocks open(2) indefinitely, and a tenant can plant one at
+// any name the agent reads by contract. The read must fail fast with
+// ErrNotRegular rather than hang the caller, so this runs it in a goroutine
+// with its own timeout: a regression here must fail the test, not wedge it.
+func TestOpenBeneathRefusesAFIFOInsteadOfBlocking(t *testing.T) {
+	dir := t.TempDir()
+	if err := unix.Mkfifo(filepath.Join(dir, "h.env"), 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := ReadBeneath(dir, "h.env")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrNotRegular) {
+			t.Fatalf("ReadBeneath a FIFO: err = %v, want ErrNotRegular", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadBeneath blocked on a FIFO with no writer instead of refusing it")
+	}
 }
 
 func TestReadBeneathLimitRefusesALargeFile(t *testing.T) {

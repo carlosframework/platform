@@ -380,16 +380,16 @@ func TestMaintenanceFailedBackendStartRemainsUnproven(t *testing.T) {
 	}
 }
 
-// Before design §6.7 (codex R2-6) this restart ran synchronously under a.mu,
-// so a fence attempt that raced a stalled StartSidecar found the lock held
-// and came back ErrFenceNotInstalled without ever touching the entry. Task 5
-// moved the call off a.mu specifically so a stalled restart can't block
-// anything else — which includes FenceAndStop: it now installs its fence
-// immediately. What still bounds a short-context attempt is stop()'s own
-// wait (sidecarStopTimeout) for the stalled restart to land before it can
-// act on e.sidecar — so the outcome changes (ErrStopUnproven, fence
-// installed) but a stalled sidecar still keeps a checked stop from
-// completing instantly, which is the property this test exists to cover.
+// Before design §6.7 this restart ran synchronously under a.mu, so a fence
+// attempt that raced a stalled StartSidecar found the lock held and came
+// back ErrFenceNotInstalled without ever touching the entry. Moving the
+// call off a.mu means a stalled restart can't block anything else,
+// including FenceAndStop: it now installs its fence immediately. What
+// still bounds a short-context attempt is stop()'s own wait
+// (sidecarStopTimeout) for the stalled restart to land before it can act
+// on e.sidecar, so the outcome changes (ErrStopUnproven, fence installed)
+// but a stalled sidecar still keeps a checked stop from completing
+// instantly, which is the property this test exists to cover.
 func TestMaintenanceFenceSerializesSidecarSweepReplacement(t *testing.T) {
 	a, e, _, side, rep := maintenanceAwake(t)
 	gate, entered := make(chan struct{}), make(chan struct{})
@@ -399,7 +399,7 @@ func TestMaintenanceFenceSerializesSidecarSweepReplacement(t *testing.T) {
 	a.backend = &maintenanceBackend{fakeBackend: base, side: next, sideGate: gate, sideEntered: entered, rep: rep}
 	side.exited.Store(true)
 	e.sidecarWanted = true
-	// sweepOnce itself now returns immediately — the restart it launches
+	// sweepOnce itself now returns immediately. The restart it launches
 	// runs in its own goroutine, which is what's actually gated below.
 	a.sweepOnce()
 	<-entered
@@ -529,7 +529,7 @@ func TestMaintenanceFailedSidecarHandlesRemainOwned(t *testing.T) {
 				old.exited.Store(true)
 				a.entries[rt.Host] = &actEntry{host: rt.Host, route: rt, state: actAwake, proc: main, rep: rep, sidecar: old, sidecarWanted: true, lastActive: a.now()}
 				a.sweepOnce()
-				// The restart call runs off a.mu (design §6.7) — give it a
+				// The restart call runs off a.mu (design §6.7); give it a
 				// moment to land before inspecting what it installed.
 				waitFor(t, "sidecar restart to land", func() bool { return base.sidecarStartCount() == 1 && a.sidecarSettled(rt.Host) })
 			}

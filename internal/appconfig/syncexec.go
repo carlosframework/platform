@@ -903,11 +903,28 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 		bounceLogged(rt.Host, bounce)
 		return
 	}
-	cur, err := os.ReadFile(path)
-	existed := err == nil
-	if err != nil && !os.IsNotExist(err) {
-		fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
-		return
+	// A nested row's current file lives on tenant-owned ground, so its read
+	// goes through instancefs the same way its write below does: a plain
+	// os.ReadFile would block forever on a FIFO a tenant planted at this
+	// name (isolated-exec design §3.3). The flat directory is agent-owned
+	// throughout and keeps the plain read it always used.
+	var cur []byte
+	var existed bool
+	var err error
+	if nestedRoute(dataDir, rt) {
+		cur, err = instancefs.ReadBeneathLimit(filepath.Dir(path), filepath.Base(path), 1<<20)
+		existed = err == nil
+		if err != nil && !os.IsNotExist(err) {
+			fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
+			return
+		}
+	} else {
+		cur, err = os.ReadFile(path)
+		existed = err == nil
+		if err != nil && !os.IsNotExist(err) {
+			fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
+			return
+		}
 	}
 	// Where sync.go has its defaultMissing/lostKeys guard, this path has
 	// nothing — deliberately. That guard exists because /etc/carlos/apps
@@ -1087,7 +1104,13 @@ func reapNestedConfigEnv(live map[string]bool, dataDir string) {
 			if e.IsDir() {
 				continue
 			}
-			if strings.HasSuffix(e.Name(), configEnvSuffix+".tmp") {
+			// A nested config file is written through instancefs.WriteAtomic,
+			// whose temp name is ".<name>.tmp-<hex>" beside the real name, not
+			// "<name>.tmp" the way the flat directory's plain rename leaves
+			// one: the leading dot and the "-<hex>" suffix are both load
+			// bearing here, or a crashed pass's leftover (it holds decrypted
+			// secrets) is never reaped.
+			if strings.HasPrefix(e.Name(), ".") && strings.Contains(e.Name(), configEnvSuffix+".tmp-") {
 				if err := os.Remove(filepath.Join(instDir, e.Name())); err != nil {
 					fmt.Printf("  %s: remove stale config temp file: %v\n", e.Name(), err)
 				}

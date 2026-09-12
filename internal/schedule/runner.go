@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -459,8 +458,8 @@ func BuildRequest(rt registry.Route, t registry.Timer, token, build string) (*ht
 // keep <host>.env inside their own instance directory (design §7), and the
 // host wiring (schedule_wiring.go) resolves that through the same
 // classification the exec backend used to decide where it spawned the
-// instance. TokenFromEnvFile below is this with the flat resolver baked in,
-// which is every caller that predates the nested layout.
+// instance. Every caller passes a resolver here now; a caller that predates
+// the nested layout gets one that always names the flat path.
 func TokenFromEnvPaths(envPath func(host string) string) func(host string) (string, error) {
 	return func(host string) (string, error) {
 		env, err := readEnvFile(envPath(host))
@@ -472,10 +471,4 @@ func TokenFromEnvPaths(envPath func(host string) string) func(host string) (stri
 		}
 		return env["CARLOS_ADMIN_TOKEN"], nil
 	}
-}
-
-// TokenFromEnvFile is the production Token: CARLOS_ADMIN_TOKEN from
-// <dataDir>/<host>.env, the file the activator owns (spec §6.4).
-func TokenFromEnvFile(dataDir string) func(host string) (string, error) {
-	return TokenFromEnvPaths(func(host string) string { return filepath.Join(dataDir, host+".env") })
 }

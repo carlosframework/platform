@@ -5,6 +5,7 @@ package activator
 
 import (
 	"fmt"
+	"log"
 	"path/filepath"
 
 	"github.com/carlosframework/platform/internal/provision"
@@ -63,6 +64,15 @@ func ActivatorManaged(rt registry.Route) bool {
 	return rt.Kind == "instance" && rt.Hibernate && rt.Socket != "" && rt.Backing == "" && rt.Tunnel == ""
 }
 
+// Classifier lets doWake ask a backend for a route's layout before it does
+// anything the layout might forbid: acquiring the lease or restoring a
+// database. A backend that does not implement it (a test double, say) is
+// simply not asked, and the in-Start/in-Seed refusal still catches a fenced
+// or conflicting row after the fact.
+type Classifier interface {
+	Layout(rt registry.Route) (Layout, string)
+}
+
 // Classify returns the layout and, for anything but flat and nested, the
 // reason a member or operator sees.
 func Classify(rt registry.Route, in LayoutInputs) (Layout, string) {
@@ -75,7 +85,14 @@ func Classify(rt registry.Route, in LayoutInputs) (Layout, string) {
 			same = func(a, b string) bool { return provision.InstanceID(a) == provision.InstanceID(b) }
 		}
 		peers, err := in.Peers()
-		if err == nil {
+		if err != nil {
+			// Fail open, not the fenced/conflict refusal itself: a registry
+			// read that fails here would otherwise silently skip the
+			// conflict check with no trace that it never ran. Loud, so a
+			// registry problem during a wake shows up in carlos logs rather
+			// than only in a collision nobody could explain later.
+			log.Printf("activator: %s: peer list for conflict check: %v (proceeding)", rt.Host, err)
+		} else {
 			for _, p := range peers {
 				if p.Host != rt.Host && ActivatorManaged(p) && same(p.Host, rt.Host) {
 					return LayoutConflict, fmt.Sprintf("instance identifier collides with %s; neither host wakes until one is removed", p.Host)

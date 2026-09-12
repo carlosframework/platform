@@ -43,7 +43,14 @@ func openDir(dir string) (int, error) {
 }
 
 // OpenBeneath opens name under dir with openat2, following no symlink at
-// any component and never leaving dir.
+// any component and never leaving dir. A read-only open also carries
+// O_NONBLOCK on the wire and is then checked with fstat: a FIFO with no
+// writer blocks open(2) indefinitely, and a tenant can plant one anywhere
+// under an instance directory the agent reads by contract (its own run
+// directory, its own env files). O_NONBLOCK is a no-op for opening a
+// regular file, so this changes nothing for the read paths that are
+// already the common case; a non-regular target is refused with
+// ErrNotRegular instead of hanging the caller forever.
 func OpenBeneath(dir, name string, flag int, perm os.FileMode) (*os.File, error) {
 	rel, err := cleanRel(name)
 	if err != nil {
@@ -54,8 +61,13 @@ func OpenBeneath(dir, name string, flag int, perm os.FileMode) (*os.File, error)
 		return nil, err
 	}
 	defer unix.Close(dfd)
+	wireFlags := uint64(flag)
+	readOnly := flag == os.O_RDONLY
+	if readOnly {
+		wireFlags |= unix.O_NONBLOCK
+	}
 	how := unix.OpenHow{
-		Flags:   uint64(flag) | unix.O_CLOEXEC,
+		Flags:   wireFlags | unix.O_CLOEXEC,
 		Mode:    uint64(perm.Perm()),
 		Resolve: resolveFlags,
 	}
@@ -69,7 +81,19 @@ func OpenBeneath(dir, name string, flag int, perm os.FileMode) (*os.File, error)
 		}
 		return nil, &os.PathError{Op: "openat2", Path: filepath.Join(dir, rel), Err: err}
 	}
-	return os.NewFile(uintptr(fd), filepath.Join(dir, rel)), nil
+	path := filepath.Join(dir, rel)
+	if readOnly {
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			unix.Close(fd)
+			return nil, &os.PathError{Op: "fstat", Path: path, Err: err}
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG {
+			unix.Close(fd)
+			return nil, fmt.Errorf("%w: %s", ErrNotRegular, path)
+		}
+	}
+	return os.NewFile(uintptr(fd), path), nil
 }
 
 // WriteAtomic writes data to a fresh O_EXCL temp file beside name and

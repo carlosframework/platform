@@ -73,7 +73,7 @@ func (b *ExecBackend) prepare(rt registry.Route, role instancectl.Role) (instanc
 	if role == instancectl.RoleRun {
 		// Nothing is running: either this is the first invocation of this
 		// role for this host, or the unit is not active (Start would not
-		// have reached prepare otherwise) — so any file at rt.Socket is a
+		// have reached prepare otherwise), so any file at rt.Socket is a
 		// leftover from an earlier invocation, most likely one that was
 		// SIGKILLed before its own bind was ever established. On the
 		// nested path the agent itself never binds this socket (the app
@@ -81,7 +81,7 @@ func (b *ExecBackend) prepare(rt registry.Route, role instancectl.Role) (instanc
 		// so unlike startChild's flat spawn there is no "our own live
 		// process squatting on it" case this could ever race: removing it
 		// here is safe by construction, and leaving it in place would fail
-		// EVERY later wake's health check with nothing but a dial timeout —
+		// EVERY later wake's health check with nothing but a dial timeout,
 		// no member-facing diagnosis at all, unlike the flat path's #129
 		// handling, which at least turns the bind failure into a named
 		// error (memberSafeWakeReason).
@@ -101,7 +101,7 @@ func (b *ExecBackend) prepare(rt registry.Route, role instancectl.Role) (instanc
 // listenControl binds the control socket exactly as startChild does for an
 // exec child (the tokenReader and schedule mount are unchanged, aside from
 // reading beneath the instance directory rather than following a plain
-// path — design §3.2); a bind failure is logged and the instance runs
+// path, design §3.2); a bind failure is logged and the instance runs
 // without its control verbs, as today.
 func (b *ExecBackend) listenControl(rt registry.Route, envPath string) *edge.ControlListener {
 	tokenReader := func() (string, error) {

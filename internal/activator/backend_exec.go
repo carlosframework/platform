@@ -35,6 +35,14 @@ import (
 // socket and answer. A var so tests can shrink the failure path.
 var spawnHealthTimeout = 30 * time.Second
 
+// ErrSeedUnproven is seedUnit's answer when a seed's cgroup never reports
+// empty (design §6.2): only a SIGKILL survivor reaches this, and while its
+// cgroup stays populated it may still be writing the database, so the
+// caller must treat this the way stop() treats ErrStillRunning and leave
+// the lease for its own TTL to expire rather than release it over a write
+// that might still be happening.
+var ErrSeedUnproven = errors.New("activator: seed unproven; processes remain")
+
 // quarantineSuffix names where a restore that failed its integrity check is
 // parked. It deliberately does NOT end in ".db": the box-wide litestream
 // generator globs <data>/*.db, and a quarantined corpse must never be picked
@@ -108,12 +116,15 @@ type ExecBackend struct {
 	// feature — binds the control socket without those verbs, so an app that
 	// asks gets 404 rather than a socket that isn't there.
 	Timers schedule.TimerStore
-	// Layout supplies the box facts the classification of §8.1 needs beyond
-	// the row: journals and peers. Zero value: never fenced, never conflict.
-	Layout LayoutInputs
+	// LayoutFacts supplies the box facts the classification of §8.1 needs
+	// beyond the row: journals and peers. Zero value: never fenced, never
+	// conflict. Named apart from the Layout method (the Classifier
+	// interface's Layout(rt) (Layout, string)) so a struct field and a
+	// method can coexist on the same type.
+	LayoutFacts LayoutInputs
 	// Control is the root instance-control channel a nested wake talks to
 	// (design §5.3). Nil refuses every nested wake with "instance control
-	// channel not configured" rather than dialing nothing — a flat or
+	// channel not configured" rather than dialing nothing. A flat or
 	// foreign host never needs it, and a nil Control does not touch them.
 	Control Control
 	// UnitState answers `systemctl show` for the observer (design §6.5).
@@ -374,7 +385,7 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 }
 
 // seedArgv parses rt.Seed's JSON argv array and appends the --db flag, the
-// composition both spawn paths need identically (design §6.2) — an empty
+// composition both spawn paths need identically (design §6.2). An empty
 // declared seed (an empty array, len 0) returns a nil argv, which both
 // callers treat as "nothing to run" (doWake only calls Seed for a
 // non-empty rt.Seed; this stays defensive rather than assuming that).
@@ -392,7 +403,7 @@ func seedArgv(rt registry.Route, dbPath string) ([]string, error) {
 }
 
 // removeSeedDB deletes a failed seed's own half-built database and its
-// WAL/SHM siblings — the cleanup both spawn paths run when, and only when,
+// WAL/SHM siblings: the cleanup both spawn paths run when, and only when,
 // seedOwnsDB says the database is the seed's own work (seedCreatedTheDB).
 // Shared so the two paths cannot drift on which files "the database" means.
 func removeSeedDB(dbPath string) {
@@ -563,9 +574,9 @@ func (c *capBuffer) String() string {
 	return string(c.b)
 }
 
-// seedUnit is Seed's nested body: the same contract as seedChild — the
-// merged env, the CARLOS_ADMIN_TOKEN mint, the cleanup on a failure this
-// call itself caused — run through the root instance-control channel
+// seedUnit is Seed's nested body: the same contract as seedChild, namely
+// the merged env, the CARLOS_ADMIN_TOKEN mint, and the cleanup on a failure
+// this call itself caused, run through the root instance-control channel
 // instead of a direct exec (design §6.2). Argv and env come from the same
 // seedArgv and withoutVars calls seedChild uses, so the two cannot drift.
 func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route) error {
@@ -595,14 +606,14 @@ func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route) error {
 		return err
 	}
 	// Whether the database existed BEFORE the seed ran decides whether a
-	// failed seed may clean up after itself below — seedChild's rule,
+	// failed seed may clean up after itself below, seedChild's rule,
 	// unchanged for the unit path.
 	_, statErr := os.Stat(dbPath)
 	seedOwnsDB := seedCreatedTheDB(statErr)
 
 	log.Printf("activator: seeding %s: %s", host, strings.Join(argv, " "))
-	// The client already bounds a seed call at instancectl.DeadlineSeed —
-	// wrapping ctx any tighter here (seedTimeout, at 2m, is shorter) would
+	// The client already bounds a seed call at instancectl.DeadlineSeed.
+	// Wrapping ctx any tighter here (seedTimeout, at 2m, is shorter) would
 	// guarantee the failure path on every seed that legitimately runs
 	// longer than that. Wrapping at the SAME deadline is redundant with the
 	// client's own timeout but harmless, and keeps this call visibly
@@ -624,19 +635,19 @@ func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route) error {
 	emptyErr := b.waitSeedCgroupEmpty(wctx, rt)
 	wcancel()
 	if emptyErr != nil {
-		return fmt.Errorf("seed for %s: processes remain after a successful seed: %w", host, emptyErr)
+		return fmt.Errorf("seed for %s: %w: processes remain after a successful seed: %v", host, ErrSeedUnproven, emptyErr)
 	}
 	log.Printf("activator: seeded %s", host)
 	return nil
 }
 
-// seedUnitFailed is seedUnit's shared failure tail (controller ruling, fix
-// round 1): on EITHER failure shape — Control.Seed itself errored, or it
-// answered with a non-success result — the seed unit is stopped and its
-// cgroup is proven empty BEFORE any database cleanup runs, never after.
-// The earlier ordering ran the cleanup on the bare result, which could race
-// a seed process SIGKILL hadn't actually reaped yet — exactly the class of
-// bug Stop's own ErrStillRunning discipline exists to rule out elsewhere.
+// seedUnitFailed is seedUnit's shared failure tail: on EITHER failure
+// shape, whether Control.Seed itself errored or it answered with a
+// non-success result, the seed unit is stopped and its cgroup is proven
+// empty BEFORE any database cleanup runs, never after. Running the cleanup
+// on the bare result instead could race a seed process SIGKILL hadn't
+// actually reaped yet, exactly the class of bug Stop's own ErrStillRunning
+// discipline exists to rule out elsewhere.
 // removeSeedDB runs only when seedOwnsDB AND the wait proved the cgroup
 // empty; when it did not, nothing is removed and the returned error says
 // so, because a database is not safe to delete out from under a process
@@ -654,7 +665,7 @@ func (b *ExecBackend) seedUnitFailed(ctx context.Context, rt registry.Route, dbP
 	emptyErr := b.waitSeedCgroupEmpty(wctx, rt)
 	wcancel()
 	if emptyErr != nil {
-		return fmt.Errorf("%w (the seed's processes remain after stopping it; its database was left in place: %v)", cause, emptyErr)
+		return fmt.Errorf("%w: %w (the seed's processes remain after stopping it; its database was left in place: %v)", cause, ErrSeedUnproven, emptyErr)
 	}
 	if seedOwnsDB {
 		removeSeedDB(dbPath)
@@ -945,13 +956,13 @@ func (b *ExecBackend) startChild(ctx context.Context, rt registry.Route) (Proc, 
 	return p, spawnVer, nil
 }
 
-// agentOwnedVars composes the child's agent-owned environment variables —
-// the control socket, the purge channel, the region — on top of fileEnv,
-// exactly as startChild did inline before the unit spawn path needed the
-// same composition. Extracted so the two paths cannot drift (design §7.2):
-// haveControl is whether this call's control listener actually bound
-// (childVars must follow the OUTCOME of the bind, not the intention — see
-// the long comment this replaced, still true here).
+// agentOwnedVars composes the child's agent-owned environment variables,
+// namely the control socket, the purge channel, and the region, on top of
+// fileEnv, exactly as startChild did inline before the unit spawn path
+// needed the same composition. Extracted so the two paths cannot drift
+// (design §7.2): haveControl is whether this call's control listener
+// actually bound. childVars must follow the OUTCOME of the bind, not the
+// intention, per the long comment this replaced, still true here.
 func (b *ExecBackend) agentOwnedVars(rt registry.Route, fileEnv map[string]string, haveControl bool) map[string]string {
 	childVars := fileEnv
 	if haveControl {
@@ -973,24 +984,24 @@ func (b *ExecBackend) agentOwnedVars(rt registry.Route, fileEnv map[string]strin
 }
 
 // normalizeSocketMode is the PLATFORM's 0660 on a spawned instance's socket
-// (issue #103), not the app's — extracted from startChild so the unit path
+// (issue #103), not the app's. Extracted from startChild so the unit path
 // (whose own bind is the trampoline's, not this process's exec) applies the
 // identical rule rather than a second copy that can drift. So a deployment's
-// enrolled cross-user consumers (the carlos-sockets group — group-inherited
+// enrolled cross-user consumers (the carlos-sockets group, group-inherited
 // from the setgid /run/carlos, see host.tmpfilesConf) can dial, no matter
-// what the child's umask or its own post-bind chmod produced — titogo
+// what the child's umask or its own post-bind chmod produced. titogo
 // tightened its socket to 0600 and stranded the sibling router that proxies
 // to it. Called after the health wait, so the app's own bind/chmod has
 // already happened and this wins.
 //
 // The two guards make "only a socket THIS backend's child bound" true
 // rather than merely intended. waitHealthy tolerates a squatter (its own
-// contract — it only dials), so a child that lost the bind race with a
+// contract: it only dials), so a child that lost the bind race with a
 // stray supervisor (EADDRINUSE, exits) can still see the health wait
 // succeed off the SQUATTER's answers; a dead child means the socket is
 // not ours to widen (that route is the #17 external-socket advisory's
 // territory). The Lstat keeps the chmod from ever following a
-// non-socket — a symlink planted at the route's path must not become a
+// non-socket: a symlink planted at the route's path must not become a
 // mode change somewhere else. On a box with no consumers group the
 // socket's group is just `carlos`, so the wider mode grants nobody
 // anything. All three branches log and never fail the wake: a box with
@@ -1010,7 +1021,7 @@ func (b *ExecBackend) normalizeSocketMode(rt registry.Route, proc Proc) {
 // startUnit is Start's nested body (design §6): the same admin token, env
 // composition and health gate as startChild, but the process itself is
 // started by the root instance-control channel from a launch file rather
-// than exec'd directly — the agent has no privilege to enter the tenant's
+// than exec'd directly. The agent has no privilege to enter the tenant's
 // namespace, only the control service does.
 func (b *ExecBackend) startUnit(ctx context.Context, rt registry.Route) (Proc, string, error) {
 	if err := b.nestedGate(rt); err != nil {
@@ -1065,12 +1076,12 @@ func (b *ExecBackend) startUnit(ctx context.Context, rt registry.Route) (Proc, s
 		// this here rather than waiting for it to happen inside up.Stop
 		// means the observer can never see a foreign invocation appear and
 		// fire its own redundant stop for a unit we already know we are
-		// about to stop (controller ruling, fix round 1).
+		// about to stop.
 		up.stopRequested.Store(true)
 		stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
 		defer cancel()
 		if serr := up.Stop(stopCtx); serr != nil {
-			// The health error, not this one, is the wake's failure — the
+			// The health error, not this one, is the wake's failure. The
 			// observer stands down on its own once the stop actually
 			// lands (stopRequested above), so an ErrStillRunning here
 			// just means it had not landed yet within actStopTimeout, not
@@ -1083,12 +1094,11 @@ func (b *ExecBackend) startUnit(ctx context.Context, rt registry.Route) (Proc, s
 	return up, spawnVer, nil
 }
 
-// nestedGate is the pre-flight check every nested spawn path runs first
-// (controller ruling, fix round 1): no root instance-control channel
-// configured, or the box itself is not fit to run an isolated instance
-// (NestedOK's own mounts and /ready check), refuses before anything else
-// runs. Shared so seedUnit and startSidecarUnit gate on NestedOK exactly
-// like startUnit does — before this ruling, only startUnit checked it.
+// nestedGate is the pre-flight check every nested spawn path runs first: no
+// root instance-control channel configured, or the box itself is not fit
+// to run an isolated instance (NestedOK's own mounts and /ready check),
+// refuses before anything else runs. Shared so seedUnit and
+// startSidecarUnit gate on NestedOK exactly like startUnit does.
 func (b *ExecBackend) nestedGate(rt registry.Route) error {
 	if b.Control == nil {
 		return fmt.Errorf("%s: instance control channel not configured", rt.Host)
@@ -1279,7 +1289,7 @@ func (b *ExecBackend) startSidecarChild(_ context.Context, rt registry.Route) (P
 }
 
 // startSidecarUnit is StartSidecar's nested body: a sidecar has no health
-// wait either way, and no control listener of its own — sidecar env is a
+// wait either way, and no control listener of its own. Sidecar env is a
 // single layer, read straight from its own file, never merged with the
 // instance's two-layer config.
 func (b *ExecBackend) startSidecarUnit(ctx context.Context, rt registry.Route) (Proc, error) {

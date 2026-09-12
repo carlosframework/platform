@@ -42,11 +42,11 @@ type fakeRep struct {
 	mu     sync.Mutex
 	err    error
 	closed bool
-	// b, when set, is bumped on Close — production's Rep.Close "does the
+	// b, when set, is bumped on Close. production's Rep.Close "does the
 	// final checkpoint/sync and releases the lease" (Rep's doc comment), so
 	// a successful Close is the fake's equivalent of the lease coming free
 	// once a wake has gotten past Replicate (before that point, the raw
-	// Lease.Release calls below count it instead — the two are mutually
+	// Lease.Release calls below count it instead: the two are mutually
 	// exclusive per wake, since Replicate spends the Lease).
 	b *fakeBackend
 }
@@ -135,8 +135,8 @@ func (p *fakeProc) stopCalls() int {
 	return p.stopAttempts
 }
 
-// exit marks the process as having died on its own (a crash, or — for a
-// stuck proc — the delayed termination Stop couldn't prove at the time).
+// exit marks the process as having died on its own (a crash, or, for a
+// stuck proc, the delayed termination Stop couldn't prove at the time).
 func (p *fakeProc) exit() {
 	p.mu.Lock()
 	p.dead = true
@@ -209,11 +209,11 @@ type fakeBackend struct {
 	sidecarErr    error
 	sidecarStarts int
 	sidecars      []*fakeProc
-	// sidecarGate, when non-nil, blocks StartSidecar() until closed — models
+	// sidecarGate, when non-nil, blocks StartSidecar() until closed. Models
 	// a stalled restart call so a test can assert it doesn't hold a.mu.
 	sidecarGate chan struct{}
 	// sidecarStartEntered, when non-nil, is closed the first time
-	// StartSidecar is entered (before it waits on sidecarGate) — lets a test
+	// StartSidecar is entered (before it waits on sidecarGate). Lets a test
 	// wait for a restart's call to actually begin rather than sleeping a
 	// guessed duration.
 	sidecarStartEntered     chan struct{}
@@ -227,9 +227,23 @@ type fakeBackend struct {
 	// ErrStillRunning until the test calls its exit() (design §6.3).
 	procStuck bool
 	// startedRoutes records the registry.Route Start() actually received,
-	// per call — doWake's route-refresh assertion (design §6.8) needs to see
+	// per call. doWake's route-refresh assertion (design §6.8) needs to see
 	// what the backend was actually handed, not what the caller passed in.
 	startedRoutes []registry.Route
+	// layoutFn, when set, is what Layout reports: a test's way to exercise
+	// doWake's pre-Acquire fence check without a real ExecBackend. Nil means
+	// LayoutFlat, "": every test that never sets this field gets the
+	// behavior it always had, since a flat layout never fences a wake.
+	layoutFn func(rt registry.Route) (Layout, string)
+}
+
+// Layout is fakeBackend's Classifier implementation, always present so
+// doWake's type assertion succeeds; layoutFn (above) decides what it says.
+func (b *fakeBackend) Layout(rt registry.Route) (Layout, string) {
+	if b.layoutFn == nil {
+		return LayoutFlat, ""
+	}
+	return b.layoutFn(rt)
 }
 
 func (b *fakeBackend) record(ev string) {
@@ -502,7 +516,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// sidecarSettled reports whether host has no sidecar restart in flight — the
+// sidecarSettled reports whether host has no sidecar restart in flight. The
 // call runs off a.mu (design §6.7), so a test driving several restarts back
 // to back (each expecting the previous one's count and install to have
 // already landed) waits on this rather than racing sweepOnce's own, now much
@@ -890,6 +904,51 @@ func TestActivatorSeedFailureFailsWakeAndReleasesLease(t *testing.T) {
 	}
 	if a.entryCount() != 0 {
 		t.Fatal("failed wake left an entry behind")
+	}
+}
+
+// TestActivatorSeedUnprovenLeavesTheLeaseToItsTTL pins design §6.2: a seed
+// whose cgroup never emptied may still have a SIGKILL survivor writing the
+// database, so doWake must not release the lease over it the way it does
+// for every other seed failure (design §6.3's ErrStillRunning gets the same
+// treatment in stop()).
+func TestActivatorSeedUnprovenLeavesTheLeaseToItsTTL(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Minute)
+	b.restoreFresh = true
+	b.seedErr = fmt.Errorf("seed for badseed.example.com: %w: processes remain after a successful seed: still running", ErrSeedUnproven)
+	rt := testRoute("badseed.example.com")
+	rt.Seed = `["seed"]`
+
+	_, err := a.beginRequest(context.Background(), rt)
+	if err == nil {
+		t.Fatal("wake succeeded despite an unproven seed")
+	}
+	if !errors.Is(err, ErrSeedUnproven) {
+		t.Fatalf("wake error = %v, want it to wrap ErrSeedUnproven", err)
+	}
+	if got := b.releaseCount(); got != 0 {
+		t.Fatalf("lease releases = %d for an unproven seed, want exactly 0", got)
+	}
+}
+
+// TestActivatorWakeRefusesFencedRowBeforeAcquire pins design §6.8: a fenced
+// row is refused at the top of doWake, before the lease is ever acquired,
+// not only inside Start after the lease is already held.
+func TestActivatorWakeRefusesFencedRowBeforeAcquire(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Minute)
+	const reason = "layout migration in flight"
+	b.layoutFn = func(registry.Route) (Layout, string) { return LayoutFenced, reason }
+	rt := testRoute("fenced.example.com")
+
+	_, err := a.beginRequest(context.Background(), rt)
+	if err == nil {
+		t.Fatal("wake succeeded against a fenced row")
+	}
+	if !strings.Contains(err.Error(), reason) {
+		t.Fatalf("wake error = %q, want it to carry the fence reason %q", err, reason)
+	}
+	if acquires, _, starts := b.counts(); acquires != 0 || starts != 0 {
+		t.Fatalf("fenced row reached the backend (acquires=%d starts=%d), want neither", acquires, starts)
 	}
 }
 
@@ -2130,7 +2189,7 @@ func TestActivatorSidecarFailureDoesNotFailWake(t *testing.T) {
 	// The sweeper retries: attempt 2 immediately (first retry), then gated by
 	// the doubling backoff; once the fault clears, a retry lands the sidecar.
 	// The restart call itself now runs off a.mu (design §6.7), so a fresh
-	// attempt lands asynchronously — waitFor gives it a moment rather than
+	// attempt lands asynchronously. waitFor gives it a moment rather than
 	// asserting on sweepOnce's own (now much shorter) return.
 	a.sweepOnce()
 	waitFor(t, "sidecar restart attempt 2 to land", func() bool { return b.sidecarStartCount() == 2 && a.sidecarSettled(route.Host) })
@@ -2225,8 +2284,8 @@ func TestActivatorSidecarRestartBackoff(t *testing.T) {
 	}
 
 	// The restart call itself runs off a.mu (design §6.7): each waitFor below
-	// gives the previous attempt's goroutine a moment to land — both the
-	// count and the entry's sidecarStarting flag — before the next kill/sweep,
+	// gives the previous attempt's goroutine a moment to land, both the
+	// count and the entry's sidecarStarting flag, before the next kill/sweep,
 	// so a slow scheduler can't make this sequence's next sweepOnce see the
 	// prior attempt still "in flight" and skip its own.
 	host := "bots.example.com"
@@ -4139,13 +4198,82 @@ func TestStopDoesNotReleaseTheLeaseOverAnUnprovenStop(t *testing.T) {
 	// Drive the sweep from inside the wait itself: finishing a pendingStop
 	// entry now retries proc.Stop (design §6.3) on the sweeper's own
 	// cadence, so a single sweepOnce() right after exit() is a race against
-	// exactly when the sweeper would next notice — polling sweepOnce()
+	// exactly when the sweeper would next notice. Polling sweepOnce()
 	// alongside the release count removes that race instead of hoping one
 	// call lands after exit() is visible.
 	waitFor(t, "the lease to release once termination is proven", func() bool {
 		a.sweepOnce()
 		return b.releaseCount() == 1
 	})
+}
+
+// finishPendingStops must retry the stop itself while the process is still
+// running, not only once it has already exited (design §6.3: "sweepOnce
+// retries proc.Stop on its cadence until done closes"). Without the retry, a
+// stop whose first Control.Stop call itself failed would never ask again.
+func TestFinishPendingStopsRetriesTheStopWhileStillRunning(t *testing.T) {
+	a, b, clk, _ := testActivator(t, time.Minute)
+	b.procStuck = true // Stop reports ErrStillRunning until exit(), and this proc never exits here
+	rt := testRoute("stuck.example.com")
+	arrangeAwake(t, a, rt)
+
+	clk.advance(2 * time.Minute)
+	a.sweepOnce() // idle: stop() runs, Stop reports ErrStillRunning, entry goes pendingStop
+	p := b.lastProc()
+	waitFor(t, "the first stop attempt", func() bool { return p.stopCalls() >= 1 })
+
+	// Immediately after: no retry yet, the entry's own actStopTimeout budget
+	// has not passed since the first attempt.
+	a.sweepOnce()
+	if n := p.stopCalls(); n != 1 {
+		t.Fatalf("stop retried before actStopTimeout elapsed (stopCalls=%d)", n)
+	}
+
+	clk.advance(actStopTimeout + time.Second)
+	waitFor(t, "a second stop attempt once actStopTimeout has passed", func() bool {
+		a.sweepOnce()
+		return p.stopCalls() >= 2
+	})
+	if b.releaseCount() != 0 {
+		t.Fatal("lease released while the process still reports running")
+	}
+	if a.entryCount() != 1 {
+		t.Fatal("entry forgotten while the process still reports running")
+	}
+}
+
+// The deferred Shutdown drain (ledger T5): a pendingStop entry whose process
+// finally exits DURING Shutdown still gets its final checkpoint and lease
+// release before Shutdown returns, via the same finishPendingStops pass
+// Shutdown's own drain loop re-runs on its poll ticker.
+func TestShutdownDrainsAPendingStopThatExitsMidShutdown(t *testing.T) {
+	a, b, clk, _ := testActivator(t, time.Minute)
+	b.procStuck = true
+	rt := testRoute("shutdown-pending.example.com")
+	arrangeAwake(t, a, rt)
+
+	clk.advance(2 * time.Minute)
+	a.sweepOnce() // stop() runs, Stop reports ErrStillRunning, entry goes pendingStop
+	p := b.lastProc()
+	waitFor(t, "the stop to be attempted", func() bool { return p.stopCalls() >= 1 })
+
+	// The process exits on its own shortly after Shutdown begins draining.
+	// Shutdown's 100ms poll ticker is what has to notice it, not this test.
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		p.exit()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	a.Shutdown(ctx)
+
+	if got := b.releaseCount(); got != 1 {
+		t.Fatalf("lease releases after Shutdown = %d, want exactly 1", got)
+	}
+	if a.entryCount() != 0 {
+		t.Fatal("Shutdown returned with a pending-stop entry still on the books")
+	}
 }
 
 // The sidecar restart must not hold the activator mutex across the start
@@ -4155,7 +4283,7 @@ func TestSidecarRestartDoesNotHoldTheLockAcrossTheStart(t *testing.T) {
 	a, b, clk, _ := testActivator(t, time.Hour)
 	b.sidecarStaged = true
 
-	// wake a.example.com first, ungated — the gate below is for the
+	// wake a.example.com first, ungated. The gate below is for the
 	// sweeper's RESTART call, not this initial co-spawn.
 	arrangeAwake(t, a, testRoute("a.example.com"))
 	b.lastSidecar().exit() // the sweeper now wants a restart
@@ -4169,7 +4297,7 @@ func TestSidecarRestartDoesNotHoldTheLockAcrossTheStart(t *testing.T) {
 	clk.advance(time.Minute)
 	a.sweepOnce() // launches the restart; it blocks inside StartSidecar on gate
 	<-entered     // wait for the restart's call to actually begin, not a guessed sleep
-	// host b has no sidecar of its own — HasSidecar false keeps its wake's
+	// host b has no sidecar of its own. HasSidecar false keeps its wake's
 	// own co-spawn (unrelated to what's under test) off the same gate.
 	b.mu.Lock()
 	b.sidecarStaged = false
@@ -4216,22 +4344,22 @@ func TestDoWakeRefreshesTheRouteFromTheRegistry(t *testing.T) {
 }
 
 // A restart whose StartSidecar call is still stalled must never install
-// onto a DIFFERENT wake of the same host once it finally returns (codex
-// review round 1, Critical). The bug it regression-tests: the discard check
-// used to compare a per-entry generation counter that is always 1 on an
-// entry's first wake (entries are never reused, so nothing ever bumps it a
-// second time), which meant it could never tell "this entry" apart from "a
-// completely different entry — for the same host, after a stop and rewake —
-// that also just had its own first wake". A stale restart could install its
-// result straight over a fresh wake's own sidecar. The fix (this test's
-// assertion) compares entry identity: the *actEntry pointer captured when
-// the restart launched, not a counter on it.
+// onto a DIFFERENT wake of the same host once it finally returns. The bug
+// it regression-tests: a discard check that compares a per-entry
+// generation counter is always 1 on an entry's first wake (entries are
+// never reused, so nothing ever bumps it a second time), which means it
+// can never tell "this entry" apart from "a completely different entry,
+// for the same host, after a stop and rewake, that also just had its own
+// first wake". A stale restart could install its result straight over a
+// fresh wake's own sidecar. The fix (this test's assertion) compares entry
+// identity: the *actEntry pointer captured when the restart launched, not
+// a counter on it.
 //
 // This test legitimately costs several seconds of wall time: stop() itself
 // waits on the in-flight restart, bounded by sidecarStopTimeout, before it
 // can finish taking the old entry down (that wait is a separate, already
-// covered property — see TestSidecarRestartDoesNotHoldTheLockAcrossTheStart
-// and stop()'s own doc comment) — the file has no seam to shrink
+// covered property, see TestSidecarRestartDoesNotHoldTheLockAcrossTheStart
+// and stop()'s own doc comment). The file has no seam to shrink
 // sidecarStopTimeout for tests, so this accepts the wall time rather than
 // adding one for a single regression test.
 func TestStaleSidecarRestartNeverInstallsOntoAFreshWake(t *testing.T) {
@@ -4262,7 +4390,7 @@ func TestStaleSidecarRestartNeverInstallsOntoAFreshWake(t *testing.T) {
 		t.Fatal("Bounce'd entry never finished stopping (the stalled restart wedged the stop past its bound)")
 	}
 
-	// A fresh wake of the same host gets its own sidecar — this is what the
+	// A fresh wake of the same host gets its own sidecar. This is what the
 	// stale restart, still stalled, must not be allowed to overwrite.
 	b.mu.Lock()
 	b.sidecarGate = nil // the fresh wake's own co-spawn must not block on it too

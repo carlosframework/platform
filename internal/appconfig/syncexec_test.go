@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/relay"
@@ -171,6 +173,80 @@ func TestSyncExecWritesANestedRouteIntoItsInstanceDir(t *testing.T) {
 	}
 	if len(bounced) != 1 || bounced[0] != host {
 		t.Fatalf("bounced = %v, want exactly [%s]", bounced, host)
+	}
+}
+
+// TestSyncExecFIFOAtANestedBundleDoesNotHangThePass pins the review fix: a
+// nested row's existing bundle is read through instancefs, so a FIFO a
+// tenant planted at that name (isolated-exec design §3.3, no tenant-planted
+// inode may block the agent) must fail fast rather than hang SyncExec's
+// whole pass forever behind one host's blocking read(2). A sibling host on
+// the same pass must still converge normally.
+func TestSyncExecFIFOAtANestedBundleDoesNotHangThePass(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "twelve", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	okHost, fifoHost := "ok.example.com", "fifo.example.com"
+	for _, h := range []string{okHost, fifoHost} {
+		if err := os.MkdirAll(provision.InstanceDir(dd, h), 0o755); err != nil {
+			t.Fatalf("mkdir instance dir for %s: %v", h, err)
+		}
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: okHost, Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", DBPath: provision.NestedDBPath(dd, okHost), Socket: provision.NestedSocket(okHost),
+	}); err != nil {
+		t.Fatalf("Upsert %s: %v", okHost, err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: fifoHost, Kind: "instance", App: "twelve", Account: "bab",
+		Status: "ready", DBPath: provision.NestedDBPath(dd, fifoHost), Socket: provision.NestedSocket(fifoHost),
+	}); err != nil {
+		t.Fatalf("Upsert %s: %v", fifoHost, err)
+	}
+	// Planted where syncExecHost's existed-check reads BEFORE it ever writes
+	// anything: a tenant that got here first, not a crash artifact.
+	fifoPath := filepath.Join(provision.InstanceDir(dd, fifoHost), fifoHost+".config.env")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+
+	var bounced []string
+	bounce := func(h string) error { bounced = append(bounced, h); return nil }
+	done := make(chan error, 1)
+	go func() { done <- SyncExec(ctx, reg, s, pk, dd, bounce, "", nil) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("SyncExec: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SyncExec hung behind the FIFO'd host instead of failing that one host fast")
+	}
+
+	okPath := filepath.Join(provision.InstanceDir(dd, okHost), okHost+".config.env")
+	got, err := os.ReadFile(okPath)
+	if err != nil {
+		t.Fatalf("sibling host's config was not written: %v", err)
+	}
+	if string(got) != "LOG_LEVEL=debug\n" {
+		t.Fatalf("sibling config env = %q, want LOG_LEVEL=debug", got)
+	}
+	if len(bounced) != 1 || bounced[0] != okHost {
+		t.Fatalf("bounced = %v, want exactly [%s] (the FIFO'd host must not bounce)", bounced, okHost)
+	}
+	// The FIFO itself is untouched: syncExecHost's read failed before it
+	// ever reached a write.
+	if fi, err := os.Lstat(fifoPath); err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatalf("FIFO at %s was replaced or removed: %v %v", fifoPath, fi, err)
 	}
 }
 

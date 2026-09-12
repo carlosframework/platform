@@ -26,7 +26,7 @@ var ErrStillRunning = errors.New("activator: stop unproven; processes remain")
 // unitProc is a nested host's Proc (design §6.3): the unit the control
 // service started, the listeners the agent holds for it, and the observer
 // that proves termination. Named apart from backend_unit.go's svcUnitProc,
-// a whole-app tenant's own systemd unit — this one is a nested exec
+// a whole-app tenant's own systemd unit: this one is a nested exec
 // instance the activator spawns through the root instance-control channel.
 type unitProc struct {
 	b           *ExecBackend
@@ -40,11 +40,18 @@ type unitProc struct {
 	exited      atomic.Bool
 	done        chan struct{}
 	closeOnce   atomic.Bool
+	// listenersArmed guards the done-watcher goroutine Stop's ctx.Done
+	// branch starts: several callers bound their wait on Stop shorter than
+	// the unit may actually take to die (a sidecar co-stop, a discarded
+	// sidecar, a failed health wait) and never call Stop again once it
+	// returns ErrStillRunning, which otherwise leaves ctl and logs open
+	// for as long as the agent runs. Armed at most once per unitProc.
+	listenersArmed atomic.Bool
 	// stopRequested is set before the FIRST Control.Stop this proc's owner
-	// ever issues for it (fix round 1, controller ruling): once true, the
-	// observer stops treating a differently-invoked or not-yet-invoked unit
-	// as a FOREIGN restart to stop on its own — it is instead the proof
-	// that our own invocation is already over (see observe).
+	// ever issues for it: once true, the observer stops treating a
+	// differently-invoked or not-yet-invoked unit as a FOREIGN restart to
+	// stop on its own. It is instead the proof that our own invocation is
+	// already over (see observe).
 	stopRequested atomic.Bool
 }
 
@@ -79,6 +86,19 @@ func (p *unitProc) Stop(ctx context.Context) error {
 		p.closeListeners()
 		return nil
 	case <-ctx.Done():
+		// The caller is giving up on waiting, not on the stop itself: the
+		// unit may still be mid-drain, so the listeners must stay open while
+		// a writer could still exist. But several callers never call Stop
+		// again, and closing them still has to happen once done eventually
+		// closes, or they leak for the life of the agent.
+		// One goroutine per unitProc, armed once, does that regardless of
+		// whether anyone ever retries.
+		if !p.listenersArmed.Swap(true) {
+			go func() {
+				<-p.done
+				p.closeListeners()
+			}()
+		}
 		return ErrStillRunning
 	}
 }
@@ -134,14 +154,13 @@ func (b *ExecBackend) observe(p *unitProc) {
 		// A stop of OUR OWN invocation is outstanding (Stop was already
 		// called): systemd starts a fresh invocation of the same unit only
 		// once the previous one's stop job has fully completed, so seeing
-		// anything that is not provably that same old invocation — a
+		// anything that is not provably that same old invocation, a
 		// different id, or none reported yet while the unit sits in a
-		// non-terminal ActiveState (mid-cycle to a fresh one) — is itself
+		// non-terminal ActiveState (mid-cycle to a fresh one), is itself
 		// proof our invocation is over. No cgroup check is needed here:
 		// there is no "our process might still be running" left to
 		// disprove, because systemd's own state machine already disproved
-		// it by allowing a new invocation to begin (controller ruling, fix
-		// round 1).
+		// it by allowing a new invocation to begin.
 		if p.stopRequested.Load() && err == nil && !terminal && (foreign || inv == "") {
 			emitEvent(b.Logs, p.rt, "warn", "instance exited (status unknown: replaced after stop)")
 			p.exited.Store(true)
@@ -161,7 +180,7 @@ func (b *ExecBackend) observe(p *unitProc) {
 		if terminal || (foreign && foreignStopped) {
 			exists, populated, eerr := events(p.slice, p.unit)
 			if eerr != nil {
-				// A read error is not evidence of anything — not exited,
+				// A read error is not evidence of anything. Not exited,
 				// not still running, just unknown. Treating it as "cgroup
 				// empty" would let a still-running process's exit be
 				// reported anyway, exactly what this proof scheme exists
@@ -206,12 +225,12 @@ func (b *ExecBackend) observe(p *unitProc) {
 }
 
 // exitLine words the event line from the advisory record observe already
-// read (fix round 1: read once, pass to both exitLine and exitLevel, so the
-// two can never disagree from reading the file twice with something
-// changing in between), the same way childProc does: a non-zero status is a
-// warn line, a clean exit is info, and no record is unknown. The record is
-// tenant-writable text (design §6.5, final review of plan 2), so every
-// field that reaches the line passes through recordToken first.
+// read once and passes to both exitLine and exitLevel, so the two can
+// never disagree from reading the file twice with something changing in
+// between, the same way childProc does: a non-zero status is a warn line,
+// a clean exit is info, and no record is unknown. The record is
+// tenant-writable text (design §6.5), so every field that reaches the line
+// passes through recordToken first.
 func exitLine(rec instancectl.ExitRecord, ok bool) string {
 	switch {
 	case !ok:

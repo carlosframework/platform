@@ -322,6 +322,13 @@ type actEntry struct {
 	// proc.Exited() for every pendingStop entry and finishes the stop
 	// (finishPendingStop) the moment it's proven.
 	pendingStop bool
+	// stopRetrying is true while a retried proc.Stop call for a still-running
+	// pendingStop entry is in flight, so finishPendingStops does not launch a
+	// second one on top of it. stopRetriedAt is when the last retry was
+	// issued; finishPendingStops waits actStopTimeout between retries, the
+	// same cadence proc.Stop itself is bounded by.
+	stopRetrying  bool
+	stopRetriedAt time.Time
 }
 
 // Sidecar restart pacing — Restart=always semantics without a supervisor: the
@@ -335,18 +342,18 @@ const (
 )
 
 // sidecarStopTimeout serves two related bounds. First, its name: the
-// sidecar's own stop at sleep time — `sidecar run` has no drain handler, so
+// sidecar's own stop at sleep time. `sidecar run` has no drain handler, so
 // the SIGTERM is effectively immediate, and the SIGKILL fallback behind this
 // timeout is insurance. Second (design §6.7): how long stop() waits on
 // sidecarStartDone for an in-flight sidecar restart to land before giving up
 // and proceeding on whatever e.sidecar currently is. The restart goroutine's
 // own entry-identity check makes that second wait purely a promptness
-// trade-off, never a correctness one — nothing is orphaned or misplaced
+// trade-off, never a correctness one. Nothing is orphaned or misplaced
 // whether it fires in time or times out.
 const sidecarStopTimeout = 5 * time.Second
 
 // stopDiscardedSidecar stops a sidecar process a restart attempt returned
-// but could not install — the wake it belonged to moved on (stopped, or
+// but could not install. The wake it belonged to moved on (stopped, or
 // replaced by a fresh wake of the same host) while the call was in flight.
 // Bounded by sidecarStopTimeout so a wedged Stop can't leak the goroutine
 // forever; fire-and-forget, since nothing is waiting on this beyond the
@@ -837,7 +844,7 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 	// actually running. Spawning against a stale DBPath/Socket would boot
 	// the instance onto the wrong place on disk or bind the wrong socket, so
 	// the wake re-reads the row it's actually about to spawn and carries
-	// that forward — every step below reads rt, not the edge's copy.
+	// that forward. Every step below reads rt, not the edge's copy.
 	if a.Routes != nil {
 		fresh, err := a.Routes.Get(rt.Host)
 		if err != nil {
@@ -855,6 +862,21 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 			e.route = rt
 		}
 		a.mu.Unlock()
+	}
+
+	// 0.5. Refuse a fenced or conflicting row before it ever reaches Acquire
+	// or Restore (design §6.8). The in-Start/in-Seed refusal below still
+	// exists as the second line of defense, but by the time either of those
+	// runs the lease is already held and Restore has already written to
+	// disk. For a fenced row that means restoring into a database a
+	// migration journal says is being vacated, and for a conflict row it
+	// means writing one host's database into another host's instance
+	// directory. Checking here, on the row this wake just refreshed against,
+	// closes both before either write happens.
+	if c, ok := a.backend.(Classifier); ok {
+		if layout, reason := c.Layout(rt); layout == LayoutFenced || layout == LayoutConflict {
+			return w, fmt.Errorf("%s: refusing to wake: %s", rt.Host, reason)
+		}
 	}
 
 	// 1. The lease first: everything after this line is done as the prefix's
@@ -905,7 +927,16 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 	if fresh && rt.Seed != "" {
 		w.stopOutcome.uncertain = true
 		if err := a.backend.Seed(ctx, rt); err != nil {
-			w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+			if errors.Is(err, ErrSeedUnproven) {
+				// A SIGKILL survivor of the seed may still be writing the
+				// database: releasing the lease here would be exactly the
+				// write-after-release hazard the lease exists to prevent
+				// (design §6.2), so it is left for its own TTL to expire,
+				// the same way stop() leaves ErrStillRunning.
+				log.Printf("activator: %s: %v; leaving the lease to its TTL", host, err)
+			} else {
+				w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+			}
 			return w, fmt.Errorf("seed %s: %w", host, err)
 		}
 		w.stopOutcome.uncertain = false
@@ -1050,14 +1081,14 @@ func (a *Service) stop(e *actEntry) {
 
 	// A sidecar restart (sweepOnce) runs its backend.StartSidecar call off
 	// a.mu (design §6.7) and may still be in flight when a stop begins. Wait,
-	// bounded by sidecarStopTimeout, for it to land — either it installs a
+	// bounded by sidecarStopTimeout, for it to land: either it installs a
 	// fresh e.sidecar in time and the co-stop below stops that one directly,
 	// or it doesn't and the restart goroutine's own entry-identity check (it
 	// re-reads a.entries[host] on the far side of the call) finds this entry
 	// gone or stopping and stops whatever it started instead. Either way
 	// nothing is left orphaned; this wait only decides which of the two
 	// stops it. sidecarStartDone is closed by the restart goroutine when it
-	// finishes — however it finishes — so this waits on that signal directly
+	// finishes, however it finishes, so this waits on that signal directly
 	// rather than polling sidecarStarting on a timer.
 	a.mu.Lock()
 	startDone := e.sidecarStartDone
@@ -1123,13 +1154,19 @@ func (a *Service) stop(e *actEntry) {
 			// (design §6.3, codex R2-5): stop() bails out here rather than
 			// falling through to the checkpoint and lease release below,
 			// leaving the entry in stopping with pendingStop set.
-			// sweepOnce polls proc.Exited() for it and calls finishStop —
-			// the rest of what this function would have done — the moment
+			// sweepOnce polls proc.Exited() for it and calls finishStop,
+			// the rest of what this function would have done, the moment
 			// termination is actually proven.
 			log.Printf("activator: stop %s: %v; keeping the lease until termination is proven", e.host, err)
 			a.mu.Lock()
 			e.pendingStop = true
 			e.stopOutcome = outcome
+			// The call just above is this entry's first stop attempt, and it
+			// was already bounded by actStopTimeout. Recording it here is
+			// what makes finishPendingStops' own cadence a true actStopTimeout
+			// apart from THIS attempt, rather than firing a redundant retry
+			// the moment pendingStop becomes visible to it.
+			e.stopRetriedAt = a.now()
 			a.mu.Unlock()
 			return
 		}
@@ -1146,15 +1183,15 @@ func (a *Service) stop(e *actEntry) {
 // finishPendingStop finishes a stop that was left pending because proc.Stop
 // returned ErrStillRunning (design §6.3): now that proc.Exited() has proven
 // termination, spec §6.3 calls for retrying proc.Stop once more before
-// declaring the main process closed — "sweepOnce retries proc.Stop on its
-// cadence until done closes" — so outcome.mainStop reflects an actual
-// observation rather than an assumption baked in at the ErrStillRunning
-// return. A unitProc that has already exited takes its done branch and
-// returns nil immediately; a childProc's Stop is a no-op on an
-// already-exited process either way, so retrying costs nothing once the
-// process is well and truly gone. mainExited is unconditionally true — the
-// exit that made this entry eligible for this pass IS that proof — whatever
-// this retried Stop call itself reports.
+// declaring the main process closed. Spec §6.3 says "sweepOnce retries
+// proc.Stop on its cadence until done closes", so outcome.mainStop reflects
+// an actual observation rather than an assumption baked in at the
+// ErrStillRunning return. A unitProc that has already exited takes its
+// done branch and returns nil immediately; a childProc's Stop is a no-op
+// on an already-exited process either way, so retrying costs nothing once
+// the process is well and truly gone. mainExited is unconditionally true:
+// the exit that made this entry eligible for this pass IS that proof,
+// whatever this retried Stop call itself reports.
 func (a *Service) finishPendingStop(e *actEntry, outcome *stopObservation) {
 	ctx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
 	err := e.proc.Stop(ctx)
@@ -1169,27 +1206,61 @@ func (a *Service) finishPendingStop(e *actEntry, outcome *stopObservation) {
 // finishPendingStops scans for entries left pending because proc.Stop
 // returned ErrStillRunning (design §6.3, codex R2-5) and finishes every one
 // whose proc has since exited, via finishPendingStop. Called from
-// sweepOnce's own tick and, once more, from Shutdown — the sweeper is
+// sweepOnce's own tick and, once more, from Shutdown. The sweeper is
 // stopped by the time Shutdown runs, so without this second call a process
 // that exits during shutdown would never get its final checkpoint. The
 // caller holds a.mu.
 func (a *Service) finishPendingStops() {
 	for _, e := range a.entries {
-		if e.pendingStop && e.proc != nil && e.proc.Exited() {
+		if !e.pendingStop || e.proc == nil {
+			continue
+		}
+		if e.proc.Exited() {
 			e.pendingStop = false
 			outcome := e.stopOutcome
 			if outcome == nil {
 				outcome = &stopObservation{}
 			}
 			go a.finishPendingStop(e, outcome)
+			continue
 		}
+		// Still running: spec §6.3 says sweepOnce retries proc.Stop on its
+		// own cadence until done closes, and that applies here too, not only
+		// once termination has already been proven some other way. Without
+		// this, a stop whose first Control.Stop was itself lost (the socket
+		// refused, a 502 mid-roll) never asks again, and the entry sits in
+		// stopping holding the lease until the agent restarts.
+		if e.stopRetrying || a.now().Sub(e.stopRetriedAt) < actStopTimeout {
+			continue
+		}
+		e.stopRetrying = true
+		e.stopRetriedAt = a.now()
+		go a.retryPendingStop(e)
 	}
+}
+
+// retryPendingStop re-issues proc.Stop for a pendingStop entry that is
+// still running, off a.mu like finishPendingStop's own call. Unlike that
+// one, a return here proves nothing by itself. Done closing is still what
+// proves termination, and the next finishPendingStops pass is what notices
+// it and calls finishPendingStop. This only clears the in-flight guard so a
+// later pass can try again.
+func (a *Service) retryPendingStop(e *actEntry) {
+	ctx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
+	err := e.proc.Stop(ctx)
+	cancel()
+	if err != nil && !errors.Is(err, ErrStillRunning) {
+		log.Printf("activator: retry stop %s: %v", e.host, err)
+	}
+	a.mu.Lock()
+	e.stopRetrying = false
+	a.mu.Unlock()
 }
 
 // finishStop is stop()'s (and finishPendingStop's) tail: the final
 // checkpoint, lease release, and forgetting the entry. Split out (design
 // §6.3, codex R2-5) so a pendingStop entry's eventual finish shares it with
-// stop()'s own ordinary path — outcome carries forward whatever stop() had
+// stop()'s own ordinary path. outcome carries forward whatever stop() had
 // already observed (the sidecar co-stop, the due-time probe) before it hit
 // ErrStillRunning and returned, plus whatever finishPendingStop's own
 // retried proc.Stop just added.
@@ -1278,7 +1349,7 @@ func (a *Service) sweepOnce() {
 	// ErrStillRunning (design §6.3, codex R2-5): termination wasn't proven
 	// at the time, so stop() kept the lease and returned without forgetting
 	// the entry. Checked before the idle pass below for the same reason it's
-	// a separate call at all — a pendingStop entry is in actStopping, not
+	// a separate call at all: a pendingStop entry is in actStopping, not
 	// actAwake, so the idle pass would never reach it.
 	a.finishPendingStops()
 	cycled := 0 // build-convergence cycles started this tick (rate-limited)
@@ -1378,12 +1449,12 @@ func (a *Service) sweepOnce() {
 			// attempt from launching while one is already in flight.
 			//
 			// The far side re-checks by ENTRY IDENTITY (e0, the *actEntry
-			// itself), not a generation counter (codex review round 1,
-			// Critical): a per-entry counter that starts at 0 and is bumped
-			// once when an entry becomes awake reads 1 for every entry's
-			// first wake, so it can never tell "this entry" apart from "a
-			// completely different entry — for the same host, after a stop
-			// and rewake — that also just had its first wake". A pointer
+			// itself), not a generation counter: a per-entry counter that
+			// starts at 0 and is bumped once when an entry becomes awake
+			// reads 1 for every entry's first wake, so it can never tell
+			// "this entry" apart from "a completely different entry, for
+			// the same host, after a stop and rewake, that also just had
+			// its first wake". A pointer
 			// comparison against a.entries[host] has no such collision: a
 			// fresh wake always allocates a brand new *actEntry (begin() and
 			// the due-wake path both do `&actEntry{...}`), so identity alone
@@ -1404,7 +1475,7 @@ func (a *Service) sweepOnce() {
 					a.mu.Lock()
 					defer a.mu.Unlock()
 					if a.entries[host] != e0 {
-						// This host's map slot no longer holds e0 at all —
+						// This host's map slot no longer holds e0 at all:
 						// forgotten (stopped and deleted) or replaced by an
 						// entirely different entry from a fresh wake. e0 is
 						// unreachable from here on, so there's nothing left
@@ -1417,7 +1488,7 @@ func (a *Service) sweepOnce() {
 					// Still e0: this attempt owns its sidecarStarting flag
 					// and clears it (and the done channel already closing
 					// via the defer above) unconditionally, regardless of
-					// what state e0 is in now — a stop may have begun
+					// what state e0 is in now: a stop may have begun
 					// (flipping e0 to actStopping) while the call was in
 					// flight, and stop()'s own wait on sidecarStartDone
 					// must not run the full sidecarStopTimeout for nothing.
@@ -1558,7 +1629,7 @@ func (a *Service) Shutdown(ctx context.Context) {
 	}
 	a.mu.Lock()
 	// The sweeper is stopped as of the line above, so nothing else will ever
-	// poll a pendingStop entry (design §6.3) again on its own — run the same
+	// poll a pendingStop entry (design §6.3) again on its own. Run the same
 	// pass once here, and again on the ticker below while waiting, so a
 	// process that finally exits during shutdown still gets its final
 	// checkpoint instead of being abandoned mid-drain.

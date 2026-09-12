@@ -34,6 +34,12 @@ var ErrSymlink = errors.New("instancefs: path contains a symlink")
 // ErrEscapes is returned for a name that is absolute or reaches above dir.
 var ErrEscapes = errors.New("instancefs: path escapes its directory")
 
+// ErrNotRegular is returned when a read-only open resolves to anything
+// other than a regular file: a FIFO with no writer blocks open(2)
+// indefinitely, and a directory or device is never a legitimate target for
+// the files this package reads on a tenant's behalf.
+var ErrNotRegular = errors.New("instancefs: not a regular file")
+
 // cleanRel validates name as a relative path that stays inside dir.
 func cleanRel(name string) (string, error) {
 	if name == "" || filepath.IsAbs(name) {

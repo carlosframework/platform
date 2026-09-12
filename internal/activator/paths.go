@@ -23,6 +23,13 @@ type instancePaths struct {
 	configEnv  string
 }
 
+// Layout is ExecBackend's Classifier implementation: the same
+// classification pathsFor already computes, exposed so doWake can check it
+// before Acquire or Restore ever run.
+func (b *ExecBackend) Layout(rt registry.Route) (Layout, string) {
+	return Classify(rt, b.layoutInputs())
+}
+
 func (b *ExecBackend) pathsFor(rt registry.Route) instancePaths {
 	l, reason := Classify(rt, b.layoutInputs())
 	p := instancePaths{layout: l, reason: reason, dataDir: b.DataDir, runDir: provision.SocketDir}
@@ -51,7 +58,7 @@ func (b *ExecBackend) pathsFor(rt registry.Route) instancePaths {
 // against, so a route built against the override dir still classifies as
 // nested through Task 2's sockets() helper.
 func (b *ExecBackend) layoutInputs() LayoutInputs {
-	in := b.Layout
+	in := b.LayoutFacts
 	in.DataDir = b.DataDir
 	if b.RunDirOverride != "" {
 		in.SocketDir = b.RunDirOverride

@@ -27,14 +27,14 @@ type fakeControl struct {
 	startErr error
 	stopHook func(host string, role instancectl.Role)
 	readyErr error
-	// onStart runs inside Start, in the fake control's own goroutine — the
+	// onStart runs inside Start, in the fake control's own goroutine, the
 	// same place the real control service's trampoline would exec the app
-	// and the app would bind its socket (fix round 1: prepare's stale-socket
-	// removal races a test's OWN pre-bound fixture socket when that bind
-	// happens before Start is even called, so tests move it here instead).
+	// and the app would bind its socket: prepare's stale-socket removal
+	// races a test's OWN pre-bound fixture socket when that bind happens
+	// before Start is even called, so tests move it here instead.
 	onStart func()
 	// onSeed runs inside Seed, standing in for whatever a real seed process
-	// might have written to disk before it failed — a test uses it to give
+	// might have written to disk before it failed. A test uses it to give
 	// seedOwnsDB cleanup something real to (not) remove.
 	onSeed func()
 }
@@ -134,7 +134,7 @@ func TestStartUnitWritesTheLaunchFileAndReturnsAUnitProc(t *testing.T) {
 	b, rt := nestedBackend(t, ctl, unit)
 	// The fake control does not start anything, so health must be faked:
 	// bind a listener at rt.Socket that answers 200, from inside Start
-	// itself — where the app's own bind would actually happen — so
+	// itself, where the app's own bind would actually happen, so
 	// prepare's stale-socket removal (which runs before Start ever calls
 	// the fake control) cannot race it.
 	var stopServing func()
@@ -259,7 +259,7 @@ func TestStartUnitRefusesWhenTheBoxIsNotReadyOrFenced(t *testing.T) {
 		t.Error("a start was issued on a box that is not ready")
 	}
 	b.NestedOK = nil
-	b.Layout.Journal = func(string) bool { return true }
+	b.LayoutFacts.Journal = func(string) bool { return true }
 	if _, _, err := b.Start(context.Background(), rt); err == nil || !strings.Contains(err.Error(), "migration in flight") {
 		t.Fatalf("fenced wake = %v", err)
 	}
@@ -319,11 +319,11 @@ func (e *eventCapture) last() (capturedEvent, bool) {
 	return e.events[len(e.events)-1], true
 }
 
-// TestUnitProcExitLineBoundsAForgedExitRecord covers fix round 1's
-// controller ruling on the exit record: it is tenant-writable text, so a
-// record with fields no real trampoline would ever write must still
-// produce a bounded, single-line, member-safe event — and the record must
-// be consumed (removed) exactly once.
+// TestUnitProcExitLineBoundsAForgedExitRecord covers the exit record's
+// ruling: it is tenant-writable text, so a record with fields no real
+// trampoline would ever write must still produce a bounded, single-line,
+// member-safe event, and the record must be consumed (removed) exactly
+// once.
 func TestUnitProcExitLineBoundsAForgedExitRecord(t *testing.T) {
 	ctl := &fakeControl{inv: "inv1"}
 	unit := &fakeUnit{}
@@ -383,7 +383,7 @@ func TestUnitProcExitLineBoundsAForgedExitRecord(t *testing.T) {
 // TestStartUnitWithEmptyInvocationFailsCleanly covers the case the control
 // service reports no invocation at all: the unit already exited before its
 // start was observed (plan 2 final review). The wake must fail with a
-// diagnosis naming that, and — because nothing is running — no unitProc
+// diagnosis naming that, and, because nothing is running, no unitProc
 // is ever created to observe, so Control must never see a stop.
 func TestStartUnitWithEmptyInvocationFailsCleanly(t *testing.T) {
 	ctl := &fakeControl{inv: ""}
@@ -399,8 +399,8 @@ func TestStartUnitWithEmptyInvocationFailsCleanly(t *testing.T) {
 
 // TestStopKeepsListenersOpenUntilTerminationIsProven covers Stop's
 // ordering contract: an unproven stop (ErrStillRunning) must leave the
-// control and log listeners open — a writer that may still exist must
-// still be able to reach them — and only a stop that observes done may
+// control and log listeners open, since a writer that may still exist must
+// still be able to reach them, and only a stop that observes done may
 // close them.
 func TestStopKeepsListenersOpenUntilTerminationIsProven(t *testing.T) {
 	ctl := &fakeControl{inv: "inv1"}
@@ -444,10 +444,56 @@ func TestStopKeepsListenersOpenUntilTerminationIsProven(t *testing.T) {
 	}
 }
 
+// TestStopClosesListenersAfterDoneWithNoSecondStopCall pins the fix for the
+// leak Stop's ctx.Done branch used to have: several real callers (the
+// sidecar co-stop, a discarded sidecar, a failed health wait) never call
+// Stop a second time once it returns ErrStillRunning. The listeners must
+// still close once termination is proven, with nobody asking again.
+func TestStopClosesListenersAfterDoneWithNoSecondStopCall(t *testing.T) {
+	ctl := &fakeControl{inv: "inv1"}
+	unit := &fakeUnit{}
+	b, rt := nestedBackend(t, ctl, unit)
+	var stopServing func()
+	ctl.onStart = func() { stopServing = serveOK(t, rt.Socket) }
+	defer func() {
+		if stopServing != nil {
+			stopServing()
+		}
+	}()
+	unit.set("active", "inv1", true, true)
+	p, _, err := b.Start(context.Background(), rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logSocket := b.logSocket(rt.Host, instancectl.RoleRun)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := p.Stop(ctx); !errors.Is(err, ErrStillRunning) {
+		t.Fatalf("Stop = %v, want ErrStillRunning", err)
+	}
+
+	unit.set("inactive", "inv1", false, false)
+	waitFor(t, "the unit to exit", func() bool { return p.Exited() })
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c, err := net.Dial("unix", logSocket)
+		if err != nil {
+			break // the listener closed on its own; no second Stop call was made
+		}
+		c.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("log socket still accepts a dial 2s after the unit exited, with no second Stop call")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestSeedUnitFailureStopsBeforeCleanupAndKeepsTheDBWhenProcessesRemain
-// covers the controller ruling's ordering: Control.Stop for the seed unit
-// runs, and is proven by an empty cgroup, BEFORE any database cleanup —
-// and when the cgroup never reports empty, nothing is removed at all. The
+// covers the ordering rule: Control.Stop for the seed unit runs, and is
+// proven by an empty cgroup, BEFORE any database cleanup, and when the
+// cgroup never reports empty, nothing is removed at all. The
 // wait is bounded by actStopTimeout, a const this package does not let a
 // test shrink, so this test genuinely waits out that bound.
 func TestSeedUnitFailureStopsBeforeCleanupAndKeepsTheDBWhenProcessesRemain(t *testing.T) {
@@ -456,7 +502,7 @@ func TestSeedUnitFailureStopsBeforeCleanupAndKeepsTheDBWhenProcessesRemain(t *te
 	b, rt := nestedBackend(t, ctl, unit)
 	rt.Seed = `["seed","--fast"]`
 	// Stand in for a real seed process that wrote its half-built database
-	// before dying — created only once Seed actually runs, so the PRE-seed
+	// before dying, created only once Seed actually runs, so the PRE-seed
 	// stat that decides seedOwnsDB still sees it absent (seedOwnsDB=true).
 	ctl.onSeed = func() {
 		if err := os.WriteFile(rt.DBPath, []byte("half-built"), 0o600); err != nil {
