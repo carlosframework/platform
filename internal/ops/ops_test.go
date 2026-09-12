@@ -87,8 +87,8 @@ func TestConfigGenSkipsHibernatingRoutes(t *testing.T) {
 
 // TestFleetDBsDiscoversNestedDatabases pins the isolated-exec companion to
 // the flat glob above (design §7): a route's DBPath being "claimed" only
-// FILTERS what the glob already found — for a non-unit route it never adds
-// a path by itself — so a nested row's database, under
+// FILTERS what the glob already found. For a non-unit route it never adds
+// a path by itself, so a nested row's database, under
 // <dataDir>/instances/<id>/<host>.db, would stay invisible to replication
 // forever without the nested glob to find it in the first place.
 func TestFleetDBsDiscoversNestedDatabases(t *testing.T) {

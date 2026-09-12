@@ -44,7 +44,7 @@ func TestNestedGateRefusesOnAMountCheckError(t *testing.T) {
 
 // TestNestedGatePassesMountsThenChecksReady pins the second half: once
 // every mount checks out, the gate's answer is exactly whatever /ready
-// says — refused when the control service is not ready, allowed when it is.
+// says, refused when the control service is not ready, allowed when it is.
 func TestNestedGatePassesMountsThenChecksReady(t *testing.T) {
 	mounts := func(string) (bool, error) { return true, nil }
 

@@ -183,7 +183,7 @@ func scheduleToken(dd string, svc *activator.Service, reg *registry.Registry) fu
 
 // envPathFor is scheduleToken's route to an instance's own env file: flat by
 // default, and the nested layout's own <host>.env (design §7) when this
-// box's registry classifies the host as a nested row — the SAME
+// box's registry classifies the host as a nested row. It is the SAME
 // classification the exec backend used to decide where it spawned the
 // instance in the first place (activator.Classify), so the runner and the
 // token-ensure step ask the file the backend actually wrote rather than

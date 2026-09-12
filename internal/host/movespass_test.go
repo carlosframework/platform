@@ -246,8 +246,8 @@ func TestMovesPassSkipsWithoutTargetCoords(t *testing.T) {
 // A cutting move for a host whose layout migration is in flight (the
 // journal at provision.LayoutJournalPath) does nothing this round: its DB
 // may be mid-copy between the flat and nested paths, so neither checkpoint
-// nor the warm-cache purge is safe until the journal clears — the same fence
-// Classify applies to a wake, applied here to a cut.
+// nor the warm-cache purge is safe until the journal clears. It is the same
+// fence Classify applies to a wake, applied here to a cut.
 func TestMovesPassCutFencedByLayoutJournal(t *testing.T) {
 	h := newMoveHarness(t)
 	host := "a.go.example.com"
@@ -305,7 +305,7 @@ func TestMovesPassCutUsesRouteDBPath(t *testing.T) {
 		t.Fatalf("checkpoint did not use the route's own DBPath: %v", h.f.ops)
 	}
 	if fileExistsForTest(nested) {
-		t.Fatal("the route's own DB survived the cut — the warm-cache trap did not follow DBPath")
+		t.Fatal("the route's own DB survived the cut. The warm-cache trap did not follow DBPath")
 	}
 	if got := h.read(t, host); got.Region != "uk" || got.Move != nil {
 		t.Fatalf("after cut: region=%q move=%+v", got.Region, got.Move)

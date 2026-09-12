@@ -55,9 +55,9 @@ import (
 const configEnvSuffix = ".config.env"
 
 // nestedRoute reports whether rt's DB and socket are exactly the nested
-// layout's defaults (isolated-exec design §8.1) — the same two-column test
-// activator.Classify makes, spelled out here rather than imported so this
-// package need not take a dependency on internal/activator for one
+// layout's defaults (isolated-exec design §8.1). It is the same two-column
+// test activator.Classify makes, spelled out here rather than imported so
+// this package need not take a dependency on internal/activator for one
 // comparison.
 func nestedRoute(dataDir string, rt registry.Route) bool {
 	return rt.DBPath == provision.NestedDBPath(dataDir, rt.Host) && rt.Socket == provision.NestedSocket(rt.Host)
@@ -940,8 +940,8 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 	if existed && bytes.Equal(cur, rendered) {
 		return // up to date — stay quiet on the periodic tick
 	}
-	// A nested row's config file lives inside its own instance directory —
-	// tenant-owned ground (isolated-exec design §3.2) — so it is written
+	// A nested row's config file lives inside its own instance directory,
+	// tenant-owned ground (isolated-exec design §3.2). So it is written
 	// through instancefs.WriteAtomic's O_EXCL temp name and openat2
 	// resolution rather than a predictable path.tmp: the same reasoning
 	// backend_exec.go's own writes into that directory follow. The flat
@@ -1065,8 +1065,8 @@ func reapConfigEnv(routes []registry.Route, dataDir string) {
 // directory, one level under <dataDir>/instances, so a stale file there is
 // found by walking that tree rather than dataDir's own listing. The flat
 // directory's <host>.config / <host>.config.env name collision (reapConfigEnv's
-// own ambiguity guard, above) cannot happen inside an instance directory —
-// nothing in there is named after some OTHER host — so no such guard is
+// own ambiguity guard, above) cannot happen inside an instance directory.
+// Nothing in there is named after some OTHER host, so no such guard is
 // needed here.
 func reapNestedConfigEnv(live map[string]bool, dataDir string) {
 	root := filepath.Join(dataDir, "instances")

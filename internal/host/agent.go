@@ -324,7 +324,7 @@ func RunAgent(args []string) {
 			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
 		}, reg) // the registry satisfies activator.DueStore directly
 		// doWake's own re-read of the committed row before it spawns
-		// (design §6.8) — the registry satisfies RouteLookup with its own
+		// (design §6.8). The registry satisfies RouteLookup with its own
 		// Get, exactly as DueStore above.
 		svc.Routes = reg
 		if fleetStore != nil {
@@ -349,8 +349,8 @@ func RunAgent(args []string) {
 		}
 		armMovesPass(*cfg, dd, reg, svc)
 		// The startup sweep (design §6.7): a leftover instance unit from a
-		// previous agent process — one this box's registry no longer holds
-		// a live wake for — is stopped before this process starts spawning
+		// previous agent process, one this box's registry no longer holds
+		// a live wake for, is stopped before this process starts spawning
 		// its own. Best-effort, like every other startup duty here: a
 		// channel that never answers logs and moves on, and the box is no
 		// worse off than before this existed (a leftover unit that keeps

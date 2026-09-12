@@ -359,7 +359,7 @@ func FleetDBsWithSkipped(reg *registry.Registry, dataDir string) (dbs []string, 
 	// <dataDir>/instances/<id>/<host>.db (isolated-exec design §7): the flat
 	// glob above never walks into that directory, so its matches are folded
 	// in here before the claimed-files gate below, which already knows how
-	// to accept or skip each one — a nested row's DBPath was added to
+	// to accept or skip each one. A nested row's DBPath was added to
 	// claimed by the very same loop that adds a flat row's.
 	nested, err := filepath.Glob(filepath.Join(dataDir, "instances", "*", "*.db"))
 	if err != nil {

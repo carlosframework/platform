@@ -142,7 +142,7 @@ type moveCfg struct {
 	OwnsRoute func(host string) bool
 	// Route reads the row itself, so a cutting move can checkpoint the
 	// row's OWN DBPath (isolated-exec design §9) instead of guessing the
-	// legacy <DataDir>/<host>.db — the guess is wrong for a nested row,
+	// legacy <DataDir>/<host>.db. The guess is wrong for a nested row,
 	// whose DB lives under provision.InstanceDir. Nil (a test with no
 	// registry in hand) keeps the guess, unchanged.
 	Route func(host string) (*registry.Route, error)

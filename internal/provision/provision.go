@@ -557,7 +557,7 @@ func ValidPool(pool string) bool     { return regionPoolRe.MatchString(pool) }
 // so the reverse import would be a cycle. A record's Environment column
 // and a bundle's environment name are the SAME vocabulary; if the shape
 // in appconfig/environments.go ever changes, this copy must change with
-// it — it exists only because of the import direction, not because the
+// it. It exists only because of the import direction, not because the
 // rule is provision's to define.
 var envNameRe = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 
