@@ -616,6 +616,16 @@ func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route) error {
 	if res.Result != "success" {
 		return b.seedUnitFailed(ctx, rt, dbPath, seedOwnsDB, fmt.Errorf("seed for %s failed: exit %s (%s)", host, res.Status, res.Result))
 	}
+	// A successful seed is not done until its cgroup is empty (design
+	// §6.2): the control service already waited before answering, but the
+	// activator's own proof is what lets the wake go on to Start with no
+	// seed process still holding the database.
+	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), actStopTimeout)
+	emptyErr := b.waitSeedCgroupEmpty(wctx, rt)
+	wcancel()
+	if emptyErr != nil {
+		return fmt.Errorf("seed for %s: processes remain after a successful seed: %w", host, emptyErr)
+	}
 	log.Printf("activator: seeded %s", host)
 	return nil
 }
