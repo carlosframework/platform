@@ -193,3 +193,17 @@ func TestMountOptionOfIsTheGeneralForm(t *testing.T) {
 	}
 	_ = got // / is not reliably ro or rw across test hosts; only the absence of an error matters here.
 }
+
+func TestReadBeneathLimitRefusesALargeFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "big"), make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadBeneathLimit(dir, "big", 1024); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("err = %v, want ErrTooLarge", err)
+	}
+	got, err := ReadBeneathLimit(dir, "big", 4096)
+	if err != nil || len(got) != 4096 {
+		t.Fatalf("exact limit: %d bytes, %v", len(got), err)
+	}
+}

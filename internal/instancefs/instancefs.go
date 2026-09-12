@@ -21,6 +21,7 @@ package instancefs
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -53,4 +54,27 @@ func ReadBeneath(dir, name string) ([]byte, error) {
 	}
 	defer f.Close()
 	return io.ReadAll(f)
+}
+
+// ErrTooLarge is returned by ReadBeneathLimit when the file exceeds max.
+var ErrTooLarge = errors.New("instancefs: file larger than the limit")
+
+// ReadBeneathLimit is ReadBeneath with a size cap. Files in an instance
+// directory are tenant-writable, and some are read by the agent outside the
+// tenant's memory wall (the exit record, the launch file), so no read there
+// is unbounded.
+func ReadBeneathLimit(dir, name string, max int64) ([]byte, error) {
+	f, err := OpenBeneath(dir, name, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, fmt.Errorf("%w: %s over %d bytes", ErrTooLarge, filepath.Join(dir, name), max)
+	}
+	return b, nil
 }

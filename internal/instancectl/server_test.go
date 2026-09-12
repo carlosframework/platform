@@ -75,6 +75,18 @@ func (f *fakeCtl) joined() string {
 // first Accept (codex review fix round 2 item 1).
 func newServer(t *testing.T, ctl *fakeCtl, configure ...func(*Server)) (*Server, *http.Client) {
 	t.Helper()
+	s, sock := serveOnSocket(t, ctl, configure...)
+	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+	}}}
+	return s, client
+}
+
+// serveOnSocket is newServer without the http.Client: it returns the
+// socket path so a test of the agent-side Client can dial it the way
+// production does.
+func serveOnSocket(t *testing.T, ctl *fakeCtl, configure ...func(*Server)) (*Server, string) {
+	t.Helper()
 	root := t.TempDir()
 	s := &Server{
 		Systemctl:  ctl.run,
@@ -102,10 +114,7 @@ func newServer(t *testing.T, ctl *fakeCtl, configure ...func(*Server)) (*Server,
 	t.Cleanup(cancel)
 	go s.Serve(ctx, ln) //nolint:errcheck
 	t.Cleanup(func() { ln.Close() })
-	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
-	}}}
-	return s, client
+	return s, sock
 }
 
 func post(t *testing.T, c *http.Client, path string) *http.Response {

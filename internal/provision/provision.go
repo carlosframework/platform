@@ -1091,6 +1091,15 @@ func LogSocket(host, role string) string {
 	return filepath.Join(SocketDir, "logs", InstanceID(host)+"."+role+".sock")
 }
 
+// LayoutJournalPath is the migration journal for a host in flight
+// (isolated-exec design §8.2): under <dataDir>/layout, outside every tenant
+// mount. Its presence is what makes a host `fenced` (§8.1); plan 4 writes
+// it, and every consumer that must not act on a half-migrated host checks
+// for it here.
+func LayoutJournalPath(dataDir, host string) string {
+	return filepath.Join(dataDir, "layout", host+".json")
+}
+
 // IsControlEndpoint reports whether path is the control channel or
 // anything else under its directory. The edge and the agent refuse to
 // dial such a path as an upstream (design §5.4): a registry row pointing

@@ -1109,3 +1109,9 @@ func TestIsControlEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestLayoutJournalPath(t *testing.T) {
+	if got := LayoutJournalPath("/data/", "h.example.com"); got != "/data/layout/h.example.com.json" {
+		t.Errorf("LayoutJournalPath = %q", got)
+	}
+}
