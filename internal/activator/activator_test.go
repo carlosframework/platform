@@ -3260,7 +3260,7 @@ func stageSeedScript(t *testing.T, b *ExecBackend, host, ver, body string) {
 func TestExecBackendRestoreWarmCacheIsNotFresh(t *testing.T) {
 	b := testExecBackend(t)
 	host := "warm.example.com"
-	if err := os.WriteFile(b.defaultDBPath(host), []byte("db"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(b.DataDir, host+".db"), []byte("db"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	called := false
@@ -3307,7 +3307,7 @@ func TestExecBackendRestoreFromReplicaIsNotFresh(t *testing.T) {
 func TestExecBackendRestoreCorruptReplicaFailsAndQuarantines(t *testing.T) {
 	b := testExecBackend(t)
 	host := "damaged.example.com"
-	dbPath := b.defaultDBPath(host)
+	dbPath := filepath.Join(b.DataDir, host+".db")
 
 	swapRestoreReplica(t, func(_ context.Context, out, _, _, _ string) (bool, error) {
 		if err := os.WriteFile(out, []byte("this is not a sqlite database at all"), 0o600); err != nil {
@@ -3436,7 +3436,7 @@ func TestExecBackendSeedRunsDeclaredArgvWithDBPath(t *testing.T) {
 	}
 
 	gotArgv := strings.Fields(waitForFile(t, argvPath, time.Second))
-	wantArgv := []string{"seed", "--fixtures", "--db", b.defaultDBPath(host)}
+	wantArgv := []string{"seed", "--fixtures", "--db", filepath.Join(b.DataDir, host+".db")}
 	if !slices.Equal(gotArgv, wantArgv) {
 		t.Fatalf("seed argv = %v, want %v", gotArgv, wantArgv)
 	}
@@ -3593,7 +3593,7 @@ func TestExecBackendSeedFailureRemovesHalfBuiltDB(t *testing.T) {
 	if err := b.Seed(context.Background(), registry.Route{Host: host, Kind: "instance", Seed: `["seed"]`}); err == nil {
 		t.Fatal("a seed exiting 1 was reported as success")
 	}
-	if _, err := os.Stat(b.defaultDBPath(host)); err == nil {
+	if _, err := os.Stat(filepath.Join(b.DataDir, host+".db")); err == nil {
 		t.Fatal("a failed seed left its half-built database behind — the next wake would treat it as a warm cache")
 	}
 }
@@ -3605,14 +3605,14 @@ func TestExecBackendSeedFailureKeepsPreexistingDB(t *testing.T) {
 	b := testExecBackend(t)
 	host := "existing-db.example.com"
 	stageSeedScript(t, b, host, "v1", "echo nope >&2\nexit 1\n")
-	if err := os.WriteFile(b.defaultDBPath(host), []byte("live data"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(b.DataDir, host+".db"), []byte("live data"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	if err := b.Seed(context.Background(), registry.Route{Host: host, Kind: "instance", Seed: `["seed"]`}); err == nil {
 		t.Fatal("a seed exiting 1 was reported as success")
 	}
-	got, err := os.ReadFile(b.defaultDBPath(host))
+	got, err := os.ReadFile(filepath.Join(b.DataDir, host+".db"))
 	if err != nil || string(got) != "live data" {
 		t.Fatalf("pre-existing database = %q, %v; want it untouched by a failed seed", got, err)
 	}
@@ -3637,7 +3637,7 @@ func TestExecBackendSeedSucceedsDespiteLingeringChild(t *testing.T) {
 	if err := b.Seed(context.Background(), registry.Route{Host: host, Kind: "instance", Seed: `["seed"]`}); err != nil {
 		t.Fatalf("Seed = %v, want nil — the seed exited 0; a leaked output pipe is not a failed seed", err)
 	}
-	got, err := os.ReadFile(b.defaultDBPath(host))
+	got, err := os.ReadFile(filepath.Join(b.DataDir, host+".db"))
 	if err != nil || string(got) != "seeded" {
 		t.Fatalf("seeded database = %q, %v; want it kept — deleting it would make the host fresh again next wake", got, err)
 	}

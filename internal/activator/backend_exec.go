@@ -106,6 +106,9 @@ type ExecBackend struct {
 	// feature — binds the control socket without those verbs, so an app that
 	// asks gets 404 rather than a socket that isn't there.
 	Timers schedule.TimerStore
+	// Layout supplies the box facts the classification of §8.1 needs beyond
+	// the row: journals and peers. Zero value: never fenced, never conflict.
+	Layout LayoutInputs
 }
 
 // execLogLineMax caps one teed log line (spec §5): longer is truncated with
@@ -158,9 +161,6 @@ func (b *ExecBackend) spawnInCgroup(rt registry.Route, build func() *exec.Cmd) (
 
 func (b *ExecBackend) liveDir() string             { return filepath.Join(b.OptDir, "live") }
 func (b *ExecBackend) liveLink(host string) string { return filepath.Join(b.liveDir(), host) }
-func (b *ExecBackend) defaultDBPath(host string) string {
-	return filepath.Join(b.DataDir, host+".db")
-}
 
 // LiveVersion reports the version host's live symlink currently points at, or
 // "" (no error) if the host hasn't been put under version management yet. It
@@ -196,7 +196,7 @@ func (b *ExecBackend) Acquire(ctx context.Context, rt registry.Route) (Lease, er
 		}
 		return nil, err
 	}
-	return &execLease{held: held, defaultDB: b.defaultDBPath(host)}, nil
+	return &execLease{held: held, defaultDB: b.pathsFor(rt).dbPath}, nil
 }
 
 // execLease adapts *lease.Held to the Lease seam.
@@ -219,10 +219,7 @@ func (l *execLease) Replicate(ctx context.Context, dbPath string, syncInterval t
 func (l *execLease) Release(ctx context.Context) error { return l.held.Release(ctx) }
 
 func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, error) {
-	host, dbPath := rt.Host, rt.DBPath
-	if dbPath == "" {
-		dbPath = b.defaultDBPath(host)
-	}
+	host, dbPath := rt.Host, b.pathsFor(rt).dbPath
 	if _, err := os.Stat(dbPath); err == nil {
 		return false, nil // warm cache — see doWake
 	} else if !os.IsNotExist(err) {
@@ -344,21 +341,19 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 	if err := b.ensureLiveLink(ctx, host); err != nil {
 		return err
 	}
+	paths := b.pathsFor(rt)
 	// Mint before the env is read, exactly as Start does — a seed is the FIRST
 	// thing a fresh instance runs, so this is usually where the token comes
 	// into existence, and instanceEnv's contract is that a seed sees the same
 	// environment the instance will.
-	if err := EnsureAdminToken(filepath.Join(b.DataDir, host+".env")); err != nil {
+	if err := EnsureAdminToken(paths.envFile); err != nil {
 		return fmt.Errorf("admin token for %s: %w", host, err)
 	}
-	fileEnv, err := b.instanceEnv(host)
+	fileEnv, err := b.instanceEnv(rt)
 	if err != nil {
 		return err
 	}
-	dbPath := rt.DBPath
-	if dbPath == "" {
-		dbPath = b.defaultDBPath(host)
-	}
+	dbPath := paths.dbPath
 
 	// Whether the database existed BEFORE the seed ran decides whether a
 	// failed seed may clean up after itself (below). On the wake path it is
@@ -505,7 +500,7 @@ func (c *capBuffer) String() string {
 // same env file the spawn path hands the child (the activator holds it either
 // way).
 func (b *ExecBackend) NextDue(ctx context.Context, rt registry.Route) (int64, error) {
-	fileEnv, err := readEnvFile(filepath.Join(b.DataDir, rt.Host+".env"))
+	fileEnv, err := readEnvFile(b.pathsFor(rt).envFile)
 	if err != nil {
 		return 0, fmt.Errorf("read env file: %w", err)
 	}
@@ -557,10 +552,8 @@ func (b *ExecBackend) ensureLiveLink(ctx context.Context, host string) error {
 
 func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, string, error) {
 	host := rt.Host
-	dbPath := rt.DBPath
-	if dbPath == "" {
-		dbPath = b.defaultDBPath(host)
-	}
+	paths := b.pathsFor(rt)
+	dbPath := paths.dbPath
 
 	// Exec exactly what a systemd unit would: the per-instance live symlink
 	// (<OptDir>/live/<host> → a staged version), same --socket/--db flags,
@@ -577,11 +570,11 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// instance with no token can neither answer /api/next-due nor accept a
 	// tick, and a wake that quietly skipped it would report a healthy instance
 	// that silently never runs its scheduled work — the #110 kind of lie.
-	if err := EnsureAdminToken(filepath.Join(b.DataDir, host+".env")); err != nil {
+	if err := EnsureAdminToken(paths.envFile); err != nil {
 		return nil, "", fmt.Errorf("admin token for %s: %w", host, err)
 	}
 
-	fileEnv, err := b.instanceEnv(host)
+	fileEnv, err := b.instanceEnv(rt)
 	if err != nil {
 		return nil, "", err
 	}
@@ -605,7 +598,7 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// the instance serves requests either way; it just goes without its control
 	// verbs until the next restart, a stuck-stale cache self-heals via the
 	// safety-net TTL, and a missed tick is retried by the runner.
-	envPath := filepath.Join(b.DataDir, host+".env")
+	envPath := paths.envFile
 	// Read on EVERY call, never captured: the env file can be rewritten under a
 	// running instance (`carlos env`, a re-mint on a later spawn), and a token
 	// cached at bind time would keep authorising the old secret.
@@ -783,12 +776,13 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 // belong to a serving process, not to a one-shot init. Both callers mint the
 // instance's CARLOS_ADMIN_TOKEN into <host>.env first, so "the same
 // environment" includes the same secret.)
-func (b *ExecBackend) instanceEnv(host string) (map[string]string, error) {
-	cfgEnv, err := readEnvFile(filepath.Join(b.DataDir, host+".config.env"))
+func (b *ExecBackend) instanceEnv(rt registry.Route) (map[string]string, error) {
+	paths := b.pathsFor(rt)
+	cfgEnv, err := readEnvFile(paths.configEnv)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read config env file: %w", err)
 	}
-	ownEnv, err := readEnvFile(filepath.Join(b.DataDir, host+".env"))
+	ownEnv, err := readEnvFile(paths.envFile)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read env file: %w", err)
 	}
@@ -863,17 +857,11 @@ func mergeEnv(base, overlay map[string]string) map[string]string {
 	return out
 }
 
-// sidecarEnvPath: the host's sidecar EnvironmentFile,
-// <DataDir>/<host>-sidecar.env (Eleven's <host>-bot.env, renamed).
-func (b *ExecBackend) sidecarEnvPath(host string) string {
-	return filepath.Join(b.DataDir, host+"-sidecar.env")
-}
-
 // HasSidecar: a host has a sidecar iff its sidecar EnvironmentFile exists.
 // Derived from the filesystem on purpose, the way systemd units would do it:
 // no registry column to drift from what's actually staged.
 func (b *ExecBackend) HasSidecar(rt registry.Route) bool {
-	_, err := os.Stat(b.sidecarEnvPath(rt.Host))
+	_, err := os.Stat(b.pathsFor(rt).sidecarEnv)
 	return err == nil
 }
 
@@ -884,7 +872,7 @@ func (b *ExecBackend) HasSidecar(rt registry.Route) bool {
 // symlink exists by now: the instance spawn checked it. The ctx is unused (an
 // exec doesn't block); it's here for the backend seam's symmetry.
 func (b *ExecBackend) StartSidecar(_ context.Context, rt registry.Route) (Proc, error) {
-	fileEnv, err := readEnvFile(b.sidecarEnvPath(rt.Host))
+	fileEnv, err := readEnvFile(b.pathsFor(rt).sidecarEnv)
 	if err != nil {
 		return nil, fmt.Errorf("read sidecar env: %w", err)
 	}
