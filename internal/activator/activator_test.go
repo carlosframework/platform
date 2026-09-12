@@ -212,6 +212,12 @@ type fakeBackend struct {
 	// sidecarGate, when non-nil, blocks StartSidecar() until closed — models
 	// a stalled restart call so a test can assert it doesn't hold a.mu.
 	sidecarGate chan struct{}
+	// sidecarStartEntered, when non-nil, is closed the first time
+	// StartSidecar is entered (before it waits on sidecarGate) — lets a test
+	// wait for a restart's call to actually begin rather than sleeping a
+	// guessed duration.
+	sidecarStartEntered     chan struct{}
+	sidecarStartEnteredOnce sync.Once
 	// order interleaves backend calls and proc stops (start:instance,
 	// start:sidecar, nextDue, stop:sidecar, stop:instance) for the ordering
 	// assertions.
@@ -311,7 +317,11 @@ func (b *fakeBackend) HasSidecar(registry.Route) bool {
 func (b *fakeBackend) StartSidecar(context.Context, registry.Route) (Proc, error) {
 	b.mu.Lock()
 	gate := b.sidecarGate
+	entered := b.sidecarStartEntered
 	b.mu.Unlock()
+	if entered != nil {
+		b.sidecarStartEnteredOnce.Do(func() { close(entered) })
+	}
 	if gate != nil {
 		<-gate
 	}
@@ -4126,8 +4136,16 @@ func TestStopDoesNotReleaseTheLeaseOverAnUnprovenStop(t *testing.T) {
 		t.Fatal("entry forgotten before the stop was proven")
 	}
 	p.exit()
-	a.sweepOnce()
-	waitFor(t, "the lease to release once termination is proven", func() bool { return b.releaseCount() == 1 })
+	// Drive the sweep from inside the wait itself: finishing a pendingStop
+	// entry now retries proc.Stop (design §6.3) on the sweeper's own
+	// cadence, so a single sweepOnce() right after exit() is a race against
+	// exactly when the sweeper would next notice — polling sweepOnce()
+	// alongside the release count removes that race instead of hoping one
+	// call lands after exit() is visible.
+	waitFor(t, "the lease to release once termination is proven", func() bool {
+		a.sweepOnce()
+		return b.releaseCount() == 1
+	})
 }
 
 // The sidecar restart must not hold the activator mutex across the start
@@ -4143,13 +4161,19 @@ func TestSidecarRestartDoesNotHoldTheLockAcrossTheStart(t *testing.T) {
 	b.lastSidecar().exit() // the sweeper now wants a restart
 
 	gate := make(chan struct{})
+	entered := make(chan struct{})
+	b.mu.Lock()
 	b.sidecarGate = gate // StartSidecar blocks on this channel when non-nil
+	b.sidecarStartEntered = entered
+	b.mu.Unlock()
 	clk.advance(time.Minute)
-	go a.sweepOnce() // blocks inside StartSidecar until the gate closes
-	time.Sleep(50 * time.Millisecond)
+	a.sweepOnce() // launches the restart; it blocks inside StartSidecar on gate
+	<-entered     // wait for the restart's call to actually begin, not a guessed sleep
 	// host b has no sidecar of its own — HasSidecar false keeps its wake's
 	// own co-spawn (unrelated to what's under test) off the same gate.
+	b.mu.Lock()
 	b.sidecarStaged = false
+	b.mu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		// wake b.example.com
@@ -4188,5 +4212,74 @@ func TestDoWakeRefreshesTheRouteFromTheRegistry(t *testing.T) {
 	}
 	if got := b.lastStartedRoute().Socket; got != fresh.Socket {
 		t.Fatalf("Start saw Socket %q, want the registry's %q", got, fresh.Socket)
+	}
+}
+
+// A restart whose StartSidecar call is still stalled must never install
+// onto a DIFFERENT wake of the same host once it finally returns (codex
+// review round 1, Critical). The bug it regression-tests: the discard check
+// used to compare a per-entry generation counter that is always 1 on an
+// entry's first wake (entries are never reused, so nothing ever bumps it a
+// second time), which meant it could never tell "this entry" apart from "a
+// completely different entry — for the same host, after a stop and rewake —
+// that also just had its own first wake". A stale restart could install its
+// result straight over a fresh wake's own sidecar. The fix (this test's
+// assertion) compares entry identity: the *actEntry pointer captured when
+// the restart launched, not a counter on it.
+//
+// This test legitimately costs several seconds of wall time: stop() itself
+// waits on the in-flight restart, bounded by sidecarStopTimeout, before it
+// can finish taking the old entry down (that wait is a separate, already
+// covered property — see TestSidecarRestartDoesNotHoldTheLockAcrossTheStart
+// and stop()'s own doc comment) — the file has no seam to shrink
+// sidecarStopTimeout for tests, so this accepts the wall time rather than
+// adding one for a single regression test.
+func TestStaleSidecarRestartNeverInstallsOntoAFreshWake(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	b.sidecarStaged = true
+	host := "stale.example.com"
+
+	arrangeAwake(t, a, testRoute(host))
+	b.lastSidecar().exit() // the sweeper now wants a restart
+
+	gate := make(chan struct{})
+	entered := make(chan struct{})
+	b.mu.Lock()
+	b.sidecarGate = gate
+	b.sidecarStartEntered = entered
+	b.mu.Unlock()
+	a.sweepOnce() // launches the restart; it blocks inside StartSidecar on gate
+	<-entered
+
+	if !a.Bounce(host) {
+		t.Fatal("Bounce did not find the awake entry")
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for a.entryCount() != 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if a.entryCount() != 0 {
+		t.Fatal("Bounce'd entry never finished stopping (the stalled restart wedged the stop past its bound)")
+	}
+
+	// A fresh wake of the same host gets its own sidecar — this is what the
+	// stale restart, still stalled, must not be allowed to overwrite.
+	b.mu.Lock()
+	b.sidecarGate = nil // the fresh wake's own co-spawn must not block on it too
+	b.mu.Unlock()
+	arrangeAwake(t, a, testRoute(host))
+	freshSidecar := b.lastSidecar()
+	wantStarts := b.sidecarStartCount() + 1 // + the stale call, about to land
+
+	close(gate) // let the stale StartSidecar call finally return
+	waitFor(t, "the stale restart to resolve", func() bool { return b.sidecarStartCount() == wantStarts })
+	stale := b.lastSidecar()
+	waitFor(t, "the stale sidecar to be stopped", func() bool { return stale.stopCalls() >= 1 })
+
+	a.mu.Lock()
+	installed := a.entries[host].sidecar
+	a.mu.Unlock()
+	if installed != freshSidecar {
+		t.Fatal("the stale restart installed over the fresh wake's own sidecar")
 	}
 }
