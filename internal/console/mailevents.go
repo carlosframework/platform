@@ -121,6 +121,16 @@ func carryMailApp(ctx context.Context, tx execer, fromSqid, fromApp, toSqid, toA
 				return err
 			}
 		}
+		if table == "mail_event_deliveries" {
+			// Not carried: a queued body names the account and app it was
+			// cut for, so after a move or a rename it names neither, and an
+			// app checking its host is right to refuse it. The final DELETE
+			// below drops them.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE account = ? AND app = ?`, fromSqid, fromApp); err != nil {
+				return err
+			}
+			continue
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET account = ?, app = ? WHERE account = ? AND app = ? AND `+
 			mailAppTimeColumn(table)+` >= ?`, toSqid, toApp, fromSqid, fromApp, createdAt); err != nil {
 			return err

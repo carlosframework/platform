@@ -391,6 +391,14 @@ SET attempts = ?, next_at = ?, last_attempt_at = ?, last_status = ?, last_error 
 	return err
 }
 
+// abandonMailEventDeliveries gives up on everything still queued for one
+// app, in one statement.
+func (s *Store) abandonMailEventDeliveries(ctx context.Context, acct, app, reason string, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE mail_event_deliveries SET abandoned_at = ?, last_error = ?
+WHERE account = ? AND app = ? AND delivered_at = 0 AND abandoned_at = 0`, now.Unix(), reason, acct, app)
+	return err
+}
+
 // pruneMailEventDeliveries drops every queued row past the retention window,
 // delivered or not: the payload is a copy of the log's addresses and lives
 // no longer than they do.
@@ -553,21 +561,30 @@ func (s *Server) mailPushPass(ctx context.Context, clock func() time.Time) error
 	return nil
 }
 
-// deliverAppMailEvents sends one app's due rows in order. An attempt that got
-// no answer at all — a hang, a refused connection, a wake that never came —
-// ends the app's turn for this pass: the rest are no more likely to be
-// answered in the next ten seconds, and they keep their place for the next
-// pass rather than each burning a timeout now.
+// deliverAppMailEvents sends one app's due rows in order. Any attempt that
+// does not land ends the app's turn for this pass: an app that answers 500
+// after nine seconds is no more likely to take the next row than the last,
+// and each row it is offered holds one of mailPushApps for a timeout that
+// every other app waits on. The rest keep their place for the next pass.
+//
+// A row given up on because the app is no longer live, or the push is off,
+// gives up on all of that app's rows at once — there is nothing to wait for.
 func (s *Server) deliverAppMailEvents(ctx context.Context, rows []mailEventDelivery, key ed25519.PrivateKey, clock func() time.Time) {
 	for _, d := range rows {
 		if ctx.Err() != nil {
 			return
 		}
 		status, failure, giveUp := s.deliverMailEvent(ctx, d, key, clock)
-		if err := s.store.recordMailEventAttempt(ctx, d, status, failure, giveUp, clock()); err != nil {
+		if giveUp {
+			if err := s.store.abandonMailEventDeliveries(ctx, d.Account, d.App, failure, clock()); err != nil {
+				log.Printf("console: mail push: giving up on %s/%s: %v", d.Account, d.App, err)
+			}
+			return
+		}
+		if err := s.store.recordMailEventAttempt(ctx, d, status, failure, false, clock()); err != nil {
 			log.Printf("console: mail push: recording delivery %d for %s/%s: %v", d.ID, d.Account, d.App, err)
 		}
-		if failure != "" && status == 0 {
+		if failure != "" {
 			return
 		}
 	}

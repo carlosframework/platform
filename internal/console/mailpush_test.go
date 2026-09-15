@@ -426,6 +426,9 @@ func TestThePushFollowsTheAppAndNotItsName(t *testing.T) {
 	if hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-site"); hook != nil {
 		t.Error("the old name kept a push for whoever claims it next")
 	}
+	if n := queued(t, fx, "jb-web") + queued(t, fx, "jb-site"); n != 0 {
+		t.Errorf("a rename carried %d queued deliveries whose bodies name the old app", n)
+	}
 
 	if err := fx.st.TrashAppRow(OpsAccountID, "jb-web", time.Now()); err != nil {
 		t.Fatal(err)
@@ -438,5 +441,30 @@ func TestThePushFollowsTheAppAndNotItsName(t *testing.T) {
 	}
 	if n := queued(t, fx, "jb-web") + queued(t, fx, "jb-site"); n != 0 {
 		t.Errorf("a purged app's queue survived: %d rows", n)
+	}
+}
+
+// An app that answers, but not with a 2xx, ends its turn at the first
+// failure: offering it the next row only holds a slot others wait on.
+func TestAFailingAppEndsItsTurnAtTheFirstFailure(t *testing.T) {
+	var mu sync.Mutex
+	hits := 0
+	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	ctx := context.Background()
+	now := time.Now()
+	for i := 0; i < mailPushPerApp; i++ {
+		id := "m-" + strconv.Itoa(i)
+		fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", id, now)), "sns-"+id)
+	}
+	fx.srv.mailPushPass(ctx, time.Now)
+	mu.Lock()
+	defer mu.Unlock()
+	if hits != 1 {
+		t.Errorf("a failing app was offered %d rows in one pass, want 1", hits)
 	}
 }
