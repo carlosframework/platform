@@ -561,6 +561,12 @@ func (s *Server) recordMailMessage(ctx context.Context, acct, app, key string, e
 	if err := s.store.RecordMailMessageEvent(ctx, acct, app, key, ev, bySender, now); err != nil {
 		log.Printf("console: ses events: logging %s for %s/%s: %v", ev.Type, acct, app, err)
 	}
+	// Pushed to the app only when SES itself named it as the sender: a
+	// domain-attributed event names a recipient who may be another app's
+	// (mailpush.go).
+	if bySender {
+		s.queueMailEventPush(ctx, acct, app, key, ev, now)
+	}
 }
 
 // mailAppLive reports whether acct (a sqid) holds app as a live, untrashed

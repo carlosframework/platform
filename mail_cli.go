@@ -84,6 +84,13 @@ const emailUsage = `usage: carlos email <enable|domains|status|test|credentials|
                           newest first, with what the receiving server
                           said. Kept for 30 days. --message takes the id SES
                           gave the message when it was sent.
+  events push --app <a> [--path <p> | --off] [--json]
+                          tell the app itself: POST each delivery, bounce,
+                          complaint, rejection and delay SES attributes to
+                          it, signed, to <p> on its own platform host. The
+                          verifying key is delivered as CARLOS_MAIL_EVENTS_KEY.
+                          Bare, shows where events go and how delivery is
+                          going; --off stops it.
   test --app <a> --to <addr>
                           send a REAL message and report the result — the
                           verify half of the no-infra rule: this is the
@@ -871,6 +878,10 @@ func sinceParam(raw string, now time.Time) (string, error) {
 }
 
 func runEmailEvents(args []string) {
+	if len(args) > 0 && args[0] == "push" {
+		runEmailEventsPush(args[1:])
+		return
+	}
 	fs := flag.NewFlagSet("email events", flag.ExitOnError)
 	app := appFlag(fs, "app whose email events to show")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
@@ -927,6 +938,137 @@ func runEmailEvents(args []string) {
 		return
 	}
 	printEmailEvents(stdout, name, res)
+}
+
+// apiEmailPushReply is what the three push doors answer.
+type apiEmailPushReply struct {
+	On        bool      `json:"on"`
+	Path      string    `json:"path,omitempty"`
+	URL       string    `json:"url,omitempty"`
+	KeyEnv    string    `json:"key_env"`
+	PublicKey string    `json:"public_key,omitempty"`
+	SetBy     string    `json:"set_by,omitempty"`
+	SetAt     time.Time `json:"set_at,omitempty"`
+	// SuspendedAt is set when the push was suspended after a day in which
+	// the app accepted nothing; SuspendedWhy says what the last attempt got.
+	SuspendedAt  time.Time            `json:"suspended_at,omitempty"`
+	SuspendedWhy string               `json:"suspended_why,omitempty"`
+	Status       apiEmailPushDelivery `json:"status"`
+}
+
+type apiEmailPushDelivery struct {
+	Pending       int       `json:"pending"`
+	Delivered     int       `json:"delivered"`
+	Abandoned     int       `json:"abandoned"`
+	LastDelivered time.Time `json:"last_delivered,omitempty"`
+	LastFailedAt  time.Time `json:"last_failed_at,omitempty"`
+	LastStatus    int       `json:"last_status,omitempty"`
+	LastError     string    `json:"last_error,omitempty"`
+}
+
+func (s *apiSession) emailPush(ctx context.Context, a apiAcct, app, path string, off bool) (apiEmailPushReply, error) {
+	var status int
+	var body []byte
+	var err error
+	endpoint := apiPath(a, app, "/email/events/push")
+	switch {
+	case off:
+		status, body, err = s.deleteJSON(ctx, endpoint, "")
+	case path != "":
+		status, body, err = s.putJSON(ctx, endpoint, map[string]string{"path": path})
+	default:
+		status, body, err = s.getJSON(ctx, endpoint)
+	}
+	if err != nil {
+		return apiEmailPushReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiEmailPushReply{}, mailAPIError(status, body)
+	}
+	var out apiEmailPushReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiEmailPushReply{}, fmt.Errorf("email events push: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+func runEmailEventsPush(args []string) {
+	fs := flag.NewFlagSet("email events push", flag.ExitOnError)
+	app := appFlag(fs, "app to tell about its email")
+	acctRaw, acctIDRaw, _ := accountFlags(fs)
+	path := fs.String("path", "", "the path on the app's own host to POST each event to, e.g. /mail/events")
+	off := fs.Bool("off", false, "stop telling the app")
+	asJSON := fs.Bool("json", false, "print the reply as JSON")
+	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+	name := strings.TrimSpace(*app)
+	usage := "usage: carlos email events push --app <a> [--path <p> | --off] [--json] [--account <sqid-or-name>] [--console <origin>]"
+	if *off && strings.TrimSpace(*path) != "" {
+		log.Fatalf("email events push: --path and --off ask for opposite things — give one\n%s", usage)
+	}
+	if name != "" {
+		if err := validAppName(name); err != nil {
+			log.Fatalf("email events push: %v", err)
+		}
+	}
+
+	sess := requireMailAPISession(*consoleFlag)
+	if !*asJSON {
+		printUsing(stdout, sess)
+	}
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	name = resolvedApp(sess, acct, name, usage)
+	res, err := sess.emailPush(context.Background(), acct, name, strings.TrimSpace(*path), *off)
+	if err != nil {
+		log.Fatalf("email events push: %v", err)
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		enc.Encode(res)
+		return
+	}
+	printEmailPush(stdout, name, res, strings.TrimSpace(*path) != "")
+}
+
+// printEmailPush says where events go, what the app needs to check them,
+// and how delivery has been going — the last failure in the far end's own
+// terms, because "answered 404" means the app has no handler at that path
+// yet and "answered 401" means a gate is in the way, and those are two
+// different things to go and fix.
+func printEmailPush(w io.Writer, app string, res apiEmailPushReply, justSet bool) {
+	if !res.On {
+		fmt.Fprintf(w, "%s is not told about its email\n", app)
+		mutedf(w, "turn it on: carlos email events push --app %s --path /mail/events", app)
+		return
+	}
+	if !res.SuspendedAt.IsZero() {
+		fmt.Fprintf(w, "%s's email events push is SUSPENDED since %s\n", app, res.SuspendedAt.Local().Format("2006-01-02 15:04"))
+		fmt.Fprintf(w, "  %s\n", res.SuspendedWhy)
+		fmt.Fprintf(w, "  nothing is queued or sent while it is suspended; what was waiting was given up on\n")
+		mutedf(w, "  when %s answers 2xx again, turn it back on: carlos email events push --app %s --path %s", res.URL, app, res.Path)
+		return
+	}
+	fmt.Fprintf(w, "%s is told about its email at %s\n", app, res.URL)
+	fmt.Fprintf(w, "  verify with %s: an Ed25519 public key, standard base64\n", res.KeyEnv)
+	if justSet {
+		mutedf(w, "  the key has been added to the app's config — restart the app to pick it up: carlos restart --app %s", app)
+	}
+	st := res.Status
+	fmt.Fprintf(w, "  %d delivered, %d waiting, %d given up on (last 30 days)\n", st.Delivered, st.Pending, st.Abandoned)
+	if !st.LastDelivered.IsZero() {
+		fmt.Fprintf(w, "  last delivered %s\n", st.LastDelivered.Local().Format("2006-01-02 15:04:05"))
+	}
+	if st.LastError != "" && st.LastFailedAt.After(st.LastDelivered) {
+		fmt.Fprintf(w, "  last attempt failed: %s\n", st.LastError)
+		switch {
+		case st.LastStatus == http.StatusNotFound:
+			mutedf(w, "  the app has nothing at %s yet — deploy the handler; waiting deliveries are retried, and a day with none accepted suspends the push", res.Path)
+		case st.LastStatus == http.StatusUnauthorized:
+			mutedf(w, "  a 401 is usually carlos gate — a gated app cannot receive email events")
+		}
+	}
 }
 
 // printEmailEvents is one line per recipient per event, newest first: when,

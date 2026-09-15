@@ -66,10 +66,12 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	return s.pruneMailEvents(ctx, now)
 }
 
-// mailNoticeKey is the key a notification is kept under: SNS's own
-// MessageId, or — for a notification with no id of its own, which is nothing
-// SNS sends but the recording path is reachable directly — what it says, so
-// a repeat still collapses and two different notifications do not.
+// mailNoticeKey is the key a notification is kept and queued under: SNS's
+// own MessageId, or — for a notification with no id of its own, which is
+// nothing SNS sends but the recording path is reachable directly — what it
+// says, so a repeat still collapses and two different notifications do not.
+// The log and the push queue share it, so the id an app is handed is the id
+// the log has.
 func mailNoticeKey(notice string, ev mail.Event, now time.Time) string {
 	if notice != "" {
 		return notice
@@ -89,7 +91,7 @@ func mailNoticeKey(notice string, ev mail.Event, now time.Time) string {
 
 // mailAppTables are the tables keyed by an app's (account sqid, name) that
 // belong to that app alone: a name that is freed must not hand them on.
-var mailAppTables = []string{"mail_events"}
+var mailAppTables = []string{"mail_events", "mail_event_hooks", "mail_event_deliveries"}
 
 // execer is what carryMailApp and forgetMailApp need from a transaction.
 type execer interface {
@@ -118,6 +120,16 @@ func carryMailApp(ctx context.Context, tx execer, fromSqid, fromApp, toSqid, toA
 			if _, err := tx.ExecContext(ctx, `DELETE FROM mail_events WHERE account = ? AND app = ? AND by_sender = 0`, fromSqid, fromApp); err != nil {
 				return err
 			}
+		}
+		if table == "mail_event_deliveries" {
+			// Not carried: a queued body names the account and app it was
+			// cut for, so after a move or a rename it names neither, and an
+			// app checking its host is right to refuse it. The final DELETE
+			// below drops them.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE account = ? AND app = ?`, fromSqid, fromApp); err != nil {
+				return err
+			}
+			continue
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET account = ?, app = ? WHERE account = ? AND app = ? AND `+
 			mailAppTimeColumn(table)+` >= ?`, toSqid, toApp, fromSqid, fromApp, createdAt); err != nil {
@@ -156,8 +168,11 @@ func forgetMailApp(ctx context.Context, tx execer, sqid, app string) error {
 
 // mailAppTimeColumn is the column that says when a row came to be.
 func mailAppTimeColumn(table string) string {
-	if table == "mail_events" {
+	switch table {
+	case "mail_events":
 		return "received_at"
+	case "mail_event_hooks":
+		return "set_at"
 	}
 	return "created_at"
 }

@@ -45,6 +45,8 @@ type Store struct {
 	// this process, which is what makes the first event after a restart
 	// prune.
 	mailEventsPruned atomic.Int64
+	// mailPushPruned is the same stamp for the push queue (mailpush.go).
+	mailPushPruned atomic.Int64
 }
 
 // Open opens (creating if needed) the console DB at path.
@@ -241,6 +243,53 @@ func (s *Store) migrate() error {
 		`CREATE INDEX IF NOT EXISTS mail_events_by_time ON mail_events (account, app, at);`,
 		`CREATE INDEX IF NOT EXISTS mail_events_by_message ON mail_events (account, app, message_id);`,
 		`CREATE INDEX IF NOT EXISTS mail_events_by_age ON mail_events (received_at);`,
+		// Where an app wants to be told about its email (mailpush.go): one
+		// path per app, POSTed on the app's own platform host. Absent row =
+		// the app is not told, which is every app until it asks.
+		//
+		// failing_since is when the app's current run of failed deliveries
+		// began (0: none), and suspended_at when the push was suspended for
+		// a day of them (0: not suspended) — see mailPushSuspendAfter. Both
+		// clear when the push is turned on again.
+		`CREATE TABLE IF NOT EXISTS mail_event_hooks (
+  account       TEXT NOT NULL,
+  app           TEXT NOT NULL,
+  path          TEXT NOT NULL,
+  set_by        TEXT NOT NULL,
+  set_at        INTEGER NOT NULL,
+  failing_since INTEGER NOT NULL DEFAULT 0,
+  suspended_at  INTEGER NOT NULL DEFAULT 0,
+  suspended_why TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (account, app)
+);`,
+		// The queue of those notifications, one row per SES notification per
+		// app, retried until delivered or given up on. The payload carries
+		// recipients' addresses, so the row lives no longer than the log it
+		// was cut from (mailEventsRetention), delivered or not. notice is
+		// UNIQUE with the app so SNS redelivering a notification queues it
+		// once.
+		`CREATE TABLE IF NOT EXISTS mail_event_deliveries (
+  id           INTEGER PRIMARY KEY,
+  account      TEXT NOT NULL,
+  app          TEXT NOT NULL,
+  notice       TEXT NOT NULL,
+  payload      TEXT NOT NULL,
+  attempts     INTEGER NOT NULL DEFAULT 0,
+  next_at      INTEGER NOT NULL,
+  created_at   INTEGER NOT NULL,
+  delivered_at INTEGER NOT NULL DEFAULT 0,
+  abandoned_at INTEGER NOT NULL DEFAULT 0,
+  last_attempt_at INTEGER NOT NULL DEFAULT 0,
+  last_status  INTEGER NOT NULL DEFAULT 0,
+  last_error   TEXT NOT NULL DEFAULT '',
+  abandoned_why TEXT NOT NULL DEFAULT '',
+  UNIQUE (account, app, notice)
+);`,
+		// A pass seeks each app's oldest due rows through this index, so its
+		// cost follows the number of apps asking, not the size of anyone's
+		// backlog.
+		`CREATE INDEX IF NOT EXISTS mail_event_deliveries_app_due ON mail_event_deliveries (account, app, delivered_at, abandoned_at, next_at);`,
+		`CREATE INDEX IF NOT EXISTS mail_event_deliveries_by_age ON mail_event_deliveries (created_at);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
