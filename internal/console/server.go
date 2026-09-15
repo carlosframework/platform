@@ -513,7 +513,8 @@ type Config struct {
 	// follows the litestream convention: the member-facing enable door
 	// does not exist, and the handler refuses with a pointer at the
 	// operator's store-mode `carlos instances enable`.
-	AppsDomain string
+	AppsDomain              string
+	AppsDomainAliasAccounts []string
 	// RedirectHosts are request hosts this console answers with a permanent
 	// redirect to Origin (CONSOLE_REDIRECT_HOSTS, comma-separated) — retired
 	// hostnames after a canonical-origin move. Opt-in per host: hostnames

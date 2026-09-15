@@ -278,6 +278,7 @@ func serve() {
 		EdgeIPs:                   edgeIPs(),
 		SecretsPub:                secretsPub(),
 		AppsDomain:                appsDomain(),
+		AppsDomainAliasAccounts:   strings.FieldsFunc(os.Getenv("CONSOLE_APPS_DOMAIN_ALIAS_ACCOUNTS"), func(r rune) bool { return r == ',' || r == ' ' }),
 		SteeringHost:              steeringHost(),
 		RedirectHosts:             redirectHosts(),
 		DenyDomains:               denyDomains(),
