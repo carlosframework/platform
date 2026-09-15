@@ -404,6 +404,10 @@ func (s *Server) handleSESEvents(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
+		if ev.Incomplete != "" {
+			// Counted all the same; only the log is missing something.
+			log.Printf("console: ses events: %s notification %s read in part: %s", ev.Type, env.MessageID, ev.Incomplete)
+		}
 		s.recordAndEnforceMail(r.Context(), ev, env.MessageID)
 		w.WriteHeader(http.StatusOK)
 	default:
@@ -506,8 +510,14 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 			if !domainMatchesEvent(d, ev.Domain) {
 				continue
 			}
+			// The log's fallback asks more of the match than the counts do:
+			// only a domain this account actually verified gets recipients'
+			// addresses. The domain claim refuses a second account the same
+			// name, but not another account's MAIL FROM host claimed as a
+			// domain of its own and never verified.
+			logHere := !named && domainVerifiedForEvent(d, ev.Domain)
 			for _, app := range d.Apps {
-				if !named {
+				if logHere {
 					s.recordMailMessage(ctx, a.Sqid, app, key, ev, false, now)
 				}
 				if err := s.store.RecordMailEvent(ctx, a.Sqid, app, day, ev.Type); err != nil {
@@ -522,6 +532,21 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 			}
 		}
 	}
+}
+
+// domainVerifiedForEvent is domainMatchesEvent restricted to what this
+// record has proved: the identity domain in a region SES verified it in, or
+// the MAIL FROM host of a verified region.
+func domainVerifiedForEvent(d *mail.DomainRecord, domain string) bool {
+	for _, st := range d.Regions {
+		if st == nil || st.Status != mail.StatusVerified {
+			continue
+		}
+		if d.Domain == domain || (st.MailFrom != "" && st.MailFrom == domain) {
+			return true
+		}
+	}
+	return false
 }
 
 // recordMailMessage keeps one notification in one app's log, if that app is

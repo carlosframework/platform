@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -1128,6 +1129,23 @@ func TestAPIEmailEventsReadsTheLog(t *testing.T) {
 	if status, body := getRaw(t, emailURL(fx, app)+"/events?message=nothing-by-this-id", token); status != http.StatusOK ||
 		!strings.Contains(body, `"events":[]`) {
 		t.Errorf("an empty answer = %d %s", status, body)
+	}
+
+	// And the narrowing that is not about who: a window and a count.
+	old := mail.Event{Type: mail.EventDelivery, MessageID: "m-old", At: now.Add(-48 * time.Hour), Outcomes: []mail.Outcome{{Recipient: "cat@example.com"}}}
+	if err := fx.st.RecordMailMessageEvent(ctx, fx.sqid, app, "sns-m-old", old, true, now); err != nil {
+		t.Fatal(err)
+	}
+	since := url.QueryEscape(now.Add(-24 * time.Hour).UTC().Format(time.RFC3339))
+	if status, out := getJSON(t, emailURL(fx, app)+"/events?since="+since, token); status != http.StatusOK {
+		t.Fatalf("since: %d %v", status, out)
+	} else if events, _ := out["events"].([]any); len(events) != 2 {
+		t.Errorf("since the last day = %d events, want the two recent ones: %v", len(events), out["events"])
+	}
+	if status, out := getJSON(t, emailURL(fx, app)+"/events?limit=1", token); status != http.StatusOK {
+		t.Fatalf("limit: %d %v", status, out)
+	} else if events, _ := out["events"].([]any); len(events) != 1 {
+		t.Errorf("limit=1 gave %d events", len(events))
 	}
 
 	for _, bad := range []string{"since=yesterday", "limit=0", "limit=100000", "limit=many"} {

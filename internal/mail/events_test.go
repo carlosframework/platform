@@ -362,3 +362,52 @@ func TestAnEventIsDatedByWhatItReports(t *testing.T) {
 		t.Errorf("a Send is dated by the send: %v / %v", send.At, send.SentAt)
 	}
 }
+
+// What only the log reads must never cost the count. A notification whose
+// tags, destination or type block arrive in a shape this code does not
+// expect still parses for everything the counts and the cap depend on, and
+// says what it could not read.
+func TestAMisshapedLogFieldDoesNotCostTheEvent(t *testing.T) {
+	for name, body := range map[string]string{
+		"tags as a string":        `{"eventType":"Send","mail":{"source":"a@lgc.li","timestamp":"2026-09-15T08:00:00.000Z","tags":{"ses:caller-identity":"x"}}}`,
+		"destination as a string": `{"eventType":"Send","mail":{"source":"a@lgc.li","timestamp":"2026-09-15T08:00:00.000Z","destination":"ann@example.com"}}`,
+		"recipients as objects":   `{"eventType":"Delivery","mail":{"source":"a@lgc.li","timestamp":"2026-09-15T08:00:00.000Z"},"delivery":{"recipients":[{"a":1}]}}`,
+		"reason as an object":     `{"eventType":"Reject","mail":{"source":"a@lgc.li","timestamp":"2026-09-15T08:00:00.000Z"},"reject":{"reason":{"x":1}}}`,
+		"bounce type as a number": `{"eventType":"Bounce","mail":{"source":"a@lgc.li","timestamp":"2026-09-15T08:00:00.000Z","tags":{"ses:caller-identity":["carlos-mail-beb-jb-book"]}},"bounce":{"bounceType":7}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ev, err := ParseEvent([]byte(body))
+			if err != nil {
+				t.Fatalf("refused — a count would be dropped for a field only the log reads: %v", err)
+			}
+			if ev.Type == "" || ev.Domain != "lgc.li" || ev.SentAt.IsZero() {
+				t.Errorf("the fields the counts need did not survive: %+v", ev)
+			}
+			if ev.Incomplete == "" {
+				t.Error("what could not be read should be said, for the log")
+			}
+		})
+	}
+	// A malformed type block does not also cost the envelope beside it.
+	ev, _ := ParseEvent([]byte(`{"eventType":"Bounce","mail":{"source":"a@lgc.li","tags":{"ses:caller-identity":["carlos-mail-beb-jb-book"]}},"bounce":{"bounceType":7}}`))
+	if ev.Caller != "carlos-mail-beb-jb-book" {
+		t.Errorf("a malformed bounce block cost the sender: %q", ev.Caller)
+	}
+	good, _ := ParseEvent([]byte(bounceEvent))
+	if good.Incomplete != "" {
+		t.Errorf("a well-formed event claims to be incomplete: %q", good.Incomplete)
+	}
+}
+
+// A bounce is about the recipients it names. One that names nobody is not a
+// bounce for everybody the message was addressed to.
+func TestAPerRecipientEventThatNamesNobodyIsNotWidened(t *testing.T) {
+	ev, err := ParseEvent([]byte(`{"eventType":"Bounce","mail":{"source":"a@lgc.li","messageId":"m",
+	  "destination":["one@example.com","two@example.com","three@example.com"]},"bounce":{"bounceType":"Permanent","bouncedRecipients":[]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs := ev.Recipients(); len(rs) != 1 || rs[0].Recipient != "" {
+		t.Errorf("a bounce naming nobody was widened to %+v", rs)
+	}
+}

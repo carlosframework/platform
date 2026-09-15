@@ -2,6 +2,9 @@ package console
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -307,5 +310,170 @@ func TestALateBounceCountsAgainstTheDayItWasSent(t *testing.T) {
 		if c.Bounces != want {
 			t.Errorf("bounces on %s = %d, want %d — counted against the day it arrived, not the day it was sent", day, c.Bounces, want)
 		}
+	}
+}
+
+// A row attributed only by a shared sending domain may name another app's
+// recipient. It stays in the account where that other app lives: a move to
+// another account carries only the rows SES said were the app's own. A
+// rename within the account carries both, since the same members could read
+// both before and after.
+func TestAMoveLeavesDomainAttributedRowsBehind(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	for _, app := range []string{"moving", "renaming"} {
+		if _, err := fx.st.CreateAppIn(OpsAccountID, app, "bill@tito.io", now.Add(-time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		for i, bySender := range []bool{true, false} {
+			ev := bounceTo("ann@example.com", app+"-"+strconv.FormatBool(bySender), now)
+			if err := fx.st.RecordMailMessageEvent(ctx, release.OpsAccount, app, "sns-"+app+strconv.Itoa(i), ev, bySender, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := fx.st.CreateAccount(99, "dest", "Destination", "bill@tito.io", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.MoveApp("moving", OpsAccountID, 99); err != nil {
+		t.Fatal(err)
+	}
+	moved, _ := fx.st.MailEvents(ctx, "dest", "moving", MailEventQuery{}, time.Now())
+	if len(moved) != 1 || !moved[0].BySender {
+		t.Errorf("a move to another account carried %+v, want only the app's own row", moved)
+	}
+	if left, _ := fx.st.MailEvents(ctx, release.OpsAccount, "moving", MailEventQuery{}, time.Now()); len(left) != 0 {
+		t.Errorf("rows were left under the old account's key: %+v", left)
+	}
+
+	if err := fx.st.RenameAppIn(OpsAccountID, "renaming", "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	if renamed, _ := fx.st.MailEvents(ctx, release.OpsAccount, "renamed", MailEventQuery{}, time.Now()); len(renamed) != 2 {
+		t.Errorf("a rename within the account carried %d rows, want both", len(renamed))
+	}
+}
+
+// A reaped account's email history goes with it.
+func TestReapingAnAccountForgetsItsMailLog(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	if err := fx.st.CreateAccount(99, "reaped", "Going", "bill@tito.io", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.RecordMailMessageEvent(ctx, "reaped", "gone", "sns-1", bounceTo("ann@example.com", "m", now), true, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.ReapAccount(99, now); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	fx.st.db.QueryRow(`SELECT count(*) FROM mail_events WHERE account = 'reaped'`).Scan(&n)
+	if n != 0 {
+		t.Errorf("%d rows outlived the account", n)
+	}
+}
+
+// A prune that fails is not stamped, so the next notification tries again
+// rather than waiting out the hour.
+func TestAFailedPruneIsTriedAgain(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := fx.st.pruneMailEvents(ctx, time.Now()); err == nil {
+		t.Fatal("a prune with a cancelled context should fail")
+	}
+	if got := fx.st.mailEventsPruned.Load(); got != 0 {
+		t.Errorf("the stamp was left at %d after a failed prune", got)
+	}
+}
+
+// The log's domain fallback gives recipients' addresses only to a domain its
+// account has verified. The counts keep matching as they always did.
+func TestTheDomainFallbackNeedsAVerifiedDomain(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "squatter", "bill@tito.io", now); err != nil {
+		t.Fatal(err)
+	}
+	rec := &mail.DomainRecord{
+		Domain: "mail-eu-west-1.lgc.li", Kind: mail.KindCustom, Apps: []string{"squatter"},
+		Regions: map[string]*mail.RegionState{"eu-west-1": {
+			IdentityARN: "arn:aws:ses:eu-west-1:1:identity/mail-eu-west-1.lgc.li", Status: mail.StatusPending,
+		}},
+		CreatedAt: now,
+	}
+	if _, err := mail.PutDomain(ctx, fx.rel, release.OpsAccount, rec, ""); err != nil {
+		t.Fatal(err)
+	}
+	ev := bounceTo("ann@example.com", "m-unverified", now)
+	ev.Domain, ev.SentAt = "mail-eu-west-1.lgc.li", now
+	fx.srv.recordAndEnforceMail(ctx, ev, "sns-unverified")
+	if got, _ := fx.st.MailEvents(ctx, release.OpsAccount, "squatter", MailEventQuery{}, time.Now()); len(got) != 0 {
+		t.Errorf("an unverified domain was given recipients' addresses: %+v", got)
+	}
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "squatter", now.UTC().Format("2006-01-02")); c.Bounces != 1 {
+		t.Errorf("bounces = %d — the counts' matching is not this change's to narrow", c.Bounces)
+	}
+}
+
+// End to end through the SNS door: a signed notification lands in the log
+// under SNS's own MessageId, with what the receiving server said, and a
+// redelivery of the same notification is still one row.
+func TestANotificationThroughTheDoorLandsInTheLog(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.MailDeployment.SNSTopicARN = "arn:aws:sns:eu-west-1:1:carlos-mail"
+	fx.srv.snsVerify = func(_ snsEnvelope) error { return nil }
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "jb-book", "bill@tito.io", now); err != nil {
+		t.Fatal(err)
+	}
+	rec := &mail.DomainRecord{
+		Domain: "lgc.li", Kind: mail.KindCustom, Apps: []string{"jb-book"},
+		Regions: map[string]*mail.RegionState{"eu-west-1": {
+			IdentityARN: "arn:aws:ses:eu-west-1:1:identity/lgc.li", Status: mail.StatusVerified,
+		}},
+		CreatedAt: now,
+	}
+	if _, err := mail.PutDomain(ctx, fx.rel, release.OpsAccount, rec, ""); err != nil {
+		t.Fatal(err)
+	}
+	message, _ := json.Marshal(map[string]any{
+		"eventType": "Bounce",
+		"mail": map[string]any{"source": "bookings@lgc.li", "messageId": "0102-door", "timestamp": now.UTC().Format(time.RFC3339),
+			"tags": map[string][]string{"ses:caller-identity": {mail.UserName(release.OpsAccount, "jb-book")}}},
+		"bounce": map[string]any{"bounceType": "Permanent", "bounceSubType": "NoEmail", "timestamp": now.UTC().Format("2006-01-02T15:04:05.000Z"),
+			"bouncedRecipients": []map[string]string{{"emailAddress": "ann@example.com", "status": "5.1.1", "diagnosticCode": "550 no such user"}}},
+	})
+	envelope, _ := json.Marshal(map[string]string{
+		"Type": "Notification", "MessageId": "sns-door-1", "TopicArn": "arn:aws:sns:eu-west-1:1:carlos-mail",
+		"Message": string(message), "SigningCertURL": "https://sns.eu-west-1.amazonaws.com/x.pem", "Signature": "x",
+	})
+	for i := 0; i < 2; i++ {
+		resp := sesPost(t, fx, string(envelope))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d", resp.StatusCode)
+		}
+	}
+	got, err := fx.st.MailEvents(ctx, release.OpsAccount, "jb-book", MailEventQuery{}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("rows = %d, want 1: %+v", len(got), got)
+	}
+	e := got[0]
+	if e.MessageID != "0102-door" || e.Recipient != "ann@example.com" || e.Status != "5.1.1" || e.Detail != "Permanent/NoEmail" || !e.BySender {
+		t.Errorf("row = %+v", e)
+	}
+	var notice string
+	fx.st.db.QueryRow(`SELECT notice FROM mail_events WHERE message_id = '0102-door'`).Scan(&notice)
+	if notice != "sns-door-1" {
+		t.Errorf("notice = %q, want SNS's own MessageId", notice)
 	}
 }

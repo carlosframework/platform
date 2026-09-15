@@ -102,16 +102,41 @@ type execer interface {
 // and are dropped first, and only rows received since this app's own row was
 // created travel — the same rule RenameAppIn applies to audit rows, for the
 // same reason. Whatever is left under the old key is dropped.
+//
+// Across accounts, a row attributed only by its sending domain (by_sender =
+// 0) does not travel. Such a row was given to every app on the domain because
+// SES did not say which of them sent the message, so it may name another
+// app's recipient — and that app stays behind in the source account. Within
+// one account both kinds carry, since the same members could read both
+// before and after.
 func carryMailApp(ctx context.Context, tx execer, fromSqid, fromApp, toSqid, toApp string, createdAt int64) error {
 	for _, table := range mailAppTables {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE account = ? AND app = ?`, toSqid, toApp); err != nil {
 			return err
+		}
+		if table == "mail_events" && fromSqid != toSqid {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM mail_events WHERE account = ? AND app = ? AND by_sender = 0`, fromSqid, fromApp); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET account = ?, app = ? WHERE account = ? AND app = ? AND `+
 			mailAppTimeColumn(table)+` >= ?`, toSqid, toApp, fromSqid, fromApp, createdAt); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE account = ? AND app = ?`, fromSqid, fromApp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// forgetMailAccount drops everything an account's apps left in these tables,
+// when the account itself is reaped. Nothing can reach the rows afterwards —
+// the sqid is tombstoned and never reused — but they are recipients'
+// addresses, and a window is not an archive.
+func forgetMailAccount(ctx context.Context, tx execer, sqid string) error {
+	for _, table := range mailAppTables {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE account = ?`, sqid); err != nil {
 			return err
 		}
 	}
@@ -148,8 +173,13 @@ func (s *Store) pruneMailEvents(ctx context.Context, now time.Time) error {
 	if !s.mailEventsPruned.CompareAndSwap(last, now.Unix()) {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM mail_events WHERE received_at < ?`, now.Add(-mailEventsRetention).Unix())
-	return err
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM mail_events WHERE received_at < ?`, now.Add(-mailEventsRetention).Unix()); err != nil {
+		// Not pruned, so not stamped: the next notification tries again
+		// rather than waiting out the hour.
+		s.mailEventsPruned.CompareAndSwap(now.Unix(), last)
+		return err
+	}
+	return nil
 }
 
 // MailEventQuery narrows a read of the log. The zero value is the newest

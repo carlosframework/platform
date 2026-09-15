@@ -1190,6 +1190,16 @@ func (s *Store) ReapAccount(accountID int64, now time.Time) error {
 			return err
 		}
 	}
+	// Email history and settings are keyed by sqid (mailevents.go).
+	var sqid string
+	switch err := tx.QueryRow(`SELECT sqid FROM accounts WHERE id = ?`, accountID).Scan(&sqid); {
+	case err == nil:
+		if err := forgetMailAccount(context.Background(), tx, sqid); err != nil {
+			return err
+		}
+	case err != sql.ErrNoRows:
+		return err
+	}
 	if _, err := tx.Exec(`UPDATE users SET last_account = 0 WHERE last_account = ?`, accountID); err != nil {
 		return err
 	}
