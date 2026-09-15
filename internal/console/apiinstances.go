@@ -69,6 +69,16 @@ const instanceListMax = 500
 // a legacy app token exactly as before, service:<sqid>/<name> for a named
 // service credential.
 func (s *Server) instanceGate(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
+	return s.instanceGateFor(w, r, "instance")
+}
+
+// instanceGateFor is instanceGate with the noun its 429 uses. The BUDGET is
+// deliberately shared across every family that gates here — one credential
+// doing one kind of work, and one place for the ordering to live — but a
+// member creating sidecars should not be told they made too many "instance
+// requests" when they hit it. Only the sentence varies; nothing about the
+// order, the key or the limiter does.
+func (s *Server) instanceGateFor(w http.ResponseWriter, r *http.Request, noun string) (string, *Account, string, bool) {
 	principal, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
 		return "", nil, "", false
@@ -77,7 +87,7 @@ func (s *Server) instanceGate(w http.ResponseWriter, r *http.Request) (string, *
 	// principal here is frequently an app, which has no address of its own,
 	// and a signup burst is the workload rather than the abuse.
 	if !s.cli.instances.allow(hashToken(bearer(r)), time.Now()) {
-		jsonError(w, http.StatusTooManyRequests, "too many instance requests — wait a minute and try again")
+		jsonError(w, http.StatusTooManyRequests, "too many "+noun+" requests — wait a minute and try again")
 		return "", nil, "", false
 	}
 	// A console with no deployment bucket configured can answer none of
@@ -613,22 +623,41 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// to that app. Custom-domain manifests never enter apex space (ValidHost
 	// pinned the suffix above), so this check cannot touch them.
 	//
+	// "Claimed" includes an app in the TRASH. A trashed app's name is
+	// reserved until purge — CreateAppIn and RenameAppIn both refuse it — and
+	// so is its apex: were the check live apps only, a sibling could take the
+	// apex while the app sat in the trash and keep it across a restore, with
+	// the domains pass deferring to the sibling's route for ever. That is
+	// also where `carlos email events push` sends the restored app's
+	// recipients' addresses (discussion 153). Only a purge frees the apex.
+	// The name arriving after the instance — a create, rename or move — is
+	// the other way in, and apex.go closes it.
+	//
 	// The same question answers a second one further down (the steering
 	// default), so it is asked once, here, and named: is this manifest
 	// pinned to the account's platform subdomain, or to a domain of the
 	// app's own?
 	platformNamespace := s.cfg.AppsDomain != "" && m.Domain == acct.Sqid+"."+s.cfg.AppsDomain
+	// siblingLabel is set when this host sits at a label that is not the
+	// app's own — the case re-checked after the record is written, below.
+	siblingLabel := ""
 	if platformNamespace {
 		if label := strings.TrimSuffix(host, "."+m.Domain); label != app {
-			claimed, err := s.store.HasAppIn(acct.ID, label)
+			siblingLabel = label
+			live, trashed, err := s.store.AppNameState(acct.ID, label)
 			if err != nil {
 				log.Printf("console: api instances create sibling check %s/%s: %v", acct.Sqid, label, err)
 				jsonError(w, http.StatusInternalServerError, "could not check the host — try again")
 				return
 			}
-			if claimed {
+			switch {
+			case live:
 				jsonError(w, http.StatusConflict,
 					host+" is app "+label+"'s platform apex — create it as an instance of "+label+" instead")
+				return
+			case trashed:
+				jsonError(w, http.StatusConflict,
+					host+" is app "+label+"'s platform apex, and "+label+" is in the trash — its apex stays reserved until it is purged")
 				return
 			}
 		}
@@ -796,6 +825,21 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		log.Printf("console: api instances create %s/%s/%s: %v", acct.Sqid, app, host, err)
 		jsonError(w, http.StatusBadGateway, "could not create the instance — try again")
 		return
+	}
+	// The sibling check above and this write are two stores, so an app can be
+	// created under the label between them (claimApp asked apexHolder before
+	// the record existed). Re-read after writing, and on a hit take the record
+	// back: the name that arrived owns its apex. The same after-the-commit
+	// re-check a rename makes (appsettings.go).
+	if siblingLabel != "" {
+		if live, trashed, err := s.store.AppNameState(acct.ID, siblingLabel); err == nil && (live || trashed) {
+			if derr := provision.DeleteRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); derr != nil {
+				log.Printf("console: api instances create %s/%s/%s: %s was claimed mid-create and UNDO FAILED: %v", acct.Sqid, app, host, siblingLabel, derr)
+			}
+			jsonError(w, http.StatusConflict,
+				host+" is app "+siblingLabel+"'s platform apex — it was created while this instance was being written; the instance was not kept")
+			return
+		}
 	}
 	// DNS seam (spec §10): on a single-region deployment nothing writes
 	// DNS — the app's wildcard already resolves every instance host to the

@@ -329,6 +329,52 @@ func TestInstanceRowHealthWord(t *testing.T) {
 	}
 }
 
+// TestSidecarHealthWordVocabulary: a sidecar never serves a request, so
+// "Serving" — the catch-all for every non-instance kind — is simply false
+// for it (the bug this pins). Sidecars get their own five words instead:
+// Running, Asleep, Waking, Crashed, Never started.
+func TestSidecarHealthWordVocabulary(t *testing.T) {
+	cases := []struct {
+		status    string
+		hibernate bool
+		reporting bool
+		expect    bool
+		want      string
+	}{
+		{"ready", false, true, true, "Running"},         // reporting a version over the socket
+		{"ready", true, false, true, "Asleep"},          // hibernating, not reporting
+		{"ready", false, false, true, "Crashed"},        // platform runs it, silent — presumed crashed
+		{"ready", false, false, false, "Never started"}, // never provisioned to run yet
+		{"starting", false, false, false, "Waking"},
+		{"pending", false, false, false, "Waking"},
+		{"creating", false, false, false, "Waking"},
+		{"issuing", false, false, false, "Waking"},
+		{"failed", false, false, false, "Crashed"},
+	}
+	for _, c := range cases {
+		got := healthWord("sidecar", c.status, c.hibernate, c.reporting, c.expect)
+		if got != c.want {
+			t.Errorf("healthWord(sidecar,%q,hib=%v,rep=%v,expect=%v) = %q, want %q",
+				c.status, c.hibernate, c.reporting, c.expect, got, c.want)
+		}
+		if got == "Serving" {
+			t.Errorf("healthWord(sidecar,...) = Serving — a sidecar never serves a request")
+		}
+	}
+}
+
+// TestSidecarHealthWordsAreFilterable pins listquery.go's contract that
+// "a new word joins healthWord, this list, and nothing else" — a sidecar
+// word missing from healthWords would silently break the Running tab's
+// health filter and its URL slug for that word.
+func TestSidecarHealthWordsAreFilterable(t *testing.T) {
+	for _, w := range []string{"Waking", "Crashed", "Never started"} {
+		if healthFromSlug(healthSlug(w)) != w {
+			t.Errorf("healthWords is missing %q — its filter/slug round trip is broken", w)
+		}
+	}
+}
+
 // expectsReadings is the one rule for whether silence from a route's process
 // means something: the platform runs the process (provisioned, or a
 // carlos-app@ tenant) or a stamped unit tells the sweep where to look.
@@ -594,6 +640,28 @@ func TestOverviewExpectedCountsInstanceKindOnly(t *testing.T) {
 	}
 	if st.Verdict == "" || st.VerdictLabel == "" {
 		t.Error("assembleOverview must fill Verdict and VerdictLabel")
+	}
+}
+
+// TestOverviewCountsSidecarsSeparately: a sidecar is not an "instance" for
+// the Running tile's purposes — it never serves a request and is never
+// static either, so lumping it into InstanceTotal makes a sidecar-bearing
+// app's tile lie (InstanceExpected stays 0, and the template reads that as
+// "static — nothing to run"). Sidecars get their own counter instead.
+func TestOverviewCountsSidecarsSeparately(t *testing.T) {
+	view := &AppView{App: "eleven", Routes: []RouteView{
+		{Host: "a", Account: "bab", Kind: "instance"},
+		{Host: "bot.eleven.bab.sidecar.internal", Account: "bab", Kind: "sidecar"},
+		{Host: "bot2.eleven.bab.sidecar.internal", Account: "bab", Kind: "sidecar"},
+		// Another account's sidecar must not count here either.
+		{Host: "bot.eleven.other.sidecar.internal", Account: "other", Kind: "sidecar"},
+	}}
+	st := assembleOverview(view, "bab", []InstanceMetrics{}, nil)
+	if st.InstanceTotal != 1 {
+		t.Errorf("InstanceTotal = %d, want 1 — sidecars must not inflate it", st.InstanceTotal)
+	}
+	if st.SidecarTotal != 2 {
+		t.Errorf("SidecarTotal = %d, want 2 (this account's sidecars only)", st.SidecarTotal)
 	}
 }
 

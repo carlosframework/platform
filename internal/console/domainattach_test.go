@@ -632,6 +632,25 @@ func TestAttachPlatformSpaceRefused(t *testing.T) {
 	}
 }
 
+// TestAttachRefusesReservedSidecarSuffix: the attach door must refuse a
+// custom domain under provision.SidecarSuffix — never a panic, the family's
+// ordinary 422 (the same status HostDenied's platform-space refusal above
+// uses), and no claim left behind either. Defence in depth behind Task 3's
+// structural refusal to SERVE a Kind=="sidecar" row: this stops the OTHER
+// direction, a member attaching an unrelated app under a reserved name.
+func TestAttachRefusesReservedSidecarSuffix(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "story", "v1")
+	seedChannel(t, fx, "story", "canary/live", "v1")
+
+	host := "bot.eleven.bdm" + provision.SidecarSuffix
+	_, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev")
+	if ref == nil || ref.Status != 422 {
+		t.Fatalf("attach %q: refusal = %+v, want 422", host, ref)
+	}
+	claimAbsent(t, fx, host)
+}
+
 func TestDetachFirstRouteDeletesRecordThenClaim(t *testing.T) {
 	fx, acct := attachFixture(t)
 	shipVersion(t, fx, "story", "v1")
@@ -707,5 +726,49 @@ func TestDetachForeignClaimIs404(t *testing.T) {
 	// And a host nobody has claimed.
 	if ref := fx.srv.detachDomain(context.Background(), acct, "story", "unclaimed.example.com", "paul@keymail.dev"); ref == nil || ref.Status != 404 {
 		t.Fatalf("refusal = %+v, want 404 for an unclaimed host", ref)
+	}
+}
+
+// TestAttachNeverAliasesOntoASidecar is the reserved-suffix refusal above
+// taken from the other end. That one guards the host being ATTACHED; this
+// one guards the host it is attached TO.
+//
+// readyRouteHost picks the alias source, and its doc says the selection is
+// domains.firstReadyUpstream's "minus the upstream copy". The copy is not
+// all that went: firstReadyUpstream also REQUIRES an upstream
+// (Socket/Addr, or a channel for a static), and that requirement is the
+// whole of what keeps a sidecar out of it — a sidecar is precisely the row
+// with no socket and no addr. Dropping the clause dropped the guard with
+// it, and everything left in the filter passes a sidecar: it belongs to the
+// app, it belongs to the account, it is not Platform, and it is ready,
+// because ready is what makes it runnable.
+//
+// Host order decides which row wins, so a bot sorts ahead of most hosts an
+// app would actually serve from. The member gets a 200 and a claim naming a
+// sidecar as its Route; the box then refuses that claim forever
+// (ReconcileAliases' own c.Route check), so the domain never serves and
+// nothing ever says why.
+func TestAttachNeverAliasesOntoASidecar(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "story", "v1")
+	seedChannel(t, fx, "story", "canary/live", "v1")
+	// Host order is reg.List's, and "bot." sorts before "story." — the
+	// sidecar is the FIRST candidate, not a straggler behind the real route.
+	fx.srv.cfg.Registry = attachRegistry(t,
+		registry.Route{Host: "bot.story." + fx.sqid + provision.SidecarSuffix,
+			Kind: provision.SidecarKind, App: "story", Account: fx.sqid, Status: "ready"},
+		registry.Route{Host: "story." + fx.sqid + ".oncarlos.com", Kind: "static", App: "story",
+			Account: fx.sqid, Channel: "canary/live", Status: "ready"},
+	)
+
+	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", "echo.example.com", "", "", "paul@keymail.dev")
+	if ref != nil {
+		t.Fatalf("attach: refused %+v", ref)
+	}
+	if strings.HasSuffix(res.Claim.Route, provision.SidecarSuffix) {
+		t.Fatalf("attach aliased onto %q — nothing routes to a sidecar", res.Claim.Route)
+	}
+	if want := "story." + fx.sqid + ".oncarlos.com"; res.Claim.Route != want {
+		t.Fatalf("attach aliased onto %q, want the app's real route %q", res.Claim.Route, want)
 	}
 }

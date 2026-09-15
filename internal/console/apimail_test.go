@@ -14,10 +14,12 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/release"
@@ -163,6 +165,15 @@ func TestEmailDoorsAre404ForNonMembers(t *testing.T) {
 		call func(base, bearer string) (int, string)
 	}{
 		{"GET status", func(base, bearer string) (int, string) { return getRaw(t, base, bearer) }},
+		{"GET events", func(base, bearer string) (int, string) { return getRaw(t, base+"/events", bearer) }},
+		{"GET events push", func(base, bearer string) (int, string) { return getRaw(t, base+"/events/push", bearer) }},
+		{"PUT events push", func(base, bearer string) (int, string) {
+			return putRaw(t, base+"/events/push", map[string]any{"path": "/mail/events"}, bearer)
+		}},
+		{"DELETE events push", func(base, bearer string) (int, string) {
+			status, _, body := rawReq(t, http.MethodDelete, base+"/events/push", bearer, "")
+			return status, body
+		}},
 		{"POST declare", func(base, bearer string) (int, string) {
 			return postRaw(t, base, map[string]any{"from": "hello@example.com"}, bearer)
 		}},
@@ -224,6 +235,15 @@ func TestEmailDoorsAre404WithNoProvisioner(t *testing.T) {
 		do   func() (int, string)
 	}{
 		{"GET status", func() (int, string) { return getRaw(t, emailURL(fx, "titogo"), token) }},
+		{"GET events", func() (int, string) { return getRaw(t, emailURL(fx, "titogo")+"/events", token) }},
+		{"GET events push", func() (int, string) { return getRaw(t, emailURL(fx, "titogo")+"/events/push", token) }},
+		{"PUT events push", func() (int, string) {
+			return putRaw(t, emailURL(fx, "titogo")+"/events/push", map[string]any{"path": "/mail/events"}, token)
+		}},
+		{"DELETE events push", func() (int, string) {
+			status, _, body := rawReq(t, http.MethodDelete, emailURL(fx, "titogo")+"/events/push", token, "")
+			return status, body
+		}},
 		{"POST declare", func() (int, string) {
 			return postRaw(t, emailURL(fx, "titogo"), map[string]any{"from": "hello@example.com"}, token)
 		}},
@@ -1081,5 +1101,158 @@ func TestAPIEmailDomainEnsureRefusesADomainClaimedByAnotherAccount(t *testing.T)
 	}
 	if strings.Contains(strings.ToLower(msg), "try again") || strings.Contains(strings.ToLower(msg), "re-run") {
 		t.Fatalf("refusal promised a retry would help, but this refusal is permanent: %q", msg)
+	}
+}
+
+// TestAPIEmailEventsReadsTheLog: the door `carlos email events` calls hands
+// back the app's per-message log, narrowed by what the query asks, and
+// refuses a query it cannot read rather than guessing at it.
+func TestAPIEmailEventsReadsTheLog(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-events")
+	app := "titogo"
+	ctx := context.Background()
+	now := time.Now()
+	for _, c := range []struct{ to, id, typ string }{
+		{"ann@example.com", "m-ann", mail.EventDelivery}, {"bob@example.com", "m-bob", mail.EventBounce},
+	} {
+		ev := mail.Event{Type: c.typ, MessageID: c.id, At: now, Outcomes: []mail.Outcome{{Recipient: c.to}}}
+		if err := fx.st.RecordMailMessageEvent(ctx, fx.sqid, app, "sns-"+c.id, ev, true, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	status, out := getJSON(t, emailURL(fx, app)+"/events", token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v", status, out)
+	}
+	events, _ := out["events"].([]any)
+	if len(events) != 2 {
+		t.Fatalf("events = %v, want both", out["events"])
+	}
+	if days, _ := out["retention_days"].(float64); days != 30 {
+		t.Errorf("retention_days = %v, want 30 — the reader should be told how far back it can look", out["retention_days"])
+	}
+
+	status, out = getJSON(t, emailURL(fx, app)+"/events?to=BOB%40example.com", token)
+	events, _ = out["events"].([]any)
+	if status != http.StatusOK || len(events) != 1 {
+		t.Fatalf("narrowed to bob: %d %v", status, out)
+	}
+	if first, _ := events[0].(map[string]any); first["message_id"] != "m-bob" || first["type"] != mail.EventBounce {
+		t.Errorf("row = %v", first)
+	}
+
+	// An app with nothing in its log is an empty list, not a null.
+	if status, body := getRaw(t, emailURL(fx, app)+"/events?message=nothing-by-this-id", token); status != http.StatusOK ||
+		!strings.Contains(body, `"events":[]`) {
+		t.Errorf("an empty answer = %d %s", status, body)
+	}
+
+	// And the narrowing that is not about who: a window and a count.
+	old := mail.Event{Type: mail.EventDelivery, MessageID: "m-old", At: now.Add(-48 * time.Hour), Outcomes: []mail.Outcome{{Recipient: "cat@example.com"}}}
+	if err := fx.st.RecordMailMessageEvent(ctx, fx.sqid, app, "sns-m-old", old, true, now); err != nil {
+		t.Fatal(err)
+	}
+	since := url.QueryEscape(now.Add(-24 * time.Hour).UTC().Format(time.RFC3339))
+	if status, out := getJSON(t, emailURL(fx, app)+"/events?since="+since, token); status != http.StatusOK {
+		t.Fatalf("since: %d %v", status, out)
+	} else if events, _ := out["events"].([]any); len(events) != 2 {
+		t.Errorf("since the last day = %d events, want the two recent ones: %v", len(events), out["events"])
+	}
+	if status, out := getJSON(t, emailURL(fx, app)+"/events?limit=1", token); status != http.StatusOK {
+		t.Fatalf("limit: %d %v", status, out)
+	} else if events, _ := out["events"].([]any); len(events) != 1 {
+		t.Errorf("limit=1 gave %d events", len(events))
+	}
+
+	for _, bad := range []string{"since=yesterday", "limit=0", "limit=100000", "limit=many"} {
+		if status, body := getRaw(t, emailURL(fx, app)+"/events?"+bad, token); status != http.StatusBadRequest {
+			t.Errorf("%s = %d %s, want 400", bad, status, body)
+		}
+	}
+}
+
+// TestAPIEmailPushTurnsOnAndOff: turning the push on delivers the key an app
+// verifies with into the app's own config, and names where events will go;
+// turning it off takes both back.
+func TestAPIEmailPushTurnsOnAndOff(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-push")
+	fx.srv.cfg.AppsDomain = "oncarlos.com"
+	app := "titogo"
+	push := emailURL(fx, app) + "/events/push"
+
+	status, out := getJSON(t, push, token)
+	if status != http.StatusOK || out["on"] != false {
+		t.Fatalf("before asking: %d %v", status, out)
+	}
+
+	status, body := putRaw(t, push, map[string]any{"path": "/mail/events"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("turning it on: %d %s", status, body)
+	}
+	var on map[string]any
+	if err := json.Unmarshal([]byte(body), &on); err != nil {
+		t.Fatal(err)
+	}
+	if on["on"] != true || on["path"] != "/mail/events" || on["url"] != "https://titogo."+fx.sqid+".oncarlos.com/mail/events" {
+		t.Errorf("reply = %v", on)
+	}
+	key, _ := fx.st.MailEventsSigningKey()
+	vars := appVars(t, fx, app)
+	if v, ok := vars[MailEventsKeyEnv]; !ok || v.Kind != "env" || v.Value != mailEventsPublicKey(key) {
+		t.Errorf("%s = %+v, want the verifying key as a plain env var", MailEventsKeyEnv, v)
+	}
+	if on["public_key"] != mailEventsPublicKey(key) {
+		t.Errorf("the reply should name the same key the app was given")
+	}
+
+	for _, bad := range []string{"", "mail/events", "//elsewhere.example/x", "/a/../b", "/with space"} {
+		if status, body := putRaw(t, push, map[string]any{"path": bad}, token); status != http.StatusBadRequest {
+			t.Errorf("path %q = %d %s, want 400", bad, status, body)
+		}
+	}
+
+	status, _, body = rawReq(t, http.MethodDelete, push, token, "")
+	if status != http.StatusOK || !strings.Contains(body, `"on":false`) {
+		t.Fatalf("turning it off: %d %s", status, body)
+	}
+	if _, ok := appVars(t, fx, app)[MailEventsKeyEnv]; ok {
+		t.Errorf("%s was left in the app's config after the push was turned off", MailEventsKeyEnv)
+	}
+}
+
+// TestAPIEmailPushNeedsSomewhereToSend: a deployment with no apps domain has
+// no platform host to deliver to, and says so rather than recording a push
+// that could never arrive.
+func TestAPIEmailPushNeedsSomewhereToSend(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-push-nodomain")
+	fx.srv.cfg.AppsDomain = ""
+	status, body := putRaw(t, emailURL(fx, "titogo")+"/events/push", map[string]any{"path": "/mail/events"}, token)
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("with no apps domain = %d %s, want 503", status, body)
+	}
+	if hook, _ := fx.st.MailEventHookFor(context.Background(), fx.sqid, "titogo"); hook != nil {
+		t.Error("a push was recorded with nowhere to send it")
+	}
+}
+
+// TestAPIEmailPushOffTakesTheKeyOutEvenWithNoPush: turning the push on
+// delivers the key before it records the push, so a failure between the two
+// leaves a key and no push — and --off must still take the key out.
+func TestAPIEmailPushOffTakesTheKeyOutEvenWithNoPush(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-push-halfway")
+	fx.srv.cfg.AppsDomain = "oncarlos.com"
+	app := "titogo"
+	key, _ := fx.st.MailEventsSigningKey()
+	if _, err := appconfig.Apply(context.Background(), fx.rel, fx.sqid, app,
+		map[string]appconfig.Var{MailEventsKeyEnv: {Kind: "env", Value: mailEventsPublicKey(key)}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := rawReq(t, http.MethodDelete, emailURL(fx, app)+"/events/push", token, "")
+	if status != http.StatusOK {
+		t.Fatalf("off: %d %s", status, body)
+	}
+	if _, ok := appVars(t, fx, app)[MailEventsKeyEnv]; ok {
+		t.Errorf("%s was left behind by --off with no push recorded", MailEventsKeyEnv)
 	}
 }

@@ -58,24 +58,49 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
+// restartEligible widens release.Adoptable BY NAME, for this feature alone:
+// a route release.Adoptable would cycle, plus a sidecar. release.Adoptable
+// itself is deliberately NOT changed — it is the most reused predicate in
+// the repo (adopt membership, capability convergence, socket and backing
+// advisories, status pages), and every one of those is correct to exclude
+// a sidecar. Widening it centrally would silently enrol sidecars in
+// capability drop-ins and adopt bookkeeping that make no sense for them.
+// `carlos restart -app X` genuinely wants sidecars too (design §9.3), so it
+// opts in here, explicitly, rather than through Adoptable itself.
+func restartEligible(rt registry.Route) bool {
+	return release.Adoptable(rt) || rt.IsSidecar()
+}
+
+// restartCandidates filters routes to the ones the restart feature may
+// cycle: restartEligible, applied. Exported to this package's tests as the
+// single predicate restartApps, bounceExecRoutes' membership check and
+// cycleWorkers all trace back to, so the three cannot silently diverge on
+// who counts.
+func restartCandidates(routes []registry.Route) []registry.Route {
+	var out []registry.Route
+	for _, rt := range routes {
+		if restartEligible(rt) {
+			out = append(out, rt)
+		}
+	}
+	return out
+}
+
 // restartApps lists the distinct (account, app) pairs with at least one
 // restartable route on this box — the apps whose restart generation this box
 // reads when a serial bump (or an hourly pass) gives it a reason to.
 //
-// The membership predicate is release.Adoptable, deliberately the SAME one the
-// adopt pass moves and the fast sweep counts: a route a pass would not adopt
-// is not one whose process this feature has any business cycling, and a second
-// copy of that judgement here is exactly the drift that would let the two
-// disagree. It admits addr-backed routes that name their own unit (issue
-// #110's consoles) — which is half of why #113 exists — because Adoptable
-// filters on lifecycle and app, never on backing.
+// The membership predicate is restartCandidates (release.Adoptable plus a
+// sidecar — see its doc comment): a route neither would cycle is not one
+// whose process this feature has any business reading a restart signal
+// for, and a second copy of that judgement here is exactly the drift that
+// would let them disagree. It admits addr-backed routes that name their
+// own unit (issue #110's consoles) — which is half of why #113 exists —
+// because Adoptable filters on lifecycle and app, never on backing.
 func restartApps(routes []registry.Route) [][2]string {
 	seen := map[[2]string]bool{}
 	var out [][2]string
-	for _, rt := range routes {
-		if !release.Adoptable(rt) {
-			continue
-		}
+	for _, rt := range restartCandidates(routes) {
 		k := [2]string{release.RouteAccount(rt), rt.App}
 		if seen[k] {
 			continue
@@ -199,6 +224,123 @@ func bounceExecRoutes(routes []registry.Route, moved [][2]string, bounce func(ho
 			log.Printf("agent: restart requested: bounced exec instance %s", rt.Host)
 		}
 	}
+	return n
+}
+
+// dispatchBoundedWakes wakes every route in toWake, bounded by
+// workerBootConcurrency wakes running at once, entirely inside ONE
+// goroutine this function launches — so dispatchBoundedWakes ITSELF
+// returns to its caller immediately, no matter how many routes are queued
+// behind it.
+//
+// This is fix round 2's own correction of round 1's own fix (sidecar-
+// members Task 13): the round-1 shape acquired the semaphore in the
+// CALLER's loop, one route at a time — which dispatches each wake off the
+// blocking path individually, but still leaves the loop ITSELF, and
+// therefore the caller, blocked on the sem acquisition once
+// workerBootConcurrency wakes are already in flight and a
+// (workerBootConcurrency+1)th route needs dispatching. For an app shaped
+// like Eleven's — a sidecar PER ENROLLED MEMBER, so routinely more than 8
+// sidecars for one app on one box — that reintroduces exactly the bug this
+// idiom exists to fix: a restart or wake burst on such an app would stall
+// the box's single per-tick convergence goroutine for up to wakeWaitBound
+// (30s) per sidecar past the 8th. Moving the WHOLE bounded fan-out inside
+// one dispatched goroutine fixes it: the bound still governs how many
+// wakes run concurrently, and now ONLY that — never when the caller gets
+// to continue.
+//
+// Shared by cycleWorkers (this file) and sidecarwake.go's
+// dispatchSidecarWakes, the two callers of `carlos restart` and the
+// sidecar wake feature respectively that both need "wake N sidecars
+// without blocking the caller, bounded" — one idiom, not two copies that
+// would each need this fix applied separately.
+//
+// wake is called once per route in toWake; report, if non-nil, is called
+// once per wake with its result (nil error on success) so each caller can
+// log in its own voice. A nil wake or an empty toWake is a working no-op.
+func dispatchBoundedWakes(toWake []registry.Route, wake func(rt registry.Route) error, report func(rt registry.Route, err error)) {
+	if wake == nil || len(toWake) == 0 {
+		return
+	}
+	go func() {
+		sem := make(chan struct{}, workerBootConcurrency)
+		for _, rt := range toWake {
+			rt := rt
+			sem <- struct{}{}
+			go func() {
+				defer func() { <-sem }()
+				err := wake(rt)
+				if report != nil {
+					report(rt, err)
+				}
+			}()
+		}
+	}()
+}
+
+// cycleWorkers is bounceExecRoutes' sidecar counterpart, and deliberately a
+// separate function rather than a widened bounceExecRoutes: a sidecar is
+// activator-managed exactly like a socket-exec instance, but Bounce alone
+// cannot cycle one the way it cycles an instance. Nothing dials a worker
+// the way a request dials an instance — an instance's next request supplies
+// the wake half of "stop now, respawn with fresh config"; a worker stopped
+// here has no other wake source at all (an always-on one is stranded until
+// the agent restarts, since the boot pass that starts it runs once, at
+// arming, never again; a hibernating one stays silent until its schedule
+// next comes due, which "carlos restart" did not ask for). Stop and wake
+// are therefore ONE operation for a sidecar — see
+// activator.Service.Bounce's own doc comment, which states the same
+// contract from the activator's side.
+//
+// The BOUNCE half is synchronous, in-process and effectively instant — it
+// is counted in the return value, exactly like bounceExecRoutes' own bounce
+// call, and it stays in THIS function's own loop: only the eligible,
+// actually-stopped routes are collected into toWake. The WAKE half is NOT
+// instant: WakeWorker can block up to wakeWaitBound (30s, activator.go) per
+// sidecar waiting out the settle window, and this function's only caller
+// (restartRequestLeg) runs synchronously on the box's single per-tick
+// convergence goroutine (fastTick) — waiting on it, even indirectly via a
+// per-route semaphore acquisition in this function's own loop, would delay
+// every other app's serial-driven convergence behind it (see
+// dispatchBoundedWakes' own doc comment for the exact shape of that bug,
+// caught and fixed in review round 2). The whole bounded fan-out is
+// therefore handed to dispatchBoundedWakes, which returns immediately
+// regardless of how many routes it was given. Safe because WakeWorker is
+// idempotent and `carlos restart`'s contract is "cycle the processes", not
+// "return once they are up" — a sidecar that comes up a moment after this
+// tick has still been restarted. A wake that errors is logged and does not
+// stop, delay, or fail the others.
+//
+// wake is called ONLY for a host bounce actually stopped (true): a sidecar
+// that was already asleep is left asleep, the same "never wake a sleeper"
+// rule bounceExecRoutes' own HIBERNATE handling already gives an instance.
+// A nil bounce or wake (no activator armed) is a working no-op.
+func cycleWorkers(routes []registry.Route, moved [][2]string, bounce func(host string) bool, wake func(rt registry.Route) error) int {
+	if bounce == nil || wake == nil || len(moved) == 0 {
+		return 0
+	}
+	want := make(map[[2]string]bool, len(moved))
+	for _, k := range moved {
+		want[k] = true
+	}
+	n := 0
+	var toWake []registry.Route
+	for _, rt := range routes {
+		if !rt.IsSidecar() || !want[[2]string{release.RouteAccount(rt), rt.App}] {
+			continue
+		}
+		if !bounce(rt.Host) {
+			continue
+		}
+		n++
+		log.Printf("agent: restart requested: bounced sidecar %s", rt.Host)
+		toWake = append(toWake, rt)
+	}
+	dispatchBoundedWakes(toWake, wake, func(rt registry.Route, err error) {
+		if err != nil {
+			log.Printf("agent: restart requested: re-wake sidecar %s: %v", rt.Host, err)
+		}
+	})
 	return n
 }
 
@@ -701,9 +843,22 @@ func restartPass(ctx context.Context, routes []registry.Route, store release.Sto
 //
 // The bounce goes first, and not only for tidiness: it is in-process and
 // instant, while the marker write can block on a busy /data, and the children
-// bounced here are the ones cycled here or nowhere.
+// bounced here are the ones cycled here or nowhere. That "instant" holds for
+// EVERY bounce call this leg makes (bounceExecRoutes' and cycleWorkers'
+// alike) — cycleWorkers' own wake calls are the one thing on this path that
+// are not instant (WakeWorker can block up to 30s per sidecar), which is
+// exactly why cycleWorkers dispatches them off its own return path rather
+// than this leg waiting on them: this whole function still returns promptly
+// after the bounces, this leg's synchronous work (the marker touch) is
+// never delayed by a sidecar's wake, and neither is the next app's turn on
+// this box's single per-tick convergence goroutine (fastTick).
+//
+// wake is svc.WakeWorker in production (wakeFn), nil-safe like bounce: it is
+// cycleWorkers' other half, called only for the sidecars this leg actually
+// stops (see cycleWorkers' doc comment for why a sidecar needs both calls,
+// where an instance needs only bounce, and for why the wake is async).
 func restartRequestLeg(ctx context.Context, routes []registry.Route, store release.Store, dd string,
-	bounce func(host string) bool, mem *restartMemory) bool {
+	bounce func(host string) bool, wake func(rt registry.Route) error, mem *restartMemory) bool {
 	moved, readErrs := restartGenPass(ctx, routes, store, mem.gen)
 	// The narrowed requests are read on the same move and reported the same
 	// way. Both, always: an app-wide request and a narrowed one can land in
@@ -720,6 +875,17 @@ func restartRequestLeg(ctx context.Context, routes []registry.Route, store relea
 		return false
 	}
 	bounceExecRoutes(routes, moved, bounce)
+	cycleWorkers(routes, moved, bounce, wake)
+	// The narrowed half reaches no sidecar at all: scopedHosts gates on
+	// release.Adoptable, which is Kind=="instance" and stays that way (design
+	// §9.3 — widening it centrally would enrol sidecars in adopt bookkeeping
+	// and capability drop-ins that make no sense for them). So a narrowed
+	// `carlos restart --host <sidecar>` cycles nothing, which is the SAFE
+	// direction — a scoped bounce with no wake beside it would stop a worker
+	// that has no other wake source — but it is a gap, not a decision this
+	// design made: narrowed restarts landed on main after this branch was
+	// written. Reaching a sidecar by name wants its own selector, and is a
+	// follow-up rather than something to widen here by accident.
 	bounceScopedRoutes(routes, scoped, bounce)
 	if err := requestRootRestart(dd); err != nil {
 		log.Printf("agent: request root restart pass: %v", err)

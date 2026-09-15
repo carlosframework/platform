@@ -87,6 +87,9 @@ func runAdd(args []string) {
 		log.Fatal("usage: carlos add [flags] <host>")
 	}
 	host := fs.Arg(0)
+	if err := addRail(host, *kind); err != nil {
+		log.Fatalf("add %s: %v", host, err)
+	}
 	if reservedSlugs()[*slug] {
 		log.Fatalf("slug %q is reserved", *slug)
 	}
@@ -719,6 +722,9 @@ func runRoute(args []string) {
 		if rt == nil {
 			log.Fatalf("route: no route for host %q", *host)
 		}
+		if err := suffixRail(*rt); err != nil {
+			log.Fatalf("route: %v", err)
+		}
 		switch {
 		case grantAxis:
 			runRouteGrant(r, *rt, *grant, *revoke, *dryRun)
@@ -742,6 +748,9 @@ func runRoute(args []string) {
 		}
 		if rt == nil {
 			log.Fatalf("route: no route for host %q", *host)
+		}
+		if err := suffixRail(*rt); err != nil {
+			log.Fatalf("route: %v", err)
 		}
 		candidates = []registry.Route{*rt}
 	} else {
@@ -776,6 +785,15 @@ func runRoute(args []string) {
 				// here — so this exclusion is belt-and-braces for those, but
 				// load-bearing for a plain Platform apex.)
 				warnf(os.Stdout, "%s: skipped — platform-minted route; use --host %s to change it explicitly\n", rt.Host, rt.Host)
+				continue
+			}
+			if err := suffixRail(rt); err != nil {
+				// A real provisioned sidecar's App equals its owning app's, so
+				// this is not hypothetical: an -app sweep legitimately meets
+				// these rows. Skipped like a Platform route, not fatal — one
+				// row under the reserved suffix must not abort the rest of
+				// the batch.
+				warnf(os.Stdout, "%s: skipped — %v; use -host %s to see the refusal explicitly\n", rt.Host, err, rt.Host)
 				continue
 			}
 			candidates = append(candidates, rt)
@@ -1244,6 +1262,41 @@ func capsLabel(col string) string {
 	return col
 }
 
+// addRail refuses the two things `carlos add` must never mint: a host under
+// the reserved sidecar suffix, and a sidecar row itself. Sidecars are
+// provisioned through their own record family (carlos sidecars create), so
+// an operator minting one by hand would produce a row no reconcile pass
+// owns and no record explains. Defence in depth behind Task 3's structural
+// refusal to SERVE a Kind=="sidecar" row (edge.go's Reload): this rail
+// guards the OTHER direction — an ordinary-kind row planted under a
+// sidecar's reserved name, which edge would serve without a second thought.
+func addRail(host, kind string) error {
+	if strings.HasSuffix(host, provision.SidecarSuffix) {
+		return fmt.Errorf("%s is under the reserved suffix %s — sidecar hosts are minted by `carlos sidecars create`, never by hand", host, provision.SidecarSuffix)
+	}
+	if kind == "sidecar" {
+		return errors.New("carlos add does not mint sidecars — use `carlos sidecars create -app <app> <name>`")
+	}
+	return nil
+}
+
+// suffixRail is `carlos route`'s side of the same guarantee addRail closes
+// at `carlos add`: this verb cannot MINT a row under the reserved sidecar
+// suffix (r.Get returns nil for one, and every axis below refuses before
+// opening the registry for writing) — but it CAN keep an existing one alive,
+// repoint its channel, or grant it capabilities, and that is the door this
+// rail closes. It applies to every axis this verb writes (-channel,
+// -environment, -tunnel, -grant/-revoke, -hibernate, -backing, -unit): the
+// row it guards against is not a genuine Kind=="sidecar" row (edge.go's
+// Reload never serves those regardless) but an ordinary-kind row wearing a
+// sidecar's reserved name, which this verb must never keep converging.
+func suffixRail(rt registry.Route) error {
+	if strings.HasSuffix(rt.Host, provision.SidecarSuffix) {
+		return fmt.Errorf("%s is under the reserved suffix %s — this verb does not touch routes under it; sidecar hosts are owned by their own record family, never this one", rt.Host, provision.SidecarSuffix)
+	}
+	return nil
+}
+
 // grantRail is everything a --grant/--revoke can be refused for from the ROW
 // alone: the token's own validity, plus the two structural refusals. Pure, so
 // every refusal is table-testable without a registry.
@@ -1322,6 +1375,34 @@ func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool)
 		// axes carry, for the same reason.
 		log.Fatalf("route: %s: Platform+Canary route — the domains reconciler rebuilds this row from values it derives itself, "+
 			"and a hibernation flip here is reverted on the next reconcile pass. This verb does not own this row", rt.Host)
+	}
+	if rt.IsSidecar() && rt.Provisioned {
+		// Task 11 item 5 (carried from Task 9's review), the same lesson
+		// this verb has already paid for on the Channel and Environment
+		// axes (recordOwnedRow) — one column later. Unlike an ORDINARY
+		// provisioned instance route, where Hibernate is the instance
+		// record's OPTIONAL, tri-state column (absent means this verb is
+		// still free to set it — internal/provision/reconcile.go's
+		// convergeSidecar-adjacent instance path), a sidecar row's
+		// Hibernate is unconditional: convergeSidecar
+		// (internal/provision/sidecar_reconcile.go) re-stamps it from
+		// SidecarManifest.HibernateOrDefault EVERY pass, with no "the
+		// record is silent, this column is free" escape. A flip here lands
+		// and is reverted within seconds of the next serial bump, with
+		// nothing said anywhere.
+		//
+		// Defence in depth, not the only door: every genuine sidecar host
+		// is minted under provision.SidecarSuffix, so suffixRail already
+		// refuses this axis (and every other) before this function is ever
+		// reached in practice. This check is what fires for a row that
+		// reaches this far anyway — a Kind=="sidecar" row outside the
+		// reserved suffix, which suffixRail's host-string check alone
+		// cannot see — and it is what gives an operator who does meet it
+		// the actual reason, not just "reserved suffix".
+		log.Fatalf("route: %s: provisioned sidecar row — its hibernation is owned by the app's sidecars manifest at\n%s, "+
+			"which the sidecar reconcile pass converges onto this row on every pass; a flip here is reverted within\n"+
+			"seconds of the next serial bump. This verb does not own this column",
+			rt.Host, provision.SidecarManifestKey(release.RouteAccount(rt), rt.App))
 	}
 	if on {
 		store, pub := deploymentReadSeam()

@@ -2472,6 +2472,179 @@ func TestWildcardDomains(t *testing.T) {
 	}
 }
 
+// TestDueInstancesIncludesSidecars pins the reason this task exists: a
+// sidecar cannot be dialed, so its due-time wake is its ONLY schedule wake
+// source. Left filtering kind='instance', DueInstances would store a
+// sidecar's next_due and never once act on it.
+func TestDueInstancesIncludesSidecars(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{
+		Host: "bot.eleven.bdm.sidecar.internal", Kind: "sidecar",
+		DBPath: "/tmp/bot.db", Hibernate: true, Status: "ready",
+	}); err != nil {
+		t.Fatalf("upsert sidecar: %v", err)
+	}
+	if err := r.SetNextDue("bot.eleven.bdm.sidecar.internal", 100); err != nil {
+		t.Fatalf("SetNextDue: %v", err)
+	}
+
+	due, err := r.DueInstances(200)
+	if err != nil {
+		t.Fatalf("DueInstances: %v", err)
+	}
+	if len(due) != 1 || due[0].Host != "bot.eleven.bdm.sidecar.internal" {
+		t.Fatalf("DueInstances = %+v, want the due sidecar — a sidecar's timer wake is its ONLY schedule wake source", due)
+	}
+}
+
+// TestClearNextDueIfConsumesOnlyTheValueThatFired pins both halves of the
+// one-shot rule a sidecar's timer depends on: the fired value is consumed,
+// and a value written since (the child's own /v1/next-due, landing while its
+// wake was still resolving) is left standing.
+func TestClearNextDueIfConsumesOnlyTheValueThatFired(t *testing.T) {
+	r := openTestRegistry(t)
+	host := "bot.eleven.bdm.sidecar.internal"
+	if err := r.Upsert(Route{Host: host, Kind: "sidecar", DBPath: "/tmp/bot.db", Hibernate: true, Status: "ready"}); err != nil {
+		t.Fatalf("upsert sidecar: %v", err)
+	}
+	if err := r.SetNextDue(host, 100); err != nil {
+		t.Fatalf("SetNextDue: %v", err)
+	}
+	// A different value: not the one that fired, so it must survive.
+	if err := r.ClearNextDueIf(host, 99); err != nil {
+		t.Fatalf("ClearNextDueIf: %v", err)
+	}
+	if rt, err := r.Get(host); err != nil || rt.NextDue != 100 {
+		t.Fatalf("next_due = %+v (%v), want 100 — a row that moved since the wake fired must be left alone", rt, err)
+	}
+	if err := r.ClearNextDueIf(host, 100); err != nil {
+		t.Fatalf("ClearNextDueIf: %v", err)
+	}
+	if rt, err := r.Get(host); err != nil || rt.NextDue != 0 {
+		t.Fatalf("next_due = %+v (%v), want 0 — a fired due time must be consumed by the wake it caused", rt, err)
+	}
+}
+
+// TestArgsRoundTrips checks Args survives Upsert and can be repointed
+// narrowly by SetArgs, the door the sidecar reconcile pass uses when the
+// app's manifest argv changes.
+func TestArgsRoundTrips(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{Host: "bot.x.internal", Kind: "sidecar", Args: `["sidecar","run"]`}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	got, err := r.Get("bot.x.internal")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Args != `["sidecar","run"]` {
+		t.Fatalf("Args = %q, want the argv back", got.Args)
+	}
+
+	if err := r.SetArgs("bot.x.internal", `["worker","run"]`); err != nil {
+		t.Fatalf("SetArgs: %v", err)
+	}
+	got, _ = r.Get("bot.x.internal")
+	if got.Args != `["worker","run"]` {
+		t.Fatalf("Args after SetArgs = %q", got.Args)
+	}
+}
+
+// TestWorkerLimitsRoundTrip checks IdleSeconds/MaxRunSeconds survive Upsert
+// and can be repointed narrowly by SetWorkerLimits — the sweeper reads these
+// two columns locally on every tick, so a bucket read must never be in that
+// hot path.
+func TestWorkerLimitsRoundTrip(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{Host: "bot.x.internal", Kind: "sidecar", IdleSeconds: 300, MaxRunSeconds: 3600}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	got, _ := r.Get("bot.x.internal")
+	if got.IdleSeconds != 300 || got.MaxRunSeconds != 3600 {
+		t.Fatalf("limits = %d/%d, want 300/3600 — the sweeper reads these locally on every tick", got.IdleSeconds, got.MaxRunSeconds)
+	}
+	if err := r.SetWorkerLimits("bot.x.internal", 60, 120); err != nil {
+		t.Fatalf("SetWorkerLimits: %v", err)
+	}
+	got, _ = r.Get("bot.x.internal")
+	if got.IdleSeconds != 60 || got.MaxRunSeconds != 120 {
+		t.Fatalf("limits after set = %d/%d", got.IdleSeconds, got.MaxRunSeconds)
+	}
+}
+
+// TestRouteWrittenBeforeArgsStillParses pins the additive rule: a row
+// written by code that predates this column has no args/idle/max-run value,
+// and must still read back as the zero value rather than fail to parse.
+func TestRouteWrittenBeforeArgsStillParses(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{Host: "old.example.com", Kind: "instance"}); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	got, err := r.Get("old.example.com")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Args != "" || got.IdleSeconds != 0 || got.MaxRunSeconds != 0 {
+		t.Fatalf("row = %+v, want zero values for a pre-existing row", got)
+	}
+}
+
+// TestUpsertAppliesNewArgsAndLimits (fix round 1, 2026-08-17): a re-Upsert
+// carrying a NEW non-empty args/idle/max_run over an existing row must land
+// the new values — the sidecar reconcile pass re-Upserts on every pass when
+// the app's manifest changes, and omission from the ON CONFLICT clause
+// would silently ignore even a genuine new value, not merely preserve an
+// old one.
+func TestUpsertAppliesNewArgsAndLimits(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{
+		Host: "bot.y.internal", Kind: "sidecar",
+		Args: `["sidecar","run"]`, IdleSeconds: 300, MaxRunSeconds: 3600,
+	}); err != nil {
+		t.Fatalf("first upsert: %v", err)
+	}
+	if err := r.Upsert(Route{
+		Host: "bot.y.internal", Kind: "sidecar",
+		Args: `["sidecar","run","-v"]`, IdleSeconds: 60, MaxRunSeconds: 120,
+	}); err != nil {
+		t.Fatalf("second upsert: %v", err)
+	}
+	got, err := r.Get("bot.y.internal")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Args != `["sidecar","run","-v"]` || got.IdleSeconds != 60 || got.MaxRunSeconds != 120 {
+		t.Fatalf("row = %+v, want the second Upsert's new args/limits to have landed", got)
+	}
+}
+
+// TestUpsertPreservesArgsAndLimitsWhenCallerKnowsNothingOfThem (fix round 1,
+// 2026-08-17): a re-Upsert carrying EMPTY args and ZERO ceilings — the
+// `carlos add` shape, which knows nothing about sidecars — over a row that
+// already has them must PRESERVE the existing values, not blank them. Same
+// preserve-if-empty precedent as `seed` in the same ON CONFLICT clause.
+func TestUpsertPreservesArgsAndLimitsWhenCallerKnowsNothingOfThem(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{
+		Host: "bot.z.internal", Kind: "sidecar",
+		Args: `["sidecar","run"]`, IdleSeconds: 300, MaxRunSeconds: 3600,
+	}); err != nil {
+		t.Fatalf("first upsert: %v", err)
+	}
+	// The carlos-add shape: a full-row Upsert that names none of these
+	// three columns at all.
+	if err := r.Upsert(Route{Host: "bot.z.internal", Kind: "sidecar"}); err != nil {
+		t.Fatalf("second upsert: %v", err)
+	}
+	got, err := r.Get("bot.z.internal")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Args != `["sidecar","run"]` || got.IdleSeconds != 300 || got.MaxRunSeconds != 3600 {
+		t.Fatalf("row = %+v, want the original args/limits preserved, not blanked", got)
+	}
+}
+
 // #207: the snapshot gate must hold across the stamps the box rewrites on
 // its own clock — otherwise every 5-minute tick is a "change" and the
 // 8-generation history is 40 minutes deep instead of 8 changes deep. A

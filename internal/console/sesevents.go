@@ -404,7 +404,11 @@ func (s *Server) handleSESEvents(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		s.recordAndEnforceMail(r.Context(), ev)
+		if ev.Incomplete != "" {
+			// Counted all the same; only the log is missing something.
+			log.Printf("console: ses events: %s notification %s read in part: %s", ev.Type, env.MessageID, ev.Incomplete)
+		}
+		s.recordAndEnforceMail(r.Context(), ev, env.MessageID)
 		w.WriteHeader(http.StatusOK)
 	default:
 		// An SES event type this deployment does not act on (SES has more
@@ -451,24 +455,51 @@ func domainMatchesEvent(d *mail.DomainRecord, domain string) bool {
 // bounded number of accounts; this is the same shape ListDomains' own
 // callers (mail.Teardown, mail.grantedDomains) already accept for a single
 // account, one level up.
-func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event) {
+//
+// Each notification is also kept in the per-message log (mailevents.go),
+// under notice — SNS's own id for it. The log is attributed more narrowly
+// than the counts where SES allows: when the notification names a sending
+// identity CARLOS minted, the row goes to that app alone; only when it names
+// none does the row go to every app on the matching domain. The counts keep
+// their domain-wide attribution untouched — they enforce a cap, and changing
+// what they measure is not this change's business.
+func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice string) {
 	accts, err := s.store.Accounts()
 	if err != nil {
 		log.Printf("console: ses events: listing accounts for %s: %v", ev.Domain, err)
 		return
 	}
-	// The event's own timestamp decides which day's counters it lands in;
-	// a missing one (mail.ParseEvent leaves At zero when SES omits or
-	// mis-shapes mail.timestamp) falls back to now rather than bucketing
-	// into 0001-01-01. The SAME instant is then reused as enforceMailLimits'
-	// "now", so the cap/rate check reads the same day the count just landed
-	// in — using time.Now() there instead could evaluate a different UTC day
-	// than the one just written, right at midnight.
-	at := ev.At
+	// The SEND decides which day's counters an event lands in — never the
+	// bounce, the complaint or the delivery, which can arrive hours or days
+	// later. The rate limiter divides a day's bounces and complaints by that
+	// same day's sends, so an event must count against the day its message
+	// was sent: a bounce at 00:05 for a message sent at 23:50 counted on the
+	// new day reads as a bounce rate over a handful of sends, and pauses a
+	// healthy tenant. (ev.At is the event's own time, for the log; ev.SentAt
+	// is mail.timestamp.) A missing send time (mail.ParseEvent leaves it
+	// zero when SES omits or mis-shapes it) falls back to now rather than
+	// bucketing into 0001-01-01. The SAME instant is then reused as
+	// enforceMailLimits' "now", so the cap/rate check reads the same day the
+	// count just landed in — using time.Now() there instead could evaluate a
+	// different UTC day than the one just written, right at midnight.
+	at := ev.SentAt
 	if at.IsZero() {
 		at = time.Now()
 	}
 	day := at.UTC().Format("2006-01-02")
+	now := time.Now()
+	key := mailNoticeKey(notice, ev, now)
+
+	// The per-message log. When SES names one of CARLOS's own sending
+	// identities, that app — and nobody else — gets the row, whatever domain
+	// the message went out on: the credential is minted per app, so the name
+	// is the sender. Only when SES names nobody CARLOS minted does the row
+	// fall back to every app on the matching domain, below.
+	callerAcct, callerApp, named := mail.AppOfCaller(ev.Caller)
+	if named {
+		s.recordMailMessage(ctx, callerAcct, callerApp, key, ev, true, now)
+	}
+
 	for _, a := range accts {
 		domains, err := mail.ListDomains(ctx, s.cfg.Releases, a.Sqid)
 		if err != nil {
@@ -479,7 +510,16 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event) {
 			if !domainMatchesEvent(d, ev.Domain) {
 				continue
 			}
+			// The log's fallback asks more of the match than the counts do:
+			// only a domain this account actually verified gets recipients'
+			// addresses. The domain claim refuses a second account the same
+			// name, but not another account's MAIL FROM host claimed as a
+			// domain of its own and never verified.
+			logHere := !named && domainVerifiedForEvent(d, ev.Domain)
 			for _, app := range d.Apps {
+				if logHere {
+					s.recordMailMessage(ctx, a.Sqid, app, key, ev, false, now)
+				}
 				if err := s.store.RecordMailEvent(ctx, a.Sqid, app, day, ev.Type); err != nil {
 					log.Printf("console: ses events: recording %s for %s/%s: %v", ev.Type, a.Sqid, app, err)
 					continue
@@ -492,6 +532,52 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event) {
 			}
 		}
 	}
+}
+
+// domainVerifiedForEvent is domainMatchesEvent restricted to what this
+// record has proved: the identity domain in a region SES verified it in, or
+// the MAIL FROM host of a verified region.
+func domainVerifiedForEvent(d *mail.DomainRecord, domain string) bool {
+	for _, st := range d.Regions {
+		if st == nil || st.Status != mail.StatusVerified {
+			continue
+		}
+		if d.Domain == domain || (st.MailFrom != "" && st.MailFrom == domain) {
+			return true
+		}
+	}
+	return false
+}
+
+// recordMailMessage keeps one notification in one app's log, if that app is
+// live. A trashed app keeps nothing new: its name is not a member-facing app
+// any more, and what it is sent is not somebody else's to read after a
+// restore or a claim. Best effort, like the rest of the ingest: a failure
+// is logged and costs neither the count nor the 200.
+func (s *Server) recordMailMessage(ctx context.Context, acct, app, key string, ev mail.Event, bySender bool, now time.Time) {
+	if !s.mailAppLive(acct, app) {
+		return
+	}
+	if err := s.store.RecordMailMessageEvent(ctx, acct, app, key, ev, bySender, now); err != nil {
+		log.Printf("console: ses events: logging %s for %s/%s: %v", ev.Type, acct, app, err)
+	}
+	// Pushed to the app only when SES itself named it as the sender: a
+	// domain-attributed event names a recipient who may be another app's
+	// (mailpush.go).
+	if bySender {
+		s.queueMailEventPush(ctx, acct, app, key, ev, now)
+	}
+}
+
+// mailAppLive reports whether acct (a sqid) holds app as a live, untrashed
+// app right now.
+func (s *Server) mailAppLive(acct, app string) bool {
+	a, err := s.store.AccountBySqid(acct)
+	if err != nil || a == nil {
+		return false
+	}
+	ok, err := s.store.HasAppIn(a.ID, app)
+	return err == nil && ok
 }
 
 // confirmSNSSubscription GETs the verified, host-checked SubscribeURL. It is

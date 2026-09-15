@@ -161,3 +161,33 @@ func TestInstancesNeverPollsHibernatableOrStatic(t *testing.T) {
 		t.Fatalf("second host got %d hits, want 0", n)
 	}
 }
+
+// TestInstancesNeverPollsSidecar: a sidecar row shares its app's routes
+// slice (Assemble groups by app NAME, no kind filter) but its Host is a
+// derived .sidecar.internal label nothing can dial — polling it wastes the
+// timeout and, worse, makes a HEALTHY app read "not reporting" because the
+// one route the picker chose was never routable to begin with. A ready,
+// non-hibernating, non-static sidecar must still be skipped in favor of the
+// next real instance route.
+func TestInstancesNeverPollsSidecar(t *testing.T) {
+	sidecar := newInstanceApp(t, kassReport)
+	real := newInstanceApp(t, kassReport)
+	f := newInstanceFetcher(nil, "http")
+	routes := []RouteView{
+		{Host: sidecar.host(t), Kind: "sidecar", Status: "ready"},
+		readyRoute(real.host(t)),
+	}
+	rep := f.Report(context.Background(), routes)
+	if rep == nil || rep.Host != real.host(t) {
+		t.Fatalf("report = %+v, want the real instance host — the sidecar is unroutable", rep)
+	}
+	if n := sidecar.hits.Load(); n != 0 {
+		t.Fatalf("sidecar got %d hits — it must never be polled", n)
+	}
+
+	// A sidecar-only route set: nothing pollable, same as hibernating/static.
+	f2 := newInstanceFetcher(nil, "http")
+	if rep := f2.Report(context.Background(), []RouteView{{Host: sidecar.host(t), Kind: "sidecar", Status: "ready"}}); rep != nil {
+		t.Fatalf("report = %+v, want nil — a sidecar-only app has nothing pollable", rep)
+	}
+}

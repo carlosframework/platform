@@ -302,6 +302,15 @@ func TestUnitBackendInertSeams(t *testing.T) {
 	}
 }
 
+// Worker spawn is exec-child machinery, exactly like sidecar co-spawn: a
+// unit tenant that wants a worker runs it inside its own unit.
+func TestUnitBackendRefusesWorkers(t *testing.T) {
+	var b UnitBackend
+	if _, _, err := b.StartWorker(context.Background(), registry.Route{Host: "x"}, nil); err == nil {
+		t.Fatal("unit-backed tenants have no agent-managed workers, exactly as they have no agent-managed sidecars")
+	}
+}
+
 // LiveVersion reads the same live/<host> symlink layout as ExecBackend, so
 // build convergence cycles awake unit tenants onto shipped builds.
 func TestUnitBackendLiveVersion(t *testing.T) {

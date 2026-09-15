@@ -6,6 +6,7 @@
 package console
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -19,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -37,6 +39,14 @@ const (
 // deployment bucket.
 type Store struct {
 	db *sql.DB
+
+	// mailEventsPruned is when mail_events was last trimmed to its
+	// retention window, as unix seconds (mailevents.go). Zero means not yet
+	// this process, which is what makes the first event after a restart
+	// prune.
+	mailEventsPruned atomic.Int64
+	// mailPushPruned is the same stamp for the push queue (mailpush.go).
+	mailPushPruned atomic.Int64
 }
 
 // Open opens (creating if needed) the console DB at path.
@@ -197,6 +207,89 @@ func (s *Store) migrate() error {
   rejects    INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account, app, day)
 );`,
+		// What happened to each message, per (account, app) — one row per
+		// recipient per SES notification (mailevents.go). The counts above
+		// say how many bounced today; this says which message, to whom, and
+		// what the receiving server answered, so that a member can find out
+		// and an app can be told. Keyed like mail_counts, by the account
+		// sqid, for the same reason.
+		//
+		// notice is SNS's own MessageId for the notification: SNS delivers
+		// at least once, and a notification delivered twice is one row, not
+		// two. by_sender records HOW the row was attributed — 1 when SES
+		// named this app's own sending identity, 0 when the sending domain
+		// was all there was to go on and every app sharing it got a copy.
+		// It is kept because the difference matters to anything that hands
+		// a row on: only a row SES attributed to the app itself is that
+		// app's to be told about.
+		//
+		// Recipient addresses are personal data, so the table is bounded in
+		// time (mailEventsRetention) rather than kept for ever.
+		`CREATE TABLE IF NOT EXISTS mail_events (
+  account     TEXT NOT NULL,
+  app         TEXT NOT NULL,
+  notice      TEXT NOT NULL,
+  recipient   TEXT NOT NULL,
+  message_id  TEXT NOT NULL,
+  type        TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT '',
+  diagnostic  TEXT NOT NULL DEFAULT '',
+  detail      TEXT NOT NULL DEFAULT '',
+  by_sender   INTEGER NOT NULL DEFAULT 0,
+  at          INTEGER NOT NULL,
+  received_at INTEGER NOT NULL,
+  PRIMARY KEY (account, app, notice, recipient)
+);`,
+		`CREATE INDEX IF NOT EXISTS mail_events_by_time ON mail_events (account, app, at);`,
+		`CREATE INDEX IF NOT EXISTS mail_events_by_message ON mail_events (account, app, message_id);`,
+		`CREATE INDEX IF NOT EXISTS mail_events_by_age ON mail_events (received_at);`,
+		// Where an app wants to be told about its email (mailpush.go): one
+		// path per app, POSTed on the app's own platform host. Absent row =
+		// the app is not told, which is every app until it asks.
+		//
+		// failing_since is when the app's current run of failed deliveries
+		// began (0: none), and suspended_at when the push was suspended for
+		// a day of them (0: not suspended) — see mailPushSuspendAfter. Both
+		// clear when the push is turned on again.
+		`CREATE TABLE IF NOT EXISTS mail_event_hooks (
+  account       TEXT NOT NULL,
+  app           TEXT NOT NULL,
+  path          TEXT NOT NULL,
+  set_by        TEXT NOT NULL,
+  set_at        INTEGER NOT NULL,
+  failing_since INTEGER NOT NULL DEFAULT 0,
+  suspended_at  INTEGER NOT NULL DEFAULT 0,
+  suspended_why TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (account, app)
+);`,
+		// The queue of those notifications, one row per SES notification per
+		// app, retried until delivered or given up on. The payload carries
+		// recipients' addresses, so the row lives no longer than the log it
+		// was cut from (mailEventsRetention), delivered or not. notice is
+		// UNIQUE with the app so SNS redelivering a notification queues it
+		// once.
+		`CREATE TABLE IF NOT EXISTS mail_event_deliveries (
+  id           INTEGER PRIMARY KEY,
+  account      TEXT NOT NULL,
+  app          TEXT NOT NULL,
+  notice       TEXT NOT NULL,
+  payload      TEXT NOT NULL,
+  attempts     INTEGER NOT NULL DEFAULT 0,
+  next_at      INTEGER NOT NULL,
+  created_at   INTEGER NOT NULL,
+  delivered_at INTEGER NOT NULL DEFAULT 0,
+  abandoned_at INTEGER NOT NULL DEFAULT 0,
+  last_attempt_at INTEGER NOT NULL DEFAULT 0,
+  last_status  INTEGER NOT NULL DEFAULT 0,
+  last_error   TEXT NOT NULL DEFAULT '',
+  abandoned_why TEXT NOT NULL DEFAULT '',
+  UNIQUE (account, app, notice)
+);`,
+		// A pass seeks each app's oldest due rows through this index, so its
+		// cost follows the number of apps asking, not the size of anyone's
+		// backlog.
+		`CREATE INDEX IF NOT EXISTS mail_event_deliveries_app_due ON mail_event_deliveries (account, app, delivered_at, abandoned_at, next_at);`,
+		`CREATE INDEX IF NOT EXISTS mail_event_deliveries_by_age ON mail_event_deliveries (created_at);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
@@ -1146,6 +1239,16 @@ func (s *Store) ReapAccount(accountID int64, now time.Time) error {
 			return err
 		}
 	}
+	// Email history and settings are keyed by sqid (mailevents.go).
+	var sqid string
+	switch err := tx.QueryRow(`SELECT sqid FROM accounts WHERE id = ?`, accountID).Scan(&sqid); {
+	case err == nil:
+		if err := forgetMailAccount(context.Background(), tx, sqid); err != nil {
+			return err
+		}
+	case err != sql.ErrNoRows:
+		return err
+	}
 	if _, err := tx.Exec(`UPDATE users SET last_account = 0 WHERE last_account = ?`, accountID); err != nil {
 		return err
 	}
@@ -1311,8 +1414,29 @@ func (s *Store) RestoreAppRow(accountID int64, app string) error {
 // auto-purge pass this feeds must never be the thing that frees a serving
 // app's name out from under it.
 func (s *Store) PurgeAppRow(accountID int64, app string) error {
-	_, err := s.db.Exec(`DELETE FROM apps WHERE account_id = ? AND app = ? AND deleted_at != 0`, accountID, app)
-	return err
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `DELETE FROM apps WHERE account_id = ? AND app = ? AND deleted_at != 0`, accountID, app)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		// The name is free from here, so nothing keyed by it may outlive the
+		// row (mailevents.go): a later app of the same name starts clean.
+		var sqid string
+		if err := tx.QueryRowContext(ctx, `SELECT sqid FROM accounts WHERE id = ?`, accountID).Scan(&sqid); err == nil {
+			if err := forgetMailApp(ctx, tx, sqid, app); err != nil {
+				return err
+			}
+		} else if err != sql.ErrNoRows {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // TrashedApp is one app in an account's Trash: past-tense on purpose, since a
@@ -1342,6 +1466,21 @@ func (s *Store) TrashedAppsIn(accountID int64) ([]TrashedApp, error) {
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// AppNameState reports, in one read, whether an account holds app live, in
+// the trash, or not at all — for a caller that must tell the three apart
+// without a restore or a trash landing between two separate questions.
+func (s *Store) AppNameState(accountID int64, app string) (live, trashed bool, err error) {
+	var deletedAt int64
+	err = s.db.QueryRow(`SELECT deleted_at FROM apps WHERE account_id = ? AND app = ?`, accountID, app).Scan(&deletedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return deletedAt == 0, deletedAt != 0, nil
 }
 
 // HasTrashedAppIn reports whether an account holds a TRASHED row for app —
@@ -1491,12 +1630,28 @@ LIMIT 1`, cliKindService, to, cliKindService, from, app).Scan(&collidingName)
 	if err == nil {
 		return fmt.Errorf("console: the destination account already holds a live service credential named %q — rename or revoke it first", collidingName)
 	}
+	var createdAt int64
+	if err := tx.QueryRow(`SELECT created_at FROM apps WHERE app = ? AND account_id = ?`, app, from).Scan(&createdAt); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`UPDATE apps SET account_id = ? WHERE app = ? AND account_id = ?`,
 		to, app, from); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE cli_tokens SET account_id = ? WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
 		to, cliKindApp, cliKindService, from, app); err != nil {
+		return err
+	}
+	// Email history is keyed by the account's sqid, not its id, so it is
+	// carried by sqid (mailevents.go).
+	var fromSqid, toSqid string
+	if err := tx.QueryRow(`SELECT sqid FROM accounts WHERE id = ?`, from).Scan(&fromSqid); err != nil {
+		return err
+	}
+	if err := tx.QueryRow(`SELECT sqid FROM accounts WHERE id = ?`, to).Scan(&toSqid); err != nil {
+		return err
+	}
+	if err := carryMailApp(context.Background(), tx, fromSqid, app, toSqid, app, createdAt); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1571,6 +1726,13 @@ func (s *Store) RenameAppIn(accountID int64, from, to string) error {
 	}
 	if _, err := tx.Exec(`UPDATE cli_tokens SET app = ? WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
 		to, cliKindApp, cliKindService, accountID, from); err != nil {
+		return err
+	}
+	var sqid string
+	if err := tx.QueryRow(`SELECT sqid FROM accounts WHERE id = ?`, accountID).Scan(&sqid); err != nil {
+		return err
+	}
+	if err := carryMailApp(context.Background(), tx, sqid, from, sqid, to, createdAt); err != nil {
 		return err
 	}
 	return tx.Commit()

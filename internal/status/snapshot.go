@@ -279,14 +279,16 @@ type Replication struct {
 
 // Box is one box's self-report: what CollectBox produces and WriteBox
 // serializes. Every field here has already had its needles pulled — there is
-// no hostname, machine id, or raw ratio anywhere in this type — with exactly
-// one deliberate exception: Metrics, the raw/private block documented on the
-// package comment and on BoxMetrics itself. Every OTHER field on Box is
-// still bound by the no-raw-numbers rule; Metrics is not "one more field",
-// it's the one place that rule is intentionally suspended, gated by staying
-// bucket-private (see the package doc) and excluded from FleetBox by
-// construction (fleet.go's BuildFleet copies fields one at a time and never
-// names Metrics).
+// no hostname, machine id, or raw ratio anywhere in this type — with two
+// deliberate exceptions: Metrics, the raw/private block documented on the
+// package comment and on BoxMetrics itself, and Sidecars, an aggregate count
+// that is private for a different reason (a sidecar's existence is
+// account-visible, not public, not because the number itself is sensitive).
+// Every OTHER field on Box is still bound by the no-raw-numbers rule and IS
+// meant for the public page; Metrics and Sidecars are the two places that
+// default is intentionally suspended, gated by staying bucket-private (see
+// the package doc) and excluded from FleetBox by construction (fleet.go's
+// BuildFleet copies fields one at a time and never names either).
 type Box struct {
 	GeneratedAt time.Time   `json:"generated_at"`
 	Label       string      `json:"label"`
@@ -333,6 +335,18 @@ type Box struct {
 	// package wrote before Metrics existed, and a box that genuinely can't
 	// answer any of the six fields, produce the identical absent-key shape.
 	Metrics *BoxMetrics `json:"metrics,omitempty"`
+	// Sidecars is how many of this box's routes are standalone workers
+	// (registry.Route.IsSidecar) — counted by CollectBox in their own
+	// branch, never as Resident, Static or Hibernating (its Hibernate comes
+	// from the app manifest, so a sidecar may legitimately be either, and
+	// either way it does not belong in the public instance count). Present
+	// in the private per-box snapshot (bucket-private, read only by
+	// fleet-status machinery and credentialed operators) but — like
+	// Metrics — deliberately NEVER copied into FleetBox: a sidecar's
+	// existence is account-visible, not public, so even the aggregate count
+	// must not reach fleet.json. omitempty keeps a box with no sidecars
+	// byte-identical to one written before this field existed.
+	Sidecars int `json:"sidecars,omitempty"`
 }
 
 // replHealthyWithin is the lag under which replication counts as healthy.
@@ -427,6 +441,10 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	var counts RouteCounts
 	var awakeKnown = true
 	awake, asleep := 0, 0
+	// sidecars counts standalone workers (registry.Route.IsSidecar) apart
+	// from RouteCounts entirely — see Box.Sidecars' doc for why it is never
+	// public.
+	var sidecars int
 	// routeVersions is issue #78's staged_version chip: host -> Version for
 	// this box's own non-platform routes that have one stamped. Built
 	// alongside the counts above rather than in a second pass over routes,
@@ -476,6 +494,13 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			}
 		}
 		switch {
+		case r.IsSidecar():
+			// Checked first, ahead of Hibernate: a sidecar's Hibernate comes
+			// from the app manifest and may legitimately be true, but
+			// either way it is not the public Hibernating count — its own
+			// Socket is empty by construction (no upstream to dial), so the
+			// awake/asleep probe below would be meaningless for it too.
+			sidecars++
 		case r.Kind == "static":
 			counts.Static++
 		case r.Hibernate:
@@ -550,6 +575,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		ConfigPathRunning:  p.ConfigPathRunning,
 		RestartPathRunning: p.RestartPathRunning,
 		ExpiredCanaries:    p.ExpiredCanaries,
+		Sidecars:           sidecars,
 	}
 
 	// Metrics attaches only when something is known — an all-unknown Probes,

@@ -169,6 +169,15 @@ var closedDoors = []string{
 	// over a process that never cycled, which is the precise failure the
 	// probe exists to prevent. Setting it is a person's one-time act.
 	"POST /api/cli/apps/{account}/{app}/build-probe",
+	// The sidecar manifest, shut for the instances manifest's reason and one
+	// of its own. It is standing policy — which domain, pool, regions and
+	// channel a sidecar may ever come up on — and it also carries `args`,
+	// the argv the platform execs after the release binary. A credential the
+	// app itself holds must not be able to rewrite what its own boxes will
+	// exec on its behalf. The five sidecar doors beside it stay open to the
+	// instance role, which is the point of the family: an app process mints
+	// a bot per member, inside bounds a person set.
+	"PUT /api/cli/apps/{account}/{app}/sidecars-manifest",
 	// `carlos system` (apisystem.go): what the whole deployment RUNS. The
 	// same cut as the mint and fleet doors, taken over the substrate every
 	// tenant sits inside rather than over one account's credentials, so it
@@ -294,6 +303,20 @@ func TestNoRoleReachesAMintFleetOrPolicyDoor(t *testing.T) {
 // token can only ever publish its OWN app's map.
 // TestAPIDomainPathsReachesPublishAndInstance pins the contract itself.
 //
+// The five sidecar doors stand on exactly that
+// footing: sidecar members did not exist before service principals, so
+// listing them in `want` would make the legacy map lie. The instance role
+// reaches them DELIBERATELY, and this is the requirement the design was
+// written for — Eleven's app process creates a bot per enrolled member
+// holding no AWS credentials and no box access, with the
+// CARLOS_INSTANCE_TOKEN it already has. A credential that may already
+// CREATE and DELETE instances (both in `want`) is not gaining authority by
+// creating a member that nothing can dial; if anything it is narrower, since
+// a sidecar has no route, no hostname and no inbound path at all. The
+// MANIFEST door is the one held back (svcrole.Set{}, see closedDoors): it
+// carries the argv the platform execs, which is not a thing an app's own
+// credential may rewrite.
+//
 // GET .../errors is the eighth (spec 2026-09-07 §3.6). It did not exist
 // before service principals, so listing it in `want` would make the legacy
 // map lie. The instance role reaches it DELIBERATELY, to match the logs door
@@ -324,6 +347,11 @@ var exemptFromLegacyPin = map[string]bool{
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move":     true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut": true,
 	"DELETE /api/cli/apps/{account}/{app}/instances/{host}/move":   true,
+	"GET /api/cli/apps/{account}/{app}/sidecars":                   true,
+	"POST /api/cli/apps/{account}/{app}/sidecars":                  true,
+	"GET /api/cli/apps/{account}/{app}/sidecars/{name}":            true,
+	"DELETE /api/cli/apps/{account}/{app}/sidecars/{name}":         true,
+	"POST /api/cli/apps/{account}/{app}/sidecars/{name}/wake":      true,
 }
 
 // TestInstanceRoleMatchesTodaysAppTokenReach is the compatibility pin of spec
@@ -759,8 +787,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 30 {
-		t.Errorf("walked %d closed doors, want all %d (and 30 today: instance-token, the routes door, instances-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, five system doors, two deployment-wide antivirus, and four store-entitlement doors)",
+	if seen != len(closedDoors) || seen != 31 {
+		t.Errorf("walked %d closed doors, want all %d (and 31 today: instance-token, the routes door, instances-manifest, sidecars-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, five system doors, two deployment-wide antivirus, and four store-entitlement doors)",
 			seen, len(closedDoors))
 	}
 }

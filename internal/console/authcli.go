@@ -634,6 +634,36 @@ func (s *Server) registerCLIRoutes() {
 	// credential gets here from 401 to 403. Pinned by
 	// TestNoRoleReachesAMintFleetOrPolicyDoor and TestAdminIsRefusedAtAClosedDoor.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instance-token", svcrole.Set{}, s.handleAPIInstanceToken)
+	// The sidecar API (apisidecars.go) — the only door onto sidecars/ from
+	// outside a box, sharing the instance family's gate exactly
+	// (instanceGate) and, since the role gate landed, its Allow sets too:
+	// an app process provisions a sidecar per enrolled member with the
+	// CARLOS_INSTANCE_TOKEN it already holds, which is the Instance role.
+	//
+	// `sidecars-manifest` is the member-facing half of `carlos sidecars
+	// enable`: a literal sibling of sidecars/, never under it, so a sidecar
+	// named "sidecars-manifest" could still never reach it. It takes the
+	// ZERO Set for `instances-manifest`'s reason, and the reason is sharper
+	// here: this manifest carries `args` — the argv the platform execs
+	// after the release binary — plus the placement the workload is held
+	// to. A credential the app holds must not be able to rewrite what its
+	// own boxes will exec on its behalf. handleAPISidecarEnable has always
+	// gated on apiAccountApp, which cannot see a non-person at all, so this
+	// takes no authority away; it moves the refusal out to the registration
+	// and the answer from 401 to 403.
+	//
+	// `wake` is a literal segment UNDER {name}; the mux prefers a literal
+	// regardless of registration order, and provision.ValidSidecarName is
+	// one DNS label, so no sidecar name can ever be "wake"'s path either.
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/sidecars-manifest", svcrole.Set{}, s.handleAPISidecarEnable)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/sidecars", svcrole.Allow(svcrole.Instance), s.handleAPISidecarList)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/sidecars", svcrole.Allow(svcrole.Instance), s.handleAPISidecarCreate)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/sidecars/{name}", svcrole.Allow(svcrole.Instance), s.handleAPISidecarGet)
+	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/sidecars/{name}", svcrole.Allow(svcrole.Instance), s.handleAPISidecarDelete)
+	// No PATCH: a sidecar has no upstream set to repoint, which is the one
+	// thing an instance record's update verb exists for. The family is
+	// create-only plus delete.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/sidecars/{name}/wake", svcrole.Allow(svcrole.Instance), s.handleAPISidecarWake)
 	// The extra-hostname API (apidomains.go, issue #151) — the only door onto
 	// domains/ from outside a box, sharing the instance family's gate exactly
 	// (instanceGate), so titogo's router attaches its customers' hostnames

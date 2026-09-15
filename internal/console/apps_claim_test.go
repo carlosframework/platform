@@ -47,7 +47,7 @@ func TestOwnerClaimsAppWhoseObjectsExist(t *testing.T) {
 	fx := newConsoleFixture(t)
 	seedBucketApp(t, fx, "bab", "console")
 	acct := opsAccount(t, fx)
-	outcome, _ := fx.srv.claimApp(context.Background(), acct, "console", "paul@keymail.dev", "", true)
+	outcome, _, _ := fx.srv.claimApp(context.Background(), acct, "console", "paul@keymail.dev", "", true)
 	if outcome != claimOK {
 		t.Fatalf("owner claim over existing objects = %v, want claimOK", outcome)
 	}
@@ -63,7 +63,7 @@ func TestNonOwnerStillRefusedOverExistingObjects(t *testing.T) {
 	fx := newConsoleFixture(t)
 	seedBucketApp(t, fx, "bab", "console")
 	acct := opsAccount(t, fx)
-	outcome, _ := fx.srv.claimApp(context.Background(), acct, "console", "member@keymail.dev", "", false)
+	outcome, _, _ := fx.srv.claimApp(context.Background(), acct, "console", "member@keymail.dev", "", false)
 	if outcome != claimTaken {
 		t.Fatalf("non-owner claim over existing objects = %v, want claimTaken", outcome)
 	}
@@ -79,7 +79,7 @@ func TestLegacyPrefixStillBlocksAnOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	acct := opsAccount(t, fx)
-	outcome, _ := fx.srv.claimApp(context.Background(), acct, "oldsite", "paul@keymail.dev", "", true)
+	outcome, _, _ := fx.srv.claimApp(context.Background(), acct, "oldsite", "paul@keymail.dev", "", true)
 	if outcome != claimTaken {
 		t.Fatalf("owner claim over a LEGACY prefix = %v, want claimTaken — those objects are owed a migrate", outcome)
 	}
@@ -94,7 +94,7 @@ func TestGrantStillBlocksAnOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	acct := opsAccount(t, fx)
-	outcome, _ := fx.srv.claimApp(context.Background(), acct, "derp", "paul@keymail.dev", "", true)
+	outcome, _, _ := fx.srv.claimApp(context.Background(), acct, "derp", "paul@keymail.dev", "", true)
 	if outcome != claimTaken {
 		t.Fatalf("owner claim over a GRANTED name = %v, want claimTaken", outcome)
 	}

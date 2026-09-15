@@ -55,6 +55,8 @@ func main() {
 		runRoute(args)
 	case "instances":
 		runInstances(args)
+	case "sidecars":
+		runSidecars(args)
 	case "routes":
 		runRoutes(args)
 	case "domains":
@@ -206,6 +208,8 @@ Your apps — ship and run software on a CARLOS deployment
   instances       an app's instances: enable | create | list | delete |
                    set-upstreams | set-channel — set-channel is the only
                    door onto which channel a route follows
+  sidecars        a process nothing dials, one per enrolled member: enable |
+                   create | ls | wake | rm | logs
   steering        opt an instance into DNS latency steering, or back off —
                    --app <a> --host <h> latency|off (shared pool only, v1)
   routes          an app's routes and what each is bound to: upstream,

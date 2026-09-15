@@ -237,6 +237,21 @@ func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.
 			if rt == nil {
 				continue // no matching route on this platform box
 			}
+			// Never stamp a sidecar. SetFleetBox on a fleet-placed route is
+			// precisely what turns the edge's fleet dispatch arm into a live
+			// proxy, so this reader is the last gate on the chain and it
+			// refuses on kind rather than trusting its input.
+			//
+			// Redundant with residentBindingHosts on the publishing side, and
+			// deliberately so: the two halves run on DIFFERENT machines and
+			// upgrade independently. A fleet box still on an older binary
+			// keeps publishing sidecar bindings into the bucket for the whole
+			// of a mixed-version roll, and this platform box is what reads
+			// them. A binding is an untrusted claim written by another host;
+			// the route row is local truth.
+			if rt.IsSidecar() {
+				continue
+			}
 			if fleet, ok := registry.FleetPlacement(rt.Region); !ok || fleet != b.Fleet {
 				// The route isn't placed on THIS binding's fleet at all —
 				// v1 trust boundary: refuse to let it stamp (see doc
@@ -267,13 +282,33 @@ func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.
 // goes dark, heartbeat ages, lease expires, the next request wakes a
 // surviving box, which restamps — is exactly the fallback that covers a
 // dropped write here).
-func fleetBindingHook(store release.Store, fleet, box string) func(host string) {
-	return func(host string) {
+//
+// The hook takes the whole ROUTE, which is what the activator's wake path has
+// in hand anyway, and refuses on its Kind: a sidecar host must never have a
+// binding published for it, and this is the write path that carries TAKEOVER
+// semantics, so an errant one here does not merely appear — it claims the host
+// away from whoever legitimately held it. The filter lives here rather than
+// resting on "the activator never wakes a sidecar": that is true of the
+// activator TODAY, and it is a fact a later task in this same branch removes
+// (the sidecar worker goes through the same wake() that fires OnWake). A guard
+// that depends on a caller's current behaviour is not a guard.
+//
+// Taking the route also removes the registry read this refusal used to need.
+// That read could fail, and a security-relevant check whose input can fail
+// must then decide which way to fail: it published anyway (fail OPEN), because
+// a dropped binding is a routing outage and the fallback that covers it is
+// slow. The route the wake already holds is the same local truth the read was
+// fetching, so the refusal is now total and depends on no I/O at all.
+func fleetBindingHook(store release.Store, fleet, box string) func(rt registry.Route) {
+	return func(rt registry.Route) {
+		if rt.IsSidecar() {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		b := FleetBinding{Host: host, Fleet: fleet, Box: box, BoundAt: time.Now().UnixMilli()}
+		b := FleetBinding{Host: rt.Host, Fleet: fleet, Box: box, BoundAt: time.Now().UnixMilli()}
 		if err := WriteFleetBinding(ctx, store, b, true); err != nil {
-			log.Printf("agent: fleet binding for %s: %v", host, err)
+			log.Printf("agent: fleet binding for %s: %v", rt.Host, err)
 		}
 	}
 }
@@ -289,8 +324,8 @@ func fleetBindingHook(store release.Store, fleet, box string) func(host string) 
 //   - an agent restart discards activator.Service's in-memory entries, but
 //     an already-running exec child (or a unit-backed tenant) keeps serving
 //     — its host would otherwise have no fresh binding until its NEXT idle
-//     wake, which may be a long time coming, or never for an always-awake
-//     sidecar host;
+//     wake, which may be a long time coming, or never for a host that is
+//     always awake;
 //   - a route that isn't activator-managed at all (Hibernate unset, or a
 //     unit-backed Backing) never goes through activator.wake in the first
 //     place, so it would never get a binding published any other way.
@@ -307,10 +342,32 @@ func publishResidentFleetBindings(store release.Store, fleet, box string, reg *r
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	now := time.Now().UnixMilli()
-	for _, rt := range routes {
-		b := FleetBinding{Host: rt.Host, Fleet: fleet, Box: box, BoundAt: now}
+	for _, host := range residentBindingHosts(routes) {
+		b := FleetBinding{Host: host, Fleet: fleet, Box: box, BoundAt: now}
 		if err := WriteFleetBinding(ctx, store, b, false); err != nil {
-			log.Printf("agent: fleet binding for %s: %v", rt.Host, err)
+			log.Printf("agent: fleet binding for %s: %v", host, err)
 		}
 	}
+}
+
+// residentBindingHosts is the set of hosts this box advertises as served —
+// the pure host-selection half of publishResidentFleetBindings, split out so
+// the refusal below is directly testable.
+//
+// Sidecar routes (Kind "sidecar") are excluded. Nothing routes to a sidecar,
+// so a binding claiming a box serves it is a lie the platform side then acts
+// on: ReconcileFleetBindings stamps SetFleetBox from it, and a fleet-placed
+// route is exactly what the edge's fleet dispatch arm turns into a live
+// internet-facing proxy. Filtered at the publisher rather than at the
+// reconciler because this is the only place that decides what a box CLAIMS —
+// the claim is what must never exist.
+func residentBindingHosts(routes []registry.Route) []string {
+	var out []string
+	for _, rt := range routes {
+		if rt.Host == "" || rt.IsSidecar() {
+			continue
+		}
+		out = append(out, rt.Host)
+	}
+	return out
 }

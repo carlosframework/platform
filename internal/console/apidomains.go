@@ -85,15 +85,27 @@ import (
 // embedder (or a test) that sets any of these after NewServer. The redirect
 // entries go through the same normalizeHost ServeHTTP's retired-host check
 // uses, so the two readings of CONSOLE_REDIRECT_HOSTS cannot disagree.
-func (s *Server) deniedDomains() []string {
+func (s *Server) deniedDomains(exemptAppsDomain bool) []string {
 	deny := make([]string, 0, len(s.cfg.DenyDomains)+len(s.cfg.RedirectHosts)+2)
-	deny = append(deny, s.cfg.DenyDomains...)
+	domain := strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))
+	for _, entry := range s.cfg.DenyDomains {
+		entry = strings.ToLower(strings.TrimSpace(entry))
+		if exemptAppsDomain && (entry == domain || (entry != "" && strings.HasSuffix(domain, "."+entry))) {
+			continue
+		}
+		deny = append(deny, entry)
+	}
+	steeringHost := strings.TrimSuffix(normalizeHost(strings.TrimSpace(s.cfg.SteeringHost)), ".")
+	if steeringHost == "" && domain != "" {
+		steeringHost = "edge." + domain
+	}
+	deny = append(deny, steeringHost)
 	if u, err := url.Parse(s.cfg.Origin); err == nil {
 		if h := strings.ToLower(u.Hostname()); h != "" {
 			deny = append(deny, h)
 		}
 	}
-	if d := strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain)); d != "" {
+	if d := domain; d != "" && !exemptAppsDomain {
 		deny = append(deny, d)
 	}
 	for _, h := range s.cfg.RedirectHosts {
@@ -276,7 +288,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 			"invalid hostname — attach a full hostname like tickets.example.com")
 		return
 	}
-	if domains.HostDenied(host, s.deniedDomains()) {
+	if s.domainHostDenied(host, acct.Sqid) || (s.directAppsDomainHost(host) && ((in.Wildcard != nil && *in.Wildcard) || (in.Catchall != nil && *in.Catchall))) {
 		jsonError(w, http.StatusBadRequest, "that hostname is platform-managed")
 		return
 	}
@@ -486,6 +498,10 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 				"create CNAME _acme-challenge."+host+" -> _acme-challenge."+host+"."+s.delegationZone+", then retry")
 			return false
 		}
+	}
+	if s.directAppsDomainHost(host) && (wildcard || catchall) {
+		jsonError(w, http.StatusBadRequest, "that hostname is platform-managed")
+		return false
 	}
 	capChanged, err := domains.SetClaimCapabilities(ctx, s.cfg.Releases, host, acct.Sqid, app, wildcard, catchall)
 	if errors.Is(err, domains.ErrCatchallNeedsWildcard) {

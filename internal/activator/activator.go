@@ -14,14 +14,26 @@
 // back in. Membership of one: hash picks self, leases are uncontested except
 // against a previous incarnation of ourselves.
 //
-// Sidecar co-spawn: a host with a sidecar staged (/data/<host>-sidecar.env)
-// gets its `sidecar run` child spawned right after the instance turns
-// healthy, and SIGTERMed first at sleep — the sidecar exists exactly while
-// its instance is awake, so its lifecycle solves itself. Its own connections
-// flow back through the edge (the box pins its hosted names to loopback), so
-// the sidecar marks them (SidecarHeader) and the activator excludes them from
-// the idle clock — otherwise the pair could never sleep, and an orphaned
-// sidecar's reconnect loop would wake the instance right back (see ServeHTTP).
+// Sidecar co-spawn (LEGACY, but LIVE — Eleven runs on it today): a host with
+// a sidecar staged (/data/<host>-sidecar.env) gets its `sidecar run` child
+// spawned right after the instance turns healthy, and SIGTERMed first at
+// sleep — the sidecar exists exactly while its instance is awake, so its
+// lifecycle solves itself. Its own connections flow back through the edge
+// (the box pins its hosted names to loopback), so the sidecar marks them
+// (SidecarHeader) and the activator excludes them from the idle clock —
+// otherwise the pair could never sleep, and an orphaned sidecar's reconnect
+// loop would wake the instance right back (see ServeHTTP).
+//
+// Standalone sidecar members (NATIVE): a route with registry.Route.IsSidecar
+// true is its own record, its own registry row, with no parent instance to
+// hang its lifecycle from — WakeWorker is its request-less entry point, and
+// ExecBackend.StartWorker (not StartSidecar) is what spawns it. This is the
+// package's other sidecar mechanism, not a replacement for the co-spawn
+// above: a host may carry one or the other but never both (the provisioning
+// reconciler's mint-time check in internal/provision/sidecar_reconcile.go
+// refuses to mint a native row for a host that already has a co-spawn env
+// file staged). Retiring the co-spawn path is a follow-up, gated on Eleven's
+// own migration onto native sidecar records.
 //
 // Opt-in is PER HOST (routes.hibernate): with the bucket env set, only
 // flagged instances are activator-managed; the rest stay on their systemd
@@ -43,6 +55,8 @@ package activator
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -76,7 +90,15 @@ type Config struct {
 	Region string        // CARLOS_HIBERNATE_REGION (optional; AWS default chain resolves "")
 	Prefix string        // CARLOS_HIBERNATE_PREFIX (optional key prefix inside the bucket)
 	Idle   time.Duration // CARLOS_HIBERNATE_IDLE (default 15m; seconds-granular, e.g. "90s")
+	// AgentSocket is the unix socket a worker child dials to reach back —
+	// the direction that makes a sidecar possible at all: the agent listens,
+	// children call in; the platform never dials a sidecar. Handed to every
+	// worker as CARLOS_AGENT_SOCKET. Empty falls back to DefaultAgentSocket.
+	AgentSocket string
 }
+
+// DefaultAgentSocket is where the agent listens for its worker children.
+const DefaultAgentSocket = "/run/carlos/agent.sock"
 
 // ConfigFromEnv reads the CARLOS_HIBERNATE_* env vars. A nil, nil return
 // means the bucket is unset: hibernation disabled, don't construct a Service.
@@ -86,10 +108,11 @@ func ConfigFromEnv() (*Config, error) {
 		return nil, nil
 	}
 	cfg := &Config{
-		Bucket: bucket,
-		Region: strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_REGION")),
-		Prefix: strings.Trim(strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_PREFIX")), "/"),
-		Idle:   15 * time.Minute,
+		Bucket:      bucket,
+		Region:      strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_REGION")),
+		Prefix:      strings.Trim(strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_PREFIX")), "/"),
+		Idle:        15 * time.Minute,
+		AgentSocket: DefaultAgentSocket,
 	}
 	if v := strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_IDLE")); v != "" {
 		d, err := time.ParseDuration(v)
@@ -166,15 +189,39 @@ type Backend interface {
 	// pure outbound client with no socket, so there's nothing to health-check —
 	// its own connect/backoff loop recovers from a slow start.
 	StartSidecar(ctx context.Context, rt registry.Route) (Proc, error)
+	// StartWorker spawns a child that binds NOTHING: no socket, no port. No
+	// health probe is possible or wanted — readiness is the caller's settle
+	// window, or the child's own call over the agent socket. rt.Args (a JSON
+	// argv array) names what to run; empty or unparseable is refused rather
+	// than exec'd bare. env is merged over the route's own env layers and
+	// wins conflicts — it carries the per-wake sidecar token, which the
+	// tenant's own env file must never be able to override.
+	StartWorker(ctx context.Context, rt registry.Route, env map[string]string) (Proc, string, error)
 }
 
 // DueStore persists the due-time index (Eleven's actDueStore) — the registry
 // in production (routes.next_due), so a sleeping host's timer survives agent
 // restarts instead of dying with the process. *registry.Registry satisfies it
 // directly.
+//
+// SetVersions rides along here rather than on a separate interface (Task 8):
+// the registry handle Service already holds for the due-time index is the
+// same one that owns routes.version/prev_version, and in every deployment
+// (production and every test in this package) the two are the same
+// *registry.Registry — a second interface would only name a distinction
+// that doesn't exist anywhere it's used. NoteWorkerReady is its one caller.
 type DueStore interface {
 	SetNextDue(host string, due int64) error
+	// ClearNextDueIf consumes a FIRED due time — see the registry's own doc
+	// comment. Conditional on the row still holding the value that fired, so
+	// a child that posted its next due time during this very wake keeps it.
+	ClearNextDueIf(host string, due int64) error
 	DueInstances(now int64) ([]registry.Route, error)
+	// AlwaysOnWorkers lists the non-hibernating sidecar rows this box carries,
+	// so the sweep can start one that appeared after the agent's boot pass —
+	// which runs once, at arming, and never again.
+	AlwaysOnWorkers() ([]registry.Route, error)
+	SetVersions(host, ver, prev string) error
 	// EarliestTimers is the hibernation guard's input: host -> soonest armed
 	// timer. Read with DueInstances, before the sweep takes a.mu.
 	EarliestTimers() (map[string]int64, error)
@@ -215,6 +262,33 @@ type Proc interface {
 	Stop(ctx context.Context) error
 	// Exited reports whether the process has died on its own.
 	Exited() bool
+}
+
+// procCrasher is the OPTIONAL half of Proc: a child that can say how it
+// exited. A hibernating worker's exit is ambiguous without it — design §7.2
+// says a crash restarts, unqualified, while a clean exit from a bot that has
+// finished its work is exactly what parking is for — and exit status is the
+// one fact that tells them apart.
+//
+// Optional rather than a widening of Proc because it is only ever consulted
+// for a worker, and ExecBackend (the only backend that spawns one;
+// UnitBackend refuses StartWorker outright) is the only implementation that
+// can answer. Kept additive so no other Proc — production or test — has to
+// grow a method it cannot answer honestly.
+type procCrasher interface {
+	// Crashed reports a DEFINITELY non-zero exit. Only ever true for a child
+	// that has actually exited.
+	Crashed() bool
+}
+
+// procCrashed asks a Proc whether it crashed, defaulting to NO for a child
+// that cannot say. That default is the safe direction: a crash misread as a
+// finish parks a worker its schedule or an operator can still wake, while a
+// finish misread as a crash restarts a bot that had nothing left to do —
+// forever.
+func procCrashed(p Proc) bool {
+	c, ok := p.(procCrasher)
+	return ok && c.Crashed()
 }
 
 // Replication classes — the registry's routes.replication vocabulary
@@ -329,6 +403,48 @@ type actEntry struct {
 	// same cadence proc.Stop itself is bounded by.
 	stopRetrying  bool
 	stopRetriedAt time.Time
+
+	// Standalone sidecar ("worker") entries. A worker is this entry's own
+	// proc, not a passenger on someone else's: the co-spawn fields above stay
+	// zero for it, and it never becomes a co-spawn parent either.
+	//
+	// worker, workerIdle, workerMaxRun and readyc are set once, at entry
+	// construction, BEFORE the wake goroutine is launched, and never written
+	// again — so wake/doWake read them off-lock safely (the `go` statement is
+	// the happens-before edge). Everything else below is written under a.mu,
+	// like every other post-wake field: workerToken and spawnedAt at the awake
+	// transition and on a supervised restart, the rest by the agent socket.
+	worker       bool          // this entry is a sidecar: no socket, no requests
+	workerIdle   time.Duration // 0 = fall back to cfg.Idle
+	workerMaxRun time.Duration // 0 = no ceiling
+	readyc       chan struct{} // closed when the child reports ready (ends the settle window)
+	readyNoted   bool          // guards readyc's one close
+
+	// dueFired is the next_due value that TRIGGERED this wake, and only for a
+	// worker woken by the due-time sweep (0 everywhere else). A fired timer is
+	// one-shot: the wake consumes the schedule it acted on (consumeDueTime),
+	// which is what stops a hibernating sidecar waking, idling, parking and
+	// re-waking on every sweep forever. Set before the wake goroutine starts
+	// and never written again, like the other construction-time worker fields.
+	dueFired int64
+
+	workerToken   string    // the per-wake agent-socket token
+	spawnedAt     time.Time // when this child spawned — the max_run and healthy-run clock
+	workerVersion string    // the build the child reported over the agent socket
+
+	// Crash-restart pacing for an always-on worker, the co-spawn supervisor's
+	// rule applied to a standalone member: doubling, capped, and reset by a
+	// run that lasted sidecarHealthyRun.
+	workerBackoff time.Duration
+	workerRetryAt time.Time
+	// workerRespawning is set while respawnWorkerLocked's goroutine owns this
+	// entry's child: the sweeper skips the entry entirely so the moment
+	// between the old child's stop and the new one's spawn — when the proc
+	// reads as Exited — is not mistaken for a crash. respawnDone is closed
+	// when that goroutine finishes, and is what stop() waits on: a stop must
+	// not release the lease while a spawn against the same DB is in flight.
+	workerRespawning bool
+	respawnDone      chan struct{}
 }
 
 // Sidecar restart pacing — Restart=always semantics without a supervisor: the
@@ -351,6 +467,37 @@ const (
 // trade-off, never a correctness one. Nothing is orphaned or misplaced
 // whether it fires in time or times out.
 const sidecarStopTimeout = 5 * time.Second
+
+// sidecarSettle is the standalone worker's readiness window — what stands in
+// for the health probe a child that binds nothing can never answer. A worker
+// is up once it either reports ready over the agent socket (NoteWorkerReady)
+// or survives this long without exiting; a child that exits INSIDE the window
+// is a failed wake, released and surfaced exactly like a failed instance
+// start. A var, not a const, so tests can shrink it — spawnHealthTimeout's
+// precedent in this package (backend_exec.go).
+var sidecarSettle = 10 * time.Second
+
+// settlePoll derives the settle window's liveness poll: Proc reports death
+// through Exited(), not a channel, so the window polls. Scaled off the window
+// so a shrunken test window still gets several looks, and capped so the
+// production window doesn't spin.
+func settlePoll(window time.Duration) time.Duration {
+	poll := window / 8
+	if poll > 250*time.Millisecond {
+		poll = 250 * time.Millisecond
+	}
+	if poll < time.Millisecond {
+		poll = time.Millisecond
+	}
+	return poll
+}
+
+// maxWorkerStartsPerSweep bounds the sweep's always-on arm — how many
+// stranded always-on sidecars it starts per tick. The same trade host's
+// workerBootConcurrency makes: bounded fan-out, not one-at-a-time and not
+// the whole box at once, because each wake claims a lease and restores a
+// database. The remainder is started on the next sweep.
+const maxWorkerStartsPerSweep = 8
 
 // stopDiscardedSidecar stops a sidecar process a restart attempt returned
 // but could not install. The wake it belonged to moved on (stopped, or
@@ -461,8 +608,19 @@ type Service struct {
 	// codepath was touched at all. Single-box v1 drops the field; it re-enters
 	// with the mesh port.
 
-	mu                sync.Mutex
-	entries           map[string]*actEntry
+	// lifeCtx is cancelled by Shutdown: the seam that lets an in-flight worker
+	// spawn be TORN DOWN rather than waited out. See Shutdown for why waiting
+	// is the wrong trade there.
+	lifeCtx  context.Context
+	lifeStop context.CancelFunc
+
+	mu      sync.Mutex
+	entries map[string]*actEntry
+	// shuttingDown is set by Shutdown before it stops anything, and read by
+	// the supervised-respawn goroutines: the agent is going away, so nothing
+	// new may be spawned against a DB whose lease is about to be released.
+	shuttingDown bool
+
 	fences            map[string]uint64
 	tokenPreparations map[string]chan struct{}
 	stopHistory       map[string]*stopObservation
@@ -470,7 +628,7 @@ type Service struct {
 	sweepStop chan struct{}
 	sweepDone chan struct{}
 
-	// OnWake, when set, is called with the host after EVERY successful wake
+	// OnWake, when set, is called with the ROUTE after EVERY successful wake
 	// — fleet boxes use it to publish a binding object to the deployment
 	// bucket (customer-fleets plan, Task 6) naming this box as the current
 	// holder of host's lease; nil (every non-fleet deployment) is a pure
@@ -481,7 +639,14 @@ type Service struct {
 	// hosts, leases, and processes. wake() invokes it in its own goroutine
 	// (see below) so a slow or failing publish can never delay a request
 	// that's waiting on this same wake.
-	OnWake func(host string)
+	//
+	// The whole route rather than the bare host because the hook's own
+	// refusal is kind-shaped: a binding must never be published for a
+	// sidecar, and the wake path already HAS the route. Passing the host
+	// alone forced the hook to re-read the registry to learn the kind, which
+	// made a security-relevant refusal depend on an I/O call that can fail —
+	// and fail OPEN, since a read error must not stop legitimate bindings.
+	OnWake func(rt registry.Route)
 }
 
 // New wires the state machine to its side-effect backend and due-time store.
@@ -494,6 +659,13 @@ func New(cfg Config, backend Backend, due DueStore) *Service {
 		now:     time.Now,
 		entries: make(map[string]*actEntry),
 	}
+	// The service lifetime, cancelled by Shutdown. Only work that a shutdown
+	// should ABANDON hangs off it — today that is exactly the supervised
+	// worker respawn's exec. Everything a shutdown must still FINISH (the
+	// final checkpoint, the lease release, the SIGTERM drain) keeps its own
+	// Background context with its own timeout, so a shutdown can never cancel
+	// the durability it exists to guarantee.
+	a.lifeCtx, a.lifeStop = context.WithCancel(context.Background())
 	// The convergence sweep's live/<host> reader. The exec backend knows the
 	// symlink layout (OptDir is its field, not a package global — Eleven used a
 	// global here); any other backend — the unit tests' fakes — leaves
@@ -696,6 +868,27 @@ func (a *Service) releaseFunc(e *actEntry, stamp bool) func() {
 	}
 }
 
+// consumeDueTime clears the due time that fired THIS wake, so a fired timer
+// wakes its worker exactly once. A no-op for every other wake — an operator
+// command, the boot pass, an instance's request wake — which is what leaves a
+// schedule that has not yet come due completely untouched.
+//
+// Conditional on the row still holding the fired value (ClearNextDueIf): the
+// child spawned by this very wake may already have called /v1/next-due during
+// its settle window, and that newer schedule must survive the consumption of
+// the older one.
+func (a *Service) consumeDueTime(e *actEntry) {
+	if !e.worker || e.dueFired <= 0 {
+		return
+	}
+	if err := a.due.ClearNextDueIf(e.host, e.dueFired); err != nil {
+		// Loud, but not a failed wake: the child is up and doing its work. The
+		// cost of the miss is one extra wake on a later sweep, which is
+		// idempotent — the opposite trade to failing a wake that succeeded.
+		log.Printf("activator: consume fired due time for %s: %v — it may wake once more", e.host, err)
+	}
+}
+
 // wake drives asleep→awake: lease, restore-if-missing, spawn, replicate,
 // co-spawn the sidecar. It runs on the first requester's goroutine but under
 // its own generous timeout, detached from that request's context — queued
@@ -711,9 +904,22 @@ func (a *Service) wake(e *actEntry) {
 	}
 	a.mu.Unlock()
 	wakeStart := a.now()
-	w, err := a.doWake(ctx, e.route)
+	w, err := a.doWake(ctx, e)
 	if w != nil {
 		w.wakeTook = a.now().Sub(wakeStart)
+	}
+
+	// A due-fired wake CONSUMES the schedule it acted on — here, on success,
+	// and never at stop. The distinction is the whole fix: a worker that goes
+	// to sleep BEFORE its timer fires must keep its schedule (that row is its
+	// only way back up), while one whose timer has already fired must not be
+	// handed the same fired time again on the next sweep. Ordered before the
+	// awake transition below so nothing can observe this entry awake with the
+	// spent schedule still standing. A FAILED wake deliberately consumes
+	// nothing: the index is then the retry, exactly as the due sweep's own
+	// comment describes.
+	if err == nil {
+		a.consumeDueTime(e)
 	}
 
 	// The member-facing record of this wake (spec §5): composed here, where
@@ -722,7 +928,7 @@ func (a *Service) wake(e *actEntry) {
 	if err != nil {
 		emitEvent(a.Logs, e.route, "error", memberSafeWakeReason(err))
 	} else {
-		emitEvent(a.Logs, e.route, "info", wakeEventMessage(w))
+		emitEvent(a.Logs, e.route, "info", wakeEventMessage(w, e.worker))
 	}
 
 	a.mu.Lock()
@@ -743,6 +949,10 @@ func (a *Service) wake(e *actEntry) {
 		e.sidecarBackoff = 0
 		e.sidecarRetryAt = time.Time{} // a wake-time spawn failure retries on the next sweep
 		e.lastActive = a.now()
+		// The max_run clock starts when the child does. Set for every entry
+		// (it costs a field write) but read only for workers: an instance's
+		// run length is bounded by its idle window and its members.
+		e.spawnedAt = a.now()
 		// The build this child actually execed, captured at Start() inside the
 		// backend (not re-read here — a ship during the wake window would make a
 		// re-read name the new target while the process runs the old binary, and
@@ -754,13 +964,13 @@ func (a *Service) wake(e *actEntry) {
 			a.beginStopLocked(e)
 		}
 		if a.OnWake != nil && a.fences[e.host] == 0 {
-			// Fire-and-forget, off this goroutine: e.host is read once here,
+			// Fire-and-forget, off this goroutine: e.route is read once here,
 			// before this goroutine can be reused for anything else — the
 			// hook must never share e.host's own goroutine's fate (a wedged
 			// bucket Put must not hold e.ready closed any longer than the
 			// wake itself already takes).
-			host := e.host
-			go a.OnWake(host)
+			rt := e.route
+			go a.OnWake(rt)
 		}
 	}
 	a.mu.Unlock()
@@ -788,8 +998,15 @@ func (a *Service) wake(e *actEntry) {
 // Rounded to a millisecond: this is a log line a person reads and a script
 // greps, and microseconds of a multi-hundred-millisecond wake are noise that
 // makes both harder.
-func wakeEventMessage(w *wokenInstance) string {
+func wakeEventMessage(w *wokenInstance, worker bool) string {
+	// A worker is not "woken" in the member's vocabulary — nothing dialed it,
+	// and there was no request waiting on the other end of this. The timings
+	// below still mean exactly what they mean for an instance, which is why
+	// only the noun changes.
 	msg := "instance woke"
+	if worker {
+		msg = "sidecar started"
+	}
 	if w == nil {
 		return msg
 	}
@@ -831,7 +1048,13 @@ type wokenInstance struct {
 	wakeTook  time.Duration
 }
 
-func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance, error) {
+// doWake runs the side effects of one wake. It takes the ENTRY, not the bare
+// route, because two of its steps depend on what kind of child this is — the
+// spawn call and the co-spawn — and those facts (e.worker, e.workerToken) are
+// fixed at entry construction, before the wake goroutine starts, so reading
+// them here without a.mu is safe by construction.
+func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, error) {
+	rt := e.route
 	host := rt.Host
 	w := &wokenInstance{stopOutcome: &stopObservation{}}
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
@@ -946,19 +1169,70 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 	// on boot, so waiting for the socket guarantees the file exists for
 	// litestream to open. Writes that land in the gap are picked up by the
 	// replica's first sync.
-	// Timed, because this is the half an app CANNOT see. Backend.Start execs
-	// the binary and waits until its socket accepts, so it contains the whole
-	// of the instance's own boot — opening SQLite, running migrations,
-	// parsing templates — and none of the platform's lease, restore or
-	// replication work. An app measuring its own TTFB starts the clock after
-	// all of it (discussion #6).
+	//
+	// Both doors are TIMED, because this is the half an app CANNOT see.
+	// Backend.Start execs the binary and waits until its socket accepts, so it
+	// contains the whole of the instance's own boot — opening SQLite, running
+	// migrations, parsing templates — and none of the platform's lease,
+	// restore or replication work. An app measuring its own TTFB starts the
+	// clock after all of it (discussion #6). For a worker the figure means
+	// less (StartWorker returns at exec, not at readiness — see below), but
+	// it is recorded on the same terms rather than left absent, so the two
+	// paths report through one field.
+	//
+	// A worker takes the other door: it binds nothing, so Start's health
+	// probe has no socket to dial and would spend its whole timeout failing
+	// the wake. StartWorker spawns and returns — readiness is the child's own
+	// call over the agent socket, which is why the wake env below carries the
+	// socket path and this wake's token.
+	var (
+		proc     Proc
+		spawnVer string
+		token    string
+	)
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
 		w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
 		return w, ErrFenced
 	}
 	w.stopOutcome.uncertain = true
 	spawnStart := a.now()
-	proc, spawnVer, err := a.backend.Start(ctx, rt)
+	if e.worker {
+		// Mint this wake's token here — under the lease, after the restore,
+		// immediately before the spawn (design §7.2's order). A mint failure
+		// is a wake failure like any other: release and report.
+		token, err = newWorkerToken()
+		if err != nil {
+			_ = lease.Release(ctx)
+			return nil, fmt.Errorf("start %s: %w", host, err)
+		}
+		// Published onto the entry NOW, not at the awake transition: the
+		// child's first act is to call /v1/ready over the agent socket, which
+		// authorizes against WorkerToken — and that call is what ENDS the
+		// settle window. A token that only appeared once the entry was awake
+		// would make the early-ready path unreachable: the socket would
+		// refuse the very call it is waiting for, and every wake would pay the
+		// full window. Publishing early gives nothing away: a wake that fails
+		// deletes its entry, so the token still dies with it.
+		a.setWorkerToken(e, token)
+		// Clear any version this row carries from a previous incarnation
+		// BEFORE spawning: this wake is a new incarnation, and until it
+		// reports for itself over the agent socket, §9.2's honesty rule says
+		// the row must read unknown — never the outgoing (or, on a fresh
+		// boot, simply stale) incarnation's claim. Ordered before StartWorker
+		// deliberately: NoteWorkerReady runs on a completely different
+		// goroutine (the agent socket's HTTP handler), which can observe the
+		// spawn and report moments after it starts — clearing AFTER the spawn
+		// could land behind a fast child's own report and erase it. prev
+		// mirrors NoteWorkerReady's own convention (e.route.Version, not a
+		// fresh registry read) so the two writers agree on what "previous"
+		// means.
+		if cerr := a.due.SetVersions(host, "", rt.Version); cerr != nil {
+			log.Printf("activator: clear worker version for %s: %v", host, cerr)
+		}
+		proc, spawnVer, err = a.backend.StartWorker(ctx, rt, workerEnv(a.agentSocket(), host, token))
+	} else {
+		proc, spawnVer, err = a.backend.Start(ctx, rt)
+	}
 	spawnTook := a.now().Sub(spawnStart)
 	w.proc = proc
 	if err != nil {
@@ -968,6 +1242,23 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 			w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
 		}
 		return w, fmt.Errorf("start %s: %w", host, err)
+	}
+
+	// 4b. The settle window, workers only: the readiness check for a child
+	// with nothing to probe. A child that dies inside it never becomes an
+	// awake entry — the lease goes back and the wake reports, exactly as a
+	// failed Start does, so a sidecar that crashes on boot doesn't sit in the
+	// map holding a lease until someone notices.
+	//
+	// Through cleanupFailedWake, not a hand-rolled stop-and-release: that
+	// helper is what records the stop's OUTCOME on w.stopOutcome, and a wake
+	// that tore its own child down without recording it would leave the
+	// stopHistory blind to exactly the case it exists for.
+	if e.worker {
+		if serr := a.awaitWorkerSettle(ctx, e, proc); serr != nil {
+			a.cleanupFailedWake(ctx, w, lease)
+			return w, fmt.Errorf("start %s: %w", host, serr)
+		}
 	}
 
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
@@ -993,6 +1284,13 @@ func (a *Service) doWake(ctx context.Context, rt registry.Route) (*wokenInstance
 	// the sweeper retries with backoff.
 	w.rep, w.spawnVersion, w.spawnTook = rep, spawnVer, spawnTook
 	w.stopOutcome = nil
+	// A worker is nobody's parent: it IS a sidecar, so it never co-spawns one.
+	// Skipped outright rather than left to HasSidecar's answer — the staging
+	// file is keyed by host, and a host that happened to have one staged must
+	// not turn a standalone sidecar into a supervisor.
+	if e.worker {
+		return w, nil
+	}
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
 		return w, nil
 	}
@@ -1055,6 +1353,27 @@ func (a *Service) IdleWindow() time.Duration { return a.cfg.Idle }
 // caveat that in-flight requests are not waited for. It never starts
 // anything: not-awake (waking, stopping, asleep, unknown) is a no-op,
 // and the instance picks the new config up at its natural next wake.
+//
+// NOT kind-gated (Task 11 item 4, carried from Task 6's review) — e's
+// entry has no branch on e.worker, so this stops an awake WORKER exactly
+// as it stops an instance, and stop() itself is worker-aware (it skips
+// the socket-only next-due probe, co-stops any attached sidecar first,
+// etc.), so nothing here needs a kind check to behave correctly. The
+// EXPLICIT decision this makes is what it deliberately does NOT do: start
+// anything back up. For an instance that is exactly right — the next
+// HTTP request is the wake half of the cycle, and Bounce owns only the
+// stop half. A worker has no such request path; nothing dials one. A
+// caller that wants a WORKER actually cycled — not just stopped — must
+// pair this call with its own WakeWorker once Bounce returns true (see
+// host/restart.go's cycleWorkers, the one caller that does): an
+// always-on (Hibernate: false) worker left unpaired is stranded until the
+// agent restarts (the boot pass that starts one runs once, at arming,
+// never again), and a hibernating one stays silent until its schedule
+// next comes due — neither of which "carlos restart" asked for. This is
+// why SyncExec (appconfig/syncexec.go) never calls Bounce for a sidecar
+// route at all: an automatic, unpaired bounce on every ordinary
+// config-sync pass would carry exactly that risk with no operator command
+// behind it.
 func (a *Service) Bounce(host string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1062,9 +1381,527 @@ func (a *Service) Bounce(host string) bool {
 	if e == nil || e.state != actAwake {
 		return false
 	}
-	emitEvent(a.Logs, e.route, "info", "instance restarting (carlos restart)")
+	msg := "instance restarting (carlos restart)"
+	if e.worker {
+		msg = "sidecar restarting (carlos restart)"
+	}
+	emitEvent(a.Logs, e.route, "info", msg)
 	a.beginStopLocked(e)
 	return true
+}
+
+// --- standalone sidecars (workers) -------------------------------------------
+//
+// A worker is a member of this same state machine with the request path
+// removed. Nothing routes to a sidecar — the edge refuses the row on kind, and
+// ServeHTTP gates on `Kind == "instance"` — so no request can ever wake one:
+// every wake arrives from the due-time sweep, an operator command, or the
+// agent's boot pass, and its only sign of life is contact over the agent
+// socket. beginRequest, BeginSidecarRequest and ServeHTTP are untouched.
+
+// newWorkerEntry builds the waking entry for a standalone sidecar: the route's
+// own ceilings (0 = platform default / no ceiling) and the channel its settle
+// window waits on. The wake's token is NOT minted here — it is minted inside
+// doWake, under the lease and immediately before the spawn, and published onto
+// the entry there. Every field this does set is written BEFORE the entry is
+// published to a.entries and the wake goroutine starts, so the wake path may
+// read them without a.mu; nothing rewrites them afterwards.
+func (a *Service) newWorkerEntry(rt registry.Route) *actEntry {
+	return &actEntry{
+		host:         rt.Host,
+		route:        rt,
+		state:        actWaking,
+		ready:        make(chan struct{}),
+		worker:       true,
+		workerIdle:   time.Duration(rt.IdleSeconds) * time.Second,
+		workerMaxRun: time.Duration(rt.MaxRunSeconds) * time.Second,
+		readyc:       make(chan struct{}),
+	}
+}
+
+// randRead is crypto/rand's entropy, behind a seam so a test can make minting
+// fail. Nothing else in this package should read entropy.
+var randRead = rand.Read
+
+// newWorkerToken mints the per-wake agent-socket credential. A fresh one every
+// wake is the point: a token from a previous incarnation of the child never
+// matches, so an orphan that survived a stop cannot keep talking to the agent
+// as though it were the live worker.
+//
+// It returns an error rather than panicking. The agent supervises every route
+// on the box — one host that cannot mint a token must fail ITS wake (the lease
+// released, like any other wake failure), never take the process, and every
+// other tenant on the box, down with it. Deliberately no fallback source: an
+// empty token would authorize nothing, but a predictable one would authorize
+// everyone.
+func newWorkerToken() (string, error) {
+	var b [32]byte
+	if _, err := randRead(b[:]); err != nil {
+		return "", fmt.Errorf("mint worker token: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// errWorkerExitedEarly: the child died inside its settle window. That is a
+// failed wake — a crash on boot (bad argv, missing config, panic at start) is
+// exactly what the instance path's health probe would have caught.
+var errWorkerExitedEarly = errors.New("worker exited during its settle window")
+
+// awaitWorkerSettle is the socketless child's health probe: it is up once it
+// says so over the agent socket, or once it has survived sidecarSettle without
+// exiting. Real time, not a.now — like waitHealthy, this bounds a real
+// process's first seconds, and the test clock exists to move idle windows, not
+// to model a boot.
+func (a *Service) awaitWorkerSettle(ctx context.Context, e *actEntry, proc Proc) error {
+	window := sidecarSettle
+	if window <= 0 {
+		return nil
+	}
+	deadline := time.NewTimer(window)
+	defer deadline.Stop()
+	tick := time.NewTicker(settlePoll(window))
+	defer tick.Stop()
+	for {
+		select {
+		case <-e.readyc:
+			return nil // the child reported ready: up, early
+		case <-deadline.C:
+			if proc.Exited() {
+				return errWorkerExitedEarly
+			}
+			return nil
+		case <-tick.C:
+			if proc.Exited() {
+				return errWorkerExitedEarly
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// WakeWorker brings a sidecar up, or does nothing if it is already awake.
+// It is the request-less twin of beginRequest: a sidecar has no socket, so no
+// request can ever wake one — every wake arrives from the due-time sweep, an
+// operator command, or the agent's boot pass.
+//
+// The route arrives whole and is the only input: the idle window and the run
+// ceiling ride on the row, so no caller (and no sweep tick) needs a bucket
+// read to decide a worker has outrun its ceiling.
+//
+// Idempotent: concurrent and repeated calls coalesce on the ONE wake, exactly
+// as concurrent requests do — three calls produce one child.
+func (a *Service) WakeWorker(rt registry.Route) error {
+	deadline := time.NewTimer(wakeWaitBound)
+	defer deadline.Stop()
+	for {
+		a.mu.Lock()
+		// Refused once a shutdown has announced itself. Shutdown sets the flag
+		// BEFORE it snapshots the entry map, so a wake dispatched after that
+		// point — a sidecar-wake leg tick, a boot pass, an operator command
+		// landing mid-drain — would insert a fresh entry that snapshot never
+		// sees: a child holding the tenant's lease past the agent's own exit,
+		// with nothing left to stop it. The respawn path checks the same flag
+		// for the same reason.
+		if a.shuttingDown {
+			a.mu.Unlock()
+			return fmt.Errorf("wake worker %s: the agent is shutting down", rt.Host)
+		}
+		e := a.entries[rt.Host]
+		if e == nil {
+			// Asleep → kick off ONE wake and FALL THROUGH to the switch still
+			// holding the lock, waiting on the entry we just created. Unlocking
+			// and re-reading a.entries[host] here is the #184 bug: a wake that
+			// fails deletes its entry, so the initiator would find nothing and
+			// start a second one.
+			e = a.newWorkerEntry(rt)
+			a.entries[rt.Host] = e
+			go a.wake(e)
+		} else if !e.worker {
+			// A live entry for this host that is NOT a worker means the route
+			// changed kind under a running instance (or two rows collided).
+			// Refuse rather than adopt someone else's child: its proc, lease
+			// and idle discipline are the instance path's.
+			a.mu.Unlock()
+			return fmt.Errorf("wake worker %s: an instance entry already holds this host", rt.Host)
+		}
+
+		switch e.state {
+		case actAwake:
+			// Same stand-down beginRequest makes: a lost lease or a dead child
+			// found at wake time turns into a stop, and the loop then re-wakes
+			// it. Without this, a boot pass or an operator command would report
+			// success for a worker whose lease is gone — the one answer that
+			// makes a broken sidecar look healthy. A respawn in flight is not a
+			// dead child: its proc is mid-replacement, so leave it be.
+			if !e.workerRespawning {
+				if repErr := e.rep.Err(); repErr != nil || e.proc.Exited() {
+					if repErr != nil {
+						log.Printf("activator: LEASE LOST for %s (%v) — standing down", e.host, repErr)
+					} else {
+						log.Printf("activator: worker %s exited — recycling", e.host)
+					}
+					a.beginStopLocked(e)
+					a.mu.Unlock()
+					continue
+				}
+			}
+			a.mu.Unlock()
+			return nil // already up: a no-op, not a second child
+
+		case actWaking:
+			ready := e.ready
+			a.mu.Unlock()
+			select {
+			case <-ready:
+				// A failed wake reports to every coalesced caller; retrying
+				// here would turn one bad wake into a storm (beginRequest's
+				// rule, for the same reason).
+				return e.err
+			case <-deadline.C:
+				return errWakeTimeout
+			}
+
+		case actStopping:
+			stopped := e.stopped
+			a.mu.Unlock()
+			select {
+			case <-stopped:
+				continue // entry is gone; loop wakes it fresh
+			case <-deadline.C:
+				return errWakeTimeout
+			}
+		}
+	}
+}
+
+// agentSocket is where a worker child dials back.
+func (a *Service) agentSocket() string {
+	if a.cfg.AgentSocket == "" {
+		return DefaultAgentSocket
+	}
+	return a.cfg.AgentSocket
+}
+
+// workerEnv is what a spawn hands the child: where to call back, who it is,
+// and this incarnation's credential. The backend applies it OVER the tenant's
+// own env file so a tenant cannot forge its own token (StartWorker's
+// contract). A free function of plain strings, not a method on the entry, so
+// the two callers — the wake (off-lock, with a token still in a local) and the
+// crash restart (under a.mu) — both compose it without touching entry state
+// they don't own.
+func workerEnv(socket, host, token string) map[string]string {
+	name, _, _ := strings.Cut(host, ".") // the sidecar's declared name
+	return map[string]string{
+		"CARLOS_AGENT_SOCKET":  socket,
+		"CARLOS_SIDECAR_TOKEN": token,
+		"CARLOS_SIDECAR_HOST":  host,
+		"CARLOS_SIDECAR_NAME":  name,
+	}
+}
+
+// restartWorkerLocked replaces a worker's dead child — the caller holds a.mu
+// and has already established that e is an awake worker whose proc has
+// exited, and that the exit is one that must be restarted: ANY exit for an
+// always-on worker (`hibernate: false` — the record exists ⇒ the process
+// runs), or a non-zero exit for a hibernating one (a crash; a clean exit is
+// that bot finishing its work, and parks instead).
+//
+// Restart=always without a supervisor, the co-spawn path's rule applied to a
+// standalone member: doubling backoff from sidecarRestartBase to
+// sidecarRestartMax, and a run that lasted sidecarHealthyRun earns a fresh
+// one, so a crash a day never escalates to the cap. The first crash respawns
+// immediately and ARMS the delay for the next one — a crash loop therefore
+// paces itself instead of hot-looping the box. The pacing is decided here,
+// under the lock; the exec itself is not (see respawnWorkerLocked).
+//
+// In place, not through a stop and re-wake: the lease and the replication are
+// still ours (only the child died), and design §7.2 says an always-on worker
+// runs with no lease churn. A hibernating worker restarted here keeps its
+// lease for the same reason — with the consequence, recorded at the sweep's
+// exited arm, that a crash LOOP holds that lease until an operator or the
+// record intervenes.
+func (a *Service) restartWorkerLocked(e *actEntry, now time.Time) {
+	if !e.spawnedAt.IsZero() && now.Sub(e.spawnedAt) >= sidecarHealthyRun {
+		e.workerBackoff = 0
+	}
+	if now.Before(e.workerRetryAt) {
+		return // still backing off; the child stays dead until it elapses
+	}
+	if e.workerBackoff == 0 {
+		e.workerBackoff = sidecarRestartBase
+	} else {
+		e.workerBackoff = min(e.workerBackoff*2, sidecarRestartMax)
+	}
+	e.workerRetryAt = now.Add(e.workerBackoff)
+	log.Printf("activator: worker %s exited — restarting (backoff now %s)", e.host, e.workerBackoff)
+	// nil: this child is already dead, so there is nothing to retire first.
+	a.respawnWorkerLocked(e, nil, "exited")
+}
+
+// convergeWorkerLocked replaces an always-on worker's child with one exec'd
+// from the build live/<host> now points at — the caller holds a.mu and has
+// already established the drift persisted past ConvergeGrace and that the
+// per-sweep budget allows it. The old child is retired first: it is alive, and
+// two incarnations of an outbound worker would double its work.
+func (a *Service) convergeWorkerLocked(e *actEntry) {
+	a.respawnWorkerLocked(e, e.proc, "converging onto a new build")
+}
+
+// workerSpawnTimeout bounds a supervised respawn's exec. It is generous
+// because ExecBackend.StartWorker may materialize the build from the bucket
+// first (a dangling live/<host> after a retention prune), but it is BOUNDED:
+// an unbounded spawn that never returns would leave workerRespawning set, and
+// the sweeper skips a respawning entry — no stand-down, no restart, no idle,
+// and nothing able to wake it. A wedged fetch must cost one entry a couple of
+// minutes, not the entry forever.
+const workerSpawnTimeout = 2 * time.Minute
+
+// respawnWorkerLocked replaces a worker's child on the SAME entry, keeping its
+// lease and replication: only the process is new. The caller holds a.mu.
+// stopOld is the child to retire first (nil when it is already dead).
+//
+// Everything expensive happens OFF a.mu, on its own goroutine. That is not a
+// stylistic preference: ExecBackend.StartWorker can materialize a build from
+// the bucket, and the SIGTERM drain of the outgoing child is bounded but not
+// instant — either one held across the global mutex would stall every request
+// wake, Owns and Shutdown on the box. (The co-spawn supervisor above DOES exec
+// under the lock; that is StartSidecar, which never fetches anything. The two
+// are not interchangeable.)
+//
+// Three orderings carry the safety:
+//   - Retire, THEN spawn. A sidecar is an outbound worker: two live
+//     incarnations double its work, where a gap costs only latency.
+//   - Ask again, under the lock, immediately BEFORE spawning. A stop that
+//     landed while the old child was draining has already released the lease,
+//     and a child spawned after that would be writing the tenant's DB with no
+//     single-writer claim behind it. Shedding it afterwards is not enough —
+//     the agent may be gone by then.
+//   - Check once more before INSTALLING, and shed the child if the entry was
+//     stopped or replaced meanwhile. A stop always wins.
+//
+// e.workerRespawning is the sweeper's interlock (mid-respawn the entry's proc
+// reads as exited, which read as a crash would spawn a second child), and
+// e.respawnDone is what stop() and Shutdown wait on so a stop never completes
+// — nor the process exit — while a spawn is still in flight.
+//
+// A failed spawn deliberately leaves the dead child in place: the next sweep
+// sees Exited and the crash-restart path takes over with its backoff. A failed
+// converge degrades into supervision rather than into a hole.
+func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string) {
+	e.workerRespawning = true
+	e.respawnDone = make(chan struct{})
+	done, rt, host := e.respawnDone, e.route, e.host
+	go func() {
+		// respawnDone closes LAST, once this goroutine is finished with every
+		// child it created — including one it had to SHED. That ordering is
+		// the invariant stop() leans on: when respawnDone is observed closed,
+		// no child spawned by this respawn is still running, so the final
+		// checkpoint and lease release below it cannot land while a live
+		// process is still pointed at the same database. Closing it before the
+		// shed (as this first did) only narrowed that race; it did not close
+		// it.
+		defer close(done)
+		var (
+			proc     Proc
+			spawnVer string
+			tok      string
+			err      error
+		)
+		if stopOld != nil {
+			stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
+			if serr := stopOld.Stop(stopCtx); serr != nil {
+				log.Printf("activator: worker %s respawn: retiring the old child: %v", host, serr)
+			}
+			cancel()
+		}
+
+		// Still wanted? Asked HERE, before anything is spawned: past this
+		// point a stop can only be raced, never prevented.
+		a.mu.Lock()
+		wanted := a.entries[host] == e && e.state == actAwake && !a.shuttingDown
+		a.mu.Unlock()
+
+		if wanted {
+			// Off the service lifetime, so Shutdown cancels this exec instead
+			// of blocking on it. The timeout is the slow-materialize bound;
+			// the parent is the "are we still here at all" one.
+			ctx, cancel := context.WithTimeout(a.lifeCtx, workerSpawnTimeout)
+			// Clear the persisted running version BEFORE spawning: a respawn
+			// (crash restart or build convergence) is a new incarnation on
+			// the SAME entry, and the outgoing child's version must not go
+			// on claiming to be current once its process is gone. Ordered
+			// before StartWorker for the same race NoteWorkerReady is on the
+			// other side of — a fast /v1/ready from the freshly spawned
+			// child must land AFTER this clear, never be overwritten by it.
+			// Placed inside `wanted` deliberately: an abandoned respawn (the
+			// entry was stopped or replaced before we got here) must not
+			// clear a row that isn't this attempt's to touch.
+			if cerr := a.due.SetVersions(host, "", rt.Version); cerr != nil {
+				log.Printf("activator: clear worker version for %s: %v", host, cerr)
+			}
+			if tok, err = newWorkerToken(); err == nil {
+				proc, spawnVer, err = a.backend.StartWorker(ctx, rt, workerEnv(a.agentSocket(), host, tok))
+			}
+			cancel()
+		}
+
+		a.mu.Lock()
+		e.workerRespawning = false
+		live := a.entries[host] == e && e.state == actAwake && !a.shuttingDown
+		switch {
+		case !wanted || !live:
+			a.mu.Unlock()
+			log.Printf("activator: worker %s stopped mid-respawn (%s) — abandoning it", host, why)
+			if proc != nil {
+				// Spawned into a window that closed under us: shed it rather
+				// than leave a child nothing owns.
+				shedCtx, shedCancel := context.WithTimeout(context.Background(), sidecarStopTimeout)
+				_ = proc.Stop(shedCtx)
+				shedCancel()
+			}
+		case err != nil:
+			a.mu.Unlock()
+			log.Printf("activator: WORKER %s failed to respawn (%s): %v — the sweep's crash restart takes it from here", host, why, err)
+			emitEvent(a.Logs, rt, "error", "sidecar could not be restarted — retrying")
+		default:
+			e.proc = proc
+			e.workerToken = tok
+			e.spawnVersion = spawnVer
+			e.staleSince = time.Time{} // fresh exec: it cannot be stale yet
+			e.spawnedAt = a.now()
+			e.lastActive = a.now()
+			a.mu.Unlock()
+			log.Printf("activator: worker %s respawned (%s), now running %s", host, why, spawnVer)
+			emitEvent(a.Logs, rt, "info", "sidecar restarted")
+		}
+	}()
+}
+
+// NoteWorkerContact stamps last-activity from an agent-socket call. It is a
+// worker's only sign of life: nothing routes to a sidecar, so no request will
+// ever stamp one, and without contact the idle clock runs to its window and
+// the sweeper sleeps it.
+func (a *Service) NoteWorkerContact(host string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if e := a.entries[host]; e != nil && e.worker {
+		e.lastActive = a.now()
+	}
+}
+
+// NoteWorkerReady records a worker's own "I am up" — last-activity, the build
+// it reports running, and the end of its settle window. Deliberately the
+// child's claim, not ours: §9.2's honesty rule is that a sidecar which never
+// reports shows unknown, never "current".
+//
+// It acts on a WAKING entry as well as an awake one — that is the whole point
+// of the settle window: a child that boots fast says so and its wake resolves
+// immediately instead of waiting out sidecarSettle.
+//
+// The registry write (Task 8) is the durable half of the same claim — the
+// in-memory e.workerVersion above is what the agent itself remembers between
+// restarts of nothing; the row is what `carlos sidecars ls` and everything
+// else off-process reads. It happens OUTSIDE a.mu: SetVersions is a SQL
+// write, and nothing under the entry lock should wait on disk.
+//
+// An EMPTY version is never written. §9.2's rule is that a sidecar which
+// never reports shows unknown — and the registry's own default for an
+// unset version IS the empty string (SetVersions is never called for a
+// fresh row), so "unknown" is represented by an ABSENT write, not by a
+// stamped "". Calling SetVersions with "" here would be a stamp: it would
+// overwrite whatever version the row already carried (from an earlier
+// report, or an adopt pass) with a value that reads as "verified empty"
+// rather than "this child said nothing this time" — the overclaim the rule
+// exists to forbid. So an empty report still ends the settle window and
+// stamps last-activity (the child IS up; it just isn't naming a build) and
+// simply skips the write.
+func (a *Service) NoteWorkerReady(host, version string) {
+	a.mu.Lock()
+	e := a.entries[host]
+	if e == nil || !e.worker {
+		a.mu.Unlock()
+		return
+	}
+	e.lastActive = a.now()
+	e.workerVersion = version
+	prev := e.route.Version
+	if !e.readyNoted {
+		e.readyNoted = true
+		close(e.readyc)
+	}
+	a.mu.Unlock()
+
+	if version == "" {
+		return
+	}
+	if err := a.due.SetVersions(host, version, prev); err != nil {
+		log.Printf("activator: record worker version for %s: %v", host, err)
+	}
+}
+
+// SetWorkerNextDue records a sidecar's next scheduled work, straight to the
+// due-time index — while the child is ALIVE and can say so. That is why the
+// stop path never probes a worker: the answer is already recorded, and a probe
+// of a process we are about to kill could only be worse.
+func (a *Service) SetWorkerNextDue(host string, at int64) error {
+	return a.due.SetNextDue(host, at)
+}
+
+// SleepWorker stops an awake HIBERNATING worker now — the /v1/idle call, "I
+// have nothing to do". It is a stop REQUESTED immediately rather than an idle
+// timestamp nudged backwards, so the ordinary stop path (park the DB, release
+// the lease) does the work. Anything other than an awake worker is a no-op:
+// this must never start something, and never touch an instance.
+//
+// An ALWAYS-ON worker's request is logged and REFUSED. Its contract is "the
+// record exists, so the process runs" — and obeying would strand it: the stop
+// deletes the entry, so not even the crash-restart sweep has anything left to
+// see, and it stays down until the agent restarts. A sidecar that genuinely
+// wants to stop exits its own process, which the sweeper then restarts (or
+// its operator deletes the record, which retires it for good).
+func (a *Service) SleepWorker(host string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e := a.entries[host]
+	if e == nil || !e.worker || e.state != actAwake {
+		return
+	}
+	if !e.route.Hibernate {
+		log.Printf("activator: worker %s reported idle but is always-on (hibernate:false) — ignoring", e.host)
+		return
+	}
+	emitEvent(a.Logs, e.route, "info", "sidecar reported idle — stopping")
+	a.beginStopLocked(e)
+}
+
+// WorkerToken reports the live per-incarnation token for host, or "" — the
+// agent socket's authorization check. A token from a previous wake, or from a
+// previous incarnation of a restarted child, never matches.
+//
+// It answers for a WAKING entry as well as an awake one, because the child's
+// first call — /v1/ready, which ends the settle window — necessarily arrives
+// while the wake is still resolving. Refusing then would make the early-ready
+// path unreachable and cost every wake the full window. Nothing else is
+// loosened: a stopping entry, an asleep host, an instance and an unknown host
+// all still get "", and a failed wake takes its token with it when the entry
+// is deleted.
+func (a *Service) WorkerToken(host string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if e := a.entries[host]; e != nil && e.worker && (e.state == actAwake || e.state == actWaking) {
+		return e.workerToken
+	}
+	return ""
+}
+
+// setWorkerToken publishes a wake's freshly minted credential onto the entry.
+// Its own critical section because doWake runs off a.mu — every other write to
+// an entry's fields is likewise made under the lock.
+func (a *Service) setWorkerToken(e *actEntry, tok string) {
+	a.mu.Lock()
+	e.workerToken = tok
+	a.mu.Unlock()
 }
 
 // stop drives awake→asleep: stop the child (its SIGTERM drain is the final
@@ -1077,7 +1914,47 @@ func (a *Service) stop(e *actEntry) {
 	// convergence cycling, bounce, shutdown all pass through here, so an
 	// "exited" line WITHOUT this line before it reads as what it is — a
 	// crash.
-	emitEvent(a.Logs, e.route, "info", "instance stopping")
+	stopping := "instance stopping"
+	if e.worker {
+		stopping = "sidecar stopping"
+	}
+	emitEvent(a.Logs, e.route, "info", stopping)
+
+	// Wait out a supervised respawn first. Everything below — the final
+	// checkpoint and the LEASE RELEASE — assumes no other process is being
+	// pointed at this DB; a respawn that finished after the release would run
+	// a child with no single-writer claim behind it, on the one path whose
+	// whole purpose is single-writer. The respawn's own pre-spawn check makes
+	// this wait short (it aborts as soon as it sees this state flip); the
+	// bound is insurance against a wedged exec, and instances never wait at
+	// all (respawnDone is nil for them).
+	//
+	// Gated on the CHANNEL alone, deliberately, and never on
+	// e.workerRespawning: that flag is cleared in the respawn's final critical
+	// section, BEFORE it sheds a child it raced into existence, so a stop
+	// goroutine scheduled after that section would read false and skip the
+	// wait entirely — with up to sidecarStopTimeout of draining child left to
+	// go. beginStopLocked flips the state under a.mu and then launches this
+	// goroutine, so the two genuinely race for the lock with nothing ordering
+	// them. The channel does not have that gap: it is created before the
+	// respawn starts and closed only when the respawn is finished with every
+	// child it made. A respawn that ended long ago costs a receive on an
+	// already-closed channel.
+	a.mu.Lock()
+	waitRespawn := e.respawnDone
+	a.mu.Unlock()
+	if waitRespawn != nil {
+		// The bound covers the respawn goroutine's OWN worst case end to end —
+		// retiring the old child, the exec, and shedding a raced one — so this
+		// wait can never give up on a respawn that is still making progress.
+		bound := time.NewTimer(actStopTimeout + workerSpawnTimeout + sidecarStopTimeout)
+		select {
+		case <-waitRespawn:
+		case <-bound.C:
+			log.Printf("activator: %s respawn did not finish before its stop — proceeding without it", e.host)
+		}
+		bound.Stop() // the common case closes in milliseconds; don't leave a 2m timer standing
+	}
 
 	// A sidecar restart (sweepOnce) runs its backend.StartSidecar call off
 	// a.mu (design §6.7) and may still be in flight when a stop begins. Wait,
@@ -1130,23 +2007,37 @@ func (a *Service) stop(e *actEntry) {
 	// not cfg.Idle. That's accepted — a bounce is rare relative to request
 	// traffic, and each cycle is still a bounded SIGTERM drain, not a busy
 	// spin.
-	dueCtx, cancelDue := context.WithTimeout(context.Background(), 5*time.Second)
-	due, err := a.backend.NextDue(dueCtx, e.route)
-	cancelDue()
-	if err != nil {
-		log.Printf("activator: next-due probe %s: %v — recording none (it sleeps until a request)", e.host, err)
-		due = 0
-	}
-	if err := a.due.SetNextDue(e.host, due); err != nil {
-		log.Printf("activator: record next-due %s: %v", e.host, err)
-	} else if due > 0 {
-		log.Printf("activator: %s next scheduled delivery at %s — will wake for it", e.host, time.Unix(due, 0).UTC().Format(time.RFC3339))
+	//
+	// A WORKER skips this step entirely — both the probe and the write. It has
+	// no socket to answer on, and its next-due already arrived over the agent
+	// socket while it was alive (SetWorkerNextDue wrote it straight to the
+	// registry), which is strictly better than asking a process we are about
+	// to kill. Writing here would be actively wrong: the probe would fail, and
+	// the failure path records 0 — erasing the schedule that is a sleeping
+	// sidecar's ONLY way back up, since nothing can dial one.
+	if !e.worker {
+		dueCtx, cancelDue := context.WithTimeout(context.Background(), 5*time.Second)
+		due, err := a.backend.NextDue(dueCtx, e.route)
+		cancelDue()
+		if err != nil {
+			log.Printf("activator: next-due probe %s: %v — recording none (it sleeps until a request)", e.host, err)
+			due = 0
+		}
+		if err := a.due.SetNextDue(e.host, due); err != nil {
+			log.Printf("activator: record next-due %s: %v", e.host, err)
+		} else if due > 0 {
+			log.Printf("activator: %s next scheduled delivery at %s — will wake for it", e.host, time.Unix(due, 0).UTC().Format(time.RFC3339))
+		}
 	}
 
 	// Separate budgets: a SIGTERM drain that runs long must not eat the final
 	// checkpoint's time — the S3 sync is the part that makes sleep durable.
 	procCtx, cancelProc := context.WithTimeout(context.Background(), actStopTimeout)
 	defer cancelProc()
+	// Declared rather than inferred: the next-due probe above used to leave an
+	// `err` in this scope, but it is inside the `if !e.worker` block now, so
+	// this one is its own.
+	var err error
 	if e.proc != nil {
 		err = e.proc.Stop(procCtx)
 		if errors.Is(err, ErrStillRunning) {
@@ -1329,6 +2220,12 @@ func (a *Service) sweepOnce() {
 	if err != nil {
 		log.Printf("activator: due-time sweep: %v", err)
 	}
+	// The always-on arm's input, read on the same off-lock terms and for the
+	// same reason: nothing under a.mu should wait on SQLite.
+	alwaysOn, err := a.due.AlwaysOnWorkers()
+	if err != nil {
+		log.Printf("activator: always-on sidecar sweep: %v", err)
+	}
 	// The guard's input, read here for the same reason the due query is:
 	// nothing under a.mu may wait on SQLite. A failure does NOT degrade to
 	// today's behaviour: earliest ends up nil, so no host is held, and a
@@ -1360,25 +2257,94 @@ func (a *Service) sweepOnce() {
 		if e.state != actAwake {
 			continue
 		}
+		// A converge respawn owns this entry's child until it finishes: its
+		// old proc is stopped and its new one not yet installed, which every
+		// check below would misread. One tick of patience, not a policy.
+		if e.workerRespawning {
+			continue
+		}
 		if err := e.rep.Err(); err != nil {
 			log.Printf("activator: LEASE LOST for %s (%v) — standing down", e.host, err)
 			a.beginStopLocked(e)
 			continue
 		}
 		if e.proc.Exited() {
-			log.Printf("activator: instance %s exited unexpectedly — recycling", e.host)
+			// A worker's exit is read by STATUS, which is the only thing that
+			// can tell "my work is done" from "I fell over":
+			//
+			//   - always-on (`hibernate: false`): the record exists ⇒ the
+			//     process runs, so ANY exit is restarted in place — same
+			//     supervision as the co-spawn path, and no lease churn,
+			//     because only the child died (the lease and replication are
+			//     still ours).
+			//   - hibernating, clean exit (status 0): the bot finished. Park
+			//     it — the stand-down below, exactly as for an instance.
+			//   - hibernating, NON-ZERO exit: a crash, and design §7.2 says a
+			//     crash restarts, unqualified. Without this arm a hibernating
+			//     worker that fell over before setting a next-due slept
+			//     forever, and the log called it "exited" as though it had
+			//     finished.
+			//
+			// The restart carries the same doubling backoff, so a crash loop
+			// PACES itself — it is not terminated. Nothing below this arm ever
+			// runs for a crashing child: this branch continues unconditionally
+			// while the proc reads as exited, and a successful respawn resets
+			// both spawnedAt and lastActive, so neither max_run nor the idle
+			// clock can fire between crashes. A hibernating sidecar that
+			// crash-loops therefore keeps its entry and its lease at a 2s→1m
+			// cadence until an operator parks it (a wake stands a broken
+			// worker down and recycles it) or its record goes away. A
+			// crash-COUNT ceiling that parks after N failures is the right
+			// bound and is filed as a follow-up: it is a design decision about
+			// when the platform gives up on a member's bot, not a detail of
+			// this arm.
+			if e.worker && (!e.route.Hibernate || procCrashed(e.proc)) {
+				a.restartWorkerLocked(e, now)
+				continue
+			}
+			if e.worker {
+				log.Printf("activator: sidecar %s exited cleanly — its work is done; parking it", e.host)
+			} else {
+				log.Printf("activator: instance %s exited unexpectedly — recycling", e.host)
+			}
 			a.beginStopLocked(e)
 			continue
 		}
-		if e.inflight == 0 && now.Sub(e.lastActive) >= a.cfg.Idle {
+		// The idle predicate is shared verbatim; only its WINDOW can differ.
+		// A worker declares its own on its row (Task 1) so this sweep never
+		// needs a bucket read to decide one has sat idle long enough; zero —
+		// every instance, and any sidecar that declared nothing — falls back
+		// to the platform default, so an instance's behaviour is unchanged.
+		// inflight is always 0 for a worker (nothing routes to it) and
+		// lastActive is stamped by agent-socket contact instead of by a
+		// released request, so the same expression means the right thing for
+		// both.
+		//
+		// An ALWAYS-ON worker has no idle clock at all (design §7.2:
+		// "hibernate: false … no idle clock, no lease churn"): idleness is
+		// not a reason to stop something whose record says it must be
+		// running. It does still have a run CEILING, but that ceiling
+		// recycles its child rather than stopping the entry (see max_run
+		// below) — a stopped always-on worker has no wake source of its own.
+		// An instance is never in this arm: unflagged instances don't enter
+		// the activator.
+		hibernates := !e.worker || e.route.Hibernate
+		idleWindow := a.cfg.Idle
+		if e.workerIdle > 0 {
+			idleWindow = e.workerIdle
+		}
+		if hibernates && e.inflight == 0 && now.Sub(e.lastActive) >= idleWindow {
 			// Don't sleep into an imminent tick. A wake/sleep pair is a full
 			// checkpoint-and-restore round trip; spending one to be absent
 			// for less time than we would have idled anyway is a straight
-			// loss. The threshold is the idle window itself rather than a
-			// constant of its own: it is already the deployment's stated
-			// opinion about how long residency is worth holding.
+			// loss. The threshold is THIS entry's idle window rather than a
+			// constant of its own: it is already the stated opinion about how
+			// long residency is worth holding — the deployment's for an
+			// instance, and the app's own manifest value for a worker, which
+			// is exactly the figure a worker's schedule should be weighed
+			// against.
 			next, ok := earliest[e.host]
-			heldForTick := ok && time.Unix(next, 0).Sub(now) <= a.cfg.Idle
+			heldForTick := ok && time.Unix(next, 0).Sub(now) <= idleWindow
 			if !heldForTick {
 				log.Printf("activator: %s idle %s — hibernating", e.host, now.Sub(e.lastActive).Truncate(time.Second))
 				a.beginStopLocked(e)
@@ -1388,6 +2354,28 @@ func (a *Service) sweepOnce() {
 			// for its schedule never reaches a "next wake" to converge on, so
 			// it is now one of the always-awake hosts that arm was written
 			// for — the same class as a sidecar host that never sleeps.
+		}
+		// A worker that never reports idle still has a ceiling: a wedged
+		// reconnect loop must not hold a lease and a box forever. Zero means
+		// no ceiling — a sidecar that declared none is a legitimate shape, so
+		// this must never invent one nobody asked for.
+		//
+		// It applies to an ALWAYS-ON worker too — the wedged reconnect loop
+		// this guard exists for is exactly the shape a long-lived worker gets
+		// into — but it is spent differently there: the child is RECYCLED on
+		// the same entry, keeping the lease and replication, because stopping
+		// an always-on worker leaves nothing to start it again. That is the
+		// same move build convergence makes for one (convergeWorkerLocked),
+		// and for the same reason.
+		if e.worker && e.workerMaxRun > 0 && now.Sub(e.spawnedAt) >= e.workerMaxRun {
+			if !e.route.Hibernate {
+				log.Printf("activator: always-on sidecar %s hit its max_run of %s — recycling its child", e.host, e.workerMaxRun)
+				a.respawnWorkerLocked(e, e.proc, "hit its max_run")
+				continue
+			}
+			log.Printf("activator: %s hit its max_run of %s — stopping", e.host, e.workerMaxRun)
+			a.beginStopLocked(e)
+			continue
 		}
 		// Converge onto a shipped build. A running child never re-reads
 		// live/<host>, so once a ship repoints the symlink this awake child is
@@ -1408,6 +2396,20 @@ func (a *Service) sweepOnce() {
 		cycle, next := ConvergeDecision(cur, readErr, e.spawnVersion, e.staleSince, now, ConvergeGrace)
 		e.staleSince = next
 		if cycle && cycled < maxConvergeCyclesPerSweep {
+			// An always-on worker converges as one MOVE, not as a cycle: the
+			// cycle's second half is "something wakes it back up", and a
+			// worker with no request path and no schedule has nothing that
+			// would. Stop-then-respawn on the same entry is that second half,
+			// performed here. Both existing guards still apply — this only
+			// runs once the drift has persisted past ConvergeGrace, and it
+			// consumes the same one-per-sweep budget, so a bad build cannot
+			// respawn the fleet at once.
+			if e.worker && !e.route.Hibernate {
+				log.Printf("activator: worker %s serving %s but live symlink is now %s — respawning onto the new build", e.host, e.spawnVersion, cur)
+				a.convergeWorkerLocked(e)
+				cycled++
+				continue
+			}
 			log.Printf("activator: %s serving %s but live symlink is now %s — cycling onto the new build", e.host, e.spawnVersion, cur)
 			a.beginStopLocked(e)
 			cycled++
@@ -1428,6 +2430,14 @@ func (a *Service) sweepOnce() {
 		// only hibernating hosts are activator children and their systemd
 		// sidecar units stay disabled — the staged sidecar has exactly one
 		// possible runner.
+		//
+		// Never for a worker: it is a sidecar itself, not a host that has one
+		// (the same refusal doWake makes at wake time — restated here because
+		// this adoption arm can fire on a long-awake entry that never went
+		// through step 6 again).
+		if e.worker {
+			continue
+		}
 		if !e.sidecarWanted && a.backend.HasSidecar(e.route) {
 			e.sidecarWanted = true
 			log.Printf("activator: sidecar staged for awake %s — adopting", e.host)
@@ -1548,9 +2558,55 @@ func (a *Service) sweepOnce() {
 		// (the lease would let exactly one win, but loudly, forever). Eleven:
 		// `if a.mesh != nil && !a.mesh.owns(rt.Host) { continue }`.
 		log.Printf("activator: %s has a scheduled delivery due — waking it", rt.Host)
-		e := &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{})}
+		// A sidecar row comes up as a WORKER (registry.DueInstances returns
+		// both kinds, because the due-time index is a sidecar's only timer
+		// wake source — nothing can dial one). Woken through the instance path
+		// it would spawn via Start and spend the whole health-probe timeout
+		// dialling a socket it never binds.
+		var e *actEntry
+		if rt.IsSidecar() {
+			e = a.newWorkerEntry(rt)
+			// The value that fired, carried into the wake so a SUCCESSFUL one
+			// can consume exactly it (consumeDueTime) — a worker's stop writes
+			// no next_due at all, so without this the row keeps its passed
+			// value and this same sweep re-wakes it every tick.
+			e.dueFired = rt.NextDue
+		} else {
+			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{})}
+		}
 		a.entries[rt.Host] = e
 		go a.wake(e)
+	}
+
+	// The always-on arm: design §7.2 says the record exists ⇒ the process
+	// runs, and until this existed that held only across agent RESTARTS. The
+	// boot pass (host's runWorkerBootPass) runs once, at arming; the due loop
+	// above gates on Hibernate; so an always-on sidecar created while the
+	// agent was running had nothing that would ever start it — no request can
+	// reach one, and it has no schedule. It also covers every other way an
+	// always-on worker ends up with no live entry: a wake that failed, or a
+	// stop with no re-wake behind it.
+	//
+	// Bounded per sweep for the reason host's workerBootConcurrency is
+	// bounded: each wake claims an S3 lease and restores a database, so a box
+	// just handed a fleet of sidecars starts them in batches. The remainder
+	// comes up on the next sweep.
+	started := 0
+	for _, rt := range alwaysOn {
+		if a.shuttingDown {
+			break // the agent is going away; nothing new may claim a lease
+		}
+		if started >= maxWorkerStartsPerSweep {
+			break
+		}
+		if _, live := a.entries[rt.Host]; live {
+			continue // awake, waking, or draining a stop — none of those is stranded
+		}
+		log.Printf("activator: always-on sidecar %s is not running — starting it", rt.Host)
+		e := a.newWorkerEntry(rt)
+		a.entries[rt.Host] = e
+		go a.wake(e)
+		started++
 	}
 	a.mu.Unlock()
 }
@@ -1570,6 +2626,16 @@ func (a *Service) RetireExcept(keep map[string]bool) {
 	var waking []*actEntry
 	for _, e := range a.entries {
 		if keep[e.host] {
+			continue
+		}
+		// Workers are outside this reconcile's world entirely. `keep` is the
+		// EDGE's managed set, built by edge.Reload — which refuses a sidecar
+		// row on kind as the first act of its loop, so a worker's host can
+		// never appear in it. Without this guard every edge reload (any route
+		// change at all) would stop every running standalone sidecar. A
+		// sidecar's removal authority belongs to the sidecar reconcile pass,
+		// not to the edge's route map.
+		if e.worker {
 			continue
 		}
 		switch e.state {
@@ -1623,6 +2689,27 @@ func (a *Service) Shutdown(ctx context.Context) {
 	// below, so peers stop proxying here immediately and their wakes succeed
 	// the moment each lease releases. Deploys, box failure drills, and
 	// scale-down all ride this same path. (`a.mesh.stop(ctx)` went here.)
+	// Announce the shutdown BEFORE anything stops: a supervised respawn in
+	// flight checks this flag immediately before it spawns, so it abandons
+	// rather than starting a child this shutdown would then have to chase.
+	// (stop() waits out any respawn that got past that check, so the waits
+	// below cover the rest.)
+	a.mu.Lock()
+	a.shuttingDown = true
+	a.mu.Unlock()
+	// …and cancel the service lifetime, which TEARS DOWN any worker spawn
+	// already past that check rather than letting the stop below wait it out.
+	// The wait is right for a Bounce or an idle sleep — no deadline, and
+	// letting the exec finish is tidier — but a shutdown has a deadline it
+	// does not control: systemd's TimeoutStopSec is 90s by default, and
+	// workerSpawnTimeout alone is 2 minutes. An agent that blocks on one
+	// host's bucket materialize gets SIGKILLed mid-shutdown, which strands
+	// leases and sockets for EVERY host on the box — far worse than
+	// abandoning one respawn. The cancelled respawn aborts and closes its
+	// respawnDone, so stop()'s wait falls through immediately.
+	if a.lifeStop != nil {
+		a.lifeStop()
+	}
 	if a.sweepStop != nil {
 		close(a.sweepStop)
 		<-a.sweepDone

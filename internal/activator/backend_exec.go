@@ -1247,6 +1247,16 @@ func mergeEnv(base, overlay map[string]string) map[string]string {
 // HasSidecar: a host has a sidecar iff its sidecar EnvironmentFile exists.
 // Derived from the filesystem on purpose, the way systemd units would do it:
 // no registry column to drift from what's actually staged.
+//
+// This is the LEGACY file-staged co-spawn — Eleven runs on it today, so it
+// is not going anywhere yet. The NATIVE path is a route with
+// registry.Route.IsSidecar true: its own registry row, spawned by
+// StartWorker instead of StartSidecar, with no parent instance and no file
+// on disk. A host may carry one mechanism or the other but never both — the
+// provisioning reconciler's mint-time check (sidecar_reconcile.go) refuses
+// to mint a native row for a host this method already reports true for.
+// Retiring this file path is a follow-up gated on Eleven's own migration to
+// native sidecar records.
 func (b *ExecBackend) HasSidecar(rt registry.Route) bool {
 	_, err := os.Stat(b.pathsFor(rt).sidecarEnv)
 	return err == nil
@@ -1270,6 +1280,9 @@ func (b *ExecBackend) StartSidecar(ctx context.Context, rt registry.Route) (Proc
 // probe; its own connect/backoff loop absorbs a slow instance. The live
 // symlink exists by now: the instance spawn checked it. The ctx is unused (an
 // exec doesn't block); it's here for the backend seam's symmetry.
+//
+// This arm serves the LEGACY co-spawn only (see HasSidecar) — StartWorker is
+// the native spawn path for a standalone registry.Route.IsSidecar row.
 func (b *ExecBackend) startSidecarChild(_ context.Context, rt registry.Route) (Proc, error) {
 	fileEnv, err := readEnvFile(b.pathsFor(rt).sidecarEnv)
 	if err != nil {
@@ -1297,6 +1310,71 @@ func (b *ExecBackend) startSidecarChild(_ context.Context, rt registry.Route) (P
 		close(p.done)
 	}()
 	return p, nil
+}
+
+// StartWorker execs the host's live symlink with the route's declared argv
+// (rt.Args, a JSON array — a sidecar's `["sidecar","run"]` today, any argv a
+// future worker kind declares tomorrow) under the instance's own env layers,
+// CARLOS_*-clean like every other child this backend spawns. Like
+// StartSidecar, deliberately NO health wait: a worker binds nothing by
+// definition — no socket, no port — so there is nothing waitHealthyCtx could
+// ever dial. Unlike StartSidecar, the caller supplies extra env (the
+// per-wake sidecar token) that must WIN over the tenant's own <host>.env —
+// applied last, after instanceEnv's own merge, for exactly that reason.
+func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra map[string]string) (Proc, string, error) {
+	var argv []string
+	if err := json.Unmarshal([]byte(rt.Args), &argv); err != nil || len(argv) == 0 {
+		return nil, "", fmt.Errorf("worker %s: no runnable argv in args %q", rt.Host, rt.Args)
+	}
+	if err := b.ensureLiveLink(ctx, rt.Host); err != nil {
+		return nil, "", err
+	}
+	// Read immediately before the spawn, same reasoning as Start: the
+	// version this call returns must name the build actually exec'd.
+	spawnVer, _ := b.LiveVersion(rt.Host)
+
+	fileEnv, err := b.instanceEnv(rt)
+	if err != nil {
+		return nil, "", err
+	}
+	for k, v := range extra {
+		fileEnv = withVar(fileEnv, k, v)
+	}
+
+	// Through spawnInCgroup, not Cgroups.Start directly: that seam is what
+	// applies the route's resource tier, and a worker is a long-lived child
+	// of a tenant's app like any other. Bypassing it compiles and silently
+	// ships an uncapped process — the exact failure spawnInCgroup's own
+	// comment names.
+	cmd, err := b.spawnInCgroup(rt, func() *exec.Cmd {
+		cmd := exec.Command(b.liveLink(rt.Host), argv...)
+		cmd.Env = childEnv(fileEnv)
+		b.teeStd(cmd, rt)
+		return cmd
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	p := &childProc{cmd: cmd, done: make(chan struct{})}
+	go func() {
+		p.err = cmd.Wait()
+		// Mirrors Start's exit record (#5 review, closed here): a worker's
+		// crash is a sidecar's health word ("Crashed") the moment it lands,
+		// so the member needs the SAME explanation an instance crash gets,
+		// not silence. This fires once per actual exit, and the caller's
+		// own doubling-backoff restart (2s up to a minute, activator.go)
+		// already bounds how often an exit can happen at all — a
+		// crash-looping worker cannot make this any noisier than the
+		// restart log line it already earns internally.
+		if p.err != nil {
+			emitEvent(b.Logs, rt, "warn", "worker exited: "+RedactPaths(p.err.Error()))
+		} else {
+			emitEvent(b.Logs, rt, "info", "worker exited (exit 0)")
+		}
+		b.Cgroups.CleanupHost(rt.Host)
+		close(p.done)
+	}()
+	return p, spawnVer, nil
 }
 
 // startSidecarUnit is StartSidecar's nested body: a sidecar has no health
@@ -1404,6 +1482,21 @@ func (p *childProc) Exited() bool {
 	default:
 		return false
 	}
+}
+
+// Crashed answers the activator's procCrasher seam: a DEFINITELY non-zero
+// exit status. Read from ProcessState rather than from p.err because a clean
+// exit whose pipes outlive it comes back as exec.ErrWaitDelay (cmd.WaitDelay
+// is set on every child here) — an error that says nothing about the exit
+// status, and reading it as a crash would restart a worker that finished.
+// Anything this cannot establish reads as NOT a crash, which is procCrashed's
+// own default and for its reasons.
+func (p *childProc) Crashed() bool {
+	if !p.Exited() {
+		return false
+	}
+	st := p.cmd.ProcessState // safe: written before done closed, read after
+	return st != nil && !st.Success()
 }
 
 func (p *childProc) Stop(ctx context.Context) error {
