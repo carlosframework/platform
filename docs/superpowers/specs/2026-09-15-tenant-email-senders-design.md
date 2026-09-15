@@ -114,7 +114,66 @@ the policy this design writes.
    and confirm `GetTenant.SendingStatus` reflects it, so §8 can adopt it
    as the pause verb.
 
-Record the outcomes in this document before plans are written.
+### 4.1 Results, run 2026-09-15
+
+Run in the Tito deployment's account (665106592142, `eu-west-1`) against
+a throwaway identity `spike.teamtito.com` shaped like `tito.io`: DKIM
+verified, no custom MAIL FROM, and a default configuration set
+(`spike-other`) standing in for Classic's. Every resource was deleted
+afterwards.
+
+**1. `ses:TenantName` is enforced over SMTP. Outcome two, the good one.**
+A policy of `ses:SendRawEmail` on the identity and `spike-owned`,
+conditioned `StringEquals ses:TenantName = spike-tenant`:
+
+| send | result |
+|---|---|
+| `X-SES-TENANT` + `X-SES-CONFIGURATION-SET` | accepted |
+| no headers | 554, not authorized on the identity |
+| configuration set header only | 554, not authorized on the identity |
+
+So the tenant condition stays in the policy, and a credential cannot
+send without naming its tenant. That is real enforcement, not honour
+system, and it is what makes one customer's credential useless for
+another customer's mail.
+
+**2. There is no tenant-level default configuration set, as documented.**
+A send with `X-SES-TENANT` but no configuration-set header was refused
+with `554 ... not authorized to perform 'ses:SendRawEmail' on resource
+'...configuration-set/spike-other'`. SES applied the *identity's*
+default set, which belongs to the identity's owner. So an address sender
+must set both headers, and the bundle carries `<P>_CONFIG_SET` and
+`<P>_TENANT`.
+
+**3. Association is inert for the identity's owner, except for deletion.**
+`GetEmailIdentity` before and after `CreateTenantResourceAssociation`
+was byte-identical: DKIM tokens, `MailFromAttributes` and
+`ConfigurationSetName` all unchanged. A second IAM user with no tenant
+condition — Classic's shape — still sent on the identity with no tenant
+header, and its events still published to the identity's own default
+set, not CARLOS's. `DeleteEmailIdentity` was refused: *"Cannot delete
+... because it has tenant associations."* That is the cross-team
+contract §7 records.
+
+**4. A tenant can be paused directly, and CARLOS can tell whose pause it
+is.** `UpdateReputationEntityCustomerManagedStatus ... DISABLED` made
+the next send fail with `554 Message rejected: Sending disabled for
+<tenant arn>`. `GetTenant.SendingStatus` read `DISABLED`, and
+`GetReputationEntity` returned `SendingStatusAggregate: DISABLED` with
+`CustomerManagedStatus: {Status, Cause: "Status manually updated.",
+LastUpdatedTimestamp}` and a separate `AwsSesManagedStatus` (null here).
+Re-enabling restored sending. The tenant's policy at creation was
+`arn:aws:ses:eu-west-1:aws:reputation-policy/standard`, which is the
+auto-pausing one.
+
+So §8 adopts the tenant pause as the pause verb for any sender that has
+a tenant, keeps `SetKeyActive` for those that do not, and reads the two
+status fields apart so an SES-imposed pause is reported as SES's rather
+than silently "resumed" by CARLOS on the next day roll.
+
+**Also confirmed:** published events carry
+`ses:caller-identity: ["spike-tenant-user"]`, the bare IAM user name,
+which is what §8's attribution reads.
 
 ## 5. The sender
 
@@ -453,9 +512,11 @@ configuration set. So the sender's env bundle gains
 `<P>_CONFIG_SET`, documented as a header the app must set, and
 `carlos email status` says plainly when a sender has sent nothing —
 the honour-system limitation you accepted, and one the relay removes.
-If the spike leaves a `ses:TenantName` condition in the policy, the
-message must carry `X-SES-TENANT` as well, so the bundle also gains
-`<P>_TENANT`; if the condition comes out, it does not.
+The bundle also carries `<P>_TENANT`, because the spike (§4.1) kept the
+`ses:TenantName` condition in the policy and a send that omits it is
+refused outright. That refusal is the saving grace of the honour system:
+a message missing either header does not send silently uncounted, it
+does not send at all.
 Enable also reads the external identity's default configuration set: if
 it has one that is not associated with the sender's tenant, a
 tenant-tagged send is refused outright, so enable refuses first, with
@@ -572,13 +633,19 @@ keys alone, so one customer's bounce rate pauses that customer.
 `resumeStaleCapPause` keeps its rule: cap pauses lift on the UTC day
 roll, rate and manual pauses never do.
 
-**SES's own pauses.** A tenant carries the Standard reputation policy
-and SES can pause it independently, which `SetKeyActive` cannot lift.
-`EnsureTenant` stores `TenantArn`; status reads `GetTenant.SendingStatus`
-and reports an SES pause distinctly from a CARLOS pause; and if spike
-item 4 confirms it, `UpdateReputationEntityCustomerManagedStatus`
-becomes the pause verb for senders that have a tenant, with
-`SetKeyActive` as the fallback for those that do not.
+**The pause verb is the tenant's.** §4.1 confirmed it, so a sender with
+a tenant is paused with
+`UpdateReputationEntityCustomerManagedStatus(RESOURCE, <tenant ARN>,
+DISABLED)` and `SetKeyActive` stays the fallback for senders that have
+none. That is a better pause than deactivating a key: it takes effect on
+the next send rather than waiting for a credential refresh, and it
+leaves the credential intact so resuming is one call.
+
+`EnsureTenant` stores `TenantArn`. Status reads `GetReputationEntity`
+and keeps `CustomerManagedStatus` and `AwsSesManagedStatus` apart, so an
+SES-imposed pause is reported as SES's and is never lifted by
+`resumeStaleCapPause` on the day roll — a tenant SES disabled for
+reputation must not be resumed by a cap timer.
 
 **Status.** `carlos email status --app <app>` prints the app sender as
 today plus a line per instance sender; `--instance <host>` prints one.
