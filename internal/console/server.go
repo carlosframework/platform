@@ -3332,6 +3332,7 @@ const (
 	claimCheckFailed               // a database lookup failed
 	claimStoreFailed               // the release-store listing failed
 	claimCreateFailed              // the insert itself failed
+	claimApexHeld                  // another app already holds the name's platform apex (apex.go)
 )
 
 // normalizeAppName is the one normalization both claim doors apply before
@@ -3427,31 +3428,34 @@ func ownerExempt(prefix, ownPrefix string) bool { return prefix == ownPrefix }
 // all, and an account-scoped one legitimately reaches this function, so
 // without an explicit pin the exemption would hand every CI credential the
 // same power.
-func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool) (outcome claimOutcome, placed string) {
+//
+// held is set only with claimApexHeld: who holds the name's platform apex, so
+// a door can say so without asking again.
+func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool) (outcome claimOutcome, placed string, held *apexHold) {
 	if !release.ValidApp(name) {
-		return claimInvalid, ""
+		return claimInvalid, "", nil
 	}
 	// "new" is the literal path segment GET /a/{sqid}/apps/new resolves to —
 	// Go 1.22's mux prefers it over apps/{app}, so an app named "new" could
 	// never be viewed. Reserved before any store write, same as an invalid name.
 	if name == "new" {
-		return claimReserved, ""
+		return claimReserved, "", nil
 	}
 	// Taken means taken IN THIS ACCOUNT — app names are unique per account,
 	// never globally, so another account's "blog" is not a conflict.
 	if has, err := s.store.HasAppIn(acct.ID, name); err != nil {
-		return claimCheckFailed, ""
+		return claimCheckFailed, "", nil
 	} else if has {
-		return claimTaken, ""
+		return claimTaken, "", nil
 	}
 	// The pre-accounts checks still apply to the OPS account, where every
 	// CLI-granted and pre-accounts app lives: a name with grants or bucket
 	// objects there stays claim-proof.
 	if acct.ID == OpsAccountID {
 		if has, err := s.store.HasOwners(name); err != nil {
-			return claimCheckFailed, ""
+			return claimCheckFailed, "", nil
 		} else if has {
-			return claimTaken, ""
+			return claimTaken, "", nil
 		}
 	}
 	// The account's own prefix, plus — for ops only — the legacy unqualified
@@ -3472,10 +3476,21 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 	// and the database checks above stay outside it, as they always were.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	// A name whose platform apex another app of the account already holds is
+	// not free either, whatever the tables say: the new app would never get
+	// its own URL (apex.go).
+	if hold, err := s.apexHolder(ctx, acct, name); err != nil {
+		if apexBucketFailure(err) {
+			return claimStoreFailed, "", nil
+		}
+		return claimCheckFailed, "", nil
+	} else if hold != nil {
+		return claimApexHeld, "", hold
+	}
 	for _, prefix := range prefixes {
 		keys, err := s.cfg.Releases.List(ctx, prefix)
 		if err != nil {
-			return claimStoreFailed, ""
+			return claimStoreFailed, "", nil
 		}
 		if len(keys) == 0 {
 			continue
@@ -3496,14 +3511,14 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 		if ownerClaim && ownerExempt(prefix, ownPrefix) {
 			continue
 		}
-		return claimTaken, ""
+		return claimTaken, "", nil
 	}
 	created, err := s.store.CreateAppIn(acct.ID, name, addr, time.Now())
 	if err != nil {
-		return claimCreateFailed, ""
+		return claimCreateFailed, "", nil
 	}
 	if !created { // lost a claim race after the checks
-		return claimTaken, ""
+		return claimTaken, "", nil
 	}
 	if placement != "" {
 		if err := s.store.SetAppPlacement(acct.ID, name, placement); err != nil {
@@ -3531,7 +3546,7 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 	if _, err := release.SetPipeline(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, name, release.DefaultPipelineChannels(), addr); err != nil {
 		log.Printf("console: claim %s/%s: set default pipeline: %v", acct.Sqid, name, err)
 	}
-	return claimOK, placed
+	return claimOK, placed, nil
 }
 
 // handleNewAppForm is the create-app page; the claim itself stays on
@@ -3576,7 +3591,7 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	// The browser door never places at create time, so the second return
 	// (what actually stuck) is always "" here and there is nothing to echo
 	// it to — this form has no placement concept at all.
-	outcome, _ := s.claimApp(r.Context(), acct, name, addr, "", role == RoleOwner)
+	outcome, _, held := s.claimApp(r.Context(), acct, name, addr, "", role == RoleOwner)
 	switch outcome {
 	case claimInvalid:
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
@@ -3584,6 +3599,8 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		fail("That name is reserved.")
 	case claimTaken:
 		fail("That name is taken.")
+	case claimApexHeld:
+		fail("That name is not free: " + apexHeldSentence(s.apexHost(acct.Sqid, name), held) + ".")
 	case claimCheckFailed:
 		fail("Could not check that name. Please try again.")
 	case claimStoreFailed:

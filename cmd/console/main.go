@@ -355,6 +355,9 @@ func serve() {
 	// SES outcomes an app asked to be told about. Same placement rule as
 	// every pass above; with nothing queued, a pass is two indexed queries.
 	go srv.StartMailEventPush(context.Background())
+	// Once, at boot: log any route already sitting at another app's platform
+	// apex (internal/console/apex.go). Reports; repairs nothing.
+	go srv.ReportApexSquats(context.Background())
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

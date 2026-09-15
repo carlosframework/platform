@@ -1468,6 +1468,21 @@ func (s *Store) TrashedAppsIn(accountID int64) ([]TrashedApp, error) {
 	return out, rows.Err()
 }
 
+// AppNameState reports, in one read, whether an account holds app live, in
+// the trash, or not at all — for a caller that must tell the three apart
+// without a restore or a trash landing between two separate questions.
+func (s *Store) AppNameState(accountID int64, app string) (live, trashed bool, err error) {
+	var deletedAt int64
+	err = s.db.QueryRow(`SELECT deleted_at FROM apps WHERE account_id = ? AND app = ?`, accountID, app).Scan(&deletedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return deletedAt == 0, deletedAt != 0, nil
+}
+
 // HasTrashedAppIn reports whether an account holds a TRASHED row for app —
 // the check the claim-once door uses to explain a refusal ("that name is in
 // the trash") rather than just saying no.
