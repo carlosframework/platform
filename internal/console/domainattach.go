@@ -156,7 +156,7 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 	}
 
 	if s.directAppsDomainHost(host) {
-		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity, "an app with no running route can only attach a static domain — deploy first, then attach"}
+		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity, hostUnavailableMsg}
 	}
 
 	// --- first-route attach: this host becomes the app's primary --------

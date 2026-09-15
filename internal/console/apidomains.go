@@ -95,7 +95,7 @@ func (s *Server) deniedDomains(exemptAppsDomain bool) []string {
 		}
 		deny = append(deny, entry)
 	}
-	steeringHost := normalizeHost(s.cfg.SteeringHost)
+	steeringHost := strings.TrimSuffix(normalizeHost(strings.TrimSpace(s.cfg.SteeringHost)), ".")
 	if steeringHost == "" && domain != "" {
 		steeringHost = "edge." + domain
 	}

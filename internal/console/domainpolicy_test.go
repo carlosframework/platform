@@ -250,8 +250,8 @@ func TestAppsDomainAliasAccountAuthority(t *testing.T) {
 			t.Errorf("%s/%s: denied=%v, want %v", tc.account, tc.host, got, tc.denied)
 		}
 	}
-	s.cfg.SteeringHost = "steering.platform.example.test"
-	if !s.domainHostDenied(s.cfg.SteeringHost, "bap") {
+	s.cfg.SteeringHost = "steering.platform.example.test."
+	if !s.domainHostDenied("steering.platform.example.test", "bap") {
 		t.Fatal("steering host allowed")
 	}
 }
