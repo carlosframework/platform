@@ -465,14 +465,20 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 		log.Printf("console: ses events: listing accounts for %s: %v", ev.Domain, err)
 		return
 	}
-	// The event's own timestamp decides which day's counters it lands in;
-	// a missing one (mail.ParseEvent leaves At zero when SES omits or
-	// mis-shapes mail.timestamp) falls back to now rather than bucketing
-	// into 0001-01-01. The SAME instant is then reused as enforceMailLimits'
-	// "now", so the cap/rate check reads the same day the count just landed
-	// in — using time.Now() there instead could evaluate a different UTC day
-	// than the one just written, right at midnight.
-	at := ev.At
+	// The SEND decides which day's counters an event lands in — never the
+	// bounce, the complaint or the delivery, which can arrive hours or days
+	// later. The rate limiter divides a day's bounces and complaints by that
+	// same day's sends, so an event must count against the day its message
+	// was sent: a bounce at 00:05 for a message sent at 23:50 counted on the
+	// new day reads as a bounce rate over a handful of sends, and pauses a
+	// healthy tenant. (ev.At is the event's own time, for the log; ev.SentAt
+	// is mail.timestamp.) A missing send time (mail.ParseEvent leaves it
+	// zero when SES omits or mis-shapes it) falls back to now rather than
+	// bucketing into 0001-01-01. The SAME instant is then reused as
+	// enforceMailLimits' "now", so the cap/rate check reads the same day the
+	// count just landed in — using time.Now() there instead could evaluate a
+	// different UTC day than the one just written, right at midnight.
+	at := ev.SentAt
 	if at.IsZero() {
 		at = time.Now()
 	}

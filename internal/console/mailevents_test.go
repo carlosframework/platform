@@ -271,3 +271,41 @@ func TestTheMailLogBelongsToTheAppNotItsName(t *testing.T) {
 		t.Errorf("after a move: dest=%d ops=%d, want 1 and 0", logOf("dest", "moving"), logOf(release.OpsAccount, "moving"))
 	}
 }
+
+// A bounce, a complaint or a delivery can arrive long after its message was
+// sent, and the rate limiter divides a day's bounces by that same day's
+// sends. So the counts file an event under the day it was SENT, whatever
+// day it arrives — a late bounce landing on the new day would read as a
+// bounce rate over a handful of sends and pause a healthy tenant.
+func TestALateBounceCountsAgainstTheDayItWasSent(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "harbour", "bill@tito.io", now); err != nil {
+		t.Fatal(err)
+	}
+	rec := &mail.DomainRecord{
+		Domain: "harbour.example", Kind: mail.KindCustom, Apps: []string{"harbour"},
+		Regions: map[string]*mail.RegionState{"eu-west-1": {
+			IdentityARN: "arn:aws:ses:eu-west-1:1:identity/harbour.example", Status: mail.StatusVerified,
+		}},
+		CreatedAt: now,
+	}
+	if _, err := mail.PutDomain(ctx, fx.rel, release.OpsAccount, rec, ""); err != nil {
+		t.Fatal(err)
+	}
+	sent := time.Date(2026, 9, 14, 23, 50, 0, 0, time.UTC)
+	ev := bounceTo("ann@example.com", "m-late", sent.Add(15*time.Minute)) // bounces at 00:05 the next day
+	ev.Domain, ev.SentAt = "harbour.example", sent
+	fx.srv.recordAndEnforceMail(ctx, ev, "sns-late")
+
+	for day, want := range map[string]int{"2026-09-14": 1, "2026-09-15": 0} {
+		c, err := fx.st.MailCounts(ctx, release.OpsAccount, "harbour", day)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Bounces != want {
+			t.Errorf("bounces on %s = %d, want %d — counted against the day it arrived, not the day it was sent", day, c.Bounces, want)
+		}
+	}
+}
