@@ -908,7 +908,11 @@ body whose `account` and `app` do not name the host the request arrived on —
 `<app>.<account>.` — since the key is the deployment's, not the app's. The
 body's `id` is the same on every retry of one event. Bare, `events push` shows
 where events go and how delivery has been going; `--off` stops it and takes the
-key back out. Nothing is sent to an app while it is in the trash.
+key back out. While an app is in the trash, what was queued for it is given
+up on and new events are dropped, not held for a restore. An app that accepts
+nothing for a day — every attempt answered with anything but 2xx — has its push
+suspended: what is waiting is given up on, nothing new is queued, and `events
+push` says so. Running `events push --path` again turns it back on.
 
 `credentials create` mints a standalone SMTP credential for something not running on CARLOS — a laptop, a
 cron box — printed once on that command's output and nowhere else. `rotate`

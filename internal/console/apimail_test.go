@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/release"
@@ -1232,5 +1233,26 @@ func TestAPIEmailPushNeedsSomewhereToSend(t *testing.T) {
 	}
 	if hook, _ := fx.st.MailEventHookFor(context.Background(), fx.sqid, "titogo"); hook != nil {
 		t.Error("a push was recorded with nowhere to send it")
+	}
+}
+
+// TestAPIEmailPushOffTakesTheKeyOutEvenWithNoPush: turning the push on
+// delivers the key before it records the push, so a failure between the two
+// leaves a key and no push — and --off must still take the key out.
+func TestAPIEmailPushOffTakesTheKeyOutEvenWithNoPush(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-push-halfway")
+	fx.srv.cfg.AppsDomain = "oncarlos.com"
+	app := "titogo"
+	key, _ := fx.st.MailEventsSigningKey()
+	if _, err := appconfig.Apply(context.Background(), fx.rel, fx.sqid, app,
+		map[string]appconfig.Var{MailEventsKeyEnv: {Kind: "env", Value: mailEventsPublicKey(key)}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := rawReq(t, http.MethodDelete, emailURL(fx, app)+"/events/push", token, "")
+	if status != http.StatusOK {
+		t.Fatalf("off: %d %s", status, body)
+	}
+	if _, ok := appVars(t, fx, app)[MailEventsKeyEnv]; ok {
+		t.Errorf("%s was left behind by --off with no push recorded", MailEventsKeyEnv)
 	}
 }

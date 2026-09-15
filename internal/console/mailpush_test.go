@@ -186,7 +186,7 @@ func TestADeliveryReachesTheAppSigned(t *testing.T) {
 	if len(p.Recipients) != 1 || p.Recipients[0].Address != "ann@example.com" || p.Recipients[0].Status != "5.1.1" {
 		t.Errorf("recipients = %+v", p.Recipients)
 	}
-	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book")
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{})
 	if st.Delivered != 1 || st.Pending != 0 || st.LastDelivered.IsZero() {
 		t.Errorf("status after delivery = %+v", st)
 	}
@@ -223,7 +223,7 @@ func TestAFailedDeliveryBacksOffAndIsGivenUpOn(t *testing.T) {
 	tick := func() time.Time { return clock }
 
 	fx.srv.mailPushPass(ctx, tick)
-	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book")
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{})
 	if st.Pending != 1 || st.LastStatus != 503 || !strings.Contains(st.LastError, "503") || !st.LastFailedAt.Equal(clock) {
 		t.Fatalf("after one failure: %+v — the failure should be dated when it happened, %s", st, clock.UTC())
 	}
@@ -240,7 +240,7 @@ func TestAFailedDeliveryBacksOffAndIsGivenUpOn(t *testing.T) {
 	if hits != len(mailPushBackoff)+1 {
 		t.Errorf("attempts = %d, want %d", hits, len(mailPushBackoff)+1)
 	}
-	st, _ = fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book")
+	st, _ = fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{})
 	if st.Abandoned != 1 || st.Pending != 0 {
 		t.Errorf("after the schedule is spent: %+v", st)
 	}
@@ -269,7 +269,7 @@ func TestADeliveryDoesNotFollowARedirect(t *testing.T) {
 	ctx := context.Background()
 	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", "m-ann", time.Now())), "sns-1")
 	fx.srv.mailPushPass(ctx, time.Now)
-	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book")
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{})
 	if st.Delivered != 0 || !strings.Contains(st.LastError, "redirect") {
 		t.Errorf("a redirect counted as delivered, or went unexplained: %+v", st)
 	}
@@ -352,7 +352,7 @@ func TestAHungAppDoesNotHoldUpAnotherApp(t *testing.T) {
 	if hungHits != 1 {
 		t.Errorf("the hung app was tried %d times in one pass, want 1 — its turn ends at the first silence", hungHits)
 	}
-	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book")
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{})
 	if st.Pending != 5 {
 		t.Errorf("the hung app's deliveries should all still be waiting: %+v", st)
 	}
@@ -400,7 +400,7 @@ func TestNothingIsPushedForATrashedApp(t *testing.T) {
 	if hits != 0 {
 		t.Error("a delivery went to a trashed app's host")
 	}
-	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book")
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{})
 	if st.Abandoned != 1 || st.Pending != 0 {
 		t.Errorf("a trashed app's delivery should be given up on: %+v", st)
 	}
@@ -466,5 +466,201 @@ func TestAFailingAppEndsItsTurnAtTheFirstFailure(t *testing.T) {
 	defer mu.Unlock()
 	if hits != 1 {
 		t.Errorf("a failing app was offered %d rows in one pass, want 1", hits)
+	}
+}
+
+// An app that accepts nothing for a day is suspended: what is waiting is
+// given up on, nothing new is queued, and turning the push on again lifts
+// it. Without this, a failing app's backlog grows for the thirty days the
+// queue is kept.
+func TestADayOfFailuresSuspendsThePush(t *testing.T) {
+	hits := 0
+	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusNotFound)
+	})
+	ctx := context.Background()
+	send := func(id string, at time.Time) {
+		fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", id, at)), "sns-"+id)
+	}
+	clock := time.Now()
+	tick := func() time.Time { return clock }
+	for i := 0; i < 20; i++ {
+		send("m-"+strconv.Itoa(i), clock)
+	}
+	fx.srv.mailPushPass(ctx, tick)
+	hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-book")
+	if hook.FailingSince.IsZero() || hook.Suspended() {
+		t.Fatalf("after the first failure: %+v", hook)
+	}
+
+	// Most of a day of failing is not a day.
+	clock = clock.Add(23 * time.Hour)
+	fx.srv.mailPushPass(ctx, tick)
+	if hook, _ = fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-book"); hook.Suspended() {
+		t.Fatal("suspended before a day had passed")
+	}
+
+	clock = clock.Add(2 * time.Hour)
+	fx.srv.mailPushPass(ctx, tick)
+	hook, _ = fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-book")
+	if !hook.Suspended() || !strings.Contains(hook.SuspendedWhy, "404") {
+		t.Fatalf("a day of failures should suspend, saying what the app answered: %+v", hook)
+	}
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", hook.SetAt)
+	if st.Pending != 0 || st.Abandoned != 20 {
+		t.Errorf("a suspension should give up on the whole queue: %+v", st)
+	}
+
+	// Suspended: nothing new is queued, and a pass sends nothing.
+	send("m-late", clock)
+	if n := queued(t, fx, "jb-book"); n != 20 {
+		t.Errorf("a suspended push queued more (%d rows)", n)
+	}
+	before := hits
+	clock = clock.Add(time.Hour)
+	fx.srv.mailPushPass(ctx, tick)
+	if hits != before {
+		t.Error("a suspended push was sent to")
+	}
+
+	// Turning it on again lifts the suspension and starts clean.
+	if err := fx.st.SetMailEventHook(ctx, release.OpsAccount, "jb-book", "/mail/events", "bill@tito.io", clock); err != nil {
+		t.Fatal(err)
+	}
+	hook, _ = fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-book")
+	if hook.Suspended() || !hook.FailingSince.IsZero() {
+		t.Errorf("turning it on again should lift the suspension: %+v", hook)
+	}
+	send("m-after", clock)
+	if n := queued(t, fx, "jb-book"); n != 21 {
+		t.Errorf("after turning it on again, events should queue: %d rows", n)
+	}
+}
+
+// A run of failures belongs to a backlog, not to the app's history: an app
+// whose queue emptied — here by its only delivery running out of retries,
+// with nothing ever landing — is not suspended by its next miss days later.
+func TestAnOldFailureWithNothingWaitingDoesNotSuspend(t *testing.T) {
+	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
+	ctx := context.Background()
+	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", "m-1", time.Now())), "sns-1")
+	var created int64
+	fx.st.db.QueryRow(`SELECT created_at FROM mail_event_deliveries`).Scan(&created)
+	clock := time.Unix(created, 0)
+	tick := func() time.Time { return clock }
+	fx.srv.mailPushPass(ctx, tick)
+	for _, wait := range mailPushBackoff {
+		clock = clock.Add(wait)
+		fx.srv.mailPushPass(ctx, tick)
+	}
+	if st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", time.Time{}); st.Pending != 0 || st.Abandoned != 1 {
+		t.Fatalf("the one delivery should have run out of retries by now: %+v", st)
+	}
+	clock = clock.Add(3 * 24 * time.Hour)
+	fx.srv.mailPushPass(ctx, tick) // nothing waiting: the run ends here
+	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("bob@example.com", "m-2", clock)), "sns-2")
+	fx.st.db.Exec(`UPDATE mail_event_deliveries SET next_at = ?, created_at = ? WHERE notice = 'sns-2'`, clock.Unix(), clock.Unix())
+	fx.srv.mailPushPass(ctx, tick)
+	if hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-book"); hook.Suspended() {
+		t.Errorf("one miss after days of quiet suspended the push: %+v", hook)
+	}
+}
+
+// A pass seeks each app's oldest due rows through an index rather than
+// sorting everything due: its cost follows the number of apps asking, not
+// the size of anyone's backlog.
+func TestAPassDoesNotSortAnAppsBacklog(t *testing.T) {
+	fx := newConsoleFixture(t)
+	rows, err := fx.st.db.Query(`EXPLAIN QUERY PLAN `+mailPushDueSQL, "beb", "jb-book", time.Now().Unix(), mailPushPerApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		rows.Scan(&id, &parent, &notused, &detail)
+		plan = append(plan, detail)
+	}
+	joined := strings.Join(plan, " | ")
+	if !strings.Contains(joined, "mail_event_deliveries_app_due") || strings.Contains(joined, "TEMP B-TREE") {
+		t.Errorf("the due read should seek the per-app index without sorting: %s", joined)
+	}
+
+	// And a large backlog costs a pass one app's worth of rows.
+	sent := 0
+	fx2, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) { sent++; w.WriteHeader(http.StatusNoContent) })
+	ctx := context.Background()
+	now := time.Now()
+	for i := 0; i < 2000; i++ {
+		if err := fx2.st.EnqueueMailEventDelivery(ctx, release.OpsAccount, "jb-book", "bulk-"+strconv.Itoa(i), []byte(`{}`), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fx2.srv.mailPushPass(ctx, time.Now)
+	if sent != mailPushPerApp {
+		t.Errorf("one pass sent %d, want %d", sent, mailPushPerApp)
+	}
+}
+
+// Turning the push off and on again, or lifting a suspension, starts the
+// status afresh: an old failure is not reported as the last attempt.
+func TestTheStatusForgetsFailuresFromBeforeThePushWasTurnedOn(t *testing.T) {
+	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
+	ctx := context.Background()
+	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", "m-1", time.Now())), "sns-1")
+	fx.srv.mailPushPass(ctx, time.Now)
+	if _, err := fx.st.DeleteMailEventHook(ctx, release.OpsAccount, "jb-book", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().Add(time.Minute)
+	if err := fx.st.SetMailEventHook(ctx, release.OpsAccount, "jb-book", "/mail/events", "bill@tito.io", later); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book", later)
+	if st.LastError != "" || st.LastStatus != 0 {
+		t.Errorf("a failure from before the push was turned on again was reported: %+v", st)
+	}
+	var why, lastErr string
+	fx.st.db.QueryRow(`SELECT abandoned_why, last_error FROM mail_event_deliveries`).Scan(&why, &lastErr)
+	if why != "push turned off" || !strings.Contains(lastErr, "503") {
+		t.Errorf("giving up should record why without overwriting what the app answered: why=%q last_error=%q", why, lastErr)
+	}
+}
+
+// A move to another account drops the queue, like a rename: the bodies name
+// the old account.
+func TestAMoveDropsTheQueue(t *testing.T) {
+	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) {})
+	ctx := context.Background()
+	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-site", bounceTo("ann@example.com", "m-1", time.Now())), "sns-1")
+	if err := fx.st.CreateAccount(99, "dest", "Destination", "bill@tito.io", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.MoveApp("jb-site", OpsAccountID, 99); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	fx.st.db.QueryRow(`SELECT count(*) FROM mail_event_deliveries WHERE app = 'jb-site'`).Scan(&n)
+	if n != 0 {
+		t.Errorf("a move carried %d queued deliveries naming the old account", n)
+	}
+	if hook, _ := fx.st.MailEventHookFor(ctx, "dest", "jb-site"); hook == nil {
+		t.Error("the push itself should move with the app")
+	}
+}
+
+// A prune that fails is not stamped, and does not cost the pass.
+func TestAFailedQueuePruneIsTriedAgain(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := fx.st.pruneMailEventDeliveries(ctx, time.Now()); err == nil {
+		t.Fatal("a prune with a cancelled context should fail")
+	}
+	if got := fx.st.mailPushPruned.Load(); got != 0 {
+		t.Errorf("the stamp was left at %d after a failed prune", got)
 	}
 }

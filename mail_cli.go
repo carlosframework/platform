@@ -942,14 +942,18 @@ func runEmailEvents(args []string) {
 
 // apiEmailPushReply is what the three push doors answer.
 type apiEmailPushReply struct {
-	On        bool                 `json:"on"`
-	Path      string               `json:"path,omitempty"`
-	URL       string               `json:"url,omitempty"`
-	KeyEnv    string               `json:"key_env"`
-	PublicKey string               `json:"public_key,omitempty"`
-	SetBy     string               `json:"set_by,omitempty"`
-	SetAt     time.Time            `json:"set_at,omitempty"`
-	Status    apiEmailPushDelivery `json:"status"`
+	On        bool      `json:"on"`
+	Path      string    `json:"path,omitempty"`
+	URL       string    `json:"url,omitempty"`
+	KeyEnv    string    `json:"key_env"`
+	PublicKey string    `json:"public_key,omitempty"`
+	SetBy     string    `json:"set_by,omitempty"`
+	SetAt     time.Time `json:"set_at,omitempty"`
+	// SuspendedAt is set when the push was suspended after a day in which
+	// the app accepted nothing; SuspendedWhy says what the last attempt got.
+	SuspendedAt  time.Time            `json:"suspended_at,omitempty"`
+	SuspendedWhy string               `json:"suspended_why,omitempty"`
+	Status       apiEmailPushDelivery `json:"status"`
 }
 
 type apiEmailPushDelivery struct {
@@ -1039,6 +1043,13 @@ func printEmailPush(w io.Writer, app string, res apiEmailPushReply, justSet bool
 		mutedf(w, "turn it on: carlos email events push --app %s --path /mail/events", app)
 		return
 	}
+	if !res.SuspendedAt.IsZero() {
+		fmt.Fprintf(w, "%s's email events push is SUSPENDED since %s\n", app, res.SuspendedAt.Local().Format("2006-01-02 15:04"))
+		fmt.Fprintf(w, "  %s\n", res.SuspendedWhy)
+		fmt.Fprintf(w, "  nothing is queued or sent while it is suspended; what was waiting was given up on\n")
+		mutedf(w, "  when %s answers 2xx again, turn it back on: carlos email events push --app %s --path %s", res.URL, app, res.Path)
+		return
+	}
 	fmt.Fprintf(w, "%s is told about its email at %s\n", app, res.URL)
 	fmt.Fprintf(w, "  verify with %s: an Ed25519 public key, standard base64\n", res.KeyEnv)
 	if justSet {
@@ -1053,7 +1064,7 @@ func printEmailPush(w io.Writer, app string, res apiEmailPushReply, justSet bool
 		fmt.Fprintf(w, "  last attempt failed: %s\n", st.LastError)
 		switch {
 		case st.LastStatus == http.StatusNotFound:
-			mutedf(w, "  the app has nothing at %s yet — deploy the handler; waiting deliveries are retried", res.Path)
+			mutedf(w, "  the app has nothing at %s yet — deploy the handler; waiting deliveries are retried, and a day with none accepted suspends the push", res.Path)
 		case st.LastStatus == http.StatusUnauthorized:
 			mutedf(w, "  a 401 is usually carlos gate — a gated app cannot receive email events")
 		}

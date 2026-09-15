@@ -1209,3 +1209,19 @@ func TestPrintEmailPushPointsAtTheFix(t *testing.T) {
 		t.Errorf("an old failure was reported after a later delivery landed:\n%s", buf.String())
 	}
 }
+
+// A suspended push says so first, says why, and says how to turn it back on.
+func TestPrintEmailPushSaysItIsSuspended(t *testing.T) {
+	var buf bytes.Buffer
+	printEmailPush(&buf, "jb-book", apiEmailPushReply{
+		On: true, Path: "/mail/events", URL: "https://jb-book.beb.oncarlos.com/mail/events", KeyEnv: "CARLOS_MAIL_EVENTS_KEY",
+		SuspendedAt:  time.Date(2026, 9, 15, 9, 0, 0, 0, time.UTC),
+		SuspendedWhy: "nothing was accepted for a day — the last attempt answered 404",
+	}, false)
+	out := buf.String()
+	for _, want := range []string{"SUSPENDED", "answered 404", "given up on", "carlos email events push --app jb-book --path /mail/events"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q:\n%s", want, out)
+		}
+	}
+}

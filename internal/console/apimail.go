@@ -734,13 +734,21 @@ func (s *Server) emailPushReply(ctx context.Context, acct *Account, app string) 
 	if err != nil {
 		return nil, err
 	}
-	st, err := s.store.MailEventPushStatusFor(ctx, acct.Sqid, app)
+	var since time.Time
+	if hook != nil {
+		since = hook.SetAt
+	}
+	st, err := s.store.MailEventPushStatusFor(ctx, acct.Sqid, app, since)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]any{"on": hook != nil, "key_env": MailEventsKeyEnv, "status": st}
 	if hook == nil {
 		return out, nil
+	}
+	if hook.Suspended() {
+		out["suspended_at"] = hook.SuspendedAt
+		out["suspended_why"] = hook.SuspendedWhy
 	}
 	key, err := s.store.MailEventsSigningKey()
 	if err != nil {
@@ -862,14 +870,17 @@ func (s *Server) handleAPIEmailPushOff(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not turn the email events push off — try again")
 		return
 	}
+	// The key is taken out whether or not a push was on: turning it on
+	// delivers the key before recording the hook, so a failure between the
+	// two leaves a key with no push, and --off is how that is cleaned up.
+	if removed, err := appconfig.Apply(ctx, s.cfg.Releases, acct.Sqid, app, nil, []string{MailEventsKeyEnv}); err != nil {
+		// A key left in the environment verifies nothing that will ever
+		// arrive. Said, not failed.
+		log.Printf("console: api email push off %s/%s: unsetting %s: %v", acct.Sqid, app, MailEventsKeyEnv, err)
+	} else if removed > 0 {
+		s.bumpSerial(ctx)
+	}
 	if was {
-		if _, err := appconfig.Apply(ctx, s.cfg.Releases, acct.Sqid, app, nil, []string{MailEventsKeyEnv}); err != nil {
-			// The push is already off; a key left in the environment verifies
-			// nothing that will ever arrive. Said, not failed.
-			log.Printf("console: api email push off %s/%s: unsetting %s: %v", acct.Sqid, app, MailEventsKeyEnv, err)
-		} else {
-			s.bumpSerial(ctx)
-		}
 		s.audit(acct, app, addr, "email-events-push-off", "stopped pushing email events (cli)")
 	}
 	out, err := s.emailPushReply(ctx, acct, app)

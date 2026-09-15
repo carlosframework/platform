@@ -246,12 +246,20 @@ func (s *Store) migrate() error {
 		// Where an app wants to be told about its email (mailpush.go): one
 		// path per app, POSTed on the app's own platform host. Absent row =
 		// the app is not told, which is every app until it asks.
+		//
+		// failing_since is when the app's current run of failed deliveries
+		// began (0: none), and suspended_at when the push was suspended for
+		// a day of them (0: not suspended) — see mailPushSuspendAfter. Both
+		// clear when the push is turned on again.
 		`CREATE TABLE IF NOT EXISTS mail_event_hooks (
-  account TEXT NOT NULL,
-  app     TEXT NOT NULL,
-  path    TEXT NOT NULL,
-  set_by  TEXT NOT NULL,
-  set_at  INTEGER NOT NULL,
+  account       TEXT NOT NULL,
+  app           TEXT NOT NULL,
+  path          TEXT NOT NULL,
+  set_by        TEXT NOT NULL,
+  set_at        INTEGER NOT NULL,
+  failing_since INTEGER NOT NULL DEFAULT 0,
+  suspended_at  INTEGER NOT NULL DEFAULT 0,
+  suspended_why TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (account, app)
 );`,
 		// The queue of those notifications, one row per SES notification per
@@ -274,9 +282,13 @@ func (s *Store) migrate() error {
   last_attempt_at INTEGER NOT NULL DEFAULT 0,
   last_status  INTEGER NOT NULL DEFAULT 0,
   last_error   TEXT NOT NULL DEFAULT '',
+  abandoned_why TEXT NOT NULL DEFAULT '',
   UNIQUE (account, app, notice)
 );`,
-		`CREATE INDEX IF NOT EXISTS mail_event_deliveries_due ON mail_event_deliveries (delivered_at, abandoned_at, next_at);`,
+		// A pass seeks each app's oldest due rows through this index, so its
+		// cost follows the number of apps asking, not the size of anyone's
+		// backlog.
+		`CREATE INDEX IF NOT EXISTS mail_event_deliveries_app_due ON mail_event_deliveries (account, app, delivered_at, abandoned_at, next_at);`,
 		`CREATE INDEX IF NOT EXISTS mail_event_deliveries_by_age ON mail_event_deliveries (created_at);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {

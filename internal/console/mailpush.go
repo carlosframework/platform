@@ -36,6 +36,18 @@ package console
 // its own clock, and a body whose account or app is not its own — the key is
 // the deployment's, so the last check is what stops one app's event,
 // replayed at another, from being believed there.
+//
+// WHAT ONE APP CAN COST OTHERS. A pass starts from the apps that asked, and
+// reads each one's oldest due rows through an index, so its cost follows how
+// many apps ask, not how much any of them has queued. Apps are sent to eight
+// at a time across the whole deployment, not per account, and an app's turn
+// ends at its first failure — so a hung app holds one slot for one timeout a
+// pass, and an account with many hung apps costs everyone about ten seconds
+// a pass per eight of them. An app that answers 2xx slowly keeps its turn,
+// and can hold a slot for up to five timeouts. And an app that has accepted
+// nothing for a day is suspended: its queue is given up on and nothing more
+// is queued until the push is turned on again (mailPushSuspendAfter), so a
+// failing app cannot grow a backlog that a pass has to carry for a month.
 
 import (
 	"bytes"
@@ -79,7 +91,12 @@ const (
 	// front of anybody else's.
 	mailPushPerApp = 5
 	mailPushApps   = 8
-	mailPushBatch  = 400
+	// mailPushSuspendAfter is how long an app may go on failing — every
+	// attempt at every row answered with anything but a 2xx — before its
+	// push is suspended. A day is past any deploy an app could be halfway
+	// through, and it bounds what a failing app can have queued to a day of
+	// its own mail.
+	mailPushSuspendAfter = 24 * time.Hour
 	// mailPushPruneEvery bounds how often the queue is trimmed, as the log is.
 	mailPushPruneEvery = time.Hour
 	mailPushMaxBody    = 64 << 10
@@ -266,29 +283,140 @@ type MailEventHook struct {
 	Path  string
 	SetBy string
 	SetAt time.Time
+	// FailingSince is when the app's current run of failed deliveries began;
+	// zero when it has none. SuspendedAt is when the push was suspended for
+	// failing for a day, and SuspendedWhy says what the last attempt got.
+	FailingSince time.Time
+	SuspendedAt  time.Time
+	SuspendedWhy string
 }
 
+// Suspended reports whether the push is suspended.
+func (h *MailEventHook) Suspended() bool { return h != nil && !h.SuspendedAt.IsZero() }
+
+// SetMailEventHook turns the push on, or moves its path — and, either way,
+// lifts a suspension and forgets the run of failures behind it: turning it
+// on again is how a member says the handler is there now.
 func (s *Store) SetMailEventHook(ctx context.Context, acct, app, path, by string, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO mail_event_hooks (account, app, path, set_by, set_at) VALUES (?, ?, ?, ?, ?)
-ON CONFLICT(account, app) DO UPDATE SET path = excluded.path, set_by = excluded.set_by, set_at = excluded.set_at`,
+ON CONFLICT(account, app) DO UPDATE SET path = excluded.path, set_by = excluded.set_by, set_at = excluded.set_at,
+  failing_since = 0, suspended_at = 0, suspended_why = ''`,
 		acct, app, path, by, now.Unix())
 	return err
 }
 
+const mailEventHookColumns = `account, app, path, set_by, set_at, failing_since, suspended_at, suspended_why`
+
+type mailEventHookRow struct {
+	Account, App string
+	MailEventHook
+}
+
+func scanMailEventHook(scan func(...any) error) (mailEventHookRow, error) {
+	var h mailEventHookRow
+	var setAt, failing, suspended int64
+	if err := scan(&h.Account, &h.App, &h.Path, &h.SetBy, &setAt, &failing, &suspended, &h.SuspendedWhy); err != nil {
+		return h, err
+	}
+	h.SetAt = time.Unix(setAt, 0).UTC()
+	if failing > 0 {
+		h.FailingSince = time.Unix(failing, 0).UTC()
+	}
+	if suspended > 0 {
+		h.SuspendedAt = time.Unix(suspended, 0).UTC()
+	}
+	return h, nil
+}
+
 // MailEventHookFor answers nil when the app has not asked.
 func (s *Store) MailEventHookFor(ctx context.Context, acct, app string) (*MailEventHook, error) {
-	var h MailEventHook
-	var at int64
-	err := s.db.QueryRowContext(ctx, `SELECT path, set_by, set_at FROM mail_event_hooks WHERE account = ? AND app = ?`, acct, app).
-		Scan(&h.Path, &h.SetBy, &at)
+	h, err := scanMailEventHook(s.db.QueryRowContext(ctx,
+		`SELECT `+mailEventHookColumns+` FROM mail_event_hooks WHERE account = ? AND app = ?`, acct, app).Scan)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	h.SetAt = time.Unix(at, 0).UTC()
-	return &h, nil
+	return &h.MailEventHook, nil
+}
+
+// activeMailEventHooks is every push that is on and not suspended: where a
+// pass starts.
+func (s *Store) activeMailEventHooks(ctx context.Context) ([]mailEventHookRow, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+mailEventHookColumns+` FROM mail_event_hooks WHERE suspended_at = 0 ORDER BY account, app`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []mailEventHookRow
+	for rows.Next() {
+		h, err := scanMailEventHook(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// noteMailEventTurn records how an app's turn in a pass went: a delivery
+// that landed ends any run of failures; a failure starts one if none is
+// running; and a run that has lasted mailPushSuspendAfter suspends the push
+// and gives up on its queue, in one transaction. It answers whether the push
+// is now suspended.
+func (s *Store) noteMailEventTurn(ctx context.Context, h mailEventHookRow, landed bool, failure string, now time.Time) (bool, error) {
+	switch {
+	case landed:
+		if h.FailingSince.IsZero() {
+			return false, nil
+		}
+		_, err := s.db.ExecContext(ctx, `UPDATE mail_event_hooks SET failing_since = 0 WHERE account = ? AND app = ?`, h.Account, h.App)
+		return false, err
+	case failure == "":
+		return false, nil
+	case h.FailingSince.IsZero():
+		_, err := s.db.ExecContext(ctx, `UPDATE mail_event_hooks SET failing_since = ? WHERE account = ? AND app = ? AND failing_since = 0`,
+			now.Unix(), h.Account, h.App)
+		return false, err
+	case now.Sub(h.FailingSince) < mailPushSuspendAfter:
+		return false, nil
+	}
+	why := "nothing was accepted for a day — the last attempt " + strings.TrimPrefix(failure, "no answer: ")
+	if strings.HasPrefix(failure, "no answer") {
+		why = "nothing was accepted for a day — the last attempt got no answer"
+	}
+	if len(why) > 300 {
+		why = why[:300]
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE mail_event_hooks SET suspended_at = ?, suspended_why = ? WHERE account = ? AND app = ? AND set_at = ?`,
+		now.Unix(), why, h.Account, h.App, h.SetAt.Unix()); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE mail_event_deliveries SET abandoned_at = ?, abandoned_why = 'push suspended'
+WHERE account = ? AND app = ? AND delivered_at = 0 AND abandoned_at = 0`, now.Unix(), h.Account, h.App); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// clearMailEventFailing ends a run of failures that has no queue left behind
+// it: failing_since measures one backlog's failing, not the app's history,
+// so an app that failed once last week is not suspended by its next miss.
+func (s *Store) clearMailEventFailing(ctx context.Context, h mailEventHookRow) error {
+	if h.FailingSince.IsZero() {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE mail_event_hooks SET failing_since = 0
+WHERE account = ? AND app = ? AND NOT EXISTS (
+  SELECT 1 FROM mail_event_deliveries WHERE account = ? AND app = ? AND delivered_at = 0 AND abandoned_at = 0)`,
+		h.Account, h.App, h.Account, h.App)
+	return err
 }
 
 // DeleteMailEventHook turns the push off, and gives up on everything still
@@ -306,7 +434,7 @@ func (s *Store) DeleteMailEventHook(ctx context.Context, acct, app string, now t
 		return false, err
 	}
 	n, _ := res.RowsAffected()
-	if _, err := tx.ExecContext(ctx, `UPDATE mail_event_deliveries SET abandoned_at = ?, last_error = 'push turned off'
+	if _, err := tx.ExecContext(ctx, `UPDATE mail_event_deliveries SET abandoned_at = ?, abandoned_why = 'push turned off'
 WHERE account = ? AND app = ? AND delivered_at = 0 AND abandoned_at = 0`, now.Unix(), acct, app); err != nil {
 		return false, err
 	}
@@ -331,16 +459,19 @@ type mailEventDelivery struct {
 	Attempts int
 }
 
-// dueMailEventDeliveries is what a pass may send: at most perApp rows for
-// any one app, oldest first within it, so a backlog is its own app's to wait
-// behind.
-func (s *Store) dueMailEventDeliveries(ctx context.Context, now time.Time, perApp, limit int) ([]mailEventDelivery, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, account, app, payload, attempts FROM (
-  SELECT id, account, app, payload, attempts, next_at,
-    ROW_NUMBER() OVER (PARTITION BY account, app ORDER BY next_at, id) AS nth
-  FROM mail_event_deliveries
-  WHERE delivered_at = 0 AND abandoned_at = 0 AND next_at <= ?
-) WHERE nth <= ? ORDER BY next_at, id LIMIT ?`, now.Unix(), perApp, limit)
+// mailPushDueSQL is the read a pass makes per app. A test holds its query
+// plan to the index.
+const mailPushDueSQL = `SELECT id, account, app, payload, attempts FROM mail_event_deliveries
+INDEXED BY mail_event_deliveries_app_due
+WHERE account = ? AND app = ? AND delivered_at = 0 AND abandoned_at = 0 AND next_at <= ?
+ORDER BY next_at LIMIT ?`
+
+// dueMailEventDeliveriesFor is one app's oldest due rows, at most limit of
+// them, sought through mail_event_deliveries_app_due: the four equalities
+// and the range on next_at are all in the index, in its order, so the rows
+// come back without sorting the app's backlog.
+func (s *Store) dueMailEventDeliveriesFor(ctx context.Context, acct, app string, now time.Time, limit int) ([]mailEventDelivery, error) {
+	rows, err := s.db.QueryContext(ctx, mailPushDueSQL, acct, app, now.Unix(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -359,11 +490,10 @@ func (s *Store) dueMailEventDeliveries(ctx context.Context, now time.Time, perAp
 }
 
 // recordMailEventAttempt writes one attempt's outcome: delivered, due again
-// after the backoff, or given up on — once the backoff is spent, or at once
-// when giveUp says retrying cannot help. A row already given up on (the push
-// was turned off while this attempt was in flight) stays given up on: it is
-// not counted twice, and it is not revived.
-func (s *Store) recordMailEventAttempt(ctx context.Context, d mailEventDelivery, status int, failure string, giveUp bool, now time.Time) error {
+// after the backoff, or given up on once the backoff is spent. A row already
+// given up on (the push was turned off while this attempt was in flight)
+// stays given up on: it is not counted twice, and it is not revived.
+func (s *Store) recordMailEventAttempt(ctx context.Context, d mailEventDelivery, status int, failure string, now time.Time) error {
 	attempts := d.Attempts + 1
 	if failure == "" {
 		_, err := s.db.ExecContext(ctx, `UPDATE mail_event_deliveries
@@ -374,14 +504,9 @@ SET attempts = ?, delivered_at = ?, last_attempt_at = ?, last_status = ?, last_e
 	if len(failure) > 300 {
 		failure = failure[:300]
 	}
-	if giveUp {
-		_, err := s.db.ExecContext(ctx, `UPDATE mail_event_deliveries
-SET abandoned_at = ?, last_error = ? WHERE id = ? AND abandoned_at = 0`, now.Unix(), failure, d.ID)
-		return err
-	}
 	if attempts > len(mailPushBackoff) {
 		_, err := s.db.ExecContext(ctx, `UPDATE mail_event_deliveries
-SET attempts = ?, abandoned_at = ?, last_attempt_at = ?, last_status = ?, last_error = ? WHERE id = ? AND abandoned_at = 0`,
+SET attempts = ?, abandoned_at = ?, abandoned_why = 'retries spent', last_attempt_at = ?, last_status = ?, last_error = ? WHERE id = ? AND abandoned_at = 0`,
 			attempts, now.Unix(), now.Unix(), status, failure, d.ID)
 		return err
 	}
@@ -392,9 +517,10 @@ SET attempts = ?, next_at = ?, last_attempt_at = ?, last_status = ?, last_error 
 }
 
 // abandonMailEventDeliveries gives up on everything still queued for one
-// app, in one statement.
+// app, in one statement. The reason goes in abandoned_why, never over
+// last_error: what the app last answered stays what it last answered.
 func (s *Store) abandonMailEventDeliveries(ctx context.Context, acct, app, reason string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE mail_event_deliveries SET abandoned_at = ?, last_error = ?
+	_, err := s.db.ExecContext(ctx, `UPDATE mail_event_deliveries SET abandoned_at = ?, abandoned_why = ?
 WHERE account = ? AND app = ? AND delivered_at = 0 AND abandoned_at = 0`, now.Unix(), reason, acct, app)
 	return err
 }
@@ -410,8 +536,12 @@ func (s *Store) pruneMailEventDeliveries(ctx context.Context, now time.Time) err
 	if !s.mailPushPruned.CompareAndSwap(last, now.Unix()) {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM mail_event_deliveries WHERE created_at < ?`, now.Add(-mailEventsRetention).Unix())
-	return err
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM mail_event_deliveries WHERE created_at < ?`, now.Add(-mailEventsRetention).Unix()); err != nil {
+		// Not pruned, so not stamped: the next pass tries again.
+		s.mailPushPruned.CompareAndSwap(now.Unix(), last)
+		return err
+	}
+	return nil
 }
 
 // MailEventPushStatus is what `carlos email events push` shows.
@@ -425,7 +555,11 @@ type MailEventPushStatus struct {
 	LastError     string    `json:"last_error,omitempty"`
 }
 
-func (s *Store) MailEventPushStatusFor(ctx context.Context, acct, app string) (MailEventPushStatus, error) {
+// MailEventPushStatusFor reads the counts over the retention window, and the
+// last failure since `since` — the moment the push was last turned on — so a
+// failure from before a member turned it off and on again, or before a
+// suspension was lifted, is not reported as today's news.
+func (s *Store) MailEventPushStatusFor(ctx context.Context, acct, app string, since time.Time) (MailEventPushStatus, error) {
 	var st MailEventPushStatus
 	var lastDelivered sql.NullInt64
 	if err := s.db.QueryRowContext(ctx, `SELECT
@@ -439,14 +573,14 @@ FROM mail_event_deliveries WHERE account = ? AND app = ?`, acct, app).Scan(&st.P
 	if lastDelivered.Valid {
 		st.LastDelivered = time.Unix(lastDelivered.Int64, 0).UTC()
 	}
-	// The most recent attempt that did not land. The reader decides whether
-	// it is news: one older than the last delivery has been recovered from.
-	// A row given up on because the push was turned off was never attempted
-	// and is not a failure of the app's.
+	// The most recent attempt that did not land, since the push was turned
+	// on. The reader decides whether it is news: one older than the last
+	// delivery has been recovered from. Giving up on a row is not an attempt
+	// and never writes these columns.
 	var failedAt int64
 	err := s.db.QueryRowContext(ctx, `SELECT last_attempt_at, last_status, last_error FROM mail_event_deliveries
-WHERE account = ? AND app = ? AND delivered_at = 0 AND last_attempt_at > 0
-ORDER BY last_attempt_at DESC, id DESC LIMIT 1`, acct, app).
+WHERE account = ? AND app = ? AND delivered_at = 0 AND last_attempt_at > 0 AND last_attempt_at >= ?
+ORDER BY last_attempt_at DESC, id DESC LIMIT 1`, acct, app, since.Unix()).
 		Scan(&failedAt, &st.LastStatus, &st.LastError)
 	switch {
 	case err == sql.ErrNoRows:
@@ -474,7 +608,7 @@ func (s *Server) queueMailEventPush(ctx context.Context, acct, app, notice strin
 		log.Printf("console: mail push: reading the hook for %s/%s: %v", acct, app, err)
 		return
 	}
-	if hook == nil {
+	if hook == nil || hook.Suspended() {
 		return
 	}
 	body, err := json.Marshal(mailEventPayload(acct, app, notice, ev, now))
@@ -517,44 +651,55 @@ func (s *Server) StartMailEventPush(ctx context.Context) {
 	}
 }
 
-// mailPushPass sends what is due and trims the queue. Apps are sent to in
+// mailPushPass sends what is due and trims the queue. It starts from the
+// apps that asked — a short list — and seeks each one's oldest due rows, so
+// its cost does not grow with anyone's backlog. Apps are sent to in
 // parallel, mailPushApps at a time, and each app's own rows in order; see
 // deliverAppMailEvents for why one app cannot hold up another. clock is read
 // per delivery so a slow pass records honest times.
 func (s *Server) mailPushPass(ctx context.Context, clock func() time.Time) error {
 	start := clock()
 	if err := s.store.pruneMailEventDeliveries(ctx, start); err != nil {
-		return fmt.Errorf("pruning the queue: %w", err)
+		// A prune that fails costs an hour's slack on a thirty-day window,
+		// not the pass: what is due still goes out.
+		log.Printf("console: mail push: pruning the queue: %v", err)
 	}
-	due, err := s.store.dueMailEventDeliveries(ctx, start, mailPushPerApp, mailPushBatch)
+	hooks, err := s.store.activeMailEventHooks(ctx)
 	if err != nil {
-		return fmt.Errorf("reading the queue: %w", err)
+		return fmt.Errorf("reading the hooks: %w", err)
 	}
-	if len(due) == 0 {
+	if len(hooks) == 0 {
 		return nil
 	}
-	key, err := s.store.MailEventsSigningKey()
-	if err != nil {
-		return fmt.Errorf("reading the signing key: %w", err)
-	}
-	byApp := map[string][]mailEventDelivery{}
-	var order []string
-	for _, d := range due {
-		k := d.Account + "/" + d.App
-		if _, seen := byApp[k]; !seen {
-			order = append(order, k)
-		}
-		byApp[k] = append(byApp[k], d)
-	}
+	var key ed25519.PrivateKey
 	sem := make(chan struct{}, mailPushApps)
 	var wg sync.WaitGroup
-	for _, k := range order {
-		rows := byApp[k]
+	for _, h := range hooks {
+		if ctx.Err() != nil {
+			break
+		}
+		rows, err := s.store.dueMailEventDeliveriesFor(ctx, h.Account, h.App, start, mailPushPerApp)
+		if err != nil {
+			log.Printf("console: mail push: reading the queue for %s/%s: %v", h.Account, h.App, err)
+			continue
+		}
+		if len(rows) == 0 {
+			if err := s.store.clearMailEventFailing(ctx, h); err != nil {
+				log.Printf("console: mail push: %s/%s: %v", h.Account, h.App, err)
+			}
+			continue
+		}
+		if key == nil {
+			if key, err = s.store.MailEventsSigningKey(); err != nil {
+				wg.Wait()
+				return fmt.Errorf("reading the signing key: %w", err)
+			}
+		}
 		wg.Add(1)
 		sem <- struct{}{}
 		go func() {
 			defer func() { <-sem; wg.Done() }()
-			s.deliverAppMailEvents(ctx, rows, key, clock)
+			s.deliverAppMailEvents(ctx, h, rows, key, clock)
 		}()
 	}
 	wg.Wait()
@@ -565,53 +710,72 @@ func (s *Server) mailPushPass(ctx context.Context, clock func() time.Time) error
 // does not land ends the app's turn for this pass: an app that answers 500
 // after nine seconds is no more likely to take the next row than the last,
 // and each row it is offered holds one of mailPushApps for a timeout that
-// every other app waits on. The rest keep their place for the next pass.
+// every other app waits on. The rest keep their place for the next pass, and
+// how the turn went is noted on the hook — which is where a day of nothing
+// but failures suspends the push.
 //
-// A row given up on because the app is no longer live, or the push is off,
-// gives up on all of that app's rows at once — there is nothing to wait for.
-func (s *Server) deliverAppMailEvents(ctx context.Context, rows []mailEventDelivery, key ed25519.PrivateKey, clock func() time.Time) {
+// An app that is no longer live, or whose push was turned off since the pass
+// began, has all of its rows given up on at once — there is nothing to wait
+// for.
+func (s *Server) deliverAppMailEvents(ctx context.Context, h mailEventHookRow, rows []mailEventDelivery, key ed25519.PrivateKey, clock func() time.Time) {
+	if !s.mailAppLive(h.Account, h.App) {
+		// A trashed app's name is no longer a member's live app, and while it
+		// sits in the trash its platform host is not reliably its own (the
+		// instances door treats a trashed sibling's apex as free), so nothing
+		// is sent to it; a purged, renamed or moved app's rows have already
+		// been forgotten, carried or dropped.
+		if err := s.store.abandonMailEventDeliveries(ctx, h.Account, h.App, "the app is not live", clock()); err != nil {
+			log.Printf("console: mail push: giving up on %s/%s: %v", h.Account, h.App, err)
+		}
+		return
+	}
+	landed, failure := false, ""
 	for _, d := range rows {
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		status, failure, giveUp := s.deliverMailEvent(ctx, d, key, clock)
+		status, why, giveUp := s.deliverMailEvent(ctx, d, h.Path, key, clock)
 		if giveUp {
-			if err := s.store.abandonMailEventDeliveries(ctx, d.Account, d.App, failure, clock()); err != nil {
+			if err := s.store.abandonMailEventDeliveries(ctx, d.Account, d.App, why, clock()); err != nil {
 				log.Printf("console: mail push: giving up on %s/%s: %v", d.Account, d.App, err)
 			}
 			return
 		}
-		if err := s.store.recordMailEventAttempt(ctx, d, status, failure, false, clock()); err != nil {
+		if err := s.store.recordMailEventAttempt(ctx, d, status, why, clock()); err != nil {
 			log.Printf("console: mail push: recording delivery %d for %s/%s: %v", d.ID, d.Account, d.App, err)
 		}
-		if failure != "" {
-			return
+		if why != "" {
+			failure = why
+			break
 		}
+		landed = true
+	}
+	suspended, err := s.store.noteMailEventTurn(ctx, h, landed, failure, clock())
+	if err != nil {
+		log.Printf("console: mail push: noting the turn for %s/%s: %v", h.Account, h.App, err)
+	}
+	if suspended {
+		log.Printf("console: mail push: suspended %s/%s — nothing accepted for %s", h.Account, h.App, mailPushSuspendAfter)
 	}
 }
 
 // deliverMailEvent makes one attempt, and answers the HTTP status, what went
 // wrong ("" when it landed), and whether to give up on the row now rather
 // than retry it.
-func (s *Server) deliverMailEvent(ctx context.Context, d mailEventDelivery, key ed25519.PrivateKey, clock func() time.Time) (int, string, bool) {
-	// The app must still be the app that asked. A trashed app's name is no
-	// longer a member's live app, and while it sits in the trash its platform
-	// host is not reliably its own (the instances door treats a trashed
-	// sibling's apex as free), so nothing is sent to it; a purged, renamed or
-	// moved app's rows have already been forgotten or carried.
-	if !s.mailAppLive(d.Account, d.App) {
-		return 0, "the app is not live", true
-	}
+func (s *Server) deliverMailEvent(ctx context.Context, d mailEventDelivery, path string, key ed25519.PrivateKey, clock func() time.Time) (int, string, bool) {
 	hook, err := s.store.MailEventHookFor(ctx, d.Account, d.App)
 	if err != nil {
 		return 0, "could not read the hook: " + err.Error(), false
 	}
-	if hook == nil {
-		// Turned off between queueing and sending. DeleteMailEventHook gives
-		// up on the queue itself; this covers the race.
+	if hook == nil || hook.Suspended() {
+		// Turned off, or suspended, since the pass began. Both give up on the
+		// queue themselves; this covers the race.
 		return 0, "push turned off", true
 	}
-	target, err := s.mailPushURL(d.Account, d.App, hook.Path)
+	if hook.Path != path {
+		path = hook.Path // moved since the pass began; the new path is the one asked for
+	}
+	target, err := s.mailPushURL(d.Account, d.App, path)
 	if err != nil {
 		return 0, err.Error(), false
 	}
