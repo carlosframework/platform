@@ -613,6 +613,14 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// to that app. Custom-domain manifests never enter apex space (ValidHost
 	// pinned the suffix above), so this check cannot touch them.
 	//
+	// "Claimed" includes an app in the TRASH. A trashed app's name is
+	// reserved until purge — CreateAppIn and RenameAppIn both refuse it — and
+	// so is its apex: were the check live apps only, a sibling could take the
+	// apex while the app sat in the trash and keep it across a restore, with
+	// the domains pass deferring to the sibling's route for ever. That is
+	// also where `carlos email events push` sends the restored app's
+	// recipients' addresses (discussion 153). Only a purge frees the apex.
+	//
 	// The same question answers a second one further down (the steering
 	// default), so it is asked once, here, and named: is this manifest
 	// pinned to the account's platform subdomain, or to a domain of the
@@ -620,15 +628,24 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	platformNamespace := s.cfg.AppsDomain != "" && m.Domain == acct.Sqid+"."+s.cfg.AppsDomain
 	if platformNamespace {
 		if label := strings.TrimSuffix(host, "."+m.Domain); label != app {
-			claimed, err := s.store.HasAppIn(acct.ID, label)
+			live, err := s.store.HasAppIn(acct.ID, label)
+			trashed := false
+			if err == nil && !live {
+				trashed, err = s.store.HasTrashedAppIn(acct.ID, label)
+			}
 			if err != nil {
 				log.Printf("console: api instances create sibling check %s/%s: %v", acct.Sqid, label, err)
 				jsonError(w, http.StatusInternalServerError, "could not check the host — try again")
 				return
 			}
-			if claimed {
+			switch {
+			case live:
 				jsonError(w, http.StatusConflict,
 					host+" is app "+label+"'s platform apex — create it as an instance of "+label+" instead")
+				return
+			case trashed:
+				jsonError(w, http.StatusConflict,
+					host+" is app "+label+"'s platform apex, and "+label+" is in the trash — its apex stays reserved until it is purged")
 				return
 			}
 		}
