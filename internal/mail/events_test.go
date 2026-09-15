@@ -1,6 +1,9 @@
 package mail
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // SES's event JSON nests the From address under mail.source and the type
 // under eventType. Attribution is by SENDING DOMAIN, because that is the
@@ -159,5 +162,156 @@ func TestParseEventIgnoresMalformedTimestamp(t *testing.T) {
 	}
 	if !ev.At.IsZero() {
 		t.Fatalf("At = %v, want zero (timestamp ignored)", ev.At)
+	}
+}
+
+// What SES publishes for a bounce, in the shape its event destinations
+// send: the message's own envelope under mail, the automatic tags naming
+// the sending identity, and a bounce block that says, per recipient, what
+// the receiving server answered.
+const bounceEvent = `{
+  "eventType": "Bounce",
+  "bounce": {
+    "bounceType": "Permanent",
+    "bounceSubType": "NoEmail",
+    "bouncedRecipients": [
+      {"emailAddress": "ann@example.com", "action": "failed", "status": "5.1.1",
+       "diagnosticCode": "smtp; 550 5.1.1 <ann@example.com>: Recipient address rejected"}
+    ],
+    "timestamp": "2026-09-15T08:00:02.000Z",
+    "feedbackId": "0102019-feedback"
+  },
+  "mail": {
+    "timestamp": "2026-09-15T08:00:00.000Z",
+    "source": "bookings@lgc.li",
+    "messageId": "0102019abc-7c8d-000000",
+    "destination": ["ann@example.com"],
+    "tags": {
+      "ses:caller-identity": ["carlos-mail-beb-jb-book"],
+      "ses:from-domain": ["lgc.li"]
+    }
+  }
+}`
+
+func TestParseEventReadsWhoBouncedAndWhy(t *testing.T) {
+	ev, err := ParseEvent([]byte(bounceEvent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.MessageID != "0102019abc-7c8d-000000" || ev.Caller != "carlos-mail-beb-jb-book" {
+		t.Errorf("message %q, caller %q", ev.MessageID, ev.Caller)
+	}
+	if len(ev.Outcomes) != 1 {
+		t.Fatalf("outcomes = %+v, want one", ev.Outcomes)
+	}
+	o := ev.Outcomes[0]
+	if o.Recipient != "ann@example.com" || o.Status != "5.1.1" || !strings.Contains(o.Diagnostic, "Recipient address rejected") {
+		t.Errorf("outcome = %+v", o)
+	}
+	if got := ev.Detail.Summary(); got != "Permanent/NoEmail" {
+		t.Errorf("summary = %q", got)
+	}
+}
+
+func TestParseEventReadsEachTypesOwnRecipients(t *testing.T) {
+	for _, c := range []struct {
+		name, body, recipient, diagnostic, summary string
+	}{
+		{"delivery", `{"eventType":"Delivery","mail":{"source":"a@lgc.li","messageId":"m1","destination":["bob@example.com"]},
+		  "delivery":{"recipients":["bob@example.com"],"smtpResponse":"250 2.0.0 OK 1726387202"}}`,
+			"bob@example.com", "250 2.0.0 OK 1726387202", ""},
+		{"complaint", `{"eventType":"Complaint","mail":{"source":"a@lgc.li","messageId":"m2"},
+		  "complaint":{"complaintFeedbackType":"abuse","complainedRecipients":[{"emailAddress":"cat@example.com"}]}}`,
+			"cat@example.com", "", "abuse"},
+		{"delay", `{"eventType":"DeliveryDelay","mail":{"source":"a@lgc.li","messageId":"m3"},
+		  "deliveryDelay":{"delayType":"MailboxFull","delayedRecipients":[{"emailAddress":"dan@example.com","status":"4.2.2","diagnosticCode":"452 mailbox full"}]}}`,
+			"dan@example.com", "452 mailbox full", "MailboxFull"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ev, err := ParseEvent([]byte(c.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rs := ev.Recipients()
+			if len(rs) != 1 || rs[0].Recipient != c.recipient || rs[0].Diagnostic != c.diagnostic {
+				t.Errorf("recipients = %+v", rs)
+			}
+			if got := ev.Detail.Summary(); got != c.summary {
+				t.Errorf("summary = %q, want %q", got, c.summary)
+			}
+		})
+	}
+}
+
+// A Send or a Reject is about the whole message, so it concerns everyone
+// the message was addressed to. An event that names nobody is still one
+// event, not none.
+func TestAnEventAboutTheWholeMessageConcernsEveryAddressee(t *testing.T) {
+	ev, err := ParseEvent([]byte(`{"eventType":"Reject","mail":{"source":"a@lgc.li","messageId":"m4",
+	  "destination":["one@example.com","two@example.com"]},"reject":{"reason":"Bad content"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs := ev.Recipients(); len(rs) != 2 || rs[1].Recipient != "two@example.com" {
+		t.Errorf("recipients = %+v", rs)
+	}
+	if ev.Detail.Summary() != "Bad content" {
+		t.Errorf("summary = %q", ev.Detail.Summary())
+	}
+	bare, _ := ParseEvent([]byte(`{"eventType":"Send","mail":{"source":"a@lgc.li"}}`))
+	if rs := bare.Recipients(); len(rs) != 1 || rs[0].Recipient != "" {
+		t.Errorf("an event naming nobody should still be one entry: %+v", rs)
+	}
+}
+
+// A type's recipients are read from its own block only. A malformed
+// message carrying a delivery block under a bounce must not report the
+// delivered address as bounced.
+func TestParseEventReadsOnlyTheBlockItsTypeNames(t *testing.T) {
+	ev, err := ParseEvent([]byte(`{"eventType":"Bounce","mail":{"source":"a@lgc.li"},
+	  "delivery":{"recipients":["bob@example.com"]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ev.Outcomes) != 0 {
+		t.Errorf("a bounce reported the delivery block's recipients: %+v", ev.Outcomes)
+	}
+}
+
+// The text in an event was written by whichever server answered. It is
+// kept, so it is kept clean: no control characters, and bounded.
+func TestEventTextIsCleanedBeforeItIsKept(t *testing.T) {
+	long := strings.Repeat("x", 5000)
+	ev, err := ParseEvent([]byte(`{"eventType":"Bounce","mail":{"source":"a@lgc.li"},"bounce":{"bounceType":"Permanent",
+	  "bouncedRecipients":[{"emailAddress":"ann@example.com\r\nX-Injected: yes","diagnosticCode":"` + long + `"}]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := ev.Outcomes[0]
+	if strings.ContainsAny(o.Recipient, "\r\n") {
+		t.Errorf("control characters survived: %q", o.Recipient)
+	}
+	if len(o.Diagnostic) > maxDiagnosticLen {
+		t.Errorf("diagnostic kept at %d bytes", len(o.Diagnostic))
+	}
+}
+
+func TestAppOfCallerReadsBackTheDeliveredIdentity(t *testing.T) {
+	for _, c := range []struct {
+		caller, acct, app string
+		ok                bool
+	}{
+		{UserName("beb", "jb-book"), "beb", "jb-book", true},
+		{StandaloneUserName("beb", "jb-book", "laptop"), "beb", "jb-book", true},
+		{"arn:aws:iam::123456789012:user/carlos/mail/carlos-mail-beb-jb-book", "beb", "jb-book", true},
+		{"carlos-mail-beb", "", "", false},         // no app
+		{"carlos-mail-BEB-jb-book", "", "", false}, // not an account sqid
+		{"someone-else-entirely", "", "", false},   // not ours
+		{"", "", "", false},
+	} {
+		acct, app, ok := AppOfCaller(c.caller)
+		if acct != c.acct || app != c.app || ok != c.ok {
+			t.Errorf("AppOfCaller(%q) = %q, %q, %v; want %q, %q, %v", c.caller, acct, app, ok, c.acct, c.app, c.ok)
+		}
 	}
 }

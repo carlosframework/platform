@@ -163,6 +163,7 @@ func TestEmailDoorsAre404ForNonMembers(t *testing.T) {
 		call func(base, bearer string) (int, string)
 	}{
 		{"GET status", func(base, bearer string) (int, string) { return getRaw(t, base, bearer) }},
+		{"GET events", func(base, bearer string) (int, string) { return getRaw(t, base+"/events", bearer) }},
 		{"POST declare", func(base, bearer string) (int, string) {
 			return postRaw(t, base, map[string]any{"from": "hello@example.com"}, bearer)
 		}},
@@ -224,6 +225,7 @@ func TestEmailDoorsAre404WithNoProvisioner(t *testing.T) {
 		do   func() (int, string)
 	}{
 		{"GET status", func() (int, string) { return getRaw(t, emailURL(fx, "titogo"), token) }},
+		{"GET events", func() (int, string) { return getRaw(t, emailURL(fx, "titogo")+"/events", token) }},
 		{"POST declare", func() (int, string) {
 			return postRaw(t, emailURL(fx, "titogo"), map[string]any{"from": "hello@example.com"}, token)
 		}},
@@ -1081,5 +1083,56 @@ func TestAPIEmailDomainEnsureRefusesADomainClaimedByAnotherAccount(t *testing.T)
 	}
 	if strings.Contains(strings.ToLower(msg), "try again") || strings.Contains(strings.ToLower(msg), "re-run") {
 		t.Fatalf("refusal promised a retry would help, but this refusal is permanent: %q", msg)
+	}
+}
+
+// TestAPIEmailEventsReadsTheLog: the door `carlos email events` calls hands
+// back the app's per-message log, narrowed by what the query asks, and
+// refuses a query it cannot read rather than guessing at it.
+func TestAPIEmailEventsReadsTheLog(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-events")
+	app := "titogo"
+	ctx := context.Background()
+	now := time.Now()
+	for _, c := range []struct{ to, id, typ string }{
+		{"ann@example.com", "m-ann", mail.EventDelivery}, {"bob@example.com", "m-bob", mail.EventBounce},
+	} {
+		ev := mail.Event{Type: c.typ, MessageID: c.id, At: now, Outcomes: []mail.Outcome{{Recipient: c.to}}}
+		if err := fx.st.RecordMailMessageEvent(ctx, fx.sqid, app, "sns-"+c.id, ev, true, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	status, out := getJSON(t, emailURL(fx, app)+"/events", token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v", status, out)
+	}
+	events, _ := out["events"].([]any)
+	if len(events) != 2 {
+		t.Fatalf("events = %v, want both", out["events"])
+	}
+	if days, _ := out["retention_days"].(float64); days != 30 {
+		t.Errorf("retention_days = %v, want 30 — the reader should be told how far back it can look", out["retention_days"])
+	}
+
+	status, out = getJSON(t, emailURL(fx, app)+"/events?to=BOB%40example.com", token)
+	events, _ = out["events"].([]any)
+	if status != http.StatusOK || len(events) != 1 {
+		t.Fatalf("narrowed to bob: %d %v", status, out)
+	}
+	if first, _ := events[0].(map[string]any); first["message_id"] != "m-bob" || first["type"] != mail.EventBounce {
+		t.Errorf("row = %v", first)
+	}
+
+	// An app with nothing in its log is an empty list, not a null.
+	if status, body := getRaw(t, emailURL(fx, app)+"/events?message=nothing-by-this-id", token); status != http.StatusOK ||
+		!strings.Contains(body, `"events":[]`) {
+		t.Errorf("an empty answer = %d %s", status, body)
+	}
+
+	for _, bad := range []string{"since=yesterday", "limit=0", "limit=100000", "limit=many"} {
+		if status, body := getRaw(t, emailURL(fx, app)+"/events?"+bad, token); status != http.StatusBadRequest {
+			t.Errorf("%s = %d %s, want 400", bad, status, body)
+		}
 	}
 }

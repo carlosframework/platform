@@ -404,7 +404,7 @@ func (s *Server) handleSESEvents(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		s.recordAndEnforceMail(r.Context(), ev)
+		s.recordAndEnforceMail(r.Context(), ev, env.MessageID)
 		w.WriteHeader(http.StatusOK)
 	default:
 		// An SES event type this deployment does not act on (SES has more
@@ -451,7 +451,15 @@ func domainMatchesEvent(d *mail.DomainRecord, domain string) bool {
 // bounded number of accounts; this is the same shape ListDomains' own
 // callers (mail.Teardown, mail.grantedDomains) already accept for a single
 // account, one level up.
-func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event) {
+//
+// Each notification is also kept in the per-message log (mailevents.go),
+// under notice — SNS's own id for it. The log is attributed more narrowly
+// than the counts where SES allows: when the notification names the IAM
+// identity that sent it, and that identity is one of the apps on the
+// matching domain, the row goes to that app alone. The counts keep their
+// domain-wide attribution untouched — they enforce a cap, and changing what
+// they measure is not this change's business.
+func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice string) {
 	accts, err := s.store.Accounts()
 	if err != nil {
 		log.Printf("console: ses events: listing accounts for %s: %v", ev.Domain, err)
@@ -479,7 +487,15 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event) {
 			if !domainMatchesEvent(d, ev.Domain) {
 				continue
 			}
+			sender := senderAmong(ev, a.Sqid, d.Apps)
 			for _, app := range d.Apps {
+				// The log first, and on its own terms: a failure here is
+				// logged and must not cost the count the cap relies on.
+				if sender == "" || sender == app {
+					if err := s.store.RecordMailMessageEvent(ctx, a.Sqid, app, notice, ev, sender == app, time.Now()); err != nil {
+						log.Printf("console: ses events: logging %s for %s/%s: %v", ev.Type, a.Sqid, app, err)
+					}
+				}
 				if err := s.store.RecordMailEvent(ctx, a.Sqid, app, day, ev.Type); err != nil {
 					log.Printf("console: ses events: recording %s for %s/%s: %v", ev.Type, a.Sqid, app, err)
 					continue
@@ -492,6 +508,25 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event) {
 			}
 		}
 	}
+}
+
+// senderAmong names the app SES says sent ev, if it is one of apps in
+// account acct — and "" when SES named no identity, named one that is not
+// CARLOS's, or named an app in another account or not on this domain. ""
+// is the fallback to attribution by domain, which is what every event had
+// before SES's sender was read at all: no narrower, and never pointed at an
+// app the domain does not list.
+func senderAmong(ev mail.Event, acct string, apps []string) string {
+	callerAcct, callerApp, ok := mail.AppOfCaller(ev.Caller)
+	if !ok || callerAcct != acct {
+		return ""
+	}
+	for _, app := range apps {
+		if app == callerApp {
+			return app
+		}
+	}
+	return ""
 }
 
 // confirmSNSSubscription GETs the verified, host-checked SubscribeURL. It is

@@ -772,7 +772,7 @@ func TestRecordAndEnforceMailAttributesTheRewrittenMailFromEnvelope(t *testing.T
 	}
 
 	ev := mail.Event{Type: mail.EventSend, Domain: "mail-eu-west-1.harbourmail.bag.oncarlos.com", At: now}
-	fx.srv.recordAndEnforceMail(ctx, ev)
+	fx.srv.recordAndEnforceMail(ctx, ev, "")
 
 	day := now.UTC().Format("2006-01-02")
 	counts, err := fx.srv.store.MailCounts(ctx, release.OpsAccount, "harbourmail", day)

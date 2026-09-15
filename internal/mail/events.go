@@ -8,14 +8,16 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
-	EventSend      = "Send"
-	EventBounce    = "Bounce"
-	EventComplaint = "Complaint"
-	EventReject    = "Reject"
-	EventDelivery  = "Delivery"
+	EventSend          = "Send"
+	EventBounce        = "Bounce"
+	EventComplaint     = "Complaint"
+	EventReject        = "Reject"
+	EventDelivery      = "Delivery"
+	EventDeliveryDelay = "DeliveryDelay"
 )
 
 // Event is the part of an SES notification this package acts on.
@@ -25,6 +27,72 @@ type Event struct {
 	From      string
 	MessageID string
 	At        time.Time
+
+	// Caller is the IAM identity SES says sent the message — the automatic
+	// "ses:caller-identity" tag. CARLOS mints one per app (UserName), so
+	// where the sending domain can only name every app that shares it, this
+	// names the one app that actually sent. Empty when SES did not say;
+	// AppOfCaller reads it back.
+	Caller string
+	// Destination is who the message was addressed to (mail.destination).
+	Destination []string
+	// Outcomes is what this event says about each recipient it concerns:
+	// the bounced, complained-about, delivered or delayed addresses, each
+	// with what the far end said. A Send or a Reject is about the whole
+	// message and carries none.
+	Outcomes []Outcome
+	// Detail is the event-wide explanation, empty where the type has none.
+	Detail EventDetail
+}
+
+// Outcome is one recipient's part in an event.
+type Outcome struct {
+	Recipient string
+	// Status is the enhanced status code the receiving server gave, e.g.
+	// "5.1.1". Empty on a delivery and a complaint.
+	Status string
+	// Diagnostic is the receiving server's own words: the bounce or delay
+	// diagnostic, or the SMTP response it accepted a delivery with.
+	Diagnostic string
+}
+
+// EventDetail is what an event says about the message as a whole.
+type EventDetail struct {
+	BounceType    string // Permanent, Transient, Undetermined
+	BounceSubType string // General, NoEmail, Suppressed, MailboxFull, ...
+	ComplaintType string // abuse, fraud, not-spam, ... when the provider said
+	RejectReason  string // e.g. "Bad content"
+	DelayType     string // e.g. MailboxFull, TransientCommunicationFailure
+}
+
+// The longest a field from an event is kept at. An address is at most 254
+// octets by RFC 5321; a diagnostic is the far end's free text and has no
+// limit of its own, so it gets one here — enough for any real explanation,
+// not enough for a receiving server to fill a table with.
+const (
+	maxAddressLen    = 254
+	maxDiagnosticLen = 1000
+	maxDetailLen     = 64
+)
+
+// cleanField drops control characters and bounds the length. Every string
+// that comes out of an event and is kept goes through it: the event is
+// signed by SNS, but the text in it was written by whichever mail server
+// answered, and it ends up in a table and on a terminal.
+func cleanField(s string, max int) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 {
+			return ' '
+		}
+		return r
+	}, strings.TrimSpace(s))
+	if len(s) > max {
+		s = s[:max]
+		for len(s) > 0 && !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
+	}
+	return s
 }
 
 // DomainOf extracts the lowercase domain from an address, tolerating a
@@ -67,13 +135,40 @@ func DomainOf(address string) string {
 // is worse than no event, because it would be silently dropped from the
 // counts that enforce a cap.
 func ParseEvent(body []byte) (Event, error) {
+	type recipient struct {
+		EmailAddress   string `json:"emailAddress"`
+		Status         string `json:"status"`
+		DiagnosticCode string `json:"diagnosticCode"`
+	}
 	var raw struct {
 		EventType string `json:"eventType"`
 		Mail      struct {
-			Timestamp string `json:"timestamp"`
-			MessageID string `json:"messageId"`
-			Source    string `json:"source"`
+			Timestamp   string              `json:"timestamp"`
+			MessageID   string              `json:"messageId"`
+			Source      string              `json:"source"`
+			Destination []string            `json:"destination"`
+			Tags        map[string][]string `json:"tags"`
 		} `json:"mail"`
+		Bounce struct {
+			BounceType        string      `json:"bounceType"`
+			BounceSubType     string      `json:"bounceSubType"`
+			BouncedRecipients []recipient `json:"bouncedRecipients"`
+		} `json:"bounce"`
+		Complaint struct {
+			ComplaintFeedbackType string      `json:"complaintFeedbackType"`
+			ComplainedRecipients  []recipient `json:"complainedRecipients"`
+		} `json:"complaint"`
+		Delivery struct {
+			Recipients   []string `json:"recipients"`
+			SMTPResponse string   `json:"smtpResponse"`
+		} `json:"delivery"`
+		Reject struct {
+			Reason string `json:"reason"`
+		} `json:"reject"`
+		DeliveryDelay struct {
+			DelayType         string      `json:"delayType"`
+			DelayedRecipients []recipient `json:"delayedRecipients"`
+		} `json:"deliveryDelay"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return Event{}, fmt.Errorf("mail: parse ses event: %w", err)
@@ -124,5 +219,83 @@ func ParseEvent(body []byte) (Event, error) {
 			ev.At = at
 		}
 	}
+	ev.MessageID = cleanField(ev.MessageID, maxDiagnosticLen)
+	if ids := raw.Mail.Tags["ses:caller-identity"]; len(ids) > 0 {
+		ev.Caller = cleanField(ids[0], maxDiagnosticLen)
+	}
+	for _, to := range raw.Mail.Destination {
+		if to = cleanField(to, maxAddressLen); to != "" {
+			ev.Destination = append(ev.Destination, to)
+		}
+	}
+	outcomes := func(rs []recipient) {
+		for _, r := range rs {
+			to := cleanField(r.EmailAddress, maxAddressLen)
+			if to == "" {
+				continue
+			}
+			ev.Outcomes = append(ev.Outcomes, Outcome{Recipient: to,
+				Status: cleanField(r.Status, maxDetailLen), Diagnostic: cleanField(r.DiagnosticCode, maxDiagnosticLen)})
+		}
+	}
+	// Each type carries its own block; the others are simply empty. Read
+	// only the one this event is, so a malformed message that carries two
+	// cannot have one type's recipients reported under another's name.
+	switch raw.EventType {
+	case EventBounce:
+		ev.Detail.BounceType = cleanField(raw.Bounce.BounceType, maxDetailLen)
+		ev.Detail.BounceSubType = cleanField(raw.Bounce.BounceSubType, maxDetailLen)
+		outcomes(raw.Bounce.BouncedRecipients)
+	case EventComplaint:
+		ev.Detail.ComplaintType = cleanField(raw.Complaint.ComplaintFeedbackType, maxDetailLen)
+		outcomes(raw.Complaint.ComplainedRecipients)
+	case EventDelivery:
+		said := cleanField(raw.Delivery.SMTPResponse, maxDiagnosticLen)
+		for _, to := range raw.Delivery.Recipients {
+			if to = cleanField(to, maxAddressLen); to != "" {
+				ev.Outcomes = append(ev.Outcomes, Outcome{Recipient: to, Diagnostic: said})
+			}
+		}
+	case EventReject:
+		ev.Detail.RejectReason = cleanField(raw.Reject.Reason, maxDiagnosticLen)
+	case EventDeliveryDelay:
+		ev.Detail.DelayType = cleanField(raw.DeliveryDelay.DelayType, maxDetailLen)
+		outcomes(raw.DeliveryDelay.DelayedRecipients)
+	}
 	return ev, nil
+}
+
+// Recipients is who this event is about, one entry per address: the
+// recipients it reports an outcome for, or — for an event about the whole
+// message, a Send or a Reject — everyone it was addressed to. An event that
+// names nobody at all yields a single empty entry, so it is still recorded
+// once rather than not at all.
+func (ev Event) Recipients() []Outcome {
+	if len(ev.Outcomes) > 0 {
+		return ev.Outcomes
+	}
+	if len(ev.Destination) == 0 {
+		return []Outcome{{}}
+	}
+	out := make([]Outcome, 0, len(ev.Destination))
+	for _, to := range ev.Destination {
+		out = append(out, Outcome{Recipient: to})
+	}
+	return out
+}
+
+// Summary is Detail in a few words, for a table: "Permanent/NoEmail",
+// "abuse", "Bad content". Empty when the event has nothing to add.
+func (d EventDetail) Summary() string {
+	switch {
+	case d.BounceType != "" && d.BounceSubType != "":
+		return d.BounceType + "/" + d.BounceSubType
+	case d.BounceType != "":
+		return d.BounceType
+	case d.ComplaintType != "":
+		return d.ComplaintType
+	case d.RejectReason != "":
+		return d.RejectReason
+	}
+	return d.DelayType
 }

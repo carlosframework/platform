@@ -1,0 +1,190 @@
+package console
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/mail"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+func bounceTo(recipient, message string, at time.Time) mail.Event {
+	return mail.Event{Type: mail.EventBounce, Domain: "lgc.li", MessageID: message, At: at,
+		Outcomes: []mail.Outcome{{Recipient: recipient, Status: "5.1.1", Diagnostic: "550 5.1.1 no such user"}},
+		Detail:   mail.EventDetail{BounceType: "Permanent", BounceSubType: "NoEmail"}}
+}
+
+// A bounce is kept as what it was: which message, to whom, and what the
+// receiving server answered — and a notification SNS delivers twice is
+// still one row.
+func TestTheMailLogKeepsEachRecipientsOutcomeOnce(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 9, 15, 9, 0, 0, 0, time.UTC)
+	ev := bounceTo("ann@example.com", "0102-ann", now.Add(-time.Minute))
+
+	for i := 0; i < 2; i++ {
+		if err := fx.st.RecordMailMessageEvent(ctx, "beb", "jb-book", "sns-1", ev, true, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := fx.st.MailEvents(ctx, "beb", "jb-book", MailEventQuery{}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("rows = %d, want 1 — SNS redelivered one notification: %+v", len(got), got)
+	}
+	e := got[0]
+	if e.MessageID != "0102-ann" || e.Type != mail.EventBounce || e.Recipient != "ann@example.com" ||
+		e.Status != "5.1.1" || e.Detail != "Permanent/NoEmail" || !e.BySender {
+		t.Errorf("row = %+v", e)
+	}
+	if !strings.Contains(e.Diagnostic, "no such user") {
+		t.Errorf("the receiving server's answer was not kept: %q", e.Diagnostic)
+	}
+}
+
+func TestTheMailLogFindsAMessageOrAnAddress(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 9, 15, 9, 0, 0, 0, time.UTC)
+	for i, c := range []struct{ to, id string }{
+		{"ann@example.com", "m-ann"}, {"bob@example.com", "m-bob"}, {"ann@example.com", "m-ann-2"},
+	} {
+		ev := bounceTo(c.to, c.id, now.Add(-time.Duration(3-i)*time.Hour))
+		if err := fx.st.RecordMailMessageEvent(ctx, "beb", "jb-book", "sns-"+c.id, ev, true, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		name string
+		q    MailEventQuery
+		want []string
+	}{
+		{"everything, newest first", MailEventQuery{}, []string{"m-ann-2", "m-bob", "m-ann"}},
+		{"one message", MailEventQuery{MessageID: "m-bob"}, []string{"m-bob"}},
+		{"one address, however it is typed", MailEventQuery{Recipient: "ANN@Example.com"}, []string{"m-ann-2", "m-ann"}},
+		{"since", MailEventQuery{Since: now.Add(-150 * time.Minute)}, []string{"m-ann-2", "m-bob"}},
+		{"a limit", MailEventQuery{Limit: 1}, []string{"m-ann-2"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := fx.st.MailEvents(ctx, "beb", "jb-book", c.q, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []string
+			for _, e := range got {
+				ids = append(ids, e.MessageID)
+			}
+			if strings.Join(ids, ",") != strings.Join(c.want, ",") {
+				t.Errorf("got %v, want %v", ids, c.want)
+			}
+		})
+	}
+	if other, _ := fx.st.MailEvents(ctx, "beb", "another-app", MailEventQuery{}, now); len(other) != 0 {
+		t.Errorf("another app read this app's log: %+v", other)
+	}
+}
+
+// The log holds recipients' addresses, so it is a window. A row past it is
+// neither shown nor kept.
+func TestTheMailLogForgetsAfterThirtyDays(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	then := time.Date(2026, 8, 1, 9, 0, 0, 0, time.UTC)
+	if err := fx.st.RecordMailMessageEvent(ctx, "beb", "jb-book", "sns-old", bounceTo("ann@example.com", "m-old", then), true, then); err != nil {
+		t.Fatal(err)
+	}
+	now := then.Add(mailEventsRetention + time.Hour)
+	if got, _ := fx.st.MailEvents(ctx, "beb", "jb-book", MailEventQuery{}, now); len(got) != 0 {
+		t.Errorf("a row past the window was shown: %+v", got)
+	}
+	// The next notification prunes it for good.
+	if err := fx.st.RecordMailMessageEvent(ctx, "beb", "jb-book", "sns-new", bounceTo("bob@example.com", "m-new", now), true, now); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := fx.st.db.QueryRow(`SELECT count(*) FROM mail_events WHERE message_id = 'm-old'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("the old row is still in the table")
+	}
+}
+
+// Two apps can send from one domain. Their counts are attributed by the
+// domain, as they always were; the log is narrower wherever SES names the
+// sender, because a recipient's address is one app's business, not every
+// app's that happens to share a From domain.
+func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	for _, app := range []string{"jb-book", "jb-site"} {
+		if _, err := fx.st.CreateAppIn(OpsAccountID, app, "bill@tito.io", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := &mail.DomainRecord{
+		Domain: "lgc.li", Kind: mail.KindCustom, Apps: []string{"jb-book", "jb-site"},
+		Regions: map[string]*mail.RegionState{"eu-west-1": {
+			IdentityARN: "arn:aws:ses:eu-west-1:1:identity/lgc.li", MailFrom: "mail-eu-west-1.lgc.li", Status: mail.StatusVerified,
+		}},
+		CreatedAt: now,
+	}
+	if _, err := mail.PutDomain(ctx, fx.rel, release.OpsAccount, rec, ""); err != nil {
+		t.Fatal(err)
+	}
+	logOf := func(app string) []MailEvent {
+		t.Helper()
+		got, err := fx.st.MailEvents(ctx, release.OpsAccount, app, MailEventQuery{}, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	named := bounceTo("ann@example.com", "m-named", now)
+	named.Caller = mail.UserName(release.OpsAccount, "jb-book")
+	fx.srv.recordAndEnforceMail(ctx, named, "sns-named")
+
+	if got := logOf("jb-book"); len(got) != 1 || !got[0].BySender {
+		t.Errorf("the app SES named should have the row, marked as its own: %+v", got)
+	}
+	if got := logOf("jb-site"); len(got) != 0 {
+		t.Errorf("the other app on the domain was shown another app's recipient: %+v", got)
+	}
+	day := now.UTC().Format("2006-01-02")
+	for _, app := range []string{"jb-book", "jb-site"} {
+		if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, app, day); c.Bounces != 1 {
+			t.Errorf("%s bounces = %d — the counts' attribution is not this change's to narrow", app, c.Bounces)
+		}
+	}
+
+	// SES naming nobody — or somebody who is not one of these apps — falls
+	// back to the domain, and says so on the row.
+	for i, caller := range []string{"", "someone-else", mail.UserName(release.OpsAccount, "not-on-this-domain")} {
+		ev := bounceTo("bob@example.com", "m-unnamed", now)
+		ev.Caller = caller
+		fx.srv.recordAndEnforceMail(ctx, ev, "sns-unnamed-"+string(rune('a'+i)))
+	}
+	for _, app := range []string{"jb-book", "jb-site"} {
+		var unnamed []MailEvent
+		for _, e := range logOf(app) {
+			if e.MessageID == "m-unnamed" {
+				unnamed = append(unnamed, e)
+			}
+		}
+		if len(unnamed) != 3 {
+			t.Errorf("%s: %d domain-attributed rows, want 3", app, len(unnamed))
+		}
+		for _, e := range unnamed {
+			if e.BySender {
+				t.Errorf("%s: a row attributed by domain claims SES named the sender: %+v", app, e)
+			}
+		}
+	}
+}
