@@ -802,6 +802,11 @@ type Server struct {
 	// ONLY: it never substitutes for the TopicArn or SigningCertURL checks,
 	// which every caller — production and test alike — runs for real.
 	snsVerify func(snsEnvelope) error
+	// mailPushTarget is the email-events push's test seam (mailpush.go):
+	// nil means "the app's own platform host, over https", which is the
+	// only place production ever sends. A test points it at an httptest
+	// server instead. The path still goes through the same validation.
+	mailPushTarget func(acct, app, path string) string
 	// snsCerts caches a verified signing certificate's RSA public key by URL
 	// (sesevents.go) — otherwise every request bearing the deployment's
 	// TopicArn, which is not a secret, triggers a fresh outbound HTTPS fetch

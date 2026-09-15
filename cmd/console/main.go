@@ -351,6 +351,10 @@ func serve() {
 	// above, and it returns immediately when CARLOS_RELAY_REGIONS is empty —
 	// which is every deployment that has not armed a relay.
 	go srv.StartRelay(context.Background())
+	// The email-events push (internal/console/mailpush.go): delivers the
+	// SES outcomes an app asked to be told about. Same placement rule as
+	// every pass above; with nothing queued, a pass is two indexed queries.
+	go srv.StartMailEventPush(context.Background())
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

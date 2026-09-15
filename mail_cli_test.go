@@ -1162,3 +1162,50 @@ func TestSinceParamTakesADurationOrATime(t *testing.T) {
 		t.Error("a word that is neither should be refused, not sent to the console")
 	}
 }
+
+// `carlos email events push` says where events go and what the app checks
+// them with, and when delivery is failing says so in terms that point at
+// the fix: nothing at the path yet, or a gate in the way.
+func TestPrintEmailPushPointsAtTheFix(t *testing.T) {
+	var buf bytes.Buffer
+	printEmailPush(&buf, "jb-book", apiEmailPushReply{}, false)
+	if !strings.Contains(buf.String(), "not told") || !strings.Contains(buf.String(), "--path /mail/events") {
+		t.Errorf("off should say how to turn it on:\n%s", buf.String())
+	}
+
+	on := apiEmailPushReply{On: true, Path: "/mail/events", URL: "https://jb-book.beb.oncarlos.com/mail/events",
+		KeyEnv: "CARLOS_MAIL_EVENTS_KEY", Status: apiEmailPushDelivery{Delivered: 3, Pending: 1}}
+	buf.Reset()
+	printEmailPush(&buf, "jb-book", on, true)
+	out := buf.String()
+	for _, want := range []string{"https://jb-book.beb.oncarlos.com/mail/events", "CARLOS_MAIL_EVENTS_KEY", "carlos restart --app jb-book", "3 delivered, 1 waiting"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q:\n%s", want, out)
+		}
+	}
+
+	delivered := time.Date(2026, 9, 15, 8, 0, 0, 0, time.UTC)
+	for status, hint := range map[int]string{404: "nothing at /mail/events", 401: "carlos gate"} {
+		failing := on
+		failing.Status = apiEmailPushDelivery{Pending: 1, LastDelivered: delivered, LastFailedAt: delivered.Add(time.Hour),
+			LastStatus: status, LastError: fmt.Sprintf("answered %d", status)}
+		buf.Reset()
+		printEmailPush(&buf, "jb-book", failing, false)
+		if !strings.Contains(buf.String(), fmt.Sprintf("answered %d", status)) || !strings.Contains(buf.String(), hint) {
+			t.Errorf("a %d should point at %q:\n%s", status, hint, buf.String())
+		}
+		if strings.Contains(buf.String(), "restart") {
+			t.Errorf("the restart hint belongs to turning it on, not to every look:\n%s", buf.String())
+		}
+	}
+
+	// A failure since recovered from is not news.
+	recovered := on
+	recovered.Status = apiEmailPushDelivery{Delivered: 4, LastDelivered: delivered.Add(2 * time.Hour),
+		LastFailedAt: delivered, LastStatus: 404, LastError: "answered 404"}
+	buf.Reset()
+	printEmailPush(&buf, "jb-book", recovered, false)
+	if strings.Contains(buf.String(), "failed") {
+		t.Errorf("an old failure was reported after a later delivery landed:\n%s", buf.String())
+	}
+}

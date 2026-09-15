@@ -63,6 +63,7 @@ import (
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/schedule"
 	"github.com/carlosframework/platform/internal/svcrole"
 )
 
@@ -467,6 +468,12 @@ func (s *Server) mailWalkReply(ctx context.Context, w http.ResponseWriter, acct 
 // the people the app wrote to. A credential that may read an app's routes
 // or deploy it has no need of its recipients' addresses.
 //
+// The three .../email/events/push doors are Admin for the same reason: turning
+// the push on is what starts recipients' addresses leaving the console, and
+// the status names them in its last failure. The addresses only ever go to
+// the app's own platform host (mailpush.go), so this is not a grant to send
+// them anywhere — but it is a decision about them, and Admin makes it.
+//
 // The three CLOSED doors (svcrole.Set{} — closed to every role, admin
 // included) are each closed for their own reason:
 //
@@ -495,6 +502,9 @@ func (s *Server) registerEmailRoutes() {
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email", svcrole.Allow(svcrole.Admin), s.handleAPIEmailDeclare)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/email", svcrole.Allow(svcrole.Admin), s.handleAPIEmailStatus)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/email/events", svcrole.Allow(svcrole.Admin), s.handleAPIEmailEvents)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/email/events/push", svcrole.Allow(svcrole.Admin), s.handleAPIEmailPushStatus)
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/email/events/push", svcrole.Allow(svcrole.Admin), s.handleAPIEmailPushSet)
+	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/email/events/push", svcrole.Allow(svcrole.Admin), s.handleAPIEmailPushOff)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/domains", svcrole.Allow(svcrole.Admin), s.handleAPIEmailDomainEnsure)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/domains/{domain}/verify", svcrole.Allow(svcrole.Admin), s.handleAPIEmailDomainVerify)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/enable", svcrole.Allow(svcrole.Admin), s.handleAPIEmailEnable)
@@ -713,6 +723,162 @@ func (s *Server) handleAPIEmailEvents(w http.ResponseWriter, r *http.Request) {
 		"events":         events,
 		"retention_days": int(mailEventsRetention / (24 * time.Hour)),
 	})
+}
+
+// ---- events push ------------------------------------------------------------
+
+// emailPushReply is what all three push doors answer: where events go, the
+// key an app verifies them with, and how delivery has been going.
+func (s *Server) emailPushReply(ctx context.Context, acct *Account, app string) (map[string]any, error) {
+	hook, err := s.store.MailEventHookFor(ctx, acct.Sqid, app)
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.store.MailEventPushStatusFor(ctx, acct.Sqid, app)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"on": hook != nil, "key_env": MailEventsKeyEnv, "status": st}
+	if hook == nil {
+		return out, nil
+	}
+	key, err := s.store.MailEventsSigningKey()
+	if err != nil {
+		return nil, err
+	}
+	out["path"] = hook.Path
+	out["set_by"] = hook.SetBy
+	out["set_at"] = hook.SetAt
+	out["public_key"] = mailEventsPublicKey(key)
+	if url, err := s.mailPushURL(acct.Sqid, app, hook.Path); err == nil {
+		out["url"] = url
+	}
+	return out, nil
+}
+
+// handleAPIEmailPushStatus answers `carlos email events push --app <a>` with
+// no change asked for.
+func (s *Server) handleAPIEmailPushStatus(w http.ResponseWriter, r *http.Request) {
+	_, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailProvisionerGate(w) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mailTimeout)
+	defer cancel()
+	out, err := s.emailPushReply(ctx, acct, app)
+	if err != nil {
+		log.Printf("console: api email push status %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the email events push — try again")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleAPIEmailPushSet turns the push on, or moves its path.
+//
+// The verifying key is delivered BEFORE the hook is recorded, so there is no
+// window in which events flow to an app that has nothing to check them
+// with. A failure between the two leaves the key delivered and the push off,
+// which a retry finishes.
+func (s *Server) handleAPIEmailPushSet(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailWriteGates(w, addr) {
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	path := strings.TrimSpace(req.Path)
+	if err := schedule.ValidPath(path); err != nil {
+		jsonError(w, http.StatusBadRequest, fmt.Sprintf("path %q: %v", req.Path, err))
+		return
+	}
+	if _, err := s.mailPushURL(acct.Sqid, app, path); err != nil {
+		jsonError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mailTimeout)
+	defer cancel()
+	before, err := s.store.MailEventHookFor(ctx, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: api email push read %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the email events push — nothing was changed; try again")
+		return
+	}
+	key, err := s.store.MailEventsSigningKey()
+	if err != nil {
+		log.Printf("console: api email push key: %v", err)
+		jsonError(w, http.StatusBadGateway, "could not read the signing key — nothing was changed; try again")
+		return
+	}
+	sets := map[string]appconfig.Var{MailEventsKeyEnv: {Kind: "env", Value: mailEventsPublicKey(key)}}
+	if _, err := appconfig.Apply(ctx, s.cfg.Releases, acct.Sqid, app, sets, nil); err != nil {
+		s.configStoreError(w, fmt.Sprintf("api email push key %s/%s", acct.Sqid, app), err)
+		return
+	}
+	s.bumpSerial(ctx)
+	if err := s.store.SetMailEventHook(ctx, acct.Sqid, app, path, addr, time.Now()); err != nil {
+		log.Printf("console: api email push set %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "the verifying key was delivered, but the push could not be turned on — try again")
+		return
+	}
+	if before == nil || before.Path != path {
+		s.audit(acct, app, addr, "email-events-push", "pushing email events to "+path+" (cli)")
+	}
+	out, err := s.emailPushReply(ctx, acct, app)
+	if err != nil {
+		log.Printf("console: api email push reply %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "the push is on, but its status could not be read — try `carlos email events push`")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleAPIEmailPushOff turns the push off: the hook goes, whatever is still
+// queued is given up on, and the key variable is taken back out of the
+// app's config.
+func (s *Server) handleAPIEmailPushOff(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailWriteGates(w, addr) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mailTimeout)
+	defer cancel()
+	was, err := s.store.DeleteMailEventHook(ctx, acct.Sqid, app, time.Now())
+	if err != nil {
+		log.Printf("console: api email push off %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not turn the email events push off — try again")
+		return
+	}
+	if was {
+		if _, err := appconfig.Apply(ctx, s.cfg.Releases, acct.Sqid, app, nil, []string{MailEventsKeyEnv}); err != nil {
+			// The push is already off; a key left in the environment verifies
+			// nothing that will ever arrive. Said, not failed.
+			log.Printf("console: api email push off %s/%s: unsetting %s: %v", acct.Sqid, app, MailEventsKeyEnv, err)
+		} else {
+			s.bumpSerial(ctx)
+		}
+		s.audit(acct, app, addr, "email-events-push-off", "stopped pushing email events (cli)")
+	}
+	out, err := s.emailPushReply(ctx, acct, app)
+	if err != nil {
+		log.Printf("console: api email push reply %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "the push is off, but its status could not be read")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // ---- domains ----------------------------------------------------------------

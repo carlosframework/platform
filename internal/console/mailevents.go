@@ -66,10 +66,12 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	return s.pruneMailEvents(ctx, now)
 }
 
-// mailNoticeKey is the key a notification is kept under: SNS's own
-// MessageId, or — for a notification with no id of its own, which is nothing
-// SNS sends but the recording path is reachable directly — what it says, so
-// a repeat still collapses and two different notifications do not.
+// mailNoticeKey is the key a notification is kept and queued under: SNS's
+// own MessageId, or — for a notification with no id of its own, which is
+// nothing SNS sends but the recording path is reachable directly — what it
+// says, so a repeat still collapses and two different notifications do not.
+// The log and the push queue share it, so the id an app is handed is the id
+// the log has.
 func mailNoticeKey(notice string, ev mail.Event, now time.Time) string {
 	if notice != "" {
 		return notice

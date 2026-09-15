@@ -882,6 +882,31 @@ domain, as the day's counts always have.
 carlos email events --app hello --since 24h
 carlos email events --app hello --to guest@example.com
 ```
+
+`events push` tells the app itself. Give it a path and the console POSTs each
+delivery, bounce, complaint, rejection and delay SES attributes to the app, as
+JSON, to that path on the app's own platform host
+(`https://<app>.<account>.<apps domain><path>`), retrying on a widening
+schedule for about a day when the app does not answer 2xx. Redirects are not
+followed. Only events SES attributed to the app's own sending credential are
+sent, so an app is never handed another app's recipients. An app behind
+`carlos gate` cannot receive them.
+
+```sh
+carlos email events push --app hello --path /mail/events
+carlos restart --app hello
+carlos email events push --app hello
+```
+
+Turning it on delivers `CARLOS_MAIL_EVENTS_KEY` into the app's config — an
+Ed25519 public key, standard base64 — which the app reads after a restart.
+Every delivery carries a `Carlos-Signature: t=<unix seconds>,ed25519=<base64>`
+header over the bytes `carlos-mail-event`, a newline, the `t` value, a newline,
+and the request body exactly as received. An app should refuse a signature
+that does not verify, a `t` more than five minutes from its own clock, and a
+body whose `account` or `app` is not its own. The body's `id` is the same on
+every retry of one event. Bare, `events push` shows where events go and how
+delivery has been going; `--off` stops it and takes the key back out.
  `credentials create` mints a
 standalone SMTP credential for something not running on CARLOS — a laptop, a
 cron box — printed once on that command's output and nowhere else. `rotate`
