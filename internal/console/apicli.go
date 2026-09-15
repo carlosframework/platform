@@ -412,7 +412,7 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 	// account role, and handing a CI credential the power to adopt release
 	// history is exactly the widening svcrole exists to prevent.
 	ownerClaim := p.Kind == PrincipalUser && acct.Role == RoleOwner
-	outcome, placed := s.claimApp(r.Context(), acct, name, addr, place, ownerClaim)
+	outcome, placed, held := s.claimApp(r.Context(), acct, name, addr, place, ownerClaim)
 	switch outcome {
 	case claimInvalid:
 		jsonError(w, http.StatusBadRequest,
@@ -422,8 +422,7 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 	case claimTaken:
 		jsonError(w, http.StatusConflict, "that name is taken")
 	case claimApexHeld:
-		holder, _ := s.apexHolder(r.Context(), acct, name)
-		jsonError(w, http.StatusConflict, "that name is not free: "+apexHeldSentence(s.apexHost(acct.Sqid, name), holder))
+		jsonError(w, http.StatusConflict, "that name is not free: "+apexHeldSentence(s.apexHost(acct.Sqid, name), held))
 	case claimCheckFailed, claimCreateFailed:
 		jsonError(w, http.StatusInternalServerError, "could not create the app — try again")
 	case claimStoreFailed:

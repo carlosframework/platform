@@ -33,67 +33,127 @@ func (s *Server) apexHost(sqid, app string) string {
 	return app + "." + sqid + "." + domain
 }
 
-// apexHolder names the app, other than name, that already holds the platform
-// apex name would have in acct — "" when nobody does. It looks where a holder
-// could be: a route at the host (whatever put it there), and an instance
-// record at the host under any other app of the account, live or trashed,
-// which the provisioning reconciler would turn into a route.
+// apexHold is who already holds an apex: the app a route or an instance
+// record belongs to — "" for a route that names no app (a status page, a bare
+// proxy, anything hand-added) — whether that app is in the trash, and the
+// account a route says it serves when that is not the apex's own.
+type apexHold struct {
+	Holder       string
+	Trashed      bool
+	OtherAccount string
+}
+
+// apexErr says which store an apexHolder failure came from, so a door can
+// tell a member the truth about what could not be checked.
+type apexErr struct {
+	bucket bool
+	err    error
+}
+
+func (e *apexErr) Error() string { return e.err.Error() }
+func (e *apexErr) Unwrap() error { return e.err }
+
+// apexBucketFailure reports whether err came from the release store rather
+// than from this box's registry or database.
+func apexBucketFailure(err error) bool {
+	var ae *apexErr
+	return errors.As(err, &ae) && ae.bucket
+}
+
+// apexHolder answers whether the platform apex name would have in acct is
+// already held by something that is not name's own — nil when it is free.
+// It looks where a holder could be: a route at the host, whatever put it
+// there, and an instance record at it under any other app of the account,
+// live or trashed, which the provisioning reconciler would turn into a route.
 //
-// It fails CLOSED: an error is an error, never "free".
-func (s *Server) apexHolder(ctx context.Context, acct *Account, name string) (string, error) {
+// A route is name's own only when it says so on both counts: its app is name
+// and its account, if it names one, is acct. A route with no app at all holds
+// the host exactly as firmly as one with an app — the domains pass defers to
+// it all the same.
+//
+// The route half reads THIS console box's registry, as appHasRoutes and
+// routeAccountFor do; a route hand-added on another box is invisible to it,
+// while a reconciler-minted one is covered by its record. It fails CLOSED:
+// an error is an error, never "free".
+func (s *Server) apexHolder(ctx context.Context, acct *Account, name string) (*apexHold, error) {
 	host := s.apexHost(acct.Sqid, name)
 	if host == "" {
-		return "", nil
+		return nil, nil
 	}
 	if s.cfg.Registry != "" {
 		reg, err := openRegistry(s.cfg.Registry)
 		if err != nil {
-			return "", err
+			return nil, &apexErr{err: err}
 		}
 		rt, err := reg.Get(host)
 		if err != nil {
-			return "", err
+			return nil, &apexErr{err: err}
 		}
-		if rt != nil && rt.App != name {
-			return rt.App, nil
+		if rt != nil && (rt.App != name || (rt.Account != "" && rt.Account != acct.Sqid)) {
+			hold := &apexHold{Holder: rt.App}
+			if rt.Account != "" && rt.Account != acct.Sqid {
+				hold.OtherAccount = rt.Account
+			}
+			return hold, nil
 		}
 	}
 	if s.cfg.Releases == nil {
-		return "", nil
+		return nil, nil
 	}
 	live, err := s.store.AppsIn(acct.ID)
 	if err != nil {
-		return "", err
+		return nil, &apexErr{err: err}
 	}
 	trashed, err := s.store.TrashedAppsIn(acct.ID)
 	if err != nil {
-		return "", err
+		return nil, &apexErr{err: err}
 	}
-	apps := live
+	type candidate struct {
+		app     string
+		trashed bool
+	}
+	var apps []candidate
+	for _, a := range live {
+		apps = append(apps, candidate{app: a})
+	}
 	for _, t := range trashed {
-		apps = append(apps, t.App)
+		apps = append(apps, candidate{app: t.App, trashed: true})
 	}
-	for _, other := range apps {
-		if other == name {
+	for _, c := range apps {
+		if c.app == name {
 			continue
 		}
-		rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, other, host)
+		rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, c.app, host)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return "", err
+			return nil, &apexErr{bucket: true, err: err}
 		}
 		if rec != nil {
-			return other, nil
+			return &apexHold{Holder: c.app, Trashed: c.trashed}, nil
 		}
 	}
-	return "", nil
+	return nil, nil
 }
 
-// apexHeldSentence is the refusal, in one voice for every door that gives it.
-func apexHeldSentence(host, holder string) string {
-	return host + " — this app's platform address — is already an instance of " + holder +
+// apexHeldSentence is the refusal, in one voice for every door that gives
+// it, with the advice that fits who holds the host.
+func apexHeldSentence(host string, hold *apexHold) string {
+	switch {
+	case hold == nil:
+		return host + " — this app's platform address — is already held"
+	case hold.OtherAccount != "" && hold.Holder != "":
+		return host + " — this app's platform address — is already routed to " + hold.Holder + " in account " + hold.OtherAccount + "; that is an operator repair"
+	case hold.OtherAccount != "":
+		return host + " — this app's platform address — is already routed for account " + hold.OtherAccount + "; that is an operator repair"
+	case hold.Holder == "":
+		return host + " — this app's platform address — already has a route with no app; an operator has to remove it first"
+	case hold.Trashed:
+		return host + " — this app's platform address — is already an instance of " + hold.Holder +
+			", which is in the trash; restore " + hold.Holder + " and remove that instance, or purge it, first"
+	}
+	return host + " — this app's platform address — is already an instance of " + hold.Holder +
 		"; remove that instance first, or choose another name"
 }
 
@@ -132,7 +192,13 @@ func (s *Server) apexSquats(ctx context.Context) []string {
 			continue
 		}
 		label, sqid, ok := strings.Cut(rest, ".")
-		if !ok || strings.Contains(sqid, ".") || label == rt.App {
+		if !ok || strings.Contains(sqid, ".") {
+			continue
+		}
+		// The same test apexHolder applies: a route is the label's own only
+		// when its app is the label and its account, if it names one, is the
+		// apex's.
+		if rt.App == label && (rt.Account == "" || rt.Account == sqid) {
 			continue
 		}
 		acct, err := s.store.AccountBySqid(sqid)
@@ -147,7 +213,15 @@ func (s *Server) apexSquats(ctx context.Context) []string {
 		if trashed {
 			state = "in the trash"
 		}
-		out = append(out, rt.Host+" is app "+label+"'s platform apex ("+label+" is "+state+"), but the route belongs to "+rt.App+" in account "+rt.Account)
+		owner := rt.App
+		if owner == "" {
+			owner = "no app"
+		}
+		inAcct := rt.Account
+		if inAcct == "" {
+			inAcct = "no account"
+		}
+		out = append(out, rt.Host+" is app "+label+"'s platform apex ("+label+" is "+state+"), but the route belongs to "+owner+" ("+inAcct+")")
 	}
 	return out
 }

@@ -628,8 +628,12 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// pinned to the account's platform subdomain, or to a domain of the
 	// app's own?
 	platformNamespace := s.cfg.AppsDomain != "" && m.Domain == acct.Sqid+"."+s.cfg.AppsDomain
+	// siblingLabel is set when this host sits at a label that is not the
+	// app's own — the case re-checked after the record is written, below.
+	siblingLabel := ""
 	if platformNamespace {
 		if label := strings.TrimSuffix(host, "."+m.Domain); label != app {
+			siblingLabel = label
 			live, trashed, err := s.store.AppNameState(acct.ID, label)
 			if err != nil {
 				log.Printf("console: api instances create sibling check %s/%s: %v", acct.Sqid, label, err)
@@ -811,6 +815,21 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		log.Printf("console: api instances create %s/%s/%s: %v", acct.Sqid, app, host, err)
 		jsonError(w, http.StatusBadGateway, "could not create the instance — try again")
 		return
+	}
+	// The sibling check above and this write are two stores, so an app can be
+	// created under the label between them (claimApp asked apexHolder before
+	// the record existed). Re-read after writing, and on a hit take the record
+	// back: the name that arrived owns its apex. The same after-the-commit
+	// re-check a rename makes (appsettings.go).
+	if siblingLabel != "" {
+		if live, trashed, err := s.store.AppNameState(acct.ID, siblingLabel); err == nil && (live || trashed) {
+			if derr := provision.DeleteRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); derr != nil {
+				log.Printf("console: api instances create %s/%s/%s: %s was claimed mid-create and UNDO FAILED: %v", acct.Sqid, app, host, siblingLabel, derr)
+			}
+			jsonError(w, http.StatusConflict,
+				host+" is app "+siblingLabel+"'s platform apex — it was created while this instance was being written; the instance was not kept")
+			return
+		}
 	}
 	// DNS seam (spec §10): on a single-region deployment nothing writes
 	// DNS — the app's wildcard already resolves every instance host to the

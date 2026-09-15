@@ -81,6 +81,13 @@ uses, so a name that form would refuse is refused here too.
 carlos apps create --app hello
 ```
 
+A name is also refused when its platform apex, `<app>.<account>.<apps
+domain>`, is already taken: by another app's instance, even one in the Trash,
+or by any route there at all. The new app would otherwise never get an address
+of its own. Renaming an app, or moving it to another account, is checked the
+same way. The error names whatever holds the address. Remove that instance
+first, or pick another name.
+
 `carlos apps delete` moves an app to the Trash. Every route drops, custom
 domains included, the name stays reserved, and you have thirty days to
 `carlos apps restore` it. Restoring brings back releases, channels and the
@@ -465,6 +472,11 @@ create anything. After that, `create`, `list`, `delete`, `set-upstreams`,
 `set-channel` and `set-environment` work on records through the console, and
 the box's reconcile pass turns a record into a live route. A password in
 front of an instance's hostname is `carlos gate`.
+
+An instance may sit at any free label under the account's platform domain,
+but not at another app's platform apex. That is refused while the other app
+is live and while it is in the Trash, since restoring it would bring the
+clash back.
 
 ```sh
 carlos instances enable --app hello

@@ -46,6 +46,41 @@ func TestANameWhoseApexASiblingHoldsIsNotFree(t *testing.T) {
 		t.Fatalf("creating beta over titogo's route = %d %v, want 409", status, out)
 	}
 
+	// A route that names no app holds the host just as firmly: the domains
+	// pass defers to it all the same.
+	fx.addRoute(t, registry.Route{Host: "delta." + domain, Account: fx.sqid, Kind: "proxy"})
+	status, out = postJSON(t, newApp, map[string]string{"name": "delta"}, member)
+	if status != http.StatusConflict {
+		t.Fatalf("creating delta over an app-less route = %d %v, want 409", status, out)
+	}
+	if msg, _ := out["error"].(string); !strings.Contains(msg, "no app") {
+		t.Errorf("the refusal should say the route has no app: %q", msg)
+	}
+
+	// Nor is a route that wears the name but serves another account the
+	// name's own.
+	fx.addRoute(t, registry.Route{Host: "epsilon." + domain, App: "epsilon", Account: "zzzz", Kind: "instance"})
+	status, out = postJSON(t, newApp, map[string]string{"name": "epsilon"}, member)
+	if status != http.StatusConflict {
+		t.Fatalf("creating epsilon over another account's route = %d %v, want 409", status, out)
+	}
+	if msg, _ := out["error"].(string); !strings.Contains(msg, "zzzz") {
+		t.Errorf("the refusal should name the account the route serves: %q", msg)
+	}
+
+	// Trashing the sibling does not free the name: its record survives, and
+	// restoring it would bring the instance back.
+	if err := fx.st.TrashAppRow(OpsAccountID, "titogo", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	status, out = postJSON(t, newApp, map[string]string{"name": "acme"}, member)
+	if status != http.StatusConflict {
+		t.Fatalf("creating acme over a trashed titogo's instance = %d %v, want 409", status, out)
+	}
+	if msg, _ := out["error"].(string); !strings.Contains(msg, "trash") {
+		t.Errorf("the refusal should say titogo is in the trash: %q", msg)
+	}
+
 	// A name nobody holds is still just a name.
 	if status, out := postJSON(t, newApp, map[string]string{"name": "gamma"}, member); status != http.StatusOK {
 		t.Fatalf("creating a free name = %d %v, want 200", status, out)
@@ -101,13 +136,14 @@ func TestMoveIntoAnAccountWhereTheApexIsHeldIsRefused(t *testing.T) {
 }
 
 // At boot the console names every route already sitting at another app's
-// apex — live or trashed — and nothing else: an app's own apex, a label no
-// app wears, and hosts outside the apps domain are not squats.
+// apex — live or trashed, with another app, no app, or another account on
+// the route — and nothing else: an app's own apex, a label no app wears, and
+// hosts outside the apps domain are not squats.
 func TestTheStartupReportNamesSquatsAndNothingElse(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
 	now := time.Now()
-	for _, app := range []string{"acme", "parked"} {
+	for _, app := range []string{"acme", "parked", "blank", "elsewhere"} {
 		if _, err := fx.st.CreateAppIn(OpsAccountID, app, "paul@keymail.dev", now); err != nil {
 			t.Fatal(err)
 		}
@@ -117,20 +153,23 @@ func TestTheStartupReportNamesSquatsAndNothingElse(t *testing.T) {
 	}
 	d := fx.sqid + ".oncarlos.test"
 	for _, rt := range []registry.Route{
-		{Host: "acme." + d, App: "titogo", Account: fx.sqid, Kind: "instance"},   // squat on a live app
-		{Host: "parked." + d, App: "titogo", Account: fx.sqid, Kind: "instance"}, // squat on a trashed one
-		{Host: "titogo." + d, App: "titogo", Account: fx.sqid, Kind: "instance"}, // its own apex
-		{Host: "nobody." + d, App: "titogo", Account: fx.sqid, Kind: "instance"}, // no app by that name
+		{Host: "acme." + d, App: "titogo", Account: fx.sqid, Kind: "instance"},     // squat on a live app
+		{Host: "parked." + d, App: "titogo", Account: fx.sqid, Kind: "instance"},   // squat on a trashed one
+		{Host: "blank." + d, Account: fx.sqid, Kind: "proxy"},                      // squat with no app
+		{Host: "elsewhere." + d, App: "elsewhere", Account: "zzzz", Kind: "proxy"}, // right name, wrong account
+		{Host: "titogo." + d, App: "titogo", Account: fx.sqid, Kind: "instance"},   // its own apex
+		{Host: "nobody." + d, App: "titogo", Account: fx.sqid, Kind: "instance"},   // no app by that name
 		{Host: "acme.example.com", App: "titogo", Account: fx.sqid, Kind: "instance"},
 	} {
 		fx.addRoute(t, rt)
 	}
 	got := fx.srv.apexSquats(context.Background())
-	if len(got) != 2 {
-		t.Fatalf("report = %q, want the two squats", got)
+	if len(got) != 4 {
+		t.Fatalf("report = %q, want the four squats", got)
 	}
 	joined := strings.Join(got, "\n")
-	for _, want := range []string{"acme." + d, "parked." + d, "in the trash", "belongs to titogo"} {
+	for _, want := range []string{"acme." + d, "parked." + d, "in the trash", "belongs to titogo",
+		"blank." + d, "belongs to no app", "elsewhere." + d, "(zzzz)"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("report missing %q:\n%s", want, joined)
 		}
