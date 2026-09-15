@@ -187,6 +187,12 @@ func (b *UnitBackend) StartSidecar(context.Context, registry.Route) (Proc, error
 	return nil, errors.New("unit-backed tenants have no agent-managed sidecars")
 }
 
+// StartWorker: worker spawn is exec-child machinery exactly like sidecar
+// co-spawn — a unit tenant that wants a worker runs it inside its own unit.
+func (b *UnitBackend) StartWorker(context.Context, registry.Route, map[string]string) (Proc, string, error) {
+	return nil, "", errors.New("unit-backed tenants have no agent-managed workers")
+}
+
 // svcUnitProc adapts a UnitBackend-managed systemd unit (carlos-app@<host>.service,
 // a whole-app tenant whose process manager stays systemd) to the Proc seam.
 // Named apart from the isolated-exec unitProc in unitproc.go, which is a
@@ -322,6 +328,9 @@ func (b *SplitBackend) Layout(rt registry.Route) (Layout, string) {
 
 func (b *SplitBackend) StartSidecar(ctx context.Context, rt registry.Route) (Proc, error) {
 	return b.pick(rt).StartSidecar(ctx, rt)
+}
+func (b *SplitBackend) StartWorker(ctx context.Context, rt registry.Route, env map[string]string) (Proc, string, error) {
+	return b.pick(rt).StartWorker(ctx, rt, env)
 }
 
 // LiveVersion forwards to the exec side's reader when it has one — both

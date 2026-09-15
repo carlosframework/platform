@@ -2588,6 +2588,115 @@ func TestShapeMismatchComparesAddrsAndHealth(t *testing.T) {
 	}
 }
 
+// --- inbound placement (design §8, box half) --------------------------------
+
+// TestReconcileNoInboundBoxRefusesRoutedInstances pins the instance pass's
+// half of design §8: a box that has declared CARLOS_INBOUND=none must never
+// mint a routed instance row, no matter what an account's own record asks
+// for — a box that cannot serve inbound traffic must never be handed
+// something to serve. This is independent of ReconcileSidecars' placement
+// gate (Task 9): that gate matches a RECORD's placement request against the
+// box; this one refuses ALL ordinary instance minting outright, because an
+// ordinary instance record carries no placement vocabulary at all.
+func TestReconcileNoInboundBoxRefusesRoutedInstances(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data", Inbound: InboundNone}
+
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Fatalf("a no-inbound box minted a routed instance: %+v %v", rt, err)
+	}
+	if !strings.Contains(logged.String(), "acme.go.tito.io") || !strings.Contains(logged.String(), "no-inbound") {
+		t.Fatalf("refusal must be logged loudly (host + reason), got: %s", logged.String())
+	}
+}
+
+// TestNormalizeInboundRestrictiveVocabulary pins the case/whitespace-folded
+// "none" spellings (review fix, Task 10 finding): "none", "NONE" and
+// "  None  " must all normalize to the one restrictive value the mint/
+// placement gates compare against with exact equality, regardless of how an
+// operator typed it.
+func TestNormalizeInboundRestrictiveVocabulary(t *testing.T) {
+	for _, raw := range []string{"none", "NONE", "  None  "} {
+		if got := NormalizeInbound(raw); got != InboundNone {
+			t.Errorf("NormalizeInbound(%q) = %q, want %q", raw, got, InboundNone)
+		}
+	}
+}
+
+// TestNormalizeInboundInertVocabulary pins the case/whitespace-folded
+// "any"/unset spellings: "", "any" and "ANY" must all normalize to a value
+// that is NOT InboundNone, and a box configured with any of them must mint a
+// routed instance exactly as it always has — the closed vocabulary must
+// never make a deliberate "any" spelling behave like an unrecognised one.
+func TestNormalizeInboundInertVocabulary(t *testing.T) {
+	for _, raw := range []string{"", "any", "ANY"} {
+		got := NormalizeInbound(raw)
+		if got == InboundNone {
+			t.Fatalf("NormalizeInbound(%q) = %q, must not be restrictive", raw, got)
+		}
+
+		s, sqid := setup(t)
+		if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+			t.Fatal(err)
+		}
+		reg := regWith(t)
+		cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data", Inbound: got}
+		if err := Reconcile(ctx, s, reg, cfg); err != nil {
+			t.Fatal(err)
+		}
+		mustGet(t, reg, "acme.go.tito.io")
+	}
+}
+
+// TestNormalizeInboundUnrecognisedIsRestrictiveAndLogged pins the review
+// fix's ruling directly (Task 10 finding): the only way to produce an
+// unrecognised CARLOS_INBOUND value is to have typed one, and an operator
+// only sets this variable at all when they mean to restrict — so an
+// unrecognised value must normalize to the restrictive reading AND be
+// logged loudly, naming the offending value, so a fat-fingered box is
+// caught on the next log tail rather than by a misplaced workload.
+func TestNormalizeInboundUnrecognisedIsRestrictiveAndLogged(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	got := NormalizeInbound("off")
+	if got != InboundNone {
+		t.Fatalf("NormalizeInbound(%q) = %q, want restrictive %q", "off", got, InboundNone)
+	}
+	if !strings.Contains(logged.String(), "off") {
+		t.Fatalf("unrecognised value must be logged by name, got: %s", logged.String())
+	}
+}
+
+// TestReconcileUnsetInboundMintsAsBefore pins the inert-default half: a box
+// whose CARLOS_INBOUND is unset (the zero value read by provisionTickConfig)
+// must mint exactly as it always has — the new guard must never fire for
+// "any"/"" boxes, which is every box that exists today.
+func TestReconcileUnsetInboundMintsAsBefore(t *testing.T) {
+	s, sqid := setup(t)
+	if err := CreateRecord(ctx, s, acmeRecord(sqid)); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustGet(t, reg, "acme.go.tito.io")
+}
+
 // TestRouteForCarriesSteering: the mint renders the record's steering opt-in
 // onto the route, byte for byte — no derivation, unlike Hibernate/StatusNamed.
 func TestRouteForCarriesSteering(t *testing.T) {

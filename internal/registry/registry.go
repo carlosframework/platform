@@ -28,13 +28,15 @@ type Registry struct {
 
 // Route is one host a deployment serves: an app instance the platform
 // lifecycle-manages (kind "instance"), a sibling service it only proxies
-// (kind "service"), or a served file tree (kind "static").
+// (kind "service"), a served file tree (kind "static"), or a process that
+// serves no requests and that nothing can dial (kind "sidecar" — its
+// next_due wake, via DueInstances, is its only timer wake source).
 type Route struct {
 	Host string
 	// Slug is the app-account short name usable on a root domain. Empty =
 	// subdomain-only.
 	Slug   string
-	Kind   string // instance | service | static
+	Kind   string // instance | service | static | sidecar
 	Socket string // unix socket upstream; wins over Addr when both set
 	Addr   string // TCP upstream host:port — whole-app tenants (Kass v1)
 	// Addrs is a route's multi-upstream set (HA design, issue #152): a
@@ -213,6 +215,18 @@ type Route struct {
 	// it — which it must be able to do, for a manifest whose seed was
 	// removed.
 	Seed string
+	// Args is a sidecar's argv as a JSON array, materialized from the app's
+	// sidecars manifest on every reconcile pass (truth stays in the bucket).
+	// Empty for every other kind of route.
+	Args string
+	// IdleSeconds and MaxRunSeconds are a sidecar worker's ceilings, in
+	// seconds, materialized from the app's manifest exactly as Args and Seed
+	// are — 0 means "use the platform default". The sweeper reads them
+	// locally on every tick to decide whether a worker has outrun its
+	// ceiling; a bucket read per wake would put the control plane in the hot
+	// path of a timer.
+	IdleSeconds   int
+	MaxRunSeconds int
 	// DNSStatus is the last DNS health verdict for this host: "pointing"
 	// (resolves to a deployment edge IP), "elsewhere", or "" — unknown, the
 	// honest answer for a resolver failure, never a guess.
@@ -265,6 +279,14 @@ func (t Route) AddrList() []string {
 	}
 	return nil
 }
+
+// IsSidecar reports whether t is a standalone worker (Kind "sidecar") — a
+// process that serves no requests and that nothing can dial. A method
+// rather than a bare `Kind == "sidecar"` literal at each call site because
+// most of those sites are security EXCLUSIONS (the edge's dispatch, a
+// fleet's advertised set): a typo in a literal does not fail loudly, it
+// routes to or serves a sidecar. A method is typo-proof by construction.
+func (t Route) IsSidecar() bool { return t.Kind == "sidecar" }
 
 // BackingUnit marks a route whose process is a carlos-app@<host> systemd unit
 // rather than an exec child of the agent. The empty string stays the exec
@@ -446,6 +468,9 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN health TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN steering TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN gate TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN args TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN idle_seconds INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE routes ADD COLUMN max_run_seconds INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -686,7 +711,7 @@ func (r *Registry) Accounts() ([]Account, error) {
 }
 
 // routeCols is the column list every route read and the one route write
-// share — 37 names, in this exact order. scanRoute's destinations, Upsert's
+// share — 40 names, in this exact order. scanRoute's destinations, Upsert's
 // placeholder row and Upsert's argument list all count from here: adding a
 // column means adding it in FOUR places, and a miscount is a silent column
 // shift rather than an error (TestUpsertRoundTripsAllColumns is what catches
@@ -695,7 +720,8 @@ const routeCols = `host, slug, kind, socket, addr, status, last_error, db_path,
 version, prev_version, app, pool, region, channel, hibernate, canary,
 replication, next_due, backing, status_named, platform, dns_status,
 dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
-provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at`
+provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
+args, idle_seconds, max_run_seconds`
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
@@ -705,7 +731,8 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
 		&sn, &plat, &t.DNSStatus, &t.DNSCheckedAt, &t.CertExpiresAt, &t.Account,
 		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.Unit, &t.FleetBox,
-		&t.Addrs, &t.Health, &t.Steering, &t.Gate, &t.CreatedAt)
+		&t.Addrs, &t.Health, &t.Steering, &t.Gate, &t.CreatedAt,
+		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -766,12 +793,13 @@ func (r *Registry) Delete(host string) error {
 	return err
 }
 
-// Upsert inserts or updates a route by host. Eight columns are deliberately
+// Upsert inserts or updates a route by host. Twelve columns are deliberately
 // not plain overwrites — `environment`, `caps`, `tunnel`, `provisioned`,
-// `seed`, `unit`, `fleet_box` and `replication` all keep the existing row's
-// value when the incoming Route carries the zero one.
+// `seed`, `unit`, `fleet_box`, `replication`, `gate`, `args`, `idle_seconds`
+// and `max_run_seconds` all keep the existing row's value when the incoming
+// Route carries the zero one.
 //
-// The reason is the same for all eight, and it is structural: a full-row
+// The reason is the same for all twelve, and it is structural: a full-row
 // Upsert caller (`carlos add`, the domains reconciler's two mint paths, the
 // provision pass's mint) builds its Route from what IT knows, and none of
 // them knows about the columns another feature owns. `environment` was the
@@ -795,6 +823,17 @@ func (r *Registry) Delete(host string) error {
 // thing making adoption cycle that process, and nothing would report it —
 // the next promote would stamp X-Carlos-Version onto a console still serving
 // the old build, which is issue #110 returning silently.
+//
+// `args`, `idle_seconds` and `max_run_seconds` are the same shape as `seed`
+// and for the same reason (2026-08-17 fix round 1): they are materialized
+// from a sidecar's manifest by the reconcile pass, and a full-row Upsert
+// from a caller that knows nothing about sidecars (`carlos add`) must not
+// blank a live argv or reset a worker's ceilings to the platform default.
+// Omitting them from this clause entirely — the original shape of this
+// change — was tried and rejected: omission is not preserve-if-empty, it
+// silently ignores even a genuine NEW value, so a sidecar whose manifest
+// argv changed would keep stale argv on the row until a narrow SetArgs
+// happened to run.
 //
 // `replication` joined them when the ladder got a door (discussion #10) —
 // the same CASE as `environment`, but NOT, as an earlier draft of this
@@ -828,7 +867,8 @@ func (r *Registry) Delete(host string) error {
 // SetEnvironment (`carlos route -environment -`), SetCaps (`carlos route
 // -revoke`), SetTunnel (`carlos route -tunnel -`), SetUnit (`carlos route
 // -unit -`), SetReplication (`carlos route -replication -`), SetSeed,
-// SetFleetBox, and for `provisioned` the row's own deletion.
+// SetFleetBox, SetArgs, SetWorkerLimits, and for `provisioned` the row's
+// own deletion.
 //
 // `replication` is the one column with a SECOND clearing door, and it is not
 // an operator's: SetHibernate clears it when a route stops hibernating,
@@ -898,7 +938,7 @@ func (r *Registry) Upsert(t Route) error {
 	}
 	_, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr, status=excluded.status, last_error=excluded.last_error,
@@ -920,14 +960,17 @@ ON CONFLICT(host) DO UPDATE SET
   unit=CASE WHEN excluded.unit = '' THEN routes.unit ELSE excluded.unit END,
   fleet_box=CASE WHEN excluded.fleet_box = '' THEN routes.fleet_box ELSE excluded.fleet_box END,
   addrs=excluded.addrs, health=excluded.health, steering=excluded.steering,
-  gate=CASE WHEN excluded.gate = '' THEN routes.gate ELSE excluded.gate END`,
+  gate=CASE WHEN excluded.gate = '' THEN routes.gate ELSE excluded.gate END,
+  args=CASE WHEN excluded.args = '' THEN routes.args ELSE excluded.args END,
+  idle_seconds=CASE WHEN excluded.idle_seconds = 0 THEN routes.idle_seconds ELSE excluded.idle_seconds END,
+  max_run_seconds=CASE WHEN excluded.max_run_seconds = 0 THEN routes.max_run_seconds ELSE excluded.max_run_seconds END`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
 		t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel,
 		b2i(t.Hibernate), b2i(t.Canary), t.Replication, t.NextDue, t.Backing,
 		b2i(t.StatusNamed), b2i(t.Platform), t.DNSStatus, t.DNSCheckedAt,
 		t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel,
 		b2i(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health,
-		t.Steering, t.Gate, t.CreatedAt)
+		t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds)
 	return err
 }
 
@@ -1578,6 +1621,57 @@ func (r *Registry) SetNextDue(host string, due int64) error {
 	return err
 }
 
+// ClearNextDueIf CONSUMES a fired due time: it clears routes.next_due for
+// host, but only while the row still holds due — the exact value that fired.
+//
+// A fired timer is one-shot, and this is what makes it so. The instance path
+// gets that for free: an instance re-records next_due from its own probe on
+// every stop, so a passed due time is overwritten the moment the host sleeps
+// again. A WORKER's stop deliberately writes nothing (it has no socket to
+// probe, and a failed probe records 0 — erasing the schedule that is a
+// sleeping sidecar's only way back up), so without this the row keeps its
+// passed value and DueInstances returns it on EVERY sweep: wake, restore,
+// idle, park, re-wake, forever, with nothing in the logs that reads as a
+// failure.
+//
+// Conditional, not a bare clear, because the child that this wake just
+// spawned may already have posted its NEXT due time over the agent socket
+// (SetWorkerNextDue) before the wake resolved. Clearing unconditionally would
+// erase a schedule that was set after the one being consumed; the WHERE
+// next_due = ? is what keeps consumption from eating it. A row that moved
+// under us is simply left alone.
+func (r *Registry) ClearNextDueIf(host string, due int64) error {
+	_, err := r.sql.Exec(`UPDATE routes SET next_due = 0 WHERE host = ? AND next_due = ?`, host, due)
+	return err
+}
+
+// AlwaysOnWorkers returns every non-hibernating sidecar route in a runnable
+// status — design §7.2's "the record exists ⇒ the process runs", asked as a
+// query so the activator's sweep can start one that appeared AFTER the
+// agent's boot pass ran (the boot pass runs once, at arming, and never
+// again).
+//
+// Status is filtered exactly as the due-time sweep and the boot pass filter
+// it (host's workersToStart): only "ready", or the legacy "" some pre-status
+// rows carry — a row still provisioning, or draining, must not be spawned.
+func (r *Registry) AlwaysOnWorkers() ([]Route, error) {
+	rows, err := r.sql.Query(`SELECT ` + routeCols + ` FROM routes
+WHERE kind = 'sidecar' AND hibernate = 0 AND (status = '' OR status = 'ready') ORDER BY host`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Route
+	for rows.Next() {
+		t, err := scanRoute(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 // SetSeed stamps a route's first-boot init argv as a narrow UPDATE — same
 // rationale as SetAccount (a read-modify-write Upsert racing a deploy's
 // SetVersions or the activator's SetNextDue would clobber it). Unlike
@@ -1597,6 +1691,24 @@ func (r *Registry) SetSeed(host, seed string) error {
 		return fmt.Errorf("no route for host %q", host)
 	}
 	return nil
+}
+
+// SetArgs repoints a sidecar's argv — the narrow UPDATE the sidecar
+// reconcile pass uses when the app's manifest changed.
+func (r *Registry) SetArgs(host, args string) error {
+	_, err := r.sql.Exec(`UPDATE routes SET args = ? WHERE host = ?`, args, host)
+	return err
+}
+
+// SetWorkerLimits repoints a sidecar's idle window and run ceiling, both in
+// seconds, 0 meaning "use the platform default". Same narrow-UPDATE shape
+// and same reason as SetArgs: the manifest is the truth, this is the copy
+// the sweeper reads on every tick.
+func (r *Registry) SetWorkerLimits(host string, idle, maxRun int) error {
+	_, err := r.sql.Exec(
+		`UPDATE routes SET idle_seconds = ?, max_run_seconds = ? WHERE host = ?`,
+		idle, maxRun, host)
+	return err
 }
 
 // SetProvisioned stamps (or clears) the flag that marks a route as the
@@ -1654,11 +1766,13 @@ func (r *Registry) SetStatusNamed(host string, on bool) error {
 	return nil
 }
 
-// DueInstances returns hibernatable instance routes whose next_due has
-// arrived (0 means no schedule and never matches).
+// DueInstances returns hibernatable instance AND sidecar routes whose
+// next_due has arrived (0 means no schedule and never matches). Sidecars
+// are included because the due-time sweep is their ONLY timer wake source:
+// nothing can dial a sidecar, so no request will ever wake one.
 func (r *Registry) DueInstances(now int64) ([]Route, error) {
 	rows, err := r.sql.Query(`SELECT `+routeCols+` FROM routes
-WHERE kind = 'instance' AND next_due > 0 AND next_due <= ? ORDER BY host`, now)
+WHERE kind IN ('instance','sidecar') AND next_due > 0 AND next_due <= ? ORDER BY host`, now)
 	if err != nil {
 		return nil, err
 	}

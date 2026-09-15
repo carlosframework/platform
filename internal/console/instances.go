@@ -81,13 +81,18 @@ func newInstanceFetcher(client *http.Client, scheme string) *instanceFetcher {
 }
 
 // Report picks the app's reporting host and fetches (or reuses) its report.
-// The host is the first ready, non-static route that has NOT opted into
-// hibernation — polling a hibernatable host could wake it, and the console
-// must never wake an app just to draw a table. nil means no route is
-// pollable, which renders the same as "not reporting".
+// The host is the first ready, non-static, non-sidecar route that has NOT
+// opted into hibernation — polling a hibernatable host could wake it, and
+// the console must never wake an app just to draw a table. A sidecar route
+// is excluded for a different reason: its Host is a derived
+// .sidecar.internal label nothing can dial (design §4.1), so choosing it
+// would make a HEALTHY app read "not reporting" purely because the picker
+// landed on an unroutable row from the same app's route set (Assemble groups
+// by app NAME with no kind filter). nil means no route is pollable, which
+// renders the same as "not reporting".
 func (f *instanceFetcher) Report(ctx context.Context, routes []RouteView) *InstanceReport {
 	for _, rt := range routes {
-		if rt.Host == "" || rt.Kind == "static" || rt.Status != "ready" || rt.Hibernate {
+		if rt.Host == "" || rt.Kind == "static" || rt.Kind == "sidecar" || rt.Status != "ready" || rt.Hibernate {
 			continue
 		}
 		rep := f.get(ctx, rt.Host)

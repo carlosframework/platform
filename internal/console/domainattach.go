@@ -115,6 +115,16 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
 			"that hostname is platform-managed"}
 	}
+	// The reserved sidecar suffix, refused at the same policy stage and with
+	// the same status as the two checks above: this door must never mint a
+	// claim (let alone a route record) under a name provision.SidecarSuffix
+	// reserves. Defence in depth behind Task 3's structural refusal to SERVE
+	// a Kind=="sidecar" row (edge.go's Reload) — this closes the other
+	// direction, a member attaching an unrelated app's domain under it.
+	if strings.HasSuffix(host, provision.SidecarSuffix) {
+		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
+			"that hostname is reserved for sidecar processes"}
+	}
 	route, selfChannel, err := s.readyRouteHost(acct.Sqid, app, host)
 	if err != nil {
 		log.Printf("console: attach %s: registry: %v", host, err)
@@ -335,6 +345,19 @@ func (s *Server) readyRouteHost(sqid, app, attaching string) (alias, selfChannel
 		// self-reference, the same rule firstReadyUpstream carries — and a
 		// route that is not ready has nothing to serve yet.
 		if rt.Platform || rt.Status != "ready" {
+			continue
+		}
+		// Nor a sidecar, which is not a source to alias for a blunter
+		// reason: nothing can dial one. This says explicitly what
+		// firstReadyUpstream gets for free from the clause this function
+		// drops — it requires an upstream (Socket/Addr, or a channel for a
+		// static), and a sidecar is exactly the row that has neither. Every
+		// other test here passes a sidecar: it is the app's, it is the
+		// account's, it is not Platform, and it is ready, because ready is
+		// what makes it runnable. Aliasing onto one would mint a claim the
+		// box refuses for good (ReconcileAliases' own c.Route check), so the
+		// member's domain would never serve and nothing would say why.
+		if rt.IsSidecar() {
 			continue
 		}
 		if rt.Host == attaching {

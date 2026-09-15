@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -16,10 +17,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -1186,6 +1189,43 @@ func TestReconcileSerializedHoldsTheMutex(t *testing.T) {
 	}
 }
 
+// TestReconcileSerializedRunsBothRecordFamilies pins the wiring: the sidecar
+// pass runs from the SAME serialized entry point as the instance pass, under
+// the same mutex hold. Wired anywhere else it would either race the instance
+// pass over one registry, or (worse) be forgotten by one of the two loops and
+// converge only every five minutes — or never.
+func TestReconcileSerializedRunsBothRecordFamilies(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	sqid := domains.Sqid(2)
+	manifest := []byte(`{"id":2,"sqid":"` + sqid + `","name":"Eleven","created_at":"2026-08-02T09:00:00Z"}`)
+	if _, err := s.Put(ctx, "accounts/"+sqid+"/account.json", manifest, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := provision.PutSidecarManifest(ctx, s, sqid, "eleven", provision.SidecarManifest{
+		Schema: 1, App: "eleven", Args: []string{"sidecar", "run"}, Channel: "stable"}); err != nil {
+		t.Fatal(err)
+	}
+	host := provision.SidecarHost("bot", "eleven", sqid)
+	if err := provision.CreateSidecarRecord(ctx, s, provision.SidecarRecord{
+		Schema: 1, Name: "bot", Host: host, App: "eleven", Account: sqid, Channel: "stable"}); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := restartTestRegistry(t)
+	if err := reconcileSerialized(ctx, s, reg, provision.ReconcileConfig{DataDir: t.TempDir()}); err != nil {
+		t.Fatalf("reconcileSerialized: %v", err)
+	}
+
+	rt, err := reg.Get(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt == nil {
+		t.Fatal("no sidecar route minted — the sidecar pass must run from reconcileSerialized, beside the instance pass and inside its mutex")
+	}
+}
+
 // TestFastTickActsOnSerialChangeNotBoot pins seed-don't-replay, in both of
 // its halves. An ABSENT serial object seeds at zero — absence is not
 // history, there is nothing to replay, and every production bucket starts
@@ -2039,5 +2079,233 @@ func TestGenPollPassRouteShapeCostsNoBucketReads(t *testing.T) {
 	genPollPass(ctx, rebound, cs, cache)
 	if got := cs.gets[key] - before; got != 1 {
 		t.Fatalf("the rebinding tick made %d bucket reads, want exactly 1 (the app's generation object, as before)", got)
+	}
+}
+
+// ---- Task 8: the agent socket, the boot pass, and the version write -------
+
+// waitForCond polls until cond holds — the shared shape every wait-for-a-
+// goroutine test in this package needs (fastConvergeLoop's own tests have
+// no such helper because none of them race a goroutine against a channel).
+func waitForCond(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// TestWorkerBootPassStartsOnlyNonHibernatingSidecars is Task 8's own test
+// (brief step 1, verbatim): a sidecar that does not hibernate must be
+// running whenever the agent is; a hibernating one waits for its due time,
+// an operator command, or a delivery signal — the whole point of the class.
+// Non-sidecar routes and a non-ready sidecar are excluded too: the boot pass
+// exists to start THIS box's own always-on sidecars, not to touch instances
+// (which have their own convergence) or a row still mid-provisioning.
+func TestWorkerBootPassStartsOnlyNonHibernatingSidecars(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "a.x.sidecar.internal", Kind: "sidecar", Hibernate: false, Status: "ready"},
+		{Host: "b.x.sidecar.internal", Kind: "sidecar", Hibernate: true, Status: "ready"},
+		{Host: "c.example.com", Kind: "instance", Hibernate: false, Status: "ready"},
+		{Host: "d.x.sidecar.internal", Kind: "sidecar", Hibernate: false, Status: "draining"},
+	}
+	got := workersToStart(routes)
+	if len(got) != 1 || got[0].Host != "a.x.sidecar.internal" {
+		t.Fatalf("workersToStart = %v — only a ready, non-hibernating sidecar starts at boot; a hibernating one waits for its timer or a command", got)
+	}
+}
+
+// TestWorkerBootPassWakesEveryNonHibernatingSidecar pins the end-to-end
+// wiring shape: given N candidate routes, the boot pass calls wake exactly
+// once per candidate, and a wake that errors does not stop the rest from
+// being tried (one bad sidecar must not strand every other one on the box
+// at boot).
+func TestWorkerBootPassWakesEveryNonHibernatingSidecar(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "a.x.sidecar.internal", Kind: "sidecar", Status: "ready"},
+		{Host: "b.x.sidecar.internal", Kind: "sidecar", Status: "ready"},
+		{Host: "c.x.sidecar.internal", Kind: "sidecar", Hibernate: true, Status: "ready"}, // excluded
+	}
+	var mu sync.Mutex
+	woken := map[string]int{}
+	wake := func(rt registry.Route) error {
+		mu.Lock()
+		woken[rt.Host]++
+		mu.Unlock()
+		if rt.Host == "a.x.sidecar.internal" {
+			return errors.New("boom")
+		}
+		return nil
+	}
+	runWorkerBootPass(routes, wake)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if woken["a.x.sidecar.internal"] != 1 || woken["b.x.sidecar.internal"] != 1 {
+		t.Fatalf("woken = %v, want exactly one call each for a and b", woken)
+	}
+	if _, ok := woken["c.x.sidecar.internal"]; ok {
+		t.Fatalf("a hibernating sidecar was woken at boot: %v", woken)
+	}
+}
+
+// TestWorkerBootPassWakesConcurrently pins the carried requirement that the
+// boot pass must NOT wake sidecars one at a time: WakeWorker blocks for the
+// settle window (10s) when nothing answers /v1/ready, so a serial pass over
+// N sidecars would cost 10N seconds of agent startup. This drives more
+// in-flight wakes than the concurrency bound and proves the bound is
+// actually reached (not stuck at 1, which a serial implementation would
+// show) and never exceeded (which an unbounded implementation would show).
+func TestWorkerBootPassWakesConcurrently(t *testing.T) {
+	n := workerBootConcurrency + 3 // strictly more than the bound
+	routes := make([]registry.Route, n)
+	for i := range routes {
+		routes[i] = registry.Route{
+			Host: fmt.Sprintf("s%d.x.sidecar.internal", i), Kind: "sidecar", Status: "ready",
+		}
+	}
+
+	var mu sync.Mutex
+	inFlight, maxInFlight := 0, 0
+	release := make(chan struct{})
+	wake := func(registry.Route) error {
+		mu.Lock()
+		inFlight++
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		mu.Unlock()
+		<-release
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		return nil
+	}
+
+	done := make(chan struct{})
+	go func() {
+		runWorkerBootPass(routes, wake)
+		close(done)
+	}()
+
+	waitForCond(t, "the boot pass to saturate its concurrency bound", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return inFlight == workerBootConcurrency
+	})
+	// A beat with the bound already saturated: an unbounded implementation
+	// would keep climbing past it here rather than holding still.
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	got := maxInFlight
+	mu.Unlock()
+	if got != workerBootConcurrency {
+		t.Fatalf("max concurrent wakes = %d, want exactly the bound %d", got, workerBootConcurrency)
+	}
+
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("boot pass did not finish after its wakes were released")
+	}
+}
+
+// ---- the agent socket: retry/backoff on a bind that lost the race --------
+
+// TestServeAgentSocketReturnsOnCleanShutdown pins the non-error path: a nil
+// return (agentsock.Serve's contract once ctx is cancelled and the listener
+// shut down cleanly) must end the loop immediately, with no retry.
+func TestServeAgentSocketReturnsOnCleanShutdown(t *testing.T) {
+	var calls int32
+	serve := func(context.Context, string) error {
+		atomic.AddInt32(&calls, 1)
+		return nil
+	}
+	serveAgentSocket(context.Background(), "/tmp/does-not-matter.sock", serve)
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Fatalf("serve calls = %d, want exactly 1 — a clean nil return must never retry", n)
+	}
+}
+
+// TestServeAgentSocketRetriesWithBackoffOnBusySocket pins the carried
+// requirement that a failed bind — agentsock.Serve deliberately refusing a
+// socket another (likely still-shutting-down) incarnation still owns — must
+// NEVER be fatal: the loop retries with backoff instead of returning the
+// error up to a log.Fatal that would take the whole agent, and every route
+// on the box, down over a transient restart race.
+func TestServeAgentSocketRetriesWithBackoffOnBusySocket(t *testing.T) {
+	oldBase, oldCap := agentSocketRetryBase, agentSocketRetryCap
+	agentSocketRetryBase = time.Millisecond
+	agentSocketRetryCap = 4 * time.Millisecond
+	defer func() { agentSocketRetryBase, agentSocketRetryCap = oldBase, oldCap }()
+
+	var calls int32
+	succeeded := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serve := func(c context.Context, path string) error {
+		n := atomic.AddInt32(&calls, 1)
+		if n < 4 {
+			return errors.New("agentsock: /run/carlos/agent.sock is already served by a live listener")
+		}
+		close(succeeded)
+		<-c.Done() // the fourth "bind" holds until shutdown, like the real Serve
+		return nil
+	}
+
+	done := make(chan struct{})
+	go func() {
+		serveAgentSocket(ctx, "/run/carlos/agent.sock", serve)
+		close(done)
+	}()
+
+	select {
+	case <-succeeded:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a busy socket was never retried to success")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveAgentSocket did not return after its context was cancelled")
+	}
+}
+
+// TestServeAgentSocketStopsRetryingOnContextCancel pins the other half of
+// "never fatal, never stuck": a permanently busy socket must not wedge the
+// goroutine forever — cancelling ctx ends the retry loop promptly even
+// mid-backoff.
+func TestServeAgentSocketStopsRetryingOnContextCancel(t *testing.T) {
+	oldBase, oldCap := agentSocketRetryBase, agentSocketRetryCap
+	agentSocketRetryBase = time.Millisecond
+	agentSocketRetryCap = 2 * time.Millisecond
+	defer func() { agentSocketRetryBase, agentSocketRetryCap = oldBase, oldCap }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var calls int32
+	serve := func(context.Context, string) error {
+		atomic.AddInt32(&calls, 1)
+		return errors.New("still busy")
+	}
+	done := make(chan struct{})
+	go func() {
+		serveAgentSocket(ctx, "/run/carlos/agent.sock", serve)
+		close(done)
+	}()
+
+	waitForCond(t, "at least one retry to have happened", func() bool {
+		return atomic.LoadInt32(&calls) >= 2
+	})
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveAgentSocket did not stop retrying after context cancellation")
 	}
 }

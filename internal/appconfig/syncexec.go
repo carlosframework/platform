@@ -267,22 +267,36 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		return c
 	}
 	// inScope is the single door both loops below use to decide whether a
-	// route is in scope this pass, and — for the addr shape — that it must
-	// never be bounced. One function so the two loops structurally cannot
-	// diverge on either question (see the "if they ever diverge" comment
-	// on the second loop's map lookup, which depends on the same key
-	// having been computed the same way here).
-	inScope := func(rt registry.Route) (ok, addrShape bool) {
+	// route is in scope this pass, and — for the addr and sidecar shapes —
+	// that it must never be bounced. One function so the two loops
+	// structurally cannot diverge on either question (see the "if they
+	// ever diverge" comment on the second loop's map lookup, which depends
+	// on the same key having been computed the same way here).
+	//
+	// sidecarShape never bounces for a DIFFERENT reason than addrShape
+	// does: carlos owns a sidecar's process (unlike the addr shape, whose
+	// app-supervised process carlos never touches), but Bounce alone has
+	// no way back for a worker — nothing dials one the way a request
+	// dials an instance, so an automatic bounce here would either strand
+	// an always-on sidecar until the agent restarts or leave a
+	// hibernating one silent until its schedule next comes due, on every
+	// ordinary config-sync pass. Restarting a sidecar on purpose is
+	// `carlos restart -app X` (host/restart.go), which pairs the stop
+	// with an explicit wake; this pass only ever writes the file.
+	inScope := func(rt registry.Route) (ok, addrShape, sidecarShape bool) {
 		if execSyncable(rt) {
-			return true, false
+			return true, false, false
+		}
+		if execSidecarCandidate(rt) {
+			return true, false, true
 		}
 		if execAddrCandidate(rt) && checkOptedIn(release.RouteAccount(rt), rt.App, rt.Environment).v {
-			return true, true
+			return true, true, false
 		}
-		return false, false
+		return false, false, false
 	}
 	for _, rt := range routes {
-		if in, _ := inScope(rt); !in {
+		if in, _, _ := inScope(rt); !in {
 			continue
 		}
 		k := groupKey{release.RouteAccount(rt), rt.App, rt.Environment}
@@ -366,7 +380,7 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 	}
 
 	for _, rt := range routes {
-		in, addrShape := inScope(rt)
+		in, addrShape, sidecarShape := inScope(rt)
 		if !in {
 			continue
 		}
@@ -437,11 +451,20 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		// routes get execAddrConfigHeader, socket routes get "" (no
 		// header at all) — see execAddrConfigHeader's doc comment for why
 		// this must never apply to the socket shape.
+		//
+		// sidecarShape ALSO gets nil in bounce's place, but for the
+		// opposite reason addrShape does: carlos owns this process, but
+		// Bounce cannot safely stand in for a wake here — see inScope's
+		// doc comment. No header either; a sidecar's file is read by
+		// ExecBackend.instanceEnv, the same reader an instance's is.
 		hostBounce := bounce
 		header := ""
-		if addrShape {
+		switch {
+		case addrShape:
 			hostBounce = nil
 			header = execAddrConfigHeader
+		case sidecarShape:
+			hostBounce = nil
 		}
 		syncExecHost(rt, r.m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, ack)
 	}
@@ -500,13 +523,22 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 	return nil
 }
 
-// execRouteBase is the lifecycle-managed-instance shape both exec route
-// kinds share: the unit path's syncable() exclusions, narrowed to
+// execRouteBase is the lifecycle-managed-instance shape every exec route
+// kind shares: the unit path's syncable() exclusions, narrowed to
 // non-unit backing (unit routes belong to the root adopt path). Neither
-// SyncExec eligibility case on its own — see execSyncable and
-// execAddrCandidate, which each narrow it by upstream shape.
+// SyncExec eligibility case on its own — see execSyncable, execAddrCandidate
+// and execSidecarCandidate, which each narrow it by upstream shape.
+//
+// Kind "sidecar" is included alongside "instance" (Task 11, design §9.1):
+// this is the direct replacement for the hand-staged
+// <host>-sidecar.env — `carlos env set` must reach a sidecar, secrets are
+// sealed and delivered the same way an instance's are, and the file this
+// predicate gates is exactly what ExecBackend.instanceEnv reads at
+// StartWorker's spawn. Every other clause is untouched: a sidecar row is
+// still excluded by Platform, a non-ready Status, or Backing ==
+// BackingUnit, same as an instance would be.
 func execRouteBase(rt registry.Route) bool {
-	return rt.Kind == "instance" && rt.App != "" && !rt.Platform &&
+	return (rt.Kind == "instance" || rt.IsSidecar()) && rt.App != "" && !rt.Platform &&
 		(rt.Status == "" || rt.Status == "ready") &&
 		rt.Backing != registry.BackingUnit
 }
@@ -543,6 +575,21 @@ func execAddrCandidate(rt registry.Route) bool {
 	return execRouteBase(rt) && rt.Socket == "" && (rt.Addr != "" || rt.Addrs != "")
 }
 
+// execSidecarCandidate: the standalone-worker exec shape (Task 11, design
+// §9.1) — a sidecar row carries neither Socket nor Addr by construction
+// (sidecarRouteFor's contract: a sidecar binds nothing and nothing dials
+// it), so it can never satisfy execSyncable or execAddrCandidate; this is
+// its own narrowing of execRouteBase, keyed on Kind alone.
+//
+// Unconditionally in scope, like execSyncable and UNLIKE execAddrCandidate:
+// a sidecar's process is spawned and owned by THIS box's activator
+// (ExecBackend.StartWorker), the same as a socket-exec instance, so there
+// is no "app-supervised, may not read the file" case here to opt into —
+// carlos always owns delivery for a route it owns the process of.
+func execSidecarCandidate(rt registry.Route) bool {
+	return execRouteBase(rt) && rt.IsSidecar()
+}
+
 // ExecConfigApps is the distinct (account, app) set the agent's fast
 // generation loop (host package) polls: every app with at least one route
 // SyncExec could deliver config to. Accounts are resolved through
@@ -556,6 +603,18 @@ func execAddrCandidate(rt registry.Route) bool {
 // small read per tick, and the SyncExec pass a change triggers applies the
 // opt-in properly before writing anything.
 //
+// execSidecarCandidate is included alongside execSyncable and
+// execAddrCandidate (Task 11 fix round 1): left out, a sidecar-only app's
+// config — delivered by a direct-bucket write that never bumps
+// control/serial, exactly what the pinfra scripts do — would fall back to
+// the hourly floor while an instance next to it converges on this loop's
+// fast cadence. Not an error, just work happening late; the same
+// half-migrated-consumer shape this branch has repeatedly found. Costs
+// nothing extra to include unconditionally: a sidecar's process is spawned
+// and owned by carlos exactly like a socket-exec instance's (see
+// execSidecarCandidate's own doc comment), so there is no opt-in question
+// to defer here the way there is for the addr shape.
+//
 // Exported from THIS file, beside the predicates it composes, so the loop's
 // notion of eligibility can never drift from SyncExec's own — an app the
 // loop watched but SyncExec skipped would burn reads forever, and an app it
@@ -564,7 +623,7 @@ func ExecConfigApps(routes []registry.Route) [][2]string {
 	seen := map[[2]string]bool{}
 	var out [][2]string
 	for _, rt := range routes {
-		if !execSyncable(rt) && !execAddrCandidate(rt) {
+		if !execSyncable(rt) && !execAddrCandidate(rt) && !execSidecarCandidate(rt) {
 			continue
 		}
 		k := [2]string{release.RouteAccount(rt), rt.App}

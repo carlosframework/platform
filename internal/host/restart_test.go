@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -264,7 +265,7 @@ func TestRestartRequestLegBouncesAndRelays(t *testing.T) {
 
 	// Baseline (what restartSeed does at arming): silent, no marker.
 	askRestart(t, ctx, s, "bab", "eleven")
-	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, mem); asked {
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); asked {
 		t.Fatal("the baselining leg asked for a root pass — first sight must be silent")
 	}
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
@@ -272,7 +273,7 @@ func TestRestartRequestLegBouncesAndRelays(t *testing.T) {
 	}
 
 	askRestart(t, ctx, s, "bab", "eleven")
-	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, mem); !asked {
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); !asked {
 		t.Fatal("a moved restart generation must ask for a root pass")
 	}
 	if !slices.Equal(bounced, []string{"exec.example.com"}) {
@@ -284,7 +285,7 @@ func TestRestartRequestLegBouncesAndRelays(t *testing.T) {
 
 	// And a leg with nothing moved neither bounces nor re-asks.
 	bounced = nil
-	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, mem); asked {
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); asked {
 		t.Fatal("an unmoved generation asked for a root pass")
 	}
 	if len(bounced) != 0 {
@@ -724,4 +725,310 @@ func TestSeededBaselineIsWhatTheRootPassTrusts(t *testing.T) {
 	if !slices.Equal(rec.hosts, []string{"a.example.com"}) {
 		t.Fatalf("the first root pass cycled %v, want the requested route", rec.hosts)
 	}
+}
+
+// ---- Task 11: sidecars in the restart pass -------------------------------
+
+// TestRestartPassCyclesSidecars: release.Adoptable requires Kind ==
+// "instance" and deliberately stays that way (adopt membership, capability
+// convergence, socket/backing advisories, status pages all correctly
+// exclude a sidecar) — restartCandidates is the widened, NAMED opt-in
+// `carlos restart -app X` needs instead.
+func TestRestartPassCyclesSidecars(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "bot.x.sidecar.internal", Kind: "sidecar", App: "eleven", Account: "bdm", Status: "ready"},
+	}
+	if len(restartCandidates(routes)) != 1 {
+		t.Fatal("carlos restart -app X must cycle that app's sidecars too")
+	}
+}
+
+// TestRestartCandidatesStillExcludesNonAdoptableNonSidecarRoutes: the
+// widening is additive — everything release.Adoptable already excluded for
+// a non-sidecar route (a Platform alias, a mid-provision route) stays
+// excluded.
+func TestRestartCandidatesStillExcludesNonAdoptableNonSidecarRoutes(t *testing.T) {
+	alias := execRoute("alias.oncarlos.com", "bab", "eleven")
+	alias.Platform = true
+	pending := execRoute("new.example.com", "bab", "titogo")
+	pending.Status = "creating"
+	if got := restartCandidates([]registry.Route{alias, pending}); len(got) != 0 {
+		t.Fatalf("restartCandidates = %v, want none", got)
+	}
+}
+
+// TestRestartAppsIncludesASidecarOnlyApp: an app whose only route on this
+// box is a sidecar must still be tracked — restartApps (via
+// restartCandidates) is what both restartGenPass and restartPass use to
+// decide which apps' restart generation to read at all. Without this, a
+// sidecar-only app's `carlos restart` request is never even noticed.
+func TestRestartAppsIncludesASidecarOnlyApp(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "bot.x.sidecar.internal", Kind: "sidecar", App: "eleven", Account: "bdm", Status: "ready"},
+	}
+	apps := restartApps(routes)
+	if len(apps) != 1 || apps[0] != [2]string{"bdm", "eleven"} {
+		t.Fatalf("restartApps = %v, want [[bdm eleven]]", apps)
+	}
+}
+
+// ---- Task 11: cycling a sidecar's own child ------------------------------
+
+// alwaysOnSidecarRoute and hibernatingSidecarRoute are cycleWorkers'
+// fixtures — Hibernate governs nothing in cycleWorkers itself (bounce's own
+// awake check does the filtering), but the two shapes exist because
+// activator.Service.Bounce's stop half behaves identically for both and
+// cycleWorkers must too.
+func sidecarRoute(host, acct, app string) registry.Route {
+	return registry.Route{Host: host, Kind: "sidecar", App: app, Account: acct, Status: "ready"}
+}
+
+// TestCycleWorkersBouncesAndWakesARunningSidecar: nothing dials a worker
+// the way a request dials an instance, so Bounce's stop half — reused
+// verbatim from bounceExecRoutes' own bounce callback — must be paired
+// with an explicit wake here, or the sidecar stays down (see
+// activator.Service.Bounce's doc comment). Only a HOST BOUNCE ACTUALLY
+// STOPPED gets woken.
+func TestCycleWorkersBouncesAndWakesARunningSidecar(t *testing.T) {
+	routes := []registry.Route{sidecarRoute("bot.x.sidecar.internal", "bdm", "eleven")}
+	moved := [][2]string{{"bdm", "eleven"}}
+	var mu sync.Mutex
+	var bounced, woken []string
+	bounce := func(h string) bool { mu.Lock(); defer mu.Unlock(); bounced = append(bounced, h); return true }
+	wake := func(rt registry.Route) error {
+		mu.Lock()
+		defer mu.Unlock()
+		woken = append(woken, rt.Host)
+		return nil
+	}
+	n := cycleWorkers(routes, moved, bounce, wake)
+	mu.Lock()
+	bouncedSnap := slices.Clone(bounced)
+	mu.Unlock()
+	if n != 1 || !slices.Equal(bouncedSnap, []string{"bot.x.sidecar.internal"}) {
+		t.Fatalf("bounced %v (n=%d), want exactly the sidecar", bouncedSnap, n)
+	}
+	// The wake is dispatched OFF cycleWorkers' return path (fix round 2) — it
+	// may not have landed yet the instant the call above returns, so this
+	// waits for it rather than asserting synchronously.
+	waitForCond(t, "the bounced sidecar to be re-woken", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Equal(woken, []string{"bot.x.sidecar.internal"})
+	})
+}
+
+// TestCycleWorkersReturnsBeforeASlowWakeCompletes is fix round 2's own
+// finding, pinned directly: WakeWorker can block up to 30s per sidecar
+// (the settle window), and cycleWorkers' only caller (restartRequestLeg)
+// runs synchronously on the box's single per-tick convergence goroutine —
+// so cycleWorkers itself must never wait on a wake, or one slow sidecar
+// delays the root-restart marker touch and every other app's turn on this
+// box's tick. Asserted against a deliberately slow fake wake, the same
+// elapsed-time shape Task 8 used for the worker boot pass's own
+// bounded-concurrency claim.
+func TestCycleWorkersReturnsBeforeASlowWakeCompletes(t *testing.T) {
+	routes := []registry.Route{sidecarRoute("bot.x.sidecar.internal", "bdm", "eleven")}
+	moved := [][2]string{{"bdm", "eleven"}}
+	slow := make(chan struct{})
+	bounce := func(h string) bool { return true }
+	wake := func(rt registry.Route) error { <-slow; return nil }
+
+	// Run under a deadline rather than measuring elapsed time on the test's
+	// own goroutine (fix round 3): under a REGRESSION cycleWorkers itself
+	// never returns, so a synchronous call plus an elapsed-time check never
+	// fails at all — it hangs until Go's 10-minute default test timeout,
+	// which is exactly what forced fix round 2's mutation check to run
+	// under an external `timeout` to see anything fail. Wrapping the call
+	// in its own goroutine and racing it against time.After (the same
+	// shape TestDispatchSidecarWakesBoundsConcurrency already uses) makes a
+	// regression here fail cleanly and promptly, in this test alone.
+	var n int
+	done := make(chan struct{})
+	go func() {
+		n = cycleWorkers(routes, moved, bounce, wake)
+		close(done)
+	}()
+	select {
+	case <-done:
+		close(slow) // release the parked wake goroutine so the test can exit cleanly
+	case <-time.After(time.Second):
+		close(slow)
+		t.Fatal("cycleWorkers did not return within 1s with a wake blocked indefinitely — the wake must be dispatched asynchronously, not awaited")
+	}
+
+	if n != 1 {
+		t.Fatalf("cycleWorkers = %d, want 1 (the bounce itself is synchronous)", n)
+	}
+}
+
+// TestCycleWorkersWakesEveryBouncedSidecarEventually: dispatching wakes
+// asynchronously must not mean dropping any of them — every sidecar
+// cycleWorkers bounces still gets woken, just not before this function
+// returns.
+func TestCycleWorkersWakesEveryBouncedSidecarEventually(t *testing.T) {
+	routes := []registry.Route{
+		sidecarRoute("bot.a.sidecar.internal", "bdm", "eleven"),
+		sidecarRoute("bot.b.sidecar.internal", "bdm", "eleven"),
+		sidecarRoute("bot.c.sidecar.internal", "bdm", "eleven"),
+	}
+	moved := [][2]string{{"bdm", "eleven"}}
+	var mu sync.Mutex
+	woken := map[string]bool{}
+	bounce := func(h string) bool { return true }
+	wake := func(rt registry.Route) error {
+		mu.Lock()
+		defer mu.Unlock()
+		woken[rt.Host] = true
+		return nil
+	}
+	if n := cycleWorkers(routes, moved, bounce, wake); n != 3 {
+		t.Fatalf("cycleWorkers = %d, want 3", n)
+	}
+	waitForCond(t, "all three sidecars to be re-woken", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(woken) == 3
+	})
+}
+
+// TestCycleWorkersFailingWakeDoesNotStopTheOthers: a wake error is logged
+// (not asserted here — bounceExecRoutes' own analogous case doesn't pin the
+// log line either) and must never prevent another sidecar's wake from
+// running, nor cycleWorkers' own return.
+func TestCycleWorkersFailingWakeDoesNotStopTheOthers(t *testing.T) {
+	routes := []registry.Route{
+		sidecarRoute("bot.bad.sidecar.internal", "bdm", "eleven"),
+		sidecarRoute("bot.good.sidecar.internal", "bdm", "eleven"),
+	}
+	moved := [][2]string{{"bdm", "eleven"}}
+	var mu sync.Mutex
+	woken := map[string]bool{}
+	bounce := func(h string) bool { return true }
+	wake := func(rt registry.Route) error {
+		if rt.Host == "bot.bad.sidecar.internal" {
+			return errors.New("boom")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		woken[rt.Host] = true
+		return nil
+	}
+	if n := cycleWorkers(routes, moved, bounce, wake); n != 2 {
+		t.Fatalf("cycleWorkers = %d, want 2 — both were bounced regardless of the wake outcome", n)
+	}
+	waitForCond(t, "the good sidecar to be re-woken despite the other's wake failing", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return woken["bot.good.sidecar.internal"]
+	})
+}
+
+// TestCycleWorkersLeavesASleepingSidecarAsleep: Bounce is a no-op on
+// anything not awake, and cycleWorkers must never wake a sleeper just
+// because a restart was requested — the same "restarting a process that is
+// not running is meaningless" rule restartPass applies to a hibernating
+// instance.
+func TestCycleWorkersLeavesASleepingSidecarAsleep(t *testing.T) {
+	routes := []registry.Route{sidecarRoute("bot.x.sidecar.internal", "bdm", "eleven")}
+	moved := [][2]string{{"bdm", "eleven"}}
+	var woken []string
+	bounce := func(h string) bool { return false } // asleep: Bounce's own contract
+	wake := func(rt registry.Route) error { woken = append(woken, rt.Host); return nil }
+	if n := cycleWorkers(routes, moved, bounce, wake); n != 0 {
+		t.Fatalf("cycleWorkers = %d, want 0 — nothing was running", n)
+	}
+	if len(woken) != 0 {
+		t.Fatalf("woken %v, want none — a sleeping sidecar must stay asleep", woken)
+	}
+}
+
+// TestCycleWorkersOnlyTouchesMovedAppsAndSidecarRoutes: the same
+// app-scoping bounceExecRoutes gives an instance, and never an ordinary
+// instance route even for a moved app (that is bounceExecRoutes' job, not
+// this one's).
+func TestCycleWorkersOnlyTouchesMovedAppsAndSidecarRoutes(t *testing.T) {
+	routes := []registry.Route{
+		sidecarRoute("bot.eleven.sidecar.internal", "bdm", "eleven"),
+		sidecarRoute("bot.titogo.sidecar.internal", "bdm", "titogo"), // different app
+		execRoute("inst.example.com", "bdm", "eleven"),               // not a sidecar
+	}
+	moved := [][2]string{{"bdm", "eleven"}}
+	var bounced []string
+	bounce := func(h string) bool { bounced = append(bounced, h); return true }
+	wake := func(rt registry.Route) error { return nil }
+	if n := cycleWorkers(routes, moved, bounce, wake); n != 1 || !slices.Equal(bounced, []string{"bot.eleven.sidecar.internal"}) {
+		t.Fatalf("bounced %v (n=%d), want only the moved app's sidecar", bounced, n)
+	}
+}
+
+// TestCycleWorkersWithoutAnActivatorOrWakeIsANoop: a box with no activator
+// armed gets nil for both callbacks — a working no-op, not a panic.
+func TestCycleWorkersWithoutAnActivatorOrWakeIsANoop(t *testing.T) {
+	routes := []registry.Route{sidecarRoute("bot.x.sidecar.internal", "bdm", "eleven")}
+	if n := cycleWorkers(routes, [][2]string{{"bdm", "eleven"}}, nil, nil); n != 0 {
+		t.Fatalf("cycleWorkers = %d with no activator armed, want 0 and no panic", n)
+	}
+}
+
+// TestCycleWorkersReturnsPromptlyWithManySlowWakesQueued is review round
+// 2's own regression pin: a NARROW earlier version of the fan-out
+// (fix round 1) acquired the workerBootConcurrency semaphore in cycleWorkers'
+// OWN loop, one route at a time — so once workerBootConcurrency (8) wakes
+// were already in flight, the (workerBootConcurrency+1)th route's
+// acquisition blocked cycleWorkers itself, and therefore restartRequestLeg
+// and fastTick's single per-box convergence goroutine, for up to
+// wakeWaitBound (30s) per sidecar past the 8th — a narrow reintroduction of
+// exactly the bug TestCycleWorkersReturnsBeforeASlowWakeCompletes already
+// pins for a SINGLE sidecar. This drives strictly more than
+// workerBootConcurrency sidecars, every wake deliberately parked, and
+// asserts cycleWorkers still returns immediately: the shape an app like
+// Eleven's (a sidecar per enrolled member) hits routinely, not on rare
+// unlucky timing.
+func TestCycleWorkersReturnsPromptlyWithManySlowWakesQueued(t *testing.T) {
+	n := workerBootConcurrency + 5 // strictly more than the bound
+	routes := make([]registry.Route, n)
+	for i := range routes {
+		routes[i] = sidecarRoute(fmt.Sprintf("s%d.x.sidecar.internal", i), "bdm", "eleven")
+	}
+	moved := [][2]string{{"bdm", "eleven"}}
+	bounce := func(h string) bool { return true }
+	slow := make(chan struct{})
+	var mu sync.Mutex
+	woken := map[string]bool{}
+	wake := func(rt registry.Route) error {
+		<-slow
+		mu.Lock()
+		woken[rt.Host] = true
+		mu.Unlock()
+		return nil
+	}
+
+	// Same deadline-vs-elapsed-time correction as
+	// TestCycleWorkersReturnsBeforeASlowWakeCompletes (fix round 3): a
+	// synchronous call on the test's own goroutine never fails under a
+	// regression, it hangs — this is the test fix round 2's own mutation
+	// check needed an external `timeout` to see fail at all.
+	var got int
+	done := make(chan struct{})
+	go func() {
+		got = cycleWorkers(routes, moved, bounce, wake)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		close(slow)
+		t.Fatalf("cycleWorkers did not return within 1s with %d wakes blocked (bound %d) — the whole bounded fan-out must run off the caller's goroutine, not just each individual wake", n, workerBootConcurrency)
+	}
+	if got != n {
+		t.Fatalf("cycleWorkers = %d, want %d (every route bounced)", got, n)
+	}
+
+	close(slow)
+	waitForCond(t, "every queued sidecar to be woken eventually", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(woken) == n
+	})
 }

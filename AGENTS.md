@@ -248,6 +248,17 @@ anything.
   `.carlos/config`. The fallback is the operator's real login and default
   console; a logged-in laptop running `go test ./...` minted 40+ real accounts
   on the production console before this was isolated.
+- **A sidecar is a member that nothing can dial.** `Kind == "sidecar"` rows
+  carry no socket and no addr, and are refused by the edge ON KIND — not
+  merely unmatched by it — before dispatch ever looks at shape. That refusal
+  has to be explicit: a fleet-placed sidecar row reaches the edge's fleet
+  arm on shape alone (a `Tunnel`/`Region` it never should have earned), so
+  `publishResidentFleetBindings` also skips it — a sidecar is never
+  advertised as served in a fleet binding. Separately, each reconcile pass's
+  removal authority is scoped to its OWN kind: without that scoping the
+  instance pass and the sidecar pass delete each other's rows on every
+  tick, forever, with no error anywhere. Use `registry.Route.IsSidecar()` in
+  any code that needs the check — never the bare `"sidecar"` literal.
 - **A known-failing test is a defect in its own right.** `log.Fatal` inside
   an in-process test aborts the whole binary rather than failing the one
   test, so everything after it silently never runs — and what gets read

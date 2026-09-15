@@ -43,6 +43,21 @@ type ReconcileConfig struct {
 	DataDir string
 	// Now is the clock seam; nil = time.Now.
 	Now func() time.Time
+	// Inbound is this box's inbound-work declaration (CARLOS_INBOUND, design
+	// §8). "" and InboundAny are today's behaviour exactly — an inert
+	// default, the apps-domain-style gate this repo already uses — and
+	// InboundNone means the box serves sidecar work only: no certs, no
+	// inbound ports, possibly a private subnet with egress-only networking.
+	// Read by ReconcileSidecars' placement gate (matches a record's own
+	// "no-inbound" placement request against this box) AND by Reconcile's
+	// mint gate below (refuses ALL routed instance minting outright — an
+	// ordinary instance record carries no placement vocabulary to match).
+	//
+	// Callers building this from a raw env reading MUST pass it through
+	// NormalizeInbound first (host/agent.go's provisionTickConfig does) —
+	// both gates below compare this field with exact string equality
+	// against InboundNone, so an un-folded value would defeat them silently.
+	Inbound string
 	// DryRun reports what the pass would do and writes nothing — not to the
 	// registry, not anywhere. The backfill mitigation (design §4.3): a
 	// production route is adopted only after someone has read what adopting
@@ -60,6 +75,50 @@ type ReconcileConfig struct {
 	// path; the auto-purge that does still lives in domains, still refuses
 	// without a key.
 	ReleasePub ed25519.PublicKey
+}
+
+// InboundAny and InboundNone are the closed vocabulary ReconcileConfig.Inbound
+// is read against — the BOX's half of design §8's two independent halves (the
+// record's half is PlacementAny/PlacementNoInbound). "" reads as InboundAny:
+// a box that has not been told is a box that serves, which is every box that
+// exists today.
+const (
+	InboundAny  = "any"
+	InboundNone = "none"
+)
+
+// NormalizeInbound folds a raw CARLOS_INBOUND reading (whitespace and case)
+// and maps it onto the closed vocabulary above. Review fix (Task 10
+// finding): the box-side comparisons this feeds are exact string equality
+// against InboundNone, so an un-folded "None"/"NONE"/"off" fell through as
+// if the variable were unset — a box meant to be no-inbound would silently
+// get handed traffic it structurally cannot serve, the same silent outage
+// this task exists to prevent, just triggered from the other direction.
+//
+// An UNRECOGNISED value (anything other than "", "any" or "none" once
+// folded) is treated as InboundNone — restrictive, not inert — and logged
+// loudly, naming the offending value. The only way to produce an
+// unrecognised value is to have typed one: CARLOS_INBOUND is never set by
+// anything but an operator's own hand, and an operator only sets this
+// variable at all when they mean to restrict. So the restrictive reading
+// matches intent in the overwhelmingly likely case, and it is this repo's
+// house style for an unparseable declaration already (a provision manifest
+// with schema > 1 is refused outright, never guessed at). The failure mode
+// of guessing wrong here is loud and bounded — new mints are refused with a
+// log line naming host and reason, nothing already running is evacuated —
+// where the opposite default's failure mode is a box quietly accepting
+// traffic it cannot serve.
+func NormalizeInbound(raw string) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "", InboundAny, InboundNone:
+		return v
+	default:
+		log.Printf("provision: CARLOS_INBOUND=%q is not a recognised value (want \"\", %q or %q); "+
+			"treating this box as CARLOS_INBOUND=%s (no-inbound, restrictive) rather than guessing it means unrestricted",
+			raw, InboundAny, InboundNone, InboundNone)
+		return InboundNone
+	}
 }
 
 // acctApp identifies one app within one account — the unit both the record
@@ -788,6 +847,21 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		existing, ok := byHost[rec.Host]
 		switch {
 		case !ok:
+			// A box that declared CARLOS_INBOUND=none (design §8) has told
+			// this pass what work it will ACCEPT, not made a claim about its
+			// network — fleet boxes are already outbound-only dial in this
+			// estate. Ordinary instance records carry no placement
+			// vocabulary of their own (that is ReconcileSidecars' gate,
+			// Task 9, over SidecarRecord.Placement); every routed instance
+			// this pass mints needs inbound service, so a no-inbound box
+			// must refuse ALL of them outright, loudly, rather than mint
+			// something it can never serve — a misfiled record becomes a
+			// log line here, never a silent outage.
+			if cfg.Inbound == InboundNone {
+				log.Printf("provision: refusing to mint route %s (app %q acct %q): this box declares "+
+					"CARLOS_INBOUND=none (no-inbound) and cannot serve routed instance traffic", rec.Host, rec.App, rec.Account)
+				continue
+			}
 			// The route's whole shape now comes from the record (routeFor):
 			// Kind, Addr, Unit, Environment, StatusNamed, Hibernate and the
 			// path derivation. A record carrying none of them still mints the
@@ -974,6 +1048,17 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// this column does not carry.
 	if !readFailed {
 		for _, rt := range routes {
+			// Removal authority is scoped to this pass's OWN kind. A sidecar
+			// row is Provisioned too — that flag is what grants a pass removal
+			// authority — and it can never appear in the INSTANCE record set,
+			// so without this guard the two passes would delete each other's
+			// rows on every tick, forever, with no error anywhere and nothing
+			// in the logs that reads as a failure. ReconcileSidecars carries
+			// the mirror of this guard; both directions are asserted
+			// (TestInstanceReconcileNeverRemovesSidecarRows).
+			if rt.Kind == SidecarKind {
+				continue
+			}
 			if !rt.Provisioned || !cfg.inScope(rt.Region, rt.Pool, everywhereRoute(rt)) {
 				continue
 			}
@@ -1067,6 +1152,47 @@ func knownAccounts(ctx context.Context, s release.Store) (known map[string]bool,
 		known[sqid] = true
 	}
 	return known, readFailed, nil
+}
+
+// trashGate builds the per-(acct, app) "is this app in the trash" predicate
+// the SIDECAR pass gates MINTING on, caching each answer for the pass. what
+// names the route family in the log line and is all that ever varied between
+// callers.
+//
+// The instance pass had the same shape until #340 gave it a SECOND answer —
+// whether a trashed app's routes may also be RETIRED, which needs the
+// production-flag guard (trashFor/trashState above). Retirement is not a
+// question this predicate can answer, so the sidecar pass keeps the
+// mint-only one rather than inheriting an authority its own removal phase
+// was never designed around. A trashed app's sidecar rows therefore linger
+// until their records go, which is the same behaviour every pass had before
+// #340 and the safe direction — but it is a gap, recorded here and in the
+// design's follow-ups, not a decision this branch made.
+//
+// The predicate answers TRUE for an unreadable or malformed marker as well as
+// a valid one: not minting is the reversible direction, and a bucket writer
+// who could plant a marker to stall minting can already retire the record
+// outright.
+func trashGate(ctx context.Context, s release.Store, what string) func(acct, app string) bool {
+	cache := map[acctApp]bool{}
+	seen := map[acctApp]bool{}
+	return func(acct, app string) bool {
+		k := acctApp{acct, app}
+		if seen[k] {
+			return cache[k]
+		}
+		seen[k] = true
+		tomb, err := release.ReadAppTombstone(ctx, s, acct, app)
+		switch {
+		case err != nil:
+			log.Printf("provision: trash marker for %s/%s unreadable: %v — not minting for this app", acct, app, err)
+			cache[k] = true
+		case tomb != nil:
+			log.Printf("provision: %s/%s is in the trash — not minting %s routes for it", acct, app, what)
+			cache[k] = true
+		}
+		return cache[k]
+	}
 }
 
 // ListAllRecords enumerates EVERY instance record in the deployment — the

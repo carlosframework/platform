@@ -506,6 +506,55 @@ it lists that box's own registry routes, backing and owning unit included.
 Off the box, [carlos routes](/docs/cli#carlos-routes) answers the same
 question through the console.
 
+### carlos sidecars
+
+A sidecar is a member that nothing can dial: a process the platform runs for
+your app that binds no socket, has no hostname, and never appears in DNS or
+at the edge. It is for the work that has no request behind it — a bot that
+holds a connection out to somewhere else, a worker that wakes on a schedule,
+anything an inbound URL would be the wrong shape for.
+
+`carlos sidecars enable` is the app's opt-in, and it is where the policy
+lives: `--args` is the argv the platform execs your release binary with, and
+it is app-wide rather than per-sidecar, because it is a property of what your
+current release can be asked to do. One binary runs every sidecar, and each
+child learns which one it is from `CARLOS_SIDECAR_NAME` in its environment.
+
+```sh
+carlos sidecars enable --app eleven --args 'bot run'
+carlos sidecars create --app eleven bot-acme
+carlos sidecars ls --app eleven
+```
+
+Sidecars hibernate by default, and a sleeping one has only two ways back up:
+its own schedule, or `carlos sidecars wake`. Nothing can dial it awake, which
+is the difference that matters when you are reasoning about one — an instance
+that goes to sleep is woken by its next request, and a sidecar has no next
+request. `--no-hibernate` on `enable` makes the app's sidecars always-on
+instead: the record exists, so the process runs.
+
+```sh
+carlos sidecars wake --app eleven bot-acme
+carlos sidecars logs --app eleven bot-acme
+carlos sidecars rm --app eleven bot-acme
+```
+
+`--idle` and `--max-run` on `enable` are the two ceilings. `--idle` (default
+5m) is how long a hibernating sidecar may sit with nothing to do before it is
+stopped; `--max-run` (default 1h) bounds a single run whether or not anything
+is happening, which is the guard against a worker wedged in a reconnect loop.
+
+`--placement no-inbound` restricts an app's sidecars to boxes that have
+declared they serve no inbound traffic at all. The box declares it and the
+record asks for it, independently and on purpose: one is a fact about the
+network, the other a requirement of the work. Where they disagree the more
+restrictive reading wins.
+
+Because a sidecar has no URL, there is no `X-Carlos-Version` header to read
+it back from, so `carlos sidecars ls` shows the version a sidecar reported
+for itself against the version its channel points at. One that has never
+reported reads as unknown rather than as current.
+
 ### carlos steering
 
 Decides whether one instance's DNS answer varies by where the request comes
