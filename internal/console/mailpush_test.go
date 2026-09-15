@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -301,5 +302,141 @@ func TestThePushGoesOnlyToTheAppsOwnHost(t *testing.T) {
 	fx.srv.cfg.AppsDomain = ""
 	if _, err := fx.srv.mailPushURL("beb", "jb-book", "/mail/events"); err == nil {
 		t.Error("a deployment with no apps domain should have nowhere to send, not a guess")
+	}
+}
+
+// One app's handler hanging must not be every app's problem. A pass sends to
+// apps side by side, and an app that does not answer loses its turn after
+// one timeout rather than spending the whole pass.
+func TestAHungAppDoesNotHoldUpAnotherApp(t *testing.T) {
+	defer func(d time.Duration) { mailPushTimeout = d }(mailPushTimeout)
+	mailPushTimeout = 300 * time.Millisecond
+	var mu sync.Mutex
+	hungHits, otherHits := 0, 0
+	unblock := make(chan struct{})
+	defer close(unblock)
+	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if r.URL.Query().Get("app") == "jb-book" {
+			hungHits++
+			mu.Unlock()
+			select {
+			case <-unblock:
+			case <-time.After(5 * time.Second):
+			}
+			return
+		}
+		otherHits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	ctx := context.Background()
+	now := time.Now()
+	for i := 0; i < 5; i++ {
+		fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", "m-hung-"+string(rune('a'+i)), now)), "sns-hung-"+string(rune('a'+i)))
+	}
+	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-site", bounceTo("bob@example.com", "m-site", now)), "sns-site")
+
+	started := time.Now()
+	if err := fx.srv.mailPushPass(ctx, time.Now); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(started); took > 2*time.Second {
+		t.Errorf("the pass took %v — a hung app spent it", took)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if otherHits != 1 {
+		t.Errorf("the other app was sent %d, want its one delivery", otherHits)
+	}
+	if hungHits != 1 {
+		t.Errorf("the hung app was tried %d times in one pass, want 1 — its turn ends at the first silence", hungHits)
+	}
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book")
+	if st.Pending != 5 {
+		t.Errorf("the hung app's deliveries should all still be waiting: %+v", st)
+	}
+}
+
+// A backlog waits behind itself. An app with far more due than a pass sends
+// does not push another app's one delivery out of the pass.
+func TestABacklogIsItsOwnAppsToWaitBehind(t *testing.T) {
+	var mu sync.Mutex
+	sent := map[string]int{}
+	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		sent[r.URL.Query().Get("app")]++
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	ctx := context.Background()
+	now := time.Now()
+	for i := 0; i < 3*mailPushPerApp; i++ {
+		id := "m-busy-" + strconv.Itoa(i)
+		fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", id, now)), "sns-"+id)
+	}
+	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-site", bounceTo("bob@example.com", "m-quiet", now)), "sns-quiet")
+	if err := fx.srv.mailPushPass(ctx, time.Now); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if sent["jb-site"] != 1 || sent["jb-book"] != mailPushPerApp {
+		t.Errorf("sent %v, want jb-site 1 and jb-book %d", sent, mailPushPerApp)
+	}
+}
+
+// Nothing is sent for an app that is not live, and a trashed app's queue is
+// given up on rather than kept waiting for a host it may no longer own.
+func TestNothingIsPushedForATrashedApp(t *testing.T) {
+	hits := 0
+	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) { hits++ })
+	ctx := context.Background()
+	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("ann@example.com", "m-ann", time.Now())), "sns-1")
+	if err := fx.st.TrashAppRow(OpsAccountID, "jb-book", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.mailPushPass(ctx, time.Now)
+	if hits != 0 {
+		t.Error("a delivery went to a trashed app's host")
+	}
+	st, _ := fx.st.MailEventPushStatusFor(ctx, release.OpsAccount, "jb-book")
+	if st.Abandoned != 1 || st.Pending != 0 {
+		t.Errorf("a trashed app's delivery should be given up on: %+v", st)
+	}
+	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-book", bounceTo("bob@example.com", "m-bob", time.Now())), "sns-2")
+	if n := queued(t, fx, "jb-book"); n != 1 {
+		t.Errorf("a trashed app was queued something new")
+	}
+}
+
+// The push is the app's, like its log: a rename takes it along, and a purge
+// leaves nothing for the next app of that name to inherit.
+func TestThePushFollowsTheAppAndNotItsName(t *testing.T) {
+	fx, _ := pushFixture(t, func(w http.ResponseWriter, r *http.Request) {})
+	ctx := context.Background()
+	fx.srv.recordAndEnforceMail(ctx, sentBy("jb-site", bounceTo("ann@example.com", "m-ann", time.Now())), "sns-1")
+
+	if err := fx.st.RenameAppIn(OpsAccountID, "jb-site", "jb-web"); err != nil {
+		t.Fatal(err)
+	}
+	if hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-web"); hook == nil {
+		t.Error("the renamed app lost its push")
+	}
+	if hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-site"); hook != nil {
+		t.Error("the old name kept a push for whoever claims it next")
+	}
+
+	if err := fx.st.TrashAppRow(OpsAccountID, "jb-web", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.PurgeAppRow(OpsAccountID, "jb-web"); err != nil {
+		t.Fatal(err)
+	}
+	if hook, _ := fx.st.MailEventHookFor(ctx, release.OpsAccount, "jb-web"); hook != nil {
+		t.Error("a purged app's push survived for its name")
+	}
+	if n := queued(t, fx, "jb-web") + queued(t, fx, "jb-site"); n != 0 {
+		t.Errorf("a purged app's queue survived: %d rows", n)
 	}
 }

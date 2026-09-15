@@ -45,6 +45,8 @@ type Store struct {
 	// this process, which is what makes the first event after a restart
 	// prune.
 	mailEventsPruned atomic.Int64
+	// mailPushPruned is the same stamp for the push queue (mailpush.go).
+	mailPushPruned atomic.Int64
 }
 
 // Open opens (creating if needed) the console DB at path.
@@ -275,6 +277,7 @@ func (s *Store) migrate() error {
   UNIQUE (account, app, notice)
 );`,
 		`CREATE INDEX IF NOT EXISTS mail_event_deliveries_due ON mail_event_deliveries (delivered_at, abandoned_at, next_at);`,
+		`CREATE INDEX IF NOT EXISTS mail_event_deliveries_by_age ON mail_event_deliveries (created_at);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err

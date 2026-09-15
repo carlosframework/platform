@@ -904,11 +904,13 @@ Every delivery carries a `Carlos-Signature: t=<unix seconds>,ed25519=<base64>`
 header over the bytes `carlos-mail-event`, a newline, the `t` value, a newline,
 and the request body exactly as received. An app should refuse a signature
 that does not verify, a `t` more than five minutes from its own clock, and a
-body whose `account` or `app` is not its own. The body's `id` is the same on
-every retry of one event. Bare, `events push` shows where events go and how
-delivery has been going; `--off` stops it and takes the key back out.
- `credentials create` mints a
-standalone SMTP credential for something not running on CARLOS — a laptop, a
+body whose `account` and `app` do not name the host the request arrived on —
+`<app>.<account>.` — since the key is the deployment's, not the app's. The
+body's `id` is the same on every retry of one event. Bare, `events push` shows
+where events go and how delivery has been going; `--off` stops it and takes the
+key back out. Nothing is sent to an app while it is in the trash.
+
+`credentials create` mints a standalone SMTP credential for something not running on CARLOS — a laptop, a
 cron box — printed once on that command's output and nowhere else. `rotate`
 mints a fresh delivered credential and leaves the old one live until you run
 it again with `--finish`. `pause` and `resume` are operator verbs. None of it

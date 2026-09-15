@@ -91,7 +91,7 @@ func mailNoticeKey(notice string, ev mail.Event, now time.Time) string {
 
 // mailAppTables are the tables keyed by an app's (account sqid, name) that
 // belong to that app alone: a name that is freed must not hand them on.
-var mailAppTables = []string{"mail_events"}
+var mailAppTables = []string{"mail_events", "mail_event_hooks", "mail_event_deliveries"}
 
 // execer is what carryMailApp and forgetMailApp need from a transaction.
 type execer interface {
@@ -158,8 +158,11 @@ func forgetMailApp(ctx context.Context, tx execer, sqid, app string) error {
 
 // mailAppTimeColumn is the column that says when a row came to be.
 func mailAppTimeColumn(table string) string {
-	if table == "mail_events" {
+	switch table {
+	case "mail_events":
 		return "received_at"
+	case "mail_event_hooks":
+		return "set_at"
 	}
 	return "created_at"
 }
