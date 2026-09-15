@@ -347,6 +347,19 @@ func (s *Server) readyRouteHost(sqid, app, attaching string) (alias, selfChannel
 		if rt.Platform || rt.Status != "ready" {
 			continue
 		}
+		// Nor a sidecar, which is not a source to alias for a blunter
+		// reason: nothing can dial one. This says explicitly what
+		// firstReadyUpstream gets for free from the clause this function
+		// drops — it requires an upstream (Socket/Addr, or a channel for a
+		// static), and a sidecar is exactly the row that has neither. Every
+		// other test here passes a sidecar: it is the app's, it is the
+		// account's, it is not Platform, and it is ready, because ready is
+		// what makes it runnable. Aliasing onto one would mint a claim the
+		// box refuses for good (ReconcileAliases' own c.Route check), so the
+		// member's domain would never serve and nothing would say why.
+		if rt.IsSidecar() {
+			continue
+		}
 		if rt.Host == attaching {
 			selfChannel = rt.Channel
 			continue
