@@ -866,7 +866,23 @@ it proves that mail leaves the building rather than that the console believes
 it should.
 
 `status` shows every domain's per-region verification state, the day's count
-against the cap, and whether sending is paused. `credentials create` mints a
+against the cap, and whether sending is paused.
+
+`events` is what happened to each message: delivered, bounced, complained
+about or delayed, newest first, with what the receiving server said — the
+line that tells you whether a bounce was a mistyped address or a full
+mailbox. `--message` narrows it to one message by the id SES gave it when it
+was sent, `--to` to one recipient, and `--since` to a window. Events are kept
+for 30 days. Where SES names the credential that sent a message, its events
+belong to that app alone, so two apps sharing a sending domain do not see
+each other's recipients; where it does not, they go to every app on the
+domain, as the day's counts always have.
+
+```sh
+carlos email events --app hello --since 24h
+carlos email events --app hello --to guest@example.com
+```
+ `credentials create` mints a
 standalone SMTP credential for something not running on CARLOS — a laptop, a
 cron box — printed once on that command's output and nowhere else. `rotate`
 mints a fresh delivered credential and leaves the old one live until you run

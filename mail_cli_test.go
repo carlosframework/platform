@@ -1108,3 +1108,57 @@ func TestPrintEmailStatusDoesNotWarnOnAnUnverifiedDomain(t *testing.T) {
 		t.Fatalf("status output warns about events on a still-verifying domain:\n%s", out)
 	}
 }
+
+// `carlos email events` puts what happened first and what the receiving
+// server said beneath it — the second line is what tells a member whether
+// a bounce was a typo in the address or a full mailbox.
+func TestPrintEmailEventsSaysWhatHappenedAndWhy(t *testing.T) {
+	var buf bytes.Buffer
+	at := time.Date(2026, 9, 15, 8, 0, 2, 0, time.UTC)
+	printEmailEvents(&buf, "jb-book", apiEmailEventsReply{RetentionDays: 30, Events: []apiEmailEvent{
+		{MessageID: "0102-ann", Type: "Bounce", Recipient: "ann@example.com", Status: "5.1.1",
+			Diagnostic: "smtp; 550 5.1.1 Recipient address rejected", Detail: "Permanent/NoEmail", At: at},
+		{MessageID: "0102-bob", Type: "Delivery", Recipient: "bob@example.com", Diagnostic: "250 2.0.0 OK", At: at.Add(-time.Minute)},
+	}})
+	out := buf.String()
+	for _, want := range []string{
+		"bounced (Permanent/NoEmail)", "ann@example.com", "0102-ann", "Recipient address rejected",
+		"delivered", "bob@example.com", "250 2.0.0 OK",
+		"2 event(s)", "30 days",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output is missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Index(out, "0102-ann") > strings.Index(out, "0102-bob") {
+		t.Errorf("events should print in the order the console sent them, newest first:\n%s", out)
+	}
+	// The status code is already in the diagnostic here; it is not said twice.
+	if strings.Count(out, "5.1.1") != 1 {
+		t.Errorf("the status code was repeated:\n%s", out)
+	}
+
+	buf.Reset()
+	printEmailEvents(&buf, "jb-book", apiEmailEventsReply{RetentionDays: 30})
+	if !strings.Contains(buf.String(), "no email events for jb-book") {
+		t.Errorf("an empty log should say so, and why it might be empty:\n%s", buf.String())
+	}
+}
+
+func TestSinceParamTakesADurationOrATime(t *testing.T) {
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+	for _, c := range []struct{ in, want string }{
+		{"", ""},
+		{"24h", "2026-09-14T12:00:00Z"},
+		{"90m", "2026-09-15T10:30:00Z"},
+		{"2026-09-10T08:00:00+01:00", "2026-09-10T07:00:00Z"},
+	} {
+		got, err := sinceParam(c.in, now)
+		if err != nil || got != c.want {
+			t.Errorf("sinceParam(%q) = %q, %v; want %q", c.in, got, err, c.want)
+		}
+	}
+	if _, err := sinceParam("yesterday", now); err == nil {
+		t.Error("a word that is neither should be refused, not sent to the console")
+	}
+}

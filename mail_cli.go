@@ -48,8 +48,10 @@ import (
 	"net"
 	"net/http"
 	"net/smtp"
+	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -76,6 +78,12 @@ const emailUsage = `usage: carlos email <enable|domains|status|test|credentials|
   status --app <a>         domains and their per-region verification state,
                           today's counts against the cap, and the pause
                           state.
+  events --app <a> [--since <dur|time>] [--message <id>] [--to <addr>] [-n <count>] [--json]
+                          what happened to each message the app sent —
+                          delivered, bounced, complained about, delayed —
+                          newest first, with what the receiving server
+                          said. Kept for 30 days. --message takes the id SES
+                          gave the message when it was sent.
   test --app <a> --to <addr>
                           send a REAL message and report the result — the
                           verify half of the no-infra rule: this is the
@@ -126,6 +134,8 @@ func runEmail(args []string) {
 		runEmailDomains(args[1:])
 	case "status":
 		runEmailStatus(args[1:])
+	case "events":
+		runEmailEvents(args[1:])
 	case "test":
 		runEmailTest(args[1:])
 	case "credentials":
@@ -802,6 +812,173 @@ func runEmailStatus(args []string) {
 		log.Fatalf("email status: %v", err)
 	}
 	printEmailStatus(stdout, res)
+}
+
+// apiEmailEvent is one row of `carlos email events`, as the console sends it.
+type apiEmailEvent struct {
+	MessageID  string    `json:"message_id"`
+	Type       string    `json:"type"`
+	Recipient  string    `json:"recipient"`
+	Status     string    `json:"status,omitempty"`
+	Diagnostic string    `json:"diagnostic,omitempty"`
+	Detail     string    `json:"detail,omitempty"`
+	BySender   bool      `json:"by_sender"`
+	At         time.Time `json:"at"`
+}
+
+type apiEmailEventsReply struct {
+	Events        []apiEmailEvent `json:"events"`
+	RetentionDays int             `json:"retention_days"`
+}
+
+func (s *apiSession) emailEvents(ctx context.Context, a apiAcct, app string, q url.Values) (apiEmailEventsReply, error) {
+	tail := "/email/events"
+	if len(q) > 0 {
+		tail += "?" + q.Encode()
+	}
+	status, body, err := s.getJSON(ctx, apiPath(a, app, tail))
+	if err != nil {
+		return apiEmailEventsReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiEmailEventsReply{}, mailAPIError(status, body)
+	}
+	var out apiEmailEventsReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiEmailEventsReply{}, fmt.Errorf("email events: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// sinceParam turns --since into the RFC 3339 time the console reads: a
+// duration counts back from now, anything else must already be a time.
+// Empty stays empty — the whole retention window.
+func sinceParam(raw string, now time.Time) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	if d, err := time.ParseDuration(raw); err == nil {
+		if d < 0 {
+			d = -d
+		}
+		return now.Add(-d).UTC().Format(time.RFC3339), nil
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC().Format(time.RFC3339), nil
+	}
+	return "", fmt.Errorf("--since %q is neither a duration (24h) nor a time (2026-09-15T08:00:00Z)", raw)
+}
+
+func runEmailEvents(args []string) {
+	fs := flag.NewFlagSet("email events", flag.ExitOnError)
+	app := appFlag(fs, "app whose email events to show")
+	acctRaw, acctIDRaw, _ := accountFlags(fs)
+	since := fs.String("since", "", "only events since: a duration back from now (24h), or an RFC 3339 time (default: all 30 days kept)")
+	message := fs.String("message", "", "only this message: the id SES gave it when it was sent")
+	to := fs.String("to", "", "only events about this recipient address")
+	n := fs.Int("n", 0, "at most this many events (default 100, max 1000)")
+	asJSON := fs.Bool("json", false, "print the events as JSON, one array, for a script")
+	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+	name := strings.TrimSpace(*app)
+	usage := "usage: carlos email events --app <a> [--since <dur|time>] [--message <id>] [--to <addr>] [-n <count>] [--json] [--account <sqid-or-name>] [--console <origin>]"
+	if name != "" {
+		if err := validAppName(name); err != nil {
+			log.Fatalf("email events: %v", err)
+		}
+	}
+	q := url.Values{}
+	sinceAt, err := sinceParam(*since, time.Now())
+	if err != nil {
+		log.Fatalf("email events: %v", err)
+	}
+	if sinceAt != "" {
+		q.Set("since", sinceAt)
+	}
+	if v := strings.TrimSpace(*message); v != "" {
+		q.Set("message", v)
+	}
+	if v := strings.TrimSpace(*to); v != "" {
+		q.Set("to", v)
+	}
+	if *n > 0 {
+		q.Set("limit", strconv.Itoa(*n))
+	}
+
+	sess := requireMailAPISession(*consoleFlag)
+	if !*asJSON {
+		printUsing(stdout, sess)
+	}
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	name = resolvedApp(sess, acct, name, usage)
+	res, err := sess.emailEvents(context.Background(), acct, name, q)
+	if err != nil {
+		log.Fatalf("email events: %v", err)
+	}
+	if *asJSON {
+		if res.Events == nil {
+			res.Events = []apiEmailEvent{}
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		enc.Encode(res.Events)
+		return
+	}
+	printEmailEvents(stdout, name, res)
+}
+
+// printEmailEvents is one line per recipient per event, newest first: when,
+// what happened, to whom, and the message it happened to — then, indented
+// beneath, what the receiving server actually said, which is the part that
+// tells a member what to do about a bounce.
+func printEmailEvents(w io.Writer, app string, res apiEmailEventsReply) {
+	days := res.RetentionDays
+	if days == 0 {
+		days = 30
+	}
+	if len(res.Events) == 0 {
+		mutedf(w, "no email events for %s in the last %d days that match — events arrive a few seconds after SES hears back from the receiving server", app, days)
+		return
+	}
+	width := 0
+	for _, e := range res.Events {
+		if n := len(eventWord(e)); n > width {
+			width = n
+		}
+	}
+	for _, e := range res.Events {
+		to := e.Recipient
+		if to == "" {
+			to = "(no recipient named)"
+		}
+		fmt.Fprintf(w, "%s  %-*s  %s  %s\n", e.At.Local().Format("2006-01-02 15:04:05"), width, eventWord(e), to, e.MessageID)
+		said := e.Diagnostic
+		if e.Status != "" && !strings.Contains(said, e.Status) {
+			said = strings.TrimSpace(e.Status + " " + said)
+		}
+		if said != "" {
+			mutedf(w, "                     %s", said)
+		}
+	}
+	mutedf(w, "%d event(s), newest first — kept for %d days", len(res.Events), days)
+}
+
+// eventWord is the event type as a member reads it, with the kind of bounce
+// or complaint where SES said: "bounce (Permanent/NoEmail)".
+func eventWord(e apiEmailEvent) string {
+	word := map[string]string{
+		"Send": "sent", "Delivery": "delivered", "Bounce": "bounced", "Complaint": "complaint",
+		"Reject": "rejected", "DeliveryDelay": "delayed",
+	}[e.Type]
+	if word == "" {
+		word = strings.ToLower(e.Type)
+	}
+	if e.Detail != "" {
+		word += " (" + e.Detail + ")"
+	}
+	return word
 }
 
 // printEmailStatus is the one view a member with no box access and no AWS

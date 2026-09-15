@@ -55,6 +55,7 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -462,6 +463,10 @@ func (s *Server) mailWalkReply(ctx context.Context, w http.ResponseWriter, acct 
 // .../store is: the status reply names the IAM user, the key id and the
 // verified domains — the estate, not just the app.
 //
+// GET .../email/events is Admin too, and for a different reason: it names
+// the people the app wrote to. A credential that may read an app's routes
+// or deploy it has no need of its recipients' addresses.
+//
 // The three CLOSED doors (svcrole.Set{} — closed to every role, admin
 // included) are each closed for their own reason:
 //
@@ -489,6 +494,7 @@ func (s *Server) mailWalkReply(ctx context.Context, w http.ResponseWriter, acct 
 func (s *Server) registerEmailRoutes() {
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email", svcrole.Allow(svcrole.Admin), s.handleAPIEmailDeclare)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/email", svcrole.Allow(svcrole.Admin), s.handleAPIEmailStatus)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/email/events", svcrole.Allow(svcrole.Admin), s.handleAPIEmailEvents)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/domains", svcrole.Allow(svcrole.Admin), s.handleAPIEmailDomainEnsure)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/domains/{domain}/verify", svcrole.Allow(svcrole.Admin), s.handleAPIEmailDomainVerify)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/enable", svcrole.Allow(svcrole.Admin), s.handleAPIEmailEnable)
@@ -646,6 +652,67 @@ func (s *Server) handleAPIEmailStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// ---- events ----------------------------------------------------------------
+
+// handleAPIEmailEvents answers `carlos email events`: what happened to the
+// messages the app sent — delivered, bounced, complained about, delayed —
+// newest first, from the per-message log (mailevents.go). Not rate limited,
+// like every read door.
+//
+// It deliberately does NOT require the email record to exist: an app whose
+// email was torn down still has thirty days of history, and "what happened
+// to the last thing we sent" is exactly the question after a teardown. Nor
+// does it need the bucket — the log is the console's own table. What it
+// keeps from the family is the provisioner gate: a deployment with no email
+// answers 404 here as on every other email door.
+//
+// Query parameters, all optional: since (RFC 3339), message (an SES message
+// id), to (an address), limit (1–1000, default 100).
+func (s *Server) handleAPIEmailEvents(w http.ResponseWriter, r *http.Request) {
+	_, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailProvisionerGate(w) {
+		return
+	}
+	q := MailEventQuery{
+		MessageID: strings.TrimSpace(r.URL.Query().Get("message")),
+		Recipient: strings.TrimSpace(r.URL.Query().Get("to")),
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("since")); raw != "" {
+		since, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			jsonError(w, http.StatusBadRequest, "since must be an RFC 3339 time, like 2026-09-15T08:00:00Z")
+			return
+		}
+		q.Since = since
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > mailEventsMaxLimit {
+			jsonError(w, http.StatusBadRequest, fmt.Sprintf("limit must be a whole number from 1 to %d", mailEventsMaxLimit))
+			return
+		}
+		q.Limit = n
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mailTimeout)
+	defer cancel()
+	events, err := s.store.MailEvents(ctx, acct.Sqid, app, q, time.Now())
+	if err != nil {
+		log.Printf("console: api email events %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the email log — try again")
+		return
+	}
+	if events == nil {
+		events = []MailEvent{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"events":         events,
+		"retention_days": int(mailEventsRetention / (24 * time.Hour)),
+	})
 }
 
 // ---- domains ----------------------------------------------------------------
