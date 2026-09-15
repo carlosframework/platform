@@ -366,3 +366,17 @@ anything.
   request id they acted on (`scopes` in `restart-marks.json`, additive in
   both directions); a mark that has rolled off the log re-baselines and
   cycles nothing.
+
+## Short platform aliases (Paul's request, 2026-09-15)
+
+Tito may delegate direct app-domain aliases to named accounts with
+CONSOLE_APPS_DOMAIN_ALIAS_ACCOUNTS (comma-separated sqids; empty by default).
+A listed account can claim an unoccupied single-label hostname below
+PLATFORM_APPS_DOMAIN through the existing domain attach API. This is explicit
+operator delegation of namespace authority, not DNS ownership evidence.
+The exception supersedes blanket ancestor deny entries only for these names;
+exact denied hosts, Origin, RedirectHosts, SteeringHost, account-sqid labels,
+the domain apex and nested account namespaces remain protected. Alias targets
+still require an existing app route. First-route creation and wildcard or
+catchall capabilities are refused. Global claims and deployment-route conflict
+checks remain authoritative. Tito's initial approved account is bap (Pullup).

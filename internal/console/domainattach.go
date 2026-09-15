@@ -111,7 +111,7 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
 			"not a valid hostname — attach a full hostname like tickets.example.com"}
 	}
-	if domains.HostDenied(host, s.deniedDomains()) {
+	if s.domainHostDenied(host, acct.Sqid) {
 		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
 			"that hostname is platform-managed"}
 	}
@@ -153,6 +153,10 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 			s.bumpSerial(ctx)
 		}
 		return attachResult{Claim: claim, Created: created}, nil
+	}
+
+	if s.directAppsDomainHost(host) {
+		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity, "an app with no running route can only attach a static domain — deploy first, then attach"}
 	}
 
 	// --- first-route attach: this host becomes the app's primary --------
