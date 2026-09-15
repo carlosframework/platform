@@ -1988,6 +1988,7 @@ func publicKey() ed25519.PublicKey {
 
 func runShip(args []string) {
 	fs := flag.NewFlagSet("ship", flag.ExitOnError)
+	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to ship through (API mode only; default: the only logged-in one)")
@@ -2058,6 +2059,10 @@ func runShip(args []string) {
 		log.Fatal(err)
 	}
 	if sess != nil {
+		message, merr := resolveMutationMessage(fs, messageFlags)
+		if merr != nil {
+			log.Fatal(merr)
+		}
 		// The banner prints BEFORE the account resolves: resolution may put
 		// a muted "account: …" line — or the whole interactive chooser — on
 		// the terminal, and a prompt with no console named yet is a question
@@ -2079,7 +2084,7 @@ func runShip(args []string) {
 				log.Fatal(err)
 			}
 		}
-		if _, err := runShipAPI(sess, acct, fs, app2, *ver, *kind, *target, *label, noteText, capsSet, false); err != nil {
+		if _, err := runShipAPI(sess, acct, fs, app2, *ver, *kind, *target, *label, noteText, capsSet, false, message); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -2241,7 +2246,8 @@ var shipTargetRe = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 // would otherwise print it twice. The "shipped"/"already shipped" line
 // below is never suppressed; it is the one true account of what ship did,
 // and deploy relies on that rather than printing its own.
-func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target, label, notes string, capsSet *caps.Set, printBanner bool) (apiShipResult, error) {
+func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target, label, notes string, capsSet *caps.Set, printBanner bool, messages ...string) (apiShipResult, error) {
+	message := firstMutationMessage(messages)
 	files := map[string]string{}
 	if kind == "static" {
 		if fs.NArg() != 1 {
@@ -2299,7 +2305,7 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 	if printBanner {
 		printUsing(stdout, sess)
 	}
-	res, err := sess.ship(context.Background(), acct, app, ver, kind, label, notes, files, capsSet)
+	res, err := sess.ship(context.Background(), acct, app, ver, kind, label, notes, files, capsSet, message)
 	if err != nil {
 		return apiShipResult{}, err
 	}
@@ -2326,6 +2332,7 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 // bypass — explicit, so it can be seen.
 func runPromote(args []string) {
 	fs := flag.NewFlagSet("promote", flag.ExitOnError)
+	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "")
 	hotfix := fs.Bool("hotfix", false, "bypass the channel ladder (recorded as a hotfix)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
@@ -2364,7 +2371,11 @@ func runPromote(args []string) {
 			}
 			channel = resolved
 		}
-		res, err := sess.promote(context.Background(), acct, app2, version, channel, *hotfix)
+		message, merr := resolveMutationMessage(fs, messageFlags)
+		if merr != nil {
+			log.Fatal(merr)
+		}
+		res, err := sess.promote(context.Background(), acct, app2, version, channel, *hotfix, message)
 		if err != nil {
 			var prop *apiProposedError
 			if errors.As(err, &prop) {
@@ -2799,6 +2810,7 @@ func runReleases(args []string) {
 
 func runRollback(args []string) {
 	fs := flag.NewFlagSet("rollback", flag.ExitOnError)
+	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := fs.String("console", "", "console origin to roll back through (API mode only; default: the only logged-in one)")
@@ -2817,7 +2829,11 @@ func runRollback(args []string) {
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
-		if err := sess.rollback(context.Background(), acct, app2, fs.Arg(0)); err != nil {
+		message, merr := resolveMutationMessage(fs, messageFlags)
+		if merr != nil {
+			log.Fatal(merr)
+		}
+		if err := sess.rollback(context.Background(), acct, app2, fs.Arg(0), message); err != nil {
 			var prop *apiProposedError
 			if errors.As(err, &prop) {
 				printProposed(stdout, prop)

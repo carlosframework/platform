@@ -37,6 +37,41 @@ data "aws_vpcs" "default" {
   }
 }
 
+# The VPC's own CIDR, for output vpc_cidr — CARLOS_RELAY_DENY_CIDRS needs it
+# so the relay never proxies traffic that is already inside the VPC.
+data "aws_vpc" "host" {
+  id = var.vpc_id != null ? var.vpc_id : one(data.aws_vpcs.default[0].ids)
+}
+
+locals {
+  # Inline, like the SG's other ingress: a standalone
+  # aws_vpc_security_group_ingress_rule would fight the in-line set and be
+  # stripped on every apply (see extra_ingress in variables.tf).
+  relay_ingress = var.relay ? [
+    {
+      description = "relay stun/turn udp"
+      from_port   = 3478
+      to_port     = 3478
+      protocol    = "udp"
+      cidr_blocks = ["0.0.0.0/0"]
+    },
+    {
+      description = "relay stun/turn tcp"
+      from_port   = 3478
+      to_port     = 3478
+      protocol    = "tcp"
+      cidr_blocks = ["0.0.0.0/0"]
+    },
+    {
+      description = "relay allocations"
+      from_port   = 49152
+      to_port     = 65535
+      protocol    = "udp"
+      cidr_blocks = ["0.0.0.0/0"]
+    },
+  ] : []
+}
+
 resource "aws_security_group" "host" {
   name        = var.name
   description = var.sg_description
@@ -73,6 +108,16 @@ resource "aws_security_group" "host" {
   }
   dynamic "ingress" {
     for_each = var.extra_ingress
+    content {
+      description = ingress.value.description
+      from_port   = ingress.value.from_port
+      to_port     = ingress.value.to_port
+      protocol    = ingress.value.protocol
+      cidr_blocks = ingress.value.cidr_blocks
+    }
+  }
+  dynamic "ingress" {
+    for_each = local.relay_ingress
     content {
       description = ingress.value.description
       from_port   = ingress.value.from_port
@@ -509,4 +554,118 @@ resource "aws_cloudwatch_metric_alarm" "host_memory_low" {
     InstanceId = aws_instance.host.id
   }
   tags = { Name = "${var.name}-memory-low" }
+}
+
+# ---- object storage provisioning (issue #368) ------------------------------
+#
+# Everything below exists only when store_bucket_prefix is set. A deployment
+# that has not switched object storage on gets none of it, which is why the
+# console's own storeBackend() treats an unset CARLOS_STORE_BACKEND as a legal
+# deployment rather than a misconfiguration.
+#
+# The shape is two halves that only make sense together: a grant wide enough
+# to provision, and a ceiling narrow enough that the grant cannot be turned
+# into anything else.
+
+data "aws_caller_identity" "current" {}
+
+# The ceiling. Every store user is created under this boundary (objstore's
+# EnsureUser stamps it, and the role policy below REFUSES CreateUser without
+# it), so a store credential can never do more than S3 on this deployment's
+# own store buckets — no matter what inline policy the console writes.
+#
+# This is the answer to the escalation the grant would otherwise open: a role
+# that may CreateUser and PutUserPolicy can mint a principal wider than
+# itself, and scoping those calls to an IAM path does not help, because a path
+# says which user is made and nothing about what it may do.
+resource "aws_iam_policy" "store_user_boundary" {
+  count       = var.store_bucket_prefix == "" ? 0 : 1
+  name        = "${var.iam_name}-store-boundary"
+  description = "Permissions ceiling for CARLOS object-store users. Intersected with each user's inline policy, which narrows it to that user's one bucket."
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket", "s3:GetBucketLocation"]
+        Resource = "arn:aws:s3:::${var.store_bucket_prefix}*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+        Resource = "arn:aws:s3:::${var.store_bucket_prefix}*/*"
+      },
+    ]
+  })
+}
+
+resource "aws_iam_role_policy" "host_store" {
+  count = var.store_bucket_prefix == "" ? 0 : 1
+  name  = "${var.iam_name}-store"
+  role  = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      # Bucket lifecycle, prefix-scoped. EmptyBucket's paginated delete needs
+      # ListBucket on the bucket and DeleteObject under it; teardown needs
+      # DeleteBucket. No GetObject: the console provisions stores, it does not
+      # read tenant data, and the economics sweep sizes buckets with ListBucket.
+      {
+        Effect   = "Allow"
+        Action   = ["s3:CreateBucket", "s3:DeleteBucket", "s3:ListBucket", "s3:GetBucketLocation"]
+        Resource = "arn:aws:s3:::${var.store_bucket_prefix}*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:DeleteObject"]
+        Resource = "arn:aws:s3:::${var.store_bucket_prefix}*/*"
+      },
+      # A deployment whose store prefix also matches its OWN buckets — the
+      # obvious "carlos-" does exactly that against carlos-<deployment>-<acct>
+      # — would otherwise hand the box DeleteBucket on the control plane it
+      # runs from. An explicit Deny beats every Allow in IAM, so this holds
+      # whatever prefix an operator chooses, including a careless one.
+      {
+        Effect = "Deny"
+        Action = ["s3:DeleteBucket", "s3:DeleteObject", "s3:CreateBucket"]
+        Resource = [
+          var.deployment_bucket_arn,
+          "${var.deployment_bucket_arn}/*",
+          var.data_bucket_arn,
+          "${var.data_bucket_arn}/*",
+        ]
+      },
+      # The two calls that could escalate, each refused unless the user being
+      # made or modified carries the boundary above. Conditioning PutUserPolicy
+      # as well as CreateUser matters: without it the console could attach a
+      # wide inline policy to some pre-existing unbounded user under the path.
+      {
+        Effect   = "Allow"
+        Action   = ["iam:CreateUser", "iam:PutUserPolicy"]
+        Resource = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:user${var.store_user_path}*"
+        Condition = {
+          StringEquals = { "iam:PermissionsBoundary" = aws_iam_policy.store_user_boundary[0].arn }
+        }
+      },
+      # The rest of the user lifecycle. None of these can widen a principal,
+      # so none is boundary-conditioned — but all stay pinned to the store
+      # user path, so the box can never touch a role or a person's user.
+      # Deliberately absent: iam:PutUserPermissionsBoundary and
+      # iam:DeleteUserPermissionsBoundary, which would let the console remove
+      # the ceiling, and iam:AttachUserPolicy, which would let it bypass the
+      # inline document entirely.
+      {
+        Effect = "Allow"
+        Action = [
+          "iam:GetUser",
+          "iam:DeleteUser",
+          "iam:DeleteUserPolicy",
+          "iam:CreateAccessKey",
+          "iam:DeleteAccessKey",
+          "iam:ListAccessKeys",
+        ]
+        Resource = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:user${var.store_user_path}*"
+      },
+    ]
+  })
 }

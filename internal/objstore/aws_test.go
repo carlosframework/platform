@@ -17,7 +17,7 @@ import (
 // default credential chain loads without ever making a call), and the
 // returned value must satisfy Provisioner.
 func TestNewAWSProvisioner(t *testing.T) {
-	p, err := NewAWSProvisioner(context.Background(), "eu-west-1", "")
+	p, err := NewAWSProvisioner(context.Background(), "eu-west-1", "", "")
 	if err != nil {
 		t.Fatalf("NewAWSProvisioner: %v", err)
 	}
@@ -35,7 +35,7 @@ func TestNewAWSProvisioner(t *testing.T) {
 // the unexported s3 field because this is the only seam that observes what
 // awss3.NewFromConfig actually built, short of a live request.
 func TestNewAWSProvisionerEndpointOptions(t *testing.T) {
-	prov, err := NewAWSProvisioner(context.Background(), "eu-west-1", "http://127.0.0.1:9000")
+	prov, err := NewAWSProvisioner(context.Background(), "eu-west-1", "http://127.0.0.1:9000", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestNewAWSProvisionerEndpointOptions(t *testing.T) {
 // endpoint) leaves those four options untouched, matching s3compat.Options'
 // own no-op guarantee for a client that talks to real S3.
 func TestNewAWSProvisionerNoEndpointOptions(t *testing.T) {
-	prov, err := NewAWSProvisioner(context.Background(), "eu-west-1", "")
+	prov, err := NewAWSProvisioner(context.Background(), "eu-west-1", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +479,7 @@ func TestEnsureUserAlreadyExists(t *testing.T) {
 			return &iam.PutUserPolicyOutput{}, nil
 		},
 	}}
-	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1")
+	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +512,7 @@ func TestEnsureUserFresh(t *testing.T) {
 			return &iam.PutUserPolicyOutput{}, nil
 		},
 	}}
-	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1")
+	arn, err := p.EnsureUser(context.Background(), "u1", UserPath, "arn:aws:s3:::b1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -540,15 +540,27 @@ func assertStorePolicyDocument(t *testing.T, doc, bucketARN string) {
 	if parsed.Version != "2012-10-17" {
 		t.Fatalf("Version = %q", parsed.Version)
 	}
-	if len(parsed.Statement) != 2 {
-		t.Fatalf("Statement has %d entries, want 2:\n%s", len(parsed.Statement), doc)
+	// Two Allows, then the two anti-forgery Denys that every store carries
+	// whether or not enforcement is on. This helper checks the Allow half
+	// exactly; assertNoPutObjectTagging (enforce_test.go) owns the Deny half,
+	// including the x-amz-tagging route that an action-name search cannot see.
+	if len(parsed.Statement) != 4 {
+		t.Fatalf("Statement has %d entries, want 4 (two Allows, two anti-forgery Denys):\n%s", len(parsed.Statement), doc)
 	}
 	list, objects := parsed.Statement[0], parsed.Statement[1]
 	if list.Effect != "Allow" || len(list.Action) != 1 || list.Action[0] != "s3:ListBucket" || list.Resource != bucketARN {
 		t.Fatalf("ListBucket statement = %+v", list)
 	}
-	wantActions := map[string]bool{"s3:GetObject": true, "s3:PutObject": true, "s3:DeleteObject": true}
-	if objects.Effect != "Allow" || len(objects.Action) != 3 || objects.Resource != bucketARN+"/*" {
+	// s3:GetObjectTagging is here so an app can read the scan verdict on its
+	// own object. s3:PutObjectTagging is deliberately absent and must stay
+	// absent — but absence alone was never the whole property, and believing
+	// it was left the x-amz-tagging upload route open. storePolicyJSON's
+	// comment has the story; the Denys are what actually close it.
+	wantActions := map[string]bool{
+		"s3:GetObject": true, "s3:PutObject": true, "s3:DeleteObject": true,
+		"s3:GetObjectTagging": true,
+	}
+	if objects.Effect != "Allow" || len(objects.Action) != 4 || objects.Resource != bucketARN+"/*" {
 		t.Fatalf("object statement = %+v", objects)
 	}
 	for _, a := range objects.Action {
@@ -556,6 +568,7 @@ func assertStorePolicyDocument(t *testing.T, doc, bucketARN string) {
 			t.Fatalf("unexpected action %q in object statement", a)
 		}
 	}
+	assertNoPutObjectTagging(t, doc)
 }
 
 // smithyAPIErrorStub is a minimal smithy.APIError for exercising the code
@@ -572,3 +585,59 @@ func (e *smithyAPIErrorStub) ErrorMessage() string          { return e.msg }
 func (e *smithyAPIErrorStub) ErrorFault() smithy.ErrorFault { return smithy.FaultUnknown }
 
 var _ smithy.APIError = (*smithyAPIErrorStub)(nil)
+
+// TestEnsureUserStampsThePermissionsBoundary: the boundary is the only thing
+// standing between "this role may create IAM users" and "this role may create
+// an IAM user with any policy at all", so it has to reach CreateUser on the
+// exact call that makes the principal — not be attached afterwards, where a
+// crash in between leaves an unbounded user holding a live access key.
+func TestEnsureUserStampsThePermissionsBoundary(t *testing.T) {
+	const boundary = "arn:aws:iam::1:policy/carlos-store-boundary"
+	var seen *string
+	iamStub := &stubIAM{
+		t: t,
+		createUser: func(in *iam.CreateUserInput) (*iam.CreateUserOutput, error) {
+			seen = in.PermissionsBoundary
+			return &iam.CreateUserOutput{User: &iamtypes.User{
+				Arn: aws.String("arn:aws:iam::1:user/carlos-store/carlos-store-bab-titogo"),
+			}}, nil
+		},
+		putUserPolicy: func(*iam.PutUserPolicyInput) (*iam.PutUserPolicyOutput, error) {
+			return &iam.PutUserPolicyOutput{}, nil
+		},
+	}
+	p := &awsProvisioner{iam: iamStub, region: "eu-west-1", boundary: boundary}
+	if _, err := p.EnsureUser(context.Background(), "carlos-store-bab-titogo", UserPath, "arn:aws:s3:::carlos-bab-titogo", nil); err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+	if seen == nil {
+		t.Fatal("CreateUser was called with NO permissions boundary — the deployment's IAM will refuse this call, and if it ever stops refusing, the user is unbounded")
+	}
+	if *seen != boundary {
+		t.Fatalf("PermissionsBoundary = %q, want %q", *seen, boundary)
+	}
+}
+
+// An empty boundary must send no field at all rather than an empty string:
+// MemProvisioner and the contract tests construct provisioners with no IAM,
+// and CreateUser rejects an empty PermissionsBoundary outright.
+func TestEnsureUserOmitsAnEmptyBoundary(t *testing.T) {
+	sent := true
+	iamStub := &stubIAM{
+		t: t,
+		createUser: func(in *iam.CreateUserInput) (*iam.CreateUserOutput, error) {
+			sent = in.PermissionsBoundary != nil
+			return &iam.CreateUserOutput{User: &iamtypes.User{Arn: aws.String("arn:aws:iam::1:user/x")}}, nil
+		},
+		putUserPolicy: func(*iam.PutUserPolicyInput) (*iam.PutUserPolicyOutput, error) {
+			return &iam.PutUserPolicyOutput{}, nil
+		},
+	}
+	p := &awsProvisioner{iam: iamStub, region: "eu-west-1"}
+	if _, err := p.EnsureUser(context.Background(), "u", UserPath, "arn:aws:s3:::b", nil); err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+	if sent {
+		t.Fatal("PermissionsBoundary was set from an empty boundary; want the field omitted")
+	}
+}

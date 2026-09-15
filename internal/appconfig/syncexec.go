@@ -9,7 +9,7 @@
 // 2026-08-02-exec-config-delivery-design.md.
 //
 // A third eligibility case (issue #18): a TCP-addr exec route (Backing ==
-// "", Socket == "", Addr != "") whose BOUND BUNDLE has opted in via the
+// "", Socket == "", Addr or Addrs set) whose BOUND BUNDLE has opted in via
 // additive "exec_delivery": "file" manifest field (Manifest.ExecDelivery)
 // gets the identical file, materialized with the same layering guarantees,
 // environments-awareness, reap discipline, and mass-removal/path-traversal
@@ -42,7 +42,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/carlosframework/platform/internal/instancefs"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -50,6 +53,26 @@ import (
 // configEnvSuffix names sync's file namespace under dataDir. Everything
 // with this suffix belongs to sync; nothing else in dataDir does.
 const configEnvSuffix = ".config.env"
+
+// nestedRoute reports whether rt's DB and socket are exactly the nested
+// layout's defaults (isolated-exec design §8.1). It is the same two-column
+// test activator.Classify makes, spelled out here rather than imported so
+// this package need not take a dependency on internal/activator for one
+// comparison.
+func nestedRoute(dataDir string, rt registry.Route) bool {
+	return rt.DBPath == provision.NestedDBPath(dataDir, rt.Host) && rt.Socket == provision.NestedSocket(rt.Host)
+}
+
+// ConfigEnvPath is where a route's rendered bundle lands: inside the
+// instance directory for a nested row (isolated-exec design §7), flat for
+// everything else, including opted-in addr routes whose supervisor reads
+// the flat path.
+func ConfigEnvPath(dataDir string, rt registry.Route) string {
+	if nestedRoute(dataDir, rt) {
+		return filepath.Join(provision.InstanceDir(dataDir, rt.Host), rt.Host+configEnvSuffix)
+	}
+	return filepath.Join(dataDir, rt.Host+configEnvSuffix)
+}
 
 // SyncExec resolves config once per distinct (Account, App, Environment)
 // among the box's exec-syncable routes and converges every such route's
@@ -61,7 +84,14 @@ const configEnvSuffix = ".config.env"
 // (pipelines design §4a): two routes of ONE app bound to different
 // environments resolve to different manifests, and keying on (acct, app)
 // alone would render whichever route was seen first into both files.
-func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, appsDomain string) error {
+//
+// ack, if non-nil, is called once per route this pass actually WRITES a
+// changed file for, with that route's config-adoption acknowledgement
+// (spec §5, configack.go) — nil means no acks, same contract as Sync's. A
+// route whose file is REMOVED (manifest absent) gets no ack: there is
+// nothing for a route to have adopted once its config is gone, and a
+// removal is not one of spec §5's three delivery shapes.
+func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, appsDomain string, ack func(ConfigAck)) error {
 	routes, err := reg.List()
 	if err != nil {
 		return err
@@ -436,7 +466,7 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		case sidecarShape:
 			hostBounce = nil
 		}
-		syncExecHost(rt, r.m, Key(k.acct, k.app), priv, dataDir, hostBounce, header)
+		syncExecHost(rt, r.m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, ack)
 	}
 	// Stale-secrets notice (issue #18 design ruling, ratified 2026-08-03
 	// review): an addr-shaped route whose app is DEFINITIVELY not opted in
@@ -477,7 +507,7 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		if c.v || !c.known {
 			continue
 		}
-		path := filepath.Join(dataDir, rt.Host+configEnvSuffix)
+		path := ConfigEnvPath(dataDir, rt)
 		if _, err := os.Stat(path); err != nil {
 			continue // nothing was ever staged for this route: nothing to warn about
 		}
@@ -527,7 +557,10 @@ func execSyncable(rt registry.Route) bool {
 // owns the process of (titogo's router fleet is the motivating case:
 // titogo-router + controld own the instance processes, carlos just
 // proxies to 127.0.0.1:<port>). Narrows execRouteBase to an addr upstream
-// with no socket.
+// with no socket. Both registry spellings are accepted: Addr is the legacy
+// single-upstream field, while Addrs is the HA field used even when a route
+// currently has only one upstream. Treating only Addr as eligible silently
+// skipped config delivery when an existing route migrated to Addrs.
 //
 // This predicate is the ROUTE-SHAPE half only — it says nothing about
 // whether the route is actually in scope this pass. Unlike execSyncable,
@@ -539,7 +572,7 @@ func execSyncable(rt registry.Route) bool {
 // signal, an unwanted bounce at worst. See SyncExec's checkOptedIn/
 // inScope closures, which gate this predicate on that opt-in.
 func execAddrCandidate(rt registry.Route) bool {
-	return execRouteBase(rt) && rt.Socket == "" && rt.Addr != ""
+	return execRouteBase(rt) && rt.Socket == "" && (rt.Addr != "" || rt.Addrs != "")
 }
 
 // execSidecarCandidate: the standalone-worker exec shape (Task 11, design
@@ -903,12 +936,21 @@ const execAddrConfigHeader = `# Written by carlos (SyncExec, issue #18). Carlos 
 // unified) — folded into the SAME diff/write/rename path as the vars
 // themselves, so a header-only change (e.g. its text edited in a future
 // release) converges exactly like a var change would, once.
-func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, header string) {
+// ack, if non-nil, is called once this route's file has actually changed
+// (written, never on removal — see SyncExec's own doc comment) with its
+// config-adoption acknowledgement (spec §5). Restarted/RestartError come
+// from bounceLogged's own outcome when bounce is non-nil (the socket-exec
+// shape: spec §5 step 5 counts that bounce as the cutover, "since the
+// platform restarted it") and are always false/empty when bounce is nil
+// (the tcp-exec-file shape: its process belongs to an external supervisor
+// this platform never restarts at all, so that shape's cutover is a
+// member acknowledgement, `carlos relay adopted`, instead).
+func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, header string, ack func(ConfigAck)) {
 	if rt.Host == "" || rt.Host == "." || rt.Host == ".." || rt.Host != filepath.Base(rt.Host) {
 		fmt.Printf("  %q: not a bare hostname, refusing to derive a config file path from it\n", rt.Host)
 		return
 	}
-	path := filepath.Join(dataDir, rt.Host+configEnvSuffix)
+	path := ConfigEnvPath(dataDir, rt)
 	if m == nil {
 		if err := os.Remove(path); err != nil {
 			if !os.IsNotExist(err) {
@@ -920,11 +962,28 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 		bounceLogged(rt.Host, bounce)
 		return
 	}
-	cur, err := os.ReadFile(path)
-	existed := err == nil
-	if err != nil && !os.IsNotExist(err) {
-		fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
-		return
+	// A nested row's current file lives on tenant-owned ground, so its read
+	// goes through instancefs the same way its write below does: a plain
+	// os.ReadFile would block forever on a FIFO a tenant planted at this
+	// name (isolated-exec design §3.3). The flat directory is agent-owned
+	// throughout and keeps the plain read it always used.
+	var cur []byte
+	var existed bool
+	var err error
+	if nestedRoute(dataDir, rt) {
+		cur, err = instancefs.ReadBeneathLimit(filepath.Dir(path), filepath.Base(path), 1<<20)
+		existed = err == nil
+		if err != nil && !os.IsNotExist(err) {
+			fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
+			return
+		}
+	} else {
+		cur, err = os.ReadFile(path)
+		existed = err == nil
+		if err != nil && !os.IsNotExist(err) {
+			fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
+			return
+		}
 	}
 	// Where sync.go has its defaultMissing/lostKeys guard, this path has
 	// nothing — deliberately. That guard exists because /etc/carlos/apps
@@ -957,30 +1016,74 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 	if existed && bytes.Equal(cur, rendered) {
 		return // up to date — stay quiet on the periodic tick
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, rendered, 0o600); err != nil {
-		fmt.Printf("  %s: write %s: %v\n", rt.Host, path, err)
-		return
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp) // don't leave rendered secrets behind
-		fmt.Printf("  %s: rename %s: %v\n", rt.Host, path, err)
-		return
+	// A nested row's config file lives inside its own instance directory,
+	// tenant-owned ground (isolated-exec design §3.2). So it is written
+	// through instancefs.WriteAtomic's O_EXCL temp name and openat2
+	// resolution rather than a predictable path.tmp: the same reasoning
+	// backend_exec.go's own writes into that directory follow. The flat
+	// directory is agent-owned throughout, so it keeps the plain
+	// temp-then-rename it always used.
+	if nestedRoute(dataDir, rt) {
+		if err := instancefs.WriteAtomic(filepath.Dir(path), filepath.Base(path), rendered, 0o600); err != nil {
+			fmt.Printf("  %s: write %s: %v\n", rt.Host, path, err)
+			return
+		}
+	} else {
+		tmp := path + ".tmp"
+		if err := os.WriteFile(tmp, rendered, 0o600); err != nil {
+			fmt.Printf("  %s: write %s: %v\n", rt.Host, path, err)
+			return
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			os.Remove(tmp) // don't leave rendered secrets behind
+			fmt.Printf("  %s: rename %s: %v\n", rt.Host, path, err)
+			return
+		}
 	}
 	fmt.Printf("  %s: config updated\n", rt.Host)
-	bounceLogged(rt.Host, bounce)
+	bounceErr := bounceLogged(rt.Host, bounce)
+	if ack != nil {
+		a := ConfigAck{Host: rt.Host, Shape: shapeOf(rt), At: time.Now()}
+		if suffixes, err := relaySuffixesFromRelayVar(m, priv); err != nil {
+			fmt.Printf("  %s: config updated, but CARLOS_RELAY could not be read for the config-ack: %v\n", rt.Host, err)
+		} else {
+			a.RelaySuffixes = suffixes
+		}
+		// bounce == nil (the tcp-exec-file/addr shape) leaves Restarted
+		// false and RestartError empty — see this function's own doc
+		// comment for why. bounce != nil is the socket-exec shape, and its
+		// bounce IS this pass's restart (spec §5 step 5: a socket-exec
+		// route's cutover is the ack "since the platform restarted it"),
+		// so the ack has to carry what bounceLogged actually returned
+		// rather than assume success the way the removal branch above may.
+		if bounce != nil {
+			if bounceErr != nil {
+				a.RestartError = bounceErr.Error()
+			} else {
+				a.Restarted = true
+			}
+		}
+		ack(a)
+	}
 }
 
-// bounceLogged: bounce is best-effort — a failure is logged, never
-// propagated; the file on disk is already correct and the next natural
-// wake picks it up.
-func bounceLogged(host string, bounce func(host string) error) {
+// bounceLogged calls bounce — best-effort in the sense that a failure is
+// logged rather than aborting the pass, the file on disk is already
+// correct and the next natural wake picks it up — and returns what bounce
+// itself returned, so a caller that also writes a config-ack (syncExecHost
+// above) can report whether THIS pass's restart actually succeeded rather
+// than silently discarding that fact. bounce == nil (the tcp-exec-file/
+// addr shape, whose process this platform does not own) is a no-op
+// returning nil.
+func bounceLogged(host string, bounce func(host string) error) error {
 	if bounce == nil {
-		return
+		return nil
 	}
 	if err := bounce(host); err != nil {
 		fmt.Printf("  %s: bounce after config change: %v\n", host, err)
+		return err
 	}
+	return nil
 }
 
 // reapConfigEnv deletes *.config.env (and stale *.config.env.tmp) for
@@ -1029,5 +1132,61 @@ func reapConfigEnv(routes []registry.Route, dataDir string) {
 			continue
 		}
 		fmt.Printf("  %s: no route on this box, removed its config file\n", host)
+	}
+	reapNestedConfigEnv(live, dataDir)
+}
+
+// reapNestedConfigEnv is reapConfigEnv's nested half (isolated-exec design
+// §7): a nested row's rendered bundle lives inside its own instance
+// directory, one level under <dataDir>/instances, so a stale file there is
+// found by walking that tree rather than dataDir's own listing. The flat
+// directory's <host>.config / <host>.config.env name collision (reapConfigEnv's
+// own ambiguity guard, above) cannot happen inside an instance directory.
+// Nothing in there is named after some OTHER host, so no such guard is
+// needed here.
+func reapNestedConfigEnv(live map[string]bool, dataDir string) {
+	root := filepath.Join(dataDir, "instances")
+	dirs, err := os.ReadDir(root)
+	if err != nil {
+		return // no nested layout on this box (or nothing has migrated yet)
+	}
+	for _, d := range dirs {
+		if !d.IsDir() {
+			continue
+		}
+		instDir := filepath.Join(root, d.Name())
+		ents, err := os.ReadDir(instDir)
+		if err != nil {
+			continue
+		}
+		for _, e := range ents {
+			if e.IsDir() {
+				continue
+			}
+			// A nested config file is written through instancefs.WriteAtomic,
+			// whose temp name is ".<name>.tmp-<hex>" beside the real name, not
+			// "<name>.tmp" the way the flat directory's plain rename leaves
+			// one: the leading dot and the "-<hex>" suffix are both load
+			// bearing here, or a crashed pass's leftover (it holds decrypted
+			// secrets) is never reaped.
+			if strings.HasPrefix(e.Name(), ".") && strings.Contains(e.Name(), configEnvSuffix+".tmp-") {
+				if err := os.Remove(filepath.Join(instDir, e.Name())); err != nil {
+					fmt.Printf("  %s: remove stale config temp file: %v\n", e.Name(), err)
+				}
+				continue
+			}
+			if !strings.HasSuffix(e.Name(), configEnvSuffix) {
+				continue
+			}
+			host := strings.TrimSuffix(e.Name(), configEnvSuffix)
+			if live[host] {
+				continue
+			}
+			if err := os.Remove(filepath.Join(instDir, e.Name())); err != nil {
+				fmt.Printf("  %s: remove orphaned config file: %v\n", host, err)
+				continue
+			}
+			fmt.Printf("  %s: no route on this box, removed its config file\n", host)
+		}
 	}
 }

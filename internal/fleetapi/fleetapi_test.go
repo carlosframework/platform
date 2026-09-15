@@ -11,10 +11,12 @@ package fleetapi_test
 // box dialing CARLOS_TUNNEL_URL would produce.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -362,5 +364,30 @@ func TestTokenNeverInErrorStrings(t *testing.T) {
 		if strings.Contains(err.Error(), "not-the-real-token") {
 			t.Errorf("%s: error %q contains the wrong-token value", name, err.Error())
 		}
+	}
+}
+
+// ---- Open (streaming reads) ------------------------------------------------
+
+func TestOpenStreamsThroughTheDoor(t *testing.T) {
+	d := newTestDoor(t)
+	body := bytes.Repeat([]byte("x"), 1<<20)
+	seed(t, d.store, "bootstrap/carlos", string(body))
+	c := d.box(t)
+	op, ok := c.(release.Opener)
+	if !ok {
+		t.Fatal("fleetapi store is not an Opener")
+	}
+	rc, _, err := op.Open(context.Background(), "bootstrap/carlos")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	got, _ := io.ReadAll(rc)
+	if !bytes.Equal(got, body) {
+		t.Fatalf("read %d bytes, want %d", len(got), len(body))
+	}
+	if _, _, err := op.Open(context.Background(), "bootstrap/nothing"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing: %v", err)
 	}
 }

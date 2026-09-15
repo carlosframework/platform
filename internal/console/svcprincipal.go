@@ -163,12 +163,31 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 // rotated_at is stamped equal to created_at at mint: the current secret
 // began exactly when the credential did. RotateServicePrincipal advances it
 // on every later rotation without touching created_at.
+// ErrAccountScopedService is a Service credential minted without an app. It is
+// its own sentinel because the mint doors match sentinels rather than strings,
+// and a scope refusal is the caller's to fix while a busy database is not.
+var ErrAccountScopedService = errors.New("console: a service-role credential must be bound to one app")
+
 func (s *Store) NewServicePrincipal(accountID int64, name, app string, role svcrole.Role, mintedBy string, now time.Time) (string, error) {
 	if name == "" {
 		return "", errors.New("console: a service credential needs a name")
 	}
 	if _, ok := svcrole.Parse(string(role)); !ok {
 		return "", fmt.Errorf("console: unknown service role %q", role)
+	}
+	// A Service credential must name one app.
+	//
+	// apiAccountAppBy binds a principal to its app only when p.App != "", so an
+	// account-scoped credential reaches every app in the account — which is
+	// tolerable for a role a person mints for their own tooling and not for one
+	// an APP holds at runtime to spend the deployment's CPU on its own data.
+	//
+	// The check lives here rather than in a handler because there are two mint
+	// doors, the API and the browser form, and the form explicitly offers an
+	// account-wide credential. A handler-level check would leave one of them
+	// open.
+	if role == svcrole.Service && app == "" {
+		return "", ErrAccountScopedService
 	}
 	tx, err := s.db.Begin()
 	if err != nil {

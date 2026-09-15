@@ -10,6 +10,8 @@ import (
 
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/host"
+	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/instanceexec"
 	"github.com/carlosframework/platform/internal/ops"
 	"github.com/carlosframework/platform/internal/version"
 	"github.com/carlosframework/platform/internal/vet"
@@ -61,6 +63,8 @@ func main() {
 		runDomains(args)
 	case "features":
 		runFeatures(args)
+	case "gate":
+		runGate(args)
 	case "ship":
 		runShip(args)
 	case "promote":
@@ -77,10 +81,16 @@ func main() {
 		runEconomics(args)
 	case "store":
 		runStore(args)
+	case "relay":
+		runRelay(args)
 	case "email":
 		runEmail(args)
 	case "logs":
 		runLogs(args)
+	case "errors":
+		runErrors(args)
+	case "analytics":
+		runAnalytics(args)
 	case "channels":
 		runChannels(args)
 	case "pipeline":
@@ -118,6 +128,8 @@ func main() {
 		runKeygen(args)
 	case "ops":
 		ops.Run(args)
+	case "system":
+		runSystem(args)
 	case "status":
 		RunStatus(args)
 	case "agent":
@@ -126,6 +138,14 @@ func main() {
 		host.RunBootstrap(args)
 	case "adopt":
 		host.RunAdopt(args)
+	case "instance-control":
+		instancectl.Run(args)
+	case "instance-exec":
+		instanceexec.RunExec(args)
+	case "instance-exit":
+		instanceexec.RunExit(args)
+	case "instance-probe":
+		instanceexec.RunProbe(args)
 	case "vet":
 		vet.Run(args)
 	case "update":
@@ -172,7 +192,9 @@ Your apps — ship and run software on a CARLOS deployment
   restart         cycle an app's instances — no new version, no config change;
                    --host or --environment narrows it, --dry-run names the set
   schedule        recurring or one-shot work per app: ls | set | rm | run
-  store           object storage for an app: create | status | grant | rotate
+  store           object storage: create | status | apply | approvals | approve | decline | grant | rotate
+  relay           the platform STUN/TURN relay: serve (what the unit runs)
+                   and keygen (mint a region master)
   email           tenant email sending: enable | domains add | status | test |
                    credentials create/list/revoke | rotate | pause | resume
   rollback        point a channel back at an earlier version
@@ -196,8 +218,13 @@ Your apps — ship and run software on a CARLOS deployment
                    attach | detach | list
   features        an app's own feature flags, stored and served by the
                    platform, never interpreted: set | list
+  gate            a shared password in front of an app's hostnames
   logs            an app's merged log timeline: its own output plus platform
                    events (wakes, restarts, failures); -f follows live
+  errors          error groups for an app: log lines at the set level plus
+                   5xx the edge saw
+  analytics       an app's page views and visitors from a terminal, counted at
+                   the edge as it serves your app
   ledger          open ledgers: append | head | list | publish | blob | verify
   vet             check a release against the platform contract
   update          update this carlos binary to the latest release (or name
@@ -233,5 +260,7 @@ On the host — what systemd runs; rarely typed by hand
   agent           edge + activator + release adoption for this host
   adopt           one release-adoption pass (the hourly timer's verb)
   ops             box operations: litestream | restore-verify
+  system          platform self-update: update | status | rollback (apply is the
+                   root oneshot); antivirus: deployment-wide object scanning
   version         print the build id`)
 }

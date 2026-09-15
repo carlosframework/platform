@@ -483,6 +483,15 @@ var shipHTTPClientTimeout time.Duration
 // bare {"error"} string (a stable-refusal's console_url, ship()'s per-
 // artifact result) can decode it itself.
 func (c *consoleClient) doMultipart(ctx context.Context, path string, write func(*multipart.Writer) error) (int, []byte, error) {
+	return c.doMultipartMethod(ctx, http.MethodPost, path, write)
+}
+
+// doMultipartMethod is doMultipart over any method: `carlos system update`'s
+// local-binary upload goes to a PUT door (PUT /api/cli/system/upload), and
+// Go's ServeMux matches the method as part of the pattern, so a POST there
+// is a 405 rather than an upload. Everything else — the pipe, the client and
+// the raw non-2xx body — is doMultipart's, unchanged and not a second copy.
+func (c *consoleClient) doMultipartMethod(ctx context.Context, method, path string, write func(*multipart.Writer) error) (int, []byte, error) {
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
 	go func() {
@@ -492,7 +501,7 @@ func (c *consoleClient) doMultipart(ctx context.Context, path string, write func
 		}
 		pw.CloseWithError(err)
 	}()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, pr)
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, pr)
 	if err != nil {
 		// The write goroutine above is already running (or about to run) and
 		// will otherwise block forever trying to write to a pipe nobody ever

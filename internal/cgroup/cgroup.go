@@ -61,9 +61,10 @@ var (
 	TierChildren = Limit{MemoryMax: 1 << 30}
 )
 
-// highOf is memory.high for a given memory.max: 90%, so reclaim and
-// throttling start well before the kill.
-func highOf(max int64) int64 { return max / 10 * 9 }
+// HighOf is the memory.high for a memory.max: 90 percent, computed as the
+// cgroup manager always has, so a unit tier and an exec-child tier are the
+// same number.
+func HighOf(max int64) int64 { return max / 10 * 9 }
 
 // ExecOOMScoreAdj is written to every exec child's /proc/<pid>/oom_score_adj
 // right after it starts. The kernel's OOM killer — the memcg one that fires
@@ -307,7 +308,7 @@ func (m *Manager) applyLimit(host, dir string, limit Limit) {
 		m.logf("cgroup: %s: memory.max: %v — child runs uncapped", host, err)
 		return
 	}
-	if err := os.WriteFile(filepath.Join(dir, "memory.high"), []byte(strconv.FormatInt(highOf(limit.MemoryMax), 10)), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "memory.high"), []byte(strconv.FormatInt(HighOf(limit.MemoryMax), 10)), 0o644); err != nil {
 		m.logf("cgroup: %s: memory.high: %v — child is capped but not throttled first", host, err)
 	}
 	// Swap is bounded too, or the cap isn't one: with zram on the box a
@@ -322,7 +323,7 @@ func (m *Manager) applyLimit(host, dir string, limit Limit) {
 	if err := os.WriteFile(filepath.Join(dir, "memory.oom.group"), []byte("1"), 0o644); err != nil {
 		m.logf("cgroup: %s: memory.oom.group: %v — an OOM kill here takes one process, not the family", host, err)
 	}
-	m.logf("cgroup: %s: memory.max=%dM memory.high=%dM", host, limit.MemoryMax>>20, highOf(limit.MemoryMax)>>20)
+	m.logf("cgroup: %s: memory.max=%dM memory.high=%dM", host, limit.MemoryMax>>20, HighOf(limit.MemoryMax)>>20)
 }
 
 // startAndMove is the fallback spawn: plain start, then write the child's

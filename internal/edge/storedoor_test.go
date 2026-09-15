@@ -66,6 +66,29 @@ func aclAllows(key string, op aclOp) bool {
 	return aclWrite(testSqid, testFleet, k)
 }
 
+func TestEntitlementsAreNotReadableThroughTheEdgeDoor(t *testing.T) {
+	for _, key := range []string{
+		"store/entitlements/" + testSqid + ".json",
+		"store/entitlements/other.json",
+		"accounts/" + testSqid + "/../../store/entitlements/" + testSqid + ".json",
+		"apps/" + testSqid + "/../../store/entitlements/" + testSqid + ".json",
+	} {
+		for _, op := range []aclOp{opRead, opWrite, opDelete} {
+			if aclAllows(key, op) {
+				t.Errorf("%s allowed for %q", op, key)
+			}
+		}
+	}
+	for _, prefix := range []string{"store/", "store/entitlements/", "store/entitlements/" + testSqid} {
+		if _, ok := aclListScope(testSqid, testFleet, prefix); ok {
+			t.Errorf("listing allowed for %q", prefix)
+		}
+		if aclDir(testSqid, testFleet, prefix) {
+			t.Errorf("directory visible: %q", prefix)
+		}
+	}
+}
+
 func TestStoreDoorACLMatrix(t *testing.T) {
 	rows := []struct {
 		key  string
@@ -82,6 +105,19 @@ func TestStoreDoorACLMatrix(t *testing.T) {
 		{"control/serial2", opRead, false, "the allowlist is exact, not a prefix"},
 		{"control/", opRead, false, "no listing-shaped key stands in for the allowlist"},
 		{"bootstrap/carlos.sig", opRead, false, "exact key only"},
+		{"control/system/router/stable.json", opRead, true, "the platform channel pointer (system update spec §3)"},
+		{"control/system/router/canary.json", opRead, true, "…and the canary one"},
+		{"control/system/router/stable.json", opWrite, false, "a box never writes a pointer"},
+		{"control/system/router", opRead, false, "the pointer shape is exactly three segments ending .json"},
+		{"control/system/router/stable.json/x", opRead, false, "…not four"},
+		{"control/system/router/stable.txt", opRead, false, "…and .json"},
+		{"bootstrap/router/v0.18.0/carlos-linux-arm64", opRead, true, "a mirrored platform artifact"},
+		{"bootstrap/router/v0.18.0/carlos-linux-arm64", opWrite, false, "a box must never publish the platform binary"},
+		{"bootstrap/router/v0.18.0", opRead, false, "the artifact shape is exactly three segments"},
+		{"bootstrap/router/v0.18.0/a/b", opRead, false, "…not four"},
+		{"bootstrap/router.sig", opRead, false, "nothing else under bootstrap/"},
+		{"bootstrap/router/../../x", opRead, false, "traversal is refused by canonicalKey before the ACL"},
+		{"control/system/../serial", opRead, false, "…on both prefixes"},
 
 		// --- own account estate ---
 		// The account manifest is accounts/<sqid>/account.json
@@ -124,6 +160,18 @@ func TestStoreDoorACLMatrix(t *testing.T) {
 		{"apps/ab12/web/logs/../../zz99/web/logs/x.jsonl.gz", opWrite, false, "traversal out of the logs subtree"},
 		{"apps/ab12/web/logs/../channels/stable.json", opWrite, false, "traversal out of logs into channels"},
 
+		// --- sibling chunk families (errors-and-analytics spec §3.2) ---
+		{"apps/ab12/web/errors/box-a/2026090710/0000000000000001-42.jsonl.gz", opWrite, true, "own app's error chunk"},
+		{"apps/ab12/web/errors/box-a/2026090710/0000000000000001-42.jsonl.gz", opDelete, true, "errship prunes its own subtree hourly"},
+		{"apps/ab12/web/analytics/box-a/days/2026-09-07.json", opWrite, true, "own app's analytics day file"},
+		{"apps/zz99/web/errors/box-a/x.jsonl.gz", opWrite, false, "another account's error chunks"},
+		{"apps/ab12/errors/box-a/x.jsonl.gz", opWrite, false, "errors must sit under an app segment"},
+		{"apps/ab12/web/errors", opWrite, false, "the bare family segment is not a chunk"},
+		{"apps/ab12/web/errors/", opWrite, false, "nor with a slash"},
+		{"apps/ab12/web/other/box-a/x.jsonl.gz", opWrite, false, "the family list is exact: logs, errors, analytics"},
+		{"apps/ab12/web/channels/errors/stable.json", opWrite, false, "\"errors\" deeper in the key grants nothing"},
+		{"apps/ab12/web/errorsx/box-a/x.jsonl.gz", opWrite, false, "the segment is errors/, not a prefix of a longer name"},
+
 		// --- other tenants ---
 		{"apps/zz99/web/channels/stable.json", opRead, false, "another account's app"},
 		{"apps/ab12x/web/channels/stable.json", opRead, false, "sqid prefix must not match a longer sqid"},
@@ -149,6 +197,19 @@ func TestStoreDoorACLMatrix(t *testing.T) {
 		{"domains/app.example.com.json", opWrite, false, "boxes read claims, only the console writes them"},
 		{"domains/app.example.com.json", opDelete, false, "nor delete them"},
 		{"domains", opRead, false, "an object AT the bare name, not the claims prefix"},
+
+		// --- the self-serve storage entitlement is console-only (#381) ---
+		// store/entitlements/<sqid>.json carries the applicant's note, the
+		// deciding operator's address and the decline REASON — an operator's
+		// commentary about a tenant. It lives outside accounts/ precisely so
+		// that no fleet credential can read it; had it gone to the obvious
+		// accounts/<sqid>/store.json, the account's own boxes could.
+		{"store/entitlements/" + testSqid + ".json", opRead, false, "a box never reads its account's entitlement, own sqid or not"},
+		{"store/entitlements/zz99.json", opRead, false, "still less another account's"},
+		{"store/entitlements/" + testSqid + ".json", opWrite, false, "and never writes one"},
+		{"store/entitlements/" + testSqid + ".json", opDelete, false, "nor deletes one"},
+		{"store/", opRead, false, "no listing-shaped key reaches the prefix either"},
+		{"store", opRead, false, "nor an object at the bare name"},
 
 		// --- shapes canonicalKey must kill before the ACL is consulted ---
 		{"apps/ab12/../zz99/web/channels/stable.json", opRead, false, "traversal out of own account"},
@@ -367,8 +428,10 @@ func TestStoreDoorGetServesOwnEstate(t *testing.T) {
 	etag := seedObject(t, store, ownKey, `{"version":"v1"}`)
 	seedObject(t, store, "control/serial", "42")
 	seedObject(t, store, "bootstrap/carlos", "ELF...")
+	seedObject(t, store, "control/system/router/stable.json", `{"payload":"x"}`)
+	seedObject(t, store, "bootstrap/router/v1/carlos-linux-arm64", "ELF")
 
-	for _, key := range []string{ownKey, "control/serial", "bootstrap/carlos"} {
+	for _, key := range []string{ownKey, "control/serial", "bootstrap/carlos", "control/system/router/stable.json", "bootstrap/router/v1/carlos-linux-arm64"} {
 		w := doorDo(d, "GET", "/store/o/"+key, "", nil)
 		if w.Code != http.StatusOK {
 			t.Fatalf("GET %s = %d, want 200", key, w.Code)
@@ -517,7 +580,8 @@ func TestStoreDoorRefusalsAreByteIdentical(t *testing.T) {
 // control/certs/**, control/edge-mesh-key and the housekeeper's own lease
 // object are NOT in aclRead's allowlist (compare the doc comment above
 // aclRead — control/serial, bootstrap/carlos, domains/, accounts/<sqid>/,
-// apps/<sqid>/, fleets/<fleet>/, and nothing else), so no fleet box can ever
+// apps/<sqid>/, fleets/<fleet>/, control/system/<c>/<ch>.json,
+// bootstrap/router/<v>/<asset>, and nothing else), so no fleet box can ever
 // read a private key, an ACME account key, a challenge token or the
 // housekeeper's coordination lock through this door, however it authenticates.
 //

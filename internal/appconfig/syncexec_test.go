@@ -12,7 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/relay"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -94,7 +98,7 @@ func TestSyncExecWritesConfigFileAndBouncesOnChange(t *testing.T) {
 	}
 	var bounced []string
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dd, "inst.example.com.config.env"))
@@ -112,11 +116,175 @@ func TestSyncExecWritesConfigFileAndBouncesOnChange(t *testing.T) {
 	}
 	// Second pass, nothing changed: no bounce.
 	bounced = nil
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec (second): %v", err)
 	}
 	if len(bounced) != 0 {
 		t.Fatalf("unchanged pass bounced %v, want none", bounced)
+	}
+}
+
+// TestSyncExecWritesANestedRouteIntoItsInstanceDir pins the isolated-exec
+// half of config delivery (design §7): a route whose DB and socket are the
+// nested layout's defaults gets its rendered bundle inside its OWN instance
+// directory, never at the flat <dataDir>/<host>.config.env path a foreign or
+// flat row would use.
+func TestSyncExecWritesANestedRouteIntoItsInstanceDir(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	host := "inst.example.com"
+	// The nested layout's directory pre-exists here exactly as it would on
+	// a real box: the migration pass that flips a row's DBPath/Socket to
+	// the nested defaults is what creates it, before any route can
+	// classify as nested at all.
+	if err := os.MkdirAll(provision.InstanceDir(dd, host), 0o755); err != nil {
+		t.Fatalf("mkdir instance dir: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: host, Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", DBPath: provision.NestedDBPath(dd, host), Socket: provision.NestedSocket(host),
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	var bounced []string
+	bounce := func(h string) error { bounced = append(bounced, h); return nil }
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	nestedPath := filepath.Join(provision.InstanceDir(dd, host), host+".config.env")
+	got, err := os.ReadFile(nestedPath)
+	if err != nil {
+		t.Fatalf("read nested config env: %v", err)
+	}
+	if string(got) != "LOG_LEVEL=debug\n" {
+		t.Fatalf("config env = %q, want LOG_LEVEL=debug", got)
+	}
+	if fi, _ := os.Stat(nestedPath); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("nested config env mode = %v, want 0600", fi.Mode().Perm())
+	}
+	if _, err := os.Stat(filepath.Join(dd, host+".config.env")); !os.IsNotExist(err) {
+		t.Fatalf("a nested route's config also landed at the flat path, stat err = %v", err)
+	}
+	if len(bounced) != 1 || bounced[0] != host {
+		t.Fatalf("bounced = %v, want exactly [%s]", bounced, host)
+	}
+}
+
+// TestSyncExecFIFOAtANestedBundleDoesNotHangThePass pins the review fix: a
+// nested row's existing bundle is read through instancefs, so a FIFO a
+// tenant planted at that name (isolated-exec design §3.3, no tenant-planted
+// inode may block the agent) must fail fast rather than hang SyncExec's
+// whole pass forever behind one host's blocking read(2). A sibling host on
+// the same pass must still converge normally.
+func TestSyncExecFIFOAtANestedBundleDoesNotHangThePass(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "twelve", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	okHost, fifoHost := "ok.example.com", "fifo.example.com"
+	for _, h := range []string{okHost, fifoHost} {
+		if err := os.MkdirAll(provision.InstanceDir(dd, h), 0o755); err != nil {
+			t.Fatalf("mkdir instance dir for %s: %v", h, err)
+		}
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: okHost, Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", DBPath: provision.NestedDBPath(dd, okHost), Socket: provision.NestedSocket(okHost),
+	}); err != nil {
+		t.Fatalf("Upsert %s: %v", okHost, err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: fifoHost, Kind: "instance", App: "twelve", Account: "bab",
+		Status: "ready", DBPath: provision.NestedDBPath(dd, fifoHost), Socket: provision.NestedSocket(fifoHost),
+	}); err != nil {
+		t.Fatalf("Upsert %s: %v", fifoHost, err)
+	}
+	// Planted where syncExecHost's existed-check reads BEFORE it ever writes
+	// anything: a tenant that got here first, not a crash artifact.
+	fifoPath := filepath.Join(provision.InstanceDir(dd, fifoHost), fifoHost+".config.env")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+
+	var bounced []string
+	bounce := func(h string) error { bounced = append(bounced, h); return nil }
+	done := make(chan error, 1)
+	go func() { done <- SyncExec(ctx, reg, s, pk, dd, bounce, "", nil) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("SyncExec: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SyncExec hung behind the FIFO'd host instead of failing that one host fast")
+	}
+
+	okPath := filepath.Join(provision.InstanceDir(dd, okHost), okHost+".config.env")
+	got, err := os.ReadFile(okPath)
+	if err != nil {
+		t.Fatalf("sibling host's config was not written: %v", err)
+	}
+	if string(got) != "LOG_LEVEL=debug\n" {
+		t.Fatalf("sibling config env = %q, want LOG_LEVEL=debug", got)
+	}
+	if len(bounced) != 1 || bounced[0] != okHost {
+		t.Fatalf("bounced = %v, want exactly [%s] (the FIFO'd host must not bounce)", bounced, okHost)
+	}
+	// The FIFO itself is untouched: syncExecHost's read failed before it
+	// ever reached a write.
+	if fi, err := os.Lstat(fifoPath); err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatalf("FIFO at %s was replaced or removed: %v %v", fifoPath, fi, err)
+	}
+}
+
+// TestReapConfigEnvWalksInstanceDirs pins reapConfigEnv's nested half: a
+// stale config file inside a gone host's instance directory is removed, and
+// a live nested route's own file survives.
+func TestReapConfigEnvWalksInstanceDirs(t *testing.T) {
+	dd := t.TempDir()
+	reg := testRegistry(t)
+	live, gone := "live.example.com", "gone.example.com"
+	for _, host := range []string{live, gone} {
+		if err := os.MkdirAll(provision.InstanceDir(dd, host), 0o755); err != nil {
+			t.Fatalf("mkdir instance dir for %s: %v", host, err)
+		}
+		p := filepath.Join(provision.InstanceDir(dd, host), host+configEnvSuffix)
+		if err := os.WriteFile(p, []byte("A=1\n"), 0o600); err != nil {
+			t.Fatalf("stage %s: %v", host, err)
+		}
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: live, Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", DBPath: provision.NestedDBPath(dd, live), Socket: provision.NestedSocket(live),
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	routes, err := reg.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	reapConfigEnv(routes, dd)
+
+	livePath := filepath.Join(provision.InstanceDir(dd, live), live+configEnvSuffix)
+	if _, err := os.Stat(livePath); err != nil {
+		t.Fatalf("live nested route's config was reaped: %v", err)
+	}
+	gonePath := filepath.Join(provision.InstanceDir(dd, gone), gone+configEnvSuffix)
+	if _, err := os.Stat(gonePath); !os.IsNotExist(err) {
+		t.Fatalf("stale nested config survived reap, stat err = %v", err)
 	}
 }
 
@@ -140,7 +308,7 @@ func TestSyncExecRemovesFileWhenManifestDeleted(t *testing.T) {
 	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
-	}, ""); err != nil {
+	}, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -185,7 +353,7 @@ func TestSyncExecMassRemovalGuardRefusesWhenEveryGroupResolvesAbsent(t *testing.
 	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
-	}, ""); err != nil {
+	}, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if _, err := os.Stat(pathA); err != nil {
@@ -230,7 +398,7 @@ func TestSyncExecMassRemovalGuardDoesNotBlockNormalConvergence(t *testing.T) {
 	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
-	}, ""); err != nil {
+	}, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if _, err := os.Stat(pathA); err != nil {
@@ -282,7 +450,7 @@ func TestSyncExecRendersEachRoutesBoundEnvironment(t *testing.T) {
 			t.Fatalf("Upsert %s: %v", rt.Host, err)
 		}
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	want := map[string]string{
@@ -329,7 +497,7 @@ func TestSyncExecLeavesFileUntouchedWhenBoundEnvironmentIsMissing(t *testing.T) 
 	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
-	}, ""); err != nil {
+	}, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(path)
@@ -392,7 +560,7 @@ func TestSyncExecOverlayOnlyAppDropsStaleKeys(t *testing.T) {
 	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
-	}, ""); err != nil {
+	}, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(path)
@@ -440,7 +608,7 @@ func TestSyncExecMassRemovalGuardIgnoresErroredGroups(t *testing.T) {
 	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
-	}, ""); err != nil {
+	}, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	for _, h := range []string{"a.example.com", "b.example.com", "c.example.com"} {
@@ -476,7 +644,7 @@ func TestSyncExecNeverTouchesInstanceEnvOrOutOfScopeRoutes(t *testing.T) {
 			t.Fatalf("Upsert %s: %v", rt.Host, err)
 		}
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if got, _ := os.ReadFile(own); string(got) != "CARLOS_ADMIN_TOKEN=tok\n" {
@@ -516,7 +684,7 @@ func TestSyncExecReapsOnlyItsOwnNamespace(t *testing.T) {
 			t.Fatalf("stage %s: %v", name, err)
 		}
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	for name, keep := range files {
@@ -564,7 +732,7 @@ func TestSyncExecReapsOnlyItsOwnNamespaceWithAddrShapeInTheMix(t *testing.T) {
 	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
-	}, ""); err != nil {
+	}, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	for name, keep := range files {
@@ -592,7 +760,7 @@ func TestSyncExecEmptyRegistryRemovesNothing(t *testing.T) {
 	if err := os.WriteFile(path, []byte("X=1\n"), 0o600); err != nil {
 		t.Fatalf("stage: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if _, err := os.Stat(path); err != nil {
@@ -605,7 +773,7 @@ func TestSyncExecRefusesNonBareHostname(t *testing.T) {
 	pk, _ := ParsePrivateKey(priv, "test")
 	m := &Manifest{Schema: 1, App: "eleven", Vars: map[string]Var{"A": {Kind: "env", Value: "1"}}}
 	for _, host := range []string{"../escape", "a/b", "", ".", ".."} {
-		syncExecHost(registry.Route{Host: host}, m, "apps/bab/eleven/config.json", pk, dd, func(string) error { return nil }, "")
+		syncExecHost(registry.Route{Host: host}, m, "apps/bab/eleven/config.json", pk, dd, func(string) error { return nil }, "", nil)
 	}
 	ents, err := os.ReadDir(dd)
 	if err != nil {
@@ -640,7 +808,7 @@ func TestSyncExecOptedInAddrRouteMaterializesFile(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dd, "demo.go.tito.io.config.env"))
@@ -665,7 +833,7 @@ func TestSyncExecOptedInAddrRouteMaterializesFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(10 * time.Millisecond) // ensure a rewrite would move mtime
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec (second pass): %v", err)
 	}
 	after, err := os.Stat(path)
@@ -674,6 +842,48 @@ func TestSyncExecOptedInAddrRouteMaterializesFile(t *testing.T) {
 	}
 	if !after.ModTime().Equal(before.ModTime()) {
 		t.Fatalf("an unchanged second pass rewrote the config file (mtime %v -> %v)", before.ModTime(), after.ModTime())
+	}
+}
+
+// TestSyncExecOptedInMultiAddrRouteMaterializesFile pins the HA registry
+// spelling of the externally managed TCP route. Addrs replaced Addr for HA
+// routes, including one-upstream routes, and must enter the same opt-in path:
+// carlos writes their file but never claims to own or bounce the process.
+func TestSyncExecOptedInMultiAddrRouteMaterializesFile(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "woodstar", map[string]string{"PROVISION_TOKEN": "sealed-value"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if err := SetExecDelivery(ctx, s, "bab", "woodstar", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "woodstar.example.com", Kind: "instance", App: "woodstar", Account: "bab",
+		Status: "ready", Addrs: "127.0.0.1:8451",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	bounces := 0
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error {
+		bounces++
+		return nil
+	}, "", nil); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dd, "woodstar.example.com.config.env"))
+	if err != nil {
+		t.Fatalf("opted-in multi-addr route got no config file: %v", err)
+	}
+	want := execAddrConfigHeader + "PROVISION_TOKEN=sealed-value\n"
+	if string(got) != want {
+		t.Fatalf("config env = %q, want %q", got, want)
+	}
+	if bounces != 0 {
+		t.Fatalf("multi-addr route bounced %d times, want zero: its supervisor owns restarts", bounces)
 	}
 }
 
@@ -697,7 +907,7 @@ func TestSyncExecUnoptedAddrRouteIsSkipped(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dd, "demo.go.tito.io.config.env")); !os.IsNotExist(err) {
@@ -741,7 +951,7 @@ func TestSyncExecUnrecognizedExecDeliveryValueIgnoredNotFatal(t *testing.T) {
 	}
 	var syncErr error
 	out := captureStdout(t, func() {
-		syncErr = SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "")
+		syncErr = SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil)
 	})
 	if syncErr != nil {
 		t.Fatalf("SyncExec: %v", syncErr)
@@ -790,7 +1000,7 @@ func TestSyncExecOptedInAddrRouteFetchFailureLogsAndLeavesFileAsIs(t *testing.T)
 	}
 	// First pass materializes normally — this is the file a transient
 	// blip must leave exactly as it is.
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec (initial): %v", err)
 	}
 	path := filepath.Join(dd, "demo.go.tito.io.config.env")
@@ -805,7 +1015,7 @@ func TestSyncExecOptedInAddrRouteFetchFailureLogsAndLeavesFileAsIs(t *testing.T)
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
 	var syncErr error
 	out := captureStdout(t, func() {
-		syncErr = SyncExec(ctx, reg, failing, pk, dd, bounce, "")
+		syncErr = SyncExec(ctx, reg, failing, pk, dd, bounce, "", nil)
 	})
 	if syncErr != nil {
 		t.Fatalf("SyncExec (blip): %v", syncErr)
@@ -873,7 +1083,7 @@ func TestSyncExecOptedInAddrRouteIsNeverBounced(t *testing.T) {
 		bounced = append(bounced, h)
 		return nil
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec (initial write): %v", err)
 	}
 	if len(bounced) != 0 {
@@ -884,7 +1094,7 @@ func TestSyncExecOptedInAddrRouteIsNeverBounced(t *testing.T) {
 	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"TITOGO_DEMO_BANNER": "2"}); err != nil {
 		t.Fatalf("SetEnv (change): %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec (changed content): %v", err)
 	}
 	if len(bounced) != 0 {
@@ -933,7 +1143,7 @@ func TestSyncExecSocketRouteStillBouncesAlongsideOptedInAddrRoute(t *testing.T) 
 		bounced = append(bounced, h)
 		return nil
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if !slices.Contains(bounced, "inst.example.com") {
@@ -979,7 +1189,7 @@ func TestSyncExecOptedInAddrRouteHonorsBoundEnvironment(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dd, "demo.go.tito.io.config.env"))
@@ -1018,7 +1228,7 @@ func TestSyncExecOptedInAddrAppWithNoVarsConvergesToEmptyFile(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dd, "demo.go.tito.io.config.env"))
@@ -1073,7 +1283,7 @@ func TestSyncExecMassRemovalGuardUnaffectedByOptedInAddrAppWithContent(t *testin
 	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
-	}, ""); err != nil {
+	}, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dd, "demo.go.tito.io.config.env"))
@@ -1128,7 +1338,7 @@ func TestSyncExecOptOutLeavesStaleFileButWarnsEveryPass(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec (opted in): %v", err)
 	}
 	path := filepath.Join(dd, "demo.go.tito.io.config.env")
@@ -1144,7 +1354,7 @@ func TestSyncExecOptOutLeavesStaleFileButWarnsEveryPass(t *testing.T) {
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
 	var syncErr error
 	out := captureStdout(t, func() {
-		syncErr = SyncExec(ctx, reg, s, pk, dd, bounce, "")
+		syncErr = SyncExec(ctx, reg, s, pk, dd, bounce, "", nil)
 	})
 	if syncErr != nil {
 		t.Fatalf("SyncExec (opted out): %v", syncErr)
@@ -1170,7 +1380,7 @@ func TestSyncExecOptOutLeavesStaleFileButWarnsEveryPass(t *testing.T) {
 	// changed must repeat it, since nothing about the risk (stale
 	// plaintext secrets, forever) has gone away.
 	out2 := captureStdout(t, func() {
-		syncErr = SyncExec(ctx, reg, s, pk, dd, bounce, "")
+		syncErr = SyncExec(ctx, reg, s, pk, dd, bounce, "", nil)
 	})
 	if syncErr != nil {
 		t.Fatalf("SyncExec (opted out, second pass): %v", syncErr)
@@ -1205,7 +1415,7 @@ func TestSyncExecNoOptOutWarningWhenNeverOptedIn(t *testing.T) {
 	}
 	var syncErr error
 	out := captureStdout(t, func() {
-		syncErr = SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "")
+		syncErr = SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil)
 	})
 	if syncErr != nil {
 		t.Fatalf("SyncExec: %v", syncErr)
@@ -1245,7 +1455,7 @@ func TestSyncExecAddrFileCarriesHeaderSocketFileDoesNot(t *testing.T) {
 			t.Fatalf("Upsert %s: %v", rt.Host, err)
 		}
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	addrGot, err := os.ReadFile(filepath.Join(dd, "demo.go.tito.io.config.env"))
@@ -1299,7 +1509,7 @@ func TestSyncExecConvergesToEmptyFileWhenAllVarsUnset(t *testing.T) {
 
 	var bounced []string
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec (set): %v", err)
 	}
 	got, err := os.ReadFile(path)
@@ -1316,7 +1526,7 @@ func TestSyncExecConvergesToEmptyFileWhenAllVarsUnset(t *testing.T) {
 		t.Fatalf("Unset (all vars): %v", err)
 	}
 	bounced = nil
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec (unset): %v", err)
 	}
 	got, err = os.ReadFile(path)
@@ -1353,7 +1563,7 @@ func TestReapSparesLiveRoutesInstanceEnvWithConfigSuffix(t *testing.T) {
 		t.Fatalf("Upsert: %v", err)
 	}
 	out := captureStdout(t, func() {
-		if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+		if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 			t.Fatalf("SyncExec: %v", err)
 		}
 	})
@@ -1416,7 +1626,7 @@ func TestSyncExecRefusesConfigNamespaceCollision(t *testing.T) {
 	var bounced []string
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
 	out = captureStdout(t, func() {
-		if err := SyncExec(ctx, reg, s, pk, dd, bounce, ""); err != nil {
+		if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil); err != nil {
 			t.Fatalf("SyncExec: %v", err)
 		}
 	})
@@ -1487,7 +1697,7 @@ func TestSyncExecFetchFailureLeavesOtherGroupsConverging(t *testing.T) {
 	failing := &failingKeyStore{Store: s, failKey: Key("bab", "appa"), err: blipErr}
 	var bounced []string
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
-	if err := SyncExec(ctx, reg, failing, pk, dd, bounce, ""); err != nil {
+	if err := SyncExec(ctx, reg, failing, pk, dd, bounce, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(stalePath)
@@ -1523,6 +1733,9 @@ func TestExecConfigApps(t *testing.T) {
 		// In: the TCP-addr shape (issue #18), opt-in unknown and unread.
 		{Host: "addr.example.com", Kind: "instance", App: "titogo", Account: "zed",
 			Status: "ready", Addr: "127.0.0.1:9000"},
+		// In: the HA spelling is the same externally managed TCP shape.
+		{Host: "multi-addr.example.com", Kind: "instance", App: "woodstar", Account: "zed",
+			Status: "ready", Addrs: "127.0.0.1:8451"},
 		// In, and deduped with sock.example.com: one app, two routes, one
 		// generation object between them.
 		{Host: "sock2.example.com", Kind: "instance", App: "eleven", Account: "bab",
@@ -1556,6 +1769,7 @@ func TestExecConfigApps(t *testing.T) {
 		{"bab", "eleven"},
 		{"bab", "kass"},
 		{"zed", "titogo"},
+		{"zed", "woodstar"},
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ExecConfigApps = %v, want %v (distinct, sorted by account then app)", got, want)
@@ -1708,7 +1922,7 @@ func TestSyncExecOptInResolvesPerEnvironment(t *testing.T) {
 					t.Fatalf("Upsert %s: %v", rt.Host, err)
 				}
 			}
-			if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+			if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 				t.Fatalf("SyncExec: %v", err)
 			}
 			assertConfigFile(t, dd, "connect.go.tito.io", tc.wantRelayFile)
@@ -1757,7 +1971,7 @@ func TestSyncExecEnvScopedOptInDeliversTheMergedBundle(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dd, "connect.go.tito.io"+configEnvSuffix))
@@ -1802,7 +2016,7 @@ func TestSyncExecEnvBundleFetchErrorLeavesFileAlone(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, ""); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	path := filepath.Join(dd, "connect.go.tito.io"+configEnvSuffix)
@@ -1814,7 +2028,7 @@ func TestSyncExecEnvBundleFetchErrorLeavesFileAlone(t *testing.T) {
 	blip := &failingKeyStore{Store: s, failKey: EnvironmentKey("bab", "titogo", "relay"),
 		err: errors.New("503 SlowDown")}
 	out := captureStdout(t, func() {
-		if err := SyncExec(ctx, reg, blip, pk, dd, func(string) error { return nil }, ""); err != nil {
+		if err := SyncExec(ctx, reg, blip, pk, dd, func(string) error { return nil }, "", nil); err != nil {
 			t.Fatalf("SyncExec (blip): %v", err)
 		}
 	})
@@ -1882,7 +2096,7 @@ func TestSyncExecWritesConfigFileForASidecarRoute(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "oncarlos.test"); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "oncarlos.test", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dd, "bot.eleven.bdm.sidecar.internal.config.env"))
@@ -1921,7 +2135,7 @@ func TestSyncExecSidecarRouteIsNeverBounced(t *testing.T) {
 	}
 	var bounced []string
 	bounce := func(h string) error { bounced = append(bounced, h); return nil }
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "oncarlos.test"); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "oncarlos.test", nil); err != nil {
 		t.Fatalf("SyncExec (initial write): %v", err)
 	}
 	if len(bounced) != 0 {
@@ -1930,7 +2144,7 @@ func TestSyncExecSidecarRouteIsNeverBounced(t *testing.T) {
 	if err := SetEnv(ctx, s, "bdm", "eleven", map[string]string{"BOT_TOKEN": "two"}); err != nil {
 		t.Fatalf("SetEnv (change): %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "oncarlos.test"); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, bounce, "oncarlos.test", nil); err != nil {
 		t.Fatalf("SyncExec (changed content): %v", err)
 	}
 	if len(bounced) != 0 {
@@ -2016,7 +2230,7 @@ func TestSyncExecHoldsConfigWhenHostNamesADifferentAccount(t *testing.T) {
 	if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
 		bounced = append(bounced, h)
 		return nil
-	}, "oncarlos.test"); err != nil {
+	}, "oncarlos.test", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if _, err := os.Stat(path); err != nil {
@@ -2039,10 +2253,103 @@ func TestSyncExecHoldsConfigWhenHostNamesADifferentAccount(t *testing.T) {
 	if err := os.WriteFile(agreed, []byte("OLD=1\n"), 0o600); err != nil {
 		t.Fatalf("stage: %v", err)
 	}
-	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "oncarlos.test"); err != nil {
+	if err := SyncExec(ctx, reg, s, pk, dd, func(string) error { return nil }, "oncarlos.test", nil); err != nil {
 		t.Fatalf("SyncExec: %v", err)
 	}
 	if _, err := os.Stat(agreed); !os.IsNotExist(err) {
 		t.Fatalf("agreeing host's stale file survived, stat err = %v", err)
+	}
+}
+
+// TestSyncExecWritesConfigAckForSocketExecRoute is the review's finding 1
+// (2026-09-07): syncExecHost DOES bounce a socket-exec route (bounce is
+// non-nil for it, only a tcp-exec-file/addr route gets nil), so its ack
+// must carry that bounce's own result — this pins Restarted true and
+// RelaySuffixes naming what was actually sealed, the same way syncHost's
+// unit-path ack does.
+func TestSyncExecWritesConfigAckForSocketExecRoute(t *testing.T) {
+	ctx, s, reg, dd, _, _ := execKit(t)
+	priv, pub := syncRelayTestKeys(t)
+
+	rec := &relay.Record{Enabled: true, Incarnation: "inc00003", Regions: []string{"eu-west-1"}}
+	masters := []relay.RegionMaster{{Region: "eu-west-1", Kid: "k1", Master: []byte("0123456789abcdef0123456789abcdef")}}
+	wantSuffixes := sealRelayConfig(t, ctx, s, pub, "bab", "eleven", rec, masters)
+
+	if err := reg.Upsert(registry.Route{
+		Host: "inst.example.com", Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", Socket: "/run/carlos/inst.sock",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	var acks []ConfigAck
+	ack := func(a ConfigAck) { acks = append(acks, a) }
+	bounce := func(h string) error { return nil }
+	if err := SyncExec(ctx, reg, s, priv, dd, bounce, "", ack); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+
+	if len(acks) != 1 {
+		t.Fatalf("acks = %d, want 1: %+v", len(acks), acks)
+	}
+	got := acks[0]
+	if got.Shape != "socket-exec" {
+		t.Fatalf("ack.Shape = %q, want socket-exec", got.Shape)
+	}
+	if !got.Restarted {
+		t.Fatalf("ack.Restarted = false, want true — bounce succeeded and IS this shape's restart (spec §5 step 5)")
+	}
+	if got.RestartError != "" {
+		t.Fatalf("ack.RestartError = %q, want empty", got.RestartError)
+	}
+	if got.RelaySuffixes["eu-west-1"] != wantSuffixes["eu-west-1"] {
+		t.Fatalf("ack.RelaySuffixes[eu-west-1] = %q, want %q", got.RelaySuffixes["eu-west-1"], wantSuffixes["eu-west-1"])
+	}
+}
+
+// TestSyncExecWritesConfigAckForTCPExecFileRoute is the addr shape's other
+// half of the same ack path: bounce is nil for it (this platform never
+// restarts a process it does not own), so Restarted/RestartError must stay
+// false/empty even though the file itself landed and named real
+// identities.
+func TestSyncExecWritesConfigAckForTCPExecFileRoute(t *testing.T) {
+	ctx, s, reg, dd, _, _ := execKit(t)
+	priv, pub := syncRelayTestKeys(t)
+
+	if err := SetExecDelivery(ctx, s, "bab", "titogo", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	rec := &relay.Record{Enabled: true, Incarnation: "inc00004", Regions: []string{"eu-west-1"}}
+	masters := []relay.RegionMaster{{Region: "eu-west-1", Kid: "k1", Master: []byte("fedcba9876543210fedcba9876543210")}}
+	wantSuffixes := sealRelayConfig(t, ctx, s, pub, "bab", "titogo", rec, masters)
+
+	if err := reg.Upsert(registry.Route{
+		Host: "demo.go.tito.io", Kind: "instance", App: "titogo", Account: "bab",
+		Status: "ready", Addr: "127.0.0.1:8444",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	var acks []ConfigAck
+	ack := func(a ConfigAck) { acks = append(acks, a) }
+	if err := SyncExec(ctx, reg, s, priv, dd, func(string) error { return nil }, "", ack); err != nil {
+		t.Fatalf("SyncExec: %v", err)
+	}
+
+	if len(acks) != 1 {
+		t.Fatalf("acks = %d, want 1: %+v", len(acks), acks)
+	}
+	got := acks[0]
+	if got.Shape != "tcp-exec-file" {
+		t.Fatalf("ack.Shape = %q, want tcp-exec-file", got.Shape)
+	}
+	if got.Restarted {
+		t.Fatalf("ack.Restarted = true, want false — this platform never restarts this shape's process")
+	}
+	if got.RestartError != "" {
+		t.Fatalf("ack.RestartError = %q, want empty", got.RestartError)
+	}
+	if got.RelaySuffixes["eu-west-1"] != wantSuffixes["eu-west-1"] {
+		t.Fatalf("ack.RelaySuffixes[eu-west-1] = %q, want %q", got.RelaySuffixes["eu-west-1"], wantSuffixes["eu-west-1"])
 	}
 }

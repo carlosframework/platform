@@ -21,6 +21,7 @@
       --rule: #2c2836; --bad: #e07b76; --warn: #d9a94a; --good: #5fae7f;
     }
   }
+  [hidden] { display: none !important; }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body {
     background: var(--bg); color: var(--ink);
@@ -128,6 +129,21 @@
   /* Settings: an input-and-button row, and the deletion section's heading
      in the ink that says be careful. */
   .settings-row { display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center; margin: 0 0 0.75rem; }
+  .settings-layout {
+    display: grid; grid-template-columns: minmax(10rem, 13rem) minmax(0, 1fr);
+    gap: 2.5rem; align-items: start;
+  }
+  .settings-nav { display: flex; flex-direction: column; gap: 0.2rem; }
+  .settings-nav a {
+    display: block; padding: 0.45rem 0.65rem; border-radius: 0.35rem;
+    color: var(--muted); text-decoration: none;
+  }
+  .settings-nav a:hover { color: var(--ink); background: var(--accent-soft); }
+  .settings-nav a[aria-current="page"] {
+    color: var(--ink); background: var(--accent-soft); font-weight: 600;
+  }
+  .settings-content { min-width: 0; }
+  .settings-content > h2:first-child { margin-top: 0; }
   .danger-head { color: var(--bad); }
   p { max-width: 40rem; margin: 0 0 1rem; }
   .lede { font-size: 1.15rem; color: var(--muted); }
@@ -144,6 +160,16 @@
     padding: 0.6rem 0.9rem; margin: 0 0 1.5rem; max-width: 40rem;
   }
   .tablewrap { overflow-x: auto; }
+  .instances .instance-address { white-space: nowrap; }
+  .instances td:nth-child(2) { white-space: nowrap; }
+  .instance-open { display: inline-flex; padding: .25rem; }
+  .instance-group th { text-align: left; padding-top: 1rem; background: var(--accent-soft); }
+  .instance-group .small { font-weight: normal; }
+  .small a[aria-current="true"] { color: var(--ink); font-weight: 700; text-decoration-thickness: 3px; }
+  .instance-facts { display: grid; grid-template-columns: minmax(8rem, auto) 1fr; gap: .5rem 1.5rem; margin: 1rem 0; }
+  .instance-facts dt { color: var(--muted); }
+  .instance-facts dd { margin: 0; overflow-wrap: anywhere; }
+  .instance-facts .cellspark { max-width: 24rem; }
   /* The Logs tab (logsview.go): the pane reads as the terminal it mirrors —
      the same line `carlos logs` prints, monospaced, one line per record, no
      wrapping. A table wrapped every message across three rows and put the
@@ -156,10 +182,14 @@
      the console's own output. The pane is a scrolled region in BOTH axes —
      sideways because lines do not wrap, and down because 200 lines must not
      turn the page itself into the scrollbar. */
+  #logs-filter { display: flex; flex-wrap: wrap; align-items: end; gap: 0.65rem; margin-bottom: 1rem; }
+  #logs-filter label { display: flex; flex-direction: column; gap: 0.25rem; max-width: 100%; }
+  #logs-filter select, #logs-filter input { max-width: 100%; margin: 0; }
+  #logs-filter select[name="host"] { max-width: 28rem; }
   .term {
     background: var(--accent-soft); border-radius: 0.5rem;
     padding: 0.8rem 0 0.8rem 1rem; margin: 0 0 1rem;
-    max-height: 70vh; overflow: auto;
+    min-height: 16rem; max-height: 70vh; overflow: auto;
     font-family: var(--mono); font-size: 0.8rem; line-height: 1.55;
   }
   /* white-space:pre belongs to the LINE, not the pane: on the pane it would
@@ -321,6 +351,12 @@
   /* Narrow screens: the same path, turned down the page. The connector turns
      with it — an arrow still pointing the way the version travels. */
   @media (max-width: 46rem) {
+    .settings-layout { display: block; }
+    .settings-nav {
+      flex-direction: row; overflow-x: auto; margin: 0 0 1.5rem;
+      padding-bottom: 0.25rem;
+    }
+    .settings-nav a { white-space: nowrap; }
     .flow-line { display: block; }
     .flow-stage + .flow-stage { margin-top: 1.6rem; }
     .flow-stage + .flow-stage::before {
@@ -413,21 +449,23 @@
      with no second palette to keep in sync, and the SVG scrolls inside its
      own wrapper rather than making the page scroll sideways — the drawing
      has a minimum readable width the viewport may not have. */
-  /* Sized to the VIEWPORT, not to main's 64rem column. The cap did not move
-     with the window, so a full estate — 1918 units — showed the DNS and the
-     IPs and hid every box, every app and the deployment bucket: 47% of the
-     picture on every desktop and 77% on mobile, always the same 47%. A page
-     whose subject is how a request reaches a process was hiding the process.
-     Bounded by the viewport rather than set to 100vw, deliberately: 100vw
-     includes the scrollbar on several browsers and would give the whole PAGE
-     a sideways scroll to fix a diagram that already had its own. The 1.5rem
-     gutter is kept on both sides at every width. */
-  .archwrap {
-    overflow-x: auto;
-    margin: 1rem 0 2rem calc(50% - min(61.875rem, 50vw - 1.5rem));
-    width: min(123.75rem, calc(100vw - 3rem));
+  /* Sized to main's 64rem column, and no wider: a band is at most four
+     nodes across (archLayer), 1018 units, which fits inside it. The wrapper
+     used to be sized to the viewport instead, because the single-picture
+     page drew an estate 1918 units wide and the column showed the DNS and
+     the IPs and hid every box; one picture per region is what made that
+     unnecessary, and overflow-x only has work to do on a window narrower
+     than the column. */
+  .archwrap { overflow-x: auto; margin: 0.2rem 0 1.6rem; }
+  /* The band heading. A region code is a machine string an operator reads
+     dozens of times a day, so it is set in the mono face and quietly — the
+     picture under it is the content, and a loud heading every 400px down a
+     six-region page reads as six separate documents. */
+  h4.archband {
+    border-top: 1px solid var(--rule); color: var(--muted);
+    font: 600 0.8rem var(--mono); letter-spacing: 0.02em;
+    margin: 1.5rem 0 0; padding-top: 0.5rem;
   }
-  .archscroll { margin: -1.5rem 0 2rem; }
   /* No width rule: the SVG carries its own width/height (RenderArchSVG), so
      it renders 1:1 and .archwrap scrolls when the viewport is narrower.
      Sizing it to the container instead would scale a 1918-unit-wide drawing

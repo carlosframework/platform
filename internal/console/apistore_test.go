@@ -157,9 +157,8 @@ func TestAPIStoreDeclareWritesTheRecord(t *testing.T) {
 }
 
 // TestAPIStoreDeclareHonoursThePrefixAndIsIdempotent: a chosen prefix renames
-// every delivered variable, and re-declaring the SAME prefix is a refresh, not
-// a conflict — `carlos store create` has to be safe to run twice, including by
-// a second member of the same account.
+// every delivered variable, and re-declaring the same prefix preserves the
+// original declaration. A second member can safely run create again.
 func TestAPIStoreDeclareHonoursThePrefixAndIsIdempotent(t *testing.T) {
 	fx, token := storeFixture(t, "code-store-prefix")
 
@@ -184,9 +183,9 @@ func TestAPIStoreDeclareHonoursThePrefixAndIsIdempotent(t *testing.T) {
 	if rec == nil || rec.Declared == nil || rec.Declared.EnvPrefix != "BLOBS" {
 		t.Fatalf("record after re-declare = %+v", rec)
 	}
-	// Refreshed, not merely tolerated: the trail says who asked most recently.
-	if rec.Declared.By != "bob@keymail.dev" {
-		t.Fatalf("declared.by = %q, want the second caller", rec.Declared.By)
+	// A retry preserves the original author and does not race a grant write.
+	if rec.Declared.By != "alice@keymail.dev" {
+		t.Fatalf("declared.by = %q, want the original caller", rec.Declared.By)
 	}
 }
 
@@ -263,7 +262,7 @@ func TestAPIStorePrefixIsFixedOnceGranted(t *testing.T) {
 	if rec := storedRecord(t, fx, "titogo"); rec.Declared.EnvPrefix != "BLOBS" {
 		t.Fatalf("a refused re-declare changed the prefix to %q", rec.Declared.EnvPrefix)
 	}
-	// The same prefix still refreshes: a re-run of `carlos store create` must
+	// The same prefix remains a no-op: a re-run of `carlos store create` must
 	// not turn into an error the moment an operator picks the request up.
 	if status, out := postJSON(t, storeURL(fx, "titogo"), map[string]any{"env_prefix": "BLOBS"}, token); status != http.StatusOK {
 		t.Fatalf("same-prefix re-declare mid-grant = %d %v, want 200", status, out)
@@ -301,7 +300,7 @@ func TestAPIStorePrefixIsFixedOnceProvisioned(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("same-prefix re-declare on a provisioned store = %d %v, want 200", status, out)
 	}
-	// The provisioning survives the refresh — the reply echoes the whole
+	// The provisioning survives the no-op — the reply echoes the whole
 	// record, not just the half this door writes.
 	if got := block(t, out, "provisioned")["bucket"]; got != "carlos-bab-titogo" {
 		t.Fatalf("provisioned.bucket = %v after a re-declare", got)

@@ -352,8 +352,14 @@ func canonicalPrefix(raw string) (string, bool) {
 // aclRead is the read half of F3, prefix-string exact against the
 // authenticated fleet's own identity:
 //
-//	control/serial        the convergence poll
-//	bootstrap/carlos      the sanctioned self-update path (F7)
+//	control/serial                    the convergence poll
+//	bootstrap/carlos                  the sanctioned self-update path (F7);
+//	                                  stays until update-platform-binary.sh
+//	                                  is retired (spec §10)
+//	control/system/<c>/<ch>.json      its platform channel pointer (system
+//	                                  update spec §3) — see systemReadKey
+//	bootstrap/router/<v>/<asset>      a mirrored platform artifact — see
+//	                                  systemReadKey
 //	accounts/<sqid>/**    its owning account's record — the manifest lives at
 //	                      accounts/<sqid>/account.json (domains.AccountManifestKey),
 //	                      NOT accounts/<sqid>.json: a box that cannot read it
@@ -388,12 +394,34 @@ func aclRead(sqid, fleet, key string) bool {
 	case "control/serial", "bootstrap/carlos":
 		return true
 	}
+	if systemReadKey(key) {
+		return true
+	}
 	if strings.HasPrefix(key, "domains/") {
 		return true
 	}
 	return strings.HasPrefix(key, "accounts/"+sqid+"/") ||
 		strings.HasPrefix(key, "apps/"+sqid+"/") ||
 		strings.HasPrefix(key, "fleets/"+fleet+"/")
+}
+
+// systemReadKey is the two shapes the system-update spec (§3) grants every
+// fleet box: its platform channel pointer and a mirrored platform artifact.
+// Shapes, not prefixes — exactly three segments each, so nothing else that
+// ever lands under control/ or bootstrap/ is readable by a box. Listing is
+// not granted (aclDir is unchanged), and canonicalKey has already refused
+// any "." or ".." segment before this runs.
+func systemReadKey(key string) bool {
+	if rest, ok := strings.CutPrefix(key, "control/system/"); ok {
+		comp, file, ok := strings.Cut(rest, "/")
+		return ok && comp != "" && file != "" && !strings.Contains(file, "/") &&
+			strings.HasSuffix(file, ".json") && len(file) > len(".json")
+	}
+	if rest, ok := strings.CutPrefix(key, "bootstrap/router/"); ok {
+		ver, asset, ok := strings.Cut(rest, "/")
+		return ok && ver != "" && asset != "" && !strings.Contains(asset, "/")
+	}
+	return false
 }
 
 // aclDir is aclRead for a LISTING's child prefixes (ListDirs), which are
@@ -431,7 +459,7 @@ func aclDir(sqid, fleet, dir string) bool {
 // only two:
 //
 //	fleets/<fleet>/**                  its own corner
-//	apps/<sqid>/<app>/logs/**          its own account's app logs (applog.Prefix)
+//	apps/<sqid>/<app>/<family>/**      its own account's app logs, errors, analytics (applog.Prefix)
 //
 // It can never write a release artifact, a channel pointer, or an instance
 // record, which is the tamper surface the whole spec exists to close (F6:
@@ -441,15 +469,15 @@ func aclDir(sqid, fleet, dir string) bool {
 // and a box that could write one could mint or steal any hostname on the
 // platform, not just its own account's.
 //
-// The logs scope is SEGMENT-EXACT on purpose, and the exactness is the
-// security property: the grant is apps/<sqid>/<ONE app segment>/logs/**, never
-// apps/<sqid>/** and never a "logs/ appears somewhere in the key" test. A
-// blanket own-account write would let a box pin its own channels/*.json (self
-// -promoting any build it likes) or mint instances/*.json records
-// (self-authorizing routes) — precisely the writes this door exists to
-// prevent. Log chunks are the one thing a box legitimately produces about its
-// own tenant's apps (applog.ChunkKey), and they are write-once objects under a
-// per-box subtree.
+// The family scope is SEGMENT-EXACT on purpose, and the exactness is the
+// security property: the grant is apps/<sqid>/<ONE app segment>/<ONE family>/**, where
+// family is one of [logs, errors, analytics], never apps/<sqid>/** and never
+// a "family appears somewhere in the key" test. A blanket own-account write
+// would let a box pin its own channels/*.json (self-promoting any build it
+// likes) or mint instances/*.json records (self-authorizing routes) —
+// precisely the writes this door exists to prevent. Chunks and day files are
+// the one thing a box legitimately produces about its own tenant's apps
+// (applog.ChunkKey), and they are write-once objects under a per-box subtree.
 //
 // HONEST LIMIT: the <box> segment inside that subtree is an unverifiable
 // pseudonym (status.Label of a machine id the box chose), so one box of an
@@ -465,15 +493,21 @@ func aclWrite(sqid, fleet, key string) bool {
 	if strings.HasPrefix(key, "fleets/"+fleet+"/") {
 		return true
 	}
-	return aclWriteAppLogs(sqid, key)
+	return aclWriteAppFamily(sqid, key)
 }
 
-// aclWriteAppLogs implements aclWrite's second scope: exactly
-// apps/<sqid>/<app>/logs/<something>, with <app> a single non-empty segment
-// and at least one key component below logs/. Anything else — a shorter key,
-// a second path shape, "logs" as the app segment — is refused, so the grant
-// can never be widened by a key that merely contains the word.
-func aclWriteAppLogs(sqid, key string) bool {
+// chunkFamilies is the allow-list of app subtrees a box may write: the
+// chunk and day-file families it produces about its own tenant's apps
+// (applog.Family). Exact segment names — "logs" is not "logsx".
+var chunkFamilies = map[string]bool{"logs": true, "errors": true, "analytics": true}
+
+// aclWriteAppFamily implements aclWrite's second scope: exactly
+// apps/<sqid>/<app>/<family>/<something>, with <app> a single non-empty
+// segment, <family> one of chunkFamilies, and at least one key component
+// below the family. Anything else — a shorter key, a second path shape,
+// a family name as the app segment — is refused, so the grant can never be
+// widened by a key that merely contains the word.
+func aclWriteAppFamily(sqid, key string) bool {
 	if sqid == "" {
 		return false
 	}
@@ -485,8 +519,8 @@ func aclWriteAppLogs(sqid, key string) bool {
 	if !ok || app == "" {
 		return false
 	}
-	below, ok := strings.CutPrefix(tail, "logs/")
-	return ok && below != ""
+	fam, below, ok := strings.Cut(tail, "/")
+	return ok && chunkFamilies[fam] && below != ""
 }
 
 // aclListScope maps a requested listing prefix onto the prefix the door will

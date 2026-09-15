@@ -93,6 +93,7 @@ func parseFeatureArgs(words []string) (map[string]string, []string, error) {
 
 func runFeaturesSet(args []string) {
 	fs := flag.NewFlagSet("features set", flag.ExitOnError)
+	messageFlags := addMutationMessageFlags(fs)
 	app := fs.String("app", "", "app whose feature flags to set")
 	consoleFlag := fs.String("console", "", "console to set through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
@@ -109,7 +110,11 @@ func runFeaturesSet(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, featuresSetUsage)
-	res, err := sess.setFeatures(context.Background(), acct, app2, set, unset)
+	message, merr := resolveMutationMessage(fs, messageFlags)
+	if merr != nil {
+		log.Fatalf("features set: %v", merr)
+	}
+	res, err := sess.setFeatures(context.Background(), acct, app2, set, unset, message)
 	if err != nil {
 		log.Fatalf("features set: %v", err)
 	}

@@ -130,8 +130,14 @@ func ValidBucketName(name string) bool { return bucketNameRe.MatchString(name) }
 // in the sequence — is repaired by walking it again. adoptBucket names an
 // existing bucket to adopt instead of minting one; it is honoured only on the
 // FIRST grant, since the recorded bucket is what the app's data is in.
+//
+// source is GrantSourceOperator or GrantSourceAccountApproval — why this grant
+// is authorised — and lands in the grant block beside actor. It is recorded
+// only on the FIRST grant, with the block itself: a re-run repairs an estate
+// whose authority was already established and must not restate it, exactly as
+// it must not re-choose the bucket.
 func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
-	sealPub *ecdh.PublicKey, acct, app, actor, adoptBucket string, now time.Time) (*Record, error) {
+	sealPub *ecdh.PublicKey, acct, app, actor, source, adoptBucket string, now time.Time) (*Record, error) {
 	// 1. resolve + write the grant block
 	rec, etag, err := Get(ctx, s, acct, app)
 	if err != nil {
@@ -139,6 +145,13 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	}
 	if rec == nil || rec.Declared == nil {
 		return nil, ErrNotDeclared
+	}
+	// The key this walk started from, for the step-6 retry's guard below. ""
+	// is the ordinary case: a first grant, or a re-run of one that died before
+	// it recorded anything.
+	startKeyID := ""
+	if rec.Provisioned != nil {
+		startKeyID = rec.Provisioned.KeyID
 	}
 	bucket := adoptBucket
 	if rec.Grant != nil && rec.Grant.Bucket != "" {
@@ -154,10 +167,36 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 		return nil, fmt.Errorf("objstore: invalid bucket name %q", bucket)
 	}
 	if rec.Grant == nil {
-		rec.Grant = &GrantBlock{Backend: d.Backend, Bucket: bucket, At: now, By: actor}
+		rec.Grant = &GrantBlock{Backend: d.Backend, Bucket: bucket, Source: source, At: now, By: actor}
 		if etag, err = Put(ctx, s, acct, app, rec, etag); err != nil {
 			return nil, err
 		}
+	}
+	// 2. the principal and its policy. EnsureUser runs UNCONDITIONALLY, before
+	// the idempotence short-circuit below — the same fix internal/mail's walk
+	// made as "C2", for the same reason.
+	//
+	// EnsureUser is the ONLY place this user's policy is written
+	// (PutUserPolicy overwrites wholesale), and the deny in it is recomputed
+	// from the CURRENT record on every call. Behind the short-circuit, turning
+	// enforcement on for an already-provisioned store — which is every store
+	// it would ever be turned on for — changed the record and nothing else,
+	// forever. There is no other convergence path: Rotate never writes a
+	// policy either.
+	//
+	// It needs only the bucket ARN string, resolved above, not an existing
+	// bucket, so EnsureBucket stays behind the short-circuit. EnsureUser is
+	// cheap to re-run (idempotent CreateUser, one PutUserPolicy); it is the
+	// reap-and-mint below that spends IAM's two-key ceiling, and THAT is what
+	// the short-circuit still has to gate.
+	var deny *DenyTag
+	if rec.Scanning != nil {
+		deny = rec.Scanning.Enforce
+	}
+	user := UserName(acct, app)
+	arn, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, deny)
+	if err != nil {
+		return nil, fmt.Errorf("objstore: ensure user %s: %w", user, err)
 	}
 	// Idempotence short-circuit: "healthy" means the record says provisioned
 	// with THIS deployment's endpoint AND every delivered var is present, of
@@ -175,15 +214,10 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 			return rec, nil
 		}
 	}
-	// 2–3. backend resources
+	// 3. the bucket
 	region, err := p.EnsureBucket(ctx, bucket)
 	if err != nil {
 		return nil, fmt.Errorf("objstore: ensure bucket %s: %w", bucket, err)
-	}
-	user := UserName(acct, app)
-	arn, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket)
-	if err != nil {
-		return nil, fmt.Errorf("objstore: ensure user %s: %w", user, err)
 	}
 	// 4. key. Reap first: reaching here means delivery is missing, so any
 	// existing CURRENT key is either undelivered (its secret died with a
@@ -216,7 +250,43 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	rec.Provisioned = &Provisioned{Bucket: bucket, Region: region, Endpoint: d.Endpoint,
 		IAMUser: user, UserARN: arn, KeyID: id, PrevKeyID: prev, At: now}
 	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
-		return nil, err
+		if !errors.Is(err, release.ErrCASConflict) {
+			return nil, err
+		}
+		// Same window, same rule, same retry as Rotate's step five — see its
+		// doc comment for the full argument. A lost CAS here is the one shape
+		// of the gap that is NOT survivable: the secret has already been
+		// delivered (step 5), so the app is running on `id`, while the record
+		// would keep naming whatever it named before. The next rotation reaps
+		// every key the record does not name, and would delete the key in use.
+		//
+		// Before self-serve object storage (#381) this needed two operators
+		// running `grant` at once. Now a member's own `carlos store create`
+		// drives this walk, and the console's declare door writes this very
+		// object, so the window is ordinary rather than exotic.
+		//
+		// Re-read and try once more, carrying THEIR blocks and only our
+		// Provisioned one — but only if the record still names the key this
+		// walk started from. If it names another, a concurrent walk minted and
+		// DELIVERED a credential of its own; overwriting it would strand
+		// exactly what this retry protects against, so that conflict is the
+		// caller's to see.
+		fresh, freshEtag, gerr := Get(ctx, s, acct, app)
+		if gerr != nil {
+			return nil, err
+		}
+		freshKeyID := ""
+		if fresh != nil && fresh.Provisioned != nil {
+			freshKeyID = fresh.Provisioned.KeyID
+		}
+		if fresh == nil || freshKeyID != startKeyID {
+			return nil, err
+		}
+		fresh.Provisioned = rec.Provisioned
+		if _, perr := Put(ctx, s, acct, app, fresh, freshEtag); perr != nil {
+			return nil, perr
+		}
+		return fresh, nil
 	}
 	return rec, nil
 }
@@ -387,7 +457,7 @@ func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app
 // it as trivially deletable would erase the only record naming that estate,
 // which is precisely the failure §9's ordering rule exists to prevent. Only a
 // record with NO grant at all — declared, never acted on — dies trivially.
-func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app string) error {
+func Teardown(ctx context.Context, s release.Store, p Provisioner, sc Scanner, acct, app string) error {
 	rec, _, err := Get(ctx, s, acct, app)
 	if err != nil {
 		return err
@@ -429,6 +499,24 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app str
 		bucket, user = rec.Provisioned.Bucket, rec.Provisioned.IAMUser
 	default:
 		bucket = rec.Grant.Bucket
+	}
+	// The scanner goes BEFORE the bucket, while the record that names it still
+	// exists. A Malware Protection plan (and its managed EventBridge rule)
+	// outlives the bucket it protects, counting against a non-adjustable
+	// 25-buckets-per-region quota, and once the record is gone nothing names
+	// it any more — the read-first, delete-last failure this walk's ordering
+	// exists to prevent.
+	//
+	// A nil scanner over an enabled record REFUSES, for the same reason a nil
+	// provisioner does above: a teardown that cannot reach the engine must not
+	// go on to delete the only record of what it should have disabled.
+	if rec.Scanning != nil && rec.Scanning.Enabled != nil && bucket != "" {
+		if sc == nil {
+			return fmt.Errorf("objstore: %s/%s has scanning enabled and this deployment has no scanner configured (CARLOS_STORE_SCANNER)", acct, app)
+		}
+		if err := sc.EnsureDisabled(ctx, bucket); err != nil {
+			return fmt.Errorf("objstore: disable scanning on %s: %w", bucket, err)
+		}
 	}
 	// A grant block with no bucket cannot come from the walk (Grant resolves
 	// and validates a name before writing the block), so there is nothing
@@ -491,6 +579,15 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app str
 			return fmt.Errorf("objstore: remove store config for %s/%s: %w", acct, app, err)
 		}
 	}
+	// The scan sidecar, before the record. It is the only other object under
+	// this app's prefix that this package writes, and an orphan left behind
+	// makes the app NAME unusable: the claim gate refuses a name whose prefix
+	// still holds any key, and the box-side auto-purge never reaches it
+	// because the tombstone goes last. Delete is idempotent on an absent key,
+	// so a store that was never swept costs one no-op.
+	if err := s.Delete(ctx, ScanKey(acct, app)); err != nil {
+		return fmt.Errorf("objstore: delete scan sidecar for %s/%s: %w", acct, app, err)
+	}
 	// Last (§9). Everything it named is gone.
 	return deleteRecordIfUnchanged(ctx, s, acct, app, startKeyID, startBucket)
 }
@@ -515,7 +612,13 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, acct, app str
 // This narrows the window; it does not close it. A grant landing between the
 // re-read and the Delete still loses its record, and only a CAS delete in the
 // Store interface could fix that. The console door serialises these verbs per
-// app, so the remaining window is a fraction of one round trip.
+// app (internal/console/storelock.go), so the remaining window is a fraction
+// of one round trip.
+//
+// That serialisation was asserted here long before it existed — no lock of any
+// kind guarded these walks until #381 — so if this reference ever stops
+// resolving, the sentence above is a claim about nothing and this window is a
+// whole walk wide again.
 func deleteRecordIfUnchanged(ctx context.Context, s release.Store, acct, app, startKeyID, startBucket string) error {
 	fresh, _, err := Get(ctx, s, acct, app)
 	if err != nil {

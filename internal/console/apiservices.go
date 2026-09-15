@@ -100,12 +100,20 @@ type serviceView struct {
 // Account.Role is populated by AccountsFor's join, so the check is one
 // comparison rather than a second query.
 func (s *Server) apiOwnerAccount(w http.ResponseWriter, r *http.Request) (Principal, *Account, bool) {
+	return s.apiOwnerAccountFor(w, r, "manage service credentials")
+}
+
+// apiOwnerAccountFor is the shared owner gate for account-level CLI doors.
+// purpose completes the refusal in the vocabulary of the door the caller
+// actually used; the membership-hiding 404 remains owned by
+// apiPrincipalAccount and is byte-identical across all callers.
+func (s *Server) apiOwnerAccountFor(w http.ResponseWriter, r *http.Request, purpose string) (Principal, *Account, bool) {
 	p, acct, ok := s.apiPrincipalAccount(w, r)
 	if !ok {
 		return Principal{}, nil, false
 	}
 	if acct.Role != RoleOwner {
-		jsonError(w, http.StatusForbidden, "only an account owner can manage service credentials")
+		jsonError(w, http.StatusForbidden, "only an account owner can "+purpose)
 		return Principal{}, nil, false
 	}
 	return p, acct, true
@@ -215,6 +223,12 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 		// answer alike.
 		if errors.Is(err, ErrServiceNameTaken) {
 			jsonError(w, http.StatusConflict, "a credential named "+name+" already exists in this account")
+			return
+		}
+		if errors.Is(err, ErrAccountScopedService) {
+			jsonError(w, http.StatusBadRequest,
+				"a service-role credential must name one app (--app): it is held by an app at runtime, "+
+					"and an account-wide one would reach every app in the account")
 			return
 		}
 		log.Printf("console: service create %s/%s: %v", acct.Sqid, name, err)

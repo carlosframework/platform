@@ -38,6 +38,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -178,6 +179,11 @@ type instanceListRecord struct {
 	// Record.Region, which is the REQUESTED placement code ("" =
 	// unconstrained, "fleet/<name>"), and absent for a host no file names.
 	ServedBy []servedBy `json:"served_by,omitempty"`
+	// HiddenGate shadows Record.Gate for encoding/json (a shallower field of
+	// the same name wins), so the bcrypt hash never leaves the console; it
+	// is always "" and omitted. Gated is what a member may know.
+	HiddenGate string `json:"gate,omitempty"`
+	Gated      bool   `json:"gated"`
 }
 
 // instanceHealth computes each record host's health word the same way the
@@ -414,12 +420,15 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		if q.Q != "" && !strings.Contains(rec.Host, q.Q) {
 			continue
 		}
+		if q.Channel != "" && rec.Channel != q.Channel {
+			continue
+		}
 		if q.Health != "" && h != q.Health {
 			continue
 		}
 		matched = append(matched, instanceListRecord{Record: rec,
 			StagedVersion: join.versions[rec.Host], Health: h, Upstreams: join.upstreams[rec.Host],
-			ServedBy: served[rec.Host]})
+			ServedBy: served[rec.Host], Gated: rec.Gate != ""})
 	}
 	total := len(matched)
 	// provision.ListRecords returns records host-sorted and nothing above
@@ -479,7 +488,7 @@ func (s *Server) handleAPIInstanceGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, instanceGetRecord{Record: *rec,
-		ServedBy: loadEdgesJoin(ctx, s.cfg.Releases)[host]})
+		ServedBy: loadEdgesJoin(ctx, s.cfg.Releases)[host], Gated: rec.Gate != ""})
 }
 
 // instanceGetRecord is the single-record answer: the stored record plus the
@@ -490,6 +499,25 @@ func (s *Server) handleAPIInstanceGet(w http.ResponseWriter, r *http.Request) {
 type instanceGetRecord struct {
 	provision.Record
 	ServedBy []servedBy `json:"served_by,omitempty"`
+	// HiddenGate shadows Record.Gate for encoding/json (a shallower field of
+	// the same name wins), so the bcrypt hash never leaves the console; it
+	// is always "" and omitted. Gated is what a member may know.
+	HiddenGate string `json:"gate,omitempty"`
+	Gated      bool   `json:"gated"`
+}
+
+// apiRecordView is a record as the write doors answer it: the whole record
+// with the gate hash shadowed and a gated flag in its place. Every handler
+// that used to writeJSON a bare record answers through this, so there is one
+// place — not five — where "the hash never leaves" has to hold.
+type apiRecordView struct {
+	provision.Record
+	HiddenGate string `json:"gate,omitempty"`
+	Gated      bool   `json:"gated"`
+}
+
+func recordView(rec provision.Record) apiRecordView {
+	return apiRecordView{Record: rec, Gated: rec.Gate != ""}
 }
 
 // handleAPIInstanceCreate is the point of the feature: one create-only
@@ -529,6 +557,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		Host    string `json:"host"`
 		Region  string `json:"region"`
 		Channel string `json:"channel"`
+		Message string `json:"message"`
 		// The route SHAPE fields (route-records design §3, HA design §II).
 		// All optional, all defaulting to the exact route this door minted
 		// before they existed, and all gated by provision.ValidateShape
@@ -568,6 +597,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	if !readJSON(w, r, &req) {
 		return
 	}
+	message, ok := checkedActivityMessage(w, req.Message)
+	if !ok {
+		return
+	}
 	host := strings.TrimSpace(req.Host)
 	// Path-traversal defence stated as such (spec §11): this host becomes a
 	// bucket key segment here and, on the box, the <host>.sock and
@@ -590,22 +623,41 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// to that app. Custom-domain manifests never enter apex space (ValidHost
 	// pinned the suffix above), so this check cannot touch them.
 	//
+	// "Claimed" includes an app in the TRASH. A trashed app's name is
+	// reserved until purge — CreateAppIn and RenameAppIn both refuse it — and
+	// so is its apex: were the check live apps only, a sibling could take the
+	// apex while the app sat in the trash and keep it across a restore, with
+	// the domains pass deferring to the sibling's route for ever. That is
+	// also where `carlos email events push` sends the restored app's
+	// recipients' addresses (discussion 153). Only a purge frees the apex.
+	// The name arriving after the instance — a create, rename or move — is
+	// the other way in, and apex.go closes it.
+	//
 	// The same question answers a second one further down (the steering
 	// default), so it is asked once, here, and named: is this manifest
 	// pinned to the account's platform subdomain, or to a domain of the
 	// app's own?
 	platformNamespace := s.cfg.AppsDomain != "" && m.Domain == acct.Sqid+"."+s.cfg.AppsDomain
+	// siblingLabel is set when this host sits at a label that is not the
+	// app's own — the case re-checked after the record is written, below.
+	siblingLabel := ""
 	if platformNamespace {
 		if label := strings.TrimSuffix(host, "."+m.Domain); label != app {
-			claimed, err := s.store.HasAppIn(acct.ID, label)
+			siblingLabel = label
+			live, trashed, err := s.store.AppNameState(acct.ID, label)
 			if err != nil {
 				log.Printf("console: api instances create sibling check %s/%s: %v", acct.Sqid, label, err)
 				jsonError(w, http.StatusInternalServerError, "could not check the host — try again")
 				return
 			}
-			if claimed {
+			switch {
+			case live:
 				jsonError(w, http.StatusConflict,
 					host+" is app "+label+"'s platform apex — create it as an instance of "+label+" instead")
+				return
+			case trashed:
+				jsonError(w, http.StatusConflict,
+					host+" is app "+label+"'s platform apex, and "+label+" is in the trash — its apex stays reserved until it is purged")
 				return
 			}
 		}
@@ -652,10 +704,31 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// deployment's home", which always exists); and the whole gate is
 	// dormant until some box publishes a placement code, so a console rolled
 	// ahead of its fleet changes nothing.
+	//
+	// The gate has TWO bars, and which one applies depends on what is being
+	// created. Every kind needs the region to be REACHABLE — a box nothing
+	// can dial homes nothing. Only a socket-backed instance additionally
+	// needs the region to HOST, because only that kind is spawned by an
+	// activator: a static route is served from bucket bytes by every armed
+	// edge with no process at all, and an addr-backed service proxies to a
+	// process the platform never starts. Gating those two on hosting would
+	// refuse a perfectly serveable static site in a region for want of a
+	// hibernation bucket it would never have used. The predicate is
+	// provision.Record's own (DerivesPaths), asked of a probe record rather
+	// than restated here, so it cannot drift from what reconcile will mint.
 	if placed == "" && region != "" {
-		if set, published := armedPlacements(ctx, s.cfg.Releases); published && !set[region] {
+		probe := provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs}
+		caps, published := placements(ctx, s.cfg.Releases)
+		switch {
+		case !published:
+			// Dormant: the fleet predates the placement field.
+		case !caps[region].Reachable:
 			jsonError(w, http.StatusBadRequest,
-				"region "+region+" is not armed in this deployment — armed: "+armedCodes(set))
+				"region "+region+" is not armed in this deployment — armed: "+armedCodes(reachableSet(caps)))
+			return
+		case probe.DerivesPaths() && !caps[region].Hosting:
+			jsonError(w, http.StatusBadRequest,
+				"region "+region+" is reachable but cannot host an instance — no box there has its hibernation activator configured. Regions that can: "+armedCodes(hostingSet(caps)))
 			return
 		}
 	}
@@ -753,18 +826,36 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadGateway, "could not create the instance — try again")
 		return
 	}
+	// The sibling check above and this write are two stores, so an app can be
+	// created under the label between them (claimApp asked apexHolder before
+	// the record existed). Re-read after writing, and on a hit take the record
+	// back: the name that arrived owns its apex. The same after-the-commit
+	// re-check a rename makes (appsettings.go).
+	if siblingLabel != "" {
+		if live, trashed, err := s.store.AppNameState(acct.ID, siblingLabel); err == nil && (live || trashed) {
+			if derr := provision.DeleteRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); derr != nil {
+				log.Printf("console: api instances create %s/%s/%s: %s was claimed mid-create and UNDO FAILED: %v", acct.Sqid, app, host, siblingLabel, derr)
+			}
+			jsonError(w, http.StatusConflict,
+				host+" is app "+siblingLabel+"'s platform apex — it was created while this instance was being written; the instance was not kept")
+			return
+		}
+	}
 	// DNS seam (spec §10): on a single-region deployment nothing writes
 	// DNS — the app's wildcard already resolves every instance host to the
 	// edge. Multi-region wants <slug>.<domain> CNAME -> <region>.<domain>
 	// (TTL 60) written HERE, after the record write and before the
 	// response, behind an interface the deployment configures (nil =
 	// wildcard-covered). Recorded, not built.
-	s.audit(acct, app, principal, "instance-create", "created instance "+host+" (cli)")
+	s.auditActivity(acct, app, principal, Activity{
+		Action: "instance-create", TargetType: "instance", Target: host, Message: message,
+		Detail: "created instance " + host + " (cli)",
+	})
 	// The record is what a box's reconcile leg mints a route from, so this is
 	// a box-consumed write (carlos-deploy §3): announce it, and the instance
 	// is serving seconds after signup instead of on the hour.
 	s.bumpSerial(ctx)
-	writeJSON(w, http.StatusCreated, rec)
+	writeJSON(w, http.StatusCreated, recordView(rec))
 }
 
 // instanceChannel answers "which channel is this record born on" for a
@@ -983,13 +1074,18 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 		Probe       json.RawMessage `json:"probe"`
 		Steering    *string         `json:"steering"`
 		Environment *string         `json:"environment"`
+		// Gate is a *string like Steering: absent leaves the gate alone,
+		// "" opens the host, anything else is the new password — hashed
+		// here, never stored or echoed (spec §5.2). The plaintext crosses
+		// the wire once, over TLS, the same as a sign-in.
+		Gate *string `json:"gate"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if req.Addrs == nil && req.Probe == nil && req.Steering == nil && req.Environment == nil {
+	if req.Addrs == nil && req.Probe == nil && req.Steering == nil && req.Environment == nil && req.Gate == nil {
 		jsonError(w, http.StatusBadRequest,
-			"nothing to update — send addrs, probe, steering, environment, or a combination")
+			"nothing to update — send addrs, probe, steering, environment, gate, or a combination")
 		return
 	}
 	var probe *provision.Health
@@ -1035,6 +1131,30 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	}
 	if req.Environment != nil {
 		rec.Environment = strings.TrimSpace(*req.Environment)
+	}
+	// The gate is the one field this door does not store as it was sent: the
+	// record carries a bcrypt hash and nothing else, so the plaintext lives
+	// only in this stack frame. Not trimmed either — a password's leading and
+	// trailing spaces are part of it, and the login POST compares the bytes
+	// the member typed.
+	if req.Gate != nil {
+		if *req.Gate == "" {
+			rec.Gate = ""
+		} else {
+			// CheckPassword's sentences name the rule and never the value:
+			// nothing below (and nothing logged) can echo the password back.
+			if err := gate.CheckPassword(*req.Gate); err != nil {
+				jsonError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			h, err := gate.Hash(*req.Gate)
+			if err != nil {
+				log.Printf("console: api instances update %s/%s/%s: hash gate: %v", acct.Sqid, app, host, err)
+				jsonError(w, http.StatusInternalServerError, "could not set the password — try again")
+				return
+			}
+			rec.Gate = h
+		}
 	}
 	// The same door the create path and the box's reconcile pass check
 	// against, so a shape that could not have been created cannot be patched
@@ -1119,6 +1239,15 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	if req.Steering != nil {
 		changed = append(changed, "steering")
 	}
+	if req.Environment != nil {
+		changed = append(changed, "environment")
+	}
+	// "gate" names that the host's password was set or cleared, never which
+	// it was: the audit log answers "did anyone change the gate on this host
+	// last week?" without becoming a place a password can be read.
+	if req.Gate != nil {
+		changed = append(changed, "gate")
+	}
 	s.audit(acct, app, principal, "instance-update",
 		"updated instance "+host+" ("+strings.Join(changed, ", ")+") (cli)")
 	// Strictly after the write landed, and exactly once: the record is what a
@@ -1126,7 +1255,7 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	// so this announcement is what makes the new set live in seconds instead
 	// of on the hour.
 	s.bumpSerial(ctx)
-	writeJSON(w, http.StatusOK, rec)
+	writeJSON(w, http.StatusOK, recordView(*rec))
 }
 
 // handleAPIInstanceDelete retires an instance's route authorization. The
@@ -1136,6 +1265,10 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 // has reached it.
 func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request) {
 	principal, acct, app, ok := s.instanceGate(w, r)
+	if !ok {
+		return
+	}
+	message, ok := checkedActivityMessage(w, r.Header.Get(activityMessageHeader))
 	if !ok {
 		return
 	}
@@ -1184,7 +1317,10 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 	// idempotency makes "deleted" and "already gone" indistinguishable from
 	// the store, and the fact worth recording is that this principal asked
 	// for this host to stop existing.
-	s.audit(acct, app, principal, "instance-delete", "deleted instance "+host+" (cli)")
+	s.auditActivity(acct, app, principal, Activity{
+		Action: "instance-delete", TargetType: "instance", Target: host, Message: message,
+		Detail: "deleted instance " + host + " (cli)",
+	})
 	// Retiring a route is reconcile's work too, and the direction people want
 	// FAST: the announcement is what takes the route down in seconds.
 	s.bumpSerial(ctx)

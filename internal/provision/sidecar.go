@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -93,7 +94,7 @@ func SidecarHost(name, app, sqid string) string {
 // instance's: the name becomes a bucket key segment and the <host>.db /
 // cgroup path segments, so the label regex is what keeps a hostile name an
 // opaque, safe path component.
-func ValidSidecarName(name string) bool { return labelRe.MatchString(name) }
+func ValidSidecarName(name string) bool { return controlname.ValidLabel(name) }
 
 // ValidSidecarHost reports whether host is exactly SidecarHost(name, app,
 // sqid) for some valid name — the mirror check a route or domain-attach door

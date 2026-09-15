@@ -6,7 +6,7 @@
 // there is nothing a headless box could do here that this CLI could
 // meaningfully drive on its own.
 //
-// Four sub-verbs, one flag family:
+// Five sub-verbs, one flag family:
 //
 //	create   declare that an app wants a store, under an env prefix. A
 //	         REQUEST, not a provision — see printStoreCreate.
@@ -17,6 +17,9 @@
 //	         credentials. The one verb here that spends the deployment's
 //	         own money.
 //	rotate   mint a fresh credential; --finish retires the previous one.
+//	scan     the virus-scanning family (scan.go): request, status, grant,
+//	         revoke, sweep, enforce. Off by default and opt-in — a
+//	         deployment that sets nothing has no engine and no sweep.
 //
 // The output-honesty rule every line here follows is restart.go's: say what
 // was REQUESTED or RECORDED, never what a box has since done with it. A grant
@@ -29,6 +32,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -36,19 +40,30 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/objstore"
 )
 
-const storeUsage = `usage: carlos store <create|status|grant|rotate> [flags]
+const storeUsage = `usage: carlos store <create|status|apply|approvals|approve|decline|grant|rotate|scan> [flags]
+
 
   create --app <a> [--env-prefix <PREFIX>]
                           declare that this app wants object storage, under
-                          an env prefix (default CARLOS_STORE). A request,
-                          not a provision: nothing exists in any cloud
-                          account until an operator grants it.
+                          an env prefix (default CARLOS_STORE). For an
+                          approved account, this also provisions the store.
   status --app <a>         show what's declared, granted and provisioned,
                           which delivered variables have not reached the
                           app's config yet, and whether a rotation is only
                           half finished.
+  apply [--note <text>]    apply for object storage for an account you own.
+  approvals               list pending account applications (operator only).
+  approve --account <sqid>
+                          approve an account for object storage (operator
+                          only; an explicit account sqid is required).
+  decline --account <sqid> --reason <text>
+                          decline an account application (operator only;
+                          an explicit account sqid and reason are required).
   grant --app <a> [--bucket <name>]
                           provision the declared store and deliver its
                           credentials. Needs a deployment operator
@@ -59,6 +74,12 @@ const storeUsage = `usage: carlos store <create|status|grant|rotate> [flags]
                           mint a fresh credential, leaving the old one live
                           until --finish deletes it. A member verb: spends
                           nothing new, so there is no operator gate here.
+  scan <sub-verb> --app <a>
+                          virus scanning over the store's objects — off by
+                          default. Run carlos store scan on its own to list
+                          the sub-verbs. A clean result on a client-encrypted
+                          store means nothing, and the CLI says so rather
+                          than claiming coverage it cannot have.
 
   --account <sqid|name>   account the app belongs to (default: your only
                          account, or the configured/chosen one) —
@@ -68,10 +89,15 @@ const storeUsage = `usage: carlos store <create|status|grant|rotate> [flags]
   --console <origin>      which logged-in console to use (only needed with
                          several)
 
-Signed-in only (carlos auth login): the store record lives in the console's
+Apply, create, status, grant and rotate resolve accounts through your own
+memberships. Approve and decline take an explicit sqid and do not require
+membership in the target account.
+
+Signed-in only (carlos auth login): storage records live in the console's
 own deployment bucket and its grant/rotate walks touch the deployment's own
-cloud account — there is no direct-bucket equivalent for any of these four
+cloud account — there is no direct-bucket equivalent for any of these
 verbs.
+
 `
 
 // runStore dispatches the store sub-verbs, mirroring RunApps's arg slicing
@@ -91,6 +117,16 @@ func runStore(args []string) {
 		runStoreGrant(args[1:])
 	case "rotate":
 		runStoreRotate(args[1:])
+	case "apply":
+		runStoreApply(args[1:])
+	case "approvals":
+		runStoreApprovals(args[1:])
+	case "approve":
+		runStoreApprove(args[1:])
+	case "decline":
+		runStoreDecline(args[1:])
+	case "scan":
+		runStoreScan(args[1:])
 	default:
 		fmt.Fprint(os.Stderr, storeUsage)
 		os.Exit(1)
@@ -147,11 +183,26 @@ func runStoreCreate(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	name = resolvedApp(sess, acct, name, usage)
-	res, err := sess.storeCreate(context.Background(), acct, name, strings.TrimSpace(*envPrefix))
-	if err != nil {
+	if err := storeCreateAndProvision(context.Background(), sess, acct, name, strings.TrimSpace(*envPrefix), stdout); err != nil {
 		log.Fatalf("store create: %v", err)
 	}
-	printStoreCreate(stdout, res)
+}
+
+func storeCreateAndProvision(ctx context.Context, sess *apiSession, acct apiAcct, app, envPrefix string, out io.Writer) error {
+	res, err := sess.storeCreate(ctx, acct, app, envPrefix)
+	if err != nil {
+		return err
+	}
+	printStoreCreate(out, res)
+	if res.Backend == "" || !res.Entitlement.Approved() {
+		return nil
+	}
+	res, err = sess.storeProvision(ctx, acct, app)
+	if err != nil {
+		return err
+	}
+	printStoreCreate(out, res)
+	return nil
 }
 
 func runStoreStatus(args []string) {
@@ -234,6 +285,117 @@ func runStoreRotate(args []string) {
 	printStoreRotate(stdout, res, *finish)
 }
 
+func runStoreApply(args []string) {
+	fs := flag.NewFlagSet("store apply", flag.ExitOnError)
+	note := fs.String("note", "", "what you plan to use object storage for")
+	acctRaw, acctIDRaw, _ := accountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin to apply through")
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+	if fs.NArg() != 0 {
+		log.Fatalf("store apply: unexpected argument %q", fs.Arg(0))
+	}
+	sess := requireStoreAPISession(*consoleFlag)
+	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	res, err := sess.storeApply(context.Background(), acct, strings.TrimSpace(*note))
+	if err != nil {
+		log.Fatalf("store apply: %v", err)
+	}
+	printStoreApplication(stdout, res)
+}
+
+func runStoreApprovals(args []string) {
+	fs := flag.NewFlagSet("store approvals", flag.ExitOnError)
+	consoleFlag := fs.String("console", "", "console origin to read through")
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+	if fs.NArg() != 0 {
+		log.Fatalf("store approvals: unexpected argument %q", fs.Arg(0))
+	}
+	sess := requireStoreAPISession(*consoleFlag)
+	printUsing(stdout, sess)
+	res, err := sess.storeApprovals(context.Background())
+	if err != nil {
+		log.Fatalf("store approvals: %v", err)
+	}
+	printStoreApprovals(stdout, res)
+}
+
+func explicitStoreAccount(raw string) (string, error) {
+	account := strings.TrimSpace(raw)
+	if account == "" {
+		return "", fmt.Errorf("--account requires an account sqid")
+	}
+	if !domains.ValidSqid(account) {
+		return "", fmt.Errorf("--account %q is not an account sqid", account)
+	}
+	return account, nil
+}
+
+func runStoreApprove(args []string) {
+	if err := runStoreApproveWithSession(context.Background(), nil, args, stdout); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		log.Fatalf("store approve: %v", err)
+	}
+}
+
+func runStoreApproveWithSession(ctx context.Context, sess *apiSession, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("store approve", flag.ContinueOnError)
+	fs.SetOutput(out)
+	accountFlag := fs.String("account", "", "account sqid to approve")
+	consoleFlag := fs.String("console", "", "console origin to approve through")
+	fs.Usage = flagUsage(fs, "")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	account, err := explicitStoreAccount(*accountFlag)
+	if err != nil {
+		return err
+	}
+	if sess == nil {
+		sess = requireStoreAPISession(*consoleFlag)
+		printUsing(out, sess)
+	}
+	res, err := sess.storeApprove(ctx, account)
+	if err != nil {
+		return err
+	}
+	printStoreApplication(out, res)
+	return nil
+}
+
+func runStoreDecline(args []string) {
+	fs := flag.NewFlagSet("store decline", flag.ExitOnError)
+	accountFlag := fs.String("account", "", "account sqid to decline")
+	reason := fs.String("reason", "", "reason for declining object storage")
+	consoleFlag := fs.String("console", "", "console origin to decline through")
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+	if fs.NArg() != 0 {
+		log.Fatalf("store decline: unexpected argument %q", fs.Arg(0))
+	}
+	account, err := explicitStoreAccount(*accountFlag)
+	if err != nil {
+		log.Fatalf("store decline: %v", err)
+	}
+	if strings.TrimSpace(*reason) == "" {
+		log.Fatal("store decline: --reason is required")
+	}
+	sess := requireStoreAPISession(*consoleFlag)
+	printUsing(stdout, sess)
+	res, err := sess.storeDecline(context.Background(), account, strings.TrimSpace(*reason))
+	if err != nil {
+		log.Fatalf("store decline: %v", err)
+	}
+	printStoreApplication(stdout, res)
+}
+
 // ---- output -----------------------------------------------------------------
 //
 // Every function below takes the reply the console already sent and prints
@@ -258,7 +420,28 @@ func printStoreCreate(w io.Writer, res apiStoreReply) {
 	}
 	fmt.Fprintf(w, "%s %s under prefix %s — delivers %s\n",
 		c.ok("declared a store for"), res.App, prefix, strings.Join(res.EnvNames, ", "))
-	mutedf(w, "nothing is provisioned until a deployment operator grants it (carlos store grant --app %s)", res.App)
+	if res.Provisioned != nil {
+		p := res.Provisioned
+		fmt.Fprintf(w, "  provisioned: bucket %s in %s, user %s\n", p.Bucket, p.Region, p.IAMUser)
+		if len(res.MissingVars) > 0 {
+			verb := "grant"
+			if res.Entitlement.Approved() {
+				verb = "create"
+			}
+			warnf(w, "credentials are not fully delivered: %s. re-run `carlos store %s --app %s` to repair",
+				strings.Join(res.MissingVars, ", "), verb, res.App)
+		} else {
+			mutedf(w, "credentials are sealed into the app's config. running instances pick them up within seconds")
+		}
+		return
+	}
+	if !res.Entitlement.Approved() {
+		// The four-state printer, not the one-line "go apply": a PENDING
+		// applicant told to apply again overwrites their own Applied.At, and
+		// the queue sorts oldest first, so following that instruction sends
+		// them to the back of the line they are already standing in.
+		printStoreEntitlement(w, res.Entitlement)
+	}
 	if res.Backend == "" {
 		warnf(w, "this deployment has no object storage backend configured yet (the operator sets "+
 			"CARLOS_STORE_BACKEND) — the declaration will simply wait until one is")
@@ -283,7 +466,7 @@ func printStoreGrant(w io.Writer, res apiStoreReply) {
 	p := res.Provisioned
 	fmt.Fprintf(w, "%s %s — bucket %s in %s, user %s\n",
 		c.ok("store granted for"), res.App, p.Bucket, p.Region, p.IAMUser)
-	mutedf(w, "credentials are sealed into the app's config — running instances pick them up within seconds")
+	mutedf(w, "credentials are sealed into the app's config. running instances pick them up within seconds")
 }
 
 // printStoreRotate answers both `carlos store rotate` and `carlos store
@@ -322,6 +505,7 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 	if res.Backend == "" {
 		warnf(w, "this deployment has no object storage backend configured yet (the operator sets CARLOS_STORE_BACKEND)")
 	}
+	printStoreEntitlement(w, res.Entitlement)
 	if res.Declared == nil {
 		mutedf(w, "not declared — carlos store create --app %s", res.App)
 		return
@@ -345,7 +529,11 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 		fmt.Fprintf(w, "  provisioned: bucket %s in %s, user %s, key %s — last credential change %s\n",
 			p.Bucket, p.Region, p.IAMUser, p.KeyID, p.At.Format(time.RFC3339))
 	} else {
-		mutedf(w, "  nothing is provisioned yet — waiting on a deployment operator (carlos store grant --app %s)", res.App)
+		if res.Entitlement.Approved() {
+			mutedf(w, "  nothing is provisioned yet. re-run carlos store create --app %s", res.App)
+		} else {
+			mutedf(w, "  nothing is provisioned yet. waiting on a deployment operator (carlos store grant --app %s)", res.App)
+		}
 	}
 
 	if len(res.EnvNames) > 0 {
@@ -354,6 +542,14 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 	if res.PendingFinish {
 		warnf(w, "a rotation is pending finish — the previous key is still live: carlos store rotate --finish --app %s", res.App)
 	}
+	// Scanning, once it exists. Deliberately three distinct states rather
+	// than a boolean: "requested" is a member waiting on an operator,
+	// "enabled" is an engine looking at objects, and "enforcing" is infected
+	// objects actually being blocked. Collapsing those would let someone read
+	// "scanning: on" and believe reads were denied when they were only
+	// recorded.
+	printStoreScanLine(w, res)
+
 	if len(res.MissingVars) > 0 {
 		// Named as drift, not as a fresh failure: this is the same state a
 		// healthy store passes through for a few seconds after every grant
@@ -361,7 +557,79 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 		// something is actually wrong once it persists — which this CLI has
 		// no way to know from one snapshot, so the line names the repair
 		// rather than pronouncing a verdict.
-		warnf(w, "drift: %s not yet delivered to this app's config — re-run `carlos store grant --app %s` to "+
-			"repair (this rotates the credential)", strings.Join(res.MissingVars, ", "), res.App)
+		verb := "grant"
+		if res.Entitlement.Approved() {
+			verb = "create"
+		}
+		warnf(w, "drift: %s not yet delivered to this app's config. re-run `carlos store %s --app %s` to "+
+			"repair (this rotates the credential)", strings.Join(res.MissingVars, ", "), verb, res.App)
+	}
+}
+
+func printStoreEntitlement(w io.Writer, entitlement *objstore.Entitlement) {
+	switch {
+	case entitlement.Approved():
+	case entitlement.Declined():
+		warnf(w, "object storage was declined: %s. the account owner may apply again",
+			entitlement.Decision.Reason)
+	case entitlement.Pending():
+		mutedf(w, "applied by %s on %s, waiting for a deployment operator",
+			entitlement.Applied.By, entitlement.Applied.At.Format(time.RFC3339))
+	default:
+		mutedf(w, "this account is not approved for object storage. run `carlos store apply` to ask for it")
+	}
+}
+
+func printStoreApplication(w io.Writer, res apiStoreAccountReply) {
+	e := res.Entitlement
+	switch {
+	case e != nil && e.Approved():
+		fmt.Fprintf(w, "%s %s for object storage\n", colorFor(w).ok("approved account"), res.Account)
+	case e != nil && e.Declined():
+		fmt.Fprintf(w, "%s %s for object storage — %s\n", colorFor(w).ok("declined account"), res.Account, e.Decision.Reason)
+	default:
+		fmt.Fprintf(w, "%s %s — waiting for a deployment operator\n", colorFor(w).ok("applied for object storage for account"), res.Account)
+	}
+}
+
+func printStoreApprovals(w io.Writer, res apiStoreApprovalsReply) {
+	if len(res.Applications) == 0 {
+		mutedf(w, "no pending object storage applications")
+		return
+	}
+	for _, e := range res.Applications {
+		// The server sends only Pending() entitlements, so Applied is always
+		// there — but this printer is fed by whatever console it is pointed
+		// at, and a CLI should not panic because a server changed its mind.
+		if e == nil || e.Applied == nil {
+			continue
+		}
+		fmt.Fprintf(w, "%s — applied by %s on %s\n", e.Account, e.Applied.By, e.Applied.At.Format(time.RFC3339))
+		if e.Applied.Note != "" {
+			fmt.Fprintf(w, "  note: %s\n", e.Applied.Note)
+		}
+		mutedf(w, "  carlos store approve --account %s", e.Account)
+		mutedf(w, "  carlos store decline --account %s --reason <text>", e.Account)
+	}
+}
+
+// printStoreScanLine is store status's one-line summary of the scan family.
+// The detail lives behind `carlos store scan status`; this exists so a member
+// reading store status is never left believing nothing is looking at their
+// objects when something is, or the reverse.
+func printStoreScanLine(w io.Writer, res apiStoreReply) {
+	sc := res.Scanning
+	if sc == nil || (sc.Requested == nil && sc.Enabled == nil) {
+		return
+	}
+	switch {
+	case sc.Enabled != nil && sc.Enforce != nil:
+		fmt.Fprintf(w, "  scanning: %s, enforcing — infected objects cannot be read by this app\n", sc.Enabled.Engine)
+	case sc.Enabled != nil:
+		fmt.Fprintf(w, "  scanning: %s, recording only — infected objects are NOT blocked\n", sc.Enabled.Engine)
+	case sc.Requested != nil && sc.Requested.Encrypted:
+		mutedf(w, "  scanning: requested, attested client-encrypted — no coverage will be claimed")
+	default:
+		mutedf(w, "  scanning: requested, no engine enabled yet (carlos store scan status --app %s)", res.App)
 	}
 }

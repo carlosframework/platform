@@ -1,0 +1,10 @@
+# The parent of every per-host slice (carlos-instances-<iid>.slice, created
+# on demand by the first carlos-instance*@ unit that names it; isolated-exec
+# design §4.3). No cap of its own: the outer wall is carlos.slice, the inner
+# walls are the per-host slices the control service sets the tier on. This
+# level exists so the sampler has one root to scan and so an operator can
+# `systemctl status carlos-instances.slice`.
+[Unit]
+Description=carlos exec-backed instances
+
+[Slice]

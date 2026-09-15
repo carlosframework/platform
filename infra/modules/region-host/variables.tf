@@ -40,14 +40,19 @@ variable "data_bucket_arn" {
 
     Granting it is half the job. The box must also be TOLD the bucket, as
     CARLOS_HIBERNATE_BUCKET (plus CARLOS_HIBERNATE_REGION) in
-    /etc/carlos/host.env, or its activator never arms and the box is an edge
-    that cannot host: it will accept an instance, mint the route, stage the
-    binary — and then serve 502 forever, because only an armed activator ever
-    creates the socket the edge is dialling. Five of tito's six regions sat in
-    exactly that state (discussion #110). The console now reads the box's
-    published data_bucket as its hosting signal, so a region that has not been
-    told is reported unarmed and refused at create rather than accepted and
-    stranded.
+    /etc/carlos/host.env, or its hibernation activator never arms and the box
+    is an edge that cannot host: it will accept an instance, mint the route
+    and stage the binary, and then nothing on it ever starts the process.
+
+    This module does not write host.env — user_data is yours — so it is a
+    step that has to be remembered, and the bring-up README's minimum env
+    does not list it.
+
+    The box publishes what it was told, as hibernation_configured in its
+    control/edges/<box>.json, and the console reads that: a region whose
+    boxes report false is refused at instance create rather than accepted and
+    stranded. The field reports CONFIGURATION only — a box naming a bucket
+    its IAM role cannot reach still reports true and still fails every wake.
   EOT
   type        = string
 }
@@ -187,4 +192,22 @@ variable "sibling_staging_arns" {
   description = "Sibling regions' data-bucket ARNs this host may STAGE residence-moves into (instance-move spec, issue #331). The grant is moves/*-scoped push-only: Put/Delete on the staging objects and a prefix-conditioned ListBucket — never instances/*, never GetObject, so residency-at-rest holds while a move's delta rounds run. Empty (the default): no cross-bucket statement at all."
   type        = list(string)
   default     = []
+}
+
+variable "store_bucket_prefix" {
+  description = "Bucket-name prefix this deployment mints object stores under (CARLOS_STORE_BUCKET_PREFIX, e.g. \"carlos-\"). Set it and the host role gains the object-storage provisioning grant: bucket lifecycle plus the IAM user lifecycle, both scoped to this prefix and to the store user path, and the module creates the permissions boundary those users are made under. Empty (the default): no store grant and no boundary, which is every deployment that has not switched object storage on."
+  type        = string
+  default     = ""
+}
+
+variable "store_user_path" {
+  description = "IAM path every store principal lives under (objstore.UserPath). It is what scopes the role's user-lifecycle grant to store users and nothing else, so it must match the platform constant exactly — change it here without changing it there and the console can create a user it then cannot give a key to."
+  type        = string
+  default     = "/carlos-store/"
+}
+
+variable "relay" {
+  description = "Open the platform STUN/TURN relay's ports (udp+tcp 3478, udp 49152-65535). Off by default; a box also needs /etc/carlos/relay-masters before the unit starts."
+  type        = bool
+  default     = false
 }

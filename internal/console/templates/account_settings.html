@@ -13,6 +13,30 @@
   <tr><td>{{.Account.Name}}</td><td><code>{{.Account.Sqid}}</code></td><td>{{.Role}}</td></tr>
 </table>
 </div>
+{{with .AccountStore}}
+<h2>Object storage</h2>
+{{if .Unavailable}}<p>Object storage applications are unavailable on this deployment.</p>
+{{else}}
+<p>{{.State}}</p>
+{{if eq .State "Approved"}}<p>Run <code>carlos store create --app &lt;app&gt;</code> to provision a store when this deployment has a backend. Usage is metered.</p>{{end}}
+{{if eq .State "Pending"}}<p>Waiting for a deployment operator.</p>{{end}}
+{{if eq .State "Declined"}}<p>An account owner may apply again.</p>{{end}}
+{{if and $.IsOwner .CanApply}}
+<form method="post" action="{{$.Base}}/store/apply">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <label>What will you use storage for? (optional) <input type="text" name="note"></label>
+  <button type="submit">Apply for object storage</button>
+</form>
+{{end}}
+{{end}}
+{{if .Events}}
+<h3>Storage activity</h3>
+<div class="tablewrap"><table>
+<tr><th>When</th><th>What</th></tr>
+{{range .Events}}<tr><td>{{fmtTime .CreatedAt}}</td><td>{{.Detail}}</td></tr>{{end}}
+</table></div>
+{{end}}
+{{end}}
 {{if .IsOwner}}
 <h2>Service credentials</h2>
 <p class="small">Credentials a SERVER holds — a CI runner, a router, a job — not a person. Each one
@@ -132,6 +156,50 @@
 <p class="small">The secret is shown once, on the next screen, and is never recoverable from here.
   Minting and rotating both ask for your passkey; revoking does not, so it stays one step in an
   emergency.</p>
+<h2>Errors</h2>
+{{if .ErrLevelUnread}}
+<p class="small">This account&rsquo;s Errors log level could not be read just now, so it is not
+shown and cannot be changed from here. Reload before concluding anything.</p>
+{{else}}
+<form class="signin" method="post" action="{{.Base}}/errors/level">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>Log lines counted as errors:
+    <select name="level">
+      <option value="error"{{if eq .ErrLevelSetting.LogLevel "error"}} selected{{end}}>error and above</option>
+      <option value="warn"{{if eq .ErrLevelSetting.LogLevel "warn"}} selected{{end}}>warn and above</option>
+    </select>
+  </label>
+  <button type="submit">Save</button>
+</form>
+<p class="small">Currently {{.ErrLevelSetting.LogLevel}}, from the {{.ErrLevelSetting.LogLevelFrom}}
+&mdash; the level for every app without its own setting, which an app&rsquo;s own Settings tab
+overrides. Widening one look to warn is always available on an app&rsquo;s Errors tab and changes
+nothing here.</p>
+{{end}}
+
+<h2>Analytics</h2>
+{{if .AnalyticsUnread}}
+<p class="small">This account&rsquo;s analytics setting could not be read just now. Reload before
+concluding anything.</p>
+{{else}}
+<form class="signin" method="post" action="{{.Base}}/analytics/setting">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>Count page views at the edge:
+    <select name="count">
+      <option value="off"{{if eq .AnalyticsSetting.Count "off"}} selected{{end}}>off</option>
+      <option value="edge"{{if eq .AnalyticsSetting.Count "edge"}} selected{{end}}>on (edge)</option>
+    </select>
+  </label>
+  <button type="submit">Save</button>
+</form>
+<p class="small">Currently {{.AnalyticsSetting.Count}}, from the {{.AnalyticsSetting.CountFrom}}
+&mdash; for every app without its own setting, which an app&rsquo;s own Settings tab overrides.</p>
+{{end}}
+<p class="small">When on, the edge counts HTML page views and daily visitors as it serves them: no
+JavaScript, no cookie, no stored IP. A visitor is a salted hash that changes every day and cannot be
+joined across days. Whether that needs consent where your visitors are is your call, which is why it
+is off until you turn it on.</p>
+
 <h2>Delete this account</h2>
 {{if .HasApps}}
 <p class="small">This account has apps, so it can't be deleted. Delete or move the apps first;

@@ -155,7 +155,7 @@ func (b *UnitBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		_ = b.systemctl(stopCtx, "stop", unit)
 		return nil, "", err
 	}
-	return &unitProc{b: b, unit: unit}, spawnVer, nil
+	return &svcUnitProc{b: b, unit: unit}, spawnVer, nil
 }
 
 func (b *UnitBackend) waitHealthy(ctx context.Context, rt registry.Route) error {
@@ -193,8 +193,13 @@ func (b *UnitBackend) StartWorker(context.Context, registry.Route, map[string]st
 	return nil, "", errors.New("unit-backed tenants have no agent-managed workers")
 }
 
-// unitProc adapts the unit to the Proc seam.
-type unitProc struct {
+// svcUnitProc adapts a UnitBackend-managed systemd unit (carlos-app@<host>.service,
+// a whole-app tenant whose process manager stays systemd) to the Proc seam.
+// Named apart from the isolated-exec unitProc in unitproc.go, which is a
+// different thing entirely: this one wraps a tenant unit the operator
+// authored, that one is a nested exec instance the activator itself spawns
+// through the root instance-control channel.
+type svcUnitProc struct {
 	b    *UnitBackend
 	unit string
 
@@ -204,7 +209,7 @@ type unitProc struct {
 
 // Stop is `systemctl stop` — systemd runs the unit's own SIGTERM drain and
 // the ctx bounds how long we wait for the job.
-func (p *unitProc) Stop(ctx context.Context) error {
+func (p *svcUnitProc) Stop(ctx context.Context) error {
 	err := p.b.systemctl(ctx, "stop", p.unit)
 	p.mu.Lock()
 	p.stopped = true
@@ -220,7 +225,7 @@ func (p *unitProc) Stop(ctx context.Context) error {
 // wedged past its start rate limit looks awake until its idle window stops
 // it (the edge's dials 502 meanwhile) — operator territory, exactly as it
 // is for a non-hibernating unit today.
-func (p *unitProc) Exited() bool {
+func (p *svcUnitProc) Exited() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.stopped
@@ -307,6 +312,20 @@ func (b *SplitBackend) NextDue(ctx context.Context, rt registry.Route) (int64, e
 	return b.pick(rt).NextDue(ctx, rt)
 }
 func (b *SplitBackend) HasSidecar(rt registry.Route) bool { return b.pick(rt).HasSidecar(rt) }
+
+// Layout implements Classifier for the composed backend: a unit-backed row
+// is always today's flat unit shape (the exec-only layouts do not apply to
+// it), and an exec row defers to the exec side's own classification.
+func (b *SplitBackend) Layout(rt registry.Route) (Layout, string) {
+	if rt.Backing == registry.BackingUnit {
+		return LayoutFlat, ""
+	}
+	if c, ok := b.Exec.(Classifier); ok {
+		return c.Layout(rt)
+	}
+	return LayoutFlat, ""
+}
+
 func (b *SplitBackend) StartSidecar(ctx context.Context, rt registry.Route) (Proc, error) {
 	return b.pick(rt).StartSidecar(ctx, rt)
 }

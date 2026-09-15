@@ -8,10 +8,9 @@
 // THREE AUTHORS, TWO AUTHORITIES. A store record has three blocks for three
 // actors (spec §4): the member DECLARES, a deployment operator GRANTS, and
 // the console's own walk records what it PROVISIONED. Declaring and rotating
-// are MEMBER verbs — they ask for, or cycle, an estate that costs the
-// deployment nothing new — and they need a bearer token and nothing else.
-// Granting is the one verb that spends money in the DEPLOYMENT's own cloud
-// account, so it needs an address on CARLOS_STORE_OPERATORS as well
+// are member verbs. Provisioning also admits members once a deployment
+// operator has approved their account (apistore_provision.go).
+// Per-app granting needs an address on CARLOS_STORE_OPERATORS as well
 // (Config.StoreOperators). That check runs AFTER the member gate on purpose:
 // a 403 handed to a stranger would confirm which accounts and apps exist.
 // This is the deployment's first explicit operator-identity gate (spec §3).
@@ -110,7 +109,81 @@ func storeEffectivePrefix(rec *objstore.Record) string {
 // fails it. Disclosure-wise it is the same class as secrets_pubkey and the
 // apps domain: a deployment-wide fact about the platform, carrying nothing
 // about any tenant, and every member of it can already see the consequences.
+// storeEntitlementWire is the TENANT-FACING projection of an Entitlement, and
+// exists because the record is operator commentary as much as it is tenant
+// fact. Decision.By is the address of the person who decided; Decision.Reason
+// is what they said about this account. §4 of the self-serve spec keeps both
+// out of the fleet read ACL by putting the record under store/ — this keeps
+// them out of the console's own answer, which is the other road a tenant could
+// read them by, and the one an Admin service credential travels.
+//
+// What travels, and to whom:
+//
+//	Decision.By      never. The operator stays answerable to the deployment,
+//	                 not to the account they just declined.
+//	Decision.Reason  to a PERSON only. Requiring a reason on decline is
+//	                 pointless if the account never learns it — that is the
+//	                 four-day silence of §1 in a new hat — but it is written
+//	                 for someone to read and act on, not for an app to branch
+//	                 on.
+//	Applied.*        the applicant's own text about themselves, so it goes
+//	                 back to a person untouched. A machine gets the At alone:
+//	                 it needs the STATE, and free text a colleague typed is
+//	                 not state.
+//
+// The shape mirrors Entitlement's tags exactly, so the CLI decodes this into
+// an objstore.Entitlement and the four-state printers keep working — a
+// withheld field simply arrives as its zero value.
+type storeEntitlementWire struct {
+	Applied  *storeAppliedWire  `json:"applied,omitempty"`
+	Decision *storeDecisionWire `json:"decision,omitempty"`
+}
+
+type storeAppliedWire struct {
+	By   string    `json:"by,omitempty"`
+	At   time.Time `json:"at"`
+	Note string    `json:"note,omitempty"`
+}
+
+type storeDecisionWire struct {
+	Approved bool      `json:"approved"`
+	At       time.Time `json:"at"`
+	Reason   string    `json:"reason,omitempty"`
+}
+
+// The caller is read from ctx rather than passed: every door that renders a
+// store reply builds its ctx from the request, so the principal is already
+// there, and a parameter threaded through five call sites is five chances to
+// pass the wrong one. A ctx with NO principal is treated as a machine — the
+// fail-closed direction, and the operator walk doors are the only callers in
+// that position, where the withheld reason is one they wrote themselves.
+func tenantEntitlement(e *objstore.Entitlement, ctx context.Context) *storeEntitlementWire {
+	if e == nil {
+		return nil
+	}
+	p, ok := principalFrom(ctx)
+	person := ok && p.Kind == PrincipalUser
+	out := &storeEntitlementWire{}
+	if e.Applied != nil {
+		out.Applied = &storeAppliedWire{At: e.Applied.At}
+		if person {
+			out.Applied.By, out.Applied.Note = e.Applied.By, e.Applied.Note
+		}
+	}
+	if e.Decision != nil {
+		out.Decision = &storeDecisionWire{Approved: e.Decision.Approved, At: e.Decision.At}
+		if person {
+			out.Decision.Reason = e.Decision.Reason
+		}
+	}
+	return out
+}
+
 func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec *objstore.Record) (map[string]any, error) {
+	entitlement, _, err := objstore.GetEntitlement(ctx, s.cfg.Releases, acct.Sqid)
+	if err != nil {
+		return nil, err
+	}
 	prefix := storeEffectivePrefix(rec)
 	wantEndpoint := rec.Provisioned != nil && rec.Provisioned.Endpoint != ""
 	bucket, region, endpoint, accessKey, secretKey := objstore.EnvNames(prefix)
@@ -129,6 +202,7 @@ func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec 
 	}
 	return map[string]any{
 		"app":         app,
+		"entitlement": tenantEntitlement(entitlement, ctx),
 		"backend":     s.cfg.StoreDeployment.Backend,
 		"declared":    rec.Declared,
 		"grant":       rec.Grant,
@@ -139,6 +213,14 @@ func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec 
 		// two credentials open this bucket.
 		"pending_finish": rec.Provisioned != nil && rec.Provisioned.PrevKeyID != "",
 		"missing_vars":   missing,
+		// Additive, and additive is the ONLY safe move here: release.PurgeApp
+		// parses this same object with its own struct and freezes the `grant`
+		// and `provisioned` names. A new key it does not know about is
+		// ignored; a renamed one it does know about is a purge that stops
+		// working. Once scanning exists, a status that said nothing about it
+		// would be a half-truth — but it is nil on every store that never
+		// opted in, which is all of them by default.
+		"scanning": rec.Scanning,
 	}, nil
 }
 
@@ -173,10 +255,9 @@ func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec 
 // request here — not a zero-length body, which decodes as malformed like
 // anywhere else.
 //
-// IDEMPOTENT by design: re-declaring the same prefix refreshes `at`/`by` and
-// answers 200. `carlos store create` is a thing people re-run — after a failed
-// grant, from a second terminal, from a deploy script — and turning the second
-// run into an error would make the safe verb the scary one.
+// Re-declaring the same prefix preserves the author, timestamp and etag.
+// A no-op must not make an in-flight provision lose its record write. Members
+// re-run create after a failed walk, from second terminals and deploy scripts.
 func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
@@ -254,24 +335,26 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 			"store already provisioned — the env prefix is fixed; destroy and re-create to change it")
 		return
 	}
-	rec.Declared = &objstore.Declared{EnvPrefix: prefix, At: time.Now().UTC(), By: addr}
-	if _, err := objstore.Put(ctx, s.cfg.Releases, acct.Sqid, app, rec, etag); err != nil {
-		if errors.Is(err, release.ErrCASConflict) {
-			// Someone else wrote this record between our read and our write —
-			// plausibly the operator's grant landing. Re-read and re-ask; this
-			// door deliberately does not retry, because the thing it would be
-			// overwriting is the half it doesn't own.
-			jsonError(w, http.StatusConflict, "the store record changed underneath you — try again")
+	if rec.Declared == nil || storeEffectivePrefix(rec) != prefix {
+		rec.Declared = &objstore.Declared{EnvPrefix: prefix, At: time.Now().UTC(), By: addr}
+		if _, err := objstore.Put(ctx, s.cfg.Releases, acct.Sqid, app, rec, etag); err != nil {
+			if errors.Is(err, release.ErrCASConflict) {
+				// Someone else wrote this record between our read and our write —
+				// plausibly the operator's grant landing. Re-read and re-ask; this
+				// door deliberately does not retry, because the thing it would be
+				// overwriting is the half it doesn't own.
+				jsonError(w, http.StatusConflict, "the store record changed underneath you. try again")
+				return
+			}
+			log.Printf("console: api store create %s/%s: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, "could not record the store. nothing was declared; try again")
 			return
 		}
-		log.Printf("console: api store create %s/%s: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusBadGateway, "could not record the store — nothing was declared; try again")
-		return
+		// Audited, unlike a read: this is the request an operator will act on by
+		// spending money in the deployment's own cloud account, so who asked and
+		// under what prefix has to be visible to anyone reading rows.
+		s.audit(acct, app, addr, "store-create", "declared a store with env prefix "+prefix+" (cli)")
 	}
-	// Audited, unlike a read: this is the request an operator will act on by
-	// spending money in the deployment's own cloud account, so who asked and
-	// under what prefix has to be visible to anyone reading rows.
-	s.audit(acct, app, addr, "store-create", "declared a store with env prefix "+prefix+" (cli)")
 	// No bumpSerial: nothing a box reads has changed. See the file comment.
 	out, err := s.storeReply(ctx, acct, app, rec)
 	if err != nil {
@@ -323,7 +406,7 @@ func (s *Server) handleAPIStoreGet(w http.ResponseWriter, r *http.Request) {
 	out, err := s.storeReply(ctx, acct, app, rec)
 	if err != nil {
 		log.Printf("console: api store delivery %s/%s: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusBadGateway, "could not read the store's config delivery — try again")
+		jsonError(w, http.StatusBadGateway, "could not read the store's status. try again")
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -536,14 +619,15 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeGrantTimeout)
 	defer cancel()
+	defer s.storeWalks.lock(acct.Sqid, app)()
 	rec, err := objstore.Grant(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
-		pub, acct.Sqid, app, addr, bucket, time.Now())
+		pub, acct.Sqid, app, addr, objstore.GrantSourceOperator, bucket, time.Now())
 	switch {
 	case errors.Is(err, objstore.ErrNotDeclared):
 		// The operator's verb never invents the member's half: the env prefix
 		// is the member's choice and there is nothing to deliver into.
 		jsonError(w, http.StatusConflict,
-			"no store is declared for this app — run `carlos store create` first")
+			"no store is declared for this app. run `carlos store create` first")
 		return
 	case err != nil:
 		// Logged, not returned: a backend error carries bucket names, ARNs,
@@ -598,6 +682,7 @@ func (s *Server) handleAPIStoreRotate(w http.ResponseWriter, r *http.Request) {
 	// either, so a CLI can POST with nothing at all.
 	ctx, cancel := context.WithTimeout(r.Context(), storeRotateTimeout)
 	defer cancel()
+	defer s.storeWalks.lock(acct.Sqid, app)()
 	rec, err := objstore.Rotate(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, pub, acct.Sqid, app, time.Now())
 	switch {
 	case errors.Is(err, objstore.ErrNotProvisioned), errors.Is(err, objstore.ErrNotDeclared):
@@ -661,6 +746,7 @@ func (s *Server) handleAPIStoreRotateFinish(w http.ResponseWriter, r *http.Reque
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeRotateTimeout)
 	defer cancel()
+	defer s.storeWalks.lock(acct.Sqid, app)()
 	rec, err := objstore.RotateFinish(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app)
 	switch {
 	case errors.Is(err, objstore.ErrNotProvisioned):

@@ -404,6 +404,12 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 	// Guard on Provisioned OR Grant (controller ruling, Task 5 review): a
 	// grant block without a provisioned block is a crashed grant whose
 	// backend estate is real.
+	// Held across the read and the walk both: the estate check below is made
+	// from this record, and a grant landing in between would leave the purge
+	// sweeping a prefix whose bucket and IAM user were just re-created
+	// (objstore/walk.go:560's window, from the other end).
+	unlockStoreWalk := s.storeWalks.lock(acct.Sqid, app)
+	defer unlockStoreWalk()
 	if rec, _, rerr := objstore.Get(r.Context(), s.cfg.Releases, acct.Sqid, app); rerr == nil && rec != nil && (rec.Provisioned != nil || rec.Grant != nil) {
 		if s.cfg.StoreProvisioner == nil {
 			fail("“" + app + "” has a provisioned object store, and this console has no storage backend configured (CARLOS_STORE_BACKEND) — it cannot be deleted here until the store is torn down.")
@@ -414,7 +420,7 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		// and it must not be able to hold this handler open indefinitely.
 		tctx, cancel := context.WithTimeout(r.Context(), storeTeardownTimeout)
 		defer cancel()
-		if terr := objstore.Teardown(tctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app); terr != nil {
+		if terr := objstore.Teardown(tctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreScanner, acct.Sqid, app); terr != nil {
 			log.Printf("console: purge store teardown %s/%s: %v", acct.Sqid, app, terr)
 			fail("Could not tear down “" + app + "”'s object store — nothing was deleted; try again.")
 			return
@@ -469,6 +475,21 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: purge %s/%s: %v", acct.Sqid, app, err)
 		fail(purgeAdvice(err, app))
 		return
+	}
+	// The relay's authority record is DERIVED from the relay.json objects
+	// under apps/<sqid>/<app>/, and the sweep above just deleted this app's.
+	// Republish now so the app is out of every relay's authority at once
+	// (relay spec §5, "app deletion") rather than keeping its credentials
+	// valid until the five-minute reconcile. Only the lease holder may
+	// publish, and a failure here is a log line, not a failed purge: the
+	// bucket is already swept, and the next holder's unconditional rebuild —
+	// which lists records rather than hunting for unfinished ones — is
+	// exactly the repair for this case.
+	if s.relayHold() {
+		if err := s.relayPublishAggregate(r.Context()); err != nil {
+			log.Printf("console: purge %s/%s: relay aggregate (the reconcile republishes within five minutes): %v",
+				acct.Sqid, app, err)
+		}
 	}
 	// No bumpSerial here, deliberately: PurgeApp does delete box-parsed
 	// shapes (instance records, config objects) under apps/<sqid>/<app>/,

@@ -207,6 +207,40 @@ func TestAPIInstanceCreateSiblingApexRefused(t *testing.T) {
 		t.Fatalf("app-token sibling apex create = %d %s, want 409", status, out)
 	}
 
+	// A sibling in the TRASH still owns its apex: the name is reserved until
+	// purge, and an apex taken while it is trashed would be kept across a
+	// restore (discussion 153). Only a purge frees it.
+	if err := fx.st.TrashAppRow(OpsAccountID, "marketing", now); err != nil {
+		t.Fatal(err)
+	}
+	status, _, out = rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), appTok, `{"host":"marketing.`+domain+`"}`)
+	if status != http.StatusConflict || !strings.Contains(out, "trash") {
+		t.Fatalf("trashed sibling apex create = %d %s, want 409 naming the trash", status, out)
+	}
+	if err := fx.st.RestoreAppRow(OpsAccountID, "marketing"); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"marketing.`+domain+`"}`); status != http.StatusConflict {
+		t.Fatalf("restored sibling apex create = %d %s, want 409", status, out)
+	}
+	if err := fx.st.TrashAppRow(OpsAccountID, "marketing", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.PurgeAppRow(OpsAccountID, "marketing"); err != nil {
+		t.Fatal(err)
+	}
+	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
+		`{"host":"marketing.`+domain+`"}`); status != http.StatusCreated {
+		t.Fatalf("a purged sibling's label create = %d %s, want 201 — a purge frees the apex", status, out)
+	}
+	// ...and having taken it, titogo holds it: an app created under that
+	// name afterwards would never get its own URL, so the name is not free
+	// (apex.go) until titogo's instance there is gone.
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/new", map[string]string{"name": "marketing"}, member); status != http.StatusConflict {
+		t.Fatalf("re-creating marketing under titogo's instance = %d %v, want 409", status, out)
+	}
+
 	// The app's own apex and an unclaimed label are exactly what the door
 	// is for.
 	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,

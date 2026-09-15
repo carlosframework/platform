@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/controlname"
 	"os"
 	"regexp"
 	"strings"
@@ -236,12 +237,7 @@ func LegacyAppPrefix(app string) string { return legacyAppPrefix(app) }
 
 func legacyAppPrefix(app string) string { return "apps/" + app + "/" }
 
-// appRe pins app names to the boring lowercase words the box maps to
-// /opt/carlos paths — anything fancier is a manifest bug, not a feature.
-// (Eleven release.go's serviceNameRe.)
-var appRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
-
-func ValidApp(a string) bool { return appRe.MatchString(a) }
+func ValidApp(a string) bool { return controlname.ValidApp(a) }
 
 // channelSegRe is one channel path segment.
 var channelSegRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)

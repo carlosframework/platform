@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,15 +23,25 @@ import (
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/schedule"
+	"github.com/carlosframework/platform/internal/unixdial"
 )
 
 // spawnHealthTimeout bounds how long a spawned instance may take to bind its
 // socket and answer. A var so tests can shrink the failure path.
 var spawnHealthTimeout = 30 * time.Second
+
+// ErrSeedUnproven is seedUnit's answer when a seed's cgroup never reports
+// empty (design §6.2): only a SIGKILL survivor reaches this, and while its
+// cgroup stays populated it may still be writing the database, so the
+// caller must treat this the way stop() treats ErrStillRunning and leave
+// the lease for its own TTL to expire rather than release it over a write
+// that might still be happening.
+var ErrSeedUnproven = errors.New("activator: seed unproven; processes remain")
 
 // quarantineSuffix names where a restore that failed its integrity check is
 // parked. It deliberately does NOT end in ".db": the box-wide litestream
@@ -105,6 +116,42 @@ type ExecBackend struct {
 	// feature — binds the control socket without those verbs, so an app that
 	// asks gets 404 rather than a socket that isn't there.
 	Timers schedule.TimerStore
+	// LayoutFacts supplies the box facts the classification of §8.1 needs
+	// beyond the row: journals and peers. Zero value: never fenced, never
+	// conflict. Named apart from the Layout method (the Classifier
+	// interface's Layout(rt) (Layout, string)) so a struct field and a
+	// method can coexist on the same type.
+	LayoutFacts LayoutInputs
+	// Control is the root instance-control channel a nested wake talks to
+	// (design §5.3). Nil refuses every nested wake with "instance control
+	// channel not configured" rather than dialing nothing. A flat or
+	// foreign host never needs it, and a nil Control does not touch them.
+	Control Control
+	// UnitState answers `systemctl show` for the observer (design §6.5).
+	// Nil: systemctlUnitState, the real systemctl binary.
+	UnitState UnitState
+	// CgroupEvents reads a unit's cgroup.events for the observer and for a
+	// seed's cgroup-empty wait. Nil: cgroupEventsUnder("/sys/fs/cgroup"),
+	// or CgroupRoot when set.
+	CgroupEvents CgroupEvents
+	// CgroupRoot overrides where cgroup v2 is mounted, for the default
+	// CgroupEvents reader. Nil (empty): /sys/fs/cgroup.
+	CgroupRoot string
+	// NestedOK gates a nested wake on the box facts a unit test can't see:
+	// the isolation mounts, the control service's own /ready. Nil: no
+	// gate (every unit test and any box that predates the check). Wired in
+	// production by Task 6.
+	NestedOK func() error
+	// ObservePoll is how often the exit observer (unitproc.go) and a
+	// seed's cgroup-empty wait re-check unit state. 0: one second. A field
+	// so tests can shrink the wait without a package-global var shared
+	// across every test in the suite.
+	ObservePoll time.Duration
+	// RunDirOverride is test-only: when set, layoutInputs() classifies
+	// against it instead of provision.SocketDir and pathsFor resolves a
+	// nested run dir and log socket beneath it, so a test can exercise the
+	// nested layout without writing to /run/carlos.
+	RunDirOverride string
 }
 
 // execLogLineMax caps one teed log line (spec §5): longer is truncated with
@@ -157,9 +204,6 @@ func (b *ExecBackend) spawnInCgroup(rt registry.Route, build func() *exec.Cmd) (
 
 func (b *ExecBackend) liveDir() string             { return filepath.Join(b.OptDir, "live") }
 func (b *ExecBackend) liveLink(host string) string { return filepath.Join(b.liveDir(), host) }
-func (b *ExecBackend) defaultDBPath(host string) string {
-	return filepath.Join(b.DataDir, host+".db")
-}
 
 // LiveVersion reports the version host's live symlink currently points at, or
 // "" (no error) if the host hasn't been put under version management yet. It
@@ -195,7 +239,7 @@ func (b *ExecBackend) Acquire(ctx context.Context, rt registry.Route) (Lease, er
 		}
 		return nil, err
 	}
-	return &execLease{held: held, defaultDB: b.defaultDBPath(host)}, nil
+	return &execLease{held: held, defaultDB: b.pathsFor(rt).dbPath}, nil
 }
 
 // execLease adapts *lease.Held to the Lease seam.
@@ -218,10 +262,7 @@ func (l *execLease) Replicate(ctx context.Context, dbPath string, syncInterval t
 func (l *execLease) Release(ctx context.Context) error { return l.held.Release(ctx) }
 
 func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, error) {
-	host, dbPath := rt.Host, rt.DBPath
-	if dbPath == "" {
-		dbPath = b.defaultDBPath(host)
-	}
+	host, dbPath := rt.Host, b.pathsFor(rt).dbPath
 	if _, err := os.Stat(dbPath); err == nil {
 		return false, nil // warm cache — see doWake
 	} else if !os.IsNotExist(err) {
@@ -329,15 +370,56 @@ var restoreReplica = lease.Restore
 // if your own env file sets them, those two names being the agent's to
 // author. A non-zero exit fails the wake:
 // a half-seeded instance must not serve.
+// Seed dispatches by layout, the same way Start does: a nested row seeds
+// through its own launch file and unit, a fenced or conflicting row
+// refuses, and a flat or foreign row seeds through today's exec child.
 func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
-	host := rt.Host
+	p := b.pathsFor(rt)
+	switch p.layout {
+	case LayoutNested:
+		return b.seedUnit(ctx, rt)
+	case LayoutFenced, LayoutConflict:
+		return fmt.Errorf("%s: refusing to seed: %s", rt.Host, p.reason)
+	}
+	return b.seedChild(ctx, rt)
+}
+
+// seedArgv parses rt.Seed's JSON argv array and appends the --db flag, the
+// composition both spawn paths need identically (design §6.2). An empty
+// declared seed (an empty array, len 0) returns a nil argv, which both
+// callers treat as "nothing to run" (doWake only calls Seed for a
+// non-empty rt.Seed; this stays defensive rather than assuming that).
+func seedArgv(rt registry.Route, dbPath string) ([]string, error) {
 	var seedArgs []string
 	if err := json.Unmarshal([]byte(rt.Seed), &seedArgs); err != nil {
 		// Never a silent skip: a mangled seed column must fail the wake
 		// loudly, not boot an empty instance that looks healthy.
-		return fmt.Errorf("parse seed argv for %s (%q): %w", host, rt.Seed, err)
+		return nil, fmt.Errorf("parse seed argv for %s (%q): %w", rt.Host, rt.Seed, err)
 	}
 	if len(seedArgs) == 0 {
+		return nil, nil
+	}
+	return append(seedArgs, "--db", dbPath), nil
+}
+
+// removeSeedDB deletes a failed seed's own half-built database and its
+// WAL/SHM siblings: the cleanup both spawn paths run when, and only when,
+// seedOwnsDB says the database is the seed's own work (seedCreatedTheDB).
+// Shared so the two paths cannot drift on which files "the database" means.
+func removeSeedDB(dbPath string) {
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		_ = os.Remove(p)
+	}
+}
+
+func (b *ExecBackend) seedChild(ctx context.Context, rt registry.Route) error {
+	host := rt.Host
+	paths := b.pathsFor(rt)
+	argv, err := seedArgv(rt, paths.dbPath)
+	if err != nil {
+		return err
+	}
+	if argv == nil {
 		return nil // defensive: doWake only calls us for a non-empty seed
 	}
 	if err := b.ensureLiveLink(ctx, host); err != nil {
@@ -347,17 +429,14 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 	// thing a fresh instance runs, so this is usually where the token comes
 	// into existence, and instanceEnv's contract is that a seed sees the same
 	// environment the instance will.
-	if err := EnsureAdminToken(filepath.Join(b.DataDir, host+".env")); err != nil {
+	if err := EnsureAdminToken(paths.envFile); err != nil {
 		return fmt.Errorf("admin token for %s: %w", host, err)
 	}
-	fileEnv, err := b.instanceEnv(host)
+	fileEnv, err := b.instanceEnv(rt)
 	if err != nil {
 		return err
 	}
-	dbPath := rt.DBPath
-	if dbPath == "" {
-		dbPath = b.defaultDBPath(host)
-	}
+	dbPath := paths.dbPath
 
 	// Whether the database existed BEFORE the seed ran decides whether a
 	// failed seed may clean up after itself (below). On the wake path it is
@@ -367,7 +446,6 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 
 	ctx, cancel := context.WithTimeout(ctx, seedTimeout)
 	defer cancel()
-	argv := append(seedArgs, "--db", dbPath)
 	var stderr capBuffer
 	log.Printf("activator: seeding %s: %s %s", host, b.liveLink(host), strings.Join(argv, " "))
 	// The seed shares the instance's carlos-exec@<host> cgroup: first-boot
@@ -435,9 +513,7 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 		// database that wasn't there when we started is ours to remove, and
 		// under the lease nothing else can have written it.
 		if seedOwnsDB {
-			for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
-				_ = os.Remove(p)
-			}
+			removeSeedDB(dbPath)
 		}
 		if tail := strings.TrimSpace(stderr.String()); tail != "" {
 			return fmt.Errorf("seeding %s: %w: %s", host, err, tail)
@@ -498,13 +574,159 @@ func (c *capBuffer) String() string {
 	return string(c.b)
 }
 
+// seedUnit is Seed's nested body: the same contract as seedChild, namely
+// the merged env, the CARLOS_ADMIN_TOKEN mint, and the cleanup on a failure
+// this call itself caused, run through the root instance-control channel
+// instead of a direct exec (design §6.2). Argv and env come from the same
+// seedArgv and withoutVars calls seedChild uses, so the two cannot drift.
+func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route) error {
+	host := rt.Host
+	if err := b.nestedGate(rt); err != nil {
+		return err
+	}
+	if err := b.ensureLiveLink(ctx, host); err != nil {
+		return err
+	}
+	p, _, logs, fileEnv, err := b.prepare(rt, instancectl.RoleSeed)
+	if err != nil {
+		return err
+	}
+	defer logs.Close()
+	dbPath := p.dbPath
+	seedArgs, err := seedArgv(rt, dbPath)
+	if err != nil {
+		return err
+	}
+	if seedArgs == nil {
+		return nil // defensive: doWake only calls us for a non-empty seed
+	}
+	argv := append([]string{b.liveLink(host)}, seedArgs...)
+	env := childEnv(withoutVars(fileEnv, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE"))
+	if err := b.writeLaunch(p, instancectl.RoleSeed, host, argv, env); err != nil {
+		return err
+	}
+	// Whether the database existed BEFORE the seed ran decides whether a
+	// failed seed may clean up after itself below, seedChild's rule,
+	// unchanged for the unit path.
+	_, statErr := os.Stat(dbPath)
+	seedOwnsDB := seedCreatedTheDB(statErr)
+
+	log.Printf("activator: seeding %s: %s", host, strings.Join(argv, " "))
+	// The client already bounds a seed call at instancectl.DeadlineSeed.
+	// Wrapping ctx any tighter here (seedTimeout, at 2m, is shorter) would
+	// guarantee the failure path on every seed that legitimately runs
+	// longer than that. Wrapping at the SAME deadline is redundant with the
+	// client's own timeout but harmless, and keeps this call visibly
+	// bounded without second-guessing how long a seed may take.
+	sctx, cancel := context.WithTimeout(ctx, instancectl.DeadlineSeed)
+	res, err := b.Control.Seed(sctx, host, b.tier(rt).MemoryMax)
+	cancel()
+	if err != nil {
+		return b.seedUnitFailed(ctx, rt, dbPath, seedOwnsDB, fmt.Errorf("seed for %s: %w", host, err))
+	}
+	if res.Result != "success" {
+		return b.seedUnitFailed(ctx, rt, dbPath, seedOwnsDB, fmt.Errorf("seed for %s failed: exit %s (%s)", host, res.Status, res.Result))
+	}
+	// A successful seed is not done until its cgroup is empty (design
+	// §6.2): the control service already waited before answering, but the
+	// activator's own proof is what lets the wake go on to Start with no
+	// seed process still holding the database.
+	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), actStopTimeout)
+	emptyErr := b.waitSeedCgroupEmpty(wctx, rt)
+	wcancel()
+	if emptyErr != nil {
+		return fmt.Errorf("seed for %s: %w: processes remain after a successful seed: %v", host, ErrSeedUnproven, emptyErr)
+	}
+	log.Printf("activator: seeded %s", host)
+	return nil
+}
+
+// seedUnitFailed is seedUnit's shared failure tail: on EITHER failure
+// shape, whether Control.Seed itself errored or it answered with a
+// non-success result, the seed unit is stopped and its cgroup is proven
+// empty BEFORE any database cleanup runs, never after. Running the cleanup
+// on the bare result instead could race a seed process SIGKILL hadn't
+// actually reaped yet, exactly the class of bug Stop's own ErrStillRunning
+// discipline exists to rule out elsewhere.
+// removeSeedDB runs only when seedOwnsDB AND the wait proved the cgroup
+// empty; when it did not, nothing is removed and the returned error says
+// so, because a database is not safe to delete out from under a process
+// that might still be writing it.
+func (b *ExecBackend) seedUnitFailed(ctx context.Context, rt registry.Route, dbPath string, seedOwnsDB bool, cause error) error {
+	host := rt.Host
+	// Detached from ctx's own cancellation (it may already be why the seed
+	// failed) but still bounded, exactly like Stop's own stop call.
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), instancectl.DeadlineControl)
+	if err := b.Control.Stop(sctx, host, instancectl.RoleSeed); err != nil {
+		log.Printf("activator: %s: stop seed unit after failure: %v", host, err)
+	}
+	cancel()
+	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), actStopTimeout)
+	emptyErr := b.waitSeedCgroupEmpty(wctx, rt)
+	wcancel()
+	if emptyErr != nil {
+		return fmt.Errorf("%w: %w (the seed's processes remain after stopping it; its database was left in place: %v)", cause, ErrSeedUnproven, emptyErr)
+	}
+	if seedOwnsDB {
+		removeSeedDB(dbPath)
+	}
+	return cause
+}
+
+// waitSeedCgroupEmpty polls the seed unit's cgroup.events until it reports
+// empty or actStopTimeout elapses, honouring ctx and b.ObservePoll like the
+// exit observer (unitproc.go). A timeout or a read error is returned to the
+// caller as a log line, not a failure: it is the deciding result's
+// confidence that is at stake here, not the wake itself.
+func (b *ExecBackend) waitSeedCgroupEmpty(ctx context.Context, rt registry.Route) error {
+	events := b.CgroupEvents
+	if events == nil {
+		events = cgroupEventsUnder(b.cgroupRoot())
+	}
+	poll := b.ObservePoll
+	if poll <= 0 {
+		poll = time.Second
+	}
+	slice := instancectl.SliceName(rt.Host)
+	unit := instancectl.UnitName(instancectl.RoleSeed, rt.Host)
+	deadline := time.Now().Add(actStopTimeout)
+	for {
+		exists, populated, err := events(slice, unit)
+		if err != nil {
+			return err
+		}
+		if !exists || !populated {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("processes remained after %s", actStopTimeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(poll):
+		}
+	}
+}
+
 // NextDue asks the (still-running) instance for its earliest pending scheduled
 // delivery over its socket. The endpoint is admin-gated like every instance
 // data endpoint, so present the instance's own admin token — read from the
 // same env file the spawn path hands the child (the activator holds it either
 // way).
 func (b *ExecBackend) NextDue(ctx context.Context, rt registry.Route) (int64, error) {
-	fileEnv, err := readEnvFile(filepath.Join(b.DataDir, rt.Host+".env"))
+	paths := b.pathsFor(rt)
+	// A nested host's env file lives on tenant-writable ground (design
+	// §3.2), the same as instanceEnv's read of it: go through instancefs
+	// rather than a plain read, so a name planted there cannot be anything
+	// but a regular file, on pain of an error instead of a hang.
+	read := readEnvFile
+	if paths.layout == LayoutNested {
+		read = func(path string) (map[string]string, error) {
+			return readEnvFileBeneath(filepath.Dir(path), filepath.Base(path))
+		}
+	}
+	fileEnv, err := read(paths.envFile)
 	if err != nil {
 		return 0, fmt.Errorf("read env file: %w", err)
 	}
@@ -554,12 +776,27 @@ func (b *ExecBackend) ensureLiveLink(ctx context.Context, host string) error {
 	return fmt.Errorf("no live binary for %s (%s missing and no Materialize hook)", host, bin)
 }
 
+// Start dispatches a wake by layout (design §8.1): a nested row starts as a
+// unit through the root instance-control channel, a fenced or conflicting
+// row refuses outright, and a flat or foreign row runs today's exec child.
 func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, string, error) {
-	host := rt.Host
-	dbPath := rt.DBPath
-	if dbPath == "" {
-		dbPath = b.defaultDBPath(host)
+	p := b.pathsFor(rt)
+	switch p.layout {
+	case LayoutNested:
+		return b.startUnit(ctx, rt)
+	case LayoutFenced, LayoutConflict:
+		return nil, "", fmt.Errorf("%s: refusing to wake: %s", rt.Host, p.reason)
 	}
+	return b.startChild(ctx, rt)
+}
+
+// startChild is Start's exec-child body (flat and foreign layouts):
+// exec of the versioned binary directly, exactly as before nested layouts
+// existed.
+func (b *ExecBackend) startChild(ctx context.Context, rt registry.Route) (Proc, string, error) {
+	host := rt.Host
+	paths := b.pathsFor(rt)
+	dbPath := paths.dbPath
 
 	// Exec exactly what a systemd unit would: the per-instance live symlink
 	// (<OptDir>/live/<host> → a staged version), same --socket/--db flags,
@@ -576,11 +813,11 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// instance with no token can neither answer /api/next-due nor accept a
 	// tick, and a wake that quietly skipped it would report a healthy instance
 	// that silently never runs its scheduled work — the #110 kind of lie.
-	if err := EnsureAdminToken(filepath.Join(b.DataDir, host+".env")); err != nil {
+	if err := EnsureAdminToken(paths.envFile); err != nil {
 		return nil, "", fmt.Errorf("admin token for %s: %w", host, err)
 	}
 
-	fileEnv, err := b.instanceEnv(host)
+	fileEnv, err := b.instanceEnv(rt)
 	if err != nil {
 		return nil, "", err
 	}
@@ -604,7 +841,7 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// the instance serves requests either way; it just goes without its control
 	// verbs until the next restart, a stuck-stale cache self-heals via the
 	// safety-net TTL, and a missed tick is retried by the runner.
-	envPath := filepath.Join(b.DataDir, host+".env")
+	envPath := paths.envFile
 	// Read on EVERY call, never captured: the env file can be rewritten under a
 	// running instance (`carlos env`, a re-mint on a later spawn), and a token
 	// cached at bind time would keep authorising the old secret.
@@ -655,22 +892,7 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	// the rollout ordering harmless. It does not replace the socket channel;
 	// both are live for exec-backed instances, and converging them is deferred
 	// (spec §10.3).
-	childVars := fileEnv
-	if ctl != nil {
-		childVars = withVar(childVars, "CARLOS_CONTROL_SOCKET", controlSocket)
-	} else {
-		childVars = withoutVars(childVars, "CARLOS_CONTROL_SOCKET")
-	}
-	if b.Cache != nil {
-		childVars = withVar(childVars, "CARLOS_PURGE", "header")
-	} else {
-		childVars = withoutVars(childVars, "CARLOS_PURGE")
-	}
-	if b.Region != "" {
-		childVars = withVar(childVars, "CARLOS_REGION", b.Region)
-	} else {
-		childVars = withoutVars(childVars, "CARLOS_REGION")
-	}
+	childVars := b.agentOwnedVars(rt, fileEnv, ctl != nil)
 	// Record the build we're about to exec — read the symlink immediately before
 	// the start so it names the version the kernel will resolve. Reading it here,
 	// rather than back in wake() after the health wait, closes a real window: a
@@ -741,35 +963,163 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 		_ = p.Stop(stopCtx)
 		return nil, "", err
 	}
-	// The instance-socket mode is the PLATFORM's, not the app's (issue #103):
-	// normalize to 0660 so a deployment's enrolled cross-user consumers (the
-	// carlos-sockets group — group-inherited from the setgid /run/carlos,
-	// see host.tmpfilesConf) can dial, no matter what the child's umask or
-	// its own post-bind chmod produced — titogo tightened its socket to 0600
-	// and stranded the sibling router that proxies to it. After the health
-	// wait, so the app's own bind/chmod has already happened and this wins.
-	//
-	// The two guards make "only a socket THIS backend's child bound" true
-	// rather than merely intended. waitHealthy tolerates a squatter (its own
-	// contract — it only dials), so a child that lost the bind race with a
-	// stray supervisor (EADDRINUSE, exits) can still see the health wait
-	// succeed off the SQUATTER's answers; a dead child means the socket is
-	// not ours to widen (that route is the #17 external-socket advisory's
-	// territory). The Lstat keeps the chmod from ever following a
-	// non-socket — a symlink planted at the route's path must not become a
-	// mode change somewhere else. On a box with no consumers group the
-	// socket's group is just `carlos`, so the wider mode grants nobody
-	// anything. All three branches log and never fail the wake: a box with
-	// no consumers must not lose a healthy wake to a normalization it
-	// doesn't need.
-	if p.Exited() {
+	b.normalizeSocketMode(rt, p)
+	return p, spawnVer, nil
+}
+
+// agentOwnedVars composes the child's agent-owned environment variables,
+// namely the control socket, the purge channel, and the region, on top of
+// fileEnv, exactly as startChild did inline before the unit spawn path
+// needed the same composition. Extracted so the two paths cannot drift
+// (design §7.2): haveControl is whether this call's control listener
+// actually bound. childVars must follow the OUTCOME of the bind, not the
+// intention, per the long comment this replaced, still true here.
+func (b *ExecBackend) agentOwnedVars(rt registry.Route, fileEnv map[string]string, haveControl bool) map[string]string {
+	childVars := fileEnv
+	if haveControl {
+		childVars = withVar(childVars, "CARLOS_CONTROL_SOCKET", rt.Socket+".control")
+	} else {
+		childVars = withoutVars(childVars, "CARLOS_CONTROL_SOCKET")
+	}
+	if b.Cache != nil {
+		childVars = withVar(childVars, "CARLOS_PURGE", "header")
+	} else {
+		childVars = withoutVars(childVars, "CARLOS_PURGE")
+	}
+	if b.Region != "" {
+		childVars = withVar(childVars, "CARLOS_REGION", b.Region)
+	} else {
+		childVars = withoutVars(childVars, "CARLOS_REGION")
+	}
+	return childVars
+}
+
+// normalizeSocketMode is the PLATFORM's 0660 on a spawned instance's socket
+// (issue #103), not the app's. Extracted from startChild so the unit path
+// (whose own bind is the trampoline's, not this process's exec) applies the
+// identical rule rather than a second copy that can drift. So a deployment's
+// enrolled cross-user consumers (the carlos-sockets group, group-inherited
+// from the setgid /run/carlos, see host.tmpfilesConf) can dial, no matter
+// what the child's umask or its own post-bind chmod produced. titogo
+// tightened its socket to 0600 and stranded the sibling router that proxies
+// to it. Called after the health wait, so the app's own bind/chmod has
+// already happened and this wins.
+//
+// The two guards make "only a socket THIS backend's child bound" true
+// rather than merely intended. waitHealthy tolerates a squatter (its own
+// contract: it only dials), so a child that lost the bind race with a
+// stray supervisor (EADDRINUSE, exits) can still see the health wait
+// succeed off the SQUATTER's answers; a dead child means the socket is
+// not ours to widen (that route is the #17 external-socket advisory's
+// territory). The Lstat keeps the chmod from ever following a
+// non-socket: a symlink planted at the route's path must not become a
+// mode change somewhere else. On a box with no consumers group the
+// socket's group is just `carlos`, so the wider mode grants nobody
+// anything. All three branches log and never fail the wake: a box with
+// no consumers must not lose a healthy wake to a normalization it
+// doesn't need.
+func (b *ExecBackend) normalizeSocketMode(rt registry.Route, proc Proc) {
+	host := rt.Host
+	if proc.Exited() {
 		log.Printf("activator: %s: child exited during the health wait (external process serving its socket?) — not normalizing the socket mode", host)
 	} else if fi, statErr := os.Lstat(rt.Socket); statErr != nil || fi.Mode()&os.ModeSocket == 0 {
 		log.Printf("activator: %s: %s is not a socket we can normalize (stat: %v)", host, rt.Socket, statErr)
 	} else if err := os.Chmod(rt.Socket, 0o660); err != nil {
 		log.Printf("activator: normalize socket mode for %s: %v (enrolled consumers would get permission denied)", host, err)
 	}
-	return p, spawnVer, nil
+}
+
+// startUnit is Start's nested body (design §6): the same admin token, env
+// composition and health gate as startChild, but the process itself is
+// started by the root instance-control channel from a launch file rather
+// than exec'd directly. The agent has no privilege to enter the tenant's
+// namespace, only the control service does.
+func (b *ExecBackend) startUnit(ctx context.Context, rt registry.Route) (Proc, string, error) {
+	if err := b.nestedGate(rt); err != nil {
+		return nil, "", err
+	}
+	if err := b.ensureLiveLink(ctx, rt.Host); err != nil {
+		return nil, "", err
+	}
+	p, ctl, logs, fileEnv, err := b.prepare(rt, instancectl.RoleRun)
+	if err != nil {
+		return nil, "", err
+	}
+	fail := func(err error) (Proc, string, error) {
+		if ctl != nil {
+			ctl.Close()
+		}
+		logs.Close()
+		return nil, "", err
+	}
+	childVars := b.agentOwnedVars(rt, fileEnv, ctl != nil)
+	argv := []string{b.liveLink(rt.Host), "--socket", rt.Socket, "--db", p.dbPath}
+	if err := b.writeLaunch(p, instancectl.RoleRun, rt.Host, argv, childEnv(childVars)); err != nil {
+		return fail(err)
+	}
+	// Read the symlink immediately before the start, same fail-safe
+	// direction as startChild: a concurrent repoint at worst records the
+	// older version (one extra convergence cycle), never the newer.
+	spawnVer, _ := b.LiveVersion(rt.Host)
+	inv, err := b.Control.Start(ctx, rt.Host, instancectl.RoleRun, b.tier(rt).MemoryMax)
+	if err != nil {
+		return fail(fmt.Errorf("%s: start unit: %w", rt.Host, err))
+	}
+	if inv == "" {
+		// The server read the invocation after the start and found none:
+		// the unit already exited (plan 2 final review). Nothing is
+		// running, so there is nothing to stop; the wake failed.
+		return fail(fmt.Errorf("%s: %s exited before it was observed", rt.Host, instancectl.UnitName(instancectl.RoleRun, rt.Host)))
+	}
+	log.Printf("activator: %s: started %s memory.max=%d", rt.Host, instancectl.UnitName(instancectl.RoleRun, rt.Host), b.tier(rt).MemoryMax)
+	up := b.newUnitProc(rt, instancectl.RoleRun, p, inv, ctl, logs)
+	if b.Cache != nil {
+		// A fresh process for this host is exactly the moment its cached
+		// content becomes suspect, same rule as startChild.
+		if n := b.Cache.PurgeHost(rt.Host); n > 0 {
+			log.Printf("activator: purged %d cached response(s) for %s on spawn", n, rt.Host)
+		}
+	}
+	if err := waitHealthyCtx(ctx, rt.Socket, spawnHealthTimeout); err != nil {
+		// Set before the Stop call below, closing the same race Stop's own
+		// internal set leaves open by a few instructions: observe runs
+		// concurrently from the moment newUnitProc started it, and setting
+		// this here rather than waiting for it to happen inside up.Stop
+		// means the observer can never see a foreign invocation appear and
+		// fire its own redundant stop for a unit we already know we are
+		// about to stop.
+		up.stopRequested.Store(true)
+		stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
+		defer cancel()
+		if serr := up.Stop(stopCtx); serr != nil {
+			// The health error, not this one, is the wake's failure. The
+			// observer stands down on its own once the stop actually
+			// lands (stopRequested above), so an ErrStillRunning here
+			// just means it had not landed yet within actStopTimeout, not
+			// that the wake should be retried differently.
+			log.Printf("activator: %s: stop after failed health wait: %v", rt.Host, serr)
+		}
+		return nil, "", err
+	}
+	b.normalizeSocketMode(rt, up)
+	return up, spawnVer, nil
+}
+
+// nestedGate is the pre-flight check every nested spawn path runs first: no
+// root instance-control channel configured, or the box itself is not fit
+// to run an isolated instance (NestedOK's own mounts and /ready check),
+// refuses before anything else runs. Shared so seedUnit and
+// startSidecarUnit gate on NestedOK exactly like startUnit does.
+func (b *ExecBackend) nestedGate(rt registry.Route) error {
+	if b.Control == nil {
+		return fmt.Errorf("%s: instance control channel not configured", rt.Host)
+	}
+	if b.NestedOK != nil {
+		if err := b.NestedOK(); err != nil {
+			return fmt.Errorf("%s: refusing to wake an isolated instance: %w", rt.Host, err)
+		}
+	}
+	return nil
 }
 
 // instanceEnv composes the host's two EnvironmentFile layers, both optional
@@ -782,33 +1132,65 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 // belong to a serving process, not to a one-shot init. Both callers mint the
 // instance's CARLOS_ADMIN_TOKEN into <host>.env first, so "the same
 // environment" includes the same secret.)
-func (b *ExecBackend) instanceEnv(host string) (map[string]string, error) {
-	cfgEnv, err := readEnvFile(filepath.Join(b.DataDir, host+".config.env"))
+func (b *ExecBackend) instanceEnv(rt registry.Route) (map[string]string, error) {
+	paths := b.pathsFor(rt)
+	// A nested host's files live under a tenant-writable directory (design
+	// §3.2): read them without following a symlink. A flat host's files sit
+	// outside any tenant's reach, so the plain read stays exactly as it was.
+	read := readEnvFile
+	if paths.layout == LayoutNested {
+		read = func(path string) (map[string]string, error) {
+			return readEnvFileBeneath(filepath.Dir(path), filepath.Base(path))
+		}
+	}
+	cfgEnv, err := read(paths.configEnv)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read config env file: %w", err)
 	}
-	ownEnv, err := readEnvFile(filepath.Join(b.DataDir, host+".env"))
+	ownEnv, err := read(paths.envFile)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read env file: %w", err)
 	}
 	return mergeEnv(cfgEnv, ownEnv), nil
 }
 
-// childEnv approximates a systemd unit's environment from inside the agent:
-// inherit the process env but strip every CARLOS_* var first, so the agent's
-// own config (hibernation, registry, tokens) can never leak into a child;
-// then layer the child's EnvironmentFile on top. A nil fileEnv (no env file,
-// like the unit's "-" prefix) yields just the cleaned inherit.
+// childEnv is the child's complete environment: the agent's own, minus
+// every CARLOS_* variable, with the instance's file values layered on top.
+// One entry per key, last value wins: os/exec deduplicates cmd.Env that
+// way, but the unit path hands this list to syscall.Exec, which passes
+// duplicates through, and a Go child then keeps the FIRST occurrence
+// (design §6.2, codex R1-16). Composing it deduplicated here keeps the
+// two spawn paths identical.
 func childEnv(fileEnv map[string]string) []string {
-	env := make([]string, 0, 32)
+	order := make([]string, 0, 32)
+	values := make(map[string]string, 32)
+	set := func(k, v string) {
+		if _, seen := values[k]; !seen {
+			order = append(order, k)
+		}
+		values[k] = v
+	}
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "CARLOS_") {
 			continue
 		}
-		env = append(env, kv)
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		set(k, v)
 	}
-	for k, v := range fileEnv {
-		env = append(env, k+"="+v)
+	keys := make([]string, 0, len(fileEnv))
+	for k := range fileEnv {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		set(k, fileEnv[k])
+	}
+	env := make([]string, 0, len(order))
+	for _, k := range order {
+		env = append(env, k+"="+values[k])
 	}
 	return env
 }
@@ -862,12 +1244,6 @@ func mergeEnv(base, overlay map[string]string) map[string]string {
 	return out
 }
 
-// sidecarEnvPath: the host's sidecar EnvironmentFile,
-// <DataDir>/<host>-sidecar.env (Eleven's <host>-bot.env, renamed).
-func (b *ExecBackend) sidecarEnvPath(host string) string {
-	return filepath.Join(b.DataDir, host+"-sidecar.env")
-}
-
 // HasSidecar: a host has a sidecar iff its sidecar EnvironmentFile exists.
 // Derived from the filesystem on purpose, the way systemd units would do it:
 // no registry column to drift from what's actually staged.
@@ -882,21 +1258,33 @@ func (b *ExecBackend) sidecarEnvPath(host string) string {
 // Retiring this file path is a follow-up gated on Eleven's own migration to
 // native sidecar records.
 func (b *ExecBackend) HasSidecar(rt registry.Route) bool {
-	_, err := os.Stat(b.sidecarEnvPath(rt.Host))
+	_, err := os.Stat(b.pathsFor(rt).sidecarEnv)
 	return err == nil
 }
 
-// StartSidecar execs the host's live symlink with `sidecar run` under the
-// sidecar's EnvironmentFile, CARLOS_*-clean like the instance spawn. No
+// StartSidecar dispatches by layout, the same way Start does.
+func (b *ExecBackend) StartSidecar(ctx context.Context, rt registry.Route) (Proc, error) {
+	p := b.pathsFor(rt)
+	switch p.layout {
+	case LayoutNested:
+		return b.startSidecarUnit(ctx, rt)
+	case LayoutFenced, LayoutConflict:
+		return nil, fmt.Errorf("%s: refusing to start sidecar: %s", rt.Host, p.reason)
+	}
+	return b.startSidecarChild(ctx, rt)
+}
+
+// startSidecarChild execs the host's live symlink with `sidecar run` under
+// the sidecar's EnvironmentFile, CARLOS_*-clean like the instance spawn. No
 // health wait — the sidecar is a pure outbound client with no socket to
 // probe; its own connect/backoff loop absorbs a slow instance. The live
 // symlink exists by now: the instance spawn checked it. The ctx is unused (an
 // exec doesn't block); it's here for the backend seam's symmetry.
 //
-// LEGACY co-spawn spawn path (see HasSidecar) — StartWorker is the native
-// spawn path for a standalone registry.Route.IsSidecar row.
-func (b *ExecBackend) StartSidecar(_ context.Context, rt registry.Route) (Proc, error) {
-	fileEnv, err := readEnvFile(b.sidecarEnvPath(rt.Host))
+// This arm serves the LEGACY co-spawn only (see HasSidecar) — StartWorker is
+// the native spawn path for a standalone registry.Route.IsSidecar row.
+func (b *ExecBackend) startSidecarChild(_ context.Context, rt registry.Route) (Proc, error) {
+	fileEnv, err := readEnvFile(b.pathsFor(rt).sidecarEnv)
 	if err != nil {
 		return nil, fmt.Errorf("read sidecar env: %w", err)
 	}
@@ -945,7 +1333,7 @@ func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra 
 	// version this call returns must name the build actually exec'd.
 	spawnVer, _ := b.LiveVersion(rt.Host)
 
-	fileEnv, err := b.instanceEnv(rt.Host)
+	fileEnv, err := b.instanceEnv(rt)
 	if err != nil {
 		return nil, "", err
 	}
@@ -989,6 +1377,35 @@ func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra 
 	return p, spawnVer, nil
 }
 
+// startSidecarUnit is StartSidecar's nested body: a sidecar has no health
+// wait either way, and no control listener of its own. Sidecar env is a
+// single layer, read straight from its own file, never merged with the
+// instance's two-layer config.
+func (b *ExecBackend) startSidecarUnit(ctx context.Context, rt registry.Route) (Proc, error) {
+	if err := b.nestedGate(rt); err != nil {
+		return nil, err
+	}
+	p, _, logs, fileEnv, err := b.prepare(rt, instancectl.RoleSidecar)
+	if err != nil {
+		return nil, err
+	}
+	argv := []string{b.liveLink(rt.Host), "sidecar", "run"}
+	if err := b.writeLaunch(p, instancectl.RoleSidecar, rt.Host, argv, childEnv(fileEnv)); err != nil {
+		logs.Close()
+		return nil, err
+	}
+	inv, err := b.Control.Start(ctx, rt.Host, instancectl.RoleSidecar, b.tier(rt).MemoryMax)
+	if err != nil {
+		logs.Close()
+		return nil, fmt.Errorf("%s: start sidecar unit: %w", rt.Host, err)
+	}
+	if inv == "" {
+		logs.Close()
+		return nil, fmt.Errorf("%s: %s exited before it was observed", rt.Host, instancectl.UnitName(instancectl.RoleSidecar, rt.Host))
+	}
+	return b.newUnitProc(rt, instancectl.RoleSidecar, p, inv, nil, logs), nil
+}
+
 // socketClient returns an HTTP client that dials an instance's unix socket
 // (request URLs use the placeholder host http://carlos).
 func socketClient(socket string) *http.Client {
@@ -996,7 +1413,7 @@ func socketClient(socket string) *http.Client {
 		Timeout: 3 * time.Second,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+				return unixdial.Checked(ctx, &net.Dialer{}, socket)
 			},
 		},
 	}

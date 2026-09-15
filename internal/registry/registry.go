@@ -124,7 +124,17 @@ type Route struct {
 	Caps string
 
 	Hibernate bool
-	Canary    bool
+	// Gate is the bcrypt hash of the host's shared password ("" = open),
+	// converged from provision.Record.Gate by SetGate and read by the edge
+	// on every request to the host (internal/gate). Validated at the
+	// console door, never here — SetCaps's rule. IN Fingerprint(): a gate
+	// set or cleared changes what the edge serves, and must reload it.
+	// Upsert preserves a non-empty value against an empty one (the
+	// caps/tunnel/unit idiom), so a full-row writer that predates the
+	// column can never silently open a gated host.
+	Gate string
+
+	Canary bool
 	// Replication is the route's litestream sync class — the rung of the
 	// replication ladder its database is replicated on. The vocabulary is
 	// the four Replication* constants below, and internal/activator maps it
@@ -457,6 +467,7 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN addrs TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN health TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN steering TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN gate TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN args TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN idle_seconds INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE routes ADD COLUMN max_run_seconds INTEGER NOT NULL DEFAULT 0`,
@@ -700,7 +711,7 @@ func (r *Registry) Accounts() ([]Account, error) {
 }
 
 // routeCols is the column list every route read and the one route write
-// share — 39 names, in this exact order. scanRoute's destinations, Upsert's
+// share — 40 names, in this exact order. scanRoute's destinations, Upsert's
 // placeholder row and Upsert's argument list all count from here: adding a
 // column means adding it in FOUR places, and a miscount is a silent column
 // shift rather than an error (TestUpsertRoundTripsAllColumns is what catches
@@ -709,7 +720,7 @@ const routeCols = `host, slug, kind, socket, addr, status, last_error, db_path,
 version, prev_version, app, pool, region, channel, hibernate, canary,
 replication, next_due, backing, status_named, platform, dns_status,
 dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
-provisioned, seed, unit, fleet_box, addrs, health, steering, created_at,
+provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds`
 
 func scanRoute(scan func(...any) error) (Route, error) {
@@ -720,7 +731,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
 		&sn, &plat, &t.DNSStatus, &t.DNSCheckedAt, &t.CertExpiresAt, &t.Account,
 		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.Unit, &t.FleetBox,
-		&t.Addrs, &t.Health, &t.Steering, &t.CreatedAt,
+		&t.Addrs, &t.Health, &t.Steering, &t.Gate, &t.CreatedAt,
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
@@ -782,13 +793,13 @@ func (r *Registry) Delete(host string) error {
 	return err
 }
 
-// Upsert inserts or updates a route by host. Eleven columns are deliberately
+// Upsert inserts or updates a route by host. Twelve columns are deliberately
 // not plain overwrites — `environment`, `caps`, `tunnel`, `provisioned`,
-// `seed`, `unit`, `fleet_box`, `replication`, `args`, `idle_seconds` and
-// `max_run_seconds` all keep the existing row's value when the incoming
+// `seed`, `unit`, `fleet_box`, `replication`, `gate`, `args`, `idle_seconds`
+// and `max_run_seconds` all keep the existing row's value when the incoming
 // Route carries the zero one.
 //
-// The reason is the same for all eleven, and it is structural: a full-row
+// The reason is the same for all twelve, and it is structural: a full-row
 // Upsert caller (`carlos add`, the domains reconciler's two mint paths, the
 // provision pass's mint) builds its Route from what IT knows, and none of
 // them knows about the columns another feature owns. `environment` was the
@@ -927,7 +938,7 @@ func (r *Registry) Upsert(t Route) error {
 	}
 	_, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr, status=excluded.status, last_error=excluded.last_error,
@@ -949,6 +960,7 @@ ON CONFLICT(host) DO UPDATE SET
   unit=CASE WHEN excluded.unit = '' THEN routes.unit ELSE excluded.unit END,
   fleet_box=CASE WHEN excluded.fleet_box = '' THEN routes.fleet_box ELSE excluded.fleet_box END,
   addrs=excluded.addrs, health=excluded.health, steering=excluded.steering,
+  gate=CASE WHEN excluded.gate = '' THEN routes.gate ELSE excluded.gate END,
   args=CASE WHEN excluded.args = '' THEN routes.args ELSE excluded.args END,
   idle_seconds=CASE WHEN excluded.idle_seconds = 0 THEN routes.idle_seconds ELSE excluded.idle_seconds END,
   max_run_seconds=CASE WHEN excluded.max_run_seconds = 0 THEN routes.max_run_seconds ELSE excluded.max_run_seconds END`,
@@ -958,7 +970,7 @@ ON CONFLICT(host) DO UPDATE SET
 		b2i(t.StatusNamed), b2i(t.Platform), t.DNSStatus, t.DNSCheckedAt,
 		t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel,
 		b2i(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health,
-		t.Steering, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds)
+		t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds)
 	return err
 }
 
@@ -1285,6 +1297,25 @@ func (r *Registry) SetUpstreams(host, addr, addrs, health string) error {
 // underneath, not silently do nothing.
 func (r *Registry) SetSteering(host, steering string) error {
 	res, err := r.sql.Exec(`UPDATE routes SET steering = ? WHERE host = ?`, steering, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetGate stamps or clears a route's password gate — the narrow UPDATE the
+// provision converge uses (never a full-row Upsert, which preserves a set
+// gate by design and so could not clear one). Errors on an unmatched host,
+// SetBacking's contract.
+func (r *Registry) SetGate(host, hash string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET gate = ? WHERE host = ?`, hash, host)
 	if err != nil {
 		return err
 	}
@@ -2040,7 +2071,7 @@ func (r *Registry) Fingerprint() (string, error) {
 	}
 	rows, err := db.Query(`
 SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
-       db_path, region, fleet_box, addrs, health
+       db_path, region, fleet_box, addrs, health, gate
 FROM routes ORDER BY rowid`)
 	if err != nil {
 		return "", err
@@ -2050,14 +2081,14 @@ FROM routes ORDER BY rowid`)
 	n := 0
 	for rows.Next() {
 		var rowid, hibernate int64
-		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health string
+		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate string
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
-			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health); err != nil {
+			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate); err != nil {
 			return "", err
 		}
-		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e",
+		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e",
 			rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
-			dbPath, region, fleetBox, addrs, health)
+			dbPath, region, fleetBox, addrs, health, gate)
 		n++
 	}
 	if err := rows.Err(); err != nil {

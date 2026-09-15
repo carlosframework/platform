@@ -281,6 +281,18 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 	// creates an app of that name the credential silently acquires authority
 	// over an app its minter never chose.
 	app := strings.TrimSpace(r.FormValue("app"))
+	// Said HERE as well as in NewServicePrincipal, and the duplication is
+	// deliberate rather than the thing §3.4 warns about. The store keeps the
+	// AUTHORITY — one place, so neither mint door can forget it — and this is
+	// a validation, refusing before the passkey trip the way every other
+	// unusable field on this form does. A form that sent an owner through a
+	// step-up to be told "could not mint, try again" would send them round the
+	// same impossible loop; the arm below still catches it if this drifts.
+	if role == svcrole.Service && app == "" {
+		back("err", "A service credential must name one app. It is held by an app at runtime, "+
+			"and an account-wide one would reach every app in this account. Nothing was minted.")
+		return
+	}
 	if app != "" {
 		found, err := s.store.HasAppIn(acct.ID, app)
 		if err != nil {
@@ -302,6 +314,16 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 		// to fix and a busy database is not.
 		if errors.Is(err, ErrServiceNameTaken) {
 			back("err", "This account already has a live credential called “"+name+"”. Nothing was minted.")
+			return
+		}
+		// The form is the door that OFFERS an account-wide credential, so it
+		// is the one most likely to meet this refusal — and the one where
+		// "could not mint, try again" is worst: the owner would retry the
+		// same impossible request. Same words as the API door, so the two
+		// cannot describe the same rule differently.
+		if errors.Is(err, ErrAccountScopedService) {
+			back("err", "A service credential must name one app. It is held by an app at runtime, "+
+				"and an account-wide one would reach every app in this account. Nothing was minted.")
 			return
 		}
 		log.Printf("console: service create %s/%s: %v", acct.Sqid, name, err)

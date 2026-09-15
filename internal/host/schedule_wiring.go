@@ -15,6 +15,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/schedule"
@@ -84,7 +85,7 @@ func newScheduleDeps(reg *registry.Registry, store release.Store, svc *activator
 		runner: &schedule.Runner{
 			Reg:     reg,
 			Deliver: &activatorDeliverer{svc: svc},
-			Token:   scheduleToken(dd),
+			Token:   scheduleToken(dd, svc, reg),
 			Event:   event,
 			Box:     box,
 			Build:   version.Build,
@@ -157,10 +158,11 @@ func armSchedule(reg *registry.Registry, store release.Store, storeErr error, sv
 // The error is redacted: it reaches the row's last_status and from there the
 // bucket status object and `carlos schedule ls`, and a member must not learn
 // the box's filesystem layout from it.
-func scheduleToken(dd string) func(host string) (string, error) {
-	read := schedule.TokenFromEnvFile(dd)
-	return func(host string) (string, error) {
-		if err := activator.EnsureAdminToken(filepath.Join(dd, host+".env")); err != nil {
+func scheduleToken(dd string, svc *activator.Service, reg *registry.Registry) func(host string) (string, error) {
+	paths := envPathFor(dd, reg)
+	read := schedule.TokenFromEnvPaths(paths)
+	prepare := func(host string) (string, error) {
+		if err := activator.EnsureAdminToken(paths(host)); err != nil {
 			return "", errors.New(activator.RedactPaths(err.Error()))
 		}
 		tok, err := read(host)
@@ -168,6 +170,39 @@ func scheduleToken(dd string) func(host string) (string, error) {
 			return "", errors.New(activator.RedactPaths(err.Error()))
 		}
 		return tok, nil
+	}
+	return func(host string) (string, error) {
+		if svc == nil {
+			return prepare(host)
+		}
+		return svc.PrepareScheduledToken(host, func() (string, error) {
+			return prepare(host)
+		})
+	}
+}
+
+// envPathFor is scheduleToken's route to an instance's own env file: flat by
+// default, and the nested layout's own <host>.env (design §7) when this
+// box's registry classifies the host as a nested row. It is the SAME
+// classification the exec backend used to decide where it spawned the
+// instance in the first place (activator.Classify), so the runner and the
+// token-ensure step ask the file the backend actually wrote rather than
+// guessing the flat path for every host. reg nil (a test with no registry
+// in hand) is every host flat, byte-identical to before this existed.
+func envPathFor(dd string, reg *registry.Registry) func(host string) string {
+	flat := func(host string) string { return filepath.Join(dd, host+".env") }
+	if reg == nil {
+		return flat
+	}
+	return func(host string) string {
+		rt, err := reg.Get(host)
+		if err != nil || rt == nil {
+			return flat(host)
+		}
+		if layout, _ := activator.Classify(*rt, activator.LayoutInputs{DataDir: dd}); layout == activator.LayoutNested {
+			return filepath.Join(provision.InstanceDir(dd, host), host+".env")
+		}
+		return flat(host)
 	}
 }
 

@@ -25,16 +25,18 @@ func TestFlagshipBoxNamesSurviveTheirAlarms(t *testing.T) {
 		{Name: "carlos-flagship-ie-mem-low", State: "OK"},
 		{Name: "carlos-flagship-ie-reachability", State: "OK"},
 	}
-	// ArchEstate, not ArchView: #387 split the page into two estates drawn one
-	// above the other, and layout/RenderArchSVG each take one estate now.
-	// These three pins are about a box's own pixels, so they belong to an
-	// estate and are otherwise unchanged.
-	v := ArchEstate{Nodes: []Node{
+	// ArchBand, not ArchView: #387 split the page into two estates drawn one
+	// above the other and #390 split each estate into one band per region,
+	// and layout/RenderArchSVG each take one band now. These pins are about
+	// a box's own pixels, so they belong to a band and are otherwise
+	// unchanged.
+	var v ArchBand
+	v.Nodes = []Node{
 		{ID: "box:ie", Kind: "box", Title: "carlos-flagship-ie",
 			Subtitle: "t4g.medium running", Alarms: two},
 		{ID: "box:au", Kind: "box", Title: "carlos-flagship-au",
 			Subtitle: "t4g.small running", Alarms: two},
-	}}
+	}
 	layout(&v)
 	out := string(RenderArchSVG(v))
 	for _, want := range []string{"carlos-flagship-ie", "carlos-flagship-au"} {
@@ -51,19 +53,29 @@ func TestFlagshipBoxNamesSurviveTheirAlarms(t *testing.T) {
 	}
 }
 
-// TestAlarmMarksClearBothTextLines: the marks moved off the title's line, so
-// they have to sit below the subtitle's baseline rather than merely somewhere
-// else — otherwise the fix trades a truncated title for a mark drawn over the
-// words — and inside the rect they belong to.
-func TestAlarmMarksClearBothTextLines(t *testing.T) {
-	n := Node{ID: "box:ie", Kind: "box", Title: "carlos-flagship-ie", Y: 24, H: nodeH,
-		Alarms: []NodeAlarm{{Name: "a", State: "OK"}}}
-	const subtitleBaseline = 44 // where RenderArchSVG draws .archsub
-	if got := alarmRow(n) - n.Y; got <= subtitleBaseline {
-		t.Errorf("alarm centre at +%d, want below the subtitle baseline (+%d)", got, subtitleBaseline)
-	}
-	if alarmRow(n)+alarmR > n.Y+n.H {
-		t.Errorf("alarm at +%d (r=%d) overflows a node %d tall", alarmRow(n)-n.Y, alarmR, n.H)
+// TestAlarmMarksClearEveryTextLine: the marks moved off the title's line, so
+// they have to sit below the LAST baseline rather than merely somewhere else
+// — otherwise the fix trades a truncated title for a mark drawn over the
+// words — and inside the rect they belong to. Since #390 a box card carries
+// Extra lines (its apps, its instance counts) under the subtitle, each
+// nodeLineH further down, so the last baseline is not the subtitle's and the
+// check runs at every line count a card can have.
+func TestAlarmMarksClearEveryTextLine(t *testing.T) {
+	for _, extra := range [][]string{nil, {"console, kass"}, {"console, kass", "static 3 · resident 4"}} {
+		n := Node{ID: "box:ie", Kind: "box", Title: "carlos-flagship-ie", Y: 24,
+			Extra: extra, Alarms: []NodeAlarm{{Name: "a", State: "OK"}}}
+		n.H = nodeHeight(n)
+		// Where RenderArchSVG draws the last .archsub: the subtitle at +44,
+		// then one nodeLineH per Extra line. The mark's TOP edge has to clear
+		// the descenders below that baseline, not just its centre.
+		last := 44 + len(extra)*nodeLineH
+		const descender = 3
+		if top := alarmRow(n) - alarmR - n.Y; top <= last+descender {
+			t.Errorf("%d extra lines: alarm top at +%d, want below the last baseline (+%d) and its descenders", len(extra), top, last)
+		}
+		if alarmRow(n)+alarmR > n.Y+n.H {
+			t.Errorf("%d extra lines: alarm at +%d (r=%d) overflows a node %d tall", len(extra), alarmRow(n)-n.Y, alarmR, n.H)
+		}
 	}
 }
 

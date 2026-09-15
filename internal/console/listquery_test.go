@@ -24,6 +24,20 @@ func TestHealthSlugRoundTrips(t *testing.T) {
 	}
 }
 
+func TestHealthToneUsesExistingChipStyles(t *testing.T) {
+	tests := map[string]string{
+		"Running": "ok", "Serving": "ok",
+		"Failed": "attention", "Not responding": "attention",
+		"Asleep": "notdeployed", "Setting up": "notdeployed",
+		"No readings": "unknown",
+	}
+	for word, want := range tests {
+		if got := healthTone(word); got != want {
+			t.Errorf("healthTone(%q) = %q, want %q", word, got, want)
+		}
+	}
+}
+
 func TestPageFiltersAndCounts(t *testing.T) {
 	rows := rowsFor("a.x", "ab.x", "b.x")
 	rows[2].HealthWord = "Asleep"
@@ -61,6 +75,19 @@ func TestPageGarbageCursorStartsOver(t *testing.T) {
 	p := pageInstanceRows(rows, instanceQuery{Cursor: "!!not-base64!!"}, 50)
 	if len(p.Rows) != 2 {
 		t.Fatalf("bad cursor must degrade to page one: %+v", p)
+	}
+}
+
+func TestPageAcceptsLegacyCursorAndPastLastIsEmpty(t *testing.T) {
+	rows := rowsFor("a.x", "b.x")
+	legacy := encodeInstanceCursor("a.x")
+	p := pageInstanceRows(rows, instanceQuery{Cursor: legacy}, 50)
+	if len(p.Rows) != 1 || p.Rows[0].Host != "b.x" {
+		t.Fatalf("legacy cursor: %+v", p)
+	}
+	p = pageInstanceRows(rows, instanceQuery{Cursor: encodeInstanceCursor("z.x")}, 50)
+	if len(p.Rows) != 0 || p.NextCursor != "" {
+		t.Fatalf("past-last cursor: %+v", p)
 	}
 }
 

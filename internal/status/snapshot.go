@@ -97,6 +97,13 @@ type Probes struct {
 	// unknown/not-applicable for both, never a guess.
 	Release string
 	Tunnel  string
+	// Platform is runtime.GOOS-runtime.GOARCH, so the console knows which
+	// artifacts a platform promote must mirror. SystemChannel is the box's
+	// CARLOS_SYSTEM_CHANNEL, so the console knows which boxes a promote
+	// reaches. System is root's last self-update outcome (spec §5, §6).
+	Platform      string
+	SystemChannel string
+	System        *SystemState
 	// Upstreams is this box's edge probe table — route host -> per-upstream
 	// state — read WHOLE from the prober on every tick (internal/edge's
 	// Edge.UpstreamStates), never accumulated across ticks. That rebuild is
@@ -145,17 +152,32 @@ type UpstreamState struct {
 	LastError string    `json:"last_error,omitempty"` // dial vs status, for the log/dashboard
 }
 
+// SystemState is the last platform self-update outcome root recorded on the
+// box, published so `carlos system status` can show a rolled-back box with
+// its reason within one heartbeat.
+type SystemState struct {
+	Channel    string    `json:"channel"`
+	Version    string    `json:"version"`
+	PromotedAt time.Time `json:"promoted_at"`
+	Outcome    string    `json:"outcome"`
+	Reason     string    `json:"reason,omitempty"`
+	At         time.Time `json:"at"`
+}
+
 // BoxMetrics is the raw, PRIVATE block: real numbers, never banded. It lives
 // in status/boxes/<label>.json — which only fleet-status machinery and
 // operators read — and is deliberately NOT copied into FleetBox, so the
 // publicly served fleet.json keeps the banded-words-only commitment. See the
 // package doc comment for why this block is safe to exist at all.
 type BoxMetrics struct {
-	MemTotalBytes *int64   `json:"mem_total_bytes,omitempty"`
-	MemAvailBytes *int64   `json:"mem_avail_bytes,omitempty"`
-	Load1         *float64 `json:"load1,omitempty"`
-	DiskFreeBytes *int64   `json:"disk_free_bytes,omitempty"`
-	Release       string   `json:"release,omitempty"` // running binary's version.Build
+	MemTotalBytes *int64       `json:"mem_total_bytes,omitempty"`
+	MemAvailBytes *int64       `json:"mem_avail_bytes,omitempty"`
+	Load1         *float64     `json:"load1,omitempty"`
+	DiskFreeBytes *int64       `json:"disk_free_bytes,omitempty"`
+	Release       string       `json:"release,omitempty"`        // running binary's version.Build
+	Platform      string       `json:"platform,omitempty"`       // runtime.GOOS-runtime.GOARCH
+	SystemChannel string       `json:"system_channel,omitempty"` // CARLOS_SYSTEM_CHANNEL
+	System        *SystemState `json:"system,omitempty"`         // last self-update outcome
 	// InstanceID is the cloud machine this box IS — read from the instance
 	// metadata service by the box itself (status.InstanceID). "" means no
 	// cloud machine owns it: a Pi, a laptop, someone else's hardware.
@@ -567,12 +589,13 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	// alias) has nothing to say, not something empty to say.
 	if p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
 		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" ||
-		p.InstanceID != "" ||
+		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
 		len(routeVersions) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 {
 		box.Metrics = &BoxMetrics{
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
 			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes,
 			Release: p.Release, Tunnel: p.Tunnel,
+			Platform: p.Platform, SystemChannel: p.SystemChannel, System: p.System,
 			InstanceID:    p.InstanceID,
 			RouteVersions: routeVersions,
 			Aliases:       aliasReadings,

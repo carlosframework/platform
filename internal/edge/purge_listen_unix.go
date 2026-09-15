@@ -17,7 +17,7 @@ import (
 // before being chmod'd to 0600.
 var listenMu sync.Mutex
 
-// secureUnixListen binds socketPath as a unix socket reachable only by its
+// SecureUnixListen binds socketPath as a unix socket reachable only by its
 // owner, removing any stale file left behind by a crashed previous instance.
 //
 // The owner-only guarantee is the whole point of the function and the reason
@@ -25,7 +25,7 @@ var listenMu sync.Mutex
 // that anyone on the box can connect to hands out exactly the wake-storm
 // lever this feature exists to remove. Making that guarantee unrepresentable
 // on an OS without umask is safer than making it a no-op there.
-func secureUnixListen(socketPath string) (net.Listener, error) {
+func SecureUnixListen(socketPath string) (net.Listener, error) {
 	if err := os.Remove(socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}

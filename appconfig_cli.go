@@ -340,6 +340,7 @@ func parseKV(args []string) (map[string]string, error) {
 
 func runEnvSet(args []string) {
 	fs := flag.NewFlagSet("env set", flag.ExitOnError)
+	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to set in (omit for the default bundle)")
 	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
@@ -365,8 +366,12 @@ func runEnvSet(args []string) {
 		for k, v := range kv {
 			set[k] = appconfig.Var{Kind: "env", Value: v}
 		}
+		message, merr := resolveMutationMessage(fs, messageFlags)
+		if merr != nil {
+			log.Fatalf("env set: %v", merr)
+		}
 		res, err := sess.configApply(context.Background(), acct, app2,
-			apiConfigApply{Environment: *environment, Set: set})
+			apiConfigApply{Environment: *environment, Set: set, Message: message})
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -400,6 +405,7 @@ func mapKeys(kv map[string]string) []string {
 
 func runEnvUnset(args []string) {
 	fs := flag.NewFlagSet("env unset", flag.ExitOnError)
+	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to remove from (omit for the default bundle)")
 	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
@@ -420,8 +426,12 @@ func runEnvUnset(args []string) {
 		printUsing(os.Stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
+		message, merr := resolveMutationMessage(fs, messageFlags)
+		if merr != nil {
+			log.Fatalf("env unset: %v", merr)
+		}
 		res, err := sess.configApply(context.Background(), acct, app2,
-			apiConfigApply{Environment: *environment, Unset: fs.Args()})
+			apiConfigApply{Environment: *environment, Unset: fs.Args(), Message: message})
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -552,6 +562,7 @@ func printEnvList(app, environment, execDelivery string, vars map[string]string)
 // is refused there, by name, rather than accepted as a synonym.
 func runEnvExecDelivery(args []string) {
 	fs := flag.NewFlagSet("env exec-delivery", flag.ExitOnError)
+	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs,
 		"named environment bundle to set the flag in (omit for the app's default bundle)")
@@ -615,8 +626,12 @@ func runEnvExecDelivery(args []string) {
 		if value != "" {
 			wire = value
 		}
+		message, merr := resolveMutationMessage(fs, messageFlags)
+		if merr != nil {
+			log.Fatalf("env exec-delivery: %v", merr)
+		}
 		res, err := sess.configApply(context.Background(), acct, appName,
-			apiConfigApply{Environment: *environment, ExecDelivery: &wire})
+			apiConfigApply{Environment: *environment, ExecDelivery: &wire, Message: message})
 		if err != nil {
 			log.Fatal(err)
 		}

@@ -38,9 +38,12 @@ func TestAPIInstanceMoveVerbs(t *testing.T) {
 	put("control/edges/uk-box.json", `{"v":1,"box":"uk-box","eip":"1.2.3.4","placement":"uk","data_bucket":"data-uk","data_bucket_region":"eu-west-2","hosts":{}}`)
 	moveURL := u + "/acme.go.tito.io/move"
 
-	// Unarmed target → 400 naming the set.
-	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"se"}`); code != http.StatusBadRequest || !strings.Contains(out, "armed: uk") {
-		t.Fatalf("move to unarmed = %d %s, want 400 naming the set", code, out)
+	// A target with no staging bucket → 400 naming the set that can take one.
+	// The move door's bar is the target's published data_bucket, because
+	// that is exactly what internal/host's moveTargets demands before a move
+	// can even be prepared.
+	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"se"}`); code != http.StatusBadRequest || !strings.Contains(out, "Regions that can: uk") {
+		t.Fatalf("move to a region with no staging bucket = %d %s, want 400 naming the set", code, out)
 	}
 	// Same region → 409 (the transition's own conflict).
 	if code, _, out := rawReq(t, http.MethodPost, u+"/acme.go.tito.io/move", token, `{"region":"ie"}`); code != http.StatusBadRequest && code != http.StatusConflict {

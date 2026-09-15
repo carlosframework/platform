@@ -24,6 +24,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/unixdial"
 )
 
 // OptDir is the on-box install root: CARLOS_OPT_DIR, default /opt/carlos.
@@ -369,7 +371,7 @@ func unixHTTPClient(socket string) *http.Client {
 		Timeout: 3 * time.Second,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+				return unixdial.Checked(ctx, &net.Dialer{}, socket)
 			},
 		},
 	}

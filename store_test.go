@@ -11,12 +11,28 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"flag"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/objstore"
 )
+
+func approvedEntitlement() *objstore.Entitlement {
+	return &objstore.Entitlement{
+		Schema:  objstore.EntitlementSchema,
+		Account: "bac",
+		Applied: &objstore.Applied{By: "owner@example.com", At: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)},
+		Decision: &objstore.Decision{Approved: true, By: "operator@example.com",
+			At: time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)},
+	}
+}
 
 // ---- apiSession.store* wire shape -------------------------------------------
 
@@ -98,6 +114,206 @@ func TestAPISessionStoreCreateSendsChosenPrefix(t *testing.T) {
 	}
 }
 
+func TestStoreCreateAndProvisionPrintsDeclarationBeforeProvisionFailure(t *testing.T) {
+	var paths []string
+	var out bytes.Buffer
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/api/cli/apps/bac/keymail/store":
+			json.NewEncoder(w).Encode(apiStoreReply{
+				App: "keymail", Backend: "aws", Entitlement: approvedEntitlement(),
+				Declared: &apiStoreDeclared{EnvPrefix: "CARLOS_STORE", By: "owner@example.com"},
+				EnvNames: []string{"CARLOS_STORE_BUCKET"},
+			})
+		case "/api/cli/apps/bac/keymail/store/provision":
+			if !strings.Contains(out.String(), "declared a store for keymail") {
+				t.Errorf("provision began before declaration was printed: %q", out.String())
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			json.NewEncoder(w).Encode(map[string]string{"error": "object storage provisioning failed — retry store create; a recently destroyed bucket name may still be unavailable"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	err := storeCreateAndProvision(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bac"}, "keymail", "", &out)
+	if err == nil || !strings.Contains(err.Error(), "provisioning failed") {
+		t.Fatalf("error = %v, want provision failure", err)
+	}
+	if got := strings.Join(paths, ","); got != "/api/cli/apps/bac/keymail/store,/api/cli/apps/bac/keymail/store/provision" {
+		t.Fatalf("paths = %q, want declare then provision", got)
+	}
+}
+
+func TestStoreCreateAndProvisionBranchesOnReply(t *testing.T) {
+	tests := []struct {
+		name        string
+		backend     string
+		entitlement *objstore.Entitlement
+		wantCalls   int
+	}{
+		{name: "approved with backend", backend: "aws", entitlement: approvedEntitlement(), wantCalls: 2},
+		{name: "approved without backend", entitlement: approvedEntitlement(), wantCalls: 1},
+		{name: "not applied", backend: "aws", wantCalls: 1},
+		{name: "pending", backend: "aws", entitlement: &objstore.Entitlement{Applied: &objstore.Applied{}}, wantCalls: 1},
+		{name: "declined", backend: "aws", entitlement: &objstore.Entitlement{Applied: &objstore.Applied{}, Decision: &objstore.Decision{Approved: false}}, wantCalls: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if strings.HasSuffix(r.URL.Path, "/provision") {
+					json.NewEncoder(w).Encode(apiStoreReply{App: "keymail", Backend: tt.backend, Entitlement: tt.entitlement, Provisioned: &apiStoreProvisioned{Bucket: "b", Region: "eu-west-1", IAMUser: "u"}})
+					return
+				}
+				json.NewEncoder(w).Encode(apiStoreReply{App: "keymail", Backend: tt.backend, Entitlement: tt.entitlement, Declared: &apiStoreDeclared{EnvPrefix: "CARLOS_STORE"}})
+			}))
+			defer ts.Close()
+			if err := storeCreateAndProvision(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bac"}, "keymail", "", new(bytes.Buffer)); err != nil {
+				t.Fatal(err)
+			}
+			if calls != tt.wantCalls {
+				t.Fatalf("calls = %d, want %d", calls, tt.wantCalls)
+			}
+		})
+	}
+}
+
+func TestStoreProvisionUsesLongWalkClient(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(40 * time.Millisecond)
+		json.NewEncoder(w).Encode(apiStoreReply{App: "keymail"})
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+	s.c.httpc.Timeout = time.Millisecond
+	if _, err := s.storeProvision(context.Background(), apiAcct{Seg: "bac"}, "keymail"); err != nil {
+		t.Fatalf("storeProvision inherited ordinary JSON timeout: %v", err)
+	}
+	if s.c.httpc.Timeout != time.Millisecond {
+		t.Fatalf("ordinary client timeout changed to %s", s.c.httpc.Timeout)
+	}
+}
+
+func TestStoreOperatorDoorsUseExplicitSqidWithoutMembershipResolution(t *testing.T) {
+	var paths []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.Method+" "+r.URL.RequestURI())
+		json.NewEncoder(w).Encode(apiStoreAccountReply{Account: "bac", Entitlement: &objstore.Entitlement{Account: "bac"}})
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+	if _, err := s.storeApprove(context.Background(), "bac"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.storeDecline(context.Background(), "bac", "not yet"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"POST /api/cli/accounts/bac/store/approve",
+		"POST /api/cli/accounts/bac/store/decline",
+	}
+	if strings.Join(paths, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("paths = %#v, want %#v", paths, want)
+	}
+	if s.acctsFetched {
+		t.Fatal("operator decision fetched memberships")
+	}
+}
+
+func TestRunStoreApproveWithSessionDoesNotResolveMemberships(t *testing.T) {
+	var path string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.RequestURI()
+		json.NewEncoder(w).Encode(apiStoreAccountReply{Account: "bac", Entitlement: &objstore.Entitlement{Account: "bac"}})
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+	var out bytes.Buffer
+	if err := runStoreApproveWithSession(context.Background(), s, []string{"--account", "bac"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if path != "/api/cli/accounts/bac/store/approve" {
+		t.Fatalf("path = %q", path)
+	}
+	if s.acctsFetched {
+		t.Fatal("store approve fetched memberships")
+	}
+}
+
+func TestRunStoreApproveHelpAndValidationStopBeforeNetwork(t *testing.T) {
+	hits := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+
+	var help bytes.Buffer
+	if err := runStoreApproveWithSession(context.Background(), s, []string{"--help"}, &help); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("--help error = %v, want flag.ErrHelp", err)
+	}
+	if !strings.Contains(help.String(), "usage: carlos store approve") || !strings.Contains(help.String(), "--account") {
+		t.Fatalf("--help output = %q", help.String())
+	}
+	for _, args := range [][]string{{"--account", "account-name"}, {"--account", "bac", "extra"}, {}} {
+		if err := runStoreApproveWithSession(context.Background(), s, args, io.Discard); err == nil {
+			t.Fatalf("args %q succeeded", args)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("validation made %d requests", hits)
+	}
+}
+
+func TestStoreApplyUsesOwnerAccountPathAndApprovalsUseFleetPath(t *testing.T) {
+	var paths []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.Method+" "+r.URL.RequestURI())
+		if r.URL.Path == "/api/cli/store/approvals" {
+			json.NewEncoder(w).Encode(apiStoreApprovalsReply{Applications: []*objstore.Entitlement{{Account: "bac"}}})
+			return
+		}
+		json.NewEncoder(w).Encode(apiStoreAccountReply{Account: "bac", Entitlement: &objstore.Entitlement{Account: "bac"}})
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+	if _, err := s.storeApply(context.Background(), apiAcct{Seg: "bac", Exact: true}, "needed for backups"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.storeApprovals(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"POST /api/cli/accounts/bac/store/apply?exact=sqid", "GET /api/cli/store/approvals"}
+	if strings.Join(paths, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("paths = %#v, want %#v", paths, want)
+	}
+}
+
+func TestStoreOperatorBareNotFoundDoesNotSuggestMembership(t *testing.T) {
+	ts := httptest.NewServer(http.NotFoundHandler())
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+	for name, call := range map[string]func() error{
+		"approve":   func() error { _, err := s.storeApprove(context.Background(), "bac"); return err },
+		"decline":   func() error { _, err := s.storeDecline(context.Background(), "bac", "no"); return err },
+		"approvals": func() error { _, err := s.storeApprovals(context.Background()); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			if err == nil || !strings.Contains(err.Error(), "operator access") {
+				t.Fatalf("error = %v, want operator guidance", err)
+			}
+			if strings.Contains(err.Error(), "member") {
+				t.Fatalf("operator error suggests target membership: %v", err)
+			}
+		})
+	}
+}
+
 // TestAPISessionStoreGetWireShape pins handleAPIStoreGet's contract: a GET
 // to the same .../store path, decoding the full reply including drift and
 // pending-finish.
@@ -108,7 +324,7 @@ func TestAPISessionStoreGetWireShape(t *testing.T) {
 		json.NewEncoder(w).Encode(map[string]any{
 			"app": "keymail", "backend": "aws",
 			"declared":       map[string]any{"env_prefix": "CARLOS_STORE", "at": "2026-08-10T12:00:00Z", "by": "a@keymail.dev"},
-			"grant":          map[string]any{"backend": "aws", "at": "2026-08-10T12:01:00Z", "by": "ops@keymail.dev"},
+			"grant":          map[string]any{"backend": "aws", "at": "2026-08-10T12:01:00Z", "by": "ops@keymail.dev", "source": "account-approval"},
 			"provisioned":    map[string]any{"bucket": "b1", "region": "eu-west-1", "iam_user": "u1", "user_arn": "arn:aws:iam::1:user/u1", "key_id": "AKIA1", "at": "2026-08-10T12:02:00Z"},
 			"env_names":      []string{"CARLOS_STORE_BUCKET", "CARLOS_STORE_REGION", "CARLOS_STORE_ACCESS_KEY", "CARLOS_STORE_SECRET_KEY"},
 			"pending_finish": true,
@@ -132,6 +348,9 @@ func TestAPISessionStoreGetWireShape(t *testing.T) {
 	}
 	if res.Provisioned == nil || res.Provisioned.KeyID != "AKIA1" {
 		t.Fatalf("Provisioned = %+v, want the echoed key id", res.Provisioned)
+	}
+	if res.Grant == nil || res.Grant.Source != "account-approval" {
+		t.Fatalf("Grant = %+v, want account-approval source", res.Grant)
 	}
 }
 
@@ -320,7 +539,7 @@ func TestPrintStoreCreate(t *testing.T) {
 	})
 	out := buf.String()
 	for _, want := range []string{"keymail", "CARLOS_STORE", "CARLOS_STORE_BUCKET", "CARLOS_STORE_REGION",
-		"nothing is provisioned", "operator grants it"} {
+		"this account is not approved for object storage", "carlos store apply"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("printStoreCreate missing %q:\n%s", want, out)
 		}
@@ -496,6 +715,96 @@ func TestPrintStoreStatusDeclaredNotProvisioned(t *testing.T) {
 	}
 }
 
+func TestPrintStoreEntitlementStates(t *testing.T) {
+	when := time.Date(2026, 9, 2, 15, 4, 5, 0, time.UTC)
+	tests := []struct {
+		name   string
+		ent    *objstore.Entitlement
+		want   []string
+		absent []string
+	}{
+		{name: "not applied", want: []string{"this account is not approved for object storage", "carlos store apply"}},
+		{name: "pending", ent: &objstore.Entitlement{Applied: &objstore.Applied{By: "owner@example.com", At: when}}, want: []string{"applied by owner@example.com on 2026-09-02T15:04:05Z", "waiting for a deployment operator"}},
+		{name: "approved decision only", ent: &objstore.Entitlement{Decision: &objstore.Decision{Approved: true}}, absent: []string{"not approved", "waiting for a deployment operator", "declined"}},
+		{name: "declined decision only", ent: &objstore.Entitlement{Decision: &objstore.Decision{Reason: "need billing details"}}, want: []string{"declined", "need billing details", "apply again"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			printStoreStatus(&out, apiStoreReply{App: "keymail", Backend: "aws", Declared: &apiStoreDeclared{EnvPrefix: "CARLOS_STORE"}, Entitlement: tt.ent})
+			for _, want := range tt.want {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("missing %q:\n%s", want, out.String())
+				}
+			}
+			for _, absent := range tt.absent {
+				if strings.Contains(out.String(), absent) {
+					t.Errorf("contains %q:\n%s", absent, out.String())
+				}
+			}
+		})
+	}
+}
+
+func TestPrintStoreStatusRepairVerbFollowsCurrentApproval(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		ent  *objstore.Entitlement
+		want string
+	}{
+		{name: "approved", ent: approvedEntitlement(), want: "carlos store create --app keymail"},
+		{name: "revoked", ent: &objstore.Entitlement{Applied: &objstore.Applied{}, Decision: &objstore.Decision{Approved: false}}, want: "carlos store grant --app keymail"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var partial bytes.Buffer
+			printStoreStatus(&partial, apiStoreReply{App: "keymail", Backend: "aws", Declared: &apiStoreDeclared{EnvPrefix: "CARLOS_STORE"}, Grant: &apiStoreGrantBlock{}, Entitlement: tt.ent})
+			if !strings.Contains(partial.String(), tt.want) {
+				t.Fatalf("partial grant output missing %q:\n%s", tt.want, partial.String())
+			}
+			var drift bytes.Buffer
+			printStoreStatus(&drift, apiStoreReply{App: "keymail", Backend: "aws", Declared: &apiStoreDeclared{EnvPrefix: "CARLOS_STORE"}, Provisioned: &apiStoreProvisioned{}, MissingVars: []string{"CARLOS_STORE_SECRET_KEY"}, Entitlement: tt.ent})
+			if !strings.Contains(drift.String(), tt.want) {
+				t.Fatalf("drift output missing %q:\n%s", tt.want, drift.String())
+			}
+		})
+	}
+}
+
+func TestPrintStoreCreateProvisionedAndDrift(t *testing.T) {
+	var healthy bytes.Buffer
+	printStoreCreate(&healthy, apiStoreReply{App: "keymail", Backend: "aws", Declared: &apiStoreDeclared{EnvPrefix: "CARLOS_STORE"}, Provisioned: &apiStoreProvisioned{Bucket: "b", Region: "eu-west-1", IAMUser: "u"}})
+	if !strings.Contains(healthy.String(), "bucket b") || strings.Contains(healthy.String(), "nothing is provisioned") {
+		t.Fatalf("healthy provisioned output = %q", healthy.String())
+	}
+
+	var drift bytes.Buffer
+	printStoreCreate(&drift, apiStoreReply{App: "keymail", Backend: "aws", Declared: &apiStoreDeclared{EnvPrefix: "CARLOS_STORE"}, Provisioned: &apiStoreProvisioned{Bucket: "b"}, MissingVars: []string{"CARLOS_STORE_SECRET_KEY"}, Entitlement: approvedEntitlement()})
+	if !strings.Contains(drift.String(), "CARLOS_STORE_SECRET_KEY") || !strings.Contains(drift.String(), "carlos store create --app keymail") {
+		t.Fatalf("provisioned drift output = %q", drift.String())
+	}
+	if strings.Contains(drift.String(), "credentials are sealed") {
+		t.Fatalf("drift output claims healthy delivery: %q", drift.String())
+	}
+
+	var revoked bytes.Buffer
+	printStoreCreate(&revoked, apiStoreReply{App: "keymail", Backend: "aws", Declared: &apiStoreDeclared{EnvPrefix: "CARLOS_STORE"}, Provisioned: &apiStoreProvisioned{Bucket: "b"}, MissingVars: []string{"CARLOS_STORE_SECRET_KEY"}})
+	if !strings.Contains(revoked.String(), "carlos store grant --app keymail") {
+		t.Fatalf("unapproved provisioned drift output = %q, want operator repair", revoked.String())
+	}
+}
+
+func TestPrintStoreApprovalQueue(t *testing.T) {
+	var out bytes.Buffer
+	printStoreApprovals(&out, apiStoreApprovalsReply{Applications: []*objstore.Entitlement{
+		{Account: "bac", Applied: &objstore.Applied{By: "owner@example.com", At: time.Date(2026, 9, 1, 9, 0, 0, 0, time.UTC), Note: "backups"}},
+	}})
+	for _, want := range []string{"bac", "owner@example.com", "2026-09-01T09:00:00Z", "backups", "carlos store approve --account bac", "carlos store decline --account bac --reason"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q:\n%s", want, out.String())
+		}
+	}
+}
+
 // ---- runStore dispatch / refusals (real binary) -----------------------------
 
 // TestStoreVerbDispatchAndRefusals drives the real binary through
@@ -521,7 +830,7 @@ func TestStoreVerbDispatchAndRefusals(t *testing.T) {
 		if err == nil {
 			t.Fatalf("carlos %v exited 0:\n%s", args, out)
 		}
-		if !strings.Contains(out, "usage: carlos store <create|status|grant|rotate>") {
+		if !strings.Contains(out, "usage: carlos store <create|status|apply|approvals|approve|decline|grant|rotate|scan>") {
 			t.Fatalf("carlos %v = %q, want the store usage block", args, out)
 		}
 	}

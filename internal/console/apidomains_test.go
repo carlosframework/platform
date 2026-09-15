@@ -133,6 +133,37 @@ func TestAPIDomainAttachCreates(t *testing.T) {
 	}
 }
 
+func TestAPIDomainAttachRecordsDescriptionAndCanonicalRoute(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-message")
+	body := `{"host":"tickets.example.com","route":"go.tito.io","message":"attach the ticket checkout"}`
+	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member, body)
+	if code != http.StatusOK {
+		t.Fatalf("attach = %d %s, want 200", code, out)
+	}
+	events, err := fx.st.Events(OpsAccountID, "titogo", 1)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("Events = %+v, %v", events, err)
+	}
+	got := events[0]
+	if got.Action != "domain-attach" || got.TargetType != "instance" || got.Target != "go.tito.io" ||
+		got.Message != "attach the ticket checkout" || got.Detail != "attached hostname tickets.example.com -> go.tito.io (cli)" {
+		t.Fatalf("activity = %+v", got)
+	}
+}
+
+func TestAPIDomainAttachRejectsInvalidDescriptionBeforeWriting(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-message-invalid")
+	body := `{"host":"tickets.example.com","route":"go.tito.io","message":"first\nsecond"}`
+	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member, body)
+	if code != http.StatusBadRequest {
+		t.Fatalf("attach = %d %s, want 400", code, out)
+	}
+	claimAbsent(t, fx, "tickets.example.com")
+	if events, err := fx.st.Events(OpsAccountID, "titogo", 10); err != nil || len(events) != 0 {
+		t.Fatalf("activity after invalid message = %+v, %v", events, err)
+	}
+}
+
 // TestAPIDomainAttachAppToken: the app-held credential works on its own app
 // — and a token bound to a NEIGHBOURING app in the same account meets the
 // family's byte-identical 404 (apiInstancePrincipal's contract), never a
@@ -598,7 +629,7 @@ func TestAPIDomainAttachKindStaticFirstRoute(t *testing.T) {
 	const host = "fresh.example.com"
 
 	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
-		attachBodyKind(host, "", "static", ""))
+		`{"host":"fresh.example.com","kind":"static","message":"publish the new site"}`)
 	if code != http.StatusOK {
 		t.Fatalf("attach = %d %s, want 200", code, out)
 	}
@@ -619,6 +650,14 @@ func TestAPIDomainAttachKindStaticFirstRoute(t *testing.T) {
 	}
 	if rec.Kind != "static" || rec.Channel != "canary/live" || rec.Slug != "" {
 		t.Fatalf("record = %+v, want a static record on canary/live", *rec)
+	}
+	events, err := fx.st.Events(OpsAccountID, "titogo", 1)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("Events = %+v, %v", events, err)
+	}
+	if got := events[0]; got.Action != "domain-attach" || got.TargetType != "instance" || got.Target != host ||
+		got.Message != "publish the new site" || got.Detail != host+" (first route, canary/live)" {
+		t.Fatalf("activity = %+v", got)
 	}
 }
 

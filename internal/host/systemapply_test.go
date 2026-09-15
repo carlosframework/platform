@@ -1,0 +1,1255 @@
+package host
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// applyFixture is a fake box: temp opt/data/etc roots, a DirStore with a
+// signed pointer, and a sysOps that records every call and answers like a
+// healthy systemd. The candidate "binary" is answered by the fake run.
+type applyFixture struct {
+	t                   *testing.T
+	a                   *systemApplier
+	store               *release.DirStore
+	priv                ed25519.PrivateKey
+	pub                 ed25519.PublicKey
+	calls               []string          // "systemctl is-active carlos-edge", "run <base> version", …
+	answer              map[string]string // "version:<path>" → stdout; "plan:<path>" → JSON plan
+	now                 time.Time
+	edgeUp              bool
+	nrestarts           string
+	activeEnter         string
+	probeErr            error
+	edgeStartedThisBoot bool
+}
+
+func newApplyFixture(t *testing.T, channel, build string) *applyFixture {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &applyFixture{t: t, store: release.NewDirStore(t.TempDir()), priv: priv, answer: map[string]string{},
+		now: time.Date(2026, 9, 6, 11, 0, 0, 0, time.UTC), edgeUp: true, nrestarts: "0", activeEnter: "1000", edgeStartedThisBoot: true}
+	f.pub = pub
+	f.a = &systemApplier{
+		openStore: func(context.Context) (release.Store, ed25519.PublicKey, error) { return f.store, f.pub, nil },
+		channel:   channel,
+		optDir:    t.TempDir(), dataDir: t.TempDir(), etcDir: t.TempDir(), build: build,
+		platform: "linux-arm64",
+	}
+	f.a.ops = sysOps{
+		systemctl: func(args ...string) (string, error) {
+			f.calls = append(f.calls, "systemctl "+strings.Join(args, " "))
+			switch {
+			case args[0] == "is-active" && args[1] == systemEdgeUnit:
+				if f.edgeUp {
+					return "active\n", nil
+				}
+				return "failed\n", errors.New("inactive")
+			case args[0] == "show":
+				return f.nrestarts + "\n" + f.activeEnter + "\n", nil
+			}
+			return "", nil
+		},
+		run: func(ctx context.Context, timeout time.Duration, name string, args ...string) (string, error) {
+			f.calls = append(f.calls, "run "+filepath.Base(name)+" "+strings.Join(args, " "))
+			if len(args) == 1 && args[0] == "version" {
+				if v, ok := f.answer["version:"+name]; ok {
+					return v, nil
+				}
+				// With no scripted answer the "binary" speaks for its own
+				// bytes ("#!/bin/sh\necho carlos vN"), so a rename over it
+				// changes what it reports — which is what the install does.
+				if b, err := os.ReadFile(name); err == nil {
+					if _, rest, ok := strings.Cut(string(b), "echo "); ok {
+						return strings.SplitN(rest, "\n", 2)[0] + "\n", nil
+					}
+				}
+				return "", errors.New("no such binary")
+			}
+			if len(args) >= 3 && args[0] == "bootstrap" && args[1] == "-root" {
+				plan, ok := f.answer["plan:"+name]
+				if !ok {
+					return "", errors.New("bootstrap failed")
+				}
+				units := strings.Split(f.answer["units:"+name], " ")
+				dir := filepath.Join(args[2], "etc", "systemd", "system")
+				os.MkdirAll(dir, 0o755)
+				for _, u := range units {
+					if u != "" {
+						os.WriteFile(filepath.Join(dir, u), []byte("[Unit]\n# "+filepath.Base(name)+"\n"), 0o644)
+					}
+				}
+				os.MkdirAll(filepath.Join(args[2], "etc", "sysusers.d"), 0o755)
+				os.WriteFile(filepath.Join(args[2], "etc", "sysusers.d", "carlos.conf"), []byte("g carlos-sockets -\n"), 0o644)
+				os.MkdirAll(filepath.Join(args[2], "etc", "tmpfiles.d"), 0o755)
+				os.WriteFile(filepath.Join(args[2], "etc", "tmpfiles.d", "carlos.conf"), []byte("d /run/carlos\n"), 0o644)
+				os.MkdirAll(filepath.Join(args[2], "data"), 0o755)
+				os.WriteFile(filepath.Join(args[2], "data", "registry.db"), nil, 0o640)
+				return plan, nil
+			}
+			// The two config appliers the install shells out to.
+			if b := filepath.Base(name); b == "systemd-sysusers" || b == "systemd-tmpfiles" {
+				return "", nil
+			}
+			return "", errors.New("unexpected command")
+		},
+		now:                 func() time.Time { return f.now },
+		sleep:               func(d time.Duration) { f.now = f.now.Add(d) },
+		probeEdge:           func() error { return f.probeErr },
+		edgeStartedThisBoot: func() bool { return f.edgeStartedThisBoot },
+		logf:                t.Logf,
+	}
+	os.MkdirAll(systemRootDir(f.a.optDir), 0o755)
+	os.MkdirAll(filepath.Join(f.a.etcDir, "systemd", "system"), 0o755)
+	// The on-disk binary answers `version` with build.
+	os.WriteFile(systemBinaryPath(f.a.optDir), []byte("#!/bin/sh\necho carlos "+build+"\n"), 0o755)
+	f.answer["version:"+systemBinaryPath(f.a.optDir)] = "carlos " + build + "\n"
+	f.answer["plan:"+systemBinaryPath(f.a.optDir)] = `{"enabled":["carlos-edge.service","carlos-adopt.timer","carlos-adopt.path","carlos-stage.path","carlos-restart.path","carlos-system-update.path","carlos-system-recover.service"],"inert":["carlos-restore-verify.timer"]}`
+	f.answer["units:"+systemBinaryPath(f.a.optDir)] = "carlos-edge.service carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-system-update.path carlos-system-update.service carlos-system-recover.service carlos-old-only.timer"
+	return f
+}
+
+// promote signs a pointer for f.a.channel naming version with body as the
+// linux-arm64 artifact, stages body into the agent's cache, and writes the
+// request the agent would have written. Returns the request.
+func (f *applyFixture) promote(version string, body []byte, noop bool) systemRequest {
+	f.t.Helper()
+	sum := sha256.Sum256(body)
+	rel := release.SystemRelease{Version: version, Artifacts: map[string]release.SystemArtifact{
+		"linux-arm64": {Key: release.SystemArtifactKey(version, "linux-arm64"), SHA256: hex.EncodeToString(sum[:])}}}
+	f.store.Put(context.Background(), rel.Artifacts["linux-arm64"].Key, body, "")
+	p, err := release.PromoteSystem(context.Background(), f.store, release.RootSigner(f.priv), "router", f.a.channel, rel, release.SystemPromoteOptions{})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	req := systemRequest{Version: version, PromotedAt: p.PromotedAt, NoOp: noop, SeenAt: f.now}
+	os.MkdirAll(systemDataDir(f.a.dataDir), 0o755)
+	writeJSONDurable(systemRequestPath(f.a.dataDir), req, 0o644)
+	if !noop {
+		os.MkdirAll(filepath.Dir(systemCachePath(f.a.dataDir, version)), 0o755)
+		os.WriteFile(systemCachePath(f.a.dataDir, version), body, 0o644)
+	}
+	return req
+}
+
+func (f *applyFixture) result() *systemResult { r, _ := readSystemResult(f.a.optDir); return r }
+
+func (f *applyFixture) called(prefix string) bool {
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestApplyNoRequestIsNothingToDo(t *testing.T) {
+	f := newApplyFixture(t, "stable", "v1")
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if f.result() != nil || len(f.calls) != 0 {
+		t.Fatalf("result=%+v calls=%v", f.result(), f.calls)
+	}
+}
+
+func TestApplyLockKeepsTwoRunsApart(t *testing.T) {
+	f := newApplyFixture(t, "stable", "v1")
+	f.promote("v2", []byte("x"), false)
+	// Hold the lock as another process would.
+	held, err := os.OpenFile(f.a.lockPath(), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if err := flockExclusiveNonblock(held); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatalf("a locked-out path run must exit 0 quietly: %v", err)
+	}
+	if f.result() != nil {
+		t.Fatal("a locked-out run wrote a result")
+	}
+}
+
+func TestApplyRequestIsAHintNotAnInstruction(t *testing.T) {
+	f := newApplyFixture(t, "stable", "v1")
+	// A symlinked parent under /data.
+	os.MkdirAll(filepath.Join(f.a.dataDir, "elsewhere"), 0o755)
+	os.Symlink(filepath.Join(f.a.dataDir, "elsewhere"), filepath.Join(f.a.dataDir, "system"))
+	os.MkdirAll(filepath.Join(f.a.dataDir, "elsewhere", "router"), 0o755)
+	os.WriteFile(filepath.Join(f.a.dataDir, "elsewhere", "router", "requested.json"), []byte(`{"version":"v2"}`), 0o644)
+	if _, err := f.a.readRequest(); err == nil {
+		t.Fatal("followed a symlinked parent under /data")
+	}
+	os.Remove(filepath.Join(f.a.dataDir, "system"))
+	// A symlinked request file.
+	os.MkdirAll(systemDataDir(f.a.dataDir), 0o755)
+	os.WriteFile(filepath.Join(f.a.dataDir, "real.json"), []byte(`{"version":"v2"}`), 0o644)
+	os.Symlink(filepath.Join(f.a.dataDir, "real.json"), systemRequestPath(f.a.dataDir))
+	if _, err := f.a.readRequest(); err == nil {
+		t.Fatal("followed a symlinked request")
+	}
+	os.Remove(systemRequestPath(f.a.dataDir))
+	// A traversal version.
+	writeJSONDurable(systemRequestPath(f.a.dataDir), systemRequest{Version: "../../etc/passwd", PromotedAt: f.now}, 0o644)
+	if _, err := f.a.readRequest(); err == nil {
+		t.Fatal("accepted a traversal version")
+	}
+	// Oversized.
+	os.WriteFile(systemRequestPath(f.a.dataDir), []byte(`{"version":"`+strings.Repeat("a", 5000)+`"}`), 0o644)
+	if _, err := f.a.readRequest(); err == nil {
+		t.Fatal("accepted a 5 KiB request")
+	}
+}
+
+func TestApplyChannelComesFromRootNotTheRequest(t *testing.T) {
+	// The box is on stable; a valid CANARY pointer exists and the agent
+	// requests its version. Root reads control/system/router/stable.json
+	// (missing) and refuses — a signed canary promote does not authorise a
+	// stable box.
+	f := newApplyFixture(t, "stable", "v1")
+	f.a.channel = "canary"
+	req := f.promote("v2", []byte("x"), false) // signs the CANARY pointer
+	f.a.channel = "stable"
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeRefused || !r.matches("stable", "v2", req.PromotedAt) {
+		t.Fatalf("result = %+v", r)
+	}
+	if _, err := os.Stat(systemBinaryPath(f.a.optDir) + ".prev"); err == nil {
+		t.Fatal("touched the box")
+	}
+}
+
+func TestApplyStaleTupleIsRefusedAgainstTheRequestsTuple(t *testing.T) {
+	f := newApplyFixture(t, "stable", "v1")
+	old := f.promote("v2", []byte("x"), false)
+	time.Sleep(1100 * time.Millisecond)
+	f.promote("v3", []byte("y"), false)
+	// Put the OLD request back: the agent's spread started under v2.
+	writeJSONDurable(systemRequestPath(f.a.dataDir), old, 0o644)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeRefused || r.Version != "v2" || !r.PromotedAt.Equal(old.PromotedAt) {
+		t.Fatalf("result = %+v (must name the REQUEST's tuple so v3 is not suppressed)", r)
+	}
+}
+
+func TestApplyReplayGuardIsPerChannelAndEqualIsAllowed(t *testing.T) {
+	f := newApplyFixture(t, "stable", "v1")
+	req := f.promote("v2", []byte("x"), true)
+	// Older than the watermark → refused, seen unchanged.
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "seen.json"), systemSeen{"stable": req.PromotedAt.Add(time.Hour), "canary": time.Time{}}, 0o644)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeRefused || !strings.Contains(r.Reason, "replay") {
+		t.Fatalf("result = %+v", r)
+	}
+	// Equal → allowed (a retry of the same promote).
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "seen.json"), systemSeen{"stable": req.PromotedAt}, 0o644)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeNoted {
+		t.Fatalf("result = %+v", r)
+	}
+	// Another channel's newer watermark does not block this channel.
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "seen.json"), systemSeen{"canary": req.PromotedAt.Add(time.Hour)}, 0o644)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeNoted {
+		t.Fatalf("result = %+v", r)
+	}
+	seen, _ := readSystemSeen(f.a.optDir)
+	if !seen["stable"].Equal(req.PromotedAt) {
+		t.Fatalf("seen not advanced: %v", seen)
+	}
+}
+
+func TestApplyNoOpNotesAndTouchesNothing(t *testing.T) {
+	f := newApplyFixture(t, "stable", "v2")
+	f.promote("v2", []byte("x"), true)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeNoted {
+		t.Fatalf("result = %+v", r)
+	}
+	if _, err := os.Stat(f.a.stagingDir()); err == nil {
+		t.Fatal("a no-op created staging/")
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("a no-op ran commands: %v", f.calls)
+	}
+}
+
+func TestApplyStoreErrorIsDeferredNotRefused(t *testing.T) {
+	f := newApplyFixture(t, "stable", "v1")
+	req := f.promote("v2", []byte("x"), false)
+	f.a.openStore = func(context.Context) (release.Store, ed25519.PublicKey, error) {
+		return unreadableStore{f.store}, f.pub, nil
+	}
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeDeferred || !r.matches("stable", "v2", req.PromotedAt) {
+		t.Fatalf("result = %+v", r)
+	}
+}
+
+// unreadableStore is the bucket-outage fixture for reads: the door is
+// restarting, so the pointer cannot be fetched at all.
+type unreadableStore struct{ release.Store }
+
+func (unreadableStore) Get(context.Context, string) ([]byte, string, error) {
+	return nil, "", errors.New("door restarting")
+}
+
+func TestApplyStagesTheCandidateFromARootOwnedCopy(t *testing.T) {
+	f := newApplyFixture(t, "stable", "v1")
+	body := []byte("#!/bin/sh\necho carlos v2\n")
+	f.promote("v2", body, false)
+	f.answer["version:"+filepath.Join(f.a.stagingDir(), "carlos")] = "carlos v2\n"
+	p, err := f.a.verifyPointer(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := f.a.readRequest()
+	staged, err := f.a.stageCandidate(context.Background(), p, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, _ := os.Stat(staged)
+	if st.Mode().Perm() != 0o755 {
+		t.Fatalf("staged mode = %v after verification", st.Mode().Perm())
+	}
+	if dst, _ := os.Stat(f.a.stagingDir()); dst.Mode().Perm() != 0o700 {
+		t.Fatalf("staging dir mode = %v", dst.Mode().Perm())
+	}
+	// Swapping the cache after staging changes nothing about the copy.
+	os.WriteFile(systemCachePath(f.a.dataDir, "v2"), []byte("evil"), 0o644)
+	got, _ := os.ReadFile(staged)
+	if string(got) != string(body) {
+		t.Fatal("staged copy follows the cache")
+	}
+	// A sha mismatch is refused BEFORE the copy is made executable and
+	// staging/ is cleared.
+	f2 := newApplyFixture(t, "stable", "v1")
+	f2.promote("v2", body, false)
+	os.WriteFile(systemCachePath(f2.a.dataDir, "v2"), []byte("evil"), 0o644)
+	p2, _ := f2.a.verifyPointer(context.Background())
+	req2, _ := f2.a.readRequest()
+	if _, err := f2.a.stageCandidate(context.Background(), p2, req2); err == nil || !strings.Contains(err.Error(), "sha256") {
+		t.Fatalf("err = %v", err)
+	}
+	if st, err := os.Stat(filepath.Join(f2.a.stagingDir(), "carlos")); err == nil && st.Mode().Perm() != 0o600 {
+		t.Fatalf("an unverified copy was made executable: mode = %v", st.Mode().Perm())
+	}
+	// A candidate that lies about its version is refused.
+	f3 := newApplyFixture(t, "stable", "v1")
+	f3.promote("v2", body, false)
+	f3.answer["version:"+filepath.Join(f3.a.stagingDir(), "carlos")] = "carlos v9\n"
+	p3, _ := f3.a.verifyPointer(context.Background())
+	req3, _ := f3.a.readRequest()
+	if _, err := f3.a.stageCandidate(context.Background(), p3, req3); err == nil || !strings.Contains(err.Error(), "reports") {
+		t.Fatalf("err = %v", err)
+	}
+	// A symlinked cache file is refused.
+	f4 := newApplyFixture(t, "stable", "v1")
+	f4.promote("v2", body, false)
+	os.Remove(systemCachePath(f4.a.dataDir, "v2"))
+	os.WriteFile(filepath.Join(f4.a.dataDir, "real"), body, 0o644)
+	os.Symlink(filepath.Join(f4.a.dataDir, "real"), systemCachePath(f4.a.dataDir, "v2"))
+	p4, _ := f4.a.verifyPointer(context.Background())
+	req4, _ := f4.a.readRequest()
+	if _, err := f4.a.stageCandidate(context.Background(), p4, req4); err == nil {
+		t.Fatal("followed a symlinked cache file")
+	}
+}
+
+// applyHappy sets up a v1 box with a v2 candidate whose fake bootstrap
+// plan adds carlos-new-only.path and drops carlos-old-only.timer.
+func applyHappy(t *testing.T) (*applyFixture, systemRequest) {
+	f := newApplyFixture(t, "stable", "v1")
+	body := []byte("#!/bin/sh\necho carlos v2\n")
+	req := f.promote("v2", body, false)
+	staged := filepath.Join(f.a.stagingDir(), "carlos")
+	f.answer["version:"+staged] = "carlos v2\n"
+	f.answer["plan:"+staged] = `{"enabled":["carlos-edge.service","carlos-adopt.timer","carlos-adopt.path","carlos-stage.path","carlos-restart.path","carlos-system-update.path","carlos-system-recover.service","carlos-new-only.path"],"inert":["carlos-restore-verify.timer"]}`
+	f.answer["units:"+staged] = "carlos-edge.service carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-system-update.path carlos-system-update.service carlos-system-recover.service carlos-new-only.path"
+	// The unit v1 owns and v2 drops is on the box, so removing it is a
+	// thing that can be seen to happen — or not to.
+	os.WriteFile(filepath.Join(f.a.etcDir, "systemd", "system", "carlos-old-only.timer"), []byte("[Unit]\n# v1\n"), 0o644)
+	// .prev, once made, answers as v1 and stages v1's units.
+	prev := systemPrevPath(f.a.optDir)
+	f.answer["version:"+prev] = "carlos v1\n"
+	f.answer["plan:"+prev] = f.answer["plan:"+systemBinaryPath(f.a.optDir)]
+	f.answer["units:"+prev] = f.answer["units:"+systemBinaryPath(f.a.optDir)]
+	// The on-disk binary answers from its own bytes, so it says v1 until
+	// the rename and v2 after it — a scripted answer would make the run a
+	// no-op before it started.
+	delete(f.answer, "version:"+systemBinaryPath(f.a.optDir))
+	return f, req
+}
+
+func TestApplyInstallsGatesArmsAndRecords(t *testing.T) {
+	f, req := applyHappy(t)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeApplied || !r.matches("stable", "v2", req.PromotedAt) {
+		t.Fatalf("result = %+v", r)
+	}
+	ap, _ := readSystemApplied(f.a.optDir)
+	if ap == nil || ap.Version != "v2" || ap.Channel != "stable" {
+		t.Fatalf("applied = %+v", ap)
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Fatalf("journal left open: %+v", j)
+	}
+	if _, err := os.Stat(f.a.stagingDir()); err == nil {
+		t.Fatal("staging/ left behind")
+	}
+	bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+	if !strings.Contains(string(bin), "carlos v2") {
+		t.Fatal("binary not swapped")
+	}
+	prev, _ := os.ReadFile(systemPrevPath(f.a.optDir))
+	if !strings.Contains(string(prev), "carlos v1") {
+		t.Fatal(".prev is not the old binary")
+	}
+	units := filepath.Join(f.a.etcDir, "systemd", "system")
+	if _, err := os.Stat(filepath.Join(units, "carlos-new-only.path")); err != nil {
+		t.Error("new unit not installed")
+	}
+	if _, err := os.Stat(filepath.Join(units, "carlos-old-only.timer")); err == nil {
+		t.Error("removed unit still installed")
+	}
+	if _, err := os.Stat(filepath.Join(f.a.etcDir, "sysusers.d", "carlos.conf")); err != nil {
+		t.Error("sysusers not installed")
+	}
+	if _, err := os.Stat(filepath.Join(f.a.etcDir, "tmpfiles.d", "carlos.conf")); err != nil {
+		t.Error("tmpfiles not installed")
+	}
+	if _, err := os.Stat(filepath.Join(f.a.etcDir, "data", "registry.db")); err == nil {
+		t.Error("staging data/ copied")
+	}
+	// Order of the systemctl calls is the spec.
+	joined := strings.Join(f.calls, "\n")
+	order := []string{
+		"systemctl stop carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-adopt.service carlos-config-sync.service carlos-stage.service carlos-restart.service",
+		"systemctl disable --now carlos-old-only.timer",
+		"run systemd-sysusers",
+		"run systemd-tmpfiles --create",
+		"systemctl daemon-reload",
+		"systemctl reset-failed carlos-edge",
+		"systemctl restart carlos-edge",
+		"systemctl is-active carlos-edge",
+		"systemctl daemon-reload",
+		"systemctl enable carlos-edge.service carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-system-update.path carlos-system-recover.service carlos-new-only.path",
+		"systemctl start carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-system-update.path carlos-new-only.path",
+	}
+	at := 0
+	for _, want := range order {
+		i := strings.Index(joined[at:], want)
+		if i < 0 {
+			t.Fatalf("call order broken: %q not found after position %d in:\n%s", want, at, joined)
+		}
+		at += i + len(want)
+	}
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "systemctl start ") && strings.Contains(c, ".service") {
+			t.Fatalf("apply started a service: %s", c)
+		}
+	}
+	if strings.Contains(joined, "systemctl enable --now") {
+		t.Fatal("enable --now is never used")
+	}
+}
+
+func TestApplyGateSoakCatchesAFlap(t *testing.T) {
+	f, req := applyHappy(t)
+	// Edge comes up, then restarts once during the soak.
+	restarts := 0
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "show" {
+			restarts++
+			if restarts > 1 {
+				return "1\n2000\n", nil
+			}
+		}
+		return orig(args...)
+	}
+	err := f.a.Run(context.Background(), false)
+	if err == nil {
+		t.Fatal("a flapping edge passed the gate")
+	}
+	r := f.result()
+	if r == nil || !r.matches("stable", "v2", req.PromotedAt) || r.Outcome == systemOutcomeApplied {
+		t.Fatalf("result = %+v", r)
+	}
+}
+
+func TestApplyPrevIsRefreshedOnlyWhenTheDiskIsKnownGood(t *testing.T) {
+	// applied.json names v0 but the disk says v1 (a rollback-failed left a
+	// bad v1 in place, .prev is the good v0): .prev must be left alone.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v0\n"), 0o755)
+	f.answer["version:"+systemPrevPath(f.a.optDir)] = "carlos v0\n"
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "applied.json"), systemApplied{Version: "v0", Channel: "stable", At: f.now}, 0o644)
+	_ = f.a.Run(context.Background(), false)
+	prev, _ := os.ReadFile(systemPrevPath(f.a.optDir))
+	if !strings.Contains(string(prev), "carlos v0") {
+		t.Fatal(".prev was overwritten by a binary that never passed a gate")
+	}
+}
+
+func TestApplyPrevUnitsComeFromPrevNotFromDisk(t *testing.T) {
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v0\n"), 0o755)
+	f.answer["version:"+systemPrevPath(f.a.optDir)] = "carlos v0\n"
+	f.answer["plan:"+systemPrevPath(f.a.optDir)] = `{"enabled":["carlos-edge.service"],"inert":[]}`
+	f.answer["units:"+systemPrevPath(f.a.optDir)] = "carlos-edge.service carlos-v0-only.timer"
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "applied.json"), systemApplied{Version: "v0", Channel: "stable", At: f.now}, 0o644)
+	// Inspect the journal mid-flight by failing the gate.
+	f.edgeUp = false
+	_ = f.a.Run(context.Background(), false)
+	// units_removed must be computed against .prev's set (v0-only.timer),
+	// not the on-disk v1's (old-only.timer).
+	found := false
+	for _, c := range f.calls {
+		if c == "run carlos.prev bootstrap -root "+filepath.Join(f.a.stagingDir(), "prev")+" -plan-json" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("prev units not staged from carlos.prev:\n%s", strings.Join(f.calls, "\n"))
+	}
+	// And units_removed follows from that set: v0's timer goes, and the
+	// on-disk v1's — a build nothing here is restoring — is left alone.
+	if !f.called("systemctl disable --now carlos-v0-only.timer") {
+		t.Errorf("carlos-v0-only.timer not removed:\n%s", strings.Join(f.calls, "\n"))
+	}
+	if f.called("systemctl disable --now carlos-old-only.timer") {
+		t.Errorf("removed a unit computed against the on-disk build:\n%s", strings.Join(f.calls, "\n"))
+	}
+}
+
+func TestApplyPrevIsRefreshedWhenAppliedNamesTheDisk(t *testing.T) {
+	// The ordinary box: applied.json names the binary that is on disk, so
+	// that binary passed a gate here and is the one to fall back to.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v0\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "applied.json"), systemApplied{Version: "v1", Channel: "stable", At: f.now}, 0o644)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	prev, _ := os.ReadFile(systemPrevPath(f.a.optDir))
+	if !strings.Contains(string(prev), "carlos v1") {
+		t.Fatalf(".prev = %q, want the v1 the box had applied", prev)
+	}
+}
+
+func TestApplyPrevIsLeftAloneWhenNothingWasEverApplied(t *testing.T) {
+	// No applied.json, but a .prev exists: the box's history is unknown, so
+	// the untested disk binary does not get to become the fallback.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v0\n"), 0o755)
+	f.answer["version:"+systemPrevPath(f.a.optDir)] = "carlos v0\n"
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	prev, _ := os.ReadFile(systemPrevPath(f.a.optDir))
+	if !strings.Contains(string(prev), "carlos v0") {
+		t.Fatalf(".prev = %q, want the v0 that was already there", prev)
+	}
+}
+
+func TestApplyGateDemandsZeroRestartsNotJustAStillOne(t *testing.T) {
+	// The edge crashed once and then settled: nothing moves across the
+	// soak, but NRestarts is not 0 and the build is not one to keep.
+	f, req := applyHappy(t)
+	f.nrestarts = "1"
+	if err := f.a.Run(context.Background(), false); err == nil {
+		t.Fatal("an edge that had already crash-restarted passed the gate")
+	}
+	r := f.result()
+	if r == nil || !r.matches("stable", "v2", req.PromotedAt) || r.Outcome == systemOutcomeApplied {
+		t.Fatalf("result = %+v", r)
+	}
+}
+
+func TestApplyRecordsAnArmingFailureAgainstTheApply(t *testing.T) {
+	// The gate passed, so the roll stands; but `enable` is one batched
+	// call, and a box left unarmed must not look like a clean apply.
+	f, req := applyHappy(t)
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "enable" {
+			orig(args...)
+			return "", errors.New("Failed to enable unit carlos-new-only.path")
+		}
+		return orig(args...)
+	}
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeApplied || !r.matches("stable", "v2", req.PromotedAt) {
+		t.Fatalf("result = %+v", r)
+	}
+	if !strings.Contains(r.Reason, "armed with errors") {
+		t.Fatalf("reason = %q, want the arming failure recorded", r.Reason)
+	}
+	if ap, _ := readSystemApplied(f.a.optDir); ap == nil || ap.Version != "v2" {
+		t.Fatalf("applied = %+v (the gate passed; the roll stands)", ap)
+	}
+}
+
+func TestApplyRollsBackWhenTheGateFails(t *testing.T) {
+	f, req := applyHappy(t)
+	// v2 never comes up; v1 does — which is what makes this a rollback and
+	// not a rollback-failed. The fake edge answers for whatever binary is
+	// on disk when the restart is issued.
+	f.edgeUp = false
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "restart" {
+			if b, _ := os.ReadFile(systemBinaryPath(f.a.optDir)); strings.Contains(string(b), "carlos v1") {
+				f.edgeUp = true
+			}
+		}
+		return orig(args...)
+	}
+	err := f.a.Run(context.Background(), false)
+	if err == nil {
+		t.Fatal("a failed gate must exit non-zero")
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeRolledBack || !r.matches("stable", "v2", req.PromotedAt) || !strings.Contains(r.Reason, "gate") {
+		t.Fatalf("result = %+v", r)
+	}
+	bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+	if !strings.Contains(string(bin), "carlos v1") {
+		t.Fatal("binary not restored")
+	}
+	if _, err := os.Stat(systemPrevPath(f.a.optDir)); err != nil {
+		t.Fatal(".prev consumed by the rollback")
+	}
+	units := filepath.Join(f.a.etcDir, "systemd", "system")
+	if _, err := os.Stat(filepath.Join(units, "carlos-new-only.path")); err == nil {
+		t.Error("added unit survived the rollback")
+	}
+	if _, err := os.Stat(filepath.Join(units, "carlos-old-only.timer")); err != nil {
+		t.Error("removed unit not restored")
+	}
+	if ap, _ := readSystemApplied(f.a.optDir); ap != nil {
+		t.Fatalf("applied.json written by a rollback: %+v", ap)
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Fatal("journal left open after rollback")
+	}
+	joined := strings.Join(f.calls, "\n")
+	if !strings.Contains(joined, "systemctl disable --now carlos-new-only.path") {
+		t.Error("added unit not disabled")
+	}
+	// The install already staged carlos.prev; the rollback reuses it rather
+	// than re-running a bootstrap on a box that is already unhealthy.
+	if n := strings.Count(joined, "run carlos.prev bootstrap"); n != 1 {
+		t.Errorf("carlos.prev bootstrapped %d times, want 1:\n%s", n, joined)
+	}
+	// reset-failed precedes the rollback's restart too, and the previous
+	// plan is armed afterwards.
+	i := strings.LastIndex(joined, "systemctl reset-failed carlos-edge")
+	k := strings.LastIndex(joined, "systemctl restart carlos-edge")
+	m := strings.LastIndex(joined, "systemctl start carlos-adopt.timer")
+	if !(i < k && k < m) {
+		t.Fatalf("rollback order wrong:\n%s", joined)
+	}
+}
+
+// The relay rides the platform binary, so a self-update has to bounce it
+// onto the new build the way it bounces the edge — after the edge, and with
+// reset-failed then restart. `restart`, not `try-restart`: an unarmed box is
+// kept relay-less by the unit's own ConditionPathExists (bootstrap starts
+// the unit outright and relies on the same thing), while try-restart after a
+// reset-failed cannot revive a relay that crash-looped at boot, because
+// reset-failed has just made it inactive and try-restart skips an inactive
+// unit (relay spec §3).
+func TestApplyRestartsTheRelayAfterTheEdge(t *testing.T) {
+	f, _ := applyHappy(t)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(f.calls, "\n")
+	edge := strings.Index(joined, "systemctl restart carlos-edge")
+	reset := strings.Index(joined, "systemctl reset-failed carlos-relay")
+	restart := strings.Index(joined, "systemctl restart carlos-relay")
+	switch {
+	case reset < 0 || restart < 0:
+		t.Fatalf("relay never restarted:\n%s", joined)
+	case !(edge < reset && reset < restart):
+		t.Fatalf("want restart carlos-edge, then reset-failed then restart carlos-relay:\n%s", joined)
+	}
+	// try-restart is the bug this test now guards against: it would leave a
+	// failed relay down until the next update.
+	if strings.Contains(joined, "systemctl try-restart carlos-relay") {
+		t.Errorf("relay try-restarted, which cannot revive a failed unit:\n%s", joined)
+	}
+}
+
+// A relay that cannot be restarted is not a failed update. The commonest
+// case is the ordinary one — a box with no masters file, whose unit systemd
+// skips on its condition and may well answer about — and the edge, the
+// binary and the gate are all fine.
+func TestApplyRelayRestartFailureDoesNotFailTheUpdate(t *testing.T) {
+	f, req := applyHappy(t)
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "restart" && args[1] == systemRelayUnit {
+			orig(args...) // still recorded
+			return "", errors.New("Unit carlos-relay.service is not loaded")
+		}
+		return orig(args...)
+	}
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatalf("a relay that would not restart failed the whole update: %v", err)
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeApplied || !r.matches("stable", "v2", req.PromotedAt) {
+		t.Fatalf("result = %+v", r)
+	}
+	if !f.called("systemctl restart " + systemRelayUnit) {
+		t.Fatalf("restart never attempted:\n%s", strings.Join(f.calls, "\n"))
+	}
+}
+
+// And the rollback bounces it too: the box is going back to the previous
+// binary, and leaving the relay on the withdrawn one is the same bug the
+// edge's own rollback restart exists to avoid.
+func TestApplyRollbackRestartsTheRelay(t *testing.T) {
+	f, _ := applyHappy(t)
+	f.edgeUp = false
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "restart" {
+			if b, _ := os.ReadFile(systemBinaryPath(f.a.optDir)); strings.Contains(string(b), "carlos v1") {
+				f.edgeUp = true
+			}
+		}
+		return orig(args...)
+	}
+	if err := f.a.Run(context.Background(), false); err == nil {
+		t.Fatal("a failed gate must exit non-zero")
+	}
+	joined := strings.Join(f.calls, "\n")
+	edge := strings.LastIndex(joined, "systemctl restart carlos-edge")
+	relay := strings.LastIndex(joined, "systemctl restart carlos-relay")
+	if relay < 0 || relay < edge {
+		t.Fatalf("the rollback left the relay on the withdrawn build:\n%s", joined)
+	}
+	// Twice over the whole run: once for the apply's restart, once for the
+	// rollback's — not just the apply's, which would pass a LastIndex check
+	// by accident if the rollback did nothing.
+	if n := strings.Count(joined, "systemctl restart carlos-relay"); n != 2 {
+		t.Errorf("relay restarted %d times, want 2 (apply then rollback):\n%s", n, joined)
+	}
+}
+
+func TestApplyRollbackFailedLeavesPrevAndAppliedAlone(t *testing.T) {
+	f, req := applyHappy(t)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "applied.json"), systemApplied{Version: "v1", Channel: "stable", At: f.now}, 0o644)
+	f.edgeUp = false // never comes up, on either binary
+	if err := f.a.Run(context.Background(), false); err == nil {
+		t.Fatal("must exit non-zero")
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeRollbackFailed || !r.matches("stable", "v2", req.PromotedAt) {
+		t.Fatalf("result = %+v", r)
+	}
+	ap, _ := readSystemApplied(f.a.optDir)
+	if ap == nil || ap.Version != "v1" {
+		t.Fatalf("applied = %+v, must still name v1", ap)
+	}
+	prev, _ := os.ReadFile(systemPrevPath(f.a.optDir))
+	if !strings.Contains(string(prev), "carlos v1") {
+		t.Fatal(".prev damaged")
+	}
+	// A second apply of a NEW version must not refresh .prev from the
+	// unproven disk binary. The box a failed rollback leaves behind is the
+	// one that makes that matter: applied.json still names v1, and the v2
+	// that never passed a gate is what is on disk.
+	os.WriteFile(systemBinaryPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v2\n"), 0o755)
+	f.answer["version:"+systemBinaryPath(f.a.optDir)] = "carlos v2\n"
+	os.Remove(systemRequestPath(f.a.dataDir))
+	f.promote("v3", []byte("#!/bin/sh\necho carlos v3\n"), false)
+	f.answer["version:"+filepath.Join(f.a.stagingDir(), "carlos")] = "carlos v3\n"
+	f.answer["plan:"+filepath.Join(f.a.stagingDir(), "carlos")] = f.answer["plan:"+systemPrevPath(f.a.optDir)]
+	f.answer["units:"+filepath.Join(f.a.stagingDir(), "carlos")] = f.answer["units:"+systemPrevPath(f.a.optDir)]
+	_ = f.a.Run(context.Background(), false)
+	prev2, _ := os.ReadFile(systemPrevPath(f.a.optDir))
+	if string(prev2) != string(prev) {
+		t.Fatal(".prev refreshed after rollback-failed")
+	}
+}
+
+func TestRecoveryRollsBackFilesOnlyAtBootAndRestartsAtRuntime(t *testing.T) {
+	for _, phase := range []string{systemPhaseInstalling, systemPhaseInstalled, systemPhaseUnits, systemPhaseRestarted} {
+		t.Run(phase, func(t *testing.T) {
+			f, _ := applyHappy(t)
+			// Simulate: v2 installed, journal open at phase, box rebooted.
+			os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+			os.WriteFile(systemBinaryPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v2\n"), 0o755)
+			os.WriteFile(filepath.Join(f.a.etcDir, "systemd", "system", "carlos-new-only.path"), []byte("x"), 0o644)
+			writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+				systemJournal{Phase: phase, Target: "v2", PrevBuild: "v1", UnitsAdded: []string{"carlos-new-only.path"}, UnitsRemoved: []string{"carlos-old-only.timer"}, StartedAt: f.now}, 0o600)
+			f.edgeStartedThisBoot = false
+			if err := f.a.Run(context.Background(), true); err != nil {
+				t.Fatal(err)
+			}
+			bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+			if !strings.Contains(string(bin), "carlos v1") {
+				t.Fatal("binary not restored")
+			}
+			if _, err := os.Stat(filepath.Join(f.a.etcDir, "systemd", "system", "carlos-new-only.path")); err == nil {
+				t.Error("added unit survived")
+			}
+			if _, err := os.Stat(filepath.Join(f.a.etcDir, "systemd", "system", "carlos-old-only.timer")); err != nil {
+				t.Error("removed unit not restored")
+			}
+			joined := strings.Join(f.calls, "\n")
+			if strings.Contains(joined, "systemctl restart carlos-edge") || strings.Contains(joined, "systemctl start ") {
+				t.Fatalf("boot recovery restarted or started something:\n%s", joined)
+			}
+			if !strings.Contains(joined, "systemctl enable carlos-edge.service") {
+				t.Fatal("previous plan not enabled for the boot")
+			}
+			if r := f.result(); r == nil || r.Outcome != systemOutcomeRolledBack || !strings.Contains(r.Reason, phase) {
+				t.Fatalf("result = %+v", r)
+			}
+			if j, _ := readSystemJournal(f.a.optDir); j != nil {
+				t.Fatal("journal left open")
+			}
+		})
+	}
+	// Runtime (OnFailure=): same, plus a non-blocking restart and the
+	// previous plan's timers/paths started.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseUnits, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	f.edgeStartedThisBoot = true
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(f.calls, "\n")
+	for _, want := range []string{"systemctl stop carlos-adopt.timer", "systemctl reset-failed carlos-edge", "systemctl restart --no-block carlos-edge", "systemctl start carlos-adopt.timer"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("runtime recovery lacks %q:\n%s", want, joined)
+		}
+	}
+}
+
+func TestRecoveryFinishesForwardFromGated(t *testing.T) {
+	f, req := applyHappy(t)
+	os.WriteFile(systemBinaryPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v2\n"), 0o755)
+	writeJSONDurable(systemRequestPath(f.a.dataDir), req, 0o644)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseGated, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+	if !strings.Contains(string(bin), "carlos v2") {
+		t.Fatal("a gated apply was undone")
+	}
+	ap, _ := readSystemApplied(f.a.optDir)
+	if ap == nil || ap.Version != "v2" {
+		t.Fatalf("applied = %+v", ap)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied {
+		t.Fatalf("result = %+v", r)
+	}
+}
+
+func TestRecoveryRemovesTheJournalLast(t *testing.T) {
+	// The restore is done and the result is the last thing before the
+	// journal goes: a restart that fails after the files are back leaves
+	// both the journal and no result at all for the next run to redo.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseInstalled, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	f.edgeStartedThisBoot = true
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "restart" {
+			return "", errors.New("job for carlos-edge.service failed")
+		}
+		return orig(args...)
+	}
+	if err := f.a.Run(context.Background(), true); err == nil {
+		t.Fatal("a failed recovery must exit non-zero")
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j == nil {
+		t.Fatal("journal removed although recovery did not complete")
+	}
+	if r := f.result(); r != nil {
+		t.Fatalf("result written before the restart was issued: %+v", r)
+	}
+	bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+	if !strings.Contains(string(bin), "carlos v1") {
+		t.Fatal("the restore itself did not happen")
+	}
+}
+
+func TestRecoveryKeepsTheJournalWhenTheRestoreFails(t *testing.T) {
+	// systemd will not reload, so the units are not back: the journal stays
+	// open and the next run recovers again.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseInstalled, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "daemon-reload" {
+			return "", errors.New("systemd busy")
+		}
+		return orig(args...)
+	}
+	if err := f.a.Run(context.Background(), true); err == nil {
+		t.Fatal("a failed recovery must exit non-zero")
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j == nil {
+		t.Fatal("journal removed although recovery did not complete")
+	}
+}
+
+func TestRecoveryAnswersTheJournalsVersionNotALaterRequest(t *testing.T) {
+	// The agent has moved on to v3 while a v2 apply lay interrupted. The
+	// result belongs to v2 — v3 has not been tried at all.
+	f, _ := applyHappy(t)
+	started := f.now
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseUnits, Target: "v2", PrevBuild: "v1", StartedAt: started}, 0o600)
+	v3 := f.promote("v3", []byte("#!/bin/sh\necho carlos v3\n"), false)
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	r := f.result()
+	if r == nil || r.Version != "v2" || !r.PromotedAt.Equal(started) {
+		t.Fatalf("result = %+v, want the v2 the journal names at %s", r, started)
+	}
+	if r.PromotedAt.Equal(v3.PromotedAt) {
+		t.Fatal("the recovery answered for the request the agent wrote later")
+	}
+}
+
+func TestRecoveryAnswersTheInterruptedPromoteNotTheRePromote(t *testing.T) {
+	// v2 was interrupted; the operator re-promoted the same v2. The
+	// recovery's result must name the promote it recovered, or the retry
+	// arrives at a box that has already recorded it as rolled back.
+	f, first := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseUnits, Target: "v2", PromotedAt: first.PromotedAt, PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	time.Sleep(1100 * time.Millisecond) // promoted_at has second resolution
+	again := f.promote("v2", []byte("#!/bin/sh\necho carlos v2\n"), false)
+	if again.PromotedAt.Equal(first.PromotedAt) {
+		t.Fatal("fixture: the re-promote must move promoted_at")
+	}
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeRolledBack || !r.matches("stable", "v2", first.PromotedAt) {
+		t.Fatalf("result = %+v, want the promote the journal names (%s)", r, first.PromotedAt)
+	}
+	// And the re-promote is a tuple of its own: the terminal-tuple guard
+	// does not refuse it.
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied || !r.matches("stable", "v2", again.PromotedAt) {
+		t.Fatalf("result = %+v, the operator's re-promote must be applied", r)
+	}
+}
+
+func TestRecoveryFromGatedRollsBackWhenTheBinaryIsNotTheGatedOne(t *testing.T) {
+	// The journal says v2 passed its gate, but v1 is on disk: whatever put
+	// it there, this is a pre-gate state and going forward would record an
+	// apply of a build that is not installed.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseGated, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if ap, _ := readSystemApplied(f.a.optDir); ap != nil {
+		t.Fatalf("applied.json written for a build that is not on disk: %+v", ap)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeRolledBack {
+		t.Fatalf("result = %+v", r)
+	}
+}
+
+func TestRollbackThatCannotRestoreKeepsTheJournalForTheNextRun(t *testing.T) {
+	f, _ := applyHappy(t)
+	f.edgeUp = false
+	prevDir := filepath.Join(f.a.stagingDir(), "prev")
+	prevPlan := f.answer["plan:"+systemPrevPath(f.a.optDir)]
+	stops := 0
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		// The rollback's own quiesce: by then the staging is gone and
+		// carlos.prev will not bootstrap, so the restore stops after the
+		// binary and before the units.
+		if args[0] == "stop" {
+			if stops++; stops == 2 {
+				os.RemoveAll(prevDir)
+				delete(f.answer, "plan:"+systemPrevPath(f.a.optDir))
+			}
+		}
+		return orig(args...)
+	}
+	if err := f.a.Run(context.Background(), false); err == nil {
+		t.Fatal("a failed rollback must exit non-zero")
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeRollbackFailed {
+		t.Fatalf("result = %+v", r)
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j == nil {
+		t.Fatal("journal removed although the restore never finished")
+	}
+	units := filepath.Join(f.a.etcDir, "systemd", "system")
+	if _, err := os.Stat(filepath.Join(units, "carlos-new-only.path")); err != nil {
+		t.Fatal("precondition: the failed build's units are what is still installed")
+	}
+	// The next run recovers what the rollback could not: the bootstrap
+	// works again, and the previous build's units go back.
+	f.answer["plan:"+systemPrevPath(f.a.optDir)] = prevPlan
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(units, "carlos-new-only.path")); err == nil {
+		t.Error("added unit survived the recovery")
+	}
+	if _, err := os.Stat(filepath.Join(units, "carlos-old-only.timer")); err != nil {
+		t.Error("removed unit not restored by the recovery")
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Error("journal left open after a complete recovery")
+	}
+}
+
+func TestARecoveredRunDoesNotThenApplyTheRequest(t *testing.T) {
+	// The v2 request is still on disk, and the recovery has just rolled v2
+	// back. Applying it again in the same run would overwrite the result
+	// the agent is waiting for and restart the edge a second time.
+	f, _ := applyHappy(t)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	os.WriteFile(systemBinaryPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v2\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseUnits, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeRolledBack {
+		t.Fatalf("result = %+v", r)
+	}
+	if ap, _ := readSystemApplied(f.a.optDir); ap != nil {
+		t.Fatalf("the request was applied on top of the recovery: %+v", ap)
+	}
+	bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+	if !strings.Contains(string(bin), "carlos v1") {
+		t.Fatal("the binary is not the one the recovery restored")
+	}
+}
+
+func TestARolledBackTupleIsNotAppliedAgain(t *testing.T) {
+	f, req := applyHappy(t)
+	results := filepath.Join(systemRootDir(f.a.optDir), "result.json")
+	writeJSONDurable(results, systemResult{Channel: "stable", Version: req.Version, PromotedAt: req.PromotedAt,
+		Outcome: systemOutcomeRolledBack, Reason: "gate: carlos-edge is failed", At: f.now}, 0o644)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("a build that already rolled back here was applied again: %v", f.calls)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeRolledBack {
+		t.Fatalf("result = %+v, the standing outcome must be left alone", r)
+	}
+	// A refusal is not terminal: the same tuple is tried again.
+	writeJSONDurable(results, systemResult{Channel: "stable", Version: req.Version, PromotedAt: req.PromotedAt,
+		Outcome: systemOutcomeRefused, Reason: "seen.json unreadable", At: f.now}, 0o644)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied {
+		t.Fatalf("result = %+v, a refused tuple must stay retryable", r)
+	}
+}
+
+// --recover runs at boot, before the network is up and on a box whose
+// environment may be no more than /etc/carlos/host.env: it must never need
+// a deploy store or CARLOS_RELEASE_PUBKEY. The seam says so out loud —
+// opening the store at all fails the test.
+func TestRecoverNeedsNeitherStoreNorPubkey(t *testing.T) {
+	f, _ := applyHappy(t)
+	f.a.openStore = func(context.Context) (release.Store, ed25519.PublicKey, error) {
+		t.Error("--recover opened the deploy store")
+		return nil, nil, errors.New("no store on this box")
+	}
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	os.WriteFile(systemBinaryPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v2\n"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseUnits, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+	if !strings.Contains(string(bin), "carlos v1") {
+		t.Fatalf("binary = %q, want the .prev restored", bin)
+	}
+	// And a --recover with nothing to recover — the every-boot case — is
+	// just as storeless.
+	f2, _ := applyHappy(t)
+	f2.a.openStore = func(context.Context) (release.Store, ed25519.PublicKey, error) {
+		t.Error("a no-op --recover opened the deploy store")
+		return nil, nil, errors.New("no store on this box")
+	}
+	if err := f2.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if f2.result() != nil {
+		t.Fatalf("a --recover with no journal wrote a result: %+v", f2.result())
+	}
+}
+
+// --recover waits for the apply lock, but not forever. carlos-system-recover
+// is ordered Before=carlos-edge.service, so a recover start job queued while
+// an apply is mid-`systemctl restart carlos-edge` has systemd holding the
+// restart for the recovery — and a recovery blocking on the lock would hold
+// it for the apply. Both would sit there until their unit timeouts. It waits
+// half a minute and stands down; the apply recovers at its own start.
+func TestRecoverGivesUpOnALockAnApplyHolds(t *testing.T) {
+	f, _ := applyHappy(t)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseUnits, Target: "v2", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v1\n"), 0o755)
+	held, err := os.OpenFile(f.a.lockPath(), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if err := flockExclusiveNonblock(held); err != nil {
+		t.Skipf("flock unsupported on this platform: %v", err)
+	}
+	var logged []string
+	f.a.ops.logf = func(format string, args ...any) { logged = append(logged, format) }
+	start := f.now
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatalf("a locked-out --recover must exit 0: %v", err)
+	}
+	if waited := f.now.Sub(start); waited != systemRecoverLockWait {
+		t.Errorf("waited %s, want %s", waited, systemRecoverLockWait)
+	}
+	if len(logged) != 1 || !strings.Contains(logged[0], "it recovers at its own start") {
+		t.Errorf("log = %v", logged)
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j == nil {
+		t.Error("a locked-out --recover closed the journal it never read")
+	}
+	if len(f.calls) != 0 {
+		t.Errorf("a locked-out --recover touched the box: %v", f.calls)
+	}
+	// The lock is free again: the next run gets it and does the work.
+	held.Close()
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Error("the recovery that got the lock left the journal open")
+	}
+}
+
+// The carlos.prev backup is NOT journaled, though everything else that
+// touches the box is. copyFileDurable is whole-or-nothing, so there is
+// nothing to recover from — and a journal here is actively harmful: the
+// exec shim in carlos-system-recover.service reads it at the next boot and
+// would run a .prev one release behind the box for a whole apply.
+//
+// A sentinel journal makes the absence visible: decidePrev neither writes
+// over it nor removes it. (Nothing puts a journal there in real life —
+// recoverIfNeeded has closed any open one long before install runs.)
+func TestPrevBackupIsNotJournaled(t *testing.T) {
+	f, _ := applyHappy(t)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: "sentinel", Target: "v9", PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "applied.json"),
+		systemApplied{Version: "v1", Channel: "stable", At: f.now}, 0o644)
+	ok, err := f.a.decidePrev(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("decidePrev = %v, %v", ok, err)
+	}
+	prev, _ := os.ReadFile(systemPrevPath(f.a.optDir))
+	if !strings.Contains(string(prev), "carlos v1") {
+		t.Fatalf(".prev = %q, want the known-good v1 backed up", prev)
+	}
+	j, err := readSystemJournal(f.a.optDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j == nil || j.Phase != "sentinel" {
+		t.Fatalf("journal = %+v, want the sentinel untouched: the backup writes no journal", j)
+	}
+}
+
+// A journal written by the version that DID journal the backup outlives the
+// upgrade to the one that does not: recovery still knows the phase, cleans
+// the half-written copy, and carries on to the request it was started for.
+func TestRecoveryStillHandlesALegacyBackingUpJournal(t *testing.T) {
+	f, req := applyHappy(t)
+	tmp := systemPrevPath(f.a.optDir) + ".tmp"
+	os.WriteFile(tmp, []byte("half a binary"), 0o755)
+	writeJSONDurable(filepath.Join(systemRootDir(f.a.optDir), "journal.json"),
+		systemJournal{Phase: systemPhaseBackingUp, PrevBuild: "v1", StartedAt: f.now}, 0o600)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(tmp); err == nil {
+		t.Error("the half-written .prev copy was left behind")
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Error("the legacy journal was left open")
+	}
+	if r := f.result(); r == nil || !r.matches("stable", req.Version, req.PromotedAt) || r.Outcome != systemOutcomeApplied {
+		t.Fatalf("result = %+v, want the run to carry on to its request", r)
+	}
+}

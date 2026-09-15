@@ -8,9 +8,12 @@ package provision
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/controlname"
 	"net"
 	"os"
 	"path/filepath"
@@ -20,7 +23,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/carlosframework/platform/internal/appconfig"
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -31,16 +36,19 @@ import (
 // Account vs the key's segments); GetRecord and ListRecords enforce that, a
 // record that lies about identity is never guessed at (design §3.2).
 type Record struct {
-	Schema    int       `json:"schema"` // 1
-	Host      string    `json:"host"`
-	Slug      string    `json:"slug"`
-	App       string    `json:"app"`
-	Account   string    `json:"account"`
-	Pool      string    `json:"pool,omitempty"`
-	Region    string    `json:"region,omitempty"`
-	Channel   string    `json:"channel"`
-	CreatedAt time.Time `json:"created_at"`
-	CreatedBy string    `json:"created_by,omitempty"`
+	// Maintenance is preserved by ordinary writers; only a future guarded
+	// maintenance transition may install, replace, or clear it.
+	Maintenance MaintenanceProjection `json:"maintenance,omitempty"`
+	Schema      int                   `json:"schema"` // 1
+	Host        string                `json:"host"`
+	Slug        string                `json:"slug"`
+	App         string                `json:"app"`
+	Account     string                `json:"account"`
+	Pool        string                `json:"pool,omitempty"`
+	Region      string                `json:"region,omitempty"`
+	Channel     string                `json:"channel"`
+	CreatedAt   time.Time             `json:"created_at"`
+	CreatedBy   string                `json:"created_by,omitempty"`
 
 	// Move is an in-flight residence move (issue #331, instance-move spec):
 	// present only between move-prepare and the cut's terminal flip, absent
@@ -121,6 +129,17 @@ type Record struct {
 	// converger (Tasks 4-6) are what give a non-empty value any effect, and
 	// even then only once a deployment arms CARLOS_STEERING_ZONE_ID.
 	Steering string `json:"steering,omitempty"`
+
+	// Gate is the bcrypt hash of the host's shared password ("" = open,
+	// the value every record written before this field existed decodes
+	// to). The ONLY place the secret material lives in the bucket; the
+	// plaintext crosses the console once, at the door that hashes it
+	// (internal/gate.Hash), and is never stored, logged or echoed — the
+	// console's record views shadow this field (apiinstances.go). A
+	// string, not a pointer: absent and "" are the same fact, an open
+	// host. Converged into routes.gate by Reconcile's owned-converge arm
+	// (reconcile.go) and read by the edge on every request. Spec docs/superpowers/specs/2026-09-07-password-gate-design.md.
+	Gate string `json:"gate,omitempty"`
 }
 
 // Health is the per-route probe config (HA spec Part II). Zero value =
@@ -220,11 +239,6 @@ func ParseRecordKey(key string, known map[string]bool) (acct, app, host string, 
 	return acct, app, host, true
 }
 
-// labelRe pins one DNS label the same way domains.accountNameRe pins an
-// account name: lowercase a-z, 0-9, hyphen, no leading or trailing hyphen,
-// 1-63 characters (the DNS label ceiling).
-var labelRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-
 // ValidHost reports whether host is exactly one label followed by
 // "."+domain. This is path-traversal defense stated as such: the host
 // becomes a bucket key segment (RecordKey) and, on the box, the
@@ -239,7 +253,7 @@ func ValidHost(host, domain string) bool {
 	if !ok || label == "" {
 		return false
 	}
-	return labelRe.MatchString(label)
+	return controlname.ValidLabel(label)
 }
 
 // ValidHostShape checks host's shape alone, with no domain to validate a
@@ -247,17 +261,7 @@ func ValidHost(host, domain string) bool {
 // its app's manifest (and so its domain) is gone: a delete, for instance,
 // which must work even if the app disabled instances since the record was
 // created.
-func ValidHostShape(host string) bool {
-	if host == "" || len(host) > 253 {
-		return false
-	}
-	for _, label := range strings.Split(host, ".") {
-		if !labelRe.MatchString(label) {
-			return false
-		}
-	}
-	return true
-}
+func ValidHostShape(host string) bool { return controlname.ValidHostShape(host) }
 
 // KindOrDefault resolves the record's route class. "" means "instance" —
 // the class reconcile minted unconditionally before Kind existed, and so
@@ -384,6 +388,11 @@ func ValidateShape(rec Record) error {
 	if !ValidSteering(rec.Steering) {
 		return fmt.Errorf("steering %q: want \"\" or \"latency\"", rec.Steering)
 	}
+	if rec.Gate != "" {
+		if _, err := bcrypt.Cost([]byte(rec.Gate)); err != nil {
+			return errors.New("gate: want a bcrypt hash — the console hashes the password; a record never carries it in clear")
+		}
+	}
 	if rec.Addr != "" {
 		if err := validAddr(rec.Addr); err != nil {
 			return err
@@ -410,7 +419,7 @@ func ValidateShape(rec Record) error {
 	if rec.Unit != "" && !registry.ValidUnitName(rec.Unit) {
 		return fmt.Errorf("unit %q: want a systemd service unit name (e.g. console.service)", rec.Unit)
 	}
-	if rec.Environment != "" && !appconfig.ValidEnvironmentName(rec.Environment) {
+	if rec.Environment != "" && !validEnvironmentName(rec.Environment) {
 		return fmt.Errorf("environment %q: want [a-z0-9-]{1,32}", rec.Environment)
 	}
 	if rec.KindOrDefault() == "static" {
@@ -542,6 +551,25 @@ var regionPoolRe = regexp.MustCompile(`^[a-z0-9-]{0,16}$`)
 func ValidRegion(region string) bool { return regionPoolRe.MatchString(region) }
 func ValidPool(pool string) bool     { return regionPoolRe.MatchString(pool) }
 
+// envNameRe is appconfig.ValidEnvironmentName's own shape (pipelines design
+// §4a), spelled out again here rather than imported: appconfig already
+// imports this package (LoadMerged reads a route's environment column),
+// so the reverse import would be a cycle. A record's Environment column
+// and a bundle's environment name are the SAME vocabulary; if the shape
+// in appconfig/environments.go ever changes, this copy must change with
+// it. It exists only because of the import direction, not because the
+// rule is provision's to define.
+var envNameRe = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
+
+// validEnvironmentName is appconfig.ValidEnvironmentName's check, duplicated
+// for the reason envNameRe's comment gives: "default" names the implicit
+// base bundle, never a named overlay, and "" is not a record's problem to
+// validate here (the field is optional; the caller above already gates on
+// rec.Environment != "").
+func validEnvironmentName(name string) bool {
+	return name != "default" && envNameRe.MatchString(name)
+}
+
 // GetManifest reads app's instances manifest. Not-found stays
 // os.ErrNotExist-wrapped (absence IS the "instances disabled" answer, not
 // an error condition the caller must special-case beyond errors.Is). A
@@ -621,6 +649,9 @@ func PutManifestIfMatch(ctx context.Context, s release.Store, acct, app string, 
 // against a second signup for the same host comes back wrapping
 // release.ErrCASConflict, never a silent overwrite of the winner's record.
 func CreateRecord(ctx context.Context, s release.Store, rec Record) error {
+	if len(rec.Maintenance) != 0 {
+		return ErrMaintenanceProjection
+	}
 	body, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -669,12 +700,20 @@ func updateRecord(ctx context.Context, s release.Store, acct, app, host string, 
 		if err != nil {
 			return nil, err
 		}
-		var rec Record
-		if err := json.Unmarshal(raw, &rec); err != nil {
+		rec, err := DecodeRecord(raw)
+		if err != nil {
 			return nil, fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
 		}
+		if rec.Account != acct || rec.App != app || rec.Host != host {
+			return nil, ErrMaintenanceProjection
+		}
+		before := rec
+		before.Maintenance = append(MaintenanceProjection(nil), rec.Maintenance...)
 		if err := mut(&rec); err != nil {
 			return nil, err
+		}
+		if !protectedFieldsEqual(before, rec) {
+			return nil, ErrMaintenanceProjection
 		}
 		body, err := json.Marshal(rec)
 		if err != nil {
@@ -877,6 +916,16 @@ func UpdateRecord(ctx context.Context, s release.Store, rec Record, etag string)
 		return fmt.Errorf("provision: update %s/%s/%s: no etag — an update must be guarded by the read it was decided from",
 			rec.Account, rec.App, rec.Host)
 	}
+	before, currentETag, err := GetRecordETag(ctx, s, rec.Account, rec.App, rec.Host)
+	if err != nil {
+		return err
+	}
+	if currentETag != etag {
+		return release.ErrCASConflict
+	}
+	if !protectedFieldsEqual(*before, rec) {
+		return ErrMaintenanceProjection
+	}
 	body, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -903,8 +952,8 @@ func GetRecordETag(ctx context.Context, s release.Store, acct, app, host string)
 	if err != nil {
 		return nil, "", err
 	}
-	var rec Record
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	rec, err := DecodeRecord(raw)
+	if err != nil {
 		return nil, "", fmt.Errorf("provision: record %s/%s/%s: %w", acct, app, host, err)
 	}
 	if rec.Account != acct || rec.App != app || rec.Host != host {
@@ -982,3 +1031,116 @@ const SocketDir = "/run/carlos"
 // used before this helper existed were Join'd; this keeps that.)
 func DefaultSocket(host string) string          { return filepath.Join(SocketDir, host+".sock") }
 func DefaultDBPath(dataDir, host string) string { return filepath.Join(dataDir, host+".db") }
+
+// MaxInstanceID bounds InstanceID. A unix socket address holds MaxUnixPath
+// bytes of path and a host may be 253 bytes, so the directories a socket
+// lives under are keyed by a bounded identifier, never by the host itself
+// (isolated-exec design §3.1, codex R5-3).
+const MaxInstanceID = 40
+
+// MaxUnixPath is sockaddr_un's sun_path (108 bytes) minus the NUL Go
+// insists on room for.
+const MaxUnixPath = 107
+
+// ControlSocketDir and ControlSocketPath are the root instance-control
+// channel (design §5). Deliberately NOT under SocketDir: an instance's
+// namespace replaces /run/carlos with an empty tmpfs, and nothing an
+// instance can reach must resolve to this path.
+//
+// Defined in internal/controlsock (a leaf package with no imports) and
+// re-exported here unchanged: provision already imports internal/release
+// (for the store), and internal/unixdial — imported by internal/release's
+// unix dial sites — needs this path without pulling provision (and so
+// release) back in.
+const (
+	ControlSocketDir  = controlsock.Dir
+	ControlSocketPath = controlsock.Path
+)
+
+// InstanceID is the bounded per-host identifier every isolated-exec
+// directory, socket, unit instance and slice is keyed by. A host of at
+// most MaxInstanceID bytes is its own identifier. A longer host becomes
+// "_" + its first 22 bytes + "-" + 16 hex digits of its sha256, also
+// MaxInstanceID bytes.
+//
+// The underscore is the whole reason the two forms can share one
+// namespace: no valid host contains one (controlname labels are
+// [a-z0-9-]), so a hashed identifier can never equal any short host, and
+// two hashed identifiers collide only on a 64-bit hash collision between
+// two long hosts with the same 22-byte prefix (codex R6-1). Anything that
+// finds two rows with one identifier treats them as a conflict, never as
+// the same host.
+func InstanceID(host string) string {
+	if len(host) <= MaxInstanceID {
+		return host
+	}
+	sum := sha256.Sum256([]byte(host))
+	return "_" + host[:22] + "-" + hex.EncodeToString(sum[:8])
+}
+
+// InstanceDir is the per-host data directory of the nested layout:
+// <dataDir>/instances/<InstanceID(host)>. File names INSIDE it keep the
+// full host (a file name may be 255 bytes; a socket path may not).
+func InstanceDir(dataDir, host string) string {
+	return filepath.Join(dataDir, "instances", InstanceID(host))
+}
+
+// NestedDBPath is the database under InstanceDir. It is what the layout
+// pass writes into a migrated row's DBPath; DefaultDBPath stays flat in
+// this release (design §8.1).
+func NestedDBPath(dataDir, host string) string {
+	return filepath.Join(InstanceDir(dataDir, host), host+".db")
+}
+
+// InstanceRunDir is the per-host socket directory of the nested layout.
+func InstanceRunDir(host string) string {
+	return filepath.Join(SocketDir, "instances", InstanceID(host))
+}
+
+// NestedSocket is the instance's listener under InstanceRunDir; its
+// control socket is NestedSocket + ".control", as for every exec route.
+func NestedSocket(host string) string {
+	return filepath.Join(InstanceRunDir(host), "app.sock")
+}
+
+// LogSocket is the agent's per-role log listener for a host (design
+// §6.4): outside every tenant mount, keyed by the identifier.
+func LogSocket(host, role string) string {
+	return filepath.Join(SocketDir, "logs", InstanceID(host)+"."+role+".sock")
+}
+
+// LayoutJournalPath is the migration journal for a host in flight
+// (isolated-exec design §8.2): under <dataDir>/layout, outside every tenant
+// mount. Its presence is what makes a host `fenced` (§8.1); plan 4 writes
+// it, and every consumer that must not act on a half-migrated host checks
+// for it here.
+func LayoutJournalPath(dataDir, host string) string {
+	return filepath.Join(dataDir, "layout", host+".json")
+}
+
+// IsControlEndpoint reports whether path is the control channel or
+// anything else under its directory. The edge and the agent refuse to
+// dial such a path as an upstream (design §5.4): a registry row pointing
+// at it is refused before connect(). Delegates to internal/controlsock;
+// see the ControlSocketDir/ControlSocketPath comment above for why.
+func IsControlEndpoint(path string) bool {
+	return controlsock.IsEndpoint(path)
+}
+
+// LongestSocketAddress is the longest unix socket path any helper here
+// can produce, over the longest valid host, so a test can pin it under
+// MaxUnixPath rather than trusting arithmetic in a comment.
+func LongestSocketAddress() int {
+	host := strings.Repeat("x", 253)
+	longest := 0
+	for _, p := range []string{
+		NestedSocket(host),
+		NestedSocket(host) + ".control",
+		LogSocket(host, "sidecar"), // the longest role name
+	} {
+		if len(p) > longest {
+			longest = len(p)
+		}
+	}
+	return longest
+}

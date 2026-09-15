@@ -94,10 +94,40 @@ type edgesFile struct {
 	// from the same file set everything else reads (instance-move spec).
 	// Additive + omitempty like Placement; a box with no hibernate bucket
 	// (activator disabled) publishes neither key.
-	DataBucket       string              `json:"data_bucket,omitempty"`
-	DataBucketRegion string              `json:"data_bucket_region,omitempty"`
-	Generation       string              `json:"generation"`
-	Hosts            map[string]edgeHost `json:"hosts"`
+	DataBucket       string `json:"data_bucket,omitempty"`
+	DataBucketRegion string `json:"data_bucket_region,omitempty"`
+	// HibernationConfigured is this box's own answer to "is my hibernation
+	// activator wired" — true exactly when CARLOS_HIBERNATE_BUCKET is set,
+	// which is the same env, read in the same process, that decides whether
+	// activator.ConfigFromEnv builds a Config at all (internal/host/agent.go
+	// arms the activator iff that Config is non-nil, and log.Fatalfs rather
+	// than continuing if the env is set but malformed — so a live agent
+	// process cannot publish this field disagreeing with its own activator).
+	//
+	// Deliberately NOT omitempty, and this is the whole point of the field.
+	// A reader needs to tell three states apart, and only an explicitly
+	// published `false` can carry the third:
+	//
+	//	absent → the writer predates this field; its capability is UNKNOWN
+	//	true   → the activator is configured
+	//	false  → the activator is not configured
+	//
+	// Before it, the only signal was data_bucket, and its absence was
+	// ambiguous in exactly the way that matters: an old writer and a
+	// bucket-less new box produce byte-identical files. A console reading
+	// that had to guess, and the guess it made was to infer one box's
+	// silence from ANOTHER box's speech — so the first box in a fleet to
+	// publish a bucket withdrew every region that had not yet rolled, all
+	// of them healthy. One writer's upgrade cannot establish another
+	// writer's capabilities; this field is how each box answers for itself.
+	//
+	// It reports CONFIGURATION, not verified hosting readiness: a box whose
+	// IAM role cannot reach the bucket it names, or whose
+	// CARLOS_HIBERNATE_REGION is wrong, publishes true here and still fails
+	// every wake. Naming it for what it actually knows is the point.
+	HibernationConfigured bool                `json:"hibernation_configured"`
+	Generation            string              `json:"generation"`
+	Hosts                 map[string]edgeHost `json:"hosts"`
 }
 
 // edgesFilePass builds this box's edges file from the routes currently in
@@ -430,6 +460,11 @@ func edgesFileLoop(reg *registry.Registry) {
 		Placement:        strings.TrimSpace(os.Getenv("CARLOS_REGION")),
 		DataBucket:       strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_BUCKET")),
 		DataBucketRegion: strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_REGION")),
+		// Same env, same trim, one line apart, deliberately: this boolean
+		// must never disagree with the bucket beside it, and the way to
+		// guarantee that is to derive both from the one read rather than to
+		// ask two questions that could drift.
+		HibernationConfigured: strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_BUCKET")) != "",
 	}
 	log.Printf("agent: edges file loop armed (5min + jitter, %s)", edgesFileKey(box))
 	last := seedEdgesFileGate(ctx, store, box)

@@ -94,7 +94,11 @@ type attachResult struct {
 // channelFlag may both be "" — the kind is then inferred (alias if there is
 // a route, static otherwise) and the channel is the one the host's own
 // existing route follows, or failing that the app's sole shipped channel.
-func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kindFlag, channelFlag, principal string) (attachResult, *doorRefusal) {
+func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kindFlag, channelFlag, principal string, messages ...string) (attachResult, *doorRefusal) {
+	message := ""
+	if len(messages) != 0 {
+		message = messages[0]
+	}
 	if ref := s.bucketRefusal(); ref != nil {
 		return attachResult{}, ref
 	}
@@ -142,7 +146,10 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 			return attachResult{}, claimRefusal(host, err)
 		}
 		if changed {
-			s.audit(acct, app, principal, "domain-attach", host+" → "+route)
+			s.auditActivity(acct, app, principal, Activity{
+				Action: "domain-attach", TargetType: "instance", Target: route, Message: message,
+				Detail: host + " → " + route,
+			})
 			s.bumpSerial(ctx)
 		}
 		return attachResult{Claim: claim, Created: created}, nil
@@ -187,7 +194,10 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 			existing, gerr := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
 			if gerr == nil && attachWrote(*existing) {
 				if changed {
-					s.audit(acct, app, principal, "domain-attach", host+" (first route, "+existing.Channel+", record already present)")
+					s.auditActivity(acct, app, principal, Activity{
+						Action: "domain-attach", TargetType: "instance", Target: host, Message: message,
+						Detail: host + " (first route, " + existing.Channel + ", record already present)",
+					})
 					s.bumpSerial(ctx)
 				}
 				return attachResult{Claim: claim, Created: created, FirstRoute: true, Channel: existing.Channel}, nil
@@ -216,7 +226,10 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 	}
 	// The record wrote (a real change by definition), so this announces
 	// regardless of whether the claim half was the no-op of a retry.
-	s.audit(acct, app, principal, "domain-attach", host+" (first route, "+channel+")")
+	s.auditActivity(acct, app, principal, Activity{
+		Action: "domain-attach", TargetType: "instance", Target: host, Message: message,
+		Detail: host + " (first route, " + channel + ")",
+	})
 	s.bumpSerial(ctx)
 	return attachResult{Claim: claim, Created: created, FirstRoute: true, Channel: channel}, nil
 }

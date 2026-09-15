@@ -580,7 +580,7 @@ func runCanaryRemove(args []string) {
 	if !ok {
 		log.Fatalf("carlos canary rm: %s has no canary named %q — carlos canary ls --app %s lists them", app2, canary, app2)
 	}
-	if err := sess.instanceDelete(ctx, acct, app2, rec.Host); err != nil {
+	if err := sess.instanceDelete(ctx, acct, app2, rec.Host, ""); err != nil {
 		log.Fatalf("canary rm: delete %s: %v", rec.Host, err)
 	}
 	fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("removed"), rec.Host)

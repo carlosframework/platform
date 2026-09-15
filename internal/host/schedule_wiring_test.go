@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -121,7 +122,7 @@ func TestScheduleTokenMintsForASleepingInstance(t *testing.T) {
 	if _, err := os.Stat(envPath); !os.IsNotExist(err) {
 		t.Fatalf("fixture: env file already exists (%v)", err)
 	}
-	tok, err := scheduleToken(dd)(host)
+	tok, err := scheduleToken(dd, nil, nil)(host)
 	if err != nil {
 		t.Fatalf("Token on a host with no env file: %v", err)
 	}
@@ -135,7 +136,7 @@ func TestScheduleTokenMintsForASleepingInstance(t *testing.T) {
 	if err := activator.EnsureAdminToken(envPath); err != nil {
 		t.Fatal(err)
 	}
-	again, err := scheduleToken(dd)(host)
+	again, err := scheduleToken(dd, nil, nil)(host)
 	if err != nil || again != tok {
 		t.Fatalf("second read = %q (%v), want the first token %q", again, err, tok)
 	}
@@ -145,12 +146,90 @@ func TestScheduleTokenMintsForASleepingInstance(t *testing.T) {
 	}
 }
 
+// TestScheduleTokenUsesTheNestedPathForANestedRoute pins envPathFor's nested
+// branch (schedule_wiring.go): a route this box's registry classifies as
+// LayoutNested (its DBPath and Socket are the nested layout's own defaults)
+// gets its token read and minted at the nested layout's own <host>.env,
+// inside provision.InstanceDir, never at the flat <dataDir>/<host>.env path.
+// A flat route, added to the very same registry, still resolves to the
+// flat path exactly as before this branch existed.
+func TestScheduleTokenUsesTheNestedPathForANestedRoute(t *testing.T) {
+	dd := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dd, "r.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	svc := &activator.Service{}
+
+	const nestedHost = "nested.bab.oncarlos.com"
+	if err := os.MkdirAll(provision.InstanceDir(dd, nestedHost), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: nestedHost, Kind: "instance", Account: "bab", App: "app", Status: "ready",
+		Hibernate: true,
+		DBPath:    provision.NestedDBPath(dd, nestedHost),
+		Socket:    provision.NestedSocket(nestedHost),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tok, err := scheduleToken(dd, svc, reg)(nestedHost)
+	if err != nil {
+		t.Fatalf("Token on a nested route: %v", err)
+	}
+	if len(tok) != 64 {
+		t.Fatalf("minted token = %q, want 32 random bytes as hex", tok)
+	}
+	nestedPath := filepath.Join(provision.InstanceDir(dd, nestedHost), nestedHost+".env")
+	nestedRaw, err := os.ReadFile(nestedPath)
+	if err != nil {
+		t.Fatalf("token was not minted at the nested path %s: %v", nestedPath, err)
+	}
+	if !strings.Contains(string(nestedRaw), "CARLOS_ADMIN_TOKEN="+tok) {
+		t.Fatalf("nested env file = %q, want it to carry the minted token", nestedRaw)
+	}
+	flatPathForNestedHost := filepath.Join(dd, nestedHost+".env")
+	if _, err := os.Stat(flatPathForNestedHost); !os.IsNotExist(err) {
+		t.Fatalf("a nested route's token also landed at the flat path %s, stat err = %v", flatPathForNestedHost, err)
+	}
+
+	// The same registry, asked for a route whose DBPath and Socket are the
+	// FLAT defaults: envPathFor must not have gone flat-blind because a
+	// nested row now shares the box.
+	const flatHost = "flat.bab.oncarlos.com"
+	if err := reg.Upsert(registry.Route{
+		Host: flatHost, Kind: "instance", Account: "bab", App: "app", Status: "ready",
+		Hibernate: true,
+		DBPath:    provision.DefaultDBPath(dd, flatHost),
+		Socket:    filepath.Join(provision.SocketDir, flatHost+".sock"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	flatTok, err := scheduleToken(dd, svc, reg)(flatHost)
+	if err != nil {
+		t.Fatalf("Token on a flat route: %v", err)
+	}
+	flatPath := filepath.Join(dd, flatHost+".env")
+	flatRaw, err := os.ReadFile(flatPath)
+	if err != nil {
+		t.Fatalf("token was not minted at the flat path %s: %v", flatPath, err)
+	}
+	if !strings.Contains(string(flatRaw), "CARLOS_ADMIN_TOKEN="+flatTok) {
+		t.Fatalf("flat env file = %q, want it to carry the minted token", flatRaw)
+	}
+	if _, err := os.Stat(filepath.Join(provision.InstanceDir(dd, flatHost), flatHost+".env")); !os.IsNotExist(err) {
+		t.Fatalf("a flat route's token landed under its instance directory, stat err = %v", err)
+	}
+}
+
 // A Token error becomes the row's last_status and from there the bucket
 // status object and `carlos schedule ls`: it must not carry the box's
 // filesystem layout.
 func TestScheduleTokenErrorCarriesNoAbsolutePath(t *testing.T) {
 	dd := filepath.Join(t.TempDir(), "missing-data-dir")
-	_, err := scheduleToken(dd)("x.bab.oncarlos.com")
+	_, err := scheduleToken(dd, nil, nil)("x.bab.oncarlos.com")
 	if err == nil {
 		t.Fatal("Token succeeded with no data dir")
 	}

@@ -153,8 +153,21 @@ func (s *Server) alertRecipients() (*alertRun, error) {
 	if err != nil {
 		return nil, fmt.Errorf("operators: %w", err)
 	}
+	return s.grantRecipients(addrs)
+}
+
+// grantRecipients resolves canonical addresses to their own Keymail grants.
+// Alert delivery and one-shot console notifications share this lookup so both
+// keep the same missing-grant and per-recipient-token behaviour.
+func (s *Server) grantRecipients(addrs []string) (*alertRun, error) {
 	run := &alertRun{}
+	seen := make(map[string]bool)
 	for _, addr := range addrs {
+		addr = strings.ToLower(strings.TrimSpace(addr))
+		if addr == "" || seen[addr] {
+			continue
+		}
+		seen[addr] = true
 		tok, err := s.store.GrantToken(addr)
 		if err != nil {
 			return nil, fmt.Errorf("grant token for %s: %w", addr, err)

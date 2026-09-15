@@ -1,0 +1,36 @@
+# Recovery of an interrupted platform self-update (spec §6, "every run
+# begins with recovery"). Runs once per boot, BEFORE the edge, and on the
+# update oneshot's failure. It restores files only — carlos.prev over
+# carlos, the previous unit set — and never restarts or gates the edge
+# from inside a unit the edge is ordered after: at boot the edge's own
+# start IS the restart. At runtime (edge already started this boot) it
+# issues a non-blocking restart and exits.
+[Unit]
+Description=carlos platform self-update recovery
+Before=carlos-edge.service
+DefaultDependencies=yes
+
+[Service]
+Type=oneshot
+TimeoutStartSec=10min
+EnvironmentFile=-/etc/carlos/host.env
+ExecStart=/bin/sh -c 'if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ]; then exec /opt/carlos/carlos.prev system apply --recover; fi; exec /opt/carlos/carlos system apply --recover'
+
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
