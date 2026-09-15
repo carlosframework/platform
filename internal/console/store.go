@@ -6,6 +6,7 @@
 package console
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -1354,8 +1355,29 @@ func (s *Store) RestoreAppRow(accountID int64, app string) error {
 // auto-purge pass this feeds must never be the thing that frees a serving
 // app's name out from under it.
 func (s *Store) PurgeAppRow(accountID int64, app string) error {
-	_, err := s.db.Exec(`DELETE FROM apps WHERE account_id = ? AND app = ? AND deleted_at != 0`, accountID, app)
-	return err
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `DELETE FROM apps WHERE account_id = ? AND app = ? AND deleted_at != 0`, accountID, app)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		// The name is free from here, so nothing keyed by it may outlive the
+		// row (mailevents.go): a later app of the same name starts clean.
+		var sqid string
+		if err := tx.QueryRowContext(ctx, `SELECT sqid FROM accounts WHERE id = ?`, accountID).Scan(&sqid); err == nil {
+			if err := forgetMailApp(ctx, tx, sqid, app); err != nil {
+				return err
+			}
+		} else if err != sql.ErrNoRows {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // TrashedApp is one app in an account's Trash: past-tense on purpose, since a
@@ -1534,12 +1556,28 @@ LIMIT 1`, cliKindService, to, cliKindService, from, app).Scan(&collidingName)
 	if err == nil {
 		return fmt.Errorf("console: the destination account already holds a live service credential named %q — rename or revoke it first", collidingName)
 	}
+	var createdAt int64
+	if err := tx.QueryRow(`SELECT created_at FROM apps WHERE app = ? AND account_id = ?`, app, from).Scan(&createdAt); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`UPDATE apps SET account_id = ? WHERE app = ? AND account_id = ?`,
 		to, app, from); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE cli_tokens SET account_id = ? WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
 		to, cliKindApp, cliKindService, from, app); err != nil {
+		return err
+	}
+	// Email history is keyed by the account's sqid, not its id, so it is
+	// carried by sqid (mailevents.go).
+	var fromSqid, toSqid string
+	if err := tx.QueryRow(`SELECT sqid FROM accounts WHERE id = ?`, from).Scan(&fromSqid); err != nil {
+		return err
+	}
+	if err := tx.QueryRow(`SELECT sqid FROM accounts WHERE id = ?`, to).Scan(&toSqid); err != nil {
+		return err
+	}
+	if err := carryMailApp(context.Background(), tx, fromSqid, app, toSqid, app, createdAt); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1614,6 +1652,13 @@ func (s *Store) RenameAppIn(accountID int64, from, to string) error {
 	}
 	if _, err := tx.Exec(`UPDATE cli_tokens SET app = ? WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
 		to, cliKindApp, cliKindService, accountID, from); err != nil {
+		return err
+	}
+	var sqid string
+	if err := tx.QueryRow(`SELECT sqid FROM accounts WHERE id = ?`, accountID).Scan(&sqid); err != nil {
+		return err
+	}
+	if err := carryMailApp(context.Background(), tx, sqid, from, sqid, to, createdAt); err != nil {
 		return err
 	}
 	return tx.Commit()

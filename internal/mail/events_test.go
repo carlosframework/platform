@@ -1,8 +1,10 @@
 package mail
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 // SES's event JSON nests the From address under mail.source and the type
@@ -304,14 +306,59 @@ func TestAppOfCallerReadsBackTheDeliveredIdentity(t *testing.T) {
 		{UserName("beb", "jb-book"), "beb", "jb-book", true},
 		{StandaloneUserName("beb", "jb-book", "laptop"), "beb", "jb-book", true},
 		{"arn:aws:iam::123456789012:user/carlos/mail/carlos-mail-beb-jb-book", "beb", "jb-book", true},
-		{"carlos-mail-beb", "", "", false},         // no app
-		{"carlos-mail-BEB-jb-book", "", "", false}, // not an account sqid
-		{"someone-else-entirely", "", "", false},   // not ours
+		{"arn:aws:sts::123456789012:assumed-role/x/carlos-mail-beb-jb-book", "", "", false}, // a role session names itself
+		{"arn:aws:iam::123456789012:role/carlos-mail-beb-jb-book", "", "", false},           // not a user
+		{"carlos/mail/carlos-mail-beb-jb-book", "", "", false},                              // a path with no ARN
+		{"carlos-mail-beb-jb-book+s+", "", "", false},                                       // a standalone with no name
+		{"carlos-mail-beb", "", "", false},                                                  // no app
+		{"carlos-mail-BEB-jb-book", "", "", false},                                          // not an account sqid
+		{"someone-else-entirely", "", "", false},                                            // not ours
 		{"", "", "", false},
 	} {
 		acct, app, ok := AppOfCaller(c.caller)
 		if acct != c.acct || app != c.app || ok != c.ok {
 			t.Errorf("AppOfCaller(%q) = %q, %q, %v; want %q, %q, %v", c.caller, acct, app, ok, c.acct, c.app, c.ok)
 		}
+	}
+}
+
+// A terminal can be made to show something the bytes do not say: an 8-bit
+// CSI, or a right-to-left override that reverses the rest of the line. The
+// far end writes the diagnostic, so none of that is kept.
+func TestEventTextLosesInvisibleAndEightBitControls(t *testing.T) {
+	sneaky := []rune{0x9b, 0x202e, 0x202c, 0x200b}
+	diag := "550 " + string(sneaky[0]) + "31m red " + string(sneaky[1]) + "evil" + string(sneaky[2]) + string(sneaky[3]) + " ok"
+	quoted, _ := json.Marshal(diag)
+	ev, err := ParseEvent([]byte(`{"eventType":"Bounce","mail":{"source":"a@lgc.li"},"bounce":{"bouncedRecipients":[
+	  {"emailAddress":"ann@example.com","diagnosticCode":` + string(quoted) + `}]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range ev.Outcomes[0].Diagnostic {
+		for _, bad := range sneaky {
+			if r == bad {
+				t.Errorf("%U survived in %q", r, ev.Outcomes[0].Diagnostic)
+			}
+		}
+	}
+}
+
+// A bounce can come a day after the send. The event is dated by the bounce,
+// and the send is kept beside it.
+func TestAnEventIsDatedByWhatItReports(t *testing.T) {
+	ev, err := ParseEvent([]byte(`{"eventType":"Bounce","mail":{"source":"a@lgc.li","timestamp":"2026-09-14T08:00:00Z"},
+	  "bounce":{"timestamp":"2026-09-15T09:30:00Z","bouncedRecipients":[{"emailAddress":"ann@example.com"}]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ev.At.UTC().Format(time.RFC3339); got != "2026-09-15T09:30:00Z" {
+		t.Errorf("At = %s, want the bounce's own time", got)
+	}
+	if got := ev.SentAt.UTC().Format(time.RFC3339); got != "2026-09-14T08:00:00Z" {
+		t.Errorf("SentAt = %s, want the send", got)
+	}
+	send, _ := ParseEvent([]byte(`{"eventType":"Send","mail":{"source":"a@lgc.li","timestamp":"2026-09-14T08:00:00Z"}}`))
+	if !send.At.Equal(send.SentAt) || send.At.IsZero() {
+		t.Errorf("a Send is dated by the send: %v / %v", send.At, send.SentAt)
 	}
 }

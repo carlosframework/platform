@@ -454,11 +454,11 @@ func domainMatchesEvent(d *mail.DomainRecord, domain string) bool {
 //
 // Each notification is also kept in the per-message log (mailevents.go),
 // under notice — SNS's own id for it. The log is attributed more narrowly
-// than the counts where SES allows: when the notification names the IAM
-// identity that sent it, and that identity is one of the apps on the
-// matching domain, the row goes to that app alone. The counts keep their
-// domain-wide attribution untouched — they enforce a cap, and changing what
-// they measure is not this change's business.
+// than the counts where SES allows: when the notification names a sending
+// identity CARLOS minted, the row goes to that app alone; only when it names
+// none does the row go to every app on the matching domain. The counts keep
+// their domain-wide attribution untouched — they enforce a cap, and changing
+// what they measure is not this change's business.
 func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice string) {
 	accts, err := s.store.Accounts()
 	if err != nil {
@@ -477,6 +477,19 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 		at = time.Now()
 	}
 	day := at.UTC().Format("2006-01-02")
+	now := time.Now()
+	key := mailNoticeKey(notice, ev, now)
+
+	// The per-message log. When SES names one of CARLOS's own sending
+	// identities, that app — and nobody else — gets the row, whatever domain
+	// the message went out on: the credential is minted per app, so the name
+	// is the sender. Only when SES names nobody CARLOS minted does the row
+	// fall back to every app on the matching domain, below.
+	callerAcct, callerApp, named := mail.AppOfCaller(ev.Caller)
+	if named {
+		s.recordMailMessage(ctx, callerAcct, callerApp, key, ev, true, now)
+	}
+
 	for _, a := range accts {
 		domains, err := mail.ListDomains(ctx, s.cfg.Releases, a.Sqid)
 		if err != nil {
@@ -487,14 +500,9 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 			if !domainMatchesEvent(d, ev.Domain) {
 				continue
 			}
-			sender := senderAmong(ev, a.Sqid, d.Apps)
 			for _, app := range d.Apps {
-				// The log first, and on its own terms: a failure here is
-				// logged and must not cost the count the cap relies on.
-				if sender == "" || sender == app {
-					if err := s.store.RecordMailMessageEvent(ctx, a.Sqid, app, notice, ev, sender == app, time.Now()); err != nil {
-						log.Printf("console: ses events: logging %s for %s/%s: %v", ev.Type, a.Sqid, app, err)
-					}
+				if !named {
+					s.recordMailMessage(ctx, a.Sqid, app, key, ev, false, now)
 				}
 				if err := s.store.RecordMailEvent(ctx, a.Sqid, app, day, ev.Type); err != nil {
 					log.Printf("console: ses events: recording %s for %s/%s: %v", ev.Type, a.Sqid, app, err)
@@ -510,23 +518,29 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 	}
 }
 
-// senderAmong names the app SES says sent ev, if it is one of apps in
-// account acct — and "" when SES named no identity, named one that is not
-// CARLOS's, or named an app in another account or not on this domain. ""
-// is the fallback to attribution by domain, which is what every event had
-// before SES's sender was read at all: no narrower, and never pointed at an
-// app the domain does not list.
-func senderAmong(ev mail.Event, acct string, apps []string) string {
-	callerAcct, callerApp, ok := mail.AppOfCaller(ev.Caller)
-	if !ok || callerAcct != acct {
-		return ""
+// recordMailMessage keeps one notification in one app's log, if that app is
+// live. A trashed app keeps nothing new: its name is not a member-facing app
+// any more, and what it is sent is not somebody else's to read after a
+// restore or a claim. Best effort, like the rest of the ingest: a failure
+// is logged and costs neither the count nor the 200.
+func (s *Server) recordMailMessage(ctx context.Context, acct, app, key string, ev mail.Event, bySender bool, now time.Time) {
+	if !s.mailAppLive(acct, app) {
+		return
 	}
-	for _, app := range apps {
-		if app == callerApp {
-			return app
-		}
+	if err := s.store.RecordMailMessageEvent(ctx, acct, app, key, ev, bySender, now); err != nil {
+		log.Printf("console: ses events: logging %s for %s/%s: %v", ev.Type, acct, app, err)
 	}
-	return ""
+}
+
+// mailAppLive reports whether acct (a sqid) holds app as a live, untrashed
+// app right now.
+func (s *Server) mailAppLive(acct, app string) bool {
+	a, err := s.store.AccountBySqid(acct)
+	if err != nil || a == nil {
+		return false
+	}
+	ok, err := s.store.HasAppIn(a.ID, app)
+	return err == nil && ok
 }
 
 // confirmSNSSubscription GETs the verified, host-checked SubscribeURL. It is

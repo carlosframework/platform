@@ -164,9 +164,23 @@ func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
 		}
 	}
 
-	// SES naming nobody — or somebody who is not one of these apps — falls
-	// back to the domain, and says so on the row.
-	for i, caller := range []string{"", "someone-else", mail.UserName(release.OpsAccount, "not-on-this-domain")} {
+	// SES naming one of CARLOS's own identities that is not a live app gives
+	// the row to nobody — the name is the sender, and it is not here to be
+	// told. It does NOT fall back to the domain's other apps.
+	stray := bounceTo("eve@example.com", "m-stray", now)
+	stray.Caller = mail.UserName(release.OpsAccount, "not-an-app")
+	fx.srv.recordAndEnforceMail(ctx, stray, "sns-stray")
+	for _, app := range []string{"jb-book", "jb-site"} {
+		for _, e := range logOf(app) {
+			if e.MessageID == "m-stray" {
+				t.Errorf("%s was given a row SES attributed to another CARLOS app: %+v", app, e)
+			}
+		}
+	}
+
+	// SES naming nobody CARLOS minted falls back to the domain, and says so
+	// on the row.
+	for i, caller := range []string{"", "someone-else"} {
 		ev := bounceTo("bob@example.com", "m-unnamed", now)
 		ev.Caller = caller
 		fx.srv.recordAndEnforceMail(ctx, ev, "sns-unnamed-"+string(rune('a'+i)))
@@ -178,13 +192,82 @@ func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
 				unnamed = append(unnamed, e)
 			}
 		}
-		if len(unnamed) != 3 {
-			t.Errorf("%s: %d domain-attributed rows, want 3", app, len(unnamed))
+		if len(unnamed) != 2 {
+			t.Errorf("%s: %d domain-attributed rows, want 2", app, len(unnamed))
 		}
 		for _, e := range unnamed {
 			if e.BySender {
 				t.Errorf("%s: a row attributed by domain claims SES named the sender: %+v", app, e)
 			}
 		}
+	}
+}
+
+// A trashed app is told nothing new, and a name that is freed — by a purge,
+// a rename or a move to another account — hands none of its email history
+// to whatever holds the name next. The history of an app that is renamed or
+// moved goes with it.
+func TestTheMailLogBelongsToTheAppNotItsName(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	logOf := func(acct, app string) int {
+		t.Helper()
+		got, err := fx.st.MailEvents(ctx, acct, app, MailEventQuery{}, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(got)
+	}
+	send := func(app, message string) {
+		t.Helper()
+		ev := bounceTo("ann@example.com", message, now)
+		ev.Caller = mail.UserName(release.OpsAccount, app)
+		fx.srv.recordAndEnforceMail(ctx, ev, "sns-"+message)
+	}
+	for _, app := range []string{"harbour", "renamed-from", "moving"} {
+		if _, err := fx.st.CreateAppIn(OpsAccountID, app, "bill@tito.io", now.Add(-time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Trashed: nothing new is kept.
+	send("harbour", "m-live")
+	if err := fx.st.TrashAppRow(OpsAccountID, "harbour", now); err != nil {
+		t.Fatal(err)
+	}
+	send("harbour", "m-trashed")
+	if n := logOf(release.OpsAccount, "harbour"); n != 1 {
+		t.Errorf("harbour has %d rows, want 1 — nothing arriving after the trash is kept", n)
+	}
+
+	// Purged: the name starts clean for the next app to claim it.
+	if err := fx.st.PurgeAppRow(OpsAccountID, "harbour"); err != nil {
+		t.Fatal(err)
+	}
+	if n := logOf(release.OpsAccount, "harbour"); n != 0 {
+		t.Errorf("a purged app's history is still there for its name: %d rows", n)
+	}
+
+	// Renamed: the history goes with the app, and the old name holds none.
+	send("renamed-from", "m-before-rename")
+	if err := fx.st.RenameAppIn(OpsAccountID, "renamed-from", "renamed-to"); err != nil {
+		t.Fatal(err)
+	}
+	if logOf(release.OpsAccount, "renamed-to") != 1 || logOf(release.OpsAccount, "renamed-from") != 0 {
+		t.Errorf("after a rename: to=%d from=%d, want 1 and 0",
+			logOf(release.OpsAccount, "renamed-to"), logOf(release.OpsAccount, "renamed-from"))
+	}
+
+	// Moved to another account: the same, keyed by the new account's sqid.
+	send("moving", "m-before-move")
+	if err := fx.st.CreateAccount(99, "dest", "Destination", "bill@tito.io", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.MoveApp("moving", OpsAccountID, 99); err != nil {
+		t.Fatal(err)
+	}
+	if logOf("dest", "moving") != 1 || logOf(release.OpsAccount, "moving") != 0 {
+		t.Errorf("after a move: dest=%d ops=%d, want 1 and 0", logOf("dest", "moving"), logOf(release.OpsAccount, "moving"))
 	}
 }

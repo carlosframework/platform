@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -26,7 +27,11 @@ type Event struct {
 	Domain    string
 	From      string
 	MessageID string
-	At        time.Time
+	// At is when what the event reports happened: the bounce, the delivery,
+	// the complaint — falling back to the send, which is all a Send or a
+	// Reject has. SentAt is always the send.
+	At     time.Time
+	SentAt time.Time
 
 	// Caller is the IAM identity SES says sent the message — the automatic
 	// "ses:caller-identity" tag. CARLOS mints one per app (UserName), so
@@ -81,7 +86,10 @@ const (
 // answered, and it ends up in a table and on a terminal.
 func cleanField(s string, max int) string {
 	s = strings.Map(func(r rune) rune {
-		if r < 32 || r == 127 {
+		// C0, DEL and C1 (U+009B is a CSI on some terminals), and the
+		// invisible formatting class — bidi overrides among it — which can
+		// make a line on a terminal say something the bytes do not.
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return ' '
 		}
 		return r
@@ -150,15 +158,18 @@ func ParseEvent(body []byte) (Event, error) {
 			Tags        map[string][]string `json:"tags"`
 		} `json:"mail"`
 		Bounce struct {
+			Timestamp         string      `json:"timestamp"`
 			BounceType        string      `json:"bounceType"`
 			BounceSubType     string      `json:"bounceSubType"`
 			BouncedRecipients []recipient `json:"bouncedRecipients"`
 		} `json:"bounce"`
 		Complaint struct {
+			Timestamp             string      `json:"timestamp"`
 			ComplaintFeedbackType string      `json:"complaintFeedbackType"`
 			ComplainedRecipients  []recipient `json:"complainedRecipients"`
 		} `json:"complaint"`
 		Delivery struct {
+			Timestamp    string   `json:"timestamp"`
 			Recipients   []string `json:"recipients"`
 			SMTPResponse string   `json:"smtpResponse"`
 		} `json:"delivery"`
@@ -166,6 +177,7 @@ func ParseEvent(body []byte) (Event, error) {
 			Reason string `json:"reason"`
 		} `json:"reject"`
 		DeliveryDelay struct {
+			Timestamp         string      `json:"timestamp"`
 			DelayType         string      `json:"delayType"`
 			DelayedRecipients []recipient `json:"delayedRecipients"`
 		} `json:"deliveryDelay"`
@@ -216,6 +228,19 @@ func ParseEvent(body []byte) (Event, error) {
 	}
 	if raw.Mail.Timestamp != "" {
 		if at, err := time.Parse(time.RFC3339, raw.Mail.Timestamp); err == nil {
+			ev.SentAt = at
+			ev.At = at
+		}
+	}
+	// When the thing this event reports happened, where SES says: a bounce
+	// or a delay can arrive a day after the send, and an event dated by the
+	// send is both wrong on a screen and invisible to "since yesterday".
+	eventTime := map[string]string{
+		EventBounce: raw.Bounce.Timestamp, EventComplaint: raw.Complaint.Timestamp,
+		EventDelivery: raw.Delivery.Timestamp, EventDeliveryDelay: raw.DeliveryDelay.Timestamp,
+	}[raw.EventType]
+	if eventTime != "" {
+		if at, err := time.Parse(time.RFC3339, eventTime); err == nil {
 			ev.At = at
 		}
 	}

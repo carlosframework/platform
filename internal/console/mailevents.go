@@ -48,12 +48,7 @@ func (s *Store) RecordMailMessageEvent(ctx context.Context, acct, app, notice st
 	if at.IsZero() {
 		at = now
 	}
-	if notice == "" {
-		// A notification with no SNS id of its own — nothing SNS sends, but
-		// the recording path is also reachable directly. Key it on what it
-		// says instead, so a repeat still collapses.
-		notice = ev.MessageID + "/" + ev.Type + "/" + at.UTC().Format(time.RFC3339Nano)
-	}
+	notice = mailNoticeKey(notice, ev, now)
 	sender := 0
 	if bySender {
 		sender = 1
@@ -69,6 +64,77 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		}
 	}
 	return s.pruneMailEvents(ctx, now)
+}
+
+// mailNoticeKey is the key a notification is kept under: SNS's own
+// MessageId, or — for a notification with no id of its own, which is nothing
+// SNS sends but the recording path is reachable directly — what it says, so
+// a repeat still collapses and two different notifications do not.
+func mailNoticeKey(notice string, ev mail.Event, now time.Time) string {
+	if notice != "" {
+		return notice
+	}
+	at := ev.At
+	if at.IsZero() {
+		at = now
+	}
+	var to []string
+	for _, o := range ev.Recipients() {
+		to = append(to, o.Recipient)
+	}
+	// Two bounces for one message — one per recipient, or a delay reported
+	// twice — are two notifications, so what they are about is in the key.
+	return ev.MessageID + "/" + ev.Type + "/" + at.UTC().Format(time.RFC3339Nano) + "/" + strings.Join(to, ",")
+}
+
+// mailAppTables are the tables keyed by an app's (account sqid, name) that
+// belong to that app alone: a name that is freed must not hand them on.
+var mailAppTables = []string{"mail_events"}
+
+// execer is what carryMailApp and forgetMailApp need from a transaction.
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// carryMailApp moves an app's email history with the app, when a rename or
+// a move to another account changes the (sqid, name) it is keyed by. Rows
+// already at the destination belong to a purged predecessor of that name
+// and are dropped first, and only rows received since this app's own row was
+// created travel — the same rule RenameAppIn applies to audit rows, for the
+// same reason. Whatever is left under the old key is dropped.
+func carryMailApp(ctx context.Context, tx execer, fromSqid, fromApp, toSqid, toApp string, createdAt int64) error {
+	for _, table := range mailAppTables {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE account = ? AND app = ?`, toSqid, toApp); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET account = ?, app = ? WHERE account = ? AND app = ? AND `+
+			mailAppTimeColumn(table)+` >= ?`, toSqid, toApp, fromSqid, fromApp, createdAt); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE account = ? AND app = ?`, fromSqid, fromApp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// forgetMailApp drops everything a purged app left in these tables, so a
+// later app of the same name starts with none of it.
+func forgetMailApp(ctx context.Context, tx execer, sqid, app string) error {
+	for _, table := range mailAppTables {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE account = ? AND app = ?`, sqid, app); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// mailAppTimeColumn is the column that says when a row came to be.
+func mailAppTimeColumn(table string) string {
+	if table == "mail_events" {
+		return "received_at"
+	}
+	return "created_at"
 }
 
 // pruneMailEvents trims the log to its retention window, at most once per

@@ -33,21 +33,34 @@ func UserName(acct, app string) string { return "carlos-mail-" + acct + "-" + ap
 // (release.ValidAccount), so the first hyphen after the prefix is where the
 // account ends, and everything after it is the app, hyphens and all.
 //
-// SES is documented to report the identity's name; an ARN is accepted too,
-// by its last path segment, so a change in which of the two SES sends does
-// not quietly stop naming the sender. Anything that is not one of CARLOS's
-// own identities answers false, and the event falls back to being
-// attributed by its sending domain alone.
+// SES is documented to report the identity's name. An IAM USER ARN is
+// accepted too, by its last path segment, so a change in which of the two
+// SES sends does not quietly stop naming the sender — but only a user ARN:
+// an assumed-role session is named by whoever assumes the role, and a
+// session named carlos-mail-<acct>-<app> is not that app. Anything that is
+// not one of CARLOS's own identities answers false.
 func AppOfCaller(caller string) (acct, app string, ok bool) {
 	name := caller
-	if i := strings.LastIndex(name, "/"); i >= 0 {
-		name = name[i+1:]
+	if strings.HasPrefix(name, "arn:") {
+		_, resource, found := strings.Cut(name, ":user/")
+		if !found || !strings.HasPrefix(name, "arn:aws") || strings.Count(name[:strings.Index(name, ":user/")], ":") != 4 {
+			return "", "", false
+		}
+		name = resource
+		if i := strings.LastIndex(name, "/"); i >= 0 {
+			name = name[i+1:]
+		}
+	} else if strings.Contains(name, "/") {
+		return "", "", false
 	}
 	rest, found := strings.CutPrefix(name, "carlos-mail-")
 	if !found {
 		return "", "", false
 	}
 	if i := strings.Index(rest, "+s+"); i >= 0 {
+		if rest[i+3:] == "" {
+			return "", "", false // a standalone credential always has a name
+		}
 		rest = rest[:i]
 	}
 	acct, app, found = strings.Cut(rest, "-")
