@@ -644,6 +644,15 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 		back("err", "A host still routes this name — remove its routes first.")
 		return
 	}
+	// The new name's platform apex must not already be another app's (apex.go).
+	switch holder, err := s.apexHolder(ctx, acct, to); {
+	case err != nil:
+		back("err", "Could not check "+to+"'s platform address — nothing was renamed. Try again.")
+		return
+	case holder != "":
+		back("err", "Cannot rename to "+to+": "+apexHeldSentence(s.apexHost(acct.Sqid, to), holder)+".")
+		return
+	}
 	if !confirmed(r) {
 		cv := &ConfirmView{
 			Title: "Rename " + app + " to " + to + "?",
@@ -1120,6 +1129,16 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 	dest, err := s.store.AccountBySqid(target)
 	if err != nil || dest == nil {
 		back("err", "The routes name account "+target+", which this console does not know — that is an operator repair.")
+		return
+	}
+	// In the destination, this app's platform apex must not already be
+	// another app's (apex.go).
+	switch holder, err := s.apexHolder(r.Context(), dest, app); {
+	case err != nil:
+		back("err", "Could not check "+app+"'s platform address in "+dest.Name+" — nothing was moved. Try again.")
+		return
+	case holder != "":
+		back("err", "Cannot move "+app+" to "+dest.Name+": "+apexHeldSentence(s.apexHost(dest.Sqid, app), holder)+".")
 		return
 	}
 	if drole, err := s.store.Role(dest.ID, addr); err != nil || drole == "" {

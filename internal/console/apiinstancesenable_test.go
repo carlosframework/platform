@@ -234,6 +234,12 @@ func TestAPIInstanceCreateSiblingApexRefused(t *testing.T) {
 		`{"host":"marketing.`+domain+`"}`); status != http.StatusCreated {
 		t.Fatalf("a purged sibling's label create = %d %s, want 201 — a purge frees the apex", status, out)
 	}
+	// ...and having taken it, titogo holds it: an app created under that
+	// name afterwards would never get its own URL, so the name is not free
+	// (apex.go) until titogo's instance there is gone.
+	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/new", map[string]string{"name": "marketing"}, member); status != http.StatusConflict {
+		t.Fatalf("re-creating marketing under titogo's instance = %d %v, want 409", status, out)
+	}
 
 	// The app's own apex and an unclaimed label are exactly what the door
 	// is for.

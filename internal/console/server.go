@@ -3332,6 +3332,7 @@ const (
 	claimCheckFailed               // a database lookup failed
 	claimStoreFailed               // the release-store listing failed
 	claimCreateFailed              // the insert itself failed
+	claimApexHeld                  // another app already holds the name's platform apex (apex.go)
 )
 
 // normalizeAppName is the one normalization both claim doors apply before
@@ -3472,6 +3473,14 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 	// and the database checks above stay outside it, as they always were.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	// A name whose platform apex another app of the account already holds is
+	// not free either, whatever the tables say: the new app would never get
+	// its own URL (apex.go).
+	if holder, err := s.apexHolder(ctx, acct, name); err != nil {
+		return claimStoreFailed, ""
+	} else if holder != "" {
+		return claimApexHeld, ""
+	}
 	for _, prefix := range prefixes {
 		keys, err := s.cfg.Releases.List(ctx, prefix)
 		if err != nil {
@@ -3584,6 +3593,9 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		fail("That name is reserved.")
 	case claimTaken:
 		fail("That name is taken.")
+	case claimApexHeld:
+		holder, _ := s.apexHolder(r.Context(), acct, name)
+		fail("That name is not free: " + apexHeldSentence(s.apexHost(acct.Sqid, name), holder) + ".")
 	case claimCheckFailed:
 		fail("Could not check that name. Please try again.")
 	case claimStoreFailed:

@@ -620,6 +620,8 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// the domains pass deferring to the sibling's route for ever. That is
 	// also where `carlos email events push` sends the restored app's
 	// recipients' addresses (discussion 153). Only a purge frees the apex.
+	// The name arriving after the instance — a create, rename or move — is
+	// the other way in, and apex.go closes it.
 	//
 	// The same question answers a second one further down (the steering
 	// default), so it is asked once, here, and named: is this manifest
@@ -628,11 +630,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	platformNamespace := s.cfg.AppsDomain != "" && m.Domain == acct.Sqid+"."+s.cfg.AppsDomain
 	if platformNamespace {
 		if label := strings.TrimSuffix(host, "."+m.Domain); label != app {
-			live, err := s.store.HasAppIn(acct.ID, label)
-			trashed := false
-			if err == nil && !live {
-				trashed, err = s.store.HasTrashedAppIn(acct.ID, label)
-			}
+			live, trashed, err := s.store.AppNameState(acct.ID, label)
 			if err != nil {
 				log.Printf("console: api instances create sibling check %s/%s: %v", acct.Sqid, label, err)
 				jsonError(w, http.StatusInternalServerError, "could not check the host — try again")
