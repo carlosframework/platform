@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -670,5 +672,182 @@ func TestDeliveriesAreParallelToTheBoundAndAllComplete(t *testing.T) {
 	}
 	if fired := d.firedHosts(); len(fired) != hosts {
 		t.Fatalf("delivered to %d hosts, want %d", len(fired), hosts)
+	}
+}
+
+type timerMutationDeliverer struct {
+	mutate func()
+	status int
+}
+
+func (d timerMutationDeliverer) Deliver(context.Context, registry.Route, *http.Request) (int, error) {
+	d.mutate()
+	return d.status, nil
+}
+
+func TestDeliveryCompletionPreservesReplacementRegistration(t *testing.T) {
+	for _, mutation := range []string{"identical", "timing", "path", "cancel", "recreate", "manual"} {
+		for _, status := range []int{204, 503} {
+			t.Run(fmt.Sprintf("%s/%d", mutation, status), func(t *testing.T) {
+				reg, runner := runnerFixture(t, nil)
+				now := at("2026-08-23T13:07:00Z")
+				runner.Now = func() time.Time { return now }
+				const host = "a.bab.oncarlos.com"
+				mux := http.NewServeMux()
+				Mount(mux, host, reg, func() (string, error) { return "tok", nil }, runner.Now)
+				put := func(when time.Time, path string) {
+					req := httptest.NewRequest(http.MethodPut, "/schedule/remind", strings.NewReader(fmt.Sprintf(`{"at":%q,"path":%q}`, when.Format(time.RFC3339), path)))
+					req.Header.Set("Authorization", "Bearer tok")
+					w := httptest.NewRecorder()
+					mux.ServeHTTP(w, req)
+					if w.Code != http.StatusOK {
+						t.Errorf("PUT: %d %s", w.Code, w.Body.String())
+					}
+				}
+				put(now, "/jobs/remind")
+				before, err := reg.GetTimer(host, "remind")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var replacement *registry.Timer
+				var events []string
+				runner.Event = func(_ registry.Route, _, msg string) { events = append(events, msg) }
+				runner.Deliver = timerMutationDeliverer{status: status, mutate: func() {
+					switch mutation {
+					case "identical":
+						put(now, "/jobs/remind")
+					case "timing":
+						put(now.Add(time.Hour), "/jobs/remind")
+					case "path":
+						put(now, "/jobs/changed")
+					case "cancel", "recreate":
+						req := httptest.NewRequest(http.MethodDelete, "/schedule/remind", nil)
+						req.Header.Set("Authorization", "Bearer tok")
+						w := httptest.NewRecorder()
+						mux.ServeHTTP(w, req)
+						if w.Code != http.StatusNoContent {
+							t.Errorf("DELETE: %d", w.Code)
+						}
+						if mutation == "recreate" {
+							put(now, "/jobs/remind")
+						}
+					case "manual":
+						if err := reg.FireTimerNow(host, "remind", now.Unix()); err != nil {
+							t.Error(err)
+						}
+					}
+					replacement, err = reg.GetTimer(host, "remind")
+					if mutation != "cancel" && err != nil {
+						t.Error(err)
+					}
+				}}
+				runner.tick()
+				if len(events) != 1 || strings.Contains(events[0], "retrying at") {
+					t.Fatalf("superseded delivery event: %v", events)
+				}
+				after, err := reg.GetTimer(host, "remind")
+				if mutation == "cancel" {
+					if !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("cancelled timer: %+v, %v", after, err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if replacement == nil {
+					t.Fatal("replacement missing")
+				}
+				if after.Registration == before.Registration || after.Registration == "" {
+					t.Fatalf("registration did not change: %+v", after)
+				}
+				if *after != *replacement {
+					t.Fatalf("completion changed replacement: got %+v, want %+v", after, replacement)
+				}
+				runner.Deliver = &fakeDeliverer{status: 204}
+				now = time.Unix(after.NextAt, 0)
+				runner.tick()
+				finished, err := reg.GetTimer(host, "remind")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if finished.NextAt != 0 || finished.LastStatus != "204" {
+					t.Fatalf("replacement did not fire: %+v", finished)
+				}
+			})
+		}
+	}
+}
+
+func TestDeliveryCompletionSurvivesUnchangedDeclaration(t *testing.T) {
+	for _, status := range []int{204, 503} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			reg, runner := runnerFixture(t, nil)
+			now := at("2026-08-23T13:07:00Z")
+			runner.Now = func() time.Time { return now }
+			tm := registry.Timer{Host: "a.bab.oncarlos.com", Name: "sync", Kind: KindSchedule, Spec: "every 6h0m0s", Path: "/jobs/sync", NextAt: now.Unix(), DueAt: now.Unix()}
+			if err := reg.UpsertTimer(tm); err != nil {
+				t.Fatal(err)
+			}
+			before, err := reg.GetTimer(tm.Host, tm.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tm.NextAt, tm.DueAt = 0, 0
+			runner.Deliver = timerMutationDeliverer{status: status, mutate: func() {
+				if err := reg.UpsertTimer(tm); err != nil {
+					t.Error(err)
+				}
+			}}
+			runner.tick()
+			after, err := reg.GetTimer(tm.Host, tm.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Registration != before.Registration || after.LastStatus != fmt.Sprint(status) {
+				t.Fatalf("completion missing: %+v", after)
+			}
+			if status == 503 && (after.Attempts != 1 || after.DueAt != before.DueAt || after.NextAt != now.Add(time.Minute).Unix()) {
+				t.Fatalf("retry changed: %+v", after)
+			}
+			if err := reg.UpsertTimer(tm); err != nil {
+				t.Fatal(err)
+			}
+			converged, err := reg.GetTimer(tm.Host, tm.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if *converged != *after {
+				t.Fatalf("converge changed completed state: got %+v, want %+v", converged, after)
+			}
+		})
+	}
+}
+
+func TestInvalidTimerSnapshotCannotDeleteReplacement(t *testing.T) {
+	reg, runner := runnerFixture(t, &fakeDeliverer{status: 204})
+	tm := registry.Timer{Host: "a.bab.oncarlos.com", Name: "remind", Kind: KindOnce, Spec: "invalid", Path: "/jobs/remind", NextAt: 100}
+	if err := reg.UpsertTimer(tm); err != nil {
+		t.Fatal(err)
+	}
+	old, err := reg.GetTimer(tm.Host, tm.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm.Spec = "at 100"
+	if err := reg.UpsertTimer(tm); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := reg.GetTimer(tm.Host, tm.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner.fire(context.Background(), registry.Route{Host: tm.Host}, *old)
+	after, err := reg.GetTimer(tm.Host, tm.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *after != *replacement {
+		t.Fatalf("invalid snapshot changed replacement: got %+v, want %+v", after, replacement)
 	}
 }
