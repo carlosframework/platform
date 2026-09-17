@@ -16,6 +16,7 @@ package console
 import (
 	"context"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -613,6 +614,7 @@ func TestAttachHeldHostIsNeutral409(t *testing.T) {
 
 func TestAttachPlatformSpaceRefused(t *testing.T) {
 	fx, acct := attachFixture(t)
+	fx.srv.cfg.ReservePlatformDomains = true
 	shipVersion(t, fx, "story", "v1")
 	seedChannel(t, fx, "story", "canary/live", "v1")
 
@@ -629,6 +631,28 @@ func TestAttachPlatformSpaceRefused(t *testing.T) {
 			t.Fatalf("attach %q: refusal = %+v, want 422", host, ref)
 		}
 		claimAbsent(t, fx, host)
+	}
+}
+
+// TestAttachPlatformSpaceOpenByDefault: without ReservePlatformDomains, the
+// form door (attachDomain) accepts a name under the apps domain, even as
+// the app's first route. This is the self-hosted case. Only the console's
+// own hostname is still refused.
+func TestAttachPlatformSpaceOpenByDefault(t *testing.T) {
+	fx, acct := attachFixture(t)
+	shipVersion(t, fx, "story", "v1")
+	seedChannel(t, fx, "story", "canary/live", "v1")
+
+	const host = "blog.oncarlos.com"
+	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "paul@keymail.dev"); ref != nil {
+		t.Fatalf("attach %q under the apps domain, unreserved: refused %+v", host, ref)
+	}
+	origin, err := url.Parse(fx.srv.cfg.Origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ref := fx.srv.attachDomain(context.Background(), acct, "story", origin.Hostname(), "", "", "paul@keymail.dev"); ref == nil || ref.Status != 422 {
+		t.Fatalf("attach the console's own origin host: refusal = %+v, want 422", ref)
 	}
 }
 

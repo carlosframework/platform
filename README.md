@@ -340,6 +340,13 @@ publish an inflated instance count.
   **Unset = the whole feature is inert**: no minting, no manifests read,
   the enable door answers 503 — the same litestream convention as
   everything else here.
+- `CONSOLE_RESERVE_PLATFORM_DOMAINS` — set to `true` on a deployment that
+  hosts apps for other people (the flagship, carloku). `carlos domains
+  attach` then refuses every name under `PLATFORM_APPS_DOMAIN` and under the
+  console's own hostname. **Unset = false**: a self-hosted deployment can
+  attach any name except the console's own hostname and
+  `CONSOLE_DENY_DOMAINS`. A value that is not a boolean stops the console at
+  boot.
 - `PLATFORM_EDGE_IPS` — comma-separated edge IPs the DNS health checks
   compare against, read by both the agent (checks) and the console
   (guidance text), so the two can never name different addresses. Default:

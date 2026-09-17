@@ -248,29 +248,34 @@ func TestAPIDomainAttachConflictNeutral(t *testing.T) {
 	}
 }
 
-// TestAPIDomainAttachValidation: every hostname this door refuses to take,
-// each with nothing written behind it — malformed, bare-label, under a
-// configured deny domain, under the deployment's apps domain, the console's
-// own origin host, and a RETIRED console origin (CONSOLE_REDIRECT_HOSTS,
-// which this console still answers on and 301s away — tito's carlos.tito.io).
+// TestAPIDomainAttachValidation: every hostname this door refuses on a
+// deployment that reserves platform domains (the flagship, carloku), each
+// with nothing written behind it: malformed, bare-label, under a configured
+// deny domain, under the deployment's apps domain, the console's own origin
+// host and a name under it, and a RETIRED console origin
+// (CONSOLE_REDIRECT_HOSTS, which this console still answers on and 301s
+// away, such as tito's carlos.tito.io).
 func TestAPIDomainAttachValidation(t *testing.T) {
 	fx, member := instanceFixture(t, "code-dom-validate")
 	fx.srv.cfg.DenyDomains = []string{"", "denied.test"}
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
 	fx.srv.cfg.RedirectHosts = []string{"", "Carlos.Tito.Test:8443"}
+	fx.srv.cfg.ReservePlatformDomains = true
 	origin, err := url.Parse(fx.srv.cfg.Origin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, host := range []string{
-		"Bad_Host!",             // not a hostname at all
-		"nodots",                // a bare label is never a public hostname
-		"x.denied.test",         // under a CONSOLE_DENY_DOMAINS entry
-		"denied.test",           // the deny entry itself
-		"one.bab.oncarlos.test", // platform apex space (spec §5)
-		origin.Hostname(),       // the console's own origin host
-		"carlos.tito.test",      // a retired console origin, normalized as ServeHTTP normalizes it
-		"old.carlos.tito.test",  // and anything under it
+		"Bad_Host!",              // not a hostname at all
+		"nodots",                 // a bare label is never a public hostname
+		"x.denied.test",          // under a CONSOLE_DENY_DOMAINS entry
+		"denied.test",            // the deny entry itself
+		"one.bab.oncarlos.test",  // platform apex space (spec §5)
+		"oncarlos.test",          // the apps domain itself
+		origin.Hostname(),        // the console's own origin host
+		"x." + origin.Hostname(), // and anything under it
+		"carlos.tito.test",       // a retired console origin, normalized as ServeHTTP normalizes it
+		"old.carlos.tito.test",   // and anything under it
 	} {
 		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
 			attachBody(host, "go.tito.io"))
@@ -283,6 +288,45 @@ func TestAPIDomainAttachValidation(t *testing.T) {
 	// through with "" in the list.
 	if got := attachDomain(t, fx, member, "tickets.example.com", "go.tito.io"); !got.Created {
 		t.Fatalf("ordinary attach with an empty deny entry present = %+v, want created true", got)
+	}
+}
+
+// TestAPIDomainAttachUnreservedDefault: ReservePlatformDomains is off by
+// default, which is the self-hosted shape. There the console, the apps
+// domain and the custom domains usually share one zone that one person
+// owns. The console's own hostnames and the operator's CONSOLE_DENY_DOMAINS
+// are still refused. The apps domain, and names under the console's
+// hostnames, are not.
+func TestAPIDomainAttachUnreservedDefault(t *testing.T) {
+	fx, member := instanceFixture(t, "code-dom-unreserved")
+	origin, err := url.Parse(fx.srv.cfg.Origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.cfg.DenyDomains = []string{"denied.test"}
+	fx.srv.cfg.AppsDomain = origin.Hostname() // the console sits at the apps-domain apex
+	fx.srv.cfg.RedirectHosts = []string{"Carlos.Tito.Test:8443"}
+
+	for _, host := range []string{
+		"x.denied.test",    // the operator's own list still applies
+		origin.Hostname(),  // the console's own origin host
+		"carlos.tito.test", // a retired console origin
+	} {
+		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
+			attachBody(host, "go.tito.io"))
+		if code != http.StatusBadRequest {
+			t.Errorf("attach %q = %d %s, want 400", host, code, out)
+		}
+		claimAbsent(t, fx, host)
+	}
+	for _, host := range []string{
+		"blog." + origin.Hostname(),    // under the console host AND the apps domain
+		"one.bab." + origin.Hostname(), // platform-shaped, but no route holds it
+		"old.carlos.tito.test",         // under a retired console origin
+	} {
+		if got := attachDomain(t, fx, member, host, "go.tito.io"); !got.Created {
+			t.Errorf("attach %q unreserved = %+v, want created true", host, got)
+		}
 	}
 }
 

@@ -645,6 +645,14 @@ that route at its next domains pass, certificate and all. The `list` verb
 joins the claims to the fleet's own readings sweep, so DNS state, certificate
 expiry and delegation are readable without leaving the terminal.
 
+The console always refuses its own hostname. By default it accepts every
+other name, including names under the console's domain and under the apps
+domain. That fits a self-hosted deployment, where one person owns the whole
+zone. A deployment that hosts apps for other people sets
+`CONSOLE_RESERVE_PLATFORM_DOMAINS=true` on the console. Then the console also
+refuses every name under the apps domain and under its own hostname, because
+those names belong to the operator and not to a tenant.
+
 ### carlos features
 
 Sets or lists an app's own feature flags — switches the app defines, the

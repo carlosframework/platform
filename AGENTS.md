@@ -381,3 +381,20 @@ the domain apex and nested account namespaces remain protected. Alias targets
 still require an existing app route. First-route creation and wildcard or
 catchall capabilities are refused. Global claims and deployment-route conflict
 checks remain authoritative. Tito's initial approved account is bap (Pullup).
+
+The delegation only means something on a deployment that sets
+CONSOLE_RESERVE_PLATFORM_DOMAINS=true (below). Without that setting, the
+apps domain is not reserved, so every account can already attach names under
+it, and the delegated-alias limits do not apply.
+
+## Reserving platform domains is opt-in (James, 2026-09-17)
+
+`carlos domains attach` refuses everything under PLATFORM_APPS_DOMAIN and
+under the console's own hostnames ONLY when the console sets
+CONSOLE_RESERVE_PLATFORM_DOMAINS=true. That rule protects tenants from each
+other, so a deployment that hosts apps for other people (the flagship,
+carloku, Tito) must set it. The default is off: a self-hosted deployment
+usually keeps its console, its apps and its custom domains in one zone that
+one person owns, and the rule refused ordinary names there. Every deployment
+still refuses the console's own hostnames by exact name, the steering host,
+CONSOLE_DENY_DOMAINS, and a hostname another app's route holds.
