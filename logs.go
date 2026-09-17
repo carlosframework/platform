@@ -48,7 +48,7 @@ func runLogs(args []string) {
 	fs.Var(&fields, "field", "only structured lines with this k=v field (repeatable)")
 	n := fs.Int("n", 0, "at most this many lines (default 1000, max 5000)")
 	follow := fs.Bool("f", false, "follow: poll for new lines until interrupted")
-	consoleFlag := fs.String("console", "", "console to read through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to read through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	fs.Usage = flagUsage(fs, logsUsage)

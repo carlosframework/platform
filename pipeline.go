@@ -120,7 +120,7 @@ func pipelineFlagSet(name string) (fs *flag.FlagSet, app, acctRaw, acctIDRaw, co
 	// API mode never opens the local registry — the third return
 	// (accountFlags' direct-mode resolver) has no use here and is dropped.
 	acctRaw, acctIDRaw, _ = accountFlags(fs)
-	consoleFlag = fs.String("console", "", "console origin to work through (default: the only logged-in one)")
+	consoleFlag = consoleOption(fs, "console origin to work through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, pipelineUsage)
 	return fs, app, acctRaw, acctIDRaw, consoleFlag
 }

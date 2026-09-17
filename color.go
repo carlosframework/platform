@@ -147,7 +147,11 @@ func warnf(w io.Writer, format string, a ...any) {
 // under it rather than the answer anybody typed the command to get.
 func printUsing(w io.Writer, sess *apiSession) {
 	c := colorFor(w)
-	fmt.Fprintln(w, c.muted(fmt.Sprintf("using %s as %s", sess.console, sess.address)))
+	line := fmt.Sprintf("using %s as %s", sess.console, sess.address)
+	if d := configDestination(sess.console); d != "" {
+		line += " (destination " + d + ")"
+	}
+	fmt.Fprintln(w, c.muted(line))
 }
 
 // printProposed is the one line every guarded write (promote, rollback, a

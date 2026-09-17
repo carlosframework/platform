@@ -158,7 +158,7 @@ func runServicesCreate(args []string) {
 	app := appFlag(fs, "bind the credential to one app (default: account-wide)")
 	acctRaw := fs.String("account", "", "account (sqid or name) to mint the credential in (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
-	consoleFlag := fs.String("console", "", "console to create it through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to create it through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	const usageMsg = "usage: carlos services create --role <publish|instance|operate|service|admin> [--app <app>] " +
@@ -273,7 +273,7 @@ func runServicesList(args []string) {
 	fs := flag.NewFlagSet("services ls", flag.ExitOnError)
 	acctRaw := fs.String("account", "", "account (sqid or name) to list credentials for (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
-	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to list through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 
@@ -321,7 +321,7 @@ func runServicesRotate(args []string) {
 	fs := flag.NewFlagSet("services rotate", flag.ExitOnError)
 	acctRaw := fs.String("account", "", "account (sqid or name) the credential belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
-	consoleFlag := fs.String("console", "", "console to rotate through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to rotate through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
@@ -370,7 +370,7 @@ func runServicesRevoke(args []string) {
 	fs := flag.NewFlagSet("services revoke", flag.ExitOnError)
 	acctRaw := fs.String("account", "", "account (sqid or name) the credential belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
-	consoleFlag := fs.String("console", "", "console to revoke through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to revoke through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 {

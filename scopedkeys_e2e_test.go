@@ -33,6 +33,7 @@ func carlosTestEnv(t *testing.T, extra ...string) []string {
 		"CARLOS_CREDENTIALS="+filepath.Join(scratch, "credentials"),
 		"HOME="+scratch,
 		"CARLOS_CONSOLE=",
+		"CARLOS_DESTINATION=",
 	)
 	return append(env, extra...)
 }

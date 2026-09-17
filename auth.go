@@ -636,7 +636,7 @@ func loginConsole(flagValue string) (string, error) {
 func authLogin(out io.Writer, args []string) error {
 	fs := flag.NewFlagSet("auth login", flag.ContinueOnError)
 	fs.SetOutput(out)
-	console := fs.String("console", "", "the console to log in to (default: the configured default, else "+defaultConsole+")")
+	console := consoleOption(fs, "the console to log in to (default: the configured default, else "+defaultConsole+")")
 	label := fs.String("label", "", "what to call this terminal on the console (default: user@host)")
 	fs.Usage = flagUsage(fs, "")
 	if err := fs.Parse(args); err != nil {
@@ -745,7 +745,7 @@ func authLogin(out io.Writer, args []string) error {
 func authWhoami(out io.Writer, args []string) error {
 	fs := flag.NewFlagSet("auth whoami", flag.ContinueOnError)
 	fs.SetOutput(out)
-	console := fs.String("console", "", "which console (only needed with several)")
+	console := consoleOption(fs, "which console (only needed with several)")
 	fs.Usage = flagUsage(fs, "")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -800,7 +800,7 @@ func authWhoami(out io.Writer, args []string) error {
 func authLogout(out io.Writer, args []string) error {
 	fs := flag.NewFlagSet("auth logout", flag.ContinueOnError)
 	fs.SetOutput(out)
-	console := fs.String("console", "", "which console (only needed with several)")
+	console := consoleOption(fs, "which console (only needed with several)")
 	fs.Usage = flagUsage(fs, "")
 	if err := fs.Parse(args); err != nil {
 		return err

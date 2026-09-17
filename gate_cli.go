@@ -108,7 +108,7 @@ func gateFlags(name string) (*flag.FlagSet, *string, *string, *string, *string, 
 	fs := flag.NewFlagSet("gate "+name, flag.ExitOnError)
 	app := appFlag(fs, "app whose instances to gate")
 	host := fs.String("host", "", "one instance host (default: every instance of the app)")
-	consoleFlag := fs.String("console", "", "console to act through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to act through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	return fs, app, host, consoleFlag, acctRaw, acctIDRaw

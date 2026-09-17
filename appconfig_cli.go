@@ -344,7 +344,7 @@ func runEnvSet(args []string) {
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to set in (omit for the default bundle)")
 	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
-	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos env set --app <a> [--environment <name>] [--console <origin>] KEY=value [KEY2=value2 ...]"
@@ -393,8 +393,9 @@ func runEnvSet(args []string) {
 
 // mapKeys is the key set of a KEY=value map, for the writtenKeys argument
 // AwaitingRestart narrows on. Sorted, so a notice is deterministic across
-// runs where Go's map order is not.
-func mapKeys(kv map[string]string) []string {
+// runs where Go's map order is not. Generic: config.go lists destination
+// names with it too.
+func mapKeys[V any](kv map[string]V) []string {
 	out := make([]string, 0, len(kv))
 	for k := range kv {
 		out = append(out, k)
@@ -409,7 +410,7 @@ func runEnvUnset(args []string) {
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to remove from (omit for the default bundle)")
 	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
-	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos env unset --app <a> [--environment <name>] [--console <origin>] KEY [KEY2 ...]"
@@ -462,7 +463,7 @@ func runEnvList(args []string) {
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to list (omit for the default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos env list --app <a> [--environment <name>] [--console <origin>]"
@@ -567,7 +568,7 @@ func runEnvExecDelivery(args []string) {
 	environment := environmentFlag(fs,
 		"named environment bundle to set the flag in (omit for the app's default bundle)")
 	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
-	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos env exec-delivery --app <a> [--console <origin>] file|off\n" +
@@ -669,7 +670,7 @@ func runEnvEnvironments(args []string) {
 	fs := flag.NewFlagSet("env environments", flag.ExitOnError)
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos env environments --app <a> [--console <origin>]"
@@ -723,7 +724,7 @@ func runEnvSync(args []string) {
 	fs := flag.NewFlagSet("env sync", flag.ExitOnError)
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos env sync --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
@@ -852,7 +853,7 @@ func runSecretsSet(args []string) {
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to set in (omit for the default bundle)")
 	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
-	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos secrets set --app <a> [--environment <name>] [--console <origin>] KEY=value [KEY2=value2 ...]"
@@ -953,7 +954,7 @@ func runSecretsUnset(args []string) {
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to remove from (omit for the default bundle)")
 	acctRaw, acctIDRaw, regPath, acctOf := accountFlagsWithRegistry(fs)
-	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos secrets unset --app <a> [--environment <name>] [--console <origin>] KEY [KEY2 ...]"
@@ -1012,7 +1013,7 @@ func runSecretsList(args []string) {
 	app := appFlag(fs, "")
 	environment := environmentFlag(fs, "named environment bundle to list (omit for the default bundle)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to work through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to work through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos secrets list --app <a> [--environment <name>] [--console <origin>]"

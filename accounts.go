@@ -88,7 +88,7 @@ func runAccountsCreate(args []string) {
 	name := fs.String("name", "", "account name (a-z, 0-9, hyphen; need not be unique)")
 	owner := fs.String("owner", "", "keymail address that owns the account — the box-side/headless path, "+
 		"and what to use when this terminal is not logged in")
-	console := fs.String("console", "", "which logged-in console to create it through (only needed with several)")
+	console := consoleOption(fs, "which logged-in console to create it through (only needed with several)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	*name = strings.TrimSpace(*name)
@@ -212,7 +212,7 @@ func createAccountViaConsole(cred *credential, regPath, name string) {
 func runAccountsList(args []string) {
 	fs := flag.NewFlagSet("accounts list", flag.ExitOnError)
 	regPath := fs.String("registry", defaultRegistry(), "registry database (box mode)")
-	consoleFlag := fs.String("console", "", "list through a console instead (default: the box registry when one exists, else your logged-in console)")
+	consoleFlag := consoleOption(fs, "list through a console instead (default: the box registry when one exists, else your logged-in console)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	// Mode split by what exists, not by resolveMode: this verb predates the

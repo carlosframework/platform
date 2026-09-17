@@ -49,6 +49,7 @@ func useIsolatedConfig(t *testing.T) {
 	t.Setenv("CARLOS_CONFIG", filepath.Join(t.TempDir(), "config"))
 	t.Setenv("CARLOS_CONSOLE", "")
 	t.Setenv("CARLOS_CREDENTIALS", "")
+	t.Setenv("CARLOS_DESTINATION", "")
 }
 
 func TestLoadConfigFile(t *testing.T) {

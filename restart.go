@@ -55,7 +55,7 @@ func runRestart(args []string) {
 	environment := environmentFlag(fs, "cycle every route reading this named config bundle, instead of every instance of the app")
 	dryRun := fs.Bool("dry-run", false, "name the routes this would cycle and stop; nothing is restarted")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to restart through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to restart through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, restartUsage)
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
