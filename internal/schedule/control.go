@@ -56,6 +56,13 @@ func Mount(mux *http.ServeMux, host string, store TimerStore, token func() (stri
 		}
 	}
 
+	mux.HandleFunc("GET /schedule-capabilities", authed(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(struct {
+			RegistrationFence bool `json:"registration_fence"`
+		}{RegistrationFence: true})
+	}))
+
 	mux.HandleFunc("PUT /schedule/{name}", authed(func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")
 		if !ValidName(name) {
@@ -112,7 +119,11 @@ func Mount(mux *http.ServeMux, host string, store TimerStore, token func() (stri
 			}
 		}
 		sp := Spec{Kind: KindOnce, At: atT.UTC()}
-		t := registry.Timer{Host: host, Name: name, Kind: KindOnce, Spec: sp.String(), Path: body.Path, NextAt: atT.Unix(), DueAt: atT.Unix(), CreatedAt: now().Unix()}
+		next := atT.Unix()
+		if next <= 0 {
+			next = max(int64(1), now().Unix())
+		}
+		t := registry.Timer{Host: host, Name: name, Kind: KindOnce, Spec: sp.String(), Path: body.Path, NextAt: next, DueAt: atT.Unix(), CreatedAt: now().Unix()}
 		if err := store.UpsertTimer(t); err != nil {
 			http.Error(w, "registry error", http.StatusInternalServerError)
 			return

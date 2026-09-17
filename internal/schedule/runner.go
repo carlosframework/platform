@@ -308,7 +308,16 @@ func (r *Runner) slots() chan struct{} {
 // sleeping. Nothing in the agent calls it.
 func (r *Runner) wait() { r.inflight.Wait() }
 
+func (r *Runner) timerStillDue(t registry.Timer) bool {
+	current, err := r.Reg.GetTimer(t.Host, t.Name)
+	return err == nil && current.Registration == t.Registration && current.NextAt == t.NextAt && current.NextAt > 0 && current.NextAt <= r.now().Unix()
+}
+
 func (r *Runner) fire(ctx context.Context, rt registry.Route, t registry.Timer) {
+	if !r.timerStillDue(t) {
+		return
+	}
+
 	sp, err := ParseSpec(t.Spec)
 	if err != nil {
 		log.Printf("schedule: %s/%s: bad spec %q: %v — dropping the row", rt.Host, t.Name, t.Spec, err)
@@ -326,6 +335,9 @@ func (r *Runner) fire(ctx context.Context, rt registry.Route, t registry.Timer) 
 		// Not retried: the path is the row's, and it will be exactly as bad
 		// next time. The row advances (or finishes) with the reason on it.
 		r.record(rt, t, sp, start, Outcome{Status: "bad path: " + err.Error()}, 0)
+		return
+	}
+	if !r.timerStillDue(t) {
 		return
 	}
 	dctx, cancel := context.WithTimeout(ctx, r.timeout())
@@ -421,12 +433,14 @@ func classify(status int, err error, timeout time.Duration) Outcome {
 // Classify is the exported policy for the host package's tests.
 func Classify(status int, err error) Outcome { return classify(status, err, DeliveryTimeout) }
 
-// dueOf is the occurrence a row is delivering: DueAt, or NextAt for a row
-// written before due_at existed (whose NextAt, at attempt 0, IS the
-// occurrence — and once pinned by a retry it stays the occurrence).
 func dueOf(t registry.Timer) int64 {
 	if t.DueAt != 0 {
 		return t.DueAt
+	}
+	if t.Kind == KindOnce {
+		if sp, err := ParseSpec(t.Spec); err == nil && sp.Kind == KindOnce && sp.At.Unix() == 0 {
+			return 0
+		}
 	}
 	return t.NextAt
 }

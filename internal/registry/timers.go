@@ -42,9 +42,7 @@ func scanTimer(row interface{ Scan(...any) error }) (Timer, error) {
 	return t, err
 }
 
-// UpsertTimer inserts t, or updates an existing row's spec/path — moving
-// next_at (and due_at with it) only when spec or path changed or t.NextAt
-// is non-zero — and never touches the runner's columns on update.
+// UpsertTimer inserts t, or updates an existing row's spec/path. A changed spec/path or non-zero NextAt starts a new registration and resets attempts; unchanged declarations preserve delivery state.
 func (r *Registry) UpsertTimer(t Timer) error {
 	const rearm = `(timers.spec != excluded.spec OR timers.path != excluded.path OR excluded.next_at != 0)`
 	res, err := r.sql.Exec(`INSERT INTO timers (`+timerCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,lower(hex(randomblob(16))))

@@ -351,7 +351,8 @@ func TestOneSlowHostDoesNotBlockTheOthersOrRefire(t *testing.T) {
 	d := &blockingDeliverer{fakeDeliverer: fakeDeliverer{status: 204}, slow: "slow.bab.oncarlos.com", gate: make(chan struct{})}
 	reg, r := runnerFixture(t, d)
 	now := at("2026-08-23T13:07:00Z")
-	r.Now = func() time.Time { return now }
+	clock := &testClock{t: now}
+	r.Now = clock.now
 	hosts := []string{"slow.bab.oncarlos.com", "b.bab.oncarlos.com", "c.bab.oncarlos.com", "d.bab.oncarlos.com", "e.bab.oncarlos.com", "f.bab.oncarlos.com", "g.bab.oncarlos.com"}
 	for i, h := range hosts {
 		if err := reg.Upsert(registry.Route{Host: h, Kind: "instance", Account: "bab", App: "app", Status: "ready"}); err != nil {
@@ -397,7 +398,7 @@ func TestOneSlowHostDoesNotBlockTheOthersOrRefire(t *testing.T) {
 	}
 
 	// The parked host's row is still due; a second tick must skip it.
-	now = now.Add(time.Minute)
+	clock.advance(time.Minute)
 	r.Tick(context.Background())
 	close(d.gate)
 	r.wait()
@@ -408,7 +409,7 @@ func TestOneSlowHostDoesNotBlockTheOthersOrRefire(t *testing.T) {
 		t.Fatalf("slow row after release: %+v", tm)
 	}
 	// And once released, it is fair game again.
-	now = at("2026-08-23T14:00:01Z")
+	clock.advance(at("2026-08-23T14:00:01Z").Sub(clock.now()))
 	r.tick()
 	if n := d.firedHosts()[d.slow]; n != 2 {
 		t.Fatalf("released host delivered %d times, want 2", n)
@@ -849,5 +850,129 @@ func TestInvalidTimerSnapshotCannotDeleteReplacement(t *testing.T) {
 	}
 	if *after != *replacement {
 		t.Fatalf("invalid snapshot changed replacement: got %+v, want %+v", after, replacement)
+	}
+}
+
+func TestBatchSkipsTimerChangedByEarlierDelivery(t *testing.T) {
+	for _, mutation := range []string{"cancel", "rearm"} {
+		t.Run(mutation, func(t *testing.T) {
+			reg, runner := runnerFixture(t, nil)
+			now := at("2026-08-23T13:07:00Z")
+			runner.Now = func() time.Time { return now }
+			const host = "a.bab.oncarlos.com"
+			for _, name := range []string{"first", "later"} {
+				if err := reg.UpsertTimer(registry.Timer{Host: host, Name: name, Kind: KindOnce, Spec: "at 100", Path: "/jobs/" + name, NextAt: 100}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			calls := 0
+			runner.Deliver = timerMutationDeliverer{status: 204, mutate: func() {
+				calls++
+				if mutation == "cancel" {
+					if err := reg.DeleteTimer(host, "later"); err != nil {
+						t.Error(err)
+					}
+				} else {
+					if err := reg.FireTimerNow(host, "later", now.Add(time.Hour).Unix()); err != nil {
+						t.Error(err)
+					}
+				}
+			}}
+			runner.tick()
+			if calls != 1 {
+				t.Fatalf("delivered %d timers, want first only", calls)
+			}
+		})
+	}
+}
+
+func TestConcurrentTicksSkipSnapshotChangedDuringTokenLookup(t *testing.T) {
+	for _, mutation := range []string{"cancel", "rearm", "retry", "retry-still-due", "done"} {
+		t.Run(mutation, func(t *testing.T) {
+			deliver := &fakeDeliverer{status: 204}
+			reg, runner := runnerFixture(t, deliver)
+			now := at("2026-08-23T13:07:00Z")
+			runner.Now = func() time.Time { return now }
+			tm := registry.Timer{Host: "a.bab.oncarlos.com", Name: "remind", Kind: KindOnce, Spec: "at 100", Path: "/jobs/remind", NextAt: 100}
+			if err := reg.UpsertTimer(tm); err != nil {
+				t.Fatal(err)
+			}
+			before, err := reg.GetTimer(tm.Host, tm.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entered, release := make(chan struct{}), make(chan struct{})
+			var tokenOnce sync.Once
+			runner.Token = func(string) (string, error) { tokenOnce.Do(func() { close(entered) }); <-release; return "tok", nil }
+			runner.Tick(context.Background())
+			<-entered
+			switch mutation {
+			case "cancel":
+				err = reg.DeleteTimer(tm.Host, tm.Name)
+			case "rearm":
+				err = reg.FireTimerNow(tm.Host, tm.Name, now.Add(time.Hour).Unix())
+			case "retry":
+				_, err = reg.MarkTimerFired(tm.Host, tm.Name, before.Registration, now.Unix(), "503", 0, 1, now.Add(time.Minute).Unix(), 100)
+			case "retry-still-due":
+				_, err = reg.MarkTimerFired(tm.Host, tm.Name, before.Registration, now.Unix(), "503", 0, 1, now.Unix()-1, 100)
+			case "done":
+				_, err = reg.MarkTimerFired(tm.Host, tm.Name, before.Registration, now.Unix(), "204", 0, 0, 0, 0)
+			}
+			if err != nil {
+				close(release)
+				runner.wait()
+				t.Fatal(err)
+			}
+			runner.Tick(context.Background())
+			close(release)
+			runner.wait()
+			runner.fire(context.Background(), registry.Route{Host: tm.Host}, *before)
+			if len(deliver.calls) != 0 {
+				t.Fatalf("delivered stale snapshot %d times", len(deliver.calls))
+			}
+		})
+	}
+}
+
+func TestNonpositiveOccurrenceDeliveredAndRetriedWithOriginalTimestamp(t *testing.T) {
+	for _, requested := range []int64{0, -1, -62135596800} {
+		t.Run(fmt.Sprint(requested), func(t *testing.T) {
+			deliver := &fakeDeliverer{status: 503}
+			reg, runner := runnerFixture(t, deliver)
+			now := at("2026-08-23T13:07:00Z")
+			runner.Now = func() time.Time { return now }
+			mux := http.NewServeMux()
+			Mount(mux, "a.bab.oncarlos.com", reg, func() (string, error) { return "tok", nil }, runner.Now)
+			rec := do(mux, "PUT", "/schedule/remind", "Bearer tok", `{"at":"`+time.Unix(requested, 0).UTC().Format(time.RFC3339)+`","path":"/jobs/remind"}`)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("PUT: %d %s", rec.Code, rec.Body.String())
+			}
+			runner.tick()
+			row, err := reg.GetTimer("a.bab.oncarlos.com", "remind")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if row.Attempts != 1 || row.NextAt != now.Add(time.Minute).Unix() || row.DueAt != requested {
+				t.Fatalf("retry: %+v", row)
+			}
+			now = now.Add(time.Minute)
+			deliver.status = 204
+			runner.tick()
+			if len(deliver.calls) != 2 {
+				t.Fatalf("deliveries: %d", len(deliver.calls))
+			}
+			for _, req := range deliver.calls {
+				if got := req.Header.Get("X-Carlos-Schedule-At"); got != fmt.Sprint(requested) {
+					t.Fatalf("occurrence: %q, want %d", got, requested)
+				}
+			}
+			row, err = reg.GetTimer("a.bab.oncarlos.com", "remind")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if row.NextAt != 0 || row.LastStatus != "204" {
+				t.Fatalf("completed: %+v", row)
+			}
+		})
 	}
 }
