@@ -55,31 +55,21 @@ import (
 	"github.com/carlosframework/platform/internal/status"
 )
 
-// hostDenied reports whether an attach of host is refused as
-// platform-managed. Two lists feed it, and they match differently:
-//
-//   - deniedDomains: each entry AND every host under it;
-//   - consoleHosts: the entry itself only.
-//
-// Both /domains doors (the CLI API door and the console form's
-// attachDomain) ask this one question, so the two cannot drift.
-func (s *Server) hostDenied(host string) bool {
-	return domains.HostDenied(host, s.deniedDomains()) || slices.Contains(s.consoleHosts(), host)
-}
-
 // consoleHosts are the hostnames this console itself answers on: the ORIGIN
 // host, plus the REDIRECT HOSTS (CONSOLE_REDIRECT_HOSTS: retired console
 // origins such as tito's carlos.tito.io, which this console still answers on
 // and 301s to Origin). Every deployment refuses these whether or not it
-// reserves platform domains. The reason is self-harm, not tenant isolation:
-// an alias on one of these names points the console's own address at an
-// app. Route-wins ordering on a box does not prevent that. It is per-box,
-// and it stops protecting the name when a second box materializes the alias.
+// reserves platform domains (domainHostDenied). The reason is self-harm, not
+// tenant isolation: an alias on one of these names points the console's own
+// address at an app. Route-wins ordering on a box does not prevent that. It
+// is per-box, and it stops protecting the name when a second box
+// materializes the alias.
 //
-// Only the names themselves are refused here. Everything under them is
-// refused only with ReservePlatformDomains (see deniedDomains). A
-// self-hosted console at carlos.example.com whose apps live at
-// <app>.carlos.example.com must be able to attach blog.carlos.example.com.
+// Only the names themselves are refused on every deployment. Everything
+// under them is refused only with ReservePlatformDomains (see
+// deniedDomains). A self-hosted console at carlos.example.com whose apps
+// live at <app>.carlos.example.com must be able to attach
+// blog.carlos.example.com.
 //
 // The redirect entries go through the same normalizeHost that ServeHTTP's
 // retired-host check uses, so the two readings of CONSOLE_REDIRECT_HOSTS
@@ -100,9 +90,13 @@ func (s *Server) consoleHosts() []string {
 }
 
 // deniedDomains are the entries whose whole subtree the /domains door
-// refuses. The list always holds the operator's CONSOLE_DENY_DOMAINS entries
-// (cmd/console adds the tunnel hostname to those). An operator who lists a
-// name has chosen to refuse it, so the list applies on every deployment.
+// refuses. Every deployment gets two kinds of entry:
+//
+//   - the operator's CONSOLE_DENY_DOMAINS entries (cmd/console adds the
+//     tunnel hostname to those). An operator who lists a name has chosen to
+//     refuse it;
+//   - the STEERING HOST (default edge.<apps-domain>), which is platform
+//     infrastructure and never a tenant's name.
 //
 // With ReservePlatformDomains set (CONSOLE_RESERVE_PLATFORM_DOMAINS) the
 // console also adds the names it can derive from its own config (spec §5:
@@ -119,25 +113,45 @@ func (s *Server) consoleHosts() []string {
 //   - everything UNDER the console's own hostnames (consoleHosts). On a
 //     shared platform those names belong to the operator, not to a tenant.
 //
-// Without the setting, none of these are added. That is the default because
-// a self-hosted deployment usually puts its console, its apps domain and
-// its custom domains in ONE zone that ONE person owns, and the reserved
-// rules refused ordinary names there. Existing routes are still safe
-// without it: deploymentRouteTaken refuses a hostname that another app's
-// route already uses.
+// Without the setting, neither is added. That is the default because a
+// self-hosted deployment usually puts its console, its apps domain and its
+// custom domains in ONE zone that ONE person owns, and the reserved rules
+// refused ordinary names there. Existing routes are still safe without it:
+// deploymentRouteTaken refuses a hostname that another app's route already
+// uses.
+//
+// exemptAppsDomain is the CONSOLE_APPS_DOMAIN_ALIAS_ACCOUNTS delegation
+// (domainHostDenied). It drops the apps domain, and every entry that is the
+// apps domain or an ancestor of it, so that a delegated one-label alias is
+// not refused by a blanket entry above it. The console's own hostnames stay
+// refused by exact name in domainHostDenied.
 //
 // Derived per call rather than cached at boot: one url.Parse and a short
 // copy, on a door that then does bucket I/O. This keeps it correct for an
 // embedder (or a test) that changes the config after NewServer.
-func (s *Server) deniedDomains() []string {
-	deny := slices.Clone(s.cfg.DenyDomains)
-	if !s.cfg.ReservePlatformDomains {
-		return deny
+func (s *Server) deniedDomains(exemptAppsDomain bool) []string {
+	domain := strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))
+	covers := func(entry string) bool {
+		return entry == domain || (entry != "" && strings.HasSuffix(domain, "."+entry))
 	}
-	if d := strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain)); d != "" {
-		deny = append(deny, d)
+	entries := slices.Clone(s.cfg.DenyDomains)
+	if s.cfg.ReservePlatformDomains {
+		entries = append(entries, domain)
+		entries = append(entries, s.consoleHosts()...)
 	}
-	return append(deny, s.consoleHosts()...)
+	deny := make([]string, 0, len(entries)+1)
+	for _, entry := range entries {
+		entry = strings.ToLower(strings.TrimSpace(entry))
+		if entry == "" || (exemptAppsDomain && covers(entry)) {
+			continue
+		}
+		deny = append(deny, entry)
+	}
+	steeringHost := strings.TrimSuffix(normalizeHost(strings.TrimSpace(s.cfg.SteeringHost)), ".")
+	if steeringHost == "" && domain != "" {
+		steeringHost = "edge." + domain
+	}
+	return append(deny, steeringHost)
 }
 
 // resolveAliasRoute decides which of the app's routes a claim points at.
@@ -312,7 +326,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 			"invalid hostname — attach a full hostname like tickets.example.com")
 		return
 	}
-	if s.hostDenied(host) {
+	if s.domainHostDenied(host, acct.Sqid) || (s.directAppsDomainHost(host) && ((in.Wildcard != nil && *in.Wildcard) || (in.Catchall != nil && *in.Catchall))) {
 		jsonError(w, http.StatusBadRequest, "that hostname is platform-managed")
 		return
 	}
@@ -522,6 +536,10 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 				"create CNAME _acme-challenge."+host+" -> _acme-challenge."+host+"."+s.delegationZone+", then retry")
 			return false
 		}
+	}
+	if s.directAppsDomainHost(host) && (wildcard || catchall) {
+		jsonError(w, http.StatusBadRequest, "that hostname is platform-managed")
+		return false
 	}
 	capChanged, err := domains.SetClaimCapabilities(ctx, s.cfg.Releases, host, acct.Sqid, app, wildcard, catchall)
 	if errors.Is(err, domains.ErrCatchallNeedsWildcard) {

@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/caps"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -1126,5 +1127,176 @@ func TestPickPromoteChannel(t *testing.T) {
 	if _, err := pickPromoteChannel(apiChannelsResult{}, "a"); err == nil ||
 		!strings.Contains(err.Error(), "no channels yet") {
 		t.Fatalf("no channels: %v", err)
+	}
+}
+
+// --- Task 4: the reserved sidecar suffix, enforced at every minting door ---
+//
+// Task 3 already refuses to SERVE a Kind=="sidecar" row structurally
+// (edge.go's Reload skips it at the top of the loop). These rails are
+// defence in depth behind that guarantee, and they close the OTHER
+// direction: a row of a DIFFERENT kind minted (by hand, or before this
+// suffix was reserved) with a Host under provision.SidecarSuffix, which
+// would be served — undermining the very reservation Task 3 depends on.
+
+// TestAddRefusesSidecarSuffixAndKind pins addRail's predicate exactly as the
+// task-4 brief specifies it.
+func TestAddRefusesSidecarSuffixAndKind(t *testing.T) {
+	if err := addRail("bot.eleven.bdm.sidecar.internal", "instance"); err == nil {
+		t.Fatal("a host under the reserved suffix must be refused")
+	}
+	if err := addRail("app.example.com", "sidecar"); err == nil {
+		t.Fatal("carlos add must not mint a sidecar row — sidecars are provisioned, not added")
+	}
+	if err := addRail("app.example.com", "instance"); err != nil {
+		t.Fatalf("an ordinary add must still work: %v", err)
+	}
+}
+
+// TestAddRefusesSidecarSuffixWiredIntoRunAdd drives `carlos add` as a
+// subprocess: addRail's own test proves the predicate, this proves runAdd
+// actually calls it, before any registry write.
+func TestAddRefusesSidecarSuffixWiredIntoRunAdd(t *testing.T) {
+	bin := buildCarlos(t)
+	tmp := t.TempDir()
+	scratch := t.TempDir()
+	regPath := filepath.Join(tmp, "registry.db")
+
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = carlosTestEnv(t)
+		cmd.Dir = scratch
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	host := "bot.eleven.bdm" + provision.SidecarSuffix
+	out, err := run("add", "-registry", regPath, "-app", "eleven", host)
+	if err == nil {
+		t.Fatalf("carlos add %s: want non-zero exit, got 0\n%s", host, out)
+	}
+	if !strings.Contains(out, provision.SidecarSuffix) {
+		t.Fatalf("refusal does not name the reserved suffix:\n%s", out)
+	}
+	reg, rerr := registry.Open(regPath)
+	if rerr != nil {
+		t.Fatalf("open registry: %v", rerr)
+	}
+	defer reg.Close()
+	if rt, gerr := reg.Get(host); gerr != nil || rt != nil {
+		t.Fatalf("a refused add still wrote a row: %+v, %v", rt, gerr)
+	}
+
+	out, err = run("add", "-registry", regPath, "-app", "eleven", "-kind", "sidecar", "app.example.com")
+	if err == nil {
+		t.Fatalf("carlos add -kind sidecar: want non-zero exit, got 0\n%s", out)
+	}
+	if !strings.Contains(out, "sidecar") {
+		t.Fatalf("refusal does not mention sidecar:\n%s", out)
+	}
+	if rt, gerr := reg.Get("app.example.com"); gerr != nil || rt != nil {
+		t.Fatalf("a refused -kind sidecar add still wrote a row: %+v, %v", rt, gerr)
+	}
+}
+
+// TestSuffixRailRefusesReservedSuffix: `carlos route` cannot MINT a row
+// under the reserved suffix (r.Get returns nil and the verb refuses before
+// any rail runs) — but it CAN keep an existing one alive or grant it
+// capabilities, which is the door this rail closes. Pure and table-tested
+// for the same reason grantRail/backingRail are: a rail nobody can exercise
+// without running the whole process is a rail nobody tests.
+func TestSuffixRailRefusesReservedSuffix(t *testing.T) {
+	under := registry.Route{Host: "bot.eleven.bdm" + provision.SidecarSuffix, Kind: "instance", App: "eleven", Account: "bdm"}
+	err := suffixRail(under)
+	if err == nil {
+		t.Fatalf("suffixRail(%+v) accepted; want a refusal", under)
+	}
+	if !strings.Contains(err.Error(), provision.SidecarSuffix) {
+		t.Fatalf("refusal %q does not name the reserved suffix", err)
+	}
+	ordinary := registry.Route{Host: "app.example.com", Kind: "instance", App: "eleven", Account: "bdm"}
+	if err := suffixRail(ordinary); err != nil {
+		t.Fatalf("suffixRail(%+v) = %v, want accepted", ordinary, err)
+	}
+}
+
+// TestRouteRefusesReservedSuffixWiredIn drives `carlos route` as a
+// subprocess against a row planted directly in the registry — the only way
+// such a row can exist post-Task-4, since `carlos add` now refuses to mint
+// one — proving suffixRail is wired into every axis this verb writes, not
+// only provable in isolation.
+func TestRouteRefusesReservedSuffixWiredIn(t *testing.T) {
+	bin := buildCarlos(t)
+	tmp := t.TempDir()
+	scratch := t.TempDir()
+	regPath := filepath.Join(tmp, "registry.db")
+	host := "bot.eleven.bdm" + provision.SidecarSuffix
+
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: host, Kind: "instance", App: "eleven", Account: "bdm", Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg.Close()
+
+	run := func(args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Env = carlosTestEnv(t)
+		cmd.Dir = scratch
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	for _, args := range [][]string{
+		{"route", "-registry", regPath, "-host", host, "-channel", "canary/x"},
+		{"route", "-registry", regPath, "-host", host, "-grant", "port:25"},
+		{"route", "-registry", regPath, "-host", host, "-hibernate"},
+		{"route", "-registry", regPath, "-host", host, "-backing", registry.BackingUnit},
+		{"route", "-registry", regPath, "-host", host, "-unit", "console.service"},
+	} {
+		out, err := run(args...)
+		if err == nil {
+			t.Fatalf("route %v: want non-zero exit, got 0\n%s", args[3:], out)
+		}
+		if !strings.Contains(out, provision.SidecarSuffix) {
+			t.Fatalf("route %v: refusal does not name the reserved suffix:\n%s", args[3:], out)
+		}
+	}
+
+	// The -app bulk sweep must not abort on a suffix row swept in alongside
+	// ordinary ones (a real provisioned sidecar's App equals its owning
+	// app's, so this is not hypothetical) — it is skipped, like a Platform
+	// route, while its ordinary sibling still moves.
+	reg2, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg2.Upsert(registry.Route{
+		Host: "eleven.bdm.oncarlos.com", Kind: "instance", App: "eleven", Account: "bdm", Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg2.Close()
+	// -environment "-" (clear) is a no-op for a fresh route (Environment is
+	// already "") and needs no bucket/pubkey setup — chosen so this exercises
+	// the -app sweep's suffix skip without dragging in the channel axis's
+	// store/signature machinery, which is not what this test is about.
+	out, err := run("route", "-registry", regPath, "-app", "eleven", "-account", "bdm", "-environment", "-")
+	if err != nil {
+		t.Fatalf("route -app eleven -environment -: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "eleven.bdm.oncarlos.com") {
+		t.Fatalf("the ordinary sibling route was not moved:\n%s", out)
+	}
+	// The suffix row is named in a SKIP line (like a Platform route's own
+	// skip), not silently dropped — but it must never appear as WRITTEN.
+	if !strings.Contains(out, host+": skipped") {
+		t.Fatalf("the suffix row must be named in a skip line, not silently dropped:\n%s", out)
 	}
 }

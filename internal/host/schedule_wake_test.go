@@ -151,6 +151,15 @@ func (b *fakeWakeBackend) StartSidecar(context.Context, registry.Route) (activat
 	return nil, nil
 }
 
+// StartWorker: this fixture drives the INSTANCE wake path, so nothing here
+// ever asks for a worker. Refusing rather than returning a nil Proc is the
+// safer stub — a nil Proc would be dereferenced by the caller and read as a
+// crash inside the wake, which is a confusing way to learn a test wandered
+// into the wrong door.
+func (b *fakeWakeBackend) StartWorker(context.Context, registry.Route, map[string]string) (activator.Proc, string, error) {
+	return nil, "", errors.New("fakeWakeBackend: no worker path in this fixture")
+}
+
 // wakeFixture builds a sleeping instance: a registry with one hibernate-
 // flagged exec route, a fakeInstance that listens only while it is "running",
 // and an activator over it with its sweeper started. dd is the agent's data

@@ -166,6 +166,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/agentsock"
 	"github.com/carlosframework/platform/internal/analytics"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/apperr"
@@ -371,6 +372,43 @@ func RunAgent(args []string) {
 		svc.Start()
 		act = svc
 		log.Printf("agent: hibernation activator armed (bucket %s, idle %s)", cfg.Bucket, cfg.Idle)
+
+		// The agent socket: the one channel a sidecar dials back over
+		// (internal/agentsock, Task 7). Constructed only in this branch —
+		// the same condition that constructs the activator — because with
+		// hibernation off there are no workers on the box at all, and
+		// nothing would ever call in. cfg.AgentSocket is never empty here:
+		// activator.ConfigFromEnv defaults it to DefaultAgentSocket.
+		//
+		// The cancel is deferred right here, not called explicitly at the
+		// shutdown site below: RunAgent's defers run LIFO at return, so this
+		// one (registered first) fires AFTER the shutdown block's own
+		// `defer cancel()` for svc.Shutdown's context — i.e. once the
+		// children are already down — while staying the one place this
+		// context's lifetime is decided, which is what satisfies go vet's
+		// lostcancel check.
+		agentSockCtx, agentSockCancel := context.WithCancel(context.Background())
+		defer agentSockCancel()
+		agentSrv := agentsock.New(svc)
+		go serveAgentSocket(agentSockCtx, cfg.AgentSocket, agentSrv.Serve)
+		log.Printf("agent: agent socket armed at %s", cfg.AgentSocket)
+
+		// The boot pass (Task 8): a sidecar that does not hibernate must be
+		// running whenever the agent is — an agent restart otherwise leaves
+		// it down until a request or its due time happens to arrive, and an
+		// always-on worker has no request path at all to wake it. Run off
+		// the startup path (its own goroutine, not blocking RunAgent) since
+		// WakeWorker can block for the settle window per host and this must
+		// never delay the edge coming up; runWorkerBootPass itself wakes
+		// its candidates concurrently, bounded, rather than serially.
+		go func() {
+			routes, err := reg.List()
+			if err != nil {
+				log.Printf("agent: worker boot pass: list routes: %v", err)
+				return
+			}
+			runWorkerBootPass(routes, svc.WakeWorker)
+		}()
 	}
 
 	// Fleet box binding publish, startup half (customer-fleets plan, Task 6):
@@ -522,6 +560,18 @@ func RunAgent(args []string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		svc.Shutdown(ctx)
+		// The agent socket's own defer (above, at its construction) stops it
+		// once this function returns — after Shutdown, per the LIFO ordering
+		// explained there. That gap is real, not zero-width: svc.Shutdown
+		// returning here and agentSockCancel actually firing are two
+		// different points in the stack unwind, so the socket is technically
+		// still accepting connections for the width of that unwind. It is
+		// harmless: Shutdown has already stopped every entry and set
+		// shuttingDown, so a call landing in the gap finds no live entry —
+		// WorkerToken returns "" (authorize's unmatchable() then refuses it),
+		// and NoteWorkerContact/NoteWorkerReady/SleepWorker are all no-ops on
+		// a nil entry lookup. Nothing in the gap can reactivate a stopped
+		// worker or authorize against a dead token.
 	}
 	// Same principle one level up: this process may hold the DEPLOYMENT's
 	// housekeeper lease, and a restart that walked away from it would leave
@@ -531,6 +581,113 @@ func RunAgent(args []string) {
 	// and releases the lock, so the next box (or this one, a second later)
 	// takes over immediately.
 	stopHousekeeper()
+}
+
+// --- Task 8: the agent socket's retry/backoff, and the worker boot pass ----
+
+// workersToStart is the boot pass's selection: a sidecar that does not
+// hibernate must be running whenever the agent is. A hibernating sidecar is
+// deliberately NOT started here — it waits for its due time, an operator
+// command, or (later) a delivery signal, which is the whole point of the
+// class. Status is checked the same way the due-time sweep checks it
+// (activator.go's sweepOnce): only "ready" (or the legacy "" some pre-status
+// rows carry) is eligible — a row still provisioning, or draining, must not
+// be spawned.
+func workersToStart(routes []registry.Route) []registry.Route {
+	var out []registry.Route
+	for _, rt := range routes {
+		if rt.IsSidecar() && !rt.Hibernate && (rt.Status == "" || rt.Status == "ready") {
+			out = append(out, rt)
+		}
+	}
+	return out
+}
+
+// workerBootConcurrency bounds how many sidecars the boot pass wakes at
+// once. WakeWorker blocks for the settle window (activator's sidecarSettle,
+// 10s in production) whenever a child never calls /v1/ready — a slow or
+// silent sidecar, or simply one that only survives the window rather than
+// reporting early — so an unbounded fan-out could still spawn every child on
+// the box in the same instant (a thundering herd against S3 leases and
+// restore reads), while a serial pass would cost up to 10 seconds PER
+// sidecar of agent startup. This bound trades both off: bounded fan-out, not
+// one-at-a-time.
+const workerBootConcurrency = 8
+
+// runWorkerBootPass wakes every route workersToStart selects out of routes,
+// concurrently (bounded by workerBootConcurrency) rather than one at a time
+// — see workerBootConcurrency's doc comment for why serial is too slow and
+// unbounded is too bursty. wake is svc.WakeWorker in production; a seam here
+// so the concurrency shape is testable without a real activator.Service. A
+// wake that errors is logged and does not stop the rest — one sidecar that
+// can't come up must not strand every other one on the box at boot.
+func runWorkerBootPass(routes []registry.Route, wake func(registry.Route) error) {
+	toStart := workersToStart(routes)
+	if len(toStart) == 0 {
+		return
+	}
+	sem := make(chan struct{}, workerBootConcurrency)
+	var wg sync.WaitGroup
+	for _, rt := range toStart {
+		rt := rt
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := wake(rt); err != nil {
+				log.Printf("agent: worker boot pass: wake %s: %v", rt.Host, err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// agentSocketRetryBase/Cap bound the agent socket's rebind backoff — vars,
+// not consts, so a test can shrink them (sidecarSettle's precedent in
+// internal/activator).
+var (
+	agentSocketRetryBase = time.Second
+	agentSocketRetryCap  = 30 * time.Second
+)
+
+// serveAgentSocket runs serve (agentsock.Server.Serve in production) in a
+// retry loop with doubling backoff, forever, until ctx is cancelled. serve
+// is a seam so the retry/backoff shape is testable without a real unix
+// socket.
+//
+// A failed bind must NEVER be fatal to the agent: agentsock.Serve
+// deliberately REFUSES a socket another listener already owns (rather than
+// unlinking it) to prevent two agents both believing they own the box's
+// workers, and on an agent restart the old process's listener can take a
+// few seconds to release — that refusal is expected and transient. An agent
+// that exited because a socket was briefly busy would take down every route
+// on the box, so this loop only ever logs and retries; it has no path that
+// calls log.Fatal or returns an error to a caller who might.
+//
+// A clean return from serve (nil, once ctx is cancelled — agentsock.Serve's
+// own contract) ends the loop immediately with no retry: that is a normal
+// shutdown, not a failure.
+func serveAgentSocket(ctx context.Context, path string, serve func(context.Context, string) error) {
+	backoff := agentSocketRetryBase
+	for {
+		err := serve(ctx, path)
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		log.Printf("agent: agent socket %s: %v — retrying in %s", path, err, backoff)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		}
+		backoff *= 2
+		if backoff > agentSocketRetryCap {
+			backoff = agentSocketRetryCap
+		}
+	}
 }
 
 // nestedGate is what an isolated wake requires of the box (design §8.5,
@@ -800,14 +957,30 @@ func configAckFunc(ctx context.Context, store release.Store, logPrefix string) f
 // no Reconcile and is not this mutex's problem.
 var reconcileMu sync.Mutex
 
-// reconcileSerialized is the one way any agent loop runs provision.Reconcile
-// — the mutex lives in a shared wrapper, not at the call sites, so a future
-// third caller cannot forget it. Pinned by
+// reconcileSerialized is the one way any agent loop runs the record-family
+// reconcile passes — the mutex lives in a shared wrapper, not at the call
+// sites, so a future third caller cannot forget it. Pinned by
 // TestReconcileSerializedHoldsTheMutex.
+//
+// BOTH families run here, under ONE hold of the mutex: the instance pass and
+// the sidecar pass. Each pass's removal phase is scoped to its own route Kind
+// (provision.ReconcileSidecars' doc comment), so they cannot delete each
+// other's rows — but they read and write the same registry, and the
+// overlapping-pass hazard the mutex exists for (a route minted by a newer
+// pass looking exactly like a retired record to an older one) applies within
+// each family just as much. Running them as one serialized unit also means a
+// caller cannot converge instances while leaving sidecars a tick behind.
+//
+// Errors are JOINED rather than short-circuited: a sidecar-side failure must
+// not hide an instance-side one, and neither must stop the other running —
+// each pass is independently safe to run and independently valuable.
 func reconcileSerialized(ctx context.Context, s release.Store, reg *registry.Registry, cfg provision.ReconcileConfig) error {
 	reconcileMu.Lock()
 	defer reconcileMu.Unlock()
-	return provision.Reconcile(ctx, s, reg, cfg)
+	return errors.Join(
+		provision.Reconcile(ctx, s, reg, cfg),
+		provision.ReconcileSidecars(ctx, s, reg, cfg),
+	)
 }
 
 // bounce builds the restart callback SyncExec calls for a route whose
@@ -1195,6 +1368,7 @@ type fastDeps struct {
 	passOpts     []release.PassOption      // fastPassOpts — every sweep pass carries all of them
 	fullPass     func(ctx context.Context) // reconcile → adopt → config sync, or a test hook
 	restartLeg   func(ctx context.Context) // the `carlos restart` check (issue #113), or a test hook
+	wakeLeg      func(ctx context.Context) // the sidecar wake check (design: sidecar members), or a test hook
 	scheduleLeg  func(ctx context.Context) // the schedule converge (spec §6.2), or a test hook; nil = not armed
 	systemLeg    *systemLeg                // the platform self-update leg (spec §4); nil = not armed
 	lastSerial   int64
@@ -1433,8 +1607,12 @@ func (d *fastDeps) observeRestart(restart func(string) error) func(string) error
 //     the old ones. It is a separate call rather than a fourth leg inside
 //     fullPass because it is not release convergence — it restarts what is
 //     already correct — and because it must still run on a box with no
-//     CARLOS_SECRETS_KEY, which fullPass's config leg silently skips.
-//     The schedule converge (schedule spec §6.2) is a third leg on that same
+//     CARLOS_SECRETS_KEY, which fullPass's config leg silently skips. The
+//     sidecar wake leg (design: sidecar members) rides the same move
+//     immediately after, for the identical reason: a bump can carry a
+//     provisioning change and a wake request together, and it must run on
+//     a box with no CARLOS_SECRETS_KEY too.
+//     The schedule converge (schedule spec §6.2) is a further leg on that same
 //     move, last, for both of the same reasons — see the call site.
 //  2. Fast sweep: fastMembers, and only when non-empty one PassFilter over
 //     exactly those hosts — an empty sweep costs zero store reads. After
@@ -1465,6 +1643,9 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 			d.fullPass(ctx)
 			if d.restartLeg != nil {
 				d.restartLeg(ctx)
+			}
+			if d.wakeLeg != nil {
+				d.wakeLeg(ctx)
 			}
 			// The schedule converge rides the same move, after the pass set for
 			// the same reason the restart leg does: a bump can carry a promote
@@ -1575,6 +1756,14 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	restartMem := newRestartMemory()
 	restartSeed(ctx, reg, store, dd, restartMem)
 	restartBounce := bounceFn(svc)
+	restartWake := wakeFn(svc)
+	// The sidecar wake leg's own memory, seeded the same way and for the
+	// same reason: one silent read per served sidecar at arming so the
+	// FIRST wake request after a boot is acted on rather than swallowed as
+	// the baseline (sidecarWakeSeed's own doc comment).
+	sidecarWakeMem := newSidecarWakeMemory()
+	sidecarWakeSeed(ctx, reg, store, sidecarWakeMem)
+	sidecarWake := wakeFn(svc)
 	// The schedule converge's own seed, on restartSeed's precedent and for the
 	// same shape of reason: the leg below runs only on a serial MOVE, so
 	// without one pass here a box that booted after the bump would carry no
@@ -1629,7 +1818,20 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 			log.Printf("agent: restart check: list routes: %v", err)
 			return
 		}
-		restartRequestLeg(ctx, routes, store, dd, restartBounce, restartMem)
+		restartRequestLeg(ctx, routes, store, dd, restartBounce, restartWake, restartMem)
+	}
+	// The sidecar wake leg: apps/<acct>/<app>/sidecar-wake/<name>.json
+	// (release.SidecarWakeKey) compared and dispatched here, riding the
+	// same serial move as the restart leg immediately above it — see
+	// fastTick's comment for why both must run after fullPass and on a
+	// box with no CARLOS_SECRETS_KEY.
+	d.wakeLeg = func(ctx context.Context) {
+		routes, err := reg.List()
+		if err != nil {
+			log.Printf("agent: sidecar wake check: list routes: %v", err)
+			return
+		}
+		sidecarWakeLeg(ctx, routes, store, sidecarWakeMem, sidecarWake)
 	}
 	// The schedule leg: converge this box's timer rows from the apps'
 	// declarations. Nil when the box has no scheduled work armed, which
@@ -1815,7 +2017,10 @@ func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Con
 // hasn't been told its region/pools still serves only ""-scoped records,
 // never someone else's residency promise. So this always returns a
 // populated Config, and CARLOS_DATA_DIR is honored (default "/data")
-// regardless of whether region/pools are set.
+// regardless of whether region/pools are set. CARLOS_INBOUND (design §8) is
+// the same shape again: unset/"any" is today's behaviour exactly, and it is
+// a declaration about what work THIS BOX will accept, independent of a
+// record's own "no-inbound" placement request — see ReconcileConfig.Inbound.
 func provisionTickConfig(getenv func(string) string) provision.ReconcileConfig {
 	region := strings.TrimSpace(getenv("CARLOS_REGION"))
 	var pools []string
@@ -1828,11 +2033,25 @@ func provisionTickConfig(getenv func(string) string) provision.ReconcileConfig {
 	if dd == "" {
 		dd = "/data"
 	}
+	// CARLOS_INBOUND is the same apps-domain-style inert gate as
+	// CARLOS_REGION/CARLOS_POOLS above: unset (or "any") is today's
+	// behaviour exactly, a legal "no constraint" state, never a "feature not
+	// configured" one. Unlike Region above it, this IS folded and validated
+	// here (provision.NormalizeInbound) rather than left a pure passthrough:
+	// review fix, Task 10 finding — an un-folded "None"/"NONE" or a typo'd
+	// value compared exact-equal against InboundNone false, so a box meant
+	// to be no-inbound would silently mint routed instances it cannot serve.
+	// NormalizeInbound folds case/whitespace and maps any unrecognised value
+	// to the restrictive reading (with its own log line), so
+	// provision.Reconcile/ReconcileSidecars downstream see only the closed
+	// vocabulary and their exact-equality comparisons stay correct.
+	inbound := provision.NormalizeInbound(getenv("CARLOS_INBOUND"))
 	cfg := provision.ReconcileConfig{
 		Region:  region,
 		Pools:   pools,
 		DataDir: dd,
 		Now:     time.Now,
+		Inbound: inbound,
 	}
 	// The root release public key, same source and same parser as adoptLoop's
 	// and domainsTickConfig's. It guards ONE decision in this pass: whether a
@@ -2801,6 +3020,17 @@ func bounceFn(svc *activator.Service) func(host string) bool {
 		return nil
 	}
 	return svc.Bounce
+}
+
+// wakeFn adapts an activator to cycleWorkers' wake parameter, nil-safe like
+// bounceFn: a box with no activator armed gets a nil callback, which
+// cycleWorkers reads as "nothing to wake" rather than panicking on a nil
+// activator.
+func wakeFn(svc *activator.Service) func(registry.Route) error {
+	if svc == nil {
+		return nil
+	}
+	return svc.WakeWorker
 }
 
 // openDeployStore opens the release store the box adopts from:

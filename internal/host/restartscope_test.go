@@ -213,11 +213,11 @@ func TestRestartRequestLegCarriesBothSignals(t *testing.T) {
 	mem := newRestartMemory()
 	var bounced []string
 	bounce := func(h string) bool { bounced = append(bounced, h); return true }
-	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, mem); asked {
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); asked {
 		t.Fatal("the baselining leg asked for a root pass")
 	}
 	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeEnvironment, "relay")
-	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, mem); !asked {
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); !asked {
 		t.Fatal("a narrowed request did not ask for a root pass")
 	}
 	if !slices.Equal(bounced, []string{"b.example.com"}) {

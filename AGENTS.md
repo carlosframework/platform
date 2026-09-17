@@ -52,6 +52,40 @@ commands.** The command alone must complete the job — no follow-up SSM
 session, AWS console visit, or on-box verb may be required for it to
 deliver or verify its result.
 
+## Production infrastructure needs scoped approval (Paul's rule, 2026-09-15)
+
+Before creating, changing, or deleting infrastructure resources or records in
+production or shared accounts, or under a real company or customer domain,
+get explicit user approval for the scoped work. This includes temporary
+experiments and applies through every interface: DNS, SES identities,
+configuration and tenants, IAM users, roles, policies and credentials,
+queues, topics, buckets, compute, and related resources.
+
+Prepare a concrete plan before asking for approval. State the account and
+region, domains, exact resource changes, purpose, permissions and traffic
+effects, expected cost, duration, and cleanup and verification steps. One
+explicit approval covers the complete scoped experiment and its cleanup; do
+not ask repeatedly for each API call. Existing explicit scoped authorization
+and routine, preauthorized deployment workflows remain valid. Ask again if
+the work materially expands the approved account, region, domain, resource
+type, permissions, traffic, cost, or duration.
+
+Read-only investigation and local mocks may proceed without approval. Live
+tests may run unattended within an explicitly designated sandbox scope with
+restricted permissions and automatic expiry. A sandbox domain alone does
+not authorize IAM or other account-level changes in a production or shared
+account; those still need scoped approval. A name beginning
+with `spike-`, a planned cleanup, working credentials, or a generic instruction
+to implement or test does not constitute approval or designate a sandbox.
+
+This rule supplements the AWS access rule above and applies to subagents.
+Pass the approved scope to delegates so they can check their work against it.
+
+The rationale is concrete: on September 15, an SES spike created
+`spike.teamtito.com`, DNS records, IAM credentials, and messaging in Tito's
+production account. It was removed minutes later, but cleanup does not
+substitute for approval.
+
 ## Every change lands through a PR (Paul's rule, 2026-08-10)
 
 **Nothing merges to `main` without a pull request.** No local merge to
@@ -248,6 +282,17 @@ anything.
   `.carlos/config`. The fallback is the operator's real login and default
   console; a logged-in laptop running `go test ./...` minted 40+ real accounts
   on the production console before this was isolated.
+- **A sidecar is a member that nothing can dial.** `Kind == "sidecar"` rows
+  carry no socket and no addr, and are refused by the edge ON KIND — not
+  merely unmatched by it — before dispatch ever looks at shape. That refusal
+  has to be explicit: a fleet-placed sidecar row reaches the edge's fleet
+  arm on shape alone (a `Tunnel`/`Region` it never should have earned), so
+  `publishResidentFleetBindings` also skips it — a sidecar is never
+  advertised as served in a fleet binding. Separately, each reconcile pass's
+  removal authority is scoped to its OWN kind: without that scoping the
+  instance pass and the sidecar pass delete each other's rows on every
+  tick, forever, with no error anywhere. Use `registry.Route.IsSidecar()` in
+  any code that needs the check — never the bare `"sidecar"` literal.
 - **A known-failing test is a defect in its own right.** `log.Fatal` inside
   an in-process test aborts the whole binary rather than failing the one
   test, so everything after it silently never runs — and what gets read
@@ -321,3 +366,34 @@ anything.
   request id they acted on (`scopes` in `restart-marks.json`, additive in
   both directions); a mark that has rolled off the log re-baselines and
   cycles nothing.
+
+## Short platform aliases (Paul's request, 2026-09-15)
+
+Tito may delegate direct app-domain aliases to named accounts with
+CONSOLE_APPS_DOMAIN_ALIAS_ACCOUNTS (comma-separated sqids; empty by default).
+A listed account can claim an unoccupied single-label hostname below
+PLATFORM_APPS_DOMAIN through the existing domain attach API. This is explicit
+operator delegation of namespace authority, not DNS ownership evidence.
+The exception supersedes blanket ancestor deny entries only for these names;
+exact denied hosts, Origin, RedirectHosts, SteeringHost, account-sqid labels,
+the domain apex and nested account namespaces remain protected. Alias targets
+still require an existing app route. First-route creation and wildcard or
+catchall capabilities are refused. Global claims and deployment-route conflict
+checks remain authoritative. Tito's initial approved account is bap (Pullup).
+
+The delegation only means something on a deployment that sets
+CONSOLE_RESERVE_PLATFORM_DOMAINS=true (below). Without that setting, the
+apps domain is not reserved, so every account can already attach names under
+it, and the delegated-alias limits do not apply.
+
+## Reserving platform domains is opt-in (James, 2026-09-17)
+
+`carlos domains attach` refuses everything under PLATFORM_APPS_DOMAIN and
+under the console's own hostnames ONLY when the console sets
+CONSOLE_RESERVE_PLATFORM_DOMAINS=true. That rule protects tenants from each
+other, so a deployment that hosts apps for other people (the flagship,
+carloku, Tito) must set it. The default is off: a self-hosted deployment
+usually keeps its console, its apps and its custom domains in one zone that
+one person owns, and the rule refused ordinary names there. Every deployment
+still refuses the console's own hostnames by exact name, the steering host,
+CONSOLE_DENY_DOMAINS, and a hostname another app's route holds.

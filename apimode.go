@@ -3306,6 +3306,180 @@ func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host st
 	return nil
 }
 
+// apiSidecarManifest mirrors the console's sidecars-manifest response
+// (handleAPISidecarEnable's writeJSON, internal/console/apisidecars.go) —
+// read back after a write so the confirmation prints what the console
+// actually stored, not just what the caller asked for.
+type apiSidecarManifest struct {
+	App           string   `json:"app"`
+	Pool          string   `json:"pool"`
+	Channel       string   `json:"channel"`
+	Args          []string `json:"args"`
+	Placement     string   `json:"placement"`
+	Regions       []string `json:"regions"`
+	IdleSeconds   int      `json:"idle_seconds"`
+	MaxRunSeconds int      `json:"max_run_seconds"`
+	Hibernate     bool     `json:"hibernate"`
+}
+
+// sidecarsEnable asks the console to write (or update) the app's sidecars
+// manifest — the member-facing half of `carlos sidecars enable`. Every
+// field is a POINTER for the same reason instancesEnable's channel/seed
+// are: absent means "preserve what the manifest already carries", and an
+// explicit empty slice on args means "clear" — three requests the wire
+// must keep apart (handleAPISidecarEnable's own doc, apisidecars.go).
+func (s *apiSession) sidecarsEnable(ctx context.Context, a apiAcct, app string,
+	channel *string, args *[]string, placement *string, idleSeconds, maxRunSeconds *int, hibernate *bool,
+) (apiSidecarManifest, error) {
+	in := struct {
+		Channel       *string   `json:"channel,omitempty"`
+		Args          *[]string `json:"args,omitempty"`
+		Placement     *string   `json:"placement,omitempty"`
+		IdleSeconds   *int      `json:"idle_seconds,omitempty"`
+		MaxRunSeconds *int      `json:"max_run_seconds,omitempty"`
+		Hibernate     *bool     `json:"hibernate,omitempty"`
+	}{channel, args, placement, idleSeconds, maxRunSeconds, hibernate}
+	status, body, err := s.putJSON(ctx, apiPath(a, app, "/sidecars-manifest"), in)
+	if err != nil {
+		return apiSidecarManifest{}, err
+	}
+	if status != http.StatusOK {
+		return apiSidecarManifest{}, apiErrorFromBody(status, body)
+	}
+	var out apiSidecarManifest
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiSidecarManifest{}, fmt.Errorf("sidecars enable: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// apiSidecarRecord mirrors provision.SidecarRecord's wire shape plus the
+// console's running-version join (sidecarListRecord, apisidecars.go) —
+// redeclared here rather than imported because this client renders
+// records, never writes them. RunningVersion is empty for a sidecar that
+// has never called /v1/ready, and MUST be rendered "unknown" rather than
+// the record's own Channel — a stamp that overclaims is worse than an
+// absent one (design §9.2, the honesty rule this branch was built around).
+type apiSidecarRecord struct {
+	Name      string `json:"name"`
+	Host      string `json:"host"`
+	App       string `json:"app"`
+	Account   string `json:"account"`
+	Pool      string `json:"pool"`
+	Region    string `json:"region"`
+	Channel   string `json:"channel"`
+	Placement string `json:"placement"`
+	CreatedAt string `json:"created_at"`
+	CreatedBy string `json:"created_by"`
+	// RunningVersion is the console's best-effort join from the fleet's own
+	// box snapshots (sidecarListRecord.RunningVersion) — see the doc above.
+	RunningVersion string `json:"running_version"`
+}
+
+// sidecarCreate asks the console to create one sidecar record — the
+// create-only write whose materialization (the sidecar reconcile pass, on
+// the box) is what spawns the process. name is the sidecar's short label;
+// region and channel are the caller's requests, both subject to the
+// manifest's policy and a fleet-placed app's own placement, which
+// overrides either (handleAPISidecarCreate, apisidecars.go).
+func (s *apiSession) sidecarCreate(ctx context.Context, a apiAcct, app, name, region, channel string) (apiSidecarRecord, error) {
+	in := struct {
+		Name    string `json:"name"`
+		Region  string `json:"region,omitempty"`
+		Channel string `json:"channel,omitempty"`
+	}{name, region, channel}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/sidecars"), in)
+	if err != nil {
+		return apiSidecarRecord{}, err
+	}
+	if status != http.StatusCreated {
+		return apiSidecarRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiSidecarRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiSidecarRecord{}, fmt.Errorf("sidecars create: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// sidecarList reads the app's sidecar records through the console, honest
+// about the server's 500-record cap (sidecarListMax, apisidecars.go).
+func (s *apiSession) sidecarList(ctx context.Context, a apiAcct, app string) ([]apiSidecarRecord, bool, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/sidecars"))
+	if err != nil {
+		return nil, false, err
+	}
+	if status != http.StatusOK {
+		return nil, false, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Sidecars  []apiSidecarRecord `json:"sidecars"`
+		Truncated bool               `json:"truncated"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, false, fmt.Errorf("sidecars list: unreadable response: %w", err)
+	}
+	return res.Sidecars, res.Truncated, nil
+}
+
+// sidecarGet reads one sidecar record by name — what `carlos sidecars
+// logs` uses to resolve a short name into the synthetic host `carlos logs`
+// itself needs, without this client ever computing that host locally.
+func (s *apiSession) sidecarGet(ctx context.Context, a apiAcct, app, name string) (apiSidecarRecord, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/sidecars/"+url.PathEscape(name)))
+	if err != nil {
+		return apiSidecarRecord{}, err
+	}
+	if status != http.StatusOK {
+		return apiSidecarRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiSidecarRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiSidecarRecord{}, fmt.Errorf("sidecars get: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// sidecarDelete retires one sidecar's provisioning authorization.
+// Idempotent server-side (the caller's goal is "not there"), so a 200 is
+// the only success shape.
+func (s *apiSession) sidecarDelete(ctx context.Context, a apiAcct, app, name string) error {
+	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/sidecars/"+url.PathEscape(name)))
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
+}
+
+// apiSidecarWakeResult mirrors handleAPISidecarWake's response body — only
+// the field this client renders (the sidecar's own host, in the confirmation
+// line) is decoded; "result"/"name" carry nothing this side doesn't already
+// know from the request it just made.
+type apiSidecarWakeResult struct {
+	Host string `json:"host"`
+}
+
+// sidecarWake asks every box serving this sidecar to wake it — pull-based,
+// design §7.4: nothing is pushed at a box, which is what lets it live in a
+// private subnet.
+func (s *apiSession) sidecarWake(ctx context.Context, a apiAcct, app, name string) (apiSidecarWakeResult, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/sidecars/"+url.PathEscape(name)+"/wake"), struct{}{})
+	if err != nil {
+		return apiSidecarWakeResult{}, err
+	}
+	if status != http.StatusOK {
+		return apiSidecarWakeResult{}, apiErrorFromBody(status, body)
+	}
+	var out apiSidecarWakeResult
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiSidecarWakeResult{}, fmt.Errorf("sidecars wake: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
 // apiDomainRecord mirrors the domains door's per-row wire shape
 // (domainListItem, internal/console/apidomains.go) — DNSStatus and
 // CertExpiresAt are the box-stamped reading columns and stay their zero

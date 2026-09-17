@@ -644,6 +644,15 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 		back("err", "A host still routes this name — remove its routes first.")
 		return
 	}
+	// The new name's platform apex must not already be another app's (apex.go).
+	switch hold, err := s.apexHolder(ctx, acct, to); {
+	case err != nil:
+		back("err", "Could not check "+to+"'s platform address — nothing was renamed. Try again.")
+		return
+	case hold != nil:
+		back("err", "Cannot rename to "+to+": "+apexHeldSentence(s.apexHost(acct.Sqid, to), hold)+".")
+		return
+	}
 	if !confirmed(r) {
 		cv := &ConfirmView{
 			Title: "Rename " + app + " to " + to + "?",
@@ -680,13 +689,18 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 	if wired, err := s.appHasRoutes(app); err == nil && wired {
 		stale = true
 	}
+	// And the new name's apex, which an instance racing this rename can take
+	// between the check above and the commit (apex.go).
+	if hold, err := s.apexHolder(ctx, acct, to); err == nil && hold != nil {
+		stale = true
+	}
 	if stale {
 		if err := s.store.RenameAppIn(acct.ID, to, app); err != nil {
 			log.Printf("console: rename %s/%s -> %s: mid-rename ship detected and UNDO FAILED: %v — console record and platform state now disagree", acct.Sqid, app, to, err)
-			back("err", "A ship or route landed under "+app+" while renaming, and undoing hit an error — the record may disagree with the platform. Re-check this page.")
+			back("err", "Something landed under "+app+" or at "+to+"'s address while renaming, and undoing hit an error — the record may disagree with the platform. Re-check this page.")
 			return
 		}
-		back("err", "A ship or route landed under "+app+" while renaming — the rename was undone; the name stays.")
+		back("err", "A ship, a route, or an instance at "+to+"'s address landed while renaming — the rename was undone; the name stays.")
 		return
 	}
 	s.audit(acct, to, addr, "rename", "renamed "+app+" to "+to)
@@ -1120,6 +1134,19 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 	dest, err := s.store.AccountBySqid(target)
 	if err != nil || dest == nil {
 		back("err", "The routes name account "+target+", which this console does not know — that is an operator repair.")
+		return
+	}
+	// In the destination, this app's platform apex must not already be
+	// another app's (apex.go).
+	apexCtx, apexCancel := context.WithTimeout(r.Context(), 10*time.Second)
+	hold, err := s.apexHolder(apexCtx, dest, app)
+	apexCancel()
+	switch {
+	case err != nil:
+		back("err", "Could not check "+app+"'s platform address in "+dest.Name+" — nothing was moved. Try again.")
+		return
+	case hold != nil:
+		back("err", "Cannot move "+app+" to "+dest.Name+": "+apexHeldSentence(s.apexHost(dest.Sqid, app), hold)+".")
 		return
 	}
 	if drole, err := s.store.Role(dest.ID, addr); err != nil || drole == "" {

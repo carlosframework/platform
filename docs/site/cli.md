@@ -81,6 +81,13 @@ uses, so a name that form would refuse is refused here too.
 carlos apps create --app hello
 ```
 
+A name is also refused when its platform apex, `<app>.<account>.<apps
+domain>`, is already taken: by another app's instance, even one in the Trash,
+or by any route there at all. The new app would otherwise never get an address
+of its own. Renaming an app, or moving it to another account, is checked the
+same way. The error names whatever holds the address. Remove that instance
+first, or pick another name.
+
 `carlos apps delete` moves an app to the Trash. Every route drops, custom
 domains included, the name stays reserved, and you have thirty days to
 `carlos apps restore` it. Restoring brings back releases, channels and the
@@ -466,6 +473,11 @@ create anything. After that, `create`, `list`, `delete`, `set-upstreams`,
 the box's reconcile pass turns a record into a live route. A password in
 front of an instance's hostname is `carlos gate`.
 
+An instance may sit at any free label under the account's platform domain,
+but not at another app's platform apex. That is refused while the other app
+is live and while it is in the Trash, since restoring it would bring the
+clash back.
+
 ```sh
 carlos instances enable --app hello
 carlos instances list --app hello
@@ -493,6 +505,55 @@ Typed on a box with no sub-verb, `carlos instances` does something different:
 it lists that box's own registry routes, backing and owning unit included.
 Off the box, [carlos routes](/docs/cli#carlos-routes) answers the same
 question through the console.
+
+### carlos sidecars
+
+A sidecar is a member that nothing can dial: a process the platform runs for
+your app that binds no socket, has no hostname, and never appears in DNS or
+at the edge. It is for the work that has no request behind it — a bot that
+holds a connection out to somewhere else, a worker that wakes on a schedule,
+anything an inbound URL would be the wrong shape for.
+
+`carlos sidecars enable` is the app's opt-in, and it is where the policy
+lives: `--args` is the argv the platform execs your release binary with, and
+it is app-wide rather than per-sidecar, because it is a property of what your
+current release can be asked to do. One binary runs every sidecar, and each
+child learns which one it is from `CARLOS_SIDECAR_NAME` in its environment.
+
+```sh
+carlos sidecars enable --app eleven --args 'bot run'
+carlos sidecars create --app eleven bot-acme
+carlos sidecars ls --app eleven
+```
+
+Sidecars hibernate by default, and a sleeping one has only two ways back up:
+its own schedule, or `carlos sidecars wake`. Nothing can dial it awake, which
+is the difference that matters when you are reasoning about one — an instance
+that goes to sleep is woken by its next request, and a sidecar has no next
+request. `--no-hibernate` on `enable` makes the app's sidecars always-on
+instead: the record exists, so the process runs.
+
+```sh
+carlos sidecars wake --app eleven bot-acme
+carlos sidecars logs --app eleven bot-acme
+carlos sidecars rm --app eleven bot-acme
+```
+
+`--idle` and `--max-run` on `enable` are the two ceilings. `--idle` (default
+5m) is how long a hibernating sidecar may sit with nothing to do before it is
+stopped; `--max-run` (default 1h) bounds a single run whether or not anything
+is happening, which is the guard against a worker wedged in a reconnect loop.
+
+`--placement no-inbound` restricts an app's sidecars to boxes that have
+declared they serve no inbound traffic at all. The box declares it and the
+record asks for it, independently and on purpose: one is a fact about the
+network, the other a requirement of the work. Where they disagree the more
+restrictive reading wins.
+
+Because a sidecar has no URL, there is no `X-Carlos-Version` header to read
+it back from, so `carlos sidecars ls` shows the version a sidecar reported
+for itself against the version its channel points at. One that has never
+reported reads as unknown rather than as current.
 
 ### carlos steering
 
@@ -874,8 +935,55 @@ it proves that mail leaves the building rather than that the console believes
 it should.
 
 `status` shows every domain's per-region verification state, the day's count
-against the cap, and whether sending is paused. `credentials create` mints a
-standalone SMTP credential for something not running on CARLOS — a laptop, a
+against the cap, and whether sending is paused.
+
+`events` is what happened to each message: delivered, bounced, complained
+about or delayed, newest first, with what the receiving server said — the
+line that tells you whether a bounce was a mistyped address or a full
+mailbox. `--message` narrows it to one message by the id SES gave it when it
+was sent, `--to` to one recipient, and `--since` to a window. Events are kept
+for 30 days. Where SES names the credential that sent a message, its events
+belong to that app alone, so two apps sharing a sending domain do not see
+each other's recipients; where it does not, they go to every app on the
+domain, as the day's counts always have.
+
+```sh
+carlos email events --app hello --since 24h
+carlos email events --app hello --to guest@example.com
+```
+
+`events push` tells the app itself. Give it a path and the console POSTs each
+delivery, bounce, complaint, rejection and delay SES attributes to the app, as
+JSON, to that path on the app's own platform host
+(`https://<app>.<account>.<apps domain><path>`), retrying on a widening
+schedule for about a day when the app does not answer 2xx. Redirects are not
+followed. Only events SES attributed to the app's own sending credential are
+sent, so an app is never handed another app's recipients. An app behind
+`carlos gate` cannot receive them.
+
+```sh
+carlos email events push --app hello --path /mail/events
+carlos restart --app hello
+carlos email events push --app hello
+```
+
+Turning it on delivers `CARLOS_MAIL_EVENTS_KEY` into the app's config — an
+Ed25519 public key, standard base64 — which the app reads after a restart.
+Every delivery carries a `Carlos-Signature: t=<unix seconds>,ed25519=<base64>`
+header over the bytes `carlos-mail-event`, a newline, the `t` value, a newline,
+and the request body exactly as received. An app should refuse a signature
+that does not verify, a `t` more than five minutes from its own clock, and a
+body whose `account` and `app` do not name the host the request arrived on —
+`<app>.<account>.` — since the key is the deployment's, not the app's. The
+body's `id` is the same on every retry of one event. Bare, `events push` shows
+where events go and how delivery has been going; `--off` stops it and takes the
+key back out. While an app is in the trash, what was queued for it is given
+up on and new events are dropped, not held for a restore. An app that accepts
+nothing for a day — every attempt answered with anything but 2xx — has its push
+suspended: what is waiting is given up on, nothing new is queued, and `events
+push` says so. Running `events push --path` again turns it back on.
+
+`credentials create` mints a standalone SMTP credential for something not running on CARLOS — a laptop, a
 cron box — printed once on that command's output and nowhere else. `rotate`
 mints a fresh delivered credential and leaves the old one live until you run
 it again with `--finish`. `pause` and `resume` are operator verbs. None of it

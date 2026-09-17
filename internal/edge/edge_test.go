@@ -2259,3 +2259,68 @@ func TestServeHTTPMetersRequestsAndBytesExcludingStatus(t *testing.T) {
 		t.Fatalf("status route must not be metered, got %+v", rows["status.example.com"])
 	}
 }
+
+// TestSidecarRouteIsNeverServable is the structural guarantee behind the
+// sidecar member kind: a sidecar is a process that serves nothing and that
+// nothing may dial, and the edge must refuse it on KIND rather than on the
+// accident of it carrying no backend columns.
+//
+// The row below is adversarial on purpose. It carries a Socket AND an Addr
+// AND a Tunnel AND a fleet placement (Region + FleetBox), on an edge with a
+// tunnel hub armed and the fleet registered — every column and every
+// precondition that any arm of Reload's dispatch switch looks at, all at
+// once. Eleven's sidecars are fleet-placed, so the fleet arm (which checks no
+// kind at all) is reached by such a row on shape alone. If this test ever
+// fails, a sidecar is reachable from the internet.
+func TestSidecarRouteIsNeverServable(t *testing.T) {
+	const host = "bot.eleven.bdm.sidecar.internal"
+
+	reg := openReg(t)
+	if err := reg.UpsertFleet(registry.Fleet{Name: "eleven", Account: "amadan", Bucket: "eleven-data"}); err != nil {
+		t.Fatalf("UpsertFleet: %v", err)
+	}
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "eleven", Label: "box1", TokenHash: sha256Hex("tok"), Status: "active"}); err != nil {
+		t.Fatalf("AddFleetBox: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host:     host,
+		Kind:     "sidecar",
+		Socket:   filepath.Join(t.TempDir(), "whatever.sock"),
+		Addr:     "127.0.0.1:9",
+		Tunnel:   "eleven/box1",
+		Region:   "fleet/eleven",
+		FleetBox: "box1",
+		Status:   "ready",
+		App:      "eleven",
+		Account:  "bdm",
+		Platform: true,
+	}); err != nil {
+		t.Fatalf("upsert sidecar route: %v", err)
+	}
+
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// Arm the hub, so the Tunnel and fleet arms of the dispatch switch are
+	// live rather than skipped by their e.tunnels == nil guard.
+	e.EnableTunnels(NewTunnelHub("tunnel.example.com", nil))
+	if err := e.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+
+	if _, ok := e.current()[host]; ok {
+		t.Fatalf("a sidecar row entered the routing map — it is reachable from the internet")
+	}
+	// Allowed is the autocert HostPolicy: a sidecar host must never cost an
+	// ACME issuance either.
+	if e.Allowed(host) {
+		t.Fatalf("Allowed(%s) = true — a certificate must never be requested for a sidecar host", host)
+	}
+
+	srv := httptest.NewServer(e)
+	defer srv.Close()
+	if code, _ := getHost(t, srv.URL, host); code != http.StatusNotFound {
+		t.Fatalf("GET %s = %d, want 404 — a sidecar must be unreachable", host, code)
+	}
+}

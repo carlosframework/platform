@@ -28,6 +28,21 @@ import (
 // order); drops are logged, never silent.
 const maxWildcardDomains = 32
 
+// sidecarSuffix mirrors provision.SidecarSuffix, pinned here rather than
+// imported — the same reason claims.go's hostLabelRe gives: internal/provision
+// (its reconcile.go) already imports internal/domains for account/route
+// materialization, so importing provision back would be a cycle.
+//
+// A sidecar host is refused a route at the structural level (edge.go's
+// Reload skips Kind=="sidecar"), but that guarantee protects only the
+// SIDECAR row itself. This constant guards the other direction, at the ONE
+// place that can mint a route_aliases row from nothing: a claim naming a
+// reserved-suffix host as either end of an alias would insert that host
+// into the edge's routing map serving an ORDINARY route's upstream — which
+// Reload's Kind check never sees, because the row it reads is the alias's
+// primary, not a Kind=="sidecar" row at all.
+const sidecarSuffix = ".sidecar.internal"
+
 // ReconcileAliases derives route_aliases, wildcard_domains and route_paths
 // from the global claim records. All three tables are wholly pass-owned:
 // every row traces to a claim, so removal needs no ownership flag. The
@@ -78,7 +93,15 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 		// derivation below.
 		if c.Route != "" {
 			rt, ok := byHost[c.Route]
-			if !ok {
+			if strings.HasSuffix(c.Route, sidecarSuffix) || strings.HasSuffix(c.Host, sidecarSuffix) {
+				// Refused on EITHER end: a reserved-suffix primary must
+				// never be given a routable name, and an alias whose OWN
+				// name is under the suffix would insert a sidecar
+				// hostname into the routing map serving an ordinary
+				// route's upstream — the direction edge.go's Kind check
+				// cannot see, because this row's Kind is never "sidecar".
+				log.Printf("domains: alias %s refused: reserved sidecar suffix (primary %s)", c.Host, c.Route)
+			} else if !ok {
 				// primary not on this box — another box's claim
 			} else if rt.App != c.App || release.RouteAccount(rt) != c.Account {
 				log.Printf("domains: alias %s refused: route %s belongs to %s/%s, claim says %s/%s",
@@ -140,7 +163,16 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 		// never reach this block.
 		if len(c.Paths) > 0 {
 			hostRt, ok := byHost[c.Host]
-			if !ok {
+			if strings.HasSuffix(c.Host, sidecarSuffix) {
+				// The alias half's refusal, for the table path-based
+				// routing added afterwards. A route_paths row keyed on a
+				// reserved-suffix hostname is the same mistake in a
+				// different table: it inserts a sidecar's name into the
+				// edge's routing map, and edge.go's Kind check never sees
+				// it because the row it reads is a path row, not a
+				// Kind=="sidecar" route.
+				log.Printf("domains: paths on %s refused: reserved sidecar suffix", c.Host)
+			} else if !ok {
 				// The hostname's own route is not on this box; another box
 				// derives these rows.
 			} else if hostRt.App != c.App || release.RouteAccount(hostRt) != c.Account {
@@ -172,6 +204,19 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 					target := c.Paths[prefix]
 					if !validPathPrefix(prefix) {
 						log.Printf("domains: path %s/%s refused: not a bare path segment", c.Host, prefix)
+						continue
+					}
+					if strings.HasSuffix(target, sidecarSuffix) {
+						// The sharper half of the same refusal, and the one
+						// the account check above cannot make: a sidecar is
+						// the claim's OWN account's, so pointing a prefix at
+						// it passes every tenancy rule this block has. It
+						// must still be refused, because the target is the
+						// one field here that becomes a proxied upstream —
+						// this is the door through which an account could
+						// dial its own undialable member.
+						log.Printf("domains: path %s/%s refused: target %s is under the reserved sidecar suffix — nothing routes to a sidecar",
+							c.Host, prefix, target)
 						continue
 					}
 					tgtRt, ok := byHost[target]
@@ -285,7 +330,14 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 		}
 		if c.Catchall {
 			star := "*." + c.Host
-			if _, taken := byHost[star]; taken {
+			if strings.HasSuffix(star, sidecarSuffix) || strings.HasSuffix(primaryHost, sidecarSuffix) {
+				// Same both-ends guard as the plain-alias derivation above,
+				// through this route_aliases writer's OTHER call site: a
+				// catch-all's alias name is star, and star inherits c.Host's
+				// suffix, so this also catches a wildcard host minted under
+				// the reserved suffix.
+				log.Printf("domains: catch-all %s refused: reserved sidecar suffix (primary %s)", star, primaryHost)
+			} else if _, taken := byHost[star]; taken {
 				log.Printf("domains: catch-all %s skipped: a real route owns that host", star)
 			} else if deploymentRoutes[star] {
 				// THE STAR, never c.Host. A first-route claim's own host is
