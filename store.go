@@ -165,7 +165,7 @@ func runStoreCreate(args []string) {
 	app := appFlag(fs, "app to declare a store for")
 	envPrefix := fs.String("env-prefix", "", "env var prefix to deliver under (default CARLOS_STORE)")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to declare through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to declare through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
@@ -209,7 +209,7 @@ func runStoreStatus(args []string) {
 	fs := flag.NewFlagSet("store status", flag.ExitOnError)
 	app := appFlag(fs, "app whose store to show")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to read through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
@@ -236,7 +236,7 @@ func runStoreGrant(args []string) {
 	app := appFlag(fs, "app to grant a store for")
 	bucket := fs.String("bucket", "", "adopt this existing bucket instead of minting one")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to grant through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to grant through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
@@ -263,7 +263,7 @@ func runStoreRotate(args []string) {
 	app := appFlag(fs, "app whose store credential to rotate")
 	finish := fs.Bool("finish", false, "delete the previous key instead of minting a new one")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to rotate through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to rotate through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
@@ -289,7 +289,7 @@ func runStoreApply(args []string) {
 	fs := flag.NewFlagSet("store apply", flag.ExitOnError)
 	note := fs.String("note", "", "what you plan to use object storage for")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to apply through")
+	consoleFlag := consoleOption(fs, "console origin to apply through")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 0 {
@@ -307,7 +307,7 @@ func runStoreApply(args []string) {
 
 func runStoreApprovals(args []string) {
 	fs := flag.NewFlagSet("store approvals", flag.ExitOnError)
-	consoleFlag := fs.String("console", "", "console origin to read through")
+	consoleFlag := consoleOption(fs, "console origin to read through")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 0 {
@@ -346,7 +346,7 @@ func runStoreApproveWithSession(ctx context.Context, sess *apiSession, args []st
 	fs := flag.NewFlagSet("store approve", flag.ContinueOnError)
 	fs.SetOutput(out)
 	accountFlag := fs.String("account", "", "account sqid to approve")
-	consoleFlag := fs.String("console", "", "console origin to approve through")
+	consoleFlag := consoleOption(fs, "console origin to approve through")
 	fs.Usage = flagUsage(fs, "")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -374,7 +374,7 @@ func runStoreDecline(args []string) {
 	fs := flag.NewFlagSet("store decline", flag.ExitOnError)
 	accountFlag := fs.String("account", "", "account sqid to decline")
 	reason := fs.String("reason", "", "reason for declining object storage")
-	consoleFlag := fs.String("console", "", "console origin to decline through")
+	consoleFlag := consoleOption(fs, "console origin to decline through")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 0 {

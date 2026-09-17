@@ -83,7 +83,7 @@ func runStoreScan(args []string) {
 func scanTarget(fs *flag.FlagSet, args []string, verb, what string) (*apiSession, apiAcct, string) {
 	app := appFlag(fs, what)
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to act through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to act through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 

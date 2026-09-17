@@ -87,7 +87,7 @@ func runDomainsAttach(args []string) {
 	route := fs.String("route", "", "route hostname to attach to")
 	wildcard := fs.Bool("wildcard", false, "enable a delegated wildcard cert for this hostname (needs a CNAME — see the 422 message if refused)")
 	catchall := fs.Bool("catchall", false, "derive a *.<host> catch-all alias to the same route (needs --wildcard)")
-	consoleFlag := fs.String("console", "", "console to attach through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to attach through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	fs.Usage = flagUsage(fs, domainsAttachUsage)
@@ -181,7 +181,7 @@ func printDomainDNSLine(ctx context.Context, sess *apiSession, acct apiAcct, app
 func runDomainsDetach(args []string) {
 	fs := flag.NewFlagSet("domains detach", flag.ExitOnError)
 	app := appFlag(fs, "app the hostname belongs to")
-	consoleFlag := fs.String("console", "", "console to detach through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to detach through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	fs.Usage = flagUsage(fs, domainsDetachUsage)
@@ -208,7 +208,7 @@ func runDomainsDetach(args []string) {
 func runDomainsList(args []string) {
 	fs := flag.NewFlagSet("domains list", flag.ExitOnError)
 	app := appFlag(fs, "app whose hostname claims to list")
-	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to list through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	fs.Usage = flagUsage(fs, domainsListUsage)
@@ -291,7 +291,7 @@ func runDomainsList(args []string) {
 func runDomainsPaths(args []string) {
 	fs := flag.NewFlagSet("domains paths", flag.ExitOnError)
 	app := appFlag(fs, "app the hostname belongs to")
-	consoleFlag := fs.String("console", "", "console to read through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to read through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	fs.Usage = flagUsage(fs, domainsPathsUsage)

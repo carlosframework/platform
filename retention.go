@@ -26,7 +26,7 @@ func runReleasesRetention(args []string) {
 	off := fs.Bool("off", false, "clear the retention policy — keep releases forever again")
 	dryRun := fs.Bool("dry-run", false, "with --keep: list what would be pruned, write nothing")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)

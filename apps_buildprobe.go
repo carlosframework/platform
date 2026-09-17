@@ -44,7 +44,7 @@ func runAppsBuildProbe(args []string) {
 	app := appFlag(fs, "app whose build probe to set")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
-	consoleFlag := fs.String("console", "", "console to act through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to act through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, buildProbeUsage)
 	fs.Parse(args)
 	if strings.TrimSpace(*app) == "" || fs.NArg() != 1 {

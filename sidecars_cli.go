@@ -111,7 +111,7 @@ func runSidecarsEnable(args []string) {
 	idle := fs.String("idle", "", "idle timeout before a hibernating sidecar sleeps (default 5m; Go duration)")
 	maxRun := fs.String("max-run", "", "max run duration before the sweeper stops a sidecar (default 1h; Go duration)")
 	noHibernate := fs.Bool("no-hibernate", false, "this app's sidecars never hibernate (default: they do)")
-	consoleFlag := fs.String("console", "", "console to enable through (signed-in mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to enable through (signed-in mode only; default: the only logged-in one)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	fs.Parse(args)
 	if *app != "" && !release.ValidApp(*app) {
@@ -341,7 +341,7 @@ func runSidecarsCreate(args []string) {
 	app := fs.String("app", "", "app the sidecar belongs to")
 	region := fs.String("region", "", "region code for the record (subject to the manifest's allow-list, or the app's own placement)")
 	channel := fs.String("channel", "", "release channel the sidecar follows (default: the manifest's, then stable)")
-	consoleFlag := fs.String("console", "", "console to create through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to create through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
@@ -394,7 +394,7 @@ func runSidecarsList(args []string) {
 	fs := flag.NewFlagSet("sidecars ls", flag.ExitOnError)
 	app := fs.String("app", "", "app whose sidecar records to list")
 	long := fs.Bool("long", false, "print the synthetic host instead of the short name")
-	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to list through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
@@ -437,7 +437,7 @@ func runSidecarsList(args []string) {
 func runSidecarsWake(args []string) {
 	fs := flag.NewFlagSet("sidecars wake", flag.ExitOnError)
 	app := fs.String("app", "", "app the sidecar belongs to")
-	consoleFlag := fs.String("console", "", "console to wake through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to wake through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
@@ -466,7 +466,7 @@ func runSidecarsWake(args []string) {
 func runSidecarsRm(args []string) {
 	fs := flag.NewFlagSet("sidecars rm", flag.ExitOnError)
 	app := fs.String("app", "", "app the sidecar belongs to")
-	consoleFlag := fs.String("console", "", "console to delete through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to delete through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
@@ -493,7 +493,7 @@ func runSidecarsRm(args []string) {
 func runSidecarsLogs(args []string) {
 	fs := flag.NewFlagSet("sidecars logs", flag.ExitOnError)
 	app := fs.String("app", "", "app the sidecar belongs to")
-	consoleFlag := fs.String("console", "", "console to read through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to read through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)

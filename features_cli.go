@@ -95,7 +95,7 @@ func runFeaturesSet(args []string) {
 	fs := flag.NewFlagSet("features set", flag.ExitOnError)
 	messageFlags := addMutationMessageFlags(fs)
 	app := fs.String("app", "", "app whose feature flags to set")
-	consoleFlag := fs.String("console", "", "console to set through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to set through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)
@@ -129,7 +129,7 @@ func runFeaturesSet(args []string) {
 func runFeaturesList(args []string) {
 	fs := flag.NewFlagSet("features list", flag.ExitOnError)
 	app := fs.String("app", "", "app whose feature flags to list")
-	consoleFlag := fs.String("console", "", "console to list through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to list through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes -account")
 	fs.Parse(args)

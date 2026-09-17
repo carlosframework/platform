@@ -206,6 +206,39 @@ having no instances to resolve a channel from.
 carlos deploy --app website --kind static --host www.example.com ./dist
 ```
 
+#### Deploying one checkout to several places
+
+When one project deploys to more than one console, or as more than one app,
+name each place in `.carlos/config` under `destinations` and pick one with
+`--destination` (`-d` for short):
+
+```json
+{
+  "default": "production",
+  "artifact": "./bin/server",
+  "destinations": {
+    "production": {"console": "https://carlos.example.com", "account": "me@example.com", "app": "shop"},
+    "partner": {"console": "https://carlos.example.org", "app": "shop", "target": "linux-amd64"}
+  }
+}
+```
+
+```sh
+carlos deploy -d partner
+carlos logs -d partner
+```
+
+Each destination takes the same keys as the top of the file, and any key it
+leaves out comes from the top of the file. Here both destinations ship
+`./bin/server`. Every command that takes `--console` also takes
+`--destination`, and `CARLOS_DESTINATION` does the same job for a whole
+shell. With no destination named, the file's `default` applies. A file with
+only one destination needs no default. A file with several destinations and
+no default refuses to guess, and so does a destination name that no config
+file defines. Saved answers go into the destination you are using.
+`--target` is unrelated: it names the platform (GOOS-GOARCH) a binary was
+built for.
+
 ### carlos canary
 
 Deploy onto a host and a channel belonging to this branch alone, so nothing

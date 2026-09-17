@@ -38,7 +38,7 @@ func runDeploy(args []string) {
 	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to deploy through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to deploy through (API mode only; default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
 	ver := versionFlag(fs, "version (default: git rev-parse --short HEAD)")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
@@ -59,9 +59,9 @@ func runDeploy(args []string) {
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos deploy --app <a> [--version <sha>] [--kind binary|static] [--target linux-arm64] " +
-		"[--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--capabilities <file.json>] " +
+		"[--account <sqid-or-name>] [--account-id <sqid>] [--console <origin> | -d <destination>] [--capabilities <file.json>] " +
 		"[--channel <ch>] [--host <host>] [--label <text>] [--notes <text>] [--timeout 120s] <files-or-site-dir>\n" +
-		"or, in a project with saved defaults (or at a terminal, to create them): carlos deploy"
+		"or, in a project with saved defaults (or at a terminal, to create them): carlos deploy [-d <destination>]"
 	if *ver == "" {
 		*ver = gitShortHead()
 	}
@@ -149,7 +149,11 @@ func runDeploy(args []string) {
 			if !flagWasSet(fs, "target") && dcfg.Target != "" {
 				*target = dcfg.Target
 			}
-			mutedf(stdout, "deploying %s (%s — the defaults from %s)", artifact, *kind, dsrc)
+			from := dsrc
+			if dcfg.Destination != "" {
+				from = "the " + dcfg.Destination + " destination in " + dsrc
+			}
+			mutedf(stdout, "deploying %s (%s — the defaults from %s)", artifact, *kind, from)
 		} else if interactiveTerminal() {
 			var k, tgt string
 			artifact, k, tgt, err = deployArtifactWizard()

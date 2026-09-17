@@ -36,7 +36,7 @@ func runErrors(args []string) {
 	rel := fs.String("release", "", "only one release")
 	fp := fs.String("fp", "", "expand one group: its occurrences, oldest first")
 	setLevel := fs.String("set-level", "", "set the app's log level for errors: error | warn")
-	consoleFlag := fs.String("console", "", "console to read through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to read through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	fs.Usage = flagUsage(fs, errorsUsage)

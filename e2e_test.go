@@ -86,6 +86,7 @@ func carlosTestEnv(t *testing.T, extra ...string) []string {
 		"CARLOS_CREDENTIALS="+filepath.Join(scratch, "credentials"),
 		"HOME="+scratch,
 		"CARLOS_CONSOLE=",
+		"CARLOS_DESTINATION=",
 	)
 	return append(env, extra...)
 }
@@ -945,6 +946,7 @@ func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
 		"CARLOS_RELEASE_PUBKEY="+pubB64,
 		"HOME="+tmp,
 		"CARLOS_CONSOLE=",
+		"CARLOS_DESTINATION=",
 	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
@@ -1101,6 +1103,7 @@ func TestAccountsMigrateDoesNotCopyTheProductionFlag(t *testing.T) {
 		"CARLOS_RELEASE_PUBKEY="+pubB64,
 		"HOME="+tmp,
 		"CARLOS_CONSOLE=",
+		"CARLOS_DESTINATION=",
 	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
@@ -1615,6 +1618,7 @@ func TestAccountsMigrateLegacyIntoOps(t *testing.T) {
 		"CARLOS_RELEASE_PUBKEY="+pubB64,
 		"HOME="+tmp,
 		"CARLOS_CONSOLE=",
+		"CARLOS_DESTINATION=",
 	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
@@ -2243,6 +2247,7 @@ func TestRouteCLI(t *testing.T) {
 		"CARLOS_RELEASE_PUBKEY="+pubB64,
 		"HOME="+tmp,
 		"CARLOS_CONSOLE=",
+		"CARLOS_DESTINATION=",
 	)
 	run := func(args ...string) (string, error) {
 		t.Helper()
@@ -2569,6 +2574,7 @@ func (f *routeTestFixture) fullEnv() []string {
 		"CARLOS_RELEASE_PUBKEY="+f.pubB64,
 		"HOME="+f.tmpDir,
 		"CARLOS_CONSOLE=",
+		"CARLOS_DESTINATION=",
 	)
 }
 
@@ -3556,6 +3562,7 @@ func TestAccountsMigrateLegacyKeepsNewerQualifiedPointer(t *testing.T) {
 		"CARLOS_RELEASE_PUBKEY="+pubB64,
 		"HOME="+tmp,
 		"CARLOS_CONSOLE=",
+		"CARLOS_DESTINATION=",
 	)
 	run := func(args ...string) (string, error) {
 		t.Helper()

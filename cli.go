@@ -1991,7 +1991,7 @@ func runShip(args []string) {
 	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to ship through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to ship through (API mode only; default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
 	ver := versionFlag(fs, "version (git short sha); omit to mint the next iteration under the app's version target")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
@@ -2336,7 +2336,7 @@ func runPromote(args []string) {
 	app := appFlag(fs, "")
 	hotfix := fs.Bool("hotfix", false, "bypass the channel ladder (recorded as a hotfix)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to promote through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to promote through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos promote --app <a> [--hotfix] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] <version> [channel]"
@@ -2505,7 +2505,7 @@ func runChannels(args []string) {
 	fs := flag.NewFlagSet("channels", flag.ExitOnError)
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to read through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos channels --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
@@ -2598,7 +2598,7 @@ func runVersionTarget(args []string) {
 	fs := flag.NewFlagSet("version target", flag.ExitOnError)
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to read or set through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to read or set through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos version target --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [<semver>]"
@@ -2760,7 +2760,7 @@ func runReleases(args []string) {
 	fs := flag.NewFlagSet("releases", flag.ExitOnError)
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to read through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to read through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos releases --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
@@ -2813,7 +2813,7 @@ func runRollback(args []string) {
 	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to roll back through (API mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to roll back through (API mode only; default: the only logged-in one)")
 	usage := "usage: carlos rollback --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] <channel>"
 	fs.Usage = flagUsage(fs, usage)
 	fs.Parse(args)
@@ -2968,7 +2968,7 @@ func runLedgerAppend(args []string) {
 	fs := flag.NewFlagSet("ledger append", flag.ExitOnError)
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to append through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to append through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos ledger append --app <a> [--account <acct>] [--account-id <sqid>] <ledger> <entry.json|->"
@@ -3016,7 +3016,7 @@ func runLedgerHead(args []string) {
 	fs := flag.NewFlagSet("ledger head", flag.ExitOnError)
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to read through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos ledger head --app <a> [--account <acct>] [--account-id <sqid>] <ledger>"
@@ -3046,7 +3046,7 @@ func runLedgerList(args []string) {
 	fs := flag.NewFlagSet("ledger list", flag.ExitOnError)
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to read through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to read through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos ledger list --app <a> [--account <acct>] [--account-id <sqid>]"
@@ -3097,7 +3097,7 @@ func runLedgerPublish(args []string) {
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
 	public := fs.Bool("public", true, "serve these ledgers publicly (--public=false unpublishes)")
 	title := fs.String("title", "", "display title for the published set")
-	consoleFlag := fs.String("console", "", "console origin to publish through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to publish through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos ledger publish --app <a> [--account <acct>] [--account-id <sqid>] [--public=true|false] [--title <t>] <ledger>..."
@@ -3141,7 +3141,7 @@ func runLedgerBlob(args []string) {
 	fs := flag.NewFlagSet("ledger blob", flag.ExitOnError)
 	app := appFlag(fs, "")
 	acctRaw, acctIDRaw := ledgerAccountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to upload through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to upload through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos ledger blob --app <a> [--account <acct>] [--account-id <sqid>] <ledger> <file>..."
@@ -3329,7 +3329,7 @@ func RunStatus(args []string) {
 	liveFlag := fs.Bool("live", false, "read status/boxes/*.json from the status bucket and print per-host metrics")
 	instancesFlag := fs.Bool("instances", false, "one row per awake instance across the fleet, with the account and app it belongs to (operator only, through the console)")
 	acctFilter := fs.String("account", "", "narrow --instances to one account (sqid)")
-	consoleFlag := fs.String("console", "", "console to ask (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to ask (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, statusUsage)
 	fs.Parse(args)
 

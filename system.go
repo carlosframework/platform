@@ -175,7 +175,7 @@ type systemStatusResponse struct {
 
 func runSystemUpdate(args []string) {
 	fs := flag.NewFlagSet("system update", flag.ExitOnError)
-	consoleFlag := fs.String("console", "", "console origin (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin (default: the only logged-in one)")
 	channel := fs.String("channel", "stable", "canary or stable")
 	version := fs.String("version", "", "release tag to promote (default: the latest public release); with --file, the version the binary reports")
 	file := fs.String("file", "", "a locally built binary instead of a public release (dev and pre-release)")
@@ -361,7 +361,7 @@ func (s *apiSession) uploadSystemBinary(ctx context.Context, path, version, plat
 
 func runSystemStatus(args []string) {
 	fs := flag.NewFlagSet("system status", flag.ExitOnError)
-	consoleFlag := fs.String("console", "", "console origin (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin (default: the only logged-in one)")
 	channel := fs.String("channel", "", "only boxes on this channel")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
@@ -446,7 +446,7 @@ func printSystemStatus(w io.Writer, resp systemStatusResponse, channel string) {
 
 func runSystemRollback(args []string) {
 	fs := flag.NewFlagSet("system rollback", flag.ExitOnError)
-	consoleFlag := fs.String("console", "", "console origin (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin (default: the only logged-in one)")
 	channel := fs.String("channel", "", "canary or stable (required)")
 	yes := fs.Bool("yes", false, "do not ask")
 	fs.Usage = flagUsage(fs, "")
@@ -500,7 +500,7 @@ func runSystemAntivirusVerb(rest []string) {
 
 func runSystemAntivirus(args []string, verb string) {
 	fs := flag.NewFlagSet("system antivirus "+verb, flag.ExitOnError)
-	consoleFlag := fs.String("console", "", "console to act through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to act through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 
