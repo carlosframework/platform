@@ -525,11 +525,19 @@ type Config struct {
 	// door refuses to attach — CONSOLE_DENY_DOMAINS, comma-separated. The
 	// deployment's own names, in other words: the edge's reserved tunnel
 	// hostname, retired console origins, anything platform-managed that is
-	// not already derivable from this config. The two the console DOES
-	// derive itself — Origin's hostname and AppsDomain — are added by
-	// deniedDomains() (apidomains.go), so a deployment cannot forget them.
-	// Empty is legal and means "only the derived two".
+	// not already derivable from this config. Empty is legal. The console's
+	// own hostnames are refused regardless (consoleHosts, apidomains.go).
 	DenyDomains []string
+	// ReservePlatformDomains (CONSOLE_RESERVE_PLATFORM_DOMAINS) is the
+	// opt-in for a deployment that hosts apps for other people, such as the
+	// flagship or carloku. With it set, the /domains door also refuses
+	// everything under AppsDomain and under the console's own hostnames,
+	// because on a shared platform those names belong to the operator and
+	// not to a tenant. It is off by default. A self-hosted deployment
+	// usually keeps its console, its apps and its custom domains in one
+	// zone that one person owns, and the reserved rules refused ordinary
+	// names there. See deniedDomains.
+	ReservePlatformDomains bool
 	// StoreProvisioner is the backend the object-storage doors provision
 	// through (issue #55), built at boot from CARLOS_STORE_BACKEND. nil is an
 	// ordinary deployment shape, not a broken one: members may still DECLARE

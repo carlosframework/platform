@@ -41,6 +41,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,54 +55,89 @@ import (
 	"github.com/carlosframework/platform/internal/status"
 )
 
-// deniedDomains is the deny list every attach is checked against: the
-// operator's CONSOLE_DENY_DOMAINS entries (cmd/console folds the tunnel
-// hostname into those), plus the names this console can derive without
-// being told (spec §5: "all derived from
-// console/deployment config, not hardcoded").
+// hostDenied reports whether an attach of host is refused as
+// platform-managed. Two lists feed it, and they match differently:
 //
-// The derived three are not optional and not the operator's to forget:
+//   - deniedDomains: each entry AND every host under it;
+//   - consoleHosts: the entry itself only.
 //
-//   - the ORIGIN host is the console itself — an alias there would point the
-//     door's own hostname at a tenant's route;
-//   - the APPS DOMAIN is the whole platform apex namespace
-//     (<app>.<sqid>.<apps-domain>): every app's public URL lives under it,
-//     and a claim there would be one tenant claiming another tenant's
-//     address — the sibling-apex hazard handleAPIInstanceCreate refuses
-//     within an account, refused here across the deployment. Hosts under the
-//     apps domain are what `carlos instances` exists for; this door is for
-//     hostnames the caller's own DNS controls;
-//   - the REDIRECT HOSTS are retired console origins (CONSOLE_REDIRECT_HOSTS
-//     — tito's carlos.tito.io), which this console still answers on and
-//     301s to Origin. They are guaranteed distinct from the origin host
-//     (NewServer refuses a self-redirect), so nothing else in this list
-//     covers them, and a tenant claiming one would be claiming a console
-//     address that operators, bookmarks and old CLI credentials still reach.
-//     Route-wins ordering on a box is not the answer: it is per-box, and
-//     stops being protection the moment a second box materializes the alias.
+// Both /domains doors (the CLI API door and the console form's
+// attachDomain) ask this one question, so the two cannot drift.
+func (s *Server) hostDenied(host string) bool {
+	return domains.HostDenied(host, s.deniedDomains()) || slices.Contains(s.consoleHosts(), host)
+}
+
+// consoleHosts are the hostnames this console itself answers on: the ORIGIN
+// host, plus the REDIRECT HOSTS (CONSOLE_REDIRECT_HOSTS: retired console
+// origins such as tito's carlos.tito.io, which this console still answers on
+// and 301s to Origin). Every deployment refuses these whether or not it
+// reserves platform domains. The reason is self-harm, not tenant isolation:
+// an alias on one of these names points the console's own address at an
+// app. Route-wins ordering on a box does not prevent that. It is per-box,
+// and it stops protecting the name when a second box materializes the alias.
 //
-// Derived per call rather than cached at boot — one url.Parse and a short
-// copy on a door that then does bucket I/O — so it stays honest for an
-// embedder (or a test) that sets any of these after NewServer. The redirect
-// entries go through the same normalizeHost ServeHTTP's retired-host check
-// uses, so the two readings of CONSOLE_REDIRECT_HOSTS cannot disagree.
-func (s *Server) deniedDomains() []string {
-	deny := make([]string, 0, len(s.cfg.DenyDomains)+len(s.cfg.RedirectHosts)+2)
-	deny = append(deny, s.cfg.DenyDomains...)
+// Only the names themselves are refused here. Everything under them is
+// refused only with ReservePlatformDomains (see deniedDomains). A
+// self-hosted console at carlos.example.com whose apps live at
+// <app>.carlos.example.com must be able to attach blog.carlos.example.com.
+//
+// The redirect entries go through the same normalizeHost that ServeHTTP's
+// retired-host check uses, so the two readings of CONSOLE_REDIRECT_HOSTS
+// cannot disagree. NewServer refuses a redirect host equal to the origin.
+func (s *Server) consoleHosts() []string {
+	hosts := make([]string, 0, len(s.cfg.RedirectHosts)+1)
 	if u, err := url.Parse(s.cfg.Origin); err == nil {
 		if h := strings.ToLower(u.Hostname()); h != "" {
-			deny = append(deny, h)
+			hosts = append(hosts, h)
 		}
+	}
+	for _, h := range s.cfg.RedirectHosts {
+		if h = normalizeHost(h); h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	return hosts
+}
+
+// deniedDomains are the entries whose whole subtree the /domains door
+// refuses. The list always holds the operator's CONSOLE_DENY_DOMAINS entries
+// (cmd/console adds the tunnel hostname to those). An operator who lists a
+// name has chosen to refuse it, so the list applies on every deployment.
+//
+// With ReservePlatformDomains set (CONSOLE_RESERVE_PLATFORM_DOMAINS) the
+// console also adds the names it can derive from its own config (spec §5:
+// "all derived from console/deployment config, not hardcoded"). These are
+// the rules for a platform that hosts apps for OTHER people, such as the
+// flagship or carloku:
+//
+//   - the APPS DOMAIN is the whole platform namespace
+//     (<app>.<sqid>.<apps-domain>). Every app's public URL is under it, so a
+//     claim there is one tenant taking another tenant's address. This is the
+//     sibling-apex hazard that handleAPIInstanceCreate refuses within an
+//     account, refused here across the deployment. Hosts under the apps
+//     domain are what `carlos instances` is for;
+//   - everything UNDER the console's own hostnames (consoleHosts). On a
+//     shared platform those names belong to the operator, not to a tenant.
+//
+// Without the setting, none of these are added. That is the default because
+// a self-hosted deployment usually puts its console, its apps domain and
+// its custom domains in ONE zone that ONE person owns, and the reserved
+// rules refused ordinary names there. Existing routes are still safe
+// without it: deploymentRouteTaken refuses a hostname that another app's
+// route already uses.
+//
+// Derived per call rather than cached at boot: one url.Parse and a short
+// copy, on a door that then does bucket I/O. This keeps it correct for an
+// embedder (or a test) that changes the config after NewServer.
+func (s *Server) deniedDomains() []string {
+	deny := slices.Clone(s.cfg.DenyDomains)
+	if !s.cfg.ReservePlatformDomains {
+		return deny
 	}
 	if d := strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain)); d != "" {
 		deny = append(deny, d)
 	}
-	for _, h := range s.cfg.RedirectHosts {
-		if h = normalizeHost(h); h != "" {
-			deny = append(deny, h)
-		}
-	}
-	return deny
+	return append(deny, s.consoleHosts()...)
 }
 
 // resolveAliasRoute decides which of the app's routes a claim points at.
@@ -276,7 +312,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 			"invalid hostname — attach a full hostname like tickets.example.com")
 		return
 	}
-	if domains.HostDenied(host, s.deniedDomains()) {
+	if s.hostDenied(host) {
 		jsonError(w, http.StatusBadRequest, "that hostname is platform-managed")
 		return
 	}
