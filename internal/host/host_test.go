@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -1673,5 +1674,85 @@ func TestBootstrapWritesJournaldCap(t *testing.T) {
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Errorf("drop-in gone after a re-run: %v", err)
+	}
+}
+
+// TestTmpfilesCarriesRelayStateDir is discussion #118 as a test. The relay's
+// unit declares ReadWritePaths=/data/relay, and systemd refuses to start a
+// unit whose ReadWritePaths names a directory that is not there — "Failed to
+// set up mount namespacing: /data/relay: No such file or directory", which is
+// what the Ireland box answered on 2026-09-07.
+//
+// bootstrap's own dirs list creates it, and that is not enough: the dirs list
+// runs on a FRESH box or against a staging root, never against the live root
+// of a self-update apply. What an apply re-runs is systemd-tmpfiles. So the
+// directory has to be in tmpfilesConf, and this test is what keeps a future
+// unit's writable state dir from being added to one list and not the other.
+func TestTmpfilesCarriesRelayStateDir(t *testing.T) {
+	b, err := unitsFS.ReadFile("units/" + relayUnitName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rw string
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, "ReadWritePaths="); ok {
+			rw = v
+			break
+		}
+	}
+	if rw == "" {
+		t.Fatal("carlos-relay.service declares no ReadWritePaths")
+	}
+	for _, p := range strings.Fields(rw) {
+		if !strings.HasPrefix(p, "/data/") {
+			continue // /run/carlos is tmpfs and already has its own line
+		}
+		want := "d " + p + " "
+		if !strings.Contains(tmpfilesConf, want) {
+			t.Errorf("tmpfilesConf has no %q line, so an apply onto a box that predates the unit leaves it unable to start:\n%s", want, tmpfilesConf)
+		}
+	}
+	// The mode must match bootstrap's dirs list, or a re-run of one flips
+	// what the other just set (the /data/instances lesson, one line up).
+	// Read the mode bootstrap actually uses rather than restating it: a
+	// hardcoded "0750" here passes happily while the two lists disagree.
+	root := t.TempDir()
+	if err := bootstrapWith(root, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(filepath.Join(root, "data", "relay"))
+	if err != nil {
+		t.Fatalf("bootstrap did not create /data/relay: %v", err)
+	}
+	want := fmt.Sprintf("d /data/relay %04o ", fi.Mode().Perm())
+	if !strings.Contains(tmpfilesConf, want) {
+		t.Errorf("tmpfilesConf must carry %q to match the mode bootstrap's dirs list creates:\n%s", want, tmpfilesConf)
+	}
+}
+
+// TestPlanCarriesArmedList pins the other half of discussion #118: the plan a
+// build prints says which units to START, not just which to enable, so an
+// applier running an OLDER binary arms what the new build wants rather than
+// what its own systemctlPlan happens to know about.
+func TestPlanCarriesArmedList(t *testing.T) {
+	plan := currentBootstrapPlan()
+	if len(plan.Armed) == 0 {
+		t.Fatal("plan carries no armed list")
+	}
+	if !slices.Contains(plan.Armed, relayUnitName) {
+		t.Errorf("armed list omits the relay: %v", plan.Armed)
+	}
+	if slices.Contains(plan.Armed, "carlos-edge.service") {
+		t.Errorf("edge must stay start-by-hand: %v", plan.Armed)
+	}
+	for _, u := range plan.Armed {
+		if !slices.Contains(plan.Enabled, u) {
+			t.Errorf("armed unit %s is not in the enabled list", u)
+		}
+	}
+	// The armed list and the local rule must agree for THIS build; they
+	// diverge only across builds, which is the point of carrying it.
+	if got, want := plan.Armed, armedUnits(enabledUnits); !slices.Equal(got, want) {
+		t.Errorf("plan.Armed = %v, systemctlPlan would start %v", got, want)
 	}
 }

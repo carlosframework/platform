@@ -710,13 +710,48 @@ func (a *systemApplier) gateOnce(ctx context.Context, target string) error {
 	return nil
 }
 
-// arm is systemctlPlan verbatim: enable all, start timers and paths, and of
-// the services only carlos-relay, whose ConditionPathExists makes the start
-// a no-op on a box with no region master (relay spec §3). It starts nothing
-// else — in particular not the edge, which is running this very code — which
-// is why apply can call it from inside itself.
+// arm enables every unit in the plan and starts the ones the plan says to
+// start: the unit types whose enable-without-start is a silent no-op until
+// the next boot, and of the services only carlos-relay, whose
+// ConditionPathExists makes the start a no-op on a box with no region master
+// (relay spec §3).
+//
+// It never starts the edge, which is running this very code — that is why
+// apply can call it from inside itself. Before #118 that was structural: the
+// applier derived the start list itself and could not name a service other
+// than the relay. Now the list comes from the target build, so the guarantee
+// is enforced here instead, explicitly.
 func (a *systemApplier) arm(plan bootstrapPlan) error {
-	for _, args := range systemctlPlan(plan.Enabled) {
+	// plan.Armed is the TARGET build's answer to "and which of these get a
+	// start" (discussion #118). Preferring it is what lets a build introduce
+	// a unit that must be started at apply time rather than at the next
+	// boot; falling back to the local rule keeps a plan.json from an older
+	// build — which is what a rollback stages — working unchanged.
+	armed := plan.Armed
+	if armed == nil {
+		armed = armedUnits(plan.Enabled)
+	}
+	// Two guards on a list that now comes from another build. The edge is
+	// never started here, whatever the plan says. And a unit that is not in
+	// Enabled is dropped rather than passed to systemctl: `start` is ONE
+	// batched call, so a single name this box has no unit file for would
+	// fail the whole call and leave nothing armed at all.
+	enabled := make(map[string]bool, len(plan.Enabled))
+	for _, u := range plan.Enabled {
+		enabled[u] = true
+	}
+	kept := armed[:0:0]
+	for _, u := range armed {
+		switch {
+		case u == systemEdgeUnit || u == systemEdgeUnit+".service":
+			a.ops.logf("system apply: arm: refusing to start %s, which is running this code", u)
+		case !enabled[u]:
+			a.ops.logf("system apply: arm: %s is armed by the plan but not enabled by it; skipping", u)
+		default:
+			kept = append(kept, u)
+		}
+	}
+	for _, args := range systemctlPlanArming(plan.Enabled, kept) {
 		if _, err := a.ops.systemctl(args...); err != nil {
 			return fmt.Errorf("systemctl %s: %w", strings.Join(args, " "), err)
 		}

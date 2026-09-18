@@ -5,9 +5,11 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1252,4 +1254,102 @@ func TestRecoveryStillHandlesALegacyBackingUpJournal(t *testing.T) {
 	if r := f.result(); r == nil || !r.matches("stable", req.Version, req.PromotedAt) || r.Outcome != systemOutcomeApplied {
 		t.Fatalf("result = %+v, want the run to carry on to its request", r)
 	}
+}
+
+// TestApplyArmsTheTargetBuildsList is the forward-compatibility half of
+// discussion #118. The applier is the OLD binary: when the target build
+// introduces a unit that must be started at apply time rather than at the
+// next boot, only the target build's own plan knows that. So arm() starts
+// what plan.Armed names, even a unit this binary's own rule would skip.
+//
+// Without this, a unit new to the box is enabled and left inactive — which
+// is exactly how carlos-relay.service reached the Ireland box on 2026-09-07
+// enabled, gated, armed with a masters file, and not running.
+func TestApplyArmsTheTargetBuildsList(t *testing.T) {
+	_, started := armCalls(t, bootstrapPlan{
+		Enabled: []string{"carlos-edge.service", "carlos-future.service"},
+		// A service this binary's armedUnits would never pick.
+		Armed: []string{"carlos-future.service"},
+	})
+	if !slices.Contains(started, "carlos-future.service") {
+		t.Errorf("apply did not start the unit the target build asked for: started %v", started)
+	}
+	if slices.Contains(started, "carlos-edge.service") {
+		t.Errorf("apply started the edge, which runs this very code: started %v", started)
+	}
+}
+
+// The plan's armed list comes from another build, so arm() does not take it
+// on trust: the edge is never started whatever the plan says, and a unit the
+// plan arms but does not enable is dropped rather than passed to systemctl,
+// because one bad name in the single batched `start` would lose every unit
+// in it.
+func TestApplyRefusesToArmTheEdgeOrAnUnenabledUnit(t *testing.T) {
+	_, started := armCalls(t, bootstrapPlan{
+		Enabled: []string{"carlos-adopt.timer", "carlos-edge.service"},
+		Armed:   []string{"carlos-adopt.timer", "carlos-edge.service", "carlos-never-installed.service"},
+	})
+	if slices.Contains(started, "carlos-edge.service") {
+		t.Errorf("the edge was started from the plan's armed list: started %v", started)
+	}
+	if slices.Contains(started, "carlos-never-installed.service") {
+		t.Errorf("a unit the plan never enabled was handed to systemctl: started %v", started)
+	}
+	if !slices.Contains(started, "carlos-adopt.timer") {
+		t.Errorf("the good unit was lost along with the bad ones: started %v", started)
+	}
+}
+
+// A plan.json from a build older than the Armed field has no armed key. That
+// is what a rollback stages (carlos.prev's plan), so the fallback is not a
+// theoretical path — arm() must decide locally exactly as it did before.
+func TestApplyArmsLocallyWhenPlanPredatesArmed(t *testing.T) {
+	var plan bootstrapPlan
+	if err := json.Unmarshal([]byte(`{"enabled":["carlos-adopt.timer","carlos-edge.service","carlos-relay.service"]}`), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if plan.Armed != nil {
+		t.Fatalf("armed should be absent, got %v", plan.Armed)
+	}
+	_, started := armCalls(t, plan)
+	// Membership, not substring: the relay is batched onto the same start
+	// line as the timer, and its bare name also appears on the enable line.
+	// A substring check is how the first version of this test passed
+	// against a fallback changed to drop the relay — the exact #118 failure
+	// mode it exists to catch.
+	for _, want := range []string{"carlos-adopt.timer", "carlos-relay.service"} {
+		if !slices.Contains(started, want) {
+			t.Errorf("fallback did not arm %s: started %v", want, started)
+		}
+	}
+	if slices.Contains(started, "carlos-edge.service") {
+		t.Errorf("fallback started the edge: started %v", started)
+	}
+}
+
+// armCalls runs arm(plan) against a recording systemd and returns the units
+// it enabled and the units it started. Both are read as SETS out of the two
+// batched systemctl lines: arm puts every unit on one `enable` and every
+// started unit on one `start`, so a substring check over the joined log
+// cannot tell "start carlos-relay.service" from the same name appearing in
+// the enable line, and cannot see a name that is merely batched beside
+// another. The first version of these tests got both wrong.
+func armCalls(t *testing.T, plan bootstrapPlan) (enabled, started []string) {
+	t.Helper()
+	a := &systemApplier{ops: sysOps{
+		systemctl: func(args ...string) (string, error) {
+			switch args[0] {
+			case "enable":
+				enabled = append(enabled, args[1:]...)
+			case "start":
+				started = append(started, args[1:]...)
+			}
+			return "", nil
+		},
+		logf: func(string, ...any) {},
+	}}
+	if err := a.arm(plan); err != nil {
+		t.Fatal(err)
+	}
+	return enabled, started
 }
