@@ -123,6 +123,13 @@ type Probes struct {
 	// here means "no aliases known this tick," identical on the wire to "no
 	// alias rows exist."
 	Aliases []registry.RouteAlias
+
+	// DBBytes sizes one route's SQLite database on local disk: the file at
+	// registry.Route.DBPath plus its -wal. CollectBox calls it for every
+	// non-platform, non-static route with a DBPath. A nil func, or a nil
+	// answer (no file yet, stat failed), means unknown and the host is left
+	// out of Metrics.RouteDBBytes rather than published as 0.
+	DBBytes func(dbPath string) *int64
 }
 
 // UpstreamState is one upstream's health as the edge's prober currently sees
@@ -234,6 +241,13 @@ type BoxMetrics struct {
 	// present-but-empty map) when this box has no alias rows, same
 	// "absent, not empty" rule as RouteVersions.
 	Aliases map[string]AliasReading `json:"aliases,omitempty"`
+	// RouteDBBytes is host -> on-disk size of that route's SQLite database
+	// (file plus -wal), for this box's own routes with a DBPath. It is
+	// RouteVersions' twin: hostname-keyed, so it lives in this private block
+	// and nowhere else. The console's instance and route listings are the
+	// readers. A host whose file could not be sized is absent, never 0; the
+	// whole map is omitted when no route could be sized.
+	RouteDBBytes map[string]int64 `json:"route_db_bytes,omitempty"`
 }
 
 // AliasReading is one alias hostname's status as CollectBox saw it this
@@ -458,6 +472,9 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	// both fold into the same map — nil (not an empty map) until the first
 	// entry, same "nothing to report" convention as routeVersions.
 	var aliasReadings map[string]AliasReading
+	// routeDBBytes is Metrics.RouteDBBytes, built in the same loop and nil
+	// until the first entry, like routeVersions.
+	var routeDBBytes map[string]int64
 
 	for _, r := range routes {
 		// Platform-minted routes (internal/domains) are additional NAMES for
@@ -476,6 +493,14 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 				routeVersions = map[string]string{}
 			}
 			routeVersions[r.Host] = r.Version
+		}
+		if r.Kind != "static" && r.DBPath != "" && p.DBBytes != nil {
+			if n := p.DBBytes(r.DBPath); n != nil {
+				if routeDBBytes == nil {
+					routeDBBytes = map[string]int64{}
+				}
+				routeDBBytes[r.Host] = *n
+			}
 		}
 		// Non-platform routes carry hostname readings too. A first-route
 		// claim (claims.go: "an empty route means this host is its own
@@ -590,7 +615,8 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	if p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
 		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" ||
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
-		len(routeVersions) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 {
+		len(routeVersions) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 ||
+		len(routeDBBytes) > 0 {
 		box.Metrics = &BoxMetrics{
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
 			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes,
@@ -604,7 +630,8 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			// for a later probe tick to mutate under the marshaller. An empty
 			// map (rather than nil) reaching this line can only happen
 			// alongside another known field above, and omitempty drops it.
-			Upstreams: p.Upstreams,
+			Upstreams:    p.Upstreams,
+			RouteDBBytes: routeDBBytes,
 		}
 	}
 
