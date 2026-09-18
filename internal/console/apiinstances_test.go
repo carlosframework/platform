@@ -2409,3 +2409,52 @@ func TestAPIInstanceCreateStaticInAPoolDoesNotSteer(t *testing.T) {
 		t.Fatalf("stored Steering = %q, want empty — steering requires the shared pool", stored.Steering)
 	}
 }
+
+// TestAPIInstanceListDBBytes: db_bytes joins from a FRESH box's
+// Metrics.RouteDBBytes, is absent (not 0) for a host no box sized, and is
+// dropped for a host whose only reporting box has gone stale — the same
+// rules as staged_version.
+func TestAPIInstanceListDBBytes(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-dbbytes")
+	enableInstances(t, fx, "titogo", titoManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	for _, h := range []string{"acme.go.tito.io", "beta.go.tito.io", "gamma.go.tito.io"} {
+		if code, _, out := rawReq(t, http.MethodPost, u, token,
+			fmt.Sprintf(`{"host":%q,"region":"ie"}`, h)); code != http.StatusCreated {
+			t.Fatalf("create %s = %d %s", h, code, out)
+		}
+	}
+	fresh := status.CollectBox(nil, status.Probes{MachineID: "box1"}, time.Now())
+	fresh.Metrics = &status.BoxMetrics{RouteDBBytes: map[string]int64{"acme.go.tito.io": 123456}}
+	if err := status.WriteBox(context.Background(), fx.rel, fresh); err != nil {
+		t.Fatal(err)
+	}
+	stale := status.CollectBox(nil, status.Probes{MachineID: "box2"}, time.Now().Add(-time.Hour))
+	stale.Metrics = &status.BoxMetrics{RouteDBBytes: map[string]int64{"gamma.go.tito.io": 999}}
+	if err := status.WriteBox(context.Background(), fx.rel, stale); err != nil {
+		t.Fatal(err)
+	}
+
+	code, _, out := rawReq(t, http.MethodGet, u, token, "")
+	if code != http.StatusOK {
+		t.Fatalf("list = %d %s", code, out)
+	}
+	var list struct {
+		Instances []map[string]any `json:"instances"`
+	}
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		t.Fatalf("list body %s: %v", out, err)
+	}
+	got := map[string]map[string]any{}
+	for _, r := range list.Instances {
+		got[r["host"].(string)] = r
+	}
+	if v := got["acme.go.tito.io"]["db_bytes"]; v != float64(123456) {
+		t.Errorf("acme db_bytes = %v, want 123456", v)
+	}
+	for _, h := range []string{"beta.go.tito.io", "gamma.go.tito.io"} {
+		if v, ok := got[h]["db_bytes"]; ok {
+			t.Errorf("%s db_bytes = %v, want the key absent", h, v)
+		}
+	}
+}

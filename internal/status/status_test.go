@@ -1278,3 +1278,58 @@ func TestCollectBoxOmitsPlatformRoutesFromReadings(t *testing.T) {
 		t.Fatal("the custom domain must appear")
 	}
 }
+
+// TestCollectBoxCarriesRouteDBBytes: every non-platform, non-static route
+// with a DBPath is sized through Probes.DBBytes into Metrics.RouteDBBytes. A
+// route the probe cannot size is absent rather than 0, and the hostname never
+// reaches the public fleet.json.
+func TestCollectBoxCarriesRouteDBBytes(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "sized.test", Kind: "instance", DBPath: "/data/sized.test.db"},
+		{Host: "missing.test", Kind: "instance", DBPath: "/data/missing.test.db"},
+		{Host: "nodb.test", Kind: "instance"},
+		{Host: "static.test", Kind: "static", DBPath: "/data/static.test.db"},
+		{Host: "platform.test", Kind: "instance", DBPath: "/data/sized.test.db", Platform: true},
+	}
+	var asked []string
+	probe := func(p string) *int64 {
+		asked = append(asked, p)
+		if p == "/data/sized.test.db" {
+			n := int64(4096)
+			return &n
+		}
+		return nil
+	}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m", DBBytes: probe}, time.Now())
+	if b.Metrics == nil {
+		t.Fatal("metrics block missing — RouteDBBytes should have attached it")
+	}
+	if len(b.Metrics.RouteDBBytes) != 1 || b.Metrics.RouteDBBytes["sized.test"] != 4096 {
+		t.Fatalf("route_db_bytes = %v, want exactly {sized.test: 4096}", b.Metrics.RouteDBBytes)
+	}
+	if strings.Join(asked, ",") != "/data/sized.test.db,/data/missing.test.db" {
+		t.Errorf("probed %v, want only the two instance routes with a DBPath", asked)
+	}
+
+	s := teststore(t)
+	ctx := context.Background()
+	if err := status.WriteBox(ctx, s, b); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(ctx, s, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fj, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(fj), "sized.test") {
+		t.Errorf("fleet.json leaked a route_db_bytes hostname: %s", fj)
+	}
+
+	// No probe at all: nothing sized, and no Metrics block from this alone.
+	if b := status.CollectBox(routes[:1], status.Probes{MachineID: "m"}, time.Now()); b.Metrics != nil {
+		t.Errorf("metrics = %+v with no DBBytes probe, want absent", b.Metrics)
+	}
+}

@@ -53,18 +53,18 @@ func runRoutes(args []string) {
 	}
 	shown := 0
 	w := newTable(stdout)
-	fmt.Fprintln(w, "HOST\tKIND\tUPSTREAM\tCHANNEL\tENVIRONMENT\tSTATUS\tHEALTH")
+	fmt.Fprintln(w, "HOST\tKIND\tUPSTREAM\tCHANNEL\tENVIRONMENT\tSTATUS\tHEALTH\tDB")
 	for _, r := range rows {
 		if *match != "" && !strings.Contains(r.Host, *match) {
 			continue
 		}
 		shown++
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			r.Host, dashIfEmpty(r.Kind), dashIfEmpty(r.Upstream), dashIfEmpty(r.Channel),
 			// An empty ENVIRONMENT is a real answer — the route takes the
 			// app's default bundle — so it prints as a dash rather than a
 			// blank cell a reader would take for missing data.
-			dashIfEmpty(r.Environment), dashIfEmpty(r.Status), dashIfEmpty(r.Health))
+			dashIfEmpty(r.Environment), dashIfEmpty(r.Status), dashIfEmpty(r.Health), dbCell(r.DBBytes))
 	}
 	w.Flush()
 	if shown == 0 {
@@ -83,4 +83,13 @@ func dashIfEmpty(s string) string {
 		return "—"
 	}
 	return s
+}
+
+// dbCell renders a route's database size, a dash (this table's own em dash)
+// when no box has measured it.
+func dbCell(n *int64) string {
+	if n == nil {
+		return "—"
+	}
+	return humanBytes(n)
 }

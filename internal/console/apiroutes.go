@@ -61,6 +61,10 @@ type apiRoute struct {
 	Unit        string `json:"unit,omitempty"`
 	Backing     string `json:"backing,omitempty"`
 	Provisioned bool   `json:"provisioned"`
+	// DBBytes is the route's SQLite database size as its box last reported
+	// it — the same box-snapshot join, and the same staleness rule, as the
+	// instance list's db_bytes. Absent when unknown, never 0.
+	DBBytes *int64 `json:"db_bytes,omitempty"`
 }
 
 // routeUpstream renders the one cell answering "where does this route send
@@ -126,13 +130,14 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), routeListTimeout)
 	defer cancel()
 	health := s.healthByHost(ctx, routeFor)
+	join := loadBoxJoin(ctx, s.cfg.Releases, time.Now())
 	rows := make([]apiRoute, 0, len(routeFor))
 	for _, rt := range routeFor {
 		rows = append(rows, apiRoute{
 			Host: rt.Host, Kind: rt.Kind, Upstream: routeUpstream(rt), App: rt.App,
 			Channel: rt.Channel, Environment: rt.Environment, Status: rt.Status,
 			Health: health[rt.Host], Hibernate: rt.Hibernate, Unit: rt.Unit,
-			Backing: rt.Backing, Provisioned: rt.Provisioned,
+			Backing: rt.Backing, Provisioned: rt.Provisioned, DBBytes: join.dbSize(rt.Host),
 		})
 	}
 	// Sorted by host: registry order is not stable across passes, and a

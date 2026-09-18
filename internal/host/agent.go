@@ -2318,6 +2318,9 @@ func statusLoop(reg *registry.Registry) {
 			// edge-ready callback publishes the source, and on any box that
 			// probes nothing — both publish no key at all.
 			Upstreams: upstreamStates(),
+			// One stat (two with a WAL) per database route per tick, which
+			// is what `carlos instances list` and `carlos routes` show as DB.
+			DBBytes: dbFileBytes,
 		}
 
 		// A fleet box (CARLOS_FLEET set) never gets here as a contender: it

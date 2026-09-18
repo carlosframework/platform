@@ -1576,6 +1576,17 @@ type apiStoreReply struct {
 	// printStoreStatus.
 	MintsKeys bool   `json:"mints_keys"`
 	Isolation string `json:"isolation"`
+	// Size is the bucket's size from the console's daily storage sweep, nil
+	// before a sweep has measured it (and from an older console).
+	Size *apiStoreSize `json:"size"`
+}
+
+// apiStoreSize mirrors the console's storeSizeReply (internal/console/apistore.go).
+type apiStoreSize struct {
+	AsOf        string `json:"as_of"`
+	StoreBytes  int64  `json:"store_bytes"`
+	Unswept     bool   `json:"unswept,omitempty"`
+	BucketBytes int64  `json:"bucket_bytes"`
 }
 
 // storeCreate asks the console to declare (or re-declare) a store for app,
@@ -2259,6 +2270,10 @@ type apiInstanceRecord struct {
 	// on a pre-steering console's response too — the field predates it, not
 	// a proof steering is off.
 	Steering string `json:"steering"`
+	// DBBytes is the instance's SQLite database size as its box last
+	// measured it (instanceListRecord.DBBytes). nil when unknown, or from a
+	// console that predates the field — the DB column prints a dash.
+	DBBytes *int64 `json:"db_bytes,omitempty"`
 }
 
 // apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)
@@ -2459,6 +2474,7 @@ type apiRouteRow struct {
 	Unit        string `json:"unit"`
 	Backing     string `json:"backing"`
 	Provisioned bool   `json:"provisioned"`
+	DBBytes     *int64 `json:"db_bytes,omitempty"` // nil = unknown, printed as a dash
 }
 
 // routeList reads one app's routes on the console's own box (issue #64).

@@ -168,6 +168,12 @@ type instanceListRecord struct {
 	// Record.Region, which is the REQUESTED placement code ("" =
 	// unconstrained, "fleet/<name>"), and absent for a host no file names.
 	ServedBy []servedBy `json:"served_by,omitempty"`
+	// DBBytes is the on-disk size of this instance's SQLite database (file
+	// plus -wal) as its box last measured it (status.BoxMetrics.RouteDBBytes),
+	// under the same staleness rule as StagedVersion. Absent when no fresh
+	// box has sized it: not minted yet, no database file yet, or a route
+	// whose database lives somewhere the platform does not know about.
+	DBBytes *int64 `json:"db_bytes,omitempty"`
 }
 
 // instanceHealth computes each record host's health word the same way the
@@ -305,6 +311,18 @@ func (s *Server) healthByHost(ctx context.Context, routeFor map[string]registry.
 type boxJoin struct {
 	versions  map[string]string
 	upstreams map[string][]status.UpstreamState
+	dbBytes   map[string]int64
+}
+
+// dbSize is the join's database size for host, nil when no fresh box
+// reported one — so the wire field is absent rather than a 0 that reads as
+// an empty database.
+func (j boxJoin) dbSize(host string) *int64 {
+	n, ok := j.dbBytes[host]
+	if !ok {
+		return nil
+	}
+	return &n
 }
 
 // loadBoxJoin builds boxJoin from every NON-STALE box's own
@@ -340,7 +358,8 @@ func loadBoxJoin(ctx context.Context, s release.Store, now time.Time) boxJoin {
 		log.Printf("console: api instances: could not load status boxes for the list join: %v", err)
 		return boxJoin{}
 	}
-	j := boxJoin{versions: map[string]string{}, upstreams: map[string][]status.UpstreamState{}}
+	j := boxJoin{versions: map[string]string{}, upstreams: map[string][]status.UpstreamState{},
+		dbBytes: map[string]int64{}}
 	for _, b := range boxes {
 		if b.Metrics == nil || status.BoxStale(b, now, status.SnapshotPeriod) {
 			continue
@@ -350,6 +369,9 @@ func loadBoxJoin(ctx context.Context, s release.Store, now time.Time) boxJoin {
 		}
 		for host, ups := range b.Metrics.Upstreams {
 			j.upstreams[host] = ups
+		}
+		for host, n := range b.Metrics.RouteDBBytes {
+			j.dbBytes[host] = n
 		}
 	}
 	return j
@@ -409,7 +431,7 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		}
 		matched = append(matched, instanceListRecord{Record: rec,
 			StagedVersion: join.versions[rec.Host], Health: h, Upstreams: join.upstreams[rec.Host],
-			ServedBy: served[rec.Host]})
+			ServedBy: served[rec.Host], DBBytes: join.dbSize(rec.Host)})
 	}
 	total := len(matched)
 	// provision.ListRecords returns records host-sorted and nothing above

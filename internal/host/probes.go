@@ -362,3 +362,23 @@ func readDiskFreeBytes() *int64 {
 	freeBytes := int64(avail)
 	return &freeBytes
 }
+
+// dbFileBytes is status.Probes.DBBytes: the on-disk size of a route's SQLite
+// database, the main file plus its -wal. The WAL counts because in WAL mode
+// recent writes live there until a checkpoint, so the main file alone
+// understates a busy database. A missing or unreadable main file is nil
+// (unknown), never 0: a route that has not created its database yet has no
+// size. A missing -wal is normal after a checkpoint and adds nothing. A
+// hibernating route's file stays on disk while it sleeps (the activator keeps
+// it as a warm cache), so asleep routes are sized too.
+func dbFileBytes(dbPath string) *int64 {
+	fi, err := os.Stat(dbPath)
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil
+	}
+	n := fi.Size()
+	if wal, err := os.Stat(dbPath + "-wal"); err == nil && wal.Mode().IsRegular() {
+		n += wal.Size()
+	}
+	return &n
+}

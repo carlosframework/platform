@@ -36,16 +36,19 @@ package console
 import (
 	"context"
 	"crypto/ecdh"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/usage"
 )
 
 // storeTimeout bounds every store round trip these handlers make — the same
@@ -165,7 +168,80 @@ func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec 
 		// two credentials open this bucket.
 		"pending_finish": rec.Provisioned != nil && rec.Provisioned.PrevKeyID != "",
 		"missing_vars":   missing,
+		// The bucket's size from the daily storage sweep, absent until a
+		// sweep has measured this store. See storeSize.
+		"size": s.storeSize(ctx, acct, app, rec),
 	}, nil
+}
+
+// storeSizeLookback is how many UTC days storeSize walks back looking for a
+// storage sweep. The sweep runs on the console's first hourly economics wake
+// of each day, so today or yesterday normally answers; a week covers a
+// console that was down for a while, and anything older is too stale to
+// print as the bucket's size.
+const storeSizeLookback = 7
+
+// storeSizeReply is the "size" block of `carlos store status`. It is copied
+// from the storage sweep (usage/storage/<date>.json) and is NOT measured on
+// this request: sizing a bucket means listing every object in it, which is
+// what the daily sweep already does once. Unswept means the sweep ran but
+// could not size this store (bad credential, endpoint down), and then
+// StoreBytes is meaningless. BucketBytes is the app's own files in the
+// deployment bucket (releases, config), a separate figure from its store.
+type storeSizeReply struct {
+	AsOf        string `json:"as_of"`
+	StoreBytes  int64  `json:"store_bytes"`
+	Unswept     bool   `json:"unswept,omitempty"`
+	BucketBytes int64  `json:"bucket_bytes"`
+}
+
+// storeSize finds the newest storage sweep that measured this app's store,
+// or nil. A sweep dated before the store was granted is skipped: that sweep
+// had nothing to size, and its StoreBytes of 0 would read as an empty
+// bucket. Read failures are logged and answer nil; the size is an
+// annotation on status, never a reason for status to fail.
+func (s *Server) storeSize(ctx context.Context, acct *Account, app string, rec *objstore.Record) *storeSizeReply {
+	if rec.Provisioned == nil {
+		return nil
+	}
+	granted := rec.Provisioned.At
+	if rec.Grant != nil && !rec.Grant.At.IsZero() {
+		granted = rec.Grant.At
+	}
+	key := acct.Sqid + "/" + app
+	now := time.Now()
+	for i := 0; i < storeSizeLookback; i++ {
+		date := usage.DayOf(now.AddDate(0, 0, -i))
+		if date < usage.DayOf(granted) {
+			return nil
+		}
+		raw, _, err := s.cfg.Releases.Get(ctx, usage.StorageDayKey(date))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			log.Printf("console: api store size %s: %v", usage.StorageDayKey(date), err)
+			return nil
+		}
+		var day usage.StorageDay
+		if err := json.Unmarshal(raw, &day); err != nil {
+			log.Printf("console: api store size: parse %s: %v", usage.StorageDayKey(date), err)
+			return nil
+		}
+		st, ok := day.Apps[key]
+		if !ok {
+			return nil
+		}
+		// The sweep for the grant's own day may have run before the grant.
+		// Its 0 cannot be told apart from an empty bucket, so it is not
+		// shown; the next day's sweep answers.
+		if date == usage.DayOf(granted) && st.StoreBytes == 0 && !st.StoreUnswept {
+			return nil
+		}
+		return &storeSizeReply{AsOf: date, StoreBytes: st.StoreBytes,
+			Unswept: st.StoreUnswept, BucketBytes: st.BucketBytes}
+	}
+	return nil
 }
 
 // handleAPIStoreCreate answers `carlos store create`: record that this app

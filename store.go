@@ -391,6 +391,21 @@ func printStoreRotate(w io.Writer, res apiStoreReply, finish bool) {
 // "provisioned at" — review finding from the walk design: it MOVES on every
 // rotate and every drift repair, so a fixed-sounding label would misdescribe
 // it the very first time either happens.
+// printStoreSize prints the bucket's size from the console's daily storage
+// sweep, dated, because it is up to a day old: status reads the last sweep
+// rather than listing the bucket on every call.
+func printStoreSize(w io.Writer, sz *apiStoreSize) {
+	switch {
+	case sz == nil:
+		mutedf(w, "  size: not measured yet — the console sizes stores once a day")
+	case sz.Unswept:
+		warnf(w, "size: the %s sweep could not read this bucket (credential or endpoint) — no size known", sz.AsOf)
+	default:
+		n := sz.StoreBytes
+		fmt.Fprintf(w, "  size: %s (as of %s)\n", humanBytes(&n), sz.AsOf)
+	}
+}
+
 func printStoreStatus(w io.Writer, res apiStoreReply) {
 	c := colorFor(w)
 	fmt.Fprintf(w, "%s %s\n", c.head("store for"), res.App)
@@ -420,6 +435,7 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 		fmt.Fprintf(w, "  provisioned: bucket %s in %s, credential %s, key %s — last credential change %s\n",
 			p.Bucket, p.Region, p.Principal, p.KeyID, p.At.Format(time.RFC3339))
 		printStoreIsolation(w, res)
+		printStoreSize(w, res.Size)
 	} else {
 		mutedf(w, "  nothing is provisioned yet — waiting on a deployment operator (carlos store grant --app %s)", res.App)
 	}

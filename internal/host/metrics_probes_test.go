@@ -182,3 +182,29 @@ func TestListExecCgroupsFindsPerHostDirs(t *testing.T) {
 		t.Fatalf("empty root must scan nothing, got %+v", out)
 	}
 }
+
+// TestDBFileBytes: the main file plus its -wal, nil (unknown) for a database
+// that does not exist, and the main file alone once a checkpoint has removed
+// the WAL.
+func TestDBFileBytes(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "h.test.db")
+	if got := dbFileBytes(db); got != nil {
+		t.Fatalf("missing db = %d, want nil", *got)
+	}
+	if err := os.WriteFile(db, make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := dbFileBytes(db); got == nil || *got != 4096 {
+		t.Fatalf("db alone = %v, want 4096", got)
+	}
+	if err := os.WriteFile(db+"-wal", make([]byte, 1000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := dbFileBytes(db); got == nil || *got != 5096 {
+		t.Fatalf("db + wal = %v, want 5096", got)
+	}
+	if got := dbFileBytes(dir); got != nil {
+		t.Fatalf("a directory = %d, want nil", *got)
+	}
+}
