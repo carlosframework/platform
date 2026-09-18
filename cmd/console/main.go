@@ -282,6 +282,7 @@ func serve() {
 		SteeringHost:              steeringHost(),
 		RedirectHosts:             redirectHosts(),
 		DenyDomains:               denyDomains(),
+		ReservePlatformDomains:    reservePlatformDomains(),
 		StoreProvisioner:          storeProvisioner,
 		StoreScanner:              storeScanner,
 		ScanSeedFromDeprecatedEnv: seedAntivirus,
@@ -809,14 +810,34 @@ func redirectHosts() []string {
 	return out
 }
 
+// reservePlatformDomains parses CONSOLE_RESERVE_PLATFORM_DOMAINS, the opt-in
+// for a deployment that hosts apps for other people (the flagship, carloku).
+// When it is set, `carlos domains attach` also refuses everything under
+// PLATFORM_APPS_DOMAIN and under the console's own hostnames
+// (console.Config.ReservePlatformDomains). Unset means false. A value that
+// strconv.ParseBool cannot read stops the boot. A typo in a security setting
+// must not run the console as if the setting were off.
+func reservePlatformDomains() bool {
+	v := strings.TrimSpace(os.Getenv("CONSOLE_RESERVE_PLATFORM_DOMAINS"))
+	if v == "" {
+		return false
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		log.Fatalf("console: CONSOLE_RESERVE_PLATFORM_DOMAINS %q is not a boolean (use true or false)", v)
+	}
+	return b
+}
+
 // denyDomains parses CONSOLE_DENY_DOMAINS (comma-separated) — hostnames, and
 // everything under them, that `carlos domains attach` refuses (issue #151).
 // This is the operator's list of names the console cannot derive on its own:
 // retired console origins, any other platform-managed domain. The edge's
-// reserved tunnel hostname is folded in below from CARLOS_TUNNEL_HOST; the
-// console's own origin host and PLATFORM_APPS_DOMAIN are added by the door
-// itself (deniedDomains, internal/console/apidomains.go), so an unset
-// variable is a legal — and still safe — deployment. Blank entries are dropped: an empty string in the
+// reserved tunnel hostname is folded in below from CARLOS_TUNNEL_HOST. The
+// door itself adds the console's own hostnames, and, with
+// CONSOLE_RESERVE_PLATFORM_DOMAINS, PLATFORM_APPS_DOMAIN (hostDenied,
+// internal/console/apidomains.go). An unset variable is therefore a legal
+// deployment. Blank entries are dropped: an empty string in the
 // list would be a deny entry no hostname could avoid matching.
 func denyDomains() []string {
 	var out []string

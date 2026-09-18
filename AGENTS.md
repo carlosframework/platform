@@ -277,7 +277,8 @@ anything.
 - Icons are vendored Lucide (in-code SVG constants, never CDN); emoji is
   content, icons are chrome.
 - **A test that shells out to the carlos binary must build its env through
-  `carlosTestEnv`** (masks `CARLOS_CREDENTIALS`, `HOME`, `CARLOS_CONSOLE`)
+  `carlosTestEnv`** (masks `CARLOS_CREDENTIALS`, `HOME`, `CARLOS_CONSOLE`,
+  `CARLOS_DESTINATION`)
   **and set `cmd.Dir` to a scratch dir** — the binary walks cwd ancestors for
   `.carlos/config`. The fallback is the operator's real login and default
   console; a logged-in laptop running `go test ./...` minted 40+ real accounts
@@ -380,3 +381,20 @@ the domain apex and nested account namespaces remain protected. Alias targets
 still require an existing app route. First-route creation and wildcard or
 catchall capabilities are refused. Global claims and deployment-route conflict
 checks remain authoritative. Tito's initial approved account is bap (Pullup).
+
+The delegation only means something on a deployment that sets
+CONSOLE_RESERVE_PLATFORM_DOMAINS=true (below). Without that setting, the
+apps domain is not reserved, so every account can already attach names under
+it, and the delegated-alias limits do not apply.
+
+## Reserving platform domains is opt-in (James, 2026-09-17)
+
+`carlos domains attach` refuses everything under PLATFORM_APPS_DOMAIN and
+under the console's own hostnames ONLY when the console sets
+CONSOLE_RESERVE_PLATFORM_DOMAINS=true. That rule protects tenants from each
+other, so a deployment that hosts apps for other people (the flagship,
+carloku, Tito) must set it. The default is off: a self-hosted deployment
+usually keeps its console, its apps and its custom domains in one zone that
+one person owns, and the rule refused ordinary names there. Every deployment
+still refuses the console's own hostnames by exact name, the steering host,
+CONSOLE_DENY_DOMAINS, and a hostname another app's route holds.

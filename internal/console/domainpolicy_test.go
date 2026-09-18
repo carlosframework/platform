@@ -29,7 +29,7 @@ func TestDirectAppsDomainHost(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			s := &Server{cfg: Config{AppsDomain: c.appsDomain}}
+			s := &Server{cfg: Config{AppsDomain: c.appsDomain, ReservePlatformDomains: true}}
 			if got := s.directAppsDomainHost(c.host); got != c.want {
 				t.Errorf("directAppsDomainHost(%q) with AppsDomain=%q = %v, want %v", c.host, c.appsDomain, got, c.want)
 			}
@@ -42,10 +42,11 @@ func TestDomainHostDeniedPolicyMatrix(t *testing.T) {
 	const alias = "widget." + appsDomain
 	base := func() Config {
 		return Config{
-			AppsDomain:    appsDomain,
-			Origin:        "https://origin." + appsDomain,
-			DenyDomains:   []string{"blocked." + appsDomain},
-			RedirectHosts: []string{"retired." + appsDomain},
+			AppsDomain:             appsDomain,
+			ReservePlatformDomains: true,
+			Origin:                 "https://origin." + appsDomain,
+			DenyDomains:            []string{"blocked." + appsDomain},
+			RedirectHosts:          []string{"retired." + appsDomain},
 		}
 	}
 	cases := []struct {
@@ -86,6 +87,7 @@ func TestDomainHostDeniedPolicyMatrix(t *testing.T) {
 func TestAPIDomainAttachDeniesAppsDomainAliasByDefault(t *testing.T) {
 	fx, member := instanceFixture(t, "code-dom-alias-default")
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	fx.srv.cfg.ReservePlatformDomains = true
 	code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, "bab", "titogo"), member,
 		attachBody("widget.oncarlos.test", "go.tito.io"))
 	if code != http.StatusBadRequest {
@@ -97,6 +99,7 @@ func TestAPIDomainAttachDeniesAppsDomainAliasByDefault(t *testing.T) {
 func TestAPIDomainAttachAllowsAppsDomainAlias(t *testing.T) {
 	fx, member := instanceFixture(t, "code-dom-alias-allow")
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	fx.srv.cfg.ReservePlatformDomains = true
 	fx.srv.cfg.AppsDomainAliasAccounts = []string{fx.sqid}
 
 	if got := attachDomain(t, fx, member, "widget.oncarlos.test", "go.tito.io"); !got.Created {
@@ -119,6 +122,7 @@ func TestAPIDomainAttachAllowsAppsDomainAlias(t *testing.T) {
 func TestAPIDomainAttachAppsDomainAliasRejectsWildcardAndCatchall(t *testing.T) {
 	fx, member := instanceFixture(t, "code-dom-alias-wild")
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	fx.srv.cfg.ReservePlatformDomains = true
 	fx.srv.cfg.AppsDomainAliasAccounts = []string{fx.sqid}
 	const host = "widget.oncarlos.test"
 
@@ -140,6 +144,7 @@ func TestAPIDomainAttachAppsDomainAliasRejectsWildcardAndCatchall(t *testing.T) 
 func TestAPIDomainAttachAppsDomainAliasStillRefusesForeignClaim(t *testing.T) {
 	fx, member := instanceFixture(t, "code-dom-alias-conflict")
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	fx.srv.cfg.ReservePlatformDomains = true
 	fx.srv.cfg.AppsDomainAliasAccounts = []string{fx.sqid}
 	const host = "widget.oncarlos.test"
 	if _, _, err := domains.AttachClaim(context.Background(), fx.rel, domains.Claim{
@@ -162,6 +167,7 @@ func TestAPIDomainAttachAppsDomainAliasStillRefusesDeploymentRoute(t *testing.T)
 	ctx := context.Background()
 	fx, member := instanceFixture(t, "code-dom-alias-route")
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	fx.srv.cfg.ReservePlatformDomains = true
 	fx.srv.cfg.AppsDomainAliasAccounts = []string{fx.sqid}
 	const host = "widget.oncarlos.test"
 	if _, err := fx.rel.Put(ctx, edgesfile.Key("annie"),
@@ -181,6 +187,7 @@ func TestAPIDomainAttachAppsDomainAliasStillRefusesDeploymentRoute(t *testing.T)
 
 func TestAttachDomainCoreAppsDomainAlias(t *testing.T) {
 	fx, acct := attachFixture(t)
+	fx.srv.cfg.ReservePlatformDomains = true
 	fx.srv.cfg.Registry = attachRegistry(t,
 		registry.Route{Host: "story." + fx.sqid + ".oncarlos.com", Kind: "static", App: "story",
 			Account: fx.sqid, Channel: "canary/live", Status: "ready"},
@@ -210,6 +217,7 @@ func TestAttachDomainCoreAppsDomainAlias(t *testing.T) {
 
 func TestAttachDomainCoreAppsDomainAliasStillRefusesHeldHost(t *testing.T) {
 	fx, acct := attachFixture(t)
+	fx.srv.cfg.ReservePlatformDomains = true
 	fx.srv.cfg.AppsDomainAliasAccounts = []string{fx.sqid}
 	fx.srv.cfg.Registry = attachRegistry(t,
 		registry.Route{Host: "story." + fx.sqid + ".oncarlos.com", Kind: "static", App: "story",
@@ -227,8 +235,9 @@ func TestAttachDomainCoreAppsDomainAliasStillRefusesHeldHost(t *testing.T) {
 func TestAppsDomainAliasAccountAuthority(t *testing.T) {
 	s := &Server{cfg: Config{
 		AppsDomain: "platform.example.test", AppsDomainAliasAccounts: []string{"bap"},
-		Origin:      "https://console.platform.example.test",
-		DenyDomains: []string{"example.test", "platform.example.test", "blocked.platform.example.test"},
+		ReservePlatformDomains: true,
+		Origin:                 "https://console.platform.example.test",
+		DenyDomains:            []string{"example.test", "platform.example.test", "blocked.platform.example.test"},
 	}}
 	for _, tc := range []struct {
 		host, account string
@@ -258,6 +267,7 @@ func TestAppsDomainAliasAccountAuthority(t *testing.T) {
 
 func TestAppsDomainAliasCannotMintFirstRoute(t *testing.T) {
 	fx, acct := attachFixture(t)
+	fx.srv.cfg.ReservePlatformDomains = true
 	fx.srv.cfg.AppsDomainAliasAccounts = []string{fx.sqid}
 	fx.srv.cfg.Registry = attachRegistry(t)
 	for _, kind := range []string{"", "static"} {

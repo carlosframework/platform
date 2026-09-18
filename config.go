@@ -18,6 +18,19 @@
 // (docs/superpowers/specs/2026-08-04-console-default-resolution-design.md)
 // because per-origin credentials mean no token ever crosses consoles, and
 // every verb prints the console it is talking to.
+//
+// Destinations: one checkout can deploy to several stacks. A file may hold
+// a "destinations" object of named blocks, each shaped like the top level
+// (console, account, app, kind, artifact, target), and --destination / -d
+// (or CARLOS_DESTINATION) picks one:
+//
+//	{"destinations": {"exciting": {"console": "...", "app": "shop"},
+//	                  "tito":     {"console": "...", "app": "shop"}}}
+//
+// The chosen block is laid over the file's top level, so a key shared by
+// every destination (say "artifact") can live once at the top. A
+// top-level "default" names the block used when nothing is selected. See
+// loadConfig for the resolution rules.
 package main
 
 import (
@@ -56,6 +69,55 @@ type cliConfig struct {
 	// MessagePrompt: "off" suppresses the optional mutation-description
 	// question. Any other value, including absent, leaves it enabled.
 	MessagePrompt string `json:"message_prompt"`
+
+	// Destination is the destinations block this view was resolved from
+	// ("" when the file has none). Never read from or written to the file
+	// as a key: it names what loadConfig did, for messages and the walk's
+	// did-anything-define-it check.
+	Destination string `json:"-"`
+}
+
+// configFile is the on-disk shape: the top level plus the named blocks.
+// Blocks are cliConfig too, so a "destinations" key nested inside one is
+// simply ignored rather than recursed into.
+type configFile struct {
+	cliConfig
+	Default      string               `json:"default"`
+	Destinations map[string]cliConfig `json:"destinations"`
+}
+
+// destinationFlag is --destination / -d, bound by consoleOption on every
+// verb that talks to a console. A package variable rather than a value
+// threaded through: the config is read deep inside session resolution, a
+// long way from any flag set, and one process runs one verb.
+var destinationFlag string
+
+// selectedDestination is the destination this run asked for: the flag,
+// else CARLOS_DESTINATION, else "" (let the files decide).
+func selectedDestination() string {
+	if d := strings.TrimSpace(destinationFlag); d != "" {
+		return d
+	}
+	return strings.TrimSpace(os.Getenv("CARLOS_DESTINATION"))
+}
+
+// fileDefaultDestination is the block a file resolves to when nothing was
+// selected: its "default", else its only block. names is never empty.
+func fileDefaultDestination(path, def string, names []string) (string, error) {
+	if def != "" {
+		for _, n := range names {
+			if n == def {
+				return def, nil
+			}
+		}
+		return "", fmt.Errorf("%s: the default destination %q is not one of its destinations (%s)",
+			path, def, strings.Join(names, ", "))
+	}
+	if len(names) == 1 {
+		return names[0], nil
+	}
+	return "", fmt.Errorf("%s defines several destinations (%s) and no default — pick one with --destination <name> (-d), set CARLOS_DESTINATION, or add \"default\": \"<name>\"",
+		path, strings.Join(names, ", "))
 }
 
 func configMessagePrompt() (string, error) {
@@ -74,25 +136,49 @@ func configMessagePrompt() (string, error) {
 // (auth.go credentialsPath) — for tests, and for anyone keeping their
 // config somewhere other than $HOME's discovery path.
 func walkConfig(pick func(cliConfig) bool) (cliConfig, string, error) {
-	if p := os.Getenv("CARLOS_CONFIG"); p != "" {
-		cfg, err := loadConfig(p)
+	cfg, src, defined, err := walkConfigFiles(pick)
+	if err != nil {
+		return cliConfig{}, "", err
+	}
+	// A named destination that no file defines is a typo or a missing
+	// block — never "no opinion". Falling through would hand the verb to
+	// the single-credential convenience: a ship to whatever stack this
+	// machine happens to be logged in to. Checked only when nothing was
+	// picked, because only then was every file read: a stack key can only
+	// be picked from a file that defines the destination anyway (loadConfig
+	// strips it elsewhere), and a preference picked early says nothing
+	// about the files past it.
+	if d := selectedDestination(); d != "" && src == "" && !defined {
+		return cliConfig{}, "", fmt.Errorf("no .carlos/config defines the destination %q", d)
+	}
+	return cfg, src, nil
+}
+
+// walkConfigFiles is walkConfig's discovery, also reporting whether any
+// file it read defined the selected destination.
+func walkConfigFiles(pick func(cliConfig) bool) (cfg cliConfig, src string, defined bool, err error) {
+	visit := func(path string) (bool, error) {
+		c, err := loadConfig(path)
 		if err != nil {
-			return cliConfig{}, "", err
+			return false, err
 		}
-		if !pick(cfg) {
-			return cliConfig{}, "", nil
+		if c.Destination != "" {
+			defined = true
 		}
-		return cfg, p, nil
+		if pick(c) {
+			cfg, src = c, path
+			return true, nil
+		}
+		return false, nil
+	}
+	if p := os.Getenv("CARLOS_CONFIG"); p != "" {
+		_, err := visit(p)
+		return cfg, src, defined, err
 	}
 	if dir, werr := os.Getwd(); werr == nil {
 		for {
-			path := filepath.Join(dir, ".carlos", "config")
-			cfg, err := loadConfig(path)
-			if err != nil {
-				return cliConfig{}, "", err
-			}
-			if pick(cfg) {
-				return cfg, path, nil
+			if done, err := visit(filepath.Join(dir, ".carlos", "config")); err != nil || done {
+				return cfg, src, defined, err
 			}
 			parent := filepath.Dir(dir)
 			if parent == dir {
@@ -103,16 +189,10 @@ func walkConfig(pick func(cliConfig) bool) (cliConfig, string, error) {
 	}
 	path, perr := globalConfigPath()
 	if perr != nil {
-		return cliConfig{}, "", nil
+		return cfg, src, defined, nil
 	}
-	cfg, err := loadConfig(path)
-	if err != nil {
-		return cliConfig{}, "", err
-	}
-	if !pick(cfg) {
-		return cliConfig{}, "", nil
-	}
-	return cfg, path, nil
+	_, err = visit(path)
+	return cfg, src, defined, err
 }
 
 // configApp resolves the configured default APP: the nearest file whose
@@ -124,6 +204,17 @@ func configApp() (app, source, fileConsole string, err error) {
 		return "", "", "", err
 	}
 	return cfg.App, src, cfg.Console, nil
+}
+
+// configDestination names the destination block the configured console
+// came from, when the session is using that console ("" otherwise: a
+// --console to somewhere else is not "destination X").
+func configDestination(console string) string {
+	cfg, src, err := walkConfig(func(c cliConfig) bool { return c.Console != "" })
+	if err != nil || src == "" || cfg.Console != console {
+		return ""
+	}
+	return cfg.Destination
 }
 
 // configDeploy resolves the project's deploy block: the nearest file that
@@ -140,6 +231,21 @@ func configDeploy() (cfg cliConfig, source string, err error) {
 // config would ship to the wrong console, the exact mistake this file
 // exists to prevent. The console comes back normalized ("" when unset);
 // the account comes back trimmed.
+//
+// A file with a "destinations" block resolves to one of them, laid over
+// its top level:
+//
+//   - a destination was selected and the file defines it: that block;
+//   - a destination was selected and the file does NOT define it: the
+//     file's preferences only (update_check, message_prompt) — its
+//     console/app/deploy keys describe some other stack. Same for a file
+//     with no destinations block at all. walkConfig refuses when no file
+//     defines the selection;
+//   - nothing selected: the file's "default" (an error if it names no
+//     block), else its only block;
+//   - nothing selected, no default, several blocks: an error naming them.
+//     Guessing, or quietly using the top level, is the wrong deployment
+//     again.
 func loadConfig(path string) (cliConfig, error) {
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -148,9 +254,25 @@ func loadConfig(path string) (cliConfig, error) {
 	if err != nil {
 		return cliConfig{}, err
 	}
-	var cfg cliConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	var file configFile
+	if err := json.Unmarshal(raw, &file); err != nil {
 		return cliConfig{}, fmt.Errorf("%s is not readable as a carlos config: %w", path, err)
+	}
+	cfg := file.cliConfig
+	if name := selectedDestination(); name != "" {
+		if block, ok := file.Destinations[name]; ok {
+			cfg = overlayDestination(cfg, block)
+			cfg.Destination = name
+		} else {
+			cfg = cliConfig{UpdateCheck: cfg.UpdateCheck, MessagePrompt: cfg.MessagePrompt}
+		}
+	} else if len(file.Destinations) > 0 {
+		name, err := fileDefaultDestination(path, strings.TrimSpace(file.Default), mapKeys(file.Destinations))
+		if err != nil {
+			return cliConfig{}, err
+		}
+		cfg = overlayDestination(cfg, file.Destinations[name])
+		cfg.Destination = name
 	}
 	if strings.TrimSpace(cfg.Console) == "" {
 		cfg.Console = ""
@@ -169,6 +291,28 @@ func loadConfig(path string) (cliConfig, error) {
 	cfg.Artifact = strings.TrimSpace(cfg.Artifact)
 	cfg.Target = strings.TrimSpace(cfg.Target)
 	return cfg, nil
+}
+
+// overlayDestination lays a destination block over the file's top level:
+// every key the block sets wins. Preferences (update_check,
+// message_prompt) are machine-wide in spirit and stay top-level only.
+func overlayDestination(top, block cliConfig) cliConfig {
+	for _, kv := range []struct {
+		dst *string
+		v   string
+	}{
+		{&top.Console, block.Console},
+		{&top.Account, block.Account},
+		{&top.App, block.App},
+		{&top.Kind, block.Kind},
+		{&top.Artifact, block.Artifact},
+		{&top.Target, block.Target},
+	} {
+		if strings.TrimSpace(kv.v) != "" {
+			*kv.dst = kv.v
+		}
+	}
+	return top
 }
 
 // loadConfigFile is loadConfig's console-only view — the shape every
@@ -190,50 +334,11 @@ func loadConfigFile(path string) (string, error) {
 // $HOME entirely.
 //
 // CARLOS_CONFIG, when set, names the one file consulted and skips discovery
-// entirely — see walkConfig's identical override, which every other
-// per-key default (account, app, update_check) already goes through. An
-// unset CARLOS_CONFIG leaves this walk exactly as it was.
+// entirely — walkConfig's override, since this is walkConfig picking on
+// the console key.
 func configDefault() (console, source string, err error) {
-	if p := os.Getenv("CARLOS_CONFIG"); p != "" {
-		c, err := loadConfigFile(p)
-		if err != nil {
-			return "", "", err
-		}
-		if c == "" {
-			return "", "", nil
-		}
-		return c, p, nil
-	}
-	if dir, werr := os.Getwd(); werr == nil {
-		for {
-			path := filepath.Join(dir, ".carlos", "config")
-			c, err := loadConfigFile(path)
-			if err != nil {
-				return "", "", err
-			}
-			if c != "" {
-				return c, path, nil
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
-		}
-	}
-	path, perr := globalConfigPath()
-	if perr != nil {
-		// No home directory means no global config — a state, not an error.
-		return "", "", nil
-	}
-	c, err := loadConfigFile(path)
-	if err != nil {
-		return "", "", err
-	}
-	if c == "" {
-		return "", "", nil
-	}
-	return c, path, nil
+	cfg, src, err := walkConfig(func(c cliConfig) bool { return c.Console != "" })
+	return cfg.Console, src, err
 }
 
 // configAccount resolves the configured default ACCOUNT: the nearest
@@ -295,21 +400,52 @@ func saveConfigAccount(path, console, account string, dirPerm os.FileMode) error
 // every future config key lossy against the binary that predates it.
 // Temp-file-then-rename like credentialFile.save, so a crash cannot leave
 // a truncated config — but 0644, not 0600: this file is not a secret.
+//
+// Keys land where loadConfig would read them back: inside the selected
+// destination's block (created if missing), else inside the file's
+// default or only block, else at the top level. A file that cannot say
+// which block is refused, as it is on read.
 func writeConfigKeys(path string, set map[string]any, dirPerm os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, dirPerm); err != nil {
+	all, err := readConfigMap(path)
+	if err != nil {
 		return err
 	}
-	all := map[string]any{}
-	if raw, err := os.ReadFile(path); err == nil {
-		if err := json.Unmarshal(raw, &all); err != nil {
-			return fmt.Errorf("%s is not readable as a carlos config: %w", path, err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	into, err := configWriteTarget(path, all)
+	if err != nil {
 		return err
 	}
 	for k, v := range set {
-		all[k] = v
+		into[k] = v
+	}
+	return writeConfigMap(path, all, dirPerm)
+}
+
+// readConfigMap reads a config as raw JSON, every key kept — the form a
+// rewrite must start from. A missing file is an empty map.
+func readConfigMap(path string) (map[string]any, error) {
+	all := map[string]any{}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return all, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &all); err != nil {
+		return nil, fmt.Errorf("%s is not readable as a carlos config: %w", path, err)
+	}
+	if all == nil { // the file said null
+		all = map[string]any{}
+	}
+	return all, nil
+}
+
+// writeConfigMap writes all to path, temp-file-then-rename (see
+// writeConfigKeys).
+func writeConfigMap(path string, all map[string]any, dirPerm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
+		return err
 	}
 	body, err := json.MarshalIndent(all, "", "  ")
 	if err != nil {
@@ -333,4 +469,39 @@ func writeConfigKeys(path string, set map[string]any, dirPerm os.FileMode) error
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
+}
+
+// configWriteTarget picks the object inside a parsed config that
+// writeConfigKeys should set keys on — see its comment for the rule.
+func configWriteTarget(path string, all map[string]any) (map[string]any, error) {
+	var dests map[string]any
+	if raw, ok := all["destinations"]; ok {
+		if dests, ok = raw.(map[string]any); !ok {
+			return nil, fmt.Errorf("%s: \"destinations\" is not an object", path)
+		}
+	}
+	name := selectedDestination()
+	if name == "" {
+		if len(dests) == 0 {
+			return all, nil
+		}
+		def, _ := all["default"].(string)
+		var err error
+		if name, err = fileDefaultDestination(path, strings.TrimSpace(def), mapKeys(dests)); err != nil {
+			return nil, err
+		}
+	}
+	if dests == nil {
+		dests = map[string]any{}
+		all["destinations"] = dests
+	}
+	block, ok := dests[name].(map[string]any)
+	if !ok {
+		if _, exists := dests[name]; exists {
+			return nil, fmt.Errorf("%s: destination %q is not an object", path, name)
+		}
+		block = map[string]any{}
+		dests[name] = block
+	}
+	return block, nil
 }

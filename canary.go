@@ -340,7 +340,7 @@ func runCanaryDeploy(args []string) {
 	app := appFlag(fs, "app to canary")
 	name := fs.String("name", "", "canary name (default: the current git branch, slugified)")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console to deploy through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to deploy through (default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
 	environment := fs.String("environment", "", "named config bundle the canary binds to (default: the app's default bundle)")
 	ver := versionFlag(fs, "version (default: git rev-parse --short HEAD)")
@@ -483,7 +483,7 @@ func runCanaryList(args []string) {
 	fs := flag.NewFlagSet("canary ls", flag.ExitOnError)
 	app := appFlag(fs, "app whose canaries to list")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console to read through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to read through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, canaryUsage)
 	fs.Parse(args)
 
@@ -554,7 +554,7 @@ func runCanaryRemove(args []string) {
 	app := appFlag(fs, "app the canary belongs to")
 	name := fs.String("name", "", "canary name to remove")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console to remove through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to remove through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, canaryUsage)
 	fs.Parse(args)
 

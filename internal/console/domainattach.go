@@ -104,7 +104,7 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 	}
 	// Policy first: shape and platform space are decided before any write,
 	// so a refused host never reaches a bucket key. Both checks are #151's
-	// exported validation surface (internal/domains + deniedDomains), the
+	// exported validation surface (internal/domains + domainHostDenied), the
 	// same pair the CLI API door runs — one validation spot, two doors.
 	host, ok := domains.NormalizeAliasHost(host)
 	if !ok {

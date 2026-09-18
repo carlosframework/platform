@@ -202,7 +202,7 @@ func appsMode(loggedIn, bucketConfigured bool, accountID string) (mode string, e
 func runAppsDelete(args []string) {
 	fs := flag.NewFlagSet("apps delete", flag.ExitOnError)
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to delete through (signed-in mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to delete through (signed-in mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
@@ -323,7 +323,7 @@ func printTrashed(app, restorableUntil string) {
 func runAppsRestore(args []string) {
 	fs := flag.NewFlagSet("apps restore", flag.ExitOnError)
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
-	consoleFlag := fs.String("console", "", "console origin to restore through (signed-in mode only; default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console origin to restore through (signed-in mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
@@ -456,7 +456,7 @@ func runAppsCreate(args []string) {
 	// the account against the caller's own memberships.
 	acctRaw := fs.String("account", "", "account (sqid or name) to claim the app in (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account; this is the flag an ambiguity error tells you to use")
-	consoleFlag := fs.String("console", "", "console to create it through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to create it through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if strings.TrimSpace(*app) == "" {
@@ -571,7 +571,7 @@ func runAppsPlace(args []string) {
 	// console-tracked state, API mode only, same as apps create above.
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account; this is the flag an ambiguity error tells you to use")
-	consoleFlag := fs.String("console", "", "console to place through (default: the only logged-in one)")
+	consoleFlag := consoleOption(fs, "console to place through (default: the only logged-in one)")
 	const placeUsage = `usage: carlos apps place --app <name> --target fleet/<f>|"" [--account <sqid|name>] ` +
 		"[--account-id <sqid>] [--console <origin>]"
 	fs.Usage = flagUsage(fs, placeUsage)

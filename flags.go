@@ -7,8 +7,8 @@ import (
 )
 
 // flags.go is the carlos CLI's face of internal/cliflag (the spec's
-// claimed short-flag namespace: -a app, -c channel, -e environment,
-// -v version). The four helpers below are the only way the aliased
+// claimed short-flag namespace: -a app, -c channel, -d destination,
+// -e environment, -v version). The four helpers below are the only way the aliased
 // flags are registered in this package; sites with something bespoke to
 // say pass it through, and an empty usage takes the flag's common
 // wording. The table itself, the registrar, and the usage printer live
@@ -30,6 +30,35 @@ func aliasedString(fs *flag.FlagSet, name, def, usage string) *string {
 func flagUsage(fs *flag.FlagSet, header string) func() {
 	return cliflag.Usage(fs, header)
 }
+
+// consoleOption registers --console, and with it --destination / -d:
+// every verb that can be pointed at a console can equally be pointed at a
+// named destination in .carlos/config, which is where its console comes
+// from. The destination lands in the package-level destinationFlag that
+// loadConfig reads (config.go).
+func consoleOption(fs *flag.FlagSet, usage string) *string {
+	c := fs.String("console", "", usage)
+	destinationOption(fs)
+	return c
+}
+
+// destinationOption registers --destination / -d alone, for the verbs that
+// read or write .carlos/config without taking --console (auth default).
+func destinationOption(fs *flag.FlagSet) {
+	fs.Var(destinationValue{}, "destination",
+		"use the `name`d block from .carlos/config's destinations (default: CARLOS_DESTINATION, else the file's default or only one)")
+	fs.Var(destinationValue{}, cliAliases["destination"], "alias for --destination")
+}
+
+// destinationValue writes straight to destinationFlag. A flag.Value rather
+// than fs.StringVar because StringVar assigns the default at registration:
+// a verb that builds a second flag set mid-run (deploy re-running auth
+// login on a moved console) would otherwise wipe the destination the
+// operator chose.
+type destinationValue struct{}
+
+func (destinationValue) String() string     { return destinationFlag }
+func (destinationValue) Set(v string) error { destinationFlag = v; return nil }
 
 func appFlag(fs *flag.FlagSet, usage string) *string {
 	if usage == "" {

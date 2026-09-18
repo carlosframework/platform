@@ -13,14 +13,16 @@ import (
 	"strings"
 )
 
-// Aliases maps a primary flag name to its short alias. Four letters,
-// and nothing else: -vv is reserved for a future verbose mode so it can
+// Aliases maps a primary flag name to its short alias. Five letters,
+// and nothing else (-d for --destination joined the original four
+// in 2026-09): -vv is reserved for a future verbose mode so it can
 // never quietly claim -v and collide with --version; -console stays
 // long-only by ruling; -f, -n, -y are claimed by logs/update as
 // primaries and are not aliases.
 var Aliases = map[string]string{
 	"app":         "a",
 	"channel":     "c",
+	"destination": "d",
 	"environment": "e",
 	"version":     "v",
 }
