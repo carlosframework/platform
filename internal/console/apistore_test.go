@@ -11,6 +11,7 @@ package console
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/usage"
 )
 
 func storeFixture(t *testing.T, code string) (*consoleFixture, string) {
@@ -1134,5 +1136,63 @@ func TestAPIStoreGrantFailureSaysResume(t *testing.T) {
 	}
 	if _, ok := fake.Buckets["carlos-bab-titogo"]; !ok {
 		t.Fatalf("buckets after the resume = %v", fake.Buckets)
+	}
+}
+
+// TestAPIStoreStatusCarriesTheSweptSize: `size` is copied from the newest
+// storage sweep, dated. It is null when no sweep has measured the store, and
+// a sweep that did not see the store provisioned is never shown (its 0 would
+// read as an empty bucket).
+func TestAPIStoreStatusCarriesTheSweptSize(t *testing.T) {
+	fx, token := storeFixture(t, "code-store-size")
+	ctx := context.Background()
+	now := time.Now()
+	putRecord(t, fx, "titogo", &objstore.Record{
+		Declared: &objstore.Declared{EnvPrefix: "BLOBS", At: now, By: "alice@keymail.dev"},
+		Grant:    &objstore.GrantBlock{Backend: "aws", At: now, By: "paul@keymail.dev"},
+		Provisioned: &objstore.Provisioned{Bucket: "carlos-bab-titogo", Region: "eu-west-1",
+			IAMUser: "u", KeyID: "AKIA", At: now},
+	})
+	key := release.OpsAccount + "/titogo"
+	seed := func(day time.Time, st usage.AppStorage) {
+		t.Helper()
+		body, _ := json.Marshal(usage.StorageDay{V: 1, Date: usage.DayOf(day),
+			Apps: map[string]usage.AppStorage{key: st}})
+		if _, err := fx.rel.Put(ctx, usage.StorageDayKey(usage.DayOf(day)), body, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	size := func() map[string]any {
+		t.Helper()
+		code, out := getJSON(t, storeURL(fx, "titogo"), token)
+		if code != http.StatusOK {
+			t.Fatalf("status = %d %v", code, out)
+		}
+		if out["size"] == nil {
+			return nil
+		}
+		return block(t, out, "size")
+	}
+
+	if got := size(); got != nil {
+		t.Fatalf("size = %v with no sweep at all, want null", got)
+	}
+
+	// A sweep that ran before the grant: the store was not there to size.
+	seed(now.AddDate(0, 0, -2), usage.AppStorage{BucketBytes: 10})
+	if got := size(); got != nil {
+		t.Fatalf("size = %v from a sweep that did not see the store, want null", got)
+	}
+
+	seed(now.AddDate(0, 0, -1), usage.AppStorage{BucketBytes: 10, StoreBytes: 5 << 20, StoreProvisioned: true})
+	got := size()
+	if got == nil || got["store_bytes"] != float64(5<<20) || got["as_of"] != usage.DayOf(now.AddDate(0, 0, -1)) {
+		t.Fatalf("size = %v, want yesterday's 5MB", got)
+	}
+
+	// Today's sweep could not read the bucket: the newest answer says so.
+	seed(now, usage.AppStorage{BucketBytes: 10, StoreUnswept: true})
+	if got := size(); got == nil || got["unswept"] != true || got["as_of"] != usage.DayOf(now) {
+		t.Fatalf("size = %v, want today's unswept marker", got)
 	}
 }

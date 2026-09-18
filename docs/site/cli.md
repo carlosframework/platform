@@ -520,6 +520,12 @@ carlos instances list --app hello
 `not-responding` and the rest. That is usually what you want when something
 is wrong.
 
+The `DB` column is the size of each instance's SQLite database on disk,
+including its write-ahead log, as its box last measured it. Boxes measure
+every few minutes, and asleep instances are measured too. A dash means no box
+has measured it: the instance is not running anywhere yet, it has not created
+its database, or it keeps its data somewhere CARLOS does not manage.
+
 `--environment <e>` on `create`, and `set-environment` on a route that
 already exists, bind one instance to one of the app's named config bundles.
 This matters most for a route standing **alongside** a live one. Config is
@@ -629,6 +635,9 @@ carlos routes --app hello
 
 It reads the console's own box, so on a multi-box fleet a short answer is not
 necessarily a complete one. The command says so every time it prints.
+
+Its `DB` column is each route's SQLite database size, the same figure as in
+[carlos instances](/docs/cli#carlos-instances).
 
 ### carlos domains
 
@@ -781,6 +790,12 @@ to resume provisioning. A bucket name can remain unavailable for a short time
 after the cloud provider destroys it; during that destroy/re-create window,
 retry after the provider releases the name. `status` shows an incomplete store
 so you can tell this from an undeclared store.
+
+Once the store is provisioned, `status` also shows how big the bucket is. That
+figure comes from a sweep the console runs once a day, so it carries the date
+it was measured and can be up to a day old. Sizing a bucket means listing
+every object in it, and `status` does not do that on each call. A fresh store
+reads "not measured yet" until the next sweep.
 
 `carlos store rotate` mints a fresh credential and leaves the old one live
 until you run it again with `--finish`, so the app has a window to pick the

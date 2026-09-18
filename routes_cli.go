@@ -58,13 +58,13 @@ func runRoutes(args []string) {
 	}
 	shown := 0
 	w := newTable(stdout)
-	fmt.Fprintln(w, "HOST\tKIND\tUPSTREAM\tCHANNEL\tENVIRONMENT\tREPLICATION\tSTATUS\tHEALTH")
+	fmt.Fprintln(w, "HOST\tKIND\tUPSTREAM\tCHANNEL\tENVIRONMENT\tREPLICATION\tSTATUS\tHEALTH\tDB")
 	for _, r := range rows {
 		if *match != "" && !strings.Contains(r.Host, *match) {
 			continue
 		}
 		shown++
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			r.Host, dashIfEmpty(r.Kind), dashIfEmpty(r.Upstream), dashIfEmpty(r.Channel),
 			// An empty ENVIRONMENT is a real answer — the route takes the
 			// app's default bundle — so it prints as a dash rather than a
@@ -79,7 +79,7 @@ func runRoutes(args []string) {
 			// where "no answer" cost one tenant 97% of a day's replica
 			// traffic.
 			replicationCell(r.Replication),
-			dashIfEmpty(r.Status), dashIfEmpty(r.Health))
+			dashIfEmpty(r.Status), dashIfEmpty(r.Health), dbCell(r.DBBytes))
 		// Path routes indented under the hostname whose traffic they split.
 		// A flipped prefix set has to be visible from the command operators
 		// already use, or a migration is invisible until something breaks.
@@ -98,7 +98,7 @@ func runRoutes(args []string) {
 			if p.Host != r.Host {
 				continue
 			}
-			fmt.Fprintf(w, "  /%s\tpath\t%s\t—\t—\t—\t—\t—\n", p.Prefix, dashIfEmpty(p.Target))
+			fmt.Fprintf(w, "  /%s\tpath\t%s\t—\t—\t—\t—\t—\t—\n", p.Prefix, dashIfEmpty(p.Target))
 		}
 	}
 	w.Flush()
@@ -130,4 +130,13 @@ func dashIfEmpty(s string) string {
 		return "—"
 	}
 	return s
+}
+
+// dbCell renders a route's database size, a dash (this table's own em dash)
+// when no box has measured it.
+func dbCell(n *int64) string {
+	if n == nil {
+		return "—"
+	}
+	return humanBytes(n)
 }

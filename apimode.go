@@ -1657,6 +1657,17 @@ type apiStoreReply struct {
 	// exactly as it always did.
 	Scanning    *apiScanBlock         `json:"scanning,omitempty"`
 	Entitlement *objstore.Entitlement `json:"entitlement"`
+	// Size is the bucket's size from the console's daily storage sweep, nil
+	// before a sweep has measured it (and from an older console).
+	Size *apiStoreSize `json:"size"`
+}
+
+// apiStoreSize mirrors the console's storeSizeReply (internal/console/apistore.go).
+type apiStoreSize struct {
+	AsOf        string `json:"as_of"`
+	StoreBytes  int64  `json:"store_bytes"`
+	Unswept     bool   `json:"unswept,omitempty"`
+	BucketBytes int64  `json:"bucket_bytes"`
 }
 
 const storeProvisionHTTPTimeout = 75 * time.Second
@@ -2857,6 +2868,10 @@ type apiInstanceRecord struct {
 	// column can give, since the person reading it is checking whether
 	// something private is exposed.
 	Gated *bool `json:"gated"`
+	// DBBytes is the instance's SQLite database size as its box last
+	// measured it (instanceListRecord.DBBytes). nil when unknown, or from a
+	// console that predates the field — the DB column prints a dash.
+	DBBytes *int64 `json:"db_bytes,omitempty"`
 }
 
 // apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)
@@ -3122,6 +3137,7 @@ type apiRouteRow struct {
 	Backing     string `json:"backing"`
 	Provisioned bool   `json:"provisioned"`
 	Replication string `json:"replication"`
+	DBBytes     *int64 `json:"db_bytes,omitempty"` // nil = unknown, printed as a dash
 }
 
 // apiRoutePathRow is one path route of the same answer: a leading URL
