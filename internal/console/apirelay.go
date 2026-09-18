@@ -221,6 +221,12 @@ type apiRelayReply struct {
 	// retirement date on an app's status would mean either inventing state the
 	// console does not keep or recomputing it from a clock, which would tell a
 	// member a retirement deadline that drifts every time they ask.
+	//
+	// apiRelayRegion.Retiring is NOT that value and is not a softening of this
+	// rule (discussion #120). It is the retire_at a relay actually loaded out
+	// of its own masters file, reported per box and echoed verbatim: state the
+	// operator wrote, not state this console computed, so it cannot drift
+	// between two reads.
 }
 
 // apiRelayRotateReply is what `carlos relay rotate` answers with — a region

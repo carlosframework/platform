@@ -912,8 +912,7 @@ cannot restart for you. `rotate --region <r>` is the operator's verb after
 staging a new master; `keygen` prints one. After a rotation, `status` names
 any master that is retiring and the time it may be dropped, box by box, since
 a region is done with a key only once every relay there has stopped loading
-it. `serve` is the unit's entry point
-and not a thing to run by hand.
+it. `serve` is the unit's entry point and not a thing to run by hand.
 
 `keygen` prints one line — a key id, a key, and `-` for "no retirement date"
 — for a region's master key. Stage that line in `/etc/carlos/relay-masters`

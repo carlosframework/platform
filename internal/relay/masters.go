@@ -74,6 +74,9 @@ func (m *Masters) Lookup(kid string, now time.Time) (Master, bool) {
 // date are absent rather than zero-valued, so "nothing is retiring" is an
 // empty map and not a map of zero times.
 func (m *Masters) Retiring() map[string]time.Time {
+	if m == nil {
+		return nil
+	}
 	out := map[string]time.Time{}
 	for k, mk := range m.byKid {
 		if !mk.RetireAt.IsZero() {

@@ -418,7 +418,7 @@ func printRelayStatus(w io.Writer, res apiRelayReply) {
 			for _, kid := range kids {
 				parts = append(parts, kid+" after "+rg.Retiring[kid])
 			}
-			line += ", retiring " + strings.Join(parts, ", ")
+			line += ", retiring " + strings.Join(parts, ",")
 		}
 		switch {
 		case rg.Stale:

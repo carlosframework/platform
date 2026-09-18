@@ -189,7 +189,11 @@ func TestServeWritesHeartbeatAndStops(t *testing.T) {
 	store := newMemStore(t)
 	dir := t.TempDir()
 	masters := filepath.Join(dir, "relay-masters")
-	if err := os.WriteFile(masters, []byte("k1 "+b64(testMaster())+" -\n"), 0o640); err != nil {
+	// k2 carries a retirement date, so this fixture also covers the hop that
+	// puts it on the heartbeat for `carlos relay status` (discussion #120).
+	if err := os.WriteFile(masters, []byte(
+		"k1 "+b64(testMaster())+" -\n"+
+			"k2 "+b64(testMaster())+" 2026-09-09T12:00:00Z\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
 	cfg := Config{
@@ -227,6 +231,28 @@ func TestServeWritesHeartbeatAndStops(t *testing.T) {
 	}
 	if hb.ReadAt.IsZero() {
 		t.Error("heartbeat carries no read time, so the lease clock is invisible")
+	}
+	// Without this the relay half of the retiring display can be deleted with
+	// the whole suite green, and an operator mid-rotation silently reads
+	// "nothing is retiring". Polled rather than asserted on the heartbeat
+	// above: the masters watcher is a goroutine, so the FIRST heartbeat can
+	// legitimately be written before the file has been read.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		hb := waitHeartbeat(t, store, "box-serve")
+		if got, ok := hb.Retiring["k2"]; ok {
+			if want := "2026-09-09T12:00:00Z"; got.UTC().Format(time.RFC3339) != want {
+				t.Errorf("k2 retire_at = %s, want %s", got.UTC().Format(time.RFC3339), want)
+			}
+			if _, ok := hb.Retiring["k1"]; ok {
+				t.Error("k1 has no retirement date and must not be reported as retiring")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no heartbeat ever carried k2's retirement (last: %+v)", hb.Retiring)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 
 	cancel()
@@ -482,10 +508,14 @@ func TestServeEndsAllocationsOnDisable(t *testing.T) {
 
 	cfg := Config{
 		Box: "box-disable", Region: "eu-west-1", MastersPath: mastersPath,
-		PublicIP: net.ParseIP("127.0.0.1"), Store: store, Limits: DefaultLimits(),
+		// The advertised relay address is deliberately NOT loopback, as on a
+		// real box: the peers are on loopback and a relay IP equal to them
+		// does not forward (TestServerRelaysBothLegs makes the same choice).
+		PublicIP: net.ParseIP("203.0.113.7"), Store: store, Limits: DefaultLimits(),
 		PressurePath: filepath.Join(dir, "no-pressure-here"),
 		udp:          "127.0.0.1:0",
 		tcp:          "127.0.0.1:0",
+		extraAllow:   mustCIDRs("127.0.0.0/8"),
 	}
 	var logMu sync.Mutex
 	quiet := false
@@ -512,6 +542,28 @@ func TestServeEndsAllocationsOnDisable(t *testing.T) {
 	}
 	defer relayConn.Close()
 
+	// A peer on loopback, permitted through the extraAllow seam, and one
+	// packet through the relay to prove the allocation carries traffic while
+	// the app IS enabled. Without this the "no traffic after" check below
+	// would pass against a relay that never forwarded anything at all.
+	peer, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	peerAddr := peer.LocalAddr().(*net.UDPAddr)
+	if err := client.CreatePermission(peerAddr); err != nil {
+		t.Fatalf("permission for a loopback peer: %v", err)
+	}
+	if _, err := relayConn.WriteTo([]byte("before"), peerAddr); err != nil {
+		t.Fatalf("write through the relay: %v", err)
+	}
+	buf := make([]byte, 64)
+	peer.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, _, err := peer.ReadFrom(buf); err != nil || string(buf[:n]) != "before" {
+		t.Fatalf("the relay did not carry traffic while enabled: n=%d err=%v", n, err)
+	}
+
 	// The disable: the same record without the app, and a serial bump so the
 	// relay re-reads inside three seconds rather than at the next minute.
 	disabledAt := putAuthority(nil)
@@ -535,8 +587,20 @@ func TestServeEndsAllocationsOnDisable(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	// Now, and only now, one probe: a credential that was good a moment ago
-	// must be refused, which is what a member sees after `relay disable`.
+	// The allocation taken before the disable must stop carrying traffic.
+	// This is the assertion the test is named for, and the first version of
+	// it did not make: it only re-Allocated, which proves admission refuses
+	// a NEW allocation and says nothing about the live one. Deleting Serve's
+	// EndWhere(..., "authority") call left that version green.
+	if _, err := relayConn.WriteTo([]byte("after"), peerAddr); err == nil {
+		peer.SetReadDeadline(time.Now().Add(time.Second))
+		if n, _, err := peer.ReadFrom(buf); err == nil {
+			t.Errorf("the relay forwarded %q after the app was disabled: the allocation did not end", buf[:n])
+		}
+	}
+
+	// And a credential that was good a moment ago must be refused, which is
+	// what a member sees after `relay disable`.
 	probe := turnClient(t, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port}, username, password)
 	if _, err := probe.Allocate(); err == nil {
 		t.Error("the relay allocated for an app the authority record no longer carries")

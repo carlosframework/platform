@@ -666,6 +666,9 @@ func TestServerCloseKeepsReplacementBinding(t *testing.T) {
 // private network, and until now only the built-in ranges had a test
 // (discussion #120).
 func TestServerRefusesPermissionIntoConfiguredDenyCIDR(t *testing.T) {
+	if raceDetector {
+		t.Skip("pion/turn races on Permission.lifetimeTimer between AddPermission and Close; see race_on_test.go")
+	}
 	// 198.51.100.0/24 stands in for the VPC: globally routable as far as
 	// the built-in private list is concerned, denied only because the
 	// operator said so.

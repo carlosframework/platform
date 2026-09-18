@@ -180,10 +180,14 @@ func TestPrintRelayStatus(t *testing.T) {
 				r.RegionStatus = []apiRelayRegion{{
 					Region: "eu-west-1", Box: "relay-1", HeartbeatAge: "12s", Current: true,
 					LeaseLive: true, Listeners: []string{"udp:3478"}, Kids: []string{"k1", "k2"},
-					Retiring: map[string]string{"k1": "2026-09-09T12:00:00Z"},
+					Retiring: map[string]string{"k2": "2026-09-10T12:00:00Z", "k1": "2026-09-09T12:00:00Z"},
 				}}
 			},
-			want: []string{"masters k1,k2", "retiring k1 after 2026-09-09T12:00:00Z"},
+			// Two of them, deliberately seeded out of order: the kids are
+			// sorted, and the retiring clause uses the same tight separator
+			// the masters list does, so its items cannot be misread as
+			// further clauses of the line.
+			want: []string{"masters k1,k2", "retiring k1 after 2026-09-09T12:00:00Z,k2 after 2026-09-10T12:00:00Z"},
 		},
 		{
 			name: "stale names the relay's own reason",
