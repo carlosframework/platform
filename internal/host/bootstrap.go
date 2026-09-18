@@ -74,6 +74,15 @@ const tmpfilesConf = "d /run/carlos 2750 " + serviceUser + " " + socketsGroup + 
 	// line just set. Both are 0700 so re-runs converge instead of racing.
 	"d /data/instances 0700 " + serviceUser + " " + serviceUser + " -\n" +
 	"d /data/layout 0700 " + serviceUser + " " + serviceUser + " -\n" +
+	// The relay's one writable state dir (carlos-relay.service's
+	// ReadWritePaths). It is in bootstrap's dirs list too, but that list
+	// only ever runs against a FRESH box or a staging root — a self-update
+	// apply creates no directories, it re-runs tmpfiles. Without this line
+	// a box bootstrapped before the relay existed gets the unit, the
+	// binary and the master file and still fails to start with "Failed to
+	// set up mount namespacing: /data/relay: No such file or directory"
+	// (discussion #118, hit on the Ireland box 2026-09-07).
+	"d /data/relay 0750 " + serviceUser + " " + serviceUser + " -\n" +
 	"d /run/carlos/.instances 2750 " + serviceUser + " " + socketsGroup + " -\n" +
 	"d /run/carlos/instances 2750 " + serviceUser + " " + socketsGroup + " -\n" +
 	// The readiness probe's own instance directory (design §8.5): a name
@@ -161,13 +170,50 @@ var inertUnits = []string{"carlos-restore-verify.timer", "carlos-hibernate-verif
 // bootstrapPlan is what `bootstrap -root <dir> -plan-json` prints: the
 // arming list of THIS binary, so a self-update apply arms what the new
 // binary's bootstrap would arm and never a list an older binary remembers.
+//
+// Armed is the other half of that promise, and it was missing until
+// discussion #118. Enabled alone says which units to `enable`; WHICH of them
+// also get a `start` was decided by the applier's own systemctlPlan — code
+// from the OLD binary, which cannot know about a unit the new build just
+// introduced. That is how the relay landed on the Ireland box enabled but
+// never started on 2026-09-07: the applying build predated
+// carlos-relay.service, so its systemctlPlan had no reason to start it.
+// Carrying the list the TARGET build would start closes that gap for every
+// future unit, not just the relay.
+//
+// Additive on purpose: a plan.json written by a build older than this field
+// (a rollback stages carlos.prev's plan) carries no "armed" key, and arm()
+// then decides locally exactly as it always did. The key is NOT omitempty:
+// nil ("this build is too old to say") and empty ("start nothing") are
+// different answers, and omitempty would collapse them into the same absent
+// key, making "start nothing" impossible for a build to express.
 type bootstrapPlan struct {
 	Enabled []string `json:"enabled"`
 	Inert   []string `json:"inert"`
+	Armed   []string `json:"armed"`
 }
 
 func currentBootstrapPlan() bootstrapPlan {
-	return bootstrapPlan{Enabled: append([]string(nil), enabledUnits...), Inert: append([]string(nil), inertUnits...)}
+	return bootstrapPlan{
+		Enabled: append([]string(nil), enabledUnits...),
+		Inert:   append([]string(nil), inertUnits...),
+		Armed:   armedUnits(enabledUnits),
+	}
+}
+
+// armedUnits is the "and start these too" rule in one place: the unit types
+// whose enable-without-start is a silent no-op until the next boot, plus
+// carlos-relay.service, whose ConditionPathExists makes starting it safe on a
+// box with no region master. See systemctlPlan for the long version.
+func armedUnits(units []string) []string {
+	var armed []string
+	for _, u := range units {
+		if strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path") ||
+			strings.HasSuffix(u, ".socket") || strings.HasSuffix(u, ".mount") || u == relayUnitName {
+			armed = append(armed, u)
+		}
+	}
+	return armed
 }
 
 // systemctlPlan is the exact systemctl sequence a live bootstrap runs — and
@@ -206,16 +252,17 @@ func currentBootstrapPlan() bootstrapPlan {
 // tree with no protection, until the next reboot. Starting either is
 // idempotent.
 func systemctlPlan(units []string) [][]string {
+	return systemctlPlanArming(units, armedUnits(units))
+}
+
+// systemctlPlanArming is systemctlPlan with the start list supplied rather
+// than derived — the shape a self-update apply needs, where the units come
+// from the target build's plan.json and so does the decision about which of
+// them to start (discussion #118).
+func systemctlPlanArming(units, armed []string) [][]string {
 	plan := [][]string{
 		{"daemon-reload"},
 		append([]string{"enable"}, units...),
-	}
-	var armed []string
-	for _, u := range units {
-		if strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path") ||
-			strings.HasSuffix(u, ".socket") || strings.HasSuffix(u, ".mount") || u == relayUnitName {
-			armed = append(armed, u)
-		}
 	}
 	if len(armed) > 0 {
 		plan = append(plan, append([]string{"start"}, armed...))
