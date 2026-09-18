@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -423,5 +424,131 @@ func waitHeartbeat(t *testing.T, store release.Store, box string) Heartbeat {
 			t.Fatalf("no heartbeat at %s within the deadline (last error %v)", HeartbeatKey(box), err)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// heartbeatUDPPort pulls the udp listener's port out of a heartbeat, which is
+// the only place a test outside Serve can learn the port it bound.
+func heartbeatUDPPort(t *testing.T, hb Heartbeat) int {
+	t.Helper()
+	for _, l := range hb.Listeners {
+		if p, ok := strings.CutPrefix(l, "udp:"); ok {
+			n, err := strconv.Atoi(p)
+			if err != nil {
+				t.Fatalf("udp listener %q has no port: %v", l, err)
+			}
+			return n
+		}
+	}
+	t.Fatalf("heartbeat lists no udp listener: %v", hb.Listeners)
+	return 0
+}
+
+// TestServeEndsAllocationsOnDisable is the end-to-end disable path through
+// the real Serve loop, which spec §7 asks for and the branch never carried
+// (discussion #120): a pion client holding a live allocation, an app removed
+// from the authority record, and the relay acting on it within one authority
+// read rather than on a direct EndWhere call.
+//
+// The serial is what makes it a test and not a minute-long wait: the relay
+// polls control/serial every three seconds and re-reads the authority record
+// when it moves, which is the same path a console-mediated disable takes on
+// a real box.
+func TestServeEndsAllocationsOnDisable(t *testing.T) {
+	store := newMemStore(t)
+	dir := t.TempDir()
+	mastersPath := filepath.Join(dir, "relay-masters")
+	if err := os.WriteFile(mastersPath, []byte("k1 "+b64(testMaster())+" -\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	putAuthority := func(apps []AuthorityApp) time.Time {
+		t.Helper()
+		writtenAt := time.Now().UTC()
+		body, err := json.Marshal(Authority{Apps: apps, WrittenAt: writtenAt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, etag, _ := store.Get(ctx, AuthorityKey)
+		if _, err := store.Put(ctx, AuthorityKey, body, etag); err != nil {
+			t.Fatal(err)
+		}
+		if err := release.BumpSerial(ctx, store, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		return writtenAt
+	}
+	putAuthority([]AuthorityApp{{Account: "abc", App: "meet", Incarnation: "0123456789abcdef", Regions: []string{"eu-west-1"}}})
+
+	cfg := Config{
+		Box: "box-disable", Region: "eu-west-1", MastersPath: mastersPath,
+		PublicIP: net.ParseIP("127.0.0.1"), Store: store, Limits: DefaultLimits(),
+		PressurePath: filepath.Join(dir, "no-pressure-here"),
+		udp:          "127.0.0.1:0",
+		tcp:          "127.0.0.1:0",
+	}
+	var logMu sync.Mutex
+	quiet := false
+	logf := func(format string, args ...any) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		if !quiet {
+			t.Logf(format, args...)
+		}
+	}
+	t.Cleanup(func() { logMu.Lock(); quiet = true; logMu.Unlock() })
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Serve(runCtx, cfg, logf) }()
+
+	port := heartbeatUDPPort(t, waitHeartbeat(t, store, "box-disable"))
+	username, password := creds(time.Now(), "abc", "meet", "0123456789abcdef")
+	client := turnClient(t, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port}, username, password)
+	relayConn, err := client.Allocate()
+	if err != nil {
+		t.Fatalf("allocate against a relay that has read an enabling record: %v", err)
+	}
+	defer relayConn.Close()
+
+	// The disable: the same record without the app, and a serial bump so the
+	// relay re-reads inside three seconds rather than at the next minute.
+	disabledAt := putAuthority(nil)
+
+	// Wait on the relay's OWN report that it is holding the new record —
+	// the heartbeat carries the WrittenAt of the authority copy it serves —
+	// rather than on an allocation failing. Retrying Allocate until any
+	// error appeared was the first shape of this test and it was not a test
+	// at all: a refusal for an unrelated reason (a per-app allocation cap,
+	// say) reads exactly like the disable, so the assertion passed with the
+	// app still enabled.
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		hb := waitHeartbeat(t, store, "box-disable")
+		if !hb.WrittenAt.Before(disabledAt) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the relay never picked up the record written at %s (last heartbeat holds %s)", disabledAt, hb.WrittenAt)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// Now, and only now, one probe: a credential that was good a moment ago
+	// must be refused, which is what a member sees after `relay disable`.
+	probe := turnClient(t, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port}, username, password)
+	if _, err := probe.Allocate(); err == nil {
+		t.Error("the relay allocated for an app the authority record no longer carries")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve returned %v, want nil on a cancelled context", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not return after its context was cancelled")
 	}
 }

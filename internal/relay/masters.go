@@ -67,6 +67,22 @@ func (m *Masters) Lookup(kid string, now time.Time) (Master, bool) {
 	return mk, true
 }
 
+// Retiring is the kids that carry a retire_at, and when it falls. An
+// operator mid-rotation reads it through `carlos relay status` to learn when
+// the old key may be dropped from /etc/carlos/relay-masters — the one fact
+// the CLI could not answer before (discussion #120). Kids with no retirement
+// date are absent rather than zero-valued, so "nothing is retiring" is an
+// empty map and not a map of zero times.
+func (m *Masters) Retiring() map[string]time.Time {
+	out := map[string]time.Time{}
+	for k, mk := range m.byKid {
+		if !mk.RetireAt.IsZero() {
+			out[k] = mk.RetireAt
+		}
+	}
+	return out
+}
+
 func (m *Masters) Kids() []string {
 	out := make([]string, 0, len(m.byKid))
 	for k := range m.byKid {

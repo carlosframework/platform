@@ -80,6 +80,11 @@ type Heartbeat struct {
 	ReadAt    time.Time `json:"read_at"`
 	Listeners []string  `json:"listeners"`
 	Kids      []string  `json:"kids"`
+	// Retiring is kid -> retire_at for the loaded masters that carry one,
+	// so `carlos relay status` can tell an operator mid-rotation when the
+	// old key may leave the box's masters file (discussion #120). Additive:
+	// a relay older than this field simply reports none.
+	Retiring map[string]time.Time `json:"retiring,omitempty"`
 	// The two "why is this record stale" fields: the last masters-file
 	// reload error and the last authority read error, either of which
 	// explains a ReadAt that has stopped moving.

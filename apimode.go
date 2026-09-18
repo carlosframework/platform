@@ -2109,7 +2109,9 @@ type apiRelayRegion struct {
 	LeaseLive    bool     `json:"lease_live"`
 	Listeners    []string `json:"listeners"`
 	Kids         []string `json:"kids"`
-	Stale        bool     `json:"stale"`
+	// kid -> RFC3339 retire_at, for the loaded masters that carry one.
+	Retiring map[string]string `json:"retiring,omitempty"`
+	Stale    bool              `json:"stale"`
 	// The relay's own last two errors: why it stopped reading. Printed on a
 	// stale row, because the state without the reason is not actionable.
 	MastersError   string `json:"masters_error,omitempty"`

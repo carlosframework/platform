@@ -657,3 +657,37 @@ func TestServerCloseKeepsReplacementBinding(t *testing.T) {
 		t.Fatal("the closed socket is still owned, so its admission never came back")
 	}
 }
+
+// TestServerRefusesPermissionIntoConfiguredDenyCIDR covers the operator's
+// half of the peer policy, which the built-in private ranges do not reach:
+// CARLOS_RELAY_DENY_CIDRS carries the box's own VPC CIDR, and that CIDR is
+// ordinary public-looking space as far as the built-in list is concerned.
+// It is the one thing standing between a TURN allocation and the deployment's
+// private network, and until now only the built-in ranges had a test
+// (discussion #120).
+func TestServerRefusesPermissionIntoConfiguredDenyCIDR(t *testing.T) {
+	// 198.51.100.0/24 stands in for the VPC: globally routable as far as
+	// the built-in private list is concerned, denied only because the
+	// operator said so.
+	_, vpc, err := net.ParseCIDR("198.51.100.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, now, _, _ := newTestServer(t, "127.0.0.1", nil, func(cfg *ServerConfig) {
+		cfg.DenyCIDRs = append(cfg.DenyCIDRs, vpc)
+	})
+	username, password := creds(now(), "abc", "meet", "0123456789abcdef")
+	client := turnClient(t, s.UDPAddr(), username, password)
+	if _, err := client.Allocate(); err != nil {
+		t.Fatalf("allocate: %v", err)
+	}
+	if err := client.CreatePermission(&net.UDPAddr{IP: net.ParseIP("198.51.100.9"), Port: 1}); err == nil {
+		t.Error("permission into the configured deny CIDR was granted — a TURN client could reach the VPC")
+	}
+	// The control: an address outside both the built-in list and the
+	// configured range is still permitted, so the test is not passing
+	// because permissions are broken outright.
+	if err := client.CreatePermission(&net.UDPAddr{IP: net.ParseIP("203.0.113.9"), Port: 1}); err != nil {
+		t.Errorf("permission to an ordinary public peer was refused: %v", err)
+	}
+}

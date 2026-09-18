@@ -309,6 +309,7 @@ func Serve(ctx context.Context, cfg Config, logf func(string, ...any)) error {
 			ReadAt:       lease.Last(), // the last SUCCESSFUL read, never the wall clock
 			Listeners:    listeners,
 			Kids:         kidsOf(masters),
+			Retiring:     retiringOf(masters),
 			MastersError: mastersE,
 		}
 		if err != nil {
@@ -435,6 +436,18 @@ func kidsOf(m *Masters) []string {
 		return nil
 	}
 	return m.Kids()
+}
+
+// retiringOf is Masters.Retiring with the same nil guard kidsOf carries.
+func retiringOf(m *Masters) map[string]time.Time {
+	if m == nil {
+		return nil
+	}
+	r := m.Retiring()
+	if len(r) == 0 {
+		return nil
+	}
+	return r
 }
 
 // readPSI reads the `some avg10` percentage out of a pressure-stall file

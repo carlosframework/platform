@@ -171,6 +171,13 @@ type apiRelayRegion struct {
 	LeaseLive    bool     `json:"lease_live"`    // relay.Lease still armed to serve (15-minute ceiling)
 	Listeners    []string `json:"listeners"`
 	Kids         []string `json:"kids"`
+	// Retiring is kid -> RFC3339 retire_at for the masters this box loaded
+	// that carry one. It answers the operator's mid-rotation question —
+	// when may the old key leave /etc/carlos/relay-masters — from the CLI,
+	// per box, which is the only place the answer is true: a region is only
+	// done with a key once EVERY relay there has stopped loading it
+	// (discussion #120).
+	Retiring map[string]string `json:"retiring,omitempty"`
 	// Stale mirrors relayRotate's own gate: a heartbeat whose last successful
 	// authority read is older than relayHeartbeatFresh (five minutes) cannot
 	// be read as current, so a dead relay cannot look alive by silence.
@@ -460,6 +467,12 @@ func (s *Server) relayReply(ctx context.Context, acct *Account, app string, rec 
 				// is this console's bucket.
 				MastersError:   hb.MastersError,
 				AuthorityError: hb.AuthorityError,
+			}
+			for kid, at := range hb.Retiring {
+				if row.Retiring == nil {
+					row.Retiring = map[string]string{}
+				}
+				row.Retiring[kid] = at.UTC().Format(time.RFC3339)
 			}
 			if hb.ReadAt.IsZero() {
 				row.HeartbeatAge = "never"

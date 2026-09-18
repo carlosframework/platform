@@ -171,6 +171,21 @@ func TestPrintRelayStatus(t *testing.T) {
 			wantNot: []string{"STALE", "older record", "disable pending"},
 		},
 		{
+			// The operator's mid-rotation question, and the only place the
+			// CLI can answer it: when may the old key leave this box's
+			// /etc/carlos/relay-masters (discussion #120).
+			name: "a retiring master names when it may be dropped",
+			res:  healthy,
+			modifier: func(r *apiRelayReply) {
+				r.RegionStatus = []apiRelayRegion{{
+					Region: "eu-west-1", Box: "relay-1", HeartbeatAge: "12s", Current: true,
+					LeaseLive: true, Listeners: []string{"udp:3478"}, Kids: []string{"k1", "k2"},
+					Retiring: map[string]string{"k1": "2026-09-09T12:00:00Z"},
+				}}
+			},
+			want: []string{"masters k1,k2", "retiring k1 after 2026-09-09T12:00:00Z"},
+		},
+		{
 			name: "stale names the relay's own reason",
 			res:  healthy,
 			modifier: func(r *apiRelayReply) {
