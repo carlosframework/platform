@@ -393,7 +393,15 @@ ours. **(codex R1-20)**
 
 - `apps/<acct>/<app>/relay.json`, CAS-guarded like `store.json`, is the
   **source of truth** for the app: `{enabled, incarnation, regions,
-  op, phase, config_generation, enabled_at, disabled_at}`. `op` is a
+  op, phase, issued_digest, issued_suffixes, cutovers, enabled_at,
+  disabled_at}`. `issued_digest` is the sha256 of the sealed envelope
+  that was delivered, which is what `Record.IssuedDigest` records and
+  what reconcile compares; an earlier draft of this spec called it
+  `config_generation` and no implementation ever carried that name.
+  `issued_suffixes` (region to the username suffix last issued) and
+  `cutovers` (the per-route member acknowledgements) are the other two
+  fields `relay.Record` has always carried and this listing has always
+  omitted. **(discussion #120)** `op` is a
   counter bumped by every operation; `phase` is one of `config`,
   `aggregate`, `done` and records how far the operation got. The
   incarnation is sixteen hex characters drawn at random at first

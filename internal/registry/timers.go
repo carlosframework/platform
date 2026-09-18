@@ -28,41 +28,43 @@ type Timer struct {
 	// when the row advances to a new occurrence (MarkTimerFired with a new
 	// due, FireTimerNow, or an upsert that moves next_at). Zero on rows
 	// written before the column existed; readers fall back to NextAt.
-	DueAt int64
+	DueAt        int64
+	Registration string `json:"-"`
 }
 
 var ErrTimerKind = errors.New("registry: timer exists with a different kind")
 
-const timerCols = `host, name, kind, spec, path, next_at, last_at, last_status, last_ms, attempts, created_at, due_at`
+const timerCols = `host, name, kind, spec, path, next_at, last_at, last_status, last_ms, attempts, created_at, due_at, registration`
 
 func scanTimer(row interface{ Scan(...any) error }) (Timer, error) {
 	var t Timer
-	err := row.Scan(&t.Host, &t.Name, &t.Kind, &t.Spec, &t.Path, &t.NextAt, &t.LastAt, &t.LastStatus, &t.LastMs, &t.Attempts, &t.CreatedAt, &t.DueAt)
+	err := row.Scan(&t.Host, &t.Name, &t.Kind, &t.Spec, &t.Path, &t.NextAt, &t.LastAt, &t.LastStatus, &t.LastMs, &t.Attempts, &t.CreatedAt, &t.DueAt, &t.Registration)
 	return t, err
 }
 
-// UpsertTimer inserts t, or updates an existing row's spec/path — moving
-// next_at (and due_at with it) only when spec or path changed or t.NextAt
-// is non-zero — and never touches the runner's columns on update.
+// UpsertTimer inserts t, or updates an existing row's spec/path. A changed spec/path or non-zero NextAt starts a new registration and resets attempts; unchanged declarations preserve delivery state.
 func (r *Registry) UpsertTimer(t Timer) error {
-	existing, err := r.GetTimer(t.Host, t.Name)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		_, err := r.sql.Exec(`INSERT INTO timers (`+timerCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-			t.Host, t.Name, t.Kind, t.Spec, t.Path, t.NextAt, t.LastAt, t.LastStatus, t.LastMs, t.Attempts, t.CreatedAt, t.DueAt)
-		return err
-	case err != nil:
+	const rearm = `(timers.spec != excluded.spec OR timers.path != excluded.path OR excluded.next_at != 0)`
+	res, err := r.sql.Exec(`INSERT INTO timers (`+timerCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,lower(hex(randomblob(16))))
+ON CONFLICT(host, name) DO UPDATE SET
+ spec=excluded.spec, path=excluded.path,
+ next_at=CASE WHEN `+rearm+` THEN excluded.next_at ELSE timers.next_at END,
+ due_at=CASE WHEN `+rearm+` THEN excluded.due_at ELSE timers.due_at END,
+ attempts=CASE WHEN `+rearm+` THEN 0 ELSE timers.attempts END,
+ registration=CASE WHEN `+rearm+` THEN excluded.registration ELSE timers.registration END
+WHERE timers.kind=excluded.kind`,
+		t.Host, t.Name, t.Kind, t.Spec, t.Path, t.NextAt, t.LastAt, t.LastStatus, t.LastMs, t.Attempts, t.CreatedAt, t.DueAt)
+	if err != nil {
 		return err
 	}
-	if existing.Kind != t.Kind {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrTimerKind
 	}
-	next, due := existing.NextAt, existing.DueAt
-	if existing.Spec != t.Spec || existing.Path != t.Path || t.NextAt != 0 {
-		next, due = t.NextAt, t.DueAt
-	}
-	_, err = r.sql.Exec(`UPDATE timers SET spec=?, path=?, next_at=?, due_at=? WHERE host=? AND name=?`, t.Spec, t.Path, next, due, t.Host, t.Name)
-	return err
+	return nil
 }
 
 func (r *Registry) GetTimer(host, name string) (*Timer, error) {
@@ -78,6 +80,11 @@ func (r *Registry) GetTimer(host, name string) (*Timer, error) {
 
 func (r *Registry) DeleteTimer(host, name string) error {
 	_, err := r.sql.Exec(`DELETE FROM timers WHERE host=? AND name=?`, host, name)
+	return err
+}
+
+func (r *Registry) DeleteTimerRegistration(host, name, registration string) error {
+	_, err := r.sql.Exec(`DELETE FROM timers WHERE host=? AND name=? AND registration=?`, host, name, registration)
 	return err
 }
 
@@ -130,7 +137,7 @@ func (r *Registry) DueTimers(now int64, limit int, excludeHosts []string) ([]Tim
 // delivered (a `carlos schedule run` is its own occurrence, not an early
 // delivery of the next natural one).
 func (r *Registry) FireTimerNow(host, name string, now int64) error {
-	_, err := r.sql.Exec(`UPDATE timers SET next_at=?, due_at=? WHERE host=? AND name=?`, now, now, host, name)
+	_, err := r.sql.Exec(`UPDATE timers SET next_at=?, due_at=?, attempts=0, registration=lower(hex(randomblob(16))) WHERE host=? AND name=?`, now, now, host, name)
 	return err
 }
 
@@ -138,10 +145,14 @@ func (r *Registry) FireTimerNow(host, name string, now int64) error {
 // due is the occurrence THAT next delivery is for: the same value as next
 // when the row advances, and the row's current DueAt when next is a retry
 // of the occurrence just attempted — the runner decides which.
-func (r *Registry) MarkTimerFired(host, name string, at int64, status string, ms int64, attempts int, next, due int64) error {
-	_, err := r.sql.Exec(`UPDATE timers SET last_at=?, last_status=?, last_ms=?, attempts=?, next_at=?, due_at=? WHERE host=? AND name=?`,
-		at, status, ms, attempts, next, due, host, name)
-	return err
+func (r *Registry) MarkTimerFired(host, name, registration string, at int64, status string, ms int64, attempts int, next, due int64) (bool, error) {
+	res, err := r.sql.Exec(`UPDATE timers SET last_at=?, last_status=?, last_ms=?, attempts=?, next_at=?, due_at=? WHERE host=? AND name=? AND registration=?`,
+		at, status, ms, attempts, next, due, host, name, registration)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n != 0, err
 }
 
 // SetTimerStatus writes last_status alone — converge's one word on a row

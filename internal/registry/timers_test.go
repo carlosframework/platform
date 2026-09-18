@@ -24,7 +24,7 @@ func TestTimersUpsertPreservesRunnerFields(t *testing.T) {
 	if err := r.UpsertTimer(Timer{Host: "h", Name: "sync", Kind: "schedule", Spec: "every 6h0m0s", Path: "/jobs/sync", NextAt: 100, CreatedAt: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.MarkTimerFired("h", "sync", 100, "204", 300, 0, 21700, 21700); err != nil {
+	if _, err := r.MarkTimerFired("h", "sync", timerRegistration(t, r, "h", "sync"), 100, "204", 300, 0, 21700, 21700); err != nil {
 		t.Fatal(err)
 	}
 	// Converge sees the same declaration again: spec/path unchanged, next_at
@@ -135,7 +135,7 @@ func TestTimersDueAtFollowsTheOccurrence(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A retry: next moves to the retry instant, due stays the occurrence.
-	if err := r.MarkTimerFired("h", "s", 3600, "503", 1, 1, 3660, 3600); err != nil {
+	if _, err := r.MarkTimerFired("h", "s", timerRegistration(t, r, "h", "s"), 3600, "503", 1, 1, 3660, 3600); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := r.GetTimer("h", "s")
@@ -143,7 +143,7 @@ func TestTimersDueAtFollowsTheOccurrence(t *testing.T) {
 		t.Fatalf("after retry: %+v", got)
 	}
 	// An advance: both move together.
-	if err := r.MarkTimerFired("h", "s", 3660, "204", 1, 0, 7200, 7200); err != nil {
+	if _, err := r.MarkTimerFired("h", "s", timerRegistration(t, r, "h", "s"), 3660, "204", 1, 0, 7200, 7200); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ = r.GetTimer("h", "s"); got.NextAt != 7200 || got.DueAt != 7200 {
@@ -286,5 +286,171 @@ func TestEarliestTimersEmpty(t *testing.T) {
 	}
 	if len(got) != 0 {
 		t.Errorf("EarliestTimers on an empty table = %v, want empty", got)
+	}
+}
+
+func timerRegistration(t *testing.T, r *Registry, host, name string) string {
+	t.Helper()
+	row, err := r.GetTimer(host, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return row.Registration
+}
+
+func TestTimerRegistrationProtectsMutations(t *testing.T) {
+	for _, mutation := range []string{"identical", "spec", "path", "manual", "recreate"} {
+		t.Run(mutation, func(t *testing.T) {
+			r := openTimersReg(t)
+			tm := Timer{Host: "h", Name: "s", Kind: "schedule", Spec: "every 1h0m0s", Path: "/jobs/sync", NextAt: 100, DueAt: 100, Attempts: 4, LastAt: 80, LastStatus: "503", LastMs: 1}
+			if err := r.UpsertTimer(tm); err != nil {
+				t.Fatal(err)
+			}
+			before, err := r.GetTimer(tm.Host, tm.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch mutation {
+			case "spec":
+				tm.Spec, tm.NextAt, tm.DueAt = "every 2h0m0s", 0, 0
+			case "path":
+				tm.Path, tm.NextAt, tm.DueAt = "/jobs/other", 0, 0
+			case "recreate":
+				if err := r.DeleteTimer(tm.Host, tm.Name); err != nil {
+					t.Fatal(err)
+				}
+				tm.Attempts = 0
+			}
+			if mutation == "manual" {
+				err = r.FireTimerNow(tm.Host, tm.Name, 100)
+			} else {
+				err = r.UpsertTimer(tm)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			replacement, err := r.GetTimer(tm.Host, tm.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if replacement.Registration == "" || replacement.Registration == before.Registration || replacement.Attempts != 0 {
+				t.Fatalf("new registration: %+v", replacement)
+			}
+			if _, err := r.MarkTimerFired(tm.Host, tm.Name, before.Registration, 100, "204", 3, 0, 3700, 3700); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.DeleteTimerRegistration(tm.Host, tm.Name, before.Registration); err != nil {
+				t.Fatal(err)
+			}
+			after, err := r.GetTimer(tm.Host, tm.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if *after != *replacement {
+				t.Fatalf("stale mutation changed registration: %+v -> %+v", replacement, after)
+			}
+			if err := r.DeleteTimerRegistration(tm.Host, tm.Name, after.Registration); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.GetTimer(tm.Host, tm.Name); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("current deletion: %v", err)
+			}
+		})
+	}
+}
+
+func TestTimerRegistrationLegacyMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	r, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.sql.Exec(`ALTER TABLE timers DROP COLUMN registration`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.sql.Exec(`INSERT INTO timers (host,name,kind,spec,path,next_at,created_at) VALUES ('h','s','once','at 100','/jobs/sync',100,1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		r, err = Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row, err := r.GetTimer("h", "s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.Registration != "" {
+			t.Fatalf("legacy registration: %q", row.Registration)
+		}
+		if _, err := r.MarkTimerFired("h", "s", row.Registration, 100, "503", 3, 1, 160, 100); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	row, err := r.GetTimer("h", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.NextAt != 160 || row.DueAt != 100 || row.Attempts != 1 {
+		t.Fatalf("legacy completion: %+v", row)
+	}
+	if err := r.FireTimerNow("h", "s", 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.MarkTimerFired("h", "s", "", 100, "204", 3, 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	row, err = r.GetTimer("h", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Registration == "" || row.NextAt != 100 || row.Attempts != 0 {
+		t.Fatalf("rearmed legacy: %+v", row)
+	}
+}
+
+func TestUnchangedTimerUpsertConcurrentWithCompletion(t *testing.T) {
+	r := openTimersReg(t)
+	tm := Timer{Host: "h", Name: "s", Kind: "schedule", Spec: "every 1h0m0s", Path: "/jobs/sync", NextAt: 100, DueAt: 100}
+	if err := r.UpsertTimer(tm); err != nil {
+		t.Fatal(err)
+	}
+	registration := timerRegistration(t, r, tm.Host, tm.Name)
+	tm.NextAt, tm.DueAt = 0, 0
+	for i := int64(1); i <= 100; i++ {
+		start := make(chan struct{})
+		errs := make(chan error, 9)
+		for n := 0; n < 8; n++ {
+			go func() { <-start; errs <- r.UpsertTimer(tm) }()
+		}
+		go func() {
+			<-start
+			_, err := r.MarkTimerFired(tm.Host, tm.Name, registration, i, "503", 1, 1, 100+i, 100)
+			errs <- err
+		}()
+		close(start)
+		for n := 0; n < 9; n++ {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+		}
+		row, err := r.GetTimer(tm.Host, tm.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.NextAt != 100+i || row.DueAt != 100 || row.LastAt != i || row.Attempts != 1 || row.Registration != registration {
+			t.Fatalf("completion overwritten at iteration %d: %+v", i, row)
+		}
 	}
 }

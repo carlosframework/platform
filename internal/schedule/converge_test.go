@@ -131,7 +131,7 @@ func TestConvergeMaterialisesDeclarationPerExecInstance(t *testing.T) {
 
 	// A second pass with nothing changed: no new reports, next_at untouched.
 	reports = nil
-	reg.MarkTimerFired("a.bab.oncarlos.com", "sync", now.Unix(), "204", 10, 0, 999, 999)
+	reg.MarkTimerFired("a.bab.oncarlos.com", "sync", scheduleTimerRegistration(t, reg, "a.bab.oncarlos.com", "sync"), now.Unix(), "204", 10, 0, 999, 999)
 	if err := c.Pass(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +190,7 @@ func TestConvergeRunSignalFiresOnceAcrossInstances(t *testing.T) {
 			t.Fatalf("%s not fired: %+v", h, tm)
 		}
 	}
-	reg.MarkTimerFired("a.bab.oncarlos.com", "sync", now.Unix(), "204", 1, 0, 777, 777)
+	reg.MarkTimerFired("a.bab.oncarlos.com", "sync", scheduleTimerRegistration(t, reg, "a.bab.oncarlos.com", "sync"), now.Unix(), "204", 1, 0, 777, 777)
 	c2.Pass(ctx) // same etag: must not re-fire
 	if tm, _ := reg.GetTimer("a.bab.oncarlos.com", "sync"); tm.NextAt != 777 {
 		t.Fatal("run signal replayed on an unchanged etag")
@@ -511,7 +511,7 @@ func TestConvergeRunSignalGoingAbsentIsNotAFire(t *testing.T) {
 	if err := c.Pass(ctx); err != nil {
 		t.Fatal(err)
 	}
-	reg.MarkTimerFired("a.bab.oncarlos.com", "sync", now.Unix(), "204", 1, 0, 777, 777)
+	reg.MarkTimerFired("a.bab.oncarlos.com", "sync", scheduleTimerRegistration(t, reg, "a.bab.oncarlos.com", "sync"), now.Unix(), "204", 1, 0, 777, 777)
 	if tm, _ := reg.GetTimer("a.bab.oncarlos.com", "sync"); tm.NextAt != 777 {
 		t.Fatalf("setup: run signal did not fire: %+v", tm)
 	}
@@ -596,4 +596,13 @@ func TestConvergeParksAScheduleThatNeverFires(t *testing.T) {
 	if due, _ := reg.DueTimers(now.Unix(), 10, nil); len(due) != 0 {
 		t.Fatalf("a parked row is due: %+v", due)
 	}
+}
+
+func scheduleTimerRegistration(t *testing.T, reg *registry.Registry, host, name string) string {
+	t.Helper()
+	row, err := reg.GetTimer(host, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return row.Registration
 }

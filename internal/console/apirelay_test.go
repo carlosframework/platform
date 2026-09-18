@@ -37,10 +37,17 @@ func relayURL(fx *consoleFixture, app string) string {
 // status reads, and the one a dead relay cannot move.
 func seedHeartbeat(t *testing.T, fx *consoleFixture, box, region string, age time.Duration, kids ...string) {
 	t.Helper()
+	seedHeartbeatRetiring(t, fx, box, region, age, nil, kids...)
+}
+
+// seedHeartbeatRetiring is seedHeartbeat with the retiring map set, for the
+// one test that covers the hop from a relay's heartbeat to the status reply.
+func seedHeartbeatRetiring(t *testing.T, fx *consoleFixture, box, region string, age time.Duration, retiring map[string]time.Time, kids ...string) {
+	t.Helper()
 	now := time.Now()
 	hb := relay.Heartbeat{
 		Box: box, Region: region, ReadAt: now.Add(-age), WrittenAt: now.Add(-age),
-		Listeners: []string{"udp:3478", "tcp:3478"}, Kids: kids,
+		Listeners: []string{"udp:3478", "tcp:3478"}, Kids: kids, Retiring: retiring,
 	}
 	if err := relay.WriteHeartbeat(context.Background(), fx.rel, hb); err != nil {
 		t.Fatalf("seed heartbeat: %v", err)
@@ -739,5 +746,40 @@ func TestAPIRelayStatusNeverAdoptsOnEmptyIssuedSuffixes(t *testing.T) {
 	rows := relayRouteRows(t, out)
 	if got := str(t, rows["a.titogo.oncarlos.com"], "delivery"); strings.Contains(got, "adopted") {
 		t.Fatalf("delivery = %q, an empty-IssuedSuffixes record must never read as adopted", got)
+	}
+}
+
+// TestAPIRelayStatusCarriesRetiringMasters covers the hop from a relay's
+// heartbeat to the status reply (discussion #120). Without it the console
+// half of the retiring display can be deleted with the whole suite green,
+// and an operator mid-rotation silently reads "nothing is retiring" — which
+// is indistinguishable from the true answer and is the wrong one to act on.
+func TestAPIRelayStatusCarriesRetiringMasters(t *testing.T) {
+	fx, _ := relayFixture(t, "code-relay-retiring")
+	token := cliToken(t, fx, "alice@keymail.dev", "code-relay-retiring-2")
+	if status, out := postJSON(t, relayURL(fx, "titogo"), map[string]any{}, token); status != http.StatusOK {
+		t.Fatalf("enable = %d %v, want 200", status, out)
+	}
+
+	retire := time.Date(2026, 9, 9, 12, 0, 0, 0, time.UTC)
+	seedHeartbeatRetiring(t, fx, "box1", "eu-west-1", time.Minute,
+		map[string]time.Time{"k1": retire}, "k1", "k2")
+
+	status, out := getJSON(t, relayURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v, want 200", status, out)
+	}
+	row := regionRow(t, out, 0)
+	got, ok := row["retiring"].(map[string]any)
+	if !ok {
+		t.Fatalf("region row carries no retiring map: %#v", row)
+	}
+	if got["k1"] != retire.Format(time.RFC3339) {
+		t.Errorf("retiring[k1] = %v, want %s", got["k1"], retire.Format(time.RFC3339))
+	}
+	// k2 is loaded but carries no retirement date, so it must be absent
+	// rather than present with a zero time.
+	if _, ok := got["k2"]; ok {
+		t.Errorf("k2 has no retirement date and must not appear: %#v", got)
 	}
 }

@@ -124,6 +124,13 @@ type Config struct {
 	// test seam and nothing else: production is :3478 on both, per spec §3,
 	// and no env may move them. Empty means the constants above.
 	udp, tcp string
+
+	// extraAllow is the same kind of seam, for the same reason. A relay on a
+	// real box never permits a loopback peer, and an end-to-end test that
+	// carries traffic between two sockets on this machine has nowhere else
+	// to put them. Unexported so no env and no operator can widen the peer
+	// policy; ServerConfig.ExtraAllow is the reviewed, production-facing one.
+	extraAllow []*net.IPNet
 }
 
 // ConfigFromEnv builds a Config from the unit's environment. imdsIP and
@@ -242,20 +249,21 @@ func Serve(ctx context.Context, cfg Config, logf func(string, ...any)) error {
 		tcp = relayTCPAddr
 	}
 	srv, err := NewServer(ServerConfig{
-		Region:    cfg.Region,
-		RelayIP:   cfg.PublicIP,
-		UDP:       udp,
-		TCP:       tcp,
-		MinPort:   49152,
-		MaxPort:   65535,
-		DenyCIDRs: cfg.DenyCIDRs,
-		Limits:    cfg.Limits,
-		Now:       now,
-		Log:       logf,
-		Meter:     meter,
-		Masters:   func() *Masters { mu.Lock(); defer mu.Unlock(); return masters },
-		Authority: func() *Authority { mu.Lock(); defer mu.Unlock(); return auth },
-		Lease:     func(t time.Time) bool { mu.Lock(); defer mu.Unlock(); return lease.Live(t) },
+		Region:     cfg.Region,
+		RelayIP:    cfg.PublicIP,
+		UDP:        udp,
+		TCP:        tcp,
+		MinPort:    49152,
+		MaxPort:    65535,
+		DenyCIDRs:  cfg.DenyCIDRs,
+		ExtraAllow: cfg.extraAllow,
+		Limits:     cfg.Limits,
+		Now:        now,
+		Log:        logf,
+		Meter:      meter,
+		Masters:    func() *Masters { mu.Lock(); defer mu.Unlock(); return masters },
+		Authority:  func() *Authority { mu.Lock(); defer mu.Unlock(); return auth },
+		Lease:      func(t time.Time) bool { mu.Lock(); defer mu.Unlock(); return lease.Live(t) },
 	})
 	if err != nil {
 		return err
@@ -309,6 +317,7 @@ func Serve(ctx context.Context, cfg Config, logf func(string, ...any)) error {
 			ReadAt:       lease.Last(), // the last SUCCESSFUL read, never the wall clock
 			Listeners:    listeners,
 			Kids:         kidsOf(masters),
+			Retiring:     retiringOf(masters),
 			MastersError: mastersE,
 		}
 		if err != nil {
@@ -435,6 +444,18 @@ func kidsOf(m *Masters) []string {
 		return nil
 	}
 	return m.Kids()
+}
+
+// retiringOf is Masters.Retiring with the same nil guard kidsOf carries.
+func retiringOf(m *Masters) map[string]time.Time {
+	if m == nil {
+		return nil
+	}
+	r := m.Retiring()
+	if len(r) == 0 {
+		return nil
+	}
+	return r
 }
 
 // readPSI reads the `some avg10` percentage out of a pressure-stall file
