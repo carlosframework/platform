@@ -38,10 +38,16 @@ func flagUsage(fs *flag.FlagSet, header string) func() {
 // loadConfig reads (config.go).
 func consoleOption(fs *flag.FlagSet, usage string) *string {
 	c := fs.String("console", "", usage)
+	destinationOption(fs)
+	return c
+}
+
+// destinationOption registers --destination / -d alone, for the verbs that
+// read or write .carlos/config without taking --console (auth default).
+func destinationOption(fs *flag.FlagSet) {
 	fs.Var(destinationValue{}, "destination",
 		"use the `name`d block from .carlos/config's destinations (default: CARLOS_DESTINATION, else the file's default or only one)")
 	fs.Var(destinationValue{}, cliAliases["destination"], "alias for --destination")
-	return c
 }
 
 // destinationValue writes straight to destinationFlag. A flag.Value rather

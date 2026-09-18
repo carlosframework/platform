@@ -406,16 +406,8 @@ func saveConfigAccount(path, console, account string, dirPerm os.FileMode) error
 // default or only block, else at the top level. A file that cannot say
 // which block is refused, as it is on read.
 func writeConfigKeys(path string, set map[string]any, dirPerm os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, dirPerm); err != nil {
-		return err
-	}
-	all := map[string]any{}
-	if raw, err := os.ReadFile(path); err == nil {
-		if err := json.Unmarshal(raw, &all); err != nil {
-			return fmt.Errorf("%s is not readable as a carlos config: %w", path, err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	all, err := readConfigMap(path)
+	if err != nil {
 		return err
 	}
 	into, err := configWriteTarget(path, all)
@@ -424,6 +416,36 @@ func writeConfigKeys(path string, set map[string]any, dirPerm os.FileMode) error
 	}
 	for k, v := range set {
 		into[k] = v
+	}
+	return writeConfigMap(path, all, dirPerm)
+}
+
+// readConfigMap reads a config as raw JSON, every key kept — the form a
+// rewrite must start from. A missing file is an empty map.
+func readConfigMap(path string) (map[string]any, error) {
+	all := map[string]any{}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return all, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &all); err != nil {
+		return nil, fmt.Errorf("%s is not readable as a carlos config: %w", path, err)
+	}
+	if all == nil { // the file said null
+		all = map[string]any{}
+	}
+	return all, nil
+}
+
+// writeConfigMap writes all to path, temp-file-then-rename (see
+// writeConfigKeys).
+func writeConfigMap(path string, all map[string]any, dirPerm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
+		return err
 	}
 	body, err := json.MarshalIndent(all, "", "  ")
 	if err != nil {

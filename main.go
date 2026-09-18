@@ -112,6 +112,8 @@ func main() {
 		RunLedger(args)
 	case "auth":
 		RunAuth(args)
+	case "config":
+		RunConfig(args)
 	case "accounts":
 		RunAccounts(args)
 	case "apps":
@@ -177,6 +179,8 @@ flags; --app, the flag on nearly every app verb, shortens to -a.
 
 Your apps — ship and run software on a CARLOS deployment
   auth            log in, see who this terminal is, log out
+  config          edit .carlos/config: "config destinations" lists, adds,
+                   changes and removes the named places -d deploys to
   apps            create | place | delete | restore an app name — --place
                    fleet/<f> claims and places in one step, and "apps place"
                    repoints an app's routes and instances onto a customer
