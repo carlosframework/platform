@@ -46,17 +46,27 @@ func newStoreWalkLocks() *storeWalkLocks {
 	return &storeWalkLocks{m: make(map[string]*storeWalkLock)}
 }
 
-// lock blocks until this app's walk lock is held, and returns the release.
+// storeWalkKey is the map's key shape, in one place because tests inspect the
+// map to prove a second walk really queued. When the environment joined the
+// key on 2026-09-19 the literal was restated in two test files, and both went
+// on compiling while reading a refcount that could never move — they failed
+// as "the waiter never registered", which is a sentence about the lock rather
+// than about the key. Derive it here.
+func storeWalkKey(acct, app, env string) string { return acct + "/" + app + "/" + env }
+
+// lock blocks until this store's walk lock is held, and returns the release.
 // The caller defers it:
 //
-//	defer s.storeWalks.lock(acct.Sqid, app)()
+//	defer s.storeWalks.lock(acct.Sqid, app, env)()
 //
-// The key is the account AND the app: two apps in one account share no estate
-// (one bucket and one IAM user each, both named for the pair — objstore's
-// MintedBucket and UserName), so serialising across them would cost
-// concurrency and buy nothing.
-func (l *storeWalkLocks) lock(acct, app string) func() {
-	key := acct + "/" + app
+// The key is the account, the app AND the environment ("" for the app's own
+// store): two apps in one account share no estate, and since 2026-09-19 two
+// STORES of one app share none either — a bucket, an IAM user and a config
+// bundle each, all named for the triple (objstore's MintedBucketIn and
+// UserNameIn). Serialising across any of them would cost concurrency and buy
+// nothing.
+func (l *storeWalkLocks) lock(acct, app, env string) func() {
+	key := storeWalkKey(acct, app, env)
 	l.mu.Lock()
 	e := l.m[key]
 	if e == nil {

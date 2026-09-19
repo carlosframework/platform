@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
@@ -166,6 +168,43 @@ func KeyIn(acct, app, env string) string {
 		return Key(acct, app)
 	}
 	return StoresPrefix(acct, app) + env + ".json"
+}
+
+// StoreEnvironments names every ENVIRONMENT this app has a store for, sorted,
+// from a prefix listing — the app's own store is not among them. An app with
+// none lists empty, not an error, the same convention as appconfig's
+// ListEnvironments and for the same reason: "none" is a state a status page
+// has to print either way.
+//
+// A key that is not <env>.json is skipped rather than guessed at: this
+// prefix is ours alone, so anything else under it is somebody's hand edit,
+// and a malformed name must not become a bucket coordinate.
+func StoreEnvironments(ctx context.Context, s release.Store, acct, app string) ([]string, error) {
+	if !release.ValidAccount(acct) {
+		return nil, fmt.Errorf("objstore: invalid account %q", acct)
+	}
+	if !release.ValidApp(app) {
+		return nil, fmt.Errorf("objstore: invalid app %q", app)
+	}
+	prefix := StoresPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(keys))
+	for _, key := range keys {
+		name, ok := strings.CutPrefix(key, prefix)
+		if !ok {
+			continue
+		}
+		name, ok = strings.CutSuffix(name, ".json")
+		if !ok || !appconfig.ValidEnvironmentName(name) {
+			continue
+		}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 var envPrefixRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,31}$`)

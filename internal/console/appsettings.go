@@ -987,7 +987,7 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	// landing between reading it and tearing it down would make both stale —
 	// the shape objstore's deleteRecordIfUnchanged is guarding against from
 	// the other end (objstore/walk.go:560).
-	defer s.storeWalks.lock(acct.Sqid, app)()
+	defer s.storeWalks.lock(acct.Sqid, app, "")()
 	rec, _, err := objstore.Get(ctx, s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
 		log.Printf("console: store destroy read %s/%s: %v", acct.Sqid, app, err)

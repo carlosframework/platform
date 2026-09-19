@@ -277,7 +277,7 @@ func waitStoreProvisionQueued(t *testing.T, fx *consoleFixture) {
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		fx.srv.storeWalks.mu.Lock()
-		e := fx.srv.storeWalks.m[fx.sqid+"/titogo"]
+		e := fx.srv.storeWalks.m[storeWalkKey(fx.sqid, "titogo", "")]
 		refs := 0
 		if e != nil {
 			refs = e.refs

@@ -408,7 +408,7 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 	// from this record, and a grant landing in between would leave the purge
 	// sweeping a prefix whose bucket and IAM user were just re-created
 	// (objstore/walk.go:560's window, from the other end).
-	unlockStoreWalk := s.storeWalks.lock(acct.Sqid, app)
+	unlockStoreWalk := s.storeWalks.lock(acct.Sqid, app, "")
 	defer unlockStoreWalk()
 	if rec, _, rerr := objstore.Get(r.Context(), s.cfg.Releases, acct.Sqid, app); rerr == nil && rec != nil && (rec.Provisioned != nil || rec.Grant != nil) {
 		if s.cfg.StoreProvisioner == nil {
