@@ -423,10 +423,15 @@ var certMirrorBootTimeout = 20 * time.Second
 // certRefreshConcurrency bounds the in-flight gets in Refresh. It is a
 // latency fix, not a throughput one: the pass costs
 // ceil(count/concurrency) x latency instead of count x latency, which at
-// 101 certs and a 250ms round trip is about 2s instead of 25s. Bounded so a
-// deployment with thousands of published certs opens a predictable number of
-// connections rather than one per object.
-const certRefreshConcurrency = 16
+// 101 certs and a 250ms round trip is about 2s instead of 25s.
+//
+// Ten, not sixteen, because the AWS SDK's default transport keeps ten idle
+// connections per host (DefaultHTTPTransportMaxIdleConnsPerHost) and nothing
+// here overrides it. Sixteen in flight means six connections closed at the
+// end of every pass and re-handshaked on the next one, forever, on a 30s
+// poll — about a dozen extra cross-region TLS handshakes a minute for one
+// extra wave's worth of latency.
+const certRefreshConcurrency = 10
 
 // certSnapshot is one poll's result, swapped in whole. Immutable once
 // published, so readers hold no lock beyond the pointer read.
@@ -665,19 +670,50 @@ func (m *certMirror) Refresh(ctx context.Context) error {
 		err  error
 	}
 	results := make([]result, len(items))
-	sem := make(chan struct{}, certRefreshConcurrency)
+	// A fixed pool pulling indices off a channel, NOT a goroutine per object
+	// parked on a semaphore. The distinction only shows up at scale, and it is
+	// the whole point of having a bound: goroutine-per-object costs one stack
+	// per cert before a single one is read, so a deployment with a million
+	// published certs would spend gigabytes on goroutines that are all waiting
+	// for one of sixteen slots.
+	//
+	// Workers also select on ctx.Done, so a cancelled boot refresh stops
+	// handing out work instead of draining the whole queue through Get. (It
+	// still waits for the gets already in flight: Refresh has never been a
+	// hard bound on its own wall clock, and certMirrorBootTimeout bounds the
+	// requests, not this function's return.)
+	workers := min(certRefreshConcurrency, len(items))
+	idx := make(chan int)
 	var wg sync.WaitGroup
-	for i, it := range items {
+	for range workers {
 		wg.Add(1)
-		go func(i int, key string) {
+		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			body, _, err := m.s.Get(ctx, key)
-			results[i] = result{body: body, err: err}
-		}(i, it.key)
+			for i := range idx {
+				body, _, err := m.s.Get(ctx, items[i].key)
+				results[i] = result{body: body, err: err}
+			}
+		}()
 	}
+	for i := range items {
+		select {
+		case idx <- i:
+		case <-ctx.Done():
+			// Leaves results[i:] zero — a nil body with a nil error, which
+			// the apply loop below reads as a successful empty get. Set the
+			// context's error on the rest so they take the failed-get branch
+			// and carry the previous copy forward instead.
+			for j := i; j < len(items); j++ {
+				results[j] = result{err: ctx.Err()}
+			}
+			close(idx)
+			wg.Wait()
+			goto apply
+		}
+	}
+	close(idx)
 	wg.Wait()
+apply:
 
 	// Applied in key order, not completion order, so a partial poll reports
 	// the same lastErr whichever way the fetches happened to interleave.

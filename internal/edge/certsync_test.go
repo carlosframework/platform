@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1856,10 +1857,11 @@ func TestDeploymentHostIsAllowedOnASingleBoxDeployment(t *testing.T) {
 // reads the deployment bucket from the other side of the planet.
 type slowStore struct {
 	release.Store
-	delay time.Duration
-	mu    sync.Mutex
-	peak  int // greatest number of gets in flight at once
-	cur   int
+	delay          time.Duration
+	mu             sync.Mutex
+	peak           int // greatest number of gets in flight at once
+	cur            int
+	peakGoroutines int
 }
 
 func (s *slowStore) Get(ctx context.Context, key string) ([]byte, string, error) {
@@ -1867,6 +1869,12 @@ func (s *slowStore) Get(ctx context.Context, key string) ([]byte, string, error)
 	s.cur++
 	if s.cur > s.peak {
 		s.peak = s.cur
+	}
+	// Sampled while the queue is deepest, which is what tells a fixed worker
+	// pool from one goroutine per object: the first is flat in the number of
+	// objects, the second is not.
+	if g := runtime.NumGoroutine(); g > s.peakGoroutines {
+		s.peakGoroutines = g
 	}
 	s.mu.Unlock()
 	time.Sleep(s.delay)
@@ -1899,23 +1907,42 @@ func TestCertMirrorRefreshFetchesConcurrently(t *testing.T) {
 	s := &slowStore{Store: inner, delay: delay}
 	m := newCertMirror(s, nil)
 
+	base := runtime.NumGoroutine()
 	start := time.Now()
 	if err := m.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	took := time.Since(start)
 
-	// Serial would be at least certs*delay (800ms). Concurrency 16 puts it
-	// near ceil(40/16)*20ms = 60ms; half the serial cost is a wide margin
-	// that still fails loudly if the loop goes back to one at a time.
+	// Serial would be at least certs*delay (800ms).
 	if serial := certs * delay; took > serial/2 {
 		t.Errorf("refresh took %s, serial would be ~%s — the gets are not concurrent", took, serial)
 	}
-	if s.peak < 2 {
-		t.Errorf("peak gets in flight = %d, want more than one", s.peak)
+	// The wall-clock bound above is weak on its own: it admits any
+	// concurrency of about three or more, so a silent drop from ten to four
+	// would pass it while putting a far-from-bucket box back over the update
+	// gate.
+	//
+	// The floor is a LITERAL, deliberately. Deriving it from
+	// certRefreshConcurrency makes the assertion move with the thing it is
+	// meant to pin, and a change of the constant to 4 then passes — which is
+	// exactly what happened to the first version of this line. Eight is the
+	// arithmetic that matters: the update gate allows 20s, a far box is
+	// ~250ms a round trip, so the pass must not exceed ~80 waves, and at a
+	// few hundred published certs that needs most of ten in flight.
+	const floor = 8
+	if s.peak < floor {
+		t.Errorf("peak gets in flight = %d, want at least %d — too little concurrency to fit the update gate on a far-from-bucket box", s.peak, floor)
 	}
 	if s.peak > certRefreshConcurrency {
 		t.Errorf("peak gets in flight = %d, above the %d bound", s.peak, certRefreshConcurrency)
+	}
+	// And the pool is FIXED: goroutines must not scale with the number of
+	// objects. A goroutine per object costs one stack per cert before a
+	// single one is read, which is the shape that breaks at a million certs
+	// rather than at a hundred.
+	if s.peakGoroutines > base+certRefreshConcurrency+8 {
+		t.Errorf("peak goroutines = %d with %d baseline and %d objects — the pool is not fixed", s.peakGoroutines, base, certs)
 	}
 	// And it still mirrors everything it was asked for.
 	for i := range certs {
