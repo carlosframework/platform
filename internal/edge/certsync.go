@@ -420,6 +420,14 @@ var certMirrorTimeout = 2 * time.Minute
 // serve from while the loop catches up.
 var certMirrorBootTimeout = 20 * time.Second
 
+// certRefreshConcurrency bounds the in-flight gets in Refresh. It is a
+// latency fix, not a throughput one: the pass costs
+// ceil(count/concurrency) x latency instead of count x latency, which at
+// 101 certs and a 250ms round trip is about 2s instead of 25s. Bounded so a
+// deployment with thousands of published certs opens a predictable number of
+// connections rather than one per object.
+const certRefreshConcurrency = 16
+
 // certSnapshot is one poll's result, swapped in whole. Immutable once
 // published, so readers hold no lock beyond the pointer read.
 type certSnapshot struct {
@@ -616,6 +624,30 @@ func (m *certMirror) Refresh(ctx context.Context) error {
 	next := make(map[string][]byte, len(keys))
 	var tried, failed int
 	var lastErr error
+
+	// The eligible names first, then their bodies CONCURRENTLY. The fetch is
+	// one round trip per object and the objects are independent, so doing
+	// them one after another makes the whole pass cost
+	// count x latency — which is fine beside the bucket and is not fine
+	// across the planet.
+	//
+	// That is not hypothetical (amadan #118 thread, diagnosed 2026-09-19).
+	// The Sydney box reads this deployment's bucket in eu-west-1 at ~250ms a
+	// round trip. At 101 published certs the serial pass took ~25s, blowing
+	// certMirrorBootTimeout, and since this refresh runs BEFORE either
+	// listener binds, the edge was not serving until it finished. The
+	// self-update gate waits 20s for the edge to answer on loopback, so that
+	// box failed its gate, rolled back, failed the rollback's gate too, and
+	// took no update at all from 2026-09-07 to 2026-09-19.
+	//
+	// The count is what makes it a fleet problem rather than an AU one: every
+	// box pays count x latency, so each new published cert moves every box
+	// closer to the same cliff. us-east-1 at ~75ms is about a third of the
+	// way there at today's count.
+	type fetch struct {
+		key, name string
+	}
+	var items []fetch
 	for _, key := range keys {
 		name, ok := strings.CutPrefix(key, certPrefix)
 		// publishableCertName is the same filter the publish side applies:
@@ -624,8 +656,33 @@ func (m *certMirror) Refresh(ctx context.Context) error {
 		if !ok || !publishableCertName(name) {
 			continue
 		}
-		tried++
-		body, _, err := m.s.Get(ctx, key)
+		items = append(items, fetch{key: key, name: name})
+	}
+	tried = len(items)
+
+	type result struct {
+		body []byte
+		err  error
+	}
+	results := make([]result, len(items))
+	sem := make(chan struct{}, certRefreshConcurrency)
+	var wg sync.WaitGroup
+	for i, it := range items {
+		wg.Add(1)
+		go func(i int, key string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			body, _, err := m.s.Get(ctx, key)
+			results[i] = result{body: body, err: err}
+		}(i, it.key)
+	}
+	wg.Wait()
+
+	// Applied in key order, not completion order, so a partial poll reports
+	// the same lastErr whichever way the fetches happened to interleave.
+	for i, it := range items {
+		body, err := results[i].body, results[i].err
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 			// Raced a delete between the list and the get — a spent token. Not
@@ -639,12 +696,12 @@ func (m *certMirror) Refresh(ctx context.Context) error {
 			// the previous copy of this name forward and keep going.
 			failed++
 			lastErr = err
-			if body, ok := prev.entries[name]; ok {
-				next[name] = body
+			if body, ok := prev.entries[it.name]; ok {
+				next[it.name] = body
 			}
 			continue
 		}
-		next[name] = body
+		next[it.name] = body
 	}
 	if tried > 0 && failed == tried {
 		// Nothing at all could be read: that is a bucket fault, not an object

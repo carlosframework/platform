@@ -1851,3 +1851,76 @@ func TestDeploymentHostIsAllowedOnASingleBoxDeployment(t *testing.T) {
 		t.Fatal("with an empty home map, deploymentHost must be exactly Allowed")
 	}
 }
+
+// slowStore adds a fixed delay to every Get, standing in for a box that
+// reads the deployment bucket from the other side of the planet.
+type slowStore struct {
+	release.Store
+	delay time.Duration
+	mu    sync.Mutex
+	peak  int // greatest number of gets in flight at once
+	cur   int
+}
+
+func (s *slowStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.mu.Lock()
+	s.cur++
+	if s.cur > s.peak {
+		s.peak = s.cur
+	}
+	s.mu.Unlock()
+	time.Sleep(s.delay)
+	s.mu.Lock()
+	s.cur--
+	s.mu.Unlock()
+	return s.Store.Get(ctx, key)
+}
+
+// TestCertMirrorRefreshFetchesConcurrently is amadan #118's second half as a
+// test. The mirror's boot refresh runs BEFORE either listener binds, so its
+// cost is the edge's time-to-serve; the self-update gate allows 20s for the
+// edge to answer on loopback. Serially, the pass costs count x latency, and
+// the Sydney box (101 certs, ~250ms to eu-west-1) therefore took ~25s to
+// start serving and failed every gate from 2026-09-07 to 2026-09-19.
+//
+// The property is that the pass does NOT cost count x latency. Asserted as
+// wall-clock against a deliberately slow store, and by the peak number of
+// gets in flight, so a change that quietly re-serialises it is caught by
+// both.
+func TestCertMirrorRefreshFetchesConcurrently(t *testing.T) {
+	const (
+		certs = 40
+		delay = 20 * time.Millisecond
+	)
+	inner := release.NewDirStore(t.TempDir())
+	for i := range certs {
+		putBucket(t, inner, fmt.Sprintf("host%02d.example.com", i), []byte("PEM"))
+	}
+	s := &slowStore{Store: inner, delay: delay}
+	m := newCertMirror(s, nil)
+
+	start := time.Now()
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	took := time.Since(start)
+
+	// Serial would be at least certs*delay (800ms). Concurrency 16 puts it
+	// near ceil(40/16)*20ms = 60ms; half the serial cost is a wide margin
+	// that still fails loudly if the loop goes back to one at a time.
+	if serial := certs * delay; took > serial/2 {
+		t.Errorf("refresh took %s, serial would be ~%s — the gets are not concurrent", took, serial)
+	}
+	if s.peak < 2 {
+		t.Errorf("peak gets in flight = %d, want more than one", s.peak)
+	}
+	if s.peak > certRefreshConcurrency {
+		t.Errorf("peak gets in flight = %d, above the %d bound", s.peak, certRefreshConcurrency)
+	}
+	// And it still mirrors everything it was asked for.
+	for i := range certs {
+		if _, ok := m.Cert(fmt.Sprintf("host%02d.example.com", i)); !ok {
+			t.Fatalf("host%02d.example.com missing from the mirror", i)
+		}
+	}
+}
