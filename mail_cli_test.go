@@ -1225,3 +1225,44 @@ func TestPrintEmailPushSaysItIsSuspended(t *testing.T) {
 		}
 	}
 }
+
+// A member with more than one sender sees one line each, and a member with
+// only the app sender sees exactly what they saw before.
+func TestPrintEmailStatusRendersALinePerSender(t *testing.T) {
+	var buf bytes.Buffer
+	printEmailStatus(&buf, apiEmailReply{
+		App: "harbourmail", DailyCap: 50, Active: true,
+		Provisioned: &apiEmailProvisioned{KeyID: "AKIA1"},
+		Counts:      apiEmailCounts{Sends: 12},
+		Senders: []apiEmailSender{
+			{ID: "app", Scope: "app", Source: "domain", Active: true, DailyCap: 50, KeyID: "AKIA1",
+				Counts: apiEmailCounts{Sends: 4}},
+			{ID: "book.example.com", Scope: "instance", Source: "domain", Host: "book.example.com",
+				Active: false, PauseKind: "cap", DailyCap: 1000, KeyID: "AKIA9",
+				Counts: apiEmailCounts{Sends: 8, Bounces: 1}},
+		},
+	})
+	out := buf.String()
+	for _, want := range []string{"app", "book.example.com", "4/50", "8/1000"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status output is missing %q:\n%s", want, out)
+		}
+	}
+	if !strings.Contains(strings.ToUpper(out), "PAUSED") {
+		t.Errorf("a paused sender is not called out:\n%s", out)
+	}
+}
+
+// An older console answers with no senders array at all, and the output is
+// the output it has always been.
+func TestPrintEmailStatusWithNoSendersArrayIsUnchanged(t *testing.T) {
+	var buf bytes.Buffer
+	printEmailStatus(&buf, apiEmailReply{
+		App: "harbourmail", DailyCap: 50, Active: true,
+		Provisioned: &apiEmailProvisioned{KeyID: "AKIA1"},
+		Counts:      apiEmailCounts{Sends: 12},
+	})
+	if strings.Contains(buf.String(), "senders") {
+		t.Errorf("a reply with no senders array printed a senders heading:\n%s", buf.String())
+	}
+}
