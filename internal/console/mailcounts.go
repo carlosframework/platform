@@ -193,7 +193,7 @@ func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender stri
 	if a, err := s.store.AccountBySqid(acct); err != nil {
 		log.Printf("console: mail resume audit: resolving account %s: %v", acct, err)
 	} else if a != nil {
-		s.audit(a, app, "ses", "mail.resumed", fmt.Sprintf("%s/%s: daily cap pause cleared on the UTC day roll", app, sender))
+		s.audit(a, app, "ses", "mail.resumed", fmt.Sprintf("%s: daily cap pause cleared on the UTC day roll", mailAuditSubject(app, sender)))
 	}
 	fresh, _, err := mail.GetSender(ctx, s.cfg.Releases, acct, app, sender)
 	if err != nil {
@@ -283,9 +283,25 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app, sender string
 	if a, err := s.store.AccountBySqid(acct); err != nil {
 		log.Printf("console: mail pause audit: resolving account %s: %v", acct, err)
 	} else if a != nil {
-		s.audit(a, app, "ses", "mail.paused", fmt.Sprintf("%s/%s: %s", app, sender, reason))
+		s.audit(a, app, "ses", "mail.paused", fmt.Sprintf("%s: %s", mailAuditSubject(app, sender), reason))
 	}
 	return true, reason, nil
+}
+
+// mailAuditSubject names what a pause or resume audit line is about. These
+// lines render on the app overview page, so they are member-facing copy
+// that never went through this repo's copy-review gate for the "/sender"
+// form. Every app has exactly one sender today (the app sender, mail.
+// SenderAppID), so naming it on that line would add "/app" for zero
+// information a member could use, and would be an unreviewed copy change.
+// Only a sender OTHER than the app sender earns the "/sender" suffix, which
+// keeps every live app's audit line byte-identical to what it already
+// prints.
+func mailAuditSubject(app, sender string) string {
+	if sender == mail.SenderAppID {
+		return app
+	}
+	return app + "/" + sender
 }
 
 // RATE AND MANUAL PAUSES NEVER AUTO-RESUME. A RATE pause that lifted itself
