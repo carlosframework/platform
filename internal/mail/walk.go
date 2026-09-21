@@ -967,20 +967,35 @@ func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app
 	return rec, nil
 }
 
-// SetPaused stops or resumes sending — every principal this app owns, not
-// just the delivered one.
+// ErrPerInstance refuses a resume aimed at an app sender whose app has moved
+// to per-instance senders (design section 6.3). Nothing sets PerInstance in this
+// release; the refusal exists so that nothing can set it later without this
+// guard already being in place and tested.
+var ErrPerInstance = errors.New("mail: the app sender is in per-instance mode")
+
+// SetPaused stops or resumes the APP sender, which is every sender an app
+// has until instance senders exist. Its signature is unchanged so the
+// operator door and the limiter keep calling it exactly as they did.
+func SetPaused(ctx context.Context, s release.Store, p Provisioner,
+	acct, app string, paused bool, kind string, now time.Time) (*Record, error) {
+
+	sn, err := SetSenderPaused(ctx, s, p, acct, app, SenderAppID, paused, kind, now)
+	if err != nil {
+		return nil, err
+	}
+	return sn.record(app), nil
+}
+
+// SetSenderPaused toggles one sender's keys, never its policy. A policy
+// rewrite would have to be undone correctly to resume, and a half-failed
+// rewrite leaves a grant that is neither the old one nor the new one;
+// deactivating a key is atomic at IAM and trivially reversible.
 //
-// It toggles the KEY, never the policy. A policy rewrite would have to be
-// undone correctly to resume, and a half-failed rewrite leaves a grant that
-// is neither the old one nor the new one. Deactivating a key is atomic at
-// IAM and trivially reversible.
-//
-// BOTH of the delivered user's keys are toggled: an app mid-rotation still
-// holds the previous credential, and pausing only the current one would
-// leave it sending. Every standalone credential (I2) is toggled too — each
-// is its OWN IAM user, so there is no two-key ceiling interaction, and
-// skipping them would leave a tenant paused for abuse still sending from the
-// same verified domain through, say, a laptop credential.
+// BOTH of the delivered user's keys are toggled, because an app
+// mid-rotation still holds the previous credential, and every standalone
+// credential of this sender is toggled too — each is its own IAM user, so
+// there is no two-key ceiling interaction, and skipping them would leave a
+// tenant paused for abuse still sending through a laptop credential.
 //
 // kind records WHICH automatic pause this is (mail.PauseKindCap or
 // mail.PauseKindRate) so mailcounts.go's enforceMailLimits can tell a
@@ -990,18 +1005,25 @@ func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app
 // (paused == false): PauseKind is always cleared back to "" on resume,
 // whatever resumed it, so a record never carries a stale kind from a pause
 // that is already lifted.
-func SetPaused(ctx context.Context, s release.Store, p Provisioner,
-	acct, app string, paused bool, kind string, now time.Time) (*Record, error) {
+//
+// A resume is refused while PerInstance is set: the app's instances still
+// hold this credential, and re-arming it is exactly what per-instance mode
+// exists to prevent. A pause is always allowed.
+func SetSenderPaused(ctx context.Context, s release.Store, p Provisioner,
+	acct, app, sender string, paused bool, kind string, now time.Time) (*Sender, error) {
 
-	rec, etag, err := Get(ctx, s, acct, app)
+	sn, etag, err := GetSender(ctx, s, acct, app, sender)
 	if err != nil {
 		return nil, err
 	}
-	if rec == nil || rec.Provisioned == nil {
+	if sn == nil || sn.Provisioned == nil {
 		return nil, ErrNotProvisioned
 	}
-	user := rec.Provisioned.IAMUser
-	for _, id := range []string{rec.Provisioned.KeyID, rec.Provisioned.PrevKeyID} {
+	if !paused && sn.PerInstance {
+		return nil, fmt.Errorf("mail: %s/%s: resume its instance senders instead: %w", acct, app, ErrPerInstance)
+	}
+	user := sn.Provisioned.IAMUser
+	for _, id := range []string{sn.Provisioned.KeyID, sn.Provisioned.PrevKeyID} {
 		if id == "" {
 			continue
 		}
@@ -1009,22 +1031,22 @@ func SetPaused(ctx context.Context, s release.Store, p Provisioner,
 			return nil, err
 		}
 	}
-	for _, sa := range rec.Standalone {
+	for _, sa := range sn.Standalone {
 		if err := p.SetKeyActive(ctx, sa.IAMUser, sa.KeyID, !paused); err != nil {
 			return nil, err
 		}
 	}
-	rec.Provisioned.Active = !paused
+	sn.Provisioned.Active = !paused
 	if paused {
-		rec.Provisioned.PauseKind = kind
+		sn.Provisioned.PauseKind = kind
 	} else {
-		rec.Provisioned.PauseKind = ""
+		sn.Provisioned.PauseKind = ""
 	}
-	rec.Provisioned.At = now
-	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
+	sn.Provisioned.At = now
+	if _, err := PutSender(ctx, s, acct, app, sn, etag); err != nil {
 		return nil, err
 	}
-	return rec, nil
+	return sn, nil
 }
 
 // CreateStandalone mints a displayed credential on its OWN IAM principal.

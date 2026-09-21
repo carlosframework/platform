@@ -647,9 +647,16 @@ func (s *Server) handleAPIEmailStatus(w http.ResponseWriter, r *http.Request) {
 	// enforceMailLimits' day-roll check — a member running `carlos email
 	// status` is exactly the moment a rolled-over daily budget should
 	// clear. Shares resumeStaleCapPause with enforceMailLimits so the two
-	// can never drift; a RATE pause or a kind-less pause is left untouched
-	// by that function, fail-safe.
-	rec, _, err = s.resumeStaleCapPause(ctx, acct.Sqid, app, rec, time.Now())
+	// can never drift; a RATE pause, a PER-INSTANCE pause or a kind-less
+	// pause is left untouched by that function, fail-safe.
+	sn, _, err := mail.GetSender(ctx, s.cfg.Releases, acct.Sqid, app, mail.SenderAppID)
+	if err == nil {
+		if _, resumed, rerr := s.resumeStaleCapPause(ctx, acct.Sqid, app, mail.SenderAppID, sn, time.Now()); rerr != nil {
+			err = rerr
+		} else if resumed {
+			rec, _, err = mail.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+		}
+	}
 	if err != nil {
 		log.Printf("console: api email status resume %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read the email record — try again")

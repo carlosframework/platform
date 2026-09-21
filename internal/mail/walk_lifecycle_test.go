@@ -578,4 +578,36 @@ func TestTeardownDeletesTheLegacyRecordToo(t *testing.T) {
 	}
 }
 
+// An app sender in per-instance mode refuses to resume. Nothing sets the
+// flag in this release, but the refusal has to be in place before anything
+// can: resumeStaleCapPause reactivates every key it touches, including every
+// standalone, so a cap-paused app sender would otherwise re-arm on the next
+// UTC day roll the credential every instance still holds.
+func TestPerInstanceModeRefusesAResume(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, PauseKindCap, now); err != nil {
+		t.Fatal(err)
+	}
+	sn, etag, err := GetSender(ctx, s, "bag", "harbourmail", SenderAppID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sn.PerInstance = true
+	sn.Provisioned.PauseKind = PauseKindPerInstance
+	if _, err := PutSender(ctx, s, "bag", "harbourmail", sn, etag); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", false, "", now); !errors.Is(err, ErrPerInstance) {
+		t.Fatalf("resume in per-instance mode = %v, want ErrPerInstance", err)
+	}
+	// Pausing harder is still allowed: the refusal is about re-arming a
+	// credential, not about turning one off.
+	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, PauseKindRate, now); err != nil {
+		t.Fatalf("pausing an app sender in per-instance mode was refused: %v", err)
+	}
+}
+
 func memWriterForTest() dnsrec.Writer { return dnsrec.NewMemWriter() }
