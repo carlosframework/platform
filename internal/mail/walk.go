@@ -1294,7 +1294,14 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 	}
 
 	if rec != nil {
+		// Both objects: the sender the app is on, and the legacy one the
+		// migration deliberately leaves standing until the sweep. Leaving
+		// email.json behind here would resurrect the app's whole email
+		// record on the next Get.
 		if err := s.Delete(ctx, Key(acct, app)); err != nil {
+			return err
+		}
+		if err := s.Delete(ctx, LegacyKey(acct, app)); err != nil {
 			return err
 		}
 	}

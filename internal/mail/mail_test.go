@@ -1,8 +1,10 @@
 package mail
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -11,8 +13,13 @@ import (
 )
 
 func TestKeyIsUnderTheAppPrefix(t *testing.T) {
-	if got, want := Key("bag", "harbourmail"), "apps/bag/harbourmail/email.json"; got != want {
+	if got, want := Key("bag", "harbourmail"), "apps/bag/harbourmail/email/senders/app.json"; got != want {
 		t.Fatalf("Key = %q, want %q", got, want)
+	}
+	// The pre-senders object keeps its name, because Get still reads it and
+	// the sweep still has to find it.
+	if got, want := LegacyKey("bag", "harbourmail"), "apps/bag/harbourmail/email.json"; got != want {
+		t.Fatalf("LegacyKey = %q, want %q", got, want)
 	}
 }
 
@@ -102,4 +109,94 @@ func TestRecordBytesCarryNoSecret(t *testing.T) {
 func containsFold(haystack, needle string) bool {
 	return len(needle) > 0 && len(haystack) >= len(needle) &&
 		strings.Contains(strings.ToLower(haystack), strings.ToLower(needle))
+}
+
+// The migration (design §5). Get prefers senders/app.json and falls back to
+// email.json; when it served the fallback it returns an EMPTY etag, so every
+// writer's Put — and they all pass back the etag they were given — is a
+// create by construction, and a lost race is ErrCASConflict exactly as it is
+// today.
+func TestGetFallsBackToEmailJSONWithAnEmptyETag(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+
+	legacy := &Record{Schema: Schema, App: "harbourmail",
+		Declared:    &Declared{EnvPrefix: "HARBOURMAIL_SMTP", From: "noreply@x.com", At: now, By: "owner@example.test"},
+		Provisioned: &Provisioned{IAMUser: "carlos-mail-bag-harbourmail", KeyID: "AKIA1", Active: true, At: now},
+	}
+	body, err := json.MarshalIndent(legacy, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, LegacyKey("bag", "harbourmail"), append(body, '\n'), ""); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, etag, err := Get(ctx, s, "bag", "harbourmail")
+	if err != nil || rec == nil {
+		t.Fatalf("Get = %+v %v", rec, err)
+	}
+	if etag != "" {
+		t.Fatalf("etag = %q, want empty so the next Put is a create", etag)
+	}
+	if rec.Provisioned.KeyID != "AKIA1" {
+		t.Fatalf("the fallback lost the record: %+v", rec)
+	}
+
+	// Put always writes the sender key and never the legacy one.
+	if _, err := Put(ctx, s, "bag", "harbourmail", rec, etag); err != nil {
+		t.Fatalf("Put after the fallback: %v", err)
+	}
+	if _, _, err := s.Get(ctx, Key("bag", "harbourmail")); err != nil {
+		t.Fatalf("senders/app.json was not written: %v", err)
+	}
+	// email.json is left in place, unwritten, for one release.
+	raw, _, err := s.Get(ctx, LegacyKey("bag", "harbourmail"))
+	if err != nil || !bytes.Contains(raw, []byte("AKIA1")) {
+		t.Fatalf("email.json was disturbed: %q %v", raw, err)
+	}
+
+	// Once the sender object exists it is preferred, with a real etag.
+	rec2, etag2, err := Get(ctx, s, "bag", "harbourmail")
+	if err != nil || rec2 == nil || etag2 == "" {
+		t.Fatalf("Get after the migration = %+v %q %v", rec2, etag2, err)
+	}
+	if rec2.Provisioned.KeyID != "AKIA1" || rec2.Declared.From != "noreply@x.com" {
+		t.Fatalf("the migrated record lost a block: %+v", rec2)
+	}
+	// A second writer still holding the fallback's empty etag loses the race
+	// rather than clobbering the migrated object.
+	if _, err := Put(ctx, s, "bag", "harbourmail", rec, ""); !errors.Is(err, release.ErrCASConflict) {
+		t.Fatalf("a create over an existing sender = %v, want ErrCASConflict", err)
+	}
+}
+
+// An app with neither object is "no email", a state and not an error.
+func TestGetWithNothingWrittenIsNotAnError(t *testing.T) {
+	rec, etag, err := Get(context.Background(), release.NewDirStore(t.TempDir()), "bag", "harbourmail")
+	if rec != nil || etag != "" || err != nil {
+		t.Fatalf("Get = %+v %q %v", rec, etag, err)
+	}
+}
+
+// ListSenders answers for an app that has never been migrated, because the
+// status reply reads it on every call and an unmigrated app must not look
+// like an app with no senders at all.
+func TestListSendersAnswersFromTheLegacyRecord(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+	body, _ := json.Marshal(&Record{Schema: Schema, App: "harbourmail",
+		Declared: &Declared{EnvPrefix: "HARBOURMAIL_SMTP", From: "noreply@x.com", At: now, By: "o@example.test"}})
+	if _, err := s.Put(ctx, LegacyKey("bag", "harbourmail"), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ListSenders(ctx, s, "bag", "harbourmail")
+	if err != nil || len(got) != 1 {
+		t.Fatalf("ListSenders = %+v %v, want one sender", got, err)
+	}
+	if got[0].ID != SenderAppID || got[0].Scope != ScopeApp || got[0].Source != SourceDomain {
+		t.Fatalf("the legacy record did not read back as the app sender: %+v", got[0])
+	}
 }
