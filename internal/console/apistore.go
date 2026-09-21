@@ -515,7 +515,33 @@ func (s *Server) handleAPIStoreGet(w http.ResponseWriter, r *http.Request) {
 				"no store is declared for this app's "+env+" environment — run `carlos store create --environment "+env+"`")
 			return
 		}
-		jsonError(w, http.StatusNotFound, "no store is declared for this app — run `carlos store create`")
+		// The app has no store of its OWN — but it may have environment
+		// stores, and this is the shape where answering "no store" is most
+		// wrong. An app whose storage is entirely per-environment (a managed
+		// product's, where every tenant is a bundle) would have every one of
+		// its buckets hidden behind a 404 that says it has none. That is the
+		// exact opposite of what this listing exists for: a store nobody
+		// reads still bills, and teardown is explicit.
+		envs, lerr := objstore.StoreEnvironments(ctx, s.cfg.Releases, acct.Sqid, app)
+		if lerr != nil {
+			log.Printf("console: api store environments %s/%s: %v", acct.Sqid, app, lerr)
+			jsonError(w, http.StatusBadGateway, "could not read the store record — try again")
+			return
+		}
+		if len(envs) == 0 {
+			jsonError(w, http.StatusNotFound, "no store is declared for this app — run `carlos store create`")
+			return
+		}
+		// A zero record, not a nil one: every block reads as absent, which is
+		// true, and the environments are named beside it.
+		out, rerr := s.storeReply(ctx, acct, app, "", &objstore.Record{})
+		if rerr != nil {
+			log.Printf("console: api store delivery %s/%s: %v", acct.Sqid, app, rerr)
+			jsonError(w, http.StatusBadGateway, "could not read the store's status. try again")
+			return
+		}
+		out["environments"] = envs
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
 	out, err := s.storeReply(ctx, acct, app, env, rec)

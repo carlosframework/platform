@@ -591,6 +591,10 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 		warnf(w, "this deployment has no object storage backend configured yet (the operator sets CARLOS_STORE_BACKEND)")
 	}
 	printStoreEntitlement(w, res.Entitlement)
+	// Before the not-declared exit: an app whose storage is entirely
+	// per-environment has no store of its own, and stopping here would print
+	// "not declared" over a set of live buckets.
+	printStoreEnvironments(w, res)
 	if res.Declared == nil {
 		mutedf(w, "not declared — carlos store create --app %s", res.App)
 		return
@@ -628,14 +632,6 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 	if res.PendingFinish {
 		warnf(w, "a rotation is pending finish — the previous key is still live: carlos store rotate --finish --app %s", res.App)
 	}
-	// Every OTHER store this app has. Only an app-store status carries these,
-	// and each one is a bucket of its own with a credential of its own — a
-	// store nobody remembers is a bill nobody remembers, and teardown is
-	// explicit, so this line is where an abandoned one is visible.
-	if len(res.Environments) > 0 {
-		fmt.Fprintf(w, "  environments with their own store: %s\n", strings.Join(res.Environments, ", "))
-		mutedf(w, "  read one with carlos store status --app %s --environment %s", res.App, res.Environments[0])
-	}
 	// Scanning, once it exists. Deliberately three distinct states rather
 	// than a boolean: "requested" is a member waiting on an operator,
 	// "enabled" is an engine looking at objects, and "enforcing" is infected
@@ -658,6 +654,24 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 		warnf(w, "drift: %s not yet delivered to this app's config. re-run `carlos store %s --app %s` to "+
 			"repair (this rotates the credential)", strings.Join(res.MissingVars, ", "), verb, res.App)
 	}
+}
+
+// printStoreEnvironments names every OTHER store this app has. Each one is a
+// bucket of its own with a credential of its own — a store nobody remembers
+// is a bill nobody remembers, and teardown is explicit, so this line is where
+// an abandoned one becomes visible.
+//
+// Printed BEFORE the not-declared exit, because an app whose storage is
+// entirely per-environment has no store of its own: stopping at "not
+// declared" would say the app has no storage while it owns several buckets.
+// Only an app-store status carries these; a status aimed at one environment
+// answers about that environment and lists nothing.
+func printStoreEnvironments(w io.Writer, res apiStoreReply) {
+	if len(res.Environments) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "  environments with their own store: %s\n", strings.Join(res.Environments, ", "))
+	mutedf(w, "  read one with carlos store status --app %s --environment %s", res.App, res.Environments[0])
 }
 
 func printStoreEntitlement(w io.Writer, entitlement *objstore.Entitlement) {
