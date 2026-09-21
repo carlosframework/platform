@@ -400,7 +400,7 @@ func (s *Server) emailReply(ctx context.Context, acct *Account, app string, rec 
 		missing = append(missing, got...)
 	}
 	day := time.Now().UTC().Format("2006-01-02")
-	counts, err := s.store.MailCounts(ctx, acct.Sqid, app, day)
+	counts, err := s.store.MailCounts(ctx, acct.Sqid, app, "", day)
 	if err != nil {
 		return nil, err
 	}

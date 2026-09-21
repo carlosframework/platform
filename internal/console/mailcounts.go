@@ -11,7 +11,6 @@ package console
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"log"
 	"time"
@@ -99,33 +98,46 @@ func mailCountColumn(evType string) (string, bool) {
 }
 
 // RecordMailEvent increments the one counter evType names for (acct, app,
-// day). An event type this function does not know (e.g. Delivery, or a
-// future SES type) is silently ignored — mirrored from mail.ParseEvent's own
-// tolerance of unknown types, for the same reason: SES adding a type must
-// never turn into a 500 that makes SNS retry forever.
-func (s *Store) RecordMailEvent(ctx context.Context, acct, app, day, evType string) error {
+// sender, day). An event type this function does not know is silently
+// ignored — mirrored from mail.ParseEvent's own tolerance of unknown types,
+// for the same reason: SES adding a type must never turn into a 500 that
+// makes SNS retry forever.
+//
+// Writes mail_sender_counts alone. mail_counts stays on disk, unwritten,
+// until DropLegacyMailCounts removes it a release later.
+func (s *Store) RecordMailEvent(ctx context.Context, acct, app, sender, day, evType string) error {
 	col, ok := mailCountColumn(evType)
 	if !ok {
 		return nil
 	}
-	q := fmt.Sprintf(`INSERT INTO mail_counts (account, app, day, %s)
-VALUES (?, ?, ?, 1)
-ON CONFLICT(account, app, day) DO UPDATE SET %s = %s + 1`, col, col, col)
-	_, err := s.db.ExecContext(ctx, q, acct, app, day)
+	if sender == "" {
+		sender = mail.SenderAppID
+	}
+	q := fmt.Sprintf(`INSERT INTO mail_sender_counts (account, app, sender, day, %s)
+VALUES (?, ?, ?, ?, 1)
+ON CONFLICT(account, app, sender, day) DO UPDATE SET %s = %s + 1`, col, col, col)
+	_, err := s.db.ExecContext(ctx, q, acct, app, sender, day)
 	return err
 }
 
-// MailCounts returns one app's counts for one UTC day. A day with no rows at
-// all is a legitimate zero, not an error.
-func (s *Store) MailCounts(ctx context.Context, acct, app, day string) (MailCounts, error) {
-	var c MailCounts
-	row := s.db.QueryRowContext(ctx, `SELECT sends, bounces, complaints, rejects, deliveries
-FROM mail_counts WHERE account = ? AND app = ? AND day = ?`, acct, app, day)
-	err := row.Scan(&c.Sends, &c.Bounces, &c.Complaints, &c.Rejects, &c.Deliveries)
-	if err == sql.ErrNoRows {
-		return MailCounts{}, nil
+// MailCounts returns one sender's counts for one UTC day. An EMPTY sender
+// reads every sender the app has, which is what the status reply's
+// unchanged top-level figures mean and what a roll-up of an app in
+// per-instance mode needs. A day with no rows at all is a legitimate zero.
+func (s *Store) MailCounts(ctx context.Context, acct, app, sender, day string) (MailCounts, error) {
+	q := `SELECT COALESCE(SUM(sends), 0), COALESCE(SUM(bounces), 0), COALESCE(SUM(complaints), 0),
+       COALESCE(SUM(rejects), 0), COALESCE(SUM(deliveries), 0)
+FROM mail_sender_counts WHERE account = ? AND app = ? AND day = ?`
+	args := []any{acct, app, day}
+	if sender != "" {
+		q += ` AND sender = ?`
+		args = append(args, sender)
 	}
-	if err != nil {
+	var c MailCounts
+	// An aggregate always returns exactly one row, so there is no ErrNoRows
+	// branch to get wrong and a quiet day reads as zeroes by construction.
+	if err := s.db.QueryRowContext(ctx, q, args...).Scan(
+		&c.Sends, &c.Bounces, &c.Complaints, &c.Rejects, &c.Deliveries); err != nil {
 		return MailCounts{}, err
 	}
 	return c, nil
@@ -227,7 +239,10 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app string, now ti
 		}
 	}
 	day := now.UTC().Format("2006-01-02")
-	c, err := s.store.MailCounts(ctx, acct, app, day)
+	// "" and not mail.SenderAppID: enforceMailLimits takes no sender yet, so
+	// the only cap it can enforce is the app's whole day, same as before
+	// this table split (task 12 gives this function a sender).
+	c, err := s.store.MailCounts(ctx, acct, app, "", day)
 	if err != nil {
 		return false, "", err
 	}

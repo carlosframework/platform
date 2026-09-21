@@ -292,7 +292,7 @@ func TestSESEventsCountsADelivery(t *testing.T) {
 	}
 
 	day := now.UTC().Format("2006-01-02")
-	c, err := fx.st.MailCounts(ctx, release.OpsAccount, "seapointish", day)
+	c, err := fx.st.MailCounts(ctx, release.OpsAccount, "seapointish", "", day)
 	if err != nil {
 		t.Fatalf("MailCounts: %v", err)
 	}
@@ -775,7 +775,7 @@ func TestRecordAndEnforceMailAttributesTheRewrittenMailFromEnvelope(t *testing.T
 	fx.srv.recordAndEnforceMail(ctx, ev, "")
 
 	day := now.UTC().Format("2006-01-02")
-	counts, err := fx.srv.store.MailCounts(ctx, release.OpsAccount, "harbourmail", day)
+	counts, err := fx.srv.store.MailCounts(ctx, release.OpsAccount, "harbourmail", "", day)
 	if err != nil {
 		t.Fatal(err)
 	}

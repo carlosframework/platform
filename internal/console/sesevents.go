@@ -520,7 +520,7 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 				if logHere {
 					s.recordMailMessage(ctx, a.Sqid, app, key, ev, false, now)
 				}
-				if err := s.store.RecordMailEvent(ctx, a.Sqid, app, day, ev.Type); err != nil {
+				if err := s.store.RecordMailEvent(ctx, a.Sqid, app, mail.SenderAppID, day, ev.Type); err != nil {
 					log.Printf("console: ses events: recording %s for %s/%s: %v", ev.Type, a.Sqid, app, err)
 					continue
 				}

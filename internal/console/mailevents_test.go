@@ -162,7 +162,7 @@ func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
 	}
 	day := now.UTC().Format("2006-01-02")
 	for _, app := range []string{"jb-book", "jb-site"} {
-		if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, app, day); c.Bounces != 1 {
+		if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, app, "", day); c.Bounces != 1 {
 			t.Errorf("%s bounces = %d — the counts' attribution is not this change's to narrow", app, c.Bounces)
 		}
 	}
@@ -303,7 +303,7 @@ func TestALateBounceCountsAgainstTheDayItWasSent(t *testing.T) {
 	fx.srv.recordAndEnforceMail(ctx, ev, "sns-late")
 
 	for day, want := range map[string]int{"2026-09-14": 1, "2026-09-15": 0} {
-		c, err := fx.st.MailCounts(ctx, release.OpsAccount, "harbour", day)
+		c, err := fx.st.MailCounts(ctx, release.OpsAccount, "harbour", "", day)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -415,7 +415,7 @@ func TestTheDomainFallbackNeedsAVerifiedDomain(t *testing.T) {
 	if got, _ := fx.st.MailEvents(ctx, release.OpsAccount, "squatter", MailEventQuery{}, time.Now()); len(got) != 0 {
 		t.Errorf("an unverified domain was given recipients' addresses: %+v", got)
 	}
-	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "squatter", now.UTC().Format("2006-01-02")); c.Bounces != 1 {
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "squatter", "", now.UTC().Format("2006-01-02")); c.Bounces != 1 {
 		t.Errorf("bounces = %d — the counts' matching is not this change's to narrow", c.Bounces)
 	}
 }

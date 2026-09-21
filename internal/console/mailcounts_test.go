@@ -81,15 +81,15 @@ func seedCounts(t *testing.T, fx *consoleFixture, day string, c MailCounts) {
 	t.Helper()
 	ctx := context.Background()
 	for i := 0; i < c.Sends; i++ {
-		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", day, mail.EventSend); err != nil {
+		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, day, mail.EventSend); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := 0; i < c.Bounces; i++ {
-		fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", day, mail.EventBounce)
+		fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, day, mail.EventBounce)
 	}
 	for i := 0; i < c.Complaints; i++ {
-		fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", day, mail.EventComplaint)
+		fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, day, mail.EventComplaint)
 	}
 }
 
@@ -520,5 +520,54 @@ WHERE account = 'bag' AND app = 'harbourmail' AND sender = 'app' AND day = '2026
 	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Counts are per sender from here on. An empty sender reads the app's whole
+// day across every sender, which is what the status reply's top-level
+// figures and the roll-up both need.
+func TestMailCountsAreKeptAndReadPerSender(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	const day = "2026-09-15"
+	for i := 0; i < 3; i++ {
+		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, day, mail.EventSend); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", "book.example.com", day, mail.EventSend); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", "book.example.com", day, mail.EventBounce); err != nil {
+		t.Fatal(err)
+	}
+	app, err := fx.st.MailCounts(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app.Sends != 3 || app.Bounces != 0 {
+		t.Fatalf("app sender = %+v, want 3 sends and no bounces", app)
+	}
+	one, err := fx.st.MailCounts(ctx, release.OpsAccount, "harbourmail", "book.example.com", day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if one.Sends != 2 || one.Bounces != 1 {
+		t.Fatalf("instance sender = %+v, want 2 sends and 1 bounce", one)
+	}
+	all, err := fx.st.MailCounts(ctx, release.OpsAccount, "harbourmail", "", day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all.Sends != 5 || all.Bounces != 1 {
+		t.Fatalf("every sender = %+v, want 5 sends and 1 bounce", all)
+	}
+	// A day with no rows is a legitimate zero, not an error and not an
+	// ErrNoRows the caller has to know about.
+	quiet, err := fx.st.MailCounts(ctx, release.OpsAccount, "harbourmail", "", "2026-01-01")
+	if err != nil || quiet != (MailCounts{}) {
+		t.Fatalf("a quiet day = %+v %v", quiet, err)
 	}
 }
