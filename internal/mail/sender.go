@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"regexp"
 	"strings"
@@ -373,7 +374,6 @@ func ResolveSenderNames(ctx context.Context, s release.Store, acct, app string, 
 	}
 	return SenderNameSet{}, salted, fmt.Errorf("mail: could not find a free IAM name for sender %s/%s/%s after four attempts", acct, app, sn.ID)
 }
-
 
 // SenderOfCaller resolves the IAM identity SES stamps on an event
 // (mail.tags["ses:caller-identity"]) to the sender that owns it.
