@@ -123,8 +123,15 @@ var (
 		"this deployment runs no relay (CARLOS_RELAY_REGIONS is empty) — ask the operator to arm a region before enabling it for an app")
 	errRelayNoSealKey = errors.New(
 		"this console has no secrets key (CARLOS_SECRETS_PUBKEY) — it cannot deliver a relay key, so it will not issue one")
+	// The commonest cause is not another console at all: it is THIS console
+	// having just restarted, leaving its own previous process's lease to
+	// expire. That takes up to relayLeaseTTL, so the message says to retry
+	// and names the wait rather than leaving an operator to guess whether
+	// the deployment is wedged (discussion #120).
 	errRelayNotHeld = errors.New(
-		"this console does not hold the relay writer lease — another console is driving the relay; the operation was not started")
+		"this console does not hold the relay writer lease. another console is driving the relay, " +
+			"or this one restarted and its previous lease has not expired yet. the operation was not started, " +
+			"so retry in up to a minute")
 	errRelayNotEnabled  = errors.New("the relay is not enabled for this app")
 	errRelayUndelivered = errors.New("a route has no config delivery")
 	// errRelayUnknownHost is `carlos relay adopted --host` naming something

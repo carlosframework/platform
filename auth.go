@@ -60,12 +60,14 @@ const authUsage = `usage: carlos auth <login|whoami|logout|default>
                            command-line access page (default: user@host)
   whoami [--console <url>]  ask the console who this terminal is
   logout [--console <url>]  revoke this terminal's token and forget it
-  default [--project] [<url>]
+  default [--project] [-d <destination>] [<url>]
                            show the default console and where it is set, or
                            set it: writes ~/.carlos/config — or, with
                            --project, ./.carlos/config, which overrides the
                            global and is meant to be committed so a checkout
-                           pins its own deployment
+                           pins its own deployment. -d reads or writes that
+                           destination's console ("carlos config
+                           destinations" manages the rest)
 
 The token lands in ~/.carlos/credentials (mode 0600), one entry per console
 origin — a laptop can hold credentials for the flagship and a self-hosted
@@ -847,6 +849,7 @@ func authDefault(out io.Writer, args []string) error {
 	fs := flag.NewFlagSet("auth default", flag.ContinueOnError)
 	fs.SetOutput(out)
 	project := fs.Bool("project", false, "write ./.carlos/config (this directory) instead of ~/.carlos/config")
+	destinationOption(fs) // reads, and writes into, that destination's block
 	fs.Usage = flagUsage(fs, "")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -866,6 +869,9 @@ func authDefault(out io.Writer, args []string) error {
 			fmt.Fprintf(out, "only stored credential, or ask when there are several.\n")
 			fmt.Fprintf(out, "Set one with: carlos auth default <url>   (--project pins this directory)\n")
 			return nil
+		}
+		if d := configDestination(console); d != "" {
+			src = "the " + d + " destination in " + src
 		}
 		fmt.Fprintf(out, "%s (from %s)\n", console, src)
 		return nil
@@ -887,10 +893,13 @@ func authDefault(out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
+		if d := selectedDestination(); d != "" {
+			path = "the " + d + " destination in " + path
+		}
 		fmt.Fprintf(out, "default console: %s (written to %s)\n", console, path)
 		return nil
 	default:
-		return errors.New("usage: carlos auth default [--project] [<url>]")
+		return errors.New("usage: carlos auth default [--project] [-d <destination>] [<url>]")
 	}
 }
 

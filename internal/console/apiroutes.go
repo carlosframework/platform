@@ -67,6 +67,10 @@ type apiRoute struct {
 	// absent field as "", which is exactly what every route carried before
 	// there was a door onto the column (discussion #10).
 	Replication string `json:"replication,omitempty"`
+	// DBBytes is the route's SQLite database size as its box last reported
+	// it — the same box-snapshot join, and the same staleness rule, as the
+	// instance list's db_bytes. Absent when unknown, never 0.
+	DBBytes *int64 `json:"db_bytes,omitempty"`
 }
 
 // apiRoutePath is one path route: a leading URL segment on Host that is
@@ -144,6 +148,7 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), routeListTimeout)
 	defer cancel()
 	health := s.healthByHost(ctx, routeFor)
+	join := loadBoxJoin(ctx, s.cfg.Releases, time.Now())
 	rows := make([]apiRoute, 0, len(routeFor))
 	for _, rt := range routeFor {
 		rows = append(rows, apiRoute{
@@ -151,7 +156,7 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 			Channel: rt.Channel, Environment: rt.Environment, Status: rt.Status,
 			Health: health[rt.Host], Hibernate: rt.Hibernate, Unit: rt.Unit,
 			Backing: rt.Backing, Provisioned: rt.Provisioned,
-			Replication: rt.Replication,
+			Replication: rt.Replication, DBBytes: join.dbSize(rt.Host),
 		})
 	}
 	// Sorted by host: registry order is not stable across passes, and a

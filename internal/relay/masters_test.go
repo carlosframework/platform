@@ -100,3 +100,26 @@ func TestWatchMastersReloadsOnChange(t *testing.T) {
 		t.Fatal("no reload within three poll ticks")
 	}
 }
+
+// Retiring is what `carlos relay status` turns into "when may this key leave
+// the box" (discussion #120). A master with no retirement date must be absent
+// rather than present with a zero time, or the CLI prints a retirement for
+// every key a box holds.
+func TestMastersRetiring(t *testing.T) {
+	m, err := ParseMasters(strings.NewReader(
+		"k0 " + base64.StdEncoding.EncodeToString(testMaster()) + " -\n" +
+			"k1 " + base64.StdEncoding.EncodeToString(testMaster()) + " 2026-09-09T12:00:00Z\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := m.Retiring()
+	if len(r) != 1 {
+		t.Fatalf("Retiring() = %v, want just k1", r)
+	}
+	if got, want := r["k1"].UTC().Format(time.RFC3339), "2026-09-09T12:00:00Z"; got != want {
+		t.Errorf("k1 retire_at = %s, want %s", got, want)
+	}
+	if _, ok := r["k0"]; ok {
+		t.Error("k0 has no retirement date and must not appear")
+	}
+}

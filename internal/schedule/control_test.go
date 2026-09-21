@@ -193,3 +193,66 @@ func TestControlCapsOncePerHost(t *testing.T) {
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+func TestControlScheduleCapabilities(t *testing.T) {
+	_, mux := controlFixture(t)
+	for _, auth := range []string{"", "Bearer wrong", "Basic tok"} {
+		rec := do(mux, "GET", "/schedule-capabilities", auth, "")
+		if rec.Code != http.StatusUnauthorized || strings.Contains(rec.Body.String(), "registration_fence") {
+			t.Fatalf("unauthorized capability response: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	rec := do(mux, "GET", "/schedule-capabilities", "Bearer tok", "")
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("capability response: %d %s", rec.Code, rec.Body.String())
+	}
+	var got map[string]bool
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || !got["registration_fence"] {
+		t.Fatalf("capabilities: %v", got)
+	}
+	old := http.NewServeMux()
+	old.HandleFunc("GET /schedule", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	rec = do(old, "GET", "/schedule-capabilities", "Bearer tok", "")
+	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "registration_fence") {
+		t.Fatalf("old capability response: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestControlNonpositiveOccurrenceArmsTimer(t *testing.T) {
+	for _, requested := range []int64{0, -1, -62135596800} {
+		for _, current := range []int64{1787490420, 0, -1} {
+			t.Run(strconv.FormatInt(requested, 10)+"/"+strconv.FormatInt(current, 10), func(t *testing.T) {
+				reg, _ := controlFixture(t)
+				mux := http.NewServeMux()
+				Mount(mux, "a.bab.oncarlos.com", reg, func() (string, error) { return "tok", nil }, func() time.Time { return time.Unix(current, 0) })
+				body := `{"at":"` + time.Unix(requested, 0).UTC().Format(time.RFC3339) + `","path":"/jobs/remind"}`
+				rec := do(mux, "PUT", "/schedule/remind", "Bearer tok", body)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("PUT: %d %s", rec.Code, rec.Body.String())
+				}
+				row, err := reg.GetTimer("a.bab.oncarlos.com", "remind")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if row.NextAt != max(int64(1), current) || row.DueAt != requested || row.Spec != "at "+strconv.FormatInt(requested, 10) {
+					t.Fatalf("normalized timer: %+v", row)
+				}
+				first := row.Registration
+				rec = do(mux, "PUT", "/schedule/remind", "Bearer tok", body)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("repeat PUT: %d %s", rec.Code, rec.Body.String())
+				}
+				row, err = reg.GetTimer("a.bab.oncarlos.com", "remind")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if row.Registration == first {
+					t.Fatal("repeat PUT did not rearm")
+				}
+			})
+		}
+	}
+}

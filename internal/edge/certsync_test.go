@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1849,5 +1850,104 @@ func TestDeploymentHostIsAllowedOnASingleBoxDeployment(t *testing.T) {
 	e2, _, _ := remoteHomedEdge(t, []string{mirrorHost}) // map armed, folds to nothing
 	if !e2.deploymentHost(mirrorHost) || e2.deploymentHost("stranger.example") {
 		t.Fatal("with an empty home map, deploymentHost must be exactly Allowed")
+	}
+}
+
+// slowStore adds a fixed delay to every Get, standing in for a box that
+// reads the deployment bucket from the other side of the planet.
+type slowStore struct {
+	release.Store
+	delay          time.Duration
+	mu             sync.Mutex
+	peak           int // greatest number of gets in flight at once
+	cur            int
+	peakGoroutines int
+}
+
+func (s *slowStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.mu.Lock()
+	s.cur++
+	if s.cur > s.peak {
+		s.peak = s.cur
+	}
+	// Sampled while the queue is deepest, which is what tells a fixed worker
+	// pool from one goroutine per object: the first is flat in the number of
+	// objects, the second is not.
+	if g := runtime.NumGoroutine(); g > s.peakGoroutines {
+		s.peakGoroutines = g
+	}
+	s.mu.Unlock()
+	time.Sleep(s.delay)
+	s.mu.Lock()
+	s.cur--
+	s.mu.Unlock()
+	return s.Store.Get(ctx, key)
+}
+
+// TestCertMirrorRefreshFetchesConcurrently is amadan #118's second half as a
+// test. The mirror's boot refresh runs BEFORE either listener binds, so its
+// cost is the edge's time-to-serve; the self-update gate allows 20s for the
+// edge to answer on loopback. Serially, the pass costs count x latency, and
+// the Sydney box (101 certs, ~250ms to eu-west-1) therefore took ~25s to
+// start serving and failed every gate from 2026-09-07 to 2026-09-19.
+//
+// The property is that the pass does NOT cost count x latency. Asserted as
+// wall-clock against a deliberately slow store, and by the peak number of
+// gets in flight, so a change that quietly re-serialises it is caught by
+// both.
+func TestCertMirrorRefreshFetchesConcurrently(t *testing.T) {
+	const (
+		certs = 40
+		delay = 20 * time.Millisecond
+	)
+	inner := release.NewDirStore(t.TempDir())
+	for i := range certs {
+		putBucket(t, inner, fmt.Sprintf("host%02d.example.com", i), []byte("PEM"))
+	}
+	s := &slowStore{Store: inner, delay: delay}
+	m := newCertMirror(s, nil)
+
+	base := runtime.NumGoroutine()
+	start := time.Now()
+	if err := m.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	took := time.Since(start)
+
+	// Serial would be at least certs*delay (800ms).
+	if serial := certs * delay; took > serial/2 {
+		t.Errorf("refresh took %s, serial would be ~%s — the gets are not concurrent", took, serial)
+	}
+	// The wall-clock bound above is weak on its own: it admits any
+	// concurrency of about three or more, so a silent drop from ten to four
+	// would pass it while putting a far-from-bucket box back over the update
+	// gate.
+	//
+	// The floor is a LITERAL, deliberately. Deriving it from
+	// certRefreshConcurrency makes the assertion move with the thing it is
+	// meant to pin, and a change of the constant to 4 then passes — which is
+	// exactly what happened to the first version of this line. Eight is the
+	// arithmetic that matters: the update gate allows 20s, a far box is
+	// ~250ms a round trip, so the pass must not exceed ~80 waves, and at a
+	// few hundred published certs that needs most of ten in flight.
+	const floor = 8
+	if s.peak < floor {
+		t.Errorf("peak gets in flight = %d, want at least %d — too little concurrency to fit the update gate on a far-from-bucket box", s.peak, floor)
+	}
+	if s.peak > certRefreshConcurrency {
+		t.Errorf("peak gets in flight = %d, above the %d bound", s.peak, certRefreshConcurrency)
+	}
+	// And the pool is FIXED: goroutines must not scale with the number of
+	// objects. A goroutine per object costs one stack per cert before a
+	// single one is read, which is the shape that breaks at a million certs
+	// rather than at a hundred.
+	if s.peakGoroutines > base+certRefreshConcurrency+8 {
+		t.Errorf("peak goroutines = %d with %d baseline and %d objects — the pool is not fixed", s.peakGoroutines, base, certs)
+	}
+	// And it still mirrors everything it was asked for.
+	for i := range certs {
+		if _, ok := m.Cert(fmt.Sprintf("host%02d.example.com", i)); !ok {
+			t.Fatalf("host%02d.example.com missing from the mirror", i)
+		}
 	}
 }

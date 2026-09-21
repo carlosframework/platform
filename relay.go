@@ -33,6 +33,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
 
@@ -401,6 +402,23 @@ func printRelayStatus(w io.Writer, res apiRelayReply) {
 		}
 		if len(rg.Kids) > 0 {
 			line += ", masters " + strings.Join(rg.Kids, ",")
+		}
+		// A retiring master is the operator's cue, not the member's: it is
+		// the only thing that says when the old key may leave this box's
+		// /etc/carlos/relay-masters. Printed per box, because the region is
+		// done with a key only once every relay there has stopped loading
+		// it (discussion #120).
+		if len(rg.Retiring) > 0 {
+			kids := make([]string, 0, len(rg.Retiring))
+			for kid := range rg.Retiring {
+				kids = append(kids, kid)
+			}
+			sort.Strings(kids)
+			parts := make([]string, 0, len(kids))
+			for _, kid := range kids {
+				parts = append(parts, kid+" after "+rg.Retiring[kid])
+			}
+			line += ", retiring " + strings.Join(parts, ",")
 		}
 		switch {
 		case rg.Stale:

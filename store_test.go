@@ -867,3 +867,29 @@ func TestStoreVerbDispatchAndRefusals(t *testing.T) {
 		t.Fatalf("bad app name = %q, want the name gate", out)
 	}
 }
+
+// TestPrintStoreStatusSize: a provisioned store prints its swept size with
+// the sweep's date, "not measured yet" before any sweep, and a warning (never
+// a 0) when the sweep could not read the bucket.
+func TestPrintStoreStatusSize(t *testing.T) {
+	base := apiStoreReply{App: "keymail", Backend: "aws",
+		Declared:    &apiStoreDeclared{EnvPrefix: "CARLOS_STORE"},
+		Provisioned: &apiStoreProvisioned{Bucket: "b1", Region: "eu-west-1", IAMUser: "u1", KeyID: "AKIA1"}}
+	for _, tc := range []struct {
+		name string
+		size *apiStoreSize
+		want string
+	}{
+		{"swept", &apiStoreSize{AsOf: "2026-09-17", StoreBytes: 3 << 30}, "size: 3.0GB (as of 2026-09-17)"},
+		{"never", nil, "size: not measured yet"},
+		{"unswept", &apiStoreSize{AsOf: "2026-09-17", Unswept: true}, "could not read this bucket"},
+	} {
+		var buf bytes.Buffer
+		res := base
+		res.Size = tc.size
+		printStoreStatus(&buf, res)
+		if !strings.Contains(buf.String(), tc.want) {
+			t.Errorf("%s: output missing %q:\n%s", tc.name, tc.want, buf.String())
+		}
+	}
+}

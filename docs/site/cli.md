@@ -69,7 +69,45 @@ watching; pass `--owner <address>` to
 [carlos accounts](/docs/cli#carlos-accounts) instead. `carlos auth default`
 shows the console this machine talks to by default, and sets it when you give
 it a URL. With `--project` it writes `./.carlos/config`, which you can commit
-so a checkout pins its own deployment.
+so a checkout pins its own deployment. With `-d <name>` it shows or sets the
+console of one [destination](/docs/cli#deploying-one-checkout-to-several-places).
+
+### carlos config
+
+Edits `.carlos/config` for you, so you never have to hand-edit its JSON.
+`carlos config destinations` manages the named places that
+[carlos deploy](/docs/cli#carlos-deploy) and every other command reach with
+`-d <name>`:
+
+```sh
+carlos config destinations add production --console https://carlos.example.com --app shop
+carlos config destinations add partner --console https://carlos.example.org --app shop
+carlos config destinations
+carlos config destinations default partner
+carlos config destinations set partner --account me@example.org
+carlos config destinations rename partner eu
+carlos config destinations remove eu
+```
+
+`add` takes `--console`, `--account`, `--app`, `--kind`, `--artifact` and
+`--target`, and `--default` makes the new destination the default. `set`
+changes the same keys on an existing destination, and an empty value
+(`--app ""`) removes a key. `list`, which is also what the bare command does,
+marks the destination used when none is named with `*`.
+
+Each verb edits the nearest `.carlos/config` in this directory or above it,
+and creates `./.carlos/config` when there is none. `--global` edits
+`~/.carlos/config` instead. `add` warns when this machine is not logged in to
+the destination's console, and still writes the destination, so you can set
+up a console before you log in to it.
+
+These commands never let a file quietly start deploying somewhere new. If the
+file already names a console, account or app at the top, adding the first
+destination moves those keys into a destination of their own, which becomes
+the default. At a terminal, `add` asks what to call it; elsewhere you name it
+with `--from-current <name>`. When a second destination is added, the first
+one is recorded as the default. Removing the default is refused while more
+than one other destination remains.
 
 ### carlos apps
 
@@ -236,6 +274,8 @@ shell. With no destination named, the file's `default` applies. A file with
 only one destination needs no default. A file with several destinations and
 no default refuses to guess, and so does a destination name that no config
 file defines. Saved answers go into the destination you are using.
+[carlos config destinations](/docs/cli#carlos-config) adds, changes and
+removes destinations, so you don't need to edit the file yourself.
 `--target` is unrelated: it names the platform (GOOS-GOARCH) a binary was
 built for.
 
@@ -520,6 +560,12 @@ carlos instances list --app hello
 `not-responding` and the rest. That is usually what you want when something
 is wrong.
 
+The `DB` column is the size of each instance's SQLite database on disk,
+including its write-ahead log, as its box last measured it. Boxes measure
+every few minutes, and asleep instances are measured too. A dash means no box
+has measured it: the instance is not running anywhere yet, it has not created
+its database, or it keeps its data somewhere CARLOS does not manage.
+
 `--environment <e>` on `create`, and `set-environment` on a route that
 already exists, bind one instance to one of the app's named config bundles.
 This matters most for a route standing **alongside** a live one. Config is
@@ -629,6 +675,9 @@ carlos routes --app hello
 
 It reads the console's own box, so on a multi-box fleet a short answer is not
 necessarily a complete one. The command says so every time it prints.
+
+Its `DB` column is each route's SQLite database size, the same figure as in
+[carlos instances](/docs/cli#carlos-instances).
 
 ### carlos domains
 
@@ -782,6 +831,12 @@ after the cloud provider destroys it; during that destroy/re-create window,
 retry after the provider releases the name. `status` shows an incomplete store
 so you can tell this from an undeclared store.
 
+Once the store is provisioned, `status` also shows how big the bucket is. That
+figure comes from a sweep the console runs once a day, so it carries the date
+it was measured and can be up to a day old. Sizing a bucket means listing
+every object in it, and `status` does not do that on each call. A fresh store
+reads "not measured yet" until the next sweep.
+
 `carlos store rotate` mints a fresh credential and leaves the old one live
 until you run it again with `--finish`, so the app has a window to pick the
 new one up. Rotating, declaring and reading status are member verbs and want
@@ -894,8 +949,10 @@ app holds ends on the relays' next authority read, within a minute.
 TCP-address route it restarted by hand now runs the new key — `status` names
 the routes waiting on that, since they are the one shape this platform
 cannot restart for you. `rotate --region <r>` is the operator's verb after
-staging a new master; `keygen` prints one. `serve` is the unit's entry point
-and not a thing to run by hand.
+staging a new master; `keygen` prints one. After a rotation, `status` names
+any master that is retiring and the time it may be dropped, box by box, since
+a region is done with a key only once every relay there has stopped loading
+it. `serve` is the unit's entry point and not a thing to run by hand.
 
 `keygen` prints one line — a key id, a key, and `-` for "no retirement date"
 — for a region's master key. Stage that line in `/etc/carlos/relay-masters`
