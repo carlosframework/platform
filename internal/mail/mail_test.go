@@ -200,6 +200,61 @@ func TestListSendersAnswersFromTheLegacyRecord(t *testing.T) {
 	}
 }
 
+// errOnGetStore wraps a release.Store and forces Get on one specific key to
+// fail with a non-NotExist error, standing in for a transient store error
+// as distinct from that key being genuinely absent.
+type errOnGetStore struct {
+	release.Store
+	failKey string
+	err     error
+}
+
+func (s *errOnGetStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == s.failKey {
+		return nil, "", s.err
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// ListSenders must not read the legacy record when the app sender's OWN key
+// errored rather than being absent: a store hiccup reading senders/app.json
+// is not proof the app was never migrated, and falling back to email.json
+// would hand the status reply and the resume loop the STALE pre-migration
+// Active/PauseKind instead of an error they can retry against.
+func TestListSendersDoesNotFallBackToLegacyOnAnErroredRead(t *testing.T) {
+	ctx := context.Background()
+	dir := release.NewDirStore(t.TempDir())
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+
+	// The stale, pre-migration record: paused.
+	legacy, err := json.Marshal(&Record{Schema: Schema, App: "harbourmail",
+		Declared:    &Declared{EnvPrefix: "HARBOURMAIL_SMTP", From: "noreply@x.com", At: now, By: "o@example.test"},
+		Provisioned: &Provisioned{Active: false, PauseKind: PauseKindCap, At: now}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dir.Put(ctx, LegacyKey("bag", "harbourmail"), legacy, ""); err != nil {
+		t.Fatal(err)
+	}
+	// The migrated, current record: active.
+	sn := &Sender{ID: SenderAppID, Scope: ScopeApp, Source: SourceDomain,
+		Declared:    &Declared{EnvPrefix: "HARBOURMAIL_SMTP", From: "noreply@x.com", At: now, By: "o@example.test"},
+		Provisioned: &Provisioned{Active: true, At: now}}
+	if _, err := PutSender(ctx, dir, "bag", "harbourmail", sn, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	failing := &errOnGetStore{
+		Store:   dir,
+		failKey: SenderKey("bag", "harbourmail", SenderAppID),
+		err:     errors.New("mail_test: injected transient store error"),
+	}
+	got, err := ListSenders(ctx, failing, "bag", "harbourmail")
+	if err == nil {
+		t.Fatalf("ListSenders = %+v, want an error rather than the stale legacy record", got)
+	}
+}
+
 // The Record view's read-modify-write must not lose the fields Record has
 // no name for. Tasks 5 and 7 start populating PerInstance, Identity,
 // Address, TenantARN and Salt directly on the Sender; if sn.record() or

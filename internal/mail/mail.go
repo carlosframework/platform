@@ -269,14 +269,27 @@ func ListSenders(ctx context.Context, s release.Store, acct, app string) ([]*Sen
 	if err != nil {
 		return nil, err
 	}
+	appKey := SenderKey(acct, app, SenderAppID)
 	var rest []*Sender
 	var appSender *Sender
+	// appSenderErr is set only when the app sender's OWN key came back from
+	// List (so the object exists) but its Get errored. That is not the same
+	// as the key being absent, and must not be treated as one: falling
+	// through to GetSender's legacy-record fallback below would read
+	// email.json, which after migration is the STALE pre-migration state —
+	// exactly what the status reply and the resume loop must not mistake
+	// for the current Active/PauseKind. A sibling sender's Get error is not
+	// tracked here; only the app sender feeds the legacy fallback.
+	var appSenderErr error
 	for _, k := range keys {
 		if !strings.HasSuffix(k, ".json") {
 			continue
 		}
 		raw, _, err := s.Get(ctx, k)
 		if err != nil {
+			if k == appKey {
+				appSenderErr = err
+			}
 			continue
 		}
 		var sn Sender
@@ -290,6 +303,9 @@ func ListSenders(ctx context.Context, s release.Store, acct, app string) ([]*Sen
 		rest = append(rest, &sn)
 	}
 	if appSender == nil {
+		if appSenderErr != nil {
+			return nil, fmt.Errorf("mail: %s: %w", appKey, appSenderErr)
+		}
 		appSender, _, err = GetSender(ctx, s, acct, app, SenderAppID)
 		if err != nil {
 			return nil, err
