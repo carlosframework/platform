@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -48,6 +49,29 @@ func consoleGrants() Grants {
 	return Grants{HostRole: true}
 }
 
+// gotenbergSet is the worked example for the doc_engine capability: a
+// document-conversion orchestrator that spawns children (Chromium,
+// LibreOffice) and is granted the engine trade.
+func gotenbergSet(t *testing.T) *Set {
+	t.Helper()
+	var s Set
+	raw := `{
+		"v": 1,
+		"command": "serve",
+		"daemon": true,
+		"children": true,
+		"doc_engine": true
+	}`
+	if err := json.Unmarshal([]byte(raw), &s); err != nil {
+		t.Fatalf("decode gotenberg set: %v", err)
+	}
+	return &s
+}
+
+func gotenbergGrants() Grants {
+	return Grants{DocEngine: true}
+}
+
 func readGolden(t *testing.T, name string) []byte {
 	t.Helper()
 	b, err := os.ReadFile("testdata/" + name)
@@ -87,6 +111,191 @@ func TestRenderServiceMatchesConsoleGolden(t *testing.T) {
 	want := readGolden(t, "console.service.conf")
 	if !bytes.Equal(got, want) {
 		t.Fatalf("RenderService mismatch:\n got:  %q\n want: %q", got, want)
+	}
+}
+
+func TestRenderServiceMatchesGotenbergGolden(t *testing.T) {
+	got, err := RenderService("gotenberg", gotenbergSet(t), gotenbergGrants())
+	if err != nil {
+		t.Fatalf("RenderService: %v", err)
+	}
+	want := readGolden(t, "gotenberg.service.conf")
+	if !bytes.Equal(got, want) {
+		t.Fatalf("RenderService mismatch:\n got:  %q\n want: %q", got, want)
+	}
+}
+
+// TestDocEngineTradeIsAtomic is the load-bearing property of this capability:
+// the resource relaxation and the egress fence land together or not at all. A
+// granted engine that got JIT and memory WITHOUT the private-network fence
+// would be an open SSRF proxy into the VPC with a bigger blast radius than the
+// stock tenant — the exact opposite of the trade the operator consented to. So
+// every relaxation directive must coexist with the fence in the same bytes.
+func TestDocEngineTradeIsAtomic(t *testing.T) {
+	got, err := RenderService("gotenberg", gotenbergSet(t), gotenbergGrants())
+	if err != nil {
+		t.Fatalf("RenderService: %v", err)
+	}
+	relaxations := []string{"MemoryDenyWriteExecute=no", "MemoryMax=" + docEngineMemoryMax, "TasksMax=" + docEngineTasksMax}
+	fence := "IPAddressDeny=0.0.0.0/8"
+	hasFence := bytes.Contains(got, []byte(fence))
+	if !hasFence {
+		t.Fatalf("engine drop-in has no egress fence:\n%s", got)
+	}
+	for _, r := range relaxations {
+		if !bytes.Contains(got, []byte(r)) {
+			t.Errorf("engine drop-in is missing relaxation %q (the fence is present, so the trade is half-written):\n%s", r, got)
+		}
+	}
+}
+
+// TestDocEngineFenceCoversThePrivateRangesAndNeverLoopback pins the two halves
+// of the fence that are each independently load-bearing and each easy to get
+// wrong:
+//
+//   - every private/reserved range an SSRF'd engine would be pointed at is
+//     denied, IMDS named explicitly (not only covered by its supernet);
+//   - loopback is NEVER denied, because Gotenberg drives its own Chromium and
+//     LibreOffice over 127.0.0.1 and reaches its DNS stub resolver there too.
+//     Fencing loopback bricks the service and, on AWS, breaks name resolution
+//     outright (the VPC resolver is at VPC-base+2, inside the denied RFC1918
+//     ranges, so the box must hand the tenant a loopback stub).
+func TestDocEngineFenceCoversThePrivateRangesAndNeverLoopback(t *testing.T) {
+	got, err := RenderService("gotenberg", gotenbergSet(t), gotenbergGrants())
+	if err != nil {
+		t.Fatalf("RenderService: %v", err)
+	}
+	deny := ""
+	for _, line := range strings.Split(string(got), "\n") {
+		if strings.HasPrefix(line, "IPAddressDeny=") && line != "IPAddressDeny=" {
+			deny = line
+		}
+	}
+	for _, mustDeny := range []string{
+		"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", // RFC1918
+		"169.254.169.254/32", "fd00:ec2::254/128", // IMDS, named explicitly
+		"169.254.0.0/16", "fe80::/10", // link-local
+		"100.64.0.0/10",               // CGNAT (cloud internal services)
+		"fc00::/7",                    // IPv6 ULA
+		"192.0.0.0/24", "240.0.0.0/4", // IETF assignments, reserved
+		"198.18.0.0/15", // benchmarking / common NAT-proxy range
+		"64:ff9b::/96",  // NAT64 well-known prefix (translates into private IPv4)
+		"fec0::/10",     // IPv6 site-local (deprecated but routable on some VPCs)
+	} {
+		if !strings.Contains(deny, mustDeny) {
+			t.Errorf("egress fence does not deny %q:\n%s", mustDeny, deny)
+		}
+	}
+	for _, mustNotDeny := range []string{"127.0.0.0/8", "127.0.0.1", "::1/128", "localhost"} {
+		if strings.Contains(deny, mustNotDeny) {
+			t.Errorf("egress fence denies loopback %q — Gotenberg talks to its own engines and its DNS stub resolver over loopback; fencing it bricks the service:\n%s", mustNotDeny, deny)
+		}
+	}
+}
+
+// TestDocEngineBandReplacesTheChildrenBand pins the scalar-render-once
+// property: a conversion orchestrator declares children AND doc_engine, and the
+// engine band replaces the children band's memory/tasks rather than stacking a
+// second assignment on top. The generated unit text must never contain two
+// MemoryMax or two TasksMax lines, so it does not lean on systemd's
+// last-assignment-wins rule — a reader sees the effective value directly.
+// KillMode, which is children's "stop kills the tree" promise and not a
+// resource scalar, still renders.
+func TestDocEngineBandReplacesTheChildrenBand(t *testing.T) {
+	got, err := RenderService("gotenberg", gotenbergSet(t), gotenbergGrants())
+	if err != nil {
+		t.Fatalf("RenderService: %v", err)
+	}
+	for _, scalar := range []string{"MemoryMax=", "TasksMax=", "MemoryHigh="} {
+		n := 0
+		for _, line := range strings.Split(string(got), "\n") {
+			if strings.HasPrefix(line, scalar) {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("engine drop-in renders %q %d times, want exactly once (the children band must be replaced, not stacked):\n%s", scalar, n, got)
+		}
+	}
+	if !bytes.Contains(got, []byte("KillMode=control-group")) {
+		t.Errorf("engine drop-in lost children's KillMode:\n%s", got)
+	}
+	if bytes.Contains(got, []byte("MemoryMax=1G")) {
+		t.Errorf("engine drop-in still carries the children tier's 1G — the engine band did not replace it:\n%s", got)
+	}
+}
+
+// TestDocEngineUngrantedRendersNoRelaxationAndNoFence is the asymmetric case:
+// a manifest declaring doc_engine on a box that has NOT granted it materializes
+// neither the relaxation nor the fence. The engine simply will not start under
+// the stock template (MemoryDenyWriteExecute stays on, the default tier
+// OOM-kills it) — which is the safe direction, and ungrantedAdvice names the
+// fix. It must never render the fence alone, either: a fence with no engine is
+// a lie in the unit text.
+func TestDocEngineUngrantedRendersNoRelaxationAndNoFence(t *testing.T) {
+	got, err := RenderService("gotenberg", gotenbergSet(t), Grants{})
+	if err != nil {
+		t.Fatalf("RenderService: %v", err)
+	}
+	for _, unwanted := range []string{"MemoryDenyWriteExecute=no", "IPAddressDeny=0.0.0.0/8", "MemoryMax=" + docEngineMemoryMax} {
+		if bytes.Contains(got, []byte(unwanted)) {
+			t.Errorf("ungranted doc_engine rendered %q:\n%s", unwanted, got)
+		}
+	}
+	// children is still declared and self-service, so its band renders.
+	if !bytes.Contains(got, []byte("MemoryMax=1G")) {
+		t.Errorf("ungranted doc_engine lost the children band it still declares:\n%s", got)
+	}
+}
+
+// TestDocEngineGrantAloneRendersNothing mirrors the host_role grant-lingers
+// case: a grant with no matching declaration materializes nothing. The grant is
+// not a declaration.
+func TestDocEngineGrantAloneRendersNothing(t *testing.T) {
+	s := &Set{V: 1, Command: "serve"}
+	got, err := RenderService("gotenberg", s, Grants{DocEngine: true})
+	if err != nil {
+		t.Fatalf("RenderService: %v", err)
+	}
+	if bytes.Contains(got, []byte("IPAddressDeny=0.0.0.0/8")) || bytes.Contains(got, []byte("MemoryDenyWriteExecute=no")) {
+		t.Errorf("a doc_engine grant with no declaration rendered engine directives:\n%s", got)
+	}
+}
+
+// TestBothGrantsHeldOneDeclaredRendersOnlyTheDeclaredBlock pins the case the
+// host_role+doc_engine refusal at declaration time cannot cover by itself: the
+// registry's caps column CAN hold both tokens (ValidGrantToken accepts each,
+// and nothing forbids the pair in the column — the refusal lives in
+// ValidCapabilities, which sees the manifest). So a box whose column says
+// "doc-engine,host-role" against a manifest declaring only one must render that
+// one block and NOTHING of the other — in particular, a doc_engine declaration
+// must never pick up host_role's IPAddressAllow, which in systemd's BPF
+// firewall would win over the fence's IPAddressDeny and re-open IMDS.
+func TestBothGrantsHeldOneDeclaredRendersOnlyTheDeclaredBlock(t *testing.T) {
+	both := Grants{DocEngine: true, HostRole: true}
+
+	engineOnly, err := RenderService("gotenberg", &Set{V: 1, Command: "serve", DocEngine: true}, both)
+	if err != nil {
+		t.Fatalf("RenderService(doc_engine only): %v", err)
+	}
+	if !bytes.Contains(engineOnly, []byte("IPAddressDeny=0.0.0.0/8")) {
+		t.Errorf("doc_engine declaration under both grants lost its fence:\n%s", engineOnly)
+	}
+	for _, forbidden := range []string{"IPAddressAllow", "DynamicUser=no", "User=carlos-gotenberg"} {
+		if bytes.Contains(engineOnly, []byte(forbidden)) {
+			t.Errorf("doc_engine declaration under both grants rendered host_role's %q:\n%s", forbidden, engineOnly)
+		}
+	}
+
+	hostOnly, err := RenderService("keymail", &Set{V: 1, Command: "relay", HostRole: true}, both)
+	if err != nil {
+		t.Fatalf("RenderService(host_role only): %v", err)
+	}
+	if !bytes.Contains(hostOnly, []byte("IPAddressAllow=169.254.169.254/32")) {
+		t.Errorf("host_role declaration under both grants lost its IPAddressAllow:\n%s", hostOnly)
+	}
+	if bytes.Contains(hostOnly, []byte("IPAddressDeny=0.0.0.0/8")) || bytes.Contains(hostOnly, []byte("MemoryDenyWriteExecute=no")) {
+		t.Errorf("host_role declaration under both grants rendered engine directives:\n%s", hostOnly)
 	}
 }
 

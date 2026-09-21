@@ -10,6 +10,9 @@ package caps
 //
 //	host-role   the app's processes may use the box's instance role
 //	port:<n>    the app may bind privileged port n (1..1023, never 22/80/443)
+//	doc-engine  the app is a document-conversion orchestrator (Chromium,
+//	            LibreOffice, Tesseract-class): JIT and resource headroom,
+//	            in exchange for a private-network egress fence
 //
 // Per route, per box, deliberately (decision 4): `:25` can be held by exactly
 // one process on one machine, and the IMDS gate is that box's firewall. Two
@@ -28,6 +31,20 @@ import (
 // in a manifest (spec §7).
 const HostRoleToken = "host-role"
 
+// DocEngineToken is the grant that says this route runs a document-conversion
+// orchestrator — Gotenberg, an OCR service, anything driving Chromium or
+// LibreOffice over untrusted documents. It is a TRADE, not a gift: the app
+// gets the resource headroom those engines cannot run without, and in the
+// same drop-in the platform fences its egress away from every private network
+// the engine could otherwise be SSRF'd into. RenderService emits both halves
+// together or neither, so an operator cannot grant the headroom and forget
+// the fence.
+//
+// Not spelled "engine": `carlos store scan` already uses that word for the
+// antivirus engine throughout its operator-facing prose, and two meanings for
+// one token would make every caps column ambiguous to read.
+const DocEngineToken = "doc-engine"
+
 // portTokenPrefix is the only other token shape. Kept as a constant so the
 // parser and the formatter can never drift apart by a character.
 const portTokenPrefix = "port:"
@@ -39,10 +56,12 @@ const portTokenPrefix = "port:"
 func PortToken(p int) string { return portTokenPrefix + strconv.Itoa(p) }
 
 // Grants is a parsed `caps` column: which privileged ports this route may
-// bind on this box, and whether it may use the box's instance role.
+// bind on this box, whether it may use the box's instance role, and whether
+// it may run as a document-conversion engine.
 type Grants struct {
-	Ports    map[int]bool
-	HostRole bool
+	Ports     map[int]bool
+	HostRole  bool
+	DocEngine bool
 }
 
 // Has reports whether g holds tok. The token is not validated — an
@@ -51,6 +70,9 @@ type Grants struct {
 func (g Grants) Has(tok string) bool {
 	if tok == HostRoleToken {
 		return g.HostRole
+	}
+	if tok == DocEngineToken {
+		return g.DocEngine
 	}
 	if p, ok := parsePortToken(tok); ok {
 		return g.Ports[p]
@@ -68,6 +90,9 @@ func (g Grants) Has(tok string) bool {
 // this value needs is that one set has exactly one spelling.
 func (g Grants) String() string {
 	var toks []string
+	if g.DocEngine {
+		toks = append(toks, DocEngineToken)
+	}
 	if g.HostRole {
 		toks = append(toks, HostRoleToken)
 	}
@@ -105,6 +130,10 @@ func ParseGrants(col string) (Grants, error) {
 			g.HostRole = true
 			continue
 		}
+		if tok == DocEngineToken {
+			g.DocEngine = true
+			continue
+		}
 		p, _ := parsePortToken(tok) // ValidGrantToken proved the shape
 		if g.Ports == nil {
 			g.Ports = map[int]bool{}
@@ -117,7 +146,8 @@ func ParseGrants(col string) (Grants, error) {
 // ValidGrantToken is the rail an operator meets at `carlos route -grant`,
 // and the same rail ParseGrants applies to the stored column. It refuses:
 //
-//   - an unknown token shape (only "host-role" and "port:<n>" exist);
+//   - an unknown token shape (only "host-role", "doc-engine" and "port:<n>"
+//     exist);
 //   - a non-canonical port spelling ("port:025", "port:+25", "port: 25") —
 //     one grant has exactly one spelling;
 //   - a port outside 1..1023, because a high port needs no help from the
@@ -131,13 +161,13 @@ func ParseGrants(col string) (Grants, error) {
 // keeps the comma-separated column unambiguous.
 func ValidGrantToken(tok string) error {
 	if tok == "" {
-		return fmt.Errorf("grant token is empty — want %q or %q", HostRoleToken, PortToken(25))
+		return fmt.Errorf("grant token is empty — want %q, %q or %q", HostRoleToken, DocEngineToken, PortToken(25))
 	}
-	if tok == HostRoleToken {
+	if tok == HostRoleToken || tok == DocEngineToken {
 		return nil
 	}
 	if !strings.HasPrefix(tok, portTokenPrefix) {
-		return fmt.Errorf("unknown grant token %q — the vocabulary is %q and %q", tok, HostRoleToken, portTokenPrefix+"<n>")
+		return fmt.Errorf("unknown grant token %q — the vocabulary is %q, %q and %q", tok, HostRoleToken, DocEngineToken, portTokenPrefix+"<n>")
 	}
 	p, ok := parsePortToken(tok)
 	if !ok {
@@ -182,6 +212,8 @@ func Grant(col, tok string) (string, error) {
 	}
 	if tok == HostRoleToken {
 		g.HostRole = true
+	} else if tok == DocEngineToken {
+		g.DocEngine = true
 	} else {
 		p, _ := parsePortToken(tok)
 		if g.Ports == nil {
@@ -207,6 +239,8 @@ func Revoke(col, tok string) (string, error) {
 	}
 	if tok == HostRoleToken {
 		g.HostRole = false
+	} else if tok == DocEngineToken {
+		g.DocEngine = false
 	} else if p, ok := parsePortToken(tok); ok {
 		delete(g.Ports, p)
 	}

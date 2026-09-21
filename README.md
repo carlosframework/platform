@@ -522,10 +522,10 @@ renders them yet — they are the history a later trend view will read.
 
 A handful of apps need more from the platform than the `carlos-app@<host>`
 template gives every instance for free — a subcommand other than `serve`, a
-privileged port, the box's cloud instance role. Rather than hand-provision a
-bespoke unit per app, a release **declares** what it needs and the platform
-decides how — and whether — to provide it, from a closed vocabulary of seven
-names. See
+privileged port, the box's cloud instance role, or the resource headroom a
+document-conversion engine needs. Rather than hand-provision a bespoke unit
+per app, a release **declares** what it needs and the platform decides how —
+and whether — to provide it, from a closed vocabulary of eight names. See
 the `2026-08-03-app-capabilities-design.md` design spec (private `platform-infrastructure` repo)
 for the full design; this section is the operator-facing summary.
 
@@ -544,12 +544,26 @@ as "none", today's behaviour byte for byte):
       "host_role": true
     }
 
+A document-conversion engine (Gotenberg, an OCR service) declares a different
+shape — `host_role` and `doc_engine` are mutually exclusive and a manifest
+carrying both is refused at ship, because `host_role` re-opens the cloud
+metadata address and `doc_engine` exists to fence the engine's egress away
+from private networks:
+
+    "capabilities": {
+      "v": 1,
+      "daemon": true,
+      "children": true,
+      "doc_engine": true
+    }
+
 `command`, `daemon`, `children`, `runtime_dir` and `data` are self-service —
 they shape only the app's own sandbox and materialize from the manifest
-alone. `ports` and `host_role` are operator-consented: declaring one asks for
-it, but nothing materializes until an operator has granted it **on that
-specific box**, because the resource (a privileged port, the box's IAM role)
-is box-local, not fleet-wide.
+alone. `ports`, `host_role` and `doc_engine` are operator-consented: declaring
+one asks for it, but nothing materializes until an operator has granted it
+**on that specific box**, because the resource (a privileged port, the box's
+IAM role, the private-network egress fence that pays for a conversion
+engine's JIT and memory headroom) is box-local, not fleet-wide.
 
 **Declaring a capability** rides `carlos ship --capabilities <file.json>`,
 where the file holds exactly the `capabilities` object above (not a whole
@@ -564,6 +578,7 @@ because a flag vocabulary would drift from `internal/caps`'s own.
     carlos route --host keymail.dev --backing unit      # first: grants need it
     carlos route --host keymail.dev --grant port:25
     carlos route --host keymail.dev --grant host-role
+    carlos route --host gotenberg.docs.example.com --grant doc-engine
     carlos route --host keymail.dev --revoke port:25
     carlos route --host keymail.dev --hibernate=false
 
@@ -589,6 +604,27 @@ naming the route, the capability, and the exact grant command. The mirror
 line is there too — a token this box has granted that the live release no
 longer declares materializes nothing, and is named with the revoke command
 rather than left sitting in the registry looking like live authority.
+
+**`doc-engine` carries two box preconditions** the platform cannot check for
+you, which is what makes granting it an operator decision rather than a
+checkbox. The grant buys the app JIT memory and a raised resource tier, and
+in the same drop-in fences its egress away from every private network range —
+RFC1918, link-local, CGNAT, IPv6 ULA and the NAT64 prefix — because a
+conversion engine fetches whatever URLs the documents handed to it name, and
+an unfenced one is an SSRF proxy into the VPC. Two consequences:
+
+- **The box must hand the tenant a loopback DNS resolver.** The fence
+  deliberately leaves 127.0.0.0/8 open — the engine drives its own Chromium
+  and LibreOffice over loopback — but it closes 10.0.0.0/8, and on AWS the
+  VPC resolver lives inside that range (VPC base + 2). A box running
+  systemd-resolved on 127.0.0.53 resolves through loopback and the fence is
+  transparent; a box pointing tenants straight at the VPC resolver gives them
+  an engine that cannot resolve a hostname.
+- **The box should be dedicated.** Loopback staying open means an SSRF'd
+  engine can still reach anything listening on 127.0.0.1 on its own box — a
+  co-tenant console, a co-tenant's loopback-bound upstream. The fence closes
+  the network half of that risk; not co-locating tenants closes the rest.
+  Run `doc-engine` routes on a box of their own.
 
 **Deploy order is pinned**, same rule and reason as scoped signing keys: the
 platform binaries that understand a capability name have to be on the box

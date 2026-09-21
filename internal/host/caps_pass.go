@@ -231,6 +231,10 @@ func ungrantedAdvice(rt registry.Route, s *caps.Set, g caps.Grants) []string {
 		out = append(out, fmt.Sprintf("adopt: %s declares capability %s but this box has not granted it — the unit keeps DynamicUser and cannot use the box's instance role; grant it with: carlos route --host %s --grant %s",
 			rt.Host, caps.HostRoleToken, rt.Host, caps.HostRoleToken))
 	}
+	if s.DocEngine && !g.DocEngine {
+		out = append(out, fmt.Sprintf("adopt: %s declares capability %s but this box has not granted it — the unit keeps MemoryDenyWriteExecute and the default memory tier, so a Chromium or LibreOffice engine will not start (and would be OOM-killed if it did); grant it with: carlos route --host %s --grant %s",
+			rt.Host, caps.DocEngineToken, rt.Host, caps.DocEngineToken))
+	}
 	return out
 }
 
@@ -272,6 +276,10 @@ func undeclaredGrantAdvice(rt registry.Route, s *caps.Set, g caps.Grants) []stri
 	if g.HostRole && !s.HostRole {
 		out = append(out, fmt.Sprintf("adopt: %s is granted %s but the live release does not declare it — the unit keeps DynamicUser and reaches nothing of the box's instance role; revoke it with `carlos route --host %s --revoke %s`, or ship a release that declares it",
 			rt.Host, caps.HostRoleToken, rt.Host, caps.HostRoleToken))
+	}
+	if g.DocEngine && !s.DocEngine {
+		out = append(out, fmt.Sprintf("adopt: %s is granted %s but the live release does not declare it — the unit keeps the default resource tier and its normal egress; revoke it with `carlos route --host %s --revoke %s`, or ship a release that declares it",
+			rt.Host, caps.DocEngineToken, rt.Host, caps.DocEngineToken))
 	}
 	return out
 }

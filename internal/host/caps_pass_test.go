@@ -440,6 +440,11 @@ func TestBuildPlansAdvisesUngrantedDeclaredCapabilities(t *testing.T) {
 			want: []string{"declares capability host-role", "carlos route --host keymail.dev --grant host-role"},
 		},
 		{
+			name: "ungranted doc_engine says the engine will not start, and names the fix",
+			set:  &caps.Set{V: 1, DocEngine: true},
+			want: []string{"declares capability doc-engine", "MemoryDenyWriteExecute", "OOM-killed", "carlos route --host keymail.dev --grant doc-engine"},
+		},
+		{
 			name:   "one line per capability, in port order",
 			set:    &caps.Set{V: 1, HostRole: true, Ports: []caps.Port{{Port: 465}, {Port: 25}}},
 			grants: "",
@@ -501,6 +506,13 @@ func TestBuildPlansAdvisesGrantedButUndeclaredCapabilities(t *testing.T) {
 			grants: "host-role",
 			want: []string{"is granted host-role", "keeps DynamicUser",
 				"carlos route --host keymail.dev --revoke host-role"},
+		},
+		{
+			name:   "granted doc-engine the live release never declares",
+			set:    &caps.Set{V: 1, Daemon: true},
+			grants: "doc-engine",
+			want: []string{"is granted doc-engine", "keeps the default resource tier",
+				"carlos route --host keymail.dev --revoke doc-engine"},
 		},
 		{
 			name:   "declared and granted says nothing",
