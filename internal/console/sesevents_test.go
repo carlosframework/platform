@@ -783,3 +783,52 @@ func TestRecordAndEnforceMailAttributesTheRewrittenMailFromEnvelope(t *testing.T
 		t.Fatalf("Sends = %d, want 1 — the rewritten MAIL FROM envelope must still attribute to the app", counts.Sends)
 	}
 }
+
+// The domain fallback skips an app sender in per-instance mode (senders
+// design §8). Nothing sets PerInstance yet, so this hand-sets it: the app
+// sender is deliberately dead once its app moves to per-instance senders,
+// and charging it for a domain-wide event it cannot have sent would pause a
+// credential nobody holds.
+func TestRecordAndEnforceMailSkipsAPerInstanceAppInTheDomainFallback(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	for _, app := range []string{"jb-book", "jb-site"} {
+		if _, err := fx.st.CreateAppIn(OpsAccountID, app, "bill@tito.io", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := &mail.DomainRecord{
+		Domain: "lgc.li", Kind: mail.KindCustom, Apps: []string{"jb-book", "jb-site"},
+		Regions: map[string]*mail.RegionState{"eu-west-1": {
+			IdentityARN: "arn:aws:ses:eu-west-1:1:identity/lgc.li", MailFrom: "mail-eu-west-1.lgc.li", Status: mail.StatusVerified,
+		}},
+		CreatedAt: now,
+	}
+	if _, err := mail.PutDomain(ctx, fx.rel, release.OpsAccount, rec, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Hand-set jb-site's app sender to per-instance mode: nothing in this
+	// release writes PerInstance itself, so the only way to exercise the
+	// skip is to put the sender record directly.
+	perInstance := &mail.Sender{ID: mail.SenderAppID, Scope: mail.ScopeApp, Source: mail.SourceDomain, PerInstance: true}
+	if _, err := mail.PutSender(ctx, fx.rel, release.OpsAccount, "jb-site", perInstance, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	ev := bounceTo("ann@example.com", "m-domain-fallback", now)
+	// An unnamed caller, so this falls back to the domain loop rather than
+	// resolving to a sender directly.
+	fx.srv.recordAndEnforceMail(ctx, ev, "sns-fallback")
+
+	day := now.UTC().Format("2006-01-02")
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-book", "", day); c.Bounces != 1 {
+		t.Errorf("jb-book bounces = %d, want 1 — it has no PerInstance app sender", c.Bounces)
+	}
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-site", "", day); c.Bounces != 0 {
+		t.Errorf("jb-site bounces = %d, want 0 — its app sender is in per-instance mode and must not be charged", c.Bounces)
+	}
+	if got, _ := fx.st.MailEvents(ctx, release.OpsAccount, "jb-site", MailEventQuery{}, now); len(got) != 0 {
+		t.Errorf("jb-site's log got a row from a per-instance app sender's skipped domain fallback: %+v", got)
+	}
+}

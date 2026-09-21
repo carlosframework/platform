@@ -160,11 +160,16 @@ func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
 	if got := logOf("jb-site"); len(got) != 0 {
 		t.Errorf("the other app on the domain was shown another app's recipient: %+v", got)
 	}
+	// THE VISIBLE CHANGE, and it belongs in the roll note (design §8).
+	// Before senders, every app on a shared domain was charged for every
+	// event on that domain. Now only the app SES named is charged, so a
+	// sibling's cap stops being consumed by another app's sends.
 	day := now.UTC().Format("2006-01-02")
-	for _, app := range []string{"jb-book", "jb-site"} {
-		if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, app, "", day); c.Bounces != 1 {
-			t.Errorf("%s bounces = %d — the counts' attribution is not this change's to narrow", app, c.Bounces)
-		}
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-book", "", day); c.Bounces != 1 {
+		t.Errorf("jb-book bounces = %d, want the 1 SES attributed to it", c.Bounces)
+	}
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-site", "", day); c.Bounces != 0 {
+		t.Errorf("jb-site bounces = %d, want 0 — a sibling on the same domain is no longer charged", c.Bounces)
 	}
 
 	// SES naming one of CARLOS's own identities that is not a live app gives
@@ -203,6 +208,57 @@ func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
 				t.Errorf("%s: a row attributed by domain claims SES named the sender: %+v", app, e)
 			}
 		}
+	}
+
+	// An unknown caller keeps today's behaviour exactly: the domain is all
+	// there is to go on, so every app on it is charged.
+	for _, app := range []string{"jb-book", "jb-site"} {
+		if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, app, "", day); c.Bounces < 2 {
+			t.Errorf("%s bounces = %d, want the two domain-attributed ones", app, c.Bounces)
+		}
+	}
+
+	// The stray caller parses into a well-formed account and app, so it is
+	// "named" — but "not-an-app" is not a live app, and a count row keyed on
+	// a name no app answers to is a row nothing reads and nothing reaps.
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "not-an-app", "", day); c.Bounces != 0 {
+		t.Errorf("a name that is not an app was given %d bounces", c.Bounces)
+	}
+}
+
+// An event whose caller names a slugged sender is charged to that sender
+// alone, resolved through the caller index rather than by parsing.
+func TestAnIndexedCallerIsChargedToItsOwnSender(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "jb-book", "bill@tito.io", now); err != nil {
+		t.Fatal(err)
+	}
+	names, err := mail.SenderNames(release.OpsAccount, "jb-book", "book.example.com", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mail.PutCallerIndex(ctx, fx.rel, names.IAMUser, release.OpsAccount, "jb-book", "book.example.com", now); err != nil {
+		t.Fatal(err)
+	}
+	ev := bounceTo("ann@example.com", "m-instance", now)
+	// bounceTo sets At but not SentAt, and the count buckets by SentAt
+	// (falling back to time.Now() when it's zero) — set it explicitly so
+	// this test's fixed date is the day the count actually lands in,
+	// rather than depending on which real day the suite happens to run.
+	ev.SentAt = now
+	ev.Caller = names.IAMUser
+	fx.srv.recordAndEnforceMail(ctx, ev, "sns-instance")
+
+	day := now.UTC().Format("2006-01-02")
+	one, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-book", "book.example.com", day)
+	if one.Bounces != 1 {
+		t.Fatalf("the named sender's counts = %+v, want 1 bounce", one)
+	}
+	appSender, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-book", mail.SenderAppID, day)
+	if appSender.Bounces != 0 {
+		t.Fatalf("the app sender was charged for an instance sender's bounce: %+v", appSender)
 	}
 }
 

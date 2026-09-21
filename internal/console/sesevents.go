@@ -457,12 +457,13 @@ func domainMatchesEvent(d *mail.DomainRecord, domain string) bool {
 // account, one level up.
 //
 // Each notification is also kept in the per-message log (mailevents.go),
-// under notice — SNS's own id for it. The log is attributed more narrowly
-// than the counts where SES allows: when the notification names a sending
-// identity CARLOS minted, the row goes to that app alone; only when it names
-// none does the row go to every app on the matching domain. The counts keep
-// their domain-wide attribution untouched — they enforce a cap, and changing
-// what they measure is not this change's business.
+// under notice — SNS's own id for it, and, since senders (design §8), the
+// counts follow the same rule: where the caller identity resolves to a
+// sender CARLOS minted, that sender alone is counted, once, and the
+// domain-wide loop below is skipped entirely for it. Only when the caller
+// resolves to nothing does the count fall back to every app on the matching
+// domain, against its app sender, which is the whole of what this endpoint
+// did before senders existed.
 func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice string) {
 	accts, err := s.store.Accounts()
 	if err != nil {
@@ -490,16 +491,47 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 	now := time.Now()
 	key := mailNoticeKey(notice, ev, now)
 
-	// The per-message log. When SES names one of CARLOS's own sending
-	// identities, that app — and nobody else — gets the row, whatever domain
-	// the message went out on: the credential is minted per app, so the name
-	// is the sender. Only when SES names nobody CARLOS minted does the row
-	// fall back to every app on the matching domain, below.
-	callerAcct, callerApp, named := mail.AppOfCaller(ev.Caller)
+	// ATTRIBUTION BY CALLER (senders design §8). Every sender has its own
+	// IAM user and SES stamps its name on Send, Bounce, Complaint, Delivery
+	// and Reject, so where the sending domain can only name every app that
+	// shares it, the caller names the one sender that actually sent. The
+	// resolver parses before it reads, so an app enabled before senders
+	// existed still resolves with no index entry of its own.
+	callerAcct, callerApp, callerSender, named := mail.SenderOfCaller(ctx, s.cfg.Releases, ev.Caller)
 	if named {
+		// The COUNT is gated on the app being live, exactly as the log row
+		// already is (recordMailMessage, sesevents.go:558). A caller name
+		// can parse into an account and an app that is not a live app —
+		// mail.UserName(acct, "not-an-app") is a well-formed name for an
+		// app that was trashed, or never existed — and counting it would
+		// insert a mail_sender_counts row keyed on a name no app answers
+		// to, which nothing would ever read or reap. Returning rather than
+		// falling through is deliberate: SES named a sender, so the
+		// domain-wide loop is not the right answer for it either.
+		if !s.mailAppLive(callerAcct, callerApp) {
+			return
+		}
 		s.recordMailMessage(ctx, callerAcct, callerApp, key, ev, true, now)
+		// Counted ONCE, against the sender SES named, and the domain loop
+		// below is skipped entirely. This is the visible change in the roll
+		// note: a sibling app on the same domain is no longer charged for
+		// this send, which is the intent, but a tenant watching its own
+		// numbers will see them move.
+		if err := s.store.RecordMailEvent(ctx, callerAcct, callerApp, callerSender, day, ev.Type); err != nil {
+			log.Printf("console: ses events: recording %s for %s/%s/%s -> %v", ev.Type, callerAcct, callerApp, callerSender, err)
+			return
+		}
+		if _, reason, err := s.enforceMailLimits(ctx, callerAcct, callerApp, at); err != nil {
+			log.Printf("console: ses events: enforcing limits for %s/%s/%s -> %v", callerAcct, callerApp, callerSender, err)
+		} else if reason != "" {
+			log.Printf("console: ses events: paused %s/%s/%s -> %s", callerAcct, callerApp, callerSender, reason)
+		}
+		return
 	}
 
+	// The fallback, unchanged: SES named nobody CARLOS minted, so the
+	// sending domain is all there is to go on and every app on it is
+	// charged, against its app sender.
 	for _, a := range accts {
 		domains, err := mail.ListDomains(ctx, s.cfg.Releases, a.Sqid)
 		if err != nil {
@@ -515,8 +547,20 @@ func (s *Server) recordAndEnforceMail(ctx context.Context, ev mail.Event, notice
 			// addresses. The domain claim refuses a second account the same
 			// name, but not another account's MAIL FROM host claimed as a
 			// domain of its own and never verified.
-			logHere := !named && domainVerifiedForEvent(d, ev.Domain)
+			logHere := domainVerifiedForEvent(d, ev.Domain)
 			for _, app := range d.Apps {
+				// An app in per-instance mode is skipped (design §8). Its
+				// app sender is deliberately dead — no instance sends
+				// through it — so charging it for a domain-wide event it
+				// cannot have caused would pause a credential nobody holds
+				// and hide the instance that actually sent. A read failure
+				// is not a reason to drop the event: fall through and
+				// charge, which is today's behaviour.
+				if sn, _, err := mail.GetSender(ctx, s.cfg.Releases, a.Sqid, app, mail.SenderAppID); err != nil {
+					log.Printf("console: ses events: reading the app sender for %s/%s -> %v", a.Sqid, app, err)
+				} else if sn != nil && sn.PerInstance {
+					continue
+				}
 				if logHere {
 					s.recordMailMessage(ctx, a.Sqid, app, key, ev, false, now)
 				}
