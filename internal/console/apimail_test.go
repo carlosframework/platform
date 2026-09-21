@@ -1297,3 +1297,69 @@ func TestAPIEmailPushOffTakesTheKeyOutEvenWithNoPush(t *testing.T) {
 		t.Errorf("%s was left behind by --off with no push recorded", MailEventsKeyEnv)
 	}
 }
+
+// The reply gains a senders array and changes nothing else, so an older CLI
+// reading only the top-level fields keeps working byte for byte.
+func TestEmailReplyCarriesEverySenderAndKeepsItsTopLevelFields(t *testing.T) {
+	fx, now := mailFixture(t)
+	ctx := context.Background()
+	// emailReply reads counts for TODAY (it computes its own day from
+	// time.Now(), not from a caller-supplied clock), so the events seeded
+	// here have to land on the real day, not mailFixture's fixed 2026-08-19
+	// — otherwise MailCounts would legitimately find nothing.
+	day := time.Now().UTC().Format("2006-01-02")
+	if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, day, mail.EventSend); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", "book.example.com", day, mail.EventSend); err != nil {
+		t.Fatal(err)
+	}
+	// A second sender, written straight to its own object the way step 5's
+	// instance enable will.
+	if _, err := mail.PutSender(ctx, fx.rel, release.OpsAccount, "harbourmail", &mail.Sender{
+		ID: "book.example.com", Scope: mail.ScopeInstance, Source: mail.SourceDomain, Host: "book.example.com",
+		Declared:    &mail.Declared{EnvPrefix: "HARBOURMAIL_SMTP", From: "noreply@x.com", At: now, By: "o@example.test"},
+		Grant:       &mail.GrantBlock{Domains: []string{"x.com"}, DailyCap: 1000, Source: "operator", At: now, By: "op"},
+		Provisioned: &mail.Provisioned{IAMUser: "u2", KeyID: "AKIA9", Active: true, At: now},
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	acct, err := fx.st.AccountBySqid(release.OpsAccount)
+	if err != nil || acct == nil {
+		t.Fatalf("AccountBySqid = %v %v", acct, err)
+	}
+	rec, _, err := mail.Get(ctx, fx.rel, release.OpsAccount, "harbourmail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := fx.srv.emailReply(ctx, acct, "harbourmail", rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unchanged: the top-level fields still describe the app.
+	if out["active"] != true || out["daily_cap"] != 50 {
+		t.Fatalf("the top-level fields moved: active=%v daily_cap=%v", out["active"], out["daily_cap"])
+	}
+	counts, _ := out["counts"].(map[string]any)
+	if counts["sends"] != 2 {
+		t.Fatalf("top-level sends = %v, want the app's whole day across both senders", counts["sends"])
+	}
+
+	senders, ok := out["senders"].([]map[string]any)
+	if !ok || len(senders) != 2 {
+		t.Fatalf("senders = %#v, want two", out["senders"])
+	}
+	if senders[0]["id"] != mail.SenderAppID || senders[0]["scope"] != mail.ScopeApp {
+		t.Fatalf("the app sender is not first: %#v", senders[0])
+	}
+	if senders[1]["id"] != "book.example.com" || senders[1]["daily_cap"] != 1000 || senders[1]["host"] != "book.example.com" {
+		t.Fatalf("the second sender = %#v", senders[1])
+	}
+	first, _ := senders[0]["counts"].(map[string]any)
+	second, _ := senders[1]["counts"].(map[string]any)
+	if first["sends"] != 1 || second["sends"] != 1 {
+		t.Fatalf("per-sender counts = %v / %v, want one send each", first["sends"], second["sends"])
+	}
+}
