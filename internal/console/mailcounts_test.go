@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -454,5 +455,70 @@ func TestResumeStaleCapPauseNeverTouchesAKindlessPause(t *testing.T) {
 	}
 	if got.Provisioned.Active {
 		t.Fatal("a kind-less pause from yesterday was lifted")
+	}
+}
+
+// SQLite cannot widen a primary key, so per-sender counts are a new table,
+// backfilled once from mail_counts with sender = 'app'. The backfill runs at
+// most once for the life of the database: a second migrate must not
+// resurrect rows a purge or a rename has since removed.
+func TestMailSenderCountsAreBackfilledExactlyOnce(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "console.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO mail_counts (account, app, day, sends, bounces, complaints, rejects, deliveries)
+VALUES ('bag', 'harbourmail', '2026-09-14', 7, 1, 0, 0, 6)`); err != nil {
+		t.Fatal(err)
+	}
+	// Force the backfill to run again by winding the marker back, which is
+	// what a console rolled back and forward would look like.
+	if _, err := st.db.Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.migrate(); err != nil {
+		t.Fatal(err)
+	}
+	var sends, deliveries int
+	if err := st.db.QueryRow(`SELECT sends, deliveries FROM mail_sender_counts
+WHERE account = 'bag' AND app = 'harbourmail' AND sender = 'app' AND day = '2026-09-14'`).Scan(&sends, &deliveries); err != nil {
+		t.Fatalf("the backfill did not land: %v", err)
+	}
+	if sends != 7 || deliveries != 6 {
+		t.Fatalf("backfilled %d sends and %d deliveries, want 7 and 6", sends, deliveries)
+	}
+
+	// A row removed after the backfill stays removed across a restart.
+	if _, err := st.db.Exec(`DELETE FROM mail_sender_counts WHERE account = 'bag'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.migrate(); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := st.db.QueryRow(`SELECT count(*) FROM mail_sender_counts WHERE account = 'bag'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("the backfill resurrected %d deleted rows", n)
+	}
+
+	// The legacy table is dropped only when an operator asks, a release later.
+	if err := st.DropLegacyMailCounts(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.QueryRow(`SELECT count(*) FROM mail_counts`).Scan(&n); err != nil {
+		t.Fatalf("mail_counts was dropped while the flag was off: %v", err)
+	}
+	if err := st.DropLegacyMailCounts(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.QueryRow(`SELECT count(*) FROM mail_counts`).Scan(&n); err == nil {
+		t.Fatal("mail_counts survived its own drop")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -350,6 +350,9 @@ func serve() {
 				return
 			}
 			log.Printf("console: mail legacy sweep -> %d email.json objects removed", n)
+			if err := st.DropLegacyMailCounts(true); err != nil {
+				log.Printf("console: mail legacy sweep: dropping mail_counts -> %v", err)
+			}
 		}()
 	}
 	// The economics pass writes the daily usage/census/storage/statement
