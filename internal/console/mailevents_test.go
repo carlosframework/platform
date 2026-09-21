@@ -477,3 +477,87 @@ func TestANotificationThroughTheDoorLandsInTheLog(t *testing.T) {
 		t.Errorf("notice = %q, want SNS's own MessageId", notice)
 	}
 }
+
+// A sender's counts belong to the app, not to its name. A rename carries
+// them; a purge drops them, so the next app of that name starts at zero;
+// an account reap takes the lot. The comparison is on the day STRING,
+// because this table has no timestamp column for mailAppTimeColumn to name.
+func TestSenderCountsFollowTheAppAndDieWithIt(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+	yesterday := now.AddDate(0, 0, -1).UTC().Format("2006-01-02")
+	today := now.UTC().Format("2006-01-02")
+
+	seed := func(app, sender, day string) {
+		t.Helper()
+		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, app, sender, day, mail.EventSend); err != nil {
+			t.Fatal(err)
+		}
+	}
+	countRows := func(app string) int {
+		t.Helper()
+		var n int
+		if err := fx.st.db.QueryRow(`SELECT count(*) FROM mail_sender_counts WHERE account = ? AND app = ?`,
+			release.OpsAccount, app).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "jb-book", "bill@tito.io", now); err != nil {
+		t.Fatal(err)
+	}
+	seed("jb-book", mail.SenderAppID, today)
+	seed("jb-book", "book.example.com", today)
+	// A row from BEFORE the app row was created belongs to a predecessor of
+	// the name and must not travel, the rule RenameAppIn already applies to
+	// audit rows.
+	seed("jb-book", mail.SenderAppID, yesterday)
+
+	tx, err := fx.st.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := carryMailApp(ctx, tx, release.OpsAccount, "jb-book", release.OpsAccount, "jb-reader", now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows("jb-reader"); got != 2 {
+		t.Fatalf("the rename carried %d rows, want the 2 from today", got)
+	}
+	if got := countRows("jb-book"); got != 0 {
+		t.Fatalf("%d rows were left under the old name", got)
+	}
+
+	tx, err = fx.st.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := forgetMailApp(ctx, tx, release.OpsAccount, "jb-reader"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows("jb-reader"); got != 0 {
+		t.Fatalf("a purge left %d rows for the next app of that name", got)
+	}
+
+	seed("jb-reader", mail.SenderAppID, today)
+	tx, err = fx.st.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := forgetMailAccount(ctx, tx, release.OpsAccount); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows("jb-reader"); got != 0 {
+		t.Fatalf("the account reap left %d rows", got)
+	}
+}
