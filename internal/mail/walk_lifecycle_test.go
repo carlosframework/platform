@@ -2,7 +2,11 @@ package mail
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/dnsrec"
@@ -533,6 +537,44 @@ func TestTeardownRemovesTheIdentityWhenTheLastAppGoes(t *testing.T) {
 	}
 	if rec != nil {
 		t.Fatal("teardown left the app's email record behind")
+	}
+}
+
+// Teardown must delete BOTH objects, not just the current one. Every other
+// Teardown fixture builds its record through Enable/Declare, which write
+// only senders/app.json, so a fixture like those would pass whether or not
+// the legacy delete at walk.go's end is even there. This one seeds
+// email.json directly, the way an app that has never been migrated actually
+// has it, and checks the legacy key by reading the store directly rather
+// than through Get: Get falls back to email.json, so it would read back
+// nil-ish success even if the legacy object were left behind.
+func TestTeardownDeletesTheLegacyRecordToo(t *testing.T) {
+	ctx := context.Background()
+	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+
+	legacy := &Record{Schema: Schema, App: "harbourmail",
+		Declared:    &Declared{EnvPrefix: "HARBOURMAIL_SMTP", From: "noreply@x.com", At: now, By: "owner@example.test"},
+		Provisioned: &Provisioned{IAMUser: "carlos-mail-bag-harbourmail", KeyID: "AKIA1", Active: true, At: now},
+	}
+	body, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, LegacyKey("bag", "harbourmail"), body, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	w := dnsrec.NewMemWriter()
+	if err := Teardown(ctx, s, p, w, testDeployment(), "bag", "harbourmail"); err != nil {
+		t.Fatalf("Teardown: %v", err)
+	}
+
+	if _, _, err := s.Get(ctx, Key("bag", "harbourmail")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("senders/app.json survived teardown: %v", err)
+	}
+	if _, _, err := s.Get(ctx, LegacyKey("bag", "harbourmail")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("email.json survived teardown — a ghost record that would resurrect this app's email on the next Get: %v", err)
 	}
 }
 

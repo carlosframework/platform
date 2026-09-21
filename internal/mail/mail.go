@@ -102,9 +102,9 @@ type Standalone struct {
 	By      string    `json:"by"`
 }
 
-// Record is the view every walk in walk.go works with — three blocks for
+// Record is the view every walk in walk.go works with. Three blocks for
 // three actors, plus the standalone credentials, which have their own
-// lifetime. It used to be the object at Key; now it is the four blocks of
+// lifetime. It used to be the object at Key. Now it is the four blocks of
 // the app sender, read and written through GetSender/PutSender.
 type Record struct {
 	Schema      int           `json:"schema"`
@@ -175,8 +175,9 @@ func EnvNames(prefix string) (host, port, user, pass, from string) {
 		prefix + "_PASS", prefix + "_FROM"
 }
 
-// Get reads the app sender as a Record — the view every walk in walk.go
-// works with. Absent is (nil, "", nil): "no email" is a state, not an error.
+// Get reads the app sender as a Record. It is the view every walk in
+// walk.go works with. Absent is (nil, "", nil): "no email" is a state, not
+// an error.
 //
 // The returned Record keeps a private handle on the Sender it was decoded
 // from, so a read-modify-write through Put preserves the fields Record has

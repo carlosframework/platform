@@ -112,10 +112,9 @@ func containsFold(haystack, needle string) bool {
 }
 
 // The migration (design §5). Get prefers senders/app.json and falls back to
-// email.json; when it served the fallback it returns an EMPTY etag, so every
-// writer's Put — and they all pass back the etag they were given — is a
-// create by construction, and a lost race is ErrCASConflict exactly as it is
-// today.
+// email.json; when it served the fallback it returns an EMPTY etag. Every
+// writer passes back the etag it was given, so the next Put is a create by
+// construction, and a lost race is ErrCASConflict exactly as it is today.
 func TestGetFallsBackToEmailJSONWithAnEmptyETag(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
@@ -198,5 +197,48 @@ func TestListSendersAnswersFromTheLegacyRecord(t *testing.T) {
 	}
 	if got[0].ID != SenderAppID || got[0].Scope != ScopeApp || got[0].Source != SourceDomain {
 		t.Fatalf("the legacy record did not read back as the app sender: %+v", got[0])
+	}
+}
+
+// The Record view's read-modify-write must not lose the fields Record has
+// no name for. Tasks 5 and 7 start populating PerInstance, Identity,
+// Address, TenantARN and Salt directly on the Sender; if sn.record() or
+// rec.sender() forgot one, an ordinary pause would silently clear it.
+// SetPaused is the realistic shape: it reads through Record, changes only
+// the Provisioned block, and writes back through Put.
+func TestGetPutPreservesFieldsRecordHasNoNameFor(t *testing.T) {
+	ctx := context.Background()
+	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+
+	sn := &Sender{
+		ID: SenderAppID, Scope: ScopeApp, Source: SourceDomain,
+		Provisioned: &Provisioned{IAMUser: "carlos-mail-bag-harbourmail", KeyID: "AKIA1", Active: true, At: now},
+		PerInstance: true,
+		Identity:    "arn:aws:ses:eu-west-1:1:identity/harbourmail.bag.oncarlos.com",
+		Address:     "noreply@harbourmail.bag.oncarlos.com",
+		TenantARN:   "arn:aws:ses:eu-west-1:1:tenant/carlos-bag",
+		Salt:        "s3cr3tsalt",
+	}
+	if _, err := PutSender(ctx, s, "bag", "harbourmail", sn, ""); err != nil {
+		t.Fatalf("PutSender: %v", err)
+	}
+
+	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, PauseKindCap, now); err != nil {
+		t.Fatalf("SetPaused: %v", err)
+	}
+
+	got, _, err := GetSender(ctx, s, "bag", "harbourmail", SenderAppID)
+	if err != nil || got == nil {
+		t.Fatalf("GetSender = %+v %v", got, err)
+	}
+	if got.Provisioned == nil || got.Provisioned.Active || got.Provisioned.PauseKind != PauseKindCap {
+		t.Fatalf("SetPaused's own change did not take: %+v", got.Provisioned)
+	}
+	if !got.PerInstance {
+		t.Fatalf("the pause's read-modify-write cleared PerInstance: %+v", got)
+	}
+	if got.Identity != sn.Identity || got.Address != sn.Address || got.TenantARN != sn.TenantARN || got.Salt != sn.Salt {
+		t.Fatalf("the pause's read-modify-write lost a field: %+v", got)
 	}
 }
