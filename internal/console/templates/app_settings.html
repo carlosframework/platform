@@ -161,6 +161,45 @@ different account moves its bucket objects and re-stamps its routes —
 offers the final console-record step.</p>
 {{end}}{{end}}
 {{end}}
+{{if eq .SettingsSection "environments"}}
+{{if .Settings.NoBucket}}<p class="banner error">no deployment bucket on this host — this console cannot read config</p>{{end}}
+{{if .Settings.EnvsUnavailable}}<p class="banner error">Could not read this app's environments. Please try again.</p>{{end}}
+{{if .Settings}}
+<h2>Environments</h2>
+<p class="small">A named environment is a config bundle that overlays this
+app's default one, per key. An instance bound to it reads the app's config
+with these values on top — which is how two instances of one app serve
+different origins, and how one of them gets a bucket of its own.</p>
+{{if .Settings.Envs}}
+{{range .Settings.Envs}}
+<h3><code>{{.Name}}</code></h3>
+<div class="tablewrap">
+<table>
+  <tr><th>Sets</th><th>Read by</th><th>Object store</th></tr>
+  <tr>
+    <td>{{if .Vars}}{{range $i, $v := .Vars}}{{if $i}}, {{end}}<code>{{$v.Name}}</code>{{if $v.Secret}} <span class="small">sealed</span>{{end}}{{end}}{{else}}<span title="the bundle exists but sets nothing">&mdash;</span>{{end}}</td>
+    <td>{{if .Hosts}}{{range $i, $h := .Hosts}}{{if $i}}, {{end}}<a href="{{$.Nav}}/apps/{{$.Detail.App}}/instances/{{$h}}">{{$h}}</a>{{end}}{{else}}<span title="no instance is bound to this bundle">no instances</span>{{end}}</td>
+    <td>{{if .HasStore}}{{if .StoreBucket}}<code>{{.StoreBucket}}</code>{{else}}declared{{end}}{{else}}<span title="this environment has no store of its own">&mdash;</span>{{end}}</td>
+  </tr>
+</table>
+</div>
+{{if and .HasStore (not .Hosts)}}<p class="small">This environment has an object
+store but no instance reads it. The bucket still exists and still costs —
+destroying a store is always deliberate, so nothing has removed it. Its card is
+under <a href="{{$.Nav}}/apps/{{$.Detail.App}}/settings/storage">Storage</a>.</p>{{end}}
+{{end}}
+<p class="small">Values are not shown here. Read them with <code>carlos env list
+--app {{.Detail.App}} --environment &lt;name&gt;</code>; secrets list by name only,
+wherever you ask.</p>
+{{else}}{{if not .Settings.EnvsUnavailable}}
+<p class="small">No named environments. Every instance of this app reads its
+default config bundle. Add one with <code>carlos env set --app {{.Detail.App}}
+--environment &lt;name&gt; KEY=value</code>, then bind an instance to it with
+<code>carlos instances set-environment --app {{.Detail.App}} --host &lt;h&gt;
+--environment &lt;name&gt;</code>.</p>
+{{end}}{{end}}
+{{end}}
+{{end}}
 {{if eq .SettingsSection "storage"}}
 {{if .Settings.NoBucket}}<p class="banner error">no deployment bucket on this host — this console cannot serve object storage</p>{{end}}
 {{if .Settings.StoreUnavailable}}<p class="banner error">Could not read platform state. Please try again.</p>{{end}}

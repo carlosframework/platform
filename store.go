@@ -206,9 +206,37 @@ func storeEnvironmentFlag(fs *flag.FlagSet, usage string) *string {
 	return fs.String("environment", "", usage)
 }
 
+// storeEnvMismatch refuses a reply that does not name the environment we
+// asked about.
+//
+// A console older than per-environment stores does not read ?environment= at
+// all: it answers about the app's OWN store, with a 200 and a perfectly
+// ordinary body. So `carlos store create --app x --environment beta` against
+// an un-upgraded console would declare — or grant, or rotate — the WRONG
+// store and report success. The env prefix is fixed once granted, and a
+// rotation mints a credential, so that mistake is not always reversible.
+//
+// Every console that knows about environment stores echoes the environment
+// on every store reply, including "" for the app's own. An older one omits
+// the key, which decodes as "" — so a reply that does not say what we asked
+// about is the tell, and it is a refusal rather than a warning because the
+// caller cannot inspect what happened without the very verb that just lied.
+func storeEnvMismatch(res apiStoreReply, env string) error {
+	if env == "" || res.Environment == env {
+		return nil
+	}
+	return fmt.Errorf("this console answered about the app's own store, not the %q environment — "+
+		"it is older than per-environment object storage. Upgrade the console, or drop --environment", env)
+}
+
 func storeCreateAndProvision(ctx context.Context, sess *apiSession, acct apiAcct, app, env, envPrefix string, out io.Writer) error {
 	res, err := sess.storeCreate(ctx, acct, app, env, envPrefix)
 	if err != nil {
+		return err
+	}
+	// Before printing: a reply about the wrong store must not be narrated as
+	// if it were the right one.
+	if err := storeEnvMismatch(res, env); err != nil {
 		return err
 	}
 	printStoreCreate(out, res)
@@ -217,6 +245,9 @@ func storeCreateAndProvision(ctx context.Context, sess *apiSession, acct apiAcct
 	}
 	res, err = sess.storeProvision(ctx, acct, app, env)
 	if err != nil {
+		return err
+	}
+	if err := storeEnvMismatch(res, env); err != nil {
 		return err
 	}
 	printStoreCreate(out, res)
@@ -247,6 +278,9 @@ func runStoreStatus(args []string) {
 	if err != nil {
 		log.Fatalf("store status: %v", err)
 	}
+	if err := storeEnvMismatch(res, strings.TrimSpace(*environment)); err != nil {
+		log.Fatalf("store status: %v", err)
+	}
 	printStoreStatus(stdout, res)
 }
 
@@ -275,6 +309,9 @@ func runStoreGrant(args []string) {
 	if err != nil {
 		log.Fatalf("store grant: %v", err)
 	}
+	if err := storeEnvMismatch(res, strings.TrimSpace(*environment)); err != nil {
+		log.Fatalf("store grant: %v", err)
+	}
 	printStoreGrant(stdout, res)
 }
 
@@ -301,6 +338,9 @@ func runStoreRotate(args []string) {
 	name = resolvedApp(sess, acct, name, usage)
 	res, err := sess.storeRotate(context.Background(), acct, name, strings.TrimSpace(*environment), *finish)
 	if err != nil {
+		log.Fatalf("store rotate: %v", err)
+	}
+	if err := storeEnvMismatch(res, strings.TrimSpace(*environment)); err != nil {
 		log.Fatalf("store rotate: %v", err)
 	}
 	printStoreRotate(stdout, res, *finish)

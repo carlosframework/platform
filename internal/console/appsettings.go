@@ -39,6 +39,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
@@ -50,14 +51,15 @@ import (
 // this server-side means a typo gets the same 404 as any other unknown app
 // page, rather than rendering an empty settings shell.
 var appSettingsSections = map[string]bool{
-	"general":  true,
-	"domains":  true,
-	"pipeline": true,
-	"storage":  true,
-	"email":    true,
-	"features": true,
-	"advanced": true,
-	"delete":   true,
+	"general":      true,
+	"domains":      true,
+	"pipeline":     true,
+	"environments": true,
+	"storage":      true,
+	"email":        true,
+	"features":     true,
+	"advanced":     true,
+	"delete":       true,
 }
 
 func appSettingsURL(acct, app, section string) string {
@@ -106,6 +108,17 @@ type SettingsView struct {
 	// record, so the section remains present and does not claim there is no
 	// store during a transient failure.
 	StoreUnavailable bool
+	// Envs is one card per named config environment — the bundles themselves,
+	// which until now had no console surface at all: the ladder shows which
+	// environment a route is wired to, and nothing showed what the
+	// environments ARE. Read-only, and variable NAMES only: this page has
+	// never shown a config value and does not start here.
+	Envs []*EnvCard
+	// EnvsUnavailable distinguishes a failed listing from an app that
+	// genuinely has none, so the section does not claim "no environments"
+	// during a transient bucket failure — StoreUnavailable's rule.
+	EnvsUnavailable bool
+
 	// StoreEnvs is one card per ENVIRONMENT store (2026-09-19), oldest name
 	// first, empty for the apps that have none — which is all of them until
 	// someone asks for one. Each carries its own bucket, its own credential
@@ -198,6 +211,39 @@ type StoreCard struct {
 	KeyAge        string
 	PendingFinish bool
 	CanDestroy    bool
+}
+
+// EnvCard is one named config environment as the Settings page sees it.
+//
+// Variable NAMES only, never values. This page has never shown a config
+// value — `carlos env list` is where values live, behind a bearer token —
+// and an environment bundle is exactly where a per-tenant origin or a
+// delivered credential name sits, so starting here would be the wrong place
+// to start.
+type EnvCard struct {
+	Name string
+	// Vars are the names this bundle SETS, sorted. A named bundle overlays
+	// the app's default per key, so this is what the environment overrides
+	// or adds — not the whole set an instance bound to it ends up reading.
+	Vars []EnvVarName
+	// Hosts are the instances wired to this bundle. Empty is the case worth
+	// looking at: a bundle nothing reads, which is where an abandoned store
+	// hides.
+	Hosts []string
+	// HasStore and StoreBucket: whether this environment has an object store
+	// of its own, and what it is called. An environment store bills whether
+	// or not any instance reads the bundle, and teardown is explicit, so the
+	// pairing of "no hosts" with "has a store" is the thing this section
+	// exists to make visible.
+	HasStore    bool
+	StoreBucket string
+}
+
+// EnvVarName is a variable's name and whether it is sealed — enough to see
+// the shape of a bundle without seeing into it.
+type EnvVarName struct {
+	Name   string
+	Secret bool
 }
 
 // MailCard is the Settings tab's view of the app sender, apps/<acct>/<app>/
@@ -315,6 +361,7 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 	default:
 		sv.CanRename = true
 	}
+	sv.Envs, sv.EnvsUnavailable = s.envCards(ctx, acct, p.AppName, p.Detail.Routes)
 	sv.Store = s.storeCard(ctx, acct, p.AppName)
 	sv.StoreEnvs = s.storeEnvCards(ctx, acct, p.AppName)
 	sv.Mail = s.mailCard(ctx, acct, p.AppName)
@@ -401,6 +448,60 @@ func (s *Server) storeCard(ctx context.Context, acct *Account, app string) *Stor
 		return &StoreCard{}
 	}
 	return s.storeCardFor(rec, "")
+}
+
+// envCards is one card per named config environment, sorted by name, with
+// the second return saying the listing itself failed — the difference
+// between "this app has no environments" and "I could not find out", which
+// the section must not collapse.
+//
+// A single unreadable bundle is skipped and logged rather than blanking the
+// list: the other environments are real, their instances are really bound to
+// them, and their stores are really billing. Same trade storeEnvCards makes,
+// for the same reason.
+func (s *Server) envCards(ctx context.Context, acct *Account, app string, routes []RouteView) ([]*EnvCard, bool) {
+	names, err := appconfig.ListEnvironments(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: settings environments %s/%s: %v", acct.Sqid, app, err)
+		return nil, true
+	}
+	cards := make([]*EnvCard, 0, len(names))
+	for _, name := range names {
+		m, merr := appconfig.LoadEnvironment(ctx, s.cfg.Releases, acct.Sqid, app, name)
+		if merr != nil {
+			log.Printf("console: settings environment %s/%s/%s: %v", acct.Sqid, app, name, merr)
+			continue
+		}
+		card := &EnvCard{Name: name}
+		varNames := make([]string, 0, len(m.Vars))
+		for k := range m.Vars {
+			varNames = append(varNames, k)
+		}
+		sort.Strings(varNames)
+		for _, k := range varNames {
+			card.Vars = append(card.Vars, EnvVarName{Name: k, Secret: m.Vars[k].Kind == "secret"})
+		}
+		for _, rt := range routes {
+			if rt.Environment == name {
+				card.Hosts = append(card.Hosts, rt.Host)
+			}
+		}
+		// The store is read through the same door the storage section uses,
+		// so the two sections cannot disagree about whether one exists.
+		if rec, _, rerr := objstore.GetIn(ctx, s.cfg.Releases, acct.Sqid, app, name); rerr != nil {
+			log.Printf("console: settings environment store %s/%s/%s: %v", acct.Sqid, app, name, rerr)
+		} else if rec != nil {
+			card.HasStore = true
+			switch {
+			case rec.Provisioned != nil && rec.Provisioned.Bucket != "":
+				card.StoreBucket = rec.Provisioned.Bucket
+			case rec.Grant != nil:
+				card.StoreBucket = rec.Grant.Bucket
+			}
+		}
+		cards = append(cards, card)
+	}
+	return cards, false
 }
 
 // storeEnvCards is one card per environment store, in the order
