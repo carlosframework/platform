@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -537,6 +538,78 @@ func TestTeardownRemovesTheIdentityWhenTheLastAppGoes(t *testing.T) {
 	}
 	if rec != nil {
 		t.Fatal("teardown left the app's email record behind")
+	}
+}
+
+// I2 (review follow-up): a hard `return err` from DisassociateTenantResource
+// used to run before DeleteIdentity and before releaseDomainClaim. If the
+// control-plane role lacks ses:DeleteTenantResourceAssociation (spec §4.2),
+// AccessDenied is neither AlreadyExists nor NotFound, so it was never
+// swallowed — and that failed every teardown where the app was the last
+// referrer of a domain, stranding the domain's global claim, even for a
+// domain that predates this release and was never actually associated
+// (spec §4.2's first prerequisite). This test pins the fix: a failed
+// disassociate is logged, not fatal, and Teardown still reaches
+// DeleteIdentity and finishes when nothing is really associated.
+func TestTeardownReachesDeleteIdentityDespiteAFailedDisassociate(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	w := dnsrec.NewMemWriter()
+	if _, _, err := EnsureDomain(ctx, s, p, w, testDeployment(),
+		"bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
+		t.Fatalf("re-publish into the inspectable writer: %v", err)
+	}
+
+	// Stand in for a domain that predates this release: verified, but with
+	// no real tenant association, because nothing before this release ever
+	// created one. Clearing it after EnsureDomain (which did associate it,
+	// same as it would for any domain added today) reaches that state
+	// without a second fixture.
+	ident := p.Identities[identityKey("eu-west-1", "harbourmail.bag.oncarlos.com")]
+	delete(p.TenantResources[TenantName("bag")], ident.ARN)
+
+	p.FailNext["DisassociateTenantResource"] = errors.New("AccessDenied: ses:DeleteTenantResourceAssociation")
+
+	if err := Teardown(ctx, s, p, w, testDeployment(), "bag", "harbourmail"); err != nil {
+		t.Fatalf("Teardown: %v, want the failed disassociate logged and teardown to still finish", err)
+	}
+	if _, ok := p.Identities[identityKey("eu-west-1", "harbourmail.bag.oncarlos.com")]; ok {
+		t.Fatal("teardown left the identity behind after a failed but inconsequential disassociate")
+	}
+}
+
+// The real protection stays: when the identity IS still associated, a
+// failed disassociate must not let DeleteIdentity through anyway — SES
+// itself refuses that delete for the same reason (confirmed against the
+// live API, spec §4.1), and this is what makes that refusal the hard
+// failure instead of the disassociate call.
+func TestTeardownStillRefusesADeleteWhileReallyAssociated(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	w := dnsrec.NewMemWriter()
+	if _, _, err := EnsureDomain(ctx, s, p, w, testDeployment(),
+		"bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
+		t.Fatalf("re-publish into the inspectable writer: %v", err)
+	}
+
+	// Left associated on purpose: EnsureDomain associated it above and
+	// nothing has removed it, so this is the case DeleteIdentity's own
+	// guard exists for.
+	p.FailNext["DisassociateTenantResource"] = errors.New("AccessDenied: ses:DeleteTenantResourceAssociation")
+
+	err := Teardown(ctx, s, p, w, testDeployment(), "bag", "harbourmail")
+	if err == nil {
+		t.Fatal("Teardown succeeded despite the identity still being associated — the real protection is gone")
+	}
+	if !strings.Contains(err.Error(), "still associated") {
+		t.Fatalf("Teardown error = %v, want DeleteIdentity's own \"still associated\" refusal", err)
+	}
+	if _, ok := p.Identities[identityKey("eu-west-1", "harbourmail.bag.oncarlos.com")]; !ok {
+		t.Fatal("the identity was deleted despite still being associated")
 	}
 }
 

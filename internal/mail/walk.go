@@ -8,6 +8,7 @@ import (
 	"crypto/ecdh"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"sort"
 	"strings"
@@ -1281,12 +1282,28 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 				}
 			}
 			// SES refuses to delete an identity while a tenant association
-			// exists, so the association goes first. The account's
+			// exists, so the association is attempted first. The account's
 			// configuration set is NOT disassociated: it is per account and
 			// outlives any one app.
+			//
+			// A failed disassociate is logged and NOT a hard error (I2,
+			// review follow-up, reversed from this task's first cut). The
+			// control-plane role needs ses:DeleteTenantResourceAssociation
+			// (spec §4.2) and that grant does not live in this repo; if it
+			// is missing, AccessDenied is neither AlreadyExists nor
+			// NotFound, so a `return err` here would fail EVERY teardown
+			// where this app is the last referrer of a domain, and — worse
+			// — leave releaseDomainClaim and s.Delete below unreached, which
+			// strands the domain's global claim: nobody, including this
+			// domain's own owner, could ever claim it again until the grant
+			// landed. DeleteIdentity is the real protection SES itself
+			// provides (confirmed against the live API, spec §4.1: it
+			// refuses to delete an identity that still has a tenant
+			// association), so it stays a hard failure below and does the
+			// job this disassociate call cannot be trusted to gate.
 			if st.IdentityARN != "" {
 				if err := p.DisassociateTenantResource(ctx, TenantName(acct), st.IdentityARN); err != nil {
-					return err
+					log.Printf("mail: teardown: disassociating tenant resource for %s/%s: %v", acct, cur.Domain, err)
 				}
 			}
 			if err := p.DeleteIdentity(ctx, region, cur.Domain); err != nil {
