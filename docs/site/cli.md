@@ -580,6 +580,20 @@ bind it here, then restart the instance to pick the values up.
 carlos instances set-environment --app jam --host new-queue.jam.bab.oncarlos.com --environment jam-canary
 ```
 
+An instance can also be an account's **replica**: a second instance of the
+same app, holding a one-way mirror of the live instance's data, placed near
+the buyers so a sale does not wait on the home region.
+`carlos instances create --app jam --host checkout-uk.jam.bab.oncarlos.com
+--region uk --role replica` provisions one. It needs `--region`: the replica
+lives where you place it, and only the box carrying that placement mints it.
+The live instance's own record names where replicas are wanted —
+`--replicas ie,uk` on its create — and that is what publishes the placement
+to the edge: the account's public hosts become servable in those regions,
+with DNS latency routing still pointing buyers at the home. A replica never
+holds the account's authoritative data, and until a batch of orders drains
+home it holds order data in its own region — so the placement set is an
+explicit decision on the home's record, never a default.
+
 Typed on a box with no sub-verb, `carlos instances` does something different:
 it lists that box's own registry routes, backing and owning unit included.
 Off the box, [carlos routes](/docs/cli#carlos-routes) answers the same

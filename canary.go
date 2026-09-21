@@ -404,7 +404,7 @@ func runCanaryDeploy(args []string) {
 	pal := colorFor(stdout)
 	switch canaryRecordPlan(recs, host, channel) {
 	case canaryPlanCreate:
-		rec, cerr := sess.instanceCreate(ctx, acct, app2, host, "", channel, recKind, env, nil, nil)
+		rec, cerr := sess.instanceCreate(ctx, acct, app2, host, "", channel, recKind, env, nil, nil, nil)
 		if cerr != nil {
 			log.Fatalf("canary: create %s: %v", host, cerr)
 		}

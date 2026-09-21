@@ -2898,6 +2898,31 @@ type instanceProbeReq struct {
 	Status int    `json:"status,omitempty"`
 }
 
+// instanceReplicaReq is the #162 replica slice of an instances-create body:
+// the role ("" or "replica") and, for a home record, the account's replica
+// placement set. role() keeps the wire clean for the overwhelmingly common
+// no-replica create: a nil request sends neither key, byte-identical to
+// every body before the field existed.
+type instanceReplicaReq struct {
+	Role string
+	Set  []string
+}
+
+func (rq *instanceReplicaReq) role() string {
+	if rq == nil {
+		return ""
+	}
+	return rq.Role
+}
+
+// set returns the placement set, nil-safe — a nil request sends no key.
+func (rq *instanceReplicaReq) set() []string {
+	if rq == nil {
+		return nil
+	}
+	return rq.Set
+}
+
 // instanceCreate asks the console to create one instance record — the
 // create-only write whose materialization (provision.Reconcile, on the box)
 // is what brings the host live. The console stamps pool from the manifest
@@ -2910,7 +2935,7 @@ type instanceProbeReq struct {
 // upstream (kind defaults to "instance", which needs no addr at all), and
 // probe nil means unprobed — the same "absent, not zero" contract the wire
 // carries for every optional field on this door.
-func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel, kind, environment string, addrs []string, probe *instanceProbeReq, messages ...string) (apiInstanceRecord, error) {
+func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel, kind, environment string, addrs []string, probe *instanceProbeReq, replicas *instanceReplicaReq, messages ...string) (apiInstanceRecord, error) {
 	message := firstMutationMessage(messages)
 	in := struct {
 		Host        string            `json:"host"`
@@ -2920,8 +2945,10 @@ func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, r
 		Environment string            `json:"environment,omitempty"`
 		Addrs       []string          `json:"addrs,omitempty"`
 		Probe       *instanceProbeReq `json:"probe,omitempty"`
+		Role        string            `json:"role,omitempty"`
+		Replicas    []string          `json:"replicas,omitempty"`
 		Message     string            `json:"message,omitempty"`
-	}{host, region, channel, kind, environment, addrs, probe, message}
+	}{host, region, channel, kind, environment, addrs, probe, replicas.role(), replicas.set(), message}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances"), in)
 	if err != nil {
 		return apiInstanceRecord{}, err

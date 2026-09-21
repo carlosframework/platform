@@ -2735,3 +2735,142 @@ func TestShapeMismatchIgnoresSteering(t *testing.T) {
 		t.Fatal("a genuine kind mismatch was hidden behind the ignored steering column")
 	}
 }
+
+// --- #162: replica records, the home's placement set, and the two boxes' --
+// --- division of labour ---------------------------------------------------
+
+// TestReplicaRecordMintsOnlyOnItsPlacement: a replica record names ONE
+// placement — its Region — and only the box carrying that placement mints
+// it. Everywhere else the record is out of scope exactly like any other
+// region's record: a replica minted on the wrong region would be a process
+// holding live order data nobody authorized into that region (the residence
+// rule), and a mint on the HOME box would stand up a second process of the
+// same account on a box that already holds the authoritative copy.
+func TestReplicaRecordMintsOnlyOnItsPlacement(t *testing.T) {
+	s, sqid := setup(t)
+	home := acmeRecord(sqid)
+	if err := CreateRecord(ctx, s, home); err != nil {
+		t.Fatal(err)
+	}
+	replica := Record{Schema: 1, Host: "acme-uk.go.tito.io", Slug: "acme-uk", App: "tito",
+		Account: sqid, Pool: "tito", Region: "uk", Channel: "stable",
+		Role: "replica", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, replica); err != nil {
+		t.Fatal(err)
+	}
+
+	// The uk box mints the replica.
+	reg := regWith(t)
+	if err := Reconcile(ctx, s, reg, ReconcileConfig{Region: "uk", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("acme-uk.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("the uk box did not mint the replica record homed in uk")
+	}
+
+	// The ie box (the home's region) mints the home and nothing else.
+	regIE := regWith(t)
+	if err := Reconcile(ctx, s, regIE, ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+	if rt, _ := regIE.Get("acme-uk.go.tito.io"); rt != nil {
+		t.Fatal("the ie box minted a record whose replica placement is uk — out of scope")
+	}
+	if rt, _ := regIE.Get("acme.go.tito.io"); rt == nil {
+		t.Fatal("the ie box did not mint the home record")
+	}
+}
+
+// TestHomeRecordConvergesReplicaSet: the home record's placement set is
+// authoritative in BOTH directions — the one deliberate widening the owned
+// arm permits — because a set that shrank must actually shrink on the row,
+// or the edges file goes on publishing a replica placement the account no
+// longer has. That is a residence lie, not a cosmetic one.
+func TestHomeRecordConvergesReplicaSet(t *testing.T) {
+	s, sqid := setup(t)
+	home := acmeRecord(sqid)
+	home.Replicas = []string{"uk", "ie"}
+	if err := CreateRecord(ctx, s, home); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	if err := Reconcile(ctx, s, reg, ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if rt, _ := reg.Get("acme.go.tito.io"); rt == nil {
+		t.Fatal("home not minted")
+	} else if rt.Replicas != "ie,uk" {
+		t.Fatalf("minted row replicas = %q, want the canonical sorted set %q", rt.Replicas, "ie,uk")
+	}
+
+	// The set shrinks in the bucket; the row follows on the next pass.
+	home.Replicas = []string{"uk"}
+	if _, err := updateRecord(ctx, s, sqid, "tito", "acme.go.tito.io", func(r *Record) error { r.Replicas = []string{"uk"}; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+	if rt, _ := reg.Get("acme.go.tito.io"); rt == nil {
+		t.Fatal("home vanished")
+	} else if rt.Replicas != "uk" {
+		t.Fatalf("row replicas = %q after the record's set shrank, want %q — a stale placement keeps a retired region serving the account", rt.Replicas, "uk")
+	}
+
+	// And to none: the mirror deleted its last replica.
+	if _, err := updateRecord(ctx, s, sqid, "tito", "acme.go.tito.io", func(r *Record) error { r.Replicas = nil; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+	if rt, _ := reg.Get("acme.go.tito.io"); rt == nil {
+		t.Fatal("home vanished")
+	} else if rt.Replicas != "" {
+		t.Fatalf("row replicas = %q after the record cleared its set, want empty", rt.Replicas)
+	}
+}
+
+// TestReplicaMarkMintsAndConverges: the row's replica mark is Record.Role's
+// shadow, and the mark decides how the edges file publishes the row — so it
+// converges from the record in BOTH directions. A re-mint carrying no role
+// must DEMOTE a row that carried one: a stale mark keeps steering treating
+// the row's box as a replica of an account that no longer has one there.
+func TestReplicaMarkMintsAndConverges(t *testing.T) {
+	s, sqid := setup(t)
+	replica := Record{Schema: 1, Host: "acme-uk.go.tito.io", Slug: "acme-uk", App: "tito",
+		Account: sqid, Pool: "tito", Region: "uk", Channel: "stable",
+		Role: "replica", CreatedAt: time.Now()}
+	if err := CreateRecord(ctx, s, replica); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	if err := Reconcile(ctx, s, reg, ReconcileConfig{Region: "uk", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+	if rt, _ := reg.Get("acme-uk.go.tito.io"); rt == nil {
+		t.Fatal("replica not minted")
+	} else if !rt.Replica {
+		t.Fatal("minted row carries no replica mark")
+	}
+
+	// The role leaves the record; the mark follows.
+	if _, err := updateRecord(ctx, s, sqid, "tito", "acme-uk.go.tito.io", func(r *Record) error { r.Role = ""; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, ReconcileConfig{Region: "uk", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := reg.Get("acme-uk.go.tito.io")
+	if err != nil || rt == nil {
+		t.Fatalf("get: %v", err)
+	}
+	if rt.Replica {
+		t.Fatal("row keeps a replica mark its record no longer carries — the edges file would go on telling the fleet this box replicas an account it homes")
+	}
+}

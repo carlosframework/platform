@@ -130,6 +130,18 @@ type Record struct {
 	// even then only once a deployment arms CARLOS_STEERING_ZONE_ID.
 	Steering string `json:"steering,omitempty"`
 
+	// Replica is an account's checkout replica for this instance (#162):
+	// true names a second instance of the same app/account holding a
+	// one-way mirror of it, placed near the buyers, selling against a
+	// capacity lease from home (edge-checkout design record 2026-09-21).
+	// Absent (the default every record written before the field existed
+	// decodes to) is the serving home — byte-identical behaviour to
+	// before the field existed. Written only beside a create; never a
+	// PATCH axis in either direction, because a role flip is a
+	// data-plane event (which database is authoritative), not a shape
+	// edit. ValidRole is the door.
+	Replica bool `json:"replica,omitempty"`
+
 	// Gate is the bcrypt hash of the host's shared password ("" = open,
 	// the value every record written before this field existed decodes
 	// to). The ONLY place the secret material lives in the bucket; the
@@ -140,6 +152,41 @@ type Record struct {
 	// host. Converged into routes.gate by Reconcile's owned-converge arm
 	// (reconcile.go) and read by the edge on every request. Spec docs/superpowers/specs/2026-09-07-password-gate-design.md.
 	Gate string `json:"gate,omitempty"`
+
+	// --- replica fields (carlos/platform discussion #162, edge checkout) ---
+
+	// Role is what this instance IS within its app: "" (the default every
+	// record written before this field existed decodes to) is the serving
+	// home — the instance the account's hosts resolve to, the one whose
+	// data is authoritative. "replica" is a SECOND instance of the same
+	// account, holding a one-way mirror of it, placed near the buyers: an
+	// edge-checkout shard selling against a capacity lease from home and
+	// draining orders back in batches (titogo edge-checkout design
+	// record, 2026-09-21). The role is NOT a routing fact by itself — it
+	// takes effect through Replicas (below) and the reconciler's mint
+	// gate — and ValidRole is the door.
+	//
+	// Written only by the create door that also names the placement; no
+	// PATCH axis flips a record into or out of the replica role in place
+	// (delete and re-create is the supported transition), because a role
+	// flip is a data-plane event — which database is authoritative — not
+	// a shape edit.
+	Role string `json:"role,omitempty"`
+
+	// Replicas names the placement codes an account's replicas live in:
+	// the home record's own opt-in, "ie,uk" style, deduplicated,
+	// canonically sorted and validated against ValidRegion. Empty on
+	// every record that predates the field = no replicas anywhere =
+	// today's routing, byte for byte. It is CONVERGED (Reconcile writes
+	// the record's value over the row's on every pass, through
+	// SetReplicas — the one deliberate exception to that arm's
+	// never-widen rule, because replica placement is the bucket's
+	// decision to own: a stale placement left behind after the set
+	// shrank would keep a retired region's replica on the account's
+	// hosts forever), published by the edges file, honoured by the
+	// steering converger — and never read by the edge's own dispatch,
+	// which never hairpins a replica.
+	Replicas []string `json:"replicas,omitempty"`
 }
 
 // Health is the per-route probe config (HA spec Part II). Zero value =
@@ -367,6 +414,59 @@ func ValidSteering(s string) bool {
 	return false
 }
 
+// ValidRole pins the record's role vocabulary (#162): "" (the serving
+// home — every record written before the field existed decodes to it,
+// which is what makes the field additive) or "replica" (a one-way-mirror
+// instance of the same account, selling near the buyer). Case-sensitive
+// and closed, ValidSteering's discipline: a value a future reader has
+// never heard of is refused where it is typed rather than discovered as a
+// row nothing routes for.
+func ValidRole(s string) bool {
+	switch s {
+	case "", "replica":
+		return true
+	}
+	return false
+}
+
+// MaxReplicas caps the placement set one record may name. See validReplicas.
+const MaxReplicas = 8
+
+// ValidReplicas normalizes and validates a replica placement set: trim,
+// drop empties, dedupe, sort (the canonical order every comma-joined
+// column here keeps), and check each element against ValidRegion — the
+// same vocabulary a record's own Region speaks, so "is this placement
+// armed" stays one question with one answer. Exported because the console's
+// create door canonicalizes the request body through the SAME derivation
+// the reconciler re-checks at (neither side trusts the other about what is
+// in the bucket). The count cap is the residence rule made concrete
+// (design record § Residence): replicas are per-account opt-in constrained
+// by the account's residence policy, not "sprinkle the fleet" — a number a
+// deployment can raise deliberately beats an unbounded set nobody sized.
+func ValidReplicas(regions []string) ([]string, error) {
+	if len(regions) > MaxReplicas {
+		return nil, fmt.Errorf("replicas: %d placements, at most %d — replicas hold order data in every region named until a drain confirms, so each one is a residence decision, not a cache hint", len(regions), MaxReplicas)
+	}
+	seen := make(map[string]bool, len(regions))
+	out := make([]string, 0, len(regions))
+	for _, r := range regions {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		if !ValidRegion(r) {
+			return nil, fmt.Errorf("replica placement %q: want a placement code (e.g. ie, uk)", r)
+		}
+		if seen[r] {
+			continue
+		}
+		seen[r] = true
+		out = append(out, r)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // MaxUpstreams caps the Addrs set one record may name. The prober probes a
 // host's upstreams SEQUENTIALLY once per interval (internal/edge/prober.go),
 // and every scale figure the multi-upstream design rests on — probe traffic,
@@ -385,8 +485,27 @@ func ValidateShape(rec Record) error {
 	if !ValidKind(rec.Kind) {
 		return fmt.Errorf("kind %q: want instance, service or static (empty means instance)", rec.Kind)
 	}
+	if !ValidRole(rec.Role) {
+		return fmt.Errorf("role %q: want \"\" or \"replica\"", rec.Role)
+	}
 	if !ValidSteering(rec.Steering) {
 		return fmt.Errorf("steering %q: want \"\" or \"latency\"", rec.Steering)
+	}
+	// A replica is a process holding a mirror of live data — never a file
+	// tree and never a foreign upstream the platform did not spawn. Pinning
+	// the class here (not only at the reconciler's mint gate) keeps the rail
+	// holding no matter which writer produced the record.
+	if rec.Role == "replica" && rec.KindOrDefault() != "instance" {
+		return errors.New("role replica with kind " + rec.KindOrDefault() + ": a replica is an instance of the account — a process the activator spawns holding a mirror of its data — drop kind or drop role")
+	}
+	for _, r := range rec.Replicas {
+		r = strings.TrimSpace(r)
+		if r != "" && !ValidRegion(r) {
+			return fmt.Errorf("replica placement %q: want a placement code (e.g. ie, uk)", r)
+		}
+	}
+	if len(rec.Replicas) > MaxReplicas {
+		return fmt.Errorf("replicas: %d placements, at most %d", len(rec.Replicas), MaxReplicas)
 	}
 	if rec.Gate != "" {
 		if _, err := bcrypt.Cost([]byte(rec.Gate)); err != nil {
@@ -549,7 +668,55 @@ func ValidRecordHost(rec Record, domain string) bool {
 var regionPoolRe = regexp.MustCompile(`^[a-z0-9-]{0,16}$`)
 
 func ValidRegion(region string) bool { return regionPoolRe.MatchString(region) }
-func ValidPool(pool string) bool     { return regionPoolRe.MatchString(pool) }
+
+// ReplicasOrDefault answers "where do this account's replicas live" from
+// the record's own two placement vocabularies: the explicit replica set
+// when the record names one, else the record's own single Region (the
+// pre-#162 vocabulary, folded so a record written before the set existed
+// still answers "one replica, in my own placement"), else none. A record
+// with an explicit set IGNORES its own Region: the set is the newer
+// vocabulary and the two are written together at the same door, never
+// independently. Callers that need the distinction the fold erases ("set
+// present but empty") read Replicas directly — no supported writer
+// produces that shape.
+func (rec Record) ReplicasOrDefault() []string {
+	if len(rec.Replicas) > 0 {
+		return rec.Replicas
+	}
+	if rec.Region != "" {
+		return []string{rec.Region}
+	}
+	return nil
+}
+
+// replicaSet renders a record's replica placement set for the wire column
+// that carries it (registry.Route.Replicas): comma-joined placement codes in
+// canonical (sorted, deduplicated, ValidRegion-checked at the door) order,
+// "" = none. routeFor and convergeOwned both call this — one derivation,
+// two writers, the upstreamCols rule: a second, independent rendering is how
+// a route minted correctly comes to be "converged" onto a different value
+// every pass, forever.
+func replicaSet(regions []string) string {
+	norm, err := ValidReplicas(regions)
+	if err != nil {
+		// The door has already checked the set; a record that slipped past
+		// it (a hand-written bucket body — the reconcile pass reads those)
+		// still renders DETERMINISTICALLY, never as two different columns
+		// on two boxes. Sorted, deduped, best-effort.
+		seen := map[string]bool{}
+		var keep []string
+		for _, r := range regions {
+			if r = strings.TrimSpace(r); r != "" && !seen[r] {
+				seen[r] = true
+				keep = append(keep, r)
+			}
+		}
+		norm = keep
+		sort.Strings(norm)
+	}
+	return strings.Join(norm, ",")
+}
+func ValidPool(pool string) bool { return regionPoolRe.MatchString(pool) }
 
 // envNameRe is appconfig.ValidEnvironmentName's own shape (pipelines design
 // §4a), spelled out again here rather than imported: appconfig already

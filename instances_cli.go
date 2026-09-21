@@ -274,6 +274,8 @@ func runInstancesCreate(args []string) {
 	consoleFlag := consoleOption(fs, "console to create through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	role := fs.String("role", "", "instance role (default: the serving home); \"replica\" provisions a second instance of the account holding a one-way mirror of it, selling near the buyer — needs --region naming the replica's placement")
+	replicas := fs.String("replicas", "", "comma-separated placement codes the account's replicas live in (the HOME record's opt-in; e.g. ie,uk) — this instance's own replica must be --role replica with --region")
 	fs.Usage = flagUsage(fs, instancesRecordsUsage)
 	fs.Parse(args)
 	if *host == "" {
@@ -293,13 +295,36 @@ func runInstancesCreate(args []string) {
 	}
 	rec, err := sess.instanceCreate(context.Background(), acct, app2,
 		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel),
-		strings.TrimSpace(*kind), strings.TrimSpace(*environment), addrs, probe, message)
+		strings.TrimSpace(*kind), strings.TrimSpace(*environment), addrs, probe,
+		replicaReqFromFlags(*role, *replicas, set["region"]), message)
 	if err != nil {
 		log.Fatalf("instances create: %v", err)
 	}
 	fmt.Fprintf(stdout, "%s %s (channel %s%s)\n", colorFor(stdout).ok("created instance"),
 		rec.Host, rec.Channel, environmentSuffix(rec.Environment))
 	mutedf(stdout, "  the host comes live on the next reconcile pass on its box")
+}
+
+// replicaReqFromFlags builds the create body's replica slice from the CLI's
+// --role/--replicas pair, or nil when neither flag was given — a nil request
+// sends neither key, byte-identical to every create before #162 existed.
+// Half a decision is refused HERE rather than echoed to the console's door:
+// the error names what is missing, the same fail-loud shape parseProbeFlags
+// uses for a half-stated probe.
+func replicaReqFromFlags(role, replicas string, regionGiven bool) *instanceReplicaReq {
+	if role == "" && replicas == "" {
+		return nil
+	}
+	if role == "" {
+		log.Fatal("instances create: --replicas names where the account's replicas live — it is the HOME record's opt-in; provision a replica with --role replica --region <placement>")
+	}
+	if replicas == "" {
+		log.Fatal("instances create: --role replica needs --region naming the replica's placement")
+	}
+	if !regionGiven {
+		log.Fatal("instances create: --role replica needs --region naming the replica's placement")
+	}
+	return &instanceReplicaReq{Role: role, Set: parseAddrList(replicas, true)}
 }
 
 // parseAddrList splits a comma-separated --addr/--addrs flag into the wire's

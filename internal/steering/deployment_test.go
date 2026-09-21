@@ -20,7 +20,7 @@ func edgesBody(t *testing.T, box, eip, region string) []byte {
 		"eip":        eip,
 		"region":     region,
 		"generation": "2026-08-23T09:00:00Z",
-		"hosts":      map[string]any{"app.example.com": map[string]string{"role": "home"}},
+		"hosts":      map[string]any{"app.example.com": map[string]any{"role": "home"}},
 	})
 	if err != nil {
 		t.Fatal(err)
