@@ -106,6 +106,13 @@ type SettingsView struct {
 	// record, so the section remains present and does not claim there is no
 	// store during a transient failure.
 	StoreUnavailable bool
+	// StoreEnvs is one card per ENVIRONMENT store (2026-09-19), oldest name
+	// first, empty for the apps that have none — which is all of them until
+	// someone asks for one. Each carries its own bucket, its own credential
+	// and its own destroy form: this is the only screen where a store that
+	// no instance reads is visible, and teardown is explicit by ruling, so
+	// an unnoticed one keeps billing.
+	StoreEnvs []*StoreCard
 
 	// Mail is the app's tenant email as this page sees it (issue #240) —
 	// object storage's sibling primitive, same declare -> provision ->
@@ -177,6 +184,10 @@ type GateRow struct {
 // with, or when the record is a declaration nobody has acted on, which needs no
 // backend at all because nothing outside the bucket exists yet.
 type StoreCard struct {
+	// Environment is the config environment this store belongs to, "" for
+	// the app's own. The destroy form posts it back, so the door tears down
+	// the store the card describes and no other.
+	Environment   string
 	Declared      bool
 	EnvPrefix     string
 	Granted       bool
@@ -305,6 +316,7 @@ func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account) *
 		sv.CanRename = true
 	}
 	sv.Store = s.storeCard(ctx, acct, p.AppName)
+	sv.StoreEnvs = s.storeEnvCards(ctx, acct, p.AppName)
 	sv.Mail = s.mailCard(ctx, acct, p.AppName)
 	sv.Features = s.featuresCard(ctx, acct, p.AppName)
 	sv.StoreUnavailable = sv.Store == nil
@@ -388,7 +400,47 @@ func (s *Server) storeCard(ctx context.Context, acct *Account, app string) *Stor
 	if rec == nil {
 		return &StoreCard{}
 	}
-	card := &StoreCard{}
+	return s.storeCardFor(rec, "")
+}
+
+// storeEnvCards is one card per environment store, in the order
+// StoreEnvironments returns them (sorted). nil on a read failure, matching
+// storeCard's own discipline: the page says nothing rather than claiming an
+// app has no environment stores when it could not find out.
+//
+// A single unreadable record does NOT blank the whole list — the others are
+// real and their buckets are real — so it is skipped, logged, and the rest
+// render. That is the opposite trade to storeCard's, and deliberately:
+// there, a nil is the difference between "no store" and "unknown"; here,
+// dropping every card because one is malformed would hide estate that is
+// perfectly legible.
+func (s *Server) storeEnvCards(ctx context.Context, acct *Account, app string) []*StoreCard {
+	envs, err := objstore.StoreEnvironments(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		log.Printf("console: settings store environments %s/%s: %v", acct.Sqid, app, err)
+		return nil
+	}
+	cards := make([]*StoreCard, 0, len(envs))
+	for _, env := range envs {
+		rec, _, rerr := objstore.GetIn(ctx, s.cfg.Releases, acct.Sqid, app, env)
+		if rerr != nil {
+			log.Printf("console: settings store read %s/%s%s: %v", acct.Sqid, app, storeEnvSuffix(env), rerr)
+			continue
+		}
+		if rec == nil {
+			continue
+		}
+		cards = append(cards, s.storeCardFor(rec, env))
+	}
+	return cards
+}
+
+// storeCardFor maps one record to the card the settings page renders. Shared
+// by both callers so the app's own store and an environment's can never
+// disagree about what a grant, a provisioning or a half-finished rotation
+// looks like.
+func (s *Server) storeCardFor(rec *objstore.Record, env string) *StoreCard {
+	card := &StoreCard{Environment: env}
 	if rec.Declared != nil {
 		card.Declared = true
 		card.EnvPrefix = rec.Declared.EnvPrefix
@@ -987,14 +1039,23 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	// landing between reading it and tearing it down would make both stale —
 	// the shape objstore's deleteRecordIfUnchanged is guarding against from
 	// the other end (objstore/walk.go:560).
-	defer s.storeWalks.lock(acct.Sqid, app, "")()
-	rec, _, err := objstore.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+	// Which store: the app's own, or one belonging to a named config
+	// environment. The form carries it; an unknown or malformed name reads
+	// back as no record at all, which is the honest answer to "destroy the
+	// store that isn't there" and the same one a tampered field gets.
+	env := strings.TrimSpace(r.FormValue("environment"))
+	defer s.storeWalks.lock(acct.Sqid, app, env)()
+	rec, _, err := objstore.GetIn(ctx, s.cfg.Releases, acct.Sqid, app, env)
 	if err != nil {
-		log.Printf("console: store destroy read %s/%s: %v", acct.Sqid, app, err)
+		log.Printf("console: store destroy read %s/%s%s: %v", acct.Sqid, app, storeEnvSuffix(env), err)
 		fail("Could not read “" + app + "”'s object-store record — nothing was destroyed. Try again.")
 		return
 	}
 	if rec == nil {
+		if env != "" {
+			fail("“" + app + "” has no object store for the " + env + " environment, so there is nothing to destroy.")
+			return
+		}
 		fail("“" + app + "” has no object store, so there is nothing to destroy.")
 		return
 	}
@@ -1035,8 +1096,8 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	// button says "Destroy store", and the success flash below names only
 	// the object store. Email teardown belongs to ownership.go's
 	// handlePurgeApp, which destroys the whole app and says so.
-	if err := objstore.Teardown(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreScanner, acct.Sqid, app); err != nil {
-		log.Printf("console: store destroy %s/%s: %v", acct.Sqid, app, err)
+	if err := objstore.TeardownIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreScanner, acct.Sqid, app, env); err != nil {
+		log.Printf("console: store destroy %s/%s%s: %v", acct.Sqid, app, storeEnvSuffix(env), err)
 		if errors.Is(err, release.ErrCASConflict) {
 			fail("The store changed while you confirmed — nothing was destroyed; reload and try again.")
 			return
@@ -1051,7 +1112,7 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 		flash = "Destroyed “" + app + "”'s object store: bucket " + want + ", its credentials and the " +
 			"variables they were delivered in are gone."
 	}
-	s.audit(acct, app, addr, "store-destroy", "destroyed the object store ("+what+")")
+	s.audit(acct, app, addr, "store-destroy", "destroyed the object store ("+what+")"+storeEnvSuffix(env))
 	// Box-consumed: the delivered variables were UNSET in the app's config
 	// (objstore.Teardown), so every host still serving this app has an env file
 	// naming a bucket and a key that authenticate against nothing. Without the

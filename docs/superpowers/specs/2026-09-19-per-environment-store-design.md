@@ -128,8 +128,18 @@ carlos store create --app a --environment e [--env-prefix P]
 carlos store status --app a [--environment e]
 carlos store grant  --app a --environment e            (operator, unchanged gates)
 carlos store rotate --app a --environment e [--finish]
-carlos store destroy --app a --environment e           (explicit teardown, §8)
 ```
+
+**(ruling, James 2026-09-21) There is no `carlos store destroy`.** An earlier
+draft of this section listed one. Destroying a store stays what it already
+was: a console action behind the heaviest ceremony in the platform — owner
+role, CSRF, the bucket name typed exactly, and fresh passkey auth. A CLI verb
+cannot ask for a passkey, so adding one would have quietly traded that
+ceremony for a bearer token on the one action with no trash and no undo.
+
+The console's destroy door takes the environment instead (§8), and the
+settings page grows one card per environment store, each with its own
+confirm-and-destroy form.
 
 **(decision) `status` with no `--environment` lists every store the app has**,
 the app's own first, then one line per environment: its bucket, its state,
@@ -210,17 +220,28 @@ the wrong bucket or claiming a clean result.
 
 ## 10. Slices
 
-1. **The primitive.** `Environment` on the record, the key layout, the name
+1. **The primitive.** ✅ `Environment` on the record, the key layout, the name
    builders and their length refusal, `writeEnv`'s delivery target, and the
-   walks threaded through. Plus §7's purge guard and its test. No surface yet.
-2. **The doors.** `--environment` on create/status/grant/rotate/finish, the
+   walks threaded through. Plus §7's purge guard and its test.
+2. **The doors.** ✅ `?environment=` on create/status/grant/rotate/finish, the
    lock key, `storeReply` carrying the environment, and the refusals of §5.
-3. **The CLI and the docs.** The verbs above, `status` listing every store,
-   and `docs/site/cli.md` — a new verb spelling is not done until that page
-   names it.
-4. **Teardown.** `store destroy --environment`, the account-teardown path
-   covering every store, and the console destroy door.
-5. **Metering.** §8's sum, and the "unused" line.
+3. **The CLI and the docs.** ✅ `--environment` on create/status/grant/rotate,
+   `status` listing every store, and `docs/site/cli.md`.
+4. **Teardown.** ✅ The account-teardown path covering every store, and the
+   console destroy door taking an environment — with one card and one
+   confirm-and-destroy form per environment store on the settings page. No
+   CLI verb, per §5's ruling.
+5. **Metering.** ✅ §8's sum, over the app's own store and every environment
+   store, into the one existing usage key.
+
+**Not built, and named here so it is not mistaken for shipped: §8's "unused"
+line.** `store status` lists every environment that has a store, which is
+where an abandoned one becomes visible — but it does not say whether any
+INSTANCE is bound to that environment, which is what "unused" claims. Doing
+it properly means reading the app's instance records and joining on their
+environment binding, and a line that said "unused" from anything less would
+be a guess about a live bucket. The listing is the honest half; the join is
+follow-up work.
 
 ## 11. Non-goals
 

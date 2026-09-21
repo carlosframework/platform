@@ -220,6 +220,52 @@ credentials — an operator of this deployment has to tear it down.</p>
 and delivers its credentials into this app's config.</p>
 {{end}}
 {{end}}{{end}}
+{{with .Settings}}{{range .StoreEnvs}}
+<h2>Object storage &mdash; {{.Environment}} environment</h2>
+<p class="small">Its own bucket and its own credential, delivered into the
+<code>{{.Environment}}</code> config bundle &mdash; so only the instances bound to
+that environment can reach it.</p>
+<div class="tablewrap">
+<table>
+  <tr><th>Env prefix</th><th>Backend</th><th>Bucket</th><th>Access key</th><th>Key age</th></tr>
+  <tr>
+    <td>{{if .EnvPrefix}}<code>{{.EnvPrefix}}_*</code>{{else}}<span title="no declaration on the record">&mdash;</span>{{end}}</td>
+    <td>{{if .Backend}}{{.Backend}}{{else}}<span title="not granted yet">&mdash;</span>{{end}}</td>
+    <td>{{if .Bucket}}<code>{{.Bucket}}</code>{{else}}<span title="not granted yet">&mdash;</span>{{end}}</td>
+    <td>{{if .KeyID}}<code>{{.KeyID}}</code>{{else}}<span title="no credentials delivered yet">&mdash;</span>{{end}}</td>
+    <td>{{if .KeyAge}}{{.KeyAge}}{{else}}<span title="unknown">&mdash;</span>{{end}}</td>
+  </tr>
+</table>
+</div>
+{{if and (not .Granted) (not .Provisioned)}}<p class="small">Declared and waiting:
+an operator of this deployment creates the bucket and delivers the credentials.</p>{{end}}
+{{if .PendingFinish}}<p class="small">A rotation is half-finished &mdash; two keys open
+this bucket until you retire the old one:</p>
+<pre><code>carlos store rotate --finish --app {{$.Detail.App}} --environment {{.Environment}}</code></pre>{{end}}
+{{if $.IsOwner}}
+<h3 class="danger-head">Destroy this store</h3>
+{{if .CanDestroy}}
+<p class="small">Destroying empties and deletes
+{{if .Bucket}}<code>{{.Bucket}}</code>{{else}}the store{{end}}, deletes the
+credentials that opened it, and removes the delivered variables from the
+<code>{{.Environment}}</code> bundle. The app's own store is not touched. There is
+no trash for a store: the objects in it are gone.</p>
+<form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/store/destroy" class="settings-row">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <input type="hidden" name="environment" value="{{.Environment}}">
+  <label class="visually-hidden" for="store-destroy-confirm-{{.Environment}}">Type {{if .Bucket}}the bucket name{{else}}the app's name{{end}} to confirm</label>
+  <input type="text" id="store-destroy-confirm-{{.Environment}}" name="confirm"
+    placeholder="type {{if .Bucket}}{{.Bucket}}{{else}}{{$.Detail.App}}{{end}} to confirm" autocomplete="off" required>
+  <button type="submit" class="btn-sm btn-danger">Destroy store</button>
+</form>
+<p class="small">Confirms with your passkey.</p>
+{{else}}
+<p class="small">This console has no storage backend configured
+(<code>CARLOS_STORE_BACKEND</code>), so it cannot delete this bucket or its
+credentials &mdash; an operator of this deployment has to tear it down.</p>
+{{end}}
+{{end}}
+{{end}}{{end}}
 {{end}}
 {{if eq .SettingsSection "general"}}
 <h2>Errors</h2>
