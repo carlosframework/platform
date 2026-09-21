@@ -118,10 +118,11 @@ func TestTheMailLogForgetsAfterThirtyDays(t *testing.T) {
 	}
 }
 
-// Two apps can send from one domain. Their counts are attributed by the
-// domain, as they always were; the log is narrower wherever SES names the
-// sender, because a recipient's address is one app's business, not every
-// app's that happens to share a From domain.
+// Two apps can send from one domain. The log is narrower wherever SES names
+// the sender, because a recipient's address is one app's business, not
+// every app's that happens to share a From domain; the counts follow the
+// same caller-named sender now (design §8) and fall back to charging every
+// app on the domain only when SES names nobody CARLOS minted.
 func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
 	fx := newConsoleFixture(t)
 	ctx := context.Background()

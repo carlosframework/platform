@@ -189,8 +189,9 @@ type StoreCard struct {
 	CanDestroy    bool
 }
 
-// MailCard is the Settings tab's view of apps/<acct>/<app>/email.json (issue
-// #240, mail.Record): tenant email's Settings card, mirroring StoreCard verb
+// MailCard is the Settings tab's view of the app sender, apps/<acct>/<app>/
+// email/senders/app.json with an email.json read fallback (issue #240,
+// mail.Record): tenant email's Settings card, mirroring StoreCard verb
 // for verb — same declare -> provision -> deliver -> rotate shape, same
 // read-only presentation, same error discipline (mailCard's doc comment).
 //

@@ -1481,7 +1481,8 @@ func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
 		detail = append(detail, fmt.Sprintf("daily cap raised to %d", req.DailyCap))
 	}
 	s.audit(acct, app, addr, "email-pause", strings.Join(detail, "; ")+" (cli)")
-	// No bumpSerial: SetPaused and ApplyGrant both write only email.json,
+	// No bumpSerial: SetPaused and ApplyGrant both write only the sender
+	// record (email/senders/app.json, with an email.json read fallback),
 	// never the app's own delivered config.
 	s.mailWalkReply(ctx, w, acct, app, rec)
 }
