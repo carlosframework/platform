@@ -281,6 +281,30 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 		return nil, nil, err
 	}
 
+	// The account's tenant gets this identity, and its configuration set
+	// (design §7). Association does not modify the resource and one resource
+	// may belong to many tenants, so this changes nothing anyone can observe
+	// today. It is wired now because SES validates the association on every
+	// tenant-attributed send and step 3 sends that way.
+	//
+	// AFTER PutDomain, not beside EnsureIdentity, and that ordering is the
+	// whole of what keeps Teardown's orphan-claim sweep working. An
+	// association is the one thing that stops an identity being deleted, and
+	// the sweep (walk.go's orphaned-claims loop, below) deletes the identity
+	// behind a claim that has NO record — so it never runs the disassociate
+	// in Teardown's region loop. Associate before the record is durable and
+	// a crash between the two leaves an identity nothing can ever reap.
+	if err := p.AssociateTenantResource(ctx, tenant, ident.ARN); err != nil {
+		return nil, nil, fmt.Errorf("mail: associate identity %s with tenant %s: %w", domain, tenant, err)
+	}
+	if configSet != "" {
+		if setARN, ok := ConfigSetARN(ident.ARN, configSet); ok {
+			if err := p.AssociateTenantResource(ctx, tenant, setARN); err != nil {
+				return nil, nil, fmt.Errorf("mail: associate configuration set %s with tenant %s: %w", configSet, tenant, err)
+			}
+		}
+	}
+
 	// GRANT BEFORE BIND. Every app that sends on this domain — and every
 	// standalone credential those apps hold — gets its policy recomputed
 	// from the record just written, so the configuration-set ARN is in
@@ -1232,6 +1256,15 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 					if err := w.DeleteRecord(ctx, r); err != nil {
 						return err
 					}
+				}
+			}
+			// SES refuses to delete an identity while a tenant association
+			// exists, so the association goes first. The account's
+			// configuration set is NOT disassociated: it is per account and
+			// outlives any one app.
+			if st.IdentityARN != "" {
+				if err := p.DisassociateTenantResource(ctx, TenantName(acct), st.IdentityARN); err != nil {
+					return err
 				}
 			}
 			if err := p.DeleteIdentity(ctx, region, cur.Domain); err != nil {

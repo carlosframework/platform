@@ -65,6 +65,18 @@ type Provisioner interface {
 	// once per (region, domain) — idempotent, like every verb here.
 	SetIdentityConfigSet(ctx context.Context, region, domain, configSet string) error
 
+	// AssociateTenantResource associates an identity, a configuration set or
+	// a template with a tenant. Associating does not modify the resource and
+	// one resource may belong to many tenants, so this is safe to call on an
+	// identity another product owns. It has exactly one side effect on the
+	// owner: an identity cannot be deleted while an association exists,
+	// which is why DisassociateTenantResource has to run before
+	// DeleteIdentity. Idempotent, like every verb here.
+	AssociateTenantResource(ctx context.Context, tenant, resourceARN string) error
+	// DisassociateTenantResource removes one association. "Already gone" is
+	// success.
+	DisassociateTenantResource(ctx context.Context, tenant, resourceARN string) error
+
 	// EnsureIdentity creates the domain identity, enables Easy DKIM and
 	// sets the custom MAIL FROM subdomain, all idempotently.
 	EnsureIdentity(ctx context.Context, region, domain, mailFrom string) (Identity, error)

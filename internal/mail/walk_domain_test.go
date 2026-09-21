@@ -370,3 +370,56 @@ func TestEnsureDomainRepairsAPartialPublish(t *testing.T) {
 		t.Fatalf("after repair, published %d records, want 6 with no duplicates", len(inner.Records))
 	}
 }
+
+// Step 2 associates each account's EXISTING tenant with its identities and
+// its configuration set (design §7, "Associations are wired in step 2, not
+// here"). Associating a resource does not modify it and changes no
+// behaviour on its own: no send carries X-SES-TENANT yet. It is done now so
+// that step 3 can rely on it, and because SES validates the association on
+// every tenant-attributed send.
+func TestEnsureDomainAssociatesTheIdentityAndTheSetWithTheAccountsTenant(t *testing.T) {
+	ctx := context.Background()
+	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+	if _, err := Declare(ctx, s, "bag", "harbourmail", "HARBOURMAIL_SMTP",
+		"noreply@harbourmail.bag.oncarlos.com", "owner@example.test", now); err != nil {
+		t.Fatal(err)
+	}
+	rec, _, err := EnsureDomain(ctx, s, p, dnsrec.NewMemWriter(), testDeployment(),
+		"bag", "harbourmail", "harbourmail.bag.oncarlos.com", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenant := TenantName("bag")
+	identity := rec.Regions["eu-west-1"].IdentityARN
+	set, ok := ConfigSetARN(identity, ConfigSetName("bag"))
+	if !ok {
+		t.Fatalf("no configuration-set ARN composed from %q", identity)
+	}
+	for _, arn := range []string{identity, set} {
+		if !p.TenantResources[tenant][arn] {
+			t.Errorf("%s is not associated with %s: %v", arn, tenant, p.TenantResources[tenant])
+		}
+	}
+	// A re-run associates the same pair again without error: every verb on
+	// this seam is idempotent, which is what makes the walk re-runnable.
+	if _, _, err := EnsureDomain(ctx, s, p, dnsrec.NewMemWriter(), testDeployment(),
+		"bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
+		t.Fatalf("re-run: %v", err)
+	}
+
+	// An identity cannot be deleted while an association exists (design §3),
+	// so teardown removes the association first. MemProvisioner models that
+	// refusal, because without it the first real teardown would fail.
+	if err := Teardown(ctx, s, p, dnsrec.NewMemWriter(), testDeployment(), "bag", "harbourmail"); err != nil {
+		t.Fatalf("Teardown: %v", err)
+	}
+	if p.TenantResources[tenant][identity] {
+		t.Error("the identity association survived teardown, so the identity could never be deleted")
+	}
+	// The configuration set is per ACCOUNT and outlives any one app, so its
+	// association is never removed by an app's teardown.
+	if !p.TenantResources[tenant][set] {
+		t.Error("an app's teardown removed the account's configuration-set association")
+	}
+}
