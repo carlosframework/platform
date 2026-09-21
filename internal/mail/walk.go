@@ -671,6 +671,13 @@ func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 	if err != nil {
 		return nil, fmt.Errorf("mail: ensure user %s: %w", user, err)
 	}
+	// The reverse index, right after EnsureUser and before MintKey (design
+	// §5). EnsureUser runs on every enable, so a re-enable converges the
+	// index; putting it after MintKey would strand a sender forever when a
+	// crash landed between the two.
+	if err := PutCallerIndex(ctx, s, user, acct, app, SenderAppID, now); err != nil {
+		return nil, fmt.Errorf("mail: index caller %s: %w", user, err)
+	}
 
 	// Idempotence short-circuit: governs ONLY the expensive mint-and-deliver
 	// half from here down.
@@ -1029,9 +1036,21 @@ func CreateStandalone(ctx context.Context, s release.Store, p Provisioner, d Dep
 	sort.Strings(configSets)
 	sort.Strings(names)
 
-	user := StandaloneUserName(acct, app, name)
+	senderNames, err := SenderNames(acct, app, SenderAppID, "")
+	if err != nil {
+		return StandaloneCreds{}, err
+	}
+	user, err := senderNames.StandaloneUser(acct, app, name)
+	if err != nil {
+		return StandaloneCreds{}, err
+	}
 	if _, err := p.EnsureUser(ctx, user, UserPath, arns, configSets, names); err != nil {
 		return StandaloneCreds{}, err
+	}
+	// A standalone credential sends for the app sender, so its caller name
+	// resolves to the same sender the delivered credential does.
+	if err := PutCallerIndex(ctx, s, user, acct, app, SenderAppID, now); err != nil {
+		return StandaloneCreds{}, fmt.Errorf("mail: index caller %s: %w", user, err)
 	}
 	// A re-mint for the same name replaces the credential rather than
 	// stacking one: two slots is still the ceiling here too.
@@ -1096,6 +1115,9 @@ func RevokeStandalone(ctx context.Context, s release.Store, p Provisioner, acct,
 	for _, sa := range rec.Standalone {
 		if sa.Name == name {
 			found = true
+			if err := DeleteCallerIndex(ctx, s, sa.IAMUser, acct, app, SenderAppID); err != nil {
+				return err
+			}
 			if err := p.DeleteUser(ctx, sa.IAMUser); err != nil {
 				return err
 			}
@@ -1138,11 +1160,21 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 	}
 	if rec != nil {
 		if rec.Provisioned != nil {
+			// The index sits outside apps/<acct>/<app>/, so PurgeApp's
+			// prefix sweep never reaches it. Without this delete a stale
+			// entry would attribute SES events to a purged app and insert
+			// counts for it.
+			if err := DeleteCallerIndex(ctx, s, rec.Provisioned.IAMUser, acct, app, SenderAppID); err != nil {
+				return err
+			}
 			if err := p.DeleteUser(ctx, rec.Provisioned.IAMUser); err != nil {
 				return err
 			}
 		}
 		for _, sa := range rec.Standalone {
+			if err := DeleteCallerIndex(ctx, s, sa.IAMUser, acct, app, SenderAppID); err != nil {
+				return err
+			}
 			if err := p.DeleteUser(ctx, sa.IAMUser); err != nil {
 				return err
 			}

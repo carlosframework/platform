@@ -11,12 +11,18 @@
 package mail
 
 import (
+	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -233,4 +239,137 @@ func senderSlug(acct, app, id, salt string) string {
 	sum := sha256.Sum256([]byte(acct + "/" + app + "/" + id + "/" + salt))
 	enc := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(sum[:])
 	return strings.ToLower(enc[:senderSlugLen])
+}
+
+// callersPrefix is the reverse index from an IAM caller name to the sender
+// that owns it. GLOBAL, not under apps/<acct>/<app>/, because SES hands the
+// ingest a bare user name with no account attached and the ingest has
+// nowhere to start looking. The price of that placement is that
+// release.PurgeApp's prefix sweep never reaches it, so every entry has an
+// explicit delete: without one, a stale entry would attribute SES events to
+// a purged app and insert counts for it.
+const callersPrefix = "email/callers/"
+
+func CallerKey(iamUser string) string { return callersPrefix + iamUser + ".json" }
+
+// CallerIndex is the wire shape at CallerKey(IAMUser).
+type CallerIndex struct {
+	Schema    int       `json:"schema"` // 1
+	IAMUser   string    `json:"iam_user"`
+	Account   string    `json:"account"`
+	App       string    `json:"app"`
+	Sender    string    `json:"sender"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// ErrCallerClaimed means this IAM name already belongs to a different
+// sender. For a slugged name that is a hash collision and
+// ResolveSenderNames recomputes with a salt; for an unslugged one it is a
+// genuine conflict and the caller surfaces it.
+var ErrCallerClaimed = errors.New("mail: caller name belongs to another sender")
+
+// GetCallerIndex reads one entry. Absent is (nil, nil), matching every other
+// read in this package.
+func GetCallerIndex(ctx context.Context, s release.Store, iamUser string) (*CallerIndex, error) {
+	raw, _, err := s.Get(ctx, CallerKey(iamUser))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var c CallerIndex
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, fmt.Errorf("mail: caller index %s: %w", iamUser, err)
+	}
+	if c.Schema > 1 {
+		return nil, fmt.Errorf("mail: caller index %s: schema %d is newer than this binary understands, upgrade carlos", iamUser, c.Schema)
+	}
+	return &c, nil
+}
+
+// PutCallerIndex claims iamUser for one sender. Create-only, with
+// claimDomain's rule (domainclaim.go:119): the same triple is idempotent
+// success, any other triple is ErrCallerClaimed.
+//
+// Written right AFTER EnsureUser, which runs on every enable, so a
+// re-enable converges it. Writing it before MintKey would be no better and
+// writing it before EnsureUser would be worse: a crash between the index
+// write and the user's creation would strand the name against a principal
+// that does not exist.
+func PutCallerIndex(ctx context.Context, s release.Store, iamUser, acct, app, sender string, now time.Time) error {
+	body, err := json.Marshal(CallerIndex{Schema: 1, IAMUser: iamUser, Account: acct, App: app, Sender: sender, CreatedAt: now})
+	if err != nil {
+		return err
+	}
+	for attempt := 0; ; attempt++ {
+		cur, err := GetCallerIndex(ctx, s, iamUser)
+		if err != nil {
+			return err
+		}
+		if cur == nil {
+			if _, err := s.Put(ctx, CallerKey(iamUser), body, ""); err == nil {
+				return nil
+			} else if errors.Is(err, release.ErrCASConflict) && attempt == 0 {
+				continue // lost the create race, re-read and judge the winner
+			} else {
+				return err
+			}
+		}
+		if cur.Account != acct || cur.App != app || cur.Sender != sender {
+			return ErrCallerClaimed
+		}
+		return nil // already ours
+	}
+}
+
+// DeleteCallerIndex removes an entry, but only when it is held by this
+// sender, the same owner gate releaseDomainClaim applies. An entry already
+// absent is a quiet no-op, so a retried teardown is not an error.
+func DeleteCallerIndex(ctx context.Context, s release.Store, iamUser, acct, app, sender string) error {
+	cur, err := GetCallerIndex(ctx, s, iamUser)
+	if err != nil || cur == nil {
+		return err
+	}
+	if cur.Account != acct || cur.App != app || cur.Sender != sender {
+		return nil
+	}
+	return s.Delete(ctx, CallerKey(iamUser))
+}
+
+// ResolveSenderNames renders a sender's names and claims them in the caller
+// index, recomputing a slugged name with a fresh salt on a collision.
+//
+// It reports whether the salt moved, because a moved salt has to be written
+// back to the sender record under its own CAS or the next enable computes a
+// different name again and the estate grows an orphan.
+func ResolveSenderNames(ctx context.Context, s release.Store, acct, app string, sn *Sender, now time.Time) (SenderNameSet, bool, error) {
+	salted := false
+	for attempt := 0; attempt < 4; attempt++ {
+		names, err := SenderNames(acct, app, sn.ID, sn.Salt)
+		if err != nil {
+			return SenderNameSet{}, salted, err
+		}
+		err = PutCallerIndex(ctx, s, names.IAMUser, acct, app, sn.ID, now)
+		if err == nil {
+			sn.Slug = names.Slug
+			return names, salted, nil
+		}
+		if !errors.Is(err, ErrCallerClaimed) {
+			return SenderNameSet{}, salted, err
+		}
+		if names.Slug == "" {
+			// An unslugged name is deterministic, so a conflict here is not
+			// a hash collision: another account or app is genuinely using
+			// this principal, and a salt would not help.
+			return SenderNameSet{}, salted, fmt.Errorf("mail: IAM user %s is already claimed by another sender: %w", names.IAMUser, err)
+		}
+		buf := make([]byte, 4)
+		if _, err := rand.Read(buf); err != nil {
+			return SenderNameSet{}, salted, err
+		}
+		sn.Salt = hex.EncodeToString(buf)
+		salted = true
+	}
+	return SenderNameSet{}, salted, fmt.Errorf("mail: could not find a free IAM name for sender %s/%s/%s after four attempts", acct, app, sn.ID)
 }

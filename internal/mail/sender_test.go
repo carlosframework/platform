@@ -1,11 +1,14 @@
 package mail
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // The app sender is the shape every app has had since before senders
@@ -151,5 +154,95 @@ func TestSenderNamesEnumeratesTheBounds(t *testing.T) {
 	if got != StandaloneUserName("bag", "hm", "laptop") {
 		t.Fatalf("StandaloneUser = %q, want %q — RefreshPolicies recomputes this name and must get the live one",
 			got, StandaloneUserName("bag", "hm", "laptop"))
+	}
+}
+
+// The caller index is create-only with the domain claim's idempotence rule:
+// the same (account, app, sender) is success, a different one is a
+// collision. It is what makes a slugged IAM user name resolvable back to
+// the sender that owns it, since nothing parses a hash.
+func TestCallerIndexIsCreateOnlyAndIdempotentForItsOwnSender(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+	const user = "carlos-mail-bag-hm+i+abcd1234"
+
+	if err := PutCallerIndex(ctx, s, user, "bag", "hm", "book.example.com", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := PutCallerIndex(ctx, s, user, "bag", "hm", "book.example.com", now); err != nil {
+		t.Fatalf("a re-enable of the same sender was refused by the index it holds: %v", err)
+	}
+	if err := PutCallerIndex(ctx, s, user, "bag", "hm", "other.example.com", now); !errors.Is(err, ErrCallerClaimed) {
+		t.Fatalf("a different sender at the same name = %v, want ErrCallerClaimed", err)
+	}
+	got, err := GetCallerIndex(ctx, s, user)
+	if err != nil || got == nil || got.Account != "bag" || got.App != "hm" || got.Sender != "book.example.com" {
+		t.Fatalf("GetCallerIndex = %+v %v", got, err)
+	}
+
+	// Deletion is owner-gated, the way releaseDomainClaim is: a stranger
+	// cannot remove an entry it does not hold.
+	if err := DeleteCallerIndex(ctx, s, user, "bag", "hm", "someone.else"); err != nil {
+		t.Fatalf("a mismatched delete should be a quiet no-op: %v", err)
+	}
+	if got, _ := GetCallerIndex(ctx, s, user); got == nil {
+		t.Fatal("a mismatched delete removed the entry")
+	}
+	if err := DeleteCallerIndex(ctx, s, user, "bag", "hm", "book.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := GetCallerIndex(ctx, s, user); got != nil {
+		t.Fatalf("the entry survived its own delete: %+v", got)
+	}
+	// Deleting again is a quiet no-op, so a retried teardown is not an error.
+	if err := DeleteCallerIndex(ctx, s, user, "bag", "hm", "book.example.com"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A 40-bit slug needs collision detection, and the index is where it
+// happens: the losing sender recomputes its slug with a salt that is stored
+// on its record so the name stays stable across the next enable.
+func TestResolveSenderNamesRetriesACollisionWithASalt(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+
+	sn := &Sender{ID: "book.example.com", Scope: ScopeInstance, Source: SourceDomain, Host: "book.example.com"}
+	first, err := SenderNames("bag", "hm", sn.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Somebody else is already at the unsalted name.
+	if err := PutCallerIndex(ctx, s, first.IAMUser, "bag", "other", "book.example.com", now); err != nil {
+		t.Fatal(err)
+	}
+
+	names, salted, err := ResolveSenderNames(ctx, s, "bag", "hm", sn, now)
+	if err != nil {
+		t.Fatalf("ResolveSenderNames: %v", err)
+	}
+	if !salted {
+		t.Fatal("the collision did not report that the record must be written back with its new salt")
+	}
+	if sn.Salt == "" {
+		t.Fatal("no salt was stored on the record, so the next enable would collide again")
+	}
+	if names.IAMUser == first.IAMUser {
+		t.Fatalf("the slug did not move: %q", names.IAMUser)
+	}
+	got, err := GetCallerIndex(ctx, s, names.IAMUser)
+	if err != nil || got == nil || got.App != "hm" {
+		t.Fatalf("the index at the new name = %+v %v", got, err)
+	}
+	// The app sender takes the same path and never needs a salt.
+	appSender := &Sender{ID: SenderAppID, Scope: ScopeApp, Source: SourceDomain}
+	appNames, saltedApp, err := ResolveSenderNames(ctx, s, "bag", "hm", appSender, now)
+	if err != nil || saltedApp || appSender.Salt != "" {
+		t.Fatalf("the app sender was salted: %+v %v %v", appNames, saltedApp, err)
+	}
+	if appNames.IAMUser != UserName("bag", "hm") {
+		t.Fatalf("the app sender's name changed: %q", appNames.IAMUser)
 	}
 }
