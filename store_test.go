@@ -60,7 +60,7 @@ func TestAPISessionStoreCreateWireShape(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	res, err := newTestSession(ts.URL).storeCreate(context.Background(), apiAcct{Seg: "keymail-team"}, "keymail", "")
+	res, err := newTestSession(ts.URL).storeCreate(context.Background(), apiAcct{Seg: "keymail-team"}, "keymail", "", "")
 	if err != nil {
 		t.Fatalf("storeCreate: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestAPISessionStoreCreateSendsChosenPrefix(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	if _, err := newTestSession(ts.URL).storeCreate(context.Background(), apiAcct{Seg: "acct"}, "keymail", "TITO_S3"); err != nil {
+	if _, err := newTestSession(ts.URL).storeCreate(context.Background(), apiAcct{Seg: "acct"}, "keymail", "", "TITO_S3"); err != nil {
 		t.Fatalf("storeCreate: %v", err)
 	}
 	var sent struct {
@@ -138,7 +138,7 @@ func TestStoreCreateAndProvisionPrintsDeclarationBeforeProvisionFailure(t *testi
 	}))
 	defer ts.Close()
 
-	err := storeCreateAndProvision(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bac"}, "keymail", "", &out)
+	err := storeCreateAndProvision(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bac"}, "keymail", "", "", &out)
 	if err == nil || !strings.Contains(err.Error(), "provisioning failed") {
 		t.Fatalf("error = %v, want provision failure", err)
 	}
@@ -172,7 +172,7 @@ func TestStoreCreateAndProvisionBranchesOnReply(t *testing.T) {
 				json.NewEncoder(w).Encode(apiStoreReply{App: "keymail", Backend: tt.backend, Entitlement: tt.entitlement, Declared: &apiStoreDeclared{EnvPrefix: "CARLOS_STORE"}})
 			}))
 			defer ts.Close()
-			if err := storeCreateAndProvision(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bac"}, "keymail", "", new(bytes.Buffer)); err != nil {
+			if err := storeCreateAndProvision(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bac"}, "keymail", "", "", new(bytes.Buffer)); err != nil {
 				t.Fatal(err)
 			}
 			if calls != tt.wantCalls {
@@ -190,7 +190,7 @@ func TestStoreProvisionUsesLongWalkClient(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 	s.c.httpc.Timeout = time.Millisecond
-	if _, err := s.storeProvision(context.Background(), apiAcct{Seg: "bac"}, "keymail"); err != nil {
+	if _, err := s.storeProvision(context.Background(), apiAcct{Seg: "bac"}, "keymail", ""); err != nil {
 		t.Fatalf("storeProvision inherited ordinary JSON timeout: %v", err)
 	}
 	if s.c.httpc.Timeout != time.Millisecond {
@@ -333,7 +333,7 @@ func TestAPISessionStoreGetWireShape(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	res, err := newTestSession(ts.URL).storeGet(context.Background(), apiAcct{Seg: "acct"}, "keymail")
+	res, err := newTestSession(ts.URL).storeGet(context.Background(), apiAcct{Seg: "acct"}, "keymail", "")
 	if err != nil {
 		t.Fatalf("storeGet: %v", err)
 	}
@@ -364,7 +364,7 @@ func TestAPISessionStoreGetNotDeclaredSurfacesServerText(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	_, err := newTestSession(ts.URL).storeGet(context.Background(), apiAcct{Seg: "acct"}, "keymail")
+	_, err := newTestSession(ts.URL).storeGet(context.Background(), apiAcct{Seg: "acct"}, "keymail", "")
 	if err == nil || !strings.Contains(err.Error(), "no store is declared") {
 		t.Fatalf("storeGet 404 = %v, want the server's own text", err)
 	}
@@ -390,7 +390,7 @@ func TestAPISessionStoreGrantWireShape(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	res, err := newTestSession(ts.URL).storeGrant(context.Background(), apiAcct{Seg: "acct"}, "keymail", "")
+	res, err := newTestSession(ts.URL).storeGrant(context.Background(), apiAcct{Seg: "acct"}, "keymail", "", "")
 	if err != nil {
 		t.Fatalf("storeGrant: %v", err)
 	}
@@ -417,7 +417,7 @@ func TestAPISessionStoreGrantSendsChosenBucket(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	if _, err := newTestSession(ts.URL).storeGrant(context.Background(), apiAcct{Seg: "acct"}, "keymail", "my-existing-bucket"); err != nil {
+	if _, err := newTestSession(ts.URL).storeGrant(context.Background(), apiAcct{Seg: "acct"}, "keymail", "", "my-existing-bucket"); err != nil {
 		t.Fatalf("storeGrant: %v", err)
 	}
 	var sent struct {
@@ -439,7 +439,7 @@ func TestAPISessionStoreGrant403SurfacesVerbatim(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	_, err := newTestSession(ts.URL).storeGrant(context.Background(), apiAcct{Seg: "acct"}, "keymail", "")
+	_, err := newTestSession(ts.URL).storeGrant(context.Background(), apiAcct{Seg: "acct"}, "keymail", "", "")
 	if err == nil || err.Error() != "store grants need a deployment operator (CARLOS_STORE_OPERATORS)" {
 		t.Fatalf("storeGrant 403 = %v, want the console's own text byte-for-byte", err)
 	}
@@ -464,7 +464,7 @@ func TestAPISessionStoreRotateWireShape(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	res, err := newTestSession(ts.URL).storeRotate(context.Background(), apiAcct{Seg: "acct"}, "keymail", false)
+	res, err := newTestSession(ts.URL).storeRotate(context.Background(), apiAcct{Seg: "acct"}, "keymail", "", false)
 	if err != nil {
 		t.Fatalf("storeRotate: %v", err)
 	}
@@ -496,7 +496,7 @@ func TestAPISessionStoreRotateFinishHitsFinishDoor(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	res, err := newTestSession(ts.URL).storeRotate(context.Background(), apiAcct{Seg: "acct"}, "keymail", true)
+	res, err := newTestSession(ts.URL).storeRotate(context.Background(), apiAcct{Seg: "acct"}, "keymail", "", true)
 	if err != nil {
 		t.Fatalf("storeRotate(finish=true): %v", err)
 	}
@@ -517,7 +517,7 @@ func TestAPISessionStoreRotateConflictSurfacesVerbatim(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	_, err := newTestSession(ts.URL).storeRotate(context.Background(), apiAcct{Seg: "acct"}, "keymail", false)
+	_, err := newTestSession(ts.URL).storeRotate(context.Background(), apiAcct{Seg: "acct"}, "keymail", "", false)
 	if err == nil || !strings.Contains(err.Error(), "grant one first") {
 		t.Fatalf("storeRotate 409 = %v, want the console's own text", err)
 	}

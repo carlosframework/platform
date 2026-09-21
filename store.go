@@ -48,14 +48,19 @@ import (
 const storeUsage = `usage: carlos store <create|status|apply|approvals|approve|decline|grant|rotate|scan> [flags]
 
 
-  create --app <a> [--env-prefix <PREFIX>]
+  create --app <a> [--env-prefix <PREFIX>] [--environment <e>]
                           declare that this app wants object storage, under
                           an env prefix (default CARLOS_STORE). For an
                           approved account, this also provisions the store.
-  status --app <a>         show what's declared, granted and provisioned,
+                          --environment declares a store belonging to one
+                          named config bundle, with its own bucket and its
+                          own credential, delivered into that bundle.
+  status --app <a> [--environment <e>]
+                          show what's declared, granted and provisioned,
                           which delivered variables have not reached the
                           app's config yet, and whether a rotation is only
-                          half finished.
+                          half finished. Without --environment it also names
+                          every environment this app has a store for.
   apply [--note <text>]    apply for object storage for an account you own.
   approvals               list pending account applications (operator only).
   approve --account <sqid>
@@ -64,13 +69,13 @@ const storeUsage = `usage: carlos store <create|status|apply|approvals|approve|d
   decline --account <sqid> --reason <text>
                           decline an account application (operator only;
                           an explicit account sqid and reason are required).
-  grant --app <a> [--bucket <name>]
+  grant --app <a> [--bucket <name>] [--environment <e>]
                           provision the declared store and deliver its
                           credentials. Needs a deployment operator
                           (CARLOS_STORE_OPERATORS) — a 403 for anyone else,
                           member or not. --bucket adopts an existing bucket
                           instead of minting one.
-  rotate --app <a> [--finish]
+  rotate --app <a> [--finish] [--environment <e>]
                           mint a fresh credential, leaving the old one live
                           until --finish deletes it. A member verb: spends
                           nothing new, so there is no operator gate here.
@@ -164,12 +169,13 @@ func runStoreCreate(args []string) {
 	fs := flag.NewFlagSet("store create", flag.ExitOnError)
 	app := appFlag(fs, "app to declare a store for")
 	envPrefix := fs.String("env-prefix", "", "env var prefix to deliver under (default CARLOS_STORE)")
+	environment := storeEnvironmentFlag(fs, "declare a store for this config environment instead of the app itself")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := consoleOption(fs, "console origin to declare through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos store create --app <a> [--env-prefix <PREFIX>] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
+	usage := "usage: carlos store create --app <a> [--env-prefix <PREFIX>] [--environment <e>] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	// Client-side gate before the server's, the same one every write verb in
 	// this file applies: a name the console is certain to refuse should cost
 	// a typo nothing.
@@ -183,13 +189,25 @@ func runStoreCreate(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	name = resolvedApp(sess, acct, name, usage)
-	if err := storeCreateAndProvision(context.Background(), sess, acct, name, strings.TrimSpace(*envPrefix), stdout); err != nil {
+	if err := storeCreateAndProvision(context.Background(), sess, acct, name,
+		strings.TrimSpace(*environment), strings.TrimSpace(*envPrefix), stdout); err != nil {
 		log.Fatalf("store create: %v", err)
 	}
 }
 
-func storeCreateAndProvision(ctx context.Context, sess *apiSession, acct apiAcct, app, envPrefix string, out io.Writer) error {
-	res, err := sess.storeCreate(ctx, acct, app, envPrefix)
+// storeEnvironmentFlag is the --environment flag every store verb takes: the
+// config environment whose store to act on, or none for the app's own.
+//
+// Declared in one place so the four verbs cannot drift on its spelling or on
+// what it means. The name matches `carlos env --environment` and
+// `carlos instances create --environment` deliberately: it is the same named
+// bundle in all three, and a store delivers INTO that bundle.
+func storeEnvironmentFlag(fs *flag.FlagSet, usage string) *string {
+	return fs.String("environment", "", usage)
+}
+
+func storeCreateAndProvision(ctx context.Context, sess *apiSession, acct apiAcct, app, env, envPrefix string, out io.Writer) error {
+	res, err := sess.storeCreate(ctx, acct, app, env, envPrefix)
 	if err != nil {
 		return err
 	}
@@ -197,7 +215,7 @@ func storeCreateAndProvision(ctx context.Context, sess *apiSession, acct apiAcct
 	if res.Backend == "" || !res.Entitlement.Approved() {
 		return nil
 	}
-	res, err = sess.storeProvision(ctx, acct, app)
+	res, err = sess.storeProvision(ctx, acct, app, env)
 	if err != nil {
 		return err
 	}
@@ -208,12 +226,13 @@ func storeCreateAndProvision(ctx context.Context, sess *apiSession, acct apiAcct
 func runStoreStatus(args []string) {
 	fs := flag.NewFlagSet("store status", flag.ExitOnError)
 	app := appFlag(fs, "app whose store to show")
+	environment := storeEnvironmentFlag(fs, "show this config environment's store instead of the app's own")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := consoleOption(fs, "console origin to read through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos store status --app <a> [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
+	usage := "usage: carlos store status --app <a> [--environment <e>] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("store status: %v", err)
@@ -224,7 +243,7 @@ func runStoreStatus(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	name = resolvedApp(sess, acct, name, usage)
-	res, err := sess.storeGet(context.Background(), acct, name)
+	res, err := sess.storeGet(context.Background(), acct, name, strings.TrimSpace(*environment))
 	if err != nil {
 		log.Fatalf("store status: %v", err)
 	}
@@ -235,12 +254,13 @@ func runStoreGrant(args []string) {
 	fs := flag.NewFlagSet("store grant", flag.ExitOnError)
 	app := appFlag(fs, "app to grant a store for")
 	bucket := fs.String("bucket", "", "adopt this existing bucket instead of minting one")
+	environment := storeEnvironmentFlag(fs, "grant this config environment's store instead of the app's own")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := consoleOption(fs, "console origin to grant through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos store grant --app <a> [--bucket <name>] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
+	usage := "usage: carlos store grant --app <a> [--bucket <name>] [--environment <e>] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("store grant: %v", err)
@@ -251,7 +271,7 @@ func runStoreGrant(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	name = resolvedApp(sess, acct, name, usage)
-	res, err := sess.storeGrant(context.Background(), acct, name, strings.TrimSpace(*bucket))
+	res, err := sess.storeGrant(context.Background(), acct, name, strings.TrimSpace(*environment), strings.TrimSpace(*bucket))
 	if err != nil {
 		log.Fatalf("store grant: %v", err)
 	}
@@ -262,12 +282,13 @@ func runStoreRotate(args []string) {
 	fs := flag.NewFlagSet("store rotate", flag.ExitOnError)
 	app := appFlag(fs, "app whose store credential to rotate")
 	finish := fs.Bool("finish", false, "delete the previous key instead of minting a new one")
+	environment := storeEnvironmentFlag(fs, "rotate this config environment's store instead of the app's own")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := consoleOption(fs, "console origin to rotate through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	name := strings.TrimSpace(*app)
-	usage := "usage: carlos store rotate --app <a> [--finish] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
+	usage := "usage: carlos store rotate --app <a> [--finish] [--environment <e>] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>]"
 	if name != "" {
 		if err := validAppName(name); err != nil {
 			log.Fatalf("store rotate: %v", err)
@@ -278,7 +299,7 @@ func runStoreRotate(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	name = resolvedApp(sess, acct, name, usage)
-	res, err := sess.storeRotate(context.Background(), acct, name, *finish)
+	res, err := sess.storeRotate(context.Background(), acct, name, strings.TrimSpace(*environment), *finish)
 	if err != nil {
 		log.Fatalf("store rotate: %v", err)
 	}
@@ -420,6 +441,12 @@ func printStoreCreate(w io.Writer, res apiStoreReply) {
 	}
 	fmt.Fprintf(w, "%s %s under prefix %s — delivers %s\n",
 		c.ok("declared a store for"), res.App, prefix, strings.Join(res.EnvNames, ", "))
+	if res.Environment != "" {
+		// Named on its own line rather than folded into the sentence above:
+		// the variables are delivered into THAT bundle, so only the
+		// instances bound to it read them.
+		fmt.Fprintf(w, "  environment: %s — delivered into that bundle, not the app's default one\n", res.Environment)
+	}
 	if res.Provisioned != nil {
 		p := res.Provisioned
 		fmt.Fprintf(w, "  provisioned: bucket %s in %s, user %s\n", p.Bucket, p.Region, p.IAMUser)
@@ -517,6 +544,9 @@ func printStoreSize(w io.Writer, sz *apiStoreSize) {
 func printStoreStatus(w io.Writer, res apiStoreReply) {
 	c := colorFor(w)
 	fmt.Fprintf(w, "%s %s\n", c.head("store for"), res.App)
+	if res.Environment != "" {
+		fmt.Fprintf(w, "  environment: %s\n", res.Environment)
+	}
 	if res.Backend == "" {
 		warnf(w, "this deployment has no object storage backend configured yet (the operator sets CARLOS_STORE_BACKEND)")
 	}
@@ -557,6 +587,14 @@ func printStoreStatus(w io.Writer, res apiStoreReply) {
 	}
 	if res.PendingFinish {
 		warnf(w, "a rotation is pending finish — the previous key is still live: carlos store rotate --finish --app %s", res.App)
+	}
+	// Every OTHER store this app has. Only an app-store status carries these,
+	// and each one is a bucket of its own with a credential of its own — a
+	// store nobody remembers is a bill nobody remembers, and teardown is
+	// explicit, so this line is where an abandoned one is visible.
+	if len(res.Environments) > 0 {
+		fmt.Fprintf(w, "  environments with their own store: %s\n", strings.Join(res.Environments, ", "))
+		mutedf(w, "  read one with carlos store status --app %s --environment %s", res.App, res.Environments[0])
 	}
 	// Scanning, once it exists. Deliberately three distinct states rather
 	// than a boolean: "requested" is a member waiting on an operator,
