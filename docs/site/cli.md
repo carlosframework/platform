@@ -847,11 +847,17 @@ only the instances bound to it can reach it. An instance gets a bucket of its
 own by being the only instance bound to its environment.
 
 ```sh
-carlos env --environment acme set APP_ORIGIN=https://acme.example.com
+carlos env set --app hello --environment acme APP_ORIGIN=https://acme.example.com
+carlos instances create --app hello --host acme.bab.oncarlos.com --channel edge --environment acme
+carlos domains attach --app hello --route acme.bab.oncarlos.com acme.example.com
 carlos store create --app hello --environment acme
-carlos instances create --app hello --host acme.example.com --environment acme
 carlos store status --app hello --environment acme
 ```
+
+The instance sits at a free label under the account's platform domain; the
+customer's own hostname is attached to it afterwards. `--route` is required
+on `domains attach` once an app has more than one instance — the console
+refuses to guess which one a hostname belongs to.
 
 `create`, `status`, `grant` and `rotate` all take `--environment`, and each
 acts on that store alone. Without it they act on the app's own store, exactly
