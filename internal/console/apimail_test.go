@@ -998,6 +998,47 @@ func TestAPIEmailPauseCapRaiseDoesNotResume(t *testing.T) {
 	}
 }
 
+// TestAPIEmailPauseRefusesAResumeInPerInstanceMode: the operator door
+// answers a permanent conflict, never the generic "try again" 502, when
+// asked to resume an app sender that has moved to per-instance senders.
+// Nothing in this release sets PerInstance itself, so this hand-sets it —
+// the point is that a retry can never succeed here, and the operator needs
+// to be told that plainly rather than sent to retry forever.
+func TestAPIEmailPauseRefusesAResumeInPerInstanceMode(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-pause-perinstance")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+	ops := emailOperatorToken(t, fx, "code-email-pause-perinstance-ops")
+
+	if status, out := postJSON(t, emailURL(fx, app)+"/pause", map[string]any{"paused": true}, ops); status != http.StatusOK {
+		t.Fatalf("pause = %d %v", status, out)
+	}
+
+	sn, etag, err := mail.GetSender(context.Background(), fx.rel, release.OpsAccount, app, mail.SenderAppID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sn.PerInstance = true
+	if _, err := mail.PutSender(context.Background(), fx.rel, release.OpsAccount, app, sn, etag); err != nil {
+		t.Fatal(err)
+	}
+
+	status, out := postJSON(t, emailURL(fx, app)+"/pause", map[string]any{"paused": false}, ops)
+	if status != http.StatusConflict {
+		t.Fatalf("resume in per-instance mode = %d %v, want 409", status, out)
+	}
+	msg, _ := out["error"].(string)
+	if !strings.Contains(msg, "per-instance") {
+		t.Fatalf("error = %q, want it to name per-instance mode", msg)
+	}
+	if strings.Contains(strings.ToLower(msg), "try again") {
+		t.Fatalf("refusal promised a retry would help, but this refusal is permanent: %q", msg)
+	}
+	if emailRecord(t, fx, app).Provisioned.Active {
+		t.Fatal("the refused resume left the record active")
+	}
+}
+
 // TestAPIEmailPauseRefusesAnEmptyBody: neither paused nor a positive
 // daily_cap is a request that would change nothing — refused rather than
 // silently answering 200 having done nothing.

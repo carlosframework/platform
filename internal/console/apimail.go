@@ -1369,6 +1369,14 @@ func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusConflict, "no provisioned email credential to pause — enable email first")
 			return
 		}
+		// A permanent refusal, not a transient one. A retry never succeeds
+		// on its own: the app has moved to per-instance senders, and the
+		// pause an operator wants belongs to an instance sender, not the
+		// app sender this door still resumes.
+		if errors.Is(err, mail.ErrPerInstance) {
+			jsonError(w, http.StatusConflict, "the app is in per-instance mode. resume its instance senders instead of the app sender.")
+			return
+		}
 		if err != nil {
 			log.Printf("console: api email pause %s/%s: %v", acct.Sqid, app, err)
 			jsonError(w, http.StatusBadGateway, "could not change the pause state — try again")
