@@ -374,7 +374,7 @@ func dnsRecordsOut(recs []dnsrec.Record) []dnsRecordOut {
 // record differently.
 //
 // standalone, domains and senders are NEVER null, matching storeReply's
-// env_names — a client reads them rather than testing for absence. Neither
+// env_names. a client reads them rather than testing for absence. Neither
 // carries a password: mail.Standalone stores a name, an IAM user and a key
 // id, never the secret (see that type's doc comment); a domain record
 // carries DKIM tokens and ARNs, not credentials.
@@ -696,20 +696,40 @@ func (s *Server) handleAPIEmailStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// R2 (review follow-up): resume a stale CAP pause on the status READ
-	// path, not only on the SES event path. A paused app's IAM key is
+	// path, not only on the SES event path. A paused sender's IAM key is
 	// deactivated, so it sends nothing, so no events ever arrive to run
-	// enforceMailLimits' day-roll check — a member running `carlos email
-	// status` is exactly the moment a rolled-over daily budget should
-	// clear. Shares resumeStaleCapPause with enforceMailLimits so the two
-	// can never drift; a RATE pause, a PER-INSTANCE pause or a kind-less
+	// enforceMailLimits' day-roll check for it either. a member running
+	// `carlos email status` is exactly the moment a rolled-over daily budget
+	// should clear. Shares resumeStaleCapPause with enforceMailLimits so the
+	// two can never drift; a RATE pause, a PER-INSTANCE pause or a kind-less
 	// pause is left untouched by that function, fail-safe.
-	sn, _, err := mail.GetSender(ctx, s.cfg.Releases, acct.Sqid, app, mail.SenderAppID)
+	//
+	// EVERY sender gets this, not only the app sender (review round 2, task
+	// 13). This reply now names every sender's active and pause_kind, and a
+	// cap-paused non-app sender sends nothing either, so it never generates
+	// the SES event that would otherwise resume it. step 5's per-customer
+	// instance senders would each pause at their own cap and stay paused
+	// forever without this.
+	senders, err := mail.ListSenders(ctx, s.cfg.Releases, acct.Sqid, app)
+	appResumed := false
 	if err == nil {
-		if _, resumed, rerr := s.resumeStaleCapPause(ctx, acct.Sqid, app, mail.SenderAppID, sn, time.Now()); rerr != nil {
-			err = rerr
-		} else if resumed {
-			rec, _, err = mail.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+		for _, sn := range senders {
+			_, resumed, rerr := s.resumeStaleCapPause(ctx, acct.Sqid, app, sn.ID, sn, time.Now())
+			if rerr != nil {
+				err = rerr
+				break
+			}
+			if resumed && sn.ID == mail.SenderAppID {
+				appResumed = true
+			}
 		}
+	}
+	if err == nil && appResumed {
+		// The top-level fields describe the app sender's own record, so a
+		// resume of it (not a sibling) has to be re-read before emailReply
+		// renders them. resumeStaleCapPause hands back a fresh sender, not a
+		// patched copy, and rec is the Record view of that same object.
+		rec, _, err = mail.Get(ctx, s.cfg.Releases, acct.Sqid, app)
 	}
 	if err != nil {
 		log.Printf("console: api email status resume %s/%s: %v", acct.Sqid, app, err)
