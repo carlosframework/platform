@@ -14,7 +14,7 @@ import (
 // they are refused ABSOLUTELY, so an operator typo can never hand a tenant
 // the edge's ports or the box's SSH (spec §7).
 func TestValidGrantTokenRefusals(t *testing.T) {
-	for _, tok := range []string{HostRoleToken, "port:25", "port:465", "port:1", "port:1023"} {
+	for _, tok := range []string{HostRoleToken, DocEngineToken, "port:25", "port:465", "port:1", "port:1023"} {
 		if err := ValidGrantToken(tok); err != nil {
 			t.Fatalf("ValidGrantToken(%q) = %v, want accepted", tok, err)
 		}
@@ -33,6 +33,11 @@ func TestValidGrantTokenRefusals(t *testing.T) {
 		{"port:-1", "1..1023"},
 		{"hostrole", "unknown grant token"},
 		{"host-role:1", "unknown grant token"},
+		// "engine" alone is NOT the token — it is the word `carlos store scan`
+		// already owns for the antivirus engine, so the caps token is spelled
+		// "doc-engine" to stay unambiguous in a caps column.
+		{"engine", "unknown grant token"},
+		{"docengine", "unknown grant token"},
 		{"", "empty"},
 		{"port:", "decimal port number"},
 		{"port:x", "decimal port number"},
@@ -165,6 +170,82 @@ func TestGrantRevokeIdempotent(t *testing.T) {
 	}
 	if _, err := Revoke("gpu", "port:25"); err == nil {
 		t.Fatal("Revoke repaired a hand-edited column instead of refusing it")
+	}
+}
+
+// TestParseGrantsRoundTripsDocEngine pins the new token through the column:
+// parse, Has, String, and the canonical sort order (doc-engine first — "d"
+// sorts before "h" and "p", so a re-grant of the same set writes the same
+// bytes regardless of the order the operator granted them in).
+func TestParseGrantsRoundTripsDocEngine(t *testing.T) {
+	g, err := ParseGrants("doc-engine")
+	if err != nil {
+		t.Fatalf("ParseGrants: %v", err)
+	}
+	if !g.DocEngine || g.HostRole || len(g.Ports) != 0 {
+		t.Fatalf("ParseGrants(doc-engine) = %+v, want only DocEngine set", g)
+	}
+	if !g.Has(DocEngineToken) || g.Has(HostRoleToken) || g.Has("port:25") {
+		t.Fatalf("Has is wrong for %+v", g)
+	}
+	// Canonical order: doc-engine sorts before host-role and any port.
+	g, err = ParseGrants("port:25,host-role,doc-engine")
+	if err != nil {
+		t.Fatalf("ParseGrants: %v", err)
+	}
+	if got := g.String(); got != "doc-engine,host-role,port:25" {
+		t.Fatalf("String() = %q, want doc-engine,host-role,port:25", got)
+	}
+	// A duplicate doc-engine is refused like any other hand-edited duplicate.
+	if _, err := ParseGrants("doc-engine,doc-engine"); err == nil {
+		t.Fatal("ParseGrants accepted a duplicate doc-engine")
+	}
+}
+
+// TestGrantRevokeDocEngine: the new token grants, is idempotent, and revokes,
+// through the same String() canonicalisation the other tokens use.
+func TestGrantRevokeDocEngine(t *testing.T) {
+	col, err := Grant("", DocEngineToken)
+	if err != nil || col != "doc-engine" {
+		t.Fatalf(`Grant("", doc-engine) = (%q, %v)`, col, err)
+	}
+	again, err := Grant(col, DocEngineToken)
+	if err != nil || again != col {
+		t.Fatalf("re-granting doc-engine changed the column: %q -> %q (%v)", col, again, err)
+	}
+	col, err = Grant(col, "port:25")
+	if err != nil || col != "doc-engine,port:25" {
+		t.Fatalf("Grant(port:25) over doc-engine = (%q, %v), want canonical order", col, err)
+	}
+	col, err = Revoke(col, DocEngineToken)
+	if err != nil || col != "port:25" {
+		t.Fatalf("Revoke(doc-engine) = (%q, %v), want just port:25 left", col, err)
+	}
+	// Revoking an absent doc-engine is a quiet success.
+	if col, err = Revoke(col, DocEngineToken); err != nil || col != "port:25" {
+		t.Fatalf("revoking an absent doc-engine = (%q, %v), want a quiet no-op", col, err)
+	}
+}
+
+// TestValidCapabilitiesRefusesHostRoleWithDocEngine pins the contradiction
+// refusal: the two capabilities cannot both be declared, because host_role's
+// IPAddressAllow re-opens the IMDS address that doc_engine's fence exists to
+// close, and in systemd's BPF firewall an allow wins over a deny. The refusal
+// fires on the declaration alone, before any grant is consulted.
+func TestValidCapabilitiesRefusesHostRoleWithDocEngine(t *testing.T) {
+	err := ValidCapabilities("gotenberg", &Set{V: 1, HostRole: true, DocEngine: true})
+	if err == nil {
+		t.Fatal("ValidCapabilities accepted host_role + doc_engine together")
+	}
+	if !strings.Contains(err.Error(), "contradict") {
+		t.Fatalf("refusal %q does not say the two contradict", err)
+	}
+	// Each alone is fine.
+	if err := ValidCapabilities("gotenberg", &Set{V: 1, DocEngine: true}); err != nil {
+		t.Fatalf("doc_engine alone refused: %v", err)
+	}
+	if err := ValidCapabilities("keymail", &Set{V: 1, HostRole: true}); err != nil {
+		t.Fatalf("host_role alone refused: %v", err)
 	}
 }
 

@@ -211,7 +211,7 @@ func TestGrantRailRefusals(t *testing.T) {
 			}
 		})
 	}
-	for _, tok := range []string{"port:25", "host-role"} {
+	for _, tok := range []string{"port:25", "host-role", "doc-engine"} {
 		if err := grantRail(unit, tok); err != nil {
 			t.Fatalf("grantRail(unit-backed instance, %q) = %v, want accepted", tok, err)
 		}
@@ -256,6 +256,13 @@ func TestPortGrantConflict(t *testing.T) {
 	// being used, and two apps holding it is two operator decisions.
 	if err := portGrantConflict(routes, "other.example.com", "host-role"); err != nil {
 		t.Fatalf("host-role = %v, want no conflict even though another route holds it", err)
+	}
+	// doc-engine is never conflict-checked either, and for a sharper reason:
+	// it is per-route unit text, not a box resource, and a dedicated sidecar
+	// box running several engine routes is the expected shape.
+	engineRoutes := []registry.Route{{Host: "gotenberg.docs.example.com", Caps: "doc-engine"}}
+	if err := portGrantConflict(engineRoutes, "ocr.docs.example.com", "doc-engine"); err != nil {
+		t.Fatalf("doc-engine = %v, want no conflict even though another route holds it", err)
 	}
 	// A row whose caps column does not parse fails CLOSED, naming that row:
 	// "I could not find out whether this port is claimed" is not a licence.

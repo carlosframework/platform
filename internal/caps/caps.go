@@ -98,7 +98,7 @@ var reservedRuntimeDir = map[string]bool{
 // (spec §7): the edge's own ports and the box's SSH.
 var reservedPort = map[int]bool{22: true, 80: true, 443: true}
 
-// knownCapability is the closed vocabulary's seven names. A manifest key
+// knownCapability is the closed vocabulary's eight names. A manifest key
 // under "capabilities" that isn't one of these (or "v") names a capability
 // this binary does not know, and UnmarshalJSON refuses the whole block.
 var knownCapability = map[string]bool{
@@ -109,6 +109,7 @@ var knownCapability = map[string]bool{
 	"ports":       true,
 	"data":        true,
 	"host_role":   true,
+	"doc_engine":  true,
 }
 
 // Set is a manifest's whole "capabilities" object. It is decoded only
@@ -124,6 +125,7 @@ type Set struct {
 	Ports      []Port `json:"ports,omitempty"`
 	Data       *Data  `json:"data,omitempty"`
 	HostRole   bool   `json:"host_role,omitempty"`
+	DocEngine  bool   `json:"doc_engine,omitempty"`
 
 	notes []string // unknown-field-inside-a-known-capability lines; see Notes
 }
@@ -165,7 +167,7 @@ type Data struct {
 //   - anything absent: the zero value, which means "not declared".
 //
 // It decodes into a map[string]json.RawMessage first so it can check every
-// key against the seven known names plus "v" before decoding anything
+// key against the eight known names plus "v" before decoding anything
 // typed, then re-decodes each object-valued capability with a second
 // map[string]json.RawMessage pass to collect notes AND to decode each known
 // field one at a time by its exact key. That second point matters: a
@@ -234,6 +236,9 @@ func (s *Set) UnmarshalJSON(b []byte) error {
 	}
 	if err := decodeIfPresent(raw, "host_role", &out.HostRole); err != nil {
 		return fmt.Errorf("capabilities: host_role: %w", err)
+	}
+	if err := decodeIfPresent(raw, "doc_engine", &out.DocEngine); err != nil {
+		return fmt.Errorf("capabilities: doc_engine: %w", err)
 	}
 
 	if portsRaw, ok := raw["ports"]; ok {
@@ -373,6 +378,22 @@ func ValidCapabilities(app string, s *Set) error {
 		if u := AppUser(app); len(u) > 32 {
 			return fmt.Errorf("capabilities: host_role: user %q is longer than the 32-character account-name limit — refused at ship, where a human can rename", u)
 		}
+	}
+	if s.HostRole && s.DocEngine {
+		// Refused as a declaration, before any grant is consulted, because the
+		// two contradict in the rendered bytes: host_role emits
+		// IPAddressAllow=169.254.169.254 to re-open the IMDS the template
+		// fenced, and in systemd's BPF firewall an allow-list match WINS over
+		// a deny-list match (internal/caps/render.go). doc_engine's whole
+		// purpose is to fence the engine's egress against private networks it
+		// can be SSRF'd into — so declaring both asks for a fence with a
+		// hole punched in it by the other half of the same drop-in.
+		//
+		// A document-conversion orchestrator has no business holding the
+		// box's cloud instance role anyway: it converts bytes a caller sent
+		// and needs no cloud credentials to do it. Refusing the pair is the
+		// honest answer to a manifest that asks for both.
+		return fmt.Errorf("capabilities: host_role and doc_engine contradict — doc_engine fences the unit's egress away from private networks, and host_role re-opens the cloud metadata address, which in systemd's BPF firewall an IPAddressAllow wins over any IPAddressDeny. A document-conversion engine needs no cloud instance role; drop host_role")
 	}
 	return nil
 }

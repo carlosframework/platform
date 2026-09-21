@@ -169,6 +169,34 @@ func TestKeymailSpecBlockRoundTripsAndValidates(t *testing.T) {
 	}
 }
 
+// TestDocEngineDecodesAsAKnownCapability pins the wire shape of the new
+// capability: "doc_engine" is one of the closed vocabulary's names, so it
+// decodes to Set.DocEngine and is NOT refused as unknown and NOT recorded as an
+// ignored field. An absent doc_engine leaves it false (not declared).
+func TestDocEngineDecodesAsAKnownCapability(t *testing.T) {
+	var s Set
+	if err := json.Unmarshal([]byte(`{"v":1,"doc_engine":true}`), &s); err != nil {
+		t.Fatalf("doc_engine refused as unknown: %v", err)
+	}
+	if !s.DocEngine {
+		t.Error("DocEngine = false, want true")
+	}
+	if n := s.Notes(); len(n) != 0 {
+		t.Errorf("doc_engine recorded as an ignored field: %v", n)
+	}
+	if err := ValidCapabilities("gotenberg", &s); err != nil {
+		t.Fatalf("ValidCapabilities(doc_engine) = %v, want nil", err)
+	}
+
+	var absent Set
+	if err := json.Unmarshal([]byte(`{"v":1}`), &absent); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if absent.DocEngine {
+		t.Error("an absent doc_engine decoded to true, want false (not declared)")
+	}
+}
+
 // TestNilSetNotesDoesNotPanic pins review finding I1: every production
 // manifest today decodes to a nil Set, and the first ranged Notes() call in
 // Task 6's converge pass must not crash RunAdopt fleet-wide.
