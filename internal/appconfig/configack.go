@@ -43,6 +43,22 @@ import (
 // agent starts stating something a reader may need to depend on.
 const ConfigAckSchema = 1
 
+// instanceConfigETagSchema is the ack schema at which InstanceConfigETag
+// first became a field an agent could write — 1, the schema this plan
+// introduced it at. InstanceConfigDelivery compares against THIS constant,
+// not against ConfigAckSchema: the two happen to be equal today, but they
+// answer different questions, and conflating them is a trap the next schema
+// bump would fall into silently. ConfigAckSchema is "what schema does this
+// BINARY write" and is meant to climb every time the ack states something
+// new; instanceConfigETagSchema is "at what schema did THIS field become
+// trustworthy" and has no reason to climb again unless the field itself is
+// ever redefined. A bump to ConfigAckSchema for some unrelated addition
+// (say, schema 2 adds a field about something else entirely) must not
+// demote every schema-1 ack — which carries a perfectly good
+// InstanceConfigETag — to InstanceConfigUnknownAgent for a question it can
+// already answer.
+const instanceConfigETagSchema = 1
+
 // ConfigAck is one route's config-adoption acknowledgement, written after
 // config sync converges its env/config file — see ConfigAckKey for where.
 type ConfigAck struct {
@@ -132,11 +148,15 @@ const (
 // etags are decidable: an agent too old to read the layer and a new agent
 // rendering an overlay whose vars the reader does not recognise deliver the
 // same set of names (design §6.5).
+//
+// The schema test below is against instanceConfigETagSchema, deliberately
+// NOT ConfigAckSchema — see that constant's own doc comment for the hazard
+// a future schema bump would otherwise walk into.
 func InstanceConfigDelivery(a *ConfigAck, want string) string {
 	switch {
 	case a == nil:
 		return InstanceConfigNotYetDelivered
-	case a.Schema < ConfigAckSchema:
+	case a.Schema < instanceConfigETagSchema:
 		return InstanceConfigUnknownAgent
 	case a.InstanceConfigETag == want:
 		return InstanceConfigDelivered

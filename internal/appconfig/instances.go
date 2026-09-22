@@ -185,7 +185,20 @@ func DeleteInstanceConfig(ctx context.Context, s release.Store, acct, app, host 
 // one group base for every route that shares it and would re-fetch
 // config.json per route if they came through here. They reach the same
 // answer through instanceOverlays and applyInstanceOverlay instead, and the
-// equivalence is pinned by a test rather than by hope.
+// equivalence for a VALID host is pinned by a test rather than by hope —
+// TestSyncRendersTheInstanceOverlayForItsOwnRouteOnly compares a sweep's
+// rendered file against this function's own answer for the same host.
+//
+// That equivalence does NOT extend to a host that fails ValidInstanceHost.
+// This function refuses one outright (see the guard below): a hostname a
+// caller cannot even ask about is an error here. The sweeps never make that
+// call at all — instanceOverlayLoader treats such a host as "not named by
+// the listing", which reads as "no overlay", and the route converges on its
+// group's merge same as any other unconfigured instance. A caller that
+// wants the sweep's own answer for a host it cannot yet prove valid (step
+// 5's write path, before ApplyInstance's own ValidInstanceHost gate runs)
+// must not substitute this function for that reason: the two disagree here,
+// on purpose, and only one of them is what a box will actually deliver.
 func LoadMergedHost(ctx context.Context, s release.Store, acct, app, envName, host string) (*Manifest, string, error) {
 	if !ValidInstanceHost(host) {
 		return nil, "", fmt.Errorf("config: invalid instance host %q", host)

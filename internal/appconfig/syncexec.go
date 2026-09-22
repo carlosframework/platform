@@ -468,6 +468,24 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		// An overlay is configuration, so a route that has one is never
 		// "absent" for the MASS-REMOVAL guard below, however its group base
 		// resolved: writing a file a bundle asked for is not a removal.
+		//
+		// This narrowing (the `inst == nil` clause, added by this branch)
+		// makes the guard itself strictly narrower than it was before: a
+		// route with an overlay now sails through where it used to be held
+		// with everything else. That is backstopped, everywhere this
+		// narrowing actually matters (r.m == nil, i.e. a mangled account
+		// column made the group base read absent), by the #344 guard just
+		// below — EXCEPT for a custom-domain route. release.HostAccountLabel
+		// only derives a <sqid> to check from a PLATFORM-domain hostname; a
+		// custom-domain host's label is "", the #344 check's `sq != ""` test
+		// is false, and the guard simply does not fire. So a custom-domain
+		// route with an overlay, on a box whose account column is mangled in
+		// the exact way #344 exists to catch, has no backstop here at all —
+		// it sails through this guard AND past #344, and the wholesale
+		// overlay-alone replacement both guards were meant to prevent for it
+		// can still happen. Known and accepted (final review, plan 4): the
+		// fix would need a host-independent way to validate the account
+		// column, which #344 does not have either.
 		if r.m == nil && inst == nil && skipRemovals {
 			continue
 		}
