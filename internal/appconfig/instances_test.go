@@ -576,3 +576,84 @@ func (f *failingListStore) List(ctx context.Context, prefix string) ([]string, e
 	}
 	return f.Store.List(ctx, prefix)
 }
+
+// The CRITICAL 1 guard's second door. An app with no config.json, a route
+// bound to nothing, and an overlay: the merged view is that overlay ALONE,
+// which is a wholesale replacement of whatever a hand-staged file holds.
+// Refuse it, loudly, every pass, and name the way out.
+func TestSyncRefusesToDropHandStagedKeysForAnOverlayAlone(t *testing.T) {
+	ctx, s, reg, envDir, priv := syncInstanceKit(t)
+	if _, _, err := ApplyInstance(ctx, s, "bab", "titogo", "book.example.com",
+		map[string]Var{"TENANT": {Kind: "env", Value: "book"}}, nil); err != nil {
+		t.Fatalf("ApplyInstance: %v", err)
+	}
+	unitRoute(t, reg, "book.example.com", "titogo", "bab", "")
+	path := filepath.Join(envDir, "book.example.com.env")
+	staged := "HAND_STAGED=1\nTENANT=old\n"
+	if err := os.WriteFile(path, []byte(staged), 0o600); err != nil {
+		t.Fatalf("stage file: %v", err)
+	}
+
+	var restarted []string
+	out := captureStdout(t, func() {
+		if err := Sync(ctx, reg, s, priv, envDir, func(h string) error {
+			restarted = append(restarted, h)
+			return nil
+		}, nil); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+	})
+	cur, err := os.ReadFile(path)
+	if err != nil || string(cur) != staged {
+		t.Fatalf("a hand-staged file was replaced by an overlay-alone render: %q %v", cur, err)
+	}
+	if len(restarted) != 0 {
+		t.Fatalf("restarted %v for a route this pass refused", restarted)
+	}
+	if !strings.Contains(out, "HAND_STAGED") || !strings.Contains(out, "book.example.com") {
+		t.Fatalf("the refusal does not name the route and the key it would have dropped:\n%s", out)
+	}
+}
+
+// The same shape, self-healing: nothing is lost, so the route converges.
+// An app with no default bundle and an instance overlay is a legitimate
+// state (step 5 creates exactly that for a fresh instance), and this guard
+// must not freeze it forever.
+func TestSyncConvergesAnOverlayAloneWhenNothingIsLost(t *testing.T) {
+	ctx, s, reg, envDir, priv := syncInstanceKit(t)
+	if _, _, err := ApplyInstance(ctx, s, "bab", "titogo", "book.example.com",
+		map[string]Var{"TENANT": {Kind: "env", Value: "book"}}, nil); err != nil {
+		t.Fatalf("ApplyInstance: %v", err)
+	}
+	unitRoute(t, reg, "book.example.com", "titogo", "bab", "")
+	if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	cur, err := os.ReadFile(filepath.Join(envDir, "book.example.com.env"))
+	if err != nil {
+		t.Fatalf("read env file: %v", err)
+	}
+	if !bytes.Contains(cur, []byte("TENANT=book\n")) {
+		t.Fatalf("the overlay-alone render did not land:\n%s", cur)
+	}
+}
+
+// And the case that must NOT change: no default bundle, no overlay, no
+// binding is still "never configured at all", and a never-configured app's
+// hand-staged file is not this pass's to touch.
+func TestSyncStillLeavesUnconfiguredAppsAlone(t *testing.T) {
+	ctx, s, reg, envDir, priv := syncInstanceKit(t)
+	unitRoute(t, reg, "book.example.com", "titogo", "bab", "")
+	path := filepath.Join(envDir, "book.example.com.env")
+	staged := "HAND_STAGED=1\n"
+	if err := os.WriteFile(path, []byte(staged), 0o600); err != nil {
+		t.Fatalf("stage file: %v", err)
+	}
+	if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	cur, err := os.ReadFile(path)
+	if err != nil || string(cur) != staged {
+		t.Fatalf("an unconfigured app's file moved: %q %v", cur, err)
+	}
+}
