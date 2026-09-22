@@ -262,21 +262,43 @@ func instanceOverlays(ctx context.Context, s release.Store, acct, app string) (m
 	return out, nil
 }
 
+// instanceOverlayListErr marks an error as coming from instanceOverlayLoader's
+// cached LISTING (instanceOverlays) rather than from a per-host Get. The
+// listing is the one call every route of an app shares, so every route
+// fails identically and for the same reason when it errors — a caller may
+// dedup on that. A per-host Get or parse failure carries no such guarantee:
+// two routes can have two separately corrupt overlay objects, each failing
+// for its own reason, and folding both into one line would hide the second
+// one's failure entirely. errors.As is how a caller tells the two apart.
+type instanceOverlayListErr struct{ error }
+
+// Unwrap lets errors.Is/errors.As see through the wrapper to the listing
+// failure itself, the same courtesy every %w wrap in this package gives.
+func (e *instanceOverlayListErr) Unwrap() error { return e.error }
+
 // instanceOverlayLoader is one pass's instance-layer reader, shared by both
-// sweeps so neither can drift from the other about what a host gets or what
-// it costs. One List per (account, app), cached for the pass including its
-// failure, then a Get only for a host that listing named.
+// sweeps (Sync and SyncExec) so neither can drift from the other about what
+// a host gets or what it costs. One List per (account, app), cached for the
+// pass including its failure, then a Get only for a host that listing
+// named.
 //
-// A listing FAILURE is returned to the caller, never folded into "no
-// overlay". The two sweeps treat it the way they treat a bundle fetch
-// failure: leave the file exactly as it is, say so per route, retry next
-// pass. Folding it away would silently deliver the app-wide merge to an
-// instance that is meant to have its own credential, which is the one
-// outcome this layer exists to prevent.
+// A listing FAILURE is returned to the caller wrapped in
+// instanceOverlayListErr, never folded into "no overlay". The two sweeps
+// treat it the way they treat a bundle fetch failure: leave the file
+// exactly as it is, say so, retry next pass. Folding it away would silently
+// deliver the app-wide merge to an instance that is meant to have its own
+// credential, which is the one outcome this layer exists to prevent.
 //
 // A host the listing named but whose object is gone by the time of the Get
 // is simply "no overlay": a delete racing the pass converges the route back
 // to its group's merge, which is what the delete asked for.
+//
+// The index map below has no lock. That's safe only because each call to
+// this function returns a fresh closure over its own map, and both Sync and
+// SyncExec build one loader per pass and drive it from their own single
+// route loop — never two goroutines sharing one closure. A caller that ever
+// shared one instanceOverlayLoader value across concurrently running sweeps
+// would race on this map; don't.
 func instanceOverlayLoader(ctx context.Context, s release.Store) func(acct, app, host string) (*Manifest, string, error) {
 	type appKey struct{ acct, app string }
 	type indexRes struct {
@@ -290,7 +312,7 @@ func instanceOverlayLoader(ctx context.Context, s release.Store) func(acct, app,
 		if !done {
 			hosts, err := instanceOverlays(ctx, s, acct, app)
 			if err != nil {
-				err = fmt.Errorf("%s/%s: instance config listing failed: %w", acct, app, err)
+				err = &instanceOverlayListErr{fmt.Errorf("%s/%s: instance config listing failed: %w", acct, app, err)}
 			}
 			idx = indexRes{hosts: hosts, err: err}
 			index[ak] = idx

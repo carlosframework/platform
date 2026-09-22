@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -149,9 +150,15 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 	// per host, and it costs one listing per app plus a Get for each
 	// instance that actually has an overlay.
 	overlayFor := instanceOverlayLoader(ctx, s)
-	// One line per app when its listing fails, not one per route: every
-	// route of that app fails identically and for the same reason.
-	said := map[groupKey]bool{}
+	// One line per app when the LISTING fails, not one per route: every
+	// route of that app fails identically and for the same reason, since
+	// instanceOverlayLoader caches that failure per (account, app) —
+	// independent of Environment, which is why this is keyed on appKey and
+	// not groupKey. A per-host Get or parse failure is a DIFFERENT claim —
+	// two routes can have two separately corrupt overlay objects, each
+	// wrong for its own reason — so that case is never folded in here; see
+	// the errors.As branch below.
+	said := map[appKey]bool{}
 	for _, rt := range routes {
 		if !syncable(rt) {
 			continue
@@ -176,19 +183,33 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 		// design §6.2), so the skip has to see the overlay first.
 		inst, _, err := overlayFor(k.acct, k.app, rt.Host)
 		if err != nil {
-			// Said ONCE per (account, app), not once per route. The listing
-			// this failed on is per app, so every route of that app fails
-			// identically and for the same reason; a line each would bury the
-			// cause under its own repetitions on a box with many routes. The
-			// loader already holds the error, so said is only about output.
-			if !said[k] {
-				said[k] = true
-				// rt.Host anchors the line to a real route (the first one
-				// this pass happened to reach), so an operator scanning the
-				// log has something to grep for; every other route of this
-				// (account, app, environment) failed for the identical
-				// reason and is silently covered by the same line.
-				fmt.Printf("  %s/%s: instance config unresolved (seen at %s), env files left as-is: %v\n", k.acct, k.app, rt.Host, err)
+			var listErr *instanceOverlayListErr
+			if errors.As(err, &listErr) {
+				// Said ONCE per (account, app), not once per route: the
+				// listing this failed on is cached per app inside the
+				// loader, so every route of the app, across every
+				// environment it is bound to, fails identically and for
+				// the same reason; a line each would bury the cause under
+				// its own repetitions on a box with many routes.
+				ak := appKey{k.acct, k.app}
+				if !said[ak] {
+					said[ak] = true
+					// rt.Host anchors the line to a real route (the
+					// first one this pass happened to reach), so an
+					// operator scanning the log has something to grep
+					// for; every other route of this app is silently
+					// covered by the same line.
+					fmt.Printf("  %s/%s: instance config unresolved (seen at %s), env files left as-is: %v\n", k.acct, k.app, rt.Host, err)
+				}
+			} else {
+				// A per-host Get or parse failure, unlike the listing
+				// above, is specific to THIS route: the listing already
+				// succeeded (it named this host), so another route of
+				// the same app can have a perfectly good overlay, or a
+				// failure of its own for a different reason. Folding this
+				// into the app-level line would leave that route's stale
+				// credential file invisible, so it is reported every time.
+				fmt.Printf("  %s: instance config unresolved, env file left as-is: %v\n", rt.Host, err)
 			}
 			continue
 		}

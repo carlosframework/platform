@@ -426,6 +426,19 @@ func (c *countingStore) n(m map[string]int, k string) int {
 	return m[k]
 }
 
+// total sums every count in m, so a test can assert "this pass wrote
+// nothing to the release store at all" without naming every key it might
+// have touched.
+func (c *countingStore) total(m map[string]int) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, v := range m {
+		n += v
+	}
+	return n
+}
+
 // syncInstanceKit is the unit-path fixture these tests share: a store, a
 // registry, an env dir and a parsed key pair.
 func syncInstanceKit(t *testing.T) (context.Context, release.Store, *registry.Registry, string, *ecdh.PrivateKey) {
@@ -530,6 +543,54 @@ func TestSyncCostsOneListingPerAppAndOneGetPerOverlay(t *testing.T) {
 	for _, host := range []string{"cart.example.com", "desk.example.com"} {
 		if got := s.n(s.gets, InstanceConfigKey("bab", "titogo", host)); got != 0 {
 			t.Fatalf("overlay Gets for %s = %d, want none: the listing already said it has no overlay", host, got)
+		}
+	}
+	// A convergence pass reads the release store, it never writes to it —
+	// every write this test triggers (SetEnv, ApplyInstance) went through
+	// the unwrapped base store during setup, before s ever saw a call.
+	if got := s.total(s.puts); got != 0 {
+		t.Fatalf("Sync put %d object(s) to the release store, want 0: this pass only writes local env files", got)
+	}
+}
+
+// Two independently corrupt overlays are two independent failures, not one.
+// The listing itself succeeds (both hosts are named), so the "once per app"
+// dedup for a failed LISTING must not swallow the second route's Get
+// failure — that would leave one of two stale credential files invisible,
+// which is exactly what this layer exists to surface.
+func TestSyncReportsEachRoutesOverlayGetFailureSeparately(t *testing.T) {
+	ctx, s, reg, envDir, priv := syncInstanceKit(t)
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"APP_WIDE": "yes"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	// Schema 2 is refused by getIfExistsAtETag ("newer than this binary
+	// understands"), which is a Get-time failure specific to the object
+	// read, not a listing failure — instanceOverlays only reads keys, never
+	// their bodies, so the listing itself succeeds for both hosts.
+	putInstanceRaw(t, ctx, s, "bab", "titogo", "book.example.com", &Manifest{Schema: 2, App: "titogo"})
+	putInstanceRaw(t, ctx, s, "bab", "titogo", "cart.example.com", &Manifest{Schema: 2, App: "titogo"})
+	unitRoute(t, reg, "book.example.com", "titogo", "bab", "")
+	unitRoute(t, reg, "cart.example.com", "titogo", "bab", "")
+
+	out := captureStdout(t, func() {
+		if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+	})
+	for _, host := range []string{"book.example.com", "cart.example.com"} {
+		if !strings.Contains(out, host) {
+			t.Fatalf("no line for %s's overlay failure, one route's stale file went unreported:\n%s", host, out)
+		}
+	}
+	if n := strings.Count(out, "instance config unresolved"); n != 2 {
+		t.Fatalf("instance config unresolved lines = %d, want 2 (one per corrupt overlay), got:\n%s", n, out)
+	}
+	// Neither route had a file before this pass, and a Get failure must
+	// leave that exactly as it is: no env file materializes from a resolved
+	// group merge that an unresolved overlay was supposed to sit on top of.
+	for _, host := range []string{"book.example.com", "cart.example.com"} {
+		if _, err := os.Stat(filepath.Join(envDir, host+".env")); !os.IsNotExist(err) {
+			t.Fatalf("%s.env exists after an unresolved overlay: %v", host, err)
 		}
 	}
 }
