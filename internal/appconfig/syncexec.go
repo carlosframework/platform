@@ -379,6 +379,15 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		fmt.Printf("  config sync: all %d resolvable (non-errored) config groups on this box resolved absent — refusing to remove any config files this pass; check the registry's account column and the deployment bucket\n", eligible)
 	}
 
+	// The instance layer (senders design §6.2), resolved per route after the
+	// group base. Same loader, same cost, same failure contract as the unit
+	// pass's: one listing per app, a Get only for a host it named, and an
+	// unresolved overlay leaves the file exactly as it is.
+	overlayFor := instanceOverlayLoader(ctx, s)
+	// One line per app when its listing fails, not one per route: every
+	// route of that app fails identically and for the same reason.
+	said := map[groupKey]bool{}
+
 	for _, rt := range routes {
 		in, addrShape, sidecarShape := inScope(rt)
 		if !in {
@@ -403,6 +412,18 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 				env = "default"
 			}
 			fmt.Printf("  %s: config unresolved (environment %q), config file left as-is: %v\n", rt.Host, env, r.err)
+			continue
+		}
+		// Fetched here, used at the bottom, because a failure must be able to
+		// stop a REMOVAL too: deciding a file is orphaned while unable to see
+		// whether this instance has an overlay would delete a live tenant's
+		// delivered secrets on a listing blip.
+		inst, _, instErr := overlayFor(k.acct, k.app, rt.Host)
+		if instErr != nil {
+			if !said[k] {
+				said[k] = true
+				fmt.Printf("  %s/%s: instance config unresolved, config files left as-is: %v\n", k.acct, k.app, instErr)
+			}
 			continue
 		}
 		if r.m == nil && skipRemovals {
@@ -466,7 +487,14 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		case sidecarShape:
 			hostBounce = nil
 		}
-		syncExecHost(rt, r.m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, ack)
+		// The group's merge, overlaid by this instance's own layer. A nil
+		// base stays nil: an absent manifest is a REMOVAL on this path, and
+		// task 7 is the one case where an overlay changes that.
+		m := r.m
+		if m != nil {
+			m = applyInstanceOverlay(k.app, m, inst)
+		}
+		syncExecHost(rt, m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, ack)
 	}
 	// Stale-secrets notice (issue #18 design ruling, ratified 2026-08-03
 	// review): an addr-shaped route whose app is DEFINITIVELY not opted in
