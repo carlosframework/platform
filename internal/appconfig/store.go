@@ -48,28 +48,39 @@ func getIfExists(ctx context.Context, s release.Store, acct, app string) (*Manif
 
 // getIfExistsAt is getIfExists generalized to any manifest key — Key(acct,
 // app) for the default bundle, EnvironmentKey(acct, app, name) for a named
-// one (see environments.go). Same shape either way: a config.json and a
-// named environment bundle are the identical manifest format at sibling
-// bucket paths, so one read path serves both.
+// one (see environments.go), InstanceConfigKey(acct, app, host) for an
+// instance overlay (instances.go). Same shape either way: all three are the
+// identical manifest format at sibling bucket paths, so one read path
+// serves them.
 func getIfExistsAt(ctx context.Context, s release.Store, key string) (*Manifest, bool, error) {
-	raw, _, err := s.Get(ctx, key)
+	m, _, found, err := getIfExistsAtETag(ctx, s, key)
+	return m, found, err
+}
+
+// getIfExistsAtETag is getIfExistsAt plus the object's etag, which the
+// instance layer's reader needs and the other two bundles' readers do not:
+// the delivery ack names the etag of the overlay the agent rendered
+// (senders design §6.5), and an etag dropped here could not be recovered
+// later without a second read racing the first.
+func getIfExistsAtETag(ctx context.Context, s release.Store, key string) (*Manifest, string, bool, error) {
+	raw, etag, err := s.Get(ctx, key)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
+			return nil, "", false, nil
 		}
-		return nil, false, err
+		return nil, "", false, err
 	}
 	var m Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, false, fmt.Errorf("config %s: %w", key, err)
+		return nil, "", false, fmt.Errorf("config %s: %w", key, err)
 	}
 	// json.Unmarshal has already dropped any fields this binary doesn't
 	// know about, so acting on a newer-schema manifest would silently
 	// discard whatever those fields meant. Refuse instead.
 	if m.Schema > 1 {
-		return nil, false, fmt.Errorf("config %s: schema %d is newer than this binary understands — upgrade carlos", key, m.Schema)
+		return nil, "", false, fmt.Errorf("config %s: schema %d is newer than this binary understands — upgrade carlos", key, m.Schema)
 	}
-	return &m, true, nil
+	return &m, etag, true, nil
 }
 
 // getForWriteAt is Get plus the two bits a caller needs to write back: the
