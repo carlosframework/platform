@@ -2769,6 +2769,12 @@ type apiInstanceManifest struct {
 	Channel string   `json:"channel"`
 	Regions []string `json:"regions"`
 	Seed    []string `json:"seed"`
+	// PrivateStorage is the app's standing policy that every instance it
+	// creates gets a config environment of its own and an object store
+	// bound to it (issue #412). Echoed by the door so `carlos instances
+	// enable` can print the policy in force rather than the one just
+	// asked for.
+	PrivateStorage bool `json:"private_storage"`
 }
 
 // enableError carries the instances-manifest door's STATUS alongside its
@@ -2811,11 +2817,12 @@ func enableUnavailable(err error) bool {
 // pointers for the same reason apiConfigApply's ExecDelivery is: absent
 // means "preserve what the manifest carries", and seed's explicit empty
 // slice means "clear" — three requests the wire must keep apart.
-func (s *apiSession) instancesEnable(ctx context.Context, a apiAcct, app string, channel *string, seed *[]string) (apiInstanceManifest, error) {
+func (s *apiSession) instancesEnable(ctx context.Context, a apiAcct, app string, channel *string, seed *[]string, privateStorage *bool) (apiInstanceManifest, error) {
 	in := struct {
-		Channel *string   `json:"channel,omitempty"`
-		Seed    *[]string `json:"seed,omitempty"`
-	}{channel, seed}
+		Channel        *string   `json:"channel,omitempty"`
+		Seed           *[]string `json:"seed,omitempty"`
+		PrivateStorage *bool     `json:"private_storage,omitempty"`
+	}{channel, seed, privateStorage}
 	status, body, err := s.putJSON(ctx, apiPath(a, app, "/instances-manifest"), in)
 	if err != nil {
 		return apiInstanceManifest{}, err
@@ -2898,6 +2905,14 @@ type apiInstanceRecord struct {
 	// measured it (instanceListRecord.DBBytes). nil when unknown, or from a
 	// console that predates the field — the DB column prints a dash.
 	DBBytes *int64 `json:"db_bytes,omitempty"`
+	// PrivateStoreBucket is the bucket the CREATE door provisioned for this
+	// instance under the app's private-storage policy (issue #412). Set on
+	// exactly one response — the create that minted it — and empty
+	// everywhere else, including on a list, because it is a fact about what
+	// one request did rather than a column of the record. What names the
+	// store afterwards is Environment, and `carlos store status` is what
+	// reads it.
+	PrivateStoreBucket string `json:"private_store_bucket"`
 }
 
 // apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)
