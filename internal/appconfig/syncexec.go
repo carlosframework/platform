@@ -855,6 +855,11 @@ func (r RestartPending) Empty() bool { return len(r.Hosts) == 0 && len(r.Unresol
 // short list read as a complete one.
 func AwaitingRestart(ctx context.Context, s release.Store, routes []registry.Route, acct, app, envName string, keys []string) RestartPending {
 	var out RestartPending
+	// The instance layer, through the same loader the sweeps use, so this
+	// notice and the pass that writes the files agree about what sits above
+	// a bundle. One listing for the app, then a Get per route that has an
+	// overlay; both live for one call, like the caches below.
+	overlayFor := instanceOverlayLoader(ctx, s)
 	// Both caches exist for the same reason SyncExec's do: a box with many
 	// TCP-addr routes on one bundle must not cost more than one read for
 	// it. Unlike SyncExec's, they live for one call.
@@ -926,19 +931,33 @@ func AwaitingRestart(ctx context.Context, s release.Store, routes []registry.Rou
 		if !v.On {
 			continue
 		}
-		// The shadowing test, and the reason keys is a parameter: a write
-		// to the DEFAULT bundle changes what a bound route resolves to
-		// only for keys that route's own bundle does not state. Where every
+		// The shadowing test, and the reason keys is a parameter: where every
 		// touched key is shadowed, the merged manifest is byte-identical,
 		// syncExecHost's bytes.Equal writes nothing, and naming the route
 		// would send someone to restart a process for a value it was never
-		// going to see.
-		//
-		// Only for a default-bundle write reaching a BOUND route: a write
-		// to the route's own bundle is never shadowed, and an unbound
-		// route has nothing above it.
-		if envName == "" && rt.Environment != "" && len(keys) > 0 && allShadowed(keys, eb.m) {
-			continue
+		// going to see. An empty keys disables this whole test (nothing to
+		// shadow — see keys' own doc comment), so the instance layer is
+		// consulted only when it could actually change the verdict: a route
+		// whose overlay is unreadable must not be downgraded to Unresolved
+		// over a call that was never going to ask it anything.
+		if len(keys) > 0 {
+			// Which layers sit ABOVE the bundle that was written, for this
+			// route. A write cannot change what a route resolves to for a
+			// key some higher layer states, and the third layer sits above
+			// both of the other two.
+			inst, _, instErr := overlayFor(acct, app, rt.Host)
+			if instErr != nil {
+				out.Unresolved = append(out.Unresolved, rt.Host)
+				continue
+			}
+			var above []*Manifest
+			if envName == "" && rt.Environment != "" {
+				above = append(above, eb.m)
+			}
+			above = append(above, inst)
+			if allShadowed(keys, above...) {
+				continue
+			}
 		}
 		out.Hosts = append(out.Hosts, RestartHost{Host: rt.Host, Unit: rt.Unit})
 	}
@@ -950,16 +969,32 @@ func AwaitingRestart(ctx context.Context, s release.Store, routes []registry.Rou
 	return out
 }
 
-// allShadowed reports whether every one of keys is STATED by m — the test
-// that decides whether a default-bundle write can have changed what a route
-// bound to m actually resolves to. An unset key counts the same as a set
-// one: removing a key the overlay shadows changes the merge by nothing.
-func allShadowed(keys []string, m *Manifest) bool {
-	if m == nil {
-		return false
-	}
+// allShadowed reports whether every one of keys is STATED by at least one
+// of the layers above the bundle a write touched — the test that decides
+// whether that write can have changed what a route actually resolves to. An
+// unset key counts the same as a set one: removing a key a higher layer
+// shadows changes the merge by nothing.
+//
+// above is variadic because how many layers sit over a write depends on
+// which bundle was written: a default-bundle write to a bound route is
+// under both the named bundle and the instance overlay, a named-bundle
+// write is under the overlay alone, and a write to the overlay itself has
+// nothing over it. A nil layer (no bundle of that kind for this route) is
+// skipped rather than treated as stating nothing, so an empty list answers
+// false and the route is named.
+func allShadowed(keys []string, above ...*Manifest) bool {
 	for _, k := range keys {
-		if _, ok := m.Vars[k]; !ok {
+		stated := false
+		for _, m := range above {
+			if m == nil {
+				continue
+			}
+			if _, ok := m.Vars[k]; ok {
+				stated = true
+				break
+			}
+		}
+		if !stated {
 			return false
 		}
 	}
