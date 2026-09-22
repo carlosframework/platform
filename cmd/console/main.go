@@ -293,6 +293,7 @@ func serve() {
 		ScanInterval:              envDuration("CARLOS_STORE_SCAN_INTERVAL", 24*time.Hour),
 		ScanMaxSigAge:             envDuration("CARLOS_CLAMD_MAX_SIG_AGE", 168*time.Hour),
 		StoreDeployment:           storeDeployment,
+		StoreMaxPerApp:            envCount("CARLOS_STORE_MAX_PER_APP", 0),
 		StoreOperators:            storeOperators(),
 		// CARLOS_ACME_DELEGATION_ZONE — the same variable the edge reads
 		// (internal/edge/wildcard.go's newWildcardFromEnv) for the same
@@ -1003,6 +1004,23 @@ func envDuration(k string, def time.Duration) time.Duration {
 		log.Fatalf("console: %s %q must be positive", k, v)
 	}
 	return d
+}
+
+// envCount reads a positive count. Zero from an UNSET variable means "the
+// console's own default" (the caller supplies def = 0 and the server side
+// substitutes); an explicitly set zero or negative is fatal, because a
+// deployment that meant to cap something and typed it wrong should be told
+// rather than quietly given the default it was trying to change.
+func envCount(k string, def int) int {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		log.Fatalf("console: %s %q must be a positive whole number", k, v)
+	}
+	return n
 }
 
 // envBytes reads a plain byte count. Same fatal-on-garbage posture.

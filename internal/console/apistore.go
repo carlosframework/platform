@@ -398,6 +398,17 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
 	defer cancel()
+	// The environment-store ceiling (issue #412 §8) is enforced HERE as well
+	// as on the automatic path. A cap that only the create-an-instance door
+	// respected would be a cap anyone could step over by hand, and the
+	// footprint it bounds — a bucket and an IAM user per store, against
+	// IAM's per-account limits — does not care which door minted it.
+	// Re-declaring a store that already exists is never capped; storeCeiling
+	// carries that carve-out.
+	if ref := s.storeCeiling(ctx, acct, app, env); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
 	rec, etag, err := objstore.GetIn(ctx, s.cfg.Releases, acct.Sqid, app, env)
 	if err != nil {
 		// Logged, not returned: a store error carries bucket names, endpoints

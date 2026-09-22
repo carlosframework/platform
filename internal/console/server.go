@@ -592,6 +592,17 @@ type Config struct {
 	// lives — a walk that guessed would create the next bucket somewhere
 	// else, and the record would say so afterwards.
 	StoreDeployment objstore.Deployment
+	// StoreMaxPerApp caps how many ENVIRONMENT stores one app may have
+	// (CARLOS_STORE_MAX_PER_APP; 0 = storeMaxPerAppDefault). The app's own
+	// store is not one of them and is never capped.
+	//
+	// It exists because #412 made a store something a signup path can mint:
+	// a bucket plus an IAM user per instance is a bigger footprint than an
+	// instance, and IAM's limits are per cloud account, so the automatic
+	// path needs a bar it stops at. Enforced on the MANUAL door too
+	// (handleAPIStoreCreate) — a ceiling only the automatic path respected
+	// would be a ceiling anyone could step over by hand.
+	StoreMaxPerApp int
 	// StoreOperators are the addresses allowed to drive the GRANT door, and
 	// only that one (CARLOS_STORE_OPERATORS). Its own list rather than
 	// console ownership on purpose: granting CREATES backend estate and

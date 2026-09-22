@@ -1115,3 +1115,50 @@ func TestLayoutJournalPath(t *testing.T) {
 		t.Errorf("LayoutJournalPath = %q", got)
 	}
 }
+
+// PrivateStorage is additive and its ZERO VALUE is the legacy behaviour: a
+// manifest written before the field existed — every manifest in a
+// production bucket — must read as an app whose instances share the app's
+// storage, which is what those apps do (issue #412, spec §5).
+func TestManifestPrivateStorageIsAdditive(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+
+	// The bytes an older console wrote: no such key at all.
+	legacy := []byte(`{"schema":1,"app":"tito","domain":"go.tito.io","channel":"stable"}`)
+	if _, err := s.Put(ctx, ManifestKey("bad", "tito"), legacy, ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err := GetManifest(ctx, s, "bad", "tito")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PrivateStorage {
+		t.Fatal("a manifest written before the field reads as private-storage — every app in production would start minting buckets")
+	}
+
+	got.PrivateStorage = true
+	if err := PutManifest(ctx, s, "bad", "tito", *got); err != nil {
+		t.Fatal(err)
+	}
+	back, err := GetManifest(ctx, s, "bad", "tito")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !back.PrivateStorage {
+		t.Fatalf("policy did not survive a round trip: %+v", back)
+	}
+	// omitempty: an app without the policy writes no key, so nothing an old
+	// reader parses changes shape.
+	back.PrivateStorage = false
+	if err := PutManifest(ctx, s, "bad", "tito", *back); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := s.Get(ctx, ManifestKey("bad", "tito"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "private_storage") {
+		t.Errorf("an app without the policy still writes the key: %s", raw)
+	}
+}
