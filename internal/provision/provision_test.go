@@ -1130,22 +1130,14 @@ func TestRecordReplicaFieldsAreAdditive(t *testing.T) {
 	if err := json.Unmarshal([]byte(legacy), &rec); err != nil {
 		t.Fatal(err)
 	}
-	if rec.Replica {
-		t.Error("Replica = true on a legacy record, want false (absent is the home)")
-	}
 	if rec.Role != "" {
 		t.Errorf("Role = %q, want empty", rec.Role)
 	}
 	if len(rec.Replicas) != 0 {
 		t.Errorf("Replicas = %v, want none", rec.Replicas)
 	}
-	rec.Region = "ie"
-	if got := rec.ReplicasOrDefault(); len(got) != 1 || got[0] != "ie" {
-		t.Errorf("ReplicasOrDefault() = %v, want [ie] — the pre-set vocabulary folds to one replica, its own placement", got)
-	}
-	rec.Region = ""
-	if got := rec.ReplicasOrDefault(); got != nil {
-		t.Errorf("ReplicasOrDefault() = %v on a region-less record, want nil", got)
+	if got := rec.Replicas; got != nil {
+		t.Errorf("Replicas = %v on a legacy record, want nil", got)
 	}
 }
 

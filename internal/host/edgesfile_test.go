@@ -1032,7 +1032,7 @@ func TestEdgesFilePublishesReplicaEntries(t *testing.T) {
 	if err := json.Unmarshal(got, &raw); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"acme-uk.go.tito.io", "tito.bab"} {
+	for _, name := range []string{"acme-uk.go.tito.io"} {
 		h, ok := raw.Hosts[name]
 		if !ok {
 			t.Errorf("replica row published nothing at %s (hosts: %+v)", name, raw.Hosts)
@@ -1044,6 +1044,13 @@ func TestEdgesFilePublishesReplicaEntries(t *testing.T) {
 	}
 	if h := raw.Hosts["acme.go.tito.io"]; h.Replica {
 		t.Errorf("the home row's entry carries the replica mark: %+v — the mark is the ROW's, and the home row is not a replica", h)
+	}
+	// The account apex is deliberately NOT published: a name the replica box
+	// has no local row for must not be claimed (an apex key here would let
+	// foldHomes' first-sorted-box rule hand the apex dial target to a
+	// replica box fleet-wide).
+	if _, ok := raw.Hosts["tito.bab"]; ok {
+		t.Errorf("replica row published the account apex tito.bab — a name this box has no local row for must not be claimed (hosts: %+v)", raw.Hosts)
 	}
 }
 

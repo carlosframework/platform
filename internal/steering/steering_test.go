@@ -26,18 +26,15 @@ func steeredRoute(host string) registry.Route {
 }
 
 // TestDesiredStateReplicasDoNotSteer pins the #162 half of the fold: an
-// account whose edges files show a home (dublin) AND a replica (oregon, the
-// same host marked replica) gets latency records for its HOME only — never
-// for the replica — because steering a replica would send every buyer's
-// whole session to a read-only shard. The synthetic edge.<apps-domain>
-// records keep ALL armed edges regardless (every edge is a cache front);
-// only the per-host records are replica-aware.
+// account whose replica box publishes the host marked replica gets records
+// from EVERY armed edge EXCEPT that one — the pre-#162 rule is any-edge-
+// any-app (far edges backhaul), so the ONLY entries a replica mark removes
+// are its own. The synthetic edge.<apps-domain> records keep ALL armed
+// edges regardless (every edge is a cache front).
 func TestDesiredStateReplicasDoNotSteer(t *testing.T) {
 	dublin := edgeHomes("dublin", "1.2.3.4", "eu-west-1", "app.example.com")
 	oregon := edge("oregon", "5.6.7.8", "us-west-2")
-	oregon.Hosts = map[string]struct {
-		Replica bool `json:"replica,omitempty"`
-	}{
+	oregon.Hosts = map[string]edgeHostView{
 		"app.example.com": {Replica: true},
 	}
 
@@ -53,16 +50,19 @@ func TestDesiredStateReplicasDoNotSteer(t *testing.T) {
 		t.Fatalf("desiredState() =\n%#v\nwant\n%#v", got, want)
 	}
 
-	// And the all-replicas case: a host no box names as home earns nothing
-	// ("not known to be homed anywhere" is the safe direction for DNS),
-	// while the synthetic edge hostname still lands on every armed edge.
-	got = desiredState([]registry.Route{steeredRoute("app.example.com")},
-		[]edgesFileView{oregon, oregon}, "example.com")
+	// A host named by NO box still earns records from every armed edge:
+	// steering is any-edge-any-app, and the far edge backhauls to the home
+	// whether or not this box holds a row for the host.
+	got = desiredState([]registry.Route{steeredRoute("never-published.example.com")},
+		[]edgesFileView{dublin, oregon}, "example.com")
 	want = []desiredRecord{
+		{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
 		{Name: "edge.example.com.", EIP: "5.6.7.8", Box: "oregon", Region: "us-west-2"},
+		{Name: "never-published.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+		{Name: "never-published.example.com.", EIP: "5.6.7.8", Box: "oregon", Region: "us-west-2"},
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("all-replicas desiredState() =\n%#v\nwant\n%#v", got, want)
+		t.Fatalf("unpublished-host desiredState() =\n%#v\nwant\n%#v", got, want)
 	}
 }
 
@@ -77,13 +77,9 @@ func edge(box, eip, region string) edgesFileView {
 // every entry is home-marked (Replica clear) unless a test says otherwise.
 func edgeHomes(box, eip, region string, homes ...string) edgesFileView {
 	e := edge(box, eip, region)
-	e.Hosts = map[string]struct {
-		Replica bool `json:"replica,omitempty"`
-	}{}
+	e.Hosts = map[string]edgeHostView{}
 	for _, h := range homes {
-		e.Hosts[h] = struct {
-			Replica bool `json:"replica,omitempty"`
-		}{}
+		e.Hosts[h] = edgeHostView{}
 	}
 	return e
 }
@@ -471,7 +467,7 @@ func TestParseEdgesFileView(t *testing.T) {
 			// scalar fields are the ones this test pins; Hosts is read
 			// only for the replica mark in desiredState, pinned there.
 			if got.V != tt.want.V || got.Box != tt.want.Box || got.EIP != tt.want.EIP ||
-				got.Region != tt.want.Region || got.Replica != tt.want.Replica {
+				got.Region != tt.want.Region {
 				t.Fatalf("parseEdgesFileView(%q) = %+v, want %+v", tt.body, got, tt.want)
 			}
 		})

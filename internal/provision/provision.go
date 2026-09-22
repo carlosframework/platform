@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/carlosframework/platform/internal/controlname"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -130,18 +131,11 @@ type Record struct {
 	// even then only once a deployment arms CARLOS_STEERING_ZONE_ID.
 	Steering string `json:"steering,omitempty"`
 
-	// Replica is an account's checkout replica for this instance (#162):
-	// true names a second instance of the same app/account holding a
-	// one-way mirror of it, placed near the buyers, selling against a
-	// capacity lease from home (edge-checkout design record 2026-09-21).
-	// Absent (the default every record written before the field existed
-	// decodes to) is the serving home — byte-identical behaviour to
-	// before the field existed. Written only beside a create; never a
-	// PATCH axis in either direction, because a role flip is a
-	// data-plane event (which database is authoritative), not a shape
-	// edit. ValidRole is the door.
-	Replica bool `json:"replica,omitempty"`
-
+	// Replica is NOT a separate record field: Role carries the role
+	// vocabulary alone (ValidRole's door), and every reader derives the
+	// boolean from it. A second spelling of the same fact is two chances
+	// to disagree.
+	//
 	// Gate is the bcrypt hash of the host's shared password ("" = open,
 	// the value every record written before this field existed decodes
 	// to). The ONLY place the secret material lives in the bucket; the
@@ -492,11 +486,17 @@ func ValidateShape(rec Record) error {
 		return fmt.Errorf("steering %q: want \"\" or \"latency\"", rec.Steering)
 	}
 	// A replica is a process holding a mirror of live data — never a file
-	// tree and never a foreign upstream the platform did not spawn. Pinning
+	// tree, never a foreign upstream the platform did not spawn. Pinning
 	// the class here (not only at the reconciler's mint gate) keeps the rail
-	// holding no matter which writer produced the record.
+	// holding no matter which writer produced the record — and the ADDR half
+	// matters as much as the kind half: a replica with a public addr would
+	// pass everywhereClass's dial test and mint on EVERY non-fleet box, the
+	// residence rule's second door.
 	if rec.Role == "replica" && rec.KindOrDefault() != "instance" {
 		return errors.New("role replica with kind " + rec.KindOrDefault() + ": a replica is an instance of the account — a process the activator spawns holding a mirror of its data — drop kind or drop role")
+	}
+	if rec.Role == "replica" && len(rec.AddrsOrDefault()) > 0 {
+		return errors.New("role replica with addr: a replica's process is the platform's own, spawned by the activator on the box its placement names — an upstream would make it an everywhere-class route and mint it on every box — drop the addr or drop role")
 	}
 	for _, r := range rec.Replicas {
 		r = strings.TrimSpace(r)
@@ -669,26 +669,6 @@ var regionPoolRe = regexp.MustCompile(`^[a-z0-9-]{0,16}$`)
 
 func ValidRegion(region string) bool { return regionPoolRe.MatchString(region) }
 
-// ReplicasOrDefault answers "where do this account's replicas live" from
-// the record's own two placement vocabularies: the explicit replica set
-// when the record names one, else the record's own single Region (the
-// pre-#162 vocabulary, folded so a record written before the set existed
-// still answers "one replica, in my own placement"), else none. A record
-// with an explicit set IGNORES its own Region: the set is the newer
-// vocabulary and the two are written together at the same door, never
-// independently. Callers that need the distinction the fold erases ("set
-// present but empty") read Replicas directly — no supported writer
-// produces that shape.
-func (rec Record) ReplicasOrDefault() []string {
-	if len(rec.Replicas) > 0 {
-		return rec.Replicas
-	}
-	if rec.Region != "" {
-		return []string{rec.Region}
-	}
-	return nil
-}
-
 // replicaSet renders a record's replica placement set for the wire column
 // that carries it (registry.Route.Replicas): comma-joined placement codes in
 // canonical (sorted, deduplicated, ValidRegion-checked at the door) order,
@@ -702,7 +682,9 @@ func replicaSet(regions []string) string {
 		// The door has already checked the set; a record that slipped past
 		// it (a hand-written bucket body — the reconcile pass reads those)
 		// still renders DETERMINISTICALLY, never as two different columns
-		// on two boxes. Sorted, deduped, best-effort.
+		// on two boxes. Sorted, deduped, best-effort — and LOGGED, so a
+		// hand-edited body is visible rather than silently normalized.
+		log.Printf("provision: replicas set failed validation (%v) — rendering the sorted, deduplicated remainder", err)
 		seen := map[string]bool{}
 		var keep []string
 		for _, r := range regions {

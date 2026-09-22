@@ -308,23 +308,24 @@ func runInstancesCreate(args []string) {
 // replicaReqFromFlags builds the create body's replica slice from the CLI's
 // --role/--replicas pair, or nil when neither flag was given — a nil request
 // sends neither key, byte-identical to every create before #162 existed.
-// Half a decision is refused HERE rather than echoed to the console's door:
-// the error names what is missing, the same fail-loud shape parseProbeFlags
-// uses for a half-stated probe.
+// The refusals mirror the console door's (checkReplicaCreate): a replica's
+// placement IS its --region, the placement set is the HOME record's opt-in
+// and rides a PLAIN create, and a replica never carries a set of its own.
+// Refusing here names what is missing without a console round trip.
 func replicaReqFromFlags(role, replicas string, regionGiven bool) *instanceReplicaReq {
 	if role == "" && replicas == "" {
 		return nil
 	}
-	if role == "" {
-		log.Fatal("instances create: --replicas names where the account's replicas live — it is the HOME record's opt-in; provision a replica with --role replica --region <placement>")
+	if role != "" && replicas != "" {
+		log.Fatal("instances create: --role replica with --replicas: the placement set is the HOME record's opt-in — a replica does not carry one (drop --replicas, or drop --role)")
 	}
-	if replicas == "" {
-		log.Fatal("instances create: --role replica needs --region naming the replica's placement")
+	if role == "" {
+		return &instanceReplicaReq{Set: parseAddrList(replicas, true)}
 	}
 	if !regionGiven {
 		log.Fatal("instances create: --role replica needs --region naming the replica's placement")
 	}
-	return &instanceReplicaReq{Role: role, Set: parseAddrList(replicas, true)}
+	return &instanceReplicaReq{Role: role}
 }
 
 // parseAddrList splits a comma-separated --addr/--addrs flag into the wire's

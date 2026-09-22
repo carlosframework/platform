@@ -200,6 +200,16 @@ func productionClear(ctx context.Context, s release.Store, pub ed25519.PublicKey
 // elsewhere), while one wrongly promoted to everywhere is a box proxying to an
 // upstream it cannot reach.
 func everywhereClass(rec Record) bool {
+	// A replica is the residence rule made structural (#162): it belongs to
+	// the box its placement names and nowhere else, and this widening is the
+	// mint gate for every non-fleet box. ValidateShape refuses a replica
+	// with an upstream, so the addr arm below could never fire on one — but
+	// "could never through THIS door" is not "cannot", and a replica of a
+	// static kind would pass the kind arm above if the kind rail ever
+	// moved. The role check is FIRST and absolute.
+	if rec.Role == "replica" {
+		return false
+	}
 	// Unit names the systemd unit that owns this route's process (issue
 	// #110); adoption CYCLES it. That unit exists on the home box, so a far
 	// box adopting the row would be stamping authority over a unit name that
@@ -256,6 +266,12 @@ func everywhereClass(rec Record) bool {
 // documents as human-gated, which is worse. The conservative gate stands; the
 // gap is tracked in the bookkeeping issue, not papered over here.
 func everywhereRoute(rt registry.Route) bool {
+	// The replica mark is everywhereClass's role check, read off the row
+	// (the record whose class it was may be exactly what is gone) — the
+	// same FIRST-and-absolute position, for the same reason.
+	if rt.Replica {
+		return false
+	}
 	if rt.Unit != "" || rt.Hibernate || rt.Backing != "" || rt.Tunnel != "" || rt.Caps != "" {
 		return false
 	}

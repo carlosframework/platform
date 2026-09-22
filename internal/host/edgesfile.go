@@ -50,8 +50,6 @@ type edgeHost struct {
 	// to a registry route. Additive (omitempty). The reader's fold lets a
 	// route beat an alias on a name collision across boxes: a tenant
 	// attaching an operator's hostname must never capture it fleet-wide.
-	// route beat an alias on a name collision across boxes: a tenant
-	// attaching an operator's hostname must never capture it fleet-wide.
 	Alias bool `json:"alias,omitempty"`
 	// Replica marks the account's checkout replica for this host (#162):
 	// this box serves the account from a one-way mirror of it — same app,
@@ -292,41 +290,15 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 
 	// Replica placements (#162): a row minted from a role=replica record —
 	// this box holds it BECAUSE its placement is this box's (the reconciler's
-	// scope test is the only mint gate) — publishes its served names with the
-	// replica mark set. The mark is how every reader of this file tells the
-	// account's homes from its checkout replicas: steering's per-host fold
-	// gives latency records to homes only, while the placement vocabulary
-	// (this file's Placement field) is what ties a replica placement to the
-	// hosts it serves.
-	//
-	// Names are the replica row's OWN host and the account's platform apex
-	// (<app>.<sqid>) — the two names the replica box can vouch for from its
-	// own registry. The home's host and the attached aliases live on the
-	// home box's rows and never publish here: a name this box cannot serve
-	// from a local row must not be claimed, and custom domains reach the
-	// edges by their owner's CNAME to edge.<apps-domain> anyway (the
-	// steering fold's own documented path).
-	//
-	// Never platform: like an alias, a replica entry derives no wildcard
-	// parent. NOT the wildcard catch-all either: a replica serves the
-	// account's exact names, and an invented label under a parent is a name
-	// the home's own wildcard row already answers through backhaul — a
-	// replica claiming the catch-all would widen where order data lives
-	// with no record authorizing it.
-	for _, r := range routes {
-		if !r.Replica || r.Status != "ready" || r.IsSidecar() {
-			continue
-		}
-		eh := edgeHost{Role: "home", Replica: true}
-		// The row's own host was stamped by the main loop above; the extra
-		// name a replica adds is the account's platform apex.
-		if r.Account != "" && r.App != "" {
-			apex := r.App + "." + r.Account
-			if _, taken := hosts[apex]; !taken {
-				hosts[apex] = eh
-			}
-		}
-	}
+	// scope test is the only mint gate) — publishes with the replica mark
+	// set, which the main loop above already stamps onto its own host (the
+	// mark rides the ROW). Nothing beyond that host is claimed: the home's
+	// hostname and the platform apex live on the home box's rows, and a name
+	// this box cannot serve from a local row must not be claimed (a
+	// replica-claimed apex would let foldHomes' first-sorted-box rule hand
+	// the apex DIAL target to a replica box fleet-wide). Custom domains
+	// reach the edges by their owner's CNAME to edge.<apps-domain> anyway
+	// (the steering fold's own documented path).
 
 	// Delegated customer wildcards (#305): the wildcard_domains rows are the
 	// parents this box obtains "*.<parent>" for (a claim with the Wildcard

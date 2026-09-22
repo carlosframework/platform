@@ -56,31 +56,31 @@ type desiredRecord struct {
 // Region field this fold needs (it is a Task 1 addition homemap.go has no
 // consumer for). Hosts is deliberately absent: steering is any-edge-
 // any-app (the spec's home-boxed-kinds-steer-via-backhaul rule). That
-// was true until #162: the replica-aware fold in desiredState DOES need
-// to know which hosts an edge serves, because the replicas' existence is
-// exactly what turns "who serves this host" into a question with more
-// than one answer — so Hosts is now carried, and the replica mark on
-// each entry is what lets the fold pick the home out of the serving set.
+// was true until #162: the replica-aware skip in desiredState DOES need to
+// know which hosts an edge serves, because the replica mark is exactly what
+// removes a record — a box whose file names a steered host with
+// replica:true is serving it from a read-only checkout shard, not as a
+// home.
+
+// edgeHostView is one entry of an edges file's hosts map, as the steering
+// fold reads it. A named type rather than an anonymous struct so tests and
+// readers spell it once; the only field this fold consults is the replica
+// mark — role values stay the writer's and homemap's business.
+type edgeHostView struct {
+	Replica bool `json:"replica,omitempty"`
+}
+
 type edgesFileView struct {
 	V      int    `json:"v"`
 	Box    string `json:"box"`
 	EIP    string `json:"eip"`
 	Region string `json:"region,omitempty"`
-	// Replica marks an entry the publishing box serves as the account's
-	// checkout replica (#162) rather than as the account's home. The
-	// steering fold reads it because the edges file does not say WHICH box
-	// is a home — only who serves what — and a home map answer of "several
-	// boxes serve acme.go.tito.io" needs the replica marks to become "one
-	// home plus replicas in ie and uk". Absent (every pre-#162 file) is
-	// home: the only role v1 ever published.
-	Replica bool `json:"replica,omitempty"`
 	// Hosts is the per-host map the file publishes (the writer's
-	// internal/host/edgeHost shape, read only for the replica mark — the
-	// ROLE values themselves stay this reader's business exactly as
-	// before).
-	Hosts map[string]struct {
-		Replica bool `json:"replica,omitempty"`
-	} `json:"hosts"`
+	// internal/host/edgeHost shape; see edgeHostView for what survives the
+	// decode). The mark rides the ENTRY (edgeHost.Replica on the writer
+	// side, #162); a file-level flag would have no meaning — a box can
+	// serve one account as a home and another as a replica.
+	Hosts map[string]edgeHostView `json:"hosts"`
 }
 
 // parseEdgesFileView decodes one box's edges file body into the fields
@@ -352,22 +352,6 @@ func desiredState(routes []registry.Route, edges []edgesFileView, appsDomain str
 		return nil
 	}
 
-	// servedByHost folds the ARMED edges' published hosts into one
-	// host → serving-boxes index for the replica-aware fold below. Built
-	// from `armed` rather than raw edges deliberately: an unarmed edge's
-	// answer is unusable in a record anyway (no EIP, or a region Route53
-	// would reject batch-wide), so excluding it here keeps the fold's
-	// candidate set and the record set from disagreeing.
-	servedByHost := map[string][]edgesFileView{}
-	for _, e := range armed {
-		for host, h := range e.Hosts {
-			if h.Replica {
-				continue // replica entries never answer the HOME question
-			}
-			servedByHost[fqdn(host)] = append(servedByHost[fqdn(host)], e)
-		}
-	}
-
 	var out []desiredRecord
 	// TrimSpace OUTSIDE TrimSuffix, deliberately: TrimSuffix only strips a
 	// dot that is the very last byte, so the other order (TrimSuffix then
@@ -390,33 +374,17 @@ func desiredState(routes []registry.Route, edges []edgesFileView, appsDomain str
 
 	for _, r := range steeredHosts(routes, domain) {
 		name := fqdn(r.Host)
-		// Replica-aware fold (#162): the edges files tell us which boxes
-		// serve the host, not which box is its home — a replica-carrying
-		// account is SERVED in several regions by design, and writing the
-		// naive loop would publish latency records for the replicas too,
-		// sending buyers' whole sessions to a read-only shard. The answer
-		// folds each host's entries down to its HOME box first; a host no
-		// box names as home (all replicas, mid-teardown) earns nothing —
-		// "not known to be homed anywhere" is the safe direction for DNS.
-		//
-		// A single home (the overwhelmingly common shape) and a 2-home
-		// mid-move window keep exactly today's records: the replica mark is
-		// absent on every pre-#162 file, so homedEdge's filter passes
-		// everything, and homedEdge returns the FIRST home-shaped entry
-		// armed order gives it — same records the fold without replicas
-		// would have written, whether or not a replica entry ever joined
-		// the candidate set.
-		cands := servedByHost[name]
-		if len(cands) == 0 {
-			continue
-		}
-		// EVERY home earns a record (the two-home mid-move window keeps
-		// both — a replica mark is what removed entries, not a first-wins
-		// pick); a host no box names as home (all replicas, mid-teardown)
-		// earns nothing — "not known to be homed anywhere" is the safe
-		// direction for DNS.
-		for _, e := range cands {
-			if e.Replica {
+		// Replica-aware skip (#162): steering is any-edge-any-app (a far edge
+		// terminates and BACKHAULS to the home — that is the whole design),
+		// so every armed edge earns a record for a steered host exactly as it
+		// did before #162, and the ONLY entries removed are the replica mark's:
+		// a box whose file names the host WITH replica:true is serving it from
+		// a read-only checkout shard, and steering buyers' whole sessions there
+		// would be wrong in a way backhaul is not. Entries with no replica
+		// mark — every pre-#162 file, every home — keep their records
+		// byte-identically.
+		for _, e := range armed {
+			if h, named := e.Hosts[r.Host]; named && h.Replica {
 				continue
 			}
 			out = append(out, desiredRecord{Name: name, EIP: e.EIP, Box: e.Box, Region: e.Region})

@@ -2874,3 +2874,29 @@ func TestReplicaMarkMintsAndConverges(t *testing.T) {
 		t.Fatal("row keeps a replica mark its record no longer carries — the edges file would go on telling the fleet this box replicas an account it homes")
 	}
 }
+
+// TestReplicaNeverEverywhereClass pins the residence rule's second door
+// (Fable review, finding 3): a replica is a process on ONE box — the one its
+// placement names — and everywhereClass's widening is the mint gate for
+// every non-fleet box. The class check refuses a replica FIRST (before any
+// kind or addr test), and everywhereRoute agrees, because the two must
+// never disagree about a row whose record is gone.
+func TestReplicaNeverEverywhereClass(t *testing.T) {
+	// Static would pass the kind arm on its own — the role check must be
+	// first and absolute.
+	if everywhereClass(Record{Role: "replica", Kind: "static"}) {
+		t.Error("everywhereClass(replica static) = true — a replica must never widen past its placement box")
+	}
+	if everywhereClass(Record{Role: "replica", Kind: "instance"}) {
+		t.Error("everywhereClass(replica instance) = true")
+	}
+	// A public-addr replica would pass the dial test on its own; the shape
+	// door refuses it, and the class check must not depend on that door
+	// holding.
+	if err := ValidateShape(Record{Role: "replica", Addr: "203.0.113.5:8090"}); err == nil {
+		t.Error("ValidateShape(replica with a public addr) accepted — the everywhere-class second door")
+	}
+	if everywhereRoute(registry.Route{Replica: true, Kind: "static"}) {
+		t.Error("everywhereRoute(replica row) = true — the removal-phase half of the same question")
+	}
+}

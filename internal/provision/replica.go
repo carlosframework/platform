@@ -1,65 +1,52 @@
 package provision
 
-// The replica reconciliation pass (#162, edge checkout). The instance record
-// family's own verb, exactly as the discussion's Ask 2 frames it: a replica
-// is the sandbox verb with a different role and a chosen placement — same
-// app, same account, role=replica, placed on the box that carries the
-// placement code. This file adds only what the RECORD needs that the
-// instance pass cannot express:
+// The replica provisioning surface (#162, edge checkout). The instance
+// record family's own verb, exactly as the discussion's Ask 2 frames it: a
+// replica is the sandbox verb with a different role and a chosen placement —
+// same app, same account, role=replica, placed on the box that carries the
+// placement code.
 //
-//   - SetRecordReplica provisions the record: same create-only CAS shape
-//     CreateRecord uses (a lost race is a conflict, never a silent
-//     overwrite), with the replica's placement riding the record's own
-//     Region column and the role naming what it is.
+// The record the console's create door writes (apiinstances.go) and the
+// record a home's own code would write share ONE constructor, Replica, so
+// "what a replica record looks like" has exactly one answer: everything
+// copied from the home record's policy half (app, account, pool, channel),
+// Region = the replica's placement, Role = "replica", and ValidateShape run
+// over the result — the same rails the door applies, because neither side
+// trusts the other about what is in the bucket.
 //
-//   - The replica's HOME link. The routing half of #162 publishes replica
-//     placements from the home's own registry row (registry.Route.Replicas),
-//     and the edges file on the REPLICA's box needs to know which account
-//     (and therefore which home record) this replica serves — the replica's
-//     box holds no home route row to read the set from. Home is written at
-//     provisioning time and never converged afterwards: repointing a
-//     replica at a different home is a delete-and-recreate, because what it
-//     serves is a mirror OF something.
+// The routing half of #162 lives in the reconciler and the edges file; the
+// lease/drain protocol that runs BETWEEN home and replica is titogo's own.
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// ReplicaRecord is a Record that has passed the replica rails: ValidateShape
-// (which refuses a replica role on anything but an instance) has seen this
-// exact value. Constructors return it; nothing else may build one, so a
-// writer that wants to stamp the role onto a record must go through the
-// same validation the door applies.
-type ReplicaRecord struct {
-	Record
-}
+// ErrReplicaOfReplica and ErrReplicaIncompleteHome are Replica's refusals:
+// a replica of a replica is not a shape the platform carries, and a home
+// link to an incomplete record would mint a replica whose account or app is
+// nothing the home ever was.
+var (
+	ErrReplicaOfReplica      = errors.New("provision: record is itself a replica — a replica of a replica is not a shape the platform carries")
+	ErrReplicaIncompleteHome = errors.New("provision: home record is not a complete instance record (host/app/account)")
+)
 
-// Replica turns a home-shaped record into the replica record SetRecordReplica
-// writes, validating the placement as it goes. host is the replica's own
-// host (one label + the app's instance domain — the same shape a home
-// claims), placement is the replica's placement code (ValidRegion's
-// vocabulary), home is the home record's host. Refusals mirror the console
-// create door's: an in-use placement vocabulary, a replica of a replica,
-// and a home link to a different account or app.
+// Replica turns a home-shaped record into the replica record
+// CreateRecordReplica writes, validating the result as it goes. host is the
+// replica's own host (one label + the app's instance domain — the same shape
+// a home claims), placement is the replica's placement code (ValidRegion's
+// vocabulary, the same one the create door validates as armed), home is the
+// home record as read from the bucket. The returned record has passed
+// ValidateShape — the proof ReplicaRecord's type carries.
 func Replica(home Record, host, placement string) (ReplicaRecord, error) {
-	if !ValidRole("replica") { // unreachable; pins the vocabulary's shape for the compiler-checked switch below
-		return ReplicaRecord{}, fmt.Errorf("replica: role vocabulary is misconfigured")
-	}
 	if home.Role == "replica" {
-		return ReplicaRecord{}, fmt.Errorf("replica: record %s is itself a replica — a replica of a replica is not a shape the platform carries", home.Host)
+		return ReplicaRecord{}, ErrReplicaOfReplica
 	}
 	if home.Host == "" || home.App == "" || home.Account == "" {
-		return ReplicaRecord{}, fmt.Errorf("replica: home record %s is not a complete instance record (host/app/account)", home.Host)
-	}
-	if !ValidRegion(placement) {
-		return ReplicaRecord{}, fmt.Errorf("replica: placement %q is not a placement code", placement)
-	}
-	if !ValidHostShape(host) {
-		return ReplicaRecord{}, fmt.Errorf("replica: host %q is not a hostname", host)
+		return ReplicaRecord{}, ErrReplicaIncompleteHome
 	}
 	rec := Record{
 		Schema:    1,
@@ -73,7 +60,19 @@ func Replica(home Record, host, placement string) (ReplicaRecord, error) {
 		CreatedAt: time.Now().UTC(),
 		Role:      "replica",
 	}
+	if err := ValidateShape(rec); err != nil {
+		return ReplicaRecord{}, err
+	}
 	return ReplicaRecord{rec}, nil
+}
+
+// ReplicaRecord is a Record that has passed the replica rails: ValidateShape
+// (which refuses a replica role on anything but a socket-backed instance)
+// has seen this exact value. Constructors return it; nothing else may build
+// one, so a writer that wants to stamp the role onto a record must go
+// through the same validation the door applies.
+type ReplicaRecord struct {
+	Record
 }
 
 // CreateRecordReplica writes the replica record — create-only, the

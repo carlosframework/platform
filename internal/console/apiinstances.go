@@ -777,6 +777,18 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if placed != "" {
+		// A fleet-placed app governs every instance's Region uniformly, and
+		// the armed/hosting gate below is skipped for it — the fleet is the
+		// placement, validated by its own rail. A replica under that regime
+		// would land wherever the fleet says, unchecked by anything that
+		// knows what a replica placement means (#162): refused, not guessed.
+		// Delete the app's placement first, or place the replica's account
+		// on a fleet that spans the placement you want.
+		if probeRec.Role == "replica" {
+			jsonError(w, http.StatusBadRequest,
+				"role replica on a fleet-placed app: the app's fleet placement ("+placed+") governs every instance's region, and a replica's placement must be an armed, hosting platform region — remove the app's placement first")
+			return
+		}
 		region = placed
 	} else if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {
 		msg := "invalid region"
