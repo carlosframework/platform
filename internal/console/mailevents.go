@@ -91,7 +91,15 @@ func mailNoticeKey(notice string, ev mail.Event, now time.Time) string {
 
 // mailAppTables are the tables keyed by an app's (account sqid, name) that
 // belong to that app alone: a name that is freed must not hand them on.
-var mailAppTables = []string{"mail_events", "mail_event_hooks", "mail_event_deliveries"}
+//
+// mail_sender_counts joins the list (senders design §8), which also closes
+// the gap where a rename left an app's counts behind under its old name.
+// It cannot join blindly, though: every sweep here keys on a TIMESTAMP
+// column and this table has a day string instead, so it gets the explicit
+// case in mailAppTimeColumn and carryMailApp below. mail_counts is
+// deliberately not here: nothing writes it any more and
+// DropLegacyMailCounts removes it whole.
+var mailAppTables = []string{"mail_events", "mail_event_hooks", "mail_event_deliveries", "mail_sender_counts"}
 
 // execer is what carryMailApp and forgetMailApp need from a transaction.
 type execer interface {
@@ -132,7 +140,7 @@ func carryMailApp(ctx context.Context, tx execer, fromSqid, fromApp, toSqid, toA
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET account = ?, app = ? WHERE account = ? AND app = ? AND `+
-			mailAppTimeColumn(table)+` >= ?`, toSqid, toApp, fromSqid, fromApp, createdAt); err != nil {
+			mailAppTimeColumn(table)+` >= ?`, toSqid, toApp, fromSqid, fromApp, mailAppTimeSince(table, createdAt)); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE account = ? AND app = ?`, fromSqid, fromApp); err != nil {
@@ -166,15 +174,31 @@ func forgetMailApp(ctx context.Context, tx execer, sqid, app string) error {
 	return nil
 }
 
-// mailAppTimeColumn is the column that says when a row came to be.
+// mailAppTimeColumn is the column that says when a row came to be. Most are
+// unix seconds; mail_sender_counts keys on a UTC date string, which compares
+// correctly against another ISO date and against nothing else.
 func mailAppTimeColumn(table string) string {
 	switch table {
 	case "mail_events":
 		return "received_at"
 	case "mail_event_hooks":
 		return "set_at"
+	case "mail_sender_counts":
+		return "day"
 	}
 	return "created_at"
+}
+
+// mailAppTimeSince renders createdAt in whatever mailAppTimeColumn(table)
+// compares against: a unix stamp for a timestamp column, a UTC date string
+// for the one day column. Comparing a unix integer against a 'YYYY-MM-DD'
+// string in SQLite is not an error, it is simply always false, so getting
+// this wrong would silently carry nothing.
+func mailAppTimeSince(table string, createdAt int64) any {
+	if mailAppTimeColumn(table) == "day" {
+		return time.Unix(createdAt, 0).UTC().Format("2006-01-02")
+	}
+	return createdAt
 }
 
 // pruneMailEvents trims the log to its retention window, at most once per

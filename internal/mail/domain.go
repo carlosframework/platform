@@ -167,14 +167,27 @@ func (r *DomainRecord) VerifiedConfigSetARNs() []string {
 		if st == nil || st.Status != StatusVerified || st.ConfigSet == "" || st.IdentityARN == "" {
 			continue
 		}
-		parts := strings.Split(st.IdentityARN, ":")
-		if len(parts) != 6 {
-			continue
+		if arn, ok := ConfigSetARN(st.IdentityARN, st.ConfigSet); ok {
+			out = append(out, arn)
 		}
-		out = append(out, strings.Join(parts[:5], ":")+":configuration-set/"+st.ConfigSet)
 	}
 	sort.Strings(out)
 	return out
+}
+
+// ConfigSetARN composes a configuration set's ARN from an identity ARN in
+// the same account and region, which is the only place this package has
+// those two values. Reports false for an ARN it cannot parse, so a caller
+// never builds a resource string out of a malformed one.
+func ConfigSetARN(identityARN, configSet string) (string, bool) {
+	if identityARN == "" || configSet == "" {
+		return "", false
+	}
+	parts := strings.Split(identityARN, ":")
+	if len(parts) != 6 {
+		return "", false
+	}
+	return strings.Join(parts[:5], ":") + ":configuration-set/" + configSet, true
 }
 
 // AddApp records an app as a referrer. Reports whether it changed anything.

@@ -262,11 +262,14 @@ func serve() {
 	storeScanner, seedAntivirus := storeScannerFor(storeDeployment)
 	mailDep := mailDeployment()
 	mailProvisioner, dnsWriter := mailBackends(mailDep, mail.NewAWSProvisioner, dnsrec.NewRoute53Writer)
+	// One release.Store, named, because the senders sweep below needs the
+	// same one the server got.
+	rel := openStore()
 	srv, err := console.NewServer(console.Config{
 		Origin:   origin,
 		Keymail:  envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
 		Registry: envOr("CARLOS_REGISTRY", "/data/registry.db"),
-		Releases: openStore(),
+		Releases: rel,
 		// The deployment bucket's NAME, from the same variable openStore()
 		// opens it with — /fleet/architecture draws the box -> bucket edge
 		// from it. Empty on a CARLOS_DEPLOYMENT_DIR deployment, which
@@ -334,6 +337,24 @@ func serve() {
 	// here rather than in NewServer so constructing a Server — which every
 	// console test does — never starts a goroutine or sends mail.
 	go srv.StartAlertWatcher(context.Background())
+	// The senders migration's tail (tenant-email senders design §5): once a
+	// release has passed with every console writing senders/app.json, an
+	// operator sets CARLOS_MAIL_LEGACY_SWEEP=1 and the next start deletes the
+	// email.json objects that have already been replaced. Off by default, and
+	// it never touches an app that has not been migrated.
+	if os.Getenv("CARLOS_MAIL_LEGACY_SWEEP") == "1" {
+		go func() {
+			n, err := mail.SweepLegacyRecords(context.Background(), rel, true)
+			if err != nil {
+				log.Printf("console: mail legacy sweep: %v", err)
+				return
+			}
+			log.Printf("console: mail legacy sweep -> %d email.json objects removed", n)
+			if err := st.DropLegacyMailCounts(true); err != nil {
+				log.Printf("console: mail legacy sweep: dropping mail_counts -> %v", err)
+			}
+		}()
+	}
 	// The economics pass writes the daily usage/census/storage/statement
 	// objects and pulls the AWS bill (internal/console/economicspass.go).
 	// Same placement rule as the alert watcher: started here, never in

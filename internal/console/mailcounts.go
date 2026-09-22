@@ -11,7 +11,6 @@ package console
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"log"
 	"time"
@@ -99,33 +98,46 @@ func mailCountColumn(evType string) (string, bool) {
 }
 
 // RecordMailEvent increments the one counter evType names for (acct, app,
-// day). An event type this function does not know (e.g. Delivery, or a
-// future SES type) is silently ignored — mirrored from mail.ParseEvent's own
-// tolerance of unknown types, for the same reason: SES adding a type must
-// never turn into a 500 that makes SNS retry forever.
-func (s *Store) RecordMailEvent(ctx context.Context, acct, app, day, evType string) error {
+// sender, day). An event type this function does not know is silently
+// ignored — mirrored from mail.ParseEvent's own tolerance of unknown types,
+// for the same reason: SES adding a type must never turn into a 500 that
+// makes SNS retry forever.
+//
+// Writes mail_sender_counts alone. mail_counts stays on disk, unwritten,
+// until DropLegacyMailCounts removes it a release later.
+func (s *Store) RecordMailEvent(ctx context.Context, acct, app, sender, day, evType string) error {
 	col, ok := mailCountColumn(evType)
 	if !ok {
 		return nil
 	}
-	q := fmt.Sprintf(`INSERT INTO mail_counts (account, app, day, %s)
-VALUES (?, ?, ?, 1)
-ON CONFLICT(account, app, day) DO UPDATE SET %s = %s + 1`, col, col, col)
-	_, err := s.db.ExecContext(ctx, q, acct, app, day)
+	if sender == "" {
+		sender = mail.SenderAppID
+	}
+	q := fmt.Sprintf(`INSERT INTO mail_sender_counts (account, app, sender, day, %s)
+VALUES (?, ?, ?, ?, 1)
+ON CONFLICT(account, app, sender, day) DO UPDATE SET %s = %s + 1`, col, col, col)
+	_, err := s.db.ExecContext(ctx, q, acct, app, sender, day)
 	return err
 }
 
-// MailCounts returns one app's counts for one UTC day. A day with no rows at
-// all is a legitimate zero, not an error.
-func (s *Store) MailCounts(ctx context.Context, acct, app, day string) (MailCounts, error) {
-	var c MailCounts
-	row := s.db.QueryRowContext(ctx, `SELECT sends, bounces, complaints, rejects, deliveries
-FROM mail_counts WHERE account = ? AND app = ? AND day = ?`, acct, app, day)
-	err := row.Scan(&c.Sends, &c.Bounces, &c.Complaints, &c.Rejects, &c.Deliveries)
-	if err == sql.ErrNoRows {
-		return MailCounts{}, nil
+// MailCounts returns one sender's counts for one UTC day. An EMPTY sender
+// reads every sender the app has, which is what the status reply's
+// unchanged top-level figures mean and what a roll-up of an app in
+// per-instance mode needs. A day with no rows at all is a legitimate zero.
+func (s *Store) MailCounts(ctx context.Context, acct, app, sender, day string) (MailCounts, error) {
+	q := `SELECT COALESCE(SUM(sends), 0), COALESCE(SUM(bounces), 0), COALESCE(SUM(complaints), 0),
+       COALESCE(SUM(rejects), 0), COALESCE(SUM(deliveries), 0)
+FROM mail_sender_counts WHERE account = ? AND app = ? AND day = ?`
+	args := []any{acct, app, day}
+	if sender != "" {
+		q += ` AND sender = ?`
+		args = append(args, sender)
 	}
-	if err != nil {
+	var c MailCounts
+	// An aggregate always returns exactly one row, so there is no ErrNoRows
+	// branch to get wrong and a quiet day reads as zeroes by construction.
+	if err := s.db.QueryRowContext(ctx, q, args...).Scan(
+		&c.Sends, &c.Bounces, &c.Complaints, &c.Rejects, &c.Deliveries); err != nil {
 		return MailCounts{}, err
 	}
 	return c, nil
@@ -145,52 +157,54 @@ FROM mail_counts WHERE account = ? AND app = ? AND day = ?`, acct, app, day)
 // Both callers share this one function so they can never drift.
 //
 // Fail-safe by construction, matching "RATE AND MANUAL PAUSES NEVER
-// AUTO-RESUME" below: resumes ONLY when rec is currently paused (Active ==
-// false), the pause is a CAP pause (PauseKind == mail.PauseKindCap — a
-// RATE pause or a kind-less manual/pre-existing pause, PauseKind == "",
-// both fall through untouched), and the pause was applied on a UTC day
-// STRICTLY EARLIER than now — same-day resumes would make the cap
-// meaningless.
+// AUTO-RESUME" below: resumes ONLY when sn is currently paused (Active ==
+// false), the pause is a CAP pause on a sender that is not PerInstance
+// (PauseKind == mail.PauseKindCap — a RATE pause, a PER-INSTANCE pause or a
+// kind-less manual/pre-existing pause, PauseKind == "", all fall through
+// untouched), and the pause was applied on a UTC day STRICTLY EARLIER than
+// now — same-day resumes would make the cap meaningless.
 //
-// Returns the freshly re-read record when it resumes (rec's SetPaused
+// Returns the freshly re-read sender when it resumes (sn's SetSenderPaused
 // write moves Active, PauseKind and At, so callers must not patch the
-// in-memory copy by hand) and whether a resume happened; rec is passed
+// in-memory copy by hand) and whether a resume happened; sn is passed
 // straight back, and resumed is false, in every other case, including
-// rec == nil or rec.Provisioned == nil.
-func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app string, rec *mail.Record, now time.Time) (*mail.Record, bool, error) {
-	if rec == nil || rec.Provisioned == nil || rec.Provisioned.Active {
-		return rec, false, nil
+// sn == nil or sn.Provisioned == nil.
+func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender string, sn *mail.Sender, now time.Time) (*mail.Sender, bool, error) {
+	if sn == nil || sn.Provisioned == nil || sn.Provisioned.Active {
+		return sn, false, nil
 	}
-	// A RATE pause or a MANUAL (operator) pause — PauseKind is anything
-	// other than mail.PauseKindCap, including "" — never auto-resumes: see
-	// "RATE AND MANUAL PAUSES NEVER AUTO-RESUME" below.
-	if rec.Provisioned.PauseKind != mail.PauseKindCap {
-		return rec, false, nil
+	// A RATE pause, a MANUAL pause and a PER-INSTANCE pause all fall through
+	// untouched. The first two never auto-resume by design; the third must
+	// not, because resuming reactivates every key including the standalones
+	// and the app credential every instance still holds.
+	if sn.Provisioned.PauseKind != mail.PauseKindCap || sn.PerInstance {
+		return sn, false, nil
 	}
-	pausedDay := rec.Provisioned.At.UTC().Format("2006-01-02")
+	pausedDay := sn.Provisioned.At.UTC().Format("2006-01-02")
 	today := now.UTC().Format("2006-01-02")
 	if pausedDay >= today {
 		// Paused earlier TODAY (or a clock oddity puts the pause in the
 		// future) — not a day roll yet.
-		return rec, false, nil
+		return sn, false, nil
 	}
-	if _, err := mail.SetPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct, app, false, "", now); err != nil {
+	if _, err := mail.SetSenderPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct, app, sender, false, "", now); err != nil {
 		return nil, false, err
 	}
 	if a, err := s.store.AccountBySqid(acct); err != nil {
 		log.Printf("console: mail resume audit: resolving account %s: %v", acct, err)
 	} else if a != nil {
-		s.audit(a, app, "ses", "mail.resumed", fmt.Sprintf("%s: daily cap pause cleared on the UTC day roll", app))
+		s.audit(a, app, "ses", "mail.resumed", fmt.Sprintf("%s: daily cap pause cleared on the UTC day roll", mailAuditSubject(app, sender)))
 	}
-	fresh, _, err := mail.Get(ctx, s.cfg.Releases, acct, app)
+	fresh, _, err := mail.GetSender(ctx, s.cfg.Releases, acct, app, sender)
 	if err != nil {
 		return nil, false, err
 	}
 	return fresh, true, nil
 }
 
-// enforceMailLimits pauses an app that has exceeded its daily cap or is past
-// either SES threshold, and reports why.
+// enforceMailLimits pauses a sender that has exceeded its daily cap or is
+// past either SES threshold, and reports why. The cap and the pause are the
+// sender's own, so one sender's breach leaves its siblings sending.
 //
 // The rate thresholds are applied only once MinSendsForRates messages have
 // gone out that day: without that floor, one bounce on a two-message morning
@@ -201,39 +215,44 @@ func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app string, rec 
 // counts that caused it and surfaced on the app page — a silent pause
 // presents to the member as "email stopped working", which is the failure
 // this whole mechanism is supposed to prevent someone else's tenant causing.
-func (s *Server) enforceMailLimits(ctx context.Context, acct, app string, now time.Time) (bool, string, error) {
-	rec, _, err := mail.Get(ctx, s.cfg.Releases, acct, app)
+func (s *Server) enforceMailLimits(ctx context.Context, acct, app, sender string, now time.Time) (bool, string, error) {
+	sn, _, err := mail.GetSender(ctx, s.cfg.Releases, acct, app, sender)
 	if err != nil {
 		return false, "", err
 	}
-	if rec == nil || rec.Provisioned == nil {
+	if sn == nil || sn.Provisioned == nil {
 		return false, "", nil
 	}
-	if !rec.Provisioned.Active {
-		fresh, resumed, err := s.resumeStaleCapPause(ctx, acct, app, rec, now)
+	if !sn.Provisioned.Active {
+		fresh, resumed, err := s.resumeStaleCapPause(ctx, acct, app, sender, sn, now)
 		if err != nil {
 			return false, "", err
 		}
 		if !resumed {
 			return false, "", nil
 		}
-		// Re-read via resumeStaleCapPause: SetPaused just wrote a fresh
-		// record (Active, PauseKind and At all moved), and everything
-		// below reads rec fresh rather than patching the in-memory copy by
+		// Re-read via resumeStaleCapPause: SetSenderPaused just wrote a
+		// fresh sender (Active, PauseKind and At all moved), and everything
+		// below reads sn fresh rather than patching the in-memory copy by
 		// hand.
-		rec = fresh
-		if rec == nil || rec.Provisioned == nil || !rec.Provisioned.Active {
+		sn = fresh
+		if sn == nil || sn.Provisioned == nil || !sn.Provisioned.Active {
 			return false, "", nil
 		}
 	}
 	day := now.UTC().Format("2006-01-02")
-	c, err := s.store.MailCounts(ctx, acct, app, day)
+	// The real sender, not "": MailCounts treats "" as every sender the app
+	// has, and this cap belongs to ONE sender — summing every sibling's
+	// traffic into it would let one sender's cap trip on another sender's
+	// mail, which is exactly what keying the cap to the sender is meant to
+	// stop.
+	c, err := s.store.MailCounts(ctx, acct, app, sender, day)
 	if err != nil {
 		return false, "", err
 	}
 	cap := TierCap("")
-	if rec.Grant != nil && rec.Grant.DailyCap > 0 {
-		cap = rec.Grant.DailyCap
+	if sn.Grant != nil && sn.Grant.DailyCap > 0 {
+		cap = sn.Grant.DailyCap
 	}
 
 	var reason, kind string
@@ -255,7 +274,7 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app string, now ti
 		return false, "", nil
 	}
 
-	if _, err := mail.SetPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct, app, true, kind, now); err != nil {
+	if _, err := mail.SetSenderPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct, app, sender, true, kind, now); err != nil {
 		return false, "", err
 	}
 	// Audit AFTER the write it announces, and never before — a pause the
@@ -264,9 +283,25 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app string, now ti
 	if a, err := s.store.AccountBySqid(acct); err != nil {
 		log.Printf("console: mail pause audit: resolving account %s: %v", acct, err)
 	} else if a != nil {
-		s.audit(a, app, "ses", "mail.paused", fmt.Sprintf("%s: %s", app, reason))
+		s.audit(a, app, "ses", "mail.paused", fmt.Sprintf("%s: %s", mailAuditSubject(app, sender), reason))
 	}
 	return true, reason, nil
+}
+
+// mailAuditSubject names what a pause or resume audit line is about. These
+// lines render on the app overview page, so they are member-facing copy
+// that never went through this repo's copy-review gate for the "/sender"
+// form. Every app has exactly one sender today (the app sender, mail.
+// SenderAppID), so naming it on that line would add "/app" for zero
+// information a member could use, and would be an unreviewed copy change.
+// Only a sender OTHER than the app sender earns the "/sender" suffix, which
+// keeps every live app's audit line byte-identical to what it already
+// prints.
+func mailAuditSubject(app, sender string) string {
+	if sender == mail.SenderAppID {
+		return app
+	}
+	return app + "/" + sender
 }
 
 // RATE AND MANUAL PAUSES NEVER AUTO-RESUME. A RATE pause that lifted itself

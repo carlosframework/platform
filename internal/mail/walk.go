@@ -8,6 +8,7 @@ import (
 	"crypto/ecdh"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"sort"
 	"strings"
@@ -279,6 +280,30 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 	}
 	if _, err := PutDomain(ctx, s, acct, rec, etag); err != nil {
 		return nil, nil, err
+	}
+
+	// The account's tenant gets this identity, and its configuration set
+	// (design §7). Association does not modify the resource and one resource
+	// may belong to many tenants, so this changes nothing anyone can observe
+	// today. It is wired now because SES validates the association on every
+	// tenant-attributed send and step 3 sends that way.
+	//
+	// AFTER PutDomain, not beside EnsureIdentity, and that ordering is the
+	// whole of what keeps Teardown's orphan-claim sweep working. An
+	// association is the one thing that stops an identity being deleted, and
+	// the sweep (walk.go's orphaned-claims loop, below) deletes the identity
+	// behind a claim that has NO record — so it never runs the disassociate
+	// in Teardown's region loop. Associate before the record is durable and
+	// a crash between the two leaves an identity nothing can ever reap.
+	if err := p.AssociateTenantResource(ctx, tenant, ident.ARN); err != nil {
+		return nil, nil, fmt.Errorf("mail: associate identity %s with tenant %s: %w", domain, tenant, err)
+	}
+	if configSet != "" {
+		if setARN, ok := ConfigSetARN(ident.ARN, configSet); ok {
+			if err := p.AssociateTenantResource(ctx, tenant, setARN); err != nil {
+				return nil, nil, fmt.Errorf("mail: associate configuration set %s with tenant %s: %w", configSet, tenant, err)
+			}
+		}
 	}
 
 	// GRANT BEFORE BIND. Every app that sends on this domain — and every
@@ -671,6 +696,13 @@ func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 	if err != nil {
 		return nil, fmt.Errorf("mail: ensure user %s: %w", user, err)
 	}
+	// The reverse index, right after EnsureUser and before MintKey (design
+	// §5). EnsureUser runs on every enable, so a re-enable converges the
+	// index; putting it after MintKey would strand a sender forever when a
+	// crash landed between the two.
+	if err := PutCallerIndex(ctx, s, user, acct, app, SenderAppID, now); err != nil {
+		return nil, fmt.Errorf("mail: index caller %s: %w", user, err)
+	}
 
 	// Idempotence short-circuit: governs ONLY the expensive mint-and-deliver
 	// half from here down.
@@ -936,20 +968,35 @@ func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app
 	return rec, nil
 }
 
-// SetPaused stops or resumes sending — every principal this app owns, not
-// just the delivered one.
+// ErrPerInstance refuses a resume aimed at an app sender whose app has moved
+// to per-instance senders (design section 6.3). Nothing sets PerInstance in this
+// release; the refusal exists so that nothing can set it later without this
+// guard already being in place and tested.
+var ErrPerInstance = errors.New("mail: the app sender is in per-instance mode")
+
+// SetPaused stops or resumes the APP sender, which is every sender an app
+// has until instance senders exist. Its signature is unchanged so the
+// operator door and the limiter keep calling it exactly as they did.
+func SetPaused(ctx context.Context, s release.Store, p Provisioner,
+	acct, app string, paused bool, kind string, now time.Time) (*Record, error) {
+
+	sn, err := SetSenderPaused(ctx, s, p, acct, app, SenderAppID, paused, kind, now)
+	if err != nil {
+		return nil, err
+	}
+	return sn.record(app), nil
+}
+
+// SetSenderPaused toggles one sender's keys, never its policy. A policy
+// rewrite would have to be undone correctly to resume, and a half-failed
+// rewrite leaves a grant that is neither the old one nor the new one;
+// deactivating a key is atomic at IAM and trivially reversible.
 //
-// It toggles the KEY, never the policy. A policy rewrite would have to be
-// undone correctly to resume, and a half-failed rewrite leaves a grant that
-// is neither the old one nor the new one. Deactivating a key is atomic at
-// IAM and trivially reversible.
-//
-// BOTH of the delivered user's keys are toggled: an app mid-rotation still
-// holds the previous credential, and pausing only the current one would
-// leave it sending. Every standalone credential (I2) is toggled too — each
-// is its OWN IAM user, so there is no two-key ceiling interaction, and
-// skipping them would leave a tenant paused for abuse still sending from the
-// same verified domain through, say, a laptop credential.
+// BOTH of the delivered user's keys are toggled, because an app
+// mid-rotation still holds the previous credential, and every standalone
+// credential of this sender is toggled too — each is its own IAM user, so
+// there is no two-key ceiling interaction, and skipping them would leave a
+// tenant paused for abuse still sending through a laptop credential.
 //
 // kind records WHICH automatic pause this is (mail.PauseKindCap or
 // mail.PauseKindRate) so mailcounts.go's enforceMailLimits can tell a
@@ -959,18 +1006,25 @@ func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app
 // (paused == false): PauseKind is always cleared back to "" on resume,
 // whatever resumed it, so a record never carries a stale kind from a pause
 // that is already lifted.
-func SetPaused(ctx context.Context, s release.Store, p Provisioner,
-	acct, app string, paused bool, kind string, now time.Time) (*Record, error) {
+//
+// A resume is refused while PerInstance is set: the app's instances still
+// hold this credential, and re-arming it is exactly what per-instance mode
+// exists to prevent. A pause is always allowed.
+func SetSenderPaused(ctx context.Context, s release.Store, p Provisioner,
+	acct, app, sender string, paused bool, kind string, now time.Time) (*Sender, error) {
 
-	rec, etag, err := Get(ctx, s, acct, app)
+	sn, etag, err := GetSender(ctx, s, acct, app, sender)
 	if err != nil {
 		return nil, err
 	}
-	if rec == nil || rec.Provisioned == nil {
+	if sn == nil || sn.Provisioned == nil {
 		return nil, ErrNotProvisioned
 	}
-	user := rec.Provisioned.IAMUser
-	for _, id := range []string{rec.Provisioned.KeyID, rec.Provisioned.PrevKeyID} {
+	if !paused && sn.PerInstance {
+		return nil, fmt.Errorf("mail: %s/%s: resume its instance senders instead: %w", acct, app, ErrPerInstance)
+	}
+	user := sn.Provisioned.IAMUser
+	for _, id := range []string{sn.Provisioned.KeyID, sn.Provisioned.PrevKeyID} {
 		if id == "" {
 			continue
 		}
@@ -978,22 +1032,22 @@ func SetPaused(ctx context.Context, s release.Store, p Provisioner,
 			return nil, err
 		}
 	}
-	for _, sa := range rec.Standalone {
+	for _, sa := range sn.Standalone {
 		if err := p.SetKeyActive(ctx, sa.IAMUser, sa.KeyID, !paused); err != nil {
 			return nil, err
 		}
 	}
-	rec.Provisioned.Active = !paused
+	sn.Provisioned.Active = !paused
 	if paused {
-		rec.Provisioned.PauseKind = kind
+		sn.Provisioned.PauseKind = kind
 	} else {
-		rec.Provisioned.PauseKind = ""
+		sn.Provisioned.PauseKind = ""
 	}
-	rec.Provisioned.At = now
-	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
+	sn.Provisioned.At = now
+	if _, err := PutSender(ctx, s, acct, app, sn, etag); err != nil {
 		return nil, err
 	}
-	return rec, nil
+	return sn, nil
 }
 
 // CreateStandalone mints a displayed credential on its OWN IAM principal.
@@ -1029,9 +1083,21 @@ func CreateStandalone(ctx context.Context, s release.Store, p Provisioner, d Dep
 	sort.Strings(configSets)
 	sort.Strings(names)
 
-	user := StandaloneUserName(acct, app, name)
+	senderNames, err := SenderNames(acct, app, SenderAppID, "")
+	if err != nil {
+		return StandaloneCreds{}, err
+	}
+	user, err := senderNames.StandaloneUser(acct, app, name)
+	if err != nil {
+		return StandaloneCreds{}, err
+	}
 	if _, err := p.EnsureUser(ctx, user, UserPath, arns, configSets, names); err != nil {
 		return StandaloneCreds{}, err
+	}
+	// A standalone credential sends for the app sender, so its caller name
+	// resolves to the same sender the delivered credential does.
+	if err := PutCallerIndex(ctx, s, user, acct, app, SenderAppID, now); err != nil {
+		return StandaloneCreds{}, fmt.Errorf("mail: index caller %s: %w", user, err)
 	}
 	// A re-mint for the same name replaces the credential rather than
 	// stacking one: two slots is still the ceiling here too.
@@ -1096,6 +1162,9 @@ func RevokeStandalone(ctx context.Context, s release.Store, p Provisioner, acct,
 	for _, sa := range rec.Standalone {
 		if sa.Name == name {
 			found = true
+			if err := DeleteCallerIndex(ctx, s, sa.IAMUser, acct, app, SenderAppID); err != nil {
+				return err
+			}
 			if err := p.DeleteUser(ctx, sa.IAMUser); err != nil {
 				return err
 			}
@@ -1138,11 +1207,21 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 	}
 	if rec != nil {
 		if rec.Provisioned != nil {
+			// The index sits outside apps/<acct>/<app>/, so PurgeApp's
+			// prefix sweep never reaches it. Without this delete a stale
+			// entry would attribute SES events to a purged app and insert
+			// counts for it.
+			if err := DeleteCallerIndex(ctx, s, rec.Provisioned.IAMUser, acct, app, SenderAppID); err != nil {
+				return err
+			}
 			if err := p.DeleteUser(ctx, rec.Provisioned.IAMUser); err != nil {
 				return err
 			}
 		}
 		for _, sa := range rec.Standalone {
+			if err := DeleteCallerIndex(ctx, s, sa.IAMUser, acct, app, SenderAppID); err != nil {
+				return err
+			}
 			if err := p.DeleteUser(ctx, sa.IAMUser); err != nil {
 				return err
 			}
@@ -1200,6 +1279,31 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 					if err := w.DeleteRecord(ctx, r); err != nil {
 						return err
 					}
+				}
+			}
+			// SES refuses to delete an identity while a tenant association
+			// exists, so the association is attempted first. The account's
+			// configuration set is NOT disassociated: it is per account and
+			// outlives any one app.
+			//
+			// A failed disassociate is logged and NOT a hard error (I2,
+			// review follow-up, reversed from this task's first cut). The
+			// control-plane role needs ses:DeleteTenantResourceAssociation
+			// (spec §4.2) and that grant does not live in this repo; if it
+			// is missing, AccessDenied is neither AlreadyExists nor
+			// NotFound, so a `return err` here would fail EVERY teardown
+			// where this app is the last referrer of a domain, and — worse
+			// — leave releaseDomainClaim and s.Delete below unreached, which
+			// strands the domain's global claim: nobody, including this
+			// domain's own owner, could ever claim it again until the grant
+			// landed. DeleteIdentity is the real protection SES itself
+			// provides (confirmed against the live API, spec §4.1: it
+			// refuses to delete an identity that still has a tenant
+			// association), so it stays a hard failure below and does the
+			// job this disassociate call cannot be trusted to gate.
+			if st.IdentityARN != "" {
+				if err := p.DisassociateTenantResource(ctx, TenantName(acct), st.IdentityARN); err != nil {
+					log.Printf("mail: teardown: disassociating tenant resource for %s/%s: %v", acct, cur.Domain, err)
 				}
 			}
 			if err := p.DeleteIdentity(ctx, region, cur.Domain); err != nil {
@@ -1294,7 +1398,14 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 	}
 
 	if rec != nil {
+		// Both objects: the sender the app is on, and the legacy one the
+		// migration deliberately leaves standing until the sweep. Leaving
+		// email.json behind here would resurrect the app's whole email
+		// record on the next Get.
 		if err := s.Delete(ctx, Key(acct, app)); err != nil {
+			return err
+		}
+		if err := s.Delete(ctx, LegacyKey(acct, app)); err != nil {
 			return err
 		}
 	}

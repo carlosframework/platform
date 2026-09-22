@@ -207,6 +207,27 @@ func (s *Store) migrate() error {
   rejects    INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account, app, day)
 );`,
+		// Per-SENDER counts (senders design §8). A new table rather than a
+		// widened key, because SQLite cannot ALTER a primary key. Every count
+		// is written here from now on; mail_counts stays, unwritten, and is
+		// dropped a release later by DropLegacyMailCounts.
+		//
+		// day is a UTC date string, not a timestamp, exactly as mail_counts'
+		// is — which is why this table cannot join mailAppTables blindly: the
+		// rename, purge and reap sweeps key on mailAppTimeColumn and there is
+		// no such column here.
+		`CREATE TABLE IF NOT EXISTS mail_sender_counts (
+  account    TEXT NOT NULL,
+  app        TEXT NOT NULL,
+  sender     TEXT NOT NULL,
+  day        TEXT NOT NULL,   -- UTC YYYY-MM-DD
+  sends      INTEGER NOT NULL DEFAULT 0,
+  bounces    INTEGER NOT NULL DEFAULT 0,
+  complaints INTEGER NOT NULL DEFAULT 0,
+  rejects    INTEGER NOT NULL DEFAULT 0,
+  deliveries INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account, app, sender, day)
+);`,
 		// What happened to each message, per (account, app) — one row per
 		// recipient per SES notification (mailevents.go). The counts above
 		// say how many bounced today; this says which message, to whom, and
@@ -368,6 +389,16 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
+	// The one-shot backfill of mail_sender_counts from mail_counts (senders
+	// design §8). It runs AFTER the ALTER list because mail_counts.deliveries
+	// is added there, and it runs at most once for the life of the database:
+	// a backfill repeated at every start would resurrect rows a purge or a
+	// rename had since removed, since mail_counts is not swept by anything.
+	// PRAGMA user_version is the marker because the console has no other
+	// place to keep one and this is the first thing that has needed it.
+	if err := s.backfillMailSenderCounts(); err != nil {
+		return err
+	}
 	if err := s.migrateAppsKey(); err != nil {
 		return err
 	}
@@ -382,6 +413,43 @@ func (s *Store) migrate() error {
 	}
 	// Pending-change quorum's own tables (pending.go), for the same reason.
 	return s.migratePendingChanges()
+}
+
+// mailCountsBackfillVersion is the user_version this migration stamps. The
+// next migration that needs a one-shot marker takes 2 and reads this
+// constant rather than the literal.
+const mailCountsBackfillVersion = 1
+
+func (s *Store) backfillMailSenderCounts() error {
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version >= mailCountsBackfillVersion {
+		return nil
+	}
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO mail_sender_counts
+  (account, app, sender, day, sends, bounces, complaints, rejects, deliveries)
+SELECT account, app, 'app', day, sends, bounces, complaints, rejects, deliveries FROM mail_counts`); err != nil {
+		return err
+	}
+	// PRAGMA takes no bound parameter, and the value is a constant in this
+	// file rather than anything a caller supplies.
+	_, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, mailCountsBackfillVersion))
+	return err
+}
+
+// DropLegacyMailCounts removes the pre-senders counts table. Guarded by a
+// flag that defaults off and driven by an operator a release after the
+// backfill, for the same reason mail.SweepLegacyRecords is: the rollback
+// window has to close before the old shape goes, and dropping it early would
+// leave a rolled-back console counting into a table that is not there.
+func (s *Store) DropLegacyMailCounts(enabled bool) error {
+	if !enabled {
+		return nil
+	}
+	_, err := s.db.Exec(`DROP TABLE IF EXISTS mail_counts`)
+	return err
 }
 
 // migrateAppsKey moves the apps table from PRIMARY KEY(app) — a GLOBAL name

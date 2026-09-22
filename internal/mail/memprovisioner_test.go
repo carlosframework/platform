@@ -131,3 +131,31 @@ func TestMemFailNextIsOneShot(t *testing.T) {
 		t.Fatalf("second call = %v, want nil", err)
 	}
 }
+
+// The fake refuses to delete an identity that is still associated with a
+// tenant, because SES does. A walk that got the order wrong would pass
+// against a permissive fake and fail on the first real teardown.
+func TestMemProvisionerRefusesToDeleteAnAssociatedIdentity(t *testing.T) {
+	ctx := context.Background()
+	p := NewMemProvisioner("1")
+	id, err := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "mail-eu-west-1.x.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.AssociateTenantResource(ctx, "carlos-bag", id.ARN); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.DeleteIdentity(ctx, "eu-west-1", "x.com"); err == nil {
+		t.Fatal("an associated identity was deleted")
+	}
+	if err := p.DisassociateTenantResource(ctx, "carlos-bag", id.ARN); err != nil {
+		t.Fatal(err)
+	}
+	// Disassociating twice is a success, like every other verb on this seam.
+	if err := p.DisassociateTenantResource(ctx, "carlos-bag", id.ARN); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.DeleteIdentity(ctx, "eu-west-1", "x.com"); err != nil {
+		t.Fatal(err)
+	}
+}

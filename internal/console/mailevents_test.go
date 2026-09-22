@@ -118,10 +118,11 @@ func TestTheMailLogForgetsAfterThirtyDays(t *testing.T) {
 	}
 }
 
-// Two apps can send from one domain. Their counts are attributed by the
-// domain, as they always were; the log is narrower wherever SES names the
-// sender, because a recipient's address is one app's business, not every
-// app's that happens to share a From domain.
+// Two apps can send from one domain. The log is narrower wherever SES names
+// the sender, because a recipient's address is one app's business, not
+// every app's that happens to share a From domain; the counts follow the
+// same caller-named sender now (design §8) and fall back to charging every
+// app on the domain only when SES names nobody CARLOS minted.
 func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
 	fx := newConsoleFixture(t)
 	ctx := context.Background()
@@ -160,11 +161,16 @@ func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
 	if got := logOf("jb-site"); len(got) != 0 {
 		t.Errorf("the other app on the domain was shown another app's recipient: %+v", got)
 	}
+	// THE VISIBLE CHANGE, and it belongs in the roll note (design §8).
+	// Before senders, every app on a shared domain was charged for every
+	// event on that domain. Now only the app SES named is charged, so a
+	// sibling's cap stops being consumed by another app's sends.
 	day := now.UTC().Format("2006-01-02")
-	for _, app := range []string{"jb-book", "jb-site"} {
-		if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, app, day); c.Bounces != 1 {
-			t.Errorf("%s bounces = %d — the counts' attribution is not this change's to narrow", app, c.Bounces)
-		}
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-book", "", day); c.Bounces != 1 {
+		t.Errorf("jb-book bounces = %d, want the 1 SES attributed to it", c.Bounces)
+	}
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-site", "", day); c.Bounces != 0 {
+		t.Errorf("jb-site bounces = %d, want 0 — a sibling on the same domain is no longer charged", c.Bounces)
 	}
 
 	// SES naming one of CARLOS's own identities that is not a live app gives
@@ -203,6 +209,57 @@ func TestTheMailLogGoesToTheAppSESSaysSentIt(t *testing.T) {
 				t.Errorf("%s: a row attributed by domain claims SES named the sender: %+v", app, e)
 			}
 		}
+	}
+
+	// An unknown caller keeps today's behaviour exactly: the domain is all
+	// there is to go on, so every app on it is charged.
+	for _, app := range []string{"jb-book", "jb-site"} {
+		if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, app, "", day); c.Bounces < 2 {
+			t.Errorf("%s bounces = %d, want the two domain-attributed ones", app, c.Bounces)
+		}
+	}
+
+	// The stray caller parses into a well-formed account and app, so it is
+	// "named" — but "not-an-app" is not a live app, and a count row keyed on
+	// a name no app answers to is a row nothing reads and nothing reaps.
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "not-an-app", "", day); c.Bounces != 0 {
+		t.Errorf("a name that is not an app was given %d bounces", c.Bounces)
+	}
+}
+
+// An event whose caller names a slugged sender is charged to that sender
+// alone, resolved through the caller index rather than by parsing.
+func TestAnIndexedCallerIsChargedToItsOwnSender(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "jb-book", "bill@tito.io", now); err != nil {
+		t.Fatal(err)
+	}
+	names, err := mail.SenderNames(release.OpsAccount, "jb-book", "book.example.com", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mail.PutCallerIndex(ctx, fx.rel, names.IAMUser, release.OpsAccount, "jb-book", "book.example.com", now); err != nil {
+		t.Fatal(err)
+	}
+	ev := bounceTo("ann@example.com", "m-instance", now)
+	// bounceTo sets At but not SentAt, and the count buckets by SentAt
+	// (falling back to time.Now() when it's zero) — set it explicitly so
+	// this test's fixed date is the day the count actually lands in,
+	// rather than depending on which real day the suite happens to run.
+	ev.SentAt = now
+	ev.Caller = names.IAMUser
+	fx.srv.recordAndEnforceMail(ctx, ev, "sns-instance")
+
+	day := now.UTC().Format("2006-01-02")
+	one, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-book", "book.example.com", day)
+	if one.Bounces != 1 {
+		t.Fatalf("the named sender's counts = %+v, want 1 bounce", one)
+	}
+	appSender, _ := fx.st.MailCounts(ctx, release.OpsAccount, "jb-book", mail.SenderAppID, day)
+	if appSender.Bounces != 0 {
+		t.Fatalf("the app sender was charged for an instance sender's bounce: %+v", appSender)
 	}
 }
 
@@ -303,7 +360,7 @@ func TestALateBounceCountsAgainstTheDayItWasSent(t *testing.T) {
 	fx.srv.recordAndEnforceMail(ctx, ev, "sns-late")
 
 	for day, want := range map[string]int{"2026-09-14": 1, "2026-09-15": 0} {
-		c, err := fx.st.MailCounts(ctx, release.OpsAccount, "harbour", day)
+		c, err := fx.st.MailCounts(ctx, release.OpsAccount, "harbour", "", day)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -415,7 +472,7 @@ func TestTheDomainFallbackNeedsAVerifiedDomain(t *testing.T) {
 	if got, _ := fx.st.MailEvents(ctx, release.OpsAccount, "squatter", MailEventQuery{}, time.Now()); len(got) != 0 {
 		t.Errorf("an unverified domain was given recipients' addresses: %+v", got)
 	}
-	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "squatter", now.UTC().Format("2006-01-02")); c.Bounces != 1 {
+	if c, _ := fx.st.MailCounts(ctx, release.OpsAccount, "squatter", "", now.UTC().Format("2006-01-02")); c.Bounces != 1 {
 		t.Errorf("bounces = %d — the counts' matching is not this change's to narrow", c.Bounces)
 	}
 }
@@ -475,5 +532,89 @@ func TestANotificationThroughTheDoorLandsInTheLog(t *testing.T) {
 	fx.st.db.QueryRow(`SELECT notice FROM mail_events WHERE message_id = '0102-door'`).Scan(&notice)
 	if notice != "sns-door-1" {
 		t.Errorf("notice = %q, want SNS's own MessageId", notice)
+	}
+}
+
+// A sender's counts belong to the app, not to its name. A rename carries
+// them; a purge drops them, so the next app of that name starts at zero;
+// an account reap takes the lot. The comparison is on the day STRING,
+// because this table has no timestamp column for mailAppTimeColumn to name.
+func TestSenderCountsFollowTheAppAndDieWithIt(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+	yesterday := now.AddDate(0, 0, -1).UTC().Format("2006-01-02")
+	today := now.UTC().Format("2006-01-02")
+
+	seed := func(app, sender, day string) {
+		t.Helper()
+		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, app, sender, day, mail.EventSend); err != nil {
+			t.Fatal(err)
+		}
+	}
+	countRows := func(app string) int {
+		t.Helper()
+		var n int
+		if err := fx.st.db.QueryRow(`SELECT count(*) FROM mail_sender_counts WHERE account = ? AND app = ?`,
+			release.OpsAccount, app).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "jb-book", "bill@tito.io", now); err != nil {
+		t.Fatal(err)
+	}
+	seed("jb-book", mail.SenderAppID, today)
+	seed("jb-book", "book.example.com", today)
+	// A row from BEFORE the app row was created belongs to a predecessor of
+	// the name and must not travel, the rule RenameAppIn already applies to
+	// audit rows.
+	seed("jb-book", mail.SenderAppID, yesterday)
+
+	tx, err := fx.st.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := carryMailApp(ctx, tx, release.OpsAccount, "jb-book", release.OpsAccount, "jb-reader", now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows("jb-reader"); got != 2 {
+		t.Fatalf("the rename carried %d rows, want the 2 from today", got)
+	}
+	if got := countRows("jb-book"); got != 0 {
+		t.Fatalf("%d rows were left under the old name", got)
+	}
+
+	tx, err = fx.st.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := forgetMailApp(ctx, tx, release.OpsAccount, "jb-reader"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows("jb-reader"); got != 0 {
+		t.Fatalf("a purge left %d rows for the next app of that name", got)
+	}
+
+	seed("jb-reader", mail.SenderAppID, today)
+	tx, err = fx.st.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := forgetMailAccount(ctx, tx, release.OpsAccount); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows("jb-reader"); got != 0 {
+		t.Fatalf("the account reap left %d rows", got)
 	}
 }

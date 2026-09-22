@@ -445,12 +445,13 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 	// mail.Teardown is the ONLY place that releases this app's domain
 	// claims — the create-only global gate at
 	// email/domain-claims/<domain>.json (spec §4a) — and release.PurgeApp
-	// below deletes email.json out from under it. Without this, a purged
-	// app leaves a live IAM user with an active key, its SES identity, its
-	// published DNS, and — worst — a domain claim that DomainRecord.Apps
-	// can never again name this (now-deleted) app to release: the domain
-	// is denied to every CARLOS account, including its rightful owner,
-	// permanently.
+	// below deletes the sender record (email/senders/app.json, plus a
+	// legacy email.json if one is still there) out from under it. Without
+	// this, a purged app leaves a live IAM user with an active key, its
+	// SES identity, its published DNS, and — worst — a domain claim that
+	// DomainRecord.Apps can never again name this (now-deleted) app to
+	// release: the domain is denied to every CARLOS account, including
+	// its rightful owner, permanently.
 	//
 	// mail.Teardown is nil-record-safe (it sweeps this account's domain
 	// records and this app's ORPHANED claims even when the app never

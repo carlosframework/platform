@@ -19,10 +19,12 @@
 // provisioner. EnsureTenant below therefore does the one thing the Provisioner
 // interface actually asks of it — create the account's named tenant container,
 // idempotently — and stops there: it does not call
-// CreateTenantResourceAssociation, because the interface gives EnsureTenant no
-// identity or config-set to associate. Isolation is unaffected either way:
-// the tenant buys REPUTATION isolation, and AUTHORITY isolation is the IAM
-// policy in policy.go (spec §4).
+// CreateTenantResourceAssociation itself, because the interface gives
+// EnsureTenant no identity or config-set to associate; that association is
+// wired separately, by walk.go's EnsureDomain, once it has both (plan 2,
+// task 7). Isolation is unaffected either way: the tenant buys REPUTATION
+// isolation, and AUTHORITY isolation is the IAM policy in policy.go (spec
+// §4).
 package mail
 
 import (
@@ -60,6 +62,8 @@ type sesAPI interface {
 	CreateConfigurationSet(context.Context, *sesv2.CreateConfigurationSetInput, ...func(*sesv2.Options)) (*sesv2.CreateConfigurationSetOutput, error)
 	CreateConfigurationSetEventDestination(context.Context, *sesv2.CreateConfigurationSetEventDestinationInput, ...func(*sesv2.Options)) (*sesv2.CreateConfigurationSetEventDestinationOutput, error)
 	PutEmailIdentityConfigurationSetAttributes(context.Context, *sesv2.PutEmailIdentityConfigurationSetAttributesInput, ...func(*sesv2.Options)) (*sesv2.PutEmailIdentityConfigurationSetAttributesOutput, error)
+	CreateTenantResourceAssociation(context.Context, *sesv2.CreateTenantResourceAssociationInput, ...func(*sesv2.Options)) (*sesv2.CreateTenantResourceAssociationOutput, error)
+	DeleteTenantResourceAssociation(context.Context, *sesv2.DeleteTenantResourceAssociationInput, ...func(*sesv2.Options)) (*sesv2.DeleteTenantResourceAssociationOutput, error)
 }
 
 // iamAPI is the subset of *iam.Client awsProvisioner calls.
@@ -168,23 +172,57 @@ func isNotFound(err error) bool {
 // unaffected by that gap: the tenant buys reputation isolation, and
 // authority isolation is the IAM policy (spec §4), which this does not touch.
 //
-// PRECONDITION FOR SENDING, NOT YET MET HERE: per
+// PRECONDITION FOR SENDING, NOW MET BY EnsureDomain, NOT HERE: per
 // docs.aws.amazon.com/ses/latest/dg/tenants.html, a tenant needs at least
 // one verified identity AND one configuration set associated via
 // CreateTenantResourceAssociation before SES will accept a send attributed
-// to it — SES validates that association on every send. Nothing in this
-// package wires that association yet. Consequently: the send path MUST NOT
-// emit the `X-SES-TENANT: <name>` header until associations are wired,
-// wherever that lands (identities and config sets are ensured by separate
-// calls, so it is not naturally EnsureTenant's job). Emitting the header
-// against a tenant with no associated resources fails every send, the
-// opposite of what tenants exist to do.
+// to it — SES validates that association on every send. walk.go's
+// EnsureDomain wires both associations now, after PutDomain, using
+// AssociateTenantResource below (plan 2, task 7). This still does not make
+// any send carry the `X-SES-TENANT: <name>` header: nothing in step 2
+// composes an outgoing message or writes a tenant-conditioned policy, so
+// that header waits for step 3. The spike's answer (design §4.1, confirmed
+// against the live API): an association is inert for the identity's owner
+// in every respect except deletion, and `ses:TenantName` IS enforced over
+// SMTP.
 func (p *awsProvisioner) EnsureTenant(ctx context.Context, name string) error {
 	_, err := p.ses.CreateTenant(ctx, &sesv2.CreateTenantInput{
 		TenantName: aws.String(name),
 	})
 	if err != nil && !isAlreadyExists(err) {
 		return fmt.Errorf("mail: create tenant %q: %w", name, err)
+	}
+	return nil
+}
+
+// AssociateTenantResource associates an identity or a configuration set with
+// a tenant. This is the call the file header said nothing here made yet: SES
+// validates the association on every tenant-attributed send, so it must exist
+// before any send carries X-SES-TENANT. Associating changes nothing about the
+// resource itself, so it is safe on an identity another product owns.
+func (p *awsProvisioner) AssociateTenantResource(ctx context.Context, tenant, resourceARN string) error {
+	_, err := p.ses.CreateTenantResourceAssociation(ctx, &sesv2.CreateTenantResourceAssociationInput{
+		TenantName:  aws.String(tenant),
+		ResourceArn: aws.String(resourceARN),
+	})
+	if err != nil && !isAlreadyExists(err) {
+		return fmt.Errorf("mail: associate %s with tenant %q: %w", resourceARN, tenant, err)
+	}
+	return nil
+}
+
+// DisassociateTenantResource removes one association. It has to run before
+// DeleteEmailIdentity: SES refuses to delete an identity while an
+// association exists, which is also the cross-team contract for a borrowed
+// identity (design §7) — while CARLOS's association stands, the owner cannot
+// delete their own identity.
+func (p *awsProvisioner) DisassociateTenantResource(ctx context.Context, tenant, resourceARN string) error {
+	_, err := p.ses.DeleteTenantResourceAssociation(ctx, &sesv2.DeleteTenantResourceAssociationInput{
+		TenantName:  aws.String(tenant),
+		ResourceArn: aws.String(resourceARN),
+	})
+	if err != nil && !isNotFound(err) {
+		return fmt.Errorf("mail: disassociate %s from tenant %q: %w", resourceARN, tenant, err)
 	}
 	return nil
 }
