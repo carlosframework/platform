@@ -23,7 +23,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -88,11 +90,100 @@ type ConfigAck struct {
 	InstanceConfigETag string `json:"instance_config_etag,omitempty"`
 }
 
+// ConfigAckPrefix is where every route's config-adoption ack lives, one
+// object per (box, route host).
+const ConfigAckPrefix = "control/config-ack/"
+
 // ConfigAckKey is where a route's config-adoption ack lives: additive, one
 // object per (box, route host), rewritten (never appended to) on every sync
 // that changes what was delivered.
 func ConfigAckKey(box, host string) string {
-	return "control/config-ack/" + box + "/" + host + ".json"
+	return ConfigAckPrefix + box + "/" + host + ".json"
+}
+
+// The four answers to "is this instance running the overlay I wrote", named
+// because three of them are not "no" and a caller that flattened them would
+// tell an operator to roll a box that is merely one pass behind.
+const (
+	// InstanceConfigDelivered: the agent rendered exactly this version of
+	// the overlay. a route with no overlay, whose caller expects none, is
+	// also delivered. there is nothing outstanding.
+	InstanceConfigDelivered = "delivered"
+	// InstanceConfigStale: the agent rendered a different version. one more
+	// pass, or a generation that never got read, is the usual cause.
+	InstanceConfigStale = "stale"
+	// InstanceConfigUnknownAgent: this box's agent predates the instance
+	// config layer, so its ack says nothing about it. not "no". the answer
+	// cannot be had until the box is rolled.
+	InstanceConfigUnknownAgent = "unknown-agent"
+	// InstanceConfigNotYetDelivered: no ack for this host at all. acks are
+	// change-only, so this is the honest answer for a route whose file has
+	// not moved since its agent rolled. it never means "old agent": that
+	// question is the box record's agent version, which step 5 reads
+	// (design §6.5).
+	InstanceConfigNotYetDelivered = "not-yet-delivered"
+)
+
+// InstanceConfigDelivery compares an ack with the etag a write returned and
+// says which of the four states the route is in. want is the etag of the
+// overlay the caller wrote, or "" when the caller wrote none.
+//
+// the comparison is on etags rather than on delivered var names because only
+// etags are decidable: an agent too old to read the layer and a new agent
+// rendering an overlay whose vars the reader does not recognise deliver the
+// same set of names (design §6.5).
+func InstanceConfigDelivery(a *ConfigAck, want string) string {
+	switch {
+	case a == nil:
+		return InstanceConfigNotYetDelivered
+	case a.Schema < ConfigAckSchema:
+		return InstanceConfigUnknownAgent
+	case a.InstanceConfigETag == want:
+		return InstanceConfigDelivered
+	default:
+		return InstanceConfigStale
+	}
+}
+
+// LatestConfigAck reads the freshest ack naming host, across every box that
+// has written one, and nil (with no error) when nothing has. a route can
+// legitimately have acks from two boxes at once across a migration, and the
+// freshest is the one describing what is running now.
+//
+// it lists the whole ack prefix, which is the same limit relayConfigAcks
+// accepts (internal/console/relayops.go): there is no per-host box list to
+// narrow a listing by. the Gets are narrowed, though. only keys whose
+// basename is this host are read.
+func LatestConfigAck(ctx context.Context, s release.Store, host string) (*ConfigAck, error) {
+	keys, err := s.List(ctx, ConfigAckPrefix)
+	if err != nil {
+		return nil, err
+	}
+	var best *ConfigAck
+	for _, key := range keys {
+		if !strings.HasSuffix(key, "/"+host+".json") {
+			continue
+		}
+		body, _, err := s.Get(ctx, key)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		var a ConfigAck
+		if err := json.Unmarshal(body, &a); err != nil {
+			// one unreadable object must not hide the box that answered
+			// properly, and there is nothing in it to report either way.
+			log.Printf("config: config ack %s: %v", key, err)
+			continue
+		}
+		if best == nil || a.At.After(best.At) {
+			latest := a
+			best = &latest
+		}
+	}
+	return best, nil
 }
 
 // WriteConfigAck writes ack, get-then-put with the CAS etag of whatever is

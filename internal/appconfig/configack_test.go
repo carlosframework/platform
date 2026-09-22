@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/relay"
@@ -312,5 +313,66 @@ func TestSyncExecConfigAckNamesTheInstanceOverlayItRendered(t *testing.T) {
 	}
 	if got[0].Schema != ConfigAckSchema || got[0].InstanceConfigETag != want {
 		t.Fatalf("ack = %+v, want schema %d and etag %q", got[0], ConfigAckSchema, want)
+	}
+}
+
+// The four answers, and they are four rather than two on purpose. "This
+// agent is too old to render the layer" and "this agent rendered an older
+// version of it" call for different sentences from whoever asks: one is a
+// box to roll, the other is a pass to wait for.
+func TestInstanceConfigDeliveryVerdicts(t *testing.T) {
+	cases := []struct {
+		name string
+		ack  *ConfigAck
+		want string
+		got  string
+	}{
+		{"not yet acked", nil, "etag-1", InstanceConfigNotYetDelivered},
+		{"agent older than the layer", &ConfigAck{Schema: 0, InstanceConfigETag: ""}, "etag-1", InstanceConfigUnknownAgent},
+		{"rendered this overlay", &ConfigAck{Schema: ConfigAckSchema, InstanceConfigETag: "etag-1"}, "etag-1", InstanceConfigDelivered},
+		{"rendered an older one", &ConfigAck{Schema: ConfigAckSchema, InstanceConfigETag: "etag-0"}, "etag-1", InstanceConfigStale},
+		{"no overlay, and none expected", &ConfigAck{Schema: ConfigAckSchema}, "", InstanceConfigDelivered},
+		{"no overlay, but one was written", &ConfigAck{Schema: ConfigAckSchema}, "etag-1", InstanceConfigStale},
+	}
+	for _, c := range cases {
+		if got := InstanceConfigDelivery(c.ack, c.want); got != c.got {
+			t.Errorf("%s: InstanceConfigDelivery = %q, want %q", c.name, got, c.got)
+		}
+	}
+}
+
+// One route can have acks from more than one box across a migration, so the
+// reader takes the freshest and ignores every other host's.
+func TestLatestConfigAckPicksTheFreshestForTheHost(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	older := ConfigAck{Schema: ConfigAckSchema, Box: "box-1", Host: "book.example.com", Shape: "unit",
+		At: time.Date(2026, 9, 15, 10, 0, 0, 0, time.UTC), InstanceConfigETag: "etag-0"}
+	newer := ConfigAck{Schema: ConfigAckSchema, Box: "box-2", Host: "book.example.com", Shape: "unit",
+		At: time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC), InstanceConfigETag: "etag-1"}
+	other := ConfigAck{Schema: ConfigAckSchema, Box: "box-2", Host: "cart.example.com", Shape: "unit",
+		At: time.Date(2026, 9, 15, 13, 0, 0, 0, time.UTC), InstanceConfigETag: "etag-9"}
+	for _, a := range []ConfigAck{older, newer, other} {
+		if err := WriteConfigAck(ctx, s, a); err != nil {
+			t.Fatalf("WriteConfigAck %s/%s: %v", a.Box, a.Host, err)
+		}
+	}
+	got, err := LatestConfigAck(ctx, s, "book.example.com")
+	if err != nil || got == nil {
+		t.Fatalf("LatestConfigAck = %+v %v", got, err)
+	}
+	if got.Box != "box-2" || got.InstanceConfigETag != "etag-1" {
+		t.Fatalf("LatestConfigAck = %+v, want box-2's etag-1", got)
+	}
+	if v := InstanceConfigDelivery(got, "etag-1"); v != InstanceConfigDelivered {
+		t.Fatalf("delivery = %q, want %q", v, InstanceConfigDelivered)
+	}
+
+	none, err := LatestConfigAck(ctx, s, "desk.example.com")
+	if err != nil || none != nil {
+		t.Fatalf("LatestConfigAck for a host with no ack = %+v %v, want (nil, nil)", none, err)
+	}
+	if v := InstanceConfigDelivery(none, "etag-1"); v != InstanceConfigNotYetDelivered {
+		t.Fatalf("delivery = %q, want %q", v, InstanceConfigNotYetDelivered)
 	}
 }
