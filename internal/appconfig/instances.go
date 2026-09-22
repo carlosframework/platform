@@ -170,3 +170,94 @@ func DeleteInstanceConfig(ctx context.Context, s release.Store, acct, app, host 
 	touchLogged(ctx, s, acct, app)
 	return nil
 }
+
+// LoadMergedHost is LoadMerged plus the instance layer: default <
+// environment < instance, the instance winning per key, and the overlay's
+// etag returned alongside so a caller can check delivery against it later
+// (design §6.2, §6.5). An empty etag means this host has no overlay, which
+// is a different statement from an agent that never rendered one.
+//
+// LoadMerged keeps its signature and its meaning. Everything that asks
+// "what does this APP's environment resolve to" still gets two layers, and
+// only a caller that names a host gets three.
+//
+// The two sync sweeps do NOT call this function, deliberately: they resolve
+// one group base for every route that shares it and would re-fetch
+// config.json per route if they came through here. They reach the same
+// answer through instanceOverlays and applyInstanceOverlay instead, and the
+// equivalence is pinned by a test rather than by hope.
+func LoadMergedHost(ctx context.Context, s release.Store, acct, app, envName, host string) (*Manifest, string, error) {
+	if !ValidInstanceHost(host) {
+		return nil, "", fmt.Errorf("config: invalid instance host %q", host)
+	}
+	base, err := LoadMerged(ctx, s, acct, app, envName)
+	if err != nil {
+		return nil, "", err
+	}
+	inst, etag, found, err := LoadInstanceConfig(ctx, s, acct, app, host)
+	if err != nil {
+		return nil, "", err
+	}
+	if !found {
+		return base, "", nil
+	}
+	return applyInstanceOverlay(app, base, inst), etag, nil
+}
+
+// applyInstanceOverlay lays inst over base, per key. base may be nil (the
+// app has no default bundle and the route is unbound), in which case the
+// merged view is the overlay ALONE — which the callers treat as the
+// wholesale replacement it is, see sync.go's defaultMissing guard.
+//
+// A nil overlay returns base untouched, pointer and all: that is the path
+// every instance without an overlay takes, and rebuilding the manifest
+// there would strip exec_delivery off the default bundle object LoadMerged
+// hands back for an unbound route.
+//
+// The merged view never carries exec_delivery FROM the overlay. See this
+// file's own doc comment: a per-host delivery flag is the granularity the
+// #195 ruling refused, and the merged manifest is what gets rendered into a
+// file, where a delivery flag has no business appearing anyway.
+func applyInstanceOverlay(app string, base, inst *Manifest) *Manifest {
+	if inst == nil {
+		return base
+	}
+	merged := &Manifest{Schema: 1, App: app, Vars: map[string]Var{}}
+	if base != nil {
+		for k, v := range base.Vars {
+			merged.Vars[k] = v
+		}
+	}
+	for k, v := range inst.Vars {
+		merged.Vars[k] = v
+	}
+	return merged
+}
+
+// instanceOverlays lists which of this app's instances have an overlay at
+// all: one listing per (account, app), cached by the caller for a whole
+// pass, so a sweep pays one List per app and then one Get per instance that
+// actually has one. Reading every route's key blind would cost a bucket
+// round trip per instance on a box where nothing has an overlay, which is
+// every box in the fleet the day this ships.
+//
+// A key that does not end in .json, or whose host does not survive
+// ValidInstanceHost, is skipped rather than reported: nothing can have
+// written it through this package, so it is not this app's overlay
+// whatever it is.
+func instanceOverlays(ctx context.Context, s release.Store, acct, app string) (map[string]bool, error) {
+	prefix := InstancesConfigPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		host := strings.TrimSuffix(strings.TrimPrefix(k, prefix), ".json")
+		if host == strings.TrimPrefix(k, prefix) || !ValidInstanceHost(host) {
+			continue
+		}
+		out[host] = true
+	}
+	return out, nil
+}
