@@ -100,3 +100,73 @@ func LoadInstanceConfig(ctx context.Context, s release.Store, acct, app, host st
 	}
 	return getIfExistsAtETag(ctx, s, InstanceConfigKey(acct, app, host))
 }
+
+// ApplyInstance writes sets and removes unsets from ONE instance's overlay
+// in one CAS write, returning how many of unsets were actually present and
+// THE ETAG IT WROTE AT.
+//
+// That etag is the contract with the box. The console keeps it, the agent
+// reports the etag it rendered in its config ack, and the two are compared
+// (design §6.5, InstanceConfigDelivery). A map of delivered key names would
+// not do: it cannot tell an agent too old to render this layer apart from a
+// new agent rendering a route whose overlay sets nothing it recognises.
+//
+// There is no CLI verb and no console door onto this function, by design
+// (§6.2, "only the platform writes this layer"). It exists so a credential
+// can be scoped to one instance, and the only caller that scopes one is the
+// email walk in step 5.
+//
+// Unset-only against an overlay that does not exist is refused, not turned
+// into a create, for the reason applyAt's own doc comment gives: an empty
+// manifest that EXISTS is a state the sweeps converge a file to, and
+// minting one to hold nothing would deliver an empty file to a live
+// instance.
+func ApplyInstance(ctx context.Context, s release.Store, acct, app, host string, sets map[string]Var, unsets []string) (int, string, error) {
+	if !release.ValidAccount(acct) {
+		return 0, "", fmt.Errorf("config: invalid account %q", acct)
+	}
+	if !release.ValidApp(app) {
+		return 0, "", fmt.Errorf("config: invalid app %q", app)
+	}
+	if !ValidInstanceHost(host) {
+		return 0, "", fmt.Errorf("config: invalid instance host %q", host)
+	}
+	removed, etag, err := applyAt(ctx, s, InstanceConfigKey(acct, app, host), app, "instance "+host, sets, unsets)
+	if err != nil {
+		return 0, "", err
+	}
+	// The generation object is the ONLY signal this layer has.
+	// ConfigRouteFingerprints (routefingerprint.go) digests registry columns
+	// and cannot see a bucket-side change, so an overlay written without
+	// this touch would wait out configSyncLoop's hourly floor. Same
+	// best-effort demotion every other write here makes: the manifest has
+	// landed, so a failed touch is logged, never returned.
+	touchLogged(ctx, s, acct, app)
+	return removed, etag, nil
+}
+
+// DeleteInstanceConfig removes one instance's overlay outright, which
+// converges that route back to its group's merge on the next pass. Absent
+// is success: a retried teardown must converge rather than fail, and
+// release.Store.Delete is already idempotent.
+//
+// The generation is touched even when nothing was removed. Branching on it
+// would mean a Get before every delete to find out, and one redundant touch
+// costs a tiny object write where a missed one costs an hour of a live
+// instance holding config nothing meant it to have.
+func DeleteInstanceConfig(ctx context.Context, s release.Store, acct, app, host string) error {
+	if !release.ValidAccount(acct) {
+		return fmt.Errorf("config: invalid account %q", acct)
+	}
+	if !release.ValidApp(app) {
+		return fmt.Errorf("config: invalid app %q", app)
+	}
+	if !ValidInstanceHost(host) {
+		return fmt.Errorf("config: invalid instance host %q", host)
+	}
+	if err := s.Delete(ctx, InstanceConfigKey(acct, app, host)); err != nil {
+		return err
+	}
+	touchLogged(ctx, s, acct, app)
+	return nil
+}

@@ -103,3 +103,122 @@ func TestLoadInstanceConfigReadsTheLayerAndItsETag(t *testing.T) {
 		t.Fatal("LoadInstanceConfig accepted a traversal host")
 	}
 }
+
+// The write door. It returns the etag it wrote at, which is the whole
+// mechanism behind the delivery check (design §6.5): the caller keeps that
+// string and compares it with what an agent's ack says it rendered.
+func TestApplyInstanceWritesTheLayerAndReturnsItsETag(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+
+	removed, etag, err := ApplyInstance(ctx, s, "bab", "titogo", "book.customer.example.com",
+		map[string]Var{"TENANT_SMTP_USER": {Kind: "env", Value: "book"}}, nil)
+	if err != nil {
+		t.Fatalf("ApplyInstance: %v", err)
+	}
+	if removed != 0 {
+		t.Fatalf("removed = %d on a create, want 0", removed)
+	}
+	if etag == "" {
+		t.Fatal("ApplyInstance returned an empty etag, so nothing can check delivery against it")
+	}
+	m, readETag, found, err := LoadInstanceConfig(ctx, s, "bab", "titogo", "book.customer.example.com")
+	if err != nil || !found {
+		t.Fatalf("LoadInstanceConfig after the write = %+v %v %v", m, found, err)
+	}
+	if readETag != etag {
+		t.Fatalf("the reader saw etag %q, the writer returned %q — the delivery check compares these two", readETag, etag)
+	}
+	if m.Schema != 1 || m.App != "titogo" || m.Vars["TENANT_SMTP_USER"].Value != "book" {
+		t.Fatalf("the written overlay is not a schema-1 manifest of this app: %+v", m)
+	}
+
+	// A second write moves the etag, which is what makes a stale ack
+	// detectable at all.
+	_, etag2, err := ApplyInstance(ctx, s, "bab", "titogo", "book.customer.example.com",
+		map[string]Var{"TENANT_SMTP_USER": {Kind: "env", Value: "book2"}}, nil)
+	if err != nil {
+		t.Fatalf("ApplyInstance (second): %v", err)
+	}
+	if etag2 == etag {
+		t.Fatalf("etag did not move on a changed write: %q", etag2)
+	}
+
+	// Unset reports how many of the keys were actually there, the same
+	// contract every other bundle's unset has.
+	removed, _, err = ApplyInstance(ctx, s, "bab", "titogo", "book.customer.example.com", nil,
+		[]string{"TENANT_SMTP_USER", "NEVER_SET"})
+	if err != nil || removed != 1 {
+		t.Fatalf("unset = %d %v, want 1 and no error", removed, err)
+	}
+
+	// The var-name and var-value rules are the bundle's, not this layer's:
+	// applyAt refuses before anything reaches the bucket.
+	if _, _, err := ApplyInstance(ctx, s, "bab", "titogo", "book.customer.example.com",
+		map[string]Var{"not a name": {Kind: "env", Value: "x"}}, nil); err == nil {
+		t.Fatal("an invalid var name was accepted into the instance layer")
+	}
+	if _, _, err := ApplyInstance(ctx, s, "bab", "titogo", "../config", nil, nil); err == nil {
+		t.Fatal("ApplyInstance accepted a traversal host")
+	}
+}
+
+// An unset against an overlay that does not exist is refused rather than
+// minting an empty one, the same refusal applyAt already makes for the
+// other two bundles and for the same reason: an empty manifest that EXISTS
+// means "configured, then fully unset" by this package's contract, which is
+// a state the sweeps converge a file to.
+func TestApplyInstanceRefusesUnsetOnlyAgainstAMissingOverlay(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	_, _, err := ApplyInstance(ctx, s, "bab", "titogo", "book.customer.example.com", nil, []string{"K"})
+	if err == nil {
+		t.Fatal("unsetting from a nonexistent overlay was turned into a create")
+	}
+	if !strings.Contains(err.Error(), "book.customer.example.com") {
+		t.Fatalf("the refusal does not name the instance: %v", err)
+	}
+}
+
+// Writing the layer bumps the app's generation object, the way
+// SetExecDeliveryAt does. It has to: ConfigRouteFingerprints digests
+// registry columns only (routefingerprint.go:58) and cannot see a
+// bucket-side change, so without the bump an overlay would wait out the
+// agent's hourly floor with nothing to signal it.
+func TestWritingTheInstanceLayerBumpsTheGeneration(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	if err := SetEnv(ctx, s, "bab", "titogo", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	genETag := func() string {
+		t.Helper()
+		_, etag, err := s.Get(ctx, GenKey("bab", "titogo"))
+		if err != nil {
+			t.Fatalf("read generation: %v", err)
+		}
+		return etag
+	}
+	before := genETag()
+	if _, _, err := ApplyInstance(ctx, s, "bab", "titogo", "book.customer.example.com",
+		map[string]Var{"TENANT_SMTP_USER": {Kind: "env", Value: "book"}}, nil); err != nil {
+		t.Fatalf("ApplyInstance: %v", err)
+	}
+	afterWrite := genETag()
+	if afterWrite == before {
+		t.Fatal("writing the instance layer did not bump the generation, so the fast loop would never see it")
+	}
+	if err := DeleteInstanceConfig(ctx, s, "bab", "titogo", "book.customer.example.com"); err != nil {
+		t.Fatalf("DeleteInstanceConfig: %v", err)
+	}
+	if genETag() == afterWrite {
+		t.Fatal("removing the instance layer did not bump the generation, so the route would keep its last merge")
+	}
+	if _, _, found, err := LoadInstanceConfig(ctx, s, "bab", "titogo", "book.customer.example.com"); err != nil || found {
+		t.Fatalf("the overlay survived its delete: found=%v err=%v", found, err)
+	}
+	// Deleting again is a no-op success, so a retried teardown converges.
+	if err := DeleteInstanceConfig(ctx, s, "bab", "titogo", "book.customer.example.com"); err != nil {
+		t.Fatalf("second DeleteInstanceConfig: %v", err)
+	}
+}
