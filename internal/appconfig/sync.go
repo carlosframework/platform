@@ -140,11 +140,21 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 		}
 		resolved[k] = resolution{m: m, defaultMissing: !def.found}
 	}
+	// The instance layer (senders design §6.2), resolved per route AFTER the
+	// group base above. The group is still (Account, App, Environment) and
+	// the default bundle is still read once per app: only the third layer is
+	// per host, and it costs one listing per app plus a Get for each
+	// instance that actually has an overlay.
+	overlayFor := instanceOverlayLoader(ctx, s)
+	// One line per app when its listing fails, not one per route: every
+	// route of that app fails identically and for the same reason.
+	said := map[groupKey]bool{}
 	for _, rt := range routes {
 		if !syncable(rt) {
 			continue
 		}
-		r := resolved[groupKey{release.RouteAccount(rt), rt.App, rt.Environment}]
+		k := groupKey{release.RouteAccount(rt), rt.App, rt.Environment}
+		r := resolved[k]
 		if r.err != nil {
 			// Loud, per route, every pass: this route is running on a stale
 			// env file until an operator fixes it. Its file is left exactly
@@ -160,6 +170,29 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 		if m == nil {
 			continue
 		}
+		// The instance overlay wins per key over the group's merge. An
+		// unresolved overlay is NOT an absent one: this route keeps its file
+		// and the pass says which route and why, exactly as it does for a
+		// group whose bundle could not be read.
+		inst, _, err := overlayFor(k.acct, k.app, rt.Host)
+		if err != nil {
+			// Said ONCE per (account, app), not once per route. The listing
+			// this failed on is per app, so every route of that app fails
+			// identically and for the same reason; a line each would bury the
+			// cause under its own repetitions on a box with many routes. The
+			// loader already holds the error, so said is only about output.
+			if !said[k] {
+				said[k] = true
+				// rt.Host anchors the line to a real route (the first one
+				// this pass happened to reach), so an operator scanning the
+				// log has something to grep for; every other route of this
+				// (account, app, environment) failed for the identical
+				// reason and is silently covered by the same line.
+				fmt.Printf("  %s/%s: instance config unresolved (seen at %s), env files left as-is: %v\n", k.acct, k.app, rt.Host, err)
+			}
+			continue
+		}
+		m = applyInstanceOverlay(k.app, m, inst)
 		// Only unit-backed routes read /etc/carlos/apps — an exec-backed
 		// route's env comes from <DataDir>/<host>.env, which the activator
 		// owns (it also carries CARLOS_ADMIN_TOKEN, so it can't be blindly

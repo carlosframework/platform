@@ -261,3 +261,53 @@ func instanceOverlays(ctx context.Context, s release.Store, acct, app string) (m
 	}
 	return out, nil
 }
+
+// instanceOverlayLoader is one pass's instance-layer reader, shared by both
+// sweeps so neither can drift from the other about what a host gets or what
+// it costs. One List per (account, app), cached for the pass including its
+// failure, then a Get only for a host that listing named.
+//
+// A listing FAILURE is returned to the caller, never folded into "no
+// overlay". The two sweeps treat it the way they treat a bundle fetch
+// failure: leave the file exactly as it is, say so per route, retry next
+// pass. Folding it away would silently deliver the app-wide merge to an
+// instance that is meant to have its own credential, which is the one
+// outcome this layer exists to prevent.
+//
+// A host the listing named but whose object is gone by the time of the Get
+// is simply "no overlay": a delete racing the pass converges the route back
+// to its group's merge, which is what the delete asked for.
+func instanceOverlayLoader(ctx context.Context, s release.Store) func(acct, app, host string) (*Manifest, string, error) {
+	type appKey struct{ acct, app string }
+	type indexRes struct {
+		hosts map[string]bool
+		err   error
+	}
+	index := map[appKey]indexRes{}
+	return func(acct, app, host string) (*Manifest, string, error) {
+		ak := appKey{acct, app}
+		idx, done := index[ak]
+		if !done {
+			hosts, err := instanceOverlays(ctx, s, acct, app)
+			if err != nil {
+				err = fmt.Errorf("%s/%s: instance config listing failed: %w", acct, app, err)
+			}
+			idx = indexRes{hosts: hosts, err: err}
+			index[ak] = idx
+		}
+		if idx.err != nil {
+			return nil, "", idx.err
+		}
+		if !idx.hosts[host] {
+			return nil, "", nil
+		}
+		m, etag, found, err := LoadInstanceConfig(ctx, s, acct, app, host)
+		if err != nil {
+			return nil, "", fmt.Errorf("%s/%s: instance config for %s: %w", acct, app, host, err)
+		}
+		if !found {
+			return nil, "", nil
+		}
+		return m, etag, nil
+	}
+}
