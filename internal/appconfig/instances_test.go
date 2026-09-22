@@ -553,6 +553,80 @@ func TestSyncCostsOneListingPerAppAndOneGetPerOverlay(t *testing.T) {
 	}
 }
 
+// The unit pass never delivers an exec-backed route's config at all
+// (TestSyncSkipsExecBackedRoutes) — SyncExec does, and reports its own
+// overlay failures on it correctly. Final review, plan 4: the unit pass
+// used to fetch the overlay for EVERY syncable route regardless of Backing
+// and only checked Backing 53 lines later, so it paid a Get for exactly the
+// exec-backed, overlay-bearing routes step 5 targets, and threw the result
+// away. This pins the fixed cost: zero Gets against that key from the unit
+// pass, whatever the route's overlay actually holds.
+func TestSyncPaysNoGetForAnExecBackedRoutesOverlay(t *testing.T) {
+	ctx, base, reg, envDir, priv := syncInstanceKit(t)
+	if err := SetEnv(ctx, base, "bab", "titogo", map[string]string{"APP_WIDE": "yes"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if _, _, err := ApplyInstance(ctx, base, "bab", "titogo", "book.example.com",
+		map[string]Var{"TENANT": {Kind: "env", Value: "book"}}, nil); err != nil {
+		t.Fatalf("ApplyInstance: %v", err)
+	}
+	// Exec-backed: Backing left at its zero value, the fleet default (same
+	// shape as TestSyncSkipsExecBackedRoutes).
+	if err := reg.Upsert(registry.Route{
+		Host: "book.example.com", Kind: "instance", App: "titogo", Account: "bab", Status: "ready",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	s := newCountingStore(base)
+	if err := Sync(ctx, reg, s, priv, envDir, func(string) error { return nil }, nil); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if got := s.n(s.gets, InstanceConfigKey("bab", "titogo", "book.example.com")); got != 0 {
+		t.Fatalf("unit pass Get'd an exec-backed route's overlay %d time(s), want 0: SyncExec owns delivering it, not Sync", got)
+	}
+	if _, err := os.Stat(filepath.Join(envDir, "book.example.com.env")); !os.IsNotExist(err) {
+		t.Fatalf("expected no env file for an exec-backed route, stat err = %v", err)
+	}
+}
+
+// A Get failure against an exec-backed route's overlay must be invisible to
+// the unit pass: gating the fetch on Backing == BackingUnit (rather than
+// merely discarding its result) means the failure never happens here at
+// all, so the pass cannot print the misleading "env file left as-is" claim
+// about a file it never writes for this route. SyncExec, exercised
+// separately, is the one that reports a failure on this exact key.
+func TestSyncPrintsNothingForAnExecBackedRoutesOverlayGetFailure(t *testing.T) {
+	ctx, base, reg, envDir, priv := syncInstanceKit(t)
+	if err := SetEnv(ctx, base, "bab", "titogo", map[string]string{"APP_WIDE": "yes"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	if _, _, err := ApplyInstance(ctx, base, "bab", "titogo", "book.example.com",
+		map[string]Var{"TENANT": {Kind: "env", Value: "book"}}, nil); err != nil {
+		t.Fatalf("ApplyInstance: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "book.example.com", Kind: "instance", App: "titogo", Account: "bab", Status: "ready",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	failing := &failingKeyStore{Store: base, failKey: InstanceConfigKey("bab", "titogo", "book.example.com"),
+		err: errors.New("s3: transient 503 SlowDown")}
+	out := captureStdout(t, func() {
+		if err := Sync(ctx, reg, failing, priv, envDir, func(string) error { return nil }, nil); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+	})
+	if strings.Contains(out, "unresolved") {
+		t.Fatalf("the unit pass printed about an exec-backed route's overlay, which it never delivers or Gets:\n%s", out)
+	}
+	if !strings.Contains(out, "exec-backed") {
+		t.Fatalf("expected the ordinary exec-backed notice (this route still has a default bundle), got:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(envDir, "book.example.com.env")); !os.IsNotExist(err) {
+		t.Fatalf("expected no env file for an exec-backed route, stat err = %v", err)
+	}
+}
+
 // Two independently corrupt overlays are two independent failures, not one.
 // The listing itself succeeds (both hosts are named), so the "once per app"
 // dedup for a failed LISTING must not swallow the second route's Get

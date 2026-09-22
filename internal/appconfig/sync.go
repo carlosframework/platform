@@ -181,37 +181,56 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 		// with no default bundle used to resolve to "never configured" and
 		// stop here, but with an overlay it now resolves to something (senders
 		// design §6.2), so the skip has to see the overlay first.
-		inst, instETag, err := overlayFor(k.acct, k.app, rt.Host)
-		if err != nil {
-			var listErr *instanceOverlayListErr
-			if errors.As(err, &listErr) {
-				// Said ONCE per (account, app), not once per route: the
-				// listing this failed on is cached per app inside the
-				// loader, so every route of the app, across every
-				// environment it is bound to, fails identically and for
-				// the same reason; a line each would bury the cause under
-				// its own repetitions on a box with many routes.
-				ak := appKey{k.acct, k.app}
-				if !said[ak] {
-					said[ak] = true
-					// rt.Host anchors the line to a real route (the
-					// first one this pass happened to reach), so an
-					// operator scanning the log has something to grep
-					// for; every other route of this app is silently
-					// covered by the same line.
-					fmt.Printf("  %s/%s: instance config unresolved (seen at %s), env files left as-is: %v\n", k.acct, k.app, rt.Host, err)
+		//
+		// Fetched ONLY for unit-backed routes (final review, plan 4): an
+		// exec-backed route never reaches syncHost below — SyncExec renders
+		// its overlay and reports its own listing/Get failures on it — so a
+		// Get paid here would be charged and discarded for every exec-backed
+		// route that has one, which is exactly the shape step 5 targets. A
+		// Get or parse failure paid here for such a route would also print
+		// "env file left as-is" about a file this pass never writes, a claim
+		// SyncExec already makes correctly on its own. Deliberately NOT
+		// hoisting the rt.Backing check up to gate this whole block, though:
+		// that would make the "exec-backed" print below fire for an
+		// exec-backed route with no config at all, which it does not do
+		// today — the check stays exactly where it always was, and only the
+		// overlay fetch itself is narrowed.
+		var inst *Manifest
+		var instETag string
+		if rt.Backing == registry.BackingUnit {
+			var err error
+			inst, instETag, err = overlayFor(k.acct, k.app, rt.Host)
+			if err != nil {
+				var listErr *instanceOverlayListErr
+				if errors.As(err, &listErr) {
+					// Said ONCE per (account, app), not once per route: the
+					// listing this failed on is cached per app inside the
+					// loader, so every route of the app, across every
+					// environment it is bound to, fails identically and for
+					// the same reason; a line each would bury the cause under
+					// its own repetitions on a box with many routes.
+					ak := appKey{k.acct, k.app}
+					if !said[ak] {
+						said[ak] = true
+						// rt.Host anchors the line to a real route (the
+						// first one this pass happened to reach), so an
+						// operator scanning the log has something to grep
+						// for; every other route of this app is silently
+						// covered by the same line.
+						fmt.Printf("  %s/%s: instance config unresolved (seen at %s), env files left as-is: %v\n", k.acct, k.app, rt.Host, err)
+					}
+				} else {
+					// A per-host Get or parse failure, unlike the listing
+					// above, is specific to THIS route: the listing already
+					// succeeded (it named this host), so another route of
+					// the same app can have a perfectly good overlay, or a
+					// failure of its own for a different reason. Folding this
+					// into the app-level line would leave that route's stale
+					// credential file invisible, so it is reported every time.
+					fmt.Printf("  %s: instance config unresolved, env file left as-is: %v\n", rt.Host, err)
 				}
-			} else {
-				// A per-host Get or parse failure, unlike the listing
-				// above, is specific to THIS route: the listing already
-				// succeeded (it named this host), so another route of
-				// the same app can have a perfectly good overlay, or a
-				// failure of its own for a different reason. Folding this
-				// into the app-level line would leave that route's stale
-				// credential file invisible, so it is reported every time.
-				fmt.Printf("  %s: instance config unresolved, env file left as-is: %v\n", rt.Host, err)
+				continue
 			}
-			continue
 		}
 		m := r.m
 		if m == nil && inst == nil {
