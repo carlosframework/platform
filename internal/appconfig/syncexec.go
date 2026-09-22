@@ -37,6 +37,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -362,6 +363,14 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 	// beats an unbounded silent freeze; routes bound to an environment are
 	// protected by the error path regardless, since an unresolved group
 	// never reaches a removal at all.
+	//
+	// The instance layer does not enter this count, and does not need to.
+	// The fault this guard exists for is registry-wide — a mangled account
+	// column makes EVERY key of every app 404 at once, the overlay listing
+	// included, since it hangs off the same mangled prefix — so an overlay
+	// could not survive the fault it is counting. A route that does have an
+	// overlay never reaches a removal branch at all (see below), so it is
+	// neither protected nor endangered by this number.
 	eligible, absent := 0, 0
 	for _, r := range resolved {
 		if r.err != nil {
@@ -378,6 +387,21 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		// since errored groups were never in this count.
 		fmt.Printf("  config sync: all %d resolvable (non-errored) config groups on this box resolved absent — refusing to remove any config files this pass; check the registry's account column and the deployment bucket\n", eligible)
 	}
+
+	// The instance layer (senders design §6.2), resolved per route after the
+	// group base. Same loader, same cost, same failure contract as the unit
+	// pass's: one listing per app, a Get only for a host it named, and an
+	// unresolved overlay leaves the file exactly as it is.
+	overlayFor := instanceOverlayLoader(ctx, s)
+	// One line per app when the LISTING fails, not one per route: every
+	// route of that app fails identically and for the same reason, since
+	// instanceOverlayLoader caches that failure per (account, app) —
+	// independent of Environment, which is why this is keyed on appKey and
+	// not groupKey. A per-host Get or parse failure is a DIFFERENT claim —
+	// two routes can have two separately corrupt overlay objects, each
+	// wrong for its own reason — so that case is never folded in here; see
+	// the errors.As branch below.
+	said := map[appKey]bool{}
 
 	for _, rt := range routes {
 		in, addrShape, sidecarShape := inScope(rt)
@@ -405,7 +429,64 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 			fmt.Printf("  %s: config unresolved (environment %q), config file left as-is: %v\n", rt.Host, env, r.err)
 			continue
 		}
-		if r.m == nil && skipRemovals {
+		// Fetched here, used at the bottom, because a failure must be able to
+		// stop a REMOVAL too: deciding a file is orphaned while unable to see
+		// whether this instance has an overlay would delete a live tenant's
+		// delivered secrets on a listing blip.
+		inst, instETag, instErr := overlayFor(k.acct, k.app, rt.Host)
+		if instErr != nil {
+			var listErr *instanceOverlayListErr
+			if errors.As(instErr, &listErr) {
+				// Said ONCE per (account, app), not once per route: the
+				// listing this failed on is cached per app inside the
+				// loader, so every route of the app, across every
+				// environment it is bound to, fails identically and for
+				// the same reason; a line each would bury the cause under
+				// its own repetitions on a box with many routes.
+				ak := appKey{k.acct, k.app}
+				if !said[ak] {
+					said[ak] = true
+					// rt.Host anchors the line to a real route (the first
+					// one this pass happened to reach), matching sync.go's
+					// own wording, so an operator scanning the log has a
+					// hostname to grep for — every other route of this app
+					// is silently covered by the same line.
+					fmt.Printf("  %s/%s: instance config unresolved (seen at %s), config files left as-is: %v\n", k.acct, k.app, rt.Host, instErr)
+				}
+			} else {
+				// A per-host Get or parse failure, unlike the listing
+				// above, is specific to THIS route: the listing already
+				// succeeded (it named this host), so another route of
+				// the same app can have a perfectly good overlay, or a
+				// failure of its own for a different reason. Folding this
+				// into the app-level line would leave that route's stale
+				// config file invisible, so it is reported every time.
+				fmt.Printf("  %s: instance config unresolved, config file left as-is: %v\n", rt.Host, instErr)
+			}
+			continue
+		}
+		// An overlay is configuration, so a route that has one is never
+		// "absent" for the MASS-REMOVAL guard below, however its group base
+		// resolved: writing a file a bundle asked for is not a removal.
+		//
+		// This narrowing (the `inst == nil` clause, added by this branch)
+		// makes the guard itself strictly narrower than it was before: a
+		// route with an overlay now sails through where it used to be held
+		// with everything else. That is backstopped, everywhere this
+		// narrowing actually matters (r.m == nil, i.e. a mangled account
+		// column made the group base read absent), by the #344 guard just
+		// below — EXCEPT for a custom-domain route. release.HostAccountLabel
+		// only derives a <sqid> to check from a PLATFORM-domain hostname; a
+		// custom-domain host's label is "", the #344 check's `sq != ""` test
+		// is false, and the guard simply does not fire. So a custom-domain
+		// route with an overlay, on a box whose account column is mangled in
+		// the exact way #344 exists to catch, has no backstop here at all —
+		// it sails through this guard AND past #344, and the wholesale
+		// overlay-alone replacement both guards were meant to prevent for it
+		// can still happen. Known and accepted (final review, plan 4): the
+		// fix would need a host-independent way to validate the account
+		// column, which #344 does not have either.
+		if r.m == nil && inst == nil && skipRemovals {
 			continue
 		}
 		// The #344 guard: an absent manifest removes the config file ONLY
@@ -415,6 +496,20 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		// stamps it from bucket listings, and a mis-stamp deleted a live
 		// tenant's delivered secrets on 2026-08-28). Held, loudly, like an
 		// unresolved group — the fix is the row's account, not this file.
+		//
+		// UNLIKE the mass-removal guard above, this hold is NOT narrowed by
+		// an overlay (review finding, plan 4 task 7 fix round 1: the brief's
+		// own reasoning — "a route with an overlay never reaches a removal
+		// branch anyway" — does not transfer here, because this is not a
+		// removal branch. It is "this account column cannot be trusted,
+		// touch nothing." A mis-stamp that makes the group's default-bundle
+		// READ land under the wrong prefix makes the instance layer's own
+		// WRITE (ApplyInstance) land under that same wrong prefix too, so an
+		// overlay resolving here under the mis-stamped account is exactly
+		// what a mis-stamped fleet produces — not evidence the account
+		// column is safe to act on for this route. Wholesale-replacing the
+		// file with that overlay's contents would be the 2026-08-28 failure
+		// again, just reached through the overlay instead of the base.
 		if r.m == nil {
 			if sq := release.HostAccountLabel(rt.Host, appsDomain); sq != "" && sq != k.acct {
 				fmt.Printf("  %s: no config manifest under account %q, but the host names account %q — config file left as-is; fix the route row's account column (#344)\n",
@@ -466,7 +561,15 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		case sidecarShape:
 			hostBounce = nil
 		}
-		syncExecHost(rt, r.m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, ack)
+		// The group's merge, overlaid by this instance's own layer. A nil
+		// base with an overlay is the overlay ALONE, which is a real
+		// configuration and not the absence that drives a removal; nil and
+		// nil together stay nil, which still removes the file.
+		m := r.m
+		if m != nil || inst != nil {
+			m = applyInstanceOverlay(k.app, m, inst)
+		}
+		syncExecHost(rt, m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, instETag, ack)
 	}
 	// Stale-secrets notice (issue #18 design ruling, ratified 2026-08-03
 	// review): an addr-shaped route whose app is DEFINITIVELY not opted in
@@ -770,6 +873,11 @@ func (r RestartPending) Empty() bool { return len(r.Hosts) == 0 && len(r.Unresol
 // short list read as a complete one.
 func AwaitingRestart(ctx context.Context, s release.Store, routes []registry.Route, acct, app, envName string, keys []string) RestartPending {
 	var out RestartPending
+	// The instance layer, through the same loader the sweeps use, so this
+	// notice and the pass that writes the files agree about what sits above
+	// a bundle. One listing for the app, then a Get per route that has an
+	// overlay; both live for one call, like the caches below.
+	overlayFor := instanceOverlayLoader(ctx, s)
 	// Both caches exist for the same reason SyncExec's do: a box with many
 	// TCP-addr routes on one bundle must not cost more than one read for
 	// it. Unlike SyncExec's, they live for one call.
@@ -841,19 +949,33 @@ func AwaitingRestart(ctx context.Context, s release.Store, routes []registry.Rou
 		if !v.On {
 			continue
 		}
-		// The shadowing test, and the reason keys is a parameter: a write
-		// to the DEFAULT bundle changes what a bound route resolves to
-		// only for keys that route's own bundle does not state. Where every
+		// The shadowing test, and the reason keys is a parameter: where every
 		// touched key is shadowed, the merged manifest is byte-identical,
 		// syncExecHost's bytes.Equal writes nothing, and naming the route
 		// would send someone to restart a process for a value it was never
-		// going to see.
-		//
-		// Only for a default-bundle write reaching a BOUND route: a write
-		// to the route's own bundle is never shadowed, and an unbound
-		// route has nothing above it.
-		if envName == "" && rt.Environment != "" && len(keys) > 0 && allShadowed(keys, eb.m) {
-			continue
+		// going to see. An empty keys disables this whole test (nothing to
+		// shadow — see keys' own doc comment), so the instance layer is
+		// consulted only when it could actually change the verdict: a route
+		// whose overlay is unreadable must not be downgraded to Unresolved
+		// over a call that was never going to ask it anything.
+		if len(keys) > 0 {
+			// Which layers sit ABOVE the bundle that was written, for this
+			// route. A write cannot change what a route resolves to for a
+			// key some higher layer states, and the third layer sits above
+			// both of the other two.
+			inst, _, instErr := overlayFor(acct, app, rt.Host)
+			if instErr != nil {
+				out.Unresolved = append(out.Unresolved, rt.Host)
+				continue
+			}
+			var above []*Manifest
+			if envName == "" && rt.Environment != "" {
+				above = append(above, eb.m)
+			}
+			above = append(above, inst)
+			if allShadowed(keys, above...) {
+				continue
+			}
 		}
 		out.Hosts = append(out.Hosts, RestartHost{Host: rt.Host, Unit: rt.Unit})
 	}
@@ -865,16 +987,32 @@ func AwaitingRestart(ctx context.Context, s release.Store, routes []registry.Rou
 	return out
 }
 
-// allShadowed reports whether every one of keys is STATED by m — the test
-// that decides whether a default-bundle write can have changed what a route
-// bound to m actually resolves to. An unset key counts the same as a set
-// one: removing a key the overlay shadows changes the merge by nothing.
-func allShadowed(keys []string, m *Manifest) bool {
-	if m == nil {
-		return false
-	}
+// allShadowed reports whether every one of keys is STATED by at least one
+// of the layers above the bundle a write touched — the test that decides
+// whether that write can have changed what a route actually resolves to. An
+// unset key counts the same as a set one: removing a key a higher layer
+// shadows changes the merge by nothing.
+//
+// above is variadic because how many layers sit over a write depends on
+// which bundle was written: a default-bundle write to a bound route is
+// under both the named bundle and the instance overlay, a named-bundle
+// write is under the overlay alone, and a write to the overlay itself has
+// nothing over it. A nil layer (no bundle of that kind for this route) is
+// skipped rather than treated as stating nothing, so an empty list answers
+// false and the route is named.
+func allShadowed(keys []string, above ...*Manifest) bool {
 	for _, k := range keys {
-		if _, ok := m.Vars[k]; !ok {
+		stated := false
+		for _, m := range above {
+			if m == nil {
+				continue
+			}
+			if _, ok := m.Vars[k]; ok {
+				stated = true
+				break
+			}
+		}
+		if !stated {
 			return false
 		}
 	}
@@ -936,6 +1074,11 @@ const execAddrConfigHeader = `# Written by carlos (SyncExec, issue #18). Carlos 
 // unified) — folded into the SAME diff/write/rename path as the vars
 // themselves, so a header-only change (e.g. its text edited in a future
 // release) converges exactly like a var change would, once.
+//
+// instETag is the etag of the instance overlay this route's merge already
+// folded in (empty when the route has no overlay), carried through to the
+// ack unchanged — see ConfigAck.InstanceConfigETag.
+//
 // ack, if non-nil, is called once this route's file has actually changed
 // (written, never on removal — see SyncExec's own doc comment) with its
 // config-adoption acknowledgement (spec §5). Restarted/RestartError come
@@ -945,7 +1088,7 @@ const execAddrConfigHeader = `# Written by carlos (SyncExec, issue #18). Carlos 
 // (the tcp-exec-file shape: its process belongs to an external supervisor
 // this platform never restarts at all, so that shape's cutover is a
 // member acknowledgement, `carlos relay adopted`, instead).
-func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, header string, ack func(ConfigAck)) {
+func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, header, instETag string, ack func(ConfigAck)) {
 	if rt.Host == "" || rt.Host == "." || rt.Host == ".." || rt.Host != filepath.Base(rt.Host) {
 		fmt.Printf("  %q: not a bare hostname, refusing to derive a config file path from it\n", rt.Host)
 		return
@@ -1043,7 +1186,7 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 	fmt.Printf("  %s: config updated\n", rt.Host)
 	bounceErr := bounceLogged(rt.Host, bounce)
 	if ack != nil {
-		a := ConfigAck{Host: rt.Host, Shape: shapeOf(rt), At: time.Now()}
+		a := ConfigAck{Schema: ConfigAckSchema, Host: rt.Host, Shape: shapeOf(rt), At: time.Now(), InstanceConfigETag: instETag}
 		if suffixes, err := relaySuffixesFromRelayVar(m, priv); err != nil {
 			fmt.Printf("  %s: config updated, but CARLOS_RELAY could not be read for the config-ack: %v\n", rt.Host, err)
 		} else {

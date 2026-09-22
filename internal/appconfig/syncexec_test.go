@@ -773,7 +773,7 @@ func TestSyncExecRefusesNonBareHostname(t *testing.T) {
 	pk, _ := ParsePrivateKey(priv, "test")
 	m := &Manifest{Schema: 1, App: "eleven", Vars: map[string]Var{"A": {Kind: "env", Value: "1"}}}
 	for _, host := range []string{"../escape", "a/b", "", ".", ".."} {
-		syncExecHost(registry.Route{Host: host}, m, "apps/bab/eleven/config.json", pk, dd, func(string) error { return nil }, "", nil)
+		syncExecHost(registry.Route{Host: host}, m, "apps/bab/eleven/config.json", pk, dd, func(string) error { return nil }, "", "", nil)
 	}
 	ents, err := os.ReadDir(dd)
 	if err != nil {
@@ -2258,6 +2258,75 @@ func TestSyncExecHoldsConfigWhenHostNamesADifferentAccount(t *testing.T) {
 	}
 	if _, err := os.Stat(agreed); !os.IsNotExist(err) {
 		t.Fatalf("agreeing host's stale file survived, stat err = %v", err)
+	}
+}
+
+// The #344 guard is NOT a removal branch, and an overlay does not clear it
+// (task 7 fix round 1 — the brief's own reasoning, "a route with an overlay
+// never reaches a removal branch anyway," does not transfer to this guard).
+// A mis-stamp that makes the group's default-bundle READ land under the
+// wrong account prefix makes the instance layer's own WRITE
+// (ApplyInstance) land under that same wrong prefix too, so an overlay
+// resolving here under the mis-stamped account is exactly what a
+// mis-stamped fleet produces — not evidence the account column is safe to
+// act on. Sibling of TestSyncExecHoldsConfigWhenHostNamesADifferentAccount,
+// with an overlay added to the held route.
+func TestSyncExecHoldsConfigWhenHostNamesADifferentAccountEvenWithAnOverlay(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := reg.Upsert(registry.Route{
+		Host: "birthday-alarm.bde.oncarlos.test", Kind: "instance", App: "birthday-alarm",
+		Account: "bab", // the mis-stamp
+		Status:  "ready", Socket: "/run/carlos/birthday.sock",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	// The overlay lands at apps/bab/birthday-alarm/instances-config/ — the
+	// SAME mis-stamped prefix the group's absent default bundle was looked
+	// up under, which is the whole point: a mangled account column mangles
+	// both.
+	if _, _, err := ApplyInstance(ctx, s, "bab", "birthday-alarm", "birthday-alarm.bde.oncarlos.test",
+		map[string]Var{"TENANT": {Kind: "env", Value: "mis-stamped"}}, nil); err != nil {
+		t.Fatalf("ApplyInstance: %v", err)
+	}
+	// A second, healthy group so the mass-removal guard (which needs EVERY
+	// group absent) stays out of the way — this guard is per-route.
+	if err := reg.Upsert(registry.Route{
+		Host: "inst.example.com", Kind: "instance", App: "eleven", Account: "bab",
+		Status: "ready", Socket: "/run/carlos/inst.sock",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"A": "1"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	path := filepath.Join(dd, "birthday-alarm.bde.oncarlos.test.config.env")
+	if err := os.WriteFile(path, []byte("BIRTHDAYALARM_INSTANCE_KEY=deadbeef\n"), 0o600); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	var bounced []string
+	out := captureStdout(t, func() {
+		if err := SyncExec(ctx, reg, s, pk, dd, func(h string) error {
+			bounced = append(bounced, h)
+			return nil
+		}, "oncarlos.test", nil); err != nil {
+			t.Fatalf("SyncExec: %v", err)
+		}
+	})
+	cur, err := os.ReadFile(path)
+	if err != nil || string(cur) != "BIRTHDAYALARM_INSTANCE_KEY=deadbeef\n" {
+		t.Fatalf("delivered config was replaced by the overlay under a mis-stamped account: %q %v", cur, err)
+	}
+	for _, h := range bounced {
+		if h == "birthday-alarm.bde.oncarlos.test" {
+			t.Fatalf("held route was bounced: %v", bounced)
+		}
+	}
+	if !strings.Contains(out, "birthday-alarm.bde.oncarlos.test") || !strings.Contains(out, "#344") {
+		t.Fatalf("the #344 hold did not fire for a route that has an overlay:\n%s", out)
 	}
 }
 

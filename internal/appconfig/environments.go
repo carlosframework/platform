@@ -115,7 +115,7 @@ func applyEnvironment(ctx context.Context, s release.Store, acct, app, envName s
 	if !ValidEnvironmentName(envName) {
 		return 0, fmt.Errorf("config: invalid environment name %q", envName)
 	}
-	removed, err := applyAt(ctx, s, EnvironmentKey(acct, app, envName), app, envName, sets, unsets)
+	removed, _, err := applyAt(ctx, s, EnvironmentKey(acct, app, envName), app, envName, sets, unsets)
 	if err != nil {
 		return 0, err
 	}

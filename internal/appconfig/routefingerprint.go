@@ -51,6 +51,14 @@ import (
 // app's generation object (SetExecDeliveryAt), which the loop already
 // watches.
 //
+// The INSTANCE CONFIG LAYER is deliberately not here either, and for the
+// same reason with a sharper edge: apps/<acct>/<app>/instances-config/
+// <host>.json is a bucket object, so seeing a change to one would cost a
+// listing per app per tick at best and a read per route at worst. It does
+// not need to be seen here — writing or deleting an overlay bumps the app's
+// generation object (ApplyInstance, DeleteInstanceConfig), which this loop
+// already watches, and that is the layer's whole signal.
+//
 // Two digests, not one, because the two halves are delivered by different
 // processes: the exec half by the agent itself (SyncExec), the unit half
 // by a root pass the agent can only REQUEST. A shared digest would ask for

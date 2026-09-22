@@ -48,28 +48,39 @@ func getIfExists(ctx context.Context, s release.Store, acct, app string) (*Manif
 
 // getIfExistsAt is getIfExists generalized to any manifest key — Key(acct,
 // app) for the default bundle, EnvironmentKey(acct, app, name) for a named
-// one (see environments.go). Same shape either way: a config.json and a
-// named environment bundle are the identical manifest format at sibling
-// bucket paths, so one read path serves both.
+// one (see environments.go), InstanceConfigKey(acct, app, host) for an
+// instance overlay (instances.go). Same shape either way: all three are the
+// identical manifest format at sibling bucket paths, so one read path
+// serves them.
 func getIfExistsAt(ctx context.Context, s release.Store, key string) (*Manifest, bool, error) {
-	raw, _, err := s.Get(ctx, key)
+	m, _, found, err := getIfExistsAtETag(ctx, s, key)
+	return m, found, err
+}
+
+// getIfExistsAtETag is getIfExistsAt plus the object's etag, which the
+// instance layer's reader needs and the other two bundles' readers do not:
+// the delivery ack names the etag of the overlay the agent rendered
+// (senders design §6.5), and an etag dropped here could not be recovered
+// later without a second read racing the first.
+func getIfExistsAtETag(ctx context.Context, s release.Store, key string) (*Manifest, string, bool, error) {
+	raw, etag, err := s.Get(ctx, key)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
+			return nil, "", false, nil
 		}
-		return nil, false, err
+		return nil, "", false, err
 	}
 	var m Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, false, fmt.Errorf("config %s: %w", key, err)
+		return nil, "", false, fmt.Errorf("config %s: %w", key, err)
 	}
 	// json.Unmarshal has already dropped any fields this binary doesn't
 	// know about, so acting on a newer-schema manifest would silently
 	// discard whatever those fields meant. Refuse instead.
 	if m.Schema > 1 {
-		return nil, false, fmt.Errorf("config %s: schema %d is newer than this binary understands — upgrade carlos", key, m.Schema)
+		return nil, "", false, fmt.Errorf("config %s: schema %d is newer than this binary understands — upgrade carlos", key, m.Schema)
 	}
-	return &m, true, nil
+	return &m, etag, true, nil
 }
 
 // getForWriteAt is Get plus the two bits a caller needs to write back: the
@@ -119,7 +130,7 @@ func apply(ctx context.Context, s release.Store, acct, app, bundle string, sets 
 	if !release.ValidApp(app) {
 		return 0, fmt.Errorf("config: invalid app %q", app)
 	}
-	removed, err := applyAt(ctx, s, Key(acct, app), app, bundle, sets, unsets)
+	removed, _, err := applyAt(ctx, s, Key(acct, app), app, bundle, sets, unsets)
 	if err != nil {
 		return 0, err
 	}
@@ -143,10 +154,10 @@ func apply(ctx context.Context, s release.Store, acct, app, bundle string, sets 
 // environment bundles that then satisfied `carlos route -environment`'s
 // existence rail. Sets still create, which is how a bundle is meant to come
 // into being.
-func applyAt(ctx context.Context, s release.Store, key, app, bundle string, sets map[string]Var, unsets []string) (int, error) {
+func applyAt(ctx context.Context, s release.Store, key, app, bundle string, sets map[string]Var, unsets []string) (int, string, error) {
 	for k, v := range sets {
 		if !ValidVarName(k) {
-			return 0, fmt.Errorf("config: invalid var name %q", k)
+			return 0, "", fmt.Errorf("config: invalid var name %q", k)
 		}
 		// Env values are validated here, while the operator can still see
 		// the plaintext — a bad value that only failed at render time would
@@ -155,16 +166,16 @@ func applyAt(ctx context.Context, s release.Store, key, app, bundle string, sets
 		// CLI, before sealing; by this point they're opaque envelopes.
 		if v.Kind == "env" {
 			if err := ValidVarValue(v.Value); err != nil {
-				return 0, fmt.Errorf("config: var %s: %w", k, err)
+				return 0, "", fmt.Errorf("config: var %s: %w", k, err)
 			}
 		}
 	}
 	m, etag, found, err := getForWriteAt(ctx, s, key, app)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	if !found && len(sets) == 0 {
-		return 0, fmt.Errorf("config: %s has no %s bundle — nothing to unset", app, bundle)
+		return 0, "", fmt.Errorf("config: %s has no %s bundle — nothing to unset", app, bundle)
 	}
 	if m.Vars == nil {
 		m.Vars = map[string]Var{}
@@ -182,12 +193,16 @@ func applyAt(ctx context.Context, s release.Store, key, app, bundle string, sets
 	m.Schema, m.App = 1, app
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
-	if _, err := s.Put(ctx, key, raw, etag); err != nil {
-		return 0, err
+	// The new etag is returned because the instance layer's writer (design
+	// §6.5) has to hand it to whoever will later compare it with an agent's
+	// delivery ack. The other two bundles' callers ignore it.
+	newETag, err := s.Put(ctx, key, raw, etag)
+	if err != nil {
+		return 0, "", err
 	}
-	return removed, nil
+	return removed, newETag, nil
 }
 
 // DefaultBundle is how the default bundle (config.json) is named to a human
