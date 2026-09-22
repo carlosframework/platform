@@ -31,11 +31,27 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
+// ConfigAckSchema is the ack schema THIS binary writes. It exists so a
+// reader can tell an agent that renders the instance config layer (senders
+// design §6.2) from one that does not, and the only honest way to do that
+// is a positive statement: an ack written by an older agent decodes with
+// Schema 0, because the field was not there to write.
+//
+// It is not the manifest schema and is not tied to it. Bump it when an
+// agent starts stating something a reader may need to depend on.
+const ConfigAckSchema = 1
+
 // ConfigAck is one route's config-adoption acknowledgement, written after
 // config sync converges its env/config file — see ConfigAckKey for where.
 type ConfigAck struct {
 	Box  string `json:"box"`
 	Host string `json:"host"`
+	// Schema is ConfigAckSchema as written by the agent that produced this
+	// ack, and 0 for every ack written before this field existed. A reader
+	// asking "does this box render the instance config layer" reads this and
+	// nothing else: absence of an ack, or an ack at schema 0, both mean the
+	// question cannot be answered from the box's own statements yet.
+	Schema int `json:"schema"`
 	// Shape is one of "unit", "socket-exec" or "tcp-exec-file" — spec §5's
 	// three delivery shapes.
 	Shape string    `json:"shape"`
@@ -61,6 +77,15 @@ type ConfigAck struct {
 	// this pass rendered into CARLOS_RELAY, per region — nil if the route's
 	// manifest carries no CARLOS_RELAY entry at all.
 	RelaySuffixes map[string]string `json:"relay_suffixes,omitempty"`
+	// InstanceConfigETag is the etag of the instance overlay
+	// (apps/<acct>/<app>/instances-config/<host>.json) this pass rendered
+	// into the file, empty when the route has no overlay at all. The writer
+	// keeps the etag its own Put returned and compares the two
+	// (InstanceConfigDelivery): equal is delivered, different is stale. A
+	// map of delivered var names could not make that distinction — an agent
+	// too old to read the layer and a new agent rendering an overlay whose
+	// vars the reader does not recognise produce the same map.
+	InstanceConfigETag string `json:"instance_config_etag,omitempty"`
 }
 
 // ConfigAckKey is where a route's config-adoption ack lives: additive, one

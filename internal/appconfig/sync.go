@@ -181,7 +181,7 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 		// with no default bundle used to resolve to "never configured" and
 		// stop here, but with an overlay it now resolves to something (senders
 		// design §6.2), so the skip has to see the overlay first.
-		inst, _, err := overlayFor(k.acct, k.app, rt.Host)
+		inst, instETag, err := overlayFor(k.acct, k.app, rt.Host)
 		if err != nil {
 			var listErr *instanceOverlayListErr
 			if errors.As(err, &listErr) {
@@ -238,7 +238,7 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 			fmt.Printf("  %s: exec-backed — config delivered by the agent's in-process loop to /data/<host>.config.env, not this pass\n", rt.Host)
 			continue
 		}
-		syncHost(rt, m, defaultMissing, priv, envDir, restart, ack)
+		syncHost(rt, m, defaultMissing, priv, envDir, restart, instETag, ack)
 	}
 	// An empty route list is never authority to delete anything:
 	// registry.Open silently creates an empty database when handed a wrong
@@ -405,11 +405,15 @@ func UnitConfigApps(routes []registry.Route) [][2]string {
 // defaultMissing says the merged view is a bound environment's bundle ALONE
 // because the app has no config.json — see the guard below.
 //
+// instETag is the etag of the instance overlay this route's merge already
+// folded in (empty when the route has no overlay), carried through to the
+// ack unchanged — see ConfigAck.InstanceConfigETag.
+//
 // ack, if non-nil, is called once this route's file has actually changed
 // and a restart was attempted — never on the "up to date" early return,
 // since nothing was delivered on that pass and the ack already on file (if
 // any) from a previous pass still describes what the route is running.
-func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string, restart func(host string) error, ack func(ConfigAck)) {
+func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string, restart func(host string) error, instETag string, ack func(ConfigAck)) {
 	// The host is joined into a root-written path; a registry row carrying
 	// a separator must never place a file outside envDir. Same trust level
 	// as release's live/<host> symlinks, but this one is one line to pin.
@@ -525,7 +529,7 @@ func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.Pr
 	// route's shape, the relay identities (if any) it just wrote, and
 	// whether the restart below woke a real process or found a hibernating
 	// one with nothing to wake.
-	a := ConfigAck{Host: rt.Host, Shape: shapeOf(rt), At: time.Now()}
+	a := ConfigAck{Schema: ConfigAckSchema, Host: rt.Host, Shape: shapeOf(rt), At: time.Now(), InstanceConfigETag: instETag}
 	if suffixes, err := relaySuffixesFromRelayVar(m, priv); err != nil {
 		// A CARLOS_RELAY entry that fails to decode is loud on its own —
 		// RenderEnv already refused this render if the failure were a

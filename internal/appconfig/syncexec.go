@@ -433,7 +433,7 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		// stop a REMOVAL too: deciding a file is orphaned while unable to see
 		// whether this instance has an overlay would delete a live tenant's
 		// delivered secrets on a listing blip.
-		inst, _, instErr := overlayFor(k.acct, k.app, rt.Host)
+		inst, instETag, instErr := overlayFor(k.acct, k.app, rt.Host)
 		if instErr != nil {
 			var listErr *instanceOverlayListErr
 			if errors.As(instErr, &listErr) {
@@ -551,7 +551,7 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		if m != nil || inst != nil {
 			m = applyInstanceOverlay(k.app, m, inst)
 		}
-		syncExecHost(rt, m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, ack)
+		syncExecHost(rt, m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, instETag, ack)
 	}
 	// Stale-secrets notice (issue #18 design ruling, ratified 2026-08-03
 	// review): an addr-shaped route whose app is DEFINITIVELY not opted in
@@ -1056,6 +1056,11 @@ const execAddrConfigHeader = `# Written by carlos (SyncExec, issue #18). Carlos 
 // unified) — folded into the SAME diff/write/rename path as the vars
 // themselves, so a header-only change (e.g. its text edited in a future
 // release) converges exactly like a var change would, once.
+//
+// instETag is the etag of the instance overlay this route's merge already
+// folded in (empty when the route has no overlay), carried through to the
+// ack unchanged — see ConfigAck.InstanceConfigETag.
+//
 // ack, if non-nil, is called once this route's file has actually changed
 // (written, never on removal — see SyncExec's own doc comment) with its
 // config-adoption acknowledgement (spec §5). Restarted/RestartError come
@@ -1065,7 +1070,7 @@ const execAddrConfigHeader = `# Written by carlos (SyncExec, issue #18). Carlos 
 // (the tcp-exec-file shape: its process belongs to an external supervisor
 // this platform never restarts at all, so that shape's cutover is a
 // member acknowledgement, `carlos relay adopted`, instead).
-func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, header string, ack func(ConfigAck)) {
+func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, header, instETag string, ack func(ConfigAck)) {
 	if rt.Host == "" || rt.Host == "." || rt.Host == ".." || rt.Host != filepath.Base(rt.Host) {
 		fmt.Printf("  %q: not a bare hostname, refusing to derive a config file path from it\n", rt.Host)
 		return
@@ -1163,7 +1168,7 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 	fmt.Printf("  %s: config updated\n", rt.Host)
 	bounceErr := bounceLogged(rt.Host, bounce)
 	if ack != nil {
-		a := ConfigAck{Host: rt.Host, Shape: shapeOf(rt), At: time.Now()}
+		a := ConfigAck{Schema: ConfigAckSchema, Host: rt.Host, Shape: shapeOf(rt), At: time.Now(), InstanceConfigETag: instETag}
 		if suffixes, err := relaySuffixesFromRelayVar(m, priv); err != nil {
 			fmt.Printf("  %s: config updated, but CARLOS_RELAY could not be read for the config-ack: %v\n", rt.Host, err)
 		} else {
