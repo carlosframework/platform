@@ -623,6 +623,92 @@ func TestSyncLeavesTheFileAloneWhenTheOverlayListingFails(t *testing.T) {
 	}
 }
 
+// The dedup sentinel itself, pinned across TWO routes of one app sharing
+// one failed LISTING (review finding, plan 4 task 7 fix round 1): every
+// other test naming a listing failure uses a single route, so a mutation
+// that stopped telling a listing failure apart from a per-host one —
+// errors.As(...) always false, or instanceOverlayListErr's wrapper dropped
+// entirely — would still leave every one of them green. This asserts the
+// dedup's actual effect: one line, not two, with one host anchor naming
+// whichever route the pass happened to reach first.
+func TestSyncDedupsTheOverlayListingFailureAcrossTwoRoutesOfOneApp(t *testing.T) {
+	ctx, base, reg, envDir, priv := syncInstanceKit(t)
+	if err := SetEnv(ctx, base, "bab", "titogo", map[string]string{"APP_WIDE": "yes"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	unitRoute(t, reg, "book.example.com", "titogo", "bab", "")
+	unitRoute(t, reg, "cart.example.com", "titogo", "bab", "")
+	for _, host := range []string{"book.example.com", "cart.example.com"} {
+		if err := os.WriteFile(filepath.Join(envDir, host+".env"), []byte("APP_WIDE=stale\n"), 0o600); err != nil {
+			t.Fatalf("stage %s: %v", host, err)
+		}
+	}
+	failing := &failingListStore{Store: base, failPrefix: InstancesConfigPrefix("bab", "titogo"),
+		err: errors.New("s3: transient 503 SlowDown")}
+	out := captureStdout(t, func() {
+		if err := Sync(ctx, reg, failing, priv, envDir, func(string) error { return nil }, nil); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+	})
+	if n := strings.Count(out, "instance config unresolved"); n != 1 {
+		t.Fatalf("instance config unresolved lines = %d, want exactly 1 for one shared LISTING failure across two routes, got:\n%s", n, out)
+	}
+	if n := strings.Count(out, "(seen at "); n != 1 {
+		t.Fatalf("(seen at ...) host anchors = %d, want exactly 1, got:\n%s", n, out)
+	}
+	for _, host := range []string{"book.example.com", "cart.example.com"} {
+		cur, err := os.ReadFile(filepath.Join(envDir, host+".env"))
+		if err != nil || string(cur) != "APP_WIDE=stale\n" {
+			t.Fatalf("%s moved on a listing failure: %q %v", host, cur, err)
+		}
+	}
+}
+
+// The exec mirror: SyncExec had NO listing-failure test at all before this
+// (its said-once-per-app contract, stated in the doc comment above the
+// overlayFor loop, was pinned nowhere). Same two-route shape as the Sync
+// test above, same three mutations it exists to catch.
+func TestSyncExecDedupsTheOverlayListingFailureAcrossTwoRoutesOfOneApp(t *testing.T) {
+	ctx, base, reg, dd, privB64, _ := execKit(t)
+	priv, err := ParsePrivateKey(privB64, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, base, "bab", "titogo", map[string]string{"APP_WIDE": "yes"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	for _, host := range []string{"book.example.com", "cart.example.com"} {
+		if err := reg.Upsert(registry.Route{
+			Host: host, Kind: "instance", App: "titogo", Account: "bab", Status: "ready",
+			Socket: "/run/carlos/" + host + ".sock",
+		}); err != nil {
+			t.Fatalf("Upsert %s: %v", host, err)
+		}
+		if err := os.WriteFile(filepath.Join(dd, host+".config.env"), []byte("OLD=1\n"), 0o600); err != nil {
+			t.Fatalf("stage %s: %v", host, err)
+		}
+	}
+	failing := &failingListStore{Store: base, failPrefix: InstancesConfigPrefix("bab", "titogo"),
+		err: errors.New("s3: transient 503 SlowDown")}
+	out := captureStdout(t, func() {
+		if err := SyncExec(ctx, reg, failing, priv, dd, func(string) error { return nil }, "", nil); err != nil {
+			t.Fatalf("SyncExec: %v", err)
+		}
+	})
+	if n := strings.Count(out, "instance config unresolved"); n != 1 {
+		t.Fatalf("instance config unresolved lines = %d, want exactly 1 for one shared LISTING failure across two routes, got:\n%s", n, out)
+	}
+	if n := strings.Count(out, "(seen at "); n != 1 {
+		t.Fatalf("(seen at ...) host anchors = %d, want exactly 1, got:\n%s", n, out)
+	}
+	for _, host := range []string{"book.example.com", "cart.example.com"} {
+		cur, err := os.ReadFile(filepath.Join(dd, host+".config.env"))
+		if err != nil || string(cur) != "OLD=1\n" {
+			t.Fatalf("%s moved on a listing failure: %q %v", host, cur, err)
+		}
+	}
+}
+
 // failingListStore makes List fail for exactly one prefix, the listing
 // shape of failingKeyStore (syncexec_test.go).
 type failingListStore struct {

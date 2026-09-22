@@ -446,7 +446,12 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 				ak := appKey{k.acct, k.app}
 				if !said[ak] {
 					said[ak] = true
-					fmt.Printf("  %s/%s: instance config unresolved, config files left as-is: %v\n", k.acct, k.app, instErr)
+					// rt.Host anchors the line to a real route (the first
+					// one this pass happened to reach), matching sync.go's
+					// own wording, so an operator scanning the log has a
+					// hostname to grep for — every other route of this app
+					// is silently covered by the same line.
+					fmt.Printf("  %s/%s: instance config unresolved (seen at %s), config files left as-is: %v\n", k.acct, k.app, rt.Host, instErr)
 				}
 			} else {
 				// A per-host Get or parse failure, unlike the listing
@@ -461,9 +466,8 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 			continue
 		}
 		// An overlay is configuration, so a route that has one is never
-		// "absent" however its group base resolved. Both branches below decide
-		// REMOVAL, and neither may fire for a route whose own layer is
-		// standing right there.
+		// "absent" for the MASS-REMOVAL guard below, however its group base
+		// resolved: writing a file a bundle asked for is not a removal.
 		if r.m == nil && inst == nil && skipRemovals {
 			continue
 		}
@@ -474,7 +478,21 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		// stamps it from bucket listings, and a mis-stamp deleted a live
 		// tenant's delivered secrets on 2026-08-28). Held, loudly, like an
 		// unresolved group — the fix is the row's account, not this file.
-		if r.m == nil && inst == nil {
+		//
+		// UNLIKE the mass-removal guard above, this hold is NOT narrowed by
+		// an overlay (review finding, plan 4 task 7 fix round 1: the brief's
+		// own reasoning — "a route with an overlay never reaches a removal
+		// branch anyway" — does not transfer here, because this is not a
+		// removal branch. It is "this account column cannot be trusted,
+		// touch nothing." A mis-stamp that makes the group's default-bundle
+		// READ land under the wrong prefix makes the instance layer's own
+		// WRITE (ApplyInstance) land under that same wrong prefix too, so an
+		// overlay resolving here under the mis-stamped account is exactly
+		// what a mis-stamped fleet produces — not evidence the account
+		// column is safe to act on for this route. Wholesale-replacing the
+		// file with that overlay's contents would be the 2026-08-28 failure
+		// again, just reached through the overlay instead of the base.
+		if r.m == nil {
 			if sq := release.HostAccountLabel(rt.Host, appsDomain); sq != "" && sq != k.acct {
 				fmt.Printf("  %s: no config manifest under account %q, but the host names account %q — config file left as-is; fix the route row's account column (#344)\n",
 					rt.Host, k.acct, sq)
