@@ -62,11 +62,23 @@ import (
 const PurgeHeader = "Carlos-Purge"
 
 // PurgeHostHeader lets one response redirect its whole Carlos-Purge
-// declaration at a SIBLING route of the same app and account — spec §6.4.
+// declaration at one or more SIBLING routes of the same app and account —
+// spec §6.4, widened from one host to a list by amadan carlos/platform#173.
 //
 //	HTTP/1.1 302 Found
-//	Carlos-Purge-Host: acme.go.tito.io
+//	Carlos-Purge-Host: acme.go.tito.io, tickets.acme.example
 //	Carlos-Purge: /events/42
+//
+// # Why a list (#173)
+//
+// A Tito account with custom domains serves its public pages on several hosts
+// at once: its canonical {slug}.go.tito.io plus any domain wired to one event
+// or series. With one host per declaration a write could only ever reach the
+// canonical one, so pages under the others stayed stale for their full
+// s-maxage, and the app's only defence was to stop caching them at all. A
+// list lets one response reach every host of its own tenancy. Each entry is
+// checked exactly as the single host always was; the list adds reach, never a
+// weaker check.
 //
 // # Why the host-confinement above had to be relaxed, and along which seam
 //
@@ -89,17 +101,33 @@ const PurgeHeader = "Carlos-Purge"
 //
 // # The contract, precisely
 //
-//   - AT MOST ONE host. The value is a bare hostname. Several lines, or a
-//     comma-joined list, naming more than one distinct host is a MALFORMED
-//     declaration, not a request to purge several.
-//   - ALL-OR-NOTHING. Any failure — unknown host, different app, different
-//     account, malformed value — discards the ENTIRE purge declaration for
-//     this response, targets and all. There is deliberately no fallback to the
-//     serving host: a half-honoured purge is worse than a refused one, because
-//     it clears something and so looks like it worked.
+//   - A LIST of bare hostnames, comma-joined or on several lines (RFC 9110
+//     §5.3 — both spellings are the same declaration). Duplicates collapse.
+//     At most maxPurgeHosts distinct hosts, and at most maxPurgeHeaderBytes
+//     across every line; beyond either the declaration is malformed.
+//   - It REPLACES the serving host, it does not add to it. A response that
+//     wants its own host purged as well lists it, which is always allowed.
+//   - ALL-OR-NOTHING on shape and tenancy. A malformed entry, an entry of a
+//     different app or a different account, an over-long list, or a serving
+//     route that changed while the request was in flight discards the ENTIRE
+//     purge declaration for this response, every host and every target.
+//     There is deliberately no fallback to the serving host, and no "honour
+//     the good entries": a half-honoured purge is worse than a refused one,
+//     because it clears something and so looks like it worked.
+//   - An entry this edge does not SERVE — no ready route, exact or wildcard,
+//     that it would route the name to — is
+//     skipped (and logged), and the rest of the list is honoured. That is the
+//     one exception, and it is not a half-honoured purge: an unserved host has
+//     nothing this edge would serve from cache, and it cannot be checked
+//     against a tenancy either, so skipping it neither misses a stale page nor
+//     reaches outside the tenant. It matters because an app lists its hosts
+//     from its own records, which do not say which box serves which host: a
+//     domain still waiting on DNS, or one placed on another box, must not
+//     cost the whole purge. A declaration whose every entry is unserved
+//     purges nothing, exactly as a lone unknown host always did.
 //   - It redirects EVERY target in the same response, "*" and the cap-degrade
-//     path included. The override decides WHICH host; §6.1 still decides which
-//     entries of it.
+//     path included, to EVERY accepted host. The override decides WHICH
+//     hosts; §6.1 still decides which entries of each.
 //   - Resolved against the CURRENT route table at response time (e.current()),
 //     never a snapshot taken when the proxy was built — a sibling added by the
 //     very reload that rebuilt this proxy must still validate.
@@ -154,8 +182,16 @@ const PurgeHostHeader = "Carlos-Purge-Host"
 // 64 targets is well above what a real write invalidates (a page, its
 // paginated index, a couple of locale variants). 8 KiB bounds the joined
 // header itself, since 64 targets says nothing about how long each one is.
+//
+// maxPurgeHosts bounds Carlos-Purge-Host the same way, but it cannot degrade:
+// over-purging past the cap would mean acting on hosts nobody validated, so a
+// longer list is refused outright. 32 is well above a real account's domain
+// count, and it keeps the worst case (32 hosts x 64 targets, two index groups
+// each) a few thousand map lookups. An app with more hosts than that should
+// not be naming them one response at a time.
 const (
 	maxPurgeTargets     = 64
+	maxPurgeHosts       = 32
 	maxPurgeHeaderBytes = 8 << 10 // 8 KiB
 )
 
@@ -258,7 +294,7 @@ func scrubInboundPurgeHeader(pr *httputil.ProxyRequest) {
 //     time the response comes back.
 //
 // The OVERRIDE side is deliberately the other way round: the named host is
-// looked up in e.current() at response time (see resolvePurgeHost), because
+// looked up in e.current() at response time (see resolvePurgeHosts), because
 // the route table is live and a sibling added since this proxy was built must
 // still validate. e.current() is an atomic pointer load, so reading it from
 // this hook needs no lock and cannot tear against a concurrent Reload.
@@ -287,100 +323,157 @@ func (e *Edge) applyPurgeHeader(rt registry.Route, h http.Header) {
 	// would silently drop every target after the first line — an under-purge,
 	// i.e. a stale page nobody notices until a customer does.
 	joined := joinHeader(h, PurgeHeader)
-	// Every line, for the opposite reason: Carlos-Purge-Host is SINGLE-valued,
-	// so reading only the first line would let a second line pass unnoticed —
-	// and "the app named two hosts" must be detected, not silently resolved to
-	// whichever came first.
+	// Every line, for the same reason: Carlos-Purge-Host is a list too, and a
+	// host on a second line is as much a part of the declaration as the first.
+	// Reading only the first line would also let a malformed or cross-tenant
+	// entry on a later line escape the all-or-nothing check.
 	declared := h.Values(PurgeHostHeader)
 	h.Del(PurgeHeader)
 	h.Del(PurgeHostHeader)
 	if joined == "" || e.cache == nil {
 		return
 	}
-	host, ok := e.resolvePurgeHost(rt, declared)
+	hosts, ok := e.resolvePurgeHosts(rt, declared)
 	if !ok {
 		return
 	}
-	e.applyPurgeTargets(host, joined)
+	e.applyPurgeTargets(rt.Host, hosts, joined)
 }
 
-// resolvePurgeHost decides which host this response's purge targets apply to:
-// the serving route's own host, or the sibling a valid Carlos-Purge-Host names.
-// ok=false means the whole declaration is refused (see PurgeHostHeader's
-// all-or-nothing note) — the caller must purge nothing at all, not fall back.
+// resolvePurgeHosts decides which hosts this response's purge targets apply
+// to: the serving route's own host, or the hosts a valid Carlos-Purge-Host
+// lists. ok=false means the whole declaration is refused (see
+// PurgeHostHeader's all-or-nothing note) — the caller must purge nothing at
+// all, not fall back. ok=true with no hosts means every listed host was one
+// this edge does not serve, and there is nothing to purge.
 //
 // declared is every Carlos-Purge-Host LINE, already removed from the response.
-func (e *Edge) resolvePurgeHost(rt registry.Route, declared []string) (string, bool) {
+func (e *Edge) resolvePurgeHosts(rt registry.Route, declared []string) ([]string, bool) {
 	if len(declared) == 0 {
-		return rt.Host, true
+		return []string{rt.Host}, true
 	}
-	// Distinct values across every line, comma-split (a single-valued field
-	// arriving comma-joined is the same declaration as two lines, RFC 9110
-	// §5.3 — so both spellings of "two hosts" have to be refused, and both
-	// spellings of "the same host twice" have to be tolerated).
+	// The byte cap first, so that nothing below it — the split, the dedupe,
+	// the log lines — does work proportional to a header the app made huge.
+	size := 0
+	for _, line := range declared {
+		size += len(line)
+	}
+	if size > maxPurgeHeaderBytes {
+		e.logPurgeIssue("override-shape", rt.Host, fmt.Sprintf(
+			"%s declared a %d-byte Carlos-Purge-Host (max %d) — the whole purge declaration is ignored",
+			rt.Host, size, maxPurgeHeaderBytes))
+		return nil, false
+	}
+	// Distinct values across every line, comma-split: a comma-joined line and
+	// several lines are the same list (RFC 9110 §5.3), and naming one host
+	// twice is one host.
 	var vals []string
 	for _, line := range declared {
 		for _, v := range strings.Split(line, ",") {
-			if v = strings.TrimSpace(v); v != "" && !slices.Contains(vals, v) {
-				vals = append(vals, v)
+			if v = strings.TrimSpace(v); v == "" || slices.Contains(vals, v) {
+				continue
 			}
+			if len(vals) == maxPurgeHosts {
+				e.logPurgeIssue("override-shape", rt.Host, fmt.Sprintf(
+					"%s declared more than %d Carlos-Purge-Host values — the whole purge declaration is ignored",
+					rt.Host, maxPurgeHosts))
+				return nil, false
+			}
+			vals = append(vals, v)
 		}
 	}
-	if len(vals) != 1 {
-		// Includes the header-present-but-empty case (len 0): a declaration
-		// that names no host is malformed, not absent.
+	if len(vals) == 0 {
+		// A declaration that names no host is malformed, not absent.
 		e.logPurgeIssue("override-shape", rt.Host, fmt.Sprintf(
-			"%s declared %d Carlos-Purge-Host value(s) (exactly one host is allowed) — the whole purge declaration is ignored",
-			rt.Host, len(vals)))
-		return "", false
+			"%s declared an empty Carlos-Purge-Host — the whole purge declaration is ignored",
+			rt.Host))
+		return nil, false
 	}
-	host := vals[0]
-	if !validPurgeOverrideHost(host) {
-		e.logPurgeIssue("override-shape", rt.Host, fmt.Sprintf(
-			"%s declared a malformed Carlos-Purge-Host %q — the value must be a bare lowercase hostname, with no scheme, port or path; the whole purge declaration is ignored",
-			rt.Host, truncateForLog(host)))
-		return "", false
-	}
-	if host == rt.Host {
-		// Naming your own host is trivially in-tenancy and needs no lookup, so
-		// an app can emit the header unconditionally from shared code even on
-		// the route whose pages it is already allowed to purge.
-		return rt.Host, true
+	// Every entry's SHAPE before any entry's tenancy, so a malformed entry
+	// anywhere in the list refuses the lot regardless of where it sits.
+	for _, host := range vals {
+		if !validPurgeOverrideHost(host) {
+			e.logPurgeIssue("override-shape", rt.Host, fmt.Sprintf(
+				"%s declared a malformed Carlos-Purge-Host %q — each value must be a bare lowercase hostname, with no scheme, port or path; the whole purge declaration is ignored",
+				rt.Host, truncateForLog(host)))
+			return nil, false
+		}
 	}
 	// e.current(), not a captured map: the route table is live, and a sibling
-	// added after this proxy was built must still validate.
+	// added after this proxy was built must still validate. ONE snapshot for
+	// the whole list, so every entry is judged against the same table.
 	cur := e.current()
-	// The SERVING side is a value captured when this proxy was built, and a
-	// reload can land between that capture and this response — the request is
-	// in flight, its proxy already resolved, while `carlos add` or an adopt
-	// re-stamps the row. Re-read it: if the serving host has left the table, or
-	// its App/Account no longer match what was captured, the tenancy this
-	// declaration would be validated against is one the edge no longer serves,
-	// and honouring it would purge a sibling on the strength of an identity
-	// that has expired. Refuse instead — the all-or-nothing rule applied to the
-	// capture itself.
-	//
-	// Only genuine cross-host overrides reach here: naming your own host
-	// returned above, and stays exactly equivalent to omitting the header.
-	if live, ok := cur[rt.Host]; !ok || live.route.App != rt.App ||
-		release.RouteAccount(live.route) != release.RouteAccount(rt) {
-		e.logPurgeIssue("override-stale", rt.Host, fmt.Sprintf(
-			"%s declared Carlos-Purge-Host %q, but the serving route changed or left the route table while the request was in flight — the whole purge declaration is ignored",
-			rt.Host, truncateForLog(host)))
-		return "", false
+	hosts := make([]string, 0, len(vals))
+	var unserved []string
+	servingChecked := false
+	for _, host := range vals {
+		if host == rt.Host {
+			// Naming your own host is trivially in-tenancy and needs no lookup,
+			// so an app can emit the header unconditionally from shared code
+			// even on the route whose pages it is already allowed to purge.
+			hosts = append(hosts, host)
+			continue
+		}
+		// lookupIn, not cur[host]: a host served through a wildcard key
+		// ("*.acme.example") has no exact entry, but the edge routes it and
+		// caches its pages under the name the browser asked for, which is
+		// the name listed here. An exact key, another tenant's included,
+		// still wins over the wildcard, and either way the route found is the
+		// one judged below.
+		up, ok := lookupIn(cur, host)
+		if !ok {
+			unserved = append(unserved, host)
+			continue
+		}
+		if !servingChecked {
+			// The SERVING side is a value captured when this proxy was built,
+			// and a reload can land between that capture and this response —
+			// the request is in flight, its proxy already resolved, while
+			// `carlos add` or an adopt re-stamps the row. Re-read it: if the
+			// serving host has left the table, or its App/Account no longer
+			// match what was captured, the tenancy this declaration would be
+			// validated against is one the edge no longer serves, and
+			// honouring it would purge a sibling on the strength of an
+			// identity that has expired. Refuse instead — the all-or-nothing
+			// rule applied to the capture itself.
+			//
+			// Only a genuine cross-host entry that the table serves needs it:
+			// naming your own host stays exactly equivalent to omitting the
+			// header, and an unserved entry is skipped without being judged.
+			if live, ok := cur[rt.Host]; !ok || live.route.App != rt.App ||
+				release.RouteAccount(live.route) != release.RouteAccount(rt) {
+				e.logPurgeIssue("override-stale", rt.Host, fmt.Sprintf(
+					"%s declared Carlos-Purge-Host %q, but the serving route changed or left the route table while the request was in flight — the whole purge declaration is ignored",
+					rt.Host, truncateForLog(host)))
+				return nil, false
+			}
+			servingChecked = true
+		}
+		if !purgeHostInTenancy(rt, up) {
+			e.logPurgeIssue("override-tenancy", rt.Host, fmt.Sprintf(
+				"%s (app %q, account %q) declared Carlos-Purge-Host %q, which belongs to app %q, account %q — a purge crosses an app boundary only when %q path-routes to the serving route, and never crosses an account boundary; the whole declaration is ignored",
+				rt.Host, rt.App, rt.Account, truncateForLog(host), up.route.App, up.route.Account, truncateForLog(host)))
+			return nil, false
+		}
+		hosts = append(hosts, host)
 	}
-	up, ok := cur[host]
-	if !ok {
-		e.logPurgeIssue("override-unknown", rt.Host, fmt.Sprintf(
-			"%s declared Carlos-Purge-Host %q, which is not a route this edge serves — the whole purge declaration is ignored",
-			rt.Host, truncateForLog(host)))
-		return "", false
+	if len(unserved) > 0 {
+		// One line per response, not one per entry, and only after the whole
+		// list has passed: a refused declaration logs its refusal instead.
+		// Its own kind, apart from the refusals: a domain waiting on DNS makes
+		// this line on every write, and sharing a throttle with the refusals
+		// would bury the rare one an operator needs to see.
+		e.logPurgeIssue("override-unserved", rt.Host, fmt.Sprintf(
+			"%s declared %d Carlos-Purge-Host value(s) this edge does not serve, first %q — skipped, the rest of the declaration is honoured",
+			rt.Host, len(unserved), truncateForLog(unserved[0])))
 	}
-	// App AND Account, both, and App must be a real one: a route with no App
-	// has no releases and no provable tenancy, so ""=="" is not a match — two
-	// unrelated App-less routes on one box must not be able to purge each
-	// other.
-	//
+	return hosts, true
+}
+
+// purgeHostInTenancy reports whether the route the serving route rt is
+// purging on behalf of, up, is inside rt's tenancy. The serving host itself
+// never reaches here; resolvePurgeHosts admits it without a lookup.
+func purgeHostInTenancy(rt registry.Route, up upstream) bool {
 	// Account is compared through release.RouteAccount, not raw, because that
 	// is how the rest of the platform resolves a route's account — it is the
 	// sqid that keys the app's bucket objects. An unset account column, or a
@@ -389,6 +482,7 @@ func (e *Edge) resolvePurgeHost(rt registry.Route, declared []string) (string, b
 	// everywhere else on this box. A raw comparison never lets a purge cross a
 	// real account boundary, but it does split one account in two and refuse a
 	// purge between two routes that demonstrably share one key space.
+	//
 	// The path-routing exception, and the ONLY place an override crosses an
 	// app boundary.
 	//
@@ -410,28 +504,22 @@ func (e *Edge) resolvePurgeHost(rt registry.Route, declared []string) (string, b
 	// from the reconcile pass that writes path rows. That pass does enforce
 	// same-account on a target, but a row written by an older binary, or by
 	// hand, must not be able to reach another tenant's cache — the same
-	// defence-in-depth reasoning the staleness re-read above applies to the
-	// serving side.
+	// defence-in-depth reasoning the staleness re-read applies to the serving
+	// side.
 	//
 	// Scoped to the route the prefix map actually names: "host path-routes
 	// somewhere" is not enough, or any app in the account could purge host by
 	// naming it.
 	if rt.App != "" && pathRoutesTo(up, rt.Host) &&
 		release.RouteAccount(up.route) == release.RouteAccount(rt) {
-		return host, true
+		return true
 	}
 	// App AND Account, both, and App must be a real one: a route with no App
 	// has no releases and no provable tenancy, so ""=="" is not a match — two
 	// unrelated App-less routes on one box must not be able to purge each
 	// other.
-	if rt.App == "" || up.route.App != rt.App ||
-		release.RouteAccount(up.route) != release.RouteAccount(rt) {
-		e.logPurgeIssue("override-tenancy", rt.Host, fmt.Sprintf(
-			"%s (app %q, account %q) declared Carlos-Purge-Host %q, which belongs to app %q, account %q — a purge crosses an app boundary only when %q path-routes to the serving route, and never crosses an account boundary; the whole declaration is ignored",
-			rt.Host, rt.App, rt.Account, truncateForLog(host), up.route.App, up.route.Account, truncateForLog(host)))
-		return "", false
-	}
-	return host, true
+	return rt.App != "" && up.route.App == rt.App &&
+		release.RouteAccount(up.route) == release.RouteAccount(rt)
 }
 
 // pathRoutesTo reports whether any prefix on up selects the route at target.
@@ -479,6 +567,12 @@ func pathRoutesTo(up upstream, target string) bool {
 // out, and "["/"]" are refused with it for consistency. Route keys are the
 // hosts ServeHTTP matches r.Host against — DNS names, in every deployment this
 // platform has — so the exclusion costs nothing real.
+//
+// "*" is refused too. A wildcard route key ("*.acme.example") is a routing
+// pattern, not a name anything is cached under: the cache keys on the host
+// the browser asked for. Naming the pattern would pass the tenancy check and
+// purge nothing, which looks like it worked. An app names the real hosts,
+// which resolvePurgeHosts routes through the wildcard.
 func validPurgeOverrideHost(h string) bool {
 	if h == "" {
 		return false
@@ -492,28 +586,37 @@ func validPurgeOverrideHost(h string) bool {
 			return false
 		}
 		switch c {
-		case ':', '/', '\\', '@', '?', '#', '%', '[', ']':
+		case ':', '/', '\\', '@', '?', '#', '%', '[', ']', '*':
 			return false
 		}
 	}
 	return true
 }
 
-// applyPurgeTargets parses one response's joined Carlos-Purge value and
-// applies it to host's entries.
+// applyPurgeTargets parses one response's joined Carlos-Purge value once and
+// applies it to every host in hosts. from is the serving route's host, and
+// keys the log lines: it is the route whose response declared the purge.
 //
-// host has already been decided by resolvePurgeHost — the serving route's own
-// host, or the sibling a valid Carlos-Purge-Host named. Everything below,
+// hosts has already been decided by resolvePurgeHosts — the serving route's
+// own host, or the hosts a valid Carlos-Purge-Host listed. Everything below,
 // including "*" and both cap degrades, therefore follows the override by
 // construction: degrading to the SERVING host instead would be the worst of
 // both, wiping a host nobody asked about while leaving the stale pages the app
 // was trying to invalidate.
-func (e *Edge) applyPurgeTargets(host, joined string) {
+func (e *Edge) applyPurgeTargets(from string, hosts []string, joined string) {
+	if len(hosts) == 0 {
+		return
+	}
+	purgeHosts := func() {
+		for _, host := range hosts {
+			e.cache.PurgeHost(host)
+		}
+	}
 	if len(joined) > maxPurgeHeaderBytes {
-		e.logPurgeIssue("oversize", host, fmt.Sprintf(
-			"%s declared a %d-byte Carlos-Purge (max %d) — purging the whole host instead",
-			host, len(joined), maxPurgeHeaderBytes))
-		e.cache.PurgeHost(host)
+		e.logPurgeIssue("oversize", from, fmt.Sprintf(
+			"%s declared a %d-byte Carlos-Purge (max %d) — purging the whole of %d host(s) instead",
+			from, len(joined), maxPurgeHeaderBytes, len(hosts)))
+		purgeHosts()
 		return
 	}
 	targets := make([]string, 0, 8)
@@ -523,18 +626,25 @@ func (e *Edge) applyPurgeTargets(host, joined string) {
 		}
 	}
 	if len(targets) > maxPurgeTargets {
-		e.logPurgeIssue("count", host, fmt.Sprintf(
-			"%s declared %d Carlos-Purge targets (max %d) — purging the whole host instead",
-			host, len(targets), maxPurgeTargets))
-		e.cache.PurgeHost(host)
+		e.logPurgeIssue("count", from, fmt.Sprintf(
+			"%s declared %d Carlos-Purge targets (max %d) — purging the whole of %d host(s) instead",
+			from, len(targets), maxPurgeTargets, len(hosts)))
+		purgeHosts()
 		return
 	}
+	// Parse every target before touching the cache, so the list is parsed once
+	// however many hosts it applies to, and so "*" anywhere subsumes the rest.
+	type key struct {
+		path, rawQuery string
+		exact          bool
+	}
+	keys := make([]key, 0, len(targets))
 	rejected, firstBad := 0, ""
 	for _, t := range targets {
 		if t == "*" {
-			// "every cache entry for this host" — and it subsumes any other
+			// "every cache entry for each host" — and it subsumes any other
 			// target in the same declaration, so there is nothing left to do.
-			e.cache.PurgeHost(host)
+			purgeHosts()
 			return
 		}
 		path, rawQuery, exact, ok := purgeTargetKey(t)
@@ -545,10 +655,15 @@ func (e *Edge) applyPurgeTargets(host, joined string) {
 			}
 			continue
 		}
-		if exact {
-			e.cache.PurgeURL(host, path, rawQuery)
-		} else {
-			e.cache.PurgePath(host, path)
+		keys = append(keys, key{path, rawQuery, exact})
+	}
+	for _, host := range hosts {
+		for _, k := range keys {
+			if k.exact {
+				e.cache.PurgeURL(host, k.path, k.rawQuery)
+			} else {
+				e.cache.PurgePath(host, k.path)
+			}
 		}
 	}
 	if rejected > 0 {
@@ -556,9 +671,9 @@ func (e *Edge) applyPurgeTargets(host, joined string) {
 		// otherwise turn every request into 64 log lines. The count is the
 		// signal; the first offender is the diagnostic. %q quotes any control
 		// bytes rather than emitting them into the journal.
-		e.logPurgeIssue("malformed", host, fmt.Sprintf(
+		e.logPurgeIssue("malformed", from, fmt.Sprintf(
 			"%s: ignored %d malformed Carlos-Purge target(s), first %q — a target must be an absolute path or \"*\", and may never carry a host",
-			host, rejected, truncateForLog(firstBad)))
+			from, rejected, truncateForLog(firstBad)))
 	}
 }
 

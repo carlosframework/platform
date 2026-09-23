@@ -48,7 +48,7 @@ func purgePathEdge(t *testing.T, front, target registry.Route, prefix string, h 
 //
 // The request really is path-routed here rather than simulated: it arrives on
 // ti.to/paulca and reaches the target through the prefix map, so this pins the
-// composition and not just resolvePurgeHost in isolation.
+// composition and not just resolvePurgeHosts in isolation.
 func TestPurgeHostOverrideAllowedFromAPathRoutedHost(t *testing.T) {
 	e := purgePathEdge(t,
 		route("ti.to", "classic", "tenanta"),

@@ -183,3 +183,75 @@ func TestListenPurgeRemovesStaleSocketFile(t *testing.T) {
 	}
 	pl.Close()
 }
+
+// TestListenPurgeStarPurgesTheWholeHost — {"path":"*"} is the socket twin of
+// a Carlos-Purge: * header (#173): every entry of the listener's own host, and
+// still never another host's.
+func TestListenPurgeStarPurgesTheWholeHost(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "instance.sock")
+	cache := NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes)
+	put := func(host, path, query string) CacheKey {
+		k := CacheKey{Host: host, Method: "GET", Path: path, RawQuery: query}
+		cache.Put(k, "", &CachedResponse{
+			StatusCode: 200, Header: http.Header{}, Body: []byte("hi"), StoredAt: time.Now(), TTL: time.Minute,
+		})
+		return k
+	}
+	mine := []CacheKey{put("a.example", "/one", ""), put("a.example", "/two", "q=1")}
+	other := put("other.example", "/one", "")
+
+	pl, err := ListenPurge(sock, "a.example", cache)
+	if err != nil {
+		t.Fatalf("ListenPurge: %v", err)
+	}
+	defer pl.Close()
+
+	body, _ := json.Marshal(map[string]string{"path": "*"})
+	resp, err := dialPurgeSocket(t, sock).Post("http://unix/purge", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("purge POST: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("purge status = %d, want 200", resp.StatusCode)
+	}
+	for _, k := range mine {
+		if _, ok := cache.get(k); ok {
+			t.Fatalf("%s%s survived a whole-host purge", k.Path, k.RawQuery)
+		}
+	}
+	if _, ok := cache.get(other); !ok {
+		t.Fatal("a whole-host purge on a.example's socket reached other.example")
+	}
+}
+
+// TestListenPurgeStarWithAQueryIsRefused — "*" with a query names nothing a
+// request could be stored under, so it is a malformed body, not a whole-host
+// purge and not an exact purge of a path literally called "*".
+func TestListenPurgeStarWithAQueryIsRefused(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "instance.sock")
+	cache := NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes)
+	k := CacheKey{Host: "a.example", Method: "GET", Path: "/one"}
+	cache.Put(k, "", &CachedResponse{
+		StatusCode: 200, Header: http.Header{}, Body: []byte("hi"), StoredAt: time.Now(), TTL: time.Minute,
+	})
+
+	pl, err := ListenPurge(sock, "a.example", cache)
+	if err != nil {
+		t.Fatalf("ListenPurge: %v", err)
+	}
+	defer pl.Close()
+
+	body, _ := json.Marshal(map[string]string{"path": "*", "query": "x=1"})
+	resp, err := dialPurgeSocket(t, sock).Post("http://unix/purge", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("purge POST: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("purge status = %d, want 400", resp.StatusCode)
+	}
+	if _, ok := cache.get(k); !ok {
+		t.Fatal("a refused body purged the host anyway")
+	}
+}

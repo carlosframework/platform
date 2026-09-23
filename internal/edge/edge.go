@@ -1065,7 +1065,7 @@ func (e *Edge) lookupUpstream(host string) (upstream, bool) {
 //  3. Purge tenancy is the TARGET's app and account (purgeModifier is built
 //     from up.route), while the response CACHE keys on the REQUESTED host.
 //     Those two disagree, and closing that is what the path-routing branch
-//     in resolvePurgeHost exists for — see below.
+//     in purgeHostInTenancy exists for — see below.
 //  4. Activator keying and hibernation are the TARGET's (up.hibernating and
 //     up.route come from the same entry), so a request for a flipped prefix
 //     wakes the target instance, not the requested hostname's. Correct: the
@@ -1076,7 +1076,7 @@ func (e *Edge) lookupUpstream(host string) (upstream, bool) {
 // the target's route, so a path-routed app emitting a bare Carlos-Purge still
 // purges under go.tito.io while its entry is stored under ti.to, and drops
 // nothing. The fix is the documented escape hatch: name the hostname the
-// request arrived on, Carlos-Purge-Host: ti.to. resolvePurgeHost used to
+// request arrived on, Carlos-Purge-Host: ti.to. The override check used to
 // refuse that — it required the override to name a host in the SAME app, and
 // path routing exists precisely to cross an app boundary — and now allows it
 // when a prefix on the named host selects this route. Account is still
@@ -1085,7 +1085,7 @@ func (e *Edge) lookupUpstream(host string) (upstream, bool) {
 //
 // So an app can emit Carlos-Purge-Host set to the Host header it received,
 // unconditionally, from shared code. The inbound Host is preserved end to end,
-// so on an ordinary request that equals rt.Host and takes resolvePurgeHost's
+// so on an ordinary request that equals rt.Host and takes resolvePurgeHosts'
 // own-host branch; on a path-routed one it names the front hostname and takes
 // the path-routing branch. Nothing in the app has to know which it is.
 func (e *Edge) lookupUpstreamPath(host, urlPath string) (upstream, bool) {
