@@ -15,13 +15,12 @@ import (
 func scanURL(fx *consoleFixture, app string) string { return storeURL(fx, app) + "/scan" }
 
 // grantStore drives the real operator grant so the store is provisioned — the
-// state every scan verb but `request` needs to act on.
+// state every scan verb but `request` needs to act on. The app's OWN store:
+// grantStoreIn (store_env_estate_test.go) is this for any store of the app,
+// and carries the implementation, so the two cannot drift.
 func grantStore(t *testing.T, fx *consoleFixture, token string) {
 	t.Helper()
-	declareStore(t, fx, token)
-	if status, out := postJSON(t, storeURL(fx, "titogo")+"/grant", map[string]any{}, token); status != http.StatusOK {
-		t.Fatalf("grant = %d %v", status, out)
-	}
+	grantStoreIn(t, fx, token, "")
 }
 
 // scanArmed is storeArmed plus a granted store and a working engine.

@@ -422,6 +422,21 @@ func apiPath(a apiAcct, app, tail string) string {
 	return p
 }
 
+// storeEnvTail names the environment a store verb is aimed at, as the query
+// parameter every store door reads. "" is the app's own store and adds
+// nothing at all, so this CLI's request to an older console is byte-identical
+// to the one it has always sent.
+//
+// It goes in the TAIL rather than after apiPath, because apiPath appends
+// `exact=sqid` with its own ?/& check — building the query here keeps one
+// place deciding how these paths are punctuated.
+func storeEnvTail(tail, env string) string {
+	if env == "" {
+		return tail
+	}
+	return tail + "?environment=" + url.QueryEscape(env)
+}
+
 func apiAccountStorePath(a apiAcct, tail string) string {
 	p := "/api/cli/accounts/" + url.PathEscape(a.Seg) + "/store/" + tail
 	if a.Exact {
@@ -1644,7 +1659,16 @@ type apiStoreProvisioned struct {
 }
 
 type apiStoreReply struct {
-	App           string               `json:"app"`
+	App string `json:"app"`
+	// Environment is the config environment this store belongs to, "" for the
+	// app's own. Always sent by a console that knows about environment
+	// stores; absent from an older one's reply, which decodes as "" — the
+	// only store such a console has.
+	Environment string `json:"environment"`
+	// Environments names every environment this app has a store for, and is
+	// sent ONLY on a reply about the app's own store. A reply aimed at one
+	// environment answers about that environment and lists nothing.
+	Environments  []string             `json:"environments,omitempty"`
 	Backend       string               `json:"backend"`
 	Declared      *apiStoreDeclared    `json:"declared"`
 	Grant         *apiStoreGrantBlock  `json:"grant"`
@@ -1948,11 +1972,11 @@ func (s *apiSession) scanEnforce(ctx context.Context, a apiAcct, app string, on 
 // is "", so a bare `carlos store create --app x` sends the literal `{}` body
 // handleAPIStoreCreate documents as its own default case — never a
 // zero-length body, which that door's readJSON would refuse as malformed.
-func (s *apiSession) storeCreate(ctx context.Context, a apiAcct, app, envPrefix string) (apiStoreReply, error) {
+func (s *apiSession) storeCreate(ctx context.Context, a apiAcct, app, env, envPrefix string) (apiStoreReply, error) {
 	in := struct {
 		EnvPrefix string `json:"env_prefix,omitempty"`
 	}{envPrefix}
-	status, body, err := s.postJSON(ctx, apiPath(a, app, "/store"), in)
+	status, body, err := s.postJSON(ctx, apiPath(a, app, storeEnvTail("/store", env)), in)
 	if err != nil {
 		return apiStoreReply{}, err
 	}
@@ -1970,7 +1994,7 @@ func (s *apiSession) storeCreate(ctx context.Context, a apiAcct, app, envPrefix 
 // spend its full 60-second storeGrantTimeout on backend work, so this one JSON
 // door gets a scoped client with a slightly longer deadline; mutating the
 // session's ordinary 30-second client would silently widen every later call.
-func (s *apiSession) storeProvision(ctx context.Context, a apiAcct, app string) (apiStoreReply, error) {
+func (s *apiSession) storeProvision(ctx context.Context, a apiAcct, app, env string) (apiStoreReply, error) {
 	clone := *s
 	client := *s.c
 	httpc := *s.c.httpc
@@ -1978,7 +2002,7 @@ func (s *apiSession) storeProvision(ctx context.Context, a apiAcct, app string) 
 	client.httpc = &httpc
 	clone.c = &client
 
-	status, body, err := clone.postJSON(ctx, apiPath(a, app, "/store/provision"), struct{}{})
+	status, body, err := clone.postJSON(ctx, apiPath(a, app, storeEnvTail("/store/provision", env)), struct{}{})
 	if err != nil {
 		return apiStoreReply{}, err
 	}
@@ -1998,8 +2022,8 @@ func (s *apiSession) storeProvision(ctx context.Context, a apiAcct, app string) 
 // {"error": "no store is declared..."} body once membership is already
 // proven, so apiErrorFromBody's json-first decode surfaces it verbatim like
 // any other server diagnosis; no special case is needed here.
-func (s *apiSession) storeGet(ctx context.Context, a apiAcct, app string) (apiStoreReply, error) {
-	status, body, err := s.getJSON(ctx, apiPath(a, app, "/store"))
+func (s *apiSession) storeGet(ctx context.Context, a apiAcct, app, env string) (apiStoreReply, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, storeEnvTail("/store", env)))
 	if err != nil {
 		return apiStoreReply{}, err
 	}
@@ -2023,11 +2047,11 @@ func (s *apiSession) storeGet(ctx context.Context, a apiAcct, app string) (apiSt
 // bucket == "" mints a fresh bucket; a non-empty bucket asks the walk to
 // ADOPT that existing one instead. Same omitempty shape as storeCreate's
 // prefix: a bare `--app x` with no `--bucket` sends `{}`.
-func (s *apiSession) storeGrant(ctx context.Context, a apiAcct, app, bucket string) (apiStoreReply, error) {
+func (s *apiSession) storeGrant(ctx context.Context, a apiAcct, app, env, bucket string) (apiStoreReply, error) {
 	in := struct {
 		Bucket string `json:"bucket,omitempty"`
 	}{bucket}
-	status, body, err := s.postJSON(ctx, apiPath(a, app, "/store/grant"), in)
+	status, body, err := s.postJSON(ctx, apiPath(a, app, storeEnvTail("/store/grant", env)), in)
 	if err != nil {
 		return apiStoreReply{}, err
 	}
@@ -2049,12 +2073,12 @@ func (s *apiSession) storeGrant(ctx context.Context, a apiAcct, app, bucket stri
 // rather than by a body field, matching the server's own route table
 // (internal/console/authcli.go) and restart's "no body, the whole request is
 // which door you POST to" shape (handleAPIStoreRotate's doc comment).
-func (s *apiSession) storeRotate(ctx context.Context, a apiAcct, app string, finish bool) (apiStoreReply, error) {
+func (s *apiSession) storeRotate(ctx context.Context, a apiAcct, app, env string, finish bool) (apiStoreReply, error) {
 	tail := "/store/rotate"
 	if finish {
 		tail = "/store/rotate/finish"
 	}
-	status, body, err := s.postJSON(ctx, apiPath(a, app, tail), struct{}{})
+	status, body, err := s.postJSON(ctx, apiPath(a, app, storeEnvTail(tail, env)), struct{}{})
 	if err != nil {
 		return apiStoreReply{}, err
 	}
@@ -2745,6 +2769,12 @@ type apiInstanceManifest struct {
 	Channel string   `json:"channel"`
 	Regions []string `json:"regions"`
 	Seed    []string `json:"seed"`
+	// PrivateStorage is the app's standing policy that every instance it
+	// creates gets a config environment of its own and an object store
+	// bound to it (issue #412). Echoed by the door so `carlos instances
+	// enable` can print the policy in force rather than the one just
+	// asked for.
+	PrivateStorage bool `json:"private_storage"`
 }
 
 // enableError carries the instances-manifest door's STATUS alongside its
@@ -2787,11 +2817,12 @@ func enableUnavailable(err error) bool {
 // pointers for the same reason apiConfigApply's ExecDelivery is: absent
 // means "preserve what the manifest carries", and seed's explicit empty
 // slice means "clear" — three requests the wire must keep apart.
-func (s *apiSession) instancesEnable(ctx context.Context, a apiAcct, app string, channel *string, seed *[]string) (apiInstanceManifest, error) {
+func (s *apiSession) instancesEnable(ctx context.Context, a apiAcct, app string, channel *string, seed *[]string, privateStorage *bool) (apiInstanceManifest, error) {
 	in := struct {
-		Channel *string   `json:"channel,omitempty"`
-		Seed    *[]string `json:"seed,omitempty"`
-	}{channel, seed}
+		Channel        *string   `json:"channel,omitempty"`
+		Seed           *[]string `json:"seed,omitempty"`
+		PrivateStorage *bool     `json:"private_storage,omitempty"`
+	}{channel, seed, privateStorage}
 	status, body, err := s.putJSON(ctx, apiPath(a, app, "/instances-manifest"), in)
 	if err != nil {
 		return apiInstanceManifest{}, err
@@ -2874,6 +2905,14 @@ type apiInstanceRecord struct {
 	// measured it (instanceListRecord.DBBytes). nil when unknown, or from a
 	// console that predates the field — the DB column prints a dash.
 	DBBytes *int64 `json:"db_bytes,omitempty"`
+	// PrivateStoreBucket is the bucket the CREATE door provisioned for this
+	// instance under the app's private-storage policy (issue #412). Set on
+	// exactly one response — the create that minted it — and empty
+	// everywhere else, including on a list, because it is a fact about what
+	// one request did rather than a column of the record. What names the
+	// store afterwards is Environment, and `carlos store status` is what
+	// reads it.
+	PrivateStoreBucket string `json:"private_store_bucket"`
 }
 
 // apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)

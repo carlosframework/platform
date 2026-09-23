@@ -162,6 +162,98 @@ func TestAPISessionEmailDomainVerifyWireShape(t *testing.T) {
 	}
 }
 
+func TestAPISessionEmailDomainRemoveWireShape(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/cli/apps/acct/app/email/domains/x.com" || r.Method != http.MethodDelete {
+			t.Errorf("path/method = %s %s", r.Method, r.URL.Path)
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"app": "app", "domain": "x.com", "kind": "custom", "torn_down": true,
+			"orphaned": []map[string]any{
+				{"name": "tok._domainkey.x.com", "type": "CNAME", "values": []string{"tok.dkim.amazonses.com"}, "ttl": 300},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	res, err := newTestSession(ts.URL).emailDomainRemove(context.Background(), apiAcct{Seg: "acct"}, "app", "x.com")
+	if err != nil {
+		t.Fatalf("emailDomainRemove: %v", err)
+	}
+	if !res.TornDown || len(res.Orphaned) != 1 {
+		t.Fatalf("reply = %+v, want a torn-down domain with one orphaned record", res)
+	}
+}
+
+// TestPrintDomainRemovalSaysWhichOfTheThreeThingsHappened: the outcomes are
+// not interchangeable — a sibling app kept the domain alive (nothing was
+// released), this app was the last one (the claim is free for any account),
+// or only a stranded claim existed to sweep. Printing the same line for all
+// three would tell a member nothing about whether the domain is now
+// claimable.
+func TestPrintDomainRemovalSaysWhichOfTheThreeThingsHappened(t *testing.T) {
+	render := func(res apiEmailDomainRemoveReply) string {
+		var buf bytes.Buffer
+		printDomainRemoval(&buf, res)
+		return buf.String()
+	}
+
+	kept := render(apiEmailDomainRemoveReply{
+		App: "jam", Domain: "jelly.tito.io", Kind: "custom", RemainingApps: []string{"stripe"},
+	})
+	if !strings.Contains(kept, "stripe") {
+		t.Fatalf("a kept domain does not name the app still using it:\n%s", kept)
+	}
+	if strings.Contains(kept, "claimable") {
+		t.Fatalf("a kept domain claims to have been released:\n%s", kept)
+	}
+
+	torn := render(apiEmailDomainRemoveReply{
+		App: "jam", Domain: "jelly.tito.io", Kind: "custom", TornDown: true,
+	})
+	if !strings.Contains(torn, "claimable again") {
+		t.Fatalf("a released domain does not say it is claimable again:\n%s", torn)
+	}
+
+	swept := render(apiEmailDomainRemoveReply{
+		App: "jam", Domain: "jelly.tito.io", Kind: "custom", TornDown: true, ClaimOnly: true,
+	})
+	if !strings.Contains(swept, "no domain record") {
+		t.Fatalf("an orphaned-claim sweep does not say what it swept:\n%s", swept)
+	}
+}
+
+// TestPrintDomainRemovalSeparatesDeadDKIMFromDurableRecords: of the six
+// records in a sending domain's set, only the three DKIM CNAMEs are derived
+// from the identity's own tokens, so only they are dead once it is gone.
+// The MAIL FROM MX, its SPF TXT and the DMARC TXT are deterministic
+// functions of the domain and region — telling an operator to rip those out
+// would cost them a second publish for nothing.
+func TestPrintDomainRemovalSeparatesDeadDKIMFromDurableRecords(t *testing.T) {
+	var buf bytes.Buffer
+	printDomainRemoval(&buf, apiEmailDomainRemoveReply{
+		App: "jam", Domain: "jelly.tito.io", Kind: "custom", TornDown: true,
+		Orphaned: []apiDNSRecord{
+			{Name: "tok1._domainkey.jelly.tito.io", Type: "CNAME", Values: []string{"tok1.dkim.amazonses.com"}},
+			{Name: "mail-eu-west-1.jelly.tito.io", Type: "MX", Values: []string{"10 feedback-smtp.eu-west-1.amazonses.com"}},
+			{Name: "_dmarc.jelly.tito.io", Type: "TXT", Values: []string{"v=DMARC1; p=none"}},
+		},
+	})
+	out := buf.String()
+
+	deadAt := strings.Index(out, "tok1._domainkey.jelly.tito.io")
+	durableAt := strings.Index(out, "mail-eu-west-1.jelly.tito.io")
+	if deadAt < 0 || durableAt < 0 {
+		t.Fatalf("the orphaned records were not printed at all:\n%s", out)
+	}
+	if !strings.Contains(out, "now dead") || !strings.Contains(out, "still correct") {
+		t.Fatalf("output does not separate the dead records from the durable ones:\n%s", out)
+	}
+	if deadAt > durableAt {
+		t.Fatalf("the dead records must come first — they are the ones to remove:\n%s", out)
+	}
+}
+
 func TestAPISessionEmailEnableWireShape(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/cli/apps/acct/app/email/enable" || r.Method != http.MethodPost {
@@ -989,7 +1081,7 @@ func TestEmailVerbDispatchAndRefusals(t *testing.T) {
 		return string(out), err
 	}
 
-	for _, args := range [][]string{{"email"}, {"email", "wat"}} {
+	for _, args := range [][]string{{"email"}, {"email", "wat"}, {"email", "domains"}, {"email", "domains", "wat"}} {
 		out, err := run(nil, args...)
 		if err == nil {
 			t.Fatalf("carlos %v exited 0:\n%s", args, out)
@@ -1008,6 +1100,7 @@ func TestEmailVerbDispatchAndRefusals(t *testing.T) {
 		{"email", "resume", "-app", "keymail"},
 		{"email", "credentials", "create", "-app", "keymail", "-name", "laptop"},
 		{"email", "domains", "add", "-app", "keymail", "x.com"},
+		{"email", "domains", "rm", "-app", "keymail", "x.com"},
 	} {
 		out, err := run([]string{"CARLOS_DEPLOYMENT_DIR=" + t.TempDir()}, args...)
 		if err == nil {
@@ -1223,5 +1316,46 @@ func TestPrintEmailPushSaysItIsSuspended(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// A member with more than one sender sees one line each, and a member with
+// only the app sender sees exactly what they saw before.
+func TestPrintEmailStatusRendersALinePerSender(t *testing.T) {
+	var buf bytes.Buffer
+	printEmailStatus(&buf, apiEmailReply{
+		App: "harbourmail", DailyCap: 50, Active: true,
+		Provisioned: &apiEmailProvisioned{KeyID: "AKIA1"},
+		Counts:      apiEmailCounts{Sends: 12},
+		Senders: []apiEmailSender{
+			{ID: "app", Scope: "app", Source: "domain", Active: true, DailyCap: 50, KeyID: "AKIA1",
+				Counts: apiEmailCounts{Sends: 4}},
+			{ID: "book.example.com", Scope: "instance", Source: "domain", Host: "book.example.com",
+				Active: false, PauseKind: "cap", DailyCap: 1000, KeyID: "AKIA9",
+				Counts: apiEmailCounts{Sends: 8, Bounces: 1}},
+		},
+	})
+	out := buf.String()
+	for _, want := range []string{"app", "book.example.com", "4/50", "8/1000"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status output is missing %q:\n%s", want, out)
+		}
+	}
+	if !strings.Contains(strings.ToUpper(out), "PAUSED") {
+		t.Errorf("a paused sender is not called out:\n%s", out)
+	}
+}
+
+// An older console answers with no senders array at all, and the output is
+// the output it has always been.
+func TestPrintEmailStatusWithNoSendersArrayIsUnchanged(t *testing.T) {
+	var buf bytes.Buffer
+	printEmailStatus(&buf, apiEmailReply{
+		App: "harbourmail", DailyCap: 50, Active: true,
+		Provisioned: &apiEmailProvisioned{KeyID: "AKIA1"},
+		Counts:      apiEmailCounts{Sends: 12},
+	})
+	if strings.Contains(buf.String(), "senders") {
+		t.Errorf("a reply with no senders array printed a senders heading:\n%s", buf.String())
 	}
 }

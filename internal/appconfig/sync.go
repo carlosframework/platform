@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -67,6 +68,9 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 		// render is not an overlay, it is a wholesale replacement, so
 		// syncHost refuses to let it drop keys the file on disk already holds
 		// (see its doc comment; 2026-08-02 review, CRITICAL 1 and round 2).
+		// The materialization loop sets the same flag for an UNBOUND route
+		// whose only config is its instance overlay (senders design §6.2),
+		// which is the same replacement reached by a different door.
 		defaultMissing bool
 	}
 	resolved := map[groupKey]resolution{}
@@ -140,11 +144,27 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 		}
 		resolved[k] = resolution{m: m, defaultMissing: !def.found}
 	}
+	// The instance layer (senders design §6.2), resolved per route AFTER the
+	// group base above. The group is still (Account, App, Environment) and
+	// the default bundle is still read once per app: only the third layer is
+	// per host, and it costs one listing per app plus a Get for each
+	// instance that actually has an overlay.
+	overlayFor := instanceOverlayLoader(ctx, s)
+	// One line per app when the LISTING fails, not one per route: every
+	// route of that app fails identically and for the same reason, since
+	// instanceOverlayLoader caches that failure per (account, app) —
+	// independent of Environment, which is why this is keyed on appKey and
+	// not groupKey. A per-host Get or parse failure is a DIFFERENT claim —
+	// two routes can have two separately corrupt overlay objects, each
+	// wrong for its own reason — so that case is never folded in here; see
+	// the errors.As branch below.
+	said := map[appKey]bool{}
 	for _, rt := range routes {
 		if !syncable(rt) {
 			continue
 		}
-		r := resolved[groupKey{release.RouteAccount(rt), rt.App, rt.Environment}]
+		k := groupKey{release.RouteAccount(rt), rt.App, rt.Environment}
+		r := resolved[k]
 		if r.err != nil {
 			// Loud, per route, every pass: this route is running on a stale
 			// env file until an operator fixes it. Its file is left exactly
@@ -156,10 +176,75 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 			fmt.Printf("  %s: config unresolved (environment %q), env file left as-is: %v\n", rt.Host, env, r.err)
 			continue
 		}
-		m := r.m
-		if m == nil {
-			continue
+		// The instance overlay wins per key over the group's merge, and is
+		// fetched BEFORE the m == nil skip below: an unbound route of an app
+		// with no default bundle used to resolve to "never configured" and
+		// stop here, but with an overlay it now resolves to something (senders
+		// design §6.2), so the skip has to see the overlay first.
+		//
+		// Fetched ONLY for unit-backed routes (final review, plan 4): an
+		// exec-backed route never reaches syncHost below — SyncExec renders
+		// its overlay and reports its own listing/Get failures on it — so a
+		// Get paid here would be charged and discarded for every exec-backed
+		// route that has one, which is exactly the shape step 5 targets. A
+		// Get or parse failure paid here for such a route would also print
+		// "env file left as-is" about a file this pass never writes, a claim
+		// SyncExec already makes correctly on its own. Deliberately NOT
+		// hoisting the rt.Backing check up to gate this whole block, though:
+		// that would make the "exec-backed" print below fire for an
+		// exec-backed route with no config at all, which it does not do
+		// today — the check stays exactly where it always was, and only the
+		// overlay fetch itself is narrowed.
+		var inst *Manifest
+		var instETag string
+		if rt.Backing == registry.BackingUnit {
+			var err error
+			inst, instETag, err = overlayFor(k.acct, k.app, rt.Host)
+			if err != nil {
+				var listErr *instanceOverlayListErr
+				if errors.As(err, &listErr) {
+					// Said ONCE per (account, app), not once per route: the
+					// listing this failed on is cached per app inside the
+					// loader, so every route of the app, across every
+					// environment it is bound to, fails identically and for
+					// the same reason; a line each would bury the cause under
+					// its own repetitions on a box with many routes.
+					ak := appKey{k.acct, k.app}
+					if !said[ak] {
+						said[ak] = true
+						// rt.Host anchors the line to a real route (the
+						// first one this pass happened to reach), so an
+						// operator scanning the log has something to grep
+						// for; every other route of this app is silently
+						// covered by the same line.
+						fmt.Printf("  %s/%s: instance config unresolved (seen at %s), env files left as-is: %v\n", k.acct, k.app, rt.Host, err)
+					}
+				} else {
+					// A per-host Get or parse failure, unlike the listing
+					// above, is specific to THIS route: the listing already
+					// succeeded (it named this host), so another route of
+					// the same app can have a perfectly good overlay, or a
+					// failure of its own for a different reason. Folding this
+					// into the app-level line would leave that route's stale
+					// credential file invisible, so it is reported every time.
+					fmt.Printf("  %s: instance config unresolved, env file left as-is: %v\n", rt.Host, err)
+				}
+				continue
+			}
 		}
+		m := r.m
+		if m == nil && inst == nil {
+			continue // never configured at all: this file is not ours to touch
+		}
+		// An overlay with no group base behind it is a wholesale replacement,
+		// not an overlay. it is the same state a bound route with no default
+		// bundle is in, reached without a binding. It gets the same guard:
+		// see syncHost.
+		defaultMissing := r.defaultMissing
+		if m == nil {
+			defaultMissing = true
+		}
+		m = applyInstanceOverlay(k.app, m, inst)
 		// Only unit-backed routes read /etc/carlos/apps — an exec-backed
 		// route's env comes from <DataDir>/<host>.env, which the activator
 		// owns (it also carries CARLOS_ADMIN_TOKEN, so it can't be blindly
@@ -172,7 +257,7 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 			fmt.Printf("  %s: exec-backed — config delivered by the agent's in-process loop to /data/<host>.config.env, not this pass\n", rt.Host)
 			continue
 		}
-		syncHost(rt, m, r.defaultMissing, priv, envDir, restart, ack)
+		syncHost(rt, m, defaultMissing, priv, envDir, restart, instETag, ack)
 	}
 	// An empty route list is never authority to delete anything:
 	// registry.Open silently creates an empty database when handed a wrong
@@ -249,7 +334,10 @@ func reap(routes []registry.Route, envDir string) {
 // render-diff-write-restart path at all). RenderEnv emits exactly one
 // KEY=value line per var, so the two key sets are the same by construction —
 // except for the agent-owned names applyAgentVars adds to and removes from
-// the rendered file afterward, which is why they are skipped below.
+// the rendered file afterward, which is why they are skipped below. m is the
+// route's FULL merge, all three layers of it (default, environment,
+// instance), because the question is what the file would lose, not which
+// bundle a key came from.
 //
 // Blank lines and #-comments are ignored, matching how systemd's
 // EnvironmentFile reads these files: they carry no configuration, so their
@@ -336,11 +424,15 @@ func UnitConfigApps(routes []registry.Route) [][2]string {
 // defaultMissing says the merged view is a bound environment's bundle ALONE
 // because the app has no config.json — see the guard below.
 //
+// instETag is the etag of the instance overlay this route's merge already
+// folded in (empty when the route has no overlay), carried through to the
+// ack unchanged — see ConfigAck.InstanceConfigETag.
+//
 // ack, if non-nil, is called once this route's file has actually changed
 // and a restart was attempted — never on the "up to date" early return,
 // since nothing was delivered on that pass and the ack already on file (if
 // any) from a previous pass still describes what the route is running.
-func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string, restart func(host string) error, ack func(ConfigAck)) {
+func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string, restart func(host string) error, instETag string, ack func(ConfigAck)) {
 	// The host is joined into a root-written path; a registry row carrying
 	// a separator must never place a file outside envDir. Same trust level
 	// as release's live/<host> symlinks, but this one is one line to pin.
@@ -387,21 +479,29 @@ func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.Pr
 	// properly, at the cost of changing the rendered file format.
 	if defaultMissing && existed && len(cur) > 0 {
 		lost, parsed := lostKeys(cur, m)
+		// Which overlay is standing alone. A bound route names its
+		// environment; an unbound one is here because this instance has its
+		// own config layer (senders design §6.2) and its app has no default
+		// bundle, and naming an empty environment would be a riddle.
+		alone := "this instance's own config layer"
+		if rt.Environment != "" {
+			alone = fmt.Sprintf("environment %q", rt.Environment)
+		}
 		switch {
 		case !parsed:
 			// Unparseable content has unknown keys, so nothing here can prove
 			// the render drops none of them. Assume the worst — this guard's
 			// whole job is to be wrong in the safe direction.
-			fmt.Printf("  %s: environment %q is bound but %s has no default config bundle, so the merged view is that environment ALONE — "+
+			fmt.Printf("  %s: %s has no default config bundle, so the merged view is %s ALONE — "+
 				"refusing to replace %s, which this pass cannot parse as KEY=value and so cannot prove is safe to overwrite; "+
 				"import its config (`carlos env set --app %s KEY=value ...`) or remove the file\n",
-				rt.Host, rt.Environment, rt.App, path, rt.App)
+				rt.Host, rt.App, alone, path, rt.App)
 			return
 		case len(lost) > 0:
-			fmt.Printf("  %s: environment %q is bound but %s has no default config bundle, so the merged view is that environment ALONE — "+
+			fmt.Printf("  %s: %s has no default config bundle, so the merged view is %s ALONE — "+
 				"refusing to drop %d var(s) already in %s (%s); import them (`carlos env set --app %s KEY=value ...`) "+
 				"and this route converges on the next pass, or remove the file if it is dead\n",
-				rt.Host, rt.Environment, rt.App, len(lost), path, strings.Join(lost, ", "), rt.App)
+				rt.Host, rt.App, alone, len(lost), path, strings.Join(lost, ", "), rt.App)
 			return
 		}
 	}
@@ -448,7 +548,7 @@ func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.Pr
 	// route's shape, the relay identities (if any) it just wrote, and
 	// whether the restart below woke a real process or found a hibernating
 	// one with nothing to wake.
-	a := ConfigAck{Host: rt.Host, Shape: shapeOf(rt), At: time.Now()}
+	a := ConfigAck{Schema: ConfigAckSchema, Host: rt.Host, Shape: shapeOf(rt), At: time.Now(), InstanceConfigETag: instETag}
 	if suffixes, err := relaySuffixesFromRelayVar(m, priv); err != nil {
 		// A CARLOS_RELAY entry that fails to decode is loud on its own —
 		// RenderEnv already refused this render if the failure were a

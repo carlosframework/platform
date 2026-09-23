@@ -34,7 +34,9 @@ package edge
 //     302, which Route53 counts as HEALTHY. A false-healthy check is worse
 //     than no check: it never withdraws anything, and nothing in the journal
 //     says so. Hence the answer below, placed AHEAD of every other serving
-//     path.
+//     path. (Since #174 the name, one label under the apps domain, would get
+//     the pending page's 503 instead, which Route53 scores unhealthy on
+//     every edge: wrong the other way. The probe still answers first.)
 //
 // Inert unless the deployment steers: steeringProbeHostFromEnv returns ""
 // unless CARLOS_STEERING_ZONE_ID is set AND usable — the same read, with the

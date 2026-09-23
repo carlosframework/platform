@@ -209,21 +209,45 @@ func PurgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app str
 	// Unreadable — transport error or bytes that will not parse — refuses too,
 	// the same direction as the production flag: "I could not ask" is not "no
 	// store". Absent is fine; most apps never declare one.
-	if raw, _, err := s.Get(ctx, prefix+"store.json"); err == nil {
+	// EVERY store of the app, not just store.json. Since 2026-09-19 a store
+	// may belong to a named config environment, at
+	// apps/<acct>/<app>/stores/<env>.json, and each one names backend estate
+	// exactly as the app's own does. A guard that read store.json alone would
+	// let a box sweep an app whose environment stores are live — this guard's
+	// own failure, reached through the door the newer shape opened.
+	//
+	// The listing is part of the guard, so a listing that FAILS refuses the
+	// purge, the same direction as an unreadable record: "I could not ask" is
+	// not "no store". List returns nested keys under a prefix in both store
+	// implementations (DirStore walks the root; S3Store paginates with no
+	// delimiter), which is what makes one listing enough.
+	storeKeys := []string{prefix + "store.json"}
+	envStores, lerr := s.List(ctx, prefix+"stores/")
+	if lerr != nil {
+		return fmt.Errorf("release: %s/%s: cannot list %sstores/ — refusing to purge: %w: %v",
+			acct, app, prefix, ErrStoreProvisioned, lerr)
+	}
+	storeKeys = append(storeKeys, envStores...)
+	for _, storeKey := range storeKeys {
+		raw, _, err := s.Get(ctx, storeKey)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue // absent is fine; most apps never declare one
+			}
+			return fmt.Errorf("release: %s/%s: cannot read %s — refusing to purge: %w: %v",
+				acct, app, storeKey, ErrStoreProvisioned, err)
+		}
 		var rec struct {
 			Grant       *json.RawMessage `json:"grant"`
 			Provisioned *json.RawMessage `json:"provisioned"`
 		}
 		if jerr := json.Unmarshal(raw, &rec); jerr != nil {
-			return fmt.Errorf("release: %s/%s: unparseable %sstore.json — refusing to purge: %w: %v",
-				acct, app, prefix, ErrStoreProvisioned, jerr)
+			return fmt.Errorf("release: %s/%s: unparseable %s — refusing to purge: %w: %v",
+				acct, app, storeKey, ErrStoreProvisioned, jerr)
 		}
 		if rec.Provisioned != nil || rec.Grant != nil {
 			return fmt.Errorf("%s/%s: %w", acct, app, ErrStoreProvisioned)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("release: %s/%s: cannot read %sstore.json — refusing to purge: %w: %v",
-			acct, app, prefix, ErrStoreProvisioned, err)
 	}
 	marker := AppTombstoneKey(acct, app)
 	keys, err := s.List(ctx, prefix)

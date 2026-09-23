@@ -224,6 +224,95 @@ old build, this is the way off those keys.
 **It never deletes a legacy object.** Deleting them is a separate operator
 step, and an unhurried one now that nothing resolves through them.
 
+## Releasing the platform
+
+A release is a `vX.Y.Z` tag on this repo plus signed binaries on [carlosframework/releases](https://github.com/carlosframework/releases). Everything downstream reads that one set of files: `carlos update`, the Homebrew tap, apt, and every deployment's `carlos system update`. Cut it from a green `main` and verify it from the public side, never from your build directory.
+
+1. **Tag.** `git tag -a vX.Y.Z <sha> -m "carlos vX.Y.Z"` on the `main` commit you are releasing, then `git push origin vX.Y.Z` to the forge.
+2. **Build.** Six targets, darwin, linux and windows on amd64 and arm64, each with `make build GOOS=<os> GOARCH=<arch> SHA=vX.Y.Z` from a clean checkout of the tag. Build with `TMPDIR` and `GOCACHE` on a real disk: `/tmp` is a shared tmpfs, and a full one fails the link with "no space left on device". Zip each Windows binary as a lone `carlos.exe`.
+3. **Debs.** One per architecture, built with `dpkg-deb --root-owner-group`, holding `usr/bin/carlos`. Copy the last release's `control` and change the version and the description's last sentence. Wrap the description without breaking on hyphens, or apt shows "step- by-step".
+4. **Sums and signature.** Write `SHA256SUMS.txt` over the eight files. Sign it with the ed25519 seed in SSM `/carlos/cli-update-key`, passed on stdin and never in argv, and write the signature base64-encoded to `SHA256SUMS.txt.sig`. Before signing, check that the key's public half equals `cliUpdatePubKey` in `update.go`. A mismatch publishes a release nobody can update to.
+5. **Release notes.** Draft them, and put them through copy review before anything is published. Lead with what changed for people using the CLI. Add a short section for operators, taken from the release notes below this recipe, about anything to check before rolling.
+6. **Publish.** `gh release create vX.Y.Z -R carlosframework/releases --latest --title vX.Y.Z --notes-file NOTES.md` with all ten files. Confirm it is the latest with `gh api repos/carlosframework/releases/releases/latest -q .tag_name`.
+7. **Homebrew.** In `carlosframework/homebrew-tap`, bump `Formula/carlos.rb`: the version, the four url and sha256 pairs from the published `SHA256SUMS.txt`, and the `carlos vX.Y.Z` test string. Open a PR, check each hash against the sums file, and squash-merge it.
+8. **apt.** Download the live tree, `apps/bab/apt-carlosframework/releases/<last>/site.tar.gz` from the flagship bucket, and unpack it. Add the two debs under `pool/main/c/carlos/`, and regenerate each architecture's `Packages` with `dpkg-scanpackages --multiversion`. Delete `Release`, `InRelease` and `Release.gpg`, then rebuild `Release` with `apt-ftparchive release`, passing Origin and Label `CARLOS`, Suite and Codename `stable`, the architectures and the component. Write it outside the tree first, or it lists itself. Sign `InRelease` and `Release.gpg` with the SSM key `/carlos/apt-signing-key` in a throwaway `GNUPGHOME`, set `latest.txt` to the tag, and check both signatures with `gpgv` against the tree's own keyring.
+9. **Ship apt.** Ship the directory and let `carlos ship` build the tarball. A hand-made tar with a leading `./` entry took apt down once. With `AWS_PROFILE=keymail` and `CARLOS_DEPLOYMENT_BUCKET` set to the flagship bucket, run `carlos ship -app apt-carlosframework -account-id bab -kind static -version vX.Y.Z-1 site/`, then `carlos promote -app apt-carlosframework -account-id bab vX.Y.Z-1 canary/apt` with `CARLOS_RELEASE_KEY` from SSM `/carlos/release-key` set for that one command. The channel is the literal `canary/apt`.
+
+Then verify from the public side:
+
+```sh
+v=vX.Y.Z; rel=https://github.com/carlosframework/releases/releases/download/$v
+curl -sSLO $rel/carlos-linux-arm64; curl -sSLO $rel/SHA256SUMS.txt; curl -sSLO $rel/SHA256SUMS.txt.sig
+printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00' > pub.der
+echo 'R+EO3qQ47VsuKl9Qq/pkDXBucPYvzp5lU2ut4zpnJPc=' | base64 -d >> pub.der
+base64 -d SHA256SUMS.txt.sig > sig.bin
+openssl pkeyutl -verify -pubin -inkey pub.der -keyform DER -rawin -in SHA256SUMS.txt -sigfile sig.bin
+sha256sum -c --ignore-missing SHA256SUMS.txt
+curl -sS https://apt.carlosframework.com/latest.txt          # prints $v
+carlos system update --console <console> --version $v         # then: carlos system status
+```
+
+Last, roll it: `carlos system update --console <console> --version vX.Y.Z`, then `carlos system status`. Every box should read `current` within the spread. A box that reads `rolled-back` or `refused` says why on the same line; fix that box, and do not re-cut the release.
+
+A release-specific note goes here when a release changes something an
+operator needs to check or act on before rolling it. Read the note for
+the release you are about to roll.
+
+### Tenant email senders, plan 2 of 5 (2026-09-21)
+
+This release turns the one implicit per-app email sender into an explicit
+sender record (design spec `2026-09-15-tenant-email-senders-design.md`).
+
+- SES event counts now attribute to the sender that sent them. an app
+  sharing a domain with a sibling app stops being charged for the
+  sibling's sends. a tenant watching their own numbers will see them move.
+- the app's email record moved to
+  `apps/<acct>/<app>/email/senders/app.json`, with a read fallback to the
+  old `email.json`. a console rolled back after the first sender write
+  loses any pause or rotation made in between. that has to be redone by
+  hand.
+- two prerequisites from the design spec (§4.2) before any release sends
+  with a tenant header.
+    - every domain provisioned before this release has no SES tenant
+      association, and nothing will create one on its own. a backfill, or
+      a re-run of `carlos email domains add` against every existing
+      domain, is needed before any release that sends with a tenant
+      header.
+    - the control-plane role needs `ses:CreateTenantResourceAssociation`
+      and `ses:DeleteTenantResourceAssociation` before this rolls.
+- `CARLOS_MAIL_LEGACY_SWEEP=1` is off by default. it does two separate
+  things. it deletes the bucket's legacy `email.json` objects, and it
+  drops the database's `mail_counts` table. do not set it until the
+  release after this one has been live for a while.
+
+### Tenant email senders, plan 4 of 5 (2026-09-22)
+
+This release adds the per-instance config layer (design spec
+`2026-09-15-tenant-email-senders-design.md` §6.2): a third config bundle,
+layered over an app's default and named-environment config, scoped to one
+route's host rather than the whole app.
+
+- a new failure mode comes with this layer. every config sweep now also
+  lists `apps/<acct>/<app>/instances-config/` before it converges that
+  app's routes. s3 throttling, an iam policy change that adds a prefix
+  condition to `s3:ListBucket`, or a transient 503 on that call all look
+  the same from a box: the listing fails, and every route of that app
+  freezes on its last-good config file until the listing succeeds again.
+  this holds for the whole app, not just routes with an overlay of their
+  own, because the listing runs once per app regardless of who uses the
+  layer.
+- grep the box's log for `instance config unresolved` to find it. it
+  prints once per app, naming the account, the app and one route the pass
+  reached. every other route of that app is covered by the same line and
+  the same cause.
+- it clears itself. once the listing succeeds again, the next pass
+  converges normally, with nothing to clean up by hand.
+- the in-repo iam policies grant `s3:ListBucket` on the whole deployment
+  bucket with no prefix condition, so a platform box is unaffected by this
+  on its own account's policy. check a hand-edited or self-hosted
+  deployment's policy before this rolls there, since a narrower grant is
+  exactly what would trip it.
+
 ## App config & secrets
 
 Per-app config lives in the deployment bucket

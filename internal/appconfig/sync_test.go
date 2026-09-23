@@ -400,7 +400,7 @@ func TestSyncHostRefusesNonBareHostname(t *testing.T) {
 	}
 	m := &Manifest{Schema: 1, App: "evil", Vars: map[string]Var{"A": {Kind: "env", Value: "1"}}}
 	for _, host := range []string{"../escape", "a/b", "", ".", ".."} {
-		syncHost(registry.Route{Host: host}, m, false, nil, envDir, func(string) error { return nil }, nil)
+		syncHost(registry.Route{Host: host}, m, false, nil, envDir, func(string) error { return nil }, "", nil)
 	}
 	if _, err := os.Stat(filepath.Join(envDir, "..", "escape.env")); !os.IsNotExist(err) {
 		t.Fatalf("a path-escaping host wrote outside envDir, stat err = %v", err)
@@ -1054,7 +1054,7 @@ func TestSyncHostConvergesAgentOwnedVarWithoutRewrite(t *testing.T) {
 	var restarted int
 	restart := func(string) error { restarted++; return nil }
 
-	syncHost(rt, m, false, nil, envDir, restart, nil)
+	syncHost(rt, m, false, nil, envDir, restart, "", nil)
 	path := filepath.Join(envDir, "steady.example.com.env")
 	got, err := os.ReadFile(path)
 	if err != nil {
@@ -1072,7 +1072,7 @@ func TestSyncHostConvergesAgentOwnedVarWithoutRewrite(t *testing.T) {
 	}
 
 	// Second, identical pass.
-	syncHost(rt, m, false, nil, envDir, restart, nil)
+	syncHost(rt, m, false, nil, envDir, restart, "", nil)
 	if restarted != 1 {
 		t.Fatalf("restarted = %d after second identical sync, want still 1 (no re-restart)", restarted)
 	}

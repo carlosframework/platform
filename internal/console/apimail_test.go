@@ -2,7 +2,7 @@ package console
 
 // The member half of the email API (apimail.go, tenant-email task 17). What
 // is pinned here, in the order it would hurt if lost: a stranger probing any
-// of the nine doors learns nothing (the byte-identical 404 the whole
+// of the ten doors learns nothing (the byte-identical 404 the whole
 // /api/cli surface keeps, and — new to this file — the same 404 when this
 // deployment has no SES estate at all); the standalone-credential reply is
 // the only one that ever carries a password, and it is uncacheable; a
@@ -150,7 +150,7 @@ func emailRecord(t *testing.T, fx *consoleFixture, app string) *mail.Record {
 
 // ---- the gate ---------------------------------------------------------------
 
-// TestEmailDoorsAre404ForNonMembers: on all nine doors, a token that belongs
+// TestEmailDoorsAre404ForNonMembers: on all ten doors, a token that belongs
 // to no account, an account segment that doesn't exist, and an app the
 // account never claimed are one and the same 404 — byte-identical to
 // http.NotFound's own output. This runs on an UNARMED fixture (no
@@ -182,6 +182,10 @@ func TestEmailDoorsAre404ForNonMembers(t *testing.T) {
 		}},
 		{"POST domains verify", func(base, bearer string) (int, string) {
 			return postRaw(t, base+"/domains/example.com/verify", map[string]any{}, bearer)
+		}},
+		{"DELETE domains", func(base, bearer string) (int, string) {
+			status, _, body := rawReq(t, http.MethodDelete, base+"/domains/example.com", bearer, "")
+			return status, body
 		}},
 		{"POST enable", func(base, bearer string) (int, string) {
 			return postRaw(t, base+"/enable", map[string]any{}, bearer)
@@ -253,6 +257,10 @@ func TestEmailDoorsAre404WithNoProvisioner(t *testing.T) {
 		{"POST domains verify", func() (int, string) {
 			return postRaw(t, emailURL(fx, "titogo")+"/domains/example.com/verify", map[string]any{}, token)
 		}},
+		{"DELETE domains", func() (int, string) {
+			status, _, body := rawReq(t, http.MethodDelete, emailURL(fx, "titogo")+"/domains/example.com", token, "")
+			return status, body
+		}},
 		{"POST enable", func() (int, string) {
 			return postRaw(t, emailURL(fx, "titogo")+"/enable", map[string]any{}, token)
 		}},
@@ -284,7 +292,7 @@ func TestEmailDoorsAre404WithNoProvisioner(t *testing.T) {
 
 // TestOperatorStatusBuysNothingOnMemberDoors: I3 moved the pause door off
 // apiAccountApp's member gate onto store.IsOperator — this proves that
-// move did not leak into the other eight. A fleet operator (IsOperator
+// move did not leak into the other nine. A fleet operator (IsOperator
 // true) who is NOT a member of the target account gets the exact same
 // byte-identical 404 an ordinary stranger gets on a WRITE (declare) and a
 // READ (status) member door. Operator status must buy nothing here.
@@ -473,6 +481,120 @@ func TestAPIEmailStatusLeavesARatePauseAlone(t *testing.T) {
 	}
 	if got.Provisioned.PauseKind != mail.PauseKindRate {
 		t.Fatalf("PauseKind = %q on disk, want it to survive as %q", got.Provisioned.PauseKind, mail.PauseKindRate)
+	}
+}
+
+// findSender pulls one sender's entry out of a decoded status reply's
+// senders array by id. Over HTTP the array decodes as []any of
+// map[string]any, unlike the in-process emailReply callers that see
+// []map[string]any directly.
+func findSender(t *testing.T, out map[string]any, id string) map[string]any {
+	t.Helper()
+	raw, _ := out["senders"].([]any)
+	for _, r := range raw {
+		if m, ok := r.(map[string]any); ok && m["id"] == id {
+			return m
+		}
+	}
+	t.Fatalf("no sender %q in %#v", id, out["senders"])
+	return nil
+}
+
+// putSiblingSender writes a second, non-app sender straight to its own
+// object, the way step 5's per-customer instance enable will, already
+// carrying a pause so a status-read test can seed one without going through
+// a walk that does not exist yet.
+func putSiblingSender(t *testing.T, fx *consoleFixture, app, pauseKind string, pausedAt time.Time) {
+	t.Helper()
+	if _, err := mail.PutSender(context.Background(), fx.rel, release.OpsAccount, app, &mail.Sender{
+		ID: "book.example.com", Scope: mail.ScopeInstance, Source: mail.SourceDomain, Host: "book.example.com",
+		Declared: &mail.Declared{EnvPrefix: "TITOGO_SMTP", From: "noreply@book.example.com", At: pausedAt, By: "o@example.test"},
+		Grant:    &mail.GrantBlock{Domains: []string{"book.example.com"}, DailyCap: 50, Source: "tier:free", At: pausedAt, By: "tier"},
+		Provisioned: &mail.Provisioned{
+			IAMUser: "sibling-user", KeyID: "AKIA-SIB", Active: false,
+			PauseKind: pauseKind, At: pausedAt,
+		},
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAPIEmailStatusResumesAStaleCapPauseOnANonAppSender: task 13 review,
+// round 2. The event path (enforceMailLimits) never runs for a sender that
+// is already paused, because a paused sender's IAM key sends nothing and so
+// generates no SES event to run it. The status door's own resume used to
+// look at the app sender only; it must do the same day-roll check for every
+// sender it is about to report, or a per-customer instance sender (step 5)
+// would pause at its cap and never resume, since nothing else ever reads it.
+func TestAPIEmailStatusResumesAStaleCapPauseOnANonAppSender(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-status-resume-sibling")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+	putSiblingSender(t, fx, app, mail.PauseKindCap, time.Now().AddDate(0, 0, -1))
+
+	status, out := getJSON(t, emailURL(fx, app), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v", status, out)
+	}
+
+	// The app sender's own top-level fields are exactly as before: the
+	// sibling's pause and resume must not touch them.
+	if out["active"] != true || out["daily_cap"] != float64(50) {
+		t.Fatalf("the top-level fields moved: active=%v daily_cap=%v", out["active"], out["daily_cap"])
+	}
+
+	sibling := findSender(t, out, "book.example.com")
+	if sibling["active"] != true {
+		t.Fatalf("sibling active = %v, want true. a cap pause from yesterday must clear on a status read, same as the app sender", sibling["active"])
+	}
+	if _, ok := sibling["pause_kind"]; ok {
+		t.Fatalf("sibling pause_kind = %v, want absent once resumed", sibling["pause_kind"])
+	}
+
+	sn, _, err := mail.GetSender(context.Background(), fx.rel, release.OpsAccount, app, "book.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sn.Provisioned == nil || !sn.Provisioned.Active {
+		t.Fatal("the sibling sender on disk is still paused after the status read resumed it")
+	}
+	if sn.Provisioned.PauseKind != "" {
+		t.Fatalf("PauseKind = %q on disk after resume, want cleared", sn.Provisioned.PauseKind)
+	}
+}
+
+// TestAPIEmailStatusLeavesARatePauseAloneOnANonAppSender: the same door must
+// never resume a RATE pause on a sibling sender either. That pause exists
+// because the sender is abusive, not because a budget rolled over, and it
+// needs a human, whichever sender it sits on.
+func TestAPIEmailStatusLeavesARatePauseAloneOnANonAppSender(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-status-no-resume-rate-sibling")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+	putSiblingSender(t, fx, app, mail.PauseKindRate, time.Now().AddDate(0, 0, -1))
+
+	status, out := getJSON(t, emailURL(fx, app), token)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d %v", status, out)
+	}
+
+	sibling := findSender(t, out, "book.example.com")
+	if sibling["active"] != false {
+		t.Fatalf("sibling active = %v, want false. a rate pause must never auto-resume, sibling or not", sibling["active"])
+	}
+	if sibling["pause_kind"] != mail.PauseKindRate {
+		t.Fatalf("sibling pause_kind = %v, want %q to survive", sibling["pause_kind"], mail.PauseKindRate)
+	}
+
+	sn, _, err := mail.GetSender(context.Background(), fx.rel, release.OpsAccount, app, "book.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sn.Provisioned == nil || sn.Provisioned.Active {
+		t.Fatal("the sibling sender on disk was resumed. a rate pause must never auto-resume")
+	}
+	if sn.Provisioned.PauseKind != mail.PauseKindRate {
+		t.Fatalf("PauseKind = %q on disk, want it to survive as %q", sn.Provisioned.PauseKind, mail.PauseKindRate)
 	}
 }
 
@@ -670,6 +792,191 @@ func TestAPIEmailDomainVerifyRecordsSESVerdict(t *testing.T) {
 		t.Fatalf("region status = %v, want verified", region["status"])
 	}
 	auditedBy(t, fx, app, "email-domain-verify", "alice@keymail.dev", "verified")
+}
+
+// ---- domains rm: the release door -----------------------------------------
+
+// removeEmailDomain drives the DELETE door and hands back the status and
+// the decoded reply — a 200 and a refusal are both interesting here, so it
+// never fails the test itself.
+func removeEmailDomain(t *testing.T, fx *consoleFixture, token, app, domain string) (int, map[string]any) {
+	t.Helper()
+	status, _, body := rawReq(t, http.MethodDelete, emailURL(fx, app)+"/domains/"+domain, token, "")
+	out := map[string]any{}
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("remove %s reply is not JSON (%d): %q", domain, status, body)
+	}
+	return status, out
+}
+
+// secondApp claims another app in the same account, so a domain can have
+// two referrers — the state the whole sibling rule exists for.
+func secondApp(t *testing.T, fx *consoleFixture, name string) string {
+	t.Helper()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, name, "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
+// TestAPIEmailDomainRemoveReleasesTheGlobalClaim: the defect this door
+// exists for. A claimed domain was unreachable to every other CARLOS
+// account — including the one that actually controls its DNS — until the
+// app holding it was PERMANENTLY DELETED, because mail.Teardown was the
+// only caller that could ever release a claim. After this, the claim object
+// is gone and the domain is free.
+func TestAPIEmailDomainRemoveReleasesTheGlobalClaim(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-domain-rm-claim")
+	app, domain := "titogo", "mail.example.com"
+	declareEmail(t, fx, token, app, "hello@elsewhere.example.com")
+	ensureEmailDomain(t, fx, token, app, domain)
+
+	claims, err := mail.ListDomainClaims(context.Background(), fx.srv.cfg.Releases)
+	if err != nil || len(claims) != 1 || claims[0].Domain != domain {
+		t.Fatalf("fixture broken: claims = %+v (err %v)", claims, err)
+	}
+
+	status, out := removeEmailDomain(t, fx, token, app, domain)
+	if status != http.StatusOK {
+		t.Fatalf("remove = %d %v, want 200", status, out)
+	}
+	if out["torn_down"] != true {
+		t.Fatalf("torn_down = %v, want true — this was the only referrer", out["torn_down"])
+	}
+	claims, err = mail.ListDomainClaims(context.Background(), fx.srv.cfg.Releases)
+	if err != nil || len(claims) != 0 {
+		t.Fatalf("the global claim survived the remove: %+v (err %v)", claims, err)
+	}
+	auditedBy(t, fx, app, "email-domain-remove", "alice@keymail.dev", domain)
+	if got := serial(t, fx); got != 0 {
+		t.Fatalf("serial after removing a domain = %d, want 0 — nothing in the app's own config changed", got)
+	}
+}
+
+// TestAPIEmailDomainRemoveKeepsADomainASiblingAppUses: with another app
+// still referring to the domain, the door removes ONLY the referral. The
+// identity, the DNS and the claim all stay — releasing them here would
+// revoke a sibling app's verified domain silently.
+func TestAPIEmailDomainRemoveKeepsADomainASiblingAppUses(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-domain-rm-sibling")
+	domain := "shared.example.com"
+	other := secondApp(t, fx, "marketing")
+	declareEmail(t, fx, token, "titogo", "hello@elsewhere.example.com")
+	ensureEmailDomain(t, fx, token, "titogo", domain)
+	ensureEmailDomain(t, fx, token, other, domain)
+
+	status, out := removeEmailDomain(t, fx, token, "titogo", domain)
+	if status != http.StatusOK {
+		t.Fatalf("remove = %d %v, want 200", status, out)
+	}
+	if out["torn_down"] != false {
+		t.Fatalf("torn_down = %v, want false — %s still uses the domain", out["torn_down"], other)
+	}
+	if got := strList(t, out, "remaining_apps"); len(got) != 1 || got[0] != other {
+		t.Fatalf("remaining_apps = %v, want [%s]", got, other)
+	}
+	claims, err := mail.ListDomainClaims(context.Background(), fx.srv.cfg.Releases)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("the claim was released while a sibling app still sends from the domain: %+v (err %v)", claims, err)
+	}
+	if len(fake.Identities) == 0 {
+		t.Fatal("the sibling app's SES identity was destroyed")
+	}
+}
+
+// TestAPIEmailDomainRemoveRefusesTheAppsOwnFromDomain: mail.Enable rejects a
+// From that is not at a granted domain, so removing the From's own domain
+// would break sending at the app's next re-enable rather than at the
+// command that caused it. 409, naming the From and the verb that moves it.
+func TestAPIEmailDomainRemoveRefusesTheAppsOwnFromDomain(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-domain-rm-from")
+	app, domain := "titogo", "mail.example.com"
+	declareEmail(t, fx, token, app, "hello@"+domain)
+	ensureEmailDomain(t, fx, token, app, domain)
+
+	status, out := removeEmailDomain(t, fx, token, app, domain)
+	if status != http.StatusConflict {
+		t.Fatalf("remove of the From's own domain = %d %v, want 409", status, out)
+	}
+	msg, _ := out["error"].(string)
+	if !strings.Contains(msg, "hello@"+domain) {
+		t.Fatalf("refusal does not name the From address: %q", msg)
+	}
+	if !strings.Contains(msg, "--from") {
+		t.Fatalf("refusal does not name the verb that moves the From: %q", msg)
+	}
+	claims, err := mail.ListDomainClaims(context.Background(), fx.srv.cfg.Releases)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("a refused remove still released the claim: %+v (err %v)", claims, err)
+	}
+	if rec, _, err := mail.GetDomain(context.Background(), fx.srv.cfg.Releases, fx.sqid, domain); err != nil || rec == nil {
+		t.Fatalf("a refused remove still deleted the domain record: %+v (err %v)", rec, err)
+	}
+}
+
+// TestAPIEmailDomainRemoveIs404ForADomainTheAppDoesNotUse: naming a domain
+// this app does not send from is a 404, never a quiet 200. The same 404
+// covers a domain claimed by ANOTHER account, deliberately in the same
+// words — see mail.ErrDomainNotReferenced.
+func TestAPIEmailDomainRemoveIs404ForADomainTheAppDoesNotUse(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-domain-rm-404")
+	app := "titogo"
+	declareEmail(t, fx, token, app, "hello@elsewhere.example.com")
+
+	status, out := removeEmailDomain(t, fx, token, app, "never-added.example.com")
+	if status != http.StatusNotFound {
+		t.Fatalf("remove of an unused domain = %d %v, want 404", status, out)
+	}
+	if msg, _ := out["error"].(string); !strings.Contains(msg, "carlos email status") {
+		t.Fatalf("404 does not point at the verb that lists the app's domains: %q", msg)
+	}
+}
+
+// TestAPIEmailDomainRemoveReportsACustomDomainsOrphanedRecords: a custom
+// domain's records live in the customer's zone and are the customer's to
+// remove — mail.Teardown's rule, kept. The door deletes none of them and
+// hands the whole set back so the member can see what just went stale.
+func TestAPIEmailDomainRemoveReportsACustomDomainsOrphanedRecords(t *testing.T) {
+	fx, _, writer, token := emailArmed(t, "code-email-domain-rm-custom-dns")
+	app, domain := "titogo", "mail.example.com"
+	declareEmail(t, fx, token, app, "hello@elsewhere.example.com")
+	ensureEmailDomain(t, fx, token, app, domain)
+	if len(writer.Records) != 0 {
+		t.Fatalf("fixture broken: CARLOS published a custom domain's records: %v", writer.Records)
+	}
+
+	status, out := removeEmailDomain(t, fx, token, app, domain)
+	if status != http.StatusOK {
+		t.Fatalf("remove = %d %v, want 200", status, out)
+	}
+	orphaned, ok := out["orphaned"].([]any)
+	if !ok || len(orphaned) != 6 {
+		t.Fatalf("orphaned = %v, want the whole six-record set back", out["orphaned"])
+	}
+}
+
+// TestAPIEmailDomainRemoveDeletesAPlatformDomainsRecords: the other half of
+// the same rule — records CARLOS published, CARLOS removes, and reports
+// nothing orphaned because nothing is.
+func TestAPIEmailDomainRemoveDeletesAPlatformDomainsRecords(t *testing.T) {
+	fx, _, writer, token := emailArmed(t, "code-email-domain-rm-platform-dns")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	declareEmail(t, fx, token, app, "hello@elsewhere.example.com")
+	ensureEmailDomain(t, fx, token, app, domain)
+	if len(writer.Records) == 0 {
+		t.Fatal("fixture broken: nothing was published for a platform domain")
+	}
+
+	status, out := removeEmailDomain(t, fx, token, app, domain)
+	if status != http.StatusOK {
+		t.Fatalf("remove = %d %v, want 200", status, out)
+	}
+	if len(writer.Records) != 0 {
+		t.Fatalf("a platform domain's published records survived: %v", writer.Records)
+	}
+	if orphaned, _ := out["orphaned"].([]any); len(orphaned) != 0 {
+		t.Fatalf("orphaned = %v, want empty for a platform domain", orphaned)
+	}
 }
 
 // ---- enable and the F2 grant wiring ----------------------------------------
@@ -998,6 +1305,47 @@ func TestAPIEmailPauseCapRaiseDoesNotResume(t *testing.T) {
 	}
 }
 
+// TestAPIEmailPauseRefusesAResumeInPerInstanceMode: the operator door
+// answers a permanent conflict, never the generic "try again" 502, when
+// asked to resume an app sender that has moved to per-instance senders.
+// Nothing in this release sets PerInstance itself, so this hand-sets it —
+// the point is that a retry can never succeed here, and the operator needs
+// to be told that plainly rather than sent to retry forever.
+func TestAPIEmailPauseRefusesAResumeInPerInstanceMode(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-pause-perinstance")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	provisionEmail(t, fx, fake, token, app, domain, "hello@"+domain)
+	ops := emailOperatorToken(t, fx, "code-email-pause-perinstance-ops")
+
+	if status, out := postJSON(t, emailURL(fx, app)+"/pause", map[string]any{"paused": true}, ops); status != http.StatusOK {
+		t.Fatalf("pause = %d %v", status, out)
+	}
+
+	sn, etag, err := mail.GetSender(context.Background(), fx.rel, release.OpsAccount, app, mail.SenderAppID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sn.PerInstance = true
+	if _, err := mail.PutSender(context.Background(), fx.rel, release.OpsAccount, app, sn, etag); err != nil {
+		t.Fatal(err)
+	}
+
+	status, out := postJSON(t, emailURL(fx, app)+"/pause", map[string]any{"paused": false}, ops)
+	if status != http.StatusConflict {
+		t.Fatalf("resume in per-instance mode = %d %v, want 409", status, out)
+	}
+	msg, _ := out["error"].(string)
+	if !strings.Contains(msg, "per-instance") {
+		t.Fatalf("error = %q, want it to name per-instance mode", msg)
+	}
+	if strings.Contains(strings.ToLower(msg), "try again") {
+		t.Fatalf("refusal promised a retry would help, but this refusal is permanent: %q", msg)
+	}
+	if emailRecord(t, fx, app).Provisioned.Active {
+		t.Fatal("the refused resume left the record active")
+	}
+}
+
 // TestAPIEmailPauseRefusesAnEmptyBody: neither paused nor a positive
 // daily_cap is a request that would change nothing — refused rather than
 // silently answering 200 having done nothing.
@@ -1254,5 +1602,71 @@ func TestAPIEmailPushOffTakesTheKeyOutEvenWithNoPush(t *testing.T) {
 	}
 	if _, ok := appVars(t, fx, app)[MailEventsKeyEnv]; ok {
 		t.Errorf("%s was left behind by --off with no push recorded", MailEventsKeyEnv)
+	}
+}
+
+// The reply gains a senders array and changes nothing else, so an older CLI
+// reading only the top-level fields keeps working byte for byte.
+func TestEmailReplyCarriesEverySenderAndKeepsItsTopLevelFields(t *testing.T) {
+	fx, now := mailFixture(t)
+	ctx := context.Background()
+	// emailReply reads counts for TODAY (it computes its own day from
+	// time.Now(), not from a caller-supplied clock), so the events seeded
+	// here have to land on the real day, not mailFixture's fixed 2026-08-19.
+	// otherwise MailCounts would legitimately find nothing.
+	day := time.Now().UTC().Format("2006-01-02")
+	if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, day, mail.EventSend); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", "book.example.com", day, mail.EventSend); err != nil {
+		t.Fatal(err)
+	}
+	// A second sender, written straight to its own object the way step 5's
+	// instance enable will.
+	if _, err := mail.PutSender(ctx, fx.rel, release.OpsAccount, "harbourmail", &mail.Sender{
+		ID: "book.example.com", Scope: mail.ScopeInstance, Source: mail.SourceDomain, Host: "book.example.com",
+		Declared:    &mail.Declared{EnvPrefix: "HARBOURMAIL_SMTP", From: "noreply@x.com", At: now, By: "o@example.test"},
+		Grant:       &mail.GrantBlock{Domains: []string{"x.com"}, DailyCap: 1000, Source: "operator", At: now, By: "op"},
+		Provisioned: &mail.Provisioned{IAMUser: "u2", KeyID: "AKIA9", Active: true, At: now},
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	acct, err := fx.st.AccountBySqid(release.OpsAccount)
+	if err != nil || acct == nil {
+		t.Fatalf("AccountBySqid = %v %v", acct, err)
+	}
+	rec, _, err := mail.Get(ctx, fx.rel, release.OpsAccount, "harbourmail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := fx.srv.emailReply(ctx, acct, "harbourmail", rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unchanged: the top-level fields still describe the app.
+	if out["active"] != true || out["daily_cap"] != 50 {
+		t.Fatalf("the top-level fields moved: active=%v daily_cap=%v", out["active"], out["daily_cap"])
+	}
+	counts, _ := out["counts"].(map[string]any)
+	if counts["sends"] != 2 {
+		t.Fatalf("top-level sends = %v, want the app's whole day across both senders", counts["sends"])
+	}
+
+	senders, ok := out["senders"].([]map[string]any)
+	if !ok || len(senders) != 2 {
+		t.Fatalf("senders = %#v, want two", out["senders"])
+	}
+	if senders[0]["id"] != mail.SenderAppID || senders[0]["scope"] != mail.ScopeApp {
+		t.Fatalf("the app sender is not first: %#v", senders[0])
+	}
+	if senders[1]["id"] != "book.example.com" || senders[1]["daily_cap"] != 1000 || senders[1]["host"] != "book.example.com" {
+		t.Fatalf("the second sender = %#v", senders[1])
+	}
+	first, _ := senders[0]["counts"].(map[string]any)
+	second, _ := senders[1]["counts"].(map[string]any)
+	if first["sends"] != 1 || second["sends"] != 1 {
+		t.Fatalf("per-sender counts = %v / %v, want one send each", first["sends"], second["sends"])
 	}
 }

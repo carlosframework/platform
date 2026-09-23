@@ -7,7 +7,12 @@
 // Bucket layout (deployment bucket, account-scoped like every other app key
 // internal/release writes):
 //
-//	apps/<acct>/<app>/config.json   CAS-guarded config manifest
+//	apps/<acct>/<app>/config.json                     CAS-guarded config manifest
+//	apps/<acct>/<app>/environments/<name>.json        named environment overlay
+//	apps/<acct>/<app>/instances-config/<host>.json    one instance's overlay
+//
+// The three resolve default < environment < instance, per key, and only a
+// caller that names a host gets the third (LoadMergedHost, instances.go).
 package appconfig
 
 import (

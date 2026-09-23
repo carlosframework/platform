@@ -60,13 +60,51 @@ type Deployment struct {
 // MintedBucket is the name a store gets when the deployment mints one — the
 // adopt case (an existing bucket named in the grant) never comes through here.
 func MintedBucket(d Deployment, acct, app string) string {
-	return d.BucketPrefix + acct + "-" + app
+	return MintedBucketIn(d, acct, app, "")
+}
+
+// MintedBucketIn is MintedBucket for one store of an app. An environment
+// store carries the environment as a third component, so two stores of one
+// app can never resolve to one bucket.
+func MintedBucketIn(d Deployment, acct, app, env string) string {
+	name := d.BucketPrefix + acct + "-" + app
+	if env != "" {
+		name += "-" + env
+	}
+	return name
 }
 
 // UserName is the IAM principal that owns an app's store credentials. One
 // user per app: a key can be reaped or rotated without touching any other
 // app, and the user's inline policy names exactly one bucket.
-func UserName(acct, app string) string { return "carlos-store-" + acct + "-" + app }
+func UserName(acct, app string) string { return UserNameIn(acct, app, "") }
+
+// UserNameIn is UserName for one store of an app — one principal per STORE,
+// which is what keeps an environment store's key reapable and rotatable
+// without touching the app's own, and its inline policy naming exactly one
+// bucket.
+func UserNameIn(acct, app, env string) string {
+	name := "carlos-store-" + acct + "-" + app
+	if env != "" {
+		name += "-" + env
+	}
+	return name
+}
+
+// MaxIAMUserName is AWS's hard ceiling on an IAM user name. A name over it is
+// refused by CreateUser, deep in the walk and against live AWS — the worst
+// place to learn a store cannot be named, since the grant block is already
+// written by then and the caller is left with a record naming an estate that
+// was never created.
+const MaxIAMUserName = 64
+
+// ValidUserName gates the principal name the same way ValidBucketName gates
+// the bucket: in front of the walk, before anything is created or recorded.
+//
+// The bucket half needs no separate ceiling — bucketNameRe's own length bound
+// IS S3's 63 — but nothing bounded the IAM name before environment stores
+// added a third component to it.
+func ValidUserName(name string) bool { return name != "" && len(name) <= MaxIAMUserName }
 
 // EnvDelivered reports which of the delivered variables are NOT present in
 // the app's config manifest AS THIS PACKAGE WRITES THEM — an empty result
@@ -90,7 +128,21 @@ func UserName(acct, app string) string { return "carlos-store-" + acct + "-" + a
 // unsets or clobbers a delivered var must see the same "not delivered" the
 // walk acts on.
 func EnvDelivered(ctx context.Context, s release.Store, acct, app, prefix string, wantEndpoint bool) (missing []string, err error) {
-	m, err := appconfig.Get(ctx, s, acct, app)
+	return EnvDeliveredIn(ctx, s, acct, app, "", prefix, wantEndpoint)
+}
+
+// EnvDeliveredIn is EnvDelivered against the bundle a store actually delivers
+// into: the app's default bundle for the app's own store, and the named
+// environment's bundle for an environment store. Reading the default bundle
+// for an environment store would report every name missing on every walk —
+// the short-circuit would never hold and every re-run would mint a key.
+func EnvDeliveredIn(ctx context.Context, s release.Store, acct, app, env, prefix string, wantEndpoint bool) (missing []string, err error) {
+	var m *appconfig.Manifest
+	if env == "" {
+		m, err = appconfig.Get(ctx, s, acct, app)
+	} else {
+		m, err = appconfig.LoadEnvironment(ctx, s, acct, app, env)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -138,8 +190,18 @@ func ValidBucketName(name string) bool { return bucketNameRe.MatchString(name) }
 // it must not re-choose the bucket.
 func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	sealPub *ecdh.PublicKey, acct, app, actor, source, adoptBucket string, now time.Time) (*Record, error) {
+	return GrantIn(ctx, s, p, d, sealPub, acct, app, "", actor, source, adoptBucket, now)
+}
+
+// GrantIn is Grant for one store of an app: the app's own when env is "",
+// else the store belonging to that named config environment, whose bucket,
+// IAM principal and delivered bundle are all its own. Every property Grant's
+// doc comment states holds here unchanged — the environment is another
+// coordinate of WHICH estate, never a change to how the walk behaves.
+func GrantIn(ctx context.Context, s release.Store, p Provisioner, d Deployment,
+	sealPub *ecdh.PublicKey, acct, app, env, actor, source, adoptBucket string, now time.Time) (*Record, error) {
 	// 1. resolve + write the grant block
-	rec, etag, err := Get(ctx, s, acct, app)
+	rec, etag, err := GetIn(ctx, s, acct, app, env)
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +220,7 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 		bucket = rec.Grant.Bucket // a re-run never re-chooses the bucket
 	}
 	if bucket == "" {
-		bucket = MintedBucket(d, acct, app)
+		bucket = MintedBucketIn(d, acct, app, env)
 	}
 	// Before anything is created or recorded: the name is about to become the
 	// IAM policy's resource ARN, so it is checked whether it was minted from a
@@ -166,9 +228,20 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	if !ValidBucketName(bucket) {
 		return nil, fmt.Errorf("objstore: invalid bucket name %q", bucket)
 	}
+	// The principal's name is checked in the same breath, and for the same
+	// reason: an environment store's name carries a third component, so a
+	// long enough (account, app, environment) is unnameable to IAM. Learning
+	// that at CreateUser would mean a grant block already written over an
+	// estate that was never created — the shape Teardown has to treat as
+	// live. The sentence names the parts, since the member can shorten one.
+	user := UserNameIn(acct, app, env)
+	if !ValidUserName(user) {
+		return nil, fmt.Errorf("objstore: IAM user name %q is %d characters, over AWS's %d — shorten the account, app or environment name",
+			user, len(user), MaxIAMUserName)
+	}
 	if rec.Grant == nil {
 		rec.Grant = &GrantBlock{Backend: d.Backend, Bucket: bucket, Source: source, At: now, By: actor}
-		if etag, err = Put(ctx, s, acct, app, rec, etag); err != nil {
+		if etag, err = PutIn(ctx, s, acct, app, env, rec, etag); err != nil {
 			return nil, err
 		}
 	}
@@ -193,7 +266,6 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	if rec.Scanning != nil {
 		deny = rec.Scanning.Enforce
 	}
-	user := UserName(acct, app)
 	arn, err := p.EnsureUser(ctx, user, UserPath, "arn:aws:s3:::"+bucket, deny)
 	if err != nil {
 		return nil, fmt.Errorf("objstore: ensure user %s: %w", user, err)
@@ -206,7 +278,7 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	// wrong one, which only a re-walk (which rewrites the set, and unsets
 	// _ENDPOINT when there is no longer an endpoint) can put right.
 	if rec.Provisioned != nil && rec.Provisioned.Endpoint == d.Endpoint {
-		missing, err := EnvDelivered(ctx, s, acct, app, rec.Declared.EnvPrefix, d.Endpoint != "")
+		missing, err := EnvDeliveredIn(ctx, s, acct, app, env, rec.Declared.EnvPrefix, d.Endpoint != "")
 		if err != nil {
 			return nil, err
 		}
@@ -236,7 +308,7 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 		return nil, fmt.Errorf("objstore: mint key for %s: %w", user, err)
 	}
 	// 5. deliver — the secret's ONLY landing place (§7)
-	if err := writeEnv(ctx, s, sealPub, acct, app, rec.Declared.EnvPrefix, bucket, region, d.Endpoint, id, secret); err != nil {
+	if err := writeEnv(ctx, s, sealPub, acct, app, env, rec.Declared.EnvPrefix, bucket, region, d.Endpoint, id, secret); err != nil {
 		return nil, err
 	}
 	// 6. record success — after the secret is recorded, never before (§5).
@@ -249,7 +321,7 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	}
 	rec.Provisioned = &Provisioned{Bucket: bucket, Region: region, Endpoint: d.Endpoint,
 		IAMUser: user, UserARN: arn, KeyID: id, PrevKeyID: prev, At: now}
-	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
+	if _, err := PutIn(ctx, s, acct, app, env, rec, etag); err != nil {
 		if !errors.Is(err, release.ErrCASConflict) {
 			return nil, err
 		}
@@ -271,7 +343,7 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 		// DELIVERED a credential of its own; overwriting it would strand
 		// exactly what this retry protects against, so that conflict is the
 		// caller's to see.
-		fresh, freshEtag, gerr := Get(ctx, s, acct, app)
+		fresh, freshEtag, gerr := GetIn(ctx, s, acct, app, env)
 		if gerr != nil {
 			return nil, err
 		}
@@ -283,7 +355,7 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 			return nil, err
 		}
 		fresh.Provisioned = rec.Provisioned
-		if _, perr := Put(ctx, s, acct, app, fresh, freshEtag); perr != nil {
+		if _, perr := PutIn(ctx, s, acct, app, env, fresh, freshEtag); perr != nil {
 			return nil, perr
 		}
 		return fresh, nil
@@ -334,7 +406,15 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 // delivered key, which is the exact failure the retry exists to prevent.
 func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
 	acct, app string, now time.Time) (*Record, error) {
-	rec, etag, err := Get(ctx, s, acct, app)
+	return RotateIn(ctx, s, p, sealPub, acct, app, "", now)
+}
+
+// RotateIn is Rotate for one store of an app. Coordinates come from that
+// store's own record, so a rotation of an environment store never reaches for
+// the app store's bucket, principal or bundle.
+func RotateIn(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+	acct, app, env string, now time.Time) (*Record, error) {
+	rec, etag, err := GetIn(ctx, s, acct, app, env)
 	if err != nil {
 		return nil, err
 	}
@@ -365,13 +445,13 @@ func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 	}
 	// 4. deliver — same names, same single CAS write, same validation of the
 	// credential halves before sealing (writeEnv owns that rail).
-	if err := writeEnv(ctx, s, sealPub, acct, app, rec.Declared.EnvPrefix,
+	if err := writeEnv(ctx, s, sealPub, acct, app, env, rec.Declared.EnvPrefix,
 		pr.Bucket, pr.Region, pr.Endpoint, id, secret); err != nil {
 		return nil, err
 	}
 	// 5. record: the key just retired from live becomes the pending one.
 	pr.PrevKeyID, pr.KeyID, pr.At = pr.KeyID, id, now
-	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
+	if _, err := PutIn(ctx, s, acct, app, env, rec, etag); err != nil {
 		if !errors.Is(err, release.ErrCASConflict) {
 			return nil, err
 		}
@@ -382,7 +462,7 @@ func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 		// names another key, a concurrent rotation delivered a credential of
 		// its own; overwriting it would strand exactly what we are protecting
 		// against, so the conflict is the caller's to see.
-		fresh, freshEtag, gerr := Get(ctx, s, acct, app)
+		fresh, freshEtag, gerr := GetIn(ctx, s, acct, app, env)
 		if gerr != nil {
 			return nil, err
 		}
@@ -390,7 +470,7 @@ func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 			return nil, err
 		}
 		fresh.Provisioned = pr
-		if _, perr := Put(ctx, s, acct, app, fresh, freshEtag); perr != nil {
+		if _, perr := PutIn(ctx, s, acct, app, env, fresh, freshEtag); perr != nil {
 			return nil, perr
 		}
 		return fresh, nil
@@ -408,7 +488,13 @@ func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 // timer: only the member knows every host, worker and hibernating tenant has
 // picked the new pair up.
 func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app string) (*Record, error) {
-	rec, etag, err := Get(ctx, s, acct, app)
+	return RotateFinishIn(ctx, s, p, acct, app, "")
+}
+
+// RotateFinishIn is RotateFinish for one store of an app — the pending key it
+// deletes is that store's own, named by that store's own record.
+func RotateFinishIn(ctx context.Context, s release.Store, p Provisioner, acct, app, env string) (*Record, error) {
+	rec, etag, err := GetIn(ctx, s, acct, app, env)
 	if err != nil {
 		return nil, err
 	}
@@ -426,7 +512,7 @@ func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app
 	// backend did would strand a live credential nothing names, which is the
 	// one thing the reap exists to clean up and the estate exists to avoid.
 	pr.PrevKeyID = ""
-	if _, err := Put(ctx, s, acct, app, rec, etag); err != nil {
+	if _, err := PutIn(ctx, s, acct, app, env, rec, etag); err != nil {
 		return nil, err
 	}
 	return rec, nil
@@ -458,7 +544,15 @@ func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app
 // which is precisely the failure §9's ordering rule exists to prevent. Only a
 // record with NO grant at all — declared, never acted on — dies trivially.
 func Teardown(ctx context.Context, s release.Store, p Provisioner, sc Scanner, acct, app string) error {
-	rec, _, err := Get(ctx, s, acct, app)
+	return TeardownIn(ctx, s, p, sc, acct, app, "")
+}
+
+// TeardownIn is Teardown for one store of an app. Tearing an environment
+// store down never touches the app's own store, or any other environment's:
+// the bucket, the principal and the bundle the vars come out of are all named
+// by this record alone.
+func TeardownIn(ctx context.Context, s release.Store, p Provisioner, sc Scanner, acct, app, env string) error {
+	rec, _, err := GetIn(ctx, s, acct, app, env)
 	if err != nil {
 		return err
 	}
@@ -474,7 +568,7 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, sc Scanner, a
 		startBucket = rec.Grant.Bucket
 	}
 	if rec.Grant == nil && rec.Provisioned == nil {
-		return deleteRecordIfUnchanged(ctx, s, acct, app, startKeyID, startBucket)
+		return deleteRecordIfUnchanged(ctx, s, acct, app, env, startKeyID, startBucket)
 	}
 	// Everything below spends backend authority, and a nil Provisioner is a
 	// deployment that has none — an ordinary shape (console Config.
@@ -493,7 +587,7 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, sc Scanner, a
 	// name there is not a guess: EnsureUser is called with exactly
 	// UserName(acct, app), so a principal created by a grant that never
 	// recorded itself is still findable by name.
-	bucket, user := "", UserName(acct, app)
+	bucket, user := "", UserNameIn(acct, app, env)
 	switch {
 	case rec.Provisioned != nil:
 		bucket, user = rec.Provisioned.Bucket, rec.Provisioned.IAMUser
@@ -563,7 +657,52 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, sc Scanner, a
 	// root). An app that was never configured has nothing of ours to remove
 	// and must not have that refusal strand its backend teardown — so if none
 	// of the names are present, this step is already converged.
-	m, err := appconfig.Get(ctx, s, acct, app)
+	if err := unsetDelivered(ctx, s, acct, app, env, unsets); err != nil {
+		return err
+	}
+	// The scan sidecar, before the record. It is the only other object under
+	// this app's prefix that this package writes, and an orphan left behind
+	// makes the app NAME unusable: the claim gate refuses a name whose prefix
+	// still holds any key, and the box-side auto-purge never reaches it
+	// because the tombstone goes last. Delete is idempotent on an absent key,
+	// so a store that was never swept costs one no-op.
+	//
+	// Only the app's own store has one. Scanning is (acct, app)-scoped
+	// throughout — Sweep's cursor, ScanResultKey, the queue — so an
+	// environment store has no sidecar to orphan, and deleting ScanKey here
+	// would destroy the APP store's sweep cursor while tearing an
+	// environment's estate down (2026-09-19 spec §9).
+	if env == "" {
+		if err := s.Delete(ctx, ScanKey(acct, app)); err != nil {
+			return fmt.Errorf("objstore: delete scan sidecar for %s/%s: %w", acct, app, err)
+		}
+	}
+	// Last (§9). Everything it named is gone.
+	return deleteRecordIfUnchanged(ctx, s, acct, app, env, startKeyID, startBucket)
+}
+
+// unsetDelivered removes the delivered set from the bundle a store delivers
+// INTO — the app's default bundle, or the named environment's.
+//
+// The presence check is why this is one helper rather than two call sites:
+// appconfig REFUSES an unset-only apply against a bundle that does not exist,
+// because creating one would mint an empty manifest, which means "configured,
+// then fully unset" to Sync — which converges every route's env file to
+// empty, as root. A store whose bundle was never configured has nothing of
+// ours to remove and must not have that refusal strand its backend teardown.
+// An environment store is the likelier shape to meet it: its bundle exists
+// only because delivery created it, so a crashed grant can leave an estate
+// with no bundle at all.
+func unsetDelivered(ctx context.Context, s release.Store, acct, app, env string, unsets []string) error {
+	var (
+		m   *appconfig.Manifest
+		err error
+	)
+	if env == "" {
+		m, err = appconfig.Get(ctx, s, acct, app)
+	} else {
+		m, err = appconfig.LoadEnvironment(ctx, s, acct, app, env)
+	}
 	if err != nil {
 		return fmt.Errorf("objstore: read config for %s/%s: %w", acct, app, err)
 	}
@@ -574,22 +713,19 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, sc Scanner, a
 			break
 		}
 	}
-	if present {
+	if !present {
+		return nil
+	}
+	if env == "" {
 		if _, err := appconfig.Apply(ctx, s, acct, app, nil, unsets); err != nil {
 			return fmt.Errorf("objstore: remove store config for %s/%s: %w", acct, app, err)
 		}
+		return nil
 	}
-	// The scan sidecar, before the record. It is the only other object under
-	// this app's prefix that this package writes, and an orphan left behind
-	// makes the app NAME unusable: the claim gate refuses a name whose prefix
-	// still holds any key, and the box-side auto-purge never reaches it
-	// because the tombstone goes last. Delete is idempotent on an absent key,
-	// so a store that was never swept costs one no-op.
-	if err := s.Delete(ctx, ScanKey(acct, app)); err != nil {
-		return fmt.Errorf("objstore: delete scan sidecar for %s/%s: %w", acct, app, err)
+	if _, err := appconfig.ApplyEnvironment(ctx, s, acct, app, env, nil, unsets); err != nil {
+		return fmt.Errorf("objstore: remove store config for %s/%s environment %s: %w", acct, app, env, err)
 	}
-	// Last (§9). Everything it named is gone.
-	return deleteRecordIfUnchanged(ctx, s, acct, app, startKeyID, startBucket)
+	return nil
 }
 
 // deleteRecordIfUnchanged is the final step of Teardown: delete the record,
@@ -619,8 +755,8 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, sc Scanner, a
 // kind guarded these walks until #381 — so if this reference ever stops
 // resolving, the sentence above is a claim about nothing and this window is a
 // whole walk wide again.
-func deleteRecordIfUnchanged(ctx context.Context, s release.Store, acct, app, startKeyID, startBucket string) error {
-	fresh, _, err := Get(ctx, s, acct, app)
+func deleteRecordIfUnchanged(ctx context.Context, s release.Store, acct, app, env, startKeyID, startBucket string) error {
+	fresh, _, err := GetIn(ctx, s, acct, app, env)
 	if err != nil {
 		return fmt.Errorf("objstore: re-read store record for %s/%s: %w", acct, app, err)
 	}
@@ -637,7 +773,7 @@ func deleteRecordIfUnchanged(ctx context.Context, s release.Store, acct, app, st
 	if keyID != startKeyID || bucket != startBucket {
 		return fmt.Errorf("objstore: store record for %s/%s changed during teardown — re-run: %w", acct, app, release.ErrCASConflict)
 	}
-	if err := s.Delete(ctx, Key(acct, app)); err != nil {
+	if err := s.Delete(ctx, KeyIn(acct, app, env)); err != nil {
 		return fmt.Errorf("objstore: delete store record for %s/%s: %w", acct, app, err)
 	}
 	return nil
@@ -655,7 +791,7 @@ func deleteRecordIfUnchanged(ctx context.Context, s release.Store, acct, app, st
 // longer uses. The set half is always non-empty, so this never trips
 // applyAt's refusal to create a bundle on an unset-only call.
 func writeEnv(ctx context.Context, s release.Store, sealPub *ecdh.PublicKey,
-	acct, app, prefix, bucket, region, endpoint, keyID, secret string) error {
+	acct, app, env, prefix, bucket, region, endpoint, keyID, secret string) error {
 	bucketName, regionName, endpointName, accessKeyName, secretKeyName := EnvNames(prefix)
 	sets := map[string]appconfig.Var{
 		bucketName: {Kind: "env", Value: bucket},
@@ -686,8 +822,19 @@ func writeEnv(ctx context.Context, s release.Store, sealPub *ecdh.PublicKey,
 		}
 		sets[half.name] = appconfig.Var{Kind: "secret", Envelope: env}
 	}
-	if _, err := appconfig.Apply(ctx, s, acct, app, sets, unsets); err != nil {
-		return fmt.Errorf("objstore: deliver store config for %s/%s: %w", acct, app, err)
+	// The bundle the store belongs to, which is the bundle the instances
+	// bound to it already read. ApplyEnvironment is the same one-write
+	// contract as Apply, touches the same per-app generation object, and
+	// applies the same refusal to create a bundle on an unset-only call —
+	// the set half here is always non-empty, so that refusal is never met.
+	if env == "" {
+		if _, err := appconfig.Apply(ctx, s, acct, app, sets, unsets); err != nil {
+			return fmt.Errorf("objstore: deliver store config for %s/%s: %w", acct, app, err)
+		}
+		return nil
+	}
+	if _, err := appconfig.ApplyEnvironment(ctx, s, acct, app, env, sets, unsets); err != nil {
+		return fmt.Errorf("objstore: deliver store config for %s/%s environment %s: %w", acct, app, env, err)
 	}
 	return nil
 }

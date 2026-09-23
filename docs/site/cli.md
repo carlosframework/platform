@@ -594,6 +594,53 @@ holds the account's authoritative data, and until a batch of orders drains
 home it holds order data in its own region — so the placement set is an
 explicit decision on the home's record, never a default.
 
+#### Storage of its own, for every instance
+
+`--private-storage` on `enable` is one declaration that changes what every
+later `create` does. The app says, once, that each of its instances gets a
+config environment of its own with an object store bound to it — and from
+then on `carlos instances create` derives the environment from the host's
+first label, provisions that environment's bucket and IAM user, and delivers
+the coordinates into the bundle the new instance reads. No `store create`, no
+operator, no second command.
+
+```sh
+carlos instances enable --app jam --private-storage
+carlos instances create --app jam --host acme.jam.bab.oncarlos.com
+#   created instance acme.jam.bab.oncarlos.com (channel stable, environment acme)
+#     private storage: bucket carlos-bab-jam-acme
+```
+
+This is the shape for a managed product with one instance per customer, and
+the split is the point: declaring the policy is a signed-in person's act that
+no service credential can perform, while spending it is the ordinary create
+door an `instance`-role credential already reaches. So a public signup path
+provisions a tenant's bucket without ever holding the power to create one.
+
+Three things to know before you turn it on:
+
+- The account needs an **approved storage entitlement** (`carlos store
+  apply`) and the deployment needs object storage configured. `enable`
+  refuses the policy rather than letting it fail once per signup.
+- The host's first label becomes the environment name, so it must be a legal
+  one: lowercase letters, digits and hyphens, at most 32 characters, and not
+  `default`. A label that cannot name a store is refused at `create`, before
+  anything is written.
+- **Nothing is ever torn down automatically.** Deleting an instance leaves
+  its bucket, exactly as it already leaves the parked database. `carlos store
+  status --app <a>` lists every store the app has, which is where an
+  abandoned one is visible; destroying it is the console's own action, behind
+  the typed bucket name and a passkey.
+
+An app may have at most 1000 environment stores by default; a deployment sets
+its own limit with `CARLOS_STORE_MAX_PER_APP`. The limit exists because each
+store is an IAM user as well as a bucket, and AWS allows 5,000 IAM users per
+account — so it bounds one app, not the deployment. Five apps at the default
+would reach that quota between them.
+
+`--private-storage=false` turns the policy off. Instances created before it
+keep the bindings and buckets they already have.
+
 Typed on a box with no sub-verb, `carlos instances` does something different:
 it lists that box's own registry routes, backing and owning unit included.
 Off the box, [carlos routes](/docs/cli#carlos-routes) answers the same
@@ -851,6 +898,41 @@ it was measured and can be up to a day old. Sizing a bucket means listing
 every object in it, and `status` does not do that on each call. A fresh store
 reads "not measured yet" until the next sweep.
 
+#### A store for one environment
+
+A store normally belongs to the app: one bucket, one credential, delivered
+into the app's default config bundle, and every instance of the app reads it.
+`--environment` declares a store that belongs to one named config bundle
+instead — its own bucket, its own credential, delivered into that bundle, so
+only the instances bound to it can reach it. An instance gets a bucket of its
+own by being the only instance bound to its environment.
+
+```sh
+carlos env set --app hello --environment acme APP_ORIGIN=https://acme.example.com
+carlos instances create --app hello --host acme.bab.oncarlos.com --channel edge --environment acme
+carlos domains attach --app hello --route acme.bab.oncarlos.com acme.example.com
+carlos store create --app hello --environment acme
+carlos store status --app hello --environment acme
+```
+
+The instance sits at a free label under the account's platform domain; the
+customer's own hostname is attached to it afterwards. `--route` is required
+on `domains attach` once an app has more than one instance — the console
+refuses to guess which one a hostname belongs to.
+
+`create`, `status`, `grant` and `rotate` all take `--environment`, and each
+acts on that store alone. Without it they act on the app's own store, exactly
+as they always have — nothing about an app with no environment stores changes.
+
+`carlos store status --app hello` also names every environment this app has a
+store for. Tearing a store down is always an explicit act, so an environment
+nobody uses keeps its bucket and keeps billing until someone destroys it;
+this line is where you see one.
+
+Two instances bound to the same environment share its store, the same way
+they share its config. That is visible rather than refused: `status` names
+the environment a store belongs to.
+
 `carlos store rotate` mints a fresh credential and leaves the old one live
 until you run it again with `--finish`, so the app has a window to pick the
 new one up. Rotating, declaring and reading status are member verbs and want
@@ -1031,6 +1113,19 @@ keeps polling until SES confirms them, giving up after ten minutes unless
 `--timeout` says otherwise; a wait that gives up exits non-zero and names what
 SES never confirmed. `carlos email domains add` is that same half on its own,
 for a second domain on an app already declared.
+
+`carlos email domains rm --app hello example.com` is the way back out. A
+sending domain can be claimed by exactly one CARLOS account at a time, so a
+domain one app holds is unavailable to everybody else — including the
+account that actually controls its DNS — until something releases it. `rm`
+is that something: it stops the app sending from the domain and, when it was
+the last app using it, deletes the SES identity and releases the claim, so
+another account can add and verify the domain. It refuses while the domain is
+where the app's own From address sits — move that first with `carlos email
+enable --app hello --from <addr>`. A custom domain's DNS records are yours,
+so `rm` prints them rather than deleting them: the DKIM CNAMEs are dead with
+the identity, while the MX, SPF and DMARC records stay correct if you ever
+add the domain back.
 
 `carlos email test` sends a real message and reports what SES said about it.
 It sends through a throwaway standalone credential it mints and revokes
@@ -1241,8 +1336,10 @@ one app, which also means it cannot create apps.
 
 One door stays shut to every role: `carlos instances enable`, which writes the
 manifest bounding which domain, pool and regions an instance may be created
-in. A person enables the app once and the credential provisions inside those
-bounds afterwards.
+in — and, with `--private-storage`, whether each instance gets an object store
+of its own. A person enables the app once and the credential provisions inside
+those bounds afterwards, including minting a tenant's bucket it could never
+have created directly.
 
 The secret prints once, same as a fleet token, and the same distinction
 applies at the other end: `rotate` refuses the credential's next call with

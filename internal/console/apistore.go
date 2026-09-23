@@ -72,6 +72,34 @@ func storeNoBucket(w http.ResponseWriter) {
 // and hand-repaired records both exist, so the fallback is the same default a
 // fresh declaration would take rather than an empty prefix that would render
 // variables named "_BUCKET".
+// storeEnvParam reads the environment a store door is aimed at, from
+// ?environment=. Absent is "" — the app's own store, and every request made
+// before environment stores existed.
+//
+// One helper for all six doors on purpose: the create door is the only one
+// with a body, and rotate and finish document that they read none at all
+// ("a rotation has no arguments"), so a body field would have made the
+// spelling differ per door for no reason a member could predict. It is the
+// same query parameter, with the same name, that the config plane already
+// uses (apiconfig.go's ?environment=) — a store delivers INTO a bundle, so
+// the two planes naming it differently would be a seam with no meaning.
+//
+// Validated here rather than in the walk: a refusal costs nothing, and an
+// invalid name reaching objstore would be refused there anyway, one round
+// trip later and with a less useful sentence.
+func (s *Server) storeEnvParam(w http.ResponseWriter, r *http.Request) (string, bool) {
+	env := strings.TrimSpace(r.URL.Query().Get("environment"))
+	if env == "" {
+		return "", true
+	}
+	if !appconfig.ValidEnvironmentName(env) {
+		jsonError(w, http.StatusBadRequest,
+			fmt.Sprintf("invalid environment %q — want ^[a-z0-9-]{1,32}$, and not \"default\"", env))
+		return "", false
+	}
+	return env, true
+}
+
 func storeEffectivePrefix(rec *objstore.Record) string {
 	if rec != nil && rec.Declared != nil && rec.Declared.EnvPrefix != "" {
 		return rec.Declared.EnvPrefix
@@ -182,7 +210,7 @@ func tenantEntitlement(e *objstore.Entitlement, ctx context.Context) *storeEntit
 	return out
 }
 
-func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec *objstore.Record) (map[string]any, error) {
+func (s *Server) storeReply(ctx context.Context, acct *Account, app, env string, rec *objstore.Record) (map[string]any, error) {
 	entitlement, _, err := objstore.GetEntitlement(ctx, s.cfg.Releases, acct.Sqid)
 	if err != nil {
 		return nil, err
@@ -197,14 +225,22 @@ func (s *Server) storeReply(ctx context.Context, acct *Account, app string, rec 
 	names = append(names, accessKey, secretKey)
 	missing := []string{}
 	if rec.Provisioned != nil {
-		got, err := objstore.EnvDelivered(ctx, s.cfg.Releases, acct.Sqid, app, prefix, wantEndpoint)
+		// The bundle this store DELIVERS into, which for an environment store
+		// is not the app's default one. Asking the default bundle would
+		// report every delivered variable missing, on every status call, for
+		// every environment store.
+		got, err := objstore.EnvDeliveredIn(ctx, s.cfg.Releases, acct.Sqid, app, env, prefix, wantEndpoint)
 		if err != nil {
 			return nil, err
 		}
 		missing = append(missing, got...)
 	}
 	return map[string]any{
-		"app":         app,
+		"app": app,
+		// "" for the app's own store. Omitting it when empty would make an
+		// old CLI and a new one disagree about which store a reply describes,
+		// so it is always present and always says which.
+		"environment": env,
 		"entitlement": tenantEntitlement(entitlement, ctx),
 		"backend":     s.cfg.StoreDeployment.Backend,
 		"declared":    rec.Declared,
@@ -356,9 +392,24 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("invalid env prefix %q — want ^[A-Z][A-Z0-9_]{0,31}$ (e.g. %s)", req.EnvPrefix, objstore.DefaultEnvPrefix))
 		return
 	}
+	env, ok := s.storeEnvParam(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
 	defer cancel()
-	rec, etag, err := objstore.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+	// The environment-store ceiling (issue #412 §8) is enforced HERE as well
+	// as on the automatic path. A cap that only the create-an-instance door
+	// respected would be a cap anyone could step over by hand, and the
+	// footprint it bounds — a bucket and an IAM user per store, against
+	// IAM's per-account limits — does not care which door minted it.
+	// Re-declaring a store that already exists is never capped; storeCeiling
+	// carries that carve-out.
+	if ref := s.storeCeiling(ctx, acct, app, env); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
+	rec, etag, err := objstore.GetIn(ctx, s.cfg.Releases, acct.Sqid, app, env)
 	if err != nil {
 		// Logged, not returned: a store error carries bucket names, endpoints
 		// and request ids. The caller gets the fixed sentence, and a retry is
@@ -403,7 +454,7 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if rec.Declared == nil || storeEffectivePrefix(rec) != prefix {
 		rec.Declared = &objstore.Declared{EnvPrefix: prefix, At: time.Now().UTC(), By: addr}
-		if _, err := objstore.Put(ctx, s.cfg.Releases, acct.Sqid, app, rec, etag); err != nil {
+		if _, err := objstore.PutIn(ctx, s.cfg.Releases, acct.Sqid, app, env, rec, etag); err != nil {
 			if errors.Is(err, release.ErrCASConflict) {
 				// Someone else wrote this record between our read and our write —
 				// plausibly the operator's grant landing. Re-read and re-ask; this
@@ -419,10 +470,10 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 		// Audited, unlike a read: this is the request an operator will act on by
 		// spending money in the deployment's own cloud account, so who asked and
 		// under what prefix has to be visible to anyone reading rows.
-		s.audit(acct, app, addr, "store-create", "declared a store with env prefix "+prefix+" (cli)")
+		s.audit(acct, app, addr, "store-create", "declared a store with env prefix "+prefix+storeEnvSuffix(env)+" (cli)")
 	}
 	// No bumpSerial: nothing a box reads has changed. See the file comment.
-	out, err := s.storeReply(ctx, acct, app, rec)
+	out, err := s.storeReply(ctx, acct, app, env, rec)
 	if err != nil {
 		log.Printf("console: api store reply %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "the store was declared, but its status could not be read — try `carlos store status`")
@@ -454,9 +505,13 @@ func (s *Server) handleAPIStoreGet(w http.ResponseWriter, r *http.Request) {
 		storeNoBucket(w)
 		return
 	}
+	env, ok := s.storeEnvParam(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
 	defer cancel()
-	rec, _, err := objstore.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+	rec, _, err := objstore.GetIn(ctx, s.cfg.Releases, acct.Sqid, app, env)
 	if err != nil {
 		log.Printf("console: api store status %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read the store record — try again")
@@ -466,16 +521,71 @@ func (s *Server) handleAPIStoreGet(w http.ResponseWriter, r *http.Request) {
 		// A state, not a failure — and a 404 rather than an empty record,
 		// because "no store" and "a store with nothing filled in yet" are
 		// genuinely different things for the CLI to print.
-		jsonError(w, http.StatusNotFound, "no store is declared for this app — run `carlos store create`")
+		if env != "" {
+			jsonError(w, http.StatusNotFound,
+				"no store is declared for this app's "+env+" environment — run `carlos store create --environment "+env+"`")
+			return
+		}
+		// The app has no store of its OWN — but it may have environment
+		// stores, and this is the shape where answering "no store" is most
+		// wrong. An app whose storage is entirely per-environment (a managed
+		// product's, where every tenant is a bundle) would have every one of
+		// its buckets hidden behind a 404 that says it has none. That is the
+		// exact opposite of what this listing exists for: a store nobody
+		// reads still bills, and teardown is explicit.
+		envs, lerr := objstore.StoreEnvironments(ctx, s.cfg.Releases, acct.Sqid, app)
+		if lerr != nil {
+			log.Printf("console: api store environments %s/%s: %v", acct.Sqid, app, lerr)
+			jsonError(w, http.StatusBadGateway, "could not read the store record — try again")
+			return
+		}
+		if len(envs) == 0 {
+			jsonError(w, http.StatusNotFound, "no store is declared for this app — run `carlos store create`")
+			return
+		}
+		// A zero record, not a nil one: every block reads as absent, which is
+		// true, and the environments are named beside it.
+		out, rerr := s.storeReply(ctx, acct, app, "", &objstore.Record{})
+		if rerr != nil {
+			log.Printf("console: api store delivery %s/%s: %v", acct.Sqid, app, rerr)
+			jsonError(w, http.StatusBadGateway, "could not read the store's status. try again")
+			return
+		}
+		out["environments"] = envs
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
-	out, err := s.storeReply(ctx, acct, app, rec)
+	out, err := s.storeReply(ctx, acct, app, env, rec)
 	if err != nil {
 		log.Printf("console: api store delivery %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read the store's status. try again")
 		return
 	}
+	// Asked about the app's own store, a member is told what ELSE this app
+	// has: an environment store nobody remembers is a bucket nobody
+	// remembers, and this is the one screen where it can be seen (spec §8).
+	// Only on the app-store call — a request aimed at one environment
+	// answers about that environment.
+	if env == "" {
+		envs, err := objstore.StoreEnvironments(ctx, s.cfg.Releases, acct.Sqid, app)
+		if err != nil {
+			log.Printf("console: api store environments %s/%s: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, "could not read the store's status. try again")
+			return
+		}
+		out["environments"] = envs
+	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// storeEnvSuffix names the environment in an audit row, or says nothing at
+// all for the app's own store — so rows written before environment stores
+// existed and rows written after read identically for the same action.
+func storeEnvSuffix(env string) string {
+	if env == "" {
+		return ""
+	}
+	return " in environment " + env
 }
 
 // ---- the walk doors: grant, rotate, finish -----------------------------------
@@ -602,8 +712,8 @@ func storeBucketName(rec *objstore.Record) string {
 // events, and the sentence says so — the thing was done, go and look at it —
 // because telling someone their grant failed when it didn't is how a second
 // grant gets run over a live estate.
-func (s *Server) storeWalkReply(ctx context.Context, w http.ResponseWriter, acct *Account, app string, rec *objstore.Record) {
-	out, err := s.storeReply(ctx, acct, app, rec)
+func (s *Server) storeWalkReply(ctx context.Context, w http.ResponseWriter, acct *Account, app, env string, rec *objstore.Record) {
+	out, err := s.storeReply(ctx, acct, app, env, rec)
 	if err != nil {
 		log.Printf("console: api store reply %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway,
@@ -683,11 +793,15 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("invalid bucket name %q — want 3-63 characters of lowercase letters, digits, dots and hyphens, starting and ending alphanumeric", req.Bucket))
 		return
 	}
+	env, ok := s.storeEnvParam(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeGrantTimeout)
 	defer cancel()
-	defer s.storeWalks.lock(acct.Sqid, app)()
-	rec, err := objstore.Grant(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
-		pub, acct.Sqid, app, addr, objstore.GrantSourceOperator, bucket, time.Now())
+	defer s.storeWalks.lock(acct.Sqid, app, env)()
+	rec, err := objstore.GrantIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
+		pub, acct.Sqid, app, env, addr, objstore.GrantSourceOperator, bucket, time.Now())
 	switch {
 	case errors.Is(err, objstore.ErrNotDeclared):
 		// The operator's verb never invents the member's half: the env prefix
@@ -707,12 +821,12 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 			"could not provision the store — nothing unrecorded was left behind; re-run the grant to resume")
 		return
 	}
-	s.audit(acct, app, addr, "store-grant", "granted a store in bucket "+storeBucketName(rec)+" (cli)")
+	s.audit(acct, app, addr, "store-grant", "granted a store in bucket "+storeBucketName(rec)+storeEnvSuffix(env)+" (cli)")
 	// The app's config bundle changed: boxes read config only when the serial
 	// moves, so without this the credentials sit in the bucket until the hourly
 	// pass and the app keeps failing to reach a store it has been given.
 	s.bumpSerial(ctx)
-	s.storeWalkReply(ctx, w, acct, app, rec)
+	s.storeWalkReply(ctx, w, acct, app, env, rec)
 }
 
 // handleAPIStoreRotate answers `carlos store rotate`: mint a fresh key,
@@ -746,10 +860,14 @@ func (s *Server) handleAPIStoreRotate(w http.ResponseWriter, r *http.Request) {
 	// No body: a rotation has no arguments, and handleAPIRestart — the other
 	// verb whose whole request is "do the thing to this app" — reads none
 	// either, so a CLI can POST with nothing at all.
+	env, ok := s.storeEnvParam(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeRotateTimeout)
 	defer cancel()
-	defer s.storeWalks.lock(acct.Sqid, app)()
-	rec, err := objstore.Rotate(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, pub, acct.Sqid, app, time.Now())
+	defer s.storeWalks.lock(acct.Sqid, app, env)()
+	rec, err := objstore.RotateIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, pub, acct.Sqid, app, env, time.Now())
 	switch {
 	case errors.Is(err, objstore.ErrNotProvisioned), errors.Is(err, objstore.ErrNotDeclared):
 		// Rotation edits an existing estate; it never creates one, because the
@@ -780,9 +898,9 @@ func (s *Server) handleAPIStoreRotate(w http.ResponseWriter, r *http.Request) {
 	}
 	// Key ids are not secrets — `status` prints them — and the audit row is
 	// where a member later matches "which credential did we cut over to".
-	s.audit(acct, app, addr, "store-rotate", "rotated the store credential to key "+key+" (cli)")
+	s.audit(acct, app, addr, "store-rotate", "rotated the store credential to key "+key+storeEnvSuffix(env)+" (cli)")
 	s.bumpSerial(ctx)
-	s.storeWalkReply(ctx, w, acct, app, rec)
+	s.storeWalkReply(ctx, w, acct, app, env, rec)
 }
 
 // handleAPIStoreRotateFinish answers `carlos store rotate -finish`: delete the
@@ -810,10 +928,14 @@ func (s *Server) handleAPIStoreRotateFinish(w http.ResponseWriter, r *http.Reque
 	if !s.storeWalkGates(w, p) {
 		return
 	}
+	env, ok := s.storeEnvParam(w, r)
+	if !ok {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), storeRotateTimeout)
 	defer cancel()
-	defer s.storeWalks.lock(acct.Sqid, app)()
-	rec, err := objstore.RotateFinish(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app)
+	defer s.storeWalks.lock(acct.Sqid, app, env)()
+	rec, err := objstore.RotateFinishIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app, env)
 	switch {
 	case errors.Is(err, objstore.ErrNotProvisioned):
 		jsonError(w, http.StatusConflict,
@@ -836,7 +958,7 @@ func (s *Server) handleAPIStoreRotateFinish(w http.ResponseWriter, r *http.Reque
 		key = rec.Provisioned.KeyID
 	}
 	s.audit(acct, app, addr, "store-rotate-finish",
-		"finished the rotation — the store now runs on key "+key+" alone (cli)")
+		"finished the rotation — the store now runs on key "+key+" alone"+storeEnvSuffix(env)+" (cli)")
 	// No bumpSerial: see the doc comment.
-	s.storeWalkReply(ctx, w, acct, app, rec)
+	s.storeWalkReply(ctx, w, acct, app, env, rec)
 }

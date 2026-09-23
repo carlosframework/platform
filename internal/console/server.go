@@ -592,6 +592,17 @@ type Config struct {
 	// lives — a walk that guessed would create the next bucket somewhere
 	// else, and the record would say so afterwards.
 	StoreDeployment objstore.Deployment
+	// StoreMaxPerApp caps how many ENVIRONMENT stores one app may have
+	// (CARLOS_STORE_MAX_PER_APP; 0 = storeMaxPerAppDefault). The app's own
+	// store is not one of them and is never capped.
+	//
+	// It exists because #412 made a store something a signup path can mint:
+	// a bucket plus an IAM user per instance is a bigger footprint than an
+	// instance, and IAM's limits are per cloud account, so the automatic
+	// path needs a bar it stops at. Enforced on the MANUAL door too
+	// (handleAPIStoreCreate) — a ceiling only the automatic path respected
+	// would be a ceiling anyone could step over by hand.
+	StoreMaxPerApp int
 	// StoreOperators are the addresses allowed to drive the GRANT door, and
 	// only that one (CARLOS_STORE_OPERATORS). Its own list rather than
 	// console ownership on purpose: granting CREATES backend estate and
@@ -1116,7 +1127,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
 	s.registerCLIRoutes()
-	// The email API's nine doors (apimail.go, tenant-email task 17) —
+	// The email API's ten doors (apimail.go, tenant-email task 17) —
 	// registered separately from registerCLIRoutes because this task's file
 	// scope is server.go and apimail.go only.
 	s.registerEmailRoutes()
@@ -3228,6 +3239,7 @@ func setAppSettingsSection(p *page, section string) {
 		{"general", "General"},
 		{"domains", "Domains"},
 		{"pipeline", "Release pipeline"},
+		{"environments", "Environments"},
 		{"storage", "Storage"},
 		{"email", "Email"},
 		{"features", "Feature flags"},

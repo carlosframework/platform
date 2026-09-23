@@ -59,6 +59,11 @@ func runInstancesEnable(args []string) {
 	channel := channelFlag(fs, "release channel stamped into every record at create (store-mode default stable; signed-in mode: omitted preserves the manifest's)")
 	regions := fs.String("regions", "", "comma-separated region allow-list (store mode only); empty = any shape-valid region")
 	seed := fs.String("seed", "", "argv of the app's first-boot init command, whitespace-split (strings.Fields)")
+	// A bool flag rather than a string, read through flagWasSet for the
+	// same absent-vs-explicit split --channel and --seed use: omitting it
+	// preserves whatever policy the manifest already carries, and
+	// --private-storage=false turns the policy off.
+	privateStorage := fs.Bool("private-storage", false, "give every instance of this app a config environment and an object store of its own (issue #412); --private-storage=false turns the policy off")
 	consoleFlag := consoleOption(fs, "console to enable through (signed-in mode only; default: the only logged-in one)")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	fs.Usage = flagUsage(fs, instancesEnableUsage)
@@ -83,6 +88,10 @@ func runInstancesEnable(args []string) {
 		if flagWasSet(fs, "channel") {
 			channelReq = channel
 		}
+		var privateStorageReq *bool
+		if flagWasSet(fs, "private-storage") {
+			privateStorageReq = privateStorage
+		}
 		var seedReq *[]string
 		if flagWasSet(fs, "seed") {
 			// parseSeed("") is an empty (non-nil after this) argv: an explicit
@@ -97,11 +106,17 @@ func runInstancesEnable(args []string) {
 		printUsing(stdout, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, instancesEnableUsage)
-		m, err := sess.instancesEnable(context.Background(), acct, app2, channelReq, seedReq)
+		m, err := sess.instancesEnable(context.Background(), acct, app2, channelReq, seedReq, privateStorageReq)
 		if err != nil {
 			log.Fatalf("instances enable: %v", err)
 		}
 		fmt.Fprintf(stdout, "%s for %s under %s\n", colorFor(stdout).ok("enabled instances"), m.App, m.Domain)
+		// The policy IN FORCE, from the door's echo, not the flag that was
+		// typed: an enable that never mentioned storage still prints what
+		// the app does, which is the fact the next create will act on.
+		if m.PrivateStorage {
+			mutedf(stdout, "  every instance gets its own config environment and object store\n")
+		}
 		mutedf(stdout, "  first instance: carlos instances create --app %s --host <label>.%s\n", m.App, m.Domain)
 		return
 	}
@@ -148,18 +163,29 @@ func runInstancesEnable(args []string) {
 		}
 	}
 	m := provision.Manifest{
-		Schema:  1,
-		App:     *app,
-		Domain:  *domain,
-		Pool:    *pool,
-		Channel: *channel,
-		Regions: regionList,
-		Seed:    parseSeed(*seed),
+		Schema:         1,
+		App:            *app,
+		Domain:         *domain,
+		Pool:           *pool,
+		Channel:        *channel,
+		Regions:        regionList,
+		Seed:           parseSeed(*seed),
+		PrivateStorage: *privateStorage,
 	}
 	if err := instancesEnable(context.Background(), openStore(), acctOf(), *app, m); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("%s for %s under %s\n", colorFor(os.Stdout).ok("enabled instances"), *app, *domain)
+	if *privateStorage {
+		// Store mode writes the manifest straight to the bucket, so nothing
+		// checked that this deployment HAS object storage or that the
+		// account is approved for it — the console's enable door does both
+		// and refuses, but the operator path has no console to ask. Named
+		// here so the policy is not discovered to be inert at the first
+		// signup.
+		mutedf(os.Stdout, "  every instance gets its own config environment and object store\n")
+		mutedf(os.Stdout, "  the console minting them needs CARLOS_STORE_BACKEND and an approved store entitlement for this account\n")
+	}
 }
 
 // parseSeed splits --seed's raw value on whitespace (strings.Fields) into the
@@ -302,6 +328,9 @@ func runInstancesCreate(args []string) {
 	}
 	fmt.Fprintf(stdout, "%s %s (channel %s%s)\n", colorFor(stdout).ok("created instance"),
 		rec.Host, rec.Channel, environmentSuffix(rec.Environment))
+	if rec.PrivateStoreBucket != "" {
+		mutedf(stdout, "  private storage: bucket %s\n", rec.PrivateStoreBucket)
+	}
 	mutedf(stdout, "  the host comes live on the next reconcile pass on its box")
 }
 

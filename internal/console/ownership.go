@@ -397,60 +397,28 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		fail("“" + app + "” has a provisioned email credential, and this console has no SES backend configured — it cannot be deleted here until email is torn down.")
 		return
 	}
-	// A provisioned store is torn down BEFORE the prefix sweep — this door
-	// is the only purge path with backend authority (objstore spec §9;
+	// EVERY store this app has is torn down BEFORE the prefix sweep — this
+	// door is the only purge path with backend authority (objstore spec §9;
 	// box-side auto-purge refuses via release.ErrStoreProvisioned). Failure
-	// aborts the purge with the record intact: re-entering resumes.
-	// Guard on Provisioned OR Grant (controller ruling, Task 5 review): a
-	// grant block without a provisioned block is a crashed grant whose
-	// backend estate is real.
-	// Held across the read and the walk both: the estate check below is made
-	// from this record, and a grant landing in between would leave the purge
-	// sweeping a prefix whose bucket and IAM user were just re-created
-	// (objstore/walk.go:560's window, from the other end).
-	unlockStoreWalk := s.storeWalks.lock(acct.Sqid, app)
-	defer unlockStoreWalk()
-	if rec, _, rerr := objstore.Get(r.Context(), s.cfg.Releases, acct.Sqid, app); rerr == nil && rec != nil && (rec.Provisioned != nil || rec.Grant != nil) {
-		if s.cfg.StoreProvisioner == nil {
-			fail("“" + app + "” has a provisioned object store, and this console has no storage backend configured (CARLOS_STORE_BACKEND) — it cannot be deleted here until the store is torn down.")
-			return
-		}
-		// The walk gets its own ceiling rather than the request's open-ended
-		// context: a teardown is many round trips (EmptyBucket is paginated),
-		// and it must not be able to hold this handler open indefinitely.
-		tctx, cancel := context.WithTimeout(r.Context(), storeTeardownTimeout)
-		defer cancel()
-		if terr := objstore.Teardown(tctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreScanner, acct.Sqid, app); terr != nil {
-			log.Printf("console: purge store teardown %s/%s: %v", acct.Sqid, app, terr)
-			fail("Could not tear down “" + app + "”'s object store — nothing was deleted; try again.")
-			return
-		}
-		// rec.Provisioned may be nil here (crashed-grant shape) — name the
-		// bucket from Grant, which the guard condition proves non-nil when
-		// Provisioned is.
-		bucket := ""
-		if rec.Provisioned != nil {
-			bucket = rec.Provisioned.Bucket
-		} else if rec.Grant != nil {
-			bucket = rec.Grant.Bucket
-		}
-		s.audit(acct, app, addr, "store-destroy", "tore down the object store (bucket "+bucket+") during permanent deletion")
-	} else if rerr != nil {
-		log.Printf("console: purge store read %s/%s: %v", acct.Sqid, app, rerr)
-		fail("Could not read “" + app + "”'s object-store record — nothing was deleted; try again.")
+	// aborts the purge with the records intact: re-entering resumes.
+	if msg := s.purgeAppStores(r.Context(), acct, app, addr); msg != "" {
+		fail(msg)
 		return
 	}
+	// (purgeAppStores is below.)
+	//
 	// An email estate is torn down BEFORE the prefix sweep too, for the
 	// identical reason the store is above (I2, review follow-up):
 	// mail.Teardown is the ONLY place that releases this app's domain
 	// claims — the create-only global gate at
 	// email/domain-claims/<domain>.json (spec §4a) — and release.PurgeApp
-	// below deletes email.json out from under it. Without this, a purged
-	// app leaves a live IAM user with an active key, its SES identity, its
-	// published DNS, and — worst — a domain claim that DomainRecord.Apps
-	// can never again name this (now-deleted) app to release: the domain
-	// is denied to every CARLOS account, including its rightful owner,
-	// permanently.
+	// below deletes the sender record (email/senders/app.json, plus a
+	// legacy email.json if one is still there) out from under it. Without
+	// this, a purged app leaves a live IAM user with an active key, its
+	// SES identity, its published DNS, and — worst — a domain claim that
+	// DomainRecord.Apps can never again name this (now-deleted) app to
+	// release: the domain is denied to every CARLOS account, including
+	// its rightful owner, permanently.
 	//
 	// mail.Teardown is nil-record-safe (it sweeps this account's domain
 	// records and this app's ORPHANED claims even when the app never
@@ -712,4 +680,81 @@ func (s *Store) DeleteAccount(accountID int64, now time.Time) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// purgeAppStores tears down every store this app has — its own and one per
+// config environment — and returns the flash to show on failure, "" on
+// success.
+//
+// Since 2026-09-19 an app may have more than one store, and release.PurgeApp
+// refuses the box-side auto-purge while ANY of them holds a grant or a
+// provisioned block. So a purge that tore down only the app's own store would
+// not leave a partial cleanup behind: it would leave an app that can never be
+// purged at all, by this door or any other.
+//
+// One lock per store, held across that store's read AND its walk — the estate
+// check is made from the record, and a grant landing in between would leave
+// the sweep deleting a prefix whose bucket and IAM user were just re-created
+// (objstore/walk.go's window, from the other end). Taken in turn rather than
+// all at once: two stores of one app share no estate, so there is nothing to
+// serialise between them, and holding several locks to do nothing with them
+// is how a deadlock gets written later.
+func (s *Server) purgeAppStores(ctx context.Context, acct *Account, app, addr string) string {
+	envs, err := objstore.StoreEnvironments(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		// Refusing on an unreadable listing is the same direction as
+		// refusing on an unreadable record: "I could not ask" is not "no
+		// store", and the sweep below is irreversible.
+		log.Printf("console: purge store list %s/%s: %v", acct.Sqid, app, err)
+		return "Could not list “" + app + "”'s object stores — nothing was deleted; try again."
+	}
+	// The app's own store LAST. It is the one whose grant block the purge
+	// guard has always keyed on, so a run that stops part way leaves a state
+	// that still reads as "this app has a store" — which is true, and which
+	// re-entering resumes.
+	for _, env := range append(envs, "") {
+		if msg := s.purgeOneStore(ctx, acct, app, env, addr); msg != "" {
+			return msg
+		}
+	}
+	return ""
+}
+
+// purgeOneStore is purgeAppStores' body for a single store. Guard on
+// Provisioned OR Grant (controller ruling, Task 5 review): a grant block
+// without a provisioned block is a crashed grant whose backend estate is
+// real.
+func (s *Server) purgeOneStore(ctx context.Context, acct *Account, app, env, addr string) string {
+	defer s.storeWalks.lock(acct.Sqid, app, env)()
+	rec, _, rerr := objstore.GetIn(ctx, s.cfg.Releases, acct.Sqid, app, env)
+	if rerr != nil {
+		log.Printf("console: purge store read %s/%s%s: %v", acct.Sqid, app, storeEnvSuffix(env), rerr)
+		return "Could not read “" + app + "”'s object-store record — nothing was deleted; try again."
+	}
+	if rec == nil || (rec.Provisioned == nil && rec.Grant == nil) {
+		return ""
+	}
+	if s.cfg.StoreProvisioner == nil {
+		return "“" + app + "” has a provisioned object store, and this console has no storage backend configured (CARLOS_STORE_BACKEND) — it cannot be deleted here until the store is torn down."
+	}
+	// The walk gets its own ceiling rather than the request's open-ended
+	// context: a teardown is many round trips (EmptyBucket is paginated), and
+	// it must not be able to hold this handler open indefinitely.
+	tctx, cancel := context.WithTimeout(ctx, storeTeardownTimeout)
+	defer cancel()
+	if terr := objstore.TeardownIn(tctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreScanner, acct.Sqid, app, env); terr != nil {
+		log.Printf("console: purge store teardown %s/%s%s: %v", acct.Sqid, app, storeEnvSuffix(env), terr)
+		return "Could not tear down “" + app + "”'s object store — nothing was deleted; try again."
+	}
+	// rec.Provisioned may be nil here (crashed-grant shape) — name the bucket
+	// from Grant, which the guard above proves non-nil when Provisioned is.
+	bucket := ""
+	if rec.Provisioned != nil {
+		bucket = rec.Provisioned.Bucket
+	} else if rec.Grant != nil {
+		bucket = rec.Grant.Bucket
+	}
+	s.audit(acct, app, addr, "store-destroy",
+		"tore down the object store (bucket "+bucket+")"+storeEnvSuffix(env)+" during permanent deletion")
+	return ""
 }

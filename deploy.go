@@ -848,7 +848,7 @@ var errNoStaticHost = errors.New("no static host")
 // about to promote to, and a record minted on a different one would serve
 // something else.
 func mintPlatformHost(ctx context.Context, sess *apiSession, acct apiAcct, app, channel string, messages ...string) (string, error) {
-	m, err := sess.instancesEnable(ctx, acct, app, nil, nil)
+	m, err := sess.instancesEnable(ctx, acct, app, nil, nil, nil)
 	if err != nil {
 		return "", err
 	}

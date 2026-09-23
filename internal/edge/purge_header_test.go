@@ -1316,11 +1316,13 @@ func TestPurgeHostOverrideUnknownHostIsRefused(t *testing.T) {
 	}
 }
 
-// TestPurgeHostOverrideConflictingValuesRefused — "at most ONE host". Two
-// names is not "purge both", it is a malformed declaration, and neither host
-// is touched. The multi-value shapes are equivalent whether they arrive on
-// separate lines or comma-joined on one (RFC 9110 §5.3).
-func TestPurgeHostOverrideConflictingValuesRefused(t *testing.T) {
+// TestPurgeHostOverrideTwoValuesPurgeTheServedOne — this used to pin "at most ONE
+// host", with two names refused as malformed. #173 made the header a list, so
+// two names now mean "purge both" — on separate lines or comma-joined on one
+// (RFC 9110 §5.3). c.example.com has no route here, so it is skipped rather
+// than purged (see TestPurgeHostListSkipsUnservedHosts), and the serving host
+// a.example.com is untouched because neither spelling names it.
+func TestPurgeHostOverrideTwoValuesPurgeTheServedOne(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		set  func(http.Header)
@@ -1349,9 +1351,12 @@ func TestPurgeHostOverrideConflictingValuesRefused(t *testing.T) {
 			rec := httptest.NewRecorder()
 			e.ServeHTTP(rec, httptest.NewRequest("POST", "http://a.example.com/write", nil))
 
-			for _, h := range []string{"a.example.com", "b.example.com", "c.example.com"} {
+			if cached(e.cache, "b.example.com", "/x", "") {
+				t.Fatal("b.example.com survived a list that named it")
+			}
+			for _, h := range []string{"a.example.com", "c.example.com"} {
 				if !cached(e.cache, h, "/x", "") {
-					t.Fatalf("%s was purged by a multi-valued Carlos-Purge-Host", h)
+					t.Fatalf("%s was purged, but it is unnamed or unserved", h)
 				}
 			}
 		})

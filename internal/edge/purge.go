@@ -29,10 +29,28 @@ type ControlListener struct {
 // keep compiling.
 type PurgeListener = ControlListener
 
+// purgeRequest is the body of POST /purge: one exact URL, or {"path":"*"}
+// for every cached entry of the listener's host — the socket-channel twin of
+// a Carlos-Purge: * header (amadan carlos/platform#173). Without it an exec
+// instance had to enumerate its own paths to do what the header channel does
+// in one token.
+//
+// "Whole host" means the one host the listener was built for. Entries cached
+// under that route's aliases or custom domains are keyed by those names, and
+// this channel cannot name them; an app that needs them uses the header
+// channel's Carlos-Purge-Host list.
+//
+// "*" is a whole-host purge only on its own. With a query beside it the body
+// names nothing a request could be stored under, so it is refused rather than
+// guessed at: widening a malformed exact purge to the whole host is not a
+// reading the caller asked for.
 type purgeRequest struct {
 	Path  string `json:"path"`
 	Query string `json:"query"`
 }
+
+// purgeAllPath is the purgeRequest.Path that asks for the whole host.
+const purgeAllPath = "*"
 
 // ListenControl binds socketPath (removing any stale file left behind by a
 // crashed previous instance) and serves this host's control verbs on it.
@@ -117,6 +135,17 @@ func ListenControl(socketPath, host string, cache *Cache, mount func(*http.Serve
 			var req purgeRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			if req.Path == purgeAllPath {
+				if req.Query != "" {
+					http.Error(w, "bad request: path \"*\" takes no query", http.StatusBadRequest)
+					return
+				}
+				// host is still the one this listener was built for: "*" widens
+				// the purge to every path of that host, never to another host.
+				cache.PurgeHost(host)
+				w.WriteHeader(http.StatusOK)
 				return
 			}
 			cache.PurgeURL(host, req.Path, req.Query)

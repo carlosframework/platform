@@ -48,6 +48,11 @@ type MemProvisioner struct {
 	// Identities is keyed "region|domain".
 	Identities map[string]*MemIdentity
 	Users      map[string]*MemUser
+	// TenantResources is tenant -> resource ARN -> associated. An identity
+	// with an association cannot be deleted, mirroring SES, because a walk
+	// that tore down in the wrong order would pass against a permissive fake
+	// and fail on the first real teardown.
+	TenantResources map[string]map[string]bool
 	// FailNext, keyed by method name, is consumed one-shot. Consumption
 	// happens BEFORE any state change so a failed call leaves state
 	// untouched — a walk test needs the retry to start from a clean point.
@@ -61,12 +66,13 @@ type MemProvisioner struct {
 
 func NewMemProvisioner(account string) *MemProvisioner {
 	return &MemProvisioner{
-		account:    account,
-		Tenants:    map[string]bool{},
-		ConfigSets: map[string]string{},
-		Identities: map[string]*MemIdentity{},
-		Users:      map[string]*MemUser{},
-		FailNext:   map[string]error{},
+		account:         account,
+		Tenants:         map[string]bool{},
+		ConfigSets:      map[string]string{},
+		Identities:      map[string]*MemIdentity{},
+		Users:           map[string]*MemUser{},
+		TenantResources: map[string]map[string]bool{},
+		FailNext:        map[string]error{},
 		StatusOnEnsure: Status{
 			DKIM: "PENDING", MailFrom: "PENDING", Sending: "PENDING",
 		},
@@ -194,7 +200,38 @@ func (p *MemProvisioner) DeleteIdentity(_ context.Context, region, domain string
 	if err := p.takeFailure("DeleteIdentity"); err != nil {
 		return err
 	}
+	got, ok := p.Identities[identityKey(region, domain)]
+	if ok {
+		for tenant, resources := range p.TenantResources {
+			if resources[got.ARN] {
+				return fmt.Errorf("mail: identity %s is still associated with tenant %s", domain, tenant)
+			}
+		}
+	}
 	delete(p.Identities, identityKey(region, domain))
+	return nil
+}
+
+func (p *MemProvisioner) AssociateTenantResource(_ context.Context, tenant, resourceARN string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.takeFailure("AssociateTenantResource"); err != nil {
+		return err
+	}
+	if p.TenantResources[tenant] == nil {
+		p.TenantResources[tenant] = map[string]bool{}
+	}
+	p.TenantResources[tenant][resourceARN] = true
+	return nil
+}
+
+func (p *MemProvisioner) DisassociateTenantResource(_ context.Context, tenant, resourceARN string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.takeFailure("DisassociateTenantResource"); err != nil {
+		return err
+	}
+	delete(p.TenantResources[tenant], resourceARN)
 	return nil
 }
 

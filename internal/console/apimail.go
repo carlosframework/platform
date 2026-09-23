@@ -285,11 +285,20 @@ func (s *Server) mailDefaultHost(acct *Account, app string) string {
 // member reading "cap: 1000" while running on the free tier's 50 would have
 // no way to know their own console lied to them.
 func mailEffectiveCap(rec *mail.Record) int {
-	dailyCap := TierCap("")
-	if rec != nil && rec.Grant != nil && rec.Grant.DailyCap > 0 {
-		dailyCap = rec.Grant.DailyCap
+	if rec == nil {
+		return mailCapFor(nil)
 	}
-	return dailyCap
+	return mailCapFor(rec.Grant)
+}
+
+// mailCapFor is mailEffectiveCap for one sender's grant. Both read the same
+// rule, because the cap a status reply names must be the cap the limiter
+// enforces (mailcounts.go's enforceMailLimits).
+func mailCapFor(g *mail.GrantBlock) int {
+	if g != nil && g.DailyCap > 0 {
+		return g.DailyCap
+	}
+	return TierCap("")
 }
 
 // mailAppDomains is every domain record in acct's account that names app as
@@ -364,16 +373,21 @@ func dnsRecordsOut(recs []dnsrec.Record) []dnsRecordOut {
 // so enable, rotate and status can never drift into describing the same
 // record differently.
 //
-// standalone and domains are NEVER null, matching storeReply's env_names —
-// a client reads them rather than testing for absence. Neither carries a
-// password: mail.Standalone stores a name, an IAM user and a key id, never
-// the secret (see that type's doc comment); a domain record carries DKIM
-// tokens and ARNs, not credentials.
+// standalone, domains and senders are NEVER null, matching storeReply's
+// env_names. a client reads them rather than testing for absence. Neither
+// carries a password: mail.Standalone stores a name, an IAM user and a key
+// id, never the secret (see that type's doc comment); a domain record
+// carries DKIM tokens and ARNs, not credentials.
 //
 // counts/daily_cap/active are computed fresh on every call — never latched
 // on the record — because they are exactly the sight a member with no box
 // access and no AWS console has of what the automatic limiter (mailcounts.go)
 // is about to do to their app.
+//
+// senders (senders design §8) is the per-sender view of the same sight,
+// app sender first. Every top-level field above keeps describing the APP
+// sender and the app's whole day unchanged, so an older CLI reading only
+// those fields still works.
 func (s *Server) emailReply(ctx context.Context, acct *Account, app string, rec *mail.Record) (map[string]any, error) {
 	domains, err := s.mailAppDomains(ctx, acct, app)
 	if err != nil {
@@ -400,13 +414,52 @@ func (s *Server) emailReply(ctx context.Context, acct *Account, app string, rec 
 		missing = append(missing, got...)
 	}
 	day := time.Now().UTC().Format("2006-01-02")
-	counts, err := s.store.MailCounts(ctx, acct.Sqid, app, day)
+	counts, err := s.store.MailCounts(ctx, acct.Sqid, app, "", day)
 	if err != nil {
 		return nil, err
 	}
 	standalone := rec.Standalone
 	if standalone == nil {
 		standalone = []*mail.Standalone{}
+	}
+	// The senders array (senders design §8). The top-level fields above keep
+	// describing the APP sender and the app's whole day, so an older CLI
+	// still works; this is the per-sender view beside them.
+	all, err := mail.ListSenders(ctx, s.cfg.Releases, acct.Sqid, app)
+	if err != nil {
+		return nil, err
+	}
+	senders := make([]map[string]any, 0, len(all))
+	for _, sn := range all {
+		sc, err := s.store.MailCounts(ctx, acct.Sqid, app, sn.ID, day)
+		if err != nil {
+			return nil, err
+		}
+		entry := map[string]any{
+			"id":        sn.ID,
+			"scope":     sn.Scope,
+			"source":    sn.Source,
+			"active":    sn.Provisioned != nil && sn.Provisioned.Active,
+			"daily_cap": mailCapFor(sn.Grant),
+			"counts": map[string]any{
+				"sends": sc.Sends, "bounces": sc.Bounces,
+				"complaints": sc.Complaints, "rejects": sc.Rejects,
+				"deliveries": sc.Deliveries,
+			},
+		}
+		if sn.Host != "" {
+			entry["host"] = sn.Host
+		}
+		if sn.Address != "" {
+			entry["address"] = sn.Address
+		}
+		if sn.Provisioned != nil {
+			entry["key_id"] = sn.Provisioned.KeyID
+			if sn.Provisioned.PauseKind != "" {
+				entry["pause_kind"] = sn.Provisioned.PauseKind
+			}
+		}
+		senders = append(senders, entry)
 	}
 	return map[string]any{
 		"app":          app,
@@ -428,6 +481,7 @@ func (s *Server) emailReply(ctx context.Context, acct *Account, app string, rec 
 			"complaints": counts.Complaints, "rejects": counts.Rejects,
 			"deliveries": counts.Deliveries,
 		},
+		"senders": senders,
 	}, nil
 }
 
@@ -445,7 +499,7 @@ func (s *Server) mailWalkReply(ctx context.Context, w http.ResponseWriter, acct 
 	writeJSON(w, http.StatusOK, out)
 }
 
-// registerEmailRoutes wires this file's nine doors onto s.mux, through the
+// registerEmailRoutes wires this file's ten doors onto s.mux, through the
 // role gate (cliRoute) like every other /api/cli/ door. It stays a separate
 // function from registerCLIRoutes only so the email family's reasoning lives
 // beside the handlers it describes; svcroutes_test's AST pass is
@@ -453,12 +507,19 @@ func (s *Server) mailWalkReply(ctx context.Context, w http.ResponseWriter, acct 
 //
 // THE ROLE TABLE, and why each door reads as it does.
 //
-// The six OPEN doors take Allow(Admin), matching the store family verb for
-// verb — declare, ensure, verify, enable, rotate all move an account's
-// backend estate, and `enable` mints a path-scoped IAM user exactly as
-// `store grant` does. Admin is the union role, so Publish/Instance/Operate
-// are refused: a credential that may deploy an app must not thereby be able
-// to give it a sending identity on a domain the account owns.
+// The seven OPEN doors take Allow(Admin), matching the store family verb
+// for verb — declare, ensure, verify, REMOVE, enable, rotate all move an
+// account's backend estate, and `enable` mints a path-scoped IAM user
+// exactly as `store grant` does. Admin is the union role, so
+// Publish/Instance/Operate are refused: a credential that may deploy an app
+// must not thereby be able to give it a sending identity on a domain the
+// account owns.
+//
+// `domains rm` is Admin because `domains add` is: the same authority, run
+// backwards. It is deliberately NOT closed or operator-gated — the whole
+// defect it exists to fix is that releasing a claim required an authority
+// (permanent app deletion) far larger than claiming one ever did, which is
+// what left real deployments with a domain nobody could ever free.
 //
 // GET .../email is Admin rather than a read role for the same reason GET
 // .../store is: the status reply names the IAM user, the key id and the
@@ -507,6 +568,7 @@ func (s *Server) registerEmailRoutes() {
 	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/email/events/push", svcrole.Allow(svcrole.Admin), s.handleAPIEmailPushOff)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/domains", svcrole.Allow(svcrole.Admin), s.handleAPIEmailDomainEnsure)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/domains/{domain}/verify", svcrole.Allow(svcrole.Admin), s.handleAPIEmailDomainVerify)
+	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/email/domains/{domain}", svcrole.Allow(svcrole.Admin), s.handleAPIEmailDomainRemove)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/enable", svcrole.Allow(svcrole.Admin), s.handleAPIEmailEnable)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/rotate", svcrole.Allow(svcrole.Admin), s.handleAPIEmailRotate)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/credentials", svcrole.Set{}, s.handleAPIEmailCredentialsCreate)
@@ -642,14 +704,41 @@ func (s *Server) handleAPIEmailStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// R2 (review follow-up): resume a stale CAP pause on the status READ
-	// path, not only on the SES event path. A paused app's IAM key is
+	// path, not only on the SES event path. A paused sender's IAM key is
 	// deactivated, so it sends nothing, so no events ever arrive to run
-	// enforceMailLimits' day-roll check — a member running `carlos email
-	// status` is exactly the moment a rolled-over daily budget should
-	// clear. Shares resumeStaleCapPause with enforceMailLimits so the two
-	// can never drift; a RATE pause or a kind-less pause is left untouched
-	// by that function, fail-safe.
-	rec, _, err = s.resumeStaleCapPause(ctx, acct.Sqid, app, rec, time.Now())
+	// enforceMailLimits' day-roll check for it either. a member running
+	// `carlos email status` is exactly the moment a rolled-over daily budget
+	// should clear. Shares resumeStaleCapPause with enforceMailLimits so the
+	// two can never drift; a RATE pause, a PER-INSTANCE pause or a kind-less
+	// pause is left untouched by that function, fail-safe.
+	//
+	// EVERY sender gets this, not only the app sender (review round 2, task
+	// 13). This reply now names every sender's active and pause_kind, and a
+	// cap-paused non-app sender sends nothing either, so it never generates
+	// the SES event that would otherwise resume it. step 5's per-customer
+	// instance senders would each pause at their own cap and stay paused
+	// forever without this.
+	senders, err := mail.ListSenders(ctx, s.cfg.Releases, acct.Sqid, app)
+	appResumed := false
+	if err == nil {
+		for _, sn := range senders {
+			_, resumed, rerr := s.resumeStaleCapPause(ctx, acct.Sqid, app, sn.ID, sn, time.Now())
+			if rerr != nil {
+				err = rerr
+				break
+			}
+			if resumed && sn.ID == mail.SenderAppID {
+				appResumed = true
+			}
+		}
+	}
+	if err == nil && appResumed {
+		// The top-level fields describe the app sender's own record, so a
+		// resume of it (not a sibling) has to be re-read before emailReply
+		// renders them. resumeStaleCapPause hands back a fresh sender, not a
+		// patched copy, and rec is the Record view of that same object.
+		rec, _, err = mail.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+	}
 	if err != nil {
 		log.Printf("console: api email status resume %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read the email record — try again")
@@ -1020,6 +1109,120 @@ func (s *Server) handleAPIEmailDomainVerify(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"domain": rec})
 }
 
+// handleAPIEmailDomainRemove answers `carlos email domains rm`: stop this
+// app sending from a domain and, when it was the last app doing so, give
+// the domain's GLOBAL claim back.
+//
+// THE DOOR THE CLAIM ALWAYS NEEDED. The claim (internal/mail/domainclaim.go)
+// is deliberately a create-only, globally-keyed object so two accounts
+// cannot both hold one domain — right, and unchanged by this door. What was
+// missing was the way out: until this existed, mail.Teardown, reached only
+// by PERMANENTLY DELETING the whole app, was the one caller that could ever
+// release a claim, so a domain claimed by the wrong app stayed unreachable
+// to every other account — including the account that actually controls its
+// DNS — for the life of the deployment.
+//
+// A MEMBER VERB, Admin like `domains add`, for the same reason: it spends
+// nothing that exceeds the account's tier, and it is the exact inverse of a
+// door an admin already has. It can never touch an estate outside the
+// caller's own account — mail.RemoveDomain reads and releases only through
+// the owner-gated releaseDomainClaim, and a claim held by anyone else is
+// refused in the same words as a domain that does not exist.
+//
+// Account-scoped like the record itself (domain.go's package comment), so
+// {app} is the membership gate AND — unlike verify — the referrer actually
+// being removed. The one exception is a claim with no record at all, where
+// there is no referrer set to be in; mail.removeOrphanedClaim documents why
+// the gate reading is the right one there.
+func (s *Server) handleAPIEmailDomainRemove(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailWriteGates(w, addr) {
+		return
+	}
+	domain := strings.ToLower(strings.TrimSpace(r.PathValue("domain")))
+	if !mail.ValidDomain(domain) {
+		jsonError(w, http.StatusBadRequest, fmt.Sprintf("invalid domain %q", r.PathValue("domain")))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mailDomainTimeout)
+	defer cancel()
+	d, writer := s.mailDeploymentFor()
+	out, err := mail.RemoveDomain(ctx, s.cfg.Releases, s.cfg.MailProvisioner, writer, d, acct.Sqid, app, domain)
+	if err != nil {
+		// The From refusal is a 409, not a 400: it is a conflict with state
+		// the caller can change (move the From, then remove the domain),
+		// which is precisely what this message has to say. Contrast the
+		// ensure door's 409, which is permanent — nothing the caller does
+		// clears another account's claim.
+		if errors.Is(err, mail.ErrDomainIsFrom) {
+			jsonError(w, http.StatusConflict, s.mailFromConflictMessage(ctx, acct, app, domain))
+			return
+		}
+		// 404 covers both "this app does not use that domain" and "that
+		// domain's claim belongs to another account", deliberately in the
+		// same words — see mail.ErrDomainNotReferenced.
+		if errors.Is(err, mail.ErrDomainNotReferenced) {
+			jsonError(w, http.StatusNotFound, fmt.Sprintf(
+				"no sending domain %q for this app — `carlos email status --app %s` lists the ones it has", domain, app))
+			return
+		}
+		if out != nil {
+			// The removal LANDED; only the departing app's IAM policy
+			// shrink failed (mail.RemoveDomain's own doc comment). Saying
+			// "re-run" here would be wrong — a re-run answers 404 now —
+			// so name the verb that actually repays the debt.
+			log.Printf("console: api email domain remove %s/%s (%s): policy refresh: %v", acct.Sqid, app, domain, err)
+			s.audit(acct, app, addr, "email-domain-remove", domain+" (cli; policy refresh failed)")
+			jsonError(w, http.StatusBadGateway,
+				"the domain was removed, but this app's sending policy could not be rewritten — run `carlos email enable --app "+app+"` to repair it")
+			return
+		}
+		log.Printf("console: api email domain remove %s/%s (%s): %v", acct.Sqid, app, domain, err)
+		jsonError(w, http.StatusBadGateway,
+			"could not remove the sending domain — nothing unrecorded was left behind; re-run to resume")
+		return
+	}
+	detail := domain + " (" + out.Kind + ")"
+	switch {
+	case out.ClaimOnly:
+		detail += " released a claim with no domain record"
+	case out.TornDown:
+		detail += " torn down, claim released"
+	default:
+		detail += " still used by " + strings.Join(out.Remaining, ", ")
+	}
+	s.audit(acct, app, addr, "email-domain-remove", detail+" (cli)")
+	// No bumpSerial: nothing in the app's own config changed — the delivered
+	// SMTP variables are untouched by a domain leaving the granted set, and
+	// the app's From is guaranteed by the refusal above to be somewhere
+	// else.
+	writeJSON(w, http.StatusOK, map[string]any{
+		"app":            app,
+		"domain":         out.Domain,
+		"kind":           out.Kind,
+		"torn_down":      out.TornDown,
+		"claim_only":     out.ClaimOnly,
+		"remaining_apps": out.Remaining,
+		"orphaned":       dnsRecordsOut(out.Orphaned),
+	})
+}
+
+// mailFromConflictMessage names the From that blocks a domain removal, and
+// the command that moves it. Re-reading the record on this one error path
+// costs nothing and is the difference between a member knowing what to do
+// next and being told only that they may not.
+func (s *Server) mailFromConflictMessage(ctx context.Context, acct *Account, app, domain string) string {
+	msg := fmt.Sprintf("this app still sends from %s", domain)
+	if rec, _, err := mail.Get(ctx, s.cfg.Releases, acct.Sqid, app); err == nil && rec != nil && rec.Declared != nil {
+		msg = fmt.Sprintf("this app still sends as %s", rec.Declared.From)
+	}
+	return msg + fmt.Sprintf(" — move its From to another verified domain first"+
+		" (`carlos email enable --app %s --from <addr>`), then remove %s", app, domain)
+}
+
 // ---- enable -----------------------------------------------------------------
 
 // handleAPIEmailEnable answers `carlos email enable`: provision the
@@ -1362,6 +1565,14 @@ func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusConflict, "no provisioned email credential to pause — enable email first")
 			return
 		}
+		// A permanent refusal, not a transient one. A retry never succeeds
+		// on its own: the app has moved to per-instance senders, and the
+		// pause an operator wants belongs to an instance sender, not the
+		// app sender this door still resumes.
+		if errors.Is(err, mail.ErrPerInstance) {
+			jsonError(w, http.StatusConflict, "the app is in per-instance mode. resume its instance senders instead of the app sender.")
+			return
+		}
 		if err != nil {
 			log.Printf("console: api email pause %s/%s: %v", acct.Sqid, app, err)
 			jsonError(w, http.StatusBadGateway, "could not change the pause state — try again")
@@ -1392,7 +1603,8 @@ func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
 		detail = append(detail, fmt.Sprintf("daily cap raised to %d", req.DailyCap))
 	}
 	s.audit(acct, app, addr, "email-pause", strings.Join(detail, "; ")+" (cli)")
-	// No bumpSerial: SetPaused and ApplyGrant both write only email.json,
+	// No bumpSerial: SetPaused and ApplyGrant both write only the sender
+	// record (email/senders/app.json, with an email.json read fallback),
 	// never the app's own delivered config.
 	s.mailWalkReply(ctx, w, acct, app, rec)
 }

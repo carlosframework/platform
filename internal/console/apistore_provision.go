@@ -38,7 +38,11 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 	if !readJSON(w, r, &req) {
 		return
 	}
-	defer s.storeWalks.lock(acct.Sqid, app)()
+	env, ok := s.storeEnvParam(w, r)
+	if !ok {
+		return
+	}
+	defer s.storeWalks.lock(acct.Sqid, app, env)()
 	// The walk's deadline starts HERE rather than at the top of the handler.
 	// This is the door that queues in ordinary use, and a request that waited
 	// out a full-length walk ahead of it would otherwise reach the lock
@@ -51,8 +55,8 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	rec, err := objstore.Grant(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
-		pub, acct.Sqid, app, e.Decision.By, objstore.GrantSourceAccountApproval, "", time.Now())
+	rec, err := objstore.GrantIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
+		pub, acct.Sqid, app, env, e.Decision.By, objstore.GrantSourceAccountApproval, "", time.Now())
 	switch {
 	case errors.Is(err, objstore.ErrNotDeclared):
 		jsonError(w, http.StatusConflict, "no store is declared for this app. run `carlos store create` first")
@@ -62,9 +66,9 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadGateway, "could not provision the store. re-run `carlos store create` to resume; after destroying a store, its bucket name may take time to become available again")
 		return
 	}
-	s.audit(acct, app, actor, "store-provision", "provisioned a store in bucket "+storeBucketName(rec)+" (cli)")
+	s.audit(acct, app, actor, "store-provision", "provisioned a store in bucket "+storeBucketName(rec)+storeEnvSuffix(env)+" (cli)")
 	s.bumpSerial(ctx)
-	s.storeWalkReply(ctx, w, acct, app, rec)
+	s.storeWalkReply(ctx, w, acct, app, env, rec)
 }
 
 func (s *Server) storeProvisionApproval(ctx context.Context, w http.ResponseWriter, acct *Account) (*objstore.Entitlement, bool) {

@@ -113,6 +113,14 @@ func (s *stubSES) PutEmailIdentityConfigurationSetAttributes(_ context.Context, 
 	return &sesv2.PutEmailIdentityConfigurationSetAttributesOutput{}, nil
 }
 
+func (s *stubSES) CreateTenantResourceAssociation(_ context.Context, in *sesv2.CreateTenantResourceAssociationInput, _ ...func(*sesv2.Options)) (*sesv2.CreateTenantResourceAssociationOutput, error) {
+	return &sesv2.CreateTenantResourceAssociationOutput{}, nil
+}
+
+func (s *stubSES) DeleteTenantResourceAssociation(_ context.Context, in *sesv2.DeleteTenantResourceAssociationInput, _ ...func(*sesv2.Options)) (*sesv2.DeleteTenantResourceAssociationOutput, error) {
+	return &sesv2.DeleteTenantResourceAssociationOutput{}, nil
+}
+
 var _ sesAPI = (*stubSES)(nil)
 
 // TestEnsureIdentityAlreadyExistsReadsBackTokensAndComposesTheARN pins the

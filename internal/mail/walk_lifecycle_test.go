@@ -2,7 +2,12 @@ package mail
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/dnsrec"
@@ -533,6 +538,148 @@ func TestTeardownRemovesTheIdentityWhenTheLastAppGoes(t *testing.T) {
 	}
 	if rec != nil {
 		t.Fatal("teardown left the app's email record behind")
+	}
+}
+
+// I2 (review follow-up): a hard `return err` from DisassociateTenantResource
+// used to run before DeleteIdentity and before releaseDomainClaim. If the
+// control-plane role lacks ses:DeleteTenantResourceAssociation (spec §4.2),
+// AccessDenied is neither AlreadyExists nor NotFound, so it was never
+// swallowed — and that failed every teardown where the app was the last
+// referrer of a domain, stranding the domain's global claim, even for a
+// domain that predates this release and was never actually associated
+// (spec §4.2's first prerequisite). This test pins the fix: a failed
+// disassociate is logged, not fatal, and Teardown still reaches
+// DeleteIdentity and finishes when nothing is really associated.
+func TestTeardownReachesDeleteIdentityDespiteAFailedDisassociate(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	w := dnsrec.NewMemWriter()
+	if _, _, err := EnsureDomain(ctx, s, p, w, testDeployment(),
+		"bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
+		t.Fatalf("re-publish into the inspectable writer: %v", err)
+	}
+
+	// Stand in for a domain that predates this release: verified, but with
+	// no real tenant association, because nothing before this release ever
+	// created one. Clearing it after EnsureDomain (which did associate it,
+	// same as it would for any domain added today) reaches that state
+	// without a second fixture.
+	ident := p.Identities[identityKey("eu-west-1", "harbourmail.bag.oncarlos.com")]
+	delete(p.TenantResources[TenantName("bag")], ident.ARN)
+
+	p.FailNext["DisassociateTenantResource"] = errors.New("AccessDenied: ses:DeleteTenantResourceAssociation")
+
+	if err := Teardown(ctx, s, p, w, testDeployment(), "bag", "harbourmail"); err != nil {
+		t.Fatalf("Teardown: %v, want the failed disassociate logged and teardown to still finish", err)
+	}
+	if _, ok := p.Identities[identityKey("eu-west-1", "harbourmail.bag.oncarlos.com")]; ok {
+		t.Fatal("teardown left the identity behind after a failed but inconsequential disassociate")
+	}
+}
+
+// The real protection stays: when the identity IS still associated, a
+// failed disassociate must not let DeleteIdentity through anyway — SES
+// itself refuses that delete for the same reason (confirmed against the
+// live API, spec §4.1), and this is what makes that refusal the hard
+// failure instead of the disassociate call.
+func TestTeardownStillRefusesADeleteWhileReallyAssociated(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	w := dnsrec.NewMemWriter()
+	if _, _, err := EnsureDomain(ctx, s, p, w, testDeployment(),
+		"bag", "harbourmail", "harbourmail.bag.oncarlos.com", now); err != nil {
+		t.Fatalf("re-publish into the inspectable writer: %v", err)
+	}
+
+	// Left associated on purpose: EnsureDomain associated it above and
+	// nothing has removed it, so this is the case DeleteIdentity's own
+	// guard exists for.
+	p.FailNext["DisassociateTenantResource"] = errors.New("AccessDenied: ses:DeleteTenantResourceAssociation")
+
+	err := Teardown(ctx, s, p, w, testDeployment(), "bag", "harbourmail")
+	if err == nil {
+		t.Fatal("Teardown succeeded despite the identity still being associated — the real protection is gone")
+	}
+	if !strings.Contains(err.Error(), "still associated") {
+		t.Fatalf("Teardown error = %v, want DeleteIdentity's own \"still associated\" refusal", err)
+	}
+	if _, ok := p.Identities[identityKey("eu-west-1", "harbourmail.bag.oncarlos.com")]; !ok {
+		t.Fatal("the identity was deleted despite still being associated")
+	}
+}
+
+// Teardown must delete BOTH objects, not just the current one. Every other
+// Teardown fixture builds its record through Enable/Declare, which write
+// only senders/app.json, so a fixture like those would pass whether or not
+// the legacy delete at walk.go's end is even there. This one seeds
+// email.json directly, the way an app that has never been migrated actually
+// has it, and checks the legacy key by reading the store directly rather
+// than through Get: Get falls back to email.json, so it would read back
+// nil-ish success even if the legacy object were left behind.
+func TestTeardownDeletesTheLegacyRecordToo(t *testing.T) {
+	ctx := context.Background()
+	s, p := release.NewDirStore(t.TempDir()), NewMemProvisioner("1")
+	now := time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+
+	legacy := &Record{Schema: Schema, App: "harbourmail",
+		Declared:    &Declared{EnvPrefix: "HARBOURMAIL_SMTP", From: "noreply@x.com", At: now, By: "owner@example.test"},
+		Provisioned: &Provisioned{IAMUser: "carlos-mail-bag-harbourmail", KeyID: "AKIA1", Active: true, At: now},
+	}
+	body, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, LegacyKey("bag", "harbourmail"), body, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	w := dnsrec.NewMemWriter()
+	if err := Teardown(ctx, s, p, w, testDeployment(), "bag", "harbourmail"); err != nil {
+		t.Fatalf("Teardown: %v", err)
+	}
+
+	if _, _, err := s.Get(ctx, Key("bag", "harbourmail")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("senders/app.json survived teardown: %v", err)
+	}
+	if _, _, err := s.Get(ctx, LegacyKey("bag", "harbourmail")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("email.json survived teardown — a ghost record that would resurrect this app's email on the next Get: %v", err)
+	}
+}
+
+// An app sender in per-instance mode refuses to resume. Nothing sets the
+// flag in this release, but the refusal has to be in place before anything
+// can: resumeStaleCapPause reactivates every key it touches, including every
+// standalone, so a cap-paused app sender would otherwise re-arm on the next
+// UTC day roll the credential every instance still holds.
+func TestPerInstanceModeRefusesAResume(t *testing.T) {
+	ctx, s, p, pub, now := enableFixture(t)
+	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, PauseKindCap, now); err != nil {
+		t.Fatal(err)
+	}
+	sn, etag, err := GetSender(ctx, s, "bag", "harbourmail", SenderAppID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sn.PerInstance = true
+	sn.Provisioned.PauseKind = PauseKindPerInstance
+	if _, err := PutSender(ctx, s, "bag", "harbourmail", sn, etag); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", false, "", now); !errors.Is(err, ErrPerInstance) {
+		t.Fatalf("resume in per-instance mode = %v, want ErrPerInstance", err)
+	}
+	// Pausing harder is still allowed: the refusal is about re-arming a
+	// credential, not about turning one off.
+	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, PauseKindRate, now); err != nil {
+		t.Fatalf("pausing an app sender in per-instance mode was refused: %v", err)
 	}
 }
 

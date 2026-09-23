@@ -237,6 +237,106 @@ func TestAwaitingRestartUnknownExecDeliveryIsOff(t *testing.T) {
 	}
 }
 
+// TestAwaitingRestartInstanceOverlayShadowsADefaultWrite: the third layer
+// shadows a default-bundle write the same way a named bundle does, and for
+// the same reason. The merged manifest does not move, so syncExecHost's
+// bytes.Equal writes nothing and there is no file for anyone to restart over.
+func TestAwaitingRestartInstanceOverlayShadowsADefaultWrite(t *testing.T) {
+	ctx, s, _, _, _, _ := execKit(t)
+	if err := SetExecDelivery(ctx, s, "bab", "relay", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	if _, _, err := ApplyInstance(ctx, s, "bab", "relay", "connect.example.com",
+		map[string]Var{"OWN_KEY": {Kind: "env", Value: "instance"}}, nil); err != nil {
+		t.Fatalf("ApplyInstance: %v", err)
+	}
+	routes := []registry.Route{addrRoute("connect.example.com", "relay", "bab", "")}
+
+	if got := AwaitingRestart(ctx, s, routes, "bab", "relay", "", []string{"OWN_KEY"}); !got.Empty() {
+		t.Fatalf("got %+v, want nothing: OWN_KEY is shadowed by this instance's own layer", got)
+	}
+	got := AwaitingRestart(ctx, s, routes, "bab", "relay", "", []string{"OTHER_KEY"})
+	if len(got.Hosts) != 1 || got.Hosts[0].Host != "connect.example.com" {
+		t.Fatalf("Hosts = %+v, want the route for a key its overlay does not state", got.Hosts)
+	}
+	got = AwaitingRestart(ctx, s, routes, "bab", "relay", "", []string{"OWN_KEY", "OTHER_KEY"})
+	if len(got.Hosts) != 1 {
+		t.Fatalf("Hosts = %+v, want the route when any key is unshadowed", got.Hosts)
+	}
+}
+
+// TestAwaitingRestartInstanceOverlayShadowsANamedBundleWrite is the case
+// that did not exist before the third layer: a write to the route's OWN
+// bound bundle used to be unshadowable, because nothing sat above it.
+// Something does now.
+func TestAwaitingRestartInstanceOverlayShadowsANamedBundleWrite(t *testing.T) {
+	ctx, s, _, _, _, _ := execKit(t)
+	if err := SetExecDelivery(ctx, s, "bab", "relay", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	if _, err := ApplyEnvironment(ctx, s, "bab", "relay", "prod",
+		map[string]Var{"K": {Kind: "env", Value: "environment"}}, nil); err != nil {
+		t.Fatalf("ApplyEnvironment: %v", err)
+	}
+	if _, _, err := ApplyInstance(ctx, s, "bab", "relay", "connect.example.com",
+		map[string]Var{"K": {Kind: "env", Value: "instance"}}, nil); err != nil {
+		t.Fatalf("ApplyInstance: %v", err)
+	}
+	routes := []registry.Route{addrRoute("connect.example.com", "relay", "bab", "prod")}
+
+	if got := AwaitingRestart(ctx, s, routes, "bab", "relay", "prod", []string{"K"}); !got.Empty() {
+		t.Fatalf("got %+v, want nothing: K is shadowed by this instance's own layer", got)
+	}
+	if got := AwaitingRestart(ctx, s, routes, "bab", "relay", "prod", []string{"OTHER"}); len(got.Hosts) != 1 {
+		t.Fatalf("Hosts = %+v, want the route for an unshadowed key", got.Hosts)
+	}
+}
+
+// TestAwaitingRestartUnresolvedWhenTheOverlayCannotBeRead: a read this
+// function could not make is not a determination, on this layer as on the
+// other two — the route is named as unresolved rather than reported either
+// way.
+func TestAwaitingRestartUnresolvedWhenTheOverlayCannotBeRead(t *testing.T) {
+	ctx, s, _, _, _, _ := execKit(t)
+	if err := SetExecDelivery(ctx, s, "bab", "relay", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	if _, _, err := ApplyInstance(ctx, s, "bab", "relay", "connect.example.com",
+		map[string]Var{"OWN_KEY": {Kind: "env", Value: "instance"}}, nil); err != nil {
+		t.Fatalf("ApplyInstance: %v", err)
+	}
+	blip := &failingKeyStore{Store: s, failKey: InstanceConfigKey("bab", "relay", "connect.example.com"),
+		err: errors.New("s3: transient 503 SlowDown")}
+	routes := []registry.Route{addrRoute("connect.example.com", "relay", "bab", "")}
+	got := AwaitingRestart(ctx, blip, routes, "bab", "relay", "", []string{"OWN_KEY"})
+	if len(got.Hosts) != 0 || len(got.Unresolved) != 1 || got.Unresolved[0] != "connect.example.com" {
+		t.Fatalf("got %+v, want the host as unresolved and nothing claimed either way", got)
+	}
+}
+
+// TestAwaitingRestartEmptyKeysNeverConsultsTheOverlay pins that an empty
+// keys (a write with no vars, e.g. flipping exec_delivery on) never asks the
+// instance layer anything: there is nothing for it to shadow, per keys' own
+// doc comment, so a blip reading it must not downgrade a route this call was
+// certain about into Unresolved over a question it was never going to ask.
+func TestAwaitingRestartEmptyKeysNeverConsultsTheOverlay(t *testing.T) {
+	ctx, s, _, _, _, _ := execKit(t)
+	if err := SetExecDelivery(ctx, s, "bab", "relay", ExecDeliveryFile); err != nil {
+		t.Fatalf("SetExecDelivery: %v", err)
+	}
+	if _, _, err := ApplyInstance(ctx, s, "bab", "relay", "connect.example.com",
+		map[string]Var{"OWN_KEY": {Kind: "env", Value: "instance"}}, nil); err != nil {
+		t.Fatalf("ApplyInstance: %v", err)
+	}
+	blip := &failingKeyStore{Store: s, failKey: InstanceConfigKey("bab", "relay", "connect.example.com"),
+		err: errors.New("s3: transient 503 SlowDown")}
+	routes := []registry.Route{addrRoute("connect.example.com", "relay", "bab", "")}
+	got := AwaitingRestart(ctx, blip, routes, "bab", "relay", "", nil)
+	if len(got.Hosts) != 1 || got.Hosts[0].Host != "connect.example.com" || len(got.Unresolved) != 0 {
+		t.Fatalf("got %+v, want the route named in Hosts: an unreadable overlay is irrelevant when keys is empty", got)
+	}
+}
+
 // TestAwaitingRestartSorted pins determinism: registry order is not stable,
 // and a notice whose lines reshuffle between identical runs is one people
 // stop reading.

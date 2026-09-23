@@ -168,25 +168,44 @@ func (s *Server) storagePass(ctx context.Context, date string) error {
 			for _, ks := range sizes {
 				st.BucketBytes += ks.Size
 			}
-			rec, _, gerr := objstore.Get(ctx, s.cfg.Releases, acct, app)
-			if gerr != nil {
-				// Absent is (nil, "", nil) — objstore.Get's own idiom — so a
-				// non-nil error here is a REAL failure (transient bucket
-				// read, malformed store.json), not "no store". Treating it
-				// as "no store" would write StoreBytes:0/StoreUnswept:false
-				// into a create-only object, indistinguishable from an app
-				// that never had a store and never correctable afterward.
-				log.Printf("console: storage pass: store record %s/%s: %v", acct, app, gerr)
+			// EVERY store this app has: its own, and one per config
+			// environment (2026-09-19). They sum into ONE figure under the
+			// app's usage key, so StorageDay's wire shape gains no dimension
+			// and an account's bill is the same arithmetic over more buckets.
+			// Per-store attribution is discussion #140's ask, and deliberately
+			// not made here.
+			envs, eerr := objstore.StoreEnvironments(ctx, s.cfg.Releases, acct, app)
+			if eerr != nil {
+				// Same rule as an unreadable record below: "could not ask" is
+				// not "no store", and this object is create-only.
+				log.Printf("console: storage pass: store environments %s/%s: %v", acct, app, eerr)
 				st.StoreUnswept = true
-			} else if rec != nil && rec.Provisioned != nil {
+			}
+			for _, env := range append([]string{""}, envs...) {
+				rec, _, gerr := objstore.GetIn(ctx, s.cfg.Releases, acct, app, env)
+				if gerr != nil {
+					// Absent is (nil, "", nil) — objstore.GetIn's own idiom —
+					// so a non-nil error here is a REAL failure (transient
+					// bucket read, malformed store.json), not "no store".
+					// Treating it as "no store" would write
+					// StoreBytes:0/StoreUnswept:false into a create-only
+					// object, indistinguishable from an app that never had a
+					// store and never correctable afterward.
+					log.Printf("console: storage pass: store record %s/%s%s: %v", acct, app, storeEnvSuffix(env), gerr)
+					st.StoreUnswept = true
+					continue
+				}
+				if rec == nil || rec.Provisioned == nil {
+					continue
+				}
 				st.StoreProvisioned = true
 				n, serr := s.sizeStore(ctx, rec.Provisioned)
 				if serr != nil {
-					log.Printf("console: storage pass: store %s/%s: %v", acct, app, serr)
+					log.Printf("console: storage pass: store %s/%s%s: %v", acct, app, storeEnvSuffix(env), serr)
 					st.StoreUnswept = true
-				} else {
-					st.StoreBytes = n
+					continue
 				}
+				st.StoreBytes += n
 			}
 			day.Apps[acct+"/"+app] = st
 		}

@@ -536,6 +536,12 @@ type apiRecordView struct {
 	provision.Record
 	HiddenGate string `json:"gate,omitempty"`
 	Gated      bool   `json:"gated"`
+	// PrivateStoreBucket is the bucket the create door provisioned for this
+	// instance under the app's private-storage policy (issue #412), empty on
+	// every other record and every other door. Not part of the record: it is
+	// a fact about what this one request did, and the record's own
+	// Environment is what names the store afterwards.
+	PrivateStoreBucket string `json:"private_store_bucket,omitempty"`
 }
 
 func recordView(rec provision.Record) apiRecordView {
@@ -929,6 +935,33 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	if rec.Kind == "static" && platformNamespace && rec.Pool == "" {
 		rec.Steering = "latency"
 	}
+	// The app's private-storage policy (issue #412, spec §6): every instance
+	// gets a config environment of its own, named for the host's first
+	// label, with an object store bound to it.
+	//
+	// An EXPLICIT environment in the request wins, and the policy still
+	// applies to it. The policy fills a blank; it does not seize the axis.
+	// What it promises is that this record's bundle carries the store
+	// coordinates — not that the bundle has any particular name — so
+	// honouring the caller's own name keeps `carlos canary` working on such
+	// an app, and two instances naming one environment share its store
+	// exactly as they already share its config (#408 §5: sharing is
+	// visible, not refused).
+	//
+	// Stamped BEFORE ValidateShape so the shape rail sees the same
+	// environment the box will, and before the ceiling and the walk below so
+	// neither can be asked about a record that was never legal.
+	if m.PrivateStorage {
+		env, derived := rec.Environment, false
+		if env == "" {
+			env, derived = rec.Slug, true
+		}
+		if ref := s.instanceStoreNames(acct, app, env, derived); ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+		rec.Environment = env
+	}
 	// The shape rails, at the door — kind vocabulary, one upstream shape per
 	// record, addr syntax, and the combinations that would wedge a host (a
 	// static route with an upstream, a hibernating addr-backed one). The
@@ -939,6 +972,47 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	if err := provision.ValidateShape(rec); err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	// THE STORE IS PROVISIONED BEFORE THE RECORD IS WRITTEN, and a failure
+	// here means no record at all (issue #412, spec §7). This ordering is
+	// the load-bearing decision of the feature, so it is argued here rather
+	// than assumed:
+	//
+	// Record first, and a failed walk leaves an instance whose bundle has no
+	// store coordinates. It wakes, finds none, and runs on local disk — the
+	// exact outcome the policy was declared to prevent, arrived at silently,
+	// with no verb to repair it (there is no `instances create --resume`).
+	//
+	// Store first, and a failed record write leaves a store for an
+	// environment no instance is bound to. That is visible — `store status`
+	// lists every store of the app — and, because the environment is DERIVED
+	// FROM THE HOST, a retry of the same host reuses it exactly: GrantIn is
+	// idempotent, so the second attempt short-circuits and costs nothing.
+	//
+	// So: no instance record is ever created under this policy without its
+	// store already provisioned and delivered.
+	privateBucket := ""
+	if m.PrivateStorage {
+		if ref := s.storeCeiling(ctx, acct, app, rec.Environment); ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+		// r.Context(), not ctx: the walk takes storeGrantTimeout, which is
+		// longer than this handler's own deadline.
+		storeRec, ok := s.instanceStoreProvision(r.Context(), w, acct, app, rec.Environment, principal)
+		if !ok {
+			return
+		}
+		privateBucket = storeBucketName(storeRec)
+		// And a fresh deadline for what is left. The walk can have consumed
+		// every second of the handler's original budget, and the record
+		// write below inheriting a spent context would fail immediately
+		// after the bucket had already been paid for — the one shape of
+		// failure this whole ordering exists to avoid.
+		cancel()
+		var recancel context.CancelFunc
+		ctx, recancel = context.WithTimeout(r.Context(), instanceStoreTimeout)
+		defer recancel()
 	}
 	if err := provision.CreateRecord(ctx, s.cfg.Releases, rec); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
@@ -961,6 +1035,15 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			if derr := provision.DeleteRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); derr != nil {
 				log.Printf("console: api instances create %s/%s/%s: %s was claimed mid-create and UNDO FAILED: %v", acct.Sqid, app, host, siblingLabel, derr)
 			}
+			if privateBucket != "" {
+				// The one window where this feature's ordering leaves
+				// residue, logged in those words rather than papered over:
+				// tearing the bucket down from a path nobody drove would
+				// make this the platform's first automatic destroyer of
+				// tenant data, which the per-environment store spec rules
+				// out (#408 §3). It is listed by `carlos store status`.
+				log.Printf("console: api instances create %s/%s/%s: %s was claimed mid-create; the record was withdrawn and its store %s WAS LEFT BEHIND", acct.Sqid, app, host, siblingLabel, privateBucket)
+			}
 			jsonError(w, http.StatusConflict,
 				host+" is app "+siblingLabel+"'s platform apex — it was created while this instance was being written; the instance was not kept")
 			return
@@ -980,7 +1063,9 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// a box-consumed write (carlos-deploy §3): announce it, and the instance
 	// is serving seconds after signup instead of on the hour.
 	s.bumpSerial(ctx)
-	writeJSON(w, http.StatusCreated, recordView(rec))
+	out := recordView(rec)
+	out.PrivateStoreBucket = privateBucket
+	writeJSON(w, http.StatusCreated, out)
 }
 
 // instanceChannel answers "which channel is this record born on" for a
@@ -1575,9 +1660,15 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 	// different requests on the wire (the apiConfigApply precedent): an
 	// omitted field preserves what the manifest already carries, an explicit
 	// value replaces it — including seed's explicit [] meaning "clear".
+	//
+	// PrivateStorage joined them on 2026-09-22 (issue #412) as a pointer for
+	// exactly the same reason: an app that already gives its instances their
+	// own storage must not lose the policy to a `carlos instances enable
+	// -channel beta` that never mentioned it.
 	var req struct {
-		Channel *string   `json:"channel"`
-		Seed    *[]string `json:"seed"`
+		Channel        *string   `json:"channel"`
+		Seed           *[]string `json:"seed"`
+		PrivateStorage *bool     `json:"private_storage"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -1650,6 +1741,21 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 	if req.Seed != nil {
 		m.Seed = *req.Seed
 	}
+	// Turning the policy ON is checked against what this deployment and this
+	// account can actually do; turning it OFF never is (spec §5). The
+	// asymmetry is deliberate: a policy that cannot be honoured fails once
+	// per signup in a door whose caller is a machine, so the person
+	// declaring it is told now — but an account whose entitlement was later
+	// declined must be able to get its create door working again without
+	// waiting on an operator.
+	if req.PrivateStorage != nil && *req.PrivateStorage && !m.PrivateStorage {
+		if !s.instancePrivateStorageAllowed(ctx, w, acct) {
+			return
+		}
+	}
+	if req.PrivateStorage != nil {
+		m.PrivateStorage = *req.PrivateStorage
+	}
 	if err := provision.PutManifestIfMatch(ctx, s.cfg.Releases, acct.Sqid, app, *m, etag); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
 			jsonError(w, http.StatusConflict,
@@ -1660,14 +1766,29 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadGateway, "could not enable instances — try again")
 		return
 	}
-	s.audit(acct, app, addr, "instance-enable", "enabled instances under "+domain+" (cli)")
+	s.audit(acct, app, addr, "instance-enable", "enabled instances under "+domain+privateStorageAuditSuffix(req.PrivateStorage)+" (cli)")
 	// The manifest names the channel every minted route follows, so a change
 	// here changes what boxes converge onto — reconcile reads it each pass.
 	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"app": app, "domain": m.Domain, "pool": m.Pool, "channel": m.Channel,
-		"regions": m.Regions, "seed": m.Seed,
+		"regions": m.Regions, "seed": m.Seed, "private_storage": m.PrivateStorage,
 	})
+}
+
+// privateStorageAuditSuffix names the policy in the audit line only when
+// this request SPOKE to it. An enable that changed a channel says nothing
+// about storage, and a row that restated the standing policy every time
+// would make the one request that changed it impossible to find.
+func privateStorageAuditSuffix(req *bool) string {
+	switch {
+	case req == nil:
+		return ""
+	case *req:
+		return ", every instance with storage of its own"
+	default:
+		return ", instances sharing the app's storage"
+	}
 }
 
 // instanceRegionAllowed applies the manifest's region allow-list. An empty

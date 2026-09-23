@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -80,22 +81,22 @@ func seedCounts(t *testing.T, fx *consoleFixture, day string, c MailCounts) {
 	t.Helper()
 	ctx := context.Background()
 	for i := 0; i < c.Sends; i++ {
-		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", day, mail.EventSend); err != nil {
+		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, day, mail.EventSend); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := 0; i < c.Bounces; i++ {
-		fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", day, mail.EventBounce)
+		fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, day, mail.EventBounce)
 	}
 	for i := 0; i < c.Complaints; i++ {
-		fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", day, mail.EventComplaint)
+		fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, day, mail.EventComplaint)
 	}
 }
 
 func TestEnforcePausesOnCapBreach(t *testing.T) {
 	fx, now := mailFixture(t)
 	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 50})
-	paused, reason, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", now)
+	paused, reason, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +117,7 @@ func TestEnforcePausesOnCapBreach(t *testing.T) {
 func TestEnforceIgnoresRatesBelowTheSendFloor(t *testing.T) {
 	fx, now := mailFixture(t)
 	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 2, Bounces: 1})
-	paused, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", now)
+	paused, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +137,7 @@ func TestEnforcePausesOnBounceRate(t *testing.T) {
 	mail.ApplyGrant(context.Background(), fx.rel, release.OpsAccount, "harbourmail",
 		[]string{"x.com"}, 100000, "operator", "owner@example.test", now)
 	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 1000, Bounces: 60})
-	paused, reason, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", now)
+	paused, reason, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +167,7 @@ func TestEnforcePausesOnComplaintRate(t *testing.T) {
 	mail.ApplyGrant(context.Background(), fx.rel, release.OpsAccount, "harbourmail",
 		[]string{"x.com"}, 100000, "operator", "owner@example.test", now)
 	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 1000, Complaints: 5})
-	paused, reason, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", now)
+	paused, reason, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +207,7 @@ func TestSESThresholdConstants(t *testing.T) {
 func TestEnforceCapPauseResumesOnTheNextUTCDay(t *testing.T) {
 	fx, now := mailFixture(t)
 	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 50})
-	if _, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", now); err != nil {
+	if _, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, now); err != nil {
 		t.Fatal(err)
 	}
 	rec, _, _ := mail.Get(context.Background(), fx.rel, release.OpsAccount, "harbourmail")
@@ -218,7 +219,7 @@ func TestEnforceCapPauseResumesOnTheNextUTCDay(t *testing.T) {
 	}
 
 	next := now.AddDate(0, 0, 1) // a fresh UTC day, no counts at all
-	paused, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", next)
+	paused, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, next)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +262,7 @@ func TestEnforceRatePauseNeverAutoResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 1000, Bounces: 60})
-	if _, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", now); err != nil {
+	if _, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, now); err != nil {
 		t.Fatal(err)
 	}
 	rec, _, _ := mail.Get(context.Background(), fx.rel, release.OpsAccount, "harbourmail")
@@ -273,7 +274,7 @@ func TestEnforceRatePauseNeverAutoResumes(t *testing.T) {
 	}
 
 	next := now.AddDate(0, 0, 1) // a fresh UTC day
-	paused, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", next)
+	paused, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, next)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,14 +302,14 @@ func TestEnforceAlreadyPausedDoesNotReprocess(t *testing.T) {
 	fx, now := mailFixture(t)
 	day := now.UTC().Format("2006-01-02")
 	seedCounts(t, fx, day, MailCounts{Sends: 50})
-	if _, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", now); err != nil {
+	if _, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, now); err != nil {
 		t.Fatal(err)
 	}
 
 	// More sends land on the SAME day, well past the cap — a re-evaluating
 	// enforce would trip again.
 	seedCounts(t, fx, day, MailCounts{Sends: 25})
-	paused, reason, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", now)
+	paused, reason, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +339,7 @@ func TestEnforceAlreadyPausedDoesNotReprocess(t *testing.T) {
 func TestEnforceRecordsTheReasonInTheAuditLog(t *testing.T) {
 	fx, now := mailFixture(t)
 	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 50})
-	fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", now)
+	fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, now)
 
 	entries, err := fx.st.Events(OpsAccountID, "harbourmail", 10)
 	if err != nil {
@@ -378,11 +379,11 @@ func pauseDirectly(t *testing.T, fx *consoleFixture, app, kind string, at time.T
 func TestResumeStaleCapPauseClearsACapPauseFromYesterday(t *testing.T) {
 	fx, now := mailFixture(t)
 	pauseDirectly(t, fx, "harbourmail", mail.PauseKindCap, now.AddDate(0, 0, -1))
-	rec, _, err := mail.Get(context.Background(), fx.rel, release.OpsAccount, "harbourmail")
+	sn, _, err := mail.GetSender(context.Background(), fx.rel, release.OpsAccount, "harbourmail", mail.SenderAppID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, resumed, err := fx.srv.resumeStaleCapPause(context.Background(), release.OpsAccount, "harbourmail", rec, now)
+	got, resumed, err := fx.srv.resumeStaleCapPause(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, sn, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -400,11 +401,11 @@ func TestResumeStaleCapPauseClearsACapPauseFromYesterday(t *testing.T) {
 func TestResumeStaleCapPauseLeavesATodayCapPauseAlone(t *testing.T) {
 	fx, now := mailFixture(t)
 	pauseDirectly(t, fx, "harbourmail", mail.PauseKindCap, now) // paused earlier the SAME UTC day
-	rec, _, err := mail.Get(context.Background(), fx.rel, release.OpsAccount, "harbourmail")
+	sn, _, err := mail.GetSender(context.Background(), fx.rel, release.OpsAccount, "harbourmail", mail.SenderAppID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, resumed, err := fx.srv.resumeStaleCapPause(context.Background(), release.OpsAccount, "harbourmail", rec, now)
+	got, resumed, err := fx.srv.resumeStaleCapPause(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, sn, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -419,11 +420,11 @@ func TestResumeStaleCapPauseLeavesATodayCapPauseAlone(t *testing.T) {
 func TestResumeStaleCapPauseNeverTouchesARatePause(t *testing.T) {
 	fx, now := mailFixture(t)
 	pauseDirectly(t, fx, "harbourmail", mail.PauseKindRate, now.AddDate(0, 0, -1))
-	rec, _, err := mail.Get(context.Background(), fx.rel, release.OpsAccount, "harbourmail")
+	sn, _, err := mail.GetSender(context.Background(), fx.rel, release.OpsAccount, "harbourmail", mail.SenderAppID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, resumed, err := fx.srv.resumeStaleCapPause(context.Background(), release.OpsAccount, "harbourmail", rec, now)
+	got, resumed, err := fx.srv.resumeStaleCapPause(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, sn, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,11 +442,11 @@ func TestResumeStaleCapPauseNeverTouchesARatePause(t *testing.T) {
 func TestResumeStaleCapPauseNeverTouchesAKindlessPause(t *testing.T) {
 	fx, now := mailFixture(t)
 	pauseDirectly(t, fx, "harbourmail", "", now.AddDate(0, 0, -1))
-	rec, _, err := mail.Get(context.Background(), fx.rel, release.OpsAccount, "harbourmail")
+	sn, _, err := mail.GetSender(context.Background(), fx.rel, release.OpsAccount, "harbourmail", mail.SenderAppID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, resumed, err := fx.srv.resumeStaleCapPause(context.Background(), release.OpsAccount, "harbourmail", rec, now)
+	got, resumed, err := fx.srv.resumeStaleCapPause(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, sn, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,4 +456,374 @@ func TestResumeStaleCapPauseNeverTouchesAKindlessPause(t *testing.T) {
 	if got.Provisioned.Active {
 		t.Fatal("a kind-less pause from yesterday was lifted")
 	}
+}
+
+// SQLite cannot widen a primary key, so per-sender counts are a new table,
+// backfilled once from mail_counts with sender = 'app'. The backfill runs at
+// most once for the life of the database: a second migrate must not
+// resurrect rows a purge or a rename has since removed.
+func TestMailSenderCountsAreBackfilledExactlyOnce(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "console.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO mail_counts (account, app, day, sends, bounces, complaints, rejects, deliveries)
+VALUES ('bag', 'harbourmail', '2026-09-14', 7, 1, 0, 0, 6)`); err != nil {
+		t.Fatal(err)
+	}
+	// Force the backfill to run again by winding the marker back, which is
+	// what a console rolled back and forward would look like.
+	if _, err := st.db.Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.migrate(); err != nil {
+		t.Fatal(err)
+	}
+	var sends, deliveries int
+	if err := st.db.QueryRow(`SELECT sends, deliveries FROM mail_sender_counts
+WHERE account = 'bag' AND app = 'harbourmail' AND sender = 'app' AND day = '2026-09-14'`).Scan(&sends, &deliveries); err != nil {
+		t.Fatalf("the backfill did not land: %v", err)
+	}
+	if sends != 7 || deliveries != 6 {
+		t.Fatalf("backfilled %d sends and %d deliveries, want 7 and 6", sends, deliveries)
+	}
+
+	// A row removed after the backfill stays removed across a restart.
+	if _, err := st.db.Exec(`DELETE FROM mail_sender_counts WHERE account = 'bag'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.migrate(); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := st.db.QueryRow(`SELECT count(*) FROM mail_sender_counts WHERE account = 'bag'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("the backfill resurrected %d deleted rows", n)
+	}
+
+	// The legacy table is dropped only when an operator asks, a release later.
+	if err := st.DropLegacyMailCounts(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.QueryRow(`SELECT count(*) FROM mail_counts`).Scan(&n); err != nil {
+		t.Fatalf("mail_counts was dropped while the flag was off: %v", err)
+	}
+	if err := st.DropLegacyMailCounts(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.QueryRow(`SELECT count(*) FROM mail_counts`).Scan(&n); err == nil {
+		t.Fatal("mail_counts survived its own drop")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Counts are per sender from here on. An empty sender reads the app's whole
+// day across every sender, which is what the status reply's top-level
+// figures and the roll-up both need.
+func TestMailCountsAreKeptAndReadPerSender(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	const day = "2026-09-15"
+	for i := 0; i < 3; i++ {
+		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, day, mail.EventSend); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", "book.example.com", day, mail.EventSend); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", "book.example.com", day, mail.EventBounce); err != nil {
+		t.Fatal(err)
+	}
+	app, err := fx.st.MailCounts(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app.Sends != 3 || app.Bounces != 0 {
+		t.Fatalf("app sender = %+v, want 3 sends and no bounces", app)
+	}
+	one, err := fx.st.MailCounts(ctx, release.OpsAccount, "harbourmail", "book.example.com", day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if one.Sends != 2 || one.Bounces != 1 {
+		t.Fatalf("instance sender = %+v, want 2 sends and 1 bounce", one)
+	}
+	all, err := fx.st.MailCounts(ctx, release.OpsAccount, "harbourmail", "", day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all.Sends != 5 || all.Bounces != 1 {
+		t.Fatalf("every sender = %+v, want 5 sends and 1 bounce", all)
+	}
+	// A day with no rows is a legitimate zero, not an error and not an
+	// ErrNoRows the caller has to know about.
+	quiet, err := fx.st.MailCounts(ctx, release.OpsAccount, "harbourmail", "", "2026-01-01")
+	if err != nil || quiet != (MailCounts{}) {
+		t.Fatalf("a quiet day = %+v %v", quiet, err)
+	}
+}
+
+// The cap applies per sender, so one sender's breach pauses that sender and
+// leaves its siblings sending. The counts are chosen to discriminate a
+// summed read from a per-sender one: 25 (app) + 40 (sibling) = 65, over the
+// cap of 50, so a summed MailCounts read would trip here even though
+// neither sender has yet reached 50 on its own.
+func TestTheCapIsEnforcedPerSender(t *testing.T) {
+	fx, now := mailFixture(t)
+	ctx := context.Background()
+	day := now.UTC().Format("2006-01-02")
+
+	// A provisioned, active sibling sender — checked below so a pause is
+	// proven to leave it alone, not just left unread.
+	sibling := &mail.Sender{
+		ID: "book.example.com", Scope: mail.ScopeInstance, Source: mail.SourceDomain,
+		Provisioned: &mail.Provisioned{IAMUser: "book-u", KeyID: "AKIA2", Active: true, At: now},
+	}
+	if _, err := mail.PutSender(ctx, fx.rel, release.OpsAccount, "harbourmail", sibling, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 25; i++ {
+		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, day, mail.EventSend); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 40; i++ {
+		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", "book.example.com", day, mail.EventSend); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paused, _, err := fx.srv.enforceMailLimits(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paused {
+		t.Fatal("the app sender paused on 25 of its own sends plus a sibling's 40 — the cap is being read summed across senders")
+	}
+
+	// Push the app sender's OWN count past its own cap of 50. The sibling's
+	// count is untouched at 40, still under its own cap.
+	for i := 0; i < 26; i++ {
+		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, day, mail.EventSend); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paused, reason, err := fx.srv.enforceMailLimits(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !paused || !strings.Contains(reason, "daily cap 50") {
+		t.Fatalf("app sender = %v %q, want a cap pause", paused, reason)
+	}
+	sn, _, err := mail.GetSender(ctx, fx.rel, release.OpsAccount, "harbourmail", mail.SenderAppID)
+	if err != nil || sn.Provisioned.Active || sn.Provisioned.PauseKind != mail.PauseKindCap {
+		t.Fatalf("the app sender's record = %+v %v", sn.Provisioned, err)
+	}
+	// The pause must land on the sender that breached, never a sibling that
+	// did not: the sibling is still under its own cap and must still be
+	// Active.
+	sib, _, err := mail.GetSender(ctx, fx.rel, release.OpsAccount, "harbourmail", "book.example.com")
+	if err != nil || sib == nil || !sib.Provisioned.Active {
+		t.Fatalf("the sibling sender's record = %+v %v, want it left Active", sib, err)
+	}
+
+	// The day roll clears a cap pause, still, and only a cap pause.
+	fresh, resumed, err := fx.srv.resumeStaleCapPause(ctx, release.OpsAccount, "harbourmail", mail.SenderAppID, sn, now.AddDate(0, 0, 1))
+	if err != nil || !resumed || fresh == nil || !fresh.Provisioned.Active {
+		t.Fatalf("the day roll did not clear the cap pause: %+v %v %v", fresh, resumed, err)
+	}
+	// The sibling is still untouched by the day roll on the app sender's
+	// pause — resumeStaleCapPause was given the app sender, not the
+	// sibling, so the sibling's own state must not have moved.
+	sib, _, err = mail.GetSender(ctx, fx.rel, release.OpsAccount, "harbourmail", "book.example.com")
+	if err != nil || sib == nil || !sib.Provisioned.Active {
+		t.Fatalf("the sibling sender's record = %+v %v after the day roll, want it left Active", sib, err)
+	}
+}
+
+// The pause targets the sender that actually breached its cap, never a
+// hard-coded stand-in for it: if enforceMailLimits paused the app sender
+// regardless of which sender was asked for, a sibling's own breach would
+// leave the sibling sending and silently pause the app sender instead.
+func TestTheCapPauseTargetsTheBreachingSenderNotTheAppSender(t *testing.T) {
+	fx, now := mailFixture(t)
+	ctx := context.Background()
+	day := now.UTC().Format("2006-01-02")
+
+	sibling := &mail.Sender{
+		ID: "book.example.com", Scope: mail.ScopeInstance, Source: mail.SourceDomain,
+		Provisioned: &mail.Provisioned{IAMUser: "book-u", KeyID: "AKIA2", Active: true, At: now},
+	}
+	if _, err := mail.PutSender(ctx, fx.rel, release.OpsAccount, "harbourmail", sibling, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only the SIBLING breaches its cap; the app sender sends nothing.
+	for i := 0; i < 50; i++ {
+		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", "book.example.com", day, mail.EventSend); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paused, reason, err := fx.srv.enforceMailLimits(ctx, release.OpsAccount, "harbourmail", "book.example.com", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !paused || !strings.Contains(reason, "daily cap 50") {
+		t.Fatalf("sibling sender = %v %q, want a cap pause", paused, reason)
+	}
+	sib, _, err := mail.GetSender(ctx, fx.rel, release.OpsAccount, "harbourmail", "book.example.com")
+	if err != nil || sib.Provisioned.Active || sib.Provisioned.PauseKind != mail.PauseKindCap {
+		t.Fatalf("the sibling sender's record = %+v %v, want it paused", sib.Provisioned, err)
+	}
+	// The app sender never breached anything and must still be Active — a
+	// pause hard-coded to the app sender would show up here instead.
+	app, _, err := mail.GetSender(ctx, fx.rel, release.OpsAccount, "harbourmail", mail.SenderAppID)
+	if err != nil || app == nil || !app.Provisioned.Active {
+		t.Fatalf("the app sender's record = %+v %v, want it left Active", app, err)
+	}
+}
+
+// resumeStaleCapPause must never resume a PerInstance sender's stale cap
+// pause: resuming reactivates every key it touches, including the app
+// credential every instance still holds, which is exactly what per-instance
+// mode exists to prevent (design section 6.3). Nothing sets PerInstance in
+// this release; this pins the guard directly so it cannot regress silently.
+func TestResumeStaleCapPauseNeverTouchesAPerInstanceSender(t *testing.T) {
+	fx, now := mailFixture(t)
+	pauseDirectly(t, fx, "harbourmail", mail.PauseKindCap, now.AddDate(0, 0, -1))
+	sn, etag, err := mail.GetSender(context.Background(), fx.rel, release.OpsAccount, "harbourmail", mail.SenderAppID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sn.PerInstance = true
+	if _, err := mail.PutSender(context.Background(), fx.rel, release.OpsAccount, "harbourmail", sn, etag); err != nil {
+		t.Fatal(err)
+	}
+	got, resumed, err := fx.srv.resumeStaleCapPause(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, sn, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed {
+		t.Fatal("resumed a PerInstance sender's stale cap pause — re-arms a credential every instance still holds")
+	}
+	if got.Provisioned.Active {
+		t.Fatal("a PerInstance sender's cap pause from yesterday was lifted")
+	}
+}
+
+// mailAuditSubject is the naming rule directly: every app has exactly one
+// sender in this release (the app sender), so naming it would add "/app" to
+// a member-facing audit line for no information a member could use — and
+// that "/app" form never went through this repo's copy-review gate. Only a
+// sender that is NOT the app sender earns the "/sender" suffix.
+func TestMailAuditSubjectNamesOnlyANonAppSender(t *testing.T) {
+	if got := mailAuditSubject("harbourmail", mail.SenderAppID); got != "harbourmail" {
+		t.Fatalf("mailAuditSubject(app sender) = %q, want the bare app name", got)
+	}
+	if got := mailAuditSubject("harbourmail", "book.example.com"); got != "harbourmail/book.example.com" {
+		t.Fatalf("mailAuditSubject(non-app sender) = %q, want app/sender", got)
+	}
+}
+
+// The app sender's pause line must be byte-identical to what every live app
+// already prints today (pre-dating per-sender senders): "harbourmail: daily
+// cap 50 reached (50 sent)". Naming the sender here would be a member-facing
+// copy change this repo's copy-review gate never saw.
+func TestEnforceAuditDetailIsByteIdenticalForTheAppSender(t *testing.T) {
+	fx, now := mailFixture(t)
+	seedCounts(t, fx, now.UTC().Format("2006-01-02"), MailCounts{Sends: 50})
+	if _, _, err := fx.srv.enforceMailLimits(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, now); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := fx.st.Events(OpsAccountID, "harbourmail", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "harbourmail: daily cap 50 reached (50 sent)"
+	for _, e := range entries {
+		if e.Action == "mail.paused" {
+			if e.Detail != want {
+				t.Fatalf("pause detail = %q, want byte-identical %q", e.Detail, want)
+			}
+			return
+		}
+	}
+	t.Fatalf("no mail.paused audit entry found: %+v", entries)
+}
+
+// A non-app sender's pause line DOES carry the sender, since "harbourmail"
+// alone would not tell a member which of two senders paused.
+func TestEnforceAuditDetailNamesANonAppSender(t *testing.T) {
+	fx, now := mailFixture(t)
+	ctx := context.Background()
+	day := now.UTC().Format("2006-01-02")
+
+	sibling := &mail.Sender{
+		ID: "book.example.com", Scope: mail.ScopeInstance, Source: mail.SourceDomain,
+		Provisioned: &mail.Provisioned{IAMUser: "book-u", KeyID: "AKIA2", Active: true, At: now},
+	}
+	if _, err := mail.PutSender(ctx, fx.rel, release.OpsAccount, "harbourmail", sibling, ""); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 50; i++ {
+		if err := fx.st.RecordMailEvent(ctx, release.OpsAccount, "harbourmail", "book.example.com", day, mail.EventSend); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := fx.srv.enforceMailLimits(ctx, release.OpsAccount, "harbourmail", "book.example.com", now); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := fx.st.Events(OpsAccountID, "harbourmail", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "harbourmail/book.example.com: daily cap 50 reached (50 sent)"
+	for _, e := range entries {
+		if e.Action == "mail.paused" {
+			if e.Detail != want {
+				t.Fatalf("pause detail = %q, want %q", e.Detail, want)
+			}
+			return
+		}
+	}
+	t.Fatalf("no mail.paused audit entry found: %+v", entries)
+}
+
+// The resume line follows the same rule: byte-identical for the app sender.
+func TestResumeAuditDetailIsByteIdenticalForTheAppSender(t *testing.T) {
+	fx, now := mailFixture(t)
+	pauseDirectly(t, fx, "harbourmail", mail.PauseKindCap, now.AddDate(0, 0, -1))
+	sn, _, err := mail.GetSender(context.Background(), fx.rel, release.OpsAccount, "harbourmail", mail.SenderAppID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, resumed, err := fx.srv.resumeStaleCapPause(context.Background(), release.OpsAccount, "harbourmail", mail.SenderAppID, sn, now); err != nil || !resumed {
+		t.Fatalf("resume = %v %v, want it to resume", resumed, err)
+	}
+
+	entries, err := fx.st.Events(OpsAccountID, "harbourmail", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "harbourmail: daily cap pause cleared on the UTC day roll"
+	for _, e := range entries {
+		if e.Action == "mail.resumed" {
+			if e.Detail != want {
+				t.Fatalf("resume detail = %q, want byte-identical %q", e.Detail, want)
+			}
+			return
+		}
+	}
+	t.Fatalf("no mail.resumed audit entry found: %+v", entries)
 }
