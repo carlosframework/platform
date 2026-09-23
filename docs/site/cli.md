@@ -580,6 +580,53 @@ bind it here, then restart the instance to pick the values up.
 carlos instances set-environment --app jam --host new-queue.jam.bab.oncarlos.com --environment jam-canary
 ```
 
+#### Storage of its own, for every instance
+
+`--private-storage` on `enable` is one declaration that changes what every
+later `create` does. The app says, once, that each of its instances gets a
+config environment of its own with an object store bound to it — and from
+then on `carlos instances create` derives the environment from the host's
+first label, provisions that environment's bucket and IAM user, and delivers
+the coordinates into the bundle the new instance reads. No `store create`, no
+operator, no second command.
+
+```sh
+carlos instances enable --app jam --private-storage
+carlos instances create --app jam --host acme.jam.bab.oncarlos.com
+#   created instance acme.jam.bab.oncarlos.com (channel stable, environment acme)
+#     private storage: bucket carlos-bab-jam-acme
+```
+
+This is the shape for a managed product with one instance per customer, and
+the split is the point: declaring the policy is a signed-in person's act that
+no service credential can perform, while spending it is the ordinary create
+door an `instance`-role credential already reaches. So a public signup path
+provisions a tenant's bucket without ever holding the power to create one.
+
+Three things to know before you turn it on:
+
+- The account needs an **approved storage entitlement** (`carlos store
+  apply`) and the deployment needs object storage configured. `enable`
+  refuses the policy rather than letting it fail once per signup.
+- The host's first label becomes the environment name, so it must be a legal
+  one: lowercase letters, digits and hyphens, at most 32 characters, and not
+  `default`. A label that cannot name a store is refused at `create`, before
+  anything is written.
+- **Nothing is ever torn down automatically.** Deleting an instance leaves
+  its bucket, exactly as it already leaves the parked database. `carlos store
+  status --app <a>` lists every store the app has, which is where an
+  abandoned one is visible; destroying it is the console's own action, behind
+  the typed bucket name and a passkey.
+
+An app may have at most 1000 environment stores by default; a deployment sets
+its own limit with `CARLOS_STORE_MAX_PER_APP`. The limit exists because each
+store is an IAM user as well as a bucket, and AWS allows 5,000 IAM users per
+account — so it bounds one app, not the deployment. Five apps at the default
+would reach that quota between them.
+
+`--private-storage=false` turns the policy off. Instances created before it
+keep the bindings and buckets they already have.
+
 Typed on a box with no sub-verb, `carlos instances` does something different:
 it lists that box's own registry routes, backing and owning unit included.
 Off the box, [carlos routes](/docs/cli#carlos-routes) answers the same
@@ -1262,8 +1309,10 @@ one app, which also means it cannot create apps.
 
 One door stays shut to every role: `carlos instances enable`, which writes the
 manifest bounding which domain, pool and regions an instance may be created
-in. A person enables the app once and the credential provisions inside those
-bounds afterwards.
+in — and, with `--private-storage`, whether each instance gets an object store
+of its own. A person enables the app once and the credential provisions inside
+those bounds afterwards, including minting a tenant's bucket it could never
+have created directly.
 
 The secret prints once, same as a fleet token, and the same distinction
 applies at the other end: `rotate` refuses the credential's next call with

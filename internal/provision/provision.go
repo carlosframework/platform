@@ -190,6 +190,26 @@ type Manifest struct {
 	Channel string   `json:"channel,omitempty"`
 	Regions []string `json:"regions,omitempty"`
 	Seed    []string `json:"seed,omitempty"`
+
+	// PrivateStorage is the app's standing policy that every instance
+	// created under this manifest gets a config environment of its own and
+	// an object store bound to that environment (issue #412, spec
+	// 2026-09-22-instance-private-storage-design.md §5). Declared once, by
+	// a signed-in person, at `carlos instances enable --private-storage`;
+	// spent by the create door, which an `instance`-role service credential
+	// can already reach. That split is the point: the policy widens no
+	// role, so a signup path provisions a tenant's bucket without ever
+	// holding the power to create one.
+	//
+	// A plain bool, not a pointer, and the difference from Record's
+	// Hibernate and StatusNamed is worth stating because their reason does
+	// not apply here. Those are CONVERGED columns — a box re-reads them
+	// every pass, so "absent" has to be distinguishable from an explicit
+	// false or the first pass after deploy acts on a value nobody wrote.
+	// This is read at one door, at create time, and false IS the behaviour
+	// every manifest in a production bucket already has. There is nothing
+	// for absence to mean that false does not already mean.
+	PrivateStorage bool `json:"private_storage,omitempty"`
 }
 
 // ManifestKey, RecordsPrefix and RecordKey are the bucket key conventions

@@ -378,7 +378,7 @@ func runCanaryDeploy(args []string) {
 
 	// instancesEnable is idempotent and is the ONLY source of the domain
 	// suffix — nothing here composes an apps domain by hand.
-	m, err := sess.instancesEnable(ctx, acct, app2, nil, nil)
+	m, err := sess.instancesEnable(ctx, acct, app2, nil, nil, nil)
 	if err != nil {
 		log.Fatalf("canary: enable instances for %s: %v", app2, err)
 	}
