@@ -108,7 +108,20 @@ type Edge struct {
 	// removed instance); a never-served host fails the TLS handshake first,
 	// because HostPolicy refuses to mint certs for unknown hosts (anything else
 	// would let strangers burn the ACME rate limit). The :80 path always works.
+	//
+	// Hosts under a platform domain are the exception (pending.go, #174): they
+	// get the 503 pending page, which reaches this URL only through its
+	// script, after the retry window. curl, crawlers and no-JS clients see the
+	// 503 and never the redirect.
 	fallbackURL string
+	// platformDomains and pendingBody are the "not here YET" answer
+	// (pending.go, #174): an unknown host strictly under one of these gets a
+	// 503 retry page instead of unknownHost's 404 or fallback redirect. Both
+	// are set together by setPlatformDomains, at start; nil domains (every
+	// test that builds an Edge with New, and a deployment with neither env
+	// set) keep the old answer for every host.
+	platformDomains []string
+	pendingBody     []byte
 	// steeringHost is this deployment's DNS-steering hostname
 	// (edge.<apps-domain>), or "" when the deployment does not steer — which
 	// is every deployment today. Set once at construction from the
@@ -1890,7 +1903,20 @@ func (r *recordingResponseWriter) Flush() {
 // unknownHost answers a request for a host we don't serve: a redirect to the
 // fallback (302 — a typo'd host must not be cached as permanently moved), or
 // the classic 404 when no fallback is configured.
+//
+// A host under one of this deployment's own domains is answered with the
+// pending page instead (pending.go): it may be a host created a moment ago
+// that this edge has not heard about yet, and a dead end for it strands the
+// visitor where a retry would have worked.
 func (e *Edge) unknownHost(w http.ResponseWriter, r *http.Request) {
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if e.underPlatformDomain(host) {
+		e.pendingHost(w, r)
+		return
+	}
 	if e.fallbackURL != "" {
 		http.Redirect(w, r, e.fallbackURL, http.StatusFound)
 		return
@@ -2775,6 +2801,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		opt(e)
 	}
 	e.fallbackURL = *fallbackURL
+	e.setPlatformDomains(platformDomainsFromEnv(os.Getenv))
 	e.EnableCache(cache)
 
 	// Static serving lights up when the environment carries a deployment

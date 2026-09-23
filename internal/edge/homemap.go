@@ -815,10 +815,12 @@ func stripForwardedHeaders(r *http.Request) {
 // is the same "come back shortly" answer a dark fleet gets (fleetProxy).
 // Retry-After: 2 is a keep-trying hint, not a heal estimate: there is no 2s
 // serial-converge path here (edges never bump control/serial), so what
-// actually heals a stale map is the edges-file cycle — the sending box's own
-// 5min+jitter publish loop (internal/host's edgesFileLoop) followed by this
-// box's 30s mirror poll — which can leave a sender retrying into this refusal
-// for minutes during a home move, not seconds.
+// actually heals a stale map is the edges-file cycle: the home boxes
+// republish within a couple of seconds of their registry changing
+// (internal/host's edgesFileLoop, since #174; before that only on a
+// 5min+jitter timer), and the sending box then picks that up on its 30s
+// mirror poll. So a sender can retry into this refusal for up to about half
+// a minute during a home move.
 //
 // The body says nothing. It is reachable only by a party holding the mesh key
 // — an unauthenticated stranger asking for the same host gets the ordinary,
@@ -830,7 +832,7 @@ func stripForwardedHeaders(r *http.Request) {
 //
 // Silent until now was leaving a home move that gets stuck mid-way with
 // nothing on this box's OWN journal to show it — a sender can retry into
-// this refusal for minutes (see above) and the only visibility was on the
+// this refusal for a while (see above) and the only visibility was on the
 // SENDING side. This logs first-and-every-tenth per (box, host), the same
 // cadence logPartialPoll (above) uses for its own standing condition; box is
 // always m.self (there is exactly one homeMap per process, and it never

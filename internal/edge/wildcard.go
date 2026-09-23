@@ -798,7 +798,9 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 	// COSTS: a stranger's one-label unknown host under the apps domain
 	// (anything.<apps-domain>) now COMPLETES the TLS handshake — certFor
 	// serves the wildcard before HostPolicy is ever consulted — and reaches
-	// the ordinary unknown-host answer, a 404 or a -fallback 302. Before this
+	// the ordinary unknown-host answer: since #174 the pending page's 503
+	// (pending.go), which gives up to the not-found text or the -fallback
+	// URL after its retry window; before that a 404 or a -fallback 302. Before this
 	// parent existed it failed at the handshake instead, because autocert's
 	// policy refuses a name that is not a registry route. Nothing is
 	// disclosed that a routed host does not already disclose, and every

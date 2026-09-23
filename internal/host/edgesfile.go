@@ -422,17 +422,40 @@ func edgesFileRegion(getenv func(string) string, probedRegion string) string {
 }
 
 // edgesFileLoop publishes this box's edges file every 5 minutes + jitter —
-// the same cadence and arming site as registrySnapshotLoop. Home moves ARE
-// placement events, not per-request events, but the comment this replaces
-// overstated how fast that heals: there is no 2s serial-converge path for
-// this file (edges never bump control/serial — homemap.go's staleHopRefusal
-// doc makes the identical correction on the reader's side), so what
-// actually heals a stale home map is this loop's own 5min+jitter cycle
-// followed by each remote edge's 30s mirror poll (internal/edge's
-// homeMap) — minutes during a home move, not seconds. Platform-box job,
-// retentionLoop's rules: skipped on fleet boxes, disabled with a log line
-// when there is no deployment bucket. Single-box deployments: the file is
-// published and nothing reads it yet — inert until Task 3's mirror ships.
+// the same cadence and arming site as registrySnapshotLoop — AND within one
+// watch interval of any change to this box's registry (#174).
+//
+// The change path is what a new host needs. Every other edge learns that this
+// box homes a host from this file (internal/edge's homeMap mirror, a 30s
+// poll), and until it has, a visitor steered to one of them gets that edge's
+// unknown-host answer. On the timer alone that window was the whole 5min +
+// jitter cycle plus the poll: a titogo sandbox host served here at +51s was a
+// dead end on the uk edge for about a minute more, and could have been for
+// six. Watching the registry fingerprint (the same 2s poll edge.Watch
+// reloads on) closes the writer's half to seconds; what is left is the
+// reader's 30s poll.
+//
+// It stays cheap because edgesFilePass is: local registry reads, and a
+// bucket write only when the file's body (Generation aside) changed. A
+// deploy or a health flip moves the fingerprint without moving the hosts,
+// so it costs a pass and no write.
+//
+// The trigger covers what a new host needs, not every input to the file.
+// Fingerprint hashes a route's row and status (so a route turning ready
+// moves it), aliases' names and wildcard_domains; it does not hash a route's
+// platform, provisioned or kind columns, nor an alias's dns_status. A change
+// to only those still waits for the timer, and so does a newly attached
+// custom domain: its pass runs at once but withholds it until the DNS sweep
+// stamps it "pointing".
+//
+// The timer is kept for what the fingerprint deliberately does not see:
+// route_aliases' dns_status (a cadence-stamped column Fingerprint excludes)
+// decides which aliases are published, and a failed write must be retried
+// even if nothing else changes.
+//
+// Platform-box job, retentionLoop's rules: skipped on fleet boxes, disabled
+// with a log line when there is no deployment bucket. Single-box deployments:
+// the file is published and nothing reads it yet.
 func edgesFileLoop(reg *registry.Registry) {
 	ctx := context.Background()
 	if shouldSkipPublisherElection(os.Getenv) {
@@ -466,17 +489,127 @@ func edgesFileLoop(reg *registry.Registry) {
 		// ask two questions that could drift.
 		HibernationConfigured: strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_BUCKET")) != "",
 	}
-	log.Printf("agent: edges file loop armed (5min + jitter, %s)", edgesFileKey(box))
+	log.Printf("agent: edges file loop armed (5min + jitter, and %s after a registry change, %s)", edgesFileWatchInterval, edgesFileKey(box))
 	last := seedEdgesFileGate(ctx, store, box)
-	delay := time.Minute
-	for {
-		time.Sleep(delay)
-		delay = 5*time.Minute + rand.N(time.Minute)
-		eip := readPublicIP()
-		if err := edgesFilePass(ctx, store, reg, ident, eip, &last); err != nil {
-			log.Printf("agent: edges file pass: %v", err)
+	sched := newEdgesFileSchedule(time.Now(), func() time.Duration {
+		return 5*time.Minute + rand.N(time.Minute)
+	})
+	tick := time.NewTicker(edgesFileWatchInterval)
+	defer tick.Stop()
+	fpErrs, passErrs := 0, 0
+	// The EIP cannot change under a running box, so it is read once here and
+	// re-read only on the timer's passes, never on every change pass: off
+	// EC2 each read can block for the probe's whole timeout.
+	eip := readPublicIP()
+	for now := range tick.C {
+		fp, err := reg.Fingerprint()
+		if err != nil {
+			// Not fatal: the timer still publishes. Counted and throttled the
+			// way edge.Watch counts its own poll errors.
+			fpErrs++
+			if fpErrs == 1 || fpErrs%300 == 0 {
+				log.Printf("agent: edges file registry poll error (#%d): %v", fpErrs, err)
+			}
+		} else {
+			fpErrs = 0
+		}
+		if !sched.due(now, fp, err == nil) {
+			continue
+		}
+		if sched.timed {
+			eip = readPublicIP()
+		}
+		err = edgesFilePass(ctx, store, reg, ident, eip, &last)
+		if err != nil {
+			// Throttled: a bucket that refuses every write (an IAM Deny, an
+			// outage) is retried on a backoff, and each retry must not be a
+			// journal line.
+			passErrs++
+			if passErrs == 1 || passErrs%30 == 0 {
+				log.Printf("agent: edges file pass failed (#%d): %v", passErrs, err)
+			}
+		} else {
+			passErrs = 0
+		}
+		sched.done(now, err == nil)
+	}
+}
+
+// edgesFileWatchInterval is how often edgesFileLoop polls the registry
+// fingerprint: edge.Watch's own 2s, so this file follows a route change on
+// the same beat the local edge starts serving it.
+const edgesFileWatchInterval = 2 * time.Second
+
+// edgesFileSchedule decides, tick by tick, whether edgesFileLoop runs a
+// pass. Pulled out of the loop so the decision is testable without a
+// bucket, a registry or a clock.
+//
+// A pass is due when the timer is up, or when the fingerprint moved since
+// the last SUCCESSFUL pass. The first fingerprint seen only baselines: the
+// first timed pass stays a minute after arm, as it always was, rather than
+// publishing in the loop's first two seconds.
+//
+// The baseline advances only when a pass succeeds, so a change whose pass
+// failed is retried rather than lost until the timer — the rule edge.Watch
+// keeps for a failed Reload. Unlike a Reload, a pass is a bucket write, so
+// the retries back off: 2s doubling to the timer's own cadence, reset by the
+// next success. A bucket that refuses every write is therefore asked about
+// as often as it was before the change trigger existed, not every tick.
+type edgesFileSchedule struct {
+	next     time.Time            // when the timer is next due
+	jitter   func() time.Duration // the cadence after each timed pass
+	seen     string               // the fingerprint on the tick being decided
+	baseline string               // the fingerprint the last good pass covered
+	armed    bool                 // a baseline exists
+	timed    bool                 // the pass being run is the timer's
+	retryAt  time.Time            // no change pass before this, after a failure
+	backoff  time.Duration        // the wait after the next failure
+}
+
+// Bounds on the change-pass retry backoff.
+const (
+	edgesFileRetryMin = 2 * time.Second
+	edgesFileRetryMax = 5 * time.Minute
+)
+
+func newEdgesFileSchedule(now time.Time, jitter func() time.Duration) *edgesFileSchedule {
+	return &edgesFileSchedule{next: now.Add(time.Minute), jitter: jitter}
+}
+
+// due reports whether to run a pass on this tick. fpOK=false means the
+// fingerprint could not be read, which never triggers a change pass.
+func (s *edgesFileSchedule) due(now time.Time, fp string, fpOK bool) bool {
+	s.timed = !now.Before(s.next)
+	s.seen = ""
+	if fpOK {
+		s.seen = fp
+		if !s.armed {
+			s.baseline, s.armed = fp, true
 		}
 	}
+	changed := fpOK && fp != s.baseline && !now.Before(s.retryAt)
+	return s.timed || changed
+}
+
+// done records the outcome of the pass due just asked for.
+func (s *edgesFileSchedule) done(now time.Time, ok bool) {
+	if s.timed {
+		// The timer moves on whatever happened: a failed timed pass is
+		// retried by the next timed one, exactly as before this schedule.
+		s.next = now.Add(s.jitter())
+	}
+	if ok {
+		if s.seen != "" {
+			s.baseline = s.seen
+		}
+		s.retryAt, s.backoff = time.Time{}, 0
+		return
+	}
+	if s.backoff == 0 {
+		s.backoff = edgesFileRetryMin
+	}
+	s.retryAt = now.Add(s.backoff)
+	s.backoff = min(2*s.backoff, edgesFileRetryMax)
 }
 
 // aliasClaimCache is the claim fold both alias legs share (the fast-converge
