@@ -77,6 +77,7 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		Hibernate: true, Canary: true, Replication: "batched",
 		NextDue: 4200, Backing: BackingUnit, Unit: "console.service",
 		Steering:  "latency",
+		Replicas:  "ie,uk,us",
 		Gate:      "$2a$10$distinct",
 		CreatedAt: 1700000000,
 	}
@@ -92,6 +93,30 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 	}
 	if *got != want {
 		t.Fatalf("round trip mismatch:\n got  %+v\n want %+v", *got, want)
+	}
+
+	// The replica mark and the replica set are the #162 pair, and Upsert's
+	// invariant blanks the SET on a row that IS a replica (a replica of a
+	// replica is not a shape the platform carries) — so the mark needs its
+	// own round trip, on a row whose set is empty.
+	wantReplica := Route{
+		Host: "r.example.com", Slug: "r", Kind: "instance",
+		Addr: "127.0.0.1:8081", Status: "ready",
+		App: "kass", Pool: "shared", Region: "uk", Channel: "stable",
+		Replica: true, CreatedAt: 1700000001,
+	}
+	if err := reg.Upsert(wantReplica); err != nil {
+		t.Fatal(err)
+	}
+	gotReplica, err := reg.Get("r.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotReplica == nil {
+		t.Fatal("Get returned nil for the replica row")
+	}
+	if *gotReplica != wantReplica {
+		t.Fatalf("replica row round trip mismatch:\n got  %+v\n want %+v", *gotReplica, wantReplica)
 	}
 }
 

@@ -25,16 +25,73 @@ func steeredRoute(host string) registry.Route {
 	return registry.Route{Host: host, Steering: "latency"}
 }
 
+// TestDesiredStateReplicasDoNotSteer pins the #162 half of the fold: an
+// account whose replica box publishes the host marked replica gets records
+// from EVERY armed edge EXCEPT that one — the pre-#162 rule is any-edge-
+// any-app (far edges backhaul), so the ONLY entries a replica mark removes
+// are its own. The synthetic edge.<apps-domain> records keep ALL armed
+// edges regardless (every edge is a cache front).
+func TestDesiredStateReplicasDoNotSteer(t *testing.T) {
+	dublin := edgeHomes("dublin", "1.2.3.4", "eu-west-1", "app.example.com")
+	oregon := edge("oregon", "5.6.7.8", "us-west-2")
+	oregon.Hosts = map[string]edgeHostView{
+		"app.example.com": {Replica: true},
+	}
+
+	got := desiredState([]registry.Route{steeredRoute("app.example.com")},
+		[]edgesFileView{dublin, oregon}, "example.com")
+
+	want := []desiredRecord{
+		{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+		{Name: "edge.example.com.", EIP: "5.6.7.8", Box: "oregon", Region: "us-west-2"},
+		{Name: "app.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("desiredState() =\n%#v\nwant\n%#v", got, want)
+	}
+
+	// A host named by NO box still earns records from every armed edge:
+	// steering is any-edge-any-app, and the far edge backhauls to the home
+	// whether or not this box holds a row for the host.
+	got = desiredState([]registry.Route{steeredRoute("never-published.example.com")},
+		[]edgesFileView{dublin, oregon}, "example.com")
+	want = []desiredRecord{
+		{Name: "edge.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+		{Name: "edge.example.com.", EIP: "5.6.7.8", Box: "oregon", Region: "us-west-2"},
+		{Name: "never-published.example.com.", EIP: "1.2.3.4", Box: "dublin", Region: "eu-west-1"},
+		{Name: "never-published.example.com.", EIP: "5.6.7.8", Box: "oregon", Region: "us-west-2"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("unpublished-host desiredState() =\n%#v\nwant\n%#v", got, want)
+	}
+}
+
 func edge(box, eip, region string) edgesFileView {
 	return edgesFileView{V: 1, Box: box, EIP: eip, Region: region}
+}
+
+// edgeHomes is edge() with the homed-host set filled in: the tests that
+// drive desiredState's per-host fold need Hosts, which pre-#162 was
+// deliberately absent (the fold never asked who served what) and which the
+// replica-aware fold now reads. Hosts uses the writer's own key shape;
+// every entry is home-marked (Replica clear) unless a test says otherwise.
+func edgeHomes(box, eip, region string, homes ...string) edgesFileView {
+	e := edge(box, eip, region)
+	e.Hosts = map[string]edgeHostView{}
+	for _, h := range homes {
+		e.Hosts[h] = edgeHostView{}
+	}
+	return e
 }
 
 // TestDesiredState is the brief's table: one steered host x two armed
 // edges = two records; unsteered host absent; edge.<apps-domain> present
 // whenever >=1 edge is armed, absent at zero.
 func TestDesiredState(t *testing.T) {
-	dublin := edge("dublin", "1.2.3.4", "eu-west-1")
-	oregon := edge("oregon", "5.6.7.8", "us-west-2")
+	dublin := edgeHomes("dublin", "1.2.3.4", "eu-west-1",
+		"app.example.com", "steered.example.com", "example.com")
+	oregon := edgeHomes("oregon", "5.6.7.8", "us-west-2",
+		"app.example.com", "steered.example.com")
 
 	tests := []struct {
 		name       string
@@ -310,7 +367,7 @@ func TestDesiredStateBlankAppsDomainExcludesEveryPerHostRecord(t *testing.T) {
 // identical Box/EIP on both sides and the log would just repeat the one
 // folded Name.
 func TestDesiredStateCaseFoldDedupe(t *testing.T) {
-	dublin := edge("dublin", "1.2.3.4", "eu-west-1")
+	dublin := edgeHomes("dublin", "1.2.3.4", "eu-west-1", "app.example.com")
 	buf := captureLog(t)
 
 	routes := []registry.Route{
@@ -405,7 +462,12 @@ func TestParseEdgesFileView(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parseEdgesFileView(%q) unexpected error: %v", tt.body, err)
 			}
-			if got != tt.want {
+			// Field-by-field, not struct equality: Hosts is a map, and a
+			// comparable-struct check died the day #162 added it. The
+			// scalar fields are the ones this test pins; Hosts is read
+			// only for the replica mark in desiredState, pinned there.
+			if got.V != tt.want.V || got.Box != tt.want.Box || got.EIP != tt.want.EIP ||
+				got.Region != tt.want.Region {
 				t.Fatalf("parseEdgesFileView(%q) = %+v, want %+v", tt.body, got, tt.want)
 			}
 		})

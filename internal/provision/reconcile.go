@@ -200,6 +200,16 @@ func productionClear(ctx context.Context, s release.Store, pub ed25519.PublicKey
 // elsewhere), while one wrongly promoted to everywhere is a box proxying to an
 // upstream it cannot reach.
 func everywhereClass(rec Record) bool {
+	// A replica is the residence rule made structural (#162): it belongs to
+	// the box its placement names and nowhere else, and this widening is the
+	// mint gate for every non-fleet box. ValidateShape refuses a replica
+	// with an upstream, so the addr arm below could never fire on one — but
+	// "could never through THIS door" is not "cannot", and a replica of a
+	// static kind would pass the kind arm above if the kind rail ever
+	// moved. The role check is FIRST and absolute.
+	if rec.Role == "replica" {
+		return false
+	}
 	// Unit names the systemd unit that owns this route's process (issue
 	// #110); adoption CYCLES it. That unit exists on the home box, so a far
 	// box adopting the row would be stamping authority over a unit name that
@@ -256,6 +266,12 @@ func everywhereClass(rec Record) bool {
 // documents as human-gated, which is worse. The conservative gate stands; the
 // gap is tracked in the bookkeeping issue, not papered over here.
 func everywhereRoute(rt registry.Route) bool {
+	// The replica mark is everywhereClass's role check, read off the row
+	// (the record whose class it was may be exactly what is gone) — the
+	// same FIRST-and-absolute position, for the same reason.
+	if rt.Replica {
+		return false
+	}
 	if rt.Unit != "" || rt.Hibernate || rt.Backing != "" || rt.Tunnel != "" || rt.Caps != "" {
 		return false
 	}
@@ -352,6 +368,8 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 		Channel: rec.Channel, Environment: rec.Environment,
 		Hibernate: rec.HibernateOrDefault(), StatusNamed: rec.StatusNamedOrDefault(),
 		Steering:    rec.Steering,
+		Replicas:    replicaSet(rec.Replicas),
+		Replica:     rec.Role == "replica",
 		Gate:        rec.Gate,
 		Provisioned: true, Seed: seed, Status: "ready",
 	}
@@ -497,6 +515,14 @@ func shapeMismatch(existing, want registry.Route) string {
 		return "platform (owned by the domains reconcile pass)"
 	case existing.Canary:
 		return "canary (owned by the domains reconcile pass)"
+	// Replicas is deliberately absent, replication's twin: the column is
+	// CONVERGED in the owned arm (SetReplicas — the record is authoritative
+	// in both directions), so a divergence here is repaired, never a reason
+	// to refuse adoption. Listing it would opt every route with a settled
+	// replica set out of the backfill permanently and invisibly, the exact
+	// trade the replication paragraph below refuses — and a replica set
+	// grants no authority over the route's process; it names where the
+	// account's mirrors live.
 	case existing.App != want.App:
 		return fmt.Sprintf("app %q/%q", existing.App, want.App)
 	case existing.Account != want.Account:
@@ -626,6 +652,36 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 			log.Printf("provision: converged %s steering %q -> %q", rec.Host, existing.Steering, rec.Steering)
 		}
 	}
+	// Replicas CONVERGES, where steering merely repoints: the bucket's value
+	// is authoritative in BOTH directions, including down to none — a set
+	// that shrank must actually shrink on the row, or the edges file goes on
+	// publishing a replica placement the account no longer has. This is the
+	// one deliberate widening the owned arm permits, and the reason is in
+	// Record.Replicas' doc comment: replica placement is the bucket's
+	// decision to own, not an operator column to preserve.
+	if want := replicaSet(rec.Replicas); existing.Replicas != want {
+		if dryRun {
+			log.Printf("provision: dry-run: would converge %s replicas %q -> %q", rec.Host, existing.Replicas, want)
+		} else if err := reg.SetReplicas(rec.Host, want); err != nil {
+			log.Printf("provision: converge replicas on %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged %s replicas %q -> %q", rec.Host, existing.Replicas, want)
+		}
+	}
+	// The replica MARK converges the same both-ways way, from the same
+	// record: it decides how the edges file publishes the row (replica
+	// mark vs plain home), which is exactly the fact steering's fold sorts
+	// hosts by. Upsert would preserve it wrong (a re-mint carrying no role
+	// must DEMOTE a row that carried one), so the narrow setter owns it.
+	if want := rec.Role == "replica"; existing.Replica != want {
+		if dryRun {
+			log.Printf("provision: dry-run: would converge %s replica mark %v -> %v", rec.Host, existing.Replica, want)
+		} else if err := reg.SetReplica(rec.Host, want); err != nil {
+			log.Printf("provision: converge replica mark on %s: %v", rec.Host, err)
+		} else {
+			log.Printf("provision: converged %s replica mark %v -> %v", rec.Host, existing.Replica, want)
+		}
+	}
 }
 
 // Reconcile materializes bucket instance records into registry routes for
@@ -731,6 +787,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// Scope. For a home-boxed record this is the region/pool test it
 		// always was; for a static or public-addr one the region half widens
 		// to every platform box in the deployment (everywhereClass, above).
+		// A replica record narrows it: it belongs ONLY to the box whose
+		// placement is the record's own Region — the placement the create
+		// door validated as armed — so a replica record minted on the wrong
+		// region would mint a route with no mirror behind it and no lease
+		// speaking to it, a process holding live order data nobody
+		// authorized into that region (the residence rule, #162). Every
+		// other box skips it exactly like any other out-of-scope record;
+		// the replica's own box sees Region == cfg.Region through the
+		// ordinary test above.
 		if !cfg.inScope(rec.Region, rec.Pool, everywhereClass(rec)) {
 			continue // another agent's jurisdiction, not this pass's business
 		}

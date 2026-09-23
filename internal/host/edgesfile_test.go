@@ -986,3 +986,106 @@ func TestEdgesFileRawWireBodyDataBucketFields(t *testing.T) {
 		t.Fatalf("unset hibernate env still published a data_bucket key: %s", got2)
 	}
 }
+
+// --- #162: the replica placement's edges-file entries ----------------------
+
+// TestEdgesFilePublishesReplicaEntries pins the data plane of replica
+// placements: a served row minted from a role=replica record — the Replica
+// mark set, Account/App carried so the account apex derives — publishes its
+// own host and the account's platform apex under role "home" with the
+// replica mark set. A PLAIN row never gains the mark, whatever placement the
+// box publishes; the mark is the row's, not the box's. (Raw map decode, not
+// the struct: the test is about the WIRE, and a struct field would make an
+// omitempty typo invisible.)
+func TestEdgesFilePublishesReplicaEntries(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "acme-uk.go.tito.io", Slug: "acme-uk", Kind: "service", Addr: "10.0.0.1:3000",
+		Status: "ready", Account: "bab", App: "tito", Region: "uk",
+		Replica: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The home row, on the same box only for the test's convenience — its
+	// entries must NOT carry the mark even when it sits here.
+	if err := reg.Upsert(registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "service", Addr: "10.0.0.2:3000",
+		Status: "ready", Account: "bab", App: "tito", Region: "ie",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var lastBody []byte
+	if err := edgesFilePass(context.Background(), s, reg, edgesFile{Box: "ukbox", Placement: "uk"}, "1.2.3.4", &lastBody); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := s.Get(context.Background(), "control/edges/ukbox.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw struct {
+		Hosts map[string]struct {
+			Role    string `json:"role"`
+			Replica bool   `json:"replica"`
+		} `json:"hosts"`
+	}
+	if err := json.Unmarshal(got, &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"acme-uk.go.tito.io"} {
+		h, ok := raw.Hosts[name]
+		if !ok {
+			t.Errorf("replica row published nothing at %s (hosts: %+v)", name, raw.Hosts)
+			continue
+		}
+		if h.Role != "home" || !h.Replica {
+			t.Errorf("%s = %+v, want role home with the replica mark", name, h)
+		}
+	}
+	if h := raw.Hosts["acme.go.tito.io"]; h.Replica {
+		t.Errorf("the home row's entry carries the replica mark: %+v — the mark is the ROW's, and the home row is not a replica", h)
+	}
+	// The account apex is deliberately NOT published: a name the replica box
+	// has no local row for must not be claimed (an apex key here would let
+	// foldHomes' first-sorted-box rule hand the apex dial target to a
+	// replica box fleet-wide).
+	if _, ok := raw.Hosts["tito.bab"]; ok {
+		t.Errorf("replica row published the account apex tito.bab — a name this box has no local row for must not be claimed (hosts: %+v)", raw.Hosts)
+	}
+}
+
+// TestEdgesFileReplicaMarkFollowsTheRow pins the fail-closed default: a
+// plain served row publishes exactly as before #162 — no replica key at all
+// on the wire — on a box with no placement published, with no placement, or
+// with any placement. The mark cannot leak from the box's identity into an
+// unrelated row.
+func TestEdgesFileReplicaMarkFollowsTheRow(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	if err := reg.Upsert(registry.Route{
+		Host: "acme.go.tito.io", Kind: "service", Addr: "10.0.0.1:3000",
+		Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ident := range []edgesFile{{Box: "annie"}, {Box: "annie", Placement: "uk"}} {
+		var lastBody []byte
+		if err := edgesFilePass(context.Background(), s, reg, ident, "1.2.3.4", &lastBody); err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := s.Get(context.Background(), "control/edges/annie.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var raw struct {
+			Hosts map[string]struct {
+				Replica bool `json:"replica"`
+			} `json:"hosts"`
+		}
+		if err := json.Unmarshal(got, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if h, ok := raw.Hosts["acme.go.tito.io"]; ok && h.Replica {
+			t.Errorf("hosts = %+v, want no replica mark on a plain row (box placement %q)", raw.Hosts, ident.Placement)
+		}
+	}
+}

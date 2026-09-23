@@ -73,7 +73,7 @@ func TestInstanceCreateDecodesThePrivateStoreBucket(t *testing.T) {
 	s := newTestSession(ts.URL)
 
 	rec, err := s.instanceCreate(context.Background(), apiAcct{Seg: "bah"}, "jam",
-		"acme.jam.example.com", "", "", "", "", nil, nil)
+		"acme.jam.example.com", "", "", "", "", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("instanceCreate: %v", err)
 	}

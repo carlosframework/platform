@@ -27,7 +27,7 @@ func TestInstanceCreateSendsEnvironmentOnlyWhenGiven(t *testing.T) {
 	s := newTestSession(ts.URL)
 
 	rec, err := s.instanceCreate(context.Background(), apiAcct{Seg: "bah"}, "app",
-		"canary.example.com", "", "canary/x", "", "jam-canary", nil, nil)
+		"canary.example.com", "", "canary/x", "", "jam-canary", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("instanceCreate: %v", err)
 	}
@@ -43,7 +43,7 @@ func TestInstanceCreateSendsEnvironmentOnlyWhenGiven(t *testing.T) {
 
 	gotBody = ""
 	if _, err := s.instanceCreate(context.Background(), apiAcct{Seg: "bah"}, "app",
-		"plain.example.com", "", "", "", "", nil, nil); err != nil {
+		"plain.example.com", "", "", "", "", nil, nil, nil); err != nil {
 		t.Fatalf("instanceCreate (no environment): %v", err)
 	}
 	if strings.Contains(gotBody, "environment") {

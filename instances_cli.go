@@ -300,6 +300,8 @@ func runInstancesCreate(args []string) {
 	consoleFlag := consoleOption(fs, "console to create through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	role := fs.String("role", "", "instance role (default: the serving home); \"replica\" provisions a second instance of the account holding a one-way mirror of it, selling near the buyer — needs --region naming the replica's placement")
+	replicas := fs.String("replicas", "", "comma-separated placement codes the account's replicas live in (the HOME record's opt-in; e.g. ie,uk) — this instance's own replica must be --role replica with --region")
 	fs.Usage = flagUsage(fs, instancesRecordsUsage)
 	fs.Parse(args)
 	if *host == "" {
@@ -319,7 +321,8 @@ func runInstancesCreate(args []string) {
 	}
 	rec, err := sess.instanceCreate(context.Background(), acct, app2,
 		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel),
-		strings.TrimSpace(*kind), strings.TrimSpace(*environment), addrs, probe, message)
+		strings.TrimSpace(*kind), strings.TrimSpace(*environment), addrs, probe,
+		replicaReqFromFlags(*role, *replicas, set["region"]), message)
 	if err != nil {
 		log.Fatalf("instances create: %v", err)
 	}
@@ -329,6 +332,29 @@ func runInstancesCreate(args []string) {
 		mutedf(stdout, "  private storage: bucket %s\n", rec.PrivateStoreBucket)
 	}
 	mutedf(stdout, "  the host comes live on the next reconcile pass on its box")
+}
+
+// replicaReqFromFlags builds the create body's replica slice from the CLI's
+// --role/--replicas pair, or nil when neither flag was given — a nil request
+// sends neither key, byte-identical to every create before #162 existed.
+// The refusals mirror the console door's (checkReplicaCreate): a replica's
+// placement IS its --region, the placement set is the HOME record's opt-in
+// and rides a PLAIN create, and a replica never carries a set of its own.
+// Refusing here names what is missing without a console round trip.
+func replicaReqFromFlags(role, replicas string, regionGiven bool) *instanceReplicaReq {
+	if role == "" && replicas == "" {
+		return nil
+	}
+	if role != "" && replicas != "" {
+		log.Fatal("instances create: --role replica with --replicas: the placement set is the HOME record's opt-in — a replica does not carry one (drop --replicas, or drop --role)")
+	}
+	if role == "" {
+		return &instanceReplicaReq{Set: parseAddrList(replicas, true)}
+	}
+	if !regionGiven {
+		log.Fatal("instances create: --role replica needs --region naming the replica's placement")
+	}
+	return &instanceReplicaReq{Role: role}
 }
 
 // parseAddrList splits a comma-separated --addr/--addrs flag into the wire's

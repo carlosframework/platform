@@ -1116,6 +1116,95 @@ func TestLayoutJournalPath(t *testing.T) {
 	}
 }
 
+// --- #162: replica role and placement set ---------------------------------
+
+// TestRecordReplicaFieldsAreAdditive extends TestRecordWireShapeIsAdditive
+// to the replica pair: a record written before the fields existed reads as
+// "the serving home with no replicas anywhere", byte for byte the routing
+// and placement truth every box in the fleet held before #162.
+func TestRecordReplicaFieldsAreAdditive(t *testing.T) {
+	const legacy = `{"schema":1,"host":"acme.go.tito.io","slug":"acme","app":"tito",` +
+		`"account":"bab","pool":"tito","region":"ie","channel":"stable",` +
+		`"created_at":"2026-08-04T09:00:00Z"}`
+	var rec Record
+	if err := json.Unmarshal([]byte(legacy), &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Role != "" {
+		t.Errorf("Role = %q, want empty", rec.Role)
+	}
+	if len(rec.Replicas) != 0 {
+		t.Errorf("Replicas = %v, want none", rec.Replicas)
+	}
+	if got := rec.Replicas; got != nil {
+		t.Errorf("Replicas = %v on a legacy record, want nil", got)
+	}
+}
+
+// TestValidRolePinsTheVocabulary: closed and case-sensitive, ValidSteering's
+// discipline — a value no reader has heard of is refused where it is typed.
+func TestValidRolePinsTheVocabulary(t *testing.T) {
+	for _, role := range []string{"", "replica"} {
+		if !ValidRole(role) {
+			t.Errorf("ValidRole(%q) = false, want true", role)
+		}
+	}
+	for _, role := range []string{"Replica", "REPLICA", "read", "mirror", "home"} {
+		if ValidRole(role) {
+			t.Errorf("ValidRole(%q) = true, want false", role)
+		}
+	}
+}
+
+// TestValidReplicasCanonicalizesAndRejects: the set is canonical (sorted,
+// deduplicated) so the wire column and the reconciler's converge compare
+// equal regardless of the order the writer typed; a placement outside the
+// Region vocabulary is refused at the door rather than discovered as a
+// placement no box ever announces.
+func TestValidReplicasCanonicalizesAndRejects(t *testing.T) {
+	got, err := ValidReplicas([]string{"uk", " ie ", "", "uk", "us"})
+	if err != nil {
+		t.Fatalf("ValidReplicas: %v", err)
+	}
+	if strings.Join(got, ",") != "ie,uk,us" {
+		t.Errorf("ValidReplicas = %v, want [ie uk us] — sorted and deduplicated", got)
+	}
+	if _, err := ValidReplicas([]string{"fleet/pi"}); err == nil {
+		t.Error("ValidReplicas(fleet/pi) accepted — a fleet is a tenancy boundary, not a replica placement")
+	}
+	if _, err := ValidReplicas([]string{"not a place"}); err == nil {
+		t.Error("ValidReplicas(garbage) accepted")
+	}
+	var many []string
+	for i := 0; i < MaxReplicas+1; i++ {
+		many = append(many, fmt.Sprintf("r%d", i))
+	}
+	if _, err := ValidReplicas(many); err == nil {
+		t.Errorf("ValidReplicas(%d placements) accepted, want the residence cap refusal", MaxReplicas+1)
+	}
+}
+
+// TestValidateShapeReplicaRails pins the shape rules the door enforces for
+// the replica role: instance-only, and the placement set's vocabulary.
+func TestValidateShapeReplicaRails(t *testing.T) {
+	replica := Record{Role: "replica", Region: "uk"}
+	if err := ValidateShape(replica); err != nil {
+		t.Fatalf("ValidateShape(bare replica): %v", err)
+	}
+	if err := ValidateShape(Record{Role: "replica", Kind: "static"}); err == nil {
+		t.Error("ValidateShape(replica static) accepted — a replica is a process holding a mirror, never a file tree")
+	}
+	if err := ValidateShape(Record{Role: "replica", Kind: "service", Addr: "10.0.0.1:8090"}); err == nil {
+		t.Error("ValidateShape(replica service) accepted — the platform spawns the mirror's process")
+	}
+	if err := ValidateShape(Record{Replicas: []string{"fleet/pi"}}); err == nil {
+		t.Error("ValidateShape(fleet replica placement) accepted")
+	}
+	if err := ValidateShape(Record{Replicas: []string{"ie", "uk", "ie"}}); err != nil {
+		t.Errorf("ValidateShape(duplicate placement): %v — deduplication is the door's job, not a refusal", err)
+	}
+}
+
 // PrivateStorage is additive and its ZERO VALUE is the legacy behaviour: a
 // manifest written before the field existed — every manifest in a
 // production bucket — must read as an app whose instances share the app's

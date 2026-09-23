@@ -261,6 +261,40 @@ type Route struct {
 	// different questions (SnapshotFingerprint's own doc comment).
 	Steering string
 
+	// Replicas is the account's replica placements, comma-joined placement
+	// codes in canonical (sorted, deduplicated) order — the registry half of
+	// #162. "" on every row that predates the column = no replicas =
+	// today's routing, byte for byte. Written by SetReplicas (the provision
+	// pass's converge — the value is the record's, and this column must
+	// track it, including down to "") and carried by routeFor at the mint.
+	//
+	// Read by the edges-file pass (a replica placement is where the account
+	// is SERVED) and the steering converger (a replica placement earns a
+	// latency record); never by the edge's own dispatch. A replica host's
+	// own row is a separate route whose Region names its placement, exactly
+	// as a home's row does — this column lives on the HOME's row, naming
+	// where its replicas sit.
+	//
+	// Deliberately NOT in Fingerprint(), in Steering's exact shadow: it
+	// changes what DNS answers and what the edges file publishes, not what
+	// this box's routing map dials. SnapshotFingerprint covers it
+	// automatically via routeCols.
+	Replicas string
+
+	// Replica marks the row as itself a replica — an edge-checkout shard of
+	// the account (#162), holding a one-way mirror of it, selling against a
+	// capacity lease from home. Written by routeFor at the mint from
+	// Record.Role and converged by SetReplica; never set by an operator
+	// verb. Read by the edges-file pass (the row's entries publish with the
+	// replica mark, so steering's home-vs-replica fold can tell them apart)
+	// and by the reconciler's removal-scope test — never by the edge's own
+	// dispatch, which serves the row exactly as any other and never
+	// hairpins it.
+	//
+	// Deliberately NOT in Fingerprint(), Steering's shadow again: a mark
+	// changes what the edges file publishes, not what this box dials.
+	Replica bool
+
 	CreatedAt int64
 }
 
@@ -471,6 +505,8 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN args TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN idle_seconds INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE routes ADD COLUMN max_run_seconds INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE routes ADD COLUMN replicas TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN replica INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -714,7 +750,7 @@ func (r *Registry) Accounts() ([]Account, error) {
 }
 
 // routeCols is the column list every route read and the one route write
-// share — 40 names, in this exact order. scanRoute's destinations, Upsert's
+// share — 42 names, in this exact order. scanRoute's destinations, Upsert's
 // placeholder row and Upsert's argument list all count from here: adding a
 // column means adding it in FOUR places, and a miscount is a silent column
 // shift rather than an error (TestUpsertRoundTripsAllColumns is what catches
@@ -724,23 +760,24 @@ version, prev_version, app, pool, region, channel, hibernate, canary,
 replication, next_due, backing, status_named, platform, dns_status,
 dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
 provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
-args, idle_seconds, max_run_seconds`
+args, idle_seconds, max_run_seconds, replicas, replica`
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
-	var hib, can, sn, plat, prov int
+	var hib, can, sn, plat, prov, rep int
 	err := scan(&t.Host, &t.Slug, &t.Kind, &t.Socket, &t.Addr, &t.Status,
 		&t.LastError, &t.DBPath, &t.Version, &t.PrevVersion, &t.App, &t.Pool,
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
 		&sn, &plat, &t.DNSStatus, &t.DNSCheckedAt, &t.CertExpiresAt, &t.Account,
 		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.Unit, &t.FleetBox,
 		&t.Addrs, &t.Health, &t.Steering, &t.Gate, &t.CreatedAt,
-		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds)
+		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
 	t.Platform = plat != 0
 	t.Provisioned = prov != 0
+	t.Replica = rep != 0
 	return t, err
 }
 
@@ -933,6 +970,14 @@ func (r *Registry) Upsert(t Route) error {
 	if !t.Hibernate {
 		t.Replication = ""
 	}
+	// #162's replica invariant, its clean form: a replica SET on a row that
+	// IS itself a replica is a column that lies — a replica of a replica is
+	// not a shape any supported writer produces, and a replica row's
+	// placement is its own Region. Dropped silently, like the replication
+	// rung above.
+	if t.Replica {
+		t.Replicas = ""
+	}
 	b2i := func(b bool) int {
 		if b {
 			return 1
@@ -941,7 +986,7 @@ func (r *Registry) Upsert(t Route) error {
 	}
 	_, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr, status=excluded.status, last_error=excluded.last_error,
@@ -963,6 +1008,7 @@ ON CONFLICT(host) DO UPDATE SET
   unit=CASE WHEN excluded.unit = '' THEN routes.unit ELSE excluded.unit END,
   fleet_box=CASE WHEN excluded.fleet_box = '' THEN routes.fleet_box ELSE excluded.fleet_box END,
   addrs=excluded.addrs, health=excluded.health, steering=excluded.steering,
+  replicas=excluded.replicas,
   gate=CASE WHEN excluded.gate = '' THEN routes.gate ELSE excluded.gate END,
   args=CASE WHEN excluded.args = '' THEN routes.args ELSE excluded.args END,
   idle_seconds=CASE WHEN excluded.idle_seconds = 0 THEN routes.idle_seconds ELSE excluded.idle_seconds END,
@@ -973,7 +1019,8 @@ ON CONFLICT(host) DO UPDATE SET
 		b2i(t.StatusNamed), b2i(t.Platform), t.DNSStatus, t.DNSCheckedAt,
 		t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel,
 		b2i(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health,
-		t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds)
+		t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds,
+		t.Replicas, b2i(t.Replica))
 	return err
 }
 
@@ -1311,6 +1358,63 @@ func (r *Registry) SetSteering(host, steering string) error {
 		return fmt.Errorf("no route for host %q", host)
 	}
 	return nil
+}
+
+// SetReplicas repoints a route's replica placement set (#162) as a narrow
+// UPDATE: the provision pass converges this column every tick from the
+// record, and the record's value is authoritative in BOTH directions —
+// including down to "". That asymmetry with the CASE-preserved columns
+// above is the whole point: a set that shrank (a replica deleted in a
+// region the account left) must actually shrink on the row, or the edges
+// file goes on publishing a replica placement the account no longer has —
+// a residence lie, not a cosmetic one. Errors on an unmatched host,
+// SetChannel's contract: the reconciler must notice the row vanishing
+// underneath rather than silently do nothing.
+func (r *Registry) SetReplicas(host, replicas string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET replicas = ? WHERE host = ?`, replicas, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetReplica stamps or clears a route's replica mark (#162) as a narrow
+// UPDATE — the provision pass converges it from Record.Role. The mark is
+// never an operator verb (a role flip is a data-plane event; delete and
+// re-create is the supported transition, Record.Role's doc), so unlike
+// SetChannel there is no human-typing-hostnames caller to keep the
+// error-on-unmatched contract for — but it is kept anyway, SetChannel's
+// contract verbatim, because a reconcile pass that has just read the row
+// must notice it vanishing underneath, not silently do nothing.
+func (r *Registry) SetReplica(host string, replica bool) error {
+	res, err := r.sql.Exec(`UPDATE routes SET replica = ? WHERE host = ?`, b2iDB(replica), host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// b2iDB is Upsert's b2i for the narrow setters, which sit outside that
+// function's closure.
+func b2iDB(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // SetGate stamps or clears a route's password gate — the narrow UPDATE the

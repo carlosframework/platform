@@ -239,6 +239,18 @@ func runAdd(args []string) {
 		// steering opt-in the moment the steering housekeeper duty (Task 6)
 		// starts converging DNS from it. Preserve it the same way.
 		route.Steering = existing.Steering
+		// Replicas (#162) has the same shape and a different preserve rule:
+		// the column CONVERGES from the record in both directions (the one
+		// deliberate widening), so the next converge tick repairs a re-add's
+		// blank anyway — but between this write and that tick the edges file
+		// would publish the account without its replica placements, a window
+		// of residence lying for seconds-to-minutes. Preserve it here so the
+		// window does not exist. The replica MARK is deliberately NOT
+		// preserved: it rides the record's Role, which this verb cannot
+		// express, and a re-add minting an unmarked row over a replica's is
+		// a shape change the next converge repairs — the mark is a routing
+		// annotation, not a loss of state.
+		route.Replicas = existing.Replicas
 	}
 	if err := r.Upsert(route); err != nil {
 		log.Fatal(err)

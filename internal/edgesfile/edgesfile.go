@@ -17,8 +17,9 @@
 // Two readers deliberately keep their own narrow decoders and are NOT
 // migrated: internal/edge/homemap.go (the serving hot path, with its own
 // polling and staleness machinery) and internal/steering (which reads no
-// Hosts at all — steering is any-edge-any-app). Both are named here so the
-// consumer list stays complete rather than merely short.
+// role values — since #162 it does read the per-host replica mark, but its
+// decode stays its own for the same isolation reason). Both are named here
+// so the consumer list stays complete rather than merely short.
 package edgesfile
 
 import (

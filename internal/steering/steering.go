@@ -55,13 +55,32 @@ type desiredRecord struct {
 // fixes for this task), and homemap.go's reader does not yet carry the
 // Region field this fold needs (it is a Task 1 addition homemap.go has no
 // consumer for). Hosts is deliberately absent: steering is any-edge-
-// any-app (the spec's home-boxed-kinds-steer-via-backhaul rule), so this
-// fold never needs to know which hosts an edge homes.
+// any-app (the spec's home-boxed-kinds-steer-via-backhaul rule). That
+// was true until #162: the replica-aware skip in desiredState DOES need to
+// know which hosts an edge serves, because the replica mark is exactly what
+// removes a record — a box whose file names a steered host with
+// replica:true is serving it from a read-only checkout shard, not as a
+// home.
+
+// edgeHostView is one entry of an edges file's hosts map, as the steering
+// fold reads it. A named type rather than an anonymous struct so tests and
+// readers spell it once; the only field this fold consults is the replica
+// mark — role values stay the writer's and homemap's business.
+type edgeHostView struct {
+	Replica bool `json:"replica,omitempty"`
+}
+
 type edgesFileView struct {
 	V      int    `json:"v"`
 	Box    string `json:"box"`
 	EIP    string `json:"eip"`
 	Region string `json:"region,omitempty"`
+	// Hosts is the per-host map the file publishes (the writer's
+	// internal/host/edgeHost shape; see edgeHostView for what survives the
+	// decode). The mark rides the ENTRY (edgeHost.Replica on the writer
+	// side, #162); a file-level flag would have no meaning — a box can
+	// serve one account as a home and another as a replica.
+	Hosts map[string]edgeHostView `json:"hosts"`
 }
 
 // parseEdgesFileView decodes one box's edges file body into the fields
@@ -355,7 +374,19 @@ func desiredState(routes []registry.Route, edges []edgesFileView, appsDomain str
 
 	for _, r := range steeredHosts(routes, domain) {
 		name := fqdn(r.Host)
+		// Replica-aware skip (#162): steering is any-edge-any-app (a far edge
+		// terminates and BACKHAULS to the home — that is the whole design),
+		// so every armed edge earns a record for a steered host exactly as it
+		// did before #162, and the ONLY entries removed are the replica mark's:
+		// a box whose file names the host WITH replica:true is serving it from
+		// a read-only checkout shard, and steering buyers' whole sessions there
+		// would be wrong in a way backhaul is not. Entries with no replica
+		// mark — every pre-#162 file, every home — keep their records
+		// byte-identically.
 		for _, e := range armed {
+			if h, named := e.Hosts[r.Host]; named && h.Replica {
+				continue
+			}
 			out = append(out, desiredRecord{Name: name, EIP: e.EIP, Box: e.Box, Region: e.Region})
 		}
 	}

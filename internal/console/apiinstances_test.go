@@ -2605,3 +2605,81 @@ func TestAPIInstanceListDBBytes(t *testing.T) {
 		}
 	}
 }
+
+// TestAPIInstanceCreateReplicaFields pins the create door's replica rails
+// (#162): role and placement travel together or not at all; a valid replica
+// create lands role on the record, in the bucket, canonicalized; the home's
+// placement set is deduped and sorted by the door, not by the writer's
+// typing; and a record carrying none of the fields writes no replica keys —
+// the additivity rule, at the door.
+func TestAPIInstanceCreateReplicaFields(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-replica")
+	m := titoManifest()
+	m.Regions = []string{"ie", "uk"} // the replica placement must be armed
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+
+	// A replica create: role and region together.
+	status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"acme-uk.go.tito.io","region":"uk","role":"replica"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("replica create = %d %s, want 201", status, out)
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "acme-uk.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Role != "replica" || stored.Region != "uk" {
+		t.Fatalf("stored replica record = %+v, want role replica in region uk", stored)
+	}
+
+	// The home record's placement set: canonicalized by the door. The set
+	// is the HOME's opt-in, carried on a PLAIN record — role stays empty.
+	status, _, out = rawReq(t, http.MethodPost, u, token,
+		`{"host":"acme.go.tito.io","region":"ie","replicas":["uk"," ie ","uk"]}`)
+	if status != http.StatusCreated {
+		t.Fatalf("home create = %d %s, want 201", status, out)
+	}
+	home, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(home.Replicas, ","); got != "ie,uk" {
+		t.Fatalf("stored replica set = %q, want canonical ie,uk", got)
+	}
+
+	// Half a decision is refused, each way.
+	for _, c := range []struct{ what, body, want string }{
+		{"role without region", `{"host":"half1.go.tito.io","role":"replica"}`, "needs a placement"},
+		{"replica with a set", `{"host":"half2.go.tito.io","role":"replica","region":"uk","replicas":["uk"]}`, "HOME record's opt-in"},
+		{"bad placement", `{"host":"half3.go.tito.io","replicas":["fleet/pi"]}`, "placement code"},
+	} {
+		status, _, out := rawReq(t, http.MethodPost, u, token, c.body)
+		if status != http.StatusBadRequest {
+			t.Errorf("%s = %d %s, want 400", c.what, status, out)
+			continue
+		}
+		if !strings.Contains(out, c.want) {
+			t.Errorf("%s refusal = %s, want it to name %q", c.what, out, c.want)
+		}
+	}
+	keys, _ := fx.rel.List(context.Background(), provision.RecordsPrefix("bab", "titogo"))
+	if len(keys) != 2 {
+		t.Fatalf("refused creates left records: %v", keys)
+	}
+
+	// A shapeless create writes no replica keys.
+	if status, _, out := rawReq(t, http.MethodPost, u, token,
+		`{"host":"plain.go.tito.io","region":"ie"}`); status != http.StatusCreated {
+		t.Fatalf("plain create = %d %s, want 201", status, out)
+	}
+	plain, _, err := fx.rel.Get(context.Background(), provision.RecordKey("bab", "titogo", "plain.go.tito.io"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{`"role"`, `"replicas"`, `"replica"`} {
+		if strings.Contains(string(plain), k) {
+			t.Errorf("a shapeless create wrote %s into the record: %s", k, plain)
+		}
+	}
+}

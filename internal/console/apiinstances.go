@@ -548,6 +548,58 @@ func recordView(rec provision.Record) apiRecordView {
 	return apiRecordView{Record: rec, Gated: rec.Gate != ""}
 }
 
+// replicaFields is the #162 slice of the instance-create body. Role and
+// placement travel together or not at all — "a replica without a placement"
+// and "a placement without a replica role" are both half a decision, and
+// each half alone produces a record some other box will act on while the
+// writer thinks they asked for nothing. Replicas (the home's own placement
+// set) rides the same body so one call can provision the replica AND publish
+// where the account's replicas live.
+type replicaFields struct {
+	Role     string   `json:"role,omitempty"`
+	Replicas []string `json:"replicas,omitempty"`
+}
+
+// checkReplicaCreate is the create door's replica rails (#162). Returns nil
+// when the request carries no replica fields at all — the overwhelmingly
+// common shape, byte-identical to every create before this door existed —
+// and a refusal when it carries half of one. The home's own placement set is
+// canonicalized (sorted, deduped, ValidRegion-checked) in place, so the wire
+// column never carries a non-canonical order and the reconciler's converge
+// has nothing to re-canonicalize on the next pass.
+func checkReplicaCreate(req replicaFields, rec *provision.Record) *doorRefusal {
+	if req.Role == "" && len(req.Replicas) == 0 {
+		return nil
+	}
+	// A replica's placement IS its region — one placement, the create's own
+	// --region — so an empty one is half a replica: a mirror with nowhere to
+	// live. (The armed-placement gate below refuses one that names no real
+	// box; this refuses one that names nothing at all.)
+	if req.Role != "" && rec.Region == "" {
+		return &doorRefusal{http.StatusBadRequest,
+			"role replica needs a placement — pass the placement code the replica lives in as the create's region"}
+	}
+	// A replica does not carry a replica set of its own: the set is the
+	// HOME's opt-in naming where its replicas live, and a replica of a
+	// replica is not a shape the platform carries.
+	if req.Role != "" && len(req.Replicas) > 0 {
+		return &doorRefusal{http.StatusBadRequest,
+			"role replica with replicas: the placement set is the HOME record's opt-in — a replica does not carry one"}
+	}
+	// The home's own placement set is canonicalized (sorted, deduped,
+	// ValidRegion-checked) in place, so the wire column never carries a
+	// non-canonical order and the reconciler's converge has nothing to
+	// re-canonicalize on the next pass.
+	if len(req.Replicas) > 0 {
+		norm, err := provision.ValidReplicas(req.Replicas)
+		if err != nil {
+			return &doorRefusal{http.StatusBadRequest, err.Error()}
+		}
+		rec.Replicas = norm
+	}
+	return nil
+}
+
 // handleAPIInstanceCreate is the point of the feature: one create-only
 // write to the bucket, in spec §7's refusal order — gate, budget, manifest,
 // host, region, channel, write. Every field the record carries that policy
@@ -621,6 +673,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		Environment string            `json:"environment"`
 		Addrs       []string          `json:"addrs"`
 		Health      *provision.Health `json:"probe"`
+		// The replica fields (#162), embedded so their wire keys sit beside
+		// kind/environment's — one flat body, no nesting for the caller to
+		// discover.
+		replicaFields
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -714,7 +770,31 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// validation (issue #346): pickers speak the code, records keep the
 	// unconstrained value reconcile has always scoped by.
 	region := s.homeRegionIn(strings.TrimSpace(req.Region))
+	// The replica rails (#162) run BEFORE the region allow-list, because
+	// half a decision is a different refusal from "wrong region": a role
+	// with no placement, or a set on a replica, is a shape error the
+	// caller can fix from the message alone, and the record must not
+	// carry either into the shape validation below. The rails also
+	// canonicalize the placement set, so the record ValidateShape sees —
+	// and the bucket receives — is the canonical form.
+	probeRec := provision.Record{Kind: strings.TrimSpace(req.Kind), Region: region, Role: strings.TrimSpace(req.Role)}
+	if ref := checkReplicaCreate(req.replicaFields, &probeRec); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
 	if placed != "" {
+		// A fleet-placed app governs every instance's Region uniformly, and
+		// the armed/hosting gate below is skipped for it — the fleet is the
+		// placement, validated by its own rail. A replica under that regime
+		// would land wherever the fleet says, unchecked by anything that
+		// knows what a replica placement means (#162): refused, not guessed.
+		// Delete the app's placement first, or place the replica's account
+		// on a fleet that spans the placement you want.
+		if probeRec.Role == "replica" {
+			jsonError(w, http.StatusBadRequest,
+				"role replica on a fleet-placed app: the app's fleet placement ("+placed+") governs every instance's region, and a replica's placement must be an armed, hosting platform region — remove the app's placement first")
+			return
+		}
 		region = placed
 	} else if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {
 		msg := "invalid region"
@@ -745,8 +825,25 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// provision.Record's own (DerivesPaths), asked of a probe record rather
 	// than restated here, so it cannot drift from what reconcile will mint.
 	if placed == "" && region != "" {
-		probe := provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs}
+		probe := provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs, Role: probeRec.Role}
 		caps, published := placements(ctx, s.cfg.Releases)
+		// The replica placement rides the same gate as the record's own
+		// region (#162): a replica named into a placement no box announces
+		// is a mirror nothing will ever provision — an order ledger in a
+		// region that does not exist. Dormant with the rest of the gate
+		// until a box publishes a placement code.
+		if published && probe.Role == "replica" {
+			switch {
+			case !caps[region].Reachable:
+				jsonError(w, http.StatusBadRequest,
+					"replica placement "+region+" is not armed in this deployment — armed: "+armedCodes(reachableSet(caps)))
+				return
+			case !caps[region].Hosting:
+				jsonError(w, http.StatusBadRequest,
+					"replica placement "+region+" is reachable but cannot host an instance — no box there has its hibernation activator configured. Regions that can: "+armedCodes(hostingSet(caps)))
+				return
+			}
+		}
 		switch {
 		case !published:
 			// Dormant: the fleet predates the placement field.
@@ -795,6 +892,12 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		Addrs:       req.Addrs,
 		Health:      req.Health,
 	}
+	// The replica rails already ran above (before the region allow-list),
+	// on a probe record; the canonicalized answers carry onto the real one
+	// here. The role lands only as "replica" — checkReplicaCreate refused
+	// everything else before this point.
+	rec.Role = probeRec.Role
+	rec.Replicas = probeRec.Replicas
 	// A static platform host is HA by default. Static is the one serving
 	// class every platform box materializes unconditionally
 	// (provision.everywhereClass): no unit, no process, content read from
