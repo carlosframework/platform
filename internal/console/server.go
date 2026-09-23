@@ -3228,6 +3228,7 @@ func setAppSettingsSection(p *page, section string) {
 		{"general", "General"},
 		{"domains", "Domains"},
 		{"pipeline", "Release pipeline"},
+		{"environments", "Environments"},
 		{"storage", "Storage"},
 		{"email", "Email"},
 		{"features", "Feature flags"},

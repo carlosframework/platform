@@ -12,8 +12,11 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
+	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -128,15 +131,81 @@ type ScanBlock struct {
 // it has never heard of, which TestPurgeGuardIgnoresScanningBlock asserts
 // directly. That freedom does NOT extend to `grant` and `provisioned`.
 type Record struct {
-	Schema      int          `json:"schema"`
-	App         string       `json:"app"`
+	Schema int    `json:"schema"`
+	App    string `json:"app"`
+	// Environment names the config bundle this store belongs to and delivers
+	// into. "" is the app's own store — the only shape that existed before
+	// 2026-09-19 — and is omitted, so every record written before this field
+	// existed parses as the app store it is.
+	//
+	// Stamped by Put from the key it is written to and never trusted from a
+	// caller, exactly as App is: a record that disagrees with its own key is
+	// refused rather than guessed at (GetIn).
+	Environment string       `json:"environment,omitempty"`
 	Declared    *Declared    `json:"declared,omitempty"`
 	Grant       *GrantBlock  `json:"grant,omitempty"`
 	Provisioned *Provisioned `json:"provisioned,omitempty"`
 	Scanning    *ScanBlock   `json:"scanning,omitempty"`
 }
 
+// Key is the app's own store — KeyIn(acct, app, "") by another name, kept
+// because it is what every caller that has no environment in hand asks for.
 func Key(acct, app string) string { return release.AppPrefix(acct, app) + "store.json" }
+
+// StoresPrefix lists an app's ENVIRONMENT stores. The app's own store is NOT
+// under it: store.json predates this collection and does not move (spec §4),
+// so a reader after every store of an app reads Key AND lists this prefix —
+// which is exactly what release.PurgeApp's guard does.
+func StoresPrefix(acct, app string) string { return release.AppPrefix(acct, app) + "stores/" }
+
+// KeyIn is the record key for one store of an app: the app's own when env is
+// "", else the store belonging to that named config environment. A sibling
+// collection, not a key nested under an instance — nothing in the bucket
+// nests under an instance, and apps/<acct>/<app>/sidecars/<name>.json is the
+// shape this follows.
+func KeyIn(acct, app, env string) string {
+	if env == "" {
+		return Key(acct, app)
+	}
+	return StoresPrefix(acct, app) + env + ".json"
+}
+
+// StoreEnvironments names every ENVIRONMENT this app has a store for, sorted,
+// from a prefix listing — the app's own store is not among them. An app with
+// none lists empty, not an error, the same convention as appconfig's
+// ListEnvironments and for the same reason: "none" is a state a status page
+// has to print either way.
+//
+// A key that is not <env>.json is skipped rather than guessed at: this
+// prefix is ours alone, so anything else under it is somebody's hand edit,
+// and a malformed name must not become a bucket coordinate.
+func StoreEnvironments(ctx context.Context, s release.Store, acct, app string) ([]string, error) {
+	if !release.ValidAccount(acct) {
+		return nil, fmt.Errorf("objstore: invalid account %q", acct)
+	}
+	if !release.ValidApp(app) {
+		return nil, fmt.Errorf("objstore: invalid app %q", app)
+	}
+	prefix := StoresPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(keys))
+	for _, key := range keys {
+		name, ok := strings.CutPrefix(key, prefix)
+		if !ok {
+			continue
+		}
+		name, ok = strings.CutSuffix(name, ".json")
+		if !ok || !appconfig.ValidEnvironmentName(name) {
+			continue
+		}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out, nil
+}
 
 var envPrefixRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,31}$`)
 
@@ -151,13 +220,31 @@ func EnvNames(prefix string) (bucket, region, endpoint, accessKey, secretKey str
 // Get reads the record. Absent is (nil, "", nil) — same idiom as
 // appconfig.getIfExists, because "no store" is a state, not an error.
 func Get(ctx context.Context, s release.Store, acct, app string) (*Record, string, error) {
+	return GetIn(ctx, s, acct, app, "")
+}
+
+// GetIn reads one store of an app: the app's own when env is "", else the
+// store belonging to that named config environment. Absent is (nil, "", nil),
+// as in Get — "no store" is a state, not an error, for either shape.
+//
+// A record whose Environment disagrees with the key it was read from is
+// REFUSED, not corrected: the field is stamped from the key by PutIn, so a
+// disagreement means bucket data was hand-edited, and guessing which half is
+// right would deliver one environment's credentials under another's name.
+// Same rule provision.GetRecord applies to a record that lies about its own
+// identity.
+func GetIn(ctx context.Context, s release.Store, acct, app, env string) (*Record, string, error) {
 	if !release.ValidAccount(acct) {
 		return nil, "", fmt.Errorf("objstore: invalid account %q", acct)
 	}
 	if !release.ValidApp(app) {
 		return nil, "", fmt.Errorf("objstore: invalid app %q", app)
 	}
-	raw, etag, err := s.Get(ctx, Key(acct, app))
+	if env != "" && !appconfig.ValidEnvironmentName(env) {
+		return nil, "", fmt.Errorf("objstore: invalid environment %q", env)
+	}
+	key := KeyIn(acct, app, env)
+	raw, etag, err := s.Get(ctx, key)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, "", nil
@@ -166,7 +253,11 @@ func Get(ctx context.Context, s release.Store, acct, app string) (*Record, strin
 	}
 	var rec Record
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return nil, "", fmt.Errorf("objstore: %s: %w", Key(acct, app), err)
+		return nil, "", fmt.Errorf("objstore: %s: %w", key, err)
+	}
+	if rec.Environment != env {
+		return nil, "", fmt.Errorf("objstore: %s names environment %q, not %q — refusing to read a record that disagrees with its own key",
+			key, rec.Environment, env)
 	}
 	return &rec, etag, nil
 }
@@ -175,11 +266,22 @@ func Get(ctx context.Context, s release.Store, acct, app string) (*Record, strin
 // create-only. Every writer is a read-modify-write, so a lost race is
 // release.ErrCASConflict for the caller to surface, never to absorb.
 func Put(ctx context.Context, s release.Store, acct, app string, rec *Record, etag string) (string, error) {
+	return PutIn(ctx, s, acct, app, "", rec, etag)
+}
+
+// PutIn writes one store of an app, stamping App and Environment from the key
+// it is writing to — neither is trusted from the caller, so a record can never
+// disagree with where it lives (GetIn refuses one that does).
+func PutIn(ctx context.Context, s release.Store, acct, app, env string, rec *Record, etag string) (string, error) {
+	if env != "" && !appconfig.ValidEnvironmentName(env) {
+		return "", fmt.Errorf("objstore: invalid environment %q", env)
+	}
 	rec.Schema = Schema
 	rec.App = app
+	rec.Environment = env
 	body, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		return "", err
 	}
-	return s.Put(ctx, Key(acct, app), append(body, '\n'), etag)
+	return s.Put(ctx, KeyIn(acct, app, env), append(body, '\n'), etag)
 }

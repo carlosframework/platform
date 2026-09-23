@@ -837,6 +837,41 @@ it was measured and can be up to a day old. Sizing a bucket means listing
 every object in it, and `status` does not do that on each call. A fresh store
 reads "not measured yet" until the next sweep.
 
+#### A store for one environment
+
+A store normally belongs to the app: one bucket, one credential, delivered
+into the app's default config bundle, and every instance of the app reads it.
+`--environment` declares a store that belongs to one named config bundle
+instead — its own bucket, its own credential, delivered into that bundle, so
+only the instances bound to it can reach it. An instance gets a bucket of its
+own by being the only instance bound to its environment.
+
+```sh
+carlos env set --app hello --environment acme APP_ORIGIN=https://acme.example.com
+carlos instances create --app hello --host acme.bab.oncarlos.com --channel edge --environment acme
+carlos domains attach --app hello --route acme.bab.oncarlos.com acme.example.com
+carlos store create --app hello --environment acme
+carlos store status --app hello --environment acme
+```
+
+The instance sits at a free label under the account's platform domain; the
+customer's own hostname is attached to it afterwards. `--route` is required
+on `domains attach` once an app has more than one instance — the console
+refuses to guess which one a hostname belongs to.
+
+`create`, `status`, `grant` and `rotate` all take `--environment`, and each
+acts on that store alone. Without it they act on the app's own store, exactly
+as they always have — nothing about an app with no environment stores changes.
+
+`carlos store status --app hello` also names every environment this app has a
+store for. Tearing a store down is always an explicit act, so an environment
+nobody uses keeps its bucket and keeps billing until someone destroys it;
+this line is where you see one.
+
+Two instances bound to the same environment share its store, the same way
+they share its config. That is visible rather than refused: `status` names
+the environment a store belongs to.
+
 `carlos store rotate` mints a fresh credential and leaves the old one live
 until you run it again with `--finish`, so the app has a window to pick the
 new one up. Rotating, declaring and reading status are member verbs and want

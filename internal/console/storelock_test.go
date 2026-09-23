@@ -6,9 +6,9 @@ import (
 	"time"
 )
 
-// The property the walks reason from: two holders of one app's lock never run
-// at once. Asserted by counting concurrent occupancy rather than by timing,
-// so the test fails on a broken lock rather than on a slow machine.
+// The property the walks reason from: two holders of one store's lock never
+// run at once. Asserted by counting concurrent occupancy rather than by
+// timing, so the test fails on a broken lock rather than on a slow machine.
 func TestStoreWalkLocksExcludePerApp(t *testing.T) {
 	l := newStoreWalkLocks()
 	var mu sync.Mutex
@@ -19,7 +19,7 @@ func TestStoreWalkLocksExcludePerApp(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer l.lock("bab", "titogo")()
+			defer l.lock("bab", "titogo", "")()
 			mu.Lock()
 			live++
 			if live > maxLive {
@@ -42,12 +42,12 @@ func TestStoreWalkLocksExcludePerApp(t *testing.T) {
 // the (account, app) pair — so their walks must not queue behind each other.
 func TestStoreWalkLocksDoNotSerialiseAcrossApps(t *testing.T) {
 	l := newStoreWalkLocks()
-	release := l.lock("bab", "titogo")
+	release := l.lock("bab", "titogo", "")
 	defer release()
 
 	done := make(chan struct{})
 	go func() {
-		l.lock("bab", "other")()
+		l.lock("bab", "other", "")()
 		close(done)
 	}()
 	select {
@@ -57,10 +57,32 @@ func TestStoreWalkLocksDoNotSerialiseAcrossApps(t *testing.T) {
 	}
 }
 
+// Two STORES of one app share no estate either (2026-09-19): a bucket, an IAM
+// user and a config bundle each, all named for the (account, app,
+// environment) triple. An environment store's walk must not queue behind the
+// app store's, or behind another environment's.
+func TestStoreWalkLocksDoNotSerialiseAcrossEnvironments(t *testing.T) {
+	l := newStoreWalkLocks()
+	release := l.lock("bab", "titogo", "")
+	defer release()
+
+	done := make(chan struct{})
+	go func() {
+		l.lock("bab", "titogo", "beta")()
+		l.lock("bab", "titogo", "alpha")()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a walk on another store of the same app blocked behind this one's lock")
+	}
+}
+
 // An app walked once must not hold a mutex for the life of the process.
 func TestStoreWalkLocksDropEntriesAtZero(t *testing.T) {
 	l := newStoreWalkLocks()
-	l.lock("bab", "titogo")()
+	l.lock("bab", "titogo", "")()
 
 	l.mu.Lock()
 	n := len(l.m)
@@ -75,16 +97,16 @@ func TestStoreWalkLocksDropEntriesAtZero(t *testing.T) {
 // mutex and silently defeat the exclusion above.
 func TestStoreWalkLocksKeepEntryWhileWaitersQueue(t *testing.T) {
 	l := newStoreWalkLocks()
-	first := l.lock("bab", "titogo")
+	first := l.lock("bab", "titogo", "")
 
 	queued := make(chan func(), 1)
-	go func() { queued <- l.lock("bab", "titogo") }()
+	go func() { queued <- l.lock("bab", "titogo", "") }()
 
 	// Give the waiter time to register its reference before we look.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		l.mu.Lock()
-		e := l.m["bab/titogo"]
+		e := l.m[storeWalkKey("bab", "titogo", "")]
 		refs := 0
 		if e != nil {
 			refs = e.refs
