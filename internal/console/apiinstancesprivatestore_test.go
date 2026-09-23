@@ -471,3 +471,25 @@ func mintInstanceToken(t *testing.T, fx *consoleFixture, personToken, app string
 	}
 	return res.Token
 }
+
+// The ceiling in force, and the two ways a deployment names it. Zero in the
+// config is "not configured", never "no stores allowed" — an unset variable
+// turning an app into one that can hold no store at all is the wrong
+// direction for a default to fail in.
+//
+// The number itself is pinned because it is a JUDGEMENT about AWS's quota
+// rather than an arithmetic consequence of anything: IAM allows 5,000 users
+// per cloud account, so one app's share is a fifth of that. An earlier draft
+// said 100, which would have refused an ordinary managed product at its
+// hundredth customer while protecting nothing (James, 2026-09-23). A future
+// change to the constant should be a decision someone took, not a drift.
+func TestStoreCeilingDefault(t *testing.T) {
+	s := &Server{}
+	if got := s.storeMaxPerApp(); got != 1000 {
+		t.Errorf("unconfigured ceiling = %d, want 1000", got)
+	}
+	s.cfg.StoreMaxPerApp = 25
+	if got := s.storeMaxPerApp(); got != 25 {
+		t.Errorf("configured ceiling = %d, want 25", got)
+	}
+}

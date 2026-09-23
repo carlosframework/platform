@@ -35,16 +35,27 @@ import (
 // when the deployment names none (spec §8, issue #412's point 3).
 //
 // A bucket plus an IAM user per instance is a bigger footprint than an
-// instance, and IAM's limits are per cloud account — so a signup path that
-// can mint them needs a bar it stops at. 100 is the number the issue itself
-// reaches for when it asks that `store status` and the console's
-// Environments view stay readable "at a hundred of them".
+// instance, and the binding limit is IAM's: 5,000 users per cloud account,
+// an adjustable quota
+// (https://docs.aws.amazon.com/general/latest/gr/iam-service.html). So a
+// signup path that can mint them needs a bar it stops at — but the bar has
+// to be sized against that number rather than picked for looking tidy. An
+// earlier draft said 100, which was a fifth of one app's fair share of the
+// quota and would have refused a perfectly ordinary managed product at its
+// hundredth customer (James, 2026-09-23).
 //
 // Per APP rather than per account, and that is a cost decision stated as
 // such: the count is one prefix listing of the app, which the create door
 // can afford on every request. A deployment-wide count would mean listing
 // every app's stores on every create.
-const storeMaxPerAppDefault = 100
+//
+// WHAT THIS DOES NOT BOUND, said plainly because the per-app shape invites
+// the wrong reading: five apps at this default reach 5,000 between them, and
+// the deployment's own IAM principals are not in that sum. This is a brake
+// on ONE runaway signup path, not a budget for the cloud account. A real
+// account-wide bound needs a counter kept on the side rather than one
+// derived by listing, and it is not here.
+const storeMaxPerAppDefault = 1000
 
 // storeMaxPerApp is the ceiling in force. Zero in the config means "not
 // configured", not "no stores allowed": a cap of zero would turn an

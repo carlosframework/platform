@@ -74,6 +74,8 @@ been decided.
 - Gating an instance's first wake on delivery (#412 point 4). §10.
 - Per-store usage attribution, scanning environment stores — #408's own
   non-goals, unchanged.
+- An account-wide (rather than per-app) store ceiling. §8 says why the cap
+  is shaped per app, what that leaves unbounded, and what a real one costs.
 - Per-instance secrets. The derived environment is the primitive they would
   hang off; this spec builds the primitive and stops.
 
@@ -204,9 +206,25 @@ taken, which is what a fresh declaration would take.
 ## 8. The ceiling
 
 **(decision) A cap on how many ENVIRONMENT stores one app may have**,
-`CARLOS_STORE_MAX_PER_APP`, default 100. A bucket plus an IAM user per
-instance is a bigger footprint than an instance, and IAM's limits are per
-cloud account, so a signup path that can mint them needs a bar it stops at.
+`CARLOS_STORE_MAX_PER_APP`, default 1000. A bucket plus an IAM user per
+instance is a bigger footprint than an instance, and the binding limit is
+IAM's: 5,000 users per cloud account, an adjustable quota
+([AWS service quotas](https://docs.aws.amazon.com/general/latest/gr/iam-service.html)).
+A signup path that can mint them needs a bar it stops at.
+
+**(correction, James 2026-09-23) The first draft of this section said 100,
+and that was a number picked for tidiness rather than derived from the
+quota.** A fifth of one app's fair share would have refused an ordinary
+managed product at its hundredth customer — a real refusal in exchange for
+no real protection. 1000 is a fifth of the account quota, so one app can run
+away without exhausting it while five cannot.
+
+**What the cap does not bound**, stated because the per-app shape invites the
+wrong reading: five apps at the default reach 5,000 between them, and the
+deployment's own IAM principals are not in that sum. This is a brake on one
+runaway signup path, not a budget for the cloud account. An account-wide
+bound needs a counter kept on the side rather than one derived by listing,
+and §4 lists it as a non-goal.
 
 Per app, not per account, for a reason of cost: the count comes from one
 `objstore.StoreEnvironments` prefix listing of the app, which the create

@@ -618,8 +618,11 @@ Three things to know before you turn it on:
   abandoned one is visible; destroying it is the console's own action, behind
   the typed bucket name and a passkey.
 
-An app may have at most 100 environment stores by default; a deployment sets
-its own limit with `CARLOS_STORE_MAX_PER_APP`.
+An app may have at most 1000 environment stores by default; a deployment sets
+its own limit with `CARLOS_STORE_MAX_PER_APP`. The limit exists because each
+store is an IAM user as well as a bucket, and AWS allows 5,000 IAM users per
+account — so it bounds one app, not the deployment. Five apps at the default
+would reach that quota between them.
 
 `--private-storage=false` turns the policy off. Instances created before it
 keep the bindings and buckets they already have.
