@@ -38,6 +38,18 @@ var (
 	// is not a cross-account leak, it is telling the caller which name IS
 	// theirs.
 	ErrNotOwnPlatformName = errors.New("mail: not this account's platform name")
+	// ErrDomainNotReferenced is RemoveDomain's refusal of a domain this app
+	// does not use — including one whose global claim belongs to somebody
+	// else, which reads identically on purpose so the door cannot be used
+	// as an oracle for who holds a domain the caller does not.
+	ErrDomainNotReferenced = errors.New("mail: app does not use this domain")
+	// ErrDomainIsFrom is RemoveDomain's refusal of the domain the app is
+	// currently sending FROM. Enable rejects a From that is not at a
+	// granted domain, so allowing this would break sending at the app's
+	// next re-enable rather than at the command that caused it — the
+	// failure moves from a refusal a person can read to silence a person
+	// has to debug.
+	ErrDomainIsFrom = errors.New("mail: domain is the app's From address")
 )
 
 // Deployment is the per-deployment configuration the walks need.
@@ -1180,6 +1192,140 @@ func RevokeStandalone(ctx context.Context, s release.Store, p Provisioner, acct,
 	return err
 }
 
+// domainDetach says what detachDomainApp did to one domain record.
+type domainDetach int
+
+const (
+	// detachNone decided nothing. It is only ever paired with a non-nil
+	// error, so a caller that checks the error first never sees it.
+	detachNone domainDetach = iota
+	// detachNotAReferrer: this app never referred to the domain, or had
+	// already stopped. Nothing was written and nothing was destroyed.
+	detachNotAReferrer
+	// detachKept: other apps still refer to the domain, so the record was
+	// rewritten without this app and the shared estate was left alone.
+	detachKept
+	// detachTornDown: this app was the LAST referrer, so the published DNS
+	// (platform domains only), the SES identity, the global claim and the
+	// account's own domain record are all gone.
+	detachTornDown
+)
+
+// detachDomainApp stops one app referring to one domain, and — only when
+// that leaves NO app referring to it — dismantles the domain.
+//
+// It is the body of Teardown's per-domain loop, lifted out so `carlos email
+// domains rm` (RemoveDomain) executes the identical sequence rather than a
+// second copy of it. The order below is load-bearing in three separate
+// places, each documented where it happens; two copies of it would be two
+// chances to get one of them subtly wrong.
+//
+// cur must be a FRESH read (with its etag), not a ListDomains snapshot —
+// see Teardown's own comment at the call site for the two reasons.
+//
+// The orphaned record set comes back rather than being deleted for a CUSTOM
+// domain: those records live in the customer's zone and are the customer's
+// to remove. Returning them is what lets a door tell an operator exactly
+// which names are now stale.
+func detachDomainApp(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
+	d Deployment, acct, app string, cur *DomainRecord, curEtag string) (domainDetach, []dnsrec.Record, error) {
+
+	if !cur.RemoveApp(app) {
+		return detachNotAReferrer, nil, nil
+	}
+	if len(cur.Apps) > 0 {
+		// A sibling app still sends from this domain. Its identity, its
+		// DKIM tokens, its DNS and the global claim ALL stay exactly as
+		// they are — getting this backwards revokes a sibling app's
+		// verified domain silently, with the customer's own DNS still
+		// pointing at an identity that no longer exists.
+		if _, err := PutDomain(ctx, s, acct, cur, curEtag); err != nil {
+			return detachNone, nil, err
+		}
+		return detachKept, nil, nil
+	}
+	// Last referrer: remove the identity and, for a platform domain, the
+	// records CARLOS published. A custom domain's records are the
+	// customer's to remove, so they come back to the caller instead.
+	var orphaned []dnsrec.Record
+	for region, st := range cur.Regions {
+		records := RecordSet(cur.Domain, region, st.DKIMTokens, d.DMARCRua)
+		// Same w != nil guard as EnsureDomain's publish branch, for the
+		// identical reason: a caller with no DNSWriter configured must not
+		// panic on a nil interface here either. A platform domain with no
+		// writer degrades to "orphaned" exactly like a custom one — the
+		// records exist somewhere this process cannot reach, which is the
+		// honest thing to report.
+		if cur.Kind == KindPlatform && w != nil {
+			for _, r := range records {
+				if err := w.DeleteRecord(ctx, r); err != nil {
+					return detachNone, nil, err
+				}
+			}
+		} else {
+			orphaned = append(orphaned, records...)
+		}
+		// SES refuses to delete an identity while a tenant association
+		// exists, so the association is attempted first. The account's
+		// configuration set is NOT disassociated: it is per account and
+		// outlives any one app.
+		//
+		// A failed disassociate is logged and NOT a hard error (I2, review
+		// follow-up, reversed from that task's first cut). The control-plane
+		// role needs ses:DeleteTenantResourceAssociation (spec §4.2) and
+		// that grant does not live in this repo; if it is missing,
+		// AccessDenied is neither AlreadyExists nor NotFound, so a
+		// `return err` here would fail EVERY release where this app is the
+		// last referrer of a domain, and — worse — leave releaseDomainClaim
+		// and s.Delete below unreached, which strands the domain's global
+		// claim: nobody, including this domain's own owner, could ever claim
+		// it again until the grant landed. That is the exact permanent
+		// stranding `carlos email domains rm` exists to end, so this door
+		// must not reintroduce it. DeleteIdentity is the real protection SES
+		// itself provides (confirmed against the live API, spec §4.1: it
+		// refuses to delete an identity that still has a tenant
+		// association), so it stays a hard failure below and does the job
+		// this disassociate call cannot be trusted to gate.
+		if st.IdentityARN != "" {
+			if err := p.DisassociateTenantResource(ctx, TenantName(acct), st.IdentityARN); err != nil {
+				log.Printf("mail: disassociating tenant resource for %s/%s: %v", acct, cur.Domain, err)
+			}
+		}
+		if err := p.DeleteIdentity(ctx, region, cur.Domain); err != nil {
+			return detachNone, nil, err
+		}
+	}
+	// The global claim (Task 17a, spec §4a) releases HERE, in the same
+	// branch as deleting the account's own domain record — the exact
+	// moment the last app referencing this domain has gone. Releasing any
+	// earlier (e.g. at the top of Teardown, or keyed off "this app is
+	// going" rather than "the domain record is going") would let a stranger
+	// claim a domain a sibling app is still sending from — the same class
+	// of bug the `len(cur.Apps) > 0` branch above guards.
+	//
+	// RELEASE BEFORE DELETE (I1, review follow-up), reversed from this
+	// task's first cut. The shared resource the claim protects is the SES
+	// identity, and by this point in the branch it is ALREADY destroyed
+	// (DeleteIdentity, above) — so releasing the claim before the record is
+	// gone hands nothing live to a winner. The reverse order
+	// (delete-then-release, the original cut) has a real defect: if the
+	// process dies between the two, the record is gone, so
+	// ListDomains(acct) on any later Teardown run never lists this domain
+	// again — the release call becomes permanently unreachable, and the
+	// claim is stranded forever, un-reclaimable even by its own owner's
+	// account under a different app. Releasing FIRST means a crash before
+	// the record delete just repeats a no-op release (idempotent) and a
+	// retriable s.Delete on the next run — self-healing again, matching
+	// every other step here.
+	if err := releaseDomainClaim(ctx, s, cur.Domain, acct); err != nil {
+		return detachNone, nil, err
+	}
+	if err := s.Delete(ctx, DomainKey(acct, cur.Domain)); err != nil {
+		return detachNone, nil, err
+	}
+	return detachTornDown, orphaned, nil
+}
+
 // Teardown dismantles an app's email estate: credentials, principals, and
 // its claim on every domain it referenced.
 //
@@ -1254,89 +1400,13 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 		if cur == nil {
 			continue // gone since the list; nothing to do
 		}
-		if !cur.RemoveApp(app) {
-			continue // this app was never a referrer, or already removed
-		}
-		if len(cur.Apps) > 0 {
-			if _, err := PutDomain(ctx, s, acct, cur, curEtag); err != nil {
-				return err
-			}
-			continue
-		}
-		// Last referrer: remove the identity and, for a platform domain,
-		// the records CARLOS published. A custom domain's records are the
-		// customer's to remove.
-		for region, st := range cur.Regions {
-			// Same w != nil guard as EnsureDomain's publish branch, for
-			// the identical reason: a caller with no DNSWriter configured
-			// must not panic on a nil interface here either, even though
-			// nothing in this codebase wires Teardown to such a caller
-			// yet — the guard costs nothing and keeps the two record-
-			// writing sites in this file from drifting onto different
-			// nil-safety assumptions.
-			if cur.Kind == KindPlatform && w != nil {
-				for _, r := range RecordSet(cur.Domain, region, st.DKIMTokens, d.DMARCRua) {
-					if err := w.DeleteRecord(ctx, r); err != nil {
-						return err
-					}
-				}
-			}
-			// SES refuses to delete an identity while a tenant association
-			// exists, so the association is attempted first. The account's
-			// configuration set is NOT disassociated: it is per account and
-			// outlives any one app.
-			//
-			// A failed disassociate is logged and NOT a hard error (I2,
-			// review follow-up, reversed from this task's first cut). The
-			// control-plane role needs ses:DeleteTenantResourceAssociation
-			// (spec §4.2) and that grant does not live in this repo; if it
-			// is missing, AccessDenied is neither AlreadyExists nor
-			// NotFound, so a `return err` here would fail EVERY teardown
-			// where this app is the last referrer of a domain, and — worse
-			// — leave releaseDomainClaim and s.Delete below unreached, which
-			// strands the domain's global claim: nobody, including this
-			// domain's own owner, could ever claim it again until the grant
-			// landed. DeleteIdentity is the real protection SES itself
-			// provides (confirmed against the live API, spec §4.1: it
-			// refuses to delete an identity that still has a tenant
-			// association), so it stays a hard failure below and does the
-			// job this disassociate call cannot be trusted to gate.
-			if st.IdentityARN != "" {
-				if err := p.DisassociateTenantResource(ctx, TenantName(acct), st.IdentityARN); err != nil {
-					log.Printf("mail: teardown: disassociating tenant resource for %s/%s: %v", acct, cur.Domain, err)
-				}
-			}
-			if err := p.DeleteIdentity(ctx, region, cur.Domain); err != nil {
-				return err
-			}
-		}
-		// The global claim (Task 17a, spec §4a) releases HERE, in the same
-		// branch as deleting the account's own domain record — the exact
-		// moment the last app referencing this domain has gone. Releasing
-		// any earlier (e.g. at the top of Teardown, or keyed off "this app
-		// is going" rather than "the domain record is going") would let a
-		// stranger claim a domain a sibling app is still sending from — the
-		// same class of bug RemoveApp's own comment warns about for the
-		// identity/DNS cleanup above.
-		//
-		// RELEASE BEFORE DELETE (I1, review follow-up), reversed from this
-		// task's first cut. The shared resource the claim protects is the
-		// SES identity, and by this point in the branch it is ALREADY
-		// destroyed (DeleteIdentity, above) — so releasing the claim before
-		// the record is gone hands nothing live to a winner. The reverse
-		// order (delete-then-release, the original cut) has a real defect:
-		// if the process dies between the two, the record is gone, so
-		// ListDomains(acct) on any later Teardown run never lists this
-		// domain again — the release call becomes permanently unreachable,
-		// and the claim is stranded forever, un-reclaimable even by its own
-		// owner's account under a different app. Releasing FIRST means a
-		// crash before the record delete just repeats a no-op release
-		// (idempotent) and a retriable s.Delete on the next run — self-
-		// healing again, matching every other step in this loop.
-		if err := releaseDomainClaim(ctx, s, cur.Domain, acct); err != nil {
-			return err
-		}
-		if err := s.Delete(ctx, DomainKey(acct, cur.Domain)); err != nil {
+		// Everything from here — the sibling check, the identity and DNS,
+		// the claim, the record — is detachDomainApp's, shared verbatim
+		// with RemoveDomain so the two release paths cannot drift on an
+		// ordering that is load-bearing and subtle. A domain this app never
+		// referred to is that function's own no-op, which is what the
+		// `continue` used to be.
+		if _, _, err := detachDomainApp(ctx, s, p, w, d, acct, app, cur, curEtag); err != nil {
 			return err
 		}
 	}
@@ -1410,4 +1480,186 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 		}
 	}
 	return nil
+}
+
+// DomainRemoval is what RemoveDomain did, so a door can describe it without
+// re-reading anything the walk has just deleted.
+type DomainRemoval struct {
+	Domain string
+	Kind   string
+	// TornDown is true when this app was the LAST referrer: the SES
+	// identity, the account's domain record and the global claim are all
+	// gone, and the domain is free for any account to claim again.
+	TornDown bool
+	// Remaining is the apps that still refer to the domain — non-empty
+	// exactly when TornDown is false, and the reason nothing else was
+	// touched.
+	Remaining []string
+	// Orphaned is the record set nobody deleted: a custom domain's DNS
+	// lives in the customer's zone and is the customer's to remove
+	// (detachDomainApp's rule, which this inherits from Teardown). Empty
+	// for a platform domain, whose records CARLOS published and has now
+	// deleted itself.
+	//
+	// Only the DKIM CNAMEs in here are token-derived and therefore dead:
+	// the MX, SPF and DMARC records RecordSet builds are deterministic
+	// functions of the domain and region, so they stay valid if the domain
+	// is ever re-created.
+	Orphaned []dnsrec.Record
+	// ClaimOnly is the orphaned-claim repair: there was no domain record at
+	// all — only a global claim stranded by an EnsureDomain that failed
+	// after claimDomain and before PutDomain — and releasing it is the
+	// whole of what happened.
+	ClaimOnly bool
+}
+
+// RemoveDomain is the release door the claim always needed: it stops app
+// referring to domain and, when that was the last reference, dismantles the
+// domain and releases its global claim.
+//
+// Before this existed, Teardown — the PERMANENT deletion of a whole app —
+// was the only thing that could ever release a claim, so a domain claimed
+// by the wrong app was unreachable to every other account, including the
+// one that actually controls its DNS, for the life of the deployment.
+//
+// It shares detachDomainApp with Teardown rather than repeating it, so the
+// safety properties are the same objects, not the same intentions:
+//
+//   - a domain a sibling app still refers to keeps its identity, its DNS
+//     and its claim; only the referrer set shrinks;
+//   - the claim is released only after DeleteIdentity, and only before the
+//     record delete (see detachDomainApp for why each of those is the way
+//     round it is);
+//   - a custom domain's DNS is never deleted, it is reported back.
+//
+// Two refusals are its own, and neither is Teardown's business:
+//
+//   - ErrDomainIsFrom, the domain the app currently sends FROM. Enable
+//     refuses a From that is not at a granted domain, so removing it would
+//     turn a working app into one that fails at its next re-enable — a
+//     breakage discovered at runtime instead of here. Move the From first.
+//   - ErrDomainNotReferenced, a domain this app does not use. Teardown
+//     walks an app's whole estate and a non-referrer is simply skipped;
+//     here the operator NAMED this domain, so silence would be a lie.
+//
+// OWNER-GATING IS UNCHANGED. Nothing here reads, probes or releases another
+// account's claim: releaseDomainClaim refuses a claim held by anyone else
+// as a quiet no-op, the orphan branch below compares the claim's account
+// itself, and no error message ever names a holder.
+//
+// A non-nil *DomainRemoval WITH a non-nil error means one specific thing:
+// the removal itself landed, and only the departing app's IAM policy shrink
+// (RefreshPolicies) failed. Re-running this verb would then answer
+// ErrDomainNotReferenced, correctly — the owed repair is `carlos email
+// enable`, which rewrites that policy wholesale on every call.
+func RemoveDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
+	d Deployment, acct, app, domain string) (*DomainRemoval, error) {
+
+	if !release.ValidAccount(acct) {
+		return nil, fmt.Errorf("mail: invalid account %q", acct)
+	}
+	if !release.ValidApp(app) {
+		return nil, fmt.Errorf("mail: invalid app %q", app)
+	}
+	if !ValidDomain(domain) {
+		return nil, fmt.Errorf("mail: invalid domain %q", domain)
+	}
+
+	// The From check runs FIRST, before anything is read about the domain
+	// and long before anything is written: a refusal must cost the caller
+	// nothing and leave no half-step behind. It looks at THIS app's From
+	// only — a sibling app keeps its own referral, so its From is still at
+	// a domain it is granted.
+	rec, _, err := Get(ctx, s, acct, app)
+	if err != nil {
+		return nil, err
+	}
+	if rec != nil && rec.Declared != nil {
+		if at := strings.LastIndex(rec.Declared.From, "@"); at >= 0 && rec.Declared.From[at+1:] == domain {
+			return nil, fmt.Errorf("mail: %s still sends as %s: %w", app, rec.Declared.From, ErrDomainIsFrom)
+		}
+	}
+
+	cur, curEtag, err := GetDomain(ctx, s, acct, domain)
+	if err != nil {
+		return nil, err
+	}
+	if cur == nil {
+		return removeOrphanedClaim(ctx, s, p, d, acct, domain)
+	}
+
+	res, orphaned, err := detachDomainApp(ctx, s, p, w, d, acct, app, cur, curEtag)
+	if err != nil {
+		return nil, err
+	}
+	if res == detachNotAReferrer {
+		return nil, fmt.Errorf("mail: %s does not send from %s: %w", app, domain, ErrDomainNotReferenced)
+	}
+	out := &DomainRemoval{Domain: domain, Kind: cur.Kind, TornDown: res == detachTornDown, Orphaned: orphaned}
+	if res == detachKept {
+		out.Remaining = append([]string(nil), cur.Apps...)
+	}
+	// SHRINK THE DEPARTING APP'S POLICY, the mirror of EnsureDomain's own
+	// RefreshPolicies call. EnsureUser writes a principal's policy
+	// wholesale from the CURRENT granted domain set, and nothing else
+	// recomputes it when a domain LEAVES that set — so without this, an app
+	// that drops a domain a sibling still keeps alive goes on holding
+	// ses:SendRawEmail at a live identity ARN it no longer has any claim
+	// to, indefinitely. That is a real over-grant, not a stale string.
+	if err := RefreshPolicies(ctx, s, p, acct, []string{app}); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+// removeOrphanedClaim is RemoveDomain's branch for a claim with NO backing
+// domain record — the state EnsureDomain leaves behind when it fails after
+// claimDomain and before PutDomain (an SES throttle, a tenant limit, a bad
+// region). Before this, only Teardown could sweep one, and only for the app
+// that created it; an operator who hit it on an app they did not want to
+// delete had no recourse at all.
+//
+// The app in the path is a MEMBERSHIP GATE here, not an ownership filter —
+// the same reading handleAPIEmailDomainVerify documents, and appropriate
+// for the same reason: the claim is account-scoped, not app-scoped, and
+// unlike Teardown's blind sweep the operator has NAMED this exact domain,
+// so there is no "a sibling app is merely about to retry" ambiguity for the
+// App attribution to resolve.
+//
+// DESTROY THE IDENTITY BEFORE RELEASING (I1 item 2), exactly as Teardown's
+// own sweep does: if the crash that orphaned this claim landed after
+// EnsureIdentity but before PutDomain, a live SES identity exists that no
+// record names, and releasing without deleting it hands a stranger that
+// identity's ARN and its already-minted DKIM tokens the moment they claim
+// the domain. EnsureDomain only ever mints in d.Region, so that is the only
+// region to check, and DeleteIdentity is idempotent.
+//
+// NO DISASSOCIATE HERE, unlike detachDomainApp's region loop, and that is
+// not an omission. EnsureDomain associates the identity with the account's
+// tenant only AFTER PutDomain — deliberately, so that a claim with no
+// record can never have an association behind it (see the ordering comment
+// at that call). An identity reachable from this branch is therefore always
+// unassociated, and DeleteIdentity takes it.
+func removeOrphanedClaim(ctx context.Context, s release.Store, p Provisioner,
+	d Deployment, acct, domain string) (*DomainRemoval, error) {
+
+	claim, err := getDomainClaim(ctx, s, domain)
+	if err != nil {
+		return nil, err
+	}
+	// A claim held by ANOTHER account reads exactly like no claim at all —
+	// the same refusal, the same words. Anything else would make this door
+	// an oracle for who holds a domain the caller does not.
+	if claim == nil || claim.Account != acct {
+		return nil, fmt.Errorf("mail: no sending domain %s for this account: %w", domain, ErrDomainNotReferenced)
+	}
+	if err := p.DeleteIdentity(ctx, d.Region, domain); err != nil {
+		return nil, err
+	}
+	if err := releaseDomainClaim(ctx, s, domain, acct); err != nil {
+		return nil, err
+	}
+	return &DomainRemoval{
+		Domain: domain, Kind: DomainKindFor(d, domain), TornDown: true, ClaimOnly: true,
+	}, nil
 }

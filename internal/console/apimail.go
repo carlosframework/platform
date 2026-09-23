@@ -499,7 +499,7 @@ func (s *Server) mailWalkReply(ctx context.Context, w http.ResponseWriter, acct 
 	writeJSON(w, http.StatusOK, out)
 }
 
-// registerEmailRoutes wires this file's nine doors onto s.mux, through the
+// registerEmailRoutes wires this file's ten doors onto s.mux, through the
 // role gate (cliRoute) like every other /api/cli/ door. It stays a separate
 // function from registerCLIRoutes only so the email family's reasoning lives
 // beside the handlers it describes; svcroutes_test's AST pass is
@@ -507,12 +507,19 @@ func (s *Server) mailWalkReply(ctx context.Context, w http.ResponseWriter, acct 
 //
 // THE ROLE TABLE, and why each door reads as it does.
 //
-// The six OPEN doors take Allow(Admin), matching the store family verb for
-// verb — declare, ensure, verify, enable, rotate all move an account's
-// backend estate, and `enable` mints a path-scoped IAM user exactly as
-// `store grant` does. Admin is the union role, so Publish/Instance/Operate
-// are refused: a credential that may deploy an app must not thereby be able
-// to give it a sending identity on a domain the account owns.
+// The seven OPEN doors take Allow(Admin), matching the store family verb
+// for verb — declare, ensure, verify, REMOVE, enable, rotate all move an
+// account's backend estate, and `enable` mints a path-scoped IAM user
+// exactly as `store grant` does. Admin is the union role, so
+// Publish/Instance/Operate are refused: a credential that may deploy an app
+// must not thereby be able to give it a sending identity on a domain the
+// account owns.
+//
+// `domains rm` is Admin because `domains add` is: the same authority, run
+// backwards. It is deliberately NOT closed or operator-gated — the whole
+// defect it exists to fix is that releasing a claim required an authority
+// (permanent app deletion) far larger than claiming one ever did, which is
+// what left real deployments with a domain nobody could ever free.
 //
 // GET .../email is Admin rather than a read role for the same reason GET
 // .../store is: the status reply names the IAM user, the key id and the
@@ -561,6 +568,7 @@ func (s *Server) registerEmailRoutes() {
 	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/email/events/push", svcrole.Allow(svcrole.Admin), s.handleAPIEmailPushOff)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/domains", svcrole.Allow(svcrole.Admin), s.handleAPIEmailDomainEnsure)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/domains/{domain}/verify", svcrole.Allow(svcrole.Admin), s.handleAPIEmailDomainVerify)
+	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/email/domains/{domain}", svcrole.Allow(svcrole.Admin), s.handleAPIEmailDomainRemove)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/enable", svcrole.Allow(svcrole.Admin), s.handleAPIEmailEnable)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/rotate", svcrole.Allow(svcrole.Admin), s.handleAPIEmailRotate)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/email/credentials", svcrole.Set{}, s.handleAPIEmailCredentialsCreate)
@@ -1099,6 +1107,120 @@ func (s *Server) handleAPIEmailDomainVerify(w http.ResponseWriter, r *http.Reque
 	s.audit(acct, app, addr, "email-domain-verify", domain+": "+status+" (cli)")
 	// No bumpSerial: nothing in the app's own config changed.
 	writeJSON(w, http.StatusOK, map[string]any{"domain": rec})
+}
+
+// handleAPIEmailDomainRemove answers `carlos email domains rm`: stop this
+// app sending from a domain and, when it was the last app doing so, give
+// the domain's GLOBAL claim back.
+//
+// THE DOOR THE CLAIM ALWAYS NEEDED. The claim (internal/mail/domainclaim.go)
+// is deliberately a create-only, globally-keyed object so two accounts
+// cannot both hold one domain — right, and unchanged by this door. What was
+// missing was the way out: until this existed, mail.Teardown, reached only
+// by PERMANENTLY DELETING the whole app, was the one caller that could ever
+// release a claim, so a domain claimed by the wrong app stayed unreachable
+// to every other account — including the account that actually controls its
+// DNS — for the life of the deployment.
+//
+// A MEMBER VERB, Admin like `domains add`, for the same reason: it spends
+// nothing that exceeds the account's tier, and it is the exact inverse of a
+// door an admin already has. It can never touch an estate outside the
+// caller's own account — mail.RemoveDomain reads and releases only through
+// the owner-gated releaseDomainClaim, and a claim held by anyone else is
+// refused in the same words as a domain that does not exist.
+//
+// Account-scoped like the record itself (domain.go's package comment), so
+// {app} is the membership gate AND — unlike verify — the referrer actually
+// being removed. The one exception is a claim with no record at all, where
+// there is no referrer set to be in; mail.removeOrphanedClaim documents why
+// the gate reading is the right one there.
+func (s *Server) handleAPIEmailDomainRemove(w http.ResponseWriter, r *http.Request) {
+	addr, acct, app, ok := s.apiAccountApp(w, r)
+	if !ok {
+		return
+	}
+	if !s.mailWriteGates(w, addr) {
+		return
+	}
+	domain := strings.ToLower(strings.TrimSpace(r.PathValue("domain")))
+	if !mail.ValidDomain(domain) {
+		jsonError(w, http.StatusBadRequest, fmt.Sprintf("invalid domain %q", r.PathValue("domain")))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), mailDomainTimeout)
+	defer cancel()
+	d, writer := s.mailDeploymentFor()
+	out, err := mail.RemoveDomain(ctx, s.cfg.Releases, s.cfg.MailProvisioner, writer, d, acct.Sqid, app, domain)
+	if err != nil {
+		// The From refusal is a 409, not a 400: it is a conflict with state
+		// the caller can change (move the From, then remove the domain),
+		// which is precisely what this message has to say. Contrast the
+		// ensure door's 409, which is permanent — nothing the caller does
+		// clears another account's claim.
+		if errors.Is(err, mail.ErrDomainIsFrom) {
+			jsonError(w, http.StatusConflict, s.mailFromConflictMessage(ctx, acct, app, domain))
+			return
+		}
+		// 404 covers both "this app does not use that domain" and "that
+		// domain's claim belongs to another account", deliberately in the
+		// same words — see mail.ErrDomainNotReferenced.
+		if errors.Is(err, mail.ErrDomainNotReferenced) {
+			jsonError(w, http.StatusNotFound, fmt.Sprintf(
+				"no sending domain %q for this app — `carlos email status --app %s` lists the ones it has", domain, app))
+			return
+		}
+		if out != nil {
+			// The removal LANDED; only the departing app's IAM policy
+			// shrink failed (mail.RemoveDomain's own doc comment). Saying
+			// "re-run" here would be wrong — a re-run answers 404 now —
+			// so name the verb that actually repays the debt.
+			log.Printf("console: api email domain remove %s/%s (%s): policy refresh: %v", acct.Sqid, app, domain, err)
+			s.audit(acct, app, addr, "email-domain-remove", domain+" (cli; policy refresh failed)")
+			jsonError(w, http.StatusBadGateway,
+				"the domain was removed, but this app's sending policy could not be rewritten — run `carlos email enable --app "+app+"` to repair it")
+			return
+		}
+		log.Printf("console: api email domain remove %s/%s (%s): %v", acct.Sqid, app, domain, err)
+		jsonError(w, http.StatusBadGateway,
+			"could not remove the sending domain — nothing unrecorded was left behind; re-run to resume")
+		return
+	}
+	detail := domain + " (" + out.Kind + ")"
+	switch {
+	case out.ClaimOnly:
+		detail += " released a claim with no domain record"
+	case out.TornDown:
+		detail += " torn down, claim released"
+	default:
+		detail += " still used by " + strings.Join(out.Remaining, ", ")
+	}
+	s.audit(acct, app, addr, "email-domain-remove", detail+" (cli)")
+	// No bumpSerial: nothing in the app's own config changed — the delivered
+	// SMTP variables are untouched by a domain leaving the granted set, and
+	// the app's From is guaranteed by the refusal above to be somewhere
+	// else.
+	writeJSON(w, http.StatusOK, map[string]any{
+		"app":            app,
+		"domain":         out.Domain,
+		"kind":           out.Kind,
+		"torn_down":      out.TornDown,
+		"claim_only":     out.ClaimOnly,
+		"remaining_apps": out.Remaining,
+		"orphaned":       dnsRecordsOut(out.Orphaned),
+	})
+}
+
+// mailFromConflictMessage names the From that blocks a domain removal, and
+// the command that moves it. Re-reading the record on this one error path
+// costs nothing and is the difference between a member knowing what to do
+// next and being told only that they may not.
+func (s *Server) mailFromConflictMessage(ctx context.Context, acct *Account, app, domain string) string {
+	msg := fmt.Sprintf("this app still sends from %s", domain)
+	if rec, _, err := mail.Get(ctx, s.cfg.Releases, acct.Sqid, app); err == nil && rec != nil && rec.Declared != nil {
+		msg = fmt.Sprintf("this app still sends as %s", rec.Declared.From)
+	}
+	return msg + fmt.Sprintf(" — move its From to another verified domain first"+
+		" (`carlos email enable --app %s --from <addr>`), then remove %s", app, domain)
 }
 
 // ---- enable -----------------------------------------------------------------

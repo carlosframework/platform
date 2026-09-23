@@ -1,6 +1,6 @@
 // mail_cli.go is `carlos email`: the member surface for tenant email sending
-// (tenant-email spec, task 18). It calls the nine doors internal/console/
-// apimail.go added in task 17 — API mode only, store.go's sibling and its
+// (tenant-email spec, task 18). It calls the ten doors internal/console/
+// apimail.go carries (nine from task 17, plus `domains rm`) — API mode only, store.go's sibling and its
 // pattern: a package-level flag family, run* verbs that resolve a session
 // and print* helpers that take an io.Writer so the honesty rules below can
 // be pinned without a subprocess.
@@ -75,6 +75,16 @@ const emailUsage = `usage: carlos email <enable|domains|status|test|credentials|
                           sending domain for an app already declared, print
                           the record set on a custom domain, and poll to
                           verified the same way.
+  domains rm --app <a> <domain>
+                          stop this app sending from a domain and, when it
+                          was the LAST app using it, tear the SES identity
+                          down and RELEASE the global claim — the only way
+                          short of deleting the app to make a domain
+                          claimable by another CARLOS account again.
+                          Refused while <domain> is where this app's own
+                          From address sits: move that first. A custom
+                          domain's DNS is yours, so the now-stale records
+                          are printed rather than deleted.
   status --app <a>         domains and their per-region verification state,
                           today's counts against the cap, and the pause
                           state.
@@ -301,6 +311,21 @@ type apiEmailDomainVerifyReply struct {
 	Domain apiEmailDomain `json:"domain"`
 }
 
+// apiEmailDomainRemoveReply is handleAPIEmailDomainRemove's reply. It says
+// what actually happened rather than just "ok", because the three outcomes
+// have different consequences for the member: a sibling app kept the domain
+// alive (nothing was released), this app was the last one (the claim is now
+// free for any account), or only a stranded claim existed to sweep.
+type apiEmailDomainRemoveReply struct {
+	App           string         `json:"app"`
+	Domain        string         `json:"domain"`
+	Kind          string         `json:"kind"`
+	TornDown      bool           `json:"torn_down"`
+	ClaimOnly     bool           `json:"claim_only"`
+	RemainingApps []string       `json:"remaining_apps"`
+	Orphaned      []apiDNSRecord `json:"orphaned"`
+}
+
 // apiEmailCredsReply is handleAPIEmailCredentialsCreate's reply — THE ONLY
 // one anywhere in this file that carries a password.
 type apiEmailCredsReply struct {
@@ -440,6 +465,21 @@ func (s *apiSession) emailDomainVerify(ctx context.Context, a apiAcct, app, doma
 	var out apiEmailDomainVerifyReply
 	if err := json.Unmarshal(body, &out); err != nil {
 		return apiEmailDomainVerifyReply{}, fmt.Errorf("email domains verify: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+func (s *apiSession) emailDomainRemove(ctx context.Context, a apiAcct, app, domain string) (apiEmailDomainRemoveReply, error) {
+	status, body, err := s.deleteJSON(ctx, apiPath(a, app, "/email/domains/"+pathEscape(domain)))
+	if err != nil {
+		return apiEmailDomainRemoveReply{}, err
+	}
+	if status != http.StatusOK {
+		return apiEmailDomainRemoveReply{}, mailAPIError(status, body)
+	}
+	var out apiEmailDomainRemoveReply
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiEmailDomainRemoveReply{}, fmt.Errorf("email domains rm: unreadable response: %w", err)
 	}
 	return out, nil
 }
@@ -739,11 +779,23 @@ func runEmailEnableFlow(ctx context.Context, w io.Writer, sess *apiSession, acct
 // ---- domains add ------------------------------------------------------------
 
 func runEmailDomains(args []string) {
-	if len(args) == 0 || args[0] != "add" {
+	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, emailUsage)
 		os.Exit(1)
 	}
-	runEmailDomainsAdd(args[1:])
+	switch args[0] {
+	case "add":
+		runEmailDomainsAdd(args[1:])
+	// "remove" is accepted alongside "rm" because this is the one verb in
+	// the family whose effect is irreversible for other people — a domain
+	// released is a domain a stranger may claim — and a member who spells
+	// it out in full should not be answered with a usage block.
+	case "rm", "remove":
+		runEmailDomainsRemove(args[1:])
+	default:
+		fmt.Fprint(os.Stderr, emailUsage)
+		os.Exit(1)
+	}
 }
 
 func runEmailDomainsAdd(args []string) {
@@ -805,6 +857,110 @@ func printPendingRecords(w io.Writer, recs []apiDNSRecord) {
 		}
 	}
 	tw.Flush()
+}
+
+// ---- domains rm -------------------------------------------------------------
+
+// runEmailDomainsRemove is `carlos email domains rm`: the release door for a
+// sending domain's GLOBAL claim.
+//
+// Why it exists, since the shape is otherwise unremarkable: the claim
+// (internal/mail/domainclaim.go) is a deliberately global, create-only
+// object, so exactly one CARLOS account can hold a domain. That is right.
+// What was missing was the way back out — the only thing that ever released
+// a claim was permanently DELETING the app that held it, so a domain
+// claimed by the wrong app of the wrong account was unreachable to
+// everybody, its rightful owner included, forever. This is that door.
+func runEmailDomainsRemove(args []string) {
+	fs := flag.NewFlagSet("email domains rm", flag.ExitOnError)
+	app := appFlag(fs, "app to remove the domain from")
+	acctRaw, acctIDRaw, _ := accountFlags(fs)
+	consoleFlag := fs.String("console", "", "console origin (API mode only; default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+	usage := "usage: carlos email domains rm --app <a> [--account <sqid-or-name>] " +
+		"[--account-id <sqid>] [--console <origin>] <domain>"
+	if fs.NArg() != 1 {
+		log.Fatal(usage)
+	}
+	domain := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+	name := strings.TrimSpace(*app)
+	if name != "" {
+		if err := validAppName(name); err != nil {
+			log.Fatalf("email domains rm: %v", err)
+		}
+	}
+
+	sess := requireMailAPISession(*consoleFlag)
+	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	name = resolvedApp(sess, acct, name, usage)
+
+	res, err := sess.emailDomainRemove(context.Background(), acct, name, domain)
+	if err != nil {
+		// No retry framing and no "permanent" framing either, unlike
+		// `domains add`: this command's two refusals are both states the
+		// caller can change (move the From; name a domain the app actually
+		// uses), and the console's own message already says which and how.
+		log.Fatalf("email domains rm: %v", err)
+	}
+	printDomainRemoval(stdout, res)
+}
+
+// printDomainRemoval says which of the three things happened, because they
+// are not interchangeable: a sibling app kept the domain alive, this app was
+// the last one and the claim is now free, or there was never a record at all
+// and a stranded claim was swept.
+func printDomainRemoval(w io.Writer, res apiEmailDomainRemoveReply) {
+	c := colorFor(w)
+	fmt.Fprintf(w, "%s %s from %s\n", c.ok("removed"), res.Domain, res.App)
+	switch {
+	case !res.TornDown:
+		mutedf(w, "  %s still uses it, so its identity, its DNS and its claim are untouched",
+			strings.Join(res.RemainingApps, ", "))
+		return
+	case res.ClaimOnly:
+		mutedf(w, "  there was no domain record — only a stranded claim, now released")
+	default:
+		mutedf(w, "  last app to use it: the SES identity is gone and the domain is claimable again")
+	}
+	if len(res.Orphaned) == 0 {
+		return
+	}
+	// A CUSTOM domain's records live in the customer's own zone and are the
+	// customer's to remove — CARLOS never published them and will not delete
+	// them. Printing them is the whole point: nothing else in this CLI can
+	// tell an operator which names in their zone just went stale.
+	dead, durable := splitDKIMRecords(res.Orphaned)
+	if len(dead) > 0 {
+		fmt.Fprintln(w, "these records in your DNS are now dead — the identity that signed with them is gone:")
+		printPendingRecords(w, dead)
+	}
+	if len(durable) > 0 {
+		fmt.Fprintf(w, "these are unused but still correct — re-creating %s here would want them back unchanged:\n", res.Domain)
+		printPendingRecords(w, durable)
+	}
+}
+
+// splitDKIMRecords divides an orphaned record set into the half that is now
+// DEAD and the half that is merely unused.
+//
+// Only the DKIM CNAMEs are derived from the identity's own tokens
+// (mail.RecordSet), so only they stop meaning anything the moment that
+// identity is deleted. The MAIL FROM MX, its SPF TXT and the DMARC TXT are
+// deterministic functions of the domain and the region: they come back
+// byte-identical if the domain is ever re-created here, so telling an
+// operator to rip them out would be advice that costs them a second
+// publish for nothing.
+func splitDKIMRecords(recs []apiDNSRecord) (dead, durable []apiDNSRecord) {
+	for _, r := range recs {
+		if r.Type == "CNAME" {
+			dead = append(dead, r)
+			continue
+		}
+		durable = append(durable, r)
+	}
+	return dead, durable
 }
 
 // ---- status -----------------------------------------------------------------
