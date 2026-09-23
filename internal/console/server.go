@@ -1127,7 +1127,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
 	s.registerCLIRoutes()
-	// The email API's nine doors (apimail.go, tenant-email task 17) —
+	// The email API's ten doors (apimail.go, tenant-email task 17) —
 	// registered separately from registerCLIRoutes because this task's file
 	// scope is server.go and apimail.go only.
 	s.registerEmailRoutes()

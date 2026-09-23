@@ -147,14 +147,24 @@ func claimDomain(ctx context.Context, s release.Store, domain, acct, app string,
 // A claim already absent is a quiet no-op: release, like the claim itself,
 // is idempotent.
 //
-// Callers: ONLY Teardown, at two points (I1, review follow-up) — right
-// after the identity/DNS for the LAST referring app is torn down (the
-// shared resource is gone by then, so releasing first is safe), and again
-// in Teardown's orphan-claim reconciliation pass for a claim this account
-// holds with NO backing record at all (reachable when EnsureDomain fails
-// after claiming but before ever writing a record). Releasing outside
-// either of those two conditions would let a stranger claim a domain still
-// backed by a live record.
+// Callers: only ever the two CONDITIONS below, never a third. Releasing
+// outside them would let a stranger claim a domain still backed by a live
+// record.
+//
+//   - right after the identity/DNS for the LAST referring app is torn down
+//     (the shared resource is gone by then, so releasing first is safe) —
+//     detachDomainApp, shared by Teardown and RemoveDomain;
+//   - for a claim this account holds with NO backing record at all
+//     (reachable when EnsureDomain fails after claiming but before ever
+//     writing a record) — Teardown's orphan-claim reconciliation pass, and
+//     RemoveDomain's removeOrphanedClaim for the same state named one
+//     domain at a time.
+//
+// It was ONLY Teardown until `carlos email domains rm` (RemoveDomain) was
+// built, and that was the defect: Teardown is reached solely by
+// PERMANENTLY DELETING an app, so a domain claimed by the wrong app stayed
+// unavailable to every other account — its rightful owner included — for
+// the life of the deployment.
 func releaseDomainClaim(ctx context.Context, s release.Store, domain, acct string) error {
 	cur, err := getDomainClaim(ctx, s, domain)
 	if err != nil {
@@ -179,9 +189,11 @@ func releaseDomainClaim(ctx context.Context, s release.Store, domain, acct strin
 // discipline domains.ListClaims applies — one bad claim must never take
 // the whole listing down.
 //
-// The operator-facing CLI/console verb this enables is filed as owed, not
-// built here — this function is the read path a future door calls, not a
-// door itself.
+// The RELEASE half of the door this was written for now exists — `carlos
+// email domains rm` (RemoveDomain), which frees a claim without deleting
+// the app that holds it. A READ verb, listing claims an operator does not
+// hold, is still owed: this function remains the read path such a door
+// would call, and nothing but Teardown's own sweep calls it yet.
 func ListDomainClaims(ctx context.Context, s release.Store) ([]DomainClaim, error) {
 	keys, err := s.List(ctx, domainClaimsPrefix)
 	if err != nil {

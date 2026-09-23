@@ -1100,6 +1100,19 @@ keeps polling until SES confirms them, giving up after ten minutes unless
 SES never confirmed. `carlos email domains add` is that same half on its own,
 for a second domain on an app already declared.
 
+`carlos email domains rm --app hello example.com` is the way back out. A
+sending domain can be claimed by exactly one CARLOS account at a time, so a
+domain one app holds is unavailable to everybody else — including the
+account that actually controls its DNS — until something releases it. `rm`
+is that something: it stops the app sending from the domain and, when it was
+the last app using it, deletes the SES identity and releases the claim, so
+another account can add and verify the domain. It refuses while the domain is
+where the app's own From address sits — move that first with `carlos email
+enable --app hello --from <addr>`. A custom domain's DNS records are yours,
+so `rm` prints them rather than deleting them: the DKIM CNAMEs are dead with
+the identity, while the MX, SPF and DMARC records stay correct if you ever
+add the domain back.
+
 `carlos email test` sends a real message and reports what SES said about it.
 It sends through a throwaway standalone credential it mints and revokes
 around the send, so it never needs the delivered credential's password, and

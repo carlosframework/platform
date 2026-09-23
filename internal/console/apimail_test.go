@@ -2,7 +2,7 @@ package console
 
 // The member half of the email API (apimail.go, tenant-email task 17). What
 // is pinned here, in the order it would hurt if lost: a stranger probing any
-// of the nine doors learns nothing (the byte-identical 404 the whole
+// of the ten doors learns nothing (the byte-identical 404 the whole
 // /api/cli surface keeps, and — new to this file — the same 404 when this
 // deployment has no SES estate at all); the standalone-credential reply is
 // the only one that ever carries a password, and it is uncacheable; a
@@ -150,7 +150,7 @@ func emailRecord(t *testing.T, fx *consoleFixture, app string) *mail.Record {
 
 // ---- the gate ---------------------------------------------------------------
 
-// TestEmailDoorsAre404ForNonMembers: on all nine doors, a token that belongs
+// TestEmailDoorsAre404ForNonMembers: on all ten doors, a token that belongs
 // to no account, an account segment that doesn't exist, and an app the
 // account never claimed are one and the same 404 — byte-identical to
 // http.NotFound's own output. This runs on an UNARMED fixture (no
@@ -182,6 +182,10 @@ func TestEmailDoorsAre404ForNonMembers(t *testing.T) {
 		}},
 		{"POST domains verify", func(base, bearer string) (int, string) {
 			return postRaw(t, base+"/domains/example.com/verify", map[string]any{}, bearer)
+		}},
+		{"DELETE domains", func(base, bearer string) (int, string) {
+			status, _, body := rawReq(t, http.MethodDelete, base+"/domains/example.com", bearer, "")
+			return status, body
 		}},
 		{"POST enable", func(base, bearer string) (int, string) {
 			return postRaw(t, base+"/enable", map[string]any{}, bearer)
@@ -253,6 +257,10 @@ func TestEmailDoorsAre404WithNoProvisioner(t *testing.T) {
 		{"POST domains verify", func() (int, string) {
 			return postRaw(t, emailURL(fx, "titogo")+"/domains/example.com/verify", map[string]any{}, token)
 		}},
+		{"DELETE domains", func() (int, string) {
+			status, _, body := rawReq(t, http.MethodDelete, emailURL(fx, "titogo")+"/domains/example.com", token, "")
+			return status, body
+		}},
 		{"POST enable", func() (int, string) {
 			return postRaw(t, emailURL(fx, "titogo")+"/enable", map[string]any{}, token)
 		}},
@@ -284,7 +292,7 @@ func TestEmailDoorsAre404WithNoProvisioner(t *testing.T) {
 
 // TestOperatorStatusBuysNothingOnMemberDoors: I3 moved the pause door off
 // apiAccountApp's member gate onto store.IsOperator — this proves that
-// move did not leak into the other eight. A fleet operator (IsOperator
+// move did not leak into the other nine. A fleet operator (IsOperator
 // true) who is NOT a member of the target account gets the exact same
 // byte-identical 404 an ordinary stranger gets on a WRITE (declare) and a
 // READ (status) member door. Operator status must buy nothing here.
@@ -784,6 +792,191 @@ func TestAPIEmailDomainVerifyRecordsSESVerdict(t *testing.T) {
 		t.Fatalf("region status = %v, want verified", region["status"])
 	}
 	auditedBy(t, fx, app, "email-domain-verify", "alice@keymail.dev", "verified")
+}
+
+// ---- domains rm: the release door -----------------------------------------
+
+// removeEmailDomain drives the DELETE door and hands back the status and
+// the decoded reply — a 200 and a refusal are both interesting here, so it
+// never fails the test itself.
+func removeEmailDomain(t *testing.T, fx *consoleFixture, token, app, domain string) (int, map[string]any) {
+	t.Helper()
+	status, _, body := rawReq(t, http.MethodDelete, emailURL(fx, app)+"/domains/"+domain, token, "")
+	out := map[string]any{}
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatalf("remove %s reply is not JSON (%d): %q", domain, status, body)
+	}
+	return status, out
+}
+
+// secondApp claims another app in the same account, so a domain can have
+// two referrers — the state the whole sibling rule exists for.
+func secondApp(t *testing.T, fx *consoleFixture, name string) string {
+	t.Helper()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, name, "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
+// TestAPIEmailDomainRemoveReleasesTheGlobalClaim: the defect this door
+// exists for. A claimed domain was unreachable to every other CARLOS
+// account — including the one that actually controls its DNS — until the
+// app holding it was PERMANENTLY DELETED, because mail.Teardown was the
+// only caller that could ever release a claim. After this, the claim object
+// is gone and the domain is free.
+func TestAPIEmailDomainRemoveReleasesTheGlobalClaim(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-domain-rm-claim")
+	app, domain := "titogo", "mail.example.com"
+	declareEmail(t, fx, token, app, "hello@elsewhere.example.com")
+	ensureEmailDomain(t, fx, token, app, domain)
+
+	claims, err := mail.ListDomainClaims(context.Background(), fx.srv.cfg.Releases)
+	if err != nil || len(claims) != 1 || claims[0].Domain != domain {
+		t.Fatalf("fixture broken: claims = %+v (err %v)", claims, err)
+	}
+
+	status, out := removeEmailDomain(t, fx, token, app, domain)
+	if status != http.StatusOK {
+		t.Fatalf("remove = %d %v, want 200", status, out)
+	}
+	if out["torn_down"] != true {
+		t.Fatalf("torn_down = %v, want true — this was the only referrer", out["torn_down"])
+	}
+	claims, err = mail.ListDomainClaims(context.Background(), fx.srv.cfg.Releases)
+	if err != nil || len(claims) != 0 {
+		t.Fatalf("the global claim survived the remove: %+v (err %v)", claims, err)
+	}
+	auditedBy(t, fx, app, "email-domain-remove", "alice@keymail.dev", domain)
+	if got := serial(t, fx); got != 0 {
+		t.Fatalf("serial after removing a domain = %d, want 0 — nothing in the app's own config changed", got)
+	}
+}
+
+// TestAPIEmailDomainRemoveKeepsADomainASiblingAppUses: with another app
+// still referring to the domain, the door removes ONLY the referral. The
+// identity, the DNS and the claim all stay — releasing them here would
+// revoke a sibling app's verified domain silently.
+func TestAPIEmailDomainRemoveKeepsADomainASiblingAppUses(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-domain-rm-sibling")
+	domain := "shared.example.com"
+	other := secondApp(t, fx, "marketing")
+	declareEmail(t, fx, token, "titogo", "hello@elsewhere.example.com")
+	ensureEmailDomain(t, fx, token, "titogo", domain)
+	ensureEmailDomain(t, fx, token, other, domain)
+
+	status, out := removeEmailDomain(t, fx, token, "titogo", domain)
+	if status != http.StatusOK {
+		t.Fatalf("remove = %d %v, want 200", status, out)
+	}
+	if out["torn_down"] != false {
+		t.Fatalf("torn_down = %v, want false — %s still uses the domain", out["torn_down"], other)
+	}
+	if got := strList(t, out, "remaining_apps"); len(got) != 1 || got[0] != other {
+		t.Fatalf("remaining_apps = %v, want [%s]", got, other)
+	}
+	claims, err := mail.ListDomainClaims(context.Background(), fx.srv.cfg.Releases)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("the claim was released while a sibling app still sends from the domain: %+v (err %v)", claims, err)
+	}
+	if len(fake.Identities) == 0 {
+		t.Fatal("the sibling app's SES identity was destroyed")
+	}
+}
+
+// TestAPIEmailDomainRemoveRefusesTheAppsOwnFromDomain: mail.Enable rejects a
+// From that is not at a granted domain, so removing the From's own domain
+// would break sending at the app's next re-enable rather than at the
+// command that caused it. 409, naming the From and the verb that moves it.
+func TestAPIEmailDomainRemoveRefusesTheAppsOwnFromDomain(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-domain-rm-from")
+	app, domain := "titogo", "mail.example.com"
+	declareEmail(t, fx, token, app, "hello@"+domain)
+	ensureEmailDomain(t, fx, token, app, domain)
+
+	status, out := removeEmailDomain(t, fx, token, app, domain)
+	if status != http.StatusConflict {
+		t.Fatalf("remove of the From's own domain = %d %v, want 409", status, out)
+	}
+	msg, _ := out["error"].(string)
+	if !strings.Contains(msg, "hello@"+domain) {
+		t.Fatalf("refusal does not name the From address: %q", msg)
+	}
+	if !strings.Contains(msg, "--from") {
+		t.Fatalf("refusal does not name the verb that moves the From: %q", msg)
+	}
+	claims, err := mail.ListDomainClaims(context.Background(), fx.srv.cfg.Releases)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("a refused remove still released the claim: %+v (err %v)", claims, err)
+	}
+	if rec, _, err := mail.GetDomain(context.Background(), fx.srv.cfg.Releases, fx.sqid, domain); err != nil || rec == nil {
+		t.Fatalf("a refused remove still deleted the domain record: %+v (err %v)", rec, err)
+	}
+}
+
+// TestAPIEmailDomainRemoveIs404ForADomainTheAppDoesNotUse: naming a domain
+// this app does not send from is a 404, never a quiet 200. The same 404
+// covers a domain claimed by ANOTHER account, deliberately in the same
+// words — see mail.ErrDomainNotReferenced.
+func TestAPIEmailDomainRemoveIs404ForADomainTheAppDoesNotUse(t *testing.T) {
+	fx, _, _, token := emailArmed(t, "code-email-domain-rm-404")
+	app := "titogo"
+	declareEmail(t, fx, token, app, "hello@elsewhere.example.com")
+
+	status, out := removeEmailDomain(t, fx, token, app, "never-added.example.com")
+	if status != http.StatusNotFound {
+		t.Fatalf("remove of an unused domain = %d %v, want 404", status, out)
+	}
+	if msg, _ := out["error"].(string); !strings.Contains(msg, "carlos email status") {
+		t.Fatalf("404 does not point at the verb that lists the app's domains: %q", msg)
+	}
+}
+
+// TestAPIEmailDomainRemoveReportsACustomDomainsOrphanedRecords: a custom
+// domain's records live in the customer's zone and are the customer's to
+// remove — mail.Teardown's rule, kept. The door deletes none of them and
+// hands the whole set back so the member can see what just went stale.
+func TestAPIEmailDomainRemoveReportsACustomDomainsOrphanedRecords(t *testing.T) {
+	fx, _, writer, token := emailArmed(t, "code-email-domain-rm-custom-dns")
+	app, domain := "titogo", "mail.example.com"
+	declareEmail(t, fx, token, app, "hello@elsewhere.example.com")
+	ensureEmailDomain(t, fx, token, app, domain)
+	if len(writer.Records) != 0 {
+		t.Fatalf("fixture broken: CARLOS published a custom domain's records: %v", writer.Records)
+	}
+
+	status, out := removeEmailDomain(t, fx, token, app, domain)
+	if status != http.StatusOK {
+		t.Fatalf("remove = %d %v, want 200", status, out)
+	}
+	orphaned, ok := out["orphaned"].([]any)
+	if !ok || len(orphaned) != 6 {
+		t.Fatalf("orphaned = %v, want the whole six-record set back", out["orphaned"])
+	}
+}
+
+// TestAPIEmailDomainRemoveDeletesAPlatformDomainsRecords: the other half of
+// the same rule — records CARLOS published, CARLOS removes, and reports
+// nothing orphaned because nothing is.
+func TestAPIEmailDomainRemoveDeletesAPlatformDomainsRecords(t *testing.T) {
+	fx, _, writer, token := emailArmed(t, "code-email-domain-rm-platform-dns")
+	app, domain := "titogo", "titogo.bab.oncarlos.com"
+	declareEmail(t, fx, token, app, "hello@elsewhere.example.com")
+	ensureEmailDomain(t, fx, token, app, domain)
+	if len(writer.Records) == 0 {
+		t.Fatal("fixture broken: nothing was published for a platform domain")
+	}
+
+	status, out := removeEmailDomain(t, fx, token, app, domain)
+	if status != http.StatusOK {
+		t.Fatalf("remove = %d %v, want 200", status, out)
+	}
+	if len(writer.Records) != 0 {
+		t.Fatalf("a platform domain's published records survived: %v", writer.Records)
+	}
+	if orphaned, _ := out["orphaned"].([]any); len(orphaned) != 0 {
+		t.Fatalf("orphaned = %v, want empty for a platform domain", orphaned)
+	}
 }
 
 // ---- enable and the F2 grant wiring ----------------------------------------
