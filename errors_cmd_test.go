@@ -23,3 +23,24 @@ func TestPrintErrorGroups(t *testing.T) {
 		}
 	}
 }
+
+// TestAvailabilityNamesPlatformEvents: a log-derived row on Availability is
+// a platform event, and prints as one rather than as the app's own "log".
+func TestAvailabilityNamesPlatformEvents(t *testing.T) {
+	now := time.Date(2026, 9, 24, 10, 0, 0, 0, time.UTC)
+	in := []apperr.Group{
+		{FP: "a", Source: apperr.SourceLog, Name: "wake failed: no head", Count: 1, Last: now},
+		{FP: "b", Source: apperr.SourceEdge, Name: apperr.AvailabilityName(502, apperr.CauseRefused), Count: 4, Last: now},
+	}
+	var buf bytes.Buffer
+	printErrorGroups(&buf, platformSourced(in))
+	out := buf.String()
+	for _, want := range []string{"platform  wake failed", "edge      502 · the instance refused the connection"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+	if in[0].Source != apperr.SourceLog {
+		t.Fatal("platformSourced must not rewrite its input")
+	}
+}

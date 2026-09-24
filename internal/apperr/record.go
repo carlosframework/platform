@@ -48,6 +48,8 @@ type Record struct {
 	Level   string            `json:"level,omitempty"` // log source: warn | error
 	Path    string            `json:"path,omitempty"`
 	Status  int               `json:"status,omitempty"`
+	Cause   string            `json:"cause,omitempty"`  // Availability: why the edge could not get an answer (availability.go)
+	Stream  string            `json:"stream,omitempty"` // log source only: the applog stream, derived on read and never stored
 	Release string            `json:"release,omitempty"`
 	Stack   string            `json:"stack,omitempty"`
 	Fields  map[string]string `json:"fields,omitempty"`
@@ -69,7 +71,7 @@ func FromLog(r applog.Record) Record {
 	name := Sanitize(r.Msg)
 	return Record{
 		TS: r.TS, Box: r.Box, Host: r.Host,
-		Source: SourceLog, Kind: KindLog, Name: name, Level: r.Level,
+		Source: SourceLog, Kind: KindLog, Name: name, Level: r.Level, Stream: r.Stream,
 		Fields: r.Fields,
 		FP:     Fingerprint(SourceLog, KindLog, name, ""), FPV: FPVersion,
 		Count: 1, First: r.TS, Last: r.TS, Seq: r.Seq,

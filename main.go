@@ -89,6 +89,8 @@ func main() {
 		runLogs(args)
 	case "errors":
 		runErrors(args)
+	case "availability":
+		runAvailability(args)
 	case "analytics":
 		runAnalytics(args)
 	case "channels":
@@ -226,7 +228,9 @@ Your apps — ship and run software on a CARLOS deployment
   logs            an app's merged log timeline: its own output plus platform
                    events (wakes, restarts, failures); -f follows live
   errors          error groups for an app: log lines at the set level plus
-                   5xx the edge saw
+                   500s the edge saw
+  availability    requests an app's instances could not answer (502/503/504),
+                   grouped by cause, plus failed wakes and exits
   analytics       an app's page views and visitors from a terminal, counted at
                    the edge as it serves your app
   ledger          open ledgers: append | head | list | publish | blob | verify

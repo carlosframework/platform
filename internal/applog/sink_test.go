@@ -134,3 +134,31 @@ func TestSinkDrainEmptyIsEmpty(t *testing.T) {
 		t.Fatalf("empty sink drained %v", got)
 	}
 }
+
+// TestIsDropNotice: the rate-cap line Drain appends is recognised, and only
+// it — Availability leaves it out by this test, and a platform event that
+// merely starts with "dropped" must not vanish with it.
+func TestIsDropNotice(t *testing.T) {
+	now, _ := testClock(time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC))
+	sk := NewSink("box1", now)
+	sk.RatePerMin, sk.Burst = 300, 300
+	sk.App("bab", "web", "h", strings.Repeat("a", 200)) // fits burst
+	sk.App("bab", "web", "h", strings.Repeat("b", 200)) // bucket empty → dropped
+	var notice *Record
+	for _, r := range sk.Drain()[AppKey{"bab", "web"}] {
+		if r.Stream == StreamPlatform {
+			notice = &r
+		}
+	}
+	if notice == nil || !IsDropNotice(*notice) {
+		t.Fatalf("drain's rate-cap line not recognised: %+v", notice)
+	}
+	for _, r := range []Record{
+		{Stream: StreamPlatform, Level: LevelWarn, Msg: "dropped connection to the database"},
+		{Stream: StreamApp, Msg: notice.Msg},
+	} {
+		if IsDropNotice(r) {
+			t.Errorf("IsDropNotice(%+v) = true", r)
+		}
+	}
+}

@@ -30,10 +30,37 @@ type errorsWindow struct {
 	Sources      []string // sources with at least one record in the window
 }
 
-// readErrors assembles the window. level overrides the resolved setting
-// for THIS read only ("" = use the setting); it is what lets a member on
-// error widen one look to warn without changing anything (§8 ruling 3).
+// errView picks which half of the edge's and platform's failures a read
+// keeps (spec 2026-09-07 §3.2, amendment 2026-09-24): the app's own errors,
+// or Availability — whether an instance could answer at all.
+type errView int
+
+const (
+	viewErrors errView = iota
+	viewAvailability
+)
+
+// availabilityLogLevel is the platform-event threshold Availability reads
+// at, whatever the app's errors setting: an instance that exited on a
+// signal is filed at warn (backend_exec.go), and it is exactly the event
+// an outage row needs beside it.
+const availabilityLogLevel = "warn"
+
+// readErrors assembles the Errors window. level overrides the resolved
+// setting for THIS read only ("" = use the setting); it is what lets a
+// member on error widen one look to warn without changing anything (§8
+// ruling 3).
 func (s *Server) readErrors(ctx context.Context, sqid, app string, f apperr.Filter, level string) (errorsWindow, error) {
+	return s.readErrorView(ctx, sqid, app, f, level, viewErrors)
+}
+
+// readAvailability assembles the Availability window: edge 502/503/504
+// grouped by cause, and platform events about the instance's lifecycle.
+func (s *Server) readAvailability(ctx context.Context, sqid, app string, f apperr.Filter) (errorsWindow, error) {
+	return s.readErrorView(ctx, sqid, app, f, "", viewAvailability)
+}
+
+func (s *Server) readErrorView(ctx context.Context, sqid, app string, f apperr.Filter, level string, view errView) (errorsWindow, error) {
 	var out errorsWindow
 	res, err := telemetry.Resolve(ctx, s.cfg.Releases, sqid, app)
 	if err != nil {
@@ -43,28 +70,59 @@ func (s *Server) readErrors(ctx context.Context, sqid, app string, f apperr.Filt
 	if level == "" {
 		level = res.LogLevel
 	}
-	stored, trimmed, err := apperr.ReadWindow(ctx, s.cfg.Releases, sqid, app, f, logsCollectCap)
+	// A record the edge wrote before the amendment is regrouped on read
+	// (apperr.AsAvailability), so its stored FP is not the one the tab
+	// shows: the FP filter applies after the regroup, never in the read.
+	// Every stored Availability record is the edge's, so the stored read
+	// takes only the edge's: server and browser errors must not spend the
+	// collect cap an expanded cause needs. (The edge's own 500s still pass
+	// the read and are dropped by keep below.)
+	rf, fp := f, f.FP
+	if view == viewAvailability {
+		rf.FP, rf.Source = "", apperr.SourceEdge
+		level = availabilityLogLevel
+	}
+	stored, trimmed, err := apperr.ReadWindow(ctx, s.cfg.Releases, sqid, app, rf, logsCollectCap)
 	if err != nil {
 		return out, err
 	}
 	out.Truncated = trimmed
+	keep := func(r apperr.Record) bool { return apperr.IsAvailability(r) == (view == viewAvailability) }
+	var kept []apperr.Record
+	for _, r := range stored {
+		if !keep(r) {
+			continue
+		}
+		if view == viewAvailability {
+			if r = apperr.AsAvailability(r); fp != "" && r.FP != fp {
+				continue
+			}
+		}
+		kept = append(kept, r)
+	}
 	var derived []apperr.Record
 	if f.Source == "" || f.Source == apperr.SourceLog {
 		lf := applog.Filter{Since: f.Since, Until: f.Until, Host: f.Host, Level: level}
+		if view == viewAvailability {
+			lf.Stream = applog.StreamPlatform
+		}
 		lines, ltrim, err := applog.ReadWindow(ctx, s.cfg.Releases, sqid, app, lf, logsCollectCap)
 		if err != nil {
 			return out, err
 		}
 		out.Truncated = out.Truncated || ltrim
 		for _, l := range lines {
+			if applog.IsDropNotice(l) {
+				continue
+			}
 			r := apperr.FromLog(l)
-			if (f.FP == "" || r.FP == f.FP) && (f.Release == "" || r.Release == f.Release) {
+			if keep(r) && (fp == "" || r.FP == fp) && (f.Release == "" || r.Release == f.Release) {
 				derived = append(derived, r)
 			}
 		}
 	}
-	all := apperr.MergeRecords(stored, derived)
-	if f.FP != "" {
+	all := apperr.MergeRecords(kept, derived)
+	if fp != "" {
 		out.Records = all
 	}
 	out.Groups = apperr.GroupRecords(all)
@@ -157,7 +215,22 @@ const accountAuditSubject = "account"
 // handleAppErrors renders the Errors tab: the same read the API answers,
 // with the filters as GET params so a view is a URL.
 func (s *Server) handleAppErrors(w http.ResponseWriter, r *http.Request) {
-	p, acct, ok := s.appPage(w, r, "errors")
+	s.serveErrorView(w, r, viewErrors)
+}
+
+// handleAppAvailability renders the Availability tab: the Errors tab's
+// read and page shape over the other half of the records — no source or
+// level to choose, since what it holds is fixed (errView).
+func (s *Server) handleAppAvailability(w http.ResponseWriter, r *http.Request) {
+	s.serveErrorView(w, r, viewAvailability)
+}
+
+func (s *Server) serveErrorView(w http.ResponseWriter, r *http.Request, view errView) {
+	tab, tmpl := "errors", "app_errors"
+	if view == viewAvailability {
+		tab, tmpl = "availability", "app_availability"
+	}
+	p, acct, ok := s.appPage(w, r, tab)
 	if !ok {
 		return
 	}
@@ -178,14 +251,20 @@ func (s *Server) handleAppErrors(w http.ResponseWriter, r *http.Request) {
 		// who mistyped a URL wants to see.
 		f, level, _ = errorsFilterFromQuery(map[string][]string{"since": {p.ErrSince}}, now)
 	}
+	if view == viewAvailability {
+		f.Source, level = "", ""
+	}
 	p.ErrSource, p.ErrLevel, p.ErrHost, p.ErrFP = f.Source, level, f.Host, f.FP
 	if s.cfg.Releases != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 		defer cancel()
-		win, err := s.readErrors(ctx, acct.Sqid, p.AppName, f, level)
+		win, err := s.readErrorView(ctx, acct.Sqid, p.AppName, f, level, view)
 		if err != nil {
-			log.Printf("console: app errors %s/%s: %v", acct.Sqid, p.AppName, err)
+			log.Printf("console: app %s %s/%s: %v", tab, acct.Sqid, p.AppName, err)
 			p.ErrsErr = "The errors could not be read just now — try again in a moment."
+			if view == viewAvailability {
+				p.ErrsErr = "Availability could not be read just now — try again in a moment."
+			}
 			// A failed read leaves no resolved setting, and the filter's
 			// "setting (…)" option must still name a level rather than an
 			// empty pair of brackets.
@@ -210,7 +289,7 @@ func (s *Server) handleAppErrors(w http.ResponseWriter, r *http.Request) {
 		// rendering "the setting ()" over an empty window.
 		p.ErrWin.LogLevel, p.ErrWin.LogLevelFrom = telemetry.LogLevelError, "default"
 	}
-	s.render(w, http.StatusOK, "app_errors", p)
+	s.render(w, http.StatusOK, tmpl, p)
 }
 
 // handleAppErrorLevel is the Settings tab's form: owner, CSRF, one key.

@@ -1161,6 +1161,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// (CSRF, then owner, then the byte-identical 404).
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/errors", s.handleAppErrors)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/errors/level", s.handleAppErrorLevel)
+	// Availability (errorsview.go): the Errors tab's sibling for the
+	// failures that are the instance's, not the request's — edge 502/503/504
+	// by cause and the platform's lifecycle events. Member-readable, no
+	// setting of its own.
+	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/availability", s.handleAppAvailability)
 	// The Analytics tab (analyticsview.go) and the switch beside it. The tab
 	// is member-readable like every other app tab; the switch rides the same
 	// gate the errors level does at both levels, and bumps the serial where

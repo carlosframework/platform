@@ -107,7 +107,7 @@ func printErrorGroups(w io.Writer, groups []apperr.Group) {
 			count += " (overflow)"
 		}
 		line := c.muted(g.Last.UTC().Format("2006-01-02 15:04")) + "  " + c.head(fmt.Sprintf("%6s", count)) + "  " +
-			c.muted(fmt.Sprintf("%-7s", g.Source)) + "  " + c.bad(g.Name)
+			c.muted(fmt.Sprintf("%-8s", g.Source)) + "  " + c.bad(g.Name)
 		line += "\n" + "                          " + c.muted("fp="+g.FP)
 		if len(g.Hosts) > 0 {
 			line += c.muted(" hosts=" + joinOr(g.Hosts, ""))

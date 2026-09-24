@@ -841,3 +841,113 @@ Misra–Gries tables are labelled approximate above 500 keys; the
 wake failures are suppressed at the writer when the activator already
 emitted; tombstones have a scope, an authorisation, and a stated
 non-effect on Logs. Nothing from round 2 was declined.
+
+## 11. Amendment 2026-09-24: Availability
+
+**Why.** A day of the flagship's Errors tab (titogo, 2026-09-23) held 29
+groups: 25 edge 502s, 3 edge 503s and one 500. Only the 500 was a failure
+of what a request asked for. The rest said the instance was down,
+restarting or unreachable when some page was asked for, and §3.2's
+`"<status> <method> <path>"` fingerprint split each outage into one row
+per page that happened to hit it. 17 of the 29 rows were one scanner
+probing `/.env`, `/phpinfo.php` and so on against a dead canary. The
+record also could not say *why* the edge had no answer: the proxies
+logged the error and threw it away.
+
+**Availability is the Errors tab's sibling (decision, Bill 2026-09-24).**
+A sub-tab between Errors and Analytics (`GET /a/{sqid}/apps/{app}/availability`),
+an API path beside `/errors` with the same gate
+(`GET /api/cli/apps/{account}/{app}/availability`), and `carlos
+availability`. It holds:
+
+- every edge-observed 502, 503 and 504, whoever wrote it; and
+- the platform stream's events at `warn` and above (failed wakes,
+  exits, a sidecar that will not restart), whatever `errors.log_level`
+  says, since an exit on a signal is filed at `warn` and is exactly the
+  event an outage row needs beside it. The synthetic rate-cap line
+  (`applog.IsDropNotice`) is about the logging budget and is left out.
+
+Errors keeps the rest: the app's own 500, 501 and 505+, and the `log`
+source's app-stream lines. Nothing is in both.
+
+**Grouped by cause, never by path (decision).** An edge 502/503/504 is
+filed as `kind: unavailable` with `cause` and `name: "<status> · <cause
+in the member's terms>"`, and so fingerprinted by status and cause alone;
+the path stays on the record as the occurrence's sample. The cause comes
+from the ErrorHandler that wrote the status, through a per-request
+`outcome` on the context (`edge/answered.go`, which already carried the
+activator's answered flag and now rides every observed request, not only
+hibernating ones):
+
+| cause         | where                                                        |
+|---------------|--------------------------------------------------------------|
+| `refused`     | ECONNREFUSED / ENOENT on the dial: nothing listening          |
+| `reset`       | EOF, unexpected EOF, ECONNRESET, EPIPE: hung up mid-request   |
+| `timeout`     | a deadline or a net timeout                                   |
+| `abandoned`   | the client left after waiting 5 s or more (below)             |
+| `no_upstream` | `multiProxy`: every upstream failing its probe                |
+| `fleet_dark`  | `fleetProxy`: no box of the fleet connected                   |
+| `tunnel`      | any other failure through a fleet box's tunnel                |
+| `static`      | a static site's files could not be resolved                   |
+| `proxy`       | any other proxy failure                                       |
+| `upstream`    | no handler noted one: the app wrote the status itself (direct routes only; below) |
+
+`unixProxy`, `tcpProxy` and `tunnelProxy` had no ErrorHandler; they get
+one that is `httputil.ReverseProxy`'s default (same log line, same bare
+502) plus the note.
+
+**A visitor who left quickly is not an outage; one kept waiting is
+(decision, amended in review).** When the client's own context is done by
+the time a proxy fails, `ReverseProxy` still writes a 502, to nobody, and
+the error is the cancellation whatever the instance was doing. Within
+5 s of the request (`clientGoneGrace`) the edge notes `client_gone` and
+files nothing: a visitor navigating away mid-load is not the instance's
+fault, and a single-count 502 on a font file is the typical shape of it.
+Past 5 s it files `abandoned`. The review caught why that half matters:
+a dead unix socket is redialled for 13 s and a wedged instance is never
+timed out at all, so a monitor or visitor giving up first is how those
+outages end — skipping them would hide exactly the worst ones.
+
+**Behind a tunnel, the front box files only the hop (decision, Fable
+review; corrected in its follow-up).** When a box proxies a request over
+a reverse channel, the upstream is not the app but another box's edge —
+the agent's, the only tunnel client — which files what it sees serving
+the app, and deliberately files nothing for a wake 503 its own activator
+answered. A 5xx that merely passed back through the front box was
+therefore filed twice, and under this amendment would have been labelled
+"the app answered it itself" for an app that never saw the request. The
+front box now files only failures it noted itself (`tunnel`,
+`fleet_dark`, `abandoned`); everything else is the serving box's record.
+This also ends the double filing of tunnelled 500s, which predates the
+amendment.
+
+The rule keys on how THIS box served the request (`upstream.viaTunnel`,
+the build-time decision), never on the route row: the fleet box that
+serves the app carries the same `fleet/<name>` placement on its own row,
+has no hub, and serves from the socket — it must file everything. (The
+first cut keyed on the row, and a fleet-placed app's 500s were filed
+nowhere; `TestEdgeServingFleetBoxFilesItsOwn` pins the far end.) Two
+edges remain: a far agent whose status store failed to open has no error
+sink and files nothing, which the front box no longer covers; and a
+client that leaves past the grace can be filed `abandoned` on both boxes,
+since the stream reset reaches the far box's request too.
+
+**The overflow row is per family (decision, from review).** The sink's
+hourly `_overflow` row copied its source, kind and status from the first
+record that overflowed, so one family's excess could land on the other
+tab. It is now one row per family (`IsAvailability`), and
+`AsAvailability` leaves an `_overflow` row alone.
+
+**History regroups on read (decision).** Records filed before this carry
+`kind: http`, no `cause`, and the per-path fingerprint. The read
+recognises them by status and regroups them as `"<status> · cause not
+recorded"` (`apperr.AsAvailability`); the FP filter applies after the
+regroup so the row the tab shows expands. The bucket is not rewritten.
+
+**Not changed.** The wire shape is additive (`cause` and a read-only
+`stream` on `apperr.Record`, both `omitempty`); nothing under `logs/` or
+`errors/` moves. The sending half of a backhaul still files nothing when
+its hop fails: it has no route row and so no app to file under, the
+same reason it bills nothing. Correlating a row with the nearest deploy or restart
+on that host, and alerting on a new cause, are the natural next steps
+and are not built here.

@@ -3277,7 +3277,7 @@ func (s *apiSession) logsGet(ctx context.Context, a apiAcct, app string, query u
 	return res, nil
 }
 
-// apiErrorsResponse is the console's errors answer (spec
+// apiErrorsResponse is the console's errors and availability answer (spec
 // 2026-09-07-errors-and-analytics-design.md §3.6) — groups and records are
 // apperr's own wire shapes, decoded as-is.
 type apiErrorsResponse struct {
@@ -3293,7 +3293,17 @@ type apiErrorsResponse struct {
 // params exactly as the endpoint speaks them; apiPath may already hold a
 // query (exact=sqid), hence the separator dance.
 func (s *apiSession) errorsGet(ctx context.Context, a apiAcct, app string, query url.Values) (apiErrorsResponse, error) {
-	path := apiPath(a, app, "/errors")
+	return s.errorFamilyGet(ctx, a, app, "errors", query)
+}
+
+// availabilityGet is errorsGet for the Availability half (the console's
+// /availability): the same shape, with no log level.
+func (s *apiSession) availabilityGet(ctx context.Context, a apiAcct, app string, query url.Values) (apiErrorsResponse, error) {
+	return s.errorFamilyGet(ctx, a, app, "availability", query)
+}
+
+func (s *apiSession) errorFamilyGet(ctx context.Context, a apiAcct, app, family string, query url.Values) (apiErrorsResponse, error) {
+	path := apiPath(a, app, "/"+family)
 	if enc := query.Encode(); enc != "" {
 		if strings.Contains(path, "?") {
 			path += "&" + enc
@@ -3310,7 +3320,7 @@ func (s *apiSession) errorsGet(ctx context.Context, a apiAcct, app string, query
 		return res, apiErrorFromBody(status, body)
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return res, fmt.Errorf("errors: unreadable response: %w", err)
+		return res, fmt.Errorf("%s: unreadable response: %w", family, err)
 	}
 	return res, nil
 }

@@ -335,9 +335,16 @@ func TestNoRoleReachesAMintFleetOrPolicyDoor(t *testing.T) {
 // views. The telemetry PUT that decides whether those counts are collected
 // at all is Operate-only and no instance credential reaches it —
 // TestAPITelemetryPutSetsAnalytics pins that half.
+//
+// GET .../availability is the tenth (spec 2026-09-07 §11), and it stands on
+// the errors door's footing exactly: it is the other half of the same
+// records, split off 2026-09-24. Before the split an instance credential
+// read these very rows through GET .../errors, so granting it here widens
+// nothing — refusing it would be the change.
 var exemptFromLegacyPin = map[string]bool{
 	"GET /api/cli/apps":                                            true,
 	"GET /api/cli/apps/{account}/{app}/errors":                     true,
+	"GET /api/cli/apps/{account}/{app}/availability":               true,
 	"GET /api/cli/apps/{account}/{app}/analytics":                  true,
 	"GET /api/cli/apps/{account}/{app}/domains/{host}":             true,
 	"PUT /api/cli/apps/{account}/{app}/domains/{host}/paths":       true,

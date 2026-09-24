@@ -4,7 +4,7 @@
 {{template "appnav" .}}
 {{template "lognav" .}}
 
-<h2>Logs</h2>
+<h2 class="visually-hidden">Logs</h2>
 {{if .LogsErr}}<p class="banner error">{{.LogsErr}}</p>{{end}}
 <form method="get" class="small" id="logs-filter" data-url="{{.Base}}/apps/{{.AppName}}/logs/data" data-cursor="{{.LogCursor}}" data-follow-error="{{.LogCopy.FollowError}}" data-refreshed="{{.LogCopy.Refreshed}}">
   <label>{{.LogCopy.Instance}}
