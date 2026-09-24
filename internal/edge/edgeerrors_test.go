@@ -283,34 +283,66 @@ func TestProxyCauseClientGone(t *testing.T) {
 	sink := &memErrSink{}
 	e := &Edge{}
 	e.EnableErrors(sink)
-	e.emitEdgeError(registry.Route{Host: "h", App: "web"}, r, 502, causeClientGone)
+	e.emitEdgeError(registry.Route{Host: "h", App: "web"}, false, r, 502, causeClientGone)
 	if n := len(sink.snap()); n != 0 {
 		t.Fatalf("a client-gone 502 was filed (%d records)", n)
 	}
 }
 
-// TestEdgeFilesOnlyItsOwnFailuresThroughATunnel: behind a tunnel or a fleet
-// placement the upstream is another box's edge, which files what it saw
-// serving the app. This box files the hop failing, never a status that
-// merely passed through it.
+// TestEdgeFilesOnlyItsOwnFailuresThroughATunnel: when this box proxies over
+// a reverse channel, the upstream is another box's edge, which files what
+// it saw serving the app. This box files the hop failing, never a status
+// that merely passed through it.
 func TestEdgeFilesOnlyItsOwnFailuresThroughATunnel(t *testing.T) {
 	sink := &memErrSink{}
 	e := &Edge{}
 	e.EnableErrors(sink)
 	r, _ := withOutcome(httptest.NewRequest("GET", "http://x/admin", nil))
-	tunneled := registry.Route{Host: "t.example.com", App: "web", Tunnel: "box1"}
-	fleeted := registry.Route{Host: "f.example.com", App: "web", Region: registry.PlacementTarget("eleven")}
-	for _, rt := range []registry.Route{tunneled, fleeted} {
-		e.emitEdgeError(rt, r, 503, "") // the serving box's own 503, passed through
-		e.emitEdgeError(rt, r, 500, "") // the app's 500, filed on the serving box
-	}
+	rt := registry.Route{Host: "t.example.com", App: "web", Tunnel: "box1"}
+	e.emitEdgeError(rt, true, r, 503, "") // the serving box's own 503, passed through
+	e.emitEdgeError(rt, true, r, 500, "") // the app's 500, filed on the serving box
 	if n := len(sink.snap()); n != 0 {
 		t.Fatalf("pass-through statuses were filed on the front box: %+v", sink.snap())
 	}
-	e.emitEdgeError(tunneled, r, 502, apperr.CauseTunnel)
-	e.emitEdgeError(fleeted, r, 503, apperr.CauseFleetDark)
+	e.emitEdgeError(rt, true, r, 502, apperr.CauseTunnel)
+	e.emitEdgeError(rt, true, r, 503, apperr.CauseFleetDark)
 	if recs := sink.snap(); len(recs) != 2 || recs[0].Cause != apperr.CauseTunnel || recs[1].Cause != apperr.CauseFleetDark {
 		t.Fatalf("the hop's own failures must be filed: %+v", recs)
+	}
+}
+
+// TestEdgeServingFleetBoxFilesItsOwn is the other end of the same route:
+// the fleet box that SERVES a fleet-placed app carries the placement on its
+// row too, but has no hub and serves from the app's own address. Everything
+// the app answers there must be filed — it is the only box that can.
+func TestEdgeServingFleetBoxFilesItsOwn(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/busy" {
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	t.Cleanup(backend.Close)
+	reg := openReg(t)
+	rt := registry.Route{Host: "f.example.com", Kind: "service", Addr: backend.Listener.Addr().String(), Status: "ready", App: "web",
+		Region: registry.PlacementTarget("eleven"), Tunnel: "box1"}
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(reg, nil) // no hub: this box is the far end, not the front
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &memErrSink{}
+	e.EnableErrors(sink)
+	for _, path := range []string{"/boom", "/busy"} {
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest("GET", "http://f.example.com"+path, nil))
+	}
+	recs := sink.snap()
+	if len(recs) != 2 || recs[0].Status != 500 || recs[1].Cause != apperr.CauseUpstream {
+		t.Fatalf("the serving box must file its app's 500 and 503: %+v", recs)
 	}
 }
 

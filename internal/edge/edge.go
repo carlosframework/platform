@@ -285,6 +285,12 @@ type upstream struct {
 	// whether its process is live (it's the edge's child), so "dead backend"
 	// detection is the activator's state table, not a failed dial.
 	hibernating bool
+	// viaTunnel marks a host THIS box proxies over a reverse channel (a
+	// Tunnel-backed or fleet-placed route with a hub to carry it). It is the
+	// build-time decision, not the row's columns: the fleet box that serves
+	// the app carries the same fleet placement on its row and serves it from
+	// the socket, and must file what it sees (emitEdgeError).
+	viaTunnel bool
 	// alias marks an entry mapped in from route_aliases: it shares the
 	// primary's proxy/route/hibernating verbatim (so hibernation wakes the
 	// primary's actEntry and #152's per-primary prober state applies), and
@@ -384,19 +390,18 @@ func (e *Edge) EnableErrors(s ErrorSink) {
 // noted; none means the upstream wrote the status itself. A failure whose
 // client had already gone is not filed at all.
 //
-// On a tunnel-backed or fleet-placed route the upstream is not the app: it
-// is another box's edge (the agent's, the only tunnel client), which files
-// what it observes serving the app — including deciding NOT to file a wake
-// 503 its activator answered (MarkAnswered). So this box files only what it
-// noted itself, the hop failing; a status that merely passed through would
-// be the same failure filed twice, and a 502/503 labelled "the app answered
-// it itself" when the app never saw the request.
-func (e *Edge) emitEdgeError(rt registry.Route, r *http.Request, status int, cause string) {
+// When this box proxied the request over a reverse channel (viaTunnel),
+// the upstream is not the app: it is another box's edge (the agent's, the
+// only tunnel client), which files what it observes serving the app —
+// including deciding NOT to file a wake 503 its activator answered
+// (MarkAnswered). So this box files only what it noted itself, the hop
+// failing; a status that merely passed through would be the same failure
+// filed twice, and a 502/503 labelled "the app answered it itself" when the
+// app never saw the request. The box at the far end serves the same route
+// from its socket (viaTunnel false) and files everything as usual.
+func (e *Edge) emitEdgeError(rt registry.Route, viaTunnel bool, r *http.Request, status int, cause string) {
 	ref := e.errSink.Load()
-	if ref == nil || cause == causeClientGone {
-		return
-	}
-	if _, fleetPlaced := registry.FleetPlacement(rt.Region); cause == "" && (rt.Tunnel != "" || fleetPlaced) {
+	if ref == nil || cause == causeClientGone || (viaTunnel && cause == "") {
 		return
 	}
 	path := apperr.SanitizePath(r.URL.Path)
@@ -786,7 +791,7 @@ func (e *Edge) Reload() error {
 				"route %s is a hibernating instance but this box has no activator, so nothing here will create %s or start its process. If this box runs `carlos agent`, set CARLOS_HIBERNATE_BUCKET in /etc/carlos/host.env and restart carlos-edge; `carlos edge` on its own never runs instances.",
 				t.Host, t.Socket))
 		}
-		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib}
+		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib, viaTunnel: viaTunnel}
 	}
 	// Path routes, folded BEFORE aliases so an alias of a prefix-routed
 	// hostname inherits its map along with everything else it copies — an
@@ -1483,7 +1488,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				m.Record(up.route, 1, bytes, hopped)
 			}
 			if ob.status >= 500 && !out.answered {
-				e.emitEdgeError(up.route, r, ob.status, out.cause)
+				e.emitEdgeError(up.route, up.viaTunnel, r, ob.status, out.cause)
 			}
 			e.observeAnalytics(up.route, r, ob, bytes)
 		}()

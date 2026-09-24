@@ -909,16 +909,28 @@ timed out at all, so a monitor or visitor giving up first is how those
 outages end — skipping them would hide exactly the worst ones.
 
 **Behind a tunnel, the front box files only the hop (decision, Fable
-review).** On a tunnel-backed or fleet-placed route the upstream is not
-the app but another box's edge — the agent's, the only tunnel client —
-which files what it sees serving the app, and deliberately files nothing
-for a wake 503 its own activator answered. A 5xx that merely passed back
-through the front box was therefore filed twice, and under this
-amendment would have been labelled "the app answered it itself" for an
-app that never saw the request. The front box now files only failures it
-noted itself (`tunnel`, `fleet_dark`, `abandoned`); everything else is the
-serving box's record. This also ends the double filing of tunnelled 500s,
-which predates the amendment.
+review; corrected in its follow-up).** When a box proxies a request over
+a reverse channel, the upstream is not the app but another box's edge —
+the agent's, the only tunnel client — which files what it sees serving
+the app, and deliberately files nothing for a wake 503 its own activator
+answered. A 5xx that merely passed back through the front box was
+therefore filed twice, and under this amendment would have been labelled
+"the app answered it itself" for an app that never saw the request. The
+front box now files only failures it noted itself (`tunnel`,
+`fleet_dark`, `abandoned`); everything else is the serving box's record.
+This also ends the double filing of tunnelled 500s, which predates the
+amendment.
+
+The rule keys on how THIS box served the request (`upstream.viaTunnel`,
+the build-time decision), never on the route row: the fleet box that
+serves the app carries the same `fleet/<name>` placement on its own row,
+has no hub, and serves from the socket — it must file everything. (The
+first cut keyed on the row, and a fleet-placed app's 500s were filed
+nowhere; `TestEdgeServingFleetBoxFilesItsOwn` pins the far end.) Two
+edges remain: a far agent whose status store failed to open has no error
+sink and files nothing, which the front box no longer covers; and a
+client that leaves past the grace can be filed `abandoned` on both boxes,
+since the stream reset reaches the far box's request too.
 
 **The overflow row is per family (decision, from review).** The sink's
 hourly `_overflow` row copied its source, kind and status from the first
