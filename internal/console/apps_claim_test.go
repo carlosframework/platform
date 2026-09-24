@@ -1,10 +1,13 @@
 package console
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +15,71 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/svcrole"
 )
+
+func TestOwnerClaimPreservesExistingPipeline(t *testing.T) {
+	for _, state := range []string{"legacy", "custom", "unreadable"} {
+		t.Run(state, func(t *testing.T) {
+			fx := newConsoleFixture(t)
+			ctx := context.Background()
+			const app = "existing-site"
+			seedBucketApp(t, fx, "bab", app)
+			key := release.PipelineKey("bab", app)
+			switch state {
+			case "custom":
+				_, err := release.SetPipeline(ctx, fx.rel, fx.priv, "bab", app, []release.PipelineChannel{
+					{Name: "preview"},
+					{Name: "production", Bake: "24h", Rules: release.ChannelRules{Passkey: true, PromoteApprovals: 2, ChangeApprovals: 2}},
+				}, "paul@keymail.dev")
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "unreadable":
+				if _, err := fx.rel.Put(ctx, key, []byte("invalid signed pipeline"), ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, etag, beforeErr := fx.rel.Get(ctx, key)
+			if state == "legacy" && !errors.Is(beforeErr, os.ErrNotExist) {
+				t.Fatalf("legacy pipeline should be absent: %v", beforeErr)
+			}
+			if state != "legacy" && beforeErr != nil {
+				t.Fatal(beforeErr)
+			}
+			token := cliToken(t, fx, "paul@keymail.dev", "claim-existing-site")
+			status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": app}, token)
+			if status != http.StatusOK {
+				t.Fatalf("owner adoption = %d %v", status, out)
+			}
+			if has, err := fx.st.HasAppIn(OpsAccountID, app); err != nil || !has {
+				t.Fatalf("app registration = %v, %v", has, err)
+			}
+			after, afterETag, err := fx.rel.Get(ctx, key)
+			if state == "legacy" {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("adoption created a pipeline for a legacy app: %v", err)
+				}
+			} else if err != nil || !bytes.Equal(before, after) || etag != afterETag {
+				t.Fatalf("adoption changed existing pipeline: err=%v, etag before=%q after=%q", err, etag, afterETag)
+			}
+		})
+	}
+}
+
+func TestOwnerClaimNewAppGetsDefaultPipeline(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "claim-fresh-site")
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/new", map[string]string{"name": "fresh-site"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("new app = %d %v", status, out)
+	}
+	pipeline, err := release.GetPipeline(context.Background(), fx.rel, fx.pub, "bab", "fresh-site")
+	if err != nil || pipeline == nil {
+		t.Fatalf("new app pipeline = %v, %v", pipeline, err)
+	}
+	if len(pipeline.Channels) != 1 || pipeline.Channels[0].Name != "edge" {
+		t.Fatalf("new app channels = %#v", pipeline.Channels)
+	}
+}
 
 // seedBucketApp puts an object under an account's own app prefix WITHOUT a
 // row, which is exactly what a direct-bucket ship does (direct mode skips the
