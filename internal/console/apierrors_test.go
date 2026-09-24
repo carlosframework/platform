@@ -34,7 +34,9 @@ func seedErrors(t *testing.T, fx *consoleFixture, now time.Time) {
 	warn := []applog.Record{{TS: now.Add(-7 * time.Minute), Box: "box1", Host: "titogo.example.com",
 		Stream: applog.StreamApp, Level: applog.LevelWarn, Msg: "slow query 4123ms", Seq: 150},
 		{TS: now.Add(-6 * time.Minute), Box: "box1", Host: "titogo.example.com",
-			Stream: applog.StreamPlatform, Level: applog.LevelWarn, Msg: "instance exited: signal: killed", Seq: 151}}
+			Stream: applog.StreamPlatform, Level: applog.LevelWarn, Msg: "instance exited: signal: killed", Seq: 151},
+		{TS: now.Add(-6 * time.Minute), Box: "box1", Host: "titogo.example.com",
+			Stream: applog.StreamPlatform, Level: applog.LevelWarn, Msg: "dropped 12 app log line(s) (rate cap)", Seq: 152}}
 	body, _ := applog.EncodeChunk(warn)
 	if _, err := fx.rel.Put(context.Background(), applog.ChunkKey(release.OpsAccount, "titogo", "box1", applog.HourOf(warn[0].TS), 150, len(body)), body, ""); err != nil {
 		t.Fatal(err)
@@ -307,6 +309,11 @@ func TestAvailability(t *testing.T) {
 	}
 	if _, ok := byName["500 POST /checkout"]; ok {
 		t.Fatal("the app's own 500 is Errors', not Availability's")
+	}
+	for name := range byName {
+		if strings.Contains(name, "rate cap") {
+			t.Fatalf("the logging budget's drop notice is not an availability event: %q", name)
+		}
 	}
 	// Expanding the regrouped row finds both paths, by the FP the tab shows
 	// rather than the one stored.

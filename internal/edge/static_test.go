@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -430,6 +431,13 @@ func TestStaticNeverResolvedHasNoVersionHeader(t *testing.T) {
 	}
 	if got, ok := resp.Header["X-Carlos-Version"]; ok {
 		t.Fatalf("X-Carlos-Version present (%v) on a handler that has never served a version", got)
+	}
+	// The 502 is the edge's own, and says so: Availability files it as
+	// "the static site could not be read", not as the app answering.
+	req, out := withOutcome(httptest.NewRequest("GET", "http://site.example.com/", nil))
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if out.cause != apperr.CauseStatic {
+		t.Fatalf("static 502 cause = %q, want %q", out.cause, apperr.CauseStatic)
 	}
 }
 

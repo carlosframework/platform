@@ -381,3 +381,53 @@ func TestEdgeFilesAbandonedWaitEndToEnd(t *testing.T) {
 		t.Fatalf("records = %+v, want one abandoned 502", recs)
 	}
 }
+
+// TestEdgeFilesHopFailuresThroughServeHTTP pins the other half of the
+// tunnel rule end to end: the front box files nothing a proxy did not note
+// a cause for, so each hop failure it produces itself MUST note one, or it
+// is filed nowhere. A hub with no connected channel answers a -tunnel route
+// with 502 (tunnel) and a fleet route with 503 (fleet_dark).
+func TestEdgeFilesHopFailuresThroughServeHTTP(t *testing.T) {
+	reg := openReg(t)
+	if err := reg.UpsertFleet(registry.Fleet{Name: "acme", Account: "amadan", Bucket: "acme-data"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "acme", Label: "pi-1", TokenHash: sha256Hex("tok1"), Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []registry.Route{
+		{Host: "fleet.example", Kind: "instance", Status: "ready", App: "web", Region: registry.PlacementTarget("acme"), FleetBox: "pi-1"},
+		{Host: "tun.example", Kind: "service", Status: "ready", App: "web", Addr: "127.0.0.1:1", Tunnel: "pi-box"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.SetTunnel("tun.example", "pi-box"); err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.EnableTunnels(NewTunnelHub("tunnel.test", map[string]string{"pi-box": "sekrit"}))
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	sink := &memErrSink{}
+	e.EnableErrors(sink)
+	for host, want := range map[string]int{"fleet.example": 503, "tun.example": 502} {
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest("GET", "http://"+host+"/", nil))
+		if rec.Code != want {
+			t.Fatalf("%s = %d, want %d", host, rec.Code, want)
+		}
+	}
+	causes := map[string]string{}
+	for _, r := range sink.snap() {
+		causes[r.Host] = r.Cause
+	}
+	if len(causes) != 2 || causes["fleet.example"] != apperr.CauseFleetDark || causes["tun.example"] != apperr.CauseTunnel {
+		t.Fatalf("hop failures filed = %+v, want fleet_dark and tunnel, one each", sink.snap())
+	}
+}
