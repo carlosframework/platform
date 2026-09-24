@@ -203,6 +203,9 @@ occurrences, labelled as such on the tab. A record belongs to a read
 window when `[first, last]` overlaps it and is counted whole; the flush
 interval is five minutes, so a window edge is wrong by at most one
 interval, and the tab's window labels say "to the nearest flush".
+(Correction, 2026-09-24: the ship loop as built flushes every 10 s,
+`errshipTick` in `internal/host/errship.go`, so records coalesce over
+10 s, not five minutes. Found reviewing the request-reference spec.)
 
 **Storage (decision, amended per Fable 6).** `errors/` is a sibling family
 of `logs/`: `apps/<sqid>/<app>/errors/<box>/<hour>/<seq>-<size>.jsonl.gz`.
