@@ -37,8 +37,8 @@ type groupKey struct{ fp, host, release string }
 
 type appBuf struct {
 	groups   map[groupKey]*Record
-	order    []groupKey // insertion order, for a deterministic drain
-	overflow *Record
+	order    []groupKey        // insertion order, for a deterministic drain
+	overflow [2]*Record        // one per family, indexed by IsAvailability: Errors' excess never lands on Availability's row, nor the reverse
 	hour     string            // the UTC hour `seen` counts for
 	seen     map[groupKey]bool // keys admitted this hour, across every drain — the cap counter; Drain must not touch it
 }
@@ -95,17 +95,21 @@ func (s *Sink) Add(acct, app string, r Record) {
 		return
 	}
 	if !b.seen[k] && len(b.seen) >= MaxGroupsPerAppHour {
-		if b.overflow == nil {
+		fam := 0
+		if IsAvailability(r) {
+			fam = 1
+		}
+		if b.overflow[fam] == nil {
 			o := r
 			o.FP = OverflowFP
 			o.TS, o.First, o.Last, o.Count = now, now, now, 0
 			o.Box = s.box
 			s.seq++
 			o.Seq = s.seq
-			b.overflow = &o
+			b.overflow[fam] = &o
 		}
-		b.overflow.Count++
-		b.overflow.Last = now
+		b.overflow[fam].Count++
+		b.overflow[fam].Last = now
 		return
 	}
 	b.seen[k] = true
@@ -127,20 +131,22 @@ func (s *Sink) Drain() map[applog.AppKey][]Record {
 	defer s.mu.Unlock()
 	out := make(map[applog.AppKey][]Record)
 	for k, b := range s.apps {
-		if len(b.order) == 0 && b.overflow == nil {
+		if len(b.order) == 0 && b.overflow == [2]*Record{} {
 			continue
 		}
-		recs := make([]Record, 0, len(b.order)+1)
+		recs := make([]Record, 0, len(b.order)+2)
 		for _, gk := range b.order {
 			recs = append(recs, *b.groups[gk])
 		}
-		if b.overflow != nil {
-			recs = append(recs, *b.overflow)
+		for _, o := range b.overflow {
+			if o != nil {
+				recs = append(recs, *o)
+			}
 		}
 		out[k] = recs
 		b.groups = make(map[groupKey]*Record)
 		b.order = nil
-		b.overflow = nil
+		b.overflow = [2]*Record{}
 	}
 	return out
 }

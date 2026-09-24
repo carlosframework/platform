@@ -4,7 +4,7 @@
 {{template "appnav" .}}
 {{template "lognav" .}}
 
-<h2>Errors</h2>
+<h2 class="visually-hidden">Errors</h2>
 {{if .ErrsErr}}<p class="banner error">{{.ErrsErr}}</p>{{end}}
 <form method="get" class="small">
   <label>from the last
@@ -75,6 +75,6 @@ Counts are to the nearest flush. Messages are redacted for addresses and credent
 <p class="small">Times are UTC. The same view from a terminal: <code>carlos errors --app {{.AppName}} --since {{.ErrSince}}</code>.</p>
 {{else if not .ErrsErr}}
 <p>No errors in this window.</p>
-<p class="small">Log lines at <code>{{.ErrWin.LogLevel}}</code> and above and responses of 500 or higher appear here on their own; a JavaScript or server-side error needs the hook (coming in a later step). The level is set on the Settings tab. The same view from a terminal: <code>carlos errors --app {{.AppName}}</code>.</p>
+<p class="small">Log lines at <code>{{.ErrWin.LogLevel}}</code> and above and the app's own 500s appear here on their own (a 502, 503 or 504 is on <a href="{{.Nav}}/apps/{{.AppName}}/availability">Availability</a>); a JavaScript or server-side error needs the hook (coming in a later step). The level is set on the Settings tab. The same view from a terminal: <code>carlos errors --app {{.AppName}}</code>.</p>
 {{end}}
 {{template "bottom" .}}{{end}}

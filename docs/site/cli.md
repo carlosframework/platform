@@ -820,8 +820,10 @@ narrows to one instance.
 
 One row per distinct error, newest first, with how many times it happened
 in the window and where. Two sources need no wiring at all: log lines the
-app tagged `error` (or `warn`, if you set the level) and responses of 500
-or above that the edge saw. Server-side and browser hooks come later.
+app tagged `error` (or `warn`, if you set the level) and 500s the app
+answered through the edge. Server-side and browser hooks come later. A 502,
+503 or 504 is not here: it says the instance could not answer, not that the
+request failed, and `carlos availability` has it.
 
 ```sh
 carlos errors --app hello --since 24h
@@ -832,6 +834,27 @@ carlos errors --app hello --set-level warn
 `--fp` expands one group to its occurrences. `--level warn` widens a single
 read without changing the setting; `--set-level` changes it for the app.
 The same view is the Errors tab on the app's dashboard.
+
+### carlos availability
+
+The requests an app's instances could not answer — every 502, 503 and 504
+the edge saw — grouped by cause rather than by page: the instance refused
+the connection (down, or mid-restart), closed it mid-request, timed out, no
+box of the fleet was connected, or the app answered 503 itself. One outage
+is one row however many pages it hit, and a scanner probing forty paths of
+a dead instance is one row too. The platform's own events about the
+instance — failed wakes and exits — are listed beside them.
+
+```sh
+carlos availability --app hello --since 24h
+carlos availability --app hello --fp 3f2a9c1b5e7d0a4c
+```
+
+`--fp` expands one cause to its occurrences, each with the path it was
+asking for. A request whose visitor left within five seconds is not
+counted; one who gave up after waiting longer is, as an outage.
+Records the edge filed before causes were recorded are grouped under
+"cause not recorded". The same view is the Availability tab beside Errors.
 
 ### carlos analytics
 

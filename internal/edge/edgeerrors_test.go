@@ -1,11 +1,17 @@
 package edge
 
 import (
+	"context"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/registry"
@@ -168,5 +174,178 @@ func TestEdgeEmitsUnmarked503OnHibernatingRoute(t *testing.T) {
 	}
 	if recs[0].Status != 503 || recs[0].Source != apperr.SourceEdge {
 		t.Fatalf("record = %+v", recs[0])
+	}
+}
+
+// TestEdgeFilesUnavailableByCause: a 502/503/504 goes under Availability,
+// named by status and cause rather than path, so one dead instance probed
+// on two paths is one fingerprint — and a 503 the app wrote itself says so.
+func TestEdgeFilesUnavailableByCause(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "busy", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(backend.Close)
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadAddr := dead.Listener.Addr().String()
+	dead.Close() // nothing listens here now: every dial is refused
+
+	reg := openReg(t)
+	for _, rt := range []registry.Route{
+		{Host: "busy.example.com", Kind: "service", Addr: backend.Listener.Addr().String(), Status: "ready", App: "web", Version: "v7"},
+		{Host: "dead.example.com", Kind: "service", Addr: deadAddr, Status: "ready", App: "web", Version: "v7"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &memErrSink{}
+	e.EnableErrors(sink)
+	srv := httptest.NewServer(e)
+	t.Cleanup(srv.Close)
+	do := func(host, path string) int {
+		req, _ := http.NewRequest("GET", srv.URL+path, nil)
+		req.Host = host
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := do("busy.example.com", "/sandbox"); got != 503 {
+		t.Fatalf("busy status = %d", got)
+	}
+	if do("dead.example.com", "/.env") != 502 || do("dead.example.com", "/phpinfo.php") != 502 {
+		t.Fatal("a refused dial must answer 502")
+	}
+	recs := sink.snap()
+	if len(recs) != 3 {
+		t.Fatalf("records = %d, want 3", len(recs))
+	}
+	busy := recs[0]
+	if busy.Kind != apperr.KindUnavailable || busy.Cause != apperr.CauseUpstream || busy.Name != "503 · the app answered it itself" || busy.Path != "/sandbox" {
+		t.Fatalf("busy record = %+v", busy)
+	}
+	for _, r := range recs[1:] {
+		if r.Kind != apperr.KindUnavailable || r.Cause != apperr.CauseRefused || r.Status != 502 || strings.Contains(r.Name, "/") {
+			t.Fatalf("dead record = %+v", r)
+		}
+	}
+	if recs[1].Name != recs[2].Name || recs[1].Path == recs[2].Path {
+		t.Fatalf("two paths of one refused instance must share a name and keep their own paths: %+v", recs[1:])
+	}
+	if !apperr.IsAvailability(busy) {
+		t.Fatal("IsAvailability(busy) = false")
+	}
+}
+
+// TestProxyCauseClientGone: a proxy failure after the client left is the
+// client's doing, whatever the error says, and is never filed.
+func TestProxyCauseClientGone(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := httptest.NewRequest("GET", "http://x/", nil).WithContext(ctx)
+	if got := proxyCause(r, syscall.ECONNRESET); got != causeClientGone {
+		t.Fatalf("proxyCause = %q, want %q", got, causeClientGone)
+	}
+	r, out := withOutcome(httptest.NewRequest("GET", "http://x/", nil))
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{&net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}, apperr.CauseRefused},
+		{io.ErrUnexpectedEOF, apperr.CauseReset},
+		{context.DeadlineExceeded, apperr.CauseTimeout},
+		{errors.New("malformed"), apperr.CauseProxy},
+	} {
+		if got := proxyCause(r, c.err); got != c.want {
+			t.Errorf("proxyCause(%v) = %q, want %q", c.err, got, c.want)
+		}
+	}
+	// The same leaving after a long wait is the instance's doing: a dead
+	// socket redialled for 13s, or a wedged instance nothing times out.
+	gone, o := withOutcome(httptest.NewRequest("GET", "http://x/", nil).WithContext(ctx))
+	o.start = time.Now().Add(-clientGoneGrace - time.Second)
+	if got := proxyCause(gone, syscall.ECONNREFUSED); got != apperr.CauseAbandoned {
+		t.Fatalf("long wait then gone: proxyCause = %q, want %q", got, apperr.CauseAbandoned)
+	}
+	if got := tunnelCause(gone, syscall.ECONNREFUSED); got != apperr.CauseAbandoned {
+		t.Fatalf("long wait then gone via tunnel: %q", got)
+	}
+	noteCause(r, apperr.CauseReset)
+	if out.cause != apperr.CauseReset {
+		t.Fatalf("noteCause did not reach the outcome: %+v", out)
+	}
+	sink := &memErrSink{}
+	e := &Edge{}
+	e.EnableErrors(sink)
+	e.emitEdgeError(registry.Route{Host: "h", App: "web"}, r, 502, causeClientGone)
+	if n := len(sink.snap()); n != 0 {
+		t.Fatalf("a client-gone 502 was filed (%d records)", n)
+	}
+}
+
+// TestEdgeFilesOnlyItsOwnFailuresThroughATunnel: behind a tunnel or a fleet
+// placement the upstream is another box's edge, which files what it saw
+// serving the app. This box files the hop failing, never a status that
+// merely passed through it.
+func TestEdgeFilesOnlyItsOwnFailuresThroughATunnel(t *testing.T) {
+	sink := &memErrSink{}
+	e := &Edge{}
+	e.EnableErrors(sink)
+	r, _ := withOutcome(httptest.NewRequest("GET", "http://x/admin", nil))
+	tunneled := registry.Route{Host: "t.example.com", App: "web", Tunnel: "box1"}
+	fleeted := registry.Route{Host: "f.example.com", App: "web", Region: registry.PlacementTarget("eleven")}
+	for _, rt := range []registry.Route{tunneled, fleeted} {
+		e.emitEdgeError(rt, r, 503, "") // the serving box's own 503, passed through
+		e.emitEdgeError(rt, r, 500, "") // the app's 500, filed on the serving box
+	}
+	if n := len(sink.snap()); n != 0 {
+		t.Fatalf("pass-through statuses were filed on the front box: %+v", sink.snap())
+	}
+	e.emitEdgeError(tunneled, r, 502, apperr.CauseTunnel)
+	e.emitEdgeError(fleeted, r, 503, apperr.CauseFleetDark)
+	if recs := sink.snap(); len(recs) != 2 || recs[0].Cause != apperr.CauseTunnel || recs[1].Cause != apperr.CauseFleetDark {
+		t.Fatalf("the hop's own failures must be filed: %+v", recs)
+	}
+}
+
+// TestEdgeFilesAbandonedWaitEndToEnd drives a real request at an instance
+// that never answers, through ServeHTTP and the proxy, with a client that
+// gives up after the grace: the wait is measured from where the edge
+// attaches the outcome, and the outage is filed rather than hidden.
+func TestEdgeFilesAbandonedWaitEndToEnd(t *testing.T) {
+	old := clientGoneGrace
+	clientGoneGrace = 50 * time.Millisecond
+	t.Cleanup(func() { clientGoneGrace = old })
+	release := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() { close(release); backend.Close() })
+	reg := openReg(t)
+	if err := reg.Upsert(registry.Route{Host: "wedged.example.com", Kind: "service", Addr: backend.Listener.Addr().String(), Status: "ready", App: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &memErrSink{}
+	e.EnableErrors(sink)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	req := httptest.NewRequest("GET", "http://wedged.example.com/slow", nil).WithContext(ctx)
+	e.ServeHTTP(httptest.NewRecorder(), req)
+	recs := sink.snap()
+	if len(recs) != 1 || recs[0].Cause != apperr.CauseAbandoned || recs[0].Status != 502 {
+		t.Fatalf("records = %+v, want one abandoned 502", recs)
 	}
 }

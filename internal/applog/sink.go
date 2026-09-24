@@ -2,6 +2,7 @@ package applog
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -125,6 +126,17 @@ func (s *Sink) Event(acct, app, host, level, msg string) {
 	}
 }
 
+// dropNoticeSuffix ends the synthetic line Drain appends for an app whose
+// lines hit the rate cap.
+const dropNoticeSuffix = " (rate cap)"
+
+// IsDropNotice reports whether r is that synthetic line: a platform event
+// about the logging budget, not about the instance, so Availability (which
+// takes the rest of the platform stream) leaves it out.
+func IsDropNotice(r Record) bool {
+	return r.Stream == StreamPlatform && strings.HasPrefix(r.Msg, "dropped ") && strings.HasSuffix(r.Msg, dropNoticeSuffix)
+}
+
 // Drain returns everything buffered, keyed by app, and resets the buffers
 // (sequence numbers and rate-bucket state persist — they are the process's,
 // not the batch's). An app whose lines were dropped since the last drain
@@ -139,7 +151,7 @@ func (s *Sink) Drain() map[AppKey][]Record {
 			s.append(b, Record{
 				Stream: StreamPlatform,
 				Level:  LevelWarn,
-				Msg:    fmt.Sprintf("dropped %d app log line(s) (rate cap)", b.dropped),
+				Msg:    fmt.Sprintf("dropped %d app log line(s)"+dropNoticeSuffix, b.dropped),
 			})
 			b.dropped = 0
 		}

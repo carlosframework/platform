@@ -598,6 +598,7 @@ func (s *Server) registerCLIRoutes() {
 	// and an app token may read its own app's errors for the same reason it
 	// may read its own logs.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/errors", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPIErrors)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/availability", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPIAvailability)
 	// The analytics read (`carlos analytics`, apianalytics.go) — the third of
 	// the same family, on the same footing: an app token that may read every
 	// line of its own logs is not learning anything new from a count of its

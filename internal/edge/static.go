@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -147,6 +148,7 @@ func (s *staticSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// this 502 stays unstamped rather than claiming a build it isn't
 		// serving.
 		log.Printf("edge: static %s/%s: %v", s.app, s.channel, err)
+		noteCause(r, apperr.CauseStatic)
 		http.Error(w, "static site unavailable", http.StatusBadGateway)
 		return
 	}

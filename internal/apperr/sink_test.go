@@ -2,6 +2,7 @@ package apperr
 
 import (
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -168,5 +169,37 @@ func TestSinkCapCountsDistinctKeysAcrossDrains(t *testing.T) {
 	s.Add("bab", "web", Record{Source: SourceEdge, Kind: KindHTTP, Name: "fresh", FP: "fresh"})
 	if recs := s.Drain()[applog.AppKey{Acct: "bab", App: "web"}]; len(recs) != 1 || recs[0].FP != "fresh" {
 		t.Fatalf("next hour = %+v", recs)
+	}
+}
+
+// TestSinkOverflowPerFamily: past the hourly cap, an app's own errors and
+// its availability failures overflow into separate rows, so neither tab's
+// excess is counted on the other's.
+func TestSinkOverflowPerFamily(t *testing.T) {
+	now := time.Date(2026, 9, 24, 10, 0, 0, 0, time.UTC)
+	s := NewSink("box1", func() time.Time { return now })
+	for i := 0; i < MaxGroupsPerAppHour; i++ {
+		s.Add("bab", "web", Record{Source: SourceEdge, Kind: KindHTTP, Name: "500 GET /p" + strconv.Itoa(i), Status: 500, Host: "h1"})
+	}
+	s.Add("bab", "web", Record{Source: SourceEdge, Kind: KindHTTP, Name: "500 GET /x", Status: 500, Host: "h1"})
+	for i := 0; i < 3; i++ {
+		s.Add("bab", "web", Record{Source: SourceEdge, Kind: KindUnavailable, Cause: CauseRefused, Name: AvailabilityName(502, CauseRefused) + strconv.Itoa(i), Status: 502, Host: "h1"})
+	}
+	var errs, avail int
+	for _, r := range s.Drain()[applog.AppKey{Acct: "bab", App: "web"}] {
+		if r.FP != OverflowFP {
+			continue
+		}
+		if IsAvailability(r) {
+			avail += r.Count
+		} else {
+			errs += r.Count
+		}
+	}
+	if errs != 1 || avail != 3 {
+		t.Fatalf("overflow errors=%d availability=%d, want 1 and 3", errs, avail)
+	}
+	if got := AsAvailability(Record{Source: SourceEdge, Kind: KindHTTP, Status: 502, FP: OverflowFP}); got.FP != OverflowFP {
+		t.Fatalf("the overflow row was regrouped: %+v", got)
 	}
 }

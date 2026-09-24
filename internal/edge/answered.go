@@ -3,6 +3,7 @@ package edge
 import (
 	"context"
 	"net/http"
+	"time"
 )
 
 // answeredKey carries the flag the edge attaches so it can tell a 503 the
@@ -21,17 +22,64 @@ import (
 // the activator instead would be an import cycle.
 type answeredKey struct{}
 
+// outcome is what the serving path learns about a request that its status
+// alone does not say: whether the activator answered it itself, and, for a
+// 502/503/504 the edge produced, why (an apperr.Cause*, or causeClientGone).
+// The observing defer in ServeHTTP reads both once the response is written.
+type outcome struct {
+	answered bool
+	cause    string
+	start    time.Time // when the edge began serving, so a proxy failure knows how long the client waited
+}
+
+// causeClientGone is the cause noted when a proxy fails because the CLIENT
+// went away (its request context is done) soon after asking: ReverseProxy
+// still writes a 502, but to nobody, and a visitor navigating away mid-load
+// is not an outage. It is never filed.
+const causeClientGone = "client_gone"
+
+// clientGoneGrace is how long a client may wait before its leaving stops
+// being its own business. Past it the wait is the finding: a dead unix
+// socket is redialled for 13s (dialUnixWithRetry) and a wedged instance is
+// never timed out at all, so a monitor or a visitor that gives up first is
+// the only way those outages end — and filing nothing for them would hide
+// exactly the worst ones (apperr.CauseAbandoned).
+var clientGoneGrace = 5 * time.Second // a var only so a test can shorten it
+
+// withOutcome returns r carrying a fresh outcome and the outcome itself.
+func withOutcome(r *http.Request) (*http.Request, *outcome) {
+	o := &outcome{start: time.Now()}
+	return r.WithContext(context.WithValue(r.Context(), answeredKey{}, o)), o
+}
+
 // WithAnswerFlag returns r carrying a fresh flag and the flag itself.
 func WithAnswerFlag(r *http.Request) (*http.Request, *bool) {
-	f := new(bool)
-	return r.WithContext(context.WithValue(r.Context(), answeredKey{}, f)), f
+	r, o := withOutcome(r)
+	return r, &o.answered
 }
 
 // MarkAnswered sets the flag when r carries one; a no-op otherwise — so the
 // activator can call it unconditionally, including on the paths (a
 // non-hibernating route, a direct unit test) where the edge attached none.
 func MarkAnswered(r *http.Request) {
-	if f, ok := r.Context().Value(answeredKey{}).(*bool); ok {
-		*f = true
+	if o, ok := r.Context().Value(answeredKey{}).(*outcome); ok {
+		o.answered = true
+	}
+}
+
+// waited reports how long r has been served for, when the edge attached an
+// outcome; zero otherwise.
+func waited(r *http.Request) time.Duration {
+	if o, ok := r.Context().Value(answeredKey{}).(*outcome); ok {
+		return time.Since(o.start)
+	}
+	return 0
+}
+
+// noteCause records why the edge could not get an answer for r; a no-op
+// when r carries no outcome, like MarkAnswered.
+func noteCause(r *http.Request, cause string) {
+	if o, ok := r.Context().Value(answeredKey{}).(*outcome); ok {
+		o.cause = cause
 	}
 }

@@ -57,6 +57,47 @@ func (s *Server) handleAPIErrors(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// availabilityResponse is the wire shape `carlos availability` reads: the
+// errors shape without the log level, which Availability does not use.
+type availabilityResponse struct {
+	Groups    []apperr.Group  `json:"groups"`
+	Records   []apperr.Record `json:"records,omitempty"`
+	Truncated bool            `json:"truncated"`
+	Sources   []string        `json:"sources"`
+}
+
+// handleAPIAvailability answers `carlos availability`: the errors API's
+// gate and filter, the other half of the records (errView). source and
+// level parse as they do for errors but do not narrow this read.
+func (s *Server) handleAPIAvailability(w http.ResponseWriter, r *http.Request) {
+	_, acct, app, ok := s.instanceGate(w, r)
+	if !ok {
+		return
+	}
+	f, _, bad := errorsFilterFromQuery(r.URL.Query(), time.Now())
+	if bad != "" {
+		jsonError(w, http.StatusBadRequest, bad)
+		return
+	}
+	f.Source = ""
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	win, err := s.readAvailability(ctx, acct.Sqid, app, f)
+	if err != nil {
+		log.Printf("console: api availability %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read availability")
+		return
+	}
+	resp := availabilityResponse{Groups: win.Groups, Records: win.Records, Truncated: win.Truncated, Sources: win.Sources}
+	if resp.Groups == nil {
+		resp.Groups = []apperr.Group{}
+	}
+	if resp.Sources == nil {
+		resp.Sources = []string{}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 // handleAPITelemetryPut sets the app-level telemetry object: the errors log
 // level, the analytics keys, or both in one call. Operate only — an app's
 // own token must not widen what its owner sees.

@@ -28,6 +28,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net"
@@ -376,14 +377,30 @@ func (e *Edge) EnableErrors(s ErrorSink) {
 }
 
 // emitEdgeError files one edge-observed 5xx for rt. The path is sanitised
-// (query and token segments off) before it becomes the record's name.
-func (e *Edge) emitEdgeError(rt registry.Route, r *http.Request, status int) {
+// (query and token segments off) before it goes on the record. A 502, 503
+// or 504 is filed under Availability (apperr/availability.go): named and
+// so fingerprinted by status and cause, never by path, with the path kept
+// only as the occurrence's sample. cause is what a proxy ErrorHandler
+// noted; none means the upstream wrote the status itself. A failure whose
+// client had already gone is not filed at all.
+//
+// On a tunnel-backed or fleet-placed route the upstream is not the app: it
+// is another box's edge (the agent's, the only tunnel client), which files
+// what it observes serving the app — including deciding NOT to file a wake
+// 503 its activator answered (MarkAnswered). So this box files only what it
+// noted itself, the hop failing; a status that merely passed through would
+// be the same failure filed twice, and a 502/503 labelled "the app answered
+// it itself" when the app never saw the request.
+func (e *Edge) emitEdgeError(rt registry.Route, r *http.Request, status int, cause string) {
 	ref := e.errSink.Load()
-	if ref == nil {
+	if ref == nil || cause == causeClientGone {
+		return
+	}
+	if _, fleetPlaced := registry.FleetPlacement(rt.Region); cause == "" && (rt.Tunnel != "" || fleetPlaced) {
 		return
 	}
 	path := apperr.SanitizePath(r.URL.Path)
-	ref.Add(release.RouteAccount(rt), rt.App, apperr.Record{
+	rec := apperr.Record{
 		Host:    rt.Host,
 		Source:  apperr.SourceEdge,
 		Kind:    apperr.KindHTTP,
@@ -391,7 +408,60 @@ func (e *Edge) emitEdgeError(rt registry.Route, r *http.Request, status int) {
 		Path:    path,
 		Status:  status,
 		Release: rt.Version,
-	})
+	}
+	if apperr.UnavailableStatus(status) {
+		if cause == "" {
+			cause = apperr.CauseUpstream
+		}
+		rec.Kind, rec.Cause, rec.Name = apperr.KindUnavailable, cause, apperr.AvailabilityName(status, cause)
+	}
+	ref.Add(release.RouteAccount(rt), rt.App, rec)
+}
+
+// proxyCause classifies why a proxy could not get an answer for r. The
+// client's own context is checked before the error itself: a client that
+// left surfaces as a canceled dial or read whatever the instance was doing.
+// Leaving soon after asking is the client's business and is not filed;
+// leaving after clientGoneGrace means the instance kept it waiting, and is.
+func proxyCause(r *http.Request, err error) string {
+	if r.Context().Err() != nil {
+		if waited(r) >= clientGoneGrace {
+			return apperr.CauseAbandoned
+		}
+		return causeClientGone
+	}
+	var ne net.Error
+	switch {
+	case errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.ENOENT):
+		return apperr.CauseRefused
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &ne) && ne.Timeout():
+		return apperr.CauseTimeout
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF),
+		errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
+		return apperr.CauseReset
+	}
+	return apperr.CauseProxy
+}
+
+// tunnelCause is proxyCause for a proxy whose far side is a fleet box's
+// tunnel: every failure but the client's own leaving is the hop's, not
+// the instance's.
+func tunnelCause(r *http.Request, err error) string {
+	if c := proxyCause(r, err); c == causeClientGone || c == apperr.CauseAbandoned {
+		return c
+	}
+	return apperr.CauseTunnel
+}
+
+// defaultProxyError is httputil.ReverseProxy's own default ErrorHandler —
+// the same log line, the same bare 502 — plus the cause note, for the
+// proxies that had no handler of their own.
+func defaultProxyError(classify func(*http.Request, error) string) func(http.ResponseWriter, *http.Request, error) {
+	return func(w http.ResponseWriter, r *http.Request, err error) {
+		noteCause(r, classify(r, err))
+		log.Printf("http: proxy error: %v", err)
+		w.WriteHeader(http.StatusBadGateway)
+	}
 }
 
 // armStoreDoor builds (or clears) the fleet store door from whatever is
@@ -1399,21 +1469,21 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var bytes int64
 	ob := &countingWriter{ResponseWriter: w, n: &bytes}
 	w = ob
-	var answered *bool
-	if up.hibernating {
-		// The activator marks the wake-path 503s it writes itself
-		// (MarkAnswered, answered.go); those are already the member's
-		// platform log error and are not filed again as edge errors
-		// (spec §3.2, "exactly once").
-		r, answered = WithAnswerFlag(r)
-	}
 	if up.route.Kind != "status" {
+		// The outcome rides the request so the two things only the inner
+		// layers know reach this defer: the activator marks the wake-path
+		// 503s it writes itself (MarkAnswered, answered.go) — already the
+		// member's platform event, so not filed again (spec §3.2, "exactly
+		// once") — and a proxy ErrorHandler notes WHY it answered 502/503
+		// (noteCause), which is what groups Availability by cause.
+		var out *outcome
+		r, out = withOutcome(r)
 		defer func() {
 			if m := e.usageMeter.Load(); m != nil {
 				m.Record(up.route, 1, bytes, hopped)
 			}
-			if ob.status >= 500 && (answered == nil || !*answered) {
-				e.emitEdgeError(up.route, r, ob.status)
+			if ob.status >= 500 && !out.answered {
+				e.emitEdgeError(up.route, r, ob.status, out.cause)
 			}
 			e.observeAnalytics(up.route, r, ob, bytes)
 		}()
@@ -2097,6 +2167,7 @@ func unixProxy(socketPath string) *httputil.ReverseProxy {
 			MaxIdleConns:    32,
 			IdleConnTimeout: 90 * time.Second,
 		},
+		ErrorHandler: defaultProxyError(proxyCause),
 	}
 }
 
@@ -2116,6 +2187,7 @@ func tcpProxy(addr string) *httputil.ReverseProxy {
 			MaxIdleConns:    32,
 			IdleConnTimeout: 90 * time.Second,
 		},
+		ErrorHandler: defaultProxyError(proxyCause),
 	}
 }
 
@@ -2254,6 +2326,7 @@ func multiProxy(host string, p *proberSet) *httputil.ReverseProxy {
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, errNoLiveUpstream) {
+				noteCause(r, apperr.CauseNoUpstream)
 				w.Header().Set("Retry-After", "2")
 				http.Error(w, "no healthy upstream", http.StatusServiceUnavailable)
 				return
@@ -2261,6 +2334,7 @@ func multiProxy(host string, p *proberSet) *httputil.ReverseProxy {
 			// Anything else is a real proxy failure (upstream hung up
 			// mid-response, malformed reply): same shape as
 			// httputil.ReverseProxy's own default handler, log and 502.
+			noteCause(r, proxyCause(r, err))
 			log.Printf("edge: multi-upstream %s proxy error: %v", host, err)
 			w.WriteHeader(http.StatusBadGateway)
 		},
@@ -2284,7 +2358,8 @@ func tunnelProxy(name string, hub *TunnelHub) *httputil.ReverseProxy {
 			pr.Out.Host = pr.In.Host
 			scrubInboundPurgeHeader(pr)
 		},
-		Transport: hub.transportFor(name),
+		Transport:    hub.transportFor(name),
+		ErrorHandler: defaultProxyError(tunnelCause),
 	}
 }
 
@@ -2347,6 +2422,7 @@ func fleetProxy(fleet, boxLabel string, hub *TunnelHub) *httputil.ReverseProxy {
 		}),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, errFleetDark) {
+				noteCause(r, apperr.CauseFleetDark)
 				w.Header().Set("Retry-After", "2")
 				http.Error(w, "fleet unreachable: no connected box", http.StatusServiceUnavailable)
 				return
@@ -2354,6 +2430,7 @@ func fleetProxy(fleet, boxLabel string, hub *TunnelHub) *httputil.ReverseProxy {
 			// Any other transport failure (e.g. the picked channel died between
 			// fleetChannelFor's check and the RoundTrip call) — same shape as
 			// httputil.ReverseProxy's own default handler: log and 502.
+			noteCause(r, tunnelCause(r, err))
 			log.Printf("edge: fleet %s proxy error: %v", fleet, err)
 			w.WriteHeader(http.StatusBadGateway)
 		},
