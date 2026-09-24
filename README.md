@@ -313,6 +313,33 @@ route's host rather than the whole app.
   deployment's policy before this rolls there, since a narrower grant is
   exactly what would trip it.
 
+### Availability, and why the edge had no answer (2026-09-24)
+
+This release moves every 502, 503 and 504 the edge sees from the Errors
+tab to a new Availability tab, grouped by cause (errors spec
+`2026-09-07-errors-and-analytics-design.md` §11).
+
+- roll the boxes and the console together. the console alone gives the
+  Availability tab, and 502s already stored regroup there under "cause not
+  recorded". a cause appears only on a 502 that a box on this release
+  recorded, so until the boxes roll, new 502s land under "cause not
+  recorded" too.
+- a request whose visitor gives up after waiting five seconds or more is
+  now filed as an outage, as "the visitor gave up waiting for the
+  instance". an endpoint that holds its response longer than that by
+  design, like a long poll or a slow export, will show a standing row for
+  it. that row is expected; it is not a regression.
+- a visitor who leaves within five seconds is no longer filed at all.
+  previously those were filed as a 502 on whatever path they were
+  loading, so expect fewer single-count 502s on static assets.
+- on a route this box proxies over a tunnel or to a fleet, the front box
+  now files only its own hop failures. the box serving the app files the
+  rest, so a tunnelled 500 is filed once, not twice.
+- `carlos availability` against a console that has not been updated
+  answers "app not found". update the console first. until it has, that
+  message means the CLI is newer than the console, not that the app is
+  missing.
+
 ## App config & secrets
 
 Per-app config lives in the deployment bucket
