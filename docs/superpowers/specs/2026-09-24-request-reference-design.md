@@ -1,9 +1,9 @@
 # Request references: one ID a customer can read out, and we can find
 
 **Date:** 2026-09-24
-**Status:** draft for review (Bill). Nothing here is built. Every choice is
-marked **(decision)** and can be overturned cheaply; §8 lists the questions
-that want a ruling before a plan is written. Builds on
+**Status:** approved (Bill, 2026-09-24). Nothing here is built. Every
+choice is marked **(decision)** and can be overturned cheaply; the four in
+§8 are Bill's **(ruling)**s of 2026-09-24. Builds on
 `2026-09-07-errors-and-analytics-design.md` (§3.2 and §11, Availability).
 Line numbers cite `main` at `38639c1e`.
 
@@ -99,7 +99,7 @@ already read, so a Rails app gets it into its tagged logs and into
 `request.request_id` with no change. `setForwarded` is where the outbound
 header is set, beside the X-Forwarded chain it already manages.
 
-**Returned on every response (decision; §8 asks).** The edge sets
+**Returned on every response (ruling, §8.1).** The edge sets
 `X-Request-Id` on the response too, so it shows in browser dev tools and
 in any `curl -I`. The value is the edge's reference, replacing anything
 the upstream set. An app echoing its own ID back does not get to change
@@ -206,7 +206,7 @@ flag is one context value.
 - **A cross-app lookup.** An account-level `carlos errors --ref` with no
   `--app` means reading every app's window, and needs its own gate.
 - **Honouring a customer's own proxy's ID** (for example a CDN's ray ID).
-  §8 asks.
+  Ruled out for now (§8.2).
 - **An edge access log.** `applog.StreamEdge` is reserved and unbuilt. With
   it, every request, successful or not, would be findable by reference.
   That is the natural next step, and it is a different cost decision
@@ -228,21 +228,19 @@ flag is one context value.
 Each step is its own branch. Step 1 touches the edge serving path and gets
 the Opus-then-Fable review AGENTS.md asks for.
 
-## 8. Questions for a ruling
+## 8. Rulings (Bill, 2026-09-24)
 
-1. **Return the reference on every response, or only on errors?** The
-   recommendation is every response. It costs one header and it answers
-   "which request was the slow one" from dev tools. Against it: one more
-   header on every static asset.
-2. **Ignore a client-supplied `X-Request-Id`, or keep it as a field?** The
-   recommendation is to ignore it in v1. Keeping it as a `client_id` field
-   on the record would let a customer behind their own CDN correlate the
-   two IDs. It is an additive later step.
-3. **`MaxRefs = 20`.** Enough for the support case. It could be larger for
-   apps with low traffic and bursty failures, at a bounded cost per record.
-4. **The `R-` prefix and grouping.** Chosen for readability on a phone
-   call. Any fixed prefix works; it is what makes the reference
-   recognisable in a screenshot.
+Four questions were open in the draft; Bill answered all four.
+
+1. **The reference is returned on every response (ruling)**, not only on
+   errors. It costs one header, and it answers "which request was the slow
+   one" from dev tools, including for a request that succeeded.
+2. **A client-supplied `X-Request-Id` is ignored (ruling).** It is deleted
+   before the edge mints its own, and not kept. Keeping it as a
+   `client_id` field, so a customer behind their own CDN can correlate the
+   two IDs, stays an additive later step (§6).
+3. **`MaxRefs = 20` (ruling).**
+4. **The `R-` prefix and the 4-4-4 grouping stand (ruling).**
 
 ## 9. Testing
 
