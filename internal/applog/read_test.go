@@ -2,6 +2,11 @@ package applog
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -131,5 +136,90 @@ func TestReadChunksWalksAnyFamily(t *testing.T) {
 		now.Add(2*time.Hour), time.Time{}, func(ev) bool { return true }, 100)
 	if err != nil || len(perBox) != 1 || len(perBox[0]) != 0 {
 		t.Fatalf("out-of-window read = %+v, %v", perBox, err)
+	}
+}
+
+// slowStore delays every Get by a random few milliseconds, so fetches
+// finish out of order, counts how many are in flight at once, and can fail
+// one key.
+type slowStore struct {
+	release.Store
+	mu       sync.Mutex
+	inFlight int
+	peak     int
+	fail     string
+}
+
+func (s *slowStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.mu.Lock()
+	s.inFlight++
+	if s.inFlight > s.peak {
+		s.peak = s.inFlight
+	}
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); s.inFlight--; s.mu.Unlock() }()
+	time.Sleep(time.Duration(rand.IntN(4)) * time.Millisecond)
+	if key == s.fail {
+		return nil, "", errors.New("bucket had a bad day")
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// TestReadChunksConcurrentIsSerialOrder: fetched in parallel and finishing
+// in any order, the answer is still exactly the serial walk's — each box's
+// records in hour then seq order, the cap keeping the tail — with no more
+// than readConcurrency GETs in flight, and one failed chunk fails the read.
+func TestReadChunksConcurrentIsSerialOrder(t *testing.T) {
+	ctx := context.Background()
+	dir := release.NewDirStore(t.TempDir())
+	base := time.Date(2026, 9, 24, 0, 0, 0, 0, time.UTC)
+	want := map[string][]string{}
+	var someKey string
+	for _, box := range []string{"box1", "box2", "box3"} {
+		for h := 0; h < 5; h++ {
+			hour := base.Add(time.Duration(h) * time.Hour)
+			for c := 0; c < 8; c++ {
+				seq := uint64(1000 + h*100 + c)
+				msg := fmt.Sprintf("%s h%d c%d", box, h, c)
+				body, err := EncodeChunk([]Record{{TS: hour.Add(time.Duration(c) * time.Minute), Box: box, Seq: seq, Msg: msg}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				key := ChunkKey("bde", "ledgerpay", box, HourOf(hour), seq, len(body))
+				if _, err := dir.Put(ctx, key, body, ""); err != nil {
+					t.Fatal(err)
+				}
+				want[box] = append(want[box], msg)
+				someKey = key
+			}
+		}
+	}
+	s := &slowStore{Store: dir}
+	all := func(Record) bool { return true }
+	perBox, trimmed, err := ReadChunks[Record](ctx, s, Prefix("bde", "ledgerpay"), time.Time{}, time.Time{}, all, 1000)
+	if err != nil || trimmed || len(perBox) != 3 {
+		t.Fatalf("read: %v trimmed=%v boxes=%d", err, trimmed, len(perBox))
+	}
+	for i, box := range []string{"box1", "box2", "box3"} {
+		var got []string
+		for _, r := range perBox[i] {
+			got = append(got, r.Msg)
+		}
+		if !slices.Equal(got, want[box]) {
+			t.Fatalf("%s order:\n got %v\nwant %v", box, got, want[box])
+		}
+	}
+	if s.peak < 2 || s.peak > readConcurrency {
+		t.Fatalf("peak in-flight GETs = %d, want 2..%d", s.peak, readConcurrency)
+	}
+
+	perBox, trimmed, err = ReadChunks[Record](ctx, s, Prefix("bde", "ledgerpay"), time.Time{}, time.Time{}, all, 5)
+	if err != nil || !trimmed || len(perBox[0]) != 5 || perBox[0][4].Msg != "box1 h4 c7" || perBox[0][0].Msg != "box1 h4 c3" {
+		t.Fatalf("capped read kept %+v (err %v, trimmed %v)", perBox[0], err, trimmed)
+	}
+
+	s.fail = someKey
+	if _, _, err := ReadChunks[Record](ctx, s, Prefix("bde", "ledgerpay"), time.Time{}, time.Time{}, all, 1000); err == nil {
+		t.Fatal("a failed chunk must fail the read, never return a partial answer")
 	}
 }
