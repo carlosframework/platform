@@ -317,28 +317,53 @@ route's host rather than the whole app.
 
 This release moves every 502, 503 and 504 the edge sees from the Errors
 tab to a new Availability tab, grouped by cause (errors spec
-`2026-09-07-errors-and-analytics-design.md` §11).
+`2026-09-07-errors-and-analytics-design.md` §11), and adds replica
+placements (#409).
 
-- roll the boxes and the console together. the console alone gives the
-  Availability tab, and 502s already stored regroup there under "cause not
-  recorded". a cause appears only on a 502 that a box on this release
-  recorded, so until the boxes roll, new 502s land under "cause not
-  recorded" too.
-- a request whose visitor gives up after waiting five seconds or more is
-  now filed as an outage, as "the visitor gave up waiting for the
-  instance". an endpoint that holds its response longer than that by
-  design, like a long poll or a slow export, will show a standing row for
-  it. that row is expected; it is not a regression.
+- roll the boxes and the console together. the boxes record causes and the
+  console shows them. the console alone gives the Availability tab, and
+  502s already stored regroup there under "cause not recorded"; until the
+  boxes roll, new 502s land there too. boxes alone, with an old console,
+  file new records the old console lists on Errors, one row per cause,
+  named like "502 · the instance refused the connection".
+- rolling the console back is safe. nothing in the bucket is rewritten;
+  the regrouping happens on read.
+- the Errors tab and `carlos errors` show fewer rows. edge 502/503/504 and
+  every platform-stream line (failed wakes, exits, sidecar restarts) are
+  on Availability now. anyone watching Errors for wake failures should
+  watch Availability instead.
+- a request whose visitor gives up after waiting five seconds or more,
+  before the instance has sent response headers, is now filed as an
+  outage, as "the visitor gave up waiting for the instance". the five
+  seconds count from when the edge received the request, so on a
+  hibernating route they include the wake. an endpoint that holds its
+  response headers longer than that by design, like a long poll, will
+  show a standing row for it. that row is expected; it is not a
+  regression. a slow export that sends its headers straight away does
+  not.
 - a visitor who leaves within five seconds is no longer filed at all.
   previously those were filed as a 502 on whatever path they were
   loading, so expect fewer single-count 502s on static assets.
 - on a route this box proxies over a tunnel or to a fleet, the front box
   now files only its own hop failures. the box serving the app files the
-  rest, so a tunnelled 500 is filed once, not twice.
-- `carlos availability` against a console that has not been updated
-  answers "app not found". update the console first. until it has, that
-  message means the CLI is newer than the console, not that the app is
-  missing.
+  rest, so a tunnelled 500 is filed once, not twice. two edges follow from
+  that: a visitor who leaves after five seconds can be filed as
+  "gave up waiting" on both boxes, and a far agent whose status store
+  failed to open files nothing, which the front box no longer covers.
+- a new CLI against a console that has not been updated:
+    - `carlos availability` fails with `not found: check --account and
+      --app, and that your token's address is a member`. until the
+      console rolls, that message means the console predates the
+      command, not that the app or your membership is missing.
+    - `carlos instances create --role replica` is silently ignored by an
+      old console, which creates an ordinary home instance in that region
+      instead. update the console before creating a replica.
+- replica placements add two registry columns (`routes.replicas`,
+  `routes.replica`) on each box's start, by an idempotent `ALTER TABLE`.
+  there is no migration to run, and a box rolled back keeps two unused
+  columns harmlessly. do not create a replica until every box is on this
+  release: only this release's DNS steering leaves replicas out of
+  latency routing.
 
 ## App config & secrets
 
