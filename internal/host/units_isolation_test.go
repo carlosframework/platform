@@ -135,6 +135,7 @@ func TestTmpfilesCreatesTheInstanceTrees(t *testing.T) {
 		"d /run/carlos/logs 0700 carlos carlos -",
 		"d /run/carlos-control 0750 root carlos -",
 		"f /etc/carlos/probe-secret 0640 root carlos - probe",
+		"f /dev/shm/carlos-probe 0644 root root - probe",
 	} {
 		if !strings.Contains(tmpfilesConf, want+"\n") {
 			t.Errorf("tmpfilesConf lacks %q", want)
@@ -220,12 +221,20 @@ func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
 	for _, want := range []string{
 		"ProtectSystem=strict", "TemporaryFileSystem=/data:ro", "TemporaryFileSystem=/run/carlos:ro",
 		"TemporaryFileSystem=/var/cache:ro", "TemporaryFileSystem=/var/lib:ro", "InaccessiblePaths=/etc/carlos",
+		"TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev",
 		"ProtectControlGroups=yes", "ProtectProc=invisible", "ProcSubset=pid", "PrivatePIDs=yes",
 		"RestrictNamespaces=yes", "NoNewPrivileges=yes", "CapabilityBoundingSet=",
 		"IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128", "MemoryDenyWriteExecute=yes",
 	} {
 		if !strings.Contains(ref, want) {
 			t.Errorf("namespace block lacks %q", want)
+		}
+	}
+	// RestrictSUIDSGID= makes openat2 answer ENOSYS, and every instancefs
+	// open inside the namespace is an openat2 (#126, first roll).
+	for _, line := range strings.Split(ref, "\n") {
+		if strings.HasPrefix(line, "RestrictSUIDSGID=") {
+			t.Errorf("namespace block carries %q, which breaks openat2", line)
 		}
 	}
 	for name, wants := range map[string][]string{

@@ -44,7 +44,8 @@ type Server struct {
 	// ProbeOut is where the probe unit's StandardOutput=truncate: lands.
 	ProbeOut string
 	// FixtureOK verifies /etc/carlos/probe-secret is root:carlos 0640
-	// before a probe verdict is accepted (design §8.5, codex R11-1).
+	// and /dev/shm/carlos-probe is a root-owned file before a probe
+	// verdict is accepted (design §8.5, codex R11-1, #126 R15).
 	FixtureOK func() error
 	// ProbeEvery is the re-run cadence (five minutes in production).
 	ProbeEvery time.Duration
@@ -80,7 +81,7 @@ func Run(args []string) {
 		PeerOK:     productionPeerOK(),
 		CgroupRoot: "/sys/fs/cgroup",
 		ProbeOut:   filepath.Join(controlsock.Dir, "probe.out"),
-		FixtureOK:  fixtureIsRootCarlos0640,
+		FixtureOK:  probeFixturesOK,
 		ProbeEvery: 5 * time.Minute,
 		Logf:       log.Printf,
 	}

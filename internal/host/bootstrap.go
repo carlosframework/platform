@@ -100,7 +100,11 @@ const tmpfilesConf = "d /run/carlos 2750 " + serviceUser + " " + socketsGroup + 
 	// root:carlos 0640 that an isolated instance must NOT be able to read.
 	// Written here, not by the control service, whose ProtectSystem=strict
 	// makes /etc read-only to it.
-	"f /etc/carlos/probe-secret 0640 root " + serviceUser + " - probe\n"
+	"f /etc/carlos/probe-secret 0640 root " + serviceUser + " - probe\n" +
+	// And one in the host's /dev/shm, which an isolated instance must NOT
+	// see: its own /dev/shm is a private tmpfs (#126). Without a file
+	// here, an empty listing inside the probe would prove nothing.
+	"f /dev/shm/carlos-probe 0644 root root - probe\n"
 
 // journaldConfName is the journald drop-in every box gets (discussion #111).
 //

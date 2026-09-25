@@ -1,11 +1,12 @@
 # Isolated exec — every exec-backed instance in its own namespace
 
-**Date:** 2026-09-11 · **Status:** revision 14; codex verdict after
+**Date:** 2026-09-11 · **Status:** revision 15; codex verdict after
 round 11 is **accept with corrections**, and the one correction is
 applied here (54 findings over 11 rounds, all accepted; §13); a
 whole-branch final review (plan 2) found six further items, fixed in
 revision 13 (§13); plan 3's task 4 review settled the requested-stop
-close, recorded in revision 14 (§6.5, §13 R13); awaiting Paul's review · **Requested by:** discussion
+close, recorded in revision 14 (§6.5, §13 R13); the first roll's probe
+found two defects, fixed in revision 15 (§4.1, §8.5, §13 R15); awaiting Paul's review · **Requested by:** discussion
 #126 (Tito, with box evidence), approved in direction by Paul on
 2026-09-11
 
@@ -630,6 +631,8 @@ ReadWritePaths=/data/instances/%I /run/carlos/instances/%I
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+# Its own /dev/shm; PrivateDevices= would bind the host's (R15).
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
 # /sys/fs/cgroup read-only: the edge's delegated subtree is carlos-owned,
 # and its cgroup.kill / cgroup.freeze would otherwise be one write away
 # for a same-uid tenant (codex R9-1).
@@ -650,7 +653,7 @@ ProtectHostname=yes
 RemoveIPC=yes
 LockPersonality=yes
 RestrictRealtime=yes
-RestrictSUIDSGID=yes
+# No RestrictSUIDSGID=: it refuses openat2 outright (R15).
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 
@@ -2131,3 +2134,4 @@ rollback runs the old binary).
   R11-1 the probe fixture comes from tmpfiles at bootstrap, and the control service verifies its ownership and mode before accepting a verdict (§3.2, §8.5).
 - R12 (final review, plan 2): cgroup-ro targets the edge's delegated cgroup.procs; DAC precedes the mount flag so a root-owned file answers EACCES.
 - R13 (task 4 review, plan 3): after a stop the activator requested, a unit reporting a foreign or absent invocation proves the old invocation over without the cgroup gate (§6.5); the observer never stops an invocation it did not start once its own stop was requested.
+- R15 (first roll, 2026-09-12; fixed 2026-09-25): the probe on dev's boxes answered `ready: false` twice, and the review of the fix found a third gap. (a) `RestrictSUIDSGID=yes` makes `openat2` fail with ENOSYS on systemd 257, because systemd cannot read the mode inside `open_how` and so blocks the whole call; every `instancefs` open in the namespace is an `openat2`. The line is dropped from all four templates. What it guarded is covered another way: with no capabilities an instance can only make a set-id file owned by `carlos`, which gains nothing for another `carlos` process; `NoNewPrivileges=yes` voids it inside the namespace; and no other uid can reach one (the tenant trees are `nosuid`, and `PrivateTmp=`'s `/tmp` and `/var/tmp` sit under a root 0700 directory, `/var/tmp` being on the root filesystem and not `nosuid`). (b) `control-unreachable` checked `Lstat`, but `InaccessiblePaths=` leaves a mode 000 root-owned node at the path. The check is now what a tenant could do, a listing of the directory and a dial of the socket, and passes only when both are refused for permission or absence; a refused connection or a timeout proves the path reachable and fails. (c) `PrivateDevices=` bind-mounts the host's `/dev/shm`, so every instance, all uid `carlos`, shared one; each unit now gets its own tmpfs there, and the probe's `shm-private` check plants a file in the host's `/dev/shm` (the control service's tmpfiles fixture) and fails if it is visible. POSIX message queues and abstract unix sockets are still box-wide; they are a follow-up (§11).

@@ -4,6 +4,7 @@ package instanceexec
 
 import (
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,12 +35,14 @@ func goodEnv(t *testing.T) probeEnv {
 	varCache := mk("var/cache")
 	varLib := mk("var/lib")
 	etc := filepath.Join(root, "etc", "carlos") // deliberately absent: opening it fails
+	shm := mk("dev/shm")
 	proc := mk("proc")
 	mk("proc/1")
 	mk("proc/self")
 	return probeEnv{
-		dataRoot: data, runRoot: run, varCache: varCache, varLib: varLib, etcCarlos: etc, procRoot: proc,
-		controlDir:  filepath.Join(root, "run", "carlos-control"), // deliberately absent: Lstat fails
+		dataRoot: data, runRoot: run, varCache: varCache, varLib: varLib, etcCarlos: etc, devShm: shm, procRoot: proc,
+		controlDir:  filepath.Join(root, "run", "carlos-control"), // deliberately absent: ReadDir and dial fail
+		controlSock: filepath.Join(root, "run", "carlos-control", "control.sock"),
 		cgroupProcs: filepath.Join(root, "sys", "cgroup.procs"),
 		pid:         func() int { return 1 },
 		writable:    func(string) error { return syscall.EROFS },
@@ -71,7 +74,7 @@ func TestProbePassesOnAnIsolatedNamespace(t *testing.T) {
 	if !r.Ready {
 		t.Fatalf("not ready: %+v", r.Lines)
 	}
-	for _, c := range []string{"data-tree", "run-tree", "var-empty", "pid1", "cgroup-ro", "cgroup-ro-mount", "control-unreachable", "etc-carlos", "symlink-eloop", "nosymfollow", "imds-v4", "imds-v6", "loopback", "imds-tcp"} {
+	for _, c := range []string{"data-tree", "run-tree", "var-empty", "pid1", "cgroup-ro", "cgroup-ro-mount", "control-unreachable", "etc-carlos", "shm-private", "symlink-eloop", "nosymfollow", "imds-v4", "imds-v6", "loopback", "imds-tcp"} {
 		if v := verdict(r, c); v != "ok" {
 			t.Errorf("%s = %s", c, v)
 		}
@@ -139,6 +142,104 @@ func TestProbeFailsWhenTheControlSocketDirectoryIsVisible(t *testing.T) {
 	r := runChecks(e)
 	if r.Ready || verdict(r, "control-unreachable") != "fail" {
 		t.Errorf("visible control socket directory yet ready=%v", r.Ready)
+	}
+}
+
+// TestProbePassesOnAnInaccessibleControlNode pins the shape
+// InaccessiblePaths= really leaves: a mode 000 directory that still
+// answers Lstat. The first probe on a box failed here because it checked
+// Lstat; what a tenant cannot do is list it or dial through it (#126).
+func TestProbePassesOnAnInaccessibleControlNode(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode 000 directory")
+	}
+	e := goodEnv(t)
+	if err := os.MkdirAll(e.controlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(e.controlDir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(e.controlDir, 0o700) })
+	if _, err := os.Lstat(e.controlDir); err != nil {
+		t.Fatalf("fixture: Lstat = %v, want the node to exist", err)
+	}
+	r := runChecks(e)
+	if v := verdict(r, "control-unreachable"); v != "ok" {
+		t.Errorf("control-unreachable = %s on a mode 000 node: %+v", v, r.Lines)
+	}
+}
+
+// TestProbeFailsWhenTheControlSocketDials: a directory that refuses a
+// listing but still lets a connect through is not unreachable.
+func TestProbeFailsWhenTheControlSocketDials(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode 0300 directory")
+	}
+	e := goodEnv(t)
+	if err := os.MkdirAll(e.controlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("unix", e.controlSock)
+	if err != nil {
+		t.Fatalf("listen at %s (a socket test wants a short TMPDIR): %v", e.controlSock, err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	if err := os.Chmod(e.controlDir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(e.controlDir, 0o700) })
+	r := runChecks(e)
+	if r.Ready || verdict(r, "control-unreachable") != "fail" {
+		t.Errorf("dialable control socket yet ready=%v control-unreachable=%s", r.Ready, verdict(r, "control-unreachable"))
+	}
+}
+
+// TestProbeFailsOnAStaleControlSocket: a socket file with nothing
+// listening refuses the connection, which proves the path was reached.
+func TestProbeFailsOnAStaleControlSocket(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode 0300 directory")
+	}
+	e := goodEnv(t)
+	if err := os.MkdirAll(e.controlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("unix", e.controlSock)
+	if err != nil {
+		t.Fatalf("listen at %s (a socket test wants a short TMPDIR): %v", e.controlSock, err)
+	}
+	l.(*net.UnixListener).SetUnlinkOnClose(false)
+	l.Close()
+	if err := os.Chmod(e.controlDir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(e.controlDir, 0o700) })
+	r := runChecks(e)
+	if r.Ready || verdict(r, "control-unreachable") != "fail" {
+		t.Errorf("stale control socket yet ready=%v control-unreachable=%s", r.Ready, verdict(r, "control-unreachable"))
+	}
+}
+
+// TestProbeFailsWhenTheHostShmIsVisible: PrivateDevices= alone binds the
+// host's /dev/shm, where tmpfiles plants the fixture (#126, R15).
+func TestProbeFailsWhenTheHostShmIsVisible(t *testing.T) {
+	e := goodEnv(t)
+	if err := os.WriteFile(filepath.Join(e.devShm, "carlos-probe"), []byte("probe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := runChecks(e)
+	if r.Ready || verdict(r, "shm-private") != "fail" {
+		t.Errorf("host /dev/shm visible yet ready=%v shm-private=%s", r.Ready, verdict(r, "shm-private"))
 	}
 }
 

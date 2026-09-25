@@ -159,8 +159,17 @@ func bindControlSocket(path string) (net.Listener, error) {
 	return ln, nil
 }
 
-// fixtureIsRootCarlos0640 checks the probe fixture tmpfiles stages.
-func fixtureIsRootCarlos0640() error {
+// probeFixturesOK checks the two probe fixtures tmpfiles stages: the
+// secret the probe must not read, and the host /dev/shm file it must not
+// see. Either one missing would make its check pass vacuously.
+func probeFixturesOK() error {
+	shm, err := os.Lstat("/dev/shm/carlos-probe")
+	if err != nil {
+		return fmt.Errorf("probe shm fixture absent: %v", err)
+	}
+	if sst, ok := shm.Sys().(*syscall.Stat_t); !ok || sst.Uid != 0 || !shm.Mode().IsRegular() {
+		return errors.New("probe shm fixture: not a root-owned regular file")
+	}
 	fi, err := os.Stat("/etc/carlos/probe-secret")
 	if err != nil {
 		return fmt.Errorf("probe fixture absent: %v", err)

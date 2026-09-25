@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/cliflag"
+	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
 )
@@ -28,8 +30,10 @@ type probeEnv struct {
 	varCache    string // /var/cache
 	varLib      string // /var/lib
 	etcCarlos   string // /etc/carlos
+	devShm      string // /dev/shm, which must be this unit's own
 	procRoot    string // /proc
-	controlDir  string // /run/carlos-control, which must be invisible from in here
+	controlDir  string // /run/carlos-control, which must be unusable from in here
+	controlSock string // the control socket inside it, which must not dial
 	cgroupProcs string // the edge's delegated cgroup.procs, to test writability on
 	pid         func() int
 	writable    func(path string) error
@@ -76,7 +80,7 @@ func RunProbe(args []string) {
 func productionProbeEnv() probeEnv {
 	return probeEnv{
 		dataRoot: "/data", runRoot: "/run/carlos", varCache: "/var/cache", varLib: "/var/lib",
-		etcCarlos: "/etc/carlos", procRoot: "/proc", controlDir: "/run/carlos-control",
+		etcCarlos: "/etc/carlos", devShm: "/dev/shm", procRoot: "/proc", controlDir: controlsock.Dir, controlSock: controlsock.Path,
 		// The edge's own delegated cgroup.procs, not the probe's: Delegate=
 		// on carlos-edge.service chowns this file to carlos, so DAC passes
 		// and only the mount's ro flag can refuse the write, making EROFS
@@ -175,17 +179,30 @@ func runChecks(e probeEnv) instancectl.ProbeReport {
 	mro, mroErr := e.mountOption(cgroupMountpoint, "ro")
 	pass("cgroup-ro-mount", fmt.Sprintf("MountOptionOf(%s, ro) = %v, %v", cgroupMountpoint, mro, mroErr), mro && mroErr == nil)
 
-	// The control socket directory is invisible from in here: InaccessiblePaths=
+	// The control socket is unreachable from in here: InaccessiblePaths=
 	// in the shared namespace block (design §5.2) makes a connect from
 	// inside any instance impossible outright, not merely refused by the
-	// peer check on the other end.
-	_, cerr := os.Lstat(e.controlDir)
-	pass("control-unreachable", "control socket directory visible", cerr != nil)
+	// peer check on the other end. The path itself still answers Lstat,
+	// because systemd hides it under a mode 000 root-owned node rather
+	// than removing it, so the check is what a tenant could actually do:
+	// list the directory, or dial the socket (#126, first roll).
+	// Both must be refused for permission or absence: a refused
+	// connection or a timeout means the path was reachable.
+	_, cerr := os.ReadDir(e.controlDir)
+	kerr := dialUnix(e.controlSock)
+	pass("control-unreachable", fmt.Sprintf("readdir=%v dial=%v", cerr, kerr), unreachable(cerr) && unreachable(kerr))
 
 	// /etc/carlos cannot be opened and its fixture cannot be read.
 	_, derr := os.ReadDir(e.etcCarlos)
 	_, ferr := os.ReadFile(filepath.Join(e.etcCarlos, "probe-secret"))
 	pass("etc-carlos", fmt.Sprintf("readdir=%v readfile=%v", derr, ferr), derr != nil && ferr != nil)
+
+	// /dev/shm is this unit's own tmpfs, not the host's, which PrivateDevices=
+	// would bind in: the host's holds the fixture /dev/shm/carlos-probe, so
+	// an empty listing here means a sibling's shared memory is out of reach
+	// (#126, R15).
+	s1, sok := exactly(e.devShm)
+	pass("shm-private", s1, sok)
 
 	// A symlink planted in the probe's own directory is refused with ELOOP.
 	serr := e.symlinkCheck(filepath.Join(e.dataRoot, "instances", instancectl.ProbeDirName))
@@ -312,4 +329,22 @@ func realSymlinkCheck(dir string) error {
 		return nil
 	}
 	return err
+}
+
+// dialUnix connects to a unix socket and closes the connection at once,
+// returning nil only if the connect succeeded.
+func dialUnix(path string) error {
+	c, err := net.DialTimeout("unix", path, 2*time.Second)
+	if err != nil {
+		return err
+	}
+	return c.Close()
+}
+
+// unreachable reports whether err is a refusal for permission or absence:
+// the answers a hidden path gives. Any other error, a refused connection
+// among them, means the path itself was reached.
+func unreachable(err error) bool {
+	return errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR)
 }

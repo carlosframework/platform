@@ -12,4 +12,4 @@ func productionPeerOK() func(net.Conn) error {
 }
 func activatedListener() (net.Listener, bool, error) { return nil, false, errors.ErrUnsupported }
 func bindControlSocket(string) (net.Listener, error) { return nil, errors.ErrUnsupported }
-func fixtureIsRootCarlos0640() error                 { return errors.ErrUnsupported }
+func probeFixturesOK() error                         { return errors.ErrUnsupported }

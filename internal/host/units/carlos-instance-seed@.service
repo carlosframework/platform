@@ -73,6 +73,10 @@ InaccessiblePaths=/etc/carlos /run/carlos-control
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+# PrivateDevices= bind-mounts the HOST's /dev/shm into the private /dev,
+# and every instance is uid carlos, so a sibling's shared memory would be
+# one open away. Each unit gets its own, charged to its own cgroup.
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
 # /sys/fs/cgroup read-only: the edge's delegated subtree is carlos-owned,
 # and its cgroup.kill / cgroup.freeze would otherwise be one write away
 # for a same-uid tenant (codex R9-1).
@@ -93,7 +97,14 @@ ProtectHostname=yes
 RemoveIPC=yes
 LockPersonality=yes
 RestrictRealtime=yes
-RestrictSUIDSGID=yes
+# No RestrictSUIDSGID=: systemd cannot read the mode inside openat2's
+# open_how, so it refuses openat2 outright (ENOSYS), and every instancefs
+# open in here is an openat2 (#126, first roll; systemd 257). What it
+# guarded is covered: with no capabilities an instance can only make a
+# set-id file owned by carlos, which gains nothing for another carlos
+# process, NoNewPrivileges= voids it in here, and no other uid can reach
+# one (the tenant trees are nosuid, PrivateTmp's sit under a root 0700
+# directory).
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 
