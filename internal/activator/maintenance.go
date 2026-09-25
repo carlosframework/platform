@@ -124,6 +124,25 @@ func (a *Service) FenceAndStop(ctx context.Context, host string, generation uint
 	}
 }
 
+// LiftFence removes the fence FenceAndStop installed at generation, and only
+// that one: a fence at any other generation stays, so a caller holding a stale
+// generation cannot reopen admission somebody else closed. It reports whether
+// it lifted anything. The caller owns the proof that nothing on the far side
+// of the fence still needs it closed; the move worker lifts only once this
+// box no longer holds the host's route (instance-moves design §6.1, G12).
+func (a *Service) LiftFence(host string, generation uint64) bool {
+	if a == nil || generation == 0 {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.fences[host] != generation {
+		return false
+	}
+	delete(a.fences, host)
+	return true
+}
+
 func (a *Service) lockFence(ctx context.Context) error {
 	timer := time.NewTicker(time.Millisecond)
 	defer timer.Stop()

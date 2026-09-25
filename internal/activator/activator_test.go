@@ -1776,6 +1776,61 @@ func TestServeScheduledWakesASleepingInstance(t *testing.T) {
 	}
 }
 
+// A tick never wakes a route the box has stopped serving (G12): the move
+// cut sets "moving", and a tick that woke the host there would restore it
+// and let it write behind the move's final mirror round. This gate is the
+// half that survives an agent restart, when the in-memory fence is gone.
+func TestServeScheduledRefusesARouteThatIsNotReady(t *testing.T) {
+	const host = "moving.bab.oncarlos.com"
+	a, _, _, _ := testActivator(t, time.Hour)
+	rt := testRoute(host)
+	rt.Status = "moving"
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "http://carlos/jobs/sweep", nil)
+	if !a.ServeScheduled(rec, req, rt, okHandler()) {
+		t.Fatal("ServeScheduled returned false: the runner would deliver to the socket itself")
+	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503", rec.Code)
+	}
+	a.mu.Lock()
+	e := a.entries[rt.Host]
+	a.mu.Unlock()
+	if e != nil {
+		t.Fatal("a tick woke a moving route")
+	}
+}
+
+// LiftFence reopens only the fence it names: a stale generation leaves a
+// newer fence closed, and the right one lets the next tick wake the host.
+func TestLiftFenceReopensOnlyItsOwnGeneration(t *testing.T) {
+	const host = "fenced.bab.oncarlos.com"
+	a, _, _, _ := testActivator(t, time.Hour)
+	rt := testRoute(host)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := a.FenceAndStop(ctx, host, 7); err != nil && !errors.Is(err, ErrStopUnproven) {
+		t.Fatalf("FenceAndStop = %v", err)
+	}
+	if a.LiftFence(host, 6) || a.LiftFence(host, 0) {
+		t.Fatal("a stale generation lifted the fence")
+	}
+	rec := httptest.NewRecorder()
+	a.ServeScheduled(rec, httptest.NewRequest("POST", "http://carlos/jobs/sweep", nil), rt, okHandler())
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("fenced tick status %d, want 503", rec.Code)
+	}
+	if !a.LiftFence(host, 7) {
+		t.Fatal("the fence's own generation did not lift it")
+	}
+	rec = httptest.NewRecorder()
+	a.ServeScheduled(rec, httptest.NewRequest("POST", "http://carlos/jobs/sweep", nil), rt, okHandler())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tick after the lift: status %d, want 200", rec.Code)
+	}
+}
+
 // The guard: a host whose next platform tick is nearer than the idle window
 // stays resident. Sleeping would buy a few minutes of absence at the price of
 // a full checkpoint-and-restore round trip, and then an immediate wake.

@@ -976,6 +976,36 @@ func TestSetRecordMoveTransitions(t *testing.T) {
 	}
 }
 
+// Abort names the states it may leave, so a state a newer box writes is
+// refused here rather than aborted (G16): "landing" is the target restoring
+// from the staging an abort would delete.
+func TestMoveAbortRefusesStatesItDoesNotKnow(t *testing.T) {
+	for _, state := range []string{"landing", "freezing", "done", ""} {
+		rec := &Record{Move: &MoveState{To: "uk", State: state}}
+		if err := MoveAbort()(rec); !errors.Is(err, ErrMoveConflict) {
+			t.Errorf("abort from %q = %v, want ErrMoveConflict", state, err)
+		}
+		if rec.Move.State != state {
+			t.Errorf("abort from %q rewrote the state to %q", state, rec.Move.State)
+		}
+	}
+	for _, state := range []string{MovePreparing, MoveReady} {
+		rec := &Record{Move: &MoveState{To: "uk", State: state}}
+		if err := MoveAbort()(rec); err != nil || rec.Move.State != MoveAborting {
+			t.Errorf("abort from %q = %v, state %q; want aborting", state, err, rec.Move.State)
+		}
+	}
+}
+
+// A replica never gets a route on a platform box, so a move of one would
+// wedge in preparing with no box to drive it (G14).
+func TestMoveRequestRefusesAReplica(t *testing.T) {
+	rec := &Record{Region: "ie", Role: "replica"}
+	if err := MoveRequest("uk", time.Now())(rec); !errors.Is(err, ErrMoveConflict) || rec.Move != nil {
+		t.Fatalf("move of a replica = %v, move %+v; want ErrMoveConflict and no move", err, rec.Move)
+	}
+}
+
 // A record written before the move field existed round-trips byte-identical
 // through the CAS helper's read-marshal cycle — the wire-shape rule.
 func TestMoveFieldAbsentOnPreMoveRecords(t *testing.T) {

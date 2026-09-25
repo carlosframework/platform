@@ -35,6 +35,7 @@ import (
 // The cut ordering is the never-two-writers argument, mechanically:
 //
 //	route Status "moving"   (edge stops serving; RetireExcept stops the child)
+//	→ wake fence            (no tick or sweep can wake it again — G12)
 //	→ child quiesced        (Quiesced(host) — retries next pass until true)
 //	→ final mirror round    (own replica is byte-final; staging matches it)
 //	→ local purge           (the warm-cache trap: a stale local file must
@@ -50,11 +51,17 @@ import (
 // the once-per-host status nudge, and the per-host trouble throttle.
 // RunAgent writes the pointer once; both converge loops read it.
 type movesWorker struct {
-	cfg     moveCfg
+	cfg moveCfg
+	// pass runs one movesPass at a time. The fast converge and the
+	// instances loop both call runMovesPass, and two concurrent passes
+	// could drive one cut twice, or lift a fence from a record list read
+	// before the cut that installed it.
+	pass    sync.Mutex
 	mu      sync.Mutex
 	mirrors map[string]lease.MirrorStore // dstRegion → client pair
 	nudged  sync.Map                     // host → true: status→quiesce hop nudged
 	trouble sync.Map                     // host → time.Time of last logged error
+	fenced  sync.Map                     // host → uint64: the cut's wake-fence generation
 }
 
 var armedMovesWorker atomic.Pointer[movesWorker]
@@ -92,7 +99,20 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 		Mirror: func(ctx context.Context, dstRegion string) (lease.MirrorStore, error) {
 			return lease.NewS3Mirror(ctx, hib.Region, dstRegion)
 		},
-		Quiesced:  svc.Quiesced,
+		Quiesced: svc.Quiesced,
+		Fence: func(ctx context.Context, host string, generation uint64) error {
+			// A short deadline: FenceAndStop waits for an awake child to
+			// stop, and one slow stop must not hold up every other move in
+			// the pass. ErrStopUnproven still means the fence is installed,
+			// which is all the cut asks of it; Quiesced answers the rest.
+			fctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			if _, err := svc.FenceAndStop(fctx, host, generation); err != nil && !errors.Is(err, activator.ErrStopUnproven) {
+				return err
+			}
+			return nil
+		},
+		LiftFence: svc.LiftFence,
 		SetStatus: reg.SetStatus,
 		OwnsRoute: func(host string) bool {
 			rt, err := reg.Get(host)
@@ -134,7 +154,17 @@ type moveCfg struct {
 	DataDir         string // /data — where the local DB lives
 	Mirror          func(ctx context.Context, dstRegion string) (lease.MirrorStore, error)
 	Quiesced        func(host string) bool
-	SetStatus       func(host, status string) error
+	// Fence installs the activator's wake fence for host (G12, the
+	// instance-moves design §6.1): status "moving" stops the edge, but the
+	// tick runner fires whatever row the registry returns, and a tick that
+	// woke the source after the purge would restore it from its own replica
+	// and write where the target never looks. A nil error means the fence
+	// is installed, whether or not the child has finished stopping. Nil
+	// skips (tests without an activator).
+	Fence func(ctx context.Context, host string, generation uint64) error
+	// LiftFence removes a fence Fence installed, at that generation only.
+	LiftFence func(host string, generation uint64) bool
+	SetStatus func(host, status string) error
 	// OwnsRoute answers whether THIS box's registry serves the host
 	// (review round 1): region equality alone would let a standby or
 	// second same-region box drive a cut whose child runs on its sibling —
@@ -158,6 +188,8 @@ type moveCfg struct {
 
 // movesPass runs one round over every in-flight move this box owns.
 func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
+	w.pass.Lock()
+	defer w.pass.Unlock()
 	cfg := w.cfg
 	recs, err := provision.ListAllRecords(ctx, s)
 	if err != nil {
@@ -196,7 +228,56 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 		}
 		w.trouble.Delete(rec.Host)
 	}
+	w.liftFences(recs)
 	return nil
+}
+
+// moveFenceGeneration is the cut fence's generation: the move's request
+// time, so every pass of one cut installs the same fence (FenceAndStop is
+// idempotent at an equal generation) and a later move of the same host
+// fences above an earlier one.
+func moveFenceGeneration(m *provision.MoveState) uint64 {
+	if n := m.RequestedAt.UnixNano(); n > 0 {
+		return uint64(n)
+	}
+	return 1
+}
+
+// liftFences lifts each cut fence once nothing on this box needs it: the
+// host's route is gone from this box's registry (the flip retired it), or
+// the record is at rest here again (a move back landed). Before either,
+// the fence holds, including after the flip while the "moving" row waits
+// for reconcile to retire it. The fences live in the activator's memory, so
+// an agent restart drops them all; ServeScheduled's status gate covers that
+// window, and a cut still in flight re-fences on its next pass.
+func (w *movesWorker) liftFences(recs []provision.Record) {
+	if w.cfg.LiftFence == nil {
+		return
+	}
+	atRest := map[string]bool{}
+	for _, rec := range recs {
+		if rec.Move == nil && rec.Region == w.cfg.Region {
+			atRest[rec.Host] = true
+		}
+	}
+	w.fenced.Range(func(k, v any) bool {
+		host, gen := k.(string), v.(uint64)
+		held := true
+		if w.cfg.Route != nil {
+			rt, err := w.cfg.Route(host)
+			if err != nil {
+				return true // an unreadable registry is not a retired route
+			}
+			held = rt != nil
+		}
+		if held && !atRest[host] {
+			return true
+		}
+		w.cfg.LiftFence(host, gen)
+		w.fenced.CompareAndDelete(host, gen)
+		log.Printf("moves: %s: wake fence lifted", host)
+		return true
+	})
 }
 
 // moveTargets folds the fleet's edges files into placement → coordinates.
@@ -277,6 +358,17 @@ func runMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec prov
 		// "moving" (a resumed cut) just re-writes the word.
 		if err := cfg.SetStatus(rec.Host, "moving"); err != nil {
 			return fmt.Errorf("set route status: %w", err)
+		}
+		// Fence before the quiesce check, so the answer Quiesced gives stays
+		// true: without it a tick could wake the host between this pass's
+		// check and the purge (G12). Every pass re-installs the same fence,
+		// which is also how a restarted agent gets it back.
+		if cfg.Fence != nil {
+			gen := moveFenceGeneration(rec.Move)
+			if err := cfg.Fence(ctx, rec.Host, gen); err != nil {
+				return fmt.Errorf("fence against wakes: %w", err)
+			}
+			w.fenced.Store(rec.Host, gen)
 		}
 		if !cfg.Quiesced(rec.Host) {
 			if _, done := w.nudged.LoadOrStore(rec.Host, true); !done {

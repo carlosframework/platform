@@ -2774,7 +2774,19 @@ func (a *Service) ServeHTTP(w http.ResponseWriter, r *http.Request, rt registry.
 // request is the only place a signal could ride. A tick never leaves the
 // process (schedule_wiring.go: "the tick never leaves the box"), so the call
 // site IS the signal, and there is no header for an outsider to send.
+//
+// A tick never wakes a managed route this box has stopped serving (a status
+// other than ready: the residence-move cut's "moving", instance-moves design
+// G12). The due-wake sweep holds the same gate. The edge never hands the
+// activator such a row, but the runner fires whatever row the registry
+// returns, and a tick that woke a host mid-cut would restore it and let it
+// write behind the move's final mirror round. The move worker's fence closes
+// the race in-process; this gate is the half that survives an agent restart.
 func (a *Service) ServeScheduled(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool {
+	if rt.Kind == "instance" && rt.Hibernate && rt.Status != "" && rt.Status != "ready" {
+		maintenanceResponse(w, r)
+		return true
+	}
 	return a.serve(w, r, rt, proxy, false)
 }
 

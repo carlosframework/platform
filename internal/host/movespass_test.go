@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -336,6 +337,142 @@ func TestMovesPassCutUsesRouteDBPath(t *testing.T) {
 	}
 	if got := h.read(t, host); got.Region != "uk" || got.Move != nil {
 		t.Fatalf("after cut: region=%q move=%+v", got.Region, got.Move)
+	}
+}
+
+// The cut fences the host against wakes before it trusts Quiesced (G12),
+// holds the fence through the flip while this box still has the row, and
+// lifts it once the row is retired.
+func TestMovesPassCutFencesWakesUntilTheRouteRetires(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	rec := h.record(t, host, provision.MoveRequest("uk", time.Now()), provision.MovePromoteReady(time.Now()), provision.MoveMarkCutting())
+	h.f.put("data-ie", "instances/"+host+"/generations/g/snapshot", "e1")
+	fences := map[string]uint64{}
+	h.cfg.Fence = func(_ context.Context, host string, gen uint64) error {
+		fences[host] = gen
+		return nil
+	}
+	h.cfg.LiftFence = func(host string, gen uint64) bool {
+		if fences[host] != gen {
+			return false
+		}
+		delete(fences, host)
+		return true
+	}
+	routeHeld := true
+	h.cfg.Route = func(string) (*registry.Route, error) {
+		if !routeHeld {
+			return nil, nil
+		}
+		return &registry.Route{Host: host, Status: "moving"}, nil
+	}
+	h.cfg.Quiesced = func(string) bool {
+		if fences[host] == 0 {
+			t.Fatal("Quiesced was asked before the wake fence was installed")
+		}
+		return h.quiet
+	}
+	w := h.worker()
+
+	// Not quiesced: fenced, nothing else.
+	h.quiet = false
+	if err := movesPass(context.Background(), h.s, w); err != nil {
+		t.Fatal(err)
+	}
+	want := uint64(rec.Move.RequestedAt.UnixNano())
+	if fences[host] != want {
+		t.Fatalf("fence generation = %d, want the move's request time %d", fences[host], want)
+	}
+	if len(h.f.ops) != 0 {
+		t.Fatalf("mirror ran before quiesce: %v", h.f.ops)
+	}
+
+	// Quiesced: the cut completes and the fence stays, since the row is
+	// still here waiting for reconcile to retire it.
+	h.quiet = true
+	if err := movesPass(context.Background(), h.s, w); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.read(t, host); got.Region != "uk" || got.Move != nil {
+		t.Fatalf("after cut: region=%q move=%+v", got.Region, got.Move)
+	}
+	if fences[host] != want {
+		t.Fatal("the fence was lifted while this box still held the moving row")
+	}
+
+	// Reconcile retires the row: the next pass lifts the fence.
+	routeHeld = false
+	if err := movesPass(context.Background(), h.s, w); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fences[host]; ok {
+		t.Fatal("the fence outlived the route")
+	}
+}
+
+// A fence on a host whose record is at rest here again (a move back landed)
+// is lifted even though this box holds the row: the row serves now.
+func TestMovesPassLiftsTheFenceOfARecordAtRestHere(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	h.record(t, host) // region ie, no move: at rest on this box
+	lifted := uint64(0)
+	h.cfg.LiftFence = func(_ string, gen uint64) bool { lifted = gen; return true }
+	h.cfg.Route = func(string) (*registry.Route, error) { return &registry.Route{Host: host, Status: "ready"}, nil }
+	w := h.worker()
+	w.fenced.Store(host, uint64(42))
+	if err := movesPass(context.Background(), h.s, w); err != nil {
+		t.Fatal(err)
+	}
+	if lifted != 42 {
+		t.Fatalf("lifted generation %d, want 42", lifted)
+	}
+	if _, ok := w.fenced.Load(host); ok {
+		t.Fatal("the worker still remembers a lifted fence")
+	}
+}
+
+// Passes run one at a time: the fast converge and the instances loop both
+// call runMovesPass, and a pass that lifted fences from a record list read
+// before another pass's cut would reopen wakes mid-cut.
+func TestMovesPassRunsOneAtATime(t *testing.T) {
+	h := newMoveHarness(t)
+	w := h.worker()
+	w.pass.Lock()
+	done := make(chan error, 1)
+	go func() { done <- movesPass(context.Background(), h.s, w) }()
+	select {
+	case <-done:
+		t.Fatal("a second pass ran while the first held the worker")
+	case <-time.After(50 * time.Millisecond):
+	}
+	w.pass.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A fence that cannot be installed stops the cut before it looks at the
+// child: nothing is mirrored, purged or flipped.
+func TestMovesPassCutStopsWhenTheFenceFails(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()), provision.MovePromoteReady(time.Now()), provision.MoveMarkCutting())
+	h.f.put("data-ie", "instances/"+host+"/generations/g/snapshot", "e1")
+	h.cfg.Fence = func(context.Context, string, uint64) error { return errors.New("fence not installed") }
+	h.cfg.Quiesced = func(string) bool {
+		t.Fatal("Quiesced was asked with no fence in place")
+		return true
+	}
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.f.ops) != 0 {
+		t.Fatalf("the cut ran without a fence: %v", h.f.ops)
+	}
+	if got := h.read(t, host); got.Region != "ie" || got.Move == nil || got.Move.State != provision.MoveCutting {
+		t.Fatalf("after a failed fence: region=%q move=%+v, want still cutting in ie", got.Region, got.Move)
 	}
 }
 

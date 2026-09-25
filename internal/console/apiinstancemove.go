@@ -177,8 +177,15 @@ func (s *Server) handleAPIInstanceMoveStatus(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Request) {
-	acct, app, host, _, ok := s.moveGate(w, r)
+	acct, app, host, rec, ok := s.moveGate(w, r)
 	if !ok {
+		return
+	}
+	// A replica is refused at the request only (G14): moveGate also fronts
+	// the status and abort doors, and a replica that got a move before this
+	// rail existed must still be able to read and abort it.
+	if rec.Role != "" {
+		jsonError(w, http.StatusBadRequest, "a replica does not move. delete it and create one in the new region")
 		return
 	}
 	var req struct {

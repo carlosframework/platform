@@ -971,6 +971,13 @@ func MoveRequest(to string, now time.Time) func(*Record) error {
 		if rec.Region == to {
 			return fmt.Errorf("%w: the instance is already in %s", ErrMoveConflict, to)
 		}
+		// A replica never gets a route on a platform box (reconcile's mint
+		// gate), so no box owns its move and it would wedge in preparing
+		// (G14). Checked here as well as at the console's door because
+		// records have other writers.
+		if rec.Role != "" {
+			return fmt.Errorf("%w: a %s does not move. delete it and create one in the new region", ErrMoveConflict, rec.Role)
+		}
 		rec.Move = &MoveState{To: to, State: MovePreparing, RequestedAt: now.UTC()}
 		return nil
 	}
@@ -1005,16 +1012,26 @@ func MoveMarkCutting() func(*Record) error {
 // MoveAbort marks a move for abort — legal before the point of no return.
 // The clear itself is the source box's (MoveAbortComplete), after it has
 // deleted the staged copy.
+//
+// The legal states are listed, not the illegal ones, so a state this
+// console has never heard of is refused (G16, instance-moves design §6.1).
+// A newer box writes "landing" after the flip, while the target restores
+// from staging. Aborting it would send the target down the aborting arm to
+// delete that staging before it promoted, and the first wake would seed an
+// empty database.
 func MoveAbort() func(*Record) error {
 	return func(rec *Record) error {
 		if rec.Move == nil {
 			return fmt.Errorf("%w: no move in flight", ErrMoveConflict)
 		}
 		switch rec.Move.State {
+		case MovePreparing, MoveReady:
 		case MoveCutting:
 			return fmt.Errorf("%w: past the point of no return — the cut completes forward", ErrMoveConflict)
 		case MoveAborting:
 			return fmt.Errorf("%w: already aborting", ErrMoveConflict)
+		default:
+			return fmt.Errorf("%w: a move in state %q cannot be aborted", ErrMoveConflict, rec.Move.State)
 		}
 		rec.Move.State = MoveAborting
 		return nil

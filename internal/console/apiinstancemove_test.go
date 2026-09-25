@@ -186,6 +186,21 @@ func TestAPIInstanceMoveClassRails(t *testing.T) {
 	}
 	_ = fmt.Sprint()
 	_ = provisionPooledMoveRefusal(t, fx, token, u)
+
+	// A replica (G14): refused at the request, while the status door still
+	// answers, since the gate it shares must not strand a replica's move.
+	rep := provision.Record{Schema: 1, Host: "rep.go.tito.io", Slug: "rep", App: "titogo",
+		Account: "bab", Region: "ie", Role: "replica", Channel: "stable", CreatedAt: time.Now().UTC()}
+	if err := provision.CreateRecord(context.Background(), fx.rel, rep); err != nil {
+		t.Fatal(err)
+	}
+	code, _, out = rawReq(t, http.MethodPost, u+"/rep.go.tito.io/move", token, `{"region":"uk"}`)
+	if code != http.StatusBadRequest || !strings.Contains(out, "replica") {
+		t.Fatalf("move replica = %d %s, want 400 mentioning the replica rail", code, out)
+	}
+	if code, _, out = rawReq(t, http.MethodGet, u+"/rep.go.tito.io/move", token, ""); code != http.StatusOK {
+		t.Fatalf("move status of a replica = %d %s, want 200", code, out)
+	}
 }
 
 // provisionPooledMoveRefusal pins the pool rail: a pooled record's data
