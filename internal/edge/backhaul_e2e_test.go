@@ -240,6 +240,12 @@ type backhaulEdge struct {
 	calls atomic.Int64
 	// plainCalls is the same for :80.
 	plainCalls atomic.Int64
+	// peerAs, when set to an address, is what this box's 443 door reports as
+	// the TCP peer of every request (the port is kept). A sending box dials
+	// from its own public address in production; on loopback every box is
+	// 127.0.0.1, so a test that needs the peer to be that address says so
+	// here. Unset, the peer is the real one.
+	peerAs atomic.Value // string
 
 	client *http.Client
 }
@@ -288,6 +294,10 @@ func newBackhaulEdge(t *testing.T, bucketDir, box string, ca *e2eCA, from *net.T
 	// 443: the edge itself, counted.
 	https := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		be.calls.Add(1)
+		if p, _ := be.peerAs.Load().(string); p != "" {
+			_, port, _ := net.SplitHostPort(r.RemoteAddr)
+			r.RemoteAddr = net.JoinHostPort(p, port)
+		}
 		e.ServeHTTP(w, r)
 	}))
 	https.TLS = tlsCfg

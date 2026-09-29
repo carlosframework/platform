@@ -2309,3 +2309,37 @@ func TestServeAgentSocketStopsRetryingOnContextCancel(t *testing.T) {
 		t.Fatal("serveAgentSocket did not stop retrying after context cancellation")
 	}
 }
+
+// The edge-local door is dormant unless CARLOS_EDGE_DOOR names a path, and
+// the box's public address is read only when it does: off EC2 that read
+// can block for its whole timeout.
+func TestEdgeDoorOptions(t *testing.T) {
+	reads := 0
+	publicAddr := func() string { reads++; return "203.0.113.10" }
+	for _, unset := range []string{"", "   "} {
+		env := func(k string) string {
+			if k == "CARLOS_EDGE_DOOR" {
+				return unset
+			}
+			return ""
+		}
+		if opts := edgeDoorOptions(env, publicAddr); len(opts) != 0 {
+			t.Fatalf("CARLOS_EDGE_DOOR=%q: %d option(s), want none", unset, len(opts))
+		}
+	}
+	if reads != 0 {
+		t.Fatalf("the public address was read %d time(s) with the door off", reads)
+	}
+	env := func(k string) string {
+		if k == "CARLOS_EDGE_DOOR" {
+			return " /run/carlos/edge-local.sock "
+		}
+		return ""
+	}
+	if opts := edgeDoorOptions(env, publicAddr); len(opts) != 1 {
+		t.Fatalf("CARLOS_EDGE_DOOR set: %d option(s), want one", len(opts))
+	}
+	if reads != 1 {
+		t.Fatalf("the public address was read %d time(s), want once", reads)
+	}
+}

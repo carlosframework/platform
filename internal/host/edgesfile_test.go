@@ -1089,3 +1089,119 @@ func TestEdgesFileReplicaMarkFollowsTheRow(t *testing.T) {
 		}
 	}
 }
+
+// ---- owners (#175 P7, the edge-local door) ---------------------------------
+
+// publishHosts runs one pass on box "annie" and reads its hosts back.
+func publishHosts(t *testing.T, reg *registry.Registry) map[string]edgeHost {
+	t.Helper()
+	s := release.NewDirStore(t.TempDir())
+	var last []byte
+	if err := edgesFilePass(context.Background(), s, reg, edgesFile{Box: "annie"}, "1.2.3.4", &last); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := s.Get(context.Background(), "control/edges/annie.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f edgesFile
+	if err := json.Unmarshal(body, &f); err != nil {
+		t.Fatal(err)
+	}
+	return f.Hosts
+}
+
+func ownedRoute(t *testing.T, reg *registry.Registry, host, account, app string) {
+	t.Helper()
+	if err := reg.Upsert(registry.Route{Host: host, Kind: "service", Addr: "10.0.0.1:3000", Status: "ready", Account: account, App: app}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wantOwner(t *testing.T, hosts map[string]edgeHost, host, account, app string) {
+	t.Helper()
+	h, ok := hosts[host]
+	if !ok {
+		t.Fatalf("%s not published: %+v", host, hosts)
+	}
+	if h.Account != account || h.App != app {
+		t.Errorf("%s owner = %q/%q, want %q/%q", host, h.Account, h.App, account, app)
+	}
+}
+
+// A home row publishes its own account and app, which the door checks
+// remotely. A row with no app has no owner a door key could name.
+func TestEdgesFilePublishesTheOwnerOfAHomeRow(t *testing.T) {
+	reg := edgesTestRegistry(t)
+	ownedRoute(t, reg, "acme.go.tito.io", "bae", "titogo")
+	ownedRoute(t, reg, "*.go.tito.io", "bae", "titogo")
+	seedRoute(t, reg, "appless.example.com")
+	hosts := publishHosts(t, reg)
+	wantOwner(t, hosts, "acme.go.tito.io", "bae", "titogo")
+	wantOwner(t, hosts, "*.go.tito.io", "bae", "titogo")
+	wantOwner(t, hosts, "appless.example.com", "", "")
+}
+
+// An alias is served by its primary's route, so it carries the primary's
+// owner, not the alias row's own columns.
+func TestEdgesFilePublishesAnAliasWithItsPrimarysOwner(t *testing.T) {
+	withheldAliasSaid = sync.Map{}
+	reg := edgesTestRegistry(t)
+	ownedRoute(t, reg, "acme.go.tito.io", "bae", "titogo")
+	if err := reg.UpsertAlias(registry.RouteAlias{Alias: "tickets.acme.com", Host: "acme.go.tito.io",
+		Account: "bae", App: "somethingelse", DNSStatus: "pointing"}); err != nil {
+		t.Fatal(err)
+	}
+	wantOwner(t, publishHosts(t, reg), "tickets.acme.com", "bae", "titogo")
+}
+
+// The served catch-all carries the wildcard claim's owner, when the primary
+// it serves agrees.
+func TestEdgesFilePublishesTheServedCatchAllsOwner(t *testing.T) {
+	reg := edgesTestRegistry(t)
+	ownedRoute(t, reg, "acme.go.tito.io", "bae", "titogo")
+	if err := reg.UpsertAlias(registry.RouteAlias{Alias: "*.acme.com", Host: "acme.go.tito.io", Account: "bae", App: "titogo"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []registry.WildcardDomain{
+		{Host: "acme.com", Account: "bae", App: "titogo"},
+		{Host: "certonly.com", Account: "bae", App: "titogo"},
+	} {
+		if err := reg.UpsertWildcardDomain(w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hosts := publishHosts(t, reg)
+	wantOwner(t, hosts, "*.acme.com", "bae", "titogo")
+	// The cert half dials nothing, so it names no owner.
+	wantOwner(t, hosts, "*.certonly.com", "", "")
+}
+
+// Review focus 2: a hostname whose path prefixes reach two apps publishes no
+// owner, nor does its alias, so the door refuses it remotely. A hostname whose
+// prefixes all reach one app still publishes that owner.
+func TestEdgesFilePublishesNoOwnerForAMixedPathPrefixHostname(t *testing.T) {
+	withheldAliasSaid = sync.Map{}
+	reg := edgesTestRegistry(t)
+	ownedRoute(t, reg, "ti.to", "bae", "titogo")
+	ownedRoute(t, reg, "a.go.tito.io", "bae", "titogo")
+	ownedRoute(t, reg, "b.classic.tito.io", "bae", "classic")
+	ownedRoute(t, reg, "one.example", "bae", "titogo")
+	for _, p := range []registry.RoutePath{
+		{Host: "ti.to", Prefix: "a", Target: "a.go.tito.io", Account: "bae", App: "titogo"},
+		{Host: "ti.to", Prefix: "b", Target: "b.classic.tito.io", Account: "bae", App: "titogo"},
+		{Host: "one.example", Prefix: "a", Target: "a.go.tito.io", Account: "bae", App: "titogo"},
+	} {
+		if err := reg.UpsertPath(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.UpsertAlias(registry.RouteAlias{Alias: "tickets.example", Host: "ti.to", Account: "bae", App: "titogo", DNSStatus: "pointing"}); err != nil {
+		t.Fatal(err)
+	}
+	hosts := publishHosts(t, reg)
+	wantOwner(t, hosts, "ti.to", "", "")
+	wantOwner(t, hosts, "tickets.example", "", "")
+	wantOwner(t, hosts, "one.example", "bae", "titogo")
+	wantOwner(t, hosts, "b.classic.tito.io", "bae", "classic")
+}

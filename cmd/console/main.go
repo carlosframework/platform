@@ -379,6 +379,10 @@ func serve() {
 	// SES outcomes an app asked to be told about. Same placement rule as
 	// every pass above; with nothing queued, a pass is two indexed queries.
 	go srv.StartMailEventPush(context.Background())
+	// Door keys (#175 P7): re-sign every app's record before its 72-hour
+	// expiry, once at startup and then every 12 hours. Inert without a
+	// signing key or a deployment bucket.
+	go srv.StartDoorKeyResign(context.Background())
 	// Once, at boot: log any route already sitting at another app's platform
 	// apex (internal/console/apex.go). Reports; repairs nothing.
 	go srv.ReportApexSquats(context.Background())

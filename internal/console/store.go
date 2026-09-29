@@ -412,7 +412,11 @@ func (s *Store) migrate() error {
 		return err
 	}
 	// Pending-change quorum's own tables (pending.go), for the same reason.
-	return s.migratePendingChanges()
+	if err := s.migratePendingChanges(); err != nil {
+		return err
+	}
+	// Door keys' own tables (doorkeys_store.go), for the same reason.
+	return s.migrateDoorKeys()
 }
 
 // mailCountsBackfillVersion is the user_version this migration stamps. The

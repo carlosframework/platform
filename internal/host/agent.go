@@ -507,6 +507,32 @@ func RunAgent(args []string) {
 	// The ready hook fires synchronously, just before the blocking serve, so
 	// tunnelLoop is handed off to its own goroutine rather than called here —
 	// calling it directly would block the front door forever.
+	edgeOpts := append([]edge.RunOption{
+		// Certificate issuance is a deployment-global duty, so it runs where
+		// the housekeeper runs (housekeeper.go). The gate goes DOWN into the
+		// edge as a func — this package imports internal/edge and never the
+		// reverse — and it is the GATE, not the bare flag: an ACME order runs
+		// for seconds to minutes, and the context ends the instant this box
+		// stops being the housekeeper. Armed above, so this closure is live
+		// and correct by the time the edge reads it.
+		edge.WithIssuerGate(housekeeperGate),
+		// Whether this box contends in that election AT ALL — the cert
+		// backfill's eligibility (#318). Mode is decided once from the
+		// environment, so the closure is stable; see housekeeperContends
+		// for the fleet-box exclusion it exists to state.
+		edge.WithIssuerContender(housekeeperContends),
+		// This box's own label, for the home map's own-box exclusion
+		// (internal/edge/homemap.go). metricsBoxLabel is the SAME call
+		// edgesFileLoop publishes under, deliberately: the map excludes our
+		// hosts by matching the box field of the file we ourselves wrote, so
+		// the two derivations must be one derivation. Without it the edge
+		// would offer nothing (fail-closed), never dial itself.
+		edge.WithBoxLabel(metricsBoxLabel(os.Getenv, readMachineID())),
+	},
+		// The edge-local door (#175 P7), only when CARLOS_EDGE_DOOR names a
+		// socket. It presents this box's public address, the one the edges
+		// file publishes; with none, the edge keeps the door shut and says so.
+		edgeDoorOptions(os.Getenv, readPublicIP)...)
 	edge.RunWithActivatorReady(args, act, cache, func(e *edge.Edge) {
 		go tunnelLoop(e)
 		// The edge owns the health probers, so its state table is only
@@ -532,27 +558,7 @@ func RunAgent(args []string) {
 		e.EnableAnalytics(am)
 		setAnalyticsSink(e.SetAnalyticsOn)
 		go usageLoop(m.Drain, am)
-	},
-		// Certificate issuance is a deployment-global duty, so it runs where
-		// the housekeeper runs (housekeeper.go). The gate goes DOWN into the
-		// edge as a func — this package imports internal/edge and never the
-		// reverse — and it is the GATE, not the bare flag: an ACME order runs
-		// for seconds to minutes, and the context ends the instant this box
-		// stops being the housekeeper. Armed above, so this closure is live
-		// and correct by the time the edge reads it.
-		edge.WithIssuerGate(housekeeperGate),
-		// Whether this box contends in that election AT ALL — the cert
-		// backfill's eligibility (#318). Mode is decided once from the
-		// environment, so the closure is stable; see housekeeperContends
-		// for the fleet-box exclusion it exists to state.
-		edge.WithIssuerContender(housekeeperContends),
-		// This box's own label, for the home map's own-box exclusion
-		// (internal/edge/homemap.go). metricsBoxLabel is the SAME call
-		// edgesFileLoop publishes under, deliberately: the map excludes our
-		// hosts by matching the box field of the file we ourselves wrote, so
-		// the two derivations must be one derivation. Without it the edge
-		// would offer nothing (fail-closed), never dial itself.
-		edge.WithBoxLabel(metricsBoxLabel(os.Getenv, readMachineID())))
+	}, edgeOpts...)
 
 	// The edge has drained; take the children down too (they're this process's
 	// children — orphaning them would strand their leases until TTL expiry).
@@ -2144,6 +2150,20 @@ func readPublicIP() string {
 		return ""
 	}
 	return ip
+}
+
+// edgeDoorOptions is the edge-local door's option (#175 P7): none unless
+// CARLOS_EDGE_DOOR names a socket path, and then edge.WithEdgeDoor with the
+// box's public address. publicAddr is a func so the address is read only for
+// a box that asked for the door: off EC2, readPublicIP can block for its
+// whole timeout. An empty address still passes through, and the edge logs
+// that the door is off for want of one.
+func edgeDoorOptions(getenv func(string) string, publicAddr func() string) []edge.RunOption {
+	p := strings.TrimSpace(getenv("CARLOS_EDGE_DOOR"))
+	if p == "" {
+		return nil
+	}
+	return []edge.RunOption{edge.WithEdgeDoor(p, publicAddr())}
 }
 
 // ReadPublicIP is readPublicIP for callers outside this package — the relay

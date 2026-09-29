@@ -70,6 +70,71 @@ type edgeHost struct {
 	// catch-all (dial target); with role "wildcard" it is the cert half
 	// alone. Additive (omitempty); never platform.
 	Wildcard bool `json:"wildcard,omitempty"`
+	// Account and App name the one app that owns everything this box serves
+	// under the hostname (#175 P7). The edge-local door on another box checks
+	// a door key against them before it backhauls here. Published only when
+	// every route behind the name agrees: the row itself, every path-prefix
+	// row sharing it, and for an alias or a served catch-all, its primary's.
+	// A hostname split between apps publishes neither, and the door refuses
+	// it remotely. Additive (omitempty).
+	Account string `json:"account,omitempty"`
+	App     string `json:"app,omitempty"`
+}
+
+// hostOwner folds the owners of every route served under one hostname. Any
+// disagreement, or any route with no account or app, leaves no owner.
+type hostOwner struct {
+	account, app string
+	set, mixed   bool
+}
+
+func (o *hostOwner) add(account, app string) {
+	switch {
+	case account == "" || app == "":
+		o.mixed = true
+	case !o.set:
+		o.account, o.app, o.set = account, app, true
+	case o.account != account || o.app != app:
+		o.mixed = true
+	}
+}
+
+func (o hostOwner) owner() (account, app string) {
+	if !o.set || o.mixed {
+		return "", ""
+	}
+	return o.account, o.app
+}
+
+// servedOwners answers, for each served row's hostname, the owner the edge's
+// own dispatch would reach under it: the row's route, and the route each
+// path-prefix row on it targets. A target that names a route in the registry
+// counts whatever that route's status. When it is not ready the edge falls
+// back to the host's own route today, but it counts anyway, so the owner never
+// outlives the target turning ready. A target naming no route here can only
+// fall back to the host's own route, which is already counted.
+func servedOwners(routes []registry.Route, served map[string]edgeHost, paths []registry.RoutePath) map[string]*hostOwner {
+	byHost := make(map[string]registry.Route, len(routes))
+	for _, r := range routes {
+		byHost[r.Host] = r
+	}
+	owners := make(map[string]*hostOwner, len(served))
+	for host := range served {
+		r := byHost[host]
+		o := &hostOwner{}
+		o.add(release.RouteAccount(r), r.App)
+		owners[host] = o
+	}
+	for _, p := range paths {
+		o, ok := owners[p.Host]
+		if !ok {
+			continue
+		}
+		if t, ok := byHost[p.Target]; ok {
+			o.add(release.RouteAccount(t), t.App)
+		}
+	}
+	return owners
 }
 
 // edgesFile is the wire shape at edgesFileKey(box), schema v1 (spec Part 3):
@@ -237,6 +302,17 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 		// the account apex that rides along.
 		hosts[r.Host] = edgeHost{Role: "home", Platform: r.Platform || r.Provisioned, Replica: r.Replica}
 	}
+	// Owners (#175 P7): computed over the served rows alone, before any alias
+	// or catch-all joins the map, so an alias can only ever inherit a route's.
+	paths, err := reg.ListPaths()
+	if err != nil {
+		return fmt.Errorf("edges: list paths: %w", err)
+	}
+	owners := servedOwners(routes, hosts, paths)
+	for host, h := range hosts {
+		h.Account, h.App = owners[host].owner()
+		hosts[host] = h
+	}
 	// Attached custom domains (#151) live in route_aliases, not routes, and
 	// were absent from this file (#287): a non-home edge neither backhauled
 	// them (Home missed) nor answered their validations or let the issuer
@@ -285,7 +361,11 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 		if _, taken := hosts[a.Alias]; taken {
 			continue
 		}
-		hosts[a.Alias] = edgeHost{Role: "home", Alias: true}
+		// The edge serves an alias with its primary's own entry, prefix map
+		// included, so the alias's owner is the primary's, never the alias
+		// row's own columns.
+		acct, app := owners[a.Host].owner()
+		hosts[a.Alias] = edgeHost{Role: "home", Alias: true, Account: acct, App: app}
 	}
 
 	// Replica placements (#162): a row minted from a role=replica record —
@@ -319,11 +399,13 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 	// terms); advertising a dial target for it would have region edges
 	// terminate and backhaul any invented name under the parent to a box
 	// that answers 503.
-	catchallServed := map[string]bool{}
+	// catchallServed maps each served parent to the primary its "*.<parent>"
+	// alias row points at, the route the edge serves the catch-all with.
+	catchallServed := map[string]string{}
 	for _, a := range aliases {
 		if parent, ok := strings.CutPrefix(a.Alias, "*."); ok {
-			if _, served := hosts[a.Host]; served {
-				catchallServed[parent] = true
+			if _, served := owners[a.Host]; served {
+				catchallServed[parent] = a.Host
 			}
 		}
 	}
@@ -357,10 +439,17 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 		// A catch-all we serve IS a materialized claim, which is what the
 		// mark means, so say so.
 		role, alias := "wildcard", false
-		if catchallServed[wd.Host] {
+		var acct, app string
+		if primary, served := catchallServed[wd.Host]; served {
 			role, alias = "home", true
+			// The owner is the wildcard claim's, and only when the primary
+			// the catch-all is served by (with its prefixes) agrees with it:
+			// every route behind the name has to have one owner.
+			o := *owners[primary]
+			o.add(wd.Account, wd.App)
+			acct, app = o.owner()
 		}
-		hosts[key] = edgeHost{Role: role, Wildcard: true, Alias: alias}
+		hosts[key] = edgeHost{Role: role, Wildcard: true, Alias: alias, Account: acct, App: app}
 	}
 
 	if eip == "" && *last != nil {

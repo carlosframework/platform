@@ -301,6 +301,9 @@ func runInstances(args []string) {
 		case "delete":
 			runInstancesDelete(args[1:])
 			return
+		case "door-key":
+			runInstancesDoorKey(args[1:])
+			return
 		case "set-upstreams":
 			runInstancesSetUpstreams(args[1:])
 			return

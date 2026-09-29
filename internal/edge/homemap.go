@@ -149,6 +149,12 @@ type edgesHostView struct {
 	// Wildcard marks a delegated customer wildcard parent's catch-all entry
 	// (#305): WildcardParents feeds it to the wildcard manager.
 	Wildcard bool `json:"wildcard,omitempty"`
+	// Account and App are the one app that owns every route the publishing
+	// box serves under this name (#175 P7). The publisher leaves both out
+	// when the name is split between apps; so does a publisher that predates
+	// them. The edge-local door refuses a remote host with no owner.
+	Account string `json:"account,omitempty"`
+	App     string `json:"app,omitempty"`
 }
 
 // homeEntry is one folded answer: where to dial, and which box that is.
@@ -164,6 +170,9 @@ type homeEntry struct {
 	// dial reports whether the entry is a backhaul target (role home). A
 	// cert-only wildcard entry folds with dial false and Home skips it.
 	dial bool
+	// account and app are the owner the dial target's box published. They
+	// travel with eip and box and are never merged across entries.
+	account, app string
 }
 
 // homeSnapshot is one poll's result, swapped in whole and immutable once
@@ -563,7 +572,8 @@ func foldHomes(files map[string]edgesFileView, self string) map[string]homeEntry
 			default:
 				continue
 			}
-			in := homeEntry{eip: f.EIP, box: f.Box, platform: h.Platform && !h.Alias && !h.Wildcard, alias: h.Alias, wildcard: h.Wildcard, dial: h.Role == edgeRoleHome}
+			in := homeEntry{eip: f.EIP, box: f.Box, platform: h.Platform && !h.Alias && !h.Wildcard, alias: h.Alias, wildcard: h.Wildcard, dial: h.Role == edgeRoleHome,
+				account: h.Account, app: h.App}
 			prev, dup := hosts[host]
 			if !dup {
 				hosts[host] = in
@@ -574,12 +584,16 @@ func foldHomes(files map[string]edgesFileView, self string) map[string]homeEntry
 			// must load everywhere even if some other box also routes the
 			// key), the dial target is a choice. First box in sorted order
 			// wins the dial — except that a ROUTE beats an ALIAS whatever
-			// the order (#287), and any dial target beats none.
+			// the order (#287), and any dial target beats none. The owner
+			// is part of the dial choice, not a class: it comes whole from
+			// the winner, so a route that replaces an alias never inherits
+			// the alias's owner, even when it publishes none of its own.
 			merged := prev
 			merged.platform = prev.platform || in.platform
 			merged.wildcard = prev.wildcard || in.wildcard
 			if in.dial && (!prev.dial || (prev.alias && !in.alias)) {
 				merged.eip, merged.box, merged.alias, merged.dial = in.eip, in.box, in.alias, true
+				merged.account, merged.app = in.account, in.app
 			}
 			hosts[host] = merged
 		}
@@ -609,19 +623,49 @@ func (m *homeMap) snapshot() *homeSnapshot {
 // box it is, this edge cannot exclude its own hosts, and an edge that cannot
 // exclude itself must not be handing out dial targets at all.
 func (m *homeMap) Home(host string) (eip, box string, ok bool) {
-	if m == nil || m.self == "" {
+	h, ok := m.lookupHome(host)
+	if !ok {
 		return "", "", false
+	}
+	return h.eip, h.box, true
+}
+
+// lookupHome is Home's lookup, answering the whole winning entry from one
+// snapshot read. Home and Owner both go through it, so they can never pick
+// different entries for the same host.
+func (m *homeMap) lookupHome(host string) (homeEntry, bool) {
+	if m == nil || m.self == "" {
+		return homeEntry{}, false
 	}
 	hosts := m.snapshot().hosts
 	if h, ok := hosts[host]; ok && h.dial {
-		return h.eip, h.box, true
+		return h, true
 	}
 	if i := strings.IndexByte(host, '.'); i > 0 {
 		if h, ok := hosts["*"+host[i:]]; ok && h.dial {
-			return h.eip, h.box, true
+			return h, true
 		}
 	}
-	return "", "", false
+	return homeEntry{}, false
+}
+
+// Owner answers, from one read of one snapshot, both whom the edge-local
+// door must check and where it would dial (#175 P7), so the check and the
+// dial cannot disagree. The lookup is Home's, one-label wildcard included,
+// and eip and box are exactly what Home returns for the same host.
+//
+// ok is false, and everything else zero, when the winning entry is not a
+// dial target or published no owner: a hostname split between apps, or a
+// publisher that predates the field. An ownerless exact entry does not fall
+// through to a wildcard that names one, because the exact entry is the one
+// Home dials. A nil map, or one with no self label, answers nothing, as Home
+// does.
+func (m *homeMap) Owner(host string) (account, app, eip, box string, ok bool) {
+	h, found := m.lookupHome(host)
+	if !found || h.account == "" || h.app == "" {
+		return "", "", "", "", false
+	}
+	return h.account, h.app, h.eip, h.box, true
 }
 
 // KnownHost reports whether host is an EXACT key in the mirrored home map — a
@@ -911,6 +955,14 @@ func (m *homeMap) logStaleHop(host string) {
 // before it.
 func setForwarded(pr *httputil.ProxyRequest) {
 	pr.SetXForwarded()
+	// A door request is a request from this box (door.go): its RemoteAddr is
+	// already the box's public address, so SetXForwarded wrote the right
+	// chain. Only the scheme differs from the public route to the same URL,
+	// which would have arrived over TLS.
+	if _, ok := doorCallerFrom(pr.In.Context()); ok {
+		pr.Out.Header.Set("X-Forwarded-Proto", "https")
+		return
+	}
 	if !hopVerified(pr.In.Context()) {
 		return
 	}

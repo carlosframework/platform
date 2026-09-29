@@ -245,6 +245,16 @@ type Edge struct {
 	// subdomain a backhaul target, so a per-host key would let a stranger
 	// grow this map without limit. Bounded by the deployment's box count.
 	backhaulInflight sync.Map // box → *atomic.Int64
+	// The edge-local door (door.go, #175 P7). doorPath and doorAddr come from
+	// WithEdgeDoor: the socket to listen on ("" = no door, the default) and
+	// the box's public address, which every door request presents as its
+	// own. doorKeys is the signed door-key mirror armDoor builds; nil admits
+	// nothing. closeDoor, set once the door is open, shuts it and removes the
+	// socket. All four are written before the door listens and never after.
+	doorPath  string
+	doorAddr  string
+	doorKeys  *doorKeyMirror
+	closeDoor func()
 }
 
 // RunOption configures the Edge that Run/RunWithActivator* builds, before it
@@ -275,6 +285,15 @@ func WithIssuerContender(c func() bool) RunOption { return func(e *Edge) { e.con
 // edge that cannot recognise its own hosts must not hand out dial targets.
 // See homemap.go.
 func WithBoxLabel(label string) RunOption { return func(e *Edge) { e.box = label } }
+
+// WithEdgeDoor asks for the edge-local door (door.go, #175 P7) on the unix
+// socket at path, presenting publicAddr, the box's public address, as the
+// address of every door request. The door opens once the home map and the
+// door-key mirror are armed, and only with a deployment store, a release
+// public key and a public address; otherwise the edge logs why it is off.
+func WithEdgeDoor(path, publicAddr string) RunOption {
+	return func(e *Edge) { e.doorPath, e.doorAddr = path, publicAddr }
+}
 
 // upstream is one served host: the handler for its backend, plus — when the
 // activator manages it — the route itself, so a request can trigger the wake.
@@ -1319,6 +1338,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
+	// The edge-local door's mark (door.go), read before anything answers. A
+	// door caller never reaches the steering probe, the tunnel hub or the
+	// store door: those names are unknown hosts to it in any spelling, and
+	// the two branches below are skipped for it outright. Only serveDoor on
+	// this box sets the mark; nothing carries it across a hop.
+	door, isDoor := doorCallerFrom(r.Context())
+	if isDoor && e.doorReservedHost(host) {
+		e.unknownHost(w, r)
+		return
+	}
 	// The deployment's steering health check (steeringprobe.go), answered
 	// FIRST — ahead of the tunnel hub, the hop, routing and, decisively, the
 	// unknown-host fallback. A -fallback edge redirects an unknown host with
@@ -1326,7 +1355,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// mechanism that withdraws a dead edge would report every edge alive
 	// forever. Inert (one comparison against "") unless this deployment
 	// steers.
-	if e.steeringProbe(w, r, host) {
+	if !isDoor && e.steeringProbe(w, r, host) {
 		return
 	}
 	// The reserved tunnel hostname is answered by the hub itself — before the
@@ -1339,7 +1368,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Being ahead of the cache path is load-bearing too, not just tidy: the
 	// hub ends its handshake in a hijack, so it must be handed the REAL
 	// ResponseWriter, never a recordingResponseWriter wrapping it.
-	if e.tunnels != nil && host == e.tunnels.Host() {
+	if !isDoor && e.tunnels != nil && host == e.tunnels.Host() {
 		// The fleet store door (storedoor.go) shares this hostname, under
 		// /store/ — the same host gate as registration, which is the whole
 		// reason it is reachable at all: it is not a registry route, so no
@@ -1376,6 +1405,20 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// the same refusal anyway, so moving this branch cannot open a
 			// forwarding loop either — see its doc.)
 			e.homes.Load().staleHopRefusal(w, host)
+			return
+		}
+		// A door caller reaches a host served elsewhere only when the owner
+		// its home box published is the caller's app, and is dialled at
+		// exactly the box that same Owner read named, so the check and the
+		// dial cannot disagree. A hostname split between apps publishes no
+		// owner and is refused here. The far edge sees an ordinary hop.
+		if isDoor {
+			if acct, app, eip, box, ok := e.homes.Load().Owner(host); ok && acct == door.Account && app == door.App {
+				if e.backhaulTo(w, r, host, eip, box) {
+					return
+				}
+			}
+			e.unknownHost(w, r)
 			return
 		}
 		// Nothing here serves this host — but another box in the deployment
@@ -1443,6 +1486,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if target, hit := e.lookupUpstreamPath(host, lookupPath); hit {
 			up = target
 		}
+	}
+
+	// The door's scope, checked against the FINAL upstream: after the login
+	// re-resolution above, so a login POST whose next names another app's
+	// prefix is refused before the gate judges its password, and before the
+	// meter, the gate, the cache and the dispatch below, which all use this
+	// same up.
+	if isDoor && !doorOwnsRoute(door, up.route) {
+		e.unknownHost(w, r)
+		return
 	}
 
 	// Observe every route this box serves except the platform's own status
@@ -2622,6 +2675,20 @@ func (e *Edge) backhaul(w http.ResponseWriter, r *http.Request, host string) boo
 	if !ok {
 		return false
 	}
+	return e.backhaulTo(w, r, host, eip, box)
+}
+
+// backhaulTo is backhaul's dial half: sign, contain, and forward to the box at
+// eip. Split out so the edge-local door dials exactly the target its own
+// Owner read returned (door.go); backhaul is Home plus this, unchanged. It
+// answers false only when no mesh key is mirrored, and it repeats backhaul's
+// arrived-hop guard so neither caller can forward a hop onward.
+func (e *Edge) backhaulTo(w http.ResponseWriter, r *http.Request, host, eip, box string) bool {
+	m := e.homes.Load()
+	if hopVerified(r.Context()) {
+		m.staleHopRefusal(w, host)
+		return true
+	}
 	// Sign with the mirror's cached pair, .next preferred (signingKey, mesh.go)
 	// — never a store read on the request path. NO KEY MEANS NO DIAL: signHop
 	// would happily HMAC under an empty key, the home edge would refuse the
@@ -2928,6 +2995,9 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	}
 
 	if *dev {
+		if e.doorPath != "" {
+			log.Printf("edge: edge-local door off in dev mode")
+		}
 		// ReadHeaderTimeout guards against Slowloris-style slow-header
 		// connection exhaustion. No ReadTimeout/WriteTimeout — those would
 		// break long-lived proxied WebSockets.
@@ -2995,6 +3065,13 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		e.homes.Store(hm)
 		go hm.run(make(chan struct{})) // process-lifetime; never stopped, like the cert mirror's
 	}
+
+	// The edge-local door (door.go, #175 P7), armed right after the home map
+	// it dials through: its own key mirror, one synchronous refresh, its
+	// loop, then the socket. Off, with the reason in the journal, when there
+	// is no store, no release key or no public address. Closed in the
+	// shutdown below, ahead of the public listeners.
+	_ = e.armDoor(context.Background())
 
 	m := &autocert.Manager{
 		Prompt: autocert.AcceptTOS,
@@ -3112,6 +3189,9 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// hijacked (not drained); they reconnect through the new edge.
 	<-stop
 	log.Printf("edge: draining and shutting down")
+	if e.closeDoor != nil {
+		e.closeDoor()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpsSrv.Shutdown(ctx)

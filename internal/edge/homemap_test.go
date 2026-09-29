@@ -1549,3 +1549,87 @@ func (o *oneKeyFailingStore) Get(ctx context.Context, key string) ([]byte, strin
 	}
 	return o.Store.Get(ctx, key)
 }
+
+// ---- owners (#175 P7, the edge-local door) ---------------------------------
+
+// Owner answers through the same lookup as Home, exact and one-label
+// wildcard, and its dial target is Home's for the same host.
+func TestOwnerFoldsThroughExactAndWildcardLookup(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{`+
+		`"acme.go.tito.io":{"role":"home","account":"bae","app":"titogo"},`+
+		`"*.classic.tito.io":{"role":"home","account":"bae","app":"classic"}}}`)
+	m := newHomeMap(s, "annie")
+	refreshHomeMap(t, m)
+	for _, c := range []struct{ host, app string }{
+		{"acme.go.tito.io", "titogo"},
+		{"ti.classic.tito.io", "classic"},
+	} {
+		acct, app, eip, box, ok := m.Owner(c.host)
+		if !ok || acct != "bae" || app != c.app {
+			t.Fatalf("Owner(%s) = %s/%s %v, want bae/%s", c.host, acct, app, ok, c.app)
+		}
+		heip, hbox, hok := m.Home(c.host)
+		if !hok || eip != heip || box != hbox {
+			t.Fatalf("Owner(%s) dials %s/%s, Home dials %s/%s", c.host, eip, box, heip, hbox)
+		}
+	}
+	if _, _, _, _, ok := m.Owner("a.b.classic.tito.io"); ok {
+		t.Fatal("a two-label host must miss the one-label wildcard, as Home does")
+	}
+}
+
+// No published owner (a mixed hostname, or a publisher that predates the
+// field), a cert-only entry, an own-box entry, or a nil map: ok is false and
+// nothing else is answered.
+func TestOwnerIsFalseWithoutAnOwnerOrADialTarget(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/annie.json", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{"own.test":{"role":"home","account":"bae","app":"titogo"}}}`)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{`+
+		`"mixed.test":{"role":"home"},`+
+		`"halfowned.test":{"role":"home","account":"bae"},`+
+		`"*.certonly.test":{"role":"wildcard","wildcard":true,"account":"bae","app":"titogo"}}}`)
+	m := newHomeMap(s, "annie")
+	refreshHomeMap(t, m)
+	for _, host := range []string{"mixed.test", "halfowned.test", "x.certonly.test", "own.test", "nowhere.test"} {
+		if acct, app, eip, box, ok := m.Owner(host); ok || acct != "" || app != "" || eip != "" || box != "" {
+			t.Errorf("Owner(%s) = %q/%q %q/%q %v, want zeros and false", host, acct, app, eip, box, ok)
+		}
+	}
+	// An exact entry with no owner is the winner: the lookup does not fall
+	// through to a wildcard that would have named one.
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{`+
+		`"exact.wild.test":{"role":"home"},"*.wild.test":{"role":"home","account":"bae","app":"titogo"}}}`)
+	refreshHomeMap(t, m)
+	if _, _, _, _, ok := m.Owner("exact.wild.test"); ok {
+		t.Error("an ownerless exact entry borrowed the wildcard's owner")
+	}
+	var nilMap *homeMap
+	if acct, app, eip, box, ok := nilMap.Owner("acme.go.tito.io"); ok || acct != "" || app != "" || eip != "" || box != "" {
+		t.Error("a nil map answered an owner")
+	}
+}
+
+// A route replacing an alias on a name collision carries the ROUTE's owner,
+// whatever box sorted first. The owner is never merged across entries.
+func TestOwnerOfARouteReplacingAnAliasIsTheRoutes(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"shared.test":{"role":"home","alias":true,"account":"bae","app":"squatter"},`+
+		`"ownerless.test":{"role":"home","alias":true,"account":"bae","app":"titogo"}}}`)
+	putJSON(t, s, "control/edges/carol.json", `{"v":1,"box":"carol","eip":"3.3.3.3","hosts":{"shared.test":{"role":"home","account":"bae","app":"titogo"},`+
+		`"ownerless.test":{"role":"home"}}}`)
+	m := newHomeMap(s, "annie")
+	refreshHomeMap(t, m)
+	acct, app, eip, box, ok := m.Owner("shared.test")
+	if !ok || acct != "bae" || app != "titogo" || eip != "3.3.3.3" || box != "carol" {
+		t.Fatalf("Owner(shared.test) = %s/%s %s/%s %v, want the route's bae/titogo on carol", acct, app, eip, box, ok)
+	}
+	// The ownerless route on carol replaces betty's owned alias: its lack of
+	// an owner is not filled in from the alias it beat.
+	if _, _, _, box, ok := m.Owner("ownerless.test"); ok {
+		t.Fatalf("Owner(ownerless.test) = %s, true; the losing alias's owner leaked into the winner", box)
+	}
+	if _, box, _ := m.Home("ownerless.test"); box != "carol" {
+		t.Fatalf("Home(ownerless.test) = %s, want carol", box)
+	}
+}

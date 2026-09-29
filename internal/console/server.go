@@ -730,6 +730,12 @@ type Server struct {
 	// door serialises these verbs per app" (objstore/walk.go:560) — and until
 	// #381 nothing did.
 	storeWalks *storeWalkLocks
+	// doorPublish is the door-key publication lock per app, keyed
+	// "<sqid>/<app>" (apidoorkeys.go): one publisher per app at a time, so a
+	// renewal can never land an older key set after a revoke. Built lazily
+	// under doorPublishMu, so the zero Server needs no setup.
+	doorPublishMu sync.Mutex
+	doorPublish   map[string]*sync.Mutex
 	// sendApp is how the alert watcher (alertwatch.go) delivers keymail:
 	// km.SendApp in production, a capture in tests. A field rather than a
 	// direct call so an alertPass assertion needs no keymail server.

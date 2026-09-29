@@ -635,6 +635,11 @@ func (s *Server) registerCLIRoutes() {
 	// credential gets here from 401 to 403. Pinned by
 	// TestNoRoleReachesAMintFleetOrPolicyDoor and TestAdminIsRefusedAtAClosedDoor.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instance-token", svcrole.Set{}, s.handleAPIInstanceToken)
+	// Door keys (#175 P7): person-only, the instance-token rule. A door key
+	// reaches every instance of the app through every box's edge-local door.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/door-keys", svcrole.Set{}, s.handleAPIDoorKeyList)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/door-keys", svcrole.Set{}, s.handleAPIDoorKeyMint)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/door-keys/{id}/revoke", svcrole.Set{}, s.handleAPIDoorKeyRevoke)
 	// The sidecar API (apisidecars.go) — the only door onto sidecars/ from
 	// outside a box, sharing the instance family's gate exactly
 	// (instanceGate) and, since the role gate landed, its Allow sets too:

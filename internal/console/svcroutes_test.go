@@ -72,7 +72,7 @@ import (
 // authority — it is the end of the boundary the roles are drawn inside. One
 // substring covers all seven doors, and no role may ever reach any of them.
 var (
-	mintDoors   = []string{"/instance-token", "/api/cli/services/", "/email/credentials"}
+	mintDoors   = []string{"/instance-token", "/door-keys", "/api/cli/services/", "/email/credentials"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
 	policyDoors = []string{"/instances-manifest", "/{app}/routes", "/email/pause", "/build-probe"}
 	systemDoors = []string{"/api/cli/system/"}
@@ -98,6 +98,12 @@ var closedDoors = []string{
 	// A credential may never mint a credential, including itself. This is
 	// the escalation cut of spec §3.
 	"POST /api/cli/apps/{account}/{app}/instance-token",
+	// Door keys (#175 P7) are credentials too: minting one is the same cut,
+	// and listing and revoking them are closed with it, as the services
+	// family's are.
+	"GET /api/cli/apps/{account}/{app}/door-keys",
+	"POST /api/cli/apps/{account}/{app}/door-keys",
+	"POST /api/cli/apps/{account}/{app}/door-keys/{id}/revoke",
 	// Enabling instances writes the MANIFEST — standing policy about which
 	// domain, pool, regions and channel the app may ever be brought up on.
 	// A credential the app itself holds must not rewrite the bounds it runs
@@ -794,8 +800,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 31 {
-		t.Errorf("walked %d closed doors, want all %d (and 31 today: instance-token, the routes door, instances-manifest, sidecars-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, five system doors, two deployment-wide antivirus, and four store-entitlement doors)",
+	if seen != len(closedDoors) || seen != 34 {
+		t.Errorf("walked %d closed doors, want all %d (and 34 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, five system doors, two deployment-wide antivirus, and four store-entitlement doors)",
 			seen, len(closedDoors))
 	}
 }
