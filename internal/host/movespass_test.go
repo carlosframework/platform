@@ -841,7 +841,7 @@ func TestMoveReadyDeltaFromEnv(t *testing.T) {
 		ok   bool
 	}{
 		{"", defaultMoveReadyDelta, true}, // unset: the default, nothing to report
-		{"0", 0, true},                    // the old zero-change rule, on purpose
+		{"0", 0, true},                    // zero copied bytes: only a round that moved no data promotes
 		{"1048576", 1 << 20, true},
 		{" 67108864 ", 64 << 20, true},
 		{"-1", defaultMoveReadyDelta, false},
