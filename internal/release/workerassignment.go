@@ -8,6 +8,12 @@ import (
 	"github.com/carlosframework/platform/internal/maintenanceguard"
 )
 
+const maxWorkerControlETagBytes = 1024
+
+func validWorkerControlETag(etag string) bool {
+	return len(etag) > 0 && len(etag) <= maxWorkerControlETagBytes
+}
+
 // WorkerAssignmentSnapshot binds verified bytes to the store version read.
 // It proves neither worker authentication nor the evidence behind a receipt.
 // Callers must check current enrollment, registration, expiry and the complete
@@ -20,7 +26,7 @@ type WorkerAssignmentSnapshot struct {
 
 func (s WorkerAssignmentSnapshot) State(pub ed25519.PublicKey) (WorkerAssignmentState, error) {
 	state, err := VerifyWorkerAssignment(pub, s.raw)
-	if err != nil || state.Identity != s.identity || s.etag == "" {
+	if err != nil || state.Identity != s.identity || !validWorkerControlETag(s.etag) {
 		return WorkerAssignmentState{}, ErrWorkerControl
 	}
 	return state, nil
@@ -58,6 +64,7 @@ func ReadWorkerAssignment(ctx context.Context, store WorkerControlStore, pub ed2
 // must register its immutable assignment reference on an active worker head
 // before it can authorize work. A conflict requires reading existing state;
 // creating again never resets accepted receipts or revives a disabled state.
+// An invalid returned ETag is an uncertain write: re-read the same identity.
 func CreateWorkerAssignment(ctx context.Context, store WorkerControlStore, sg Signer, state WorkerAssignmentState) (WorkerAssignmentSnapshot, error) {
 	key, err := workerAssignmentKey(state.Identity)
 	if err != nil || store == nil || ctx == nil || ctx.Err() != nil || state.Revision != 1 || state.Disabled || state.Preflight != nil || state.Compatibility != nil || state.Execution != nil || state.Resume != nil {
@@ -71,7 +78,7 @@ func CreateWorkerAssignment(ctx context.Context, store WorkerControlStore, sg Si
 	if err != nil {
 		return WorkerAssignmentSnapshot{}, err
 	}
-	if etag == "" {
+	if !validWorkerControlETag(etag) {
 		return WorkerAssignmentSnapshot{}, ErrWorkerControl
 	}
 	return WorkerAssignmentSnapshot{raw: raw, etag: etag, identity: state.Identity}, nil
@@ -81,6 +88,7 @@ func CreateWorkerAssignment(ctx context.Context, store WorkerControlStore, sg Si
 // publication and revocation therefore compete on the same storage version.
 // The storage principal must prevent rollback of these objects: signatures
 // alone do not stop a writer replaying an older signed enabled state.
+// An invalid returned ETag is an uncertain write, never evidence of rollback.
 func AdvanceWorkerAssignment(ctx context.Context, store WorkerControlStore, sg Signer, before WorkerAssignmentSnapshot, after WorkerAssignmentState) (WorkerAssignmentSnapshot, error) {
 	if store == nil || ctx == nil || ctx.Err() != nil || sg.usable() != nil || sg.scope != nil || sg.grant != nil {
 		return WorkerAssignmentSnapshot{}, ErrWorkerControl
@@ -101,7 +109,7 @@ func AdvanceWorkerAssignment(ctx context.Context, store WorkerControlStore, sg S
 	if err != nil {
 		return WorkerAssignmentSnapshot{}, err
 	}
-	if etag == "" {
+	if !validWorkerControlETag(etag) {
 		return WorkerAssignmentSnapshot{}, ErrWorkerControl
 	}
 	return WorkerAssignmentSnapshot{raw: raw, etag: etag, identity: after.Identity}, nil
