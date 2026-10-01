@@ -1548,6 +1548,14 @@ func (p *childProc) Stop(ctx context.Context) error {
 // package spell it identically.
 func MovesPrefix(host string) string { return "moves/" + host + "/" }
 
+// MoveReceiptsKey is where a residence move's mirror keeps its copy
+// receipts (#175, lease.Receipts) in the SOURCE box's own data bucket. The
+// source cannot read the target's moves/ prefix (its grant there is
+// push-only), so the receipts cannot live beside the staged copy. This key
+// is under neither MovesPrefix nor the hibernate prefix, so no restore,
+// promotion or staging cleanup ever sees it.
+func MoveReceiptsKey(host string) string { return "move-receipts/" + host + ".json" }
+
 // PurgeLocalDBArtifacts removes the local litestream footprint next to a
 // DB — WAL, SHM and both meta dirs — and, when full is true, the DB file
 // itself. Restore's pre-restore cleanup uses the partial form (the DB's
@@ -1590,8 +1598,17 @@ func (b *ExecBackend) promoteStagedReplica(ctx context.Context, host string) (ma
 		return nil, nil
 	}
 	log.Printf("activator: %s: promoting %d staged object(s) from %s (residence move landing)", host, len(staged), MovesPrefix(host))
-	if _, err := lease.MirrorPrefix(ctx, b.Mirror, b.Cfg.Bucket, MovesPrefix(host), b.Cfg.Bucket, b.Cfg.hibernatePrefix(host)); err != nil {
+	// No receipts: a staged object is the source box's single-part copy,
+	// and an in-bucket copy of it keeps its ETag, so plain ETag equality
+	// is exact here. A deferred object (staging overwritten mid-promote,
+	// which nothing should do once the move has cut) fails the wake
+	// rather than restoring from a promotion that is not byte-final.
+	round, err := lease.MirrorPrefix(ctx, b.Mirror, b.Cfg.Bucket, MovesPrefix(host), b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), lease.Receipts{})
+	if err != nil {
 		return nil, err
+	}
+	if round.Deferred > 0 {
+		return nil, fmt.Errorf("promote staged replica for %s: %d staged object(s) changed during the copy; retrying on the next wake", host, round.Deferred)
 	}
 	return staged, nil
 }

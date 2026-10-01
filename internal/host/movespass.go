@@ -32,10 +32,13 @@ import (
 // carlos-adopt.path), and prepare's convergence is the round-over-round
 // shrinking of the delta, not a resident goroutine — restart-safe because
 // every step derives from the record and the buckets. "Converged" is a
-// round that copied at most moveCfg.ReadyDelta bytes (16 MiB by default),
-// not a round that copied nothing: an awake instance never produces the
-// latter (#175). Ready therefore means "small gap", and the cut's final
-// round below is what makes staging exact.
+// round that moved (copied or deferred) at most moveCfg.ReadyDelta bytes,
+// 16 MiB by default, not a round that copied nothing: an awake instance
+// never produces the latter (#175). Ready therefore means "small gap", and
+// the cut's final round below is what makes staging exact. "Unchanged" is
+// exact: the copy receipts (lease.Receipts, kept in this box's own bucket
+// at activator.MoveReceiptsKey) are what let a multipart source, whose
+// copy never shares its ETag, count as unchanged at all.
 //
 // The cut ordering is the never-two-writers argument, mechanically:
 //
@@ -193,10 +196,11 @@ type moveCfg struct {
 	// replica really carries the tail. Nil skips (tests without S3).
 	Checkpoint func(ctx context.Context, dbPath string) error
 	Now        func() time.Time
-	// ReadyDelta is the readiness bar (#175): a preparing round that copied
-	// at most this many bytes promotes the move to ready. Zero means only a
-	// round that copied nothing at all qualifies, which an awake instance
-	// never produces. armMovesPass sets it from moveReadyDeltaFromEnv.
+	// ReadyDelta is the readiness bar (#175): a preparing round whose
+	// lease.MirrorRound.DeltaBytes (bytes copied plus bytes deferred) is at
+	// most this promotes the move to ready. Zero means zero bytes moved: a
+	// round that only deleted still qualifies. armMovesPass sets it from
+	// moveReadyDeltaFromEnv.
 	ReadyDelta int64
 }
 
@@ -211,7 +215,7 @@ type moveCfg struct {
 const defaultMoveReadyDelta int64 = 16 << 20
 
 // moveReadyDeltaEnv overrides defaultMoveReadyDelta with a whole number of
-// bytes. Zero is accepted and restores the old "nothing changed" rule.
+// bytes. Zero is accepted and means a round must move zero bytes.
 const moveReadyDeltaEnv = "CARLOS_MOVE_READY_DELTA_BYTES"
 
 // moveReadyDeltaFromEnv reads the readiness bar. An unset, unparsable or
@@ -359,6 +363,10 @@ func runMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec prov
 	mirror := func() (lease.MirrorStore, error) { return w.mirror(ctx, tgt.DataBucketRegion) }
 	srcPrefix := activator.HibernatePrefix(cfg.OwnPrefix, rec.Host)
 	dstPrefix := activator.MovesPrefix(rec.Host)
+	// The copy receipts (#175) live in this box's OWN bucket: the staging
+	// grant on the target is push-only, so receipts there could be
+	// written but never read back.
+	receipts := lease.Receipts{Bucket: cfg.OwnBucket, Key: activator.MoveReceiptsKey(rec.Host)}
 
 	switch rec.Move.State {
 	case provision.MovePreparing, provision.MoveReady:
@@ -366,7 +374,7 @@ func runMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec prov
 		if err != nil {
 			return err
 		}
-		round, err := lease.MirrorPrefix(ctx, m, cfg.OwnBucket, srcPrefix, tgt.DataBucket, dstPrefix)
+		round, err := lease.MirrorPrefix(ctx, m, cfg.OwnBucket, srcPrefix, tgt.DataBucket, dstPrefix, receipts)
 		if err != nil {
 			return err
 		}
@@ -376,12 +384,12 @@ func runMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec prov
 		// closes the gap itself (quiesce, fence, final checkpoint, a final
 		// round), so this bar only bounds how much that last round, and
 		// the downtime around it, has left to copy.
-		if rec.Move.State == provision.MovePreparing && round.BytesCopied <= cfg.ReadyDelta {
+		if rec.Move.State == provision.MovePreparing && round.DeltaBytes() <= cfg.ReadyDelta {
 			if _, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MovePromoteReady(cfg.Now())); err != nil && !errors.Is(err, provision.ErrMoveConflict) {
 				return err
 			}
 			nudgeSerial(ctx, s)
-			log.Printf("moves: %s: staged replica caught up in %s/%s (last round copied %d bytes in %d changes, bar %d) — ready to cut", rec.Host, tgt.DataBucket, dstPrefix, round.BytesCopied, round.Changed, cfg.ReadyDelta)
+			log.Printf("moves: %s: staged replica caught up in %s/%s (last round copied %d bytes, deferred %d, in %d changes; bar %d) — ready to cut", rec.Host, tgt.DataBucket, dstPrefix, round.BytesCopied, round.BytesDeferred, round.Changed, cfg.ReadyDelta)
 		}
 		return nil
 
@@ -399,6 +407,7 @@ func runMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec prov
 		if _, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MoveAbortComplete()); err != nil && !errors.Is(err, provision.ErrMoveConflict) {
 			return err
 		}
+		clearMoveReceipts(ctx, m, receipts, rec.Host)
 		nudgeSerial(ctx, s)
 		log.Printf("moves: %s: abort complete — staged copy deleted, instance stays in %q", rec.Host, rec.Region)
 		return nil
@@ -468,8 +477,16 @@ func runMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec prov
 		if err != nil {
 			return err
 		}
-		if _, err := lease.MirrorPrefix(ctx, m, cfg.OwnBucket, srcPrefix, tgt.DataBucket, dstPrefix); err != nil {
+		round, err := lease.MirrorPrefix(ctx, m, cfg.OwnBucket, srcPrefix, tgt.DataBucket, dstPrefix, receipts)
+		if err != nil {
 			return err
+		}
+		// A deferred object is one the source changed under this round, so
+		// staging is NOT byte-final. Nothing should write a quiesced,
+		// fenced, checkpointed source, but the purge below is
+		// irreversible, so it waits for a round that proves it.
+		if round.Deferred > 0 {
+			return fmt.Errorf("final mirror round: %d object(s) changed at the source during the copy; retrying the cut", round.Deferred)
 		}
 		// Step 5: the warm-cache purge.
 		activator.PurgeLocalDBArtifacts(dbPath, true)
@@ -477,6 +494,7 @@ func runMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec prov
 		if _, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MoveComplete()); err != nil && !errors.Is(err, provision.ErrMoveConflict) {
 			return err
 		}
+		clearMoveReceipts(ctx, m, receipts, rec.Host)
 		w.nudged.Delete(rec.Host)
 		// The flip's nudge is what turns the TARGET's mint from a
 		// 5-minute wait into a seconds-cadence converge.
@@ -485,6 +503,17 @@ func runMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec prov
 		return nil
 	}
 	return nil
+}
+
+// clearMoveReceipts deletes a finished or abandoned move's copy receipts.
+// Best-effort, after the record write that ended the move: receipts are
+// self-checking (a stale one can only fail to match, never vouch for the
+// wrong object), and some deployments' store policy denies DeleteObject on
+// the data bucket, so a failure costs one small object, never a move.
+func clearMoveReceipts(ctx context.Context, m lease.MirrorStore, rc lease.Receipts, host string) {
+	if err := m.Delete(ctx, rc.Bucket, rc.Key); err != nil {
+		log.Printf("moves: %s: could not delete copy receipts %s/%s: %v (harmless; they no longer match anything)", host, rc.Bucket, rc.Key, err)
+	}
 }
 
 // nudgeSerial bumps control/serial after a box-side move write, so the

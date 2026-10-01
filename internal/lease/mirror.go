@@ -1,14 +1,20 @@
 package lease
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"sort"
 	"strings"
 	"sync"
 
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 )
 
 // The staging mirror (issue #331, instance-move spec): a residence move
@@ -22,14 +28,30 @@ import (
 // destination bucket lives in ANOTHER region: the implementation holds one
 // client per side.
 
-// MirrorStore is the three S3 actions a delta round needs. List answers
+// MirrorStore is the S3 actions a delta round needs. List answers
 // key→object under a prefix (keys RELATIVE to the bucket root, not the
-// prefix); Copy is a server-side CopyObject; Delete removes one key.
+// prefix). Copy is a server-side CopyObject, conditional on srcETag when it
+// is set: a source that no longer carries that ETag answers
+// ErrCopySourceChanged and copies nothing. It returns the ETag the
+// destination object landed with. Delete removes one key. Get and Put read
+// and write one small whole object (the copy receipts); Get answers
+// ErrMirrorNotFound for a missing key.
 type MirrorStore interface {
 	List(ctx context.Context, bucket, prefix string) (map[string]MirrorObject, error)
-	Copy(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string) error
+	Copy(ctx context.Context, srcBucket, srcKey, srcETag, dstBucket, dstKey string) (dstETag string, err error)
 	Delete(ctx context.Context, bucket, key string) error
+	Get(ctx context.Context, bucket, key string) ([]byte, error)
+	Put(ctx context.Context, bucket, key string, body []byte) error
 }
+
+// ErrCopySourceChanged is a conditional Copy whose source was overwritten
+// after the round listed it. The round defers that object to the next
+// round rather than failing: a source that keeps changing is a busy
+// source, not a broken one.
+var ErrCopySourceChanged = errors.New("mirror: copy source changed since it was listed")
+
+// ErrMirrorNotFound is Get's answer for a key that does not exist.
+var ErrMirrorNotFound = errors.New("mirror: no such object")
 
 // MirrorObject is one listed object: the ETag the sameness test compares,
 // and the size a round's byte accounting adds up.
@@ -40,28 +62,87 @@ type MirrorObject struct {
 
 // MirrorRound is what one delta round did.
 type MirrorRound struct {
-	// Changed counts objects copied or deleted; 0 means the sides were
-	// identical when listed.
+	// Changed counts objects copied, deferred or deleted; 0 means the
+	// sides were identical when listed.
 	Changed int
-	// BytesCopied sums the listed SOURCE size of every object copied. It
-	// is what the move worker's readiness bar measures: an awake instance
-	// never reaches Changed == 0 (litestream writes new files and
-	// compaction rewrites old ones between any two listings), but the
-	// bytes a round had to copy bound the work left for the cut's round.
+	// BytesCopied sums the listed SOURCE size of every object copied.
 	BytesCopied int64
+	// Deferred counts objects whose conditional copy found the source
+	// overwritten since the listing (ErrCopySourceChanged); BytesDeferred
+	// sums their listed sizes. They are still to copy, so a round that
+	// has to be byte-final (the cut's) must not count as done while
+	// Deferred > 0.
+	Deferred      int
+	BytesDeferred int64
+}
+
+// DeltaBytes is how much the round found to move: copied plus deferred.
+// The move worker's readiness bar measures this. An awake instance never
+// reaches Changed == 0 (litestream writes new files and compaction
+// rewrites old ones between any two listings), but the bytes a round had
+// to move bound the work left for the cut's round.
+func (r MirrorRound) DeltaBytes() int64 { return r.BytesCopied + r.BytesDeferred }
+
+// Receipts names the object where a mirror keeps its copy receipts. The
+// zero value keeps none, and every object whose ETags differ is copied.
+//
+// Why receipts exist (#175): S3's CopyObject always writes a single-part
+// object, so copying a MULTIPART source (litestream uploads anything over
+// one 5 MiB part that way) lands a destination whose ETag differs from the
+// source's. ETag equality then reports every multipart object as changed
+// on every round, forever: production recopied six 138 MB level files a
+// round. A receipt records what one copy did: the source ETag and size it
+// copied, and the ETag the destination landed with. An object is skipped
+// when the source still lists that ETag and size AND the destination still
+// lists that destination ETag, and copied otherwise.
+//
+// The receipts object must live where the mirroring box can READ it. A
+// move's destination is push-only to the source box (it may list, put and
+// delete under moves/*, never get), so the move worker keeps them in the
+// SOURCE's own bucket, outside every prefix a restore or a promotion
+// reads. They are never data.
+type Receipts struct {
+	Bucket, Key string
+}
+
+// receiptBook is the receipts object's shape. It names the pair it
+// describes, and a book written for another pair is not evidence about
+// this one.
+type receiptBook struct {
+	V         int                    `json:"v"`
+	SrcBucket string                 `json:"src_bucket"`
+	SrcPrefix string                 `json:"src_prefix"`
+	DstBucket string                 `json:"dst_bucket"`
+	DstPrefix string                 `json:"dst_prefix"`
+	Objects   map[string]copyReceipt `json:"objects"` // relative key → receipt
+}
+
+// copyReceipt is one completed copy whose destination ETag differs from
+// its source's. Only such copies get one: where the ETags already match,
+// the plain equality test needs no help.
+type copyReceipt struct {
+	SrcETag string `json:"src_etag"`
+	SrcSize int64  `json:"src_size"`
+	DstETag string `json:"dst_etag"`
 }
 
 // MirrorPrefix makes dstBucket/dstPrefix an exact mirror of
-// srcBucket/srcPrefix: copy keys that are new or whose ETag differs, delete
-// keys the source no longer has (litestream retention must hold in staging
-// too — a restore that replays pruned WAL segments is a restore nobody
-// tested). Returns what the round did; on error, what it did before the
-// failure.
+// srcBucket/srcPrefix: copy keys that are new or changed, delete keys the
+// source no longer has (litestream retention must hold in staging too: a
+// restore that replays pruned WAL segments is a restore nobody tested).
+// Returns what the round did; on error, what it did before the failure.
 //
-// ETag equality is a valid sameness test here even for multipart uploads:
-// both sides of a server-side COPY carry the copy's own single-part ETag,
-// and litestream's own objects are single PUTs.
-func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstBucket, dstPrefix string) (MirrorRound, error) {
+// "Unchanged" is exact, never a guess from size: either the two listed
+// ETags are equal (a single-part source, whose copy keeps its ETag), or a
+// receipt (see Receipts) proves the destination is this mirror's copy of
+// exactly the source version now listed.
+//
+// Crash safety: a receipt is written only AFTER the copy it describes
+// returned, carrying the ETag that copy returned, once per round at the
+// end. A crash before that write loses receipts, and the next round copies
+// those objects once more. It can never produce a wrong skip, because a
+// skip needs the destination to still list the ETag the copy produced.
+func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstBucket, dstPrefix string, rc Receipts) (MirrorRound, error) {
 	// Both prefixes are DIRECTORY boundaries, normalized here to end in
 	// "/": activator.HibernatePrefix carries none (path.Join), MovesPrefix
 	// carries one, and relative-key math over a slashless prefix would both
@@ -81,6 +162,7 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 	if err != nil {
 		return MirrorRound{}, fmt.Errorf("mirror: list staging %s/%s: %w", dstBucket, dstPrefix, err)
 	}
+	book := receiptLedger{m: m, rc: rc, want: receiptBook{V: 1, SrcBucket: srcBucket, SrcPrefix: srcPrefix, DstBucket: dstBucket, DstPrefix: dstPrefix}}
 	// Deterministic order: a failed round resumes the same way everywhere.
 	rel := make([]string, 0, len(src))
 	for k := range src {
@@ -99,14 +181,43 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 			continue
 		}
 		sk, dk := srcPrefix+r, dstPrefix+r
-		if d, ok := dst[dk]; ok && d.ETag == src[sk].ETag {
+		s := src[sk]
+		d, staged := dst[dk]
+		if staged && d.ETag == s.ETag {
 			continue
 		}
-		if err := m.Copy(ctx, srcBucket, sk, dstBucket, dk); err != nil {
+		if staged {
+			rcpt, ok, err := book.get(ctx, r)
+			if err != nil {
+				return round, err
+			}
+			if ok && rcpt.SrcETag == s.ETag && rcpt.SrcSize == s.Size && rcpt.DstETag == d.ETag && d.Size == s.Size {
+				continue
+			}
+		}
+		etag, err := m.Copy(ctx, srcBucket, sk, s.ETag, dstBucket, dk)
+		if errors.Is(err, ErrCopySourceChanged) {
+			book.drop(r)
+			round.Changed++
+			round.Deferred++
+			round.BytesDeferred += s.Size
+			continue
+		}
+		if err != nil {
+			book.save(ctx) // best effort: what already landed keeps its receipts
 			return round, fmt.Errorf("mirror: copy %s: %w", sk, err)
 		}
 		round.Changed++
-		round.BytesCopied += src[sk].Size
+		round.BytesCopied += s.Size
+		if etag != "" && etag != s.ETag {
+			// A failed read here loses this receipt (one recopy next
+			// round), never a wrong skip.
+			if err := book.set(ctx, r, copyReceipt{SrcETag: s.ETag, SrcSize: s.Size, DstETag: etag}); err != nil {
+				return round, err
+			}
+		} else {
+			book.drop(r)
+		}
 	}
 	for dk := range dst {
 		r := dk[len(dstPrefix):]
@@ -115,12 +226,124 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 		}
 		if _, ok := src[srcPrefix+r]; !ok {
 			if err := m.Delete(ctx, dstBucket, dk); err != nil {
+				book.save(ctx)
 				return round, fmt.Errorf("mirror: delete %s: %w", dk, err)
 			}
+			book.drop(r)
 			round.Changed++
 		}
 	}
+	book.prune(func(r string) bool { _, ok := src[srcPrefix+r]; return ok })
+	if err := book.save(ctx); err != nil {
+		return round, err
+	}
 	return round, nil
+}
+
+// receiptLedger is one round's view of the receipts object. It reads the
+// object lazily, on the first object whose ETags differ, so a round over
+// single-part objects only costs no request it did not cost before.
+type receiptLedger struct {
+	m      MirrorStore
+	rc     Receipts
+	want   receiptBook // the pair this round mirrors; Objects unused
+	loaded bool
+	book   map[string]copyReceipt
+	dirty  bool
+}
+
+func (l *receiptLedger) load(ctx context.Context) error {
+	if l.loaded || l.rc.Key == "" {
+		return nil
+	}
+	body, err := l.m.Get(ctx, l.rc.Bucket, l.rc.Key)
+	if err != nil && !errors.Is(err, ErrMirrorNotFound) {
+		// Not loaded: a failed read must never be saved over as if the
+		// book were empty.
+		return fmt.Errorf("mirror: read receipts %s/%s: %w", l.rc.Bucket, l.rc.Key, err)
+	}
+	l.loaded = true
+	l.book = map[string]copyReceipt{}
+	if err != nil {
+		return nil // no receipts yet
+	}
+	var b receiptBook
+	if json.Unmarshal(body, &b) != nil || b.V != 1 || b.SrcBucket != l.want.SrcBucket || b.SrcPrefix != l.want.SrcPrefix ||
+		b.DstBucket != l.want.DstBucket || b.DstPrefix != l.want.DstPrefix {
+		// Unreadable, or written for another pair: no evidence at all.
+		// Rewritten at the end of the round.
+		l.dirty = true
+		return nil
+	}
+	for k, v := range b.Objects {
+		l.book[k] = v
+	}
+	return nil
+}
+
+func (l *receiptLedger) get(ctx context.Context, rel string) (copyReceipt, bool, error) {
+	if err := l.load(ctx); err != nil {
+		return copyReceipt{}, false, err
+	}
+	r, ok := l.book[rel]
+	return r, ok, nil
+}
+
+// set records a completed copy. It reads the book first if this round
+// has not (a copy to a key the destination lacked needs no lookup), so the
+// write at the end of the round keeps every other receipt.
+func (l *receiptLedger) set(ctx context.Context, rel string, r copyReceipt) error {
+	if l.rc.Key == "" {
+		return nil
+	}
+	if err := l.load(ctx); err != nil {
+		return err
+	}
+	if old, ok := l.book[rel]; !ok || old != r {
+		l.book[rel] = r
+		l.dirty = true
+	}
+	return nil
+}
+
+// drop forgets rel's receipt. Only a book already read can hold one.
+func (l *receiptLedger) drop(rel string) {
+	if !l.loaded {
+		return
+	}
+	if _, ok := l.book[rel]; ok {
+		delete(l.book, rel)
+		l.dirty = true
+	}
+}
+
+func (l *receiptLedger) prune(keep func(rel string) bool) {
+	if !l.loaded {
+		return
+	}
+	for rel := range l.book {
+		if !keep(rel) {
+			delete(l.book, rel)
+			l.dirty = true
+		}
+	}
+}
+
+func (l *receiptLedger) save(ctx context.Context) error {
+	if !l.dirty || l.rc.Key == "" {
+		return nil
+	}
+	b := l.want
+	b.Objects = l.book
+	body, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	if err := l.m.Put(ctx, l.rc.Bucket, l.rc.Key, body); err != nil {
+		return fmt.Errorf("mirror: write receipts %s/%s: %w", l.rc.Bucket, l.rc.Key, err)
+	}
+	l.dirty = false
+	return nil
 }
 
 // leaseLockName is the coordination file this package's own leaser keeps
@@ -188,7 +411,7 @@ func (m *s3Mirror) list(ctx context.Context, c *awss3.Client, bucket, prefix str
 			}
 			var obj MirrorObject
 			if o.ETag != nil {
-				obj.ETag = *o.ETag
+				obj.ETag = normalizeETag(*o.ETag)
 			}
 			if o.Size != nil {
 				obj.Size = *o.Size
@@ -224,15 +447,83 @@ func (m *s3Mirror) List(ctx context.Context, bucket, prefix string) (map[string]
 	return out, nil
 }
 
-func (m *s3Mirror) Copy(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string) error {
+// normalizeETag strips the quotes S3 wraps an ETag in, so a listing and a
+// CopyObject result compare equal when they name the same object: a
+// receipt whose quoting differed from the next listing's would never match,
+// and the recopy-forever bug would come back silently.
+func normalizeETag(et string) string { return strings.Trim(et, `"`) }
+
+// clientFor is the client List bound bucket to, or fallback if this pair
+// has never listed it.
+func (m *s3Mirror) clientFor(bucket string, fallback *awss3.Client) *awss3.Client {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c := m.byBucket[bucket]; c != nil {
+		return c
+	}
+	return fallback
+}
+
+func (m *s3Mirror) Copy(ctx context.Context, srcBucket, srcKey, srcETag, dstBucket, dstKey string) (string, error) {
 	source := url.PathEscape(srcBucket + "/" + srcKey)
-	_, err := m.dst.CopyObject(ctx, &awss3.CopyObjectInput{
-		Bucket: &dstBucket, Key: &dstKey, CopySource: &source,
-	})
+	in := &awss3.CopyObjectInput{Bucket: &dstBucket, Key: &dstKey, CopySource: &source}
+	if srcETag != "" {
+		quoted := `"` + normalizeETag(srcETag) + `"`
+		in.CopySourceIfMatch = &quoted
+	}
+	out, err := m.dst.CopyObject(ctx, in)
+	if err != nil {
+		var ae smithy.APIError
+		if srcETag != "" && errors.As(err, &ae) && ae.ErrorCode() == "PreconditionFailed" {
+			return "", ErrCopySourceChanged
+		}
+		return "", err
+	}
+	if out.CopyObjectResult == nil || out.CopyObjectResult.ETag == nil {
+		return "", nil // no receipt possible; the next round recopies
+	}
+	return normalizeETag(*out.CopyObjectResult.ETag), nil
+}
+
+// Delete goes to the client List bound the bucket to: the receipts object
+// lives in the SOURCE's bucket, which the destination's client cannot
+// reach. A bucket this pair never listed (an abort after an agent restart
+// lists only the target) tries the destination client, as before, then
+// the source's; if both fail, the destination's error is the one reported.
+func (m *s3Mirror) Delete(ctx context.Context, bucket, key string) error {
+	in := &awss3.DeleteObjectInput{Bucket: &bucket, Key: &key}
+	if c := m.clientFor(bucket, nil); c != nil {
+		_, err := c.DeleteObject(ctx, in)
+		return err
+	}
+	_, err := m.dst.DeleteObject(ctx, in)
+	if err != nil && m.src != m.dst {
+		if _, err2 := m.src.DeleteObject(ctx, in); err2 == nil {
+			return nil
+		}
+	}
 	return err
 }
 
-func (m *s3Mirror) Delete(ctx context.Context, bucket, key string) error {
-	_, err := m.dst.DeleteObject(ctx, &awss3.DeleteObjectInput{Bucket: &bucket, Key: &key})
+// Get and Put serve the receipts object, which lives in the source's own
+// bucket: the bound client, else the source's.
+func (m *s3Mirror) Get(ctx context.Context, bucket, key string) ([]byte, error) {
+	out, err := m.clientFor(bucket, m.src).GetObject(ctx, &awss3.GetObjectInput{Bucket: &bucket, Key: &key})
+	if err != nil {
+		var nsk *s3types.NoSuchKey
+		if errors.As(err, &nsk) {
+			return nil, ErrMirrorNotFound
+		}
+		return nil, err
+	}
+	defer out.Body.Close()
+	return io.ReadAll(out.Body)
+}
+
+func (m *s3Mirror) Put(ctx context.Context, bucket, key string, body []byte) error {
+	ct := "application/json"
+	_, err := m.clientFor(bucket, m.src).PutObject(ctx, &awss3.PutObjectInput{
+		Bucket: &bucket, Key: &key, Body: bytes.NewReader(body), ContentType: &ct,
+	})
 	return err
 }
