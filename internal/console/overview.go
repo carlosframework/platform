@@ -72,6 +72,14 @@ type OverviewStats struct {
 	CPUSum *float64
 	MemSum *int64
 
+	// DBSizeSum is this app's total on-disk SQLite footprint (each route's
+	// file plus its -wal, status.BoxMetrics.RouteDBBytes via dbJoin), summed
+	// across every one of the account's own routes with a sized database —
+	// not gated on the metrics sweep reporting, since a hibernating
+	// instance's database is still on disk and still worth showing. Nil
+	// when no route could be sized.
+	DBSizeSum *int64
+
 	// Domains, and how many need someone's attention: a custom domain not
 	// pointing here yet, or a cert that is not ready.
 	DomainTotal     int
@@ -93,7 +101,7 @@ type OverviewStats struct {
 // instance count and the domains count must skip rows stamped with another
 // account — a same-named app elsewhere must not inflate this dashboard or
 // wave its failed cert on it.
-func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, versions []VersionView) OverviewStats {
+func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, versions []VersionView, dbJoin boxJoin) OverviewStats {
 	st := OverviewStats{MetricsUnavailable: metrics == nil}
 	st.Deployment = observedDeployment(view.Routes, acct)
 	reporting := make(map[string]bool, len(metrics))
@@ -118,6 +126,12 @@ func assembleOverview(view *AppView, acct string, metrics []InstanceMetrics, ver
 	for _, rt := range view.Routes {
 		if rt.Account != acct || rt.Platform {
 			continue
+		}
+		if n := dbJoin.dbSize(rt.Host); n != nil {
+			if st.DBSizeSum == nil {
+				st.DBSizeSum = new(int64)
+			}
+			*st.DBSizeSum += *n
 		}
 		if rt.Kind == "sidecar" {
 			st.SidecarTotal++

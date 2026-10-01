@@ -37,6 +37,15 @@
     <p class="tile-value">{{pct .CPUSum}} · {{bytesOrDash .MemSum}}</p>
     <p class="tile-detail">{{if .CPUSum}}CPU · memory, from the copies responding{{else if .MetricsUnavailable}}no data right now{{else}}no recent data{{end}}</p>
   </a>
+  {{/* Sizes come from the routes, not the metrics sweep: a sleeping copy's
+       database is still on disk. Hidden for apps that run nothing. */}}
+  {{if or .DBSizeSum .InstanceExpected}}
+  <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/instances">
+    <h2>Database</h2>
+    <p class="tile-value">{{bytesOrDash .DBSizeSum}}</p>
+    <p class="tile-detail">{{if .DBSizeSum}}on disk, including copies that are asleep{{else}}no size reported yet{{end}}</p>
+  </a>
+  {{end}}
   <a class="tile" href="{{$.Nav}}/apps/{{$.AppName}}/settings/domains">
     <h2>Web addresses</h2>
     <p class="tile-value">{{.DomainTotal}}</p>

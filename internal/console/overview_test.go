@@ -12,12 +12,14 @@ package console
 // says so.
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // f64 and i64 are the pointer literals InstanceMetrics carries — nil is a
@@ -30,7 +32,7 @@ func TestOverviewLiveVersionFromOwnedRoutes(t *testing.T) {
 		{Name: "beta", Version: "v9"},
 		{Name: "stable", Version: "v7", Err: "obsolete unreadable pointer"},
 	}, Routes: []RouteView{{Host: "kass.example", Account: "bab", Channel: "edge", Version: "v9"}}}
-	st := assembleOverview(view, "bab", nil, nil)
+	st := assembleOverview(view, "bab", nil, nil, boxJoin{})
 	if !st.Deployment.HasReportedVersion() {
 		t.Fatal("an app with a reported route version is not reported deployed")
 	}
@@ -39,7 +41,7 @@ func TestOverviewLiveVersionFromOwnedRoutes(t *testing.T) {
 	}
 
 	// A pointer with no owned route is a target, not a deployment.
-	st = assembleOverview(&AppView{App: "kass", Channels: []ChannelView{{Name: "stable", Version: "v9"}}}, "bab", nil, nil)
+	st = assembleOverview(&AppView{App: "kass", Channels: []ChannelView{{Name: "stable", Version: "v9"}}}, "bab", nil, nil, boxJoin{})
 	if st.Deployment.HasReportedVersion() || st.Deployment.UniformVersion() != "" {
 		t.Fatalf("a never-promoted app reads as live: %+v", st)
 	}
@@ -52,7 +54,7 @@ func TestOverviewUnknownRouteVersionIsUnknownNotOffline(t *testing.T) {
 	view := &AppView{App: "kass", Channels: []ChannelView{
 		{Name: "stable", Err: "signature does not verify"},
 	}, Routes: []RouteView{{Host: "kass.example", Account: "bab", Channel: "stable"}}}
-	st := assembleOverview(view, "bab", nil, nil)
+	st := assembleOverview(view, "bab", nil, nil, boxJoin{})
 	if st.Deployment.HasReportedVersion() {
 		t.Fatal("an unreadable pointer was reported as a known live version")
 	}
@@ -88,7 +90,7 @@ func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
 		{Host: "d", CPUFrac: f64(99), MemBytes: i64(99), Hibernate: true},
 		{Host: "e"},
 	}
-	st := assembleOverview(view, "bab", metrics, nil)
+	st := assembleOverview(view, "bab", metrics, nil, boxJoin{})
 	if st.InstanceTotal != 5 {
 		t.Fatalf("InstanceTotal = %d, want 5 (the routes, not the sweep, and never another account's)", st.InstanceTotal)
 	}
@@ -111,7 +113,7 @@ func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
 	// Nobody reported: nil, not zero. A zero here would render as "0%" and
 	// claim an idle app where there is simply no reading.
 	quietView := &AppView{App: "kass", Routes: []RouteView{{Host: "a", Account: "bab", Kind: "instance"}, {Host: "b", Account: "bab", Kind: "instance"}}}
-	quiet := assembleOverview(quietView, "bab", []InstanceMetrics{{Host: "a"}, {Host: "b"}}, nil)
+	quiet := assembleOverview(quietView, "bab", []InstanceMetrics{{Host: "a"}, {Host: "b"}}, nil, boxJoin{})
 	if quiet.CPUSum != nil || quiet.MemSum != nil {
 		t.Fatalf("sums = %v %v with nothing reporting, want nil so the tiles show the em-dash",
 			quiet.CPUSum, quiet.MemSum)
@@ -122,7 +124,7 @@ func TestOverviewSumsOnlyReportingInstances(t *testing.T) {
 
 	// The sweep FAILED (nil metrics): the count must survive — "readings
 	// unavailable" is not "no hosts yet".
-	failed := assembleOverview(quietView, "bab", nil, nil)
+	failed := assembleOverview(quietView, "bab", nil, nil, boxJoin{})
 	if failed.InstanceTotal != 2 {
 		t.Fatalf("InstanceTotal = %d after a failed sweep, want the routes' 2", failed.InstanceTotal)
 	}
@@ -143,7 +145,7 @@ func TestOverviewSeparatesNoReadings(t *testing.T) {
 		{Host: "d.x", Kind: "instance", Account: "acct1", Hibernate: true},   // asleep
 	}, Domains: []DomainView{{}, {}, {}, {}}}
 	metrics := []InstanceMetrics{{Host: "a.x", Box: "box1"}}
-	st := assembleOverview(view, "acct1", metrics, nil)
+	st := assembleOverview(view, "acct1", metrics, nil, boxJoin{})
 	if st.InstanceExpected != 4 || st.InstanceReporting != 1 || st.InstanceAsleep != 1 ||
 		st.InstanceNoReadings != 1 || st.InstanceCounted != 3 {
 		t.Fatalf("counts: %+v", st)
@@ -188,7 +190,7 @@ func TestOverviewDomainAttentionCountsGuidanceAndFailedTLS(t *testing.T) {
 			{Domain: "e.example.com", TLS: "ready", Guidance: "Point an A record for e.example.com at ..."},
 			{Domain: "f.example.com", TLS: "failed: dns-01 timeout"},
 		}}
-	st := assembleOverview(view, "bab", nil, nil)
+	st := assembleOverview(view, "bab", nil, nil, boxJoin{})
 	if st.DomainTotal != 5 {
 		t.Fatalf("DomainTotal = %d, want 5 — the other account's domain is not this tenant's", st.DomainTotal)
 	}
@@ -220,7 +222,7 @@ func TestOverviewReleasesCapped(t *testing.T) {
 	for i := range full {
 		full[i] = VersionView{Version: "v" + string(rune('a'+i))}
 	}
-	st := assembleOverview(&AppView{App: "kass"}, "bab", nil, full)
+	st := assembleOverview(&AppView{App: "kass"}, "bab", nil, full, boxJoin{})
 	if st.ReleaseCount != versionsCap || !st.ReleasesCapped {
 		t.Fatalf("count/capped = %d/%v, want %d/true", st.ReleaseCount, st.ReleasesCapped, versionsCap)
 	}
@@ -228,11 +230,11 @@ func TestOverviewReleasesCapped(t *testing.T) {
 		t.Fatalf("LatestVersion = %q, want the head of the newest-first list (%q)", st.LatestVersion, full[0].Version)
 	}
 
-	short := assembleOverview(&AppView{App: "kass"}, "bab", nil, full[:versionsCap-1])
+	short := assembleOverview(&AppView{App: "kass"}, "bab", nil, full[:versionsCap-1], boxJoin{})
 	if short.ReleasesCapped {
 		t.Fatalf("a list one short of the cap was reported capped (%d)", short.ReleaseCount)
 	}
-	none := assembleOverview(&AppView{App: "kass"}, "bab", nil, nil)
+	none := assembleOverview(&AppView{App: "kass"}, "bab", nil, nil, boxJoin{})
 	if none.ReleaseCount != 0 || none.ReleasesCapped || none.LatestVersion != "" {
 		t.Fatalf("empty release list = %+v, want zeros and no version", none)
 	}
@@ -572,7 +574,7 @@ func TestOverviewAndAppListAgreeWhenFailedRouteHasNoVersion(t *testing.T) {
 		Host: "kass.example", Account: "bab", Kind: "instance", Status: "failed", Provisioned: true,
 	}}}
 	row := summarize(view, "bab")
-	overview := assembleOverview(&view, "bab", []InstanceMetrics{}, nil)
+	overview := assembleOverview(&view, "bab", []InstanceMetrics{}, nil, boxJoin{})
 	if row.Verdict != "attention" || overview.Verdict != "attention" {
 		t.Fatalf("list=%q overview=%q, want attention on both pages", row.Verdict, overview.Verdict)
 	}
@@ -587,7 +589,7 @@ func TestOverviewIgnoresPlatformAliasWithoutInventingStaticVersion(t *testing.T)
 		},
 		Channels: []ChannelView{{Name: "edge", Version: "site-v3"}},
 	}
-	st := assembleOverview(&view, "bab", []InstanceMetrics{}, nil)
+	st := assembleOverview(&view, "bab", []InstanceMetrics{}, nil, boxJoin{})
 	if st.Verdict != "ok" || st.Deployment.RouteCount != 1 || st.Deployment.ReportableCount != 0 || st.Deployment.HasReportedVersion() {
 		t.Fatalf("overview = %+v, want a healthy static deployment with no invented observation", st)
 	}
@@ -596,7 +598,7 @@ func TestOverviewIgnoresPlatformAliasWithoutInventingStaticVersion(t *testing.T)
 func TestServiceOnlyAppIsPresentAndHealthyOnBothPages(t *testing.T) {
 	view := AppView{App: "proxy", Routes: []RouteView{{Host: "proxy.example", Account: "bab", Kind: "service", Status: "ready"}}}
 	row := summarize(view, "bab")
-	overview := assembleOverview(&view, "bab", []InstanceMetrics{}, nil)
+	overview := assembleOverview(&view, "bab", []InstanceMetrics{}, nil, boxJoin{})
 	if row.Verdict != "ok" || overview.Verdict != "ok" || !overview.Deployment.HasRoutes() || overview.Deployment.ReportableCount != 0 {
 		t.Fatalf("list=%+v overview=%+v, want a present healthy service with no version report", row, overview)
 	}
@@ -608,7 +610,7 @@ func TestStaticPlusSilentInstanceIsUnknownOnBothPages(t *testing.T) {
 		{Host: "app.example", Account: "bab", Kind: "instance"},
 	}}
 	row := summarize(view, "bab")
-	overview := assembleOverview(&view, "bab", []InstanceMetrics{}, nil)
+	overview := assembleOverview(&view, "bab", []InstanceMetrics{}, nil, boxJoin{})
 	if row.Verdict != "unknown" || overview.Verdict != "unknown" {
 		t.Fatalf("list=%q overview=%q, want unknown on both pages", row.Verdict, overview.Verdict)
 	}
@@ -622,7 +624,7 @@ func TestPlatformOnlyFailureDoesNotCreateCrossPageAttention(t *testing.T) {
 		Host: "alias.bab.oncarlos.com", Account: "bab", Platform: true, Status: "failed",
 	}}, Domains: []DomainView{{Guidance: "ignored platform guidance"}}}
 	row := summarize(view, "bab")
-	overview := assembleOverview(&view, "bab", []InstanceMetrics{}, nil)
+	overview := assembleOverview(&view, "bab", []InstanceMetrics{}, nil, boxJoin{})
 	if row.Verdict != "notdeployed" || overview.Verdict != "notdeployed" {
 		t.Fatalf("list=%q overview=%q, want notdeployed on both pages", row.Verdict, overview.Verdict)
 	}
@@ -634,7 +636,7 @@ func TestOverviewExpectedCountsInstanceKindOnly(t *testing.T) {
 		{Host: "b", Account: "bab", Kind: "static"},
 		{Host: "c", Account: "other", Kind: "instance"},
 	}}
-	st := assembleOverview(view, "bab", []InstanceMetrics{}, nil)
+	st := assembleOverview(view, "bab", []InstanceMetrics{}, nil, boxJoin{})
 	if st.InstanceExpected != 1 {
 		t.Errorf("InstanceExpected = %d, want 1 (instance-kind, this account only)", st.InstanceExpected)
 	}
@@ -656,12 +658,42 @@ func TestOverviewCountsSidecarsSeparately(t *testing.T) {
 		// Another account's sidecar must not count here either.
 		{Host: "bot.eleven.other.sidecar.internal", Account: "other", Kind: "sidecar"},
 	}}
-	st := assembleOverview(view, "bab", []InstanceMetrics{}, nil)
+	st := assembleOverview(view, "bab", []InstanceMetrics{}, nil, boxJoin{})
 	if st.InstanceTotal != 1 {
 		t.Errorf("InstanceTotal = %d, want 1 — sidecars must not inflate it", st.InstanceTotal)
 	}
 	if st.SidecarTotal != 2 {
 		t.Errorf("SidecarTotal = %d, want 2 (this account's sidecars only)", st.SidecarTotal)
+	}
+}
+
+// TestOverviewDBSizeSumsEveryRouteRegardlessOfReporting: a hibernating
+// instance's database is still sitting on disk even though the metrics
+// sweep hears nothing from it, so the Database tile's size must come from
+// the account's ROUTES (via dbJoin, the same status.BoxMetrics.RouteDBBytes
+// join the instances/routes APIs already use), not be gated on the sweep
+// the way CPU/Mem are. It must also stay tenant-scoped like every other
+// number assembleOverview produces.
+func TestOverviewDBSizeSumsEveryRouteRegardlessOfReporting(t *testing.T) {
+	view := &AppView{App: "ips", Routes: []RouteView{
+		{Host: "a", Account: "bab", Kind: "instance"},
+		{Host: "b", Account: "bab", Kind: "instance", Hibernate: true},
+		{Host: "c", Account: "bab", Kind: "instance"}, // no sized database
+		{Host: "theirs", Account: "other", Kind: "instance"},
+	}}
+	join := boxJoin{dbBytes: map[string]int64{
+		"a":      1 << 20,
+		"b":      2 << 20, // asleep, unreported by the sweep, still on disk
+		"theirs": 99 << 20,
+	}}
+	st := assembleOverview(view, "bab", nil, nil, join)
+	if st.DBSizeSum == nil || *st.DBSizeSum != 3<<20 {
+		t.Fatalf("DBSizeSum = %v, want 3MiB (a+b only — hibernating counts, another account never does)", st.DBSizeSum)
+	}
+
+	none := assembleOverview(&AppView{App: "kass", Routes: []RouteView{{Host: "x", Account: "bab", Kind: "instance"}}}, "bab", nil, nil, boxJoin{})
+	if none.DBSizeSum != nil {
+		t.Fatalf("DBSizeSum = %v with no route sized, want nil so the tile shows the em-dash", none.DBSizeSum)
 	}
 }
 
@@ -700,5 +732,29 @@ func TestAppPageShowsPartialMismatchNotFullAlarm(t *testing.T) {
 	}
 	if !strings.Contains(body, `/account-review`) {
 		t.Errorf("the partial-mismatch banner does not link to diagnostics:\n%s", body)
+	}
+}
+
+// TestAppOverviewDatabaseTileRenders: the tile shows the sized database from
+// a fresh box's status, and says so plainly when nothing has been sized.
+func TestAppOverviewDatabaseTileRenders(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.addRoute(t, registry.Route{Host: "owned.example.com", Kind: "instance",
+		Status: "ready", App: "kass", Backing: registry.BackingUnit})
+	c := signInPaul(t, fx)
+
+	_, _, body := get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, "<h2>Database</h2>") || !strings.Contains(body, "no size reported yet") {
+		t.Fatalf("unsized app: want the Database tile saying no size yet in:\n%s", body)
+	}
+
+	box := status.CollectBox(nil, status.Probes{MachineID: "box1"}, time.Now())
+	box.Metrics = &status.BoxMetrics{RouteDBBytes: map[string]int64{"owned.example.com": 3 << 20}}
+	if err := status.WriteBox(context.Background(), fx.rel, box); err != nil {
+		t.Fatal(err)
+	}
+	_, _, body = get(t, c, fx.u("/apps/kass"))
+	if !strings.Contains(body, "3.0 MB") || !strings.Contains(body, "on disk, including copies that are asleep") {
+		t.Fatalf("sized app: want 3.0 MB on the Database tile in:\n%s", body)
 	}
 }
