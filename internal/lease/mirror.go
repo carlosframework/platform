@@ -15,32 +15,53 @@ import (
 // copies the instance's REPLICA prefix — the litestream generations the
 // activator already maintains — never the database itself. MirrorPrefix is
 // the one delta round; the move worker calls it repeatedly until a round
-// reports nothing changed, and once more after the child is down.
+// copies little enough that the cut's own round is cheap, and once more
+// after the child is down.
 //
 // The interface exists for the tests (an in-memory fake) and because the
 // destination bucket lives in ANOTHER region: the implementation holds one
 // client per side.
 
 // MirrorStore is the three S3 actions a delta round needs. List answers
-// key→ETag under a prefix (keys RELATIVE to the bucket root, not the
+// key→object under a prefix (keys RELATIVE to the bucket root, not the
 // prefix); Copy is a server-side CopyObject; Delete removes one key.
 type MirrorStore interface {
-	List(ctx context.Context, bucket, prefix string) (map[string]string, error)
+	List(ctx context.Context, bucket, prefix string) (map[string]MirrorObject, error)
 	Copy(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string) error
 	Delete(ctx context.Context, bucket, key string) error
+}
+
+// MirrorObject is one listed object: the ETag the sameness test compares,
+// and the size a round's byte accounting adds up.
+type MirrorObject struct {
+	ETag string
+	Size int64
+}
+
+// MirrorRound is what one delta round did.
+type MirrorRound struct {
+	// Changed counts objects copied or deleted; 0 means the sides were
+	// identical when listed.
+	Changed int
+	// BytesCopied sums the listed SOURCE size of every object copied. It
+	// is what the move worker's readiness bar measures: an awake instance
+	// never reaches Changed == 0 (litestream writes new files and
+	// compaction rewrites old ones between any two listings), but the
+	// bytes a round had to copy bound the work left for the cut's round.
+	BytesCopied int64
 }
 
 // MirrorPrefix makes dstBucket/dstPrefix an exact mirror of
 // srcBucket/srcPrefix: copy keys that are new or whose ETag differs, delete
 // keys the source no longer has (litestream retention must hold in staging
 // too — a restore that replays pruned WAL segments is a restore nobody
-// tested). Returns how many objects changed; 0 means the sides were
-// identical when listed — the move worker's "caught up".
+// tested). Returns what the round did; on error, what it did before the
+// failure.
 //
 // ETag equality is a valid sameness test here even for multipart uploads:
 // both sides of a server-side COPY carry the copy's own single-part ETag,
 // and litestream's own objects are single PUTs.
-func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstBucket, dstPrefix string) (int, error) {
+func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstBucket, dstPrefix string) (MirrorRound, error) {
 	// Both prefixes are DIRECTORY boundaries, normalized here to end in
 	// "/": activator.HibernatePrefix carries none (path.Join), MovesPrefix
 	// carries one, and relative-key math over a slashless prefix would both
@@ -54,11 +75,11 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 	}
 	src, err := m.List(ctx, srcBucket, srcPrefix)
 	if err != nil {
-		return 0, fmt.Errorf("mirror: list source %s/%s: %w", srcBucket, srcPrefix, err)
+		return MirrorRound{}, fmt.Errorf("mirror: list source %s/%s: %w", srcBucket, srcPrefix, err)
 	}
 	dst, err := m.List(ctx, dstBucket, dstPrefix)
 	if err != nil {
-		return 0, fmt.Errorf("mirror: list staging %s/%s: %w", dstBucket, dstPrefix, err)
+		return MirrorRound{}, fmt.Errorf("mirror: list staging %s/%s: %w", dstBucket, dstPrefix, err)
 	}
 	// Deterministic order: a failed round resumes the same way everywhere.
 	rel := make([]string, 0, len(src))
@@ -66,25 +87,26 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 		rel = append(rel, k[len(srcPrefix):])
 	}
 	sort.Strings(rel)
-	changed := 0
+	var round MirrorRound
 	for _, r := range rel {
 		// The lease's lock.json is COORDINATION state, not data (live
 		// rehearsal catch, 2026-08-29): the renewer rewrites it on every
-		// TTL renewal, so mirroring it makes "changed==0" unreachable for
-		// any awake instance — and promoting it would hand the target a
+		// TTL renewal, so mirroring it would put a change in every round
+		// for any awake instance — and promoting it would hand the target a
 		// stale foreign lease. Skipped on both sides: never copied, and
 		// the destination's own copy (if any) is never deleted.
 		if r == leaseLockName {
 			continue
 		}
 		sk, dk := srcPrefix+r, dstPrefix+r
-		if et, ok := dst[dk]; ok && et == src[sk] {
+		if d, ok := dst[dk]; ok && d.ETag == src[sk].ETag {
 			continue
 		}
 		if err := m.Copy(ctx, srcBucket, sk, dstBucket, dk); err != nil {
-			return changed, fmt.Errorf("mirror: copy %s: %w", sk, err)
+			return round, fmt.Errorf("mirror: copy %s: %w", sk, err)
 		}
-		changed++
+		round.Changed++
+		round.BytesCopied += src[sk].Size
 	}
 	for dk := range dst {
 		r := dk[len(dstPrefix):]
@@ -93,12 +115,12 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 		}
 		if _, ok := src[srcPrefix+r]; !ok {
 			if err := m.Delete(ctx, dstBucket, dk); err != nil {
-				return changed, fmt.Errorf("mirror: delete %s: %w", dk, err)
+				return round, fmt.Errorf("mirror: delete %s: %w", dk, err)
 			}
-			changed++
+			round.Changed++
 		}
 	}
-	return changed, nil
+	return round, nil
 }
 
 // leaseLockName is the coordination file this package's own leaser keeps
@@ -152,8 +174,8 @@ func NewS3Mirror(ctx context.Context, srcRegion, dstRegion string) (MirrorStore,
 	return &s3Mirror{src: src, dst: dst, byBucket: map[string]*awss3.Client{}}, nil
 }
 
-func (m *s3Mirror) list(ctx context.Context, c *awss3.Client, bucket, prefix string) (map[string]string, error) {
-	out := map[string]string{}
+func (m *s3Mirror) list(ctx context.Context, c *awss3.Client, bucket, prefix string) (map[string]MirrorObject, error) {
+	out := map[string]MirrorObject{}
 	pager := awss3.NewListObjectsV2Paginator(c, &awss3.ListObjectsV2Input{Bucket: &bucket, Prefix: &prefix})
 	for pager.HasMorePages() {
 		resp, err := pager.NextPage(ctx)
@@ -164,11 +186,14 @@ func (m *s3Mirror) list(ctx context.Context, c *awss3.Client, bucket, prefix str
 			if o.Key == nil {
 				continue
 			}
-			et := ""
+			var obj MirrorObject
 			if o.ETag != nil {
-				et = *o.ETag
+				obj.ETag = *o.ETag
 			}
-			out[*o.Key] = et
+			if o.Size != nil {
+				obj.Size = *o.Size
+			}
+			out[*o.Key] = obj
 		}
 	}
 	return out, nil
@@ -178,7 +203,7 @@ func (m *s3Mirror) list(ctx context.Context, c *awss3.Client, bucket, prefix str
 // never says which region a bucket lives in, so the FIRST touch of a bucket
 // probes source-then-destination (a wrong-region List is an error, so the
 // probe is unambiguous) and the winner is remembered.
-func (m *s3Mirror) List(ctx context.Context, bucket, prefix string) (map[string]string, error) {
+func (m *s3Mirror) List(ctx context.Context, bucket, prefix string) (map[string]MirrorObject, error) {
 	m.mu.Lock()
 	c := m.byBucket[bucket]
 	m.mu.Unlock()

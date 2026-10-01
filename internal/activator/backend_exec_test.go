@@ -13,6 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -197,26 +198,26 @@ func TestRestoreStagingFallback(t *testing.T) {
 	f.failList = false
 }
 
-// fakeMirrorStore is the test double for lease.MirrorStore, bucket→key→etag.
+// fakeMirrorStore is the test double for lease.MirrorStore, bucket→key→object.
 type fakeMirrorStore struct {
-	buckets  map[string]map[string]string
+	buckets  map[string]map[string]lease.MirrorObject
 	failList bool
 }
 
 func newFakeMirrorStore() *fakeMirrorStore {
-	return &fakeMirrorStore{buckets: map[string]map[string]string{}}
+	return &fakeMirrorStore{buckets: map[string]map[string]lease.MirrorObject{}}
 }
 func (f *fakeMirrorStore) put(bucket, key, etag string) {
 	if f.buckets[bucket] == nil {
-		f.buckets[bucket] = map[string]string{}
+		f.buckets[bucket] = map[string]lease.MirrorObject{}
 	}
-	f.buckets[bucket][key] = etag
+	f.buckets[bucket][key] = lease.MirrorObject{ETag: etag}
 }
-func (f *fakeMirrorStore) List(_ context.Context, bucket, prefix string) (map[string]string, error) {
+func (f *fakeMirrorStore) List(_ context.Context, bucket, prefix string) (map[string]lease.MirrorObject, error) {
 	if f.failList {
 		return nil, context.DeadlineExceeded
 	}
-	out := map[string]string{}
+	out := map[string]lease.MirrorObject{}
 	for k, v := range f.buckets[bucket] {
 		if strings.HasPrefix(k, prefix) {
 			out[k] = v
@@ -225,7 +226,10 @@ func (f *fakeMirrorStore) List(_ context.Context, bucket, prefix string) (map[st
 	return out, nil
 }
 func (f *fakeMirrorStore) Copy(_ context.Context, srcBucket, srcKey, dstBucket, dstKey string) error {
-	f.put(dstBucket, dstKey, f.buckets[srcBucket][srcKey])
+	if f.buckets[dstBucket] == nil {
+		f.buckets[dstBucket] = map[string]lease.MirrorObject{}
+	}
+	f.buckets[dstBucket][dstKey] = f.buckets[srcBucket][srcKey]
 	return nil
 }
 func (f *fakeMirrorStore) Delete(_ context.Context, bucket, key string) error {

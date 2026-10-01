@@ -284,7 +284,7 @@ func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, err
 	// and back must restore its own lineage, never regress to an old
 	// staged copy (the source's cut deleted the own prefix it left behind,
 	// so a non-empty own prefix is by construction the newer story).
-	var promoted map[string]string
+	var promoted map[string]lease.MirrorObject
 	if b.Mirror != nil {
 		var err error
 		if promoted, err = b.promoteStagedReplica(ctx, host); err != nil {
@@ -1569,7 +1569,7 @@ func PurgeLocalDBArtifacts(dbPath string, full bool) {
 // promoteStagedReplica copies moves/<host>/ over instances/<host>/ in this
 // box's OWN bucket when — and only when — the ordinary prefix is empty. A
 // no-op (nil error) when there is nothing staged.
-func (b *ExecBackend) promoteStagedReplica(ctx context.Context, host string) (map[string]string, error) {
+func (b *ExecBackend) promoteStagedReplica(ctx context.Context, host string) (map[string]lease.MirrorObject, error) {
 	// STAGING WINS when present (review round 1). A staged replica exists
 	// only while an inbound move is landing or has just landed: it was
 	// mirrored from the then-live data at cut, so it is by construction
@@ -1600,7 +1600,7 @@ func (b *ExecBackend) promoteStagedReplica(ctx context.Context, host string) (ma
 // third listing of a prefix this restore has already walked twice.
 // Best-effort: a leftover staging copy is storage, not a correctness
 // problem.
-func (b *ExecBackend) dropStagedReplica(ctx context.Context, staged map[string]string) {
+func (b *ExecBackend) dropStagedReplica(ctx context.Context, staged map[string]lease.MirrorObject) {
 	for k := range staged {
 		_ = b.Mirror.Delete(ctx, b.Cfg.Bucket, k)
 	}

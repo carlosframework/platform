@@ -15,23 +15,24 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// fakeMoveMirror: bucket→key→etag plus an op log for ordering assertions.
+// fakeMoveMirror: bucket→key→object plus an op log for ordering assertions.
 type fakeMoveMirror struct {
-	buckets map[string]map[string]string
+	buckets map[string]map[string]lease.MirrorObject
 	ops     []string
 }
 
 func newFakeMoveMirror() *fakeMoveMirror {
-	return &fakeMoveMirror{buckets: map[string]map[string]string{}}
+	return &fakeMoveMirror{buckets: map[string]map[string]lease.MirrorObject{}}
 }
-func (f *fakeMoveMirror) put(bucket, key, etag string) {
+func (f *fakeMoveMirror) put(bucket, key, etag string) { f.putSized(bucket, key, etag, 0) }
+func (f *fakeMoveMirror) putSized(bucket, key, etag string, size int64) {
 	if f.buckets[bucket] == nil {
-		f.buckets[bucket] = map[string]string{}
+		f.buckets[bucket] = map[string]lease.MirrorObject{}
 	}
-	f.buckets[bucket][key] = etag
+	f.buckets[bucket][key] = lease.MirrorObject{ETag: etag, Size: size}
 }
-func (f *fakeMoveMirror) List(_ context.Context, bucket, prefix string) (map[string]string, error) {
-	out := map[string]string{}
+func (f *fakeMoveMirror) List(_ context.Context, bucket, prefix string) (map[string]lease.MirrorObject, error) {
+	out := map[string]lease.MirrorObject{}
 	for k, v := range f.buckets[bucket] {
 		if strings.HasPrefix(k, prefix) {
 			out[k] = v
@@ -41,7 +42,8 @@ func (f *fakeMoveMirror) List(_ context.Context, bucket, prefix string) (map[str
 }
 func (f *fakeMoveMirror) Copy(_ context.Context, srcBucket, srcKey, dstBucket, dstKey string) error {
 	f.ops = append(f.ops, "copy "+dstBucket+"/"+dstKey)
-	f.put(dstBucket, dstKey, f.buckets[srcBucket][srcKey])
+	o := f.buckets[srcBucket][srcKey]
+	f.putSized(dstBucket, dstKey, o.ETag, o.Size)
 	return nil
 }
 func (f *fakeMoveMirror) Delete(_ context.Context, bucket, key string) error {

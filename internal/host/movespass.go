@@ -322,11 +322,11 @@ func runMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec prov
 		if err != nil {
 			return err
 		}
-		changed, err := lease.MirrorPrefix(ctx, m, cfg.OwnBucket, srcPrefix, tgt.DataBucket, dstPrefix)
+		round, err := lease.MirrorPrefix(ctx, m, cfg.OwnBucket, srcPrefix, tgt.DataBucket, dstPrefix)
 		if err != nil {
 			return err
 		}
-		if rec.Move.State == provision.MovePreparing && changed == 0 {
+		if rec.Move.State == provision.MovePreparing && round.Changed == 0 {
 			if _, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MovePromoteReady(cfg.Now())); err != nil && !errors.Is(err, provision.ErrMoveConflict) {
 				return err
 			}
