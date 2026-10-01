@@ -13,6 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -197,26 +198,78 @@ func TestRestoreStagingFallback(t *testing.T) {
 	f.failList = false
 }
 
-// fakeMirrorStore is the test double for lease.MirrorStore, bucket→key→etag.
+// A move's copy receipts live in the SOURCE box's own bucket at
+// MoveReceiptsKey, and this box may be that source for an earlier move of
+// the same host (a move back). Landing must never take them for data:
+// they are not under MovesPrefix, so they are never promoted, and not
+// under the hibernate prefix, so they are never restored from or swept.
+func TestRestoreIgnoresMoveReceipts(t *testing.T) {
+	ctx := context.Background()
+	b := testExecBackend(t)
+	f := newFakeMirrorStore()
+	b.Mirror = f
+	host := "moved.example.com"
+	rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(t.TempDir(), "i.sock")}
+
+	receipts := MoveReceiptsKey(host)
+	if strings.HasPrefix(receipts, MovesPrefix(host)) || strings.HasPrefix(receipts, b.Cfg.hibernatePrefix(host)+"/") ||
+		strings.HasPrefix(receipts, b.Cfg.Prefix+"/") {
+		t.Fatalf("receipts key %q sits under a data prefix", receipts)
+	}
+
+	var restoredFrom []string
+	oldRestore := restoreReplica
+	restoreReplica = func(_ context.Context, dbPath, bucket, prefix, region string) (bool, error) {
+		objs, _ := f.List(context.Background(), bucket, prefix)
+		if len(objs) == 0 {
+			return false, nil
+		}
+		restoredFrom = append(restoredFrom, bucket+"/"+prefix)
+		return true, writeMinimalSQLite(dbPath)
+	}
+	defer func() { restoreReplica = oldRestore }()
+
+	// Receipts alone: a fresh boot, nothing promoted, receipts untouched.
+	f.put(b.Cfg.Bucket, receipts, "r1")
+	fresh, err := b.Restore(ctx, rt)
+	if err != nil || !fresh || len(restoredFrom) != 0 {
+		t.Fatalf("receipts alone: fresh=%v err=%v restored=%v, want a fresh boot", fresh, err, restoredFrom)
+	}
+	// Beside a staged copy: only the staged data is promoted.
+	f.put(b.Cfg.Bucket, "moves/"+host+"/ltx/0/a.ltx", "e1")
+	_ = os.Remove(filepath.Join(b.DataDir, host+".db"))
+	if _, err := b.Restore(ctx, rt); err != nil {
+		t.Fatal(err)
+	}
+	own, _ := f.List(ctx, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host))
+	if len(own) != 1 {
+		t.Fatalf("own prefix after promotion = %v, want only the staged object", own)
+	}
+	if _, ok := f.buckets[b.Cfg.Bucket][receipts]; !ok {
+		t.Fatal("landing deleted the receipts of a move it did not make")
+	}
+}
+
+// fakeMirrorStore is the test double for lease.MirrorStore, bucket→key→object.
 type fakeMirrorStore struct {
-	buckets  map[string]map[string]string
+	buckets  map[string]map[string]lease.MirrorObject
 	failList bool
 }
 
 func newFakeMirrorStore() *fakeMirrorStore {
-	return &fakeMirrorStore{buckets: map[string]map[string]string{}}
+	return &fakeMirrorStore{buckets: map[string]map[string]lease.MirrorObject{}}
 }
 func (f *fakeMirrorStore) put(bucket, key, etag string) {
 	if f.buckets[bucket] == nil {
-		f.buckets[bucket] = map[string]string{}
+		f.buckets[bucket] = map[string]lease.MirrorObject{}
 	}
-	f.buckets[bucket][key] = etag
+	f.buckets[bucket][key] = lease.MirrorObject{ETag: etag}
 }
-func (f *fakeMirrorStore) List(_ context.Context, bucket, prefix string) (map[string]string, error) {
+func (f *fakeMirrorStore) List(_ context.Context, bucket, prefix string) (map[string]lease.MirrorObject, error) {
 	if f.failList {
 		return nil, context.DeadlineExceeded
 	}
-	out := map[string]string{}
+	out := map[string]lease.MirrorObject{}
 	for k, v := range f.buckets[bucket] {
 		if strings.HasPrefix(k, prefix) {
 			out[k] = v
@@ -224,8 +277,25 @@ func (f *fakeMirrorStore) List(_ context.Context, bucket, prefix string) (map[st
 	}
 	return out, nil
 }
-func (f *fakeMirrorStore) Copy(_ context.Context, srcBucket, srcKey, dstBucket, dstKey string) error {
-	f.put(dstBucket, dstKey, f.buckets[srcBucket][srcKey])
+func (f *fakeMirrorStore) Copy(_ context.Context, srcBucket, srcKey, srcETag, dstBucket, dstKey string) (string, error) {
+	o, ok := f.buckets[srcBucket][srcKey]
+	if !ok || (srcETag != "" && o.ETag != srcETag) {
+		return "", lease.ErrCopySourceChanged
+	}
+	if f.buckets[dstBucket] == nil {
+		f.buckets[dstBucket] = map[string]lease.MirrorObject{}
+	}
+	f.buckets[dstBucket][dstKey] = o
+	return o.ETag, nil
+}
+func (f *fakeMirrorStore) Get(_ context.Context, bucket, key string) ([]byte, error) {
+	if _, ok := f.buckets[bucket][key]; !ok {
+		return nil, lease.ErrMirrorNotFound
+	}
+	return []byte("{}"), nil
+}
+func (f *fakeMirrorStore) Put(_ context.Context, bucket, key string, _ []byte) error {
+	f.put(bucket, key, "receipts")
 	return nil
 }
 func (f *fakeMirrorStore) Delete(_ context.Context, bucket, key string) error {

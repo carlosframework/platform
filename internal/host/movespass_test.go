@@ -3,51 +3,100 @@ package host
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// fakeMoveMirror: bucket→key→etag plus an op log for ordering assertions.
+// fakeMoveMirror keeps S3's ETag rules (lease's fakeMirror explains them):
+// a single-part object's ETag is its body, a multipart one's is
+// body+"-27", and a copy lands single-part with the body as its ETag. An
+// op log records ordering.
 type fakeMoveMirror struct {
-	buckets map[string]map[string]string
-	ops     []string
+	buckets    map[string]map[string]fakeMoveObject
+	ops        []string
+	beforeCopy func(srcKey string)
+}
+
+type fakeMoveObject struct {
+	lease.MirrorObject
+	body string
 }
 
 func newFakeMoveMirror() *fakeMoveMirror {
-	return &fakeMoveMirror{buckets: map[string]map[string]string{}}
+	return &fakeMoveMirror{buckets: map[string]map[string]fakeMoveObject{}}
 }
-func (f *fakeMoveMirror) put(bucket, key, etag string) {
+func (f *fakeMoveMirror) put(bucket, key, etag string) { f.putSized(bucket, key, etag, 0) }
+func (f *fakeMoveMirror) putSized(bucket, key, etag string, size int64) {
+	f.store(bucket, key, fakeMoveObject{lease.MirrorObject{ETag: etag, Size: size}, etag})
+}
+func (f *fakeMoveMirror) putMultipart(bucket, key, body string, size int64) {
+	f.store(bucket, key, fakeMoveObject{lease.MirrorObject{ETag: body + "-27", Size: size}, body})
+}
+func (f *fakeMoveMirror) store(bucket, key string, o fakeMoveObject) {
 	if f.buckets[bucket] == nil {
-		f.buckets[bucket] = map[string]string{}
+		f.buckets[bucket] = map[string]fakeMoveObject{}
 	}
-	f.buckets[bucket][key] = etag
+	f.buckets[bucket][key] = o
 }
-func (f *fakeMoveMirror) List(_ context.Context, bucket, prefix string) (map[string]string, error) {
-	out := map[string]string{}
+func (f *fakeMoveMirror) List(_ context.Context, bucket, prefix string) (map[string]lease.MirrorObject, error) {
+	out := map[string]lease.MirrorObject{}
 	for k, v := range f.buckets[bucket] {
 		if strings.HasPrefix(k, prefix) {
-			out[k] = v
+			out[k] = v.MirrorObject
 		}
 	}
 	return out, nil
 }
-func (f *fakeMoveMirror) Copy(_ context.Context, srcBucket, srcKey, dstBucket, dstKey string) error {
+func (f *fakeMoveMirror) Copy(_ context.Context, srcBucket, srcKey, srcETag, dstBucket, dstKey string) (string, error) {
+	if f.beforeCopy != nil {
+		f.beforeCopy(srcKey)
+	}
+	o, ok := f.buckets[srcBucket][srcKey]
+	if !ok || (srcETag != "" && o.ETag != srcETag) {
+		return "", lease.ErrCopySourceChanged
+	}
 	f.ops = append(f.ops, "copy "+dstBucket+"/"+dstKey)
-	f.put(dstBucket, dstKey, f.buckets[srcBucket][srcKey])
-	return nil
+	f.store(dstBucket, dstKey, fakeMoveObject{lease.MirrorObject{ETag: o.body, Size: o.Size}, o.body})
+	return o.body, nil
 }
 func (f *fakeMoveMirror) Delete(_ context.Context, bucket, key string) error {
 	f.ops = append(f.ops, "delete "+bucket+"/"+key)
 	delete(f.buckets[bucket], key)
 	return nil
+}
+func (f *fakeMoveMirror) Get(_ context.Context, bucket, key string) ([]byte, error) {
+	o, ok := f.buckets[bucket][key]
+	if !ok {
+		return nil, lease.ErrMirrorNotFound
+	}
+	return []byte(o.body), nil
+}
+func (f *fakeMoveMirror) Put(_ context.Context, bucket, key string, body []byte) error {
+	f.ops = append(f.ops, "put "+bucket+"/"+key)
+	f.store(bucket, key, fakeMoveObject{lease.MirrorObject{ETag: "receipts", Size: int64(len(body))}, string(body)})
+	return nil
+}
+
+// bodies is a prefix's content by relative key: what a byte-exact
+// comparison compares (ETags differ across a multipart copy by design).
+func (f *fakeMoveMirror) bodies(bucket, prefix string) map[string]string {
+	out := map[string]string{}
+	for k, v := range f.buckets[bucket] {
+		if strings.HasPrefix(k, prefix) {
+			out[strings.TrimPrefix(k, prefix)] = v.body
+		}
+	}
+	return out
 }
 
 type moveHarness struct {
@@ -78,7 +127,8 @@ func newMoveHarness(t *testing.T) *moveHarness {
 			h.f.ops = append(h.f.ops, "checkpoint "+filepath.Base(dbPath))
 			return nil
 		},
-		Now: time.Now,
+		Now:        time.Now,
+		ReadyDelta: defaultMoveReadyDelta, // what armMovesPass sets with the env unset
 	}
 	// The target's edges file: uk publishes a data bucket.
 	if _, err := h.s.Put(context.Background(), "control/edges/uk-box.json",
@@ -127,12 +177,12 @@ func TestMovesPassPrepareAndPromote(t *testing.T) {
 	h := newMoveHarness(t)
 	host := "a.go.example.com"
 	h.record(t, host, provision.MoveRequest("uk", time.Now()))
-	h.f.put("data-ie", "instances/"+host+"/generations/g/snapshot", "e1")
+	h.f.putSized("data-ie", "instances/"+host+"/generations/g/snapshot", "e1", 64<<20)
 	h.f.put("data-ie", "instances/"+host+"/generations/g/wal/000", "e2")
 
-	// Round 1: copies happen; the SAME pass does not promote (the round
-	// that copied cannot also claim caught-up — a write may have landed
-	// mid-copy; only a round that finds NOTHING to do promotes).
+	// Round 1: copies happen; the SAME pass does not promote, because the
+	// round copied more than the readiness bar (the 64 MiB snapshot): the
+	// cut's own round could have that much again to do.
 	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +193,7 @@ func TestMovesPassPrepareAndPromote(t *testing.T) {
 	if len(staged) != 2 {
 		t.Fatalf("staging = %v", staged)
 	}
-	// Round 2: nothing to do → ready.
+	// Round 2: nothing to do → ready (zero bytes is under any bar).
 	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
 		t.Fatal(err)
 	}
@@ -476,6 +526,366 @@ func TestMovesPassCutStopsWhenTheFenceFails(t *testing.T) {
 	}
 }
 
+// moveRound runs one pass and returns the record's move state after it.
+func (h *moveHarness) moveRound(t *testing.T, host string) string {
+	t.Helper()
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	got := h.read(t, host)
+	if got.Move == nil {
+		t.Fatalf("move cleared unexpectedly: %+v", got)
+	}
+	return got.Move.State
+}
+
+// An AWAKE instance never stops writing: litestream lands a new L0 file
+// between every two listings, so no round ever copies nothing. Production
+// (#175, kpmg.bdn.oncarlos.com) sat in preparing for 80 minutes that way.
+// The bar is bytes, not zero: once the initial bulk has moved, a round
+// that copied only the small new files is ready.
+func TestMovesPassBusySourceReachesReady(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	src := "instances/" + host + "/generations/g/"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()))
+	h.f.putSized("data-ie", src+"snapshots/0", "s0", 293<<20)
+	h.f.putSized("data-ie", "instances/"+host+"/lock.json", "renewal-0", 200)
+
+	// Round 1 moves the bulk: well over the bar, still preparing.
+	if st := h.moveRound(t, host); st != provision.MovePreparing {
+		t.Fatalf("after the bulk round: %s, want preparing", st)
+	}
+	// Every later round finds a fresh L0 file and a lease renewal: never a
+	// zero-change round, always a small one.
+	st := ""
+	for i := 1; i <= 3 && st != provision.MoveReady; i++ {
+		h.f.putSized("data-ie", src+fmt.Sprint("ltx/0/", i), fmt.Sprint("l0-", i), 8<<10)
+		h.f.putSized("data-ie", "instances/"+host+"/lock.json", fmt.Sprint("renewal-", i), 200)
+		st = h.moveRound(t, host)
+	}
+	if st != provision.MoveReady {
+		t.Fatalf("a busy source with small deltas never reached ready (state %s)", st)
+	}
+}
+
+// A round that copied more than the bar does not promote, however many
+// rounds it takes: compaction rewriting a 138 MiB level file every round
+// (the #175 shape) keeps the move preparing. The bar is inclusive.
+func TestMovesPassLargeDeltaDoesNotPromote(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	src := "instances/" + host + "/generations/g/"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()))
+	h.f.putSized("data-ie", src+"snapshots/0", "s0", 293<<20)
+	for i := 0; i < 4; i++ {
+		// Compaction rewrites the level file under a new ETag each round.
+		h.f.putSized("data-ie", src+"ltx/1/compacted", fmt.Sprint("c", i), 138<<20)
+		if st := h.moveRound(t, host); st != provision.MovePreparing {
+			t.Fatalf("round %d copied 138 MiB and promoted to %s", i, st)
+		}
+	}
+
+	// The boundary, with a small bar: one byte over stays preparing, the
+	// bar exactly promotes.
+	h.cfg.ReadyDelta = 1000
+	h.f.putSized("data-ie", src+"ltx/0/a", "a", 1001)
+	if st := h.moveRound(t, host); st != provision.MovePreparing {
+		t.Fatalf("a 1001-byte round under a 1000-byte bar promoted to %s", st)
+	}
+	h.f.putSized("data-ie", src+"ltx/0/b", "b", 1000)
+	if st := h.moveRound(t, host); st != provision.MoveReady {
+		t.Fatalf("a 1000-byte round under a 1000-byte bar left the move %s", st)
+	}
+}
+
+// A zero bar means zero bytes moved: a round that copied (or deferred)
+// even one byte does not promote. A deletion-only round moves no bytes, so
+// it does, which the old Changed == 0 rule did not allow.
+func TestMovesPassZeroBarNeedsZeroCopiedBytes(t *testing.T) {
+	h := newMoveHarness(t)
+	h.cfg.ReadyDelta = 0
+	host := "a.go.example.com"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()))
+	h.f.putSized("data-ie", "instances/"+host+"/generations/g/wal/000", "e1", 1)
+	if st := h.moveRound(t, host); st != provision.MovePreparing {
+		t.Fatalf("a 1-byte round under a zero bar promoted to %s", st)
+	}
+	if st := h.moveRound(t, host); st != provision.MoveReady {
+		t.Fatalf("a quiet round under a zero bar left the move %s", st)
+	}
+
+	// Deletion-only: retention pruned a staged object, nothing to copy.
+	other := "b.go.example.com"
+	h.record(t, other, provision.MoveRequest("uk", time.Now()))
+	h.f.putSized("data-ie", "instances/"+other+"/generations/g/wal/000", "e1", 1)
+	h.moveRound(t, other)
+	delete(h.f.buckets["data-ie"], "instances/"+other+"/generations/g/wal/000")
+	h.f.putSized("data-ie", "instances/"+other+"/generations/g/wal/001", "e2", 0)
+	if st := h.moveRound(t, other); st != provision.MoveReady {
+		t.Fatalf("a zero-byte round (one delete, one empty copy) under a zero bar left the move %s", st)
+	}
+}
+
+// Ready no longer means "staging matched the source". It means the gap was
+// small. The cut's final round still has to make staging exact: what was
+// written after the last ready round, what compaction rewrote, and what
+// retention pruned all reach the target, and the lease never does.
+func TestMovesPassCutAfterBusyReadyLandsByteExact(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	own := "instances/" + host + "/"
+	gen := own + "generations/g/"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()))
+	h.f.putSized("data-ie", gen+"snapshots/0", "s0", 293<<20)
+	h.f.putSized("data-ie", gen+"ltx/1/compacted", "c0", 138<<20)
+	h.f.putSized("data-ie", gen+"ltx/0/0", "l0-0", 4<<10)
+	h.f.putSized("data-ie", own+"lock.json", "renewal-0", 200)
+	if st := h.moveRound(t, host); st != provision.MovePreparing {
+		t.Fatalf("after the bulk round: %s", st)
+	}
+	h.f.putSized("data-ie", gen+"ltx/0/1", "l0-1", 4<<10)
+	if st := h.moveRound(t, host); st != provision.MoveReady {
+		t.Fatalf("a 4 KiB round left the move %s, want ready", st)
+	}
+	staged, _ := h.f.List(context.Background(), "data-uk", "moves/"+host+"/")
+	if _, ok := staged["moves/"+host+"/generations/g/ltx/0/1"]; !ok {
+		t.Fatalf("the ready round's own delta was not staged: %v", staged)
+	}
+
+	// After ready and before the cut, the instance keeps writing: a new L0
+	// file, a compaction rewrite, retention pruning an old L0 file, and a
+	// lease renewal.
+	h.f.putSized("data-ie", gen+"ltx/0/2", "l0-2", 4<<10)
+	h.f.putSized("data-ie", gen+"ltx/1/compacted", "c1", 139<<20)
+	delete(h.f.buckets["data-ie"], gen+"ltx/0/0")
+	h.f.putSized("data-ie", own+"lock.json", "renewal-1", 200)
+	if _, err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", host, provision.MoveMarkCutting()); err != nil {
+		t.Fatal(err)
+	}
+	h.quiet = true
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.read(t, host); got.Region != "uk" || got.Move != nil {
+		t.Fatalf("after cut: region=%q move=%+v", got.Region, got.Move)
+	}
+
+	assertStagedExact(t, h, host)
+}
+
+// assertStagedExact compares CONTENT, source against staging, lease
+// excluded: a multipart source and its copy carry different ETags by
+// design, so metadata equality would prove nothing.
+func assertStagedExact(t *testing.T, h *moveHarness, host string) {
+	t.Helper()
+	want := h.f.bodies("data-ie", "instances/"+host+"/")
+	delete(want, "lock.json")
+	got := h.f.bodies("data-uk", "moves/"+host+"/")
+	if len(got) != len(want) {
+		t.Fatalf("staged %d objects, want %d:\nstaged %v\nwant   %v", len(got), len(want), got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("staged %s = %q, want %q (the cut's final round must make staging exact)", k, got[k], v)
+		}
+	}
+}
+
+// kpmgShape stocks a source like kpmg.bdn.oncarlos.com's (#175): a
+// multipart snapshot and six multipart 138 MB level files, all of which
+// land in staging with a DIFFERENT ETag than the source lists.
+func kpmgShape(h *moveHarness, host string) {
+	gen := "instances/" + host + "/ltx/"
+	h.f.putMultipart("data-ie", gen+"9/snapshot.ltx", "snap", 293<<20)
+	for i := 0; i < 6; i++ {
+		h.f.putMultipart("data-ie", fmt.Sprint(gen, "1/", i, ".ltx"), fmt.Sprint("level-", i), 138<<20)
+	}
+	h.f.putSized("data-ie", "instances/"+host+"/lock.json", "renewal-0", 200)
+}
+
+// The production failure (#175): multipart sources never compare equal to
+// their copies, so before receipts every round recopied ~1 GB and the
+// move could never reach ready, busy or not. With receipts, a busy
+// instance whose rounds add only small L0 files reaches ready on the
+// first round after the bulk.
+func TestMovesPassBusyMultipartInstanceReachesReady(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "kpmg.bdn.example.com"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()))
+	kpmgShape(h, host)
+	if st := h.moveRound(t, host); st != provision.MovePreparing {
+		t.Fatalf("after the bulk round: %s, want preparing", st)
+	}
+	h.f.putSized("data-ie", "instances/"+host+"/ltx/0/1.ltx", "l0-1", 8<<10)
+	h.f.putSized("data-ie", "instances/"+host+"/lock.json", "renewal-1", 200)
+	before := len(h.f.ops)
+	if st := h.moveRound(t, host); st != provision.MoveReady {
+		t.Fatalf("a busy multipart instance with an 8 KiB delta left the move %s", st)
+	}
+	for _, op := range h.f.ops[before:] {
+		if strings.Contains(op, "/ltx/1/") || strings.Contains(op, "/ltx/9/") {
+			t.Fatalf("an unchanged multipart object was recopied: %s (ops %v)", op, h.f.ops[before:])
+		}
+	}
+	// The receipts are in the SOURCE's bucket, never in staging.
+	if _, ok := h.f.buckets["data-ie"][activator.MoveReceiptsKey(host)]; !ok {
+		t.Fatal("no receipts in the source's bucket")
+	}
+	for k := range h.f.buckets["data-uk"] {
+		if strings.Contains(k, "receipt") {
+			t.Fatalf("receipts staged as data: %s", k)
+		}
+	}
+}
+
+// A source object overwritten between the listing and the copy defers
+// that object. Its listed bytes still count against the bar, so a round
+// that deferred a large object does not promote.
+func TestMovesPassDeferredBytesCountAgainstTheBar(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()))
+	kpmgShape(h, host)
+	h.moveRound(t, host)
+	big := "instances/" + host + "/ltx/1/0.ltx"
+	h.f.putMultipart("data-ie", big, "level-0b", 138<<20)
+	h.f.beforeCopy = func(k string) {
+		if k == big {
+			h.f.putMultipart("data-ie", big, "level-0c", 138<<20)
+			h.f.beforeCopy = nil
+		}
+	}
+	if st := h.moveRound(t, host); st != provision.MovePreparing {
+		t.Fatalf("a round that deferred 138 MiB promoted to %s", st)
+	}
+	if st := h.moveRound(t, host); st != provision.MovePreparing {
+		t.Fatalf("the round that copied the deferred 138 MiB promoted to %s", st)
+	}
+	if st := h.moveRound(t, host); st != provision.MoveReady {
+		t.Fatalf("the quiet round after left the move %s", st)
+	}
+}
+
+// The cut's final round with multipart sources lands byte-exact, and the
+// move's receipts are cleared once the record has flipped.
+func TestMovesPassCutWithMultipartSourcesLandsExact(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "kpmg.bdn.example.com"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()))
+	kpmgShape(h, host)
+	h.moveRound(t, host)
+	if st := h.moveRound(t, host); st != provision.MoveReady {
+		t.Fatalf("state %s, want ready", st)
+	}
+	// Compaction after ready: one level file rewritten, one pruned.
+	h.f.putMultipart("data-ie", "instances/"+host+"/ltx/1/2.ltx", "level-2b", 140<<20)
+	delete(h.f.buckets["data-ie"], "instances/"+host+"/ltx/1/5.ltx")
+	if _, err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", host, provision.MoveMarkCutting()); err != nil {
+		t.Fatal(err)
+	}
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.read(t, host); got.Region != "uk" || got.Move != nil {
+		t.Fatalf("after cut: region=%q move=%+v", got.Region, got.Move)
+	}
+	assertStagedExact(t, h, host)
+	if _, ok := h.f.buckets["data-ie"][activator.MoveReceiptsKey(host)]; ok {
+		t.Fatal("the move's receipts outlived the cut")
+	}
+}
+
+// A source that changes under the cut's final round (it must not, the
+// child is down, but nothing else proves it) leaves staging short of
+// exact. The cut stops before the purge and the flip, and the next pass
+// finishes it exactly.
+func TestMovesPassCutStopsOnADeferredCopy(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()), provision.MovePromoteReady(time.Now()), provision.MoveMarkCutting())
+	kpmgShape(h, host)
+	db := filepath.Join(h.cfg.DataDir, host+".db")
+	if err := writeFileForTest(db, "warm"); err != nil {
+		t.Fatal(err)
+	}
+	big := "instances/" + host + "/ltx/1/3.ltx"
+	h.f.beforeCopy = func(k string) {
+		if k == big {
+			h.f.putMultipart("data-ie", big, "level-3b", 138<<20)
+			h.f.beforeCopy = nil
+		}
+	}
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.read(t, host); got.Region != "ie" || got.Move == nil || got.Move.State != provision.MoveCutting {
+		t.Fatalf("the cut completed over a deferred copy: region=%q move=%+v", got.Region, got.Move)
+	}
+	if !fileExistsForTest(db) {
+		t.Fatal("the local DB was purged before staging was exact")
+	}
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.read(t, host); got.Region != "uk" || got.Move != nil {
+		t.Fatalf("the retried cut: region=%q move=%+v", got.Region, got.Move)
+	}
+	assertStagedExact(t, h, host)
+}
+
+func TestMoveReadyDeltaFromEnv(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want int64
+		ok   bool
+	}{
+		{"", defaultMoveReadyDelta, true}, // unset: the default, nothing to report
+		{"0", 0, true},                    // zero copied bytes: only a round that moved no data promotes
+		{"1048576", 1 << 20, true},
+		{" 67108864 ", 64 << 20, true},
+		{"-1", defaultMoveReadyDelta, false},
+		{"16MiB", defaultMoveReadyDelta, false},
+		{"1.5", defaultMoveReadyDelta, false},
+		{"99999999999999999999", defaultMoveReadyDelta, false},
+	} {
+		got, ok := moveReadyDeltaFromEnv(func(k string) string {
+			if k != "CARLOS_MOVE_READY_DELTA_BYTES" {
+				t.Fatalf("read %s, want CARLOS_MOVE_READY_DELTA_BYTES", k)
+			}
+			return tc.raw
+		})
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("%q: got %d, %v; want %d, %v", tc.raw, got, ok, tc.want, tc.ok)
+		}
+	}
+	if defaultMoveReadyDelta != 16<<20 {
+		t.Fatalf("default bar = %d, want 16 MiB", defaultMoveReadyDelta)
+	}
+}
+
+// armMovesPass is where the bar reaches the worker: the env override when
+// it parses, the default when it does not.
+func TestArmMovesPassReadsTheReadyDelta(t *testing.T) {
+	prev := armedMovesWorker.Load()
+	t.Cleanup(func() { armedMovesWorker.Store(prev) })
+	for _, tc := range []struct {
+		raw  string
+		want int64
+	}{
+		{"", defaultMoveReadyDelta},
+		{"4096", 4096},
+		{"-5", defaultMoveReadyDelta},
+		{"lots", defaultMoveReadyDelta},
+	} {
+		t.Setenv("CARLOS_MOVE_READY_DELTA_BYTES", tc.raw)
+		armMovesPass(activator.Config{}, t.TempDir(), nil, nil)
+		if got := armedMovesWorker.Load().cfg.ReadyDelta; got != tc.want {
+			t.Errorf("CARLOS_MOVE_READY_DELTA_BYTES=%q armed a bar of %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+}
+
 func writeFileForTest(path, content string) error { return os.WriteFile(path, []byte(content), 0o600) }
 func fileExistsForTest(path string) bool          { _, err := os.Stat(path); return err == nil }
 
@@ -531,5 +941,32 @@ func TestMovesPassAbortPhase(t *testing.T) {
 	}
 	if got := h.read(t, host); got.Move != nil || got.Region != "ie" {
 		t.Fatalf("after abort phase: %+v region=%q", got.Move, got.Region)
+	}
+}
+
+// Abort clears the move's receipts along with the staged copy.
+func TestMovesPassAbortClearsReceipts(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()))
+	kpmgShape(h, host)
+	h.moveRound(t, host)
+	if _, ok := h.f.buckets["data-ie"][activator.MoveReceiptsKey(host)]; !ok {
+		t.Fatal("no receipts after the bulk round")
+	}
+	if _, err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", host, provision.MoveAbort()); err != nil {
+		t.Fatal(err)
+	}
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.read(t, host); got.Move != nil {
+		t.Fatalf("abort did not complete: %+v", got.Move)
+	}
+	if staged := h.f.bodies("data-uk", "moves/"+host+"/"); len(staged) != 0 {
+		t.Fatalf("staging survived the abort: %v", staged)
+	}
+	if _, ok := h.f.buckets["data-ie"][activator.MoveReceiptsKey(host)]; ok {
+		t.Fatal("the receipts survived the abort")
 	}
 }
