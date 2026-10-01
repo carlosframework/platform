@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,7 +31,11 @@ import (
 // same trigger as the reconcile pass (serial bumps land in seconds via
 // carlos-adopt.path), and prepare's convergence is the round-over-round
 // shrinking of the delta, not a resident goroutine — restart-safe because
-// every step derives from the record and the buckets.
+// every step derives from the record and the buckets. "Converged" is a
+// round that copied at most moveCfg.ReadyDelta bytes (16 MiB by default),
+// not a round that copied nothing: an awake instance never produces the
+// latter (#175). Ready therefore means "small gap", and the cut's final
+// round below is what makes staging exact.
 //
 // The cut ordering is the never-two-writers argument, mechanically:
 //
@@ -89,7 +94,10 @@ func (w *movesWorker) mirror(ctx context.Context, dstRegion string) (lease.Mirro
 // the service that answers whether a child is down. Called once, before
 // svc.Start.
 func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service) {
-
+	readyDelta, ok := moveReadyDeltaFromEnv(os.Getenv)
+	if !ok {
+		log.Printf("agent: %s=%q ignored: want a whole number of bytes, 0 or more — keeping the built-in default of %d", moveReadyDeltaEnv, os.Getenv(moveReadyDeltaEnv), defaultMoveReadyDelta)
+	}
 	cfg := moveCfg{
 		Region:          strings.TrimSpace(os.Getenv("CARLOS_REGION")),
 		OwnBucket:       hib.Bucket,
@@ -128,7 +136,8 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 			defer rep.Close(ctx)
 			return rep.SyncAndWait(ctx)
 		},
-		Now: time.Now,
+		Now:        time.Now,
+		ReadyDelta: readyDelta,
 	}
 	armedMovesWorker.Store(&movesWorker{cfg: cfg, mirrors: map[string]lease.MirrorStore{}})
 }
@@ -184,6 +193,41 @@ type moveCfg struct {
 	// replica really carries the tail. Nil skips (tests without S3).
 	Checkpoint func(ctx context.Context, dbPath string) error
 	Now        func() time.Time
+	// ReadyDelta is the readiness bar (#175): a preparing round that copied
+	// at most this many bytes promotes the move to ready. Zero means only a
+	// round that copied nothing at all qualifies, which an awake instance
+	// never produces. armMovesPass sets it from moveReadyDeltaFromEnv.
+	ReadyDelta int64
+}
+
+// defaultMoveReadyDelta is the readiness bar when
+// CARLOS_MOVE_READY_DELTA_BYTES is unset or rejected. A busy instance's
+// per-round churn of new L0 files sits well under 16 MiB, so it reaches
+// ready; a round in which compaction rewrote a large level file (138 MB
+// for the 293 MB database in #175) does not, and waits for a quieter one.
+// Ready keeps mirroring every pass until the cut, so the bar roughly
+// bounds what the cut's final round, run while the instance is down, has
+// left to copy.
+const defaultMoveReadyDelta int64 = 16 << 20
+
+// moveReadyDeltaEnv overrides defaultMoveReadyDelta with a whole number of
+// bytes. Zero is accepted and restores the old "nothing changed" rule.
+const moveReadyDeltaEnv = "CARLOS_MOVE_READY_DELTA_BYTES"
+
+// moveReadyDeltaFromEnv reads the readiness bar. An unset, unparsable or
+// negative value keeps the default, so an operator's typo never stops the
+// agent; ok is false only when a value was SET and rejected, so the caller
+// can say so instead of leaving the operator to believe it took.
+func moveReadyDeltaFromEnv(getenv func(string) string) (delta int64, ok bool) {
+	v := strings.TrimSpace(getenv(moveReadyDeltaEnv))
+	if v == "" {
+		return defaultMoveReadyDelta, true
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return defaultMoveReadyDelta, false
+	}
+	return n, true
 }
 
 // movesPass runs one round over every in-flight move this box owns.
@@ -326,12 +370,18 @@ func runMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec prov
 		if err != nil {
 			return err
 		}
-		if rec.Move.State == provision.MovePreparing && round.Changed == 0 {
+		// Ready means the gap is small, not that it is closed (#175): an
+		// awake instance writes new litestream files between any two
+		// listings, so a round that copied NOTHING never comes. The cut
+		// closes the gap itself (quiesce, fence, final checkpoint, a final
+		// round), so this bar only bounds how much that last round, and
+		// the downtime around it, has left to copy.
+		if rec.Move.State == provision.MovePreparing && round.BytesCopied <= cfg.ReadyDelta {
 			if _, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MovePromoteReady(cfg.Now())); err != nil && !errors.Is(err, provision.ErrMoveConflict) {
 				return err
 			}
 			nudgeSerial(ctx, s)
-			log.Printf("moves: %s: staged replica caught up in %s/%s — ready to cut", rec.Host, tgt.DataBucket, dstPrefix)
+			log.Printf("moves: %s: staged replica caught up in %s/%s (last round copied %d bytes in %d changes, bar %d) — ready to cut", rec.Host, tgt.DataBucket, dstPrefix, round.BytesCopied, round.Changed, cfg.ReadyDelta)
 		}
 		return nil
 

@@ -3,12 +3,14 @@ package host
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -80,7 +82,8 @@ func newMoveHarness(t *testing.T) *moveHarness {
 			h.f.ops = append(h.f.ops, "checkpoint "+filepath.Base(dbPath))
 			return nil
 		},
-		Now: time.Now,
+		Now:        time.Now,
+		ReadyDelta: defaultMoveReadyDelta, // what armMovesPass sets with the env unset
 	}
 	// The target's edges file: uk publishes a data bucket.
 	if _, err := h.s.Put(context.Background(), "control/edges/uk-box.json",
@@ -129,12 +132,12 @@ func TestMovesPassPrepareAndPromote(t *testing.T) {
 	h := newMoveHarness(t)
 	host := "a.go.example.com"
 	h.record(t, host, provision.MoveRequest("uk", time.Now()))
-	h.f.put("data-ie", "instances/"+host+"/generations/g/snapshot", "e1")
+	h.f.putSized("data-ie", "instances/"+host+"/generations/g/snapshot", "e1", 64<<20)
 	h.f.put("data-ie", "instances/"+host+"/generations/g/wal/000", "e2")
 
-	// Round 1: copies happen; the SAME pass does not promote (the round
-	// that copied cannot also claim caught-up — a write may have landed
-	// mid-copy; only a round that finds NOTHING to do promotes).
+	// Round 1: copies happen; the SAME pass does not promote, because the
+	// round copied more than the readiness bar (the 64 MiB snapshot): the
+	// cut's own round could have that much again to do.
 	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +148,7 @@ func TestMovesPassPrepareAndPromote(t *testing.T) {
 	if len(staged) != 2 {
 		t.Fatalf("staging = %v", staged)
 	}
-	// Round 2: nothing to do → ready.
+	// Round 2: nothing to do → ready (zero bytes is under any bar).
 	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
 		t.Fatal(err)
 	}
@@ -475,6 +478,209 @@ func TestMovesPassCutStopsWhenTheFenceFails(t *testing.T) {
 	}
 	if got := h.read(t, host); got.Region != "ie" || got.Move == nil || got.Move.State != provision.MoveCutting {
 		t.Fatalf("after a failed fence: region=%q move=%+v, want still cutting in ie", got.Region, got.Move)
+	}
+}
+
+// moveRound runs one pass and returns the record's move state after it.
+func (h *moveHarness) moveRound(t *testing.T, host string) string {
+	t.Helper()
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	got := h.read(t, host)
+	if got.Move == nil {
+		t.Fatalf("move cleared unexpectedly: %+v", got)
+	}
+	return got.Move.State
+}
+
+// An AWAKE instance never stops writing: litestream lands a new L0 file
+// between every two listings, so no round ever copies nothing. Production
+// (#175, kpmg.bdn.oncarlos.com) sat in preparing for 80 minutes that way.
+// The bar is bytes, not zero: once the initial bulk has moved, a round
+// that copied only the small new files is ready.
+func TestMovesPassBusySourceReachesReady(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	src := "instances/" + host + "/generations/g/"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()))
+	h.f.putSized("data-ie", src+"snapshots/0", "s0", 293<<20)
+	h.f.putSized("data-ie", "instances/"+host+"/lock.json", "renewal-0", 200)
+
+	// Round 1 moves the bulk: well over the bar, still preparing.
+	if st := h.moveRound(t, host); st != provision.MovePreparing {
+		t.Fatalf("after the bulk round: %s, want preparing", st)
+	}
+	// Every later round finds a fresh L0 file and a lease renewal: never a
+	// zero-change round, always a small one.
+	st := ""
+	for i := 1; i <= 3 && st != provision.MoveReady; i++ {
+		h.f.putSized("data-ie", src+fmt.Sprint("ltx/0/", i), fmt.Sprint("l0-", i), 8<<10)
+		h.f.putSized("data-ie", "instances/"+host+"/lock.json", fmt.Sprint("renewal-", i), 200)
+		st = h.moveRound(t, host)
+	}
+	if st != provision.MoveReady {
+		t.Fatalf("a busy source with small deltas never reached ready (state %s)", st)
+	}
+}
+
+// A round that copied more than the bar does not promote, however many
+// rounds it takes: compaction rewriting a 138 MiB level file every round
+// (the #175 shape) keeps the move preparing. The bar is inclusive.
+func TestMovesPassLargeDeltaDoesNotPromote(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	src := "instances/" + host + "/generations/g/"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()))
+	h.f.putSized("data-ie", src+"snapshots/0", "s0", 293<<20)
+	for i := 0; i < 4; i++ {
+		// Compaction rewrites the level file under a new ETag each round.
+		h.f.putSized("data-ie", src+"ltx/1/compacted", fmt.Sprint("c", i), 138<<20)
+		if st := h.moveRound(t, host); st != provision.MovePreparing {
+			t.Fatalf("round %d copied 138 MiB and promoted to %s", i, st)
+		}
+	}
+
+	// The boundary, with a small bar: one byte over stays preparing, the
+	// bar exactly promotes.
+	h.cfg.ReadyDelta = 1000
+	h.f.putSized("data-ie", src+"ltx/0/a", "a", 1001)
+	if st := h.moveRound(t, host); st != provision.MovePreparing {
+		t.Fatalf("a 1001-byte round under a 1000-byte bar promoted to %s", st)
+	}
+	h.f.putSized("data-ie", src+"ltx/0/b", "b", 1000)
+	if st := h.moveRound(t, host); st != provision.MoveReady {
+		t.Fatalf("a 1000-byte round under a 1000-byte bar left the move %s", st)
+	}
+}
+
+// A zero bar is the old rule: only a round that copied nothing promotes.
+func TestMovesPassZeroBarNeedsAQuietRound(t *testing.T) {
+	h := newMoveHarness(t)
+	h.cfg.ReadyDelta = 0
+	host := "a.go.example.com"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()))
+	h.f.putSized("data-ie", "instances/"+host+"/generations/g/wal/000", "e1", 1)
+	if st := h.moveRound(t, host); st != provision.MovePreparing {
+		t.Fatalf("a 1-byte round under a zero bar promoted to %s", st)
+	}
+	if st := h.moveRound(t, host); st != provision.MoveReady {
+		t.Fatalf("a quiet round under a zero bar left the move %s", st)
+	}
+}
+
+// Ready no longer means "staging matched the source". It means the gap was
+// small. The cut's final round still has to make staging exact: what was
+// written after the last ready round, what compaction rewrote, and what
+// retention pruned all reach the target, and the lease never does.
+func TestMovesPassCutAfterBusyReadyLandsByteExact(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	own := "instances/" + host + "/"
+	gen := own + "generations/g/"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()))
+	h.f.putSized("data-ie", gen+"snapshots/0", "s0", 293<<20)
+	h.f.putSized("data-ie", gen+"ltx/1/compacted", "c0", 138<<20)
+	h.f.putSized("data-ie", gen+"ltx/0/0", "l0-0", 4<<10)
+	h.f.putSized("data-ie", own+"lock.json", "renewal-0", 200)
+	if st := h.moveRound(t, host); st != provision.MovePreparing {
+		t.Fatalf("after the bulk round: %s", st)
+	}
+	h.f.putSized("data-ie", gen+"ltx/0/1", "l0-1", 4<<10)
+	if st := h.moveRound(t, host); st != provision.MoveReady {
+		t.Fatalf("a 4 KiB round left the move %s, want ready", st)
+	}
+	staged, _ := h.f.List(context.Background(), "data-uk", "moves/"+host+"/")
+	if _, ok := staged["moves/"+host+"/generations/g/ltx/0/1"]; !ok {
+		t.Fatalf("the ready round's own delta was not staged: %v", staged)
+	}
+
+	// After ready and before the cut, the instance keeps writing: a new L0
+	// file, a compaction rewrite, retention pruning an old L0 file, and a
+	// lease renewal.
+	h.f.putSized("data-ie", gen+"ltx/0/2", "l0-2", 4<<10)
+	h.f.putSized("data-ie", gen+"ltx/1/compacted", "c1", 139<<20)
+	delete(h.f.buckets["data-ie"], gen+"ltx/0/0")
+	h.f.putSized("data-ie", own+"lock.json", "renewal-1", 200)
+	if _, err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", host, provision.MoveMarkCutting()); err != nil {
+		t.Fatal(err)
+	}
+	h.quiet = true
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.read(t, host); got.Region != "uk" || got.Move != nil {
+		t.Fatalf("after cut: region=%q move=%+v", got.Region, got.Move)
+	}
+
+	src, _ := h.f.List(context.Background(), "data-ie", own)
+	staged, _ = h.f.List(context.Background(), "data-uk", "moves/"+host+"/")
+	want := map[string]lease.MirrorObject{}
+	for k, v := range src {
+		if strings.HasSuffix(k, "/lock.json") {
+			continue
+		}
+		want["moves/"+host+"/"+strings.TrimPrefix(k, own)] = v
+	}
+	if len(staged) != len(want) {
+		t.Fatalf("staged %d objects, want %d:\nstaged %v\nwant   %v", len(staged), len(want), staged, want)
+	}
+	for k, v := range want {
+		if staged[k] != v {
+			t.Fatalf("staged[%s] = %+v, want %+v (the cut's final round must make staging exact)", k, staged[k], v)
+		}
+	}
+}
+
+func TestMoveReadyDeltaFromEnv(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want int64
+		ok   bool
+	}{
+		{"", defaultMoveReadyDelta, true}, // unset: the default, nothing to report
+		{"0", 0, true},                    // the old zero-change rule, on purpose
+		{"1048576", 1 << 20, true},
+		{" 67108864 ", 64 << 20, true},
+		{"-1", defaultMoveReadyDelta, false},
+		{"16MiB", defaultMoveReadyDelta, false},
+		{"1.5", defaultMoveReadyDelta, false},
+		{"99999999999999999999", defaultMoveReadyDelta, false},
+	} {
+		got, ok := moveReadyDeltaFromEnv(func(k string) string {
+			if k != "CARLOS_MOVE_READY_DELTA_BYTES" {
+				t.Fatalf("read %s, want CARLOS_MOVE_READY_DELTA_BYTES", k)
+			}
+			return tc.raw
+		})
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("%q: got %d, %v; want %d, %v", tc.raw, got, ok, tc.want, tc.ok)
+		}
+	}
+	if defaultMoveReadyDelta != 16<<20 {
+		t.Fatalf("default bar = %d, want 16 MiB", defaultMoveReadyDelta)
+	}
+}
+
+// armMovesPass is where the bar reaches the worker: the env override when
+// it parses, the default when it does not.
+func TestArmMovesPassReadsTheReadyDelta(t *testing.T) {
+	prev := armedMovesWorker.Load()
+	t.Cleanup(func() { armedMovesWorker.Store(prev) })
+	for _, tc := range []struct {
+		raw  string
+		want int64
+	}{
+		{"", defaultMoveReadyDelta},
+		{"4096", 4096},
+		{"-5", defaultMoveReadyDelta},
+		{"lots", defaultMoveReadyDelta},
+	} {
+		t.Setenv("CARLOS_MOVE_READY_DELTA_BYTES", tc.raw)
+		armMovesPass(activator.Config{}, t.TempDir(), nil, nil)
+		if got := armedMovesWorker.Load().cfg.ReadyDelta; got != tc.want {
+			t.Errorf("CARLOS_MOVE_READY_DELTA_BYTES=%q armed a bar of %d, want %d", tc.raw, got, tc.want)
+		}
 	}
 }
 
