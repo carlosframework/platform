@@ -323,9 +323,20 @@ anything.
 ## Deploy reality (2026-08-02; convergence rewritten 2026-08-08)
 
 - Deployment-specific facts (which apps live where, box names, accounts,
-  ship/promote scripts) live in the private `platform-infrastructure`
-  repo, not here. The signing key comes from the deployment's secret store
-  inside those scripts, never a terminal.
+  ship/promote scripts) live in private deployment repos, not here:
+  `carlosframework/carloku-infrastructure` for the flagship (carloku.com,
+  split out 2026-10-01; the tofu root is the repo root) and
+  `carlosframework/platform-infrastructure` for dev and the design docs.
+  The signing key comes from the deployment's secret store inside those
+  scripts, never a terminal.
+- **The flagship consumes the platform modules at a release tag**
+  (`?ref=vX.Y.Z` of the GitHub mirror), not `?ref=main`, the same way Tito
+  and any self-hoster do. A module change on main does not reach carloku
+  until a release is cut, its tag is pushed to the GitHub mirror
+  (`git push https://github.com/carlosframework/platform.git
+  refs/tags/vX.Y.Z`; the mirror had no tags past v0.9.0 until v0.21.0 went
+  up on 2026-10-01), every `?ref=` in carloku-infrastructure is bumped, and
+  `tofu init -upgrade` plus a read plan pass. Dev still tracks `main`.
 - keymail.dev deploys via `carlos ship`/`promote`, NOT via its repo's legacy
   `deploy/deploy.sh` — see that repo's CLAUDE.md.
 - **Since main 1fba18f (PR #108, live both boxes 2026-08-08): convergence is
