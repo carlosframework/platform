@@ -37,6 +37,7 @@ import (
 	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/caps"
+	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/schedule"
@@ -1053,6 +1054,17 @@ func (s *apiSession) rollback(ctx context.Context, a apiAcct, app, channel strin
 type apiRestartResult struct {
 	Account string `json:"account"`
 	App     string `json:"app"`
+}
+
+// dbClient is the `carlos db` replica client for one instance (db.go): a
+// read-only litestream.ReplicaClient whose every request is a GET through
+// this session's console, as this session's person. The account segment
+// and its ?exact=sqid switch ride on apiPath, exactly as every other verb's
+// do; the client itself only ever names a coordinate.
+func (s *apiSession) dbClient(a apiAcct, app, host string) *dbdoor.Client {
+	return dbdoor.NewClient(func(ctx context.Context, tail string, h http.Header) (*http.Response, error) {
+		return s.c.doStream(ctx, http.MethodGet, apiPath(a, app, "/db/"+url.PathEscape(host)+tail), nil, -1, h)
+	})
 }
 
 // restart asks the console to request a process cycle for app on every box

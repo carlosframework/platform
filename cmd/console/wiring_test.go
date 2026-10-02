@@ -64,3 +64,35 @@ func TestScannerWiring(t *testing.T) {
 		}
 	})
 }
+
+// The db door reads the agent's own CARLOS_HIBERNATE_* triple, parsed the
+// agent's way (trimmed, prefix slashes stripped), so the console reads
+// exactly the prefixes the activator beside it writes.
+func TestDBDoorWiringReadsTheAgentsTriple(t *testing.T) {
+	t.Setenv("CARLOS_HIBERNATE_BUCKET", " data-ie ")
+	t.Setenv("CARLOS_HIBERNATE_REGION", "eu-west-1")
+	t.Setenv("CARLOS_HIBERNATE_PREFIX", "/instances/")
+	t.Setenv("CARLOS_HIBERNATE_IDLE", "")
+	t.Setenv("CARLOS_REGION", " uk ")
+	bucket, region, prefix, placement := dbDoorWiring()
+	if bucket != "data-ie" || region != "eu-west-1" || prefix != "instances" || placement != "uk" {
+		t.Fatalf("= %q %q %q %q", bucket, region, prefix, placement)
+	}
+}
+
+// A bad idle duration is the agent's problem, not a reason to fail console
+// boot; it turns the door off instead, loudly.
+func TestDBDoorWiringIsOffOnABadAgentConfig(t *testing.T) {
+	t.Setenv("CARLOS_HIBERNATE_BUCKET", "data-ie")
+	t.Setenv("CARLOS_HIBERNATE_IDLE", "soon")
+	if bucket, _, _, _ := dbDoorWiring(); bucket != "" {
+		t.Fatalf("bucket = %q, want the door off", bucket)
+	}
+}
+
+func TestDBDoorWiringIsOffWithoutABucket(t *testing.T) {
+	t.Setenv("CARLOS_HIBERNATE_BUCKET", "")
+	if bucket, _, _, _ := dbDoorWiring(); bucket != "" {
+		t.Fatalf("bucket = %q, want the door off", bucket)
+	}
+}

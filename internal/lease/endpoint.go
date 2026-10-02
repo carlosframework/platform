@@ -128,3 +128,22 @@ func newReplicaClient(bucket, prefix, region string) *lss3.ReplicaClient {
 	}
 	return c
 }
+
+// ReadReplicaClient is newReplicaClient for READERS outside this package —
+// the console's db door (spec 2026-09-02 §6). Identical construction on
+// purpose, region resolution included (Restore's resolveRegion): a second
+// hand-rolled client is how the endpoint override, the path-style flag and
+// the signing region drift apart between the writer and the reader of the
+// same bucket.
+//
+// It returns the same type the writer uses, so nothing here can enforce
+// read-only by construction; that guarantee lives in internal/dbdoor's
+// client, which has no write methods at all, and in the door only ever
+// calling LTXFiles and OpenLTXFile on what this returns.
+func ReadReplicaClient(ctx context.Context, bucket, prefix, region string) (*lss3.ReplicaClient, error) {
+	region, err := resolveRegion(ctx, region)
+	if err != nil {
+		return nil, err
+	}
+	return newReplicaClient(bucket, prefix, region), nil
+}

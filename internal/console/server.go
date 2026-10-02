@@ -482,6 +482,21 @@ type Config struct {
 	// and nothing about placement changes when it is set. "" is legal: the
 	// regions endpoint then reports no home row and an empty default.
 	HomeRegion string
+	// HibernateBucket/Region/Prefix name the region data bucket the
+	// `carlos db` door reads (apidb.go; spec 2026-09-02 §6, Option A): the
+	// same CARLOS_HIBERNATE_* triple the activator on this box writes
+	// instances/<host>/ with, read through activator.ConfigFromEnv so the
+	// two cannot parse it differently. Read-only, in-region, LTX files by
+	// coordinate only. An empty bucket disables the door (503) rather than
+	// failing it open.
+	HibernateBucket string
+	HibernateRegion string
+	HibernatePrefix string
+	// Region is this console's own placement (CARLOS_REGION, the value the
+	// box agent beside it reconciles with), compared against an instance
+	// record's Region before any S3 call. Empty on the home region, whose
+	// records keep region "" too (see HomeRegion).
+	Region     string
 	ReleasePub ed25519.PublicKey // pinned channel-pointer verification key
 	// Key signs channel pointers for promote/rollback (CARLOS_RELEASE_KEY).
 	// nil is a legal deployment: the console runs read-only, the promotion
@@ -709,6 +724,15 @@ type Server struct {
 	instances *instanceFetcher
 	secure    bool       // Secure cookies iff the origin is https
 	cli       *cliLimits // rate limits on the CLI-identity endpoints (authcli.go)
+	// dbReplica opens the read side of one instance's replica for the
+	// `carlos db` door (apidb.go). NewServer points it at a small cache of
+	// lease.ReadReplicaClient values; tests point it at a file replica.
+	dbReplica func(ctx context.Context, prefix string) (replicaReader, error)
+	dbClients dbReplicaCache
+	// dbStreams bounds the db door's active file streams, and dbStreamIdle
+	// is how long one may go without moving a byte (apidb.go).
+	dbStreams    *dbStreamLimits
+	dbStreamIdle time.Duration
 	// cliRoles is pattern -> allowed roles, recorded by cliRoute as it
 	// registers each /api/cli/ door (authcli.go). Written once, during
 	// registerCLIRoutes, before the server serves anything, and only read
@@ -1132,6 +1156,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("/fleet/economics/tier", s.handleEconomicsTierSave)
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
+	// The db door's production replica reader (apidb.go); tests repoint it.
+	s.dbReplica = s.cachedReadReplica
+	s.dbStreams = newDBStreamLimits(dbMaxStreams, dbMaxStreamsPerPrincipal)
+	s.dbStreamIdle = dbStreamIdleDefault
 	s.registerCLIRoutes()
 	// The email API's ten doors (apimail.go, tenant-email task 17) —
 	// registered separately from registerCLIRoutes because this task's file

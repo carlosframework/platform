@@ -221,3 +221,18 @@ func TestVerifyReplicaReturnsTheRestoredChangeCounter(t *testing.T) {
 		t.Fatalf("restored change counter = %d, want %d", got, want)
 	}
 }
+
+// A stop reaches the integrity scan: CheckDBContext returns the context's
+// error instead of reading the whole file first.
+func TestCheckDBContextHonoursCancellation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.db")
+	seedDB(t, path)
+	if err := CheckDBContext(context.Background(), path); err != nil {
+		t.Fatalf("live context: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := CheckDBContext(ctx, path); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled context = %v, want context.Canceled", err)
+	}
+}

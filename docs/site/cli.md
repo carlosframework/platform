@@ -397,6 +397,36 @@ that predates these flags does not understand a narrowed request: the console
 answers that it has no such door, and a box that has not been rolled yet simply
 does nothing. Neither one turns it into a restart of everything.
 
+### carlos db
+
+Reads a copy of an instance's database. The platform keeps a replica of
+every sleeping instance's database. This command restores that replica on
+your machine. It never touches the live database.
+
+```sh
+carlos db pull --app hello --out hello.db
+carlos db query --app hello --sql "SELECT count(*) FROM users"
+```
+
+`pull` saves the copy at the path you give with `--out`. The path must not
+exist yet, and the file is readable only by you. `query` restores a fresh
+copy, runs one query against it, and prints the rows to stdout with a header
+row, separated by tabs. The copy is deleted when the query finishes.
+
+Both say how recent the copy is: the last transaction it holds, and when
+that transaction was written. A sleeping instance's copy is as recent as its
+last sync before it went to sleep. A busy instance can be ahead of its copy.
+
+The copy is read-only. A query that tries to change it fails with SQLite's
+own error, `attempt to write a readonly database`. That is on purpose.
+Changing a copy would change nothing on the instance, and a command that
+seemed to succeed would say otherwise.
+
+If the app has more than one instance, name one with `--instance`. Only
+instances that sleep have a replica. An instance on your own fleet, in
+another region, or in a pool cannot be read this way, and the command says
+which.
+
 ### carlos schedule
 
 Gives an app a timetable. A schedule is a time and a path: at each fire the

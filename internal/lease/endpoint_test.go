@@ -301,3 +301,40 @@ func TestRestoreCreatesTheOutputPathsParentDirectory(t *testing.T) {
 		t.Fatalf("Restore did not create the output path's parent directory: %v", err)
 	}
 }
+
+// ReadReplicaClient is the db door's reader (spec 2026-09-02 §6). It must
+// carry the coordinates it was given and sign for the region lease.Restore
+// would: an explicit region wins, and an empty one falls to the same chain
+// resolution the writer uses — the endpoint override's non-AWS default when
+// nothing else answers.
+func TestReadReplicaClientCarriesBucketPrefixRegion(t *testing.T) {
+	fakeCreds(t)
+	c, err := ReadReplicaClient(context.Background(), "data-bucket", "instances/a.example.com", "eu-west-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Bucket != "data-bucket" {
+		t.Errorf("Bucket = %q, want data-bucket", c.Bucket)
+	}
+	if c.Path != "instances/a.example.com" {
+		t.Errorf("Path = %q, want instances/a.example.com", c.Path)
+	}
+	if c.Region != "eu-west-1" {
+		t.Errorf("Region = %q, want eu-west-1", c.Region)
+	}
+}
+
+func TestReadReplicaClientResolvesAnEmptyRegionLikeRestore(t *testing.T) {
+	fakeCreds(t)
+	t.Setenv("CARLOS_S3_ENDPOINT", "http://127.0.0.1:1")
+	c, err := ReadReplicaClient(context.Background(), "data-bucket", "instances/a.example.com", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Region != lss3.DefaultRegion {
+		t.Errorf("Region = %q, want litestream's non-AWS default %q (the writer's resolution)", c.Region, lss3.DefaultRegion)
+	}
+	if c.Endpoint != "http://127.0.0.1:1" || !c.ForcePathStyle {
+		t.Errorf("Endpoint = %q ForcePathStyle = %v, want the override applied", c.Endpoint, c.ForcePathStyle)
+	}
+}

@@ -33,6 +33,13 @@ var ErrNoReplica = errors.New("no replica in prefix")
 // database passes integrity_check and would be useless in the recovery it was
 // meant for.
 func CheckDB(path string) error {
+	return CheckDBContext(context.Background(), path)
+}
+
+// CheckDBContext is CheckDB that stops when ctx does: the integrity scan
+// reads every page, and a caller that has been asked to stop (carlos db,
+// on Ctrl-C) should not finish a full scan first.
+func CheckDBContext(ctx context.Context, path string) error {
 	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
 	if err != nil {
 		return err
@@ -41,19 +48,19 @@ func CheckDB(path string) error {
 	db.SetMaxOpenConns(1)
 	// busy_timeout first, always (Global Constraints) — and on a garbage file
 	// this first statement is what fails loudly instead of a later query.
-	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
-		return fmt.Errorf("open: %v", err)
+	if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout=5000"); err != nil {
+		return fmt.Errorf("open: %w", err)
 	}
 	var res string
-	if err := db.QueryRow("PRAGMA integrity_check").Scan(&res); err != nil {
-		return fmt.Errorf("integrity_check: %v", err)
+	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&res); err != nil {
+		return fmt.Errorf("integrity_check: %w", err)
 	}
 	if res != "ok" {
 		return fmt.Errorf("integrity_check: %s", res)
 	}
 	var tables int
-	if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&tables); err != nil {
-		return fmt.Errorf("schema count: %v", err)
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&tables); err != nil {
+		return fmt.Errorf("schema count: %w", err)
 	}
 	if tables == 0 {
 		return errors.New("restored database has no tables")

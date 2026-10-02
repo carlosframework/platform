@@ -535,6 +535,44 @@ func (c *consoleClient) doMultipartMethod(ctx context.Context, method, path stri
 	return res.StatusCode, body, nil
 }
 
+// doStream runs one request whose response body is a STREAM — `carlos db`
+// reading a replica file down — and hands the response back unread, so the
+// caller copies the body where it is going without holding it whole.
+// header carries the caller's extras (a Range) on top of the bearer.
+//
+// Same client shape as doMultipart, for the same reason: no absolute
+// Timeout (the caller's context is the budget, and a large file over a slow
+// link outlives the JSON client's 30s), and no redirects. A non-2xx status
+// is NOT an error here: the caller reads the body itself. The caller closes
+// the response body.
+func (c *consoleClient) doStream(ctx context.Context, method, path string, body io.Reader, contentLength int64, header http.Header) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil && contentLength >= 0 {
+		req.ContentLength = contentLength
+	}
+	for k, vs := range header {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	client := &http.Client{Timeout: shipHTTPClientTimeout, CheckRedirect: neverFollow}
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if merr := consoleMoved(c.base, res.StatusCode, res.Header.Get("Location")); merr != nil {
+		res.Body.Close()
+		return nil, offerConsoleMoved(merr)
+	}
+	return res, nil
+}
+
 // neverFollow is the one redirect policy every console client uses.
 func neverFollow(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse

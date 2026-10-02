@@ -322,6 +322,10 @@ func retryAfter(w http.ResponseWriter, d time.Duration) {
 // Server so a test gets a fresh set per fixture.
 type cliLimits struct {
 	start, poll, pollIP, guessAddr, guessIP, write, ship, instances, create *rateLimiter
+	// db is the `carlos db` door's own budget, keyed by token (cliDBBurst,
+	// apidb.go): a restore is dozens of reads, a different shape from the
+	// instance verbs.
+	db *rateLimiter
 	// svcCreate, svcWrite and svcShip are the SERVICE side of create/write/
 	// ship — separate counters, separate keys (principalKey's NAME, not the
 	// person's ADDRESS or the ship-person's token hash), so a credential's
@@ -361,6 +365,7 @@ func newCLILimits() *cliLimits {
 		// most of this work is not a person, so the address-keyed write
 		// budget is the wrong principal for it in both directions.
 		instances: newRateLimiter(cliInstanceBurst, cliRateWindow),
+		db:        newRateLimiter(cliDBBurst, cliRateWindow),
 		// Create gets its own budget on its own (day-long) window, keyed by
 		// address — the stolen-token ceiling handleAPICreateApp explains.
 		create: newRateLimiter(cliCreateBurst, cliCreateWindow),
@@ -627,6 +632,14 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceMoveCut)
 	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/instances/{host}/move", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceMoveAbort)
 	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceDelete)
+	// The `carlos db` replica door (apidb.go; spec 2026-09-02 §6): an
+	// instance's replicated LTX files, by coordinate, for a member to
+	// restore on their own machine. The zero Set, deliberately: the payload
+	// is the whole customer database, and no legitimate credential needs it
+	// (an app reads its own database live, and CI has no business pulling
+	// production data). admin is refused with the rest.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}", svcrole.Set{}, s.handleAPIDBList)
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}/{span}", svcrole.Set{}, s.handleAPIDBGet)
 	// The zero Set, deliberately: a credential may never mint a credential,
 	// including itself. This is the escalation cut (spec §3). It takes no
 	// authority away — handleAPIInstanceToken gates on apiAccountApp, which

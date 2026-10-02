@@ -168,6 +168,13 @@ var closedDoors = []string{
 	// whose rules it never met. Shut for the same reason the manifest door
 	// is — an app may not rewrite the bounds it runs inside.
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/channel",
+	// The `carlos db` replica door (apidb.go) serves the whole customer
+	// database, file by file. No credential the app holds needs it: the app
+	// reads its own database live, and CI has no business pulling
+	// production data. Shut to every role, admin included (spec 2026-09-02
+	// §6, "Who may open it").
+	"GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}",
+	"GET /api/cli/apps/{account}/{app}/db/{host}/ltx/{level}/{span}",
 	// The build probe is what `carlos deploy`'s watch TRUSTS in place of the
 	// X-Carlos-Version header — the header being the thing that reports a
 	// release before any process has restarted. A credential that could
@@ -783,6 +790,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 			"{name}", "hub",
 			"{host}", "web.go.tito.io",
 			"{id}", "deadbeefdeadbeef",
+			"{level}", "0",
+			"{span}", "1-1",
 		).Replace(path)
 		if strings.Contains(u, "{") {
 			t.Fatalf("closedDoors entry %q has a wildcard this test does not fill", pattern)
@@ -800,8 +809,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 34 {
-		t.Errorf("walked %d closed doors, want all %d (and 34 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, five system doors, two deployment-wide antivirus, and four store-entitlement doors)",
+	if seen != len(closedDoors) || seen != 36 {
+		t.Errorf("walked %d closed doors, want all %d (and 36 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, five system doors, two deployment-wide antivirus, and four store-entitlement doors)",
 			seen, len(closedDoors))
 	}
 }

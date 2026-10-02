@@ -82,6 +82,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/dnsrec"
@@ -265,6 +266,7 @@ func serve() {
 	// One release.Store, named, because the senders sweep below needs the
 	// same one the server got.
 	rel := openStore()
+	dbBucket, dbRegion, dbPrefix, placement := dbDoorWiring()
 	srv, err := console.NewServer(console.Config{
 		Origin:   origin,
 		Keymail:  envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
@@ -274,8 +276,14 @@ func serve() {
 		// opens it with — /fleet/architecture draws the box -> bucket edge
 		// from it. Empty on a CARLOS_DEPLOYMENT_DIR deployment, which
 		// correctly draws no bucket node.
-		Bucket:                    os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
-		HomeRegion:                strings.TrimSpace(os.Getenv("CONSOLE_HOME_REGION")),
+		Bucket:     os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
+		HomeRegion: strings.TrimSpace(os.Getenv("CONSOLE_HOME_REGION")),
+		// The carlos db door's data bucket and this box's placement
+		// (dbDoorWiring).
+		HibernateBucket:           dbBucket,
+		HibernateRegion:           dbRegion,
+		HibernatePrefix:           dbPrefix,
+		Region:                    placement,
 		ReleasePub:                pub,
 		Key:                       key,
 		EdgeIPs:                   edgeIPs(),
@@ -1045,4 +1053,25 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// dbDoorWiring reads what the `carlos db` door needs (internal/console
+// apidb.go; spec 2026-09-02 §6): the region data bucket triple, parsed by
+// the activator's own ConfigFromEnv so the console reads exactly the
+// prefixes the agent on this box writes, plus CARLOS_REGION, this box's
+// placement, which an instance record's region must equal. An empty bucket
+// leaves the door answering 503. A config the agent itself would refuse
+// turns the door off rather than failing console boot: the console's job is
+// not to police the agent's idle timer.
+func dbDoorWiring() (bucket, region, prefix, placement string) {
+	placement = strings.TrimSpace(os.Getenv("CARLOS_REGION"))
+	cfg, err := activator.ConfigFromEnv()
+	if err != nil {
+		log.Printf("console: %v; the carlos db door is off", err)
+		return "", "", "", placement
+	}
+	if cfg == nil {
+		return "", "", "", placement
+	}
+	return cfg.Bucket, cfg.Region, cfg.Prefix, placement
 }
