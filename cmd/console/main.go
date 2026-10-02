@@ -336,7 +336,10 @@ func serve() {
 		// it leaves the relay doors refusing and no background loop running.
 		RelayRegions:   relayRegions(),
 		RelayOperators: relayOperators(),
-		PlatformDomain: platformDomain(),
+		// Who may roll the platform's own binary besides the ops account's
+		// owners (discussion #176). Unset is the owner-only console.
+		SystemOperators: systemOperators(),
+		PlatformDomain:  platformDomain(),
 	}, st)
 	if err != nil {
 		log.Fatal(err)
@@ -654,6 +657,24 @@ func relayRegions() []string {
 func relayOperators() []string {
 	var out []string
 	for _, a := range strings.Split(os.Getenv("CARLOS_RELAY_OPERATORS"), ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// systemOperators parses CARLOS_SYSTEM_OPERATORS (comma-separated addresses):
+// who may run `carlos system status`, `update` from the signed release feed
+// and `rollback` without owning the ops account (discussion #176).
+//
+// The same shape as relayOperators, and unset is the same direction: the
+// doors stay the owners' alone, exactly as before the list existed. Its own
+// list rather than CARLOS_STORE_OPERATORS, because that one reads tenant bytes
+// through store grants and scanning and rolling releases should not.
+func systemOperators() []string {
+	var out []string
+	for _, a := range strings.Split(os.Getenv("CARLOS_SYSTEM_OPERATORS"), ",") {
 		if a = strings.TrimSpace(a); a != "" {
 			out = append(out, a)
 		}

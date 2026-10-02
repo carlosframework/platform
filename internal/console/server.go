@@ -699,6 +699,22 @@ type Config struct {
 	// deployment may want to grant it to different people. Empty is
 	// fail-closed — nobody may rotate.
 	RelayOperators []string
+	// SystemOperators are the addresses allowed to roll the platform's own
+	// binary (CARLOS_SYSTEM_OPERATORS, discussion #176): `carlos system
+	// status`, `update` from the signed release feed, its job, and
+	// `rollback`. Owners of the ops account have all of that already; this
+	// list is for a person who should roll releases without owning the
+	// account, which would also hand them member removal and ownership
+	// transfer. Its own list rather than StoreOperators',
+	// because that one reads tenant bytes through grants and scanning, and
+	// rolling releases should not.
+	//
+	// The upload door stays the owner's. The console signs whatever it is
+	// uploaded with the deployment key and every box runs it, so a listed
+	// operator chooses WHICH upstream-signed release the fleet runs, and
+	// only an owner can put an unreleased build on it. Empty is the
+	// owner-only console that existed before the list.
+	SystemOperators []string
 	// PlatformDomain is the domain relay hostnames are built under
 	// (CARLOS_PLATFORM_DOMAIN; flagship: "oncarlos.com"), so an enabled
 	// app is handed stun:relay.<region>.<PlatformDomain>:3478 and its two

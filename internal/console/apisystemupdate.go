@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,9 +23,11 @@ import (
 )
 
 // The console half of `carlos system` (spec §5). Every door here is for an
-// OWNER of the ops account on a PERSON session, checked on every call;
-// refusal is a bare 404 like the operator doors, so a non-owner learns
-// nothing. The console holds the bucket, the signing key and the egress;
+// OWNER of the ops account or an address on CARLOS_SYSTEM_OPERATORS, on a
+// PERSON session, checked on every call (apiSystemRoller); uploading a local
+// build is the owner's alone, and an admitted operator who asks for it gets a
+// 403 (systemUploadOwnerOnly). A caller the gate refuses gets a bare 404 like
+// the operator doors, so anyone else learns nothing. The console holds the bucket, the signing key and the egress;
 // the operator's laptop holds none of them.
 
 const (
@@ -89,27 +92,48 @@ type systemUpload struct {
 	data              []byte
 }
 
-// apiSystemOwner is the gate every door in this file opens with: a person,
-// and an OWNER of the ops account. A refusal is a bare 404 — the same answer
-// a nonexistent path gives — because whether this deployment has a system
-// surface at all is not something a member needs to learn.
-func (s *Server) apiSystemOwner(w http.ResponseWriter, r *http.Request) (string, bool) {
+// apiSystemRoller is the gate every door in this file opens with: a person
+// who is either an OWNER of the ops account or on SystemOperators
+// (CARLOS_SYSTEM_OPERATORS, discussion #176). owner reports which, because
+// the upload door and an update naming an upload are the owner's alone
+// (SystemOperators' doc comment, server.go).
+//
+// A refusal is a bare 404, the same answer a nonexistent path gives, because
+// whether this deployment has a system surface at all is not something a
+// member needs to learn. The owner check comes first and a store error is
+// not the end: a listed operator must still get in on a console whose role
+// lookup failed, and a store error must never be what admits anyone.
+func (s *Server) apiSystemRoller(w http.ResponseWriter, r *http.Request) (addr string, owner, ok bool) {
 	p, ok := principalFrom(r.Context())
 	if !ok || p.Kind != PrincipalUser {
 		http.NotFound(w, r)
-		return "", false
+		return "", false, false
 	}
 	role, err := s.store.Role(OpsAccountID, p.Address)
 	if err != nil {
 		log.Printf("console: api system: role: %v", err)
-		http.NotFound(w, r)
-		return "", false
 	}
-	if role != RoleOwner {
-		http.NotFound(w, r)
-		return "", false
+	if err == nil && role == RoleOwner {
+		return p.Address, true, true
 	}
-	return p.Address, true
+	if s.systemOperator(p.Address) {
+		return p.Address, false, true
+	}
+	http.NotFound(w, r)
+	return "", false, false
+}
+
+// systemOperator reports whether addr is on SystemOperators. It is
+// relayOperator's exact-match rule (apirelay.go): the configured entry is
+// trimmed and lowercased, the signed-in address is compared as it is, and
+// never with EqualFold, whose Unicode folding admits homoglyphs.
+func (s *Server) systemOperator(addr string) bool {
+	for _, op := range s.cfg.SystemOperators {
+		if strings.ToLower(strings.TrimSpace(op)) == addr {
+			return true
+		}
+	}
+	return false
 }
 
 // auditSystem records an operator's platform action against the OPS account.
@@ -118,7 +142,8 @@ func (s *Server) apiSystemOwner(w http.ResponseWriter, r *http.Request) (string,
 // dereferences it: these actions have no tenant account behind them — their
 // subject is the deployment itself — so there is no *Account to pass and a
 // nil would panic. The ops account is the right home for the row: its owners
-// are the only callers that ever reach these doors.
+// and the deployment's system operators (SystemOperators) are the only
+// callers that ever reach these doors, and the row names which person it was.
 //
 // KNOW WHAT THIS IS AND IS NOT. These rows are keyed (OpsAccountID, app
 // "platform"), and NO SURFACE READS THEM TODAY: Store.Events is asked for a
@@ -267,7 +292,7 @@ type systemUpdateRequest struct {
 // downloading and mirroring, and an operator watching a spinner over a
 // connection that may drop is not a place to hold it.
 func (s *Server) handleAPISystemUpdate(w http.ResponseWriter, r *http.Request) {
-	addr, ok := s.apiSystemOwner(w, r)
+	addr, owner, ok := s.apiSystemRoller(w, r)
 	if !ok {
 		return
 	}
@@ -280,6 +305,13 @@ func (s *Server) handleAPISystemUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	var in systemUpdateRequest
 	if !readJSONStrictLimit(w, r, &in, 4<<10) {
+		return
+	}
+	// An upload handle is refused BEFORE a job starts: the job is what
+	// consumes the handle, so a check inside it would let an operator spend
+	// an owner's parked build on a refused request.
+	if in.Upload != "" && !owner {
+		systemUploadOwnerOnly(w)
 		return
 	}
 	if in.Component == "" {
@@ -541,7 +573,7 @@ func (s *Server) systemArtifactMatches(ctx context.Context, key, sha string) (bo
 }
 
 func (s *Server) handleAPISystemJob(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.apiSystemOwner(w, r); !ok {
+	if _, _, ok := s.apiSystemRoller(w, r); !ok {
 		return
 	}
 	s.systemMu.Lock()
@@ -560,7 +592,12 @@ func (s *Server) handleAPISystemJob(w http.ResponseWriter, r *http.Request) {
 // because the payload is a binary; the meta part comes FIRST so the version
 // and platform are known — and refusable — before any bytes are buffered.
 func (s *Server) handleAPISystemUpload(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.apiSystemOwner(w, r); !ok {
+	_, owner, ok := s.apiSystemRoller(w, r)
+	if !ok {
+		return
+	}
+	if !owner {
+		systemUploadOwnerOnly(w)
 		return
 	}
 	if !s.systemBucket(w) {
@@ -622,11 +659,20 @@ func (s *Server) handleAPISystemUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"upload": handle, "size": len(data)})
 }
 
+// systemUploadOwnerOnly is the one refusal a system operator meets: a local
+// build is the ops owner's (SystemOperators' doc comment, server.go). A 403
+// rather than the gate's 404, because apiSystemRoller has already admitted
+// the caller to these doors, so it teaches them only what THEY lack.
+func systemUploadOwnerOnly(w http.ResponseWriter) {
+	jsonError(w, http.StatusForbidden,
+		"shipping a local build needs an owner of the ops account. as a system operator you can update to a signed release")
+}
+
 // handleAPISystemRollback points a channel back at what it ran before. It
 // answers inline rather than as a job: nothing is fetched or mirrored,
 // because the previous release travels whole inside the pointer's history.
 func (s *Server) handleAPISystemRollback(w http.ResponseWriter, r *http.Request) {
-	addr, ok := s.apiSystemOwner(w, r)
+	addr, _, ok := s.apiSystemRoller(w, r)
 	if !ok {
 		return
 	}
@@ -678,7 +724,7 @@ func (s *Server) handleAPISystemRollback(w http.ResponseWriter, r *http.Request)
 // handleAPISystemStatus is the whole picture in one read: what each channel
 // points at, and what every box actually runs against it.
 func (s *Server) handleAPISystemStatus(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.apiSystemOwner(w, r); !ok {
+	if _, _, ok := s.apiSystemRoller(w, r); !ok {
 		return
 	}
 	if !s.systemBucket(w) {

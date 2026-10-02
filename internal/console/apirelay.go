@@ -20,7 +20,7 @@
 // named, so it teaches them only what THEY lack. rotate proves no membership
 // at all before answering, so a 403 here would confirm to any valid token
 // that this deployment runs a relay a caller might rotate — the same
-// reasoning apiSystemOwner's family already applies to `carlos system`.
+// reasoning apiSystemRoller's family already applies to `carlos system`.
 //
 // DELIVERY READS THE PER-ROUTE CONFIG-ACK. Spec §5 describes five delivery
 // states a route can be in; most of them come from a per-route config-ack
@@ -688,7 +688,7 @@ func (s *Server) handleAPIRelayAdopted(w http.ResponseWriter, r *http.Request) {
 // deployment-wide authority (RelayOperators' own doc comment, server.go) with
 // no account or app to check membership against — POST /api/cli/relay/rotate
 // carries neither segment, the same shape `carlos system`'s doors answer for
-// (apiSystemOwner, apisystemupdate.go; apiSystemOperator, apisystem.go).
+// (apiSystemRoller, apisystemupdate.go; apiSystemOperator, apisystem.go).
 //
 // Unlike those two — and unlike the store's grant door, which gives a
 // member-but-not-operator caller a 403 (apistore.go's storeOperator) — a

@@ -30,7 +30,8 @@ import (
 //
 // They are one command because they answer the same shape of question — what
 // is this deployment doing — and they keep separate verbs because the
-// authority differs: the update family wants the deployment OWNER, antivirus
+// authority differs: the update family wants an ops account OWNER or an
+// address on CARLOS_SYSTEM_OPERATORS (local builds the owner's alone), antivirus
 // wants an address on CARLOS_STORE_OPERATORS.
 
 const systemComponentRouter = "router"
@@ -97,7 +98,7 @@ func systemUsage() {
        carlos system router <verb> [flags]
        carlos system antivirus <status|enable|disable> [flags]
 
-The platform's own binary (deployment owner):
+The platform's own binary (ops account owners and CARLOS_SYSTEM_OPERATORS):
 
   update    promote a platform release to a channel; every box on it rolls itself
   status    every box: platform, channel, running build, channel target, last apply outcome
@@ -178,7 +179,7 @@ func runSystemUpdate(args []string) {
 	consoleFlag := consoleOption(fs, "console origin (default: the only logged-in one)")
 	channel := fs.String("channel", "stable", "canary or stable")
 	version := fs.String("version", "", "release tag to promote (default: the latest public release); with --file, the version the binary reports")
-	file := fs.String("file", "", "a locally built binary instead of a public release (dev and pre-release)")
+	file := fs.String("file", "", "a locally built binary instead of a public release (dev and pre-release; ops account owners only)")
 	platform := fs.String("platform", "linux-arm64", "with --file: the binary's <goos>-<goarch>")
 	spread := fs.String("spread", "5m", "boxes jitter their restarts over this; 0 for a hotfix")
 	yes := fs.Bool("yes", false, "do not ask")

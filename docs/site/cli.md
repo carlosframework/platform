@@ -1585,8 +1585,12 @@ and rolls back to the previous binary if the new one does not come up and stay
 up. `status` shows each box's platform, channel, running build, the channel's
 target, and the last apply outcome with its reason. `rollback` points a channel
 back at the release before this one, and every box on it rolls back the same
-way it rolled forward. All three talk to your console; you need to be an owner
-of the ops account.
+way it rolled forward. All three talk to your console. You need to be an owner
+of the ops account, or on the console's `CARLOS_SYSTEM_OPERATORS` list. That
+list is for people who roll releases without owning the account. It covers
+`status`, `update` from a public release, and `rollback`, but not `--file`: the
+console signs an uploaded build with the deployment key and every box runs it,
+so only an owner can ship one.
 
 ```sh
 carlos system update --channel canary

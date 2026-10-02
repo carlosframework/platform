@@ -863,9 +863,10 @@ func (s *Server) registerCLIRoutes() {
 	//
 	// The person check itself is in the handlers, because cliRoute's Set can
 	// only narrow SERVICE principals and a person always passes through it.
-	// The update doors want the deployment OWNER (apiSystemOwner); the
-	// antivirus doors want an address on CARLOS_STORE_OPERATORS
-	// (apiSystemOperator).
+	// The update doors want an OWNER of the ops account or an address on
+	// CARLOS_SYSTEM_OPERATORS, with upload the owner's alone
+	// (apiSystemRoller); the antivirus doors want an address on
+	// CARLOS_STORE_OPERATORS (apiSystemOperator).
 	s.cliRoute("GET /api/cli/system/status", svcrole.Set{}, s.handleAPISystemStatus)
 	s.cliRoute("POST /api/cli/system/update", svcrole.Set{}, s.handleAPISystemUpdate)
 	s.cliRoute("GET /api/cli/system/jobs/{id}", svcrole.Set{}, s.handleAPISystemJob)
