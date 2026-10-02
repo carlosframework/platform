@@ -300,6 +300,33 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// The leftover-replica rail (#199, createleftovers.go): a sidecar's host
+	// is derived from its name, so a name reused after a delete lands on the
+	// deleted sidecar's replica. Refused, after every validation above.
+	if ref := s.leftoverReplicaRefusal(r.Context(), leftoverCreate{
+		logTag: "api sidecars create " + acct.Sqid + "/" + app,
+		host:   rec.Host, region: region, pool: rec.Pool,
+		exists: func(ctx context.Context) (bool, error) {
+			_, err := provision.GetSidecarRecord(ctx, s.cfg.Releases, acct.Sqid, app, name)
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+			return err == nil, err
+		},
+		// The same two answers the CreateSidecarRecord call below gives.
+		duplicate:  doorRefusal{http.StatusConflict, "sidecar " + name + " already exists"},
+		readFailed: doorRefusal{http.StatusBadGateway, "could not create the sidecar — try again"},
+		taken:      "the name " + name + " still holds data from a deleted sidecar. Choose another name, or ask an operator to purge it.",
+		unsure:     "could not check whether the name " + name + " is free. Try again.",
+	}); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
+	// A fresh budget for the write: validation and the rail's listings may
+	// have spent most of the original one.
+	cancel()
+	ctx, cancel = context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
 	if err := provision.CreateSidecarRecord(ctx, s.cfg.Releases, rec); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
 			// A lost race against a second create for the same name, or a

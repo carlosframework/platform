@@ -997,6 +997,37 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			jsonError(w, ref.Status, ref.Msg)
 			return
 		}
+	}
+	// The leftover-replica rail (#199, createleftovers.go): a host still
+	// holding a deleted instance's replica or move staging is refused, so
+	// the new record cannot inherit that database. Last of the checks, after
+	// every validation above, and BEFORE the store walk below, so a refused
+	// create never provisions a bucket either.
+	if ref := s.leftoverReplicaRefusal(r.Context(), leftoverCreate{
+		logTag: "api instances create " + acct.Sqid + "/" + app,
+		host:   host, region: region, pool: rec.Pool,
+		exists: func(ctx context.Context) (bool, error) {
+			_, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+			return err == nil, err
+		},
+		// The same two answers the CreateRecord call below gives.
+		duplicate:  doorRefusal{http.StatusConflict, "instance " + host + " already exists"},
+		readFailed: doorRefusal{http.StatusBadGateway, "could not create the instance — try again"},
+		taken:      host + " still holds data from a deleted instance. Choose another address, or ask an operator to purge it.",
+		unsure:     "could not check whether " + host + " is free. Try again.",
+	}); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
+	// A fresh budget for the write and its rollback: validation and the
+	// rail's listings may have spent most of the original one.
+	cancel()
+	ctx, cancel = context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	if m.PrivateStorage {
 		// r.Context(), not ctx: the walk takes storeGrantTimeout, which is
 		// longer than this handler's own deadline.
 		storeRec, ok := s.instanceStoreProvision(r.Context(), w, acct, app, rec.Environment, principal)
