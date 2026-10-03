@@ -552,10 +552,14 @@ func TestLedgerMissCacheIsBounded(t *testing.T) {
 // bucket blipped — is the same dishonesty the status page's cache exists to
 // avoid). An object that was never cached still 404s: stale caching, not
 // fabrication.
+//
+// The outage is a flakyStore error, not a deleted directory: a deletion
+// answers os.ErrNotExist, which is the bucket saying the object is gone
+// (TestLedgerServingStopsAfterPurge), not a blip.
 func TestLedgerServingStaleManifestHonored(t *testing.T) {
-	dir := t.TempDir()
-	st := release.NewDirStore(dir)
-	entryKey, _ := seedLedger(t, st, true)
+	base := release.NewDirStore(t.TempDir())
+	st := &flakyStore{Store: base}
+	entryKey, _ := seedLedger(t, base, true)
 	h := newStatusHandler(st)
 	h.ttl = 20 * time.Millisecond
 	fakeNow := time.Now()
@@ -567,9 +571,7 @@ func TestLedgerServingStaleManifestHonored(t *testing.T) {
 	}
 
 	// Break the store entirely and age both cached objects past the TTL.
-	if err := os.RemoveAll(dir); err != nil {
-		t.Fatalf("break store: %v", err)
-	}
+	st.breakIt(true)
 	fakeNow = fakeNow.Add(21 * time.Millisecond)
 
 	stale := getStatus(t, h, "/ledgers/bab/platform/carbon/HEAD.json")
@@ -581,6 +583,44 @@ func TestLedgerServingStaleManifestHonored(t *testing.T) {
 	// conjure a body for it.
 	if rr := getStatus(t, h, "/"+entryKey); rr.Code != http.StatusNotFound {
 		t.Errorf("uncached entry during outage = %d, want 404", rr.Code)
+	}
+}
+
+// TestLedgerServingStopsAfterPurge (#219 item 2): purging an app deletes
+// its ledgers from the bucket, and an edge that had cached the public
+// manifest must stop serving them once its TTL runs out, not fall back to
+// the stale copy as it would for a bucket blip. Otherwise a later app of the
+// same name would find the purged app's history public on that edge.
+func TestLedgerServingStopsAfterPurge(t *testing.T) {
+	st := release.NewDirStore(t.TempDir())
+	seedLedger(t, st, true)
+	h := newStatusHandler(st)
+	h.ttl = 20 * time.Millisecond
+	fakeNow := time.Now()
+	h.now = func() time.Time { return fakeNow }
+
+	for _, p := range []string{"/ledgers/bab/platform/ledgers.json", "/ledgers/bab/platform/carbon/HEAD.json"} {
+		if rr := getStatus(t, h, p); rr.Code != http.StatusOK {
+			t.Fatalf("before the purge %s = %d, want 200", p, rr.Code)
+		}
+	}
+	keys, err := st.List(context.Background(), release.LedgerAppPrefix("bab", "platform"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range keys {
+		if err := st.Delete(context.Background(), k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fakeNow = fakeNow.Add(21 * time.Millisecond)
+	for _, p := range []string{"/ledgers/bab/platform/ledgers.json", "/ledgers/bab/platform/carbon/HEAD.json"} {
+		if rr := getStatus(t, h, p); rr.Code != http.StatusNotFound {
+			t.Errorf("after the purge %s = %d, want 404", p, rr.Code)
+		}
+	}
+	if keys := cacheKeys(h); keys["ledgers/bab/platform/ledgers.json"] {
+		t.Errorf("the purged manifest is still cached: %v", keys)
 	}
 }
 

@@ -322,6 +322,44 @@ func TestPurgeAppDestroysEverythingMarkerLast(t *testing.T) {
 	}
 }
 
+// Contract 4b (discussion #219, item 2): the app's open ledgers go too. They
+// live under ledgers/<acct>/<app>/, outside the app's own prefix, and a purge
+// that left them handed them to the next app of the same name. Swept before
+// the marker, and a neighbouring app's ledgers stay.
+func TestPurgeAppSweepsTheAppsLedgers(t *testing.T) {
+	base := NewDirStore(t.TempDir())
+	var deletes []string
+	s := recordingStore{Store: base, deletes: &deletes}
+	_, pub := testKeys(t)
+	seedApp(t, s, "bab", "derp")
+	for _, key := range []string{
+		"ledgers/bab/derp/ledgers.json",
+		"ledgers/bab/derp/carbon/HEAD.json",
+		"ledgers/bab/derp/carbon/entries/20261003T000000Z-0123456789ab.json",
+		"ledgers/bab/derp/carbon/blobs/" + strings.Repeat("a", 64),
+		"ledgers/bab/derpy/ledgers.json",
+	} {
+		if _, err := s.Put(ctx, key, []byte(`{}`), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := TrashApp(ctx, s, "bab", "derp", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := PurgeApp(ctx, s, pub, "bab", "derp", time.Now()); err != nil {
+		t.Fatalf("PurgeApp: %v", err)
+	}
+	if got := listUnder(t, s, LedgerAppPrefix("bab", "derp")); len(got) != 0 {
+		t.Fatalf("purge left the app's ledgers behind: %v", got)
+	}
+	if got := listUnder(t, s, LedgerAppPrefix("bab", "derpy")); len(got) != 1 {
+		t.Fatalf("purge reached the neighbouring app's ledgers: %v", got)
+	}
+	if marker := AppTombstoneKey("bab", "derp"); deletes[len(deletes)-1] != marker {
+		t.Fatalf("delete order %v — the marker must go LAST", deletes)
+	}
+}
+
 // Contract 5: idempotent. A half-purged app converges on a second pass, and
 // an already-purged one reports ErrNotTrashed — which the caller reads as
 // "done", not as a failure.

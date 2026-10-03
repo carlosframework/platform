@@ -123,6 +123,24 @@ WHERE account_id = ? AND app = ? AND id = ? AND revoked_at = 0`, time.Now().Unix
 	return rev, tx.Commit()
 }
 
+// revokeAllDoorKeys revokes every live key the account holds under app inside
+// the caller's transaction, bumping the revision when it revoked any. It is
+// for an app name that stops belonging to an app (PurgeAppRow, MoveApp): a
+// key left live there would let a later app of the same name be called with
+// a key nobody minted for it.
+func revokeAllDoorKeys(tx *sql.Tx, accountID int64, app string) error {
+	res, err := tx.Exec(`UPDATE door_keys SET revoked_at = ?
+WHERE account_id = ? AND app = ? AND revoked_at = 0`, time.Now().UnixNano(), accountID, app)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	_, err = bumpDoorKeyRevision(tx, accountID, app)
+	return err
+}
+
 // DoorKeysLive reads the app's live keys and its revision in one
 // transaction, so the two always describe the same key set. An app with no
 // revision row answers no keys at revision 0.

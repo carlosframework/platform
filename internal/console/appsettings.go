@@ -1353,6 +1353,9 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(acct, app, addr, "move", "moved "+app+" to account "+dest.Name+" ("+target+")")
+	// MoveApp revoked the name's door keys on both sides; tell the boxes now.
+	s.republishDoorKeys(r, acct, app)
+	s.republishDoorKeys(r, dest, app)
 	if err := s.store.RecordEvent(dest.ID, app, addr, "move", "arrived from account "+acct.Name+" ("+acct.Sqid+")", time.Now()); err != nil {
 		log.Printf("console: move event %s: %v", app, err)
 	}

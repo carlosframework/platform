@@ -1460,11 +1460,17 @@ func (s *Server) handleCLITokenRevoke(w http.ResponseWriter, r *http.Request) {
 	// door, so asking for one would waste it.
 	//
 	// SCOPED TO SERVICE ROWS ONLY. A legacy kind='app' row keeps working here
-	// exactly as it always has (TestPersonalSettingsStillRevokesALegacyAppToken
-	// pins it) — its minter is not necessarily an account owner, so this may
-	// be the only door they have. The same hard-DELETE-and-no-audit
-	// inconsistency is true of it and predates this branch; widening the
-	// refusal would take away a working control to fix nothing here.
+	// (TestPersonalSettingsStillRevokesALegacyAppToken pins it) — its minter
+	// is not necessarily an account owner, so this may be the only door they
+	// have. The same hard-DELETE-and-no-audit inconsistency is true of it and
+	// predates this branch; widening the refusal would take away a working
+	// control to fix nothing here.
+	//
+	// But only while the minter is still a MEMBER of the token's account
+	// (discussion #219, item 3). The app token speaks for that account's app,
+	// so revoking it stops that app's service; somebody removed from the
+	// account has no authority over it any more, and having minted it once
+	// does not keep any.
 	svc, isService, err := s.serviceRowOf(addr, r.FormValue("id"))
 	switch {
 	case err != nil:
@@ -1482,6 +1488,22 @@ func (s *Server) handleCLITokenRevoke(w http.ResponseWriter, r *http.Request) {
 			"recorded in that account's activity. Nothing was revoked.")
 		http.Redirect(w, r, "/settings", http.StatusSeeOther)
 		return
+	case svc.IsApp():
+		// Fails closed on a read error, the same direction as the classify
+		// above, and is refused before the passkey for the same reason.
+		role, rerr := s.store.Role(svc.AccountID, addr)
+		if rerr != nil {
+			log.Printf("console: cli token revoke: membership of %s in %d: %v", addr, svc.AccountID, rerr)
+			s.setFlash(w, "err", "Could not check your membership, so nothing was revoked. Try again.")
+			http.Redirect(w, r, "/settings", http.StatusSeeOther)
+			return
+		}
+		if role == "" {
+			s.setFlash(w, "err", "That credential belongs to an account you are no longer a member of, "+
+				"so it is not yours to revoke. Nothing was revoked.")
+			http.Redirect(w, r, "/settings", http.StatusSeeOther)
+			return
+		}
 	}
 	// Step-up (spec §7a): killing a terminal is a security action, and the
 	// person doing it should be the person whose terminals they are. An

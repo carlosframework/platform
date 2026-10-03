@@ -208,8 +208,16 @@ func ChannelKey(acct, app, channel string) string {
 func ChannelsPrefix(acct, app string) string { return appPrefix(acct, app) + "channels/" }
 func ReleasesPrefix(acct, app string) string { return appPrefix(acct, app) + "releases/" }
 
-// AppPrefix is everything an app owns in the bucket, under its account.
+// AppPrefix is everything an app owns in the bucket, under its account,
+// except its open ledgers (LedgerAppPrefix) and its door-key record
+// (internal/doorkey), which live outside it.
 func AppPrefix(acct, app string) string { return appPrefix(acct, app) }
+
+// LedgerAppPrefix is where an app's open ledgers live. internal/ledger builds
+// every ledger key under it, and the edge serves public ones from it
+// (internal/edge/status.go). It is defined here, not in internal/ledger,
+// because PurgeApp sweeps it and ledger imports release.
+func LedgerAppPrefix(acct, app string) string { return "ledgers/" + acct + "/" + app + "/" }
 
 func appPrefix(acct, app string) string { return "apps/" + acct + "/" + app + "/" }
 

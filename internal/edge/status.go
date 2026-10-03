@@ -80,6 +80,13 @@ type statusCached struct {
 //   - outside the TTL with a store error and NO cached copy (nothing has
 //     ever been successfully fetched): 503. There is nothing honest left to
 //     serve.
+//   - one exception, for ledger objects only: outside the TTL with the
+//     object GONE (os.ErrNotExist), drop the cached copy and fail. For a
+//     ledger a deletion is the bucket's answer, not a blip: it is how an app
+//     purge reaches this cache, and without it the purged app's public
+//     ledger kept serving from every edge that had read it, to the end of
+//     the process (discussion #219, item 2). The status page's own files
+//     keep the stale-on-anything rule above; nothing deletes them on purpose.
 type statusHandler struct {
 	store release.Store
 	// ttl and now are both overridable by tests (a tiny ttl plus a fake
@@ -364,7 +371,8 @@ func ledgerShape(rest []string) (ledgerObject, bool) {
 // get implements the cache contract documented on statusHandler: fresh cache
 // hit wins outright (no store touch at all — that's what bounds read
 // volume); otherwise it tries the store, falling back to a stale cached copy
-// on error, and only fails when there is nothing cached to fall back to.
+// on error, and only fails when there is nothing cached to fall back to or
+// a ledger object is gone.
 func (h *statusHandler) get(ctx context.Context, key, ctype string) ([]byte, string, error) {
 	h.mu.Lock()
 	c, cached := h.cache[key]
@@ -376,6 +384,14 @@ func (h *statusHandler) get(ctx context.Context, key, ctype string) ([]byte, str
 
 	body, _, err := h.store.Get(ctx, key)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && strings.HasPrefix(key, "ledgers/") {
+			if cached {
+				h.mu.Lock()
+				delete(h.cache, key)
+				h.mu.Unlock()
+			}
+			return nil, "", err
+		}
 		if cached {
 			log.Printf("edge: status %s: store read failed outside TTL (%v) — serving stale copy fetched at %s",
 				key, err, c.fetched.Format(time.RFC3339))

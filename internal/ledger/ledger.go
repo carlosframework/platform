@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+
+	"github.com/carlosframework/platform/internal/release"
 )
 
 const (
@@ -53,7 +55,7 @@ func ValidName(s string) bool {
 }
 
 func Prefix(sqid, app, name string) string {
-	return "ledgers/" + sqid + "/" + app + "/" + name + "/"
+	return release.LedgerAppPrefix(sqid, app) + name + "/"
 }
 
 func HeadKey(sqid, app, name string) string {
@@ -61,7 +63,7 @@ func HeadKey(sqid, app, name string) string {
 }
 
 func ManifestKey(sqid, app string) string {
-	return "ledgers/" + sqid + "/" + app + "/ledgers.json"
+	return release.LedgerAppPrefix(sqid, app) + "ledgers.json"
 }
 
 func BlobKey(sqid, app, name, sha string) string {

@@ -1198,6 +1198,26 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 	return tok, nil
 }
 
+// PendingInviteFor reads an invite without consuming it, behind the same
+// three gates AcceptInvite applies: unaccepted, addressed to address, and
+// unexpired. Any failure is one error, so the confirm page that shows it can
+// answer every refusal the same way.
+func (s *Store) PendingInviteFor(token, address string, now time.Time) (*Invite, error) {
+	var i Invite
+	var created, expires, accepted int64
+	err := s.db.QueryRow(`SELECT token, account_id, address, invited_by, created_at, expires_at, accepted_at
+FROM invites WHERE token = ?`, token).Scan(&i.Token, &i.AccountID, &i.Address, &i.InvitedBy, &created, &expires, &accepted)
+	if err != nil {
+		return nil, err
+	}
+	if accepted != 0 || i.Address != address || now.Unix() > expires {
+		return nil, fmt.Errorf("console: that invite cannot be used by %s", address)
+	}
+	i.CreatedAt = time.Unix(created, 0).UTC()
+	i.ExpiresAt = time.Unix(expires, 0).UTC()
+	return &i, nil
+}
+
 // AcceptInvite consumes an invite and creates the membership, in one
 // transaction. Three gates, all inside it: the token must be unaccepted, the
 // address must be the one it was addressed to (an invite is not a bearer
@@ -1507,6 +1527,21 @@ func (s *Store) PurgeAppRow(accountID int64, app string) error {
 		} else if err != sql.ErrNoRows {
 			return err
 		}
+		// The same for the app's credentials (discussion #219, item 1). App
+		// tokens of both kinds are bound (account, name), so a later app of
+		// this name would inherit them unminted; they are DELETED rather than
+		// revoked, because RenameAppIn and MoveApp refuse a name that still
+		// carries any such row, revoked or not. Door keys are revoked rather
+		// than deleted: the revision has to keep climbing past what boxes
+		// already admitted, and the re-sign pass publishes the now-empty
+		// record (apidoorkeys.go).
+		if _, err := tx.ExecContext(ctx, `DELETE FROM cli_tokens WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
+			cliKindApp, cliKindService, accountID, app); err != nil {
+			return err
+		}
+		if err := revokeAllDoorKeys(tx, accountID, app); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -1712,6 +1747,20 @@ LIMIT 1`, cliKindService, to, cliKindService, from, app).Scan(&collidingName)
 	}
 	if _, err := tx.Exec(`UPDATE cli_tokens SET account_id = ? WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
 		to, cliKindApp, cliKindService, from, app); err != nil {
+		return err
+	}
+	// Door keys cannot follow the app: each key names its account's sqid
+	// (doorkey.Token), and the edge admits it only for routes of that account,
+	// so the moved app's processes need new keys either way. What the move
+	// must not leave behind is a LIVE key on either side (discussion #219,
+	// item 1): the source's would be inherited by a later app of this name
+	// there, and any at the destination are a purged predecessor's, which the
+	// moved-in app would otherwise answer to. The destination has no row for
+	// this name (checked above), so nothing live owns those keys.
+	if err := revokeAllDoorKeys(tx, from, app); err != nil {
+		return err
+	}
+	if err := revokeAllDoorKeys(tx, to, app); err != nil {
 		return err
 	}
 	// Email history is keyed by the account's sqid, not its id, so it is

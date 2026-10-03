@@ -475,6 +475,8 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 			"did not update — it will catch up on the next restart.")
 		return
 	}
+	// PurgeAppRow revoked the app's door keys; tell the boxes now.
+	s.republishDoorKeys(r, acct, app)
 	s.audit(acct, app, addr, "purge", "permanently deleted "+app)
 	s.setFlash(w, "ok", "Deleted “"+app+"” permanently. The name is free to claim again.")
 	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/trash", http.StatusSeeOther)
