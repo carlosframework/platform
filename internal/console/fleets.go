@@ -68,7 +68,7 @@ type fleetView struct {
 // exact same 404, mirroring apiAccountAppBy's "unknown and not-yours are one
 // answer" rule for apps. It also hands back the registry handle it opened,
 // since every caller needs one for whatever it does next.
-func (s *Server) apiFleet(w http.ResponseWriter, r *http.Request) (addr string, acct *Account, fleet *registry.Fleet, reg *registry.Registry, ok bool) {
+func (s *Server) apiFleet(w http.ResponseWriter, r *http.Request) (addr string, acct *Account, fleet *registry.Fleet, reg consoleRegistry, ok bool) {
 	addr, acct, ok = s.apiAccount(w, r)
 	if !ok {
 		return "", nil, nil, nil, false
@@ -100,7 +100,7 @@ func (s *Server) apiFleet(w http.ResponseWriter, r *http.Request) (addr string, 
 // its own refusal (404, "no such box") rather than the fleet-ownership 404
 // above, because within an ALREADY-OWNED fleet a bad label is an ordinary
 // not-found, not a cross-tenant probe.
-func findFleetBox(reg *registry.Registry, fleet, label string) (*registry.FleetBox, error) {
+func findFleetBox(reg consoleRegistry, fleet, label string) (*registry.FleetBox, error) {
 	boxes, err := reg.ListFleetBoxes(fleet)
 	if err != nil {
 		return nil, err
@@ -476,7 +476,7 @@ func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request)
 // happens to send — see placeAppTarget's doc comment for why that
 // inheritance has to be a separate mechanism from the route/record stamping
 // below, not the same one.
-func (s *Server) appPlacement(reg *registry.Registry, acct *Account, app string) (string, error) {
+func (s *Server) appPlacement(reg consoleRegistry, acct *Account, app string) (string, error) {
 	stored, err := s.store.AppPlacement(acct.ID, app)
 	if err != nil {
 		return "", err
@@ -920,7 +920,7 @@ type fleetPagePlacedApp struct {
 // distinguishable "no such fleet" message that would turn this into a
 // cross-account oracle. Every browser door onto a {sqid}/{fleet} URL calls
 // this AFTER its own membership gate (account or owner), never before.
-func (s *Server) resolveOwnedFleet(w http.ResponseWriter, r *http.Request, acct *Account) (*registry.Fleet, *registry.Registry, bool) {
+func (s *Server) resolveOwnedFleet(w http.ResponseWriter, r *http.Request, acct *Account) (*registry.Fleet, consoleRegistry, bool) {
 	reg, err := openRegistry(s.cfg.Registry)
 	if err != nil {
 		log.Printf("console: fleet page: open registry: %v", err)
@@ -944,7 +944,7 @@ func (s *Server) resolveOwnedFleet(w http.ResponseWriter, r *http.Request, acct 
 // accountFleet gates GET .../fleets/{fleet}: session membership, any role —
 // a member reads the same page an owner does, just without its forms (the
 // template's own {{if .IsOwner}} checks, not a second gate here).
-func (s *Server) accountFleet(w http.ResponseWriter, r *http.Request) (addr, raw string, acct *Account, role string, fleet *registry.Fleet, reg *registry.Registry, ok bool) {
+func (s *Server) accountFleet(w http.ResponseWriter, r *http.Request) (addr, raw string, acct *Account, role string, fleet *registry.Fleet, reg consoleRegistry, ok bool) {
 	addr, raw, acct, role, ok = s.account(w, r)
 	if !ok {
 		return "", "", nil, "", nil, nil, false
@@ -958,7 +958,7 @@ func (s *Server) accountFleet(w http.ResponseWriter, r *http.Request) (addr, raw
 
 // ownerFleet gates the two mutation doors (rotate, detach): owner only,
 // same byte-identical-404 fleet resolution accountFleet uses.
-func (s *Server) ownerFleet(w http.ResponseWriter, r *http.Request) (addr, raw string, acct *Account, fleet *registry.Fleet, reg *registry.Registry, ok bool) {
+func (s *Server) ownerFleet(w http.ResponseWriter, r *http.Request) (addr, raw string, acct *Account, fleet *registry.Fleet, reg consoleRegistry, ok bool) {
 	addr, raw, acct, ok = s.owner(w, r)
 	if !ok {
 		return "", "", nil, nil, nil, false
@@ -983,7 +983,7 @@ func (s *Server) ownerFleet(w http.ResponseWriter, r *http.Request) (addr, raw s
 // (warn carries the first one, for a flash banner) — this page must never
 // 500 because one of three independent reads had a bad moment, the same
 // posture HostRows (view.go) and handleFleet already take.
-func (s *Server) loadFleetPage(ctx context.Context, reg *registry.Registry, acct *Account, fleet *registry.Fleet) (boxes []fleetPageBox, apps []fleetPagePlacedApp, warn string) {
+func (s *Server) loadFleetPage(ctx context.Context, reg consoleRegistry, acct *Account, fleet *registry.Fleet) (boxes []fleetPageBox, apps []fleetPagePlacedApp, warn string) {
 	regBoxes, err := reg.ListFleetBoxes(fleet.Name)
 	if err != nil {
 		log.Printf("console: fleet page %s/%s: list boxes: %v", acct.Sqid, fleet.Name, err)
