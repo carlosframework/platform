@@ -114,7 +114,6 @@ func (s *Server) handleAPIStatusInstances(w http.ResponseWriter, r *http.Request
 			"this console serves no route registry, so it cannot say which account an instance belongs to")
 		return
 	}
-	defer reg.Close()
 	routes, err := reg.List()
 	if err != nil {
 		log.Printf("console: api status instances: registry list: %v", err)

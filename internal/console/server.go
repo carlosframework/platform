@@ -3525,6 +3525,7 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 	// Taken means taken IN THIS ACCOUNT — app names are unique per account,
 	// never globally, so another account's "blog" is not a conflict.
 	if has, err := s.store.HasAppIn(acct.ID, name); err != nil {
+		log.Printf("console: claim check failed: account=%q app=%q op=%q err=%v", acct.Sqid, name, "HasAppIn", err)
 		return claimCheckFailed, "", nil
 	} else if has {
 		return claimTaken, "", nil
@@ -3534,6 +3535,7 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 	// objects there stays claim-proof.
 	if acct.ID == OpsAccountID {
 		if has, err := s.store.HasOwners(name); err != nil {
+			log.Printf("console: claim check failed: account=%q app=%q op=%q err=%v", acct.Sqid, name, "HasOwners", err)
 			return claimCheckFailed, "", nil
 		} else if has {
 			return claimTaken, "", nil
@@ -3565,6 +3567,7 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 		if apexBucketFailure(err) {
 			return claimStoreFailed, "", nil
 		}
+		log.Printf("console: claim check failed: account=%q app=%q op=%q err=%v", acct.Sqid, name, "apexHolder", err)
 		return claimCheckFailed, "", nil
 	} else if hold != nil {
 		return claimApexHeld, "", hold

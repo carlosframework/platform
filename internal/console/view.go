@@ -495,15 +495,30 @@ func TrashedApps(ctx context.Context, s release.Store, acct string, rows []Trash
 	return out
 }
 
-// registry.Registry has no Close, so opening per page would leak a handle
-// each request; one cached handle per path instead. Freshness is not
-// sacrificed: Registry.List reads over a fresh connection every call.
+// consoleRegistry lets requests and passes borrow a process-owned handle.
+// Close is deliberately absent: closing it would break every later caller.
+type consoleRegistry interface {
+	Get(string) (*registry.Route, error)
+	List() ([]registry.Route, error)
+	ListAliases() ([]registry.RouteAlias, error)
+	ListPaths() ([]registry.RoutePath, error)
+	SetPlacement(string, string) error
+	CreateFleet(registry.Fleet) (bool, error)
+	GetFleet(string) (*registry.Fleet, error)
+	ListFleets() ([]registry.Fleet, error)
+	AddFleetBox(registry.FleetBox) error
+	ListFleetBoxes(string) ([]registry.FleetBox, error)
+	SetFleetBoxToken(string, string, string) error
+	SetFleetBoxTags(string, string, string) error
+	SetFleetBoxStatus(string, string, string) error
+}
+
 var (
 	regMu    sync.Mutex
 	regCache = map[string]*registry.Registry{}
 )
 
-func openRegistry(path string) (*registry.Registry, error) {
+func openRegistry(path string) (consoleRegistry, error) {
 	regMu.Lock()
 	defer regMu.Unlock()
 	if r, ok := regCache[path]; ok {

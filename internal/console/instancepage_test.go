@@ -119,10 +119,11 @@ func TestOwnedInstanceRoutesDoesNotPassOtherAccountsToSelfReport(t *testing.T) {
 func TestInstanceDetailOwnsRouteAndAliases(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
-	reg, err := openRegistry(fx.regPath)
+	reg, err := registry.Open(fx.regPath)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reg.Close() })
 	if err := reg.Upsert(registry.Route{Host: "foreign.example.com", App: "kass", Account: "bac", Kind: "instance", Version: "foreign-version"}); err != nil {
 		t.Fatal(err)
 	}

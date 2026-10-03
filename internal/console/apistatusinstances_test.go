@@ -53,6 +53,33 @@ func TestAPIStatusInstancesGate(t *testing.T) {
 	}
 }
 
+func TestAPIStatusInstancesKeepsSharedRegistryOpen(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-status-registry-lifetime")
+	fx.srv.cfg.AppsDomain = "oncarlos.test"
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	tenancyFixture(t, fx)
+	statusInstanceRows(t, fx, token, "")
+
+	reg, err := openRegistry(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = reg.ListPaths()
+	if err != nil {
+		t.Fatalf("registry read after status request: %v", err)
+	}
+	if rows := statusInstanceRows(t, fx, token, ""); len(rows) != 3 {
+		t.Fatalf("second status request = %d rows, want 3", len(rows))
+	}
+	status, body := postJSON(t, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/new", map[string]string{"name": "afterstatus"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("app creation after status request = %d %v", status, body)
+	}
+}
+
 // tenancyFixture puts real readings behind the door: one box, three sampled
 // units, two of them owned by routes belonging to DIFFERENT accounts and one
 // owned by no route at all.

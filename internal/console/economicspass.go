@@ -80,7 +80,7 @@ func (s *Server) economicsPass(ctx context.Context, now time.Time) error {
 // every pass that reads routes (censusPass, statementsPass); mirrors
 // instanceHealth's same-shaped guard for the empty-string case
 // (apiinstances.go:207).
-func (s *Server) openPassRegistry() (*registry.Registry, error) {
+func (s *Server) openPassRegistry() (consoleRegistry, error) {
 	if s.cfg.Registry == "" {
 		return nil, fmt.Errorf("no registry configured")
 	}
