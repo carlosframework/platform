@@ -1,7 +1,10 @@
 package host
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdh"
+	"encoding/base64"
 	"encoding/json"
 	"log"
 	"os"
@@ -11,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -312,7 +316,7 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 		t.Fatalf("generation %q is not RFC3339: %v", probe.Generation, err)
 	}
 
-	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"generation":"` +
+	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"generation":"` +
 		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body =\n%s\nwant\n%s", got, want)
@@ -354,7 +358,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 			t.Fatal(err)
 		}
 		gen := genOf(t, got)
-		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"generation":"` +
+		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"generation":"` +
 			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region unset) =\n%s\nwant\n%s", got, want)
@@ -373,7 +377,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 			t.Fatal(err)
 		}
 		gen := genOf(t, got)
-		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","hibernation_configured":false,"generation":"` +
+		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"generation":"` +
 			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region set) =\n%s\nwant\n%s", got, want)
@@ -926,7 +930,7 @@ func TestEdgesFileRawWireBodyPlacementField(t *testing.T) {
 	if err := json.Unmarshal(got, &probe); err != nil {
 		t.Fatal(err)
 	}
-	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-2","placement":"uk","hibernation_configured":false,"generation":"` +
+	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-2","placement":"uk","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"generation":"` +
 		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body (placement set) =\n%s\nwant\n%s", got, want)
@@ -1204,4 +1208,121 @@ func TestEdgesFilePublishesNoOwnerForAMixedPathPrefixHostname(t *testing.T) {
 	wantOwner(t, hosts, "tickets.example", "", "")
 	wantOwner(t, hosts, "one.example", "bae", "titogo")
 	wantOwner(t, hosts, "b.classic.tito.io", "bae", "classic")
+}
+
+// The two eligibility fields are NOT omitempty: absent means "a writer
+// that predates the field" (unknown), false means "no" (spec §6.1).
+func TestEdgesFileRawWireBodyEligibilityFields(t *testing.T) {
+	for _, want := range []bool{true, false} {
+		s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+		seedRoute(t, reg, "app.example.com")
+		var last []byte
+		ident := edgesFile{Box: "quiet-harbour", Region: "eu-west-2", Placement: "uk",
+			ServesSharedPool: want, AcceptsInbound: want}
+		if err := edgesFilePass(context.Background(), s, reg, ident, "203.0.113.10", &last); err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := s.Get(context.Background(), "control/edges/quiet-harbour.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(got, &raw); err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range []string{"serves_shared_pool", "accepts_inbound"} {
+			v, present := raw[k]
+			if !present || v != want {
+				t.Fatalf("%s = %v (present %v), want %v always published", k, v, present, want)
+			}
+		}
+	}
+}
+
+// What the loop publishes is the reconcile config's own answer, for every
+// spelling an operator might write. CARLOS_POOLS=",tito" parses to
+// ["tito"] (agent.go's parser drops empty elements), so it does NOT serve
+// the shared pool and must publish false (codex R3-3).
+func TestEdgesFileEligibilityFollowsTheReconcileConfig(t *testing.T) {
+	cases := []struct {
+		pools, inbound string
+		shared, accept bool
+	}{
+		{"", "", true, true},
+		{"tito", "", false, true},
+		{",tito", "", false, true},
+		{"", "none", true, false},
+		{"tito", "NONE", false, false},
+	}
+	for _, c := range cases {
+		getenv := func(k string) string {
+			switch k {
+			case "CARLOS_POOLS":
+				return c.pools
+			case "CARLOS_INBOUND":
+				return c.inbound
+			}
+			return ""
+		}
+		shared, inbound := edgesFileEligibility(getenv)
+		cfg := provisionTickConfig(getenv)
+		wantShared, wantInbound := cfg.SharedInstanceEligibility()
+		if shared != wantShared || inbound != wantInbound {
+			t.Fatalf("%+v: published (%v, %v) but the reconciler says (%v, %v)", c, shared, inbound, wantShared, wantInbound)
+		}
+		if shared != c.shared || inbound != c.accept {
+			t.Fatalf("%+v: got (%v, %v), want (%v, %v)", c, shared, inbound, c.shared, c.accept)
+		}
+	}
+}
+
+// R9: the box publishes the fingerprint of its secrets key's public half,
+// never the key; no key, or a key that does not parse, publishes nothing.
+func TestEdgesFileSecretsKeyFingerprint(t *testing.T) {
+	priv, err := ecdh.P256().NewPrivateKey(bytes.Repeat([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	privB64 := base64.StdEncoding.EncodeToString(priv.Bytes())
+	pubB64 := base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes())
+	env := func(v string) func(string) string {
+		return func(k string) string {
+			if k == "CARLOS_SECRETS_KEY" {
+				return v
+			}
+			return ""
+		}
+	}
+	want := appconfig.KeyFingerprint(priv.PublicKey())
+	if got := edgesFileSecretsFP(env(privB64)); got != want {
+		t.Fatalf("with a key = %q, want %q", got, want)
+	}
+	for _, v := range []string{"", "not base64!", base64.StdEncoding.EncodeToString([]byte("short"))} {
+		if got := edgesFileSecretsFP(env(v)); got != "" {
+			t.Errorf("CARLOS_SECRETS_KEY=%q published %q, want nothing", v, got)
+		}
+	}
+
+	for _, fp := range []string{want, ""} {
+		s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+		seedRoute(t, reg, "app.example.com")
+		var last []byte
+		ident := edgesFile{Box: "quiet-harbour", Region: "eu-west-2", Placement: "uk", SecretsKeyFP: fp}
+		if err := edgesFilePass(context.Background(), s, reg, ident, "203.0.113.10", &last); err != nil {
+			t.Fatal(err)
+		}
+		body, _, err := s.Get(context.Background(), "control/edges/quiet-harbour.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		has := strings.Contains(string(body), `"secrets_key_fp"`)
+		if has != (fp != "") {
+			t.Fatalf("fp %q: key present = %v in %s", fp, has, body)
+		}
+		for _, secret := range []string{privB64, pubB64} {
+			if strings.Contains(string(body), secret) {
+				t.Fatal("the edges file carries key material")
+			}
+		}
+	}
 }

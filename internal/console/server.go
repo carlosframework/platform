@@ -35,6 +35,7 @@ import (
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/infraview"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
@@ -482,6 +483,11 @@ type Config struct {
 	// and nothing about placement changes when it is set. "" is legal: the
 	// regions endpoint then reports no home row and an empty default.
 	HomeRegion string
+	// AppRegions is CONSOLE_APP_REGIONS=on (nearest-region spec §5.6). Off
+	// never stops the create door's fill for rows already holding a region.
+	AppRegions bool
+	// GeoIP is the optional CONSOLE_GEOIP_DB locator; nil = IP step off.
+	GeoIP geo.Locator
 	// HibernateBucket/Region/Prefix name the region data bucket the
 	// `carlos db` door reads (apidb.go; spec 2026-09-02 §6, Option A): the
 	// same CARLOS_HIBERNATE_* triple the activator on this box writes
@@ -730,6 +736,11 @@ type Config struct {
 type Server struct {
 	cfg   Config
 	store *Store
+	// appRegionOf and beforeClaimInsert are TEST SEAMS (nil in
+	// production): a store failure on the app-region read (C20), and a
+	// competing insert landing after the region was resolved.
+	appRegionOf       func(accountID int64, app string) (string, string, error)
+	beforeClaimInsert func()
 	// claims folds the deployment's domain claims for the read paths — the
 	// Settings render and the domains list door — reading only the claims
 	// whose bucket stamp moved since the last fold (#173). Process-lifetime
@@ -1195,6 +1206,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// never be viewed.
 	s.mux.HandleFunc("GET /a/{sqid}/apps/new", s.handleNewAppForm)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/new", s.handleNewApp)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/new/region", s.handleNewAppRegion)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
 	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/deployments", s.handleAppReleases)
@@ -1339,6 +1351,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	if advice := grantHolderAdvice(needAccounts); advice != "" {
 		log.Print(advice)
 	}
+	logRegionConfig(cfg)
 	return s, nil
 }
 
@@ -1392,10 +1405,17 @@ func normalizeHost(host string) string {
 
 // page is the one bag every template reads from; unused fields are ignored.
 type page struct {
+	RegionPicker *regionPickerView // new-app page: nil = no picker
+
 	AccountStore      *accountStoreView
 	StoreQueue        *storeQueueView
 	StorePending      *int
 	StoreQueueUnknown bool
+
+	// RegionLine is the Instances tab's app-region note (C7 or C8, spec
+	// §10); "" shows nothing. RegionLineWarn marks C8.
+	RegionLine     string
+	RegionLineWarn bool
 
 	InstanceDetail         *instanceDetail
 	InstanceGroups         []instanceGroup
@@ -3012,6 +3032,24 @@ func (s *Server) handleAppInstances(w http.ResponseWriter, r *http.Request) {
 	if warn != "" && p.FlashErr == "" {
 		p.FlashErr = warn
 	}
+	// The app-region note (spec §10). Available is nil for a fleet app and
+	// for a policy, edges or stored region that could not be read, so those
+	// show nothing: unreadable never reads as available. Pooled is excluded
+	// by name.
+	if d := s.appDefault(r.Context(), acct, p.AppName); d.Available != nil && d.Reason != "pooled" {
+		switch {
+		case !*d.Available:
+			p.RegionLine, p.RegionLineWarn = fmt.Sprintf(regionCopy.CantStart, d.Name), true
+		case d.Region != s.cfg.HomeRegion:
+			p.RegionLine = fmt.Sprintf(regionCopy.StartsIn, d.Name)
+		default:
+			// A home app is told where it starts only when the home has a
+			// sibling to be told apart from.
+			if files, err := s.liveEdges(r.Context()); err == nil && eligibleCount(s.regionCands(files)) >= 2 {
+				p.RegionLine = fmt.Sprintf(regionCopy.StartsIn, d.Name)
+			}
+		}
+	}
 	// The empty state keys off the app's UNFILTERED rows, not the filtered
 	// page: a filter that matches nothing shows "no matches" (below), never
 	// the attach-onboarding copy — that copy is only true when the app has
@@ -3512,7 +3550,7 @@ func ownerExempt(prefix, ownPrefix string) bool { return prefix == ownPrefix }
 //
 // held is set only with claimApexHeld: who holds the name's platform apex, so
 // a door can say so without asking again.
-func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool) (outcome claimOutcome, placed string, held *apexHold) {
+func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool, rq regionReq) (outcome claimOutcome, placed string, held *apexHold) {
 	if !release.ValidApp(name) {
 		return claimInvalid, "", nil
 	}
@@ -3599,13 +3637,20 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 		}
 		return claimTaken, "", nil
 	}
-	created, err := s.store.CreateAppIn(acct.ID, name, addr, time.Now())
+	region, source := s.resolveNewAppRegion(ctx, rq, adoptingExistingApp)
+	if s.beforeClaimInsert != nil {
+		s.beforeClaimInsert()
+	}
+	created, err := s.store.CreateAppInRegion(acct.ID, name, addr, region, source, time.Now())
 	if err != nil {
 		return claimCreateFailed, "", nil
 	}
 	if !created { // lost a claim race after the checks
 		return claimTaken, "", nil
 	}
+	// Spec §6.5: one line per creation, in every switch state (codex
+	// plan-R6 1). Only reached once the row is ours.
+	log.Printf("console: app region %s/%s: %s (%s)", acct.Sqid, name, s.homeRegionOut(region), source)
 	if placement != "" {
 		if err := s.store.SetAppPlacement(acct.ID, name, placement); err != nil {
 			// Best-effort, like ensureAccountManifest below: the claim itself
@@ -3643,6 +3688,7 @@ func (s *Server) handleNewAppForm(w http.ResponseWriter, r *http.Request) {
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = "Create an app"
 	p.ActiveNav = "apps"
+	p.RegionPicker = s.newAppPicker(r.Context(), s.personIP(r))
 	s.render(w, http.StatusOK, "app_new", p)
 }
 
@@ -3672,10 +3718,17 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, formPage, http.StatusSeeOther)
 	}
 	name := normalizeAppName(r.FormValue("name"))
+	// The region is resolved inside claimApp, once it knows the claim is not
+	// an adoption; the timezone and the address only ever feed that guess.
+	rq, regionOK := s.pickedRegion(r.Context(), r)
+	if !regionOK {
+		fail(regionCopy.Unavailable)
+		return
+	}
 	// The browser door never places at create time, so the second return
 	// (what actually stuck) is always "" here and there is nothing to echo
 	// it to — this form has no placement concept at all.
-	outcome, _, held := s.claimApp(r.Context(), acct, name, addr, "", role == RoleOwner)
+	outcome, _, held := s.claimApp(r.Context(), acct, name, addr, "", role == RoleOwner, rq)
 	switch outcome {
 	case claimInvalid:
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
@@ -3692,7 +3745,13 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 	case claimCreateFailed:
 		fail("Could not create the app. Please try again.")
 	case claimOK:
-		s.audit(acct, name, addr, "create", "created app "+name)
+		detail := "created app " + name
+		if s.appRegionsOn() {
+			region, _, _ := s.store.AppRegion(acct.ID, name)
+			files, _ := s.liveEdges(r.Context())
+			detail = fmt.Sprintf(regionCopy.AuditCreated, name, s.placeOf(region, s.regionCands(files)))
+		}
+		s.audit(acct, name, addr, "create", detail)
 		s.setFlash(w, "ok", "Created app "+name+" — it's yours.")
 		http.Redirect(w, r, home+"apps/"+url.PathEscape(name), http.StatusSeeOther)
 	}

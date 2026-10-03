@@ -542,6 +542,11 @@ type apiRecordView struct {
 	// a fact about what this one request did, and the record's own
 	// Environment is what names the store afterwards.
 	PrivateStoreBucket string `json:"private_store_bucket,omitempty"`
+	// RegionFrom and RegionName say how this create chose its region and
+	// what the place is called (spec §7): facts about this request, not
+	// part of the record.
+	RegionFrom string `json:"region_from,omitempty"`
+	RegionName string `json:"region_name,omitempty"`
 }
 
 func recordView(rec provision.Record) apiRecordView {
@@ -766,10 +771,74 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadGateway, "could not check this app's placement")
 		return
 	}
+	// The app's region is the default for a create that names none
+	// (nearest-region spec §7, R2). It runs BEFORE every check an explicit
+	// region meets, and never for a fleet-placed app, a pooled manifest, a
+	// replica, or anything but a socket-backed instance.
+	raw := strings.TrimSpace(req.Region)
+	regionFrom := ""
+	if raw != "" {
+		regionFrom = "request"
+	}
+	if raw == "" && placed == "" && m.Pool == "" && strings.TrimSpace(req.Role) == "" &&
+		(provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs}).DerivesPaths() {
+		appRegion, _, err := s.appRegion(acct.ID, app)
+		if err != nil {
+			log.Printf("console: api instances create %s/%s: read app region: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, msgAppRegionUnreadable)
+			return
+		}
+		if appRegion != "" {
+			raw, regionFrom = appRegion, "app"
+		}
+	}
+	if placed != "" {
+		regionFrom = "fleet"
+	}
 	// The home region's NAME normalizes to the record's "" before any
 	// validation (issue #346): pickers speak the code, records keep the
 	// unconstrained value reconcile has always scoped by.
-	region := s.homeRegionIn(strings.TrimSpace(req.Region))
+	region := s.homeRegionIn(raw)
+	// An APP-DERIVED region needs positive eligibility — the secrets key
+	// included (R9) — and never rides the dormant gate (codex R2-2).
+	if regionFrom == "app" {
+		snap, err := s.liveEdges(ctx)
+		if err != nil {
+			log.Printf("console: api instances create %s/%s: read edges: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusServiceUnavailable, msgAppRegionUnconfirmed(s.homeRegionOut(region)))
+			return
+		}
+		// Incomplete evidence for a non-home region is "could not confirm"
+		// (C28, the same answer as a failed listing), not C16: the region
+		// may well be fine, and a box that could not be read is the one
+		// that may not be (re-review r1). The home needs no evidence.
+		if region != "" && !snap.complete() {
+			log.Printf("console: api instances create %s/%s: incomplete edges or snapshot read, region %s unconfirmed", acct.Sqid, app, region)
+			jsonError(w, http.StatusServiceUnavailable, msgAppRegionUnconfirmed(s.homeRegionOut(region)))
+			return
+		}
+		cands := s.regionCands(snap)
+		reason := "absent"
+		if c, ok := findCandidate(cands, region); ok {
+			reason = c.unavailableReason()
+		}
+		// Each list names only what an explicit request for this same
+		// instance would pass (codex plan-R4 2): instanceChoices.
+		if reason != "" {
+			jsonError(w, http.StatusBadRequest, msgAppRegionUnavailable(s.homeRegionOut(region), reason, s.instanceChoices(ctx, m.Regions, cands, region)))
+			return
+		}
+		if !instanceRegionAllowed(m.Regions, region) {
+			jsonError(w, http.StatusBadRequest, msgAppRegionNotAllowed(s.homeRegionOut(region), s.instanceChoices(ctx, m.Regions, cands, region)))
+			return
+		}
+		for _, rep := range req.Replicas {
+			if s.homeRegionIn(strings.TrimSpace(rep)) == region {
+				jsonError(w, http.StatusBadRequest, msgReplicaOverlap(s.homeRegionOut(region)))
+				return
+			}
+		}
+	}
 	// The replica rails (#162) run BEFORE the region allow-list, because
 	// half a decision is a different refusal from "wrong region": a role
 	// with no placement, or a set on a replica, is a shape error the
@@ -855,6 +924,19 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			jsonError(w, http.StatusBadRequest,
 				"region "+region+" is reachable but cannot host an instance — no box there has its hibernation activator configured. Regions that can: "+armedCodes(hostingSet(caps)))
 			return
+		}
+		// R9: a socket-backed instance or a replica needs its config,
+		// secrets and store binding rendered on the box, which only a box
+		// holding the deployment's secrets key can do. Refused only when a
+		// CURRENT writer proves the region keyless; unknown keeps today's
+		// behaviour, so roll order never refuses a working region.
+		if probe.DerivesPaths() || probe.Role == "replica" {
+			if snap, err := s.liveEdges(ctx); err == nil {
+				if c, ok := findCandidate(s.regionCands(snap), region); ok && c.NoKeyProven {
+					jsonError(w, http.StatusBadRequest, msgNoSecretsKey(s.homeRegionOut(region)))
+					return
+				}
+			}
 		}
 	}
 	channel := strings.TrimSpace(req.Channel)
@@ -1096,6 +1178,12 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	s.bumpSerial(ctx)
 	out := recordView(rec)
 	out.PrivateStoreBucket = privateBucket
+	out.RegionFrom = regionFrom
+	// Every non-fleet placement is named, replicas included (codex
+	// plan-R3 6); a fleet-placed record's Region is the fleet itself.
+	if placed == "" {
+		out.RegionName = s.placeOf(rec.Region, s.candsOrHome(ctx))
+	}
 	writeJSON(w, http.StatusCreated, out)
 }
 

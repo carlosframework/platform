@@ -779,13 +779,59 @@ func TestRunAppsCreatePlacementVerification(t *testing.T) {
 	})
 
 	t.Run("happy path: echo matches", func(t *testing.T) {
-		ts := fakeCreateEcho(t, `{"account":"bab","app":"titogo","url":"http://x/a/bab/apps/titogo","placement":"fleet/pi"}`)
+		ts := fakeCreateEcho(t, `{"account":"bab","app":"titogo","url":"http://x/a/bab/apps/titogo","placement":"fleet/pi","region":"uk","region_name":"UK · London","region_source":"timezone","regions_available":2}`)
 		out, err := run(t, ts.URL)
 		if err != nil {
 			t.Fatalf("exited nonzero, want 0:\n%s", out)
 		}
+		if !strings.Contains(out, "Region: UK · London (from your timezone). Use --region to choose another.\n") {
+			t.Fatalf("output missing the region line:\n%s", out)
+		}
 		if !strings.Contains(out, "placed on fleet/pi") {
 			t.Fatalf("output missing the placed confirmation:\n%s", out)
+		}
+	})
+}
+
+// A create that names a fleet (--place fleet/<name>) is placed by the fleet,
+// so a switch-off console's "--region was not applied" (C13b) would be wrong
+// there: it prints nothing. A plain create with the same response still says
+// it (C13b).
+func TestRunAppsCreateRegionNoticeOnFleet(t *testing.T) {
+	bin := buildCarlos(t)
+	const c13b = "This console is not assigning app regions yet, so --region was not applied."
+
+	run := func(t *testing.T, body string, extra ...string) string {
+		t.Helper()
+		ts := fakeCreateEcho(t, body)
+		home := t.TempDir()
+		creds := filepath.Join(home, "credentials")
+		writeTestCredential(t, creds, ts.URL)
+		args := append([]string{"apps", "create", "-app", "titogo", "-account", "bab", "-region", "uk"}, extra...)
+		cmd := exec.Command(bin, args...)
+		cmd.Env = carlosTestEnv(t, "CARLOS_CREDENTIALS="+creds, "HOME="+home)
+		cmd.Dir = home
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("exited nonzero: %v\n%s", err, out)
+		}
+		return string(out)
+	}
+	const switchOff = `"region":"ie","region_name":"Ireland · Dublin","region_source":"default","regions_available":2`
+
+	t.Run("fleet placement: no C13b", func(t *testing.T) {
+		out := run(t, `{"account":"bab","app":"titogo","url":"http://x/a/bab/apps/titogo","placement":"fleet/pi",`+switchOff+`}`, "-place", "fleet/pi")
+		if strings.Contains(out, c13b) {
+			t.Fatalf("C13b printed for a fleet placement:\n%s", out)
+		}
+		if !strings.Contains(out, "placed on fleet/pi") {
+			t.Fatalf("output missing the placed confirmation:\n%s", out)
+		}
+	})
+	t.Run("no fleet: C13b", func(t *testing.T) {
+		out := run(t, `{"account":"bab","app":"titogo","url":"http://x/a/bab/apps/titogo",`+switchOff+`}`)
+		if !strings.Contains(out, c13b) {
+			t.Fatalf("C13b missing for a plain create:\n%s", out)
 		}
 	})
 }

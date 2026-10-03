@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 
@@ -203,9 +204,31 @@ type edgesFile struct {
 	// IAM role cannot reach the bucket it names, or whose
 	// CARLOS_HIBERNATE_REGION is wrong, publishes true here and still fails
 	// every wake. Naming it for what it actually knows is the point.
-	HibernationConfigured bool                `json:"hibernation_configured"`
-	Generation            string              `json:"generation"`
-	Hosts                 map[string]edgeHost `json:"hosts"`
+	HibernationConfigured bool `json:"hibernation_configured"`
+
+	// ServesSharedPool and AcceptsInbound are this box's own answers to
+	// "would my reconcile pass mint an ORDINARY instance record" — one in
+	// the shared "" pool, needing inbound service (nearest-region spec
+	// §6.1). Deliberately NOT omitempty, HibernationConfigured's precedent:
+	// absent is a writer that predates the field (unknown), false is a box
+	// that said no. The console needs both positively true before it makes
+	// an AUTOMATIC choice of this box's region; explicit requests ignore
+	// them. Computed from the same ReconcileConfig the reconcile pass uses
+	// (edgesFileEligibility), never a second reading of the environment.
+	ServesSharedPool bool `json:"serves_shared_pool"`
+	AcceptsInbound   bool `json:"accepts_inbound"`
+
+	// SecretsKeyFP is the fingerprint of this box's CARLOS_SECRETS_KEY's
+	// public half (appconfig.KeyFingerprint), NEVER the key. Additive and
+	// omitempty, the move-any-app spec's shape: absent means this box holds
+	// no key, or one that does not parse — so it renders no exec config,
+	// and an instance placed here would run with none (nearest-region spec
+	// R9). The console requires it to equal the fingerprint of its own
+	// CARLOS_SECRETS_PUBKEY before it places anything here automatically.
+	SecretsKeyFP string `json:"secrets_key_fp,omitempty"`
+
+	Generation string              `json:"generation"`
+	Hosts      map[string]edgeHost `json:"hosts"`
 }
 
 // edgesFilePass builds this box's edges file from the routes currently in
@@ -541,6 +564,30 @@ func edgesFileRegion(getenv func(string) string, probedRegion string) string {
 	return strings.TrimSpace(probedRegion)
 }
 
+// edgesFileEligibility derives the two published eligibility answers from
+// the reconcile config this box actually runs with — provisionTickConfig,
+// the same parse the provision tick uses — so a spelling the reconciler
+// reads one way can never be published another.
+func edgesFileEligibility(getenv func(string) string) (sharedPool, inbound bool) {
+	return provisionTickConfig(getenv).SharedInstanceEligibility()
+}
+
+// edgesFileSecretsFP fingerprints the box's secrets key, read the same way
+// the config loops read it (agent.go configSyncLoop). The key itself never
+// leaves this function.
+func edgesFileSecretsFP(getenv func(string) string) string {
+	raw := strings.TrimSpace(getenv("CARLOS_SECRETS_KEY"))
+	if raw == "" {
+		return ""
+	}
+	priv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
+	if err != nil {
+		log.Printf("agent: CARLOS_SECRETS_KEY does not parse, so no secrets_key_fp is published: %v", err)
+		return ""
+	}
+	return appconfig.KeyFingerprint(priv.PublicKey())
+}
+
 // edgesFileLoop publishes this box's edges file every 5 minutes + jitter —
 // the same cadence and arming site as registrySnapshotLoop — AND within one
 // watch interval of any change to this box's registry (#174).
@@ -588,6 +635,9 @@ func edgesFileLoop(reg *registry.Registry) {
 		return
 	}
 	box := metricsBoxLabel(os.Getenv, readMachineID())
+	// Eligibility is read once here at arm, from the reconcile config's own
+	// parse, never a second reading of CARLOS_POOLS or CARLOS_INBOUND.
+	sharedPool, inbound := edgesFileEligibility(os.Getenv)
 	// Region resolved once here at arm — the domains loop's read-once
 	// precedent (domainsLoop reads its env once before the loop and threads
 	// the result through every tick via cfg, never re-reading or re-probing
@@ -608,6 +658,9 @@ func edgesFileLoop(reg *registry.Registry) {
 		// guarantee that is to derive both from the one read rather than to
 		// ask two questions that could drift.
 		HibernationConfigured: strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_BUCKET")) != "",
+		ServesSharedPool:      sharedPool,
+		AcceptsInbound:        inbound,
+		SecretsKeyFP:          edgesFileSecretsFP(os.Getenv),
 	}
 	log.Printf("agent: edges file loop armed (5min + jitter, and %s after a registry change, %s)", edgesFileWatchInterval, edgesFileKey(box))
 	last := seedEdgesFileGate(ctx, store, box)

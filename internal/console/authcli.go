@@ -589,6 +589,9 @@ func (s *Server) registerCLIRoutes() {
 	// The armed-regions answer for consumer pickers (issue #346) — the
 	// same gate and role as the list beside it; see handleAPIRegions.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/regions", svcrole.Allow(svcrole.Instance), s.handleAPIRegions)
+	// The per-caller region guess (nearest-region spec §9.4): POST, so the
+	// hints never ride a URL a redirect could echo.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/regions/guess", svcrole.Allow(svcrole.Instance), s.handleAPIRegionGuess)
 	// Moving a route between channels (channelmove.go). The zero Set, for
 	// the manifest door's reason: this decides what a route SERVES, and a
 	// credential the app itself holds must not be able to walk its own route

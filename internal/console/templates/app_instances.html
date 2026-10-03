@@ -57,7 +57,8 @@ against that copy's own peak.</p>
 <p class="small">The address comes live within a couple of minutes.</p>
 {{end}}
 
-<h2>Placement</h2>
+<h2>Placement</h2>{{if .RegionLine}}
+<p id="app-region-line"{{if .RegionLineWarn}} class="banner error"{{end}}>{{.RegionLine}}</p>{{end}}
 {{if .AppPlacementKnown}}
 <p>{{if .AppPlacement}}This app runs on your fleet <a href="{{.Nav}}/fleets/{{fleetName .AppPlacement}}"><code>{{fleetName .AppPlacement}}</code></a>.{{else}}This app runs on the shared fleet.{{end}}</p>
 {{if and .IsOwner .OwnedFleetNames}}

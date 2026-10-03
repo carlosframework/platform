@@ -217,33 +217,56 @@ const (
 )
 
 func loadBoxes(ctx context.Context, s release.Store) ([]Box, error) {
+	boxes, _, err := loadBoxesReport(ctx, s)
+	return boxes, err
+}
+
+// LoadBoxesComplete is LoadBoxes that also reports whether EVERY listed
+// snapshot was read: complete is false when any object's read failed, any
+// body was skipped as oversize or corrupt, or the listing was capped. The
+// boxes returned are exactly what LoadBoxes would return, and the skips are
+// logged the same way; the only addition is the accounting. It exists for
+// a reader that must fail CLOSED on partial evidence (the console's
+// automatic region placement: a box whose snapshot could not be read has
+// UNKNOWN liveness, which is not the same as stale), where LoadBoxes'
+// "logged skip, never fatal" posture would quietly drop the one box that
+// mattered.
+func LoadBoxesComplete(ctx context.Context, s release.Store) (boxes []Box, complete bool, err error) {
+	return loadBoxesReport(ctx, s)
+}
+
+func loadBoxesReport(ctx context.Context, s release.Store) (boxes []Box, complete bool, err error) {
 	keys, err := s.List(ctx, "status/boxes/")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	complete = true
 	if len(keys) > maxFleetBoxKeys {
 		log.Printf("status: fleet: %d keys under status/boxes/, capping at %d", len(keys), maxFleetBoxKeys)
 		keys = keys[:maxFleetBoxKeys]
+		complete = false
 	}
-	var boxes []Box
 	for _, key := range keys {
 		body, _, err := s.Get(ctx, key)
 		if err != nil {
 			log.Printf("status: fleet: skipping %s: read failed: %v", key, err)
+			complete = false
 			continue
 		}
 		if len(body) > maxFleetBoxBodyBytes {
 			log.Printf("status: fleet: skipping %s: body %d bytes exceeds %d byte cap", key, len(body), maxFleetBoxBodyBytes)
+			complete = false
 			continue
 		}
 		var b Box
 		if err := json.Unmarshal(body, &b); err != nil {
 			log.Printf("status: fleet: skipping %s: corrupt snapshot: %v", key, err)
+			complete = false
 			continue
 		}
 		boxes = append(boxes, b)
 	}
-	return boxes, nil
+	return boxes, complete, nil
 }
 
 // sumInstances adds each RouteCounts component across every box — stale

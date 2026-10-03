@@ -361,6 +361,8 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		Place        string `json:"place"`
 		ControlPlane bool   `json:"control_plane"`
 		BuildProbe   string `json:"build_probe"`
+		Region       string `json:"region"`
+		Timezone     string `json:"timezone"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -407,12 +409,26 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// The region is resolved inside claimApp, once it knows the claim is not
+	// an adoption. The timezone and the address only ever feed that guess.
+	rq := regionReq{tz: req.Timezone, ip: s.personIP(r)}
+	// With the switch off an explicit region is neither validated nor
+	// refused (spec §9.6): resolveNewAppRegion stores the home as "default",
+	// and a refusal there would offer choices that would not be honoured.
+	if strings.TrimSpace(req.Region) != "" && s.appRegionsOn() {
+		code, ref := s.validateExplicitRegion(r.Context(), req.Region)
+		if ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+		rq.explicit, rq.hasExplicit = code, true
+	}
 	// ownerClaim: a PERSON who owns this account may adopt objects already
 	// under its own prefix (#79). A service principal never may — it holds no
 	// account role, and handing a CI credential the power to adopt release
 	// history is exactly the widening svcrole exists to prevent.
 	ownerClaim := p.Kind == PrincipalUser && acct.Role == RoleOwner
-	outcome, placed, held := s.claimApp(r.Context(), acct, name, addr, place, ownerClaim)
+	outcome, placed, held := s.claimApp(r.Context(), acct, name, addr, place, ownerClaim, rq)
 	switch outcome {
 	case claimInvalid:
 		jsonError(w, http.StatusBadRequest,
@@ -458,12 +474,35 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			log.Printf("console: claim %s/%s: read back flags: %v", acct.Sqid, name, err)
 		}
+		gotRegion, gotSource, err := s.store.AppRegion(acct.ID, name)
+		if err != nil {
+			log.Printf("console: claim %s/%s: read back region: %v", acct.Sqid, name, err)
+		}
+		files, ferr := s.liveEdges(r.Context())
+		cands := homeOnlyCandidates()
+		if ferr == nil {
+			cands = s.regionCands(files)
+		}
+		// regions_available is what THIS create could use, not what the
+		// fleet has. With the switch off (or no named home) every create
+		// lands on the home and --region is ignored (C13b), so there is
+		// one; a CLI that prints C11 at two or more then never invites a
+		// flag this console ignores. Fixed here rather than in the CLI so
+		// older CLIs benefit (final review, C11 on a switch-off console).
+		available := eligibleCount(cands)
+		if !s.appRegionsOn() {
+			available = 1
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"account": acct.Sqid, "app": name,
-			"url":           s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(name),
-			"placement":     placed,
-			"control_plane": gotCP,
-			"build_probe":   gotProbe,
+			"url":               s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(name),
+			"placement":         placed,
+			"control_plane":     gotCP,
+			"build_probe":       gotProbe,
+			"region":            s.homeRegionOut(gotRegion),
+			"region_name":       s.placeOf(gotRegion, cands),
+			"region_source":     gotSource,
+			"regions_available": available,
 		})
 	default:
 		// Any future claimOutcome lands here rather than silently 200ing

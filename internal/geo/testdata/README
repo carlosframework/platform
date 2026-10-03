@@ -1,0 +1,4 @@
+The .mmdb files and GeoIP2-Country-Test.json are MaxMind's published test
+data from github.com/maxmind/MaxMind-DB, dual licensed MIT or Apache-2.0
+(LICENSE-MIT, LICENSE-APACHE beside this file). All were fetched at commit
+276926d23b4109ca5452709bfb5931c338afb34c. They contain test records only, not real geolocation data.

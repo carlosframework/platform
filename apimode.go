@@ -963,6 +963,14 @@ type apiCreateAppResult struct {
 	Placement    string `json:"placement"`
 	ControlPlane bool   `json:"control_plane"`
 	BuildProbe   string `json:"build_probe"`
+
+	// The app region the console STORED (nearest-region spec §9.1), under
+	// its name. Absent from an older console, which the CLI reads as "no
+	// app region recorded".
+	Region           string `json:"region"`
+	RegionName       string `json:"region_name"`
+	RegionSource     string `json:"region_source"`
+	RegionsAvailable int    `json:"regions_available"`
 }
 
 // createApp claims one app name through the console — the API door onto the
@@ -992,13 +1000,15 @@ type apiCreateAppResult struct {
 // buildProbe is grammar-checked client-side before this is ever called
 // (validBuildProbe, apps.go), same "a shape the server is certain to
 // refuse should cost nothing" principle as place.
-func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string, controlPlane bool, buildProbe string) (apiCreateAppResult, error) {
+func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string, controlPlane bool, buildProbe, region, timezone string) (apiCreateAppResult, error) {
 	in := struct {
 		Name         string `json:"name"`
 		Place        string `json:"place,omitempty"`
 		ControlPlane bool   `json:"control_plane,omitempty"`
 		BuildProbe   string `json:"build_probe,omitempty"`
-	}{app, place, controlPlane, buildProbe}
+		Region       string `json:"region,omitempty"`
+		Timezone     string `json:"timezone,omitempty"`
+	}{app, place, controlPlane, buildProbe, region, timezone}
 	status, body, err := s.postJSON(ctx, apiPath(a, "new", ""), in)
 	if err != nil {
 		return apiCreateAppResult{}, err
@@ -1016,6 +1026,60 @@ func (s *apiSession) createApp(ctx context.Context, a apiAcct, app, place string
 		return apiCreateAppResult{}, fmt.Errorf("apps create: unreadable response: %w", err)
 	}
 	return res, nil
+}
+
+// apiAppDefault, apiRegionEntry and apiRegionsResult are the CLI's view of
+// GET …/regions (nearest-region spec §9.3). AppDefault is nil from a
+// console that predates it. Region is the STORED region in the console's own
+// vocabulary: a home app reports the home's code, never "".
+type apiAppDefault struct {
+	Region         string `json:"region"`
+	Name           string `json:"name"`
+	Source         string `json:"source"`
+	Effective      string `json:"effective"`
+	Reason         string `json:"reason"`
+	Available      *bool  `json:"available"`
+	RegionKnown    bool   `json:"region_known"`
+	PlacementKnown bool   `json:"placement_known"`
+	InstanceDomain string `json:"instance_domain"`
+}
+
+type apiRegionEntry struct {
+	Code string `json:"code"`
+	Name string `json:"name"`
+}
+
+type apiRegionsResult struct {
+	Regions    []apiRegionEntry `json:"regions"`
+	Default    string           `json:"default"`
+	AppDefault *apiAppDefault   `json:"app_default"`
+}
+
+// nameOf is the place name the console gave code, else the code itself.
+func (r apiRegionsResult) nameOf(code string) string {
+	for _, e := range r.Regions {
+		if e.Code == code && e.Name != "" {
+			return e.Name
+		}
+	}
+	return code
+}
+
+// appRegions reads GET …/regions for app: the regions the console knows and,
+// from a console that has it, the app's own default.
+func (s *apiSession) appRegions(ctx context.Context, a apiAcct, app string) (apiRegionsResult, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/regions"))
+	if err != nil {
+		return apiRegionsResult{}, err
+	}
+	if status != http.StatusOK {
+		return apiRegionsResult{}, apiErrorFromBody(status, body)
+	}
+	var out apiRegionsResult
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiRegionsResult{}, fmt.Errorf("regions: unreadable response: %w", err)
+	}
+	return out, nil
 }
 
 // rollback asks the console to roll channel back to its previous version.
@@ -2925,6 +2989,11 @@ type apiInstanceRecord struct {
 	// store afterwards is Environment, and `carlos store status` is what
 	// reads it.
 	PrivateStoreBucket string `json:"private_store_bucket"`
+	// RegionName and RegionFrom say where the create put the record and how
+	// that was chosen (nearest-region §9). Empty from a console that predates
+	// them, and then the CLI prints today's line.
+	RegionName string `json:"region_name,omitempty"`
+	RegionFrom string `json:"region_from,omitempty"`
 }
 
 // apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)
@@ -3410,6 +3479,28 @@ func (s *apiSession) instanceDelete(ctx context.Context, a apiAcct, app, host st
 		return apiErrorFromBody(status, body)
 	}
 	return nil
+}
+
+// instanceGet reads ONE instance record (GET …/instances/{host}). found is
+// false only on a 404, the console's answer for a host with no record; any
+// other failure is an error, never "absent" (canary --region relies on
+// that, nearest-region plan-R3 1).
+func (s *apiSession) instanceGet(ctx context.Context, a apiAcct, app, host string) (apiInstanceRecord, bool, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)))
+	if err != nil {
+		return apiInstanceRecord{}, false, err
+	}
+	if status == http.StatusNotFound {
+		return apiInstanceRecord{}, false, nil
+	}
+	if status != http.StatusOK {
+		return apiInstanceRecord{}, false, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, false, fmt.Errorf("instance: unreadable response: %w", err)
+	}
+	return out, true, nil
 }
 
 // apiSidecarManifest mirrors the console's sidecars-manifest response

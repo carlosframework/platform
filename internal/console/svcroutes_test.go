@@ -355,14 +355,19 @@ func TestNoRoleReachesAMintFleetOrPolicyDoor(t *testing.T) {
 // read these very rows through GET .../errors, so granting it here widens
 // nothing — refusing it would be the change.
 var exemptFromLegacyPin = map[string]bool{
-	"GET /api/cli/apps":                                            true,
-	"GET /api/cli/apps/{account}/{app}/errors":                     true,
-	"GET /api/cli/apps/{account}/{app}/availability":               true,
-	"GET /api/cli/apps/{account}/{app}/analytics":                  true,
-	"GET /api/cli/apps/{account}/{app}/domains/{host}":             true,
-	"PUT /api/cli/apps/{account}/{app}/domains/{host}/paths":       true,
-	"GET /api/cli/apps/{account}/{app}/features":                   true,
-	"GET /api/cli/apps/{account}/{app}/regions":                    true,
+	"GET /api/cli/apps":                                      true,
+	"GET /api/cli/apps/{account}/{app}/errors":               true,
+	"GET /api/cli/apps/{account}/{app}/availability":         true,
+	"GET /api/cli/apps/{account}/{app}/analytics":            true,
+	"GET /api/cli/apps/{account}/{app}/domains/{host}":       true,
+	"PUT /api/cli/apps/{account}/{app}/domains/{host}/paths": true,
+	"GET /api/cli/apps/{account}/{app}/features":             true,
+	"GET /api/cli/apps/{account}/{app}/regions":              true,
+	// The region guess (nearest-region spec §9.4) stands on GET .../regions'
+	// footing: the same deployment topology, filtered by the app's own
+	// policy, for a hint the caller supplies. It did not exist before
+	// service principals, and titogo's per-instance picker is its consumer.
+	"POST /api/cli/apps/{account}/{app}/regions/guess":             true,
 	"GET /api/cli/apps/{account}/{app}/instances/{host}/move":      true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move":     true,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut": true,

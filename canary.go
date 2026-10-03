@@ -36,7 +36,7 @@ import (
 )
 
 const canaryUsage = `usage: carlos canary [deploy] --app <a> [--name <n>] [--version <sha>] [--kind binary|static]
-                     [--environment <e>] [--target <goos-goarch>] [--label <l>]
+                     [--region <code>] [--environment <e>] [--target <goos-goarch>] [--label <l>]
                      [--timeout 120s] <files-or-site-dir>
        carlos canary ls --app <a>
        carlos canary rm --app <a> --name <n>
@@ -246,6 +246,79 @@ func (p canaryPlan) String() string {
 	}
 }
 
+// canaryRegionCheck is spec §11's canary --region rule, run before ANY
+// write, so the answer never depends on whether the canary exists yet
+// (codex R4-2, plan-R2 4, plan-R3 1):
+//   - the flag needs a console that can say whether a fleet governs; a
+//     failed read, an older console with no app_default, or one that
+//     could not read the placement or the stored region (either flag
+//     false, R9a), refuses it on every run (C30b),
+//     because the create door would silently replace it with the fleet;
+//   - a fleet-placed app refuses the flag every time (C30);
+//   - the canary's OWN record is then read by host, through get (one
+//     GET …/instances/{host}), never inferred from a capped list that
+//     skips records it cannot read. A host the console cannot name (no
+//     instance_domain) or a read that fails refuses (C30c); a record in
+//     another region refuses (C25), named by place.
+//
+// It returns what it read (codex plan-R5 1): the host, which the caller
+// holds the later instancesEnable answer to, and the record and whether it
+// exists, which decide create, rechannel or ready (canaryPlanFor).
+func canaryRegionCheck(res apiRegionsResult, readErr error, app, name, asked string, get func(host string) (apiInstanceRecord, bool, error)) (canaryPreflight, error) {
+	if asked == "" {
+		return canaryPreflight{}, nil
+	}
+	// Both flags: effective is only stated when the stored region was read
+	// too (R9a), and the fleet check below reads effective (codex plan-R4 1).
+	if readErr != nil || res.AppDefault == nil || !res.AppDefault.PlacementKnown || !res.AppDefault.RegionKnown {
+		return canaryPreflight{}, errors.New(canaryFleetUnknown(app))
+	}
+	if strings.HasPrefix(res.AppDefault.Effective, "fleet/") {
+		return canaryPreflight{}, errors.New(canaryRegionOnFleet(app, strings.TrimPrefix(res.AppDefault.Effective, "fleet/")))
+	}
+	if res.AppDefault.InstanceDomain == "" {
+		return canaryPreflight{}, errors.New(canaryRegionUnconfirmed(name))
+	}
+	host := canaryHost(name, app, res.AppDefault.InstanceDomain)
+	rec, found, err := get(host)
+	if err != nil {
+		return canaryPreflight{}, errors.New(canaryRegionUnconfirmed(name))
+	}
+	if found {
+		have := rec.Region
+		if have == "" {
+			have = res.Default
+		}
+		if have != asked {
+			return canaryPreflight{}, errors.New(canaryRegionMismatch(host, res.nameOf(have)))
+		}
+	}
+	return canaryPreflight{Host: host, Rec: rec, Found: found}, nil
+}
+
+// canaryPreflight is what canaryRegionCheck read. Host is "" when --region
+// was not given; then nothing was read.
+type canaryPreflight struct {
+	Host  string
+	Rec   apiInstanceRecord
+	Found bool
+}
+
+// canaryPlanFor decides create, rechannel or ready. With --region the
+// direct read decides (codex plan-R5 1): the list is capped at 500 and
+// skips records it cannot read, so it can miss a canary that exists, and
+// creating it again would fail. Without --region the list decides, as
+// before.
+func canaryPlanFor(pre canaryPreflight, recs []apiInstanceRecord, host, channel string) canaryPlan {
+	if pre.Host == "" {
+		return canaryRecordPlan(recs, host, channel)
+	}
+	if !pre.Found {
+		return canaryPlanCreate
+	}
+	return canaryRecordPlan([]apiInstanceRecord{pre.Rec}, host, channel)
+}
+
 // canaryRecordPlan decides between the three. The Ready case is the one worth
 // having: re-canarying the same branch is the common act, and it must not
 // PATCH a record that already says exactly what it should.
@@ -342,6 +415,7 @@ func runCanaryDeploy(args []string) {
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := consoleOption(fs, "console to deploy through (default: the only logged-in one)")
 	kind := fs.String("kind", "binary", "binary | static")
+	regionFlag := fs.String("region", "", flagRegionCanary)
 	environment := fs.String("environment", "", "named config bundle the canary binds to (default: the app's default bundle)")
 	ver := versionFlag(fs, "version (default: git rev-parse --short HEAD)")
 	target := fs.String("target", "linux-arm64", "GOOS-GOARCH the binary was built for (binary kind, single file)")
@@ -376,6 +450,18 @@ func runCanaryDeploy(args []string) {
 
 	channel := canaryChannel(canary)
 
+	// --region is checked with reads only, before the first write (the
+	// instancesEnable PUT below): nothing changes when it is refused.
+	var pre canaryPreflight
+	if asked := strings.TrimSpace(*regionFlag); asked != "" {
+		res, rerr := sess.appRegions(ctx, acct, app2)
+		get := func(h string) (apiInstanceRecord, bool, error) { return sess.instanceGet(ctx, acct, app2, h) }
+		var err error
+		if pre, err = canaryRegionCheck(res, rerr, app2, canary, asked, get); err != nil {
+			log.Fatalf("canary: %v", err)
+		}
+	}
+
 	// instancesEnable is idempotent and is the ONLY source of the domain
 	// suffix — nothing here composes an apps domain by hand.
 	m, err := sess.instancesEnable(ctx, acct, app2, nil, nil, nil)
@@ -383,6 +469,11 @@ func runCanaryDeploy(args []string) {
 		log.Fatalf("canary: enable instances for %s: %v", app2, err)
 	}
 	host := canaryHost(canary, app2, m.Domain)
+	if pre.Host != "" && host != pre.Host {
+		// The PUT named a different domain from the one the check read
+		// under: the canary checked is not the one about to be written.
+		log.Fatalf("canary: %s", canaryRegionUnconfirmed(canary))
+	}
 
 	recs, _, _, err := sess.instanceList(ctx, acct, app2, "", "")
 	if err != nil {
@@ -402,13 +493,16 @@ func runCanaryDeploy(args []string) {
 	}
 
 	pal := colorFor(stdout)
-	switch canaryRecordPlan(recs, host, channel) {
+	// One decision, used twice below: with --region it comes from the
+	// direct read of the canary's own record (codex plan-R5 1).
+	plan := canaryPlanFor(pre, recs, host, channel)
+	switch plan {
 	case canaryPlanCreate:
-		rec, cerr := sess.instanceCreate(ctx, acct, app2, host, "", channel, recKind, env, nil, nil, nil)
+		rec, cerr := sess.instanceCreate(ctx, acct, app2, host, strings.TrimSpace(*regionFlag), channel, recKind, env, nil, nil, nil)
 		if cerr != nil {
 			log.Fatalf("canary: create %s: %v", host, cerr)
 		}
-		fmt.Fprintf(stdout, "%s %s (channel %s%s)\n", pal.ok("canary host"), rec.Host, rec.Channel, environmentSuffix(rec.Environment))
+		fmt.Fprintf(stdout, "%s %s\n", pal.ok("canary host"), instanceCreatedLine(rec, environmentSuffix(rec.Environment)))
 	case canaryPlanRechannel:
 		// set-channel, not `carlos route --channel`: the record is where a
 		// provisioned route's channel lives, and the reconciler reverts the
@@ -427,7 +521,7 @@ func runCanaryDeploy(args []string) {
 	// silently kept yesterday's binding is the failure this flag exists to
 	// prevent. Only ever sent when the flag was actually typed — an omitted
 	// flag must leave a deliberate binding alone rather than clear it.
-	if flagWasSet(fs, "environment") && canaryRecordPlan(recs, host, channel) != canaryPlanCreate {
+	if flagWasSet(fs, "environment") && plan != canaryPlanCreate {
 		rec, eerr := sess.instanceSetEnvironment(ctx, acct, app2, host, env)
 		if eerr != nil {
 			log.Fatalf("canary: bind %s to environment %q: %v", host, env, eerr)

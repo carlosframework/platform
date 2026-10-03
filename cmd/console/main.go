@@ -81,11 +81,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/dnsrec"
+	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
@@ -278,6 +280,8 @@ func serve() {
 		// correctly draws no bucket node.
 		Bucket:     os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
 		HomeRegion: strings.TrimSpace(os.Getenv("CONSOLE_HOME_REGION")),
+		AppRegions: appRegionsSwitch(os.Getenv("CONSOLE_APP_REGIONS")),
+		GeoIP:      openGeoIP(strings.TrimSpace(os.Getenv("CONSOLE_GEOIP_DB"))),
 		// The carlos db door's data bucket and this box's placement
 		// (dbDoorWiring).
 		HibernateBucket:           dbBucket,
@@ -397,6 +401,9 @@ func serve() {
 	// Once, at boot: log any route already sitting at another app's platform
 	// apex (internal/console/apex.go). Reports; repairs nothing.
 	go srv.ReportApexSquats(context.Background())
+	// Spec §5.7: after any roll, list possible placement discrepancies for
+	// operator review. Read-only; never blocks startup.
+	go srv.LogPlacementDiscrepancies(context.Background())
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -1067,6 +1074,50 @@ func envBytes(k string, def int64) int64 {
 		log.Fatalf("console: %s %q must be a positive number of bytes", k, v)
 	}
 	return n
+}
+
+// appRegionsSwitch reads CONSOLE_APP_REGIONS: exactly "on" (any case,
+// trimmed) turns app regions on.
+func appRegionsSwitch(v string) bool { return strings.EqualFold(strings.TrimSpace(v), "on") }
+
+// openGeoIP opens the optional CONSOLE_GEOIP_DB. Unset, unopenable or not
+// an mmdb means the IP step is off, logged once and never fatal. Returns an
+// untyped nil on every failure, never a nil *geo.MMDB in the interface.
+func openGeoIP(path string) geo.Locator {
+	if path == "" {
+		return nil
+	}
+	m, err := geo.OpenMMDB(path)
+	if err != nil {
+		log.Printf("console: CONSOLE_GEOIP_DB %s is unusable, so the IP step of region guesses is off: %v", path, firstLineCapped(err))
+		return nil
+	}
+	log.Printf("console: GeoIP database loaded from %s", path)
+	return m
+}
+
+// maxLoggedErrBytes caps what firstLineCapped returns.
+const maxLoggedErrBytes = 200
+
+// firstLineCapped reduces an error to its first line, at most
+// maxLoggedErrBytes bytes (never splitting a rune). OpenMMDB's error can
+// carry multi-line decoded database contents, which the log must not.
+func firstLineCapped(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := err.Error()
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) > maxLoggedErrBytes {
+		cut := maxLoggedErrBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
+	}
+	return s
 }
 
 func envOr(k, def string) string {

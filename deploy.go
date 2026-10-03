@@ -28,6 +28,33 @@ import (
 	"github.com/carlosframework/platform/internal/caps"
 )
 
+// deployRegionPreflight is spec §11: --region on an EXISTING app is
+// compared with the app's STORED region before anything ships. A failed
+// read STOPS the deploy (C15b), and so does a successful answer whose
+// stored region the console could not read (C15c, codex plan-R2 3):
+// either way the region is unknown, and shipping would go to whatever the
+// app already is. Only a successful response without app_default, an
+// older console, skips the check. The console states a home app's region
+// as the home's own code, so naming the home matches it.
+func deployRegionPreflight(res apiRegionsResult, readErr error, app, asked string) error {
+	if asked == "" {
+		return nil
+	}
+	if readErr != nil {
+		return errors.New(deployRegionUnreadable(app, readErr))
+	}
+	if res.AppDefault == nil {
+		return nil
+	}
+	if !res.AppDefault.RegionKnown {
+		return errors.New(deployRegionUnknown(app))
+	}
+	if res.AppDefault.Region == asked {
+		return nil
+	}
+	return errors.New(deployRegionMismatch(app, res.AppDefault.Name))
+}
+
 // runDeploy is `carlos deploy`. API-mode only (spec §6): direct-bucket
 // operators keep ship + promote as separate acts; deploy is the member path
 // that ships, promotes to the channel the app's instances already follow,
@@ -56,11 +83,12 @@ func runDeploy(args []string) {
 	// both.
 	label := fs.String("label", "", "one line describing this release, for carlos releases and the console")
 	notes := fs.String("notes", "", "longer release notes")
+	regionFlag := fs.String("region", "", flagRegionDeploy)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos deploy --app <a> [--version <sha>] [--kind binary|static] [--target linux-arm64] " +
 		"[--account <sqid-or-name>] [--account-id <sqid>] [--console <origin> | -d <destination>] [--capabilities <file.json>] " +
-		"[--channel <ch>] [--host <host>] [--label <text>] [--notes <text>] [--timeout 120s] <files-or-site-dir>\n" +
+		"[--channel <ch>] [--host <host>] [--region <code>] [--label <text>] [--notes <text>] [--timeout 120s] <files-or-site-dir>\n" +
 		"or, in a project with saved defaults (or at a terminal, to create them): carlos deploy [-d <destination>]"
 	if *ver == "" {
 		*ver = gitShortHead()
@@ -94,6 +122,7 @@ func runDeploy(args []string) {
 	// flags or from config (project-defaults spec, 2026-08-13).
 	newly := map[string]any{}
 
+	createdNow := false
 	if *app == "" {
 		r, aerr := sess.defaultApp(ctx, acct, false)
 		var na *noAppsError
@@ -110,12 +139,21 @@ func runDeploy(args []string) {
 			// finish the onboarding — offer the claim, named after this
 			// directory, through the same door as `carlos apps create`
 			// (rate limiter and server validation unchanged).
-			*app = offerCreateApp(ctx, sess, acct, na)
+			*app = offerCreateApp(ctx, sess, acct, na, strings.TrimSpace(*regionFlag))
 			newly["app"] = *app
+			createdNow = true
 		case aerr != nil:
 			log.Fatal(aerr)
 		default:
 			log.Fatal(usage)
+		}
+	}
+	// --region on an app that already exists is checked against the app's
+	// stored region before anything is read or shipped (spec §11).
+	if r := strings.TrimSpace(*regionFlag); r != "" && !createdNow {
+		res, err := sess.appRegions(ctx, acct, *app)
+		if err := deployRegionPreflight(res, err, *app, r); err != nil {
+			log.Fatalf("deploy: %v", err)
 		}
 	}
 	if capsSet == nil {
@@ -510,7 +548,7 @@ func deployArtifactWizard() (artifact, kind, target string, err error) {
 // name — through the createApp door, or die with the refusal the other
 // verbs print. Declining is the refusal too: deploy cannot proceed without
 // an app, and inventing one silently is not on the table.
-func offerCreateApp(ctx context.Context, sess *apiSession, acct apiAcct, na *noAppsError) string {
+func offerCreateApp(ctx context.Context, sess *apiSession, acct apiAcct, na *noAppsError, region string) string {
 	name := ""
 	if cwd, err := os.Getwd(); err == nil {
 		base := filepath.Base(cwd)
@@ -533,11 +571,12 @@ func offerCreateApp(ctx context.Context, sess *apiSession, acct apiAcct, na *noA
 			log.Fatalf("deploy: %v", verr)
 		}
 	}
-	res, err := sess.createApp(ctx, acct, name, "", false, "")
+	res, err := sess.createApp(ctx, acct, name, "", false, "", region, detectTimezone())
 	if err != nil {
 		log.Fatalf("deploy: create app: %v", err)
 	}
 	fmt.Fprintf(stdout, "%s %s in account %s\n", colorFor(stdout).ok("created app"), res.App, res.Account)
+	printAppRegion(stdout, res, region, false)
 	return res.App
 }
 

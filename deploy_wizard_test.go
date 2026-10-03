@@ -102,7 +102,7 @@ func TestOfferCreateAppUsesDirectoryName(t *testing.T) {
 	swapChooserIn(t, "y\n")
 	s := newTestSession(ts.URL)
 	app := offerCreateApp(context.Background(), s, apiAcct{Seg: "bdk", Exact: true},
-		&noAppsError{Account: "tom@keymail.dev"})
+		&noAppsError{Account: "tom@keymail.dev"}, "")
 	if app != "taskmonger" || gotName != "taskmonger" {
 		t.Fatalf("created %q (server saw %q), want the directory's name", app, gotName)
 	}

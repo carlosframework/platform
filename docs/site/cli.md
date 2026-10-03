@@ -119,6 +119,14 @@ uses, so a name that form would refuse is refused here too.
 carlos apps create --app hello
 ```
 
+`--region <code>` sets the region the app's instances start in. Without it,
+the console picks the region nearest you from your timezone, and the command
+prints one line saying which and why:
+
+```sh
+carlos apps create --app hello --region uk
+```
+
 A name is also refused when its platform apex, `<app>.<account>.<apps
 domain>`, is already taken: by another app's instance, even one in the Trash,
 or by any route there at all. The new app would otherwise never get an address
@@ -244,6 +252,11 @@ having no instances to resolve a channel from.
 carlos deploy --app website --kind static --host www.example.com ./dist
 ```
 
+When `carlos deploy` creates your first app, it sends your timezone so the
+console can pick the region nearest you, and prints the choice. `--region
+<code>` chooses instead. On an app that already exists, `--region` must
+match the app's region, or deploy stops before shipping anything.
+
 #### Deploying one checkout to several places
 
 When one project deploys to more than one console, or as more than one app,
@@ -297,6 +310,10 @@ the host `new-queue.jam.<your account>.<apps domain>`. Since the same string
 has to be both a channel segment and a hostname label, an explicit `--name`
 is checked rather than quietly repaired — lowercase letters, digits and
 dashes.
+
+`--region <code>` places a new canary in that region (default: the app's
+region). It is refused for an existing canary in another region, and for an
+app that runs on one of your fleets.
 
 Promotion into a canary is never refused, on any app, from any rung. Nor
 does a canary cost you a rung: canary channels sit outside every pipeline, so
@@ -609,6 +626,8 @@ bind it here, then restart the instance to pick the values up.
 ```sh
 carlos instances set-environment --app jam --host new-queue.jam.bab.oncarlos.com --environment jam-canary
 ```
+
+Without `--region`, a new instance starts in the app's region. An instance in a fleet starts where the fleet runs, and a pooled, static or replica instance starts in the home region.
 
 An instance can also be an account's **replica**: a second instance of the
 same app, holding a one-way mirror of the live instance's data, placed near
@@ -1407,6 +1426,9 @@ in — and, with `--private-storage`, whether each instance gets an object store
 of its own. A person enables the app once and the credential provisions inside
 those bounds afterwards, including minting a tenant's bucket it could never
 have created directly.
+
+A manifest's `regions` allow-list compares the home as `""`, so listing the
+home's code does not admit the home.
 
 The secret prints once, same as a fleet token, and the same distinction
 applies at the other end: `rotate` refuses the credential's next call with

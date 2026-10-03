@@ -79,6 +79,9 @@ require (
 	modernc.org/memory v1.11.0 // indirect
 )
 
-require amadan.net/carlos/platform.git/launchctx v0.0.0
+require (
+	amadan.net/carlos/platform.git/launchctx v0.0.0
+	github.com/oschwald/maxminddb-golang v1.13.1
+)
 
 replace amadan.net/carlos/platform.git/launchctx => ./launchctx

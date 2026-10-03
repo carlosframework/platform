@@ -1343,6 +1343,18 @@ func poolServed(pools []string, pool string) bool {
 	return slices.Contains(pools, pool)
 }
 
+// SharedInstanceEligibility answers, from this box's own reconcile config,
+// whether it mints an ORDINARY instance record: one in the shared ""
+// pool, needing inbound service. The edges file publishes both answers
+// (serves_shared_pool, accepts_inbound) so the console never offers an
+// automatic choice of a region whose boxes would refuse the record
+// (nearest-region spec §6.1). It is the reconciler's own predicates —
+// poolServed and the CARLOS_INBOUND=none refusal in the reconcile pass — so
+// publication and minting cannot disagree.
+func (cfg ReconcileConfig) SharedInstanceEligibility() (sharedPool, inbound bool) {
+	return poolServed(cfg.Pools, ""), cfg.Inbound != InboundNone
+}
+
 // seedJSON renders a manifest's seed argv as the wire text SetSeed and a
 // minted route's Seed field carry: "" for nil/empty (no seed), else the
 // JSON array of the argv strings.

@@ -290,7 +290,7 @@ func runInstancesCreate(args []string) {
 	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "app the instance belongs to")
 	host := fs.String("host", "", "instance host — one DNS label + \".\" + the app's instance domain")
-	region := fs.String("region", "", "region code for the record (subject to the manifest's allow-list)")
+	region := fs.String("region", "", flagRegionInstancesCreate)
 	channel := channelFlag(fs, "release channel the instance follows (default: the manifest's, then this app's other instances, then its pipeline entry)")
 	kind := fs.String("kind", "", "route class: instance (default) | service | static — a static record serves a file tree off the channel pointer and has no process")
 	environment := fs.String("environment", "", "named config bundle this route binds to (default: the app's default bundle) — carlos env environments lists them")
@@ -326,12 +326,22 @@ func runInstancesCreate(args []string) {
 	if err != nil {
 		log.Fatalf("instances create: %v", err)
 	}
-	fmt.Fprintf(stdout, "%s %s (channel %s%s)\n", colorFor(stdout).ok("created instance"),
-		rec.Host, rec.Channel, environmentSuffix(rec.Environment))
+	fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("created instance"),
+		instanceCreatedLine(rec, environmentSuffix(rec.Environment)))
 	if rec.PrivateStoreBucket != "" {
 		mutedf(stdout, "  private storage: bucket %s\n", rec.PrivateStoreBucket)
 	}
 	mutedf(stdout, "  the host comes live on the next reconcile pass on its box")
+}
+
+// instanceCreatedLine is the text after "created instance" or "canary
+// host": today's "host (channel X<env>)" byte for byte from an older
+// console, C14 when the console names the place.
+func instanceCreatedLine(rec apiInstanceRecord, envSuffix string) string {
+	if rec.RegionName == "" {
+		return fmt.Sprintf("%s (channel %s%s)", rec.Host, rec.Channel, envSuffix)
+	}
+	return fmt.Sprintf("%s (%s%s)", rec.Host, instanceCreatedSuffix(rec.Channel, rec.RegionName), envSuffix)
 }
 
 // replicaReqFromFlags builds the create body's replica slice from the CLI's

@@ -1221,6 +1221,60 @@ func TestFleetBoxCarriesAdoption(t *testing.T) {
 // public feed drops it — this loader must not), and BoxStale answers the same
 // "older than 3 periods" question BuildFleet's own boxes table answers, so the
 // two renderings can never disagree about which host is dark.
+// oneFailingGet fails the read of one key and serves every other.
+type oneFailingGet struct {
+	release.Store
+	key string
+}
+
+func (f oneFailingGet) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == f.key {
+		return nil, "", errors.New("read timeout")
+	}
+	return f.Store.Get(ctx, key)
+}
+
+// LoadBoxesComplete returns what LoadBoxes returns and, separately, whether
+// every listed snapshot was read: a failed GET or a corrupt body is a
+// logged skip for LoadBoxes and an INCOMPLETE read here. The console's
+// automatic region placement fails closed on it (nearest-region re-review
+// r1): a box whose snapshot could not be read has unknown liveness, which
+// is not stale.
+func TestLoadBoxesCompleteReportsSkippedReads(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	for _, label := range []string{"alpha", "beta"} {
+		if err := status.WriteBox(ctx, s, status.Box{Label: label, GeneratedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	boxes, complete, err := status.LoadBoxesComplete(ctx, s)
+	if err != nil || !complete || len(boxes) != 2 {
+		t.Fatalf("clean store: %d boxes, complete %v, err %v; want 2, true, nil", len(boxes), complete, err)
+	}
+	boxes, complete, err = status.LoadBoxesComplete(ctx, oneFailingGet{Store: s, key: "status/boxes/beta.json"})
+	if err != nil || complete || len(boxes) != 1 {
+		t.Fatalf("one failed GET: %d boxes, complete %v, err %v; want 1 (alpha), false, nil", len(boxes), complete, err)
+	}
+	plain, err := status.LoadBoxes(ctx, oneFailingGet{Store: s, key: "status/boxes/beta.json"})
+	if err != nil || len(plain) != 1 {
+		t.Fatalf("LoadBoxes under the same failure: %d boxes, err %v; want the unchanged logged-skip behaviour", len(plain), err)
+	}
+	_, etag, err := s.Get(ctx, "status/boxes/beta.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, "status/boxes/beta.json", []byte("{not json"), etag); err != nil {
+		t.Fatal(err)
+	}
+	if boxes, complete, err := status.LoadBoxesComplete(ctx, s); err != nil || complete || len(boxes) != 1 {
+		t.Fatalf("corrupt body: %d boxes, complete %v, err %v; want 1, false, nil", len(boxes), complete, err)
+	}
+	if _, complete, err := status.LoadBoxesComplete(ctx, release.NewDirStore(t.TempDir())); err != nil || !complete {
+		t.Fatalf("empty prefix: complete %v, err %v; want true, nil", complete, err)
+	}
+}
+
 func TestLoadBoxesAndStaleness(t *testing.T) {
 	s := teststore(t)
 	ctx := context.Background()

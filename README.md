@@ -254,9 +254,43 @@ carlos system update --console <console> --version $v         # then: carlos sys
 
 Last, roll it: `carlos system update --console <console> --version vX.Y.Z`, then `carlos system status`. Every box should read `current` within the spread. A box that reads `rolled-back` or `refused` says why on the same line; fix that box, and do not re-cut the release.
 
+- Refresh the embedded timezone tables when a new IANA tzdata release is out:
+  `scripts/update-tzgeo.sh <version>`, then `go test ./internal/geo`.
+
 A release-specific note goes here when a release changes something an
 operator needs to check or act on before rolling it. Read the note for
 the release you are about to roll.
+
+**App regions rollback floor.** Once any app holds a region other than the
+home, do not roll the console binary below the first release that
+understands app regions: an older console places a no-region create at the
+home. That release's version is named here, in its release notes, and in the
+console roll recipe in carloku-infrastructure; check all three name the same
+version before turning `CONSOLE_APP_REGIONS` on. If a rollback below the
+floor happens anyway, write down when it started and ended: on its next
+start the console logs "possible placement discrepancy" lines, and the
+interval tells you which to review. Turning the switch off is the feature's
+own rollback: it stops new non-home regions and keeps existing ones in force.
+
+**Turning app regions on.** In order:
+
+1. Stage the deployment's `CARLOS_SECRETS_KEY` on every box in every region
+   that should take placed instances, and set `CARLOS_SECRETS_PUBKEY` on the
+   console. A box without the key runs placed instances with no config, no
+   secrets and no store.
+2. Roll the box release that publishes `serves_shared_pool`,
+   `accepts_inbound` and `secrets_key_fp`. Check every region's
+   `control/edges/*.json` carries them, and that each `secrets_key_fp` equals
+   the console's.
+3. Roll the console with the switch off.
+4. On dev, turn the switch on. Create an app and an instance, read their
+   region, and run the service gate below for every region.
+5. On production, with the switch still off, create one probe instance per
+   eligible region with an explicit `--region`, deploy a known build, and run
+   `scripts/region-service-gate.sh <probe-host> <build> <every other edge EIP>`
+   for each. Every region must pass. Delete the probes.
+6. Turn the switch on. Re-run step 5 after any period with the switch off,
+   and whenever a new region becomes eligible.
 
 ### Tenant email senders, plan 2 of 5 (2026-09-21)
 
@@ -493,6 +527,15 @@ publish an inflated instance count.
   (guidance text), so the two can never name different addresses. Default:
   the box's public IP via IMDS, best-effort; if neither is knowable the
   checks stand down and health reads unknown, never a guess.
+- `CONSOLE_APP_REGIONS`: `on` lets new apps be given a region other than the
+  home. It needs `CONSOLE_HOME_REGION` set too. With the home unnamed, the
+  console logs once and leaves app regions off. Default off. Automatic
+  placement outside the home also needs `CARLOS_SECRETS_PUBKEY`, so the
+  console can check that a box holds the deployment's secrets key.
+- `CONSOLE_GEOIP_DB`: the path to an operator-supplied MaxMind-format `.mmdb`.
+  DB-IP Lite is recommended, and it requires the attribution the new-app page
+  shows. Unset or unusable turns the IP step of the region guess off, and the
+  console starts either way. Replace the file by atomic rename, then restart.
 
 **Canonical-host caveat**, stated honestly: an app that pins its own host
 (e.g. keymail's `--host keymail.dev`) will redirect or 404 on its platform
@@ -579,6 +622,9 @@ no single reader owns the whole contract:
   operator-set, coarse region word (e.g. `"EU · Ireland"`) carried onto
   this box's snapshot verbatim; unset omits the field. Free text the
   operator chooses, never derived from cloud metadata.
+  Keep it geographically consistent with the region's place name in the
+  console's region picker (for example "EU · Ireland" beside
+  "Ireland · Dublin"); it may stay coarser.
 - `STATUS_HOST` / `STATUS_PUBLIC` — not read by the agent process itself;
   consumed by ops/tofu to decide whether the edge fronts the bucket's
   `status/` prefix with a public hostname. `STATUS_PUBLIC=1` publishes the

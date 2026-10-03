@@ -384,6 +384,14 @@ func (s *Store) migrate() error {
 		// moment adoption swaps the symlink until something restarts the
 		// process. "" keeps today's header behaviour byte for byte.
 		`ALTER TABLE apps ADD COLUMN build_probe TEXT NOT NULL DEFAULT '';`,
+		// App region (nearest-region spec §5.1): the placement code new
+		// instances default to, in the RECORD vocabulary — "" is the
+		// deployment's home, which is also what every existing row reads, so
+		// the column default IS the backfill (§5.4). region_source is a label
+		// for people and logs: chosen | timezone | ip | default | "" (the row
+		// predates the feature). No timezone, IP or coordinate is stored.
+		`ALTER TABLE apps ADD COLUMN region TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE apps ADD COLUMN region_source TEXT NOT NULL DEFAULT '';`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -493,16 +501,19 @@ func (s *Store) migrateAppsKey() error {
   placement     TEXT NOT NULL DEFAULT '',
   control_plane INTEGER NOT NULL DEFAULT 0,
   build_probe   TEXT NOT NULL DEFAULT '',
+  region        TEXT NOT NULL DEFAULT '',
+  region_source TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (account_id, app)
 );`,
 		// The ALTERs above run before migrateAppsKey in migrate(), so
-		// deleted_at, placement, control_plane and build_probe already exist
-		// on the old table by the time this rebuild copies them — a row
-		// already trashed, already placed, already the control plane, or
-		// already carrying a build probe, when the rebuild runs must not
-		// have that state silently dropped.
-		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe)
-   SELECT app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe FROM apps;`,
+		// deleted_at, placement, control_plane, build_probe, region and
+		// region_source already exist on the old table by the time this
+		// rebuild copies them — a row already trashed, already placed,
+		// already the control plane, already carrying a build probe, or
+		// already carrying an app region, when the rebuild runs must not
+		// have that state silently dropped (nearest-region spec §5.2).
+		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source)
+   SELECT app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source FROM apps;`,
 		`DROP TABLE apps;`,
 		`ALTER TABLE apps_new RENAME TO apps;`,
 	} {
@@ -1347,14 +1358,60 @@ func (s *Store) CreateApp(app, createdBy string, now time.Time) (created bool, e
 // when that account already has the name — another account holding it is not
 // a conflict, because app names are unique per account, never globally.
 func (s *Store) CreateAppIn(accountID int64, app, createdBy string, now time.Time) (created bool, err error) {
-	res, err := s.db.Exec(`INSERT INTO apps (app, account_id, created_by, created_at)
-VALUES (?, ?, ?, ?) ON CONFLICT(account_id, app) DO NOTHING`,
-		app, accountID, createdBy, now.Unix())
+	return s.CreateAppInRegion(accountID, app, createdBy, "", "", now)
+}
+
+// CreateAppInRegion claims an app name with its region in the SAME insert:
+// an app region has no repair verb, so a separate best-effort write that
+// failed would leave the app at the home for good, silently (spec §5.3).
+func (s *Store) CreateAppInRegion(accountID int64, app, createdBy, region, source string, now time.Time) (created bool, err error) {
+	res, err := s.db.Exec(`INSERT INTO apps (app, account_id, created_by, created_at, region, region_source)
+VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(account_id, app) DO NOTHING`,
+		app, accountID, createdBy, now.Unix(), region, source)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+// AppRegion reads an app's region and its source label. A missing row
+// reads as the home with no source.
+func (s *Store) AppRegion(accountID int64, app string) (region, source string, err error) {
+	err = s.db.QueryRow(`SELECT region, region_source FROM apps WHERE account_id = ? AND app = ?`, accountID, app).
+		Scan(&region, &source)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	return region, source, err
+}
+
+// nonHomeAppRegion is one live app holding a non-home region, for the
+// roll-forward discrepancy log (spec §5.7).
+type nonHomeAppRegion struct {
+	Sqid, App, Region string
+	CreatedAt         time.Time
+}
+
+func (s *Store) NonHomeAppRegions() ([]nonHomeAppRegion, error) {
+	rows, err := s.db.Query(`SELECT a.sqid, p.app, p.region, p.created_at FROM apps p
+JOIN accounts a ON a.id = p.account_id
+WHERE p.region != '' AND p.deleted_at = 0 ORDER BY a.sqid, p.app`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []nonHomeAppRegion
+	for rows.Next() {
+		var r nonHomeAppRegion
+		var created int64
+		if err := rows.Scan(&r.Sqid, &r.App, &r.Region, &created); err != nil {
+			return nil, err
+		}
+		r.CreatedAt = time.Unix(created, 0)
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // AppsIn lists an account's claimed app names, sorted. Trashed apps are

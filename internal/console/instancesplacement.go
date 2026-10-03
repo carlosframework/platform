@@ -6,8 +6,11 @@ import (
 	"log"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // edgesFilePrefix is where every box publishes what it serves — one object
@@ -51,8 +54,114 @@ type edgesFilePlacementView struct {
 	// UNKNOWN, while false is a box that published the field and said no.
 	// Reading absence as no is what made an earlier version withdraw healthy
 	// regions mid-roll — see placements.
-	HibernationConfigured *bool                      `json:"hibernation_configured"`
-	Hosts                 map[string]json.RawMessage `json:"hosts"`
+	HibernationConfigured *bool `json:"hibernation_configured"`
+	// ServesSharedPool and AcceptsInbound: POINTERS, absent = a writer
+	// predating them (unknown). SecretsKeyFP: absent = no key, or a writer
+	// predating it; AcceptsInbound's presence tells the two apart
+	// (nearest-region spec §6.1, R9).
+	ServesSharedPool *bool                      `json:"serves_shared_pool"`
+	AcceptsInbound   *bool                      `json:"accepts_inbound"`
+	SecretsKeyFP     string                     `json:"secrets_key_fp"`
+	Hosts            map[string]json.RawMessage `json:"hosts"`
+	// Fresh is not on the wire: readLiveEdgesSnapshot sets it when the
+	// box's own status snapshot is still fresh (status.BoxStale). An edges
+	// file is not liveness, see readLiveEdgesSnapshot.
+	Fresh bool `json:"-"`
+}
+
+// livenessSaid throttles readLiveEdgesSnapshot's two diagnostics to once
+// per process, the way noPointSaid does for a code with no point.
+var livenessSaid sync.Map
+
+// readLiveEdgesSnapshot is readEdgesSnapshot joined with box liveness, for
+// AUTOMATIC eligibility (regionCandidates). An edges file is not evidence
+// that its box is alive: nothing deletes a retired box's file, and the
+// file's own Generation moves only when the file is rewritten, so a
+// healthy box's is arbitrarily old (internal/edgesfile.EdgeIPs's doc
+// comment has the whole argument). The status snapshot is written every
+// tick, so status.BoxStale is a real liveness signal, and this is the same
+// join EdgeIPs makes, over the same period.
+//
+// A box with no fresh snapshot, and every box when the snapshots cannot be
+// loaded, is simply not Fresh. The fold then counts it for nothing, so a
+// deployment whose status store is split from its deployment bucket
+// (CARLOS_STATUS_BUCKET, which the console does not read) degrades to
+// home-only guesses. That is safe but invisible, so both cases are said
+// once: the load failure, and files found with no snapshot matching any.
+// The explicit door's placements stay on the generous file-only read; a
+// person asked for that region and can see it refused later.
+func readLiveEdgesSnapshot(ctx context.Context, s release.Store, now time.Time) (edgesSnapshot, error) {
+	snap, err := readEdgesSnapshot(ctx, s)
+	if err != nil {
+		return snap, err
+	}
+	if len(snap.Files) == 0 {
+		snap.BoxesComplete = true // nothing to be incomplete about
+		return snap, nil
+	}
+	// Completeness is carried separately from staleness: LoadBoxesComplete
+	// returns what LoadBoxes would, plus whether every listed snapshot was
+	// actually read. A skipped read leaves that box's liveness UNKNOWN,
+	// and unknown is never "stale".
+	boxes, boxesComplete, err := status.LoadBoxesComplete(ctx, s)
+	if err != nil {
+		if _, said := livenessSaid.LoadOrStore("load", true); !said {
+			log.Printf("console: could not load box snapshots (%v), so no box outside the home counts for automatic region placement until they load", err)
+		}
+		return snap, nil
+	}
+	snap.BoxesComplete = boxesComplete
+	// known is every box with a status object at all; live is the fresh
+	// subset. The join key is the status snapshot's Label against the edges
+	// file's own box field, the pair edgesfile.EdgeIPs joins on; the object
+	// key names play no part.
+	known, live := map[string]bool{}, map[string]bool{}
+	for _, b := range boxes {
+		known[b.Label] = true
+		if !status.BoxStale(b, now, status.SnapshotPeriod) {
+			live[b.Label] = true
+		}
+	}
+	published := make(map[string]bool, len(snap.Files))
+	joined := 0
+	for i := range snap.Files {
+		published[snap.Files[i].Box] = true
+		snap.Files[i].Fresh = live[snap.Files[i].Box]
+		if snap.Files[i].Fresh {
+			joined++
+		}
+		// Ruling (B) reversed, re-review r2, on production evidence: every
+		// box writes both objects and a retired box leaves both behind, so
+		// an ABSENT snapshot is unknown liveness (incomplete evidence,
+		// whole-request) and a STALE one is the retired box (not fresh,
+		// counts for neither side, evidence complete).
+		if !known[snap.Files[i].Box] {
+			snap.BoxesComplete = false
+			if _, said := livenessSaid.LoadOrStore("nostatus", true); !said {
+				log.Printf("console: box %q has an edges file under %s but no status snapshot at all, so no region outside the home is automatically eligible until it reports; said once", snap.Files[i].Box, edgesFilePrefix)
+			}
+		}
+	}
+	// Ruling (A), re-review r2: a FRESH snapshot whose box has no edges
+	// file is incomplete evidence, whole-request, like a failed read.
+	// Reconcile admits a box without its edges file (its publication may
+	// simply have failed), so a live box the fold cannot see could still
+	// take the record. A stale snapshot with no file is a retired box and
+	// is ignored.
+	for label := range live {
+		if !published[label] {
+			snap.BoxesComplete = false
+			if _, said := livenessSaid.LoadOrStore("unmatched", true); !said {
+				log.Printf("console: box %q has a fresh status snapshot but no edges file under %s, so no region outside the home is automatically eligible until it publishes one; said once", label, edgesFilePrefix)
+			}
+		}
+	}
+	if joined == 0 {
+		if _, said := livenessSaid.LoadOrStore("none", true); !said {
+			log.Printf("console: %d edges file(s) under %s but no fresh box snapshot matched any of them, so automatic region placement sees the home alone (are edges and status in different buckets? see CARLOS_STATUS_BUCKET/CARLOS_STATUS_PREFIX)", len(snap.Files), edgesFilePrefix)
+		}
+	}
+	return snap, nil
 }
 
 // loadEdgesJoin folds every readable edges file into host → the boxes that
@@ -79,17 +188,53 @@ func loadEdgesJoin(ctx context.Context, s release.Store) map[string][]servedBy {
 // readEdgesFiles is the shared best-effort read under both consumers:
 // list, shape-filter, parse, skip anything unreadable or unversioned. A
 // failed list is an empty answer, logged — the callers each degrade to
-// their pre-#337/#329 behaviour rather than failing the request.
+// their pre-#337/#329 behaviour rather than failing the request. It is
+// readEdgesSnapshot with the listing error folded into that empty answer.
 func readEdgesFiles(ctx context.Context, s release.Store) []edgesFilePlacementView {
 	if s == nil {
 		return nil
 	}
-	keys, err := s.List(ctx, edgesFilePrefix)
+	snap, err := readEdgesSnapshot(ctx, s)
 	if err != nil {
 		log.Printf("console: api instances: could not list %s for the placement join: %v", edgesFilePrefix, err)
 		return nil
 	}
-	var out []edgesFilePlacementView
+	return snap.Files
+}
+
+// edgesSnapshot is one read of control/edges/. Complete is false when any
+// listed file could not be read or parsed: positive facts about the boxes
+// that WERE read still hold, but nothing may be concluded about "every
+// box" (R9's NoKeyProven, codex plan-R2 1).
+type edgesSnapshot struct {
+	Files    []edgesFilePlacementView
+	Complete bool
+	// BoxesComplete: every listed status snapshot was read, and every box
+	// on either side has its counterpart, so each file's Fresh is a KNOWN
+	// answer. Set only by readLiveEdgesSnapshot; a plain readEdgesSnapshot
+	// carries no liveness evidence at all. Unknown liveness is not stale
+	// (re-review r1 hole 2, r2 rulings (A) and (B) reversed): a snapshot
+	// that could not be read, a fresh snapshot with no edges file, or an
+	// edges file with no snapshot at all each make the evidence incomplete.
+	BoxesComplete bool
+}
+
+// complete is the evidence bar for AUTOMATIC non-home eligibility: every
+// listed edges file read and parsed, and every listed status snapshot
+// read. Short of it a failing sibling may simply be missing from the fold,
+// so nothing non-home is eligible for the request (ruling, re-review r1).
+func (s edgesSnapshot) complete() bool { return s.Complete && s.BoxesComplete }
+
+// readEdgesSnapshot REPORTS a failed listing instead of answering empty:
+// the door must tell "could not read" (503, C28) from "no box publishes
+// this code" (codex R2-2). A single unreadable or malformed file is
+// skipped, as before, and marks the snapshot incomplete.
+func readEdgesSnapshot(ctx context.Context, s release.Store) (edgesSnapshot, error) {
+	keys, err := s.List(ctx, edgesFilePrefix)
+	if err != nil {
+		return edgesSnapshot{}, err
+	}
+	snap := edgesSnapshot{Complete: true}
 	for _, key := range keys {
 		name, ok := strings.CutPrefix(key, edgesFilePrefix)
 		if !ok || !strings.HasSuffix(name, ".json") || strings.Contains(name, "/") {
@@ -98,16 +243,18 @@ func readEdgesFiles(ctx context.Context, s release.Store) []edgesFilePlacementVi
 		body, _, err := s.Get(ctx, key)
 		if err != nil {
 			log.Printf("console: api instances: could not read %s for the placement join: %v", key, err)
+			snap.Complete = false
 			continue
 		}
 		var f edgesFilePlacementView
 		if err := json.Unmarshal(body, &f); err != nil || f.V < 1 || f.Box == "" {
 			log.Printf("console: api instances: skipping %s in the placement join: not a versioned edges file", key)
+			snap.Complete = false
 			continue
 		}
-		out = append(out, f)
+		snap.Files = append(snap.Files, f)
 	}
-	return out
+	return snap, nil
 }
 
 // placementCapability is what one placement code's boxes can do, folded

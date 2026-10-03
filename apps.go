@@ -451,6 +451,7 @@ func runAppsCreate(args []string) {
 			"carlos deploy polls it instead of the X-Carlos-Version header, which the edge "+
 			"stamps from the route row and which therefore lies until the process restarts; "+
 			`the build must appear as a whole whitespace-delimited word in the body, e.g. "ok abc1234"`)
+	region := fs.String("region", "", flagRegionAppsCreate)
 	// Not accountFlags: that helper also registers --registry for direct-mode
 	// resolution, and this verb never resolves locally — the console resolves
 	// the account against the caller's own memberships.
@@ -461,7 +462,7 @@ func runAppsCreate(args []string) {
 	fs.Parse(args)
 	if strings.TrimSpace(*app) == "" {
 		log.Fatal("usage: carlos apps create --app <name> [--place fleet/<f>] [--control-plane] " +
-			"[--build-probe /path] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>]")
+			"[--build-probe /path] [--region <code>] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>]")
 	}
 	// Client-side gates before the server's: the create limiter charges
 	// ATTEMPTS, so a name — or a place or build-probe value — the server is
@@ -494,7 +495,9 @@ func runAppsCreate(args []string) {
 	}
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-	res, err := sess.createApp(context.Background(), acct, strings.TrimSpace(*app), place2, *controlPlane, probe2)
+	region2 := strings.TrimSpace(*region)
+	res, err := sess.createApp(context.Background(), acct, strings.TrimSpace(*app), place2, *controlPlane, probe2,
+		region2, detectTimezone())
 	if err != nil {
 		log.Fatalf("apps create: %v", err)
 	}
@@ -502,6 +505,7 @@ func runAppsCreate(args []string) {
 	fmt.Fprintf(stdout, "%s %s in account %s — it's yours\n", c.ok("created app"), res.App, res.Account)
 	fmt.Fprintf(stdout, "  open: %s\n", c.link(res.URL))
 	fmt.Fprintf(stdout, "  ship: carlos ship --account %s --app %s ...\n", res.Account, res.App)
+	printAppRegion(stdout, res, region2, place2 != "")
 	// The app WAS created (everything above already printed and is true) —
 	// what's still unverified is whether --place actually stuck. The server
 	// echoes back what it really stored (handleAPICreateApp's "placement"

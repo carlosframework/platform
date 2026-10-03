@@ -308,7 +308,7 @@ func TestAPISessionCreateAppSendsAndEchoesControlPlaneAndProbe(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	res, err := s.createApp(context.Background(), apiAcct{Seg: "acct"}, "app", "", true, "/healthz")
+	res, err := s.createApp(context.Background(), apiAcct{Seg: "acct"}, "app", "", true, "/healthz", "", "")
 	if err != nil {
 		t.Fatalf("createApp: %v", err)
 	}
