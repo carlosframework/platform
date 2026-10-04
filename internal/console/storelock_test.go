@@ -131,3 +131,29 @@ func TestStoreWalkLocksKeepEntryWhileWaitersQueue(t *testing.T) {
 		t.Fatalf("locks map holds %d entries after both released, want 0", n)
 	}
 }
+
+// Except where the names collide (#218): app "shop" with environment "eu" and
+// app "shop-eu" resolve to one bucket and one IAM user, so their walks must
+// queue. The name claims refuse the second grant either way; the lock keeps
+// the two from interleaving their reads of each other's records.
+func TestStoreWalkLocksSerialiseCollidingStores(t *testing.T) {
+	l := newStoreWalkLocks()
+	release := l.lock("bab", "shop-eu", "")
+
+	acquired := make(chan struct{})
+	go func() {
+		l.lock("bab", "shop", "eu")()
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+		t.Fatal("a walk on a store whose names collide with this one's did not queue behind its lock")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-acquired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the queued walk never got the lock")
+	}
+}

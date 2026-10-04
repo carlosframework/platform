@@ -61,6 +61,10 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 	case errors.Is(err, objstore.ErrNotDeclared):
 		jsonError(w, http.StatusConflict, "no store is declared for this app. run `carlos store create` first")
 		return
+	case errors.Is(err, objstore.ErrStoreNameTaken):
+		log.Printf("console: api store provision %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusConflict, storeNameTakenMsg)
+		return
 	case err != nil:
 		log.Printf("console: api store provision %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not provision the store. re-run `carlos store create` to resume; after destroying a store, its bucket name may take time to become available again")

@@ -829,6 +829,32 @@ func TestAPIStoreGrantAdoptsANamedBucket(t *testing.T) {
 	auditedBy(t, fx, "titogo", "store-grant", "alice@keymail.dev", "titogo-uploads")
 }
 
+// TestAPIStoreGrantRefusesAnotherStoresBucket (#218): adopting a bucket that
+// another app's store record already names would scope this app's credential
+// to that app's data — and tearing this store down later would delete it. The
+// door refuses before anything is created or recorded, including for a record
+// written before name claims existed, which holds no claim to find.
+func TestAPIStoreGrantRefusesAnotherStoresBucket(t *testing.T) {
+	fx, fake, token, _ := storeArmed(t, "code-store-grant-taken")
+	declareStore(t, fx, token)
+	putRecord(t, fx, "other", &objstore.Record{
+		Declared: &objstore.Declared{EnvPrefix: "OTHER_S3", At: time.Now(), By: "paul@keymail.dev"},
+		Grant:    &objstore.GrantBlock{Backend: "mem", Bucket: "other-uploads", At: time.Now(), By: "op"},
+	})
+
+	status, out := postJSON(t, storeURL(fx, "titogo")+"/grant", map[string]any{"bucket": "other-uploads"}, token)
+	if status != http.StatusConflict {
+		t.Fatalf("adopting another store's bucket = %d %v, want 409", status, out)
+	}
+	if msg := str(t, out, "error"); !strings.Contains(msg, "another store") {
+		t.Fatalf("error = %q, want it to say the name belongs to another store", msg)
+	}
+	untouched(t, fake, "adopting another store's bucket")
+	if rec := storedRecord(t, fx, "titogo"); rec.Grant != nil {
+		t.Fatalf("a refused grant wrote a grant block: %+v", rec.Grant)
+	}
+}
+
 // TestAPIStoreGrantRefusesAnInvalidBucketName: an adopt name is interpolated
 // into the IAM policy ARN the credential is scoped by, so a bad one is refused
 // AT THE DOOR — before the record is read and before a single backend call, so

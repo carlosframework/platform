@@ -1,6 +1,10 @@
 package console
 
-import "sync"
+import (
+	"sync"
+
+	"github.com/carlosframework/platform/internal/objstore"
+)
 
 // storeWalkLocks serialises the object-storage walks per app, which is what
 // objstore has always said this package does.
@@ -52,19 +56,27 @@ func newStoreWalkLocks() *storeWalkLocks {
 // on compiling while reading a refcount that could never move — they failed
 // as "the waiter never registered", which is a sentence about the lock rather
 // than about the key. Derive it here.
-func storeWalkKey(acct, app, env string) string { return acct + "/" + app + "/" + env }
+//
+// The key is the store's IAM user name rather than the triple spelled out,
+// because two different triples can resolve to ONE estate: app "shop" with
+// environment "eu" and app "shop-eu" mint the same bucket and the same user
+// (#218). objstore's name claims refuse the second of them whichever lock is
+// held, but walks over one estate are what this lock exists to serialise, so
+// it keys on the estate's name.
+func storeWalkKey(acct, app, env string) string { return objstore.UserNameIn(acct, app, env) }
 
 // lock blocks until this store's walk lock is held, and returns the release.
 // The caller defers it:
 //
 //	defer s.storeWalks.lock(acct.Sqid, app, env)()
 //
-// The key is the account, the app AND the environment ("" for the app's own
-// store): two apps in one account share no estate, and since 2026-09-19 two
-// STORES of one app share none either — a bucket, an IAM user and a config
-// bundle each, all named for the triple (objstore's MintedBucketIn and
+// The key covers the account, the app AND the environment ("" for the app's
+// own store): two apps in one account share no estate, and since 2026-09-19
+// two STORES of one app share none either — a bucket, an IAM user and a
+// config bundle each, all named for the triple (objstore's MintedBucketIn and
 // UserNameIn). Serialising across any of them would cost concurrency and buy
-// nothing.
+// nothing. The one exception is triples whose joined names collide, which
+// storeWalkKey folds into one key.
 func (l *storeWalkLocks) lock(acct, app, env string) func() {
 	key := storeWalkKey(acct, app, env)
 	l.mu.Lock()

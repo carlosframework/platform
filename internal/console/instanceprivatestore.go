@@ -245,6 +245,12 @@ func (s *Server) instanceStoreProvision(ctx context.Context, w http.ResponseWrit
 	}
 	out, err := objstore.GrantIn(walkCtx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
 		pub, acct.Sqid, app, env, e.Decision.By, objstore.GrantSourceAccountApproval, "", time.Now())
+	if errors.Is(err, objstore.ErrStoreNameTaken) {
+		log.Printf("console: instance store provision %s/%s/%s: %v", acct.Sqid, app, env, err)
+		jsonError(w, http.StatusConflict,
+			"another store already uses this instance's storage names (app and environment names are joined with \"-\"), so the instance was not created. use a different host name")
+		return nil, false
+	}
 	if err != nil {
 		// Logged, not returned: a walk error carries bucket names, IAM ARNs
 		// and request ids. The sentence the caller gets is the one they can
