@@ -506,7 +506,7 @@ func TestSyncRendersTheInstanceOverlayForItsOwnRouteOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMergedHost: %v", err)
 	}
-	rendered, err := RenderEnv(want, priv)
+	rendered, err := RenderEnv(want, priv, Binding{Account: "bab", App: "titogo"})
 	if err != nil {
 		t.Fatalf("RenderEnv: %v", err)
 	}

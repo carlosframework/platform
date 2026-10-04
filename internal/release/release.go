@@ -101,7 +101,19 @@ type Artifact struct {
 // document the fleet trusts, so it ships wrapped in signedWrapper and only
 // moves via CAS.
 type ChannelPointer struct {
-	Schema     int       `json:"schema"`
+	Schema int `json:"schema"`
+	// Account is the sqid of the account the pointer was signed for. App
+	// names are unique only WITHIN an account, so app+channel alone matched
+	// "blog/edge" in every account at once, and a byte copy of one account's
+	// pointer verified at another's key (tenant-isolation audit, discussion
+	// #220). Signed into every pointer written since, and checked against the
+	// key's account whenever present.
+	//
+	// ADDITIVE, and deliberately optional on read: every pointer written
+	// before the field existed has no "account" key and keeps verifying
+	// wherever it sits — see verifyPointer for what that leaves open. Old
+	// binaries ignore the key and verify exactly as before.
+	Account    string    `json:"account,omitempty"`
 	App        string    `json:"app"`
 	Channel    string    `json:"channel"`
 	Version    string    `json:"version"`
@@ -349,7 +361,12 @@ func signPointer(sg Signer, p *ChannelPointer) ([]byte, error) {
 	}
 	p.Schema = 1
 	p.PromotedAt = time.Now().UTC().Truncate(time.Second)
-	if err := validatePointer(p, p.App, p.Channel); err != nil {
+	// Optional on READ (old pointers), required on WRITE: nothing signed from
+	// here on may be an unbound pointer, or the binding is a convention.
+	if !ValidAccount(p.Account) {
+		return nil, fmt.Errorf("channel pointer %s/%s: invalid account %q", p.App, p.Channel, p.Account)
+	}
+	if err := validatePointer(p, p.Account, p.App, p.Channel); err != nil {
 		return nil, err
 	}
 	if err := sg.allows(p.Channel, p.PromotedAt); err != nil {
@@ -373,9 +390,23 @@ func signPointer(sg Signer, p *ChannelPointer) ([]byte, error) {
 
 // verifyPointer checks the signature against pub and only then decodes and
 // validates the payload — everything the caller acts on came from under the
-// signature. wantApp/wantChannel are matched against the SIGNED payload, so
-// a validly-signed pointer copied from another channel's key (a cross-channel
-// replay) is rejected.
+// signature. wantAcct/wantApp/wantChannel are matched against the SIGNED
+// payload, so a validly-signed pointer copied from another channel's key (a
+// cross-channel replay) is rejected, and so is one copied from another
+// account's key when it names its account.
+//
+// What the account check cannot close: a pointer signed BEFORE the field
+// existed names no account, and verifies under any account's key with that
+// app and channel name — refusing it would take every channel not promoted
+// since dark. The field is inside the signature, so it cannot be stripped
+// from a newer pointer without breaking it; the exposure is the fixed set of
+// account-less pointers already signed, which (having no expiry) stay
+// replayable until verification stops accepting them. Every promote,
+// rollback or fast-track re-signs a channel with its account, so that set
+// only shrinks. Sunset: once no live channel pointer lacks an account, make
+// the account required here; until then the copy still needs write access
+// to the victim's prefix, and resolves only to a version shipped there,
+// since the manifest is read under the key's own account.
 //
 // pub is the deployment's ROOT public key, and it is the only key a box is
 // ever configured with. A wrapper with no grant was signed by that key
@@ -390,7 +421,7 @@ func signPointer(sg Signer, p *ChannelPointer) ([]byte, error) {
 // This is the single parse site for channel pointers, and it must stay that
 // way: every consumer (Channel, adoption, VersionRung, the console, the edge)
 // inherits grant handling by funnelling through here.
-func verifyPointer(pub ed25519.PublicKey, wrapper []byte, wantApp, wantChannel string) (*ChannelPointer, error) {
+func verifyPointer(pub ed25519.PublicKey, wrapper []byte, wantAcct, wantApp, wantChannel string) (*ChannelPointer, error) {
 	var sw signedWrapper
 	if err := json.Unmarshal(wrapper, &sw); err != nil {
 		return nil, fmt.Errorf("pointer wrapper: %v", err)
@@ -427,7 +458,7 @@ func verifyPointer(pub ed25519.PublicKey, wrapper []byte, wantApp, wantChannel s
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return nil, fmt.Errorf("pointer payload: %v", err)
 	}
-	if err := validatePointer(&p, wantApp, wantChannel); err != nil {
+	if err := validatePointer(&p, wantAcct, wantApp, wantChannel); err != nil {
 		return nil, err
 	}
 	if p.FastTrack && sw.Grant != nil {
@@ -445,9 +476,14 @@ func verifyPointer(pub ed25519.PublicKey, wrapper []byte, wantApp, wantChannel s
 	return &p, nil
 }
 
-func validatePointer(p *ChannelPointer, wantApp, wantChannel string) error {
+func validatePointer(p *ChannelPointer, wantAcct, wantApp, wantChannel string) error {
 	if p.Schema != 1 {
 		return fmt.Errorf("unsupported pointer schema %d", p.Schema)
+	}
+	// Absent means a pointer from before the binding (see verifyPointer);
+	// present means it must be this key's account.
+	if p.Account != "" && p.Account != wantAcct {
+		return fmt.Errorf("pointer %s/%s was signed for account %s, expected %s", p.App, p.Channel, p.Account, wantAcct)
 	}
 	if p.App != wantApp || p.Channel != wantChannel {
 		return fmt.Errorf("pointer names %s/%s, expected %s/%s", p.App, p.Channel, wantApp, wantChannel)
@@ -689,7 +725,7 @@ func (sg Signer) Promote(ctx context.Context, s Store, acct, app, channel, versi
 	var old *ChannelPointer
 	switch {
 	case err == nil:
-		old, err = verifyPointer(pub, cur, app, channel)
+		old, err = verifyPointer(pub, cur, acct, app, channel)
 		if err != nil {
 			return fmt.Errorf("promote: existing pointer at %s: %w", key, err)
 		}
@@ -698,7 +734,7 @@ func (sg Signer) Promote(ctx context.Context, s Store, acct, app, channel, versi
 	default:
 		return err
 	}
-	next := &ChannelPointer{App: app, Channel: channel, Version: version,
+	next := &ChannelPointer{Account: acct, App: app, Channel: channel, Version: version,
 		History: old.History, Audit: old.Audit}
 	if old.Version != "" && old.Version != version {
 		next.History = prependCapped(old.Version, old.History, historyMax)
@@ -841,7 +877,7 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 	// A repeat is a no-op, checked before anything else: re-running a command
 	// must not fail, whichever rung the build has since climbed to.
 	if cur, _, err := s.Get(ctx, ChannelKey(acct, app, channel)); err == nil {
-		if p, verr := verifyPointer(pub, cur, app, channel); verr == nil && p.Version == version {
+		if p, verr := verifyPointer(pub, cur, acct, app, channel); verr == nil && p.Version == version {
 			res.NoOp = true
 			// The same fallback res.To takes above, for the same reason: the
 			// build IS on this channel (that is what makes this a repeat), so
@@ -966,7 +1002,7 @@ func Channel(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app, cha
 	if err != nil {
 		return nil, err
 	}
-	return verifyPointer(pub, raw, app, channel)
+	return verifyPointer(pub, raw, acct, app, channel)
 }
 
 // Rollback swaps a channel back to History[0], pushing the outgoing version
@@ -1000,7 +1036,7 @@ func (sg Signer) Rollback(ctx context.Context, s Store, acct, app, channel strin
 	if err != nil {
 		return fmt.Errorf("rollback: %w", err)
 	}
-	old, err := verifyPointer(pub, cur, app, channel)
+	old, err := verifyPointer(pub, cur, acct, app, channel)
 	if err != nil {
 		return fmt.Errorf("rollback: existing pointer at %s: %w", key, err)
 	}
@@ -1008,6 +1044,7 @@ func (sg Signer) Rollback(ctx context.Context, s Store, acct, app, channel strin
 		return fmt.Errorf("rollback: %s/%s has no previous version recorded", app, channel)
 	}
 	next := &ChannelPointer{
+		Account: acct,
 		App:     app,
 		Channel: channel,
 		Version: old.History[0],
@@ -1049,7 +1086,7 @@ func FastTrack(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app,
 	if err != nil {
 		return "", fmt.Errorf("fast-track: %w", err)
 	}
-	old, err := verifyPointer(sg.verifyPub(), cur, app, channel)
+	old, err := verifyPointer(sg.verifyPub(), cur, acct, app, channel)
 	if err != nil {
 		return "", fmt.Errorf("fast-track: existing pointer at %s: %w", key, err)
 	}
@@ -1058,7 +1095,7 @@ func FastTrack(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app,
 	}
 	rung, _ := Rung(channel)
 	next := &ChannelPointer{
-		App: app, Channel: channel, Version: old.Version,
+		Account: acct, App: app, Channel: channel, Version: old.Version,
 		History: old.History, FastTrack: true,
 		Audit: prependCapped(Promotion{
 			Version: old.Version, From: rung, To: rung, Actor: actor,

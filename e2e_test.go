@@ -1036,6 +1036,15 @@ func TestAccountsMigrateTakesTheLiveObjects(t *testing.T) {
 		t.Errorf("dry run does not mention both source prefixes:\n%s", out)
 	}
 
+	// The live pointer was signed for ops, so it has to be re-signed for the
+	// destination (discussion #220): without the root key the verb refuses
+	// and says what it needs, rather than copying a pointer that would not
+	// verify where it lands.
+	out, err = run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid)
+	if err == nil || !strings.Contains(out, "CARLOS_RELEASE_KEY") {
+		t.Fatalf("migrate of an account-bound pointer without the root key: err=%v\n%s", err, out)
+	}
+	env = append(env, "CARLOS_RELEASE_KEY="+seed)
 	out, err = run("accounts", "migrate", "-registry", regPath, "-app", "demo", "-to", sqid)
 	if err != nil {
 		t.Fatalf("migrate: %v\n%s", err, out)
@@ -1101,6 +1110,7 @@ func TestAccountsMigrateDoesNotCopyTheProductionFlag(t *testing.T) {
 	env := append(os.Environ(),
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
 		"CARLOS_RELEASE_PUBKEY="+pubB64,
+		"CARLOS_RELEASE_KEY="+seed, // ops-bound pointers are re-signed for the destination
 		"HOME="+tmp,
 		"CARLOS_CONSOLE=",
 		"CARLOS_DESTINATION=",
@@ -1203,7 +1213,8 @@ func TestAccountsMigrateConvergesADivergedPointer(t *testing.T) {
 	}
 	env := carlosTestEnv(t,
 		"CARLOS_DEPLOYMENT_DIR="+storeDir,
-		"CARLOS_RELEASE_PUBKEY="+pubB64)
+		"CARLOS_RELEASE_PUBKEY="+pubB64,
+		"CARLOS_RELEASE_KEY="+seed) // ops-bound pointers are re-signed for the destination
 	run := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := exec.Command(carlosBin, args...)
@@ -1838,7 +1849,7 @@ func TestSecretsCLI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePrivateKey: %v", err)
 	}
-	plain, err := appconfig.Open(privKey, manifest.Vars["SES_SECRET"].Envelope)
+	plain, err := appconfig.Open(privKey, appconfig.Binding{Account: "bab", App: "keymail"}, manifest.Vars["SES_SECRET"].Envelope)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

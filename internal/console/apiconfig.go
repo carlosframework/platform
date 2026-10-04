@@ -251,6 +251,16 @@ func (s *Server) handleAPIConfigGet(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.SecretsPub != "" {
 		out["secrets_pubkey"] = s.cfg.SecretsPub
 	}
+	// The account a secret for this app is bound to (appconfig.Binding), as
+	// the sqid this console resolved the request to — the CLI may only know
+	// the account by name. Present ONLY while this deployment writes bound
+	// (v2) envelopes (CONSOLE_SECRETS_ENVELOPE_V2): its presence is how the
+	// CLI learns to seal v2, and absent — this console with the switch off,
+	// or an older console — it seals v1, which every box can open
+	// (discussion #220).
+	if appconfig.BoundSealing() {
+		out["secrets_account"] = acct.Sqid
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 

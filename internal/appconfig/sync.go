@@ -414,6 +414,12 @@ func UnitConfigApps(routes []registry.Route) [][2]string {
 	return out
 }
 
+// routeBinding is the Binding a route's config renders as: the same
+// (account, app) the sync passes resolved its manifest under.
+func routeBinding(rt registry.Route) Binding {
+	return Binding{Account: release.RouteAccount(rt), App: rt.App}
+}
+
 // syncHost converges one route's env file. It is called only with a manifest
 // that really resolved — the object (default bundle, named environment, or
 // both) exists in the bucket — so an empty manifest here means "every var
@@ -505,7 +511,7 @@ func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.Pr
 			return
 		}
 	}
-	rendered, err := RenderEnv(m, priv)
+	rendered, err := RenderEnv(m, priv, routeBinding(rt))
 	if err != nil {
 		fmt.Printf("  %s: render config: %v\n", rt.Host, err)
 		return
@@ -549,7 +555,7 @@ func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.Pr
 	// whether the restart below woke a real process or found a hibernating
 	// one with nothing to wake.
 	a := ConfigAck{Schema: ConfigAckSchema, Host: rt.Host, Shape: shapeOf(rt), At: time.Now(), InstanceConfigETag: instETag}
-	if suffixes, err := relaySuffixesFromRelayVar(m, priv); err != nil {
+	if suffixes, err := relaySuffixesFromRelayVar(m, priv, routeBinding(rt)); err != nil {
 		// A CARLOS_RELAY entry that fails to decode is loud on its own —
 		// RenderEnv already refused this render if the failure were a
 		// decrypt error shared by every var, so this is specific to the

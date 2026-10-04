@@ -352,6 +352,7 @@ func runAccountsMigrate(args []string) {
 	if len(plan) == 0 {
 		mutedf(os.Stdout, "nothing under %s — nothing to copy\n", release.AppPrefix(srcAcct, *app))
 	}
+	rebind := pointerRebinder(*app, srcAcct, *to)
 	// Pointers the legacy-source path refused to overwrite because a newer
 	// qualified pointer already exists; verification must not compare these
 	// against the legacy copy they deliberately did not take.
@@ -364,6 +365,9 @@ func runAccountsMigrate(args []string) {
 		body, _, err := store.Get(ctx, c.from)
 		if err != nil {
 			log.Fatalf("accounts migrate: read %s: %v", c.from, err)
+		}
+		if c.pointer {
+			body = rebind(c.to, body)
 		}
 		// Channel pointers CONVERGE; everything else is immutable and is
 		// claimed create-only. The split matters: a release manifest or
@@ -433,7 +437,7 @@ func runAccountsMigrate(args []string) {
 			"(the flag is signed per-account and cannot be copied)\n", *app)
 	}
 	if !*dryRun {
-		verifyMigratedPointers(ctx, store, *app, srcAcct, *to, keptPointers)
+		verifyMigratedPointers(ctx, store, *app, srcAcct, *to, keptPointers, rebind)
 	}
 
 	// The routes' account column: what adopt and the edge build keys from.
@@ -648,6 +652,41 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 	return out, release.OpsAccount, hadProduction
 }
 
+// pointerRebinder returns how a channel pointer crosses from srcAcct to
+// dstAcct. A pointer signed before the account binding names no account and
+// travels as bytes, exactly as before. A pointer that names its account no
+// longer verifies anywhere else (discussion #220), so it is re-signed for the
+// destination with the root key — CARLOS_RELEASE_KEY, as for any promote.
+// The key is read only if such a pointer turns up, and a scoped key is
+// refused: moving a pointer between accounts is a root decision.
+func pointerRebinder(app, srcAcct, dstAcct string) func(dstKey string, body []byte) []byte {
+	var root ed25519.PrivateKey
+	prefix := release.ChannelsPrefix(dstAcct, app)
+	return func(dstKey string, body []byte) []byte {
+		acct, err := release.PointerAccount(body)
+		if err != nil || acct == "" || acct == dstAcct {
+			// Unparseable bytes are copied as they always were; the
+			// verification pass is what judges them.
+			return body
+		}
+		channel := strings.TrimSuffix(strings.TrimPrefix(dstKey, prefix), ".json")
+		if root == nil {
+			raw := os.Getenv("CARLOS_RELEASE_KEY")
+			if strings.TrimSpace(raw) == "" || release.IsScopedSeed(raw) {
+				log.Fatalf("accounts migrate: channel %s of %s is signed for account %s, so it has to be\n"+
+					"re-signed for %s, which needs the root release key in CARLOS_RELEASE_KEY.\n"+
+					"Nothing has been deleted; set it and re-run.", channel, app, acct, dstAcct)
+			}
+			root = signingKey()
+		}
+		out, err := release.RebindPointer(root, body, srcAcct, dstAcct, app, channel)
+		if err != nil {
+			log.Fatalf("accounts migrate: %v", err)
+		}
+		return out
+	}
+}
+
 // verifyMigratedPointers re-reads every channel pointer after the copy and
 // refuses if the destination does not now serve exactly what the source
 // serves. Belt and braces over migrationPlan's precedence — and the one check
@@ -657,7 +696,11 @@ func migrationPlan(ctx context.Context, store release.Store, app, from, to, dst 
 // Byte comparison is the gate, so no signing key is needed. When
 // CARLOS_RELEASE_PUBKEY is set the versions are resolved and printed too, so
 // the operator sees what they just moved rather than a bare "ok".
-func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAcct, dstAcct string, kept []string) {
+//
+// "What the source serves" is the source pointer as rebind carries it: a
+// pointer bound to the source account is re-signed for the destination
+// (pointerRebinder), so the bytes compared are the rebound ones.
+func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAcct, dstAcct string, kept []string, rebind func(dstKey string, body []byte) []byte) {
 	prefix := release.ChannelsPrefix(dstAcct, app)
 	keys, err := store.List(ctx, prefix)
 	if err != nil {
@@ -700,6 +743,7 @@ func verifyMigratedPointers(ctx context.Context, store release.Store, app, srcAc
 		if err != nil {
 			log.Fatalf("accounts migrate: verify: re-read %s/%s at the source: %v", app, channel, err)
 		}
+		want = rebind(key, want)
 		if string(got) != string(want) {
 			// A write landed between the copy and this read — a promote
 			// racing the migration. CONVERGE rather than refuse: the pointer

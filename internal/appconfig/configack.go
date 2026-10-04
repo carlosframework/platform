@@ -258,7 +258,7 @@ const carlosRelayVar = "CARLOS_RELAY"
 //
 // Returns nil, nil when the manifest carries no CARLOS_RELAY entry at all
 // — an ordinary route the relay was never enabled for, not an error.
-func relaySuffixesFromRelayVar(m *Manifest, priv *ecdh.PrivateKey) (map[string]string, error) {
+func relaySuffixesFromRelayVar(m *Manifest, priv *ecdh.PrivateKey, b Binding) (map[string]string, error) {
 	v, ok := m.Vars[carlosRelayVar]
 	if !ok {
 		return nil, nil
@@ -271,7 +271,7 @@ func relaySuffixesFromRelayVar(m *Manifest, priv *ecdh.PrivateKey) (map[string]s
 		if priv == nil {
 			return nil, fmt.Errorf("var %s: secret entry but no decryption key was supplied", carlosRelayVar)
 		}
-		plain, err := Open(priv, v.Envelope)
+		plain, err := Open(priv, b, v.Envelope)
 		if err != nil {
 			return nil, fmt.Errorf("decrypt %s: %w", carlosRelayVar, err)
 		}

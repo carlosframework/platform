@@ -127,7 +127,7 @@ func TestEnableDeliversTheDerivedPasswordNotTheSecret(t *testing.T) {
 	if env == "" {
 		t.Fatal("PASS has no envelope")
 	}
-	plain, err := appconfig.Open(priv, env)
+	plain, err := appconfig.Open(priv, appconfig.Binding{Account: "bag", App: "harbourmail"}, env)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

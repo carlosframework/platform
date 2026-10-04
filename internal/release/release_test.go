@@ -268,13 +268,13 @@ func TestValidChannel(t *testing.T) {
 // stamp is informational. This just pins that signPointer stamps it.
 func TestSignStampsPromotedAt(t *testing.T) {
 	priv, pub := testKeys(t)
-	p := &ChannelPointer{App: "myapp", Channel: "stable", Version: "v1"}
+	p := &ChannelPointer{Account: "bab", App: "myapp", Channel: "stable", Version: "v1"}
 	before := time.Now().Add(-time.Second)
 	raw, err := signPointer(RootSigner(priv), p)
 	if err != nil {
 		t.Fatalf("signPointer: %v", err)
 	}
-	got, err := verifyPointer(pub, raw, "myapp", "stable")
+	got, err := verifyPointer(pub, raw, "bab", "myapp", "stable")
 	if err != nil {
 		t.Fatalf("verifyPointer: %v", err)
 	}
@@ -713,7 +713,7 @@ func TestFastTrackIsRootOnly(t *testing.T) {
 	}
 	// Mint side: the scoped signer refuses the payload.
 	if _, err := signPointer(scoped, &ChannelPointer{
-		App: "kass", Channel: "edge", Version: "v1", FastTrack: true,
+		Account: "bab", App: "kass", Channel: "edge", Version: "v1", FastTrack: true,
 	}); err == nil || !strings.Contains(err.Error(), "root") {
 		t.Fatalf("a scoped signer signed a fast-tracked pointer (err=%v)", err)
 	}
@@ -731,7 +731,7 @@ func TestFastTrackIsRootOnly(t *testing.T) {
 		Sig:     base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(b64))),
 		Grant:   sg,
 	})
-	if _, err := verifyPointer(pub, wrapper, "kass", "edge"); err == nil ||
+	if _, err := verifyPointer(pub, wrapper, "bab", "kass", "edge"); err == nil ||
 		!strings.Contains(err.Error(), "root") {
 		t.Fatalf("a scoped-signed fast_track pointer verified (err=%v)", err)
 	}
