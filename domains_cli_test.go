@@ -267,6 +267,7 @@ type fakeDomainsConsole struct {
 	lastAttachBody struct {
 		Host, Route        string
 		Wildcard, Catchall *bool
+		Platform           bool
 	}
 	attachCreated  bool
 	lastDetachPath string
@@ -728,5 +729,19 @@ func TestDomainsCLIUsageErrors(t *testing.T) {
 				t.Fatalf("carlos %s output missing %q:\n%s", strings.Join(tc.args, " "), tc.want, out)
 			}
 		})
+	}
+}
+
+// TestRunDomainsAttachPlatformFlag: --platform asks for the operator's door
+// (#209) and is sent only when named.
+func TestRunDomainsAttachPlatformFlag(t *testing.T) {
+	fc := domainsCLIFixture(t)
+	runDomains([]string{"attach", "-app", "tito", "tickets.example.com"})
+	if fc.lastAttachBody.Platform {
+		t.Fatalf("bare attach body = %+v, want platform unset", fc.lastAttachBody)
+	}
+	runDomains([]string{"attach", "-app", "tito", "--platform", "carloku.example.com"})
+	if !fc.lastAttachBody.Platform || fc.lastAttachBody.Host != "carloku.example.com" {
+		t.Fatalf("--platform body = %+v, want platform true", fc.lastAttachBody)
 	}
 }

@@ -95,6 +95,15 @@ type attachResult struct {
 // a route, static otherwise) and the channel is the one the host's own
 // existing route follows, or failing that the app's sole shipped channel.
 func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kindFlag, channelFlag, principal string, messages ...string) (attachResult, *doorRefusal) {
+	return s.attachDomainAs(ctx, acct, app, host, kindFlag, channelFlag, principal, false, messages...)
+}
+
+// attachDomainAs is attachDomain with the platform door (#209) named.
+// platform true lets a hostPlatform name through and nothing else; the
+// CALLER has already established that principal is a platform operator
+// (handleAPIDomainAttach refuses the flag otherwise). The browser form never
+// passes it.
+func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, kindFlag, channelFlag, principal string, platform bool, messages ...string) (attachResult, *doorRefusal) {
 	message := ""
 	if len(messages) != 0 {
 		message = messages[0]
@@ -111,7 +120,7 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
 			"not a valid hostname — attach a full hostname like tickets.example.com"}
 	}
-	if s.domainHostDenied(host, acct.Sqid) {
+	if policy := s.domainHostPolicy(host, acct.Sqid); policy == hostReserved || (policy == hostPlatform && !platform) {
 		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
 			"that hostname is platform-managed"}
 	}
@@ -148,7 +157,7 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 		if changed {
 			s.auditActivity(acct, app, principal, Activity{
 				Action: "domain-attach", TargetType: "instance", Target: route, Message: message,
-				Detail: host + " → " + route,
+				Detail: host + " → " + route + platformNote(platform),
 			})
 			s.bumpSerial(ctx)
 		}
@@ -267,6 +276,14 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 	host, ok := domains.NormalizeAliasHost(host)
 	if !ok {
 		return notAttached
+	}
+	// A platform hostname's claim is the operator's to release (#209).
+	// Decided from the name alone, before the claim is read, so it says
+	// nothing about who holds it. Reserved names are left alone: nobody can
+	// claim one now, and a member holding one from before it was reserved
+	// must still be able to let it go.
+	if s.domainHostPolicy(host, acct.Sqid) == hostPlatform && !s.platformOperator(principal) {
+		return &doorRefusal{http.StatusForbidden, platformOperatorMsg}
 	}
 	claim, err := domains.GetClaim(ctx, s.cfg.Releases, host)
 	if err != nil {
@@ -496,4 +513,13 @@ func claimRefusal(host string, err error) *doorRefusal {
 	log.Printf("console: attach %s: claim write: %v", host, err)
 	return &doorRefusal{http.StatusInternalServerError,
 		"could not claim this domain — try again in a moment"}
+}
+
+// platformNote marks an audit row written through the platform door (#209),
+// so the holding account's activity log says the operator placed the claim.
+func platformNote(platform bool) string {
+	if platform {
+		return " (platform operator)"
+	}
+	return ""
 }

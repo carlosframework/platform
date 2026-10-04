@@ -3772,15 +3772,27 @@ func (e *domainListError) Unwrap() error { return e.err }
 // sees them. route and kind together are the door's 400 — an alias target
 // and a first-route mint are two different instructions.
 func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, route, kind, channel string, wildcard, catchall *bool, messages ...string) (created bool, resolvedRoute string, err error) {
-	in := struct {
-		Host     string `json:"host"`
-		Route    string `json:"route,omitempty"`
-		Kind     string `json:"kind,omitempty"`
-		Channel  string `json:"channel,omitempty"`
-		Wildcard *bool  `json:"wildcard,omitempty"`
-		Catchall *bool  `json:"catchall,omitempty"`
-		Message  string `json:"message,omitempty"`
-	}{host, route, kind, channel, wildcard, catchall, firstMutationMessage(messages)}
+	return s.postDomainAttach(ctx, a, app, domainAttachIn{
+		Host: host, Route: route, Kind: kind, Channel: channel,
+		Wildcard: wildcard, Catchall: catchall, Message: firstMutationMessage(messages),
+	})
+}
+
+// domainAttachIn is the attach door's request body. Platform asks for the
+// operator's door (#209): a hostname in the deployment's own zones, which
+// the console grants only to an ops account owner or a system operator.
+type domainAttachIn struct {
+	Host     string `json:"host"`
+	Route    string `json:"route,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+	Channel  string `json:"channel,omitempty"`
+	Wildcard *bool  `json:"wildcard,omitempty"`
+	Catchall *bool  `json:"catchall,omitempty"`
+	Message  string `json:"message,omitempty"`
+	Platform bool   `json:"platform,omitempty"`
+}
+
+func (s *apiSession) postDomainAttach(ctx context.Context, a apiAcct, app string, in domainAttachIn) (created bool, resolvedRoute string, err error) {
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/domains"), in)
 	if err != nil {
 		return false, "", err

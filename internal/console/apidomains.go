@@ -89,55 +89,92 @@ func (s *Server) consoleHosts() []string {
 	return hosts
 }
 
-// deniedDomains are the entries whose whole subtree the /domains door
-// refuses. Every deployment gets two kinds of entry:
+// The /domains door refuses whole subtrees in two tiers (#209), and the
+// tier decides who may ever get past it.
 //
-//   - the operator's CONSOLE_DENY_DOMAINS entries (cmd/console adds the
-//     tunnel hostname to those). An operator who lists a name has chosen to
-//     refuse it;
-//   - the STEERING HOST (default edge.<apps-domain>), which is platform
-//     infrastructure and never a tenant's name.
+// platformDomains are the deployment's OWN zones. Members are refused them;
+// a platform operator may attach one to an app through the --platform door,
+// because these are exactly the names an operator runs their own site on
+// (carloku.com on the flagship, go.tito.io on Tito's):
 //
-// With ReservePlatformDomains set (CONSOLE_RESERVE_PLATFORM_DOMAINS) the
-// console also adds the names it can derive from its own config (spec §5:
-// "all derived from console/deployment config, not hardcoded"). These are
-// the rules for a platform that hosts apps for OTHER people, such as the
-// flagship or carloku:
+//   - the operator's CONSOLE_DENY_DOMAINS entries. An operator who lists a
+//     name has chosen to refuse it to tenants;
+//   - with ReservePlatformDomains, everything UNDER the console's own
+//     hostnames (consoleHosts). On a shared platform those names belong to
+//     the operator, not to a tenant.
 //
-//   - the APPS DOMAIN is the whole platform namespace
-//     (<app>.<sqid>.<apps-domain>). Every app's public URL is under it, so a
-//     claim there is one tenant taking another tenant's address. This is the
-//     sibling-apex hazard that handleAPIInstanceCreate refuses within an
-//     account, refused here across the deployment. Hosts under the apps
-//     domain are what `carlos instances` is for;
-//   - everything UNDER the console's own hostnames (consoleHosts). On a
-//     shared platform those names belong to the operator, not to a tenant.
+// reservedDomains are refused to everyone, the operator included, because a
+// claim on any of them takes an address the platform itself or another
+// tenant stands on:
 //
-// Without the setting, neither is added. That is the default because a
-// self-hosted deployment usually puts its console, its apps domain and its
-// custom domains in ONE zone that ONE person owns, and the reserved rules
-// refused ordinary names there. Existing routes are still safe without it:
+//   - the STEERING HOST (default edge.<apps-domain>), platform
+//     infrastructure;
+//   - the TUNNEL HOST (CARLOS_TUNNEL_HOST), the fleet hub's own address,
+//     which the edge Allows with no registry route behind it;
+//   - with ReservePlatformDomains, the APPS DOMAIN, the whole tenant
+//     namespace (<app>.<sqid>.<apps-domain>). Every app's public URL is
+//     under it, so a claim there is one tenant taking another tenant's
+//     address. This is the sibling-apex hazard that handleAPIInstanceCreate
+//     refuses within an account, refused here across the deployment. Hosts
+//     under the apps domain are what `carlos instances` is for.
+//
+// The console's own hostnames are refused by exact name, to everyone, in
+// domainHostPolicy.
+//
+// Without ReservePlatformDomains (CONSOLE_RESERVE_PLATFORM_DOMAINS) neither
+// derived rule is added. That is the default because a self-hosted
+// deployment usually puts its console, its apps domain and its custom
+// domains in ONE zone that ONE person owns, and the reserved rules refused
+// ordinary names there. Existing routes are still safe without it:
 // deploymentRouteTaken refuses a hostname that another app's route already
-// uses.
+// uses. With it set, these are the rules for a platform that hosts apps for
+// OTHER people, such as the flagship or carloku (spec §5: "all derived from
+// console/deployment config, not hardcoded").
 //
 // exemptAppsDomain is the CONSOLE_APPS_DOMAIN_ALIAS_ACCOUNTS delegation
-// (domainHostDenied). It drops the apps domain, and every entry that is the
+// (domainHostPolicy). It drops, from both tiers, every entry that is the
 // apps domain or an ancestor of it, so that a delegated one-label alias is
-// not refused by a blanket entry above it. The console's own hostnames stay
-// refused by exact name in domainHostDenied.
+// not refused by a blanket entry above it.
 //
 // Derived per call rather than cached at boot: one url.Parse and a short
 // copy, on a door that then does bucket I/O. This keeps it correct for an
 // embedder (or a test) that changes the config after NewServer.
-func (s *Server) deniedDomains(exemptAppsDomain bool) []string {
+func (s *Server) platformDomains(exemptAppsDomain bool) []string {
+	entries := slices.Clone(s.cfg.DenyDomains)
+	if s.cfg.ReservePlatformDomains {
+		entries = append(entries, s.consoleHosts()...)
+	}
+	return s.denyEntries(entries, exemptAppsDomain)
+}
+
+// reservedDomains: see platformDomains.
+func (s *Server) reservedDomains(exemptAppsDomain bool) []string {
+	domain := strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))
+	steeringHost := strings.TrimSuffix(normalizeHost(strings.TrimSpace(s.cfg.SteeringHost)), ".")
+	if steeringHost == "" && domain != "" {
+		steeringHost = "edge." + domain
+	}
+	entries := []string{strings.TrimSuffix(s.cfg.TunnelHost, ".")}
+	if s.cfg.ReservePlatformDomains {
+		entries = append(entries, domain)
+	}
+	// The steering host is never exempt: it is edge.<apps-domain>, under
+	// the apps domain rather than above it, and a delegated alias account
+	// must not be able to take it.
+	deny := s.denyEntries(entries, exemptAppsDomain)
+	if steeringHost != "" {
+		deny = append(deny, steeringHost)
+	}
+	return deny
+}
+
+// denyEntries normalizes entries, dropping blanks (an empty entry would be
+// one no hostname could avoid matching) and, when exemptAppsDomain is set,
+// every entry that is the apps domain or an ancestor of it.
+func (s *Server) denyEntries(entries []string, exemptAppsDomain bool) []string {
 	domain := strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))
 	covers := func(entry string) bool {
 		return entry == domain || (entry != "" && strings.HasSuffix(domain, "."+entry))
-	}
-	entries := slices.Clone(s.cfg.DenyDomains)
-	if s.cfg.ReservePlatformDomains {
-		entries = append(entries, domain)
-		entries = append(entries, s.consoleHosts()...)
 	}
 	deny := make([]string, 0, len(entries)+1)
 	for _, entry := range entries {
@@ -147,11 +184,7 @@ func (s *Server) deniedDomains(exemptAppsDomain bool) []string {
 		}
 		deny = append(deny, entry)
 	}
-	steeringHost := strings.TrimSuffix(normalizeHost(strings.TrimSpace(s.cfg.SteeringHost)), ".")
-	if steeringHost == "" && domain != "" {
-		steeringHost = "edge." + domain
-	}
-	return append(deny, steeringHost)
+	return deny
 }
 
 // resolveAliasRoute decides which of the app's routes a claim points at.
@@ -308,12 +341,23 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// caller actually named.
 		Wildcard *bool `json:"wildcard,omitempty"`
 		Catchall *bool `json:"catchall,omitempty"`
+		// Platform asks for the operator's door (#209): with it, a hostname
+		// in the deployment's own zones (hostPlatform) may be attached. It
+		// lifts nothing else. Reserved names stay refused, and the caller
+		// must still be in this account (domainsGate).
+		Platform bool `json:"platform,omitempty"`
 	}
 	if !readJSON(w, r, &in) {
 		return
 	}
 	message, ok := checkedActivityMessage(w, in.Message)
 	if !ok {
+		return
+	}
+	// Decided from the caller and the flag alone, before the hostname is
+	// read, so the answer cannot vary with what the deny list holds.
+	if in.Platform && !s.principalPlatformOperator(p) {
+		jsonError(w, http.StatusForbidden, platformOperatorMsg)
 		return
 	}
 	// Path-traversal defence stated as such: this hostname becomes a bucket
@@ -326,7 +370,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 			"invalid hostname — attach a full hostname like tickets.example.com")
 		return
 	}
-	if s.domainHostDenied(host, acct.Sqid) || (s.directAppsDomainHost(host) && ((in.Wildcard != nil && *in.Wildcard) || (in.Catchall != nil && *in.Catchall))) {
+	if policy := s.domainHostPolicy(host, acct.Sqid); policy == hostReserved || (policy == hostPlatform && !in.Platform) || (s.directAppsDomainHost(host) && ((in.Wildcard != nil && *in.Wildcard) || (in.Catchall != nil && *in.Catchall))) {
 		jsonError(w, http.StatusBadRequest, "that hostname is platform-managed")
 		return
 	}
@@ -355,7 +399,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// from the core's result: on the first-route branch the host IS the
 		// route the record just declared; on the alias branch it is the
 		// route the claim names.
-		res, ref := s.attachDomain(ctx, acct, app, host, in.Kind, in.Channel, principal, message)
+		res, ref := s.attachDomainAs(ctx, acct, app, host, in.Kind, in.Channel, principal, in.Platform, message)
 		if ref != nil {
 			jsonError(w, ref.Status, ref.Msg)
 			return
@@ -432,7 +476,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	if changed {
 		s.auditActivity(acct, app, principal, Activity{
 			Action: "domain-attach", TargetType: "instance", Target: route, Message: message,
-			Detail: "attached hostname " + host + " -> " + route + " (cli)",
+			Detail: "attached hostname " + host + " -> " + route + platformNote(in.Platform) + " (cli)",
 		})
 		// The claim is what a box's domains pass mints an alias row from, so
 		// this is a box-consumed write (carlos-deploy §3): announce it, and
@@ -646,6 +690,13 @@ func (s *Server) handleAPIDomainPaths(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "invalid hostname")
 		return
 	}
+	// A prefix map on a platform hostname routes slices of the operator's
+	// own site, so it is the operator's to publish (#209). From the name
+	// alone, before the body or the claim is read: no neutrality cost.
+	if s.domainHostPolicy(host, acct.Sqid) == hostPlatform && !s.principalPlatformOperator(p) {
+		jsonError(w, http.StatusForbidden, platformOperatorMsg)
+		return
+	}
 	// A POINTER to the map, so that an ABSENT paths field is refused rather
 	// than read as an empty one. The distinction matters here in a way it
 	// does not on a merging door: this write is wholesale, so a body whose
@@ -779,6 +830,14 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 	host, ok := domains.NormalizeAliasHost(r.PathValue("host"))
 	if !ok {
 		jsonError(w, http.StatusBadRequest, "invalid hostname")
+		return
+	}
+	// detachDomain's rule (#209): a platform hostname's claim is the
+	// operator's to release. From the name alone, before the claim is read,
+	// so the door's quiet-in-both-directions answer is untouched for every
+	// hostname a member could hold.
+	if s.domainHostPolicy(host, acct.Sqid) == hostPlatform && !s.principalPlatformOperator(p) {
+		jsonError(w, http.StatusForbidden, platformOperatorMsg)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)

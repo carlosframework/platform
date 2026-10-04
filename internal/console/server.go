@@ -550,6 +550,13 @@ type Config struct {
 	// not already derivable from this config. Empty is legal. The console's
 	// own hostnames are refused regardless (consoleHosts, apidomains.go).
 	DenyDomains []string
+	// TunnelHost is the fleet hub's reserved hostname (CARLOS_TUNNEL_HOST).
+	// The /domains door refuses it, and everything under it, to everyone.
+	// It is kept apart from DenyDomains because the operator's platform
+	// door (#209) lifts DenyDomains and must never lift this: the edge
+	// Allows the name and no registry route backs it, so a claim on it
+	// would take the fleet's own address.
+	TunnelHost string
 	// ReservePlatformDomains (CONSOLE_RESERVE_PLATFORM_DOMAINS) is the
 	// opt-in for a deployment that hosts apps for other people, such as the
 	// flagship or carloku. With it set, the /domains door also refuses

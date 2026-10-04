@@ -297,6 +297,7 @@ func serve() {
 		SteeringHost:              steeringHost(),
 		RedirectHosts:             redirectHosts(),
 		DenyDomains:               denyDomains(),
+		TunnelHost:                tunnelHost(),
 		ReservePlatformDomains:    reservePlatformDomains(),
 		StoreProvisioner:          storeProvisioner,
 		StoreScanner:              storeScanner,
@@ -894,13 +895,14 @@ func reservePlatformDomains() bool {
 // denyDomains parses CONSOLE_DENY_DOMAINS (comma-separated) — hostnames, and
 // everything under them, that `carlos domains attach` refuses (issue #151).
 // This is the operator's list of names the console cannot derive on its own:
-// retired console origins, any other platform-managed domain. The edge's
-// reserved tunnel hostname is folded in below from CARLOS_TUNNEL_HOST. The
-// door itself adds the console's own hostnames, and, with
-// CONSOLE_RESERVE_PLATFORM_DOMAINS, PLATFORM_APPS_DOMAIN (hostDenied,
-// internal/console/apidomains.go). An unset variable is therefore a legal
-// deployment. Blank entries are dropped: an empty string in the
-// list would be a deny entry no hostname could avoid matching.
+// retired console origins, any other platform-managed domain. A platform
+// operator may still attach one of these to an app with --platform (#209).
+// The door itself adds the console's own hostnames, the tunnel host
+// (tunnelHost) and, with CONSOLE_RESERVE_PLATFORM_DOMAINS,
+// PLATFORM_APPS_DOMAIN (reservedDomains, internal/console/apidomains.go). An
+// unset variable is therefore a legal deployment. Blank entries are dropped:
+// an empty string in the list would be a deny entry no hostname could avoid
+// matching.
 func denyDomains() []string {
 	var out []string
 	for _, d := range strings.Split(os.Getenv("CONSOLE_DENY_DOMAINS"), ",") {
@@ -908,16 +910,19 @@ func denyDomains() []string {
 			out = append(out, d)
 		}
 	}
-	// The fleet hub's reserved hostname (CARLOS_TUNNEL_HOST — the edge's
-	// variable, but host.env is one file per box) is Allowed by the edge and
-	// is no registry route, so no derived deny entry names it; a tenant must
-	// not attach it. #151 made it the operator's job to list; folding it in
-	// here makes the MUST hold without anyone remembering. Env is read at
-	// this layer only, as every other console setting is.
-	if h := strings.ToLower(strings.TrimSpace(os.Getenv("CARLOS_TUNNEL_HOST"))); h != "" {
-		out = append(out, strings.TrimSuffix(h, "."))
-	}
 	return out
+}
+
+// tunnelHost is the fleet hub's reserved hostname (CARLOS_TUNNEL_HOST — the
+// edge's variable, but host.env is one file per box). The edge Allows it and
+// no registry route names it, so no derived deny entry covers it; a tenant
+// must not attach it. #151 made it the operator's job to list. Passing it
+// to the console here makes the MUST hold without anyone remembering, and
+// passing it apart from CONSOLE_DENY_DOMAINS keeps it out of reach of the
+// operator's own --platform door (#209). Env is read at this layer only, as
+// every other console setting is.
+func tunnelHost() string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(os.Getenv("CARLOS_TUNNEL_HOST"))), ".")
 }
 
 // storeScannerFor builds the object-storage virus-scanning engine from the

@@ -19,12 +19,14 @@ import (
 
 const domainsUsage = `usage: carlos domains <attach|detach|list|paths> [flags]
 
-  attach --app <a> [--route <r>] [--wildcard] [--catchall] [flags] <hostname>
+  attach --app <a> [--route <r>] [--wildcard] [--catchall] [--platform] [flags] <hostname>
                   claim a customer's hostname for the app, pointed at
                   --route (default: the app's single instance record, if it
                   has exactly one — otherwise --route is required).
                   --wildcard/--catchall are capability flips: naming either
                   one changes it, an unset flag leaves it as it was.
+                  --platform attaches a hostname in this deployment's own
+                  domains. Platform operators only.
   detach --app <a> [flags] <hostname>
                   release a hostname claim
   list   --app <a> [flags]
@@ -46,7 +48,7 @@ route, and writes it. The hostname comes live on the box that owns the route
 at its next domains pass.
 `
 
-const domainsAttachUsage = `usage: carlos domains attach --app <a> [--route <r>] [--wildcard] [--catchall] [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
+const domainsAttachUsage = `usage: carlos domains attach --app <a> [--route <r>] [--wildcard] [--catchall] [--platform] [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
 `
 
 const domainsDetachUsage = `usage: carlos domains detach --app <a> [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
@@ -87,6 +89,7 @@ func runDomainsAttach(args []string) {
 	route := fs.String("route", "", "route hostname to attach to")
 	wildcard := fs.Bool("wildcard", false, "enable a delegated wildcard cert for this hostname (needs a CNAME — see the 422 message if refused)")
 	catchall := fs.Bool("catchall", false, "derive a *.<host> catch-all alias to the same route (needs --wildcard)")
+	platform := fs.Bool("platform", false, "attach a hostname in this deployment's own domains (platform operators only)")
 	consoleFlag := consoleOption(fs, "console to attach through (default: the only logged-in one)")
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
@@ -118,7 +121,10 @@ func runDomainsAttach(args []string) {
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, domainsAttachUsage)
 	ctx := context.Background()
-	created, resolvedRoute, err := sess.domainAttach(ctx, acct, app2, host, strings.TrimSpace(*route), "", "", wildcardArg, catchallArg)
+	created, resolvedRoute, err := sess.postDomainAttach(ctx, acct, app2, domainAttachIn{
+		Host: host, Route: strings.TrimSpace(*route),
+		Wildcard: wildcardArg, Catchall: catchallArg, Platform: *platform,
+	})
 	if err != nil {
 		log.Fatalf("domains attach: %v", err)
 	}

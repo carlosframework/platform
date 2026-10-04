@@ -423,3 +423,23 @@ usually keeps its console, its apps and its custom domains in one zone that
 one person owns, and the rule refused ordinary names there. Every deployment
 still refuses the console's own hostnames by exact name, the steering host,
 CONSOLE_DENY_DOMAINS, and a hostname another app's route holds.
+
+## The operator's own hostnames (#209, Paul, 2026-10-03)
+
+The deny list has two tiers (domainHostPolicy, internal/console/domainpolicy.go).
+**Platform** names are CONSOLE_DENY_DOMAINS entries and, with
+CONSOLE_RESERVE_PLATFORM_DOMAINS, the names under the console's own hostnames.
+Members are refused them. A platform operator (an ops account owner, or an
+address on CARLOS_SYSTEM_OPERATORS) may attach one to an app in an account they
+are a member of, with `carlos domains attach --platform`. That is how carloku.com
+runs as an ordinary console app. **Reserved** names are refused to everyone,
+operators included: the console's own hostnames by exact name, the steering
+host, the tunnel host (Config.TunnelHost, kept out of DenyDomains so the door
+cannot reach it) and, with the reserve setting, the apps domain.
+
+Once a platform name is claimed, every later write to that claim is the
+operator's alone: a member of the holding account cannot repoint it, flip
+wildcard or catchall, publish its paths or detach it. These checks read the
+hostname, never the claim, so they reveal nothing about who holds it. The
+browser form has no platform door. Its attach refuses platform names to
+everyone, and its detach admits the operator.
