@@ -260,6 +260,14 @@ func isApexDomain(host string) bool {
 	return etld1 == h
 }
 
+// verifyGuidance is the prove-you-control-it instruction for a pending claim
+// (#215) — the sentence form of its TXT record, shared by the domains door
+// and the Settings page so the two never word it differently.
+func verifyGuidance(v dnsRecord) string {
+	return "Add a TXT record at " + v.Name + " with the value " + v.Value +
+		" to prove you control this hostname, then attach it again or run carlos domains verify."
+}
+
 // claimDomainView folds a domain claim that has no colocated registry row
 // yet into its own Domains placeholder row — an alias claim (which never
 // gets a route row; see domainattach.go) or a first-route claim before the

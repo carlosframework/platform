@@ -984,9 +984,22 @@ func attachUnclaimedHost(ctx context.Context, sess *apiSession, acct apiAcct, ap
 	// aliased, so the two cases get two different lines, and the alias one
 	// never names a channel — an alias serves the primary's channel, not
 	// one of its own.
-	_, resolvedRoute, err := sess.domainAttach(ctx, acct, app, host, "", attachKind, channel, nil, nil, firstMutationMessage(messages))
+	res, err := sess.domainAttachFull(ctx, acct, app, host, "", attachKind, channel, nil, nil, firstMutationMessage(messages))
 	if err != nil {
 		log.Fatalf("deploy: attach %s: %v", host, err)
+	}
+	resolvedRoute := res.Route
+	if !res.Verified {
+		// Stored, not served (#215): the deploy carries on (the release
+		// still ships to the app's own hosts), and says plainly that this
+		// hostname waits on a record only the member can create. Re-running
+		// the deploy repeats the attach, which is what verifies it.
+		fmt.Fprintf(stdout, "%s %s, waiting for you to prove you control it\n", colorFor(stdout).warn("reserved"), host)
+		if res.Verify != nil && res.Verify.Name != "" {
+			fmt.Fprintf(stdout, "Add:  TXT %s -> %s\n", res.Verify.Name, res.Verify.Value)
+		}
+		fmt.Fprintln(stdout, "Then: re-run this deploy, or carlos domains verify --app "+app+" "+host)
+		return
 	}
 	if resolvedRoute == host {
 		fmt.Fprintf(stdout, "%s %s (first route: %s, channel %s)\n", colorFor(stdout).ok("attached"), host, attachKind, channel)
@@ -1024,7 +1037,10 @@ func domainNeedsAttach(host string, recs []apiInstanceRecord, domains []apiDomai
 	}
 	for _, d := range domains {
 		if d.Host == host {
-			return false
+			// A claim still waiting for proof of control (#215) is attached
+			// again: repeating the attach is what verifies it once the TXT
+			// record exists, so a re-run deploy finishes the job.
+			return !domainVerified(d)
 		}
 	}
 	return true
@@ -1108,6 +1124,14 @@ func dnsGuidanceMessage(domains []apiDomainRecord, host, app string, acct apiAcc
 		// something else is broken". Older consoles send no state and fall
 		// through to the DNSStatus arms below, unchanged.
 		switch {
+		case d.State == stateUnverified:
+			// Not served until proven (#215), whatever DNS says. The door's
+			// records carry the TXT that proves it beside the pointing ones.
+			msg := fmt.Sprintf("%s is not served yet: prove you control it first.", host)
+			if recs := formatDomainRecords(d.Records); recs != "" {
+				msg += " " + recs
+			}
+			return msg + fmt.Sprintf(" Then re-run this deploy, or 'carlos domains verify --app %s --account %s %s' — the shipped release is already promoted.", app, acct.Seg, host), true
 		case d.State == stateIssuingCert:
 			return fmt.Sprintf("DNS for %s is pointing here, but the certificate is not issued yet. "+
 				"Watch with 'carlos domains list --app %s --account %s'; re-run this deploy shortly — the shipped release is already promoted.",
@@ -1581,6 +1605,7 @@ const (
 	stateLive        = "live"
 	stateChecking    = "checking"
 	stateUnknown     = "unknown"
+	stateUnverified  = "unverified"
 )
 
 // formatDomainRecords renders the door's structured records as one short
@@ -1593,15 +1618,35 @@ func formatDomainRecords(recs []apiDomainDNSRecord) string {
 	}
 	var order []string
 	groups := map[string][]string{}
+	// Required records are needed whichever alternative is picked (the
+	// ACME delegation, the #215 ownership TXT), so they are listed after
+	// the alternatives rather than offered as one of them.
+	var required []string
 	for _, r := range recs {
+		line := fmt.Sprintf("%s %s -> %s", r.Type, r.Name, r.Value)
+		if r.Required {
+			required = append(required, line)
+			continue
+		}
 		if _, seen := groups[r.Set]; !seen {
 			order = append(order, r.Set)
 		}
-		groups[r.Set] = append(groups[r.Set], fmt.Sprintf("%s %s -> %s", r.Type, r.Name, r.Value))
+		groups[r.Set] = append(groups[r.Set], line)
 	}
 	var alts []string
 	for _, set := range order {
 		alts = append(alts, strings.Join(groups[set], ", "))
 	}
-	return "Create: " + strings.Join(alts, " — or — ") + "."
+	out := ""
+	if len(alts) > 0 {
+		out = "Create: " + strings.Join(alts, " — or — ") + "."
+	}
+	if len(required) > 0 {
+		lead := "Also create: "
+		if out == "" {
+			lead = "Create: "
+		}
+		out = strings.TrimSpace(out + " " + lead + strings.Join(required, ", ") + ".")
+	}
+	return out
 }

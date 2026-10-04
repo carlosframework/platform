@@ -3757,7 +3757,17 @@ type apiDomainRecord struct {
 	Instances bool   `json:"instances,omitempty"`
 	Via       string `json:"via,omitempty"`
 	Reserves  string `json:"reserves,omitempty"`
+	// Verified is false while the claim waits for proof that this account
+	// controls the hostname (#215); Records then carries the TXT record that
+	// proves it. nil is a console that predates proof, where every claim
+	// was live — read it as verified (see domainVerified).
+	Verified *bool `json:"verified,omitempty"`
 }
+
+// domainVerified reads a list row's Verified, treating an absent field as
+// verified: a console that predates proof of control has no other kind of
+// claim.
+func domainVerified(d apiDomainRecord) bool { return d.Verified == nil || *d.Verified }
 
 // apiDomainDNSRecord is one record the member must create (#299 §2b) — the
 // structured form of Guidance. Records sharing a Set are ONE alternative
@@ -3815,7 +3825,14 @@ func (e *domainListError) Unwrap() error { return e.err }
 // sees them. route and kind together are the door's 400 — an alias target
 // and a first-route mint are two different instructions.
 func (s *apiSession) domainAttach(ctx context.Context, a apiAcct, app, host, route, kind, channel string, wildcard, catchall *bool, messages ...string) (created bool, resolvedRoute string, err error) {
-	return s.postDomainAttach(ctx, a, app, domainAttachIn{
+	res, err := s.domainAttachFull(ctx, a, app, host, route, kind, channel, wildcard, catchall, messages...)
+	return res.Created, res.Route, err
+}
+
+// domainAttachFull is domainAttach returning the whole answer, for the
+// callers that must tell a member their hostname still needs proving.
+func (s *apiSession) domainAttachFull(ctx context.Context, a apiAcct, app, host, route, kind, channel string, wildcard, catchall *bool, messages ...string) (apiDomainAttachResult, error) {
+	return s.postDomainAttachFull(ctx, a, app, domainAttachIn{
 		Host: host, Route: route, Kind: kind, Channel: channel,
 		Wildcard: wildcard, Catchall: catchall, Message: firstMutationMessage(messages),
 	})
@@ -3835,23 +3852,43 @@ type domainAttachIn struct {
 	Platform bool   `json:"platform,omitempty"`
 }
 
+// apiDomainAttachResult is the attach door's whole answer. Verified false
+// means the claim is stored but not served until the TXT record in Verify
+// is published and the attach repeated (#215). A console that predates
+// proof sends neither field and every attach it makes is live, so an absent
+// verified decodes as true.
+type apiDomainAttachResult struct {
+	Created  bool
+	Route    string
+	Verified bool
+	Verify   *apiDomainDNSRecord
+}
+
 func (s *apiSession) postDomainAttach(ctx context.Context, a apiAcct, app string, in domainAttachIn) (created bool, resolvedRoute string, err error) {
+	res, err := s.postDomainAttachFull(ctx, a, app, in)
+	return res.Created, res.Route, err
+}
+
+func (s *apiSession) postDomainAttachFull(ctx context.Context, a apiAcct, app string, in domainAttachIn) (apiDomainAttachResult, error) {
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/domains"), in)
 	if err != nil {
-		return false, "", err
+		return apiDomainAttachResult{}, err
 	}
 	if status != http.StatusOK {
-		return false, "", apiErrorFromBody(status, body)
+		return apiDomainAttachResult{}, apiErrorFromBody(status, body)
 	}
 	var out struct {
-		Host    string `json:"host"`
-		Route   string `json:"route"`
-		Created bool   `json:"created"`
+		Host     string              `json:"host"`
+		Route    string              `json:"route"`
+		Created  bool                `json:"created"`
+		Verified *bool               `json:"verified"`
+		Verify   *apiDomainDNSRecord `json:"verify"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
-		return false, "", fmt.Errorf("domains attach: unreadable response: %w", err)
+		return apiDomainAttachResult{}, fmt.Errorf("domains attach: unreadable response: %w", err)
 	}
-	return out.Created, out.Route, nil
+	return apiDomainAttachResult{Created: out.Created, Route: out.Route,
+		Verified: out.Verified == nil || *out.Verified, Verify: out.Verify}, nil
 }
 
 // domainDetach releases a hostname claim. Always 200 on a live console

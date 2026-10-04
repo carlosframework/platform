@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"log"
 	"slices"
 	"strings"
@@ -74,6 +75,12 @@ func (s *Server) domainHostPolicy(host, account string) hostPolicy {
 	if strings.HasSuffix(host, provision.SidecarSuffix) {
 		return hostReserved
 	}
+	// Another live account's <sqid>.<apps-domain> namespace (#215): reserved
+	// to everyone, the operator's door included, and whatever
+	// ReservePlatformDomains says.
+	if s.otherAccountsNamespace(host, account) {
+		return hostReserved
+	}
 	allowed := domains.ValidSqid(account) && slices.Contains(s.cfg.AppsDomainAliasAccounts, account) && s.directAppsDomainHost(host)
 	if allowed {
 		domain := strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))
@@ -131,3 +138,155 @@ func (s *Server) principalPlatformOperator(p Principal) bool {
 // platformOperatorMsg is the refusal for a caller who asks for the platform
 // door, or writes to a platform hostname's claim, without being an operator.
 const platformOperatorMsg = "that hostname is platform-managed. only a platform operator (an ops account owner, or an address on CARLOS_SYSTEM_OPERATORS) can attach or change it"
+
+// appsNamespace returns the label of the account namespace host falls in —
+// "bes" for bes.<apps-domain> and for anything under it, such as
+// web.bes.<apps-domain> — or "" when host is not under the apps domain or the
+// label could not be an account (domains.ValidSqid). Shape only: whether an
+// account with that sqid exists is the caller's question.
+func (s *Server) appsNamespace(host string) string {
+	domain := strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))
+	if domain == "" {
+		return ""
+	}
+	rest, ok := strings.CutSuffix(host, "."+domain)
+	if !ok || rest == "" {
+		return ""
+	}
+	label := rest[strings.LastIndex(rest, ".")+1:]
+	if !domains.ValidSqid(label) {
+		return ""
+	}
+	return label
+}
+
+// otherAccountsNamespace reports whether host is in ANOTHER account's
+// namespace (#215): <sqid>.<apps-domain> or anything under it, where sqid
+// names an account (live or deleted) that is not account.
+//
+// Refused on every deployment, with or without ReservePlatformDomains. That
+// setting decides whether the apps domain is the operator's to hand out,
+// which is a real choice on a self-hosted box; it was never meant to decide
+// whether one tenant may take another's addresses. Without this, an account
+// could attach new.<their-sqid>.<apps-domain>, which serves at once through
+// the DNS wildcard and their account wildcard certificate, and then stop
+// them creating an app of that name (claimApp's apexHolder check).
+//
+// Only labels some account has held. A sqid-shaped label nobody has held
+// stays an ordinary name, as it always was on a deployment that does not reserve the apps
+// domain (www and app are both sqid-shaped). What such a name cannot do is
+// become a first route, because a first route under the apps domain would
+// make the edge order a wildcard for its label (firstRouteOutsideNamespace).
+//
+// A lookup failure refuses: the cost of a false refusal is a retry, and the
+// cost of a false admission is another tenant's address.
+func (s *Server) otherAccountsNamespace(host, account string) bool {
+	label := s.appsNamespace(host)
+	if label == "" || label == account {
+		return false
+	}
+	if s.store == nil {
+		return true // no account table to ask: refuse, as on a lookup failure
+	}
+	// AccountAnyBySqid, not AccountBySqid: a deleted account's namespace
+	// stays reserved too. Its tombstone keeps the sqid from ever being
+	// reissued, and a name claimed under it would keep serving through the
+	// apps-domain wildcard DNS while looking like that account's address.
+	a, _, err := s.store.AccountAnyBySqid(label)
+	if err != nil {
+		log.Printf("console: domains: account lookup for %s: %v — refusing", host, err)
+		return true
+	}
+	return a != nil
+}
+
+// firstRouteOutsideNamespace reports whether a FIRST-ROUTE attach of host by
+// account would mint a route in a namespace under the apps domain that is not
+// the account's own: two or more labels under it, with a sqid-shaped label
+// that is not this account's sqid. Such a route is Provisioned, and the edge
+// derives an account wildcard parent, <label>.<apps-domain>, from every
+// Provisioned route two labels under the apps domain (edge.parentsFor), so
+// each invented label would order a wildcard certificate against the
+// deployment's shared ACME budget. otherAccountsNamespace already refuses a
+// live account's label; this covers the labels no account holds YET.
+//
+// Labels that could never be a sqid are left alone here: parentsFor derives
+// no parent from them, so a first route under one costs one ordinary
+// per-host certificate, as any custom domain does.
+func (s *Server) firstRouteOutsideNamespace(host, account string) bool {
+	domain := strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))
+	if domain == "" {
+		return false
+	}
+	rest, ok := strings.CutSuffix(host, "."+domain)
+	if !ok || !strings.Contains(rest, ".") {
+		return false
+	}
+	label := s.appsNamespace(host)
+	return label != "" && label != account
+}
+
+// domainProofExempt reports whether account's claim on host needs no TXT
+// proof, because the platform, not a customer zone, answers for the name:
+// the account's own namespace under the apps domain, and the one-label names
+// an operator delegated to it (CONSOLE_APPS_DOMAIN_ALIAS_ACCOUNTS). Neither
+// has a zone the member could publish a record in, and both were already
+// settled as this account's by the deployment's own config.
+func (s *Server) domainProofExempt(host, account string) bool {
+	if s.appsNamespace(host) == account && account != "" {
+		return true
+	}
+	// A platform hostname (#209) is in the deployment's own zones: only a
+	// platform operator gets past the door to attach one, and its zone is
+	// the operator's, so the operator's say-so is the proof.
+	if s.domainHostPolicy(host, account) == hostPlatform {
+		return true
+	}
+	return domains.ValidSqid(account) && slices.Contains(s.cfg.AppsDomainAliasAccounts, account) && s.directAppsDomainHost(host)
+}
+
+// challengeDeployment is the deployment name ownership tokens are bound to
+// (domains.ChallengeToken): the console's own hostname.
+func (s *Server) challengeDeployment() string {
+	if hosts := s.consoleHosts(); len(hosts) > 0 {
+		return hosts[0]
+	}
+	return ""
+}
+
+// domainChallenge is the TXT record that proves account controls host.
+func (s *Server) domainChallenge(host, account string) dnsRecord {
+	return dnsRecord{
+		Type: "TXT", Name: domains.ChallengeName(host),
+		Value: domains.ChallengeToken(s.challengeDeployment(), account, host),
+		TTL:   domainRecordTTL, Set: "verify", Required: true,
+	}
+}
+
+// domainProver returns the proof AttachClaimProven asks for: true when the
+// name is proof-exempt, otherwise whether ChallengeName(host) carries this
+// account's token right now. Any lookup failure is "not proven" — the claim
+// is then written pending and the member retries, which is the safe
+// direction for a check whose whole job is to refuse the unproven.
+//
+// With DomainProof off (the default) every attach is proven by definition,
+// so claims are written verified and the resolver is never asked: the
+// behaviour this door had before #215.
+func (s *Server) domainProver(ctx context.Context, host, account string) func() bool {
+	return func() bool {
+		if !s.cfg.DomainProof || s.domainProofExempt(host, account) {
+			return true
+		}
+		want := domains.ChallengeToken(s.challengeDeployment(), account, host)
+		got, err := s.lookupTXT(ctx, domains.ChallengeName(host))
+		if err != nil {
+			return false
+		}
+		for _, v := range got {
+			if strings.TrimSpace(v) == want {
+				return true
+			}
+		}
+		return false
+	}
+}

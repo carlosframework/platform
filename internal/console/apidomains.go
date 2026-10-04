@@ -416,6 +416,18 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	// The caller's own PENDING first-route claim (#215): a plain re-attach
+	// is how it gets verified, and only the first-route core knows how —
+	// look for the proof, and declare the record once it is there. Without
+	// this the own-first-route short-circuit below would answer for it
+	// without ever looking, and the CLI would read that as attached. Own
+	// claim only, so it reveals nothing the list door does not.
+	if want := strings.ToLower(strings.TrimSpace(in.Route)); in.Kind == "" && (want == "" || want == host) {
+		if cur, err := domains.GetClaim(ctx, s.cfg.Releases, host); err == nil &&
+			cur.Account == acct.Sqid && cur.App == app && cur.Route == "" && cur.Pending {
+			in.Kind, in.Route = "static", ""
+		}
+	}
 	if in.Kind == "static" {
 		// No deployment-route check here: this branch delegates to
 		// attachDomain, which carries the guard immediately before each of
@@ -436,10 +448,10 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		route := res.Claim.Route
-		if res.FirstRoute {
+		if res.FirstRoute || (res.Pending && route == "") {
 			route = host
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"host": host, "route": route, "created": res.Created})
+		writeJSON(w, http.StatusOK, attachAnswer(host, route, res.Created, res.Pending, res.Verify))
 		return
 	}
 	// A first-route claim this app already holds stays first-route. Without
@@ -499,7 +511,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
-	created, changed, err := domains.AttachClaim(ctx, s.cfg.Releases, domains.Claim{
+	created, changed, pending, err := domains.AttachClaimProven(ctx, s.cfg.Releases, domains.Claim{
 		Host: host, Account: acct.Sqid, App: app, Route: route,
 		// UTC, like every other timestamp written to the bucket: these claims
 		// are read on boxes in other regions.
@@ -512,7 +524,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// below, AFTER this write has already established ownership (a
 		// review finding on Task 1 — an attach body smuggling
 		// "wildcard":true alongside host/route must not reach this literal).
-	})
+	}, time.Now(), s.domainProver(ctx, host, acct.Sqid))
 	if errors.Is(err, domains.ErrHostUnavailable) {
 		// Exactly these bytes, whoever holds it: naming the holder — or even
 		// distinguishing "held by another app of yours" from "held by a
@@ -534,14 +546,17 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	if changed {
 		s.auditActivity(acct, app, principal, Activity{
 			Action: "domain-attach", TargetType: "instance", Target: route, Message: message,
-			Detail: "attached hostname " + host + " -> " + route + platformNote(in.Platform) + " (cli)",
+			Detail: "attached hostname " + host + " -> " + route + platformNote(in.Platform) + pendingNote(pending) + " (cli)",
 		})
 		// The claim is what a box's domains pass mints an alias row from, so
 		// this is a box-consumed write (carlos-deploy §3): announce it, and
 		// the hostname is serving seconds after the call instead of on the
 		// hour. Strictly after the write and the audit — a serial that moved
 		// for a write that failed would send every box looking for nothing.
-		s.bumpSerial(ctx)
+		// Not for a pending claim, which every box skips (#215).
+		if !pending {
+			s.bumpSerial(ctx)
+		}
 	}
 	// Capability flip: only when the caller actually named one of the two
 	// fields — a bare attach (both nil) must never touch Wildcard/Catchall,
@@ -552,7 +567,20 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"host": host, "route": route, "created": created})
+	writeJSON(w, http.StatusOK, attachAnswer(host, route, created, pending, s.domainChallenge(host, acct.Sqid)))
+}
+
+// attachAnswer is the attach door's 200 body. verified is always present
+// (#215): false means the claim is stored but reserved, not served, until
+// the TXT record in verify is published and the attach is repeated. verify
+// is sent only then, so a client that predates the field sees exactly the
+// body it always did for an ordinary attach.
+func attachAnswer(host, route string, created, pending bool, verify dnsRecord) map[string]any {
+	out := map[string]any{"host": host, "route": route, "created": created, "verified": !pending}
+	if pending {
+		out["verify"] = verify
+	}
+	return out
 }
 
 // wildFailMsg is the ONE 429 body both the peek (wildFailTripped) and the
@@ -1012,6 +1040,10 @@ type domainListItem struct {
 	// has proved the parent in DNS (domains.CatchallProofName), otherwise
 	// "instances" — only the names of instances that exist. Additive.
 	Reserves string `json:"reserves,omitempty"`
+	// Verified is false for a claim whose owner has not yet proved control
+	// of the hostname (#215); state is then "unverified" and Records carries
+	// the TXT record that proves it, marked required. Always present.
+	Verified bool `json:"verified"`
 }
 
 // handleAPIDomainList answers `carlos domains list`: this app's claims, each
@@ -1113,7 +1145,8 @@ func (s *Server) domainItem(ctx context.Context, c domains.Claim, readings map[s
 		item.CertExpiresAt = reading.CertExpiresAt
 		item.CheckedAt = reading.DNSCheckedAt
 	}
-	item.State, item.Reason, item.Detail = domainState(reading, seen, warm, now)
+	item.State, item.Reason, item.Detail = claimState(c, reading, seen, warm, now)
+	item.Verified = !c.Pending
 	// "unresolved" means the lookup FAILED (our resolver, not the customer's
 	// record) — pointing them at "create this record" guidance would blame
 	// them for our outage. Only "" (no answer yet) and "elsewhere" (a real,
@@ -1124,6 +1157,15 @@ func (s *Server) domainItem(ctx context.Context, c domains.Claim, readings map[s
 		// same condition so the two can never disagree about whether there is
 		// anything for the member to do.
 		item.Records = domainRecords(c.Host, targets, c.Wildcard, s.delegationZone)
+	}
+	if c.Pending {
+		// The proof record, in BOTH forms, under the same lockstep rule as
+		// the pointing advice above: a member reading the sentence and an
+		// app reading the records must be told to create the same thing.
+		v := s.domainChallenge(c.Host, c.Account)
+		item.Guidance = verifyGuidance(v) + " " + item.Guidance
+		item.Guidance = strings.TrimSpace(item.Guidance)
+		item.Records = append(item.Records, v)
 	}
 	if delegation {
 		if s.delegationCNAMEDelegated(ctx, c.Host) {

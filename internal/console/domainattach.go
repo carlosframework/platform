@@ -82,11 +82,18 @@ type doorRefusal struct {
 // "a new route is being created". Created is domains.AttachClaim's own
 // answer: this call brought the claim into existence (false on a re-attach,
 // which the claim writer treats as a converge or a no-op, never a refusal).
+//
+// Pending is the #215 answer: the claim is stored but its writer has not yet
+// proved control of the hostname, so nothing serves it, and on the
+// first-route branch no record was declared. Verify is the TXT record that
+// proves it; re-attaching once it is published turns the claim verified.
 type attachResult struct {
 	Claim      domains.Claim
 	Created    bool
 	FirstRoute bool   // a declared record backs this attach
 	Channel    string // channel the first-route record follows ("" for alias)
+	Pending    bool
+	Verify     dnsRecord
 }
 
 // attachDomain claims host for acct's app and, when the app has no route to
@@ -145,27 +152,42 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 		CreatedAt: time.Now().UTC().Format(time.RFC3339), CreatedBy: principal,
 	}
 
+	// The claim write asks for proof of control (#215) through prove: a TXT
+	// lookup, made only when the answer can change what is written (see
+	// domains.AttachClaimProven), so a re-attach of a verified claim costs no
+	// DNS round trip.
+	prove := s.domainProver(ctx, host, acct.Sqid)
+	verify := s.domainChallenge(host, acct.Sqid)
+
 	// --- alias attach: the app already has a route to serve from ---------
 	if route != "" {
 		if ref := s.heldElsewhere(ctx, host, acct.Sqid, app); ref != nil {
 			return attachResult{}, ref
 		}
-		created, changed, err := domains.AttachClaim(ctx, s.cfg.Releases, claim)
+		created, changed, pending, err := domains.AttachClaimProven(ctx, s.cfg.Releases, claim, time.Now(), prove)
 		if err != nil {
 			return attachResult{}, claimRefusal(host, err)
 		}
 		if changed {
 			s.auditActivity(acct, app, principal, Activity{
 				Action: "domain-attach", TargetType: "instance", Target: route, Message: message,
-				Detail: host + " → " + route + platformNote(platform),
+				Detail: host + " → " + route + platformNote(platform) + pendingNote(pending),
 			})
-			s.bumpSerial(ctx)
+			// A pending claim is invisible to every box, so writing one
+			// gives the fleet nothing to converge on.
+			if !pending {
+				s.bumpSerial(ctx)
+			}
 		}
-		return attachResult{Claim: claim, Created: created}, nil
+		return attachResult{Claim: claim, Created: created, Pending: pending, Verify: verify}, nil
 	}
 
 	if s.directAppsDomainHost(host) {
 		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity, hostUnavailableMsg}
+	}
+	if s.firstRouteOutsideNamespace(host, acct.Sqid) {
+		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
+			"that hostname is platform-managed"}
 	}
 
 	// --- first-route attach: this host becomes the app's primary --------
@@ -180,9 +202,23 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	if ref := s.heldElsewhere(ctx, host, acct.Sqid, app); ref != nil {
 		return attachResult{}, ref
 	}
-	created, changed, err := domains.AttachClaim(ctx, s.cfg.Releases, claim)
+	created, changed, pending, err := domains.AttachClaimProven(ctx, s.cfg.Releases, claim, time.Now(), prove)
 	if err != nil {
 		return attachResult{}, claimRefusal(host, err)
+	}
+	if pending {
+		// No record until the claim is proven. The record is what makes the
+		// host a real route, served and certified on whatever box adopts it,
+		// so declaring it now would serve an unproven name, which is the
+		// takeover #215 closes. Re-attaching once the TXT record is
+		// published lands here verified and declares it then.
+		if changed {
+			s.auditActivity(acct, app, principal, Activity{
+				Action: "domain-attach", TargetType: "instance", Target: host, Message: message,
+				Detail: host + " (first route, " + channel + ")" + pendingNote(true),
+			})
+		}
+		return attachResult{Claim: claim, Created: created, Channel: channel, Pending: true, Verify: verify}, nil
 	}
 	rec := provision.Record{
 		Schema: 1, Host: host, App: app, Account: acct.Sqid,
@@ -213,7 +249,7 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 					})
 					s.bumpSerial(ctx)
 				}
-				return attachResult{Claim: claim, Created: created, FirstRoute: true, Channel: existing.Channel}, nil
+				return attachResult{Claim: claim, Created: created, FirstRoute: true, Channel: existing.Channel, Verify: verify}, nil
 			}
 			// Unreadable (malformed, or a body that lies about its
 			// identity) or written by a door other than this one. Not ours
@@ -244,7 +280,7 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 		Detail: host + " (first route, " + channel + ")",
 	})
 	s.bumpSerial(ctx)
-	return attachResult{Claim: claim, Created: created, FirstRoute: true, Channel: channel}, nil
+	return attachResult{Claim: claim, Created: created, FirstRoute: true, Channel: channel, Verify: verify}, nil
 }
 
 // detachDomain releases host's claim and, when the claim minted the app's
@@ -520,6 +556,15 @@ func claimRefusal(host string, err error) *doorRefusal {
 func platformNote(platform bool) string {
 	if platform {
 		return " (platform operator)"
+	}
+	return ""
+}
+
+// pendingNote marks an audit row for a claim written pending (#215), so the
+// account's activity log does not read as though the hostname went live.
+func pendingNote(pending bool) string {
+	if pending {
+		return " (waiting for DNS verification)"
 	}
 	return ""
 }

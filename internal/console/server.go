@@ -570,6 +570,21 @@ type Config struct {
 	// zone that one person owns, and the reserved rules refused ordinary
 	// names there. See deniedDomains.
 	ReservePlatformDomains bool
+	// DomainProof (CONSOLE_DOMAIN_PROOF) is the opt-in for proof of control
+	// on custom hostnames (#215). With it set, a member's attach is stored
+	// pending until a TXT record at _carlos-challenge.<host> carries the
+	// account's token, and a pending claim is neither routed nor certified.
+	// Off by default, and off means exactly the behaviour before #215:
+	// every claim is written verified and no TXT lookup is ever made. That
+	// default keeps the 2026-08-26/27 scope ruling (first-writer-wins plus
+	// DNS-pointing-as-evidence) until a deployment chooses otherwise, and it
+	// keeps a fleet that still runs pre-#215 boxes safe: such a box would
+	// read a pending claim as live. Roll the fleet before turning it on.
+	DomainProof bool
+	// LookupTXT resolves the ownership-proof records the /domains doors
+	// check (#215: domains.ChallengeName). nil means net.DefaultResolver;
+	// tests set it so no attach ever reaches a real resolver.
+	LookupTXT func(ctx context.Context, name string) ([]string, error)
 	// StoreProvisioner is the backend the object-storage doors provision
 	// through (issue #55), built at boot from CARLOS_STORE_BACKEND. nil is an
 	// ordinary deployment shape, not a broken one: members may still DECLARE
@@ -881,8 +896,10 @@ type Server struct {
 	// post-construction.
 	delegationZone string
 	lookupCNAME    func(ctx context.Context, host string) (string, error)
-	// lookupTXT reads an instance catch-all's ownership proof
-	// (domains.CatchallProofName). Same seam, same default resolver.
+	// lookupTXT is cfg.LookupTXT, defaulted to net.DefaultResolver: the
+	// one TXT seam for both ownership proofs, an instance catch-all's
+	// (domains.CatchallProofName) and a claim's (#215, domainProver).
+	// Stubbed by tests the same way lookupCNAME is.
 	lookupTXT func(ctx context.Context, name string) ([]string, error)
 	// steeringHost is cfg.SteeringHost, normalized once here — see
 	// dnsTargets, the one reader.
@@ -1144,13 +1161,16 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		delegationZone: normalizeDelegationZone(cfg.DelegationZone),
 		steeringHost:   normalizeSteeringHost(cfg.SteeringHost),
 		lookupCNAME:    net.DefaultResolver.LookupCNAME,
-		lookupTXT:      net.DefaultResolver.LookupTXT,
+		lookupTXT:      cfg.LookupTXT,
 		storeWalks:     newStoreWalkLocks(),
 		// This process's identity in the relay writer lease. Random rather
 		// than derived from the host: two consoles on one box during a
 		// deploy overlap are two writers, and they must be able to tell
 		// each other apart (relayops.go).
 		relayHolder: relayHolderID(),
+	}
+	if s.lookupTXT == nil {
+		s.lookupTXT = net.DefaultResolver.LookupTXT
 	}
 	if s.km != nil {
 		s.sendApp = s.km.SendApp

@@ -813,15 +813,33 @@ carlos domains attach --app hello www.example.com
 ```
 
 `--route` picks which route to point at, and you can leave it off when the app
-has exactly one instance record. The hostname comes live on the box owning
-that route at its next domains pass, certificate and all. The `list` verb
-joins the claims to the fleet's own readings sweep, so DNS state, certificate
-expiry and delegation are readable without leaving the terminal.
+has exactly one instance record. The `list` verb joins the claims to the
+fleet's own readings sweep, so DNS state, certificate expiry and delegation
+are readable without leaving the terminal. The hostname comes live on the
+box owning its route at its next domains pass, certificate and all.
 
-The console always refuses its own hostname. By default it accepts every
-other name, including names under the console's domain and under the apps
-domain. That fits a self-hosted deployment, where one person owns the whole
-zone. A deployment that hosts apps for other people sets
+On a deployment that sets `CONSOLE_DOMAIN_PROOF=true`, a hostname is not
+served until you prove you control it. `attach` reserves the name and prints
+a TXT record to add, at `_carlos-challenge.<hostname>`. Once the record is
+there, run:
+
+```sh
+carlos domains verify --app hello www.example.com
+```
+
+If the record is already in place when you attach, `attach` verifies it
+straight away. Until then the name stays in the `unverified` state, and a
+reservation nobody proves lapses after seven days. Someone who does prove
+control can take it over sooner. Names under your own account's platform
+domain need no record. `--channel` on `verify` is only needed when the
+hostname will be the app's first route and the app follows more than one
+channel.
+
+The console always refuses its own hostname, and names under another
+account's platform domain (`<their-account>.<apps-domain>`). By default it
+accepts every other name, including names under the console's domain and
+under the apps domain. That fits a self-hosted deployment, where one person
+owns the whole zone. A deployment that hosts apps for other people sets
 `CONSOLE_RESERVE_PLATFORM_DOMAINS=true` on the console. Then the console also
 refuses every name under the apps domain and under its own hostname, because
 those names belong to the operator and not to a tenant.

@@ -40,6 +40,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
@@ -669,9 +670,9 @@ func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string,
 	now := time.Now()
 	readings := aliasReadings(ctx, s.cfg.Releases, now)
 	warm := warmRecords(ctx, s.cfg.Releases)
-	state := func(host string) (st, reason, detail string) {
-		reading, seen := readings[host]
-		return domainState(reading, seen, warm[host], now)
+	state := func(c domains.Claim) (st, reason, detail string) {
+		reading, seen := readings[c.Host]
+		return claimState(c, reading, seen, warm[c.Host], now)
 	}
 	claimed := make(map[string]bool, len(claims))
 	for _, c := range claims {
@@ -687,11 +688,19 @@ func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string,
 		}
 		if i, ok := have[strings.ToLower(c.Host)]; ok {
 			out[i].Claimed = true
-			out[i].State, out[i].Reason, out[i].Detail = state(out[i].Domain)
+			out[i].State, out[i].Reason, out[i].Detail = state(c)
+			if c.Pending {
+				out[i].Guidance = verifyGuidance(s.domainChallenge(c.Host, c.Account))
+			}
 			continue
 		}
 		dv := claimDomainView(c.Host, s.dnsTargets())
-		dv.State, dv.Reason, dv.Detail = state(c.Host)
+		dv.State, dv.Reason, dv.Detail = state(c)
+		if c.Pending {
+			// The proof comes first: until it is published nothing else on
+			// the row can take effect (#215).
+			dv.Guidance = verifyGuidance(s.domainChallenge(c.Host, c.Account)) + " " + dv.Guidance
+		}
 		out = append(out, dv)
 	}
 	return out

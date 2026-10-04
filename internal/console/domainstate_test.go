@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/certwarm"
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -91,6 +92,10 @@ func TestAdvertisedStatesAreExactlyTheReachableOnes(t *testing.T) {
 		s, _, _ := domainState(tc.r, tc.seen, tc.warm, now)
 		produced[s] = true
 	}
+	// "unverified" comes from the claim, not the readings (#215): a claim
+	// stored pending is exactly what a member's unproven attach writes.
+	s, _, _ := claimState(domains.Claim{Pending: true}, status.AliasReading{DNSStatus: "pointing"}, true, nil, now)
+	produced[s] = true
 	for _, s := range domainStates {
 		if !produced[s] {
 			t.Errorf("state %q is advertised but nothing produces it", s)

@@ -541,6 +541,12 @@ publish an inflated instance count.
   `CONSOLE_DENY_DOMAINS`. A value that is not a boolean stops the console at
   boot.
 - `CONSOLE_DENY_DOMAINS`: comma-separated hostnames in the deployment's own domains (flagship: `carloku.com`). `carlos domains attach` refuses each one, and every name under it, to members. An owner of the ops account, or an address on `CARLOS_SYSTEM_OPERATORS`, can still attach one to an app with `carlos domains attach --platform`, and after that only they can change or detach it. The console's own hostnames, the steering host, the tunnel host and, with `CONSOLE_RESERVE_PLATFORM_DOMAINS`, everything under the apps domain stay refused to everyone.
+- `CONSOLE_DOMAIN_PROOF` — set to `true` to require proof of control before
+  an attached hostname is served: a TXT record at `_carlos-challenge.<host>`
+  (`carlos domains verify`). A deployment that hosts apps for other people
+  must set it, after the fleet runs a build that knows pending claims.
+  **Unset = false**: attach is first-writer-wins, as before. A value that is
+  not a boolean stops the console at boot.
 - `PLATFORM_EDGE_IPS` — comma-separated edge IPs the DNS health checks
   compare against, read by both the agent (checks) and the console
   (guidance text), so the two can never name different addresses. Default:
