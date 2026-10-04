@@ -14,6 +14,7 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/doorkey"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
@@ -411,6 +412,40 @@ func TestDeleteNowDestroysEverythingAndFreesTheName(t *testing.T) {
 	auditedBy(t, fx, "kass", "purge", "paul@keymail.dev", "kass")
 	if _, _, page := get(t, c, fx.ts.URL+loc); !strings.Contains(page, "free to claim again") {
 		t.Fatalf("the purge flash does not say the name is free:\n%s", page)
+	}
+}
+
+// Delete now takes the app's ledgers and door keys with it (#219 items 1
+// and 2): both are keyed by the name the purge frees, outside apps/. The
+// door-key record is republished at once, empty, rather than at the next
+// 12-hourly re-sign.
+func TestDeleteNowSweepsLedgersAndDoorKeys(t *testing.T) {
+	fx, c, csrf := trashPageFixture(t)
+	if _, err := fx.st.DoorKeyInsert(OpsAccountID, "kass", doorkey.Entry{ID: "0123456789abcdef", SHA256: strings.Repeat("a", 64)}); err != nil {
+		t.Fatal(err)
+	}
+	ledgerKey := release.LedgerAppPrefix(fx.sqid, "kass") + "ledgers.json"
+	if _, err := fx.rel.Put(context.Background(), ledgerKey, []byte(`{"schema":1,"public":true}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := postGated(t, fx, c, fx.u("/trash/delete"),
+		url.Values{"csrf": {csrf}, "app": {"kass"}, "confirm": {"kass"}})
+	if status != http.StatusSeeOther {
+		t.Fatalf("delete = %d:\n%s", status, body)
+	}
+	if keys, err := fx.rel.List(context.Background(), release.LedgerAppPrefix(fx.sqid, "kass")); err != nil || len(keys) != 0 {
+		t.Fatalf("ledgers after purge = %v %v, want none", keys, err)
+	}
+	wire, _, err := fx.rel.Get(context.Background(), doorkey.RecordKey(fx.sqid, "kass"))
+	if err != nil {
+		t.Fatalf("door-key record after purge: %v", err)
+	}
+	rec, err := doorkey.Verify(fx.pub, wire, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Keys) != 0 {
+		t.Fatalf("published door keys after purge = %+v, want none", rec.Keys)
 	}
 }
 

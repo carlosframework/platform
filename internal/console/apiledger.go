@@ -222,7 +222,7 @@ func (s *Server) handleAPILedgerList(w http.ResponseWriter, r *http.Request) {
 	// app just to learn a handful of names. Blobs live INSIDE a chain's
 	// directory, so the children are exactly the chain names; ledgers.json
 	// is a file at this level, and ListDirs never returns files.
-	prefix := "ledgers/" + acct.Sqid + "/" + app + "/"
+	prefix := release.LedgerAppPrefix(acct.Sqid, app)
 	dirs, err := s.cfg.Releases.ListDirs(ctx, prefix)
 	if err != nil {
 		s.ledgerStoreError(w, fmt.Sprintf("ledger list %s/%s", acct.Sqid, app), err)

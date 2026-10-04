@@ -553,6 +553,52 @@ func TestPersonalSettingsCannotHandPostAServiceRevoke(t *testing.T) {
 	}
 }
 
+// TestPersonalSettingsRefusesAnAppTokenRevokeAfterRemoval (#219 item 3): the
+// legacy app-token revoke on /settings is scoped to the minter's address, so
+// it outlived their membership. Somebody removed from the account must not be
+// able to stop that account's app by revoking a credential they once minted.
+// Refused before the passkey: no gesture would change the answer.
+func TestPersonalSettingsRefusesAnAppTokenRevokeAfterRemoval(t *testing.T) {
+	fx := newConsoleFixture(t)
+	otherID := testAccountID()
+	if err := fx.st.CreateAccount(otherID, accountSqid(otherID), "Sam's", "sam@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.AddMember(otherID, "paul@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	secret, err := fx.st.NewAppToken(otherID, "kass", "paul@keymail.dev", "router", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	toks, err := fx.st.CLITokens("paul@keymail.dev")
+	if err != nil || len(toks) != 1 {
+		t.Fatalf("CLITokens = %d rows %v, want the app token", len(toks), err)
+	}
+	id := toks[0].ID
+	if err := fx.st.RemoveMember(otherID, "paul@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+	status, loc, body := postForm(t, c, fx.ts.URL+"/auth/cli/tokens/revoke",
+		url.Values{"csrf": {csrf}, "id": {id}})
+	if strings.HasPrefix(loc, fx.fk.srv.URL) {
+		t.Fatalf("the refusal cost a passkey trip (-> %q)", loc)
+	}
+	if status != http.StatusSeeOther || loc != "/settings" {
+		t.Fatalf("revoke after removal = %d -> %q, want 303 back to /settings:\n%s", status, loc, body)
+	}
+	if _, ok := fx.st.CLIPrincipal(secret, time.Now()); !ok {
+		t.Fatal("a removed member revoked the account's app token")
+	}
+	_, _, page := get(t, c, fx.ts.URL+"/settings")
+	if !strings.Contains(page, "no longer a member") {
+		t.Fatalf("/settings does not say why the revoke was refused:\n%s", page)
+	}
+}
+
 // TestPaneMintRefusalsCostNoPasskey — a bad name or an unknown role is the
 // caller's slip, and no gesture could change the answer, so it is refused
 // BEFORE the passkey. Same reasoning handleStoreDestroy's "no backend"

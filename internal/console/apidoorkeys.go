@@ -155,6 +155,20 @@ func (s *Server) publishDoorKeysDetached(r *http.Request, acct *Account, app str
 	return s.publishDoorKeys(ctx, acct, app)
 }
 
+// republishDoorKeys is publishDoorKeysDetached for a change made elsewhere
+// that revoked an app name's keys in passing (purge, move): best-effort,
+// because that change has already landed and is not undone by a publish
+// that fails. The re-sign pass publishes within 12 hours regardless. A
+// console with nothing to sign with or nowhere to write skips it.
+func (s *Server) republishDoorKeys(r *http.Request, acct *Account, app string) {
+	if len(s.cfg.Key) != ed25519.PrivateKeySize || s.cfg.Releases == nil {
+		return
+	}
+	if err := s.publishDoorKeysDetached(r, acct, app); err != nil {
+		log.Printf("console: door keys %s/%s: publish after revoking (the re-sign pass retries): %v", acct.Sqid, app, err)
+	}
+}
+
 // doorKeyWritable answers the 503 a console that cannot publish gives, before
 // anything is written.
 func (s *Server) doorKeyWritable(w http.ResponseWriter) bool {

@@ -1311,7 +1311,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.mux.HandleFunc("GET /a/{sqid}/trash", s.handleTrash)
 	s.mux.HandleFunc("POST /a/{sqid}/trash/restore", s.handleRestoreApp)
 	s.mux.HandleFunc("POST /a/{sqid}/trash/delete", s.handlePurgeApp)
-	s.mux.HandleFunc("GET /invite/{token}", s.handleAcceptInvite)
+	// GET only shows the invitation; joining is the POST its button sends
+	// (discussion #219, item 4).
+	s.mux.HandleFunc("GET /invite/{token}", s.handleInvitePage)
+	s.mux.HandleFunc("POST /invite/{token}", s.handleAcceptInvite)
 	s.mux.HandleFunc("GET /accounts/new", s.handleNewAccountForm)
 	s.mux.HandleFunc("POST /accounts/new", s.handleNewAccount)
 	// The pre-accounts URLs, kept as redirects so old links and bookmarks
@@ -2203,21 +2206,74 @@ func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/team", http.StatusSeeOther)
 }
 
-// handleAcceptInvite consumes an invite link. It requires a session as the
-// invited address — the link lands in one Keymail inbox and is worthless to
-// anyone else. An address that has never signed in does the OAuth ceremony
-// first and comes back to the link.
-func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
-	addr, _, ok := s.session(r)
+// invitationGone is every refusal of an invite link, on the page and on the
+// accept alike.
+func (s *Server) invitationGone(w http.ResponseWriter, r *http.Request) {
+	s.renderMessage(w, r, http.StatusGone, "Invitation unavailable",
+		"That invitation has expired, was already used, or was sent to a different address. Ask for a fresh one.")
+}
+
+// handleInvitePage is where an invite link lands: it says which account the
+// invitation is for and offers a button that joins it. It changes nothing.
+// Joining used to happen right here, on the GET, which made any page able to
+// add a signed-in person to the inviter's account and switch them into it
+// with a link or a redirect: SameSite=Lax sends the session cookie on a
+// top-level navigation (discussion #219, item 4). Links already sent keep
+// working; they land on this page.
+//
+// It requires a session as the invited address — the link lands in one
+// Keymail inbox and is worthless to anyone else. An address that has never
+// signed in does the OAuth ceremony first and comes back to the link.
+func (s *Server) handleInvitePage(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.session(r)
 	if !ok {
 		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	token := r.PathValue("token")
+	inv, err := s.store.PendingInviteFor(token, addr, time.Now())
+	if err != nil {
+		s.invitationGone(w, r)
+		return
+	}
+	a, err := s.store.AccountByID(inv.AccountID)
+	if err != nil || a == nil {
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read the invitation. Try again.")
+		return
+	}
+	p := s.basePage(r)
+	p.Title = "Join " + a.Name + "?"
+	p.AppName = a.Name
+	p.Confirm = &ConfirmView{
+		Title:     "Join " + a.Name + "?",
+		Lines:     []string{inv.InvitedBy + " invited you to join " + a.Name + " as a member."},
+		Action:    "/invite/" + url.PathEscape(token),
+		Fields:    [][2]string{{"csrf", raw}},
+		Button:    "Join " + a.Name,
+		CancelURL: "/",
+	}
+	s.render(w, http.StatusOK, "confirm_action", p)
+}
+
+// handleAcceptInvite is the confirm page's button: it consumes the invite and
+// makes the account the person's current one. Session, then CSRF, then the
+// invite's own gates (AcceptInvite: unused, addressed to this session,
+// unexpired), which play the owner check's part. No passkey step: joining
+// gives the joiner nothing over anybody else, and it is their own choice.
+func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
+	addr, raw, ok := s.session(r)
+	if !ok {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
+		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
 	now := time.Now()
 	accountID, err := s.store.AcceptInvite(r.PathValue("token"), addr, now)
 	if err != nil {
-		s.renderMessage(w, r, http.StatusGone, "Invitation unavailable",
-			"That invitation has expired, was already used, or was sent to a different address. Ask for a fresh one.")
+		s.invitationGone(w, r)
 		return
 	}
 	a, err := s.store.AccountByID(accountID)

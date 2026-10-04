@@ -327,11 +327,30 @@ func TestInviteAcceptCreatesMembership(t *testing.T) {
 		t.Fatalf("invite link not delivered through keymail: %v", sent)
 	}
 
-	// Sam signs in and accepts.
+	// Sam signs in and opens the link: a page that asks, and changes nothing
+	// (#219 item 4 — a GET that joined let any page add a signed-in person to
+	// the inviter's account and switch them into it).
 	fx.setUser("sam@keymail.dev")
 	sam := newBrowser(t)
 	signUp(t, fx, sam, "code-sam")
-	st, loc, _ = get(t, sam, fx.ts.URL+"/invite/"+pending[0].Token)
+	inviteURL := fx.ts.URL + "/invite/" + pending[0].Token
+	st, _, body := get(t, sam, inviteURL)
+	if st != http.StatusOK || !strings.Contains(body, `action="/invite/`+pending[0].Token+`"`) {
+		t.Fatalf("invite link = %d, want 200 and a confirm form:\n%s", st, body)
+	}
+	if role, _ := fx.st.Role(OpsAccountID, "sam@keymail.dev"); role != "" {
+		t.Fatalf("opening the invite link joined the account (role %q)", role)
+	}
+	// A cross-site POST, without the session's CSRF token, is refused.
+	if st, _, _ := postForm(t, sam, inviteURL, url.Values{}); st != http.StatusForbidden {
+		t.Fatalf("accept without csrf = %d, want 403", st)
+	}
+	if role, _ := fx.st.Role(OpsAccountID, "sam@keymail.dev"); role != "" {
+		t.Fatalf("a POST without csrf joined the account (role %q)", role)
+	}
+	// The button.
+	samCSRF := sessionToken(t, fx, sam)
+	st, loc, _ = postForm(t, sam, inviteURL, url.Values{"csrf": {samCSRF}})
 	if st != http.StatusSeeOther || loc != fx.path("/") {
 		t.Fatalf("accept = %d -> %q, want 303 -> the account", st, loc)
 	}
@@ -341,8 +360,11 @@ func TestInviteAcceptCreatesMembership(t *testing.T) {
 	if st, _, _ := get(t, sam, fx.u("/")); st != http.StatusOK {
 		t.Errorf("accepted member cannot see the account: %d", st)
 	}
-	// Single use.
-	if st, _, _ := get(t, sam, fx.ts.URL+"/invite/"+pending[0].Token); st == http.StatusSeeOther {
+	// Single use, on both the page and the button.
+	if st, _, _ := get(t, sam, inviteURL); st != http.StatusGone {
+		t.Errorf("used invite page = %d, want 410", st)
+	}
+	if st, _, _ := postForm(t, sam, inviteURL, url.Values{"csrf": {samCSRF}}); st == http.StatusSeeOther {
 		t.Error("invite link worked twice")
 	}
 }

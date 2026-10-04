@@ -435,3 +435,136 @@ func TestDoorKeyResignPassCoversEveryApp(t *testing.T) {
 		t.Fatal("the re-sign pass did not renew the record")
 	}
 }
+
+// mintTestDoorKey stores one live door key for (account, app) directly.
+func mintTestDoorKey(t *testing.T, s *Store, accountID int64, app, id string) {
+	t.Helper()
+	if _, err := s.DoorKeyInsert(accountID, app, doorkey.Entry{ID: id, SHA256: strings.Repeat("a", 64)}); err != nil {
+		t.Fatalf("DoorKeyInsert(%d, %s): %v", accountID, app, err)
+	}
+}
+
+// TestPurgeAppRowLeavesNoCredentialsForTheName (#219 item 1): purging frees
+// the name, so a later app of that name must not inherit the purged app's
+// tokens (either kind) or door keys. Before the fix all three survived the
+// purge: the tokens still authenticated, and the door keys stayed live and
+// were re-signed every 12 hours.
+func TestPurgeAppRowLeavesNoCredentialsForTheName(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	acct := mustAccount(t, s, "amadan")
+	if _, err := s.CreateAppIn(acct.ID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	appTok, err := s.NewAppToken(acct.ID, "titogo", "paul@keymail.dev", "router", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcTok, err := s.NewServicePrincipal(acct.ID, "hub", "titogo", svcrole.Publish, "paul@keymail.dev", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mintTestDoorKey(t, s, acct.ID, "titogo", "0123456789abcdef")
+	_, revBefore, err := s.DoorKeysLive(acct.ID, "titogo")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.TrashAppRow(acct.ID, "titogo", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PurgeAppRow(acct.ID, "titogo"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := s.CLIPrincipal(appTok, now); ok {
+		t.Error("the purged app's app token still authenticates")
+	}
+	if _, ok := s.CLIPrincipal(svcTok, now); ok {
+		t.Error("the purged app's service credential still authenticates")
+	}
+	keys, rev, err := s.DoorKeysLive(acct.ID, "titogo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 0 {
+		t.Errorf("door keys after purge = %+v, want none live", keys)
+	}
+	// The revision climbs, so the empty record outranks what boxes admitted.
+	if rev <= revBefore {
+		t.Errorf("door-key revision after purge = %d, want above %d", rev, revBefore)
+	}
+
+	// The name is clean for its next owner: a new app of the same name, and
+	// a rename onto it, are not refused over leftovers.
+	if _, err := s.CreateAppIn(acct.ID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateAppIn(acct.ID, "other", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TrashAppRow(acct.ID, "titogo", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PurgeAppRow(acct.ID, "titogo"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RenameAppIn(acct.ID, "other", "titogo"); err != nil {
+		t.Errorf("RenameAppIn onto a purged name = %v, want it allowed", err)
+	}
+}
+
+// TestPurgeAppRowKeepsALiveAppsCredentials: the credential sweep rides on the
+// row delete, so a live (untrashed) app, which PurgeAppRow refuses, keeps
+// everything.
+func TestPurgeAppRowKeepsALiveAppsCredentials(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	acct := mustAccount(t, s, "amadan")
+	if _, err := s.CreateAppIn(acct.ID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	appTok, err := s.NewAppToken(acct.ID, "titogo", "paul@keymail.dev", "router", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mintTestDoorKey(t, s, acct.ID, "titogo", "0123456789abcdef")
+	if err := s.PurgeAppRow(acct.ID, "titogo"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.CLIPrincipal(appTok, now); !ok {
+		t.Error("a refused purge of a live app revoked its token")
+	}
+	if keys, _, _ := s.DoorKeysLive(acct.ID, "titogo"); len(keys) != 1 {
+		t.Errorf("a refused purge of a live app touched its door keys: %+v", keys)
+	}
+}
+
+// TestMoveAppLeavesNoLiveDoorKeysForTheName (#219 item 1): door keys name
+// their account, so they cannot follow a moved app. The source's must not
+// stay live for a later app of that name, and a purged predecessor's keys at
+// the destination must not answer for the app that moved in.
+func TestMoveAppLeavesNoLiveDoorKeysForTheName(t *testing.T) {
+	s := openTestStore(t)
+	now := time.Now()
+	from := mustAccount(t, s, "amadan")
+	to := mustAccount(t, s, "other")
+	if _, err := s.CreateAppIn(from.ID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	mintTestDoorKey(t, s, from.ID, "titogo", "0123456789abcdef")
+	// A leftover at the destination, the shape a purge before this fix left.
+	mintTestDoorKey(t, s, to.ID, "titogo", "fedcba9876543210")
+	if err := s.MoveApp("titogo", from.ID, to.ID); err != nil {
+		t.Fatalf("MoveApp: %v", err)
+	}
+	for _, side := range []*Account{from, to} {
+		keys, _, err := s.DoorKeysLive(side.ID, "titogo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(keys) != 0 {
+			t.Errorf("%s: live door keys for titogo after the move = %+v, want none", side.Sqid, keys)
+		}
+	}
+}

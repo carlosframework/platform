@@ -161,9 +161,9 @@ func PurgeReady(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app s
 }
 
 // PurgeApp irreversibly destroys a trashed app's bucket objects: every key
-// under apps/<acct>/<app>/, the trash marker LAST, so a purge that dies
-// half-way leaves a trashed app with fewer objects rather than a live app
-// with holes — the next pass finishes the job.
+// under apps/<acct>/<app>/ and ledgers/<acct>/<app>/, the trash marker LAST,
+// so a purge that dies half-way leaves a trashed app with fewer objects
+// rather than a live app with holes — the next pass finishes the job.
 //
 // This is the platform's first destructive automation surface, so every
 // guard fails toward keeping data:
@@ -254,6 +254,19 @@ func PurgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app str
 	if err != nil {
 		return fmt.Errorf("release: list %s: %w", prefix, err)
 	}
+	// The app's open ledgers too (discussion #219, item 2). They live
+	// outside the app's prefix, keyed by the same (account, app), so a sweep
+	// of apps/ alone left them for the next app of this name: its ledger
+	// writes would chain onto the purged app's history, and the edge would
+	// keep serving that history if the old manifest said public. Swept
+	// before the marker, so a purge that dies here is retried by the next
+	// pass. The ledger spec's "publication is forever" holds as far as it
+	// ever did: the bucket is versioned, and that is where it is kept.
+	ledgerKeys, err := s.List(ctx, LedgerAppPrefix(acct, app))
+	if err != nil {
+		return fmt.Errorf("release: list %s: %w", LedgerAppPrefix(acct, app), err)
+	}
+	keys = append(keys, ledgerKeys...)
 	for _, key := range keys {
 		if key == marker {
 			continue // last, below
