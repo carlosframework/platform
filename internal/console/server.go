@@ -935,6 +935,9 @@ type Server struct {
 	// plus one Get per edges file behind every row of every listing. Zero
 	// value is ready to use.
 	edgeFold edgeFoldCache
+	// edgeProof is the mesh-key cache and the seen latch behind clientIP's
+	// loopback check (edgeproof.go). Zero value is ready to use.
+	edgeProof edgeProofState
 	// foldEdgeIPs is edgeFoldCache's test seam: nil means the real fold
 	// over cfg.Releases (s.realFoldEdgeIPs). Tests inject a counter so the
 	// TTL can be proven without a bucket, the same way storeSizer and

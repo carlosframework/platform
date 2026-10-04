@@ -89,6 +89,7 @@ func TestAPIInstanceCreateRefusesBadEnvironment(t *testing.T) {
 // convergeOwned opened by reverting `carlos route -environment`.
 func TestAPIInstanceUpdateEnvironmentRoundTrip(t *testing.T) {
 	fx, token := instanceFixture(t, "code-inst-env-round")
+	letStateUpstreams(t, fx, "alice@keymail.dev")
 	enableInstances(t, fx, "titogo", titoManifest())
 	u := instancesURL(fx, "bab", "titogo")
 	if status, _, out := rawReq(t, http.MethodPost, u, token,

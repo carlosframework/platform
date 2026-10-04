@@ -965,6 +965,7 @@ func TestControlPlaneAppRefusesInstanceDelete(t *testing.T) {
 // one. A create gate here would close the door the flag exists to keep open.
 func TestControlPlaneAppAllowsAPersonToCreateAndPatchItsInstance(t *testing.T) {
 	fx, token := cpInstanceFixture(t, "code-cp-inst-person")
+	letStateUpstreams(t, fx, "paul@keymail.dev")
 	u := instancesURL(fx, "bab", "console")
 	if status, _, out := rawReq(t, http.MethodPost, u, token,
 		`{"host":"box1.cp.tito.io","region":"ie","kind":"service","addrs":["127.0.0.1:9001"]}`); status != http.StatusCreated {
@@ -1019,6 +1020,7 @@ func TestControlPlaneAppRefusesAServiceInstanceCreate(t *testing.T) {
 // every pass, so a PATCH repoints the control plane. Same split as create.
 func TestControlPlaneAppRefusesAServiceInstancePatch(t *testing.T) {
 	fx, token := cpInstanceFixture(t, "code-cp-inst-svc-patch")
+	letStateUpstreams(t, fx, "paul@keymail.dev")
 	u := instancesURL(fx, "bab", "console")
 	if status, _, out := rawReq(t, http.MethodPost, u, token,
 		`{"host":"box3.cp.tito.io","region":"ie","kind":"service","addrs":["127.0.0.1:9001"]}`); status != http.StatusCreated {
@@ -1041,14 +1043,16 @@ func TestControlPlaneAppRefusesAServiceInstancePatch(t *testing.T) {
 		t.Fatalf("addrs after a refused service patch = %v, want the created pair untouched", rec.Addrs)
 	}
 
-	// An ordinary app's record is still a service's to patch.
+	// An ordinary app's record is still a service's to patch. An operator
+	// states its upstream (only one may: refuseMemberUpstreams); the service
+	// then restates it, which is not a new one.
 	ws := serviceToken(t, fx.st, OpsAccountID, "ci-widget", "widget", svcrole.Instance)
-	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "widget"), ws,
+	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "widget"), token,
 		`{"host":"box3.widget.tito.io","region":"ie","kind":"service","addrs":["127.0.0.1:9001"]}`); status != http.StatusCreated {
 		t.Fatalf("ordinary create = %d %s", status, out)
 	}
 	if status, _, out := rawReq(t, http.MethodPatch, updateURL(fx, "bab", "widget", "box3.widget.tito.io"), ws,
-		`{"addrs":["127.0.0.1:9002"]}`); status != http.StatusOK {
+		`{"addrs":["127.0.0.1:9001"]}`); status != http.StatusOK {
 		t.Fatalf("a SERVICE patching an ORDINARY app's instance = %d %s, want 200", status, out)
 	}
 }

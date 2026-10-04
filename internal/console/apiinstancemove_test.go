@@ -140,6 +140,7 @@ func TestAPIInstanceMoveVerbs(t *testing.T) {
 // The class rails: only an exec-backed instance route moves.
 func TestAPIInstanceMoveClassRails(t *testing.T) {
 	fx, token := instanceFixture(t, "code-inst-move-rails")
+	letStateUpstreams(t, fx, "alice@keymail.dev")
 	m := titoManifest()
 	m.Regions = nil
 	m.Pool = ""

@@ -598,6 +598,12 @@ but not at another app's platform apex. That is refused while the other app
 is live and while it is in the Trash, since restoring it would bring the
 clash back.
 
+`--addr` on `create`, and `set-upstreams`, point an instance at TCP backends
+of its own. Only a platform operator can set them, because the edge reaches
+those addresses from inside the platform. If an instance already has
+backends, you can still keep them, remove one, or change its other
+settings; you cannot add a new one.
+
 ```sh
 carlos instances enable --app hello
 carlos instances list --app hello

@@ -616,9 +616,9 @@ func validAddr(a string) error {
 	// This rail is DELIBERATELY minimal (ruling 2026-08-12): loopback and
 	// RFC1918 stay allowed, because that is where every legitimate addr-backed
 	// route on the fleet points today (127.0.0.1:8090 consoles, private-subnet
-	// tenants). The wider question — whether a MEMBER should be able to state
-	// an upstream at all without a manifest opt-in, and what tenant isolation
-	// means for one — is escalated separately; do not widen this check into an
+	// tenants). The wider question — what a MEMBER may state — was ruled on
+	// in discussion 50 (GitHub #170) and is answered at the console's doors
+	// (refuseMemberUpstreams), not here; do not widen this check into an
 	// answer for it.
 	if ip := net.ParseIP(h); ip != nil && ip.To4() != nil && ip.IsLinkLocalUnicast() {
 		return fmt.Errorf("addr %q: 169.254.0.0/16 is link-local (the cloud metadata service lives there) — an upstream must be a real backend address", a)
@@ -648,7 +648,8 @@ func validAddr(a string) error {
 // Everything else validAddr allows stays allowed here — loopback and RFC1918
 // are where every legitimate addr-backed route on the fleet points today
 // (127.0.0.1:8090 consoles, private-subnet tenants). This is the metadata
-// rail closing its own holes, not a widening of it.
+// rail closing its own holes, not a widening of it. Whether a MEMBER may
+// state an upstream at all is the console's call: refuseMemberUpstreams.
 func validAddrsElement(a string) error {
 	if err := validAddr(a); err != nil {
 		return err

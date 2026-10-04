@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -280,7 +281,14 @@ func TestCLIIssuanceNotifiesTheUser(t *testing.T) {
 // X-Forwarded-For is only believed from a peer we put there. Otherwise one
 // caller presents a fresh "IP" per request and walks past every per-IP limit.
 func TestClientIPIgnoresUntrustedForwardedFor(t *testing.T) {
-	s := &Server{cfg: Config{EdgeIPs: []string{"198.51.100.9"}}}
+	st, err := Open(filepath.Join(t.TempDir(), "console.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	// No bucket, so no mesh key and no proof has ever been seen: loopback
+	// keeps the trust it had before proofs existed (edgeproof.go).
+	s := &Server{cfg: Config{EdgeIPs: []string{"198.51.100.9"}}, store: st}
 	r := &http.Request{Header: http.Header{}, RemoteAddr: "203.0.113.5:41234"}
 	r.Header.Set("X-Forwarded-For", "1.2.3.4")
 	if got := s.clientIP(r); got != "203.0.113.5" {

@@ -12,6 +12,7 @@ import (
 
 func TestAppSettingsGateSetAndClear(t *testing.T) {
 	fx, token := instanceFixture(t, "code-settings-gate")
+	letStateUpstreams(t, fx, "alice@keymail.dev")
 	enableInstances(t, fx, "titogo", sharedPoolManifest())
 	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), token,
 		`{"host":"pw.go.tito.io","region":"ie","addrs":["127.0.0.1:7001"]}`); status != http.StatusCreated {
@@ -88,6 +89,7 @@ func TestAppSettingsGateSetAndClear(t *testing.T) {
 // account out of its own site.
 func TestAppSettingsGateIsNotAnOracle(t *testing.T) {
 	fx, token := instanceFixture(t, "code-settings-gate-stranger")
+	letStateUpstreams(t, fx, "alice@keymail.dev")
 	enableInstances(t, fx, "titogo", sharedPoolManifest())
 	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), token,
 		`{"host":"pw.go.tito.io","region":"ie","addrs":["127.0.0.1:7001"]}`); status != http.StatusCreated {

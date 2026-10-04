@@ -1093,6 +1093,9 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if s.refuseMemberUpstreams(w, p, rec.Addrs, nil) {
+		return
+	}
 	// THE STORE IS PROVISIONED BEFORE THE RECORD IS WRITTEN, and a failure
 	// here means no record at all (issue #412, spec §7). This ordering is
 	// the load-bearing decision of the feature, so it is argued here rather
@@ -1344,6 +1347,49 @@ func (s *Server) staticHeadRefusal(ctx context.Context, sqid, app, channel, kind
 			" --kind static --host " + host + " <site-dir>"}
 }
 
+// refuseMemberUpstreams answers whether this caller may point a route at
+// addrs, and writes the refusal when not. Stating an upstream is an
+// operator's act: the edge dials these addresses from inside the platform,
+// so a member's could reach the box's own services (the console on
+// 127.0.0.1:8090) or another tenant's private upstream (discussion 214,
+// item 4). Paul's ruling on discussion 50 (option a): members
+// state none until the "own fleet" allowance exists, public addresses
+// included, and operators keep today's rail.
+//
+// kept lists the addresses the record already carries. Those pass whoever
+// sends them, so a member whose route an operator pointed somewhere can
+// keep it, change its probe, or drop a dead upstream; only adding one is
+// refused.
+//
+// "Operator" is a person holding the operator bit. A service credential
+// never is one, whichever account it belongs to. A failed operator lookup
+// refuses, so a database blip is not the way past it.
+func (s *Server) refuseMemberUpstreams(w http.ResponseWriter, p Principal, addrs, kept []string) bool {
+	added := false
+	for _, a := range addrs {
+		if !slices.Contains(kept, a) {
+			added = true
+			break
+		}
+	}
+	if !added {
+		return false
+	}
+	if p.Kind == PrincipalUser {
+		op, err := s.store.IsOperator(p.Address)
+		if err != nil {
+			log.Printf("console: upstream rail: is-operator %s: %v", p.Address, err)
+			jsonError(w, http.StatusServiceUnavailable, "could not check who may set these upstreams — nothing was changed. Try again.")
+			return true
+		}
+		if op {
+			return false
+		}
+	}
+	jsonError(w, http.StatusForbidden, "only a platform operator can point an instance at its own backends")
+	return true
+}
+
 // handleAPIInstanceUpdate repoints a live instance's UPSTREAM SET, probe
 // config and (Task 3, multi-region-steering plan) DNS STEERING opt-in — the
 // fields of a record that are meant to change while the instance keeps
@@ -1532,6 +1578,12 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	// with no code of this handler's own.
 	if err := provision.ValidateShape(*rec); err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// An address the record already carries is not a new statement, so a
+	// member may keep it: dropping one dead upstream from an operator-made
+	// set is theirs to do.
+	if req.Addrs != nil && s.refuseMemberUpstreams(w, p, *req.Addrs, stored.AddrsOrDefault()) {
 		return
 	}
 	// v1's pool guardrail (multi-region-steering plan, plan-2 ledger):

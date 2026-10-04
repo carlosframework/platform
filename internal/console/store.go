@@ -311,6 +311,13 @@ func (s *Store) migrate() error {
 		// backlog.
 		`CREATE INDEX IF NOT EXISTS mail_event_deliveries_app_due ON mail_event_deliveries (account, app, delivered_at, abandoned_at, next_at);`,
 		`CREATE INDEX IF NOT EXISTS mail_event_deliveries_by_age ON mail_event_deliveries (created_at);`,
+		// One row, written the first time a request arrives carrying a valid
+		// edge forwarded-for proof (edgeproof.go). From then on a loopback
+		// peer's X-Forwarded-For is believed only with a proof beside it.
+		`CREATE TABLE IF NOT EXISTS edge_proof_seen (
+  id      INTEGER PRIMARY KEY CHECK (id = 1),
+  seen_at INTEGER NOT NULL
+);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
