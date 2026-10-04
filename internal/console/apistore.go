@@ -590,6 +590,12 @@ func storeEnvSuffix(env string) string {
 
 // ---- the walk doors: grant, rotate, finish -----------------------------------
 
+// storeNameTakenMsg answers objstore.ErrStoreNameTaken (#218). Bucket and IAM
+// user names join account, app and environment with "-", so app "shop" with
+// environment "eu" and app "shop-eu" would get one estate; the walk refuses
+// the second before creating anything, and the sentence says why.
+const storeNameTakenMsg = "another store already uses this store's bucket or IAM user name (app and environment names are joined with \"-\"). nothing was created"
+
 // storeGrantTimeout bounds the grant walk. Longer than storeTimeout because a
 // grant is not one round trip: it creates a bucket, an IAM principal with an
 // inline policy, and a key, then writes config and the record. Bucket creation
@@ -808,6 +814,12 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 		// is the member's choice and there is nothing to deliver into.
 		jsonError(w, http.StatusConflict,
 			"no store is declared for this app. run `carlos store create` first")
+		return
+	case errors.Is(err, objstore.ErrStoreNameTaken):
+		// Refused before anything was created (#218): the bucket, or the IAM
+		// user this store would be given, is already another store's.
+		log.Printf("console: api store grant %s/%s (bucket %q): %v", acct.Sqid, app, bucket, err)
+		jsonError(w, http.StatusConflict, storeNameTakenMsg)
 		return
 	case err != nil:
 		// Logged, not returned: a backend error carries bucket names, ARNs,

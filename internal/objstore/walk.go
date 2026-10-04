@@ -239,6 +239,15 @@ func GrantIn(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 		return nil, fmt.Errorf("objstore: IAM user name %q is %d characters, over AWS's %d — shorten the account, app or environment name",
 			user, len(user), MaxIAMUserName)
 	}
+	// Both names must be this store's alone (#218), and that is settled here,
+	// before the grant block names them and before EnsureUser, EnsureBucket or
+	// the reap below act on them: either of those, run against a name another
+	// store holds, hands this caller that store's estate and kills its key.
+	// Every run re-checks, which is also how a store granted before claims
+	// existed gets its claims.
+	if err := claimStoreNames(ctx, s, acct, app, env, bucket, user, rec.Grant == nil, now); err != nil {
+		return nil, err
+	}
 	if rec.Grant == nil {
 		rec.Grant = &GrantBlock{Backend: d.Backend, Bucket: bucket, Source: source, At: now, By: actor}
 		if etag, err = PutIn(ctx, s, acct, app, env, rec, etag); err != nil {
@@ -568,7 +577,15 @@ func TeardownIn(ctx context.Context, s release.Store, p Provisioner, sc Scanner,
 		startBucket = rec.Grant.Bucket
 	}
 	if rec.Grant == nil && rec.Provisioned == nil {
-		return deleteRecordIfUnchanged(ctx, s, acct, app, env, startKeyID, startBucket)
+		// A grant that claimed its names and died before writing its block
+		// leaves both claims behind. The user's name is computable; the
+		// bucket it chose is recorded nowhere but in the claim itself, so
+		// the bucket claims are searched for this store's own.
+		bucket, err := claimedBucket(ctx, s, acct, app, env)
+		if err != nil {
+			return err
+		}
+		return deleteRecordIfUnchanged(ctx, s, acct, app, env, startKeyID, startBucket, bucket, UserNameIn(acct, app, env))
 	}
 	// Everything below spends backend authority, and a nil Provisioner is a
 	// deployment that has none — an ordinary shape (console Config.
@@ -593,6 +610,21 @@ func TeardownIn(ctx context.Context, s release.Store, p Provisioner, sc Scanner,
 		bucket, user = rec.Provisioned.Bucket, rec.Provisioned.IAMUser
 	default:
 		bucket = rec.Grant.Bucket
+	}
+	// A bucket or user another store holds is left standing (#218, #191). Two
+	// shapes reach here: a pair whose joined names collided before claims
+	// existed, both granted; and a teardown re-run after its bucket was
+	// deleted, its name given to another store in between. Either way this
+	// record names an estate that is no longer — or never was — only its own,
+	// and deleting it would destroy the other store's data or credentials.
+	// The rest of the walk goes on: the vars and the record are this store's.
+	bucketShared, userShared, err := sharedNames(ctx, s, acct, app, env, bucket, user)
+	if err != nil {
+		return fmt.Errorf("objstore: check names for %s/%s: %w", acct, app, err)
+	}
+	estateBucket := bucket
+	if bucketShared {
+		bucket = ""
 	}
 	// The scanner goes BEFORE the bucket, while the record that names it still
 	// exists. A Malware Protection plan (and its managed EventBridge rule)
@@ -630,7 +662,23 @@ func TeardownIn(ctx context.Context, s release.Store, p Provisioner, sc Scanner,
 	// DeleteUser reaps the keys and the inline policy, so the credential dies
 	// with the estate it was scoped to — no orphan principal keeps a key that
 	// names a bucket that no longer exists.
-	if err := p.DeleteUser(ctx, user); err != nil {
+	//
+	// A user another store holds stays, but the keys THIS store minted on it
+	// do not: the tenant has seen them, and the shared user's policy covers
+	// the other store's bucket. Deleting a key that is already gone is
+	// success, so a re-run converges.
+	if userShared {
+		if rec.Provisioned != nil {
+			for _, id := range []string{rec.Provisioned.KeyID, rec.Provisioned.PrevKeyID} {
+				if id == "" {
+					continue
+				}
+				if err := p.DeleteKey(ctx, user, id); err != nil {
+					return fmt.Errorf("objstore: delete key %s for %s: %w", id, user, err)
+				}
+			}
+		}
+	} else if err := p.DeleteUser(ctx, user); err != nil {
 		return fmt.Errorf("objstore: delete user %s: %w", user, err)
 	}
 	// The delivered set goes even though the credentials behind it are already
@@ -678,7 +726,7 @@ func TeardownIn(ctx context.Context, s release.Store, p Provisioner, sc Scanner,
 		}
 	}
 	// Last (§9). Everything it named is gone.
-	return deleteRecordIfUnchanged(ctx, s, acct, app, env, startKeyID, startBucket)
+	return deleteRecordIfUnchanged(ctx, s, acct, app, env, startKeyID, startBucket, estateBucket, user)
 }
 
 // unsetDelivered removes the delivered set from the bundle a store delivers
@@ -755,7 +803,12 @@ func unsetDelivered(ctx context.Context, s release.Store, acct, app, env string,
 // kind guarded these walks until #381 — so if this reference ever stops
 // resolving, the sentence above is a claim about nothing and this window is a
 // whole walk wide again.
-func deleteRecordIfUnchanged(ctx context.Context, s release.Store, acct, app, env, startKeyID, startBucket string) error {
+//
+// The store's name claims go in the same breath, after the re-read and before
+// the delete: given back any earlier, a grant landing mid-teardown would be
+// left holding names nothing claims; any later, a failed delete of the record
+// would leave its names claimed by a store that no longer exists.
+func deleteRecordIfUnchanged(ctx context.Context, s release.Store, acct, app, env, startKeyID, startBucket, claimBucket, claimUser string) error {
 	fresh, _, err := GetIn(ctx, s, acct, app, env)
 	if err != nil {
 		return fmt.Errorf("objstore: re-read store record for %s/%s: %w", acct, app, err)
@@ -772,6 +825,9 @@ func deleteRecordIfUnchanged(ctx context.Context, s release.Store, acct, app, en
 	}
 	if keyID != startKeyID || bucket != startBucket {
 		return fmt.Errorf("objstore: store record for %s/%s changed during teardown — re-run: %w", acct, app, release.ErrCASConflict)
+	}
+	if err := releaseStoreNames(ctx, s, acct, app, env, claimBucket, claimUser); err != nil {
+		return err
 	}
 	if err := s.Delete(ctx, KeyIn(acct, app, env)); err != nil {
 		return fmt.Errorf("objstore: delete store record for %s/%s: %w", acct, app, err)
