@@ -111,8 +111,9 @@ func (p *MemProvisioner) EnsureConfigSet(_ context.Context, region, name, topic 
 
 // EnsureIdentity is idempotent AND token-stable: a second call returns the
 // identity already there rather than minting new tokens, because new tokens
-// would orphan every DKIM CNAME already published.
-func (p *MemProvisioner) EnsureIdentity(_ context.Context, region, domain, mailFrom string) (Identity, error) {
+// would orphan every DKIM CNAME already published. With adopt false an
+// existing identity is refused untouched, as the real backend does.
+func (p *MemProvisioner) EnsureIdentity(_ context.Context, region, domain, mailFrom string, adopt bool) (Identity, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.takeFailure("EnsureIdentity"); err != nil {
@@ -120,6 +121,9 @@ func (p *MemProvisioner) EnsureIdentity(_ context.Context, region, domain, mailF
 	}
 	k := identityKey(region, domain)
 	if got, ok := p.Identities[k]; ok {
+		if !adopt {
+			return Identity{}, fmt.Errorf("mail: identity %q in %s: %w", domain, region, ErrIdentityExists)
+		}
 		got.MailFrom = mailFrom
 		return Identity{ARN: got.ARN, DKIMTokens: got.DKIMTokens}, nil
 	}
@@ -135,7 +139,7 @@ func (p *MemProvisioner) EnsureIdentity(_ context.Context, region, domain, mailF
 		Status:     p.StatusOnEnsure,
 	}
 	p.Identities[k] = id
-	return Identity{ARN: id.ARN, DKIMTokens: id.DKIMTokens}, nil
+	return Identity{ARN: id.ARN, DKIMTokens: id.DKIMTokens, Created: true}, nil
 }
 
 // SetIdentityConfigSet models PutEmailIdentityConfigurationSetAttributes:

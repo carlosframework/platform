@@ -63,6 +63,10 @@ type Deployment struct {
 	PlatformSuffix string // e.g. "oncarlos.com" — the zone CARLOS owns
 	DMARCRua       string
 	SNSTopicARN    string
+	// Resolver answers the proof-of-control lookup for a domain whose SES
+	// identity this account did not create (#216). nil means no proof can
+	// be checked, so such a domain is always refused.
+	Resolver TXTResolver
 }
 
 // DomainKindFor decides who publishes DNS for a domain.
@@ -181,7 +185,11 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 	if DomainKindFor(d, domain) == KindPlatform && !platformNameOwnedBy(d, domain, acct) {
 		return nil, nil, fmt.Errorf("mail: %q is not %s's platform name: %w", domain, acct, ErrNotOwnPlatformName)
 	}
-	if err := claimDomain(ctx, s, domain, acct, app, now); err != nil {
+	err := claimDomain(ctx, s, domain, acct, app, now)
+	if errors.Is(err, ErrDomainClaimed) {
+		err = takeLapsedClaim(ctx, s, p, d.Region, domain, acct, app, now)
+	}
+	if err != nil {
 		// Wrapping preserves errors.Is(err, ErrDomainClaimed) for callers
 		// (the console door translates it into its own neutral refusal) —
 		// %w keeps the chain — and the added context is just the domain
@@ -200,6 +208,7 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 	if err != nil {
 		return nil, nil, err
 	}
+	hadRecord := rec != nil
 	if rec == nil {
 		rec = &DomainRecord{
 			Domain: domain, Kind: DomainKindFor(d, domain),
@@ -211,10 +220,58 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 	}
 	rec.AddApp(app)
 
+	// WHOSE IDENTITY IS IT (#216). SES identities are per AWS account, and
+	// this one is shared with every other product in it, so "already
+	// exists" used to mean "adopt": read back its DKIM tokens, rewrite its
+	// MAIL FROM, bind it to this account's configuration set, and delete it
+	// at teardown. A member could do that to tito.io, or to the operator's
+	// own sign-in domain, and get send rights for it the moment verify read
+	// SES's existing verdict.
+	//
+	// So an existing identity is this account's to keep only when CARLOS
+	// already knows it is: the account's record names it (created by an
+	// earlier run, by a sibling app, or adopted with proof before), or the
+	// claim says this account's walk created it and the record was never
+	// written. Anything else needs proof of DNS control, and is recorded as
+	// Adopted so nothing CARLOS does later deletes it.
 	mailFrom := MailFromDomain(domain, d.Region)
-	ident, err := p.EnsureIdentity(ctx, d.Region, domain, mailFrom)
+	prev := rec.Regions[d.Region]
+	owned := prev != nil && prev.IdentityARN != ""
+	adopted := owned && prev.Adopted
+	if !owned {
+		claim, err := getDomainClaim(ctx, s, domain)
+		if err != nil {
+			return nil, nil, err
+		}
+		owned = claim != nil && claim.Account == acct && claim.createdIdentityIn(d.Region)
+	}
+	ident, err := p.EnsureIdentity(ctx, d.Region, domain, mailFrom, owned)
+	if errors.Is(err, ErrIdentityExists) {
+		if !provesControl(ctx, d.Resolver, domain, acct) {
+			// Nothing of this account's stands behind a claim with no
+			// record: let it go, so a refusal never blocks the domain's
+			// real owner, and no orphan sweep is ever pointed at it.
+			if !hadRecord {
+				if rerr := releaseDomainClaim(ctx, s, domain, acct); rerr != nil {
+					log.Printf("mail: releasing claim on refused %s: %v", domain, rerr)
+				}
+			}
+			return nil, nil, fmt.Errorf("mail: %s in %s: %w", domain, d.Region, ErrIdentityNotOwned)
+		}
+		adopted = true
+		ident, err = p.EnsureIdentity(ctx, d.Region, domain, mailFrom, true)
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("mail: ensure identity %s in %s: %w", domain, d.Region, err)
+	}
+	if ident.Created {
+		// Stamped before anything else can fail, so a crash from here on
+		// leaves a claim that says this identity is CARLOS's: the re-run
+		// keeps it, and the orphan sweeps may delete it.
+		adopted = false
+		if err := stampClaimIdentity(ctx, s, domain, acct, d.Region); err != nil {
+			return nil, nil, fmt.Errorf("mail: record identity for %s: %w", domain, err)
+		}
 	}
 
 	// configSet stays empty when no SNS topic is configured — recording a
@@ -288,7 +345,7 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 	rec.Regions[d.Region] = &RegionState{
 		IdentityARN: ident.ARN, DKIMTokens: ident.DKIMTokens,
 		MailFrom: mailFrom, ConfigSet: configSet,
-		Status: status, CheckedAt: now,
+		Status: status, CheckedAt: now, Adopted: adopted,
 	}
 	if _, err := PutDomain(ctx, s, acct, rec, etag); err != nil {
 		return nil, nil, err
@@ -439,6 +496,29 @@ func VerifyDomain(ctx context.Context, s release.Store, p Provisioner, d Deploym
 		return nil, fmt.Errorf("mail: domain %s has no identity in %s", domain, region)
 	}
 
+	// A record whose claim another account now holds — it lapsed unverified
+	// and was taken (#216) — must not verify into a grant on what is now
+	// somebody else's identity. It reads failed, and SES is not asked. No
+	// claim at all is a record from before the claim gate, and verifies as
+	// it always did.
+	claim, err := getDomainClaim(ctx, s, domain)
+	if err != nil {
+		return nil, err
+	}
+	if claim != nil && claim.Account != acct {
+		wasVerified := st.Status == StatusVerified
+		st.Status, st.CheckedAt = StatusFailed, now
+		if _, err := PutDomain(ctx, s, acct, rec, etag); err != nil {
+			return nil, err
+		}
+		if wasVerified {
+			if err := RefreshPolicies(ctx, s, p, acct, rec.Apps); err != nil {
+				return nil, err
+			}
+		}
+		return nil, fmt.Errorf("mail: verify %s: %w", domain, ErrDomainClaimed)
+	}
+
 	got, err := p.IdentityStatus(ctx, region, domain)
 	if err != nil {
 		return nil, fmt.Errorf("mail: identity status for %s in %s: %w", domain, region, err)
@@ -487,6 +567,14 @@ func VerifyDomain(ctx context.Context, s release.Store, p Provisioner, d Deploym
 
 	if _, err := PutDomain(ctx, s, acct, rec, etag); err != nil {
 		return nil, err
+	}
+	// Once verified, the claim never lapses. A failed stamp is only logged:
+	// the record's own verified status protects the claim just the same
+	// until the next verify retries it.
+	if st.Status == StatusVerified && claim != nil && claim.VerifiedAt == nil {
+		if err := stampClaimVerified(ctx, s, domain, acct, now); err != nil {
+			log.Printf("mail: stamping verified on claim %s: %v", domain, err)
+		}
 	}
 
 	// Grant after rebind, for #279's reason seen from the other side: a
@@ -1247,8 +1335,34 @@ func detachDomainApp(ctx context.Context, s release.Store, p Provisioner, w dnsr
 	// Last referrer: remove the identity and, for a platform domain, the
 	// records CARLOS published. A custom domain's records are the
 	// customer's to remove, so they come back to the caller instead.
+	//
+	// Except where the identity is not this account's to remove (#216): one
+	// it adopted with proof, or one whose claim lapsed and now belongs to
+	// another account. Those keep their identity and their DNS; only this
+	// account's tenant association goes, so the owner can still delete the
+	// identity later.
+	//
+	// The identity itself is deleted only when the claim says this
+	// account's walk CREATED it, the same rule the orphan sweeps use. A
+	// record written before that stamp existed may have adopted somebody
+	// else's identity (the #216 attack itself, or an operator domain
+	// shared with another product), and nothing on it says which; such an
+	// identity is left in SES. Leaking it is the safe direction.
+	claim, err := getDomainClaim(ctx, s, cur.Domain)
+	if err != nil {
+		return detachNone, nil, err
+	}
+	ours := claim == nil || claim.Account == acct
 	var orphaned []dnsrec.Record
 	for region, st := range cur.Regions {
+		if !ours || st.Adopted {
+			if st.IdentityARN != "" {
+				if err := p.DisassociateTenantResource(ctx, TenantName(acct), st.IdentityARN); err != nil {
+					log.Printf("mail: disassociating tenant resource for %s/%s: %v", acct, cur.Domain, err)
+				}
+			}
+			continue
+		}
 		records := RecordSet(cur.Domain, region, st.DKIMTokens, d.DMARCRua)
 		// Same w != nil guard as EnsureDomain's publish branch, for the
 		// identical reason: a caller with no DNSWriter configured must not
@@ -1291,8 +1405,10 @@ func detachDomainApp(ctx context.Context, s release.Store, p Provisioner, w dnsr
 				log.Printf("mail: disassociating tenant resource for %s/%s: %v", acct, cur.Domain, err)
 			}
 		}
-		if err := p.DeleteIdentity(ctx, region, cur.Domain); err != nil {
-			return detachNone, nil, err
+		if claim != nil && claim.createdIdentityIn(region) {
+			if err := p.DeleteIdentity(ctx, region, cur.Domain); err != nil {
+				return detachNone, nil, err
+			}
 		}
 	}
 	// The global claim (Task 17a, spec §4a) releases HERE, in the same
@@ -1459,8 +1575,14 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 		// fleet-wide), so that is the only region this needs to check.
 		// DeleteIdentity is idempotent — "already gone" is success — so
 		// this is free when no identity was ever actually created.
-		if err := p.DeleteIdentity(ctx, d.Region, c.Domain); err != nil {
-			return err
+		//
+		// Only an identity the claim says this walk CREATED (#216). One it
+		// found already there was never adopted (EnsureDomain refuses and
+		// releases such a claim), so it is somebody else's.
+		if c.createdIdentityIn(d.Region) {
+			if err := p.DeleteIdentity(ctx, d.Region, c.Domain); err != nil {
+				return err
+			}
 		}
 		if err := releaseDomainClaim(ctx, s, c.Domain, acct); err != nil {
 			return err
@@ -1653,8 +1775,11 @@ func removeOrphanedClaim(ctx context.Context, s release.Store, p Provisioner,
 	if claim == nil || claim.Account != acct {
 		return nil, fmt.Errorf("mail: no sending domain %s for this account: %w", domain, ErrDomainNotReferenced)
 	}
-	if err := p.DeleteIdentity(ctx, d.Region, domain); err != nil {
-		return nil, err
+	// Only an identity this claim's walk created, as in Teardown's sweep.
+	if claim.createdIdentityIn(d.Region) {
+		if err := p.DeleteIdentity(ctx, d.Region, domain); err != nil {
+			return nil, err
+		}
 	}
 	if err := releaseDomainClaim(ctx, s, domain, acct); err != nil {
 		return nil, err

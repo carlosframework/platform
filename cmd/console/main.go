@@ -767,6 +767,9 @@ func mailDeployment() mail.Deployment {
 		PlatformSuffix: strings.ToLower(strings.TrimSpace(os.Getenv("CARLOS_MAIL_PLATFORM_SUFFIX"))),
 		DMARCRua:       strings.TrimSpace(os.Getenv("CARLOS_MAIL_DMARC_RUA")),
 		SNSTopicARN:    strings.TrimSpace(os.Getenv("CARLOS_MAIL_SNS_TOPIC_ARN")),
+		// The proof-of-control lookup for a domain whose SES identity this
+		// account did not create (#216). Read-only DNS, no AWS.
+		Resolver: net.DefaultResolver,
 	}
 }
 

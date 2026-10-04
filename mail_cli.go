@@ -381,11 +381,14 @@ func isEmailNotDeclared(err error) bool {
 // naming the PERMANENT ones (409 claimed, 400 not-owned) without a shred of
 // retry language — the exact mistake the brief calls out. Every other
 // error passes through apiErrorFromBody's own text unchanged.
+//
+// The console's own words carry the advice. This used to add "choose a
+// different domain" to every 409, which is wrong for the refusal that says
+// how to prove control of the domain (#216).
 func describeDomainEnsureErr(domain string, err error) error {
 	var me *apiMailError
 	if errors.As(err, &me) && me.permanent() {
-		return fmt.Errorf("%s: %s — permanent: nothing about running this command again would change the "+
-			"outcome; choose a different domain", domain, me.Error())
+		return fmt.Errorf("%s: %s", domain, me.Error())
 	}
 	return fmt.Errorf("ensuring domain %s: %w", domain, err)
 }

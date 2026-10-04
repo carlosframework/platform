@@ -8,7 +8,10 @@
 // by hand.
 package mail
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // Identity is what EnsureIdentity answers: the ARN a policy names and the
 // DKIM tokens whose CNAMEs must be published. The tokens are STABLE for the
@@ -18,7 +21,16 @@ import "context"
 type Identity struct {
 	ARN        string
 	DKIMTokens []string
+	// Created is true when this call made the identity, false when it was
+	// already there. The walk records it, because an identity CARLOS did not
+	// create is not CARLOS's to delete (discussion #216).
+	Created bool
 }
+
+// ErrIdentityExists is EnsureIdentity's refusal, with adopt false, of a
+// domain that already has an identity. Nothing about the identity has been
+// read or changed when it is returned.
+var ErrIdentityExists = errors.New("mail: identity already exists")
 
 // Status is SES's own verdict on an identity. All three must read
 // "SUCCESS" before the identity is usable; a domain that is verified for
@@ -79,7 +91,13 @@ type Provisioner interface {
 
 	// EnsureIdentity creates the domain identity, enables Easy DKIM and
 	// sets the custom MAIL FROM subdomain, all idempotently.
-	EnsureIdentity(ctx context.Context, region, domain, mailFrom string) (Identity, error)
+	//
+	// adopt says whether an identity that already exists may be taken over:
+	// its DKIM tokens read back and its MAIL FROM rewritten. With adopt
+	// false, an existing identity is refused with ErrIdentityExists and left
+	// exactly as it was — the walk passes false unless the identity is one
+	// this account already holds or has proved it controls (#216).
+	EnsureIdentity(ctx context.Context, region, domain, mailFrom string, adopt bool) (Identity, error)
 	IdentityStatus(ctx context.Context, region, domain string) (Status, error)
 	DeleteIdentity(ctx context.Context, region, domain string) error
 

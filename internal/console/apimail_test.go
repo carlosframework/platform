@@ -1450,6 +1450,36 @@ func TestAPIEmailDomainEnsureRefusesADomainClaimedByAnotherAccount(t *testing.T)
 	if strings.Contains(strings.ToLower(msg), "try again") || strings.Contains(strings.ToLower(msg), "re-run") {
 		t.Fatalf("refusal promised a retry would help, but this refusal is permanent: %q", msg)
 	}
+	// Neutral (#216): the refusal must not confirm that another account
+	// holds the domain, only that this one cannot have it.
+	if msg != mailDomainUnavailableMsg {
+		t.Fatalf("refusal = %q, want the neutral %q", msg, mailDomainUnavailableMsg)
+	}
+}
+
+// TestAPIEmailDomainEnsureRefusesAForeignIdentityWithProofSteps (#216): a
+// domain already verified in SES outside CARLOS is refused with 409 and the
+// exact TXT record that would prove control, and the identity is untouched.
+func TestAPIEmailDomainEnsureRefusesAForeignIdentityWithProofSteps(t *testing.T) {
+	fx, fake, _, token := emailArmed(t, "code-email-domain-foreign")
+	app := "titogo"
+	declareEmail(t, fx, token, app, "hello@tito.io")
+	fake.Identities["eu-west-1|tito.io"] = &mail.MemIdentity{
+		ARN: "arn:aws:ses:eu-west-1:1:identity/tito.io", DKIMTokens: []string{"c1", "c2", "c3"},
+		MailFrom: "bounce.tito.io", ConfigSet: "classic",
+		Status: mail.Status{DKIM: "SUCCESS", MailFrom: "SUCCESS", Sending: "SUCCESS"},
+	}
+	status, out := postJSON(t, emailURL(fx, app)+"/domains", map[string]any{"domain": "tito.io"}, token)
+	if status != http.StatusConflict {
+		t.Fatalf("ensure a foreign identity = %d, want 409: %v", status, out)
+	}
+	msg, _ := out["error"].(string)
+	if !strings.Contains(msg, mail.ProofRecordName("tito.io")) || !strings.Contains(msg, mail.ProofRecordValue(fx.sqid)) {
+		t.Fatalf("refusal does not say how to prove control: %q", msg)
+	}
+	if got := fake.Identities["eu-west-1|tito.io"]; got.MailFrom != "bounce.tito.io" || got.ConfigSet != "classic" {
+		t.Fatalf("the foreign identity was mutated: %+v", got)
+	}
 }
 
 // TestAPIEmailEventsReadsTheLog: the door `carlos email events` calls hands
