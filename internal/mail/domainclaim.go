@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -65,6 +66,28 @@ type DomainClaim struct {
 	// wrong caller.
 	App       string    `json:"app,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+	// IdentityRegions are the regions where this claim's own walk CREATED
+	// the SES identity, stamped right after the create (#216). It is the
+	// only record of that for a claim whose domain record was never
+	// written, so it is what lets a re-run keep the identity and lets the
+	// orphan sweeps delete it — and what stops either touching an identity
+	// somebody else made. Omitted on a claim written before it existed;
+	// such a claim's identity is then treated as not CARLOS's to delete.
+	IdentityRegions []string `json:"identity_regions,omitempty"`
+	// VerifiedAt is when VerifyDomain first saw SES verify the domain for
+	// this claim's account. A claim with it set never lapses (ClaimLapse).
+	VerifiedAt *time.Time `json:"verified_at,omitempty"`
+}
+
+// createdIdentityIn reports whether this claim's walk created the domain's
+// identity in region.
+func (c *DomainClaim) createdIdentityIn(region string) bool {
+	for _, r := range c.IdentityRegions {
+		if r == region {
+			return true
+		}
+	}
+	return false
 }
 
 // ErrDomainClaimed is returned by EnsureDomain when the domain's global
@@ -73,6 +96,23 @@ type DomainClaim struct {
 // oracle for who owns a domain they do not. The caller's OWN account
 // holding the claim is never this error; see claimDomain.
 var ErrDomainClaimed = errors.New("mail: domain is claimed")
+
+// ErrIdentityNotOwned is EnsureDomain's refusal of a domain whose SES
+// identity this account's claim did not create — one verified outside
+// CARLOS, or left by a claim that predates the record of who created what —
+// when the account has not proved it controls the domain (#216). Adopting
+// it would hand the account send rights it never proved, rewrite the
+// identity's MAIL FROM and configuration set under its real owner, and let
+// a later teardown delete it.
+var ErrIdentityNotOwned = errors.New("mail: domain has an SES identity this account did not create")
+
+// ClaimLapse is how long a claim may hold a domain without ever being
+// verified (#216). Before it, a claim was first-come and permanent, so any
+// account could hold any domain it would never prove, against every other
+// account, for the life of the deployment. SES itself gives DKIM 72 hours
+// before it marks an identity failed; a week leaves room for a slow DNS
+// change and a weekend. A claim that reaches verified never lapses.
+const ClaimLapse = 7 * 24 * time.Hour
 
 // getDomainClaim reads domain's claim. A not-yet-claimed domain returns
 // (nil, nil), matching GetDomain's convention rather than propagating
@@ -116,6 +156,10 @@ func getDomainClaimETag(ctx context.Context, s release.Store, domain string) (*D
 // round 2), not who most recently retried it. Any other account gets
 // ErrDomainClaimed, with no identity ever minted and no domain record ever
 // written — the refusal happens before either exists.
+//
+// First-come is no longer forever: EnsureDomain hands this refusal to
+// takeLapsedClaim, which lets a claim that was never verified go after
+// ClaimLapse (#216).
 func claimDomain(ctx context.Context, s release.Store, domain, acct, app string, now time.Time) error {
 	body, err := json.Marshal(DomainClaim{Schema: 1, Domain: domain, Account: acct, App: app, CreatedAt: now})
 	if err != nil {
@@ -139,6 +183,195 @@ func claimDomain(ctx context.Context, s release.Store, domain, acct, app string,
 		}
 		return nil // already ours: idempotent no-op
 	}
+}
+
+// updateOwnClaim applies change to domain's claim when acct holds it, under
+// CAS. change reports whether it changed anything; a claim held by anyone
+// else, or none at all, is left alone and is not an error.
+func updateOwnClaim(ctx context.Context, s release.Store, domain, acct string, change func(*DomainClaim) bool) error {
+	for attempt := 0; ; attempt++ {
+		cur, etag, err := getDomainClaimETag(ctx, s, domain)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if cur.Account != acct || !change(cur) {
+			return nil
+		}
+		body, err := json.Marshal(cur)
+		if err != nil {
+			return err
+		}
+		if _, err := s.Put(ctx, domainClaimKey(domain), body, etag); err == nil {
+			return nil
+		} else if !errors.Is(err, release.ErrCASConflict) || attempt >= 2 {
+			return err
+		}
+	}
+}
+
+// stampClaimIdentity records on acct's claim that its walk created the
+// identity in region.
+func stampClaimIdentity(ctx context.Context, s release.Store, domain, acct, region string) error {
+	return updateOwnClaim(ctx, s, domain, acct, func(c *DomainClaim) bool {
+		if c.createdIdentityIn(region) {
+			return false
+		}
+		c.IdentityRegions = append(c.IdentityRegions, region)
+		return true
+	})
+}
+
+// stampClaimVerified records the first time acct's claim was verified.
+func stampClaimVerified(ctx context.Context, s release.Store, domain, acct string, now time.Time) error {
+	return updateOwnClaim(ctx, s, domain, acct, func(c *DomainClaim) bool {
+		if c.VerifiedAt != nil {
+			return false
+		}
+		at := now.UTC()
+		c.VerifiedAt = &at
+		return true
+	})
+}
+
+// claimLapsed reports whether c, held by another account, has lapsed: older
+// than ClaimLapse and never verified by any of three witnesses — the claim's
+// own stamp, the holder's domain record, and SES itself. SES is asked
+// because a holder may have published its DNS and never run verify; such a
+// domain is in use, and handing it on would also hand on a verified
+// identity.
+func claimLapsed(ctx context.Context, s release.Store, p Provisioner, c *DomainClaim, region string, now time.Time) (bool, error) {
+	if c.VerifiedAt != nil || now.Sub(c.CreatedAt) < ClaimLapse {
+		return false, nil
+	}
+	rec, _, err := GetDomain(ctx, s, c.Account, c.Domain)
+	if err != nil {
+		return false, err
+	}
+	if rec != nil {
+		for _, st := range rec.Regions {
+			if st != nil && st.Status == StatusVerified {
+				return false, nil
+			}
+		}
+	}
+	got, err := p.IdentityStatus(ctx, region, c.Domain)
+	if err != nil {
+		return false, err
+	}
+	if got.DKIM == "SUCCESS" || got.Sending == "SUCCESS" {
+		return false, nil
+	}
+	return true, nil
+}
+
+// takeLapsedClaim is EnsureDomain's answer to ErrDomainClaimed: when the
+// other account's claim has lapsed, acct takes it over; otherwise the
+// refusal stands.
+//
+// The claim moves FIRST, under CAS against the etag the lapse was judged
+// on. A holder that verifies in the meantime stamps verified_at, which moves
+// the etag, so the CAS fails and the holder keeps everything. Once the claim
+// is acct's, the holder's VerifyDomain and teardown both refuse to act on
+// the domain, so its record can no longer verify into a grant.
+//
+// Only then does the lapsed holder's own half-made identity go — and only
+// when its claim says its walk created it, and SES, asked again right
+// before the delete, still has not verified it. Left in place, the new
+// holder would meet an identity it did not create and have to prove DNS
+// control for a domain whose only obstacle was an abandoned attempt. An
+// identity the lapsed claim did not create, or one SES has since verified,
+// is not touched: the new holder meets it as a foreign identity and needs
+// proof. A crash between the CAS and the delete leaves the same state.
+func takeLapsedClaim(ctx context.Context, s release.Store, p Provisioner, region, domain, acct, app string, now time.Time) error {
+	cur, etag, err := getDomainClaimETag(ctx, s, domain)
+	if errors.Is(err, os.ErrNotExist) {
+		return claimDomain(ctx, s, domain, acct, app, now) // released meanwhile
+	}
+	if err != nil {
+		return err
+	}
+	if cur.Account == acct {
+		return nil
+	}
+	lapsed, err := claimLapsed(ctx, s, p, cur, region, now)
+	if err != nil {
+		return err
+	}
+	if !lapsed {
+		return ErrDomainClaimed
+	}
+	body, err := json.Marshal(DomainClaim{Schema: 1, Domain: domain, Account: acct, App: app, CreatedAt: now})
+	if err != nil {
+		return err
+	}
+	if _, err := s.Put(ctx, domainClaimKey(domain), body, etag); err != nil {
+		if errors.Is(err, release.ErrCASConflict) {
+			return ErrDomainClaimed // the holder or another claimant moved first
+		}
+		return err
+	}
+	log.Printf("mail: claim on %s lapsed unverified (held since %s); taken by another account", domain, cur.CreatedAt.Format(time.RFC3339))
+
+	if !cur.createdIdentityIn(region) {
+		return nil
+	}
+	if st, err := p.IdentityStatus(ctx, region, domain); err != nil {
+		log.Printf("mail: lapsed claim %s: identity status: %v; leaving the old identity", domain, err)
+		return nil
+	} else if st.DKIM == "SUCCESS" || st.Sending == "SUCCESS" {
+		return nil
+	}
+	if old, _, err := GetDomain(ctx, s, cur.Account, domain); err == nil && old != nil &&
+		old.Regions[region] != nil && old.Regions[region].IdentityARN != "" {
+		// SES refuses to delete an associated identity.
+		if err := p.DisassociateTenantResource(ctx, TenantName(cur.Account), old.Regions[region].IdentityARN); err != nil {
+			log.Printf("mail: lapsed claim %s: disassociating: %v", domain, err)
+		}
+	}
+	// A failed delete is logged, not returned: the claim is already acct's,
+	// and the walk goes on to meet the identity as a foreign one.
+	if err := p.DeleteIdentity(ctx, region, domain); err != nil {
+		log.Printf("mail: lapsed claim %s: delete old identity: %v", domain, err)
+	}
+	return nil
+}
+
+// TXTResolver is the one DNS question the walk asks: the proof record for a
+// domain whose SES identity this account did not create. net.Resolver
+// satisfies it; tests inject a fake.
+type TXTResolver interface {
+	LookupTXT(ctx context.Context, name string) ([]string, error)
+}
+
+// ProofRecordName and ProofRecordValue are the TXT record a claimant
+// publishes to prove it controls a domain that already has an SES identity
+// (#216). The value names the account, so one account's proof is no use to
+// another; only somebody who can write the domain's DNS can publish it.
+func ProofRecordName(domain string) string { return "_carlos-mail." + domain }
+
+func ProofRecordValue(acct string) string { return "carlos-mail-account=" + acct }
+
+// provesControl reports whether domain publishes acct's proof record. A nil
+// resolver proves nothing, so a deployment that never wired one refuses
+// rather than adopts.
+func provesControl(ctx context.Context, r TXTResolver, domain, acct string) bool {
+	if r == nil {
+		return false
+	}
+	vals, err := r.LookupTXT(ctx, ProofRecordName(domain))
+	if err != nil {
+		return false
+	}
+	want := ProofRecordValue(acct)
+	for _, v := range vals {
+		if strings.TrimSpace(v) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // releaseDomainClaim removes domain's claim, but only when it is held by

@@ -145,7 +145,7 @@ func TestEnsureIdentityAlreadyExistsReadsBackTokensAndComposesTheARN(t *testing.
 	}
 	p := &awsProvisioner{ses: stub, account: "123456789012", region: "eu-west-1"}
 
-	got, err := p.EnsureIdentity(context.Background(), "eu-west-1", "example.com", "mail.example.com")
+	got, err := p.EnsureIdentity(context.Background(), "eu-west-1", "example.com", "mail.example.com", true)
 	if err != nil {
 		t.Fatalf("EnsureIdentity: %v", err)
 	}
@@ -168,6 +168,42 @@ func TestEnsureIdentityAlreadyExistsReadsBackTokensAndComposesTheARN(t *testing.
 	}
 }
 
+// TestEnsureIdentityWithoutAdoptLeavesAnExistingIdentityAlone (#216): with
+// adopt false, an identity that already exists may belong to another product
+// in this AWS account, so it is refused before it is read or its MAIL FROM
+// rewritten.
+func TestEnsureIdentityWithoutAdoptLeavesAnExistingIdentityAlone(t *testing.T) {
+	touched := false
+	stub := &stubSES{
+		createEmailIdentity: func(*sesv2.CreateEmailIdentityInput) (*sesv2.CreateEmailIdentityOutput, error) {
+			return nil, &sesv2types.AlreadyExistsException{Message: aws.String("identity already exists")}
+		},
+		getEmailIdentity: func(*sesv2.GetEmailIdentityInput) (*sesv2.GetEmailIdentityOutput, error) {
+			touched = true
+			return &sesv2.GetEmailIdentityOutput{}, nil
+		},
+		putEmailIdentityMailFromAttributes: func(*sesv2.PutEmailIdentityMailFromAttributesInput) (*sesv2.PutEmailIdentityMailFromAttributesOutput, error) {
+			touched = true
+			return &sesv2.PutEmailIdentityMailFromAttributesOutput{}, nil
+		},
+	}
+	p := &awsProvisioner{ses: stub, account: "123456789012", region: "eu-west-1"}
+	if _, err := p.EnsureIdentity(context.Background(), "eu-west-1", "example.com", "mail.example.com", false); !errors.Is(err, ErrIdentityExists) {
+		t.Fatalf("EnsureIdentity(adopt=false) on an existing identity = %v, want ErrIdentityExists", err)
+	}
+	if touched {
+		t.Fatal("an existing identity was read or rewritten without adopt")
+	}
+
+	stub.createEmailIdentity = func(*sesv2.CreateEmailIdentityInput) (*sesv2.CreateEmailIdentityOutput, error) {
+		return &sesv2.CreateEmailIdentityOutput{DkimAttributes: &sesv2types.DkimAttributes{Tokens: []string{"a", "b", "c"}}}, nil
+	}
+	got, err := p.EnsureIdentity(context.Background(), "eu-west-1", "example.com", "mail.example.com", false)
+	if err != nil || !got.Created {
+		t.Fatalf("a fresh create = %+v, %v; want Created", got, err)
+	}
+}
+
 // TestEnsureIdentityRefusesNoTokens is the other half of the same path: an
 // identity that reads back with no DKIM tokens (BYODKIM, an email-address
 // identity, or a nil DkimAttributes) must not be reported as success — the
@@ -181,7 +217,7 @@ func TestEnsureIdentityRefusesNoTokens(t *testing.T) {
 	}
 	p := &awsProvisioner{ses: stub, account: "123456789012", region: "eu-west-1"}
 
-	if _, err := p.EnsureIdentity(context.Background(), "eu-west-1", "example.com", "mail.example.com"); err == nil {
+	if _, err := p.EnsureIdentity(context.Background(), "eu-west-1", "example.com", "mail.example.com", true); err == nil {
 		t.Fatal("EnsureIdentity with zero DKIM tokens returned success, want an error")
 	}
 }
@@ -273,7 +309,7 @@ func TestRegionGuardRefusesAMismatch(t *testing.T) {
 			return p.EnsureConfigSet(context.Background(), otherRegion, "cfg", "arn:aws:sns:eu-west-1:123456789012:topic")
 		}},
 		{"EnsureIdentity", func(p *awsProvisioner) error {
-			_, err := p.EnsureIdentity(context.Background(), otherRegion, "example.com", "mail.example.com")
+			_, err := p.EnsureIdentity(context.Background(), otherRegion, "example.com", "mail.example.com", true)
 			return err
 		}},
 		{"IdentityStatus", func(p *awsProvisioner) error {
@@ -315,7 +351,7 @@ func TestRegionGuardPassesAnEmptyRegionThrough(t *testing.T) {
 			return p.EnsureConfigSet(context.Background(), "", "cfg", "arn:aws:sns:eu-west-1:123456789012:topic")
 		}},
 		{"EnsureIdentity", func(p *awsProvisioner) error {
-			_, err := p.EnsureIdentity(context.Background(), "", "example.com", "mail.example.com")
+			_, err := p.EnsureIdentity(context.Background(), "", "example.com", "mail.example.com", true)
 			return err
 		}},
 		{"IdentityStatus", func(p *awsProvisioner) error {

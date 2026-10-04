@@ -291,19 +291,27 @@ func (p *awsProvisioner) SetIdentityConfigSet(ctx context.Context, region, domai
 // domain and p.account (resolved once at construction — controller ruling
 // F3), in the exact shape SendPolicyJSON validates:
 // arn:aws:ses:<region>:<account-id>:identity/<domain>.
-func (p *awsProvisioner) EnsureIdentity(ctx context.Context, region, domain, mailFrom string) (Identity, error) {
+//
+// With adopt false, "already exists" is ErrIdentityExists, returned before
+// the identity is read or its MAIL FROM touched: the identity may belong to
+// another product in this AWS account (#216).
+func (p *awsProvisioner) EnsureIdentity(ctx context.Context, region, domain, mailFrom string, adopt bool) (Identity, error) {
 	if err := p.checkRegion(region); err != nil {
 		return Identity{}, err
 	}
 	var tokens []string
+	created := false
 	out, err := p.ses.CreateEmailIdentity(ctx, &sesv2.CreateEmailIdentityInput{
 		EmailIdentity: aws.String(domain),
 	})
 	switch {
 	case err == nil:
+		created = true
 		if out.DkimAttributes != nil {
 			tokens = out.DkimAttributes.Tokens
 		}
+	case isAlreadyExists(err) && !adopt:
+		return Identity{}, fmt.Errorf("mail: identity %q in %s: %w", domain, region, ErrIdentityExists)
 	case isAlreadyExists(err):
 		got, gerr := p.ses.GetEmailIdentity(ctx, &sesv2.GetEmailIdentityInput{
 			EmailIdentity: aws.String(domain),
@@ -338,6 +346,7 @@ func (p *awsProvisioner) EnsureIdentity(ctx context.Context, region, domain, mai
 	return Identity{
 		ARN:        fmt.Sprintf("arn:aws:ses:%s:%s:identity/%s", region, p.account, domain),
 		DKIMTokens: tokens,
+		Created:    created,
 	}, nil
 }
 

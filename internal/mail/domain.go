@@ -47,6 +47,11 @@ type RegionState struct {
 	ConfigSet   string    `json:"config_set"`
 	Status      string    `json:"status"`
 	CheckedAt   time.Time `json:"checked_at"`
+	// Adopted marks an identity this account did not create but proved it
+	// controls the domain of (#216). CARLOS sends on it and never deletes
+	// it. Absent on every record written before it existed, which keeps
+	// those identities torn down as they always were.
+	Adopted bool `json:"adopted,omitempty"`
 }
 
 // DomainRecord is one sending domain.

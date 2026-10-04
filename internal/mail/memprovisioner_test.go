@@ -11,14 +11,14 @@ import (
 // the SAME tokens — fresh tokens would orphan the DNS already published.
 func TestMemEnsureIdentityIsIdempotentAndTokenStable(t *testing.T) {
 	ctx, p := context.Background(), NewMemProvisioner("1")
-	first, err := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "mail-eu-west-1.x.com")
+	first, err := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "mail-eu-west-1.x.com", true)
 	if err != nil {
 		t.Fatalf("EnsureIdentity: %v", err)
 	}
 	if len(first.DKIMTokens) != 3 {
 		t.Fatalf("want 3 DKIM tokens, got %d", len(first.DKIMTokens))
 	}
-	second, err := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "mail-eu-west-1.x.com")
+	second, err := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "mail-eu-west-1.x.com", true)
 	if err != nil {
 		t.Fatalf("re-EnsureIdentity: %v", err)
 	}
@@ -27,10 +27,30 @@ func TestMemEnsureIdentityIsIdempotentAndTokenStable(t *testing.T) {
 	}
 }
 
+// Without adopt, the fake refuses an existing identity untouched, as SES
+// does through awsProvisioner (#216).
+func TestMemEnsureIdentityWithoutAdoptRefusesUntouched(t *testing.T) {
+	ctx, p := context.Background(), NewMemProvisioner("1")
+	first, err := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "m1.x.com", false)
+	if err != nil || !first.Created {
+		t.Fatalf("create = %+v, %v", first, err)
+	}
+	if _, err := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "m2.x.com", false); !errors.Is(err, ErrIdentityExists) {
+		t.Fatalf("re-ensure without adopt = %v, want ErrIdentityExists", err)
+	}
+	if got := p.Identities[identityKey("eu-west-1", "x.com")].MailFrom; got != "m1.x.com" {
+		t.Fatalf("MAIL FROM rewritten to %q without adopt", got)
+	}
+	again, err := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "m1.x.com", true)
+	if err != nil || again.Created {
+		t.Fatalf("adopt = %+v, %v; want the existing identity, not Created", again, err)
+	}
+}
+
 func TestMemIdentitiesAreRegionScoped(t *testing.T) {
 	ctx, p := context.Background(), NewMemProvisioner("1")
-	eu, _ := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "mail-eu-west-1.x.com")
-	us, _ := p.EnsureIdentity(ctx, "us-east-1", "x.com", "mail-us-east-1.x.com")
+	eu, _ := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "mail-eu-west-1.x.com", true)
+	us, _ := p.EnsureIdentity(ctx, "us-east-1", "x.com", "mail-us-east-1.x.com", true)
 	if eu.ARN == us.ARN {
 		t.Fatal("one ARN served two regions")
 	}
@@ -124,10 +144,10 @@ func TestMemFailNextIsOneShot(t *testing.T) {
 	ctx, p := context.Background(), NewMemProvisioner("1")
 	boom := errors.New("boom")
 	p.FailNext["EnsureIdentity"] = boom
-	if _, err := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "m.x.com"); !errors.Is(err, boom) {
+	if _, err := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "m.x.com", true); !errors.Is(err, boom) {
 		t.Fatalf("first call = %v, want boom", err)
 	}
-	if _, err := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "m.x.com"); err != nil {
+	if _, err := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "m.x.com", true); err != nil {
 		t.Fatalf("second call = %v, want nil", err)
 	}
 }
@@ -138,7 +158,7 @@ func TestMemFailNextIsOneShot(t *testing.T) {
 func TestMemProvisionerRefusesToDeleteAnAssociatedIdentity(t *testing.T) {
 	ctx := context.Background()
 	p := NewMemProvisioner("1")
-	id, err := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "mail-eu-west-1.x.com")
+	id, err := p.EnsureIdentity(ctx, "eu-west-1", "x.com", "mail-eu-west-1.x.com", true)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -112,7 +112,7 @@ func TestAPISessionEmailDomainEnsureWireShape(t *testing.T) {
 func TestAPISessionEmailDomainEnsureConflictIsPermanent(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusConflict)
-		json.NewEncoder(w).Encode(map[string]any{"error": "this domain is already claimed by another CARLOS account — choose a different domain"})
+		json.NewEncoder(w).Encode(map[string]any{"error": "sending domain unavailable"})
 	}))
 	defer ts.Close()
 
@@ -704,7 +704,7 @@ func newFakeEmailConsole(t *testing.T, verifiedAfter int) *fakeEmailConsole {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/email/domains"):
 			if fc.domainConflict {
 				w.WriteHeader(http.StatusConflict)
-				json.NewEncoder(w).Encode(map[string]any{"error": "this domain is already claimed by another CARLOS account — choose a different domain"})
+				json.NewEncoder(w).Encode(map[string]any{"error": "sending domain unavailable"})
 				return
 			}
 			pending := []map[string]any{}

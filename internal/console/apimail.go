@@ -1015,18 +1015,29 @@ func (s *Server) handleAPIEmailDomainEnsure(w http.ResponseWriter, r *http.Reque
 	d, writer := s.mailDeploymentFor()
 	rec, pending, err := mail.EnsureDomain(ctx, s.cfg.Releases, s.cfg.MailProvisioner, writer, d, acct.Sqid, app, domain, time.Now())
 	if err != nil {
-		// I3 (Task 17a review follow-up): ErrDomainClaimed is a PERMANENT
-		// refusal, not a transient failure — re-running buys the member
-		// nothing, because the outcome does not depend on anything that
-		// changes between attempts. Rendering it as the generic 502 below
-		// told a member to retry something that can never succeed, with a
-		// server-error status for a client-side condition. 409 names the
-		// real shape (a conflict with existing state) and the message stays
-		// neutral — mail.ErrDomainClaimed's own text never names the
-		// holding account, and this door must not add it back.
+		// I3 (Task 17a review follow-up): ErrDomainClaimed is a refusal a
+		// retry cannot change, not a transient failure. Rendering it as the
+		// generic 502 below told a member to retry, with a server-error
+		// status for a client-side condition. 409 names the real shape (a
+		// conflict with existing state).
+		//
+		// The message is the neutral one (#216), in the shape of the
+		// hostname door's hostUnavailableMsg: it used to say "already
+		// claimed by another CARLOS account", which confirmed to anybody
+		// that some tenant holds the name.
 		if errors.Is(err, mail.ErrDomainClaimed) {
-			jsonError(w, http.StatusConflict,
-				"this domain is already claimed by another CARLOS account — choose a different domain")
+			jsonError(w, http.StatusConflict, mailDomainUnavailableMsg)
+			return
+		}
+		// ErrIdentityNotOwned (#216): SES already has an identity for this
+		// domain that this account's claim did not create. The member is
+		// told exactly how to prove control, because the proof is the only
+		// way in and nobody can guess the record.
+		if errors.Is(err, mail.ErrIdentityNotOwned) {
+			jsonError(w, http.StatusConflict, fmt.Sprintf(
+				"%s already has a sending identity this account did not create. To use it, prove you control the domain: "+
+					"publish a TXT record at %s with the value %s, then add the domain again.",
+				domain, mail.ProofRecordName(domain), mail.ProofRecordValue(acct.Sqid)))
 			return
 		}
 		// Same reasoning for ErrNotOwnPlatformName: refused because of what
@@ -1055,6 +1066,11 @@ func (s *Server) handleAPIEmailDomainEnsure(w http.ResponseWriter, r *http.Reque
 		"pending": dnsRecordsOut(pending),
 	})
 }
+
+// mailDomainUnavailableMsg is the one refusal for a sending domain another
+// account holds, in the hostname door's neutral shape (hostUnavailableMsg):
+// it says no, and not who or whether anyone does.
+const mailDomainUnavailableMsg = "sending domain unavailable"
 
 // handleAPIEmailDomainVerify answers `carlos email domains verify`:
 // re-check SES's own verdict for this deployment's region and record it.
@@ -1095,6 +1111,12 @@ func (s *Server) handleAPIEmailDomainVerify(w http.ResponseWriter, r *http.Reque
 	// record last recorded.
 	rec, err := mail.VerifyDomain(ctx, s.cfg.Releases, s.cfg.MailProvisioner,
 		s.cfg.MailDeployment, acct.Sqid, domain, region, time.Now())
+	if errors.Is(err, mail.ErrDomainClaimed) {
+		// The claim lapsed unverified and another account took the domain
+		// (#216). The same neutral words as the add door.
+		jsonError(w, http.StatusConflict, mailDomainUnavailableMsg)
+		return
+	}
 	if err != nil {
 		log.Printf("console: api email domain verify %s/%s: %v", acct.Sqid, domain, err)
 		jsonError(w, http.StatusBadGateway, "could not check verification — try again")
