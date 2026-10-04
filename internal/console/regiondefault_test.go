@@ -262,7 +262,7 @@ func TestRegionGuessAPIHintsNeverLeak(t *testing.T) {
 		fx.srv.cfg.GeoIP = fakeLocator{"203.0.113.77": geo.Point{Lat: 51.5, Lon: -0.12}}
 		fx.srv.redirects = map[string]bool{"old.example": true}
 		var logs strings.Builder
-		restore := captureLog(&logs)
+		restore := captureLogTo(&logs)
 		req, _ := http.NewRequest(http.MethodPost, guessURL(fx), strings.NewReader(c.hints))
 		req.Host = "old.example"
 		req.Header.Set("Authorization", "Bearer "+token)

@@ -153,7 +153,7 @@ func TestGuessRegionSkipsSplitCapabilityRegions(t *testing.T) {
 // misdescribe it. A coded region without a point still logs.
 func TestRegionCandidatesHomeWithNoPointLogsNoO7(t *testing.T) {
 	var buf bytes.Buffer
-	restore := captureLog(&buf)
+	restore := captureLogTo(&buf)
 	defer restore()
 	noPointSaid.Delete("")
 	noPointSaid.Delete("odd")

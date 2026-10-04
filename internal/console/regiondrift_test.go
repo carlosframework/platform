@@ -31,7 +31,7 @@ func TestPlacementDiscrepancyLog(t *testing.T) {
 	put(provision.Record{Host: "uk.go.tito.io", Region: "uk"})
 	put(provision.Record{Host: "drift.go.tito.io"})
 	var logs strings.Builder
-	restore := captureLog(&logs)
+	restore := captureLogTo(&logs)
 	fx.srv.LogPlacementDiscrepancies(ctx)
 	restore()
 	out := logs.String()
@@ -59,7 +59,7 @@ func TestPlacementDiscrepancyLogSkipsRecordsOlderThanTheApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs strings.Builder
-	restore := captureLog(&logs)
+	restore := captureLogTo(&logs)
 	fx.srv.LogPlacementDiscrepancies(ctx)
 	restore()
 	if strings.Contains(logs.String(), "old.go.tito.io") {
@@ -74,7 +74,7 @@ func TestPlacementDiscrepancyLogListError(t *testing.T) {
 	fx.st.CreateAppInRegion(OpsAccountID, "blog", "p@k.dev", "uk", "chosen", time.Now())
 	fx.srv.cfg.Releases = failingList{fx.rel}
 	var logs strings.Builder
-	restore := captureLog(&logs)
+	restore := captureLogTo(&logs)
 	fx.srv.LogPlacementDiscrepancies(context.Background())
 	restore()
 	want := "console: placement discrepancy check " + release.OpsAccount + "/blog: bucket unreachable"
@@ -98,7 +98,7 @@ func TestPlacementDiscrepancyLogTruncated(t *testing.T) {
 		}
 	}
 	var logs strings.Builder
-	restore := captureLog(&logs)
+	restore := captureLogTo(&logs)
 	fx.srv.logPlacementDiscrepancies(ctx, 1)
 	restore()
 	want := "console: placement discrepancy check " + release.OpsAccount + "/blog: only the first 1 records were checked"
@@ -112,7 +112,7 @@ func TestPlacementDiscrepancyLogNoBucket(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.Releases = nil
 	var logs strings.Builder
-	restore := captureLog(&logs)
+	restore := captureLogTo(&logs)
 	fx.srv.LogPlacementDiscrepancies(context.Background())
 	restore()
 	if logs.Len() != 0 {

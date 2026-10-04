@@ -52,7 +52,7 @@ func TestClaimCheckFailureIsLogged(t *testing.T) {
 			acct := opsAccount(t, fx)
 			tc.breakStore(t, fx)
 			buf := captureLog(t)
-			outcome, placed, held := fx.srv.claimApp(context.Background(), acct, "logged-site", "paul@keymail.dev", "", true)
+			outcome, placed, held := fx.srv.claimApp(context.Background(), acct, "logged-site", "paul@keymail.dev", "", true, regionReq{})
 			if outcome != claimCheckFailed || placed != "" || held != nil {
 				t.Fatalf("claimApp = %v, %q, %v; want claimCheckFailed", outcome, placed, held)
 			}

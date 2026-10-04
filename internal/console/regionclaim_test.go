@@ -167,7 +167,7 @@ func TestClaimLogsOneRegionLineInEverySwitchState(t *testing.T) {
 		fx, token := regionFixture(t)
 		fx.srv.cfg.AppRegions, fx.srv.cfg.HomeRegion = c.on, c.home
 		var logs bytes.Buffer
-		restore := captureLog(&logs)
+		restore := captureLogTo(&logs)
 		status, res := postJSON(t, newAppURL(fx), map[string]string{"name": c.app, "region": "uk"}, token)
 		restore()
 		if status != http.StatusOK {
@@ -192,7 +192,7 @@ func TestClaimLostAfterResolutionWritesNothing(t *testing.T) {
 		}
 	}
 	var logs bytes.Buffer
-	restore := captureLog(&logs)
+	restore := captureLogTo(&logs)
 	status, _ := postJSON(t, newAppURL(fx), map[string]string{"name": "racy", "region": "uk"}, token)
 	restore()
 	if status != http.StatusConflict {
@@ -213,7 +213,7 @@ func TestClaimHeldApexWritesNothing(t *testing.T) {
 	fx.srv.cfg.AppsDomain = "oncarlos.test"
 	fx.addRoute(t, registry.Route{Host: "beta." + fx.sqid + ".oncarlos.test", App: "kass", Account: fx.sqid, Kind: "instance"})
 	var logs bytes.Buffer
-	restore := captureLog(&logs)
+	restore := captureLogTo(&logs)
 	status, _ := postJSON(t, newAppURL(fx), map[string]string{"name": "beta", "timezone": "Europe/London"}, token)
 	restore()
 	if status != http.StatusConflict {

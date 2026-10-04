@@ -241,7 +241,7 @@ func TestIncompleteEvidenceIsLoggedOnce(t *testing.T) {
 		setBoxSnapshot(t, s, key, time.Now())
 	}
 	var buf bytes.Buffer
-	restore := captureLog(&buf)
+	restore := captureLogTo(&buf)
 	defer restore()
 	livenessSaid.Delete("incomplete")
 	for i := 0; i < 2; i++ {
@@ -312,7 +312,7 @@ func (failingList) List(context.Context, string) ([]string, error) {
 	return nil, errors.New("bucket unreachable")
 }
 
-func captureLog(w io.Writer) (restore func()) {
+func captureLogTo(w io.Writer) (restore func()) {
 	prev, flags := log.Writer(), log.Flags()
 	log.SetOutput(w)
 	return func() { log.SetOutput(prev); log.SetFlags(flags) }
@@ -418,7 +418,7 @@ func TestLiveEdgesSnapshotLoadFailureIsNotFreshAndLoggedOnce(t *testing.T) {
 	}
 	setBoxSnapshot(t, s, "uk-box", time.Now())
 	var buf bytes.Buffer
-	restore := captureLog(&buf)
+	restore := captureLogTo(&buf)
 	defer restore()
 	livenessSaid.Delete("load")
 	for i := 0; i < 2; i++ {
@@ -726,7 +726,7 @@ func TestRegionCandidatesFoldTheHomesName(t *testing.T) {
 // the line carries no caller coordinates (there are none to carry).
 func TestRegionCandidatesLogAMissingPointOnce(t *testing.T) {
 	var buf bytes.Buffer
-	restore := captureLog(&buf)
+	restore := captureLogTo(&buf)
 	defer restore()
 	noPointSaid.Delete("odd") // the throttle is process-wide; -count=N reruns this test
 	odd := edgeJSON("odd-box", "3.3.3.3", "xx-nowhere-1", "odd", eligibleBox)
