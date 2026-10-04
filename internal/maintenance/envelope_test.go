@@ -215,21 +215,28 @@ func TestEnvelopeLimitsAndInvalidConfiguration(t *testing.T) {
 }
 func TestEnvelopeCannotCrossAppconfigPurpose(t *testing.T) {
 	v, k, _, _ := fixture(t)
-	old, err := appconfig.Seal(k.PublicKey(), []byte(v.Plaintext))
+	appBinding := appconfig.Binding{Account: v.Binding.Account, App: v.Binding.App}
+	unbound, err := appconfig.SealUnbound(k.PublicKey(), []byte(v.Plaintext))
 	if err != nil {
 		t.Fatal(err)
 	}
-	refused(t, k, v.Binding, old)
-	oldRaw, err := base64.StdEncoding.DecodeString(old)
+	bound, err := appconfig.SealBound(k.PublicKey(), appBinding, []byte(v.Plaintext))
 	if err != nil {
 		t.Fatal(err)
 	}
-	refused(t, k, v.Binding, base64.StdEncoding.EncodeToString(append([]byte(envelopePrefix), oldRaw...)))
+	for _, old := range []string{unbound, bound} {
+		refused(t, k, v.Binding, old)
+		oldRaw, err := base64.StdEncoding.DecodeString(old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refused(t, k, v.Binding, base64.StdEncoding.EncodeToString(append([]byte(envelopePrefix), oldRaw...)))
+	}
 	newRaw, err := base64.StdEncoding.DecodeString(v.Envelope)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := appconfig.Open(k, base64.StdEncoding.EncodeToString(newRaw[len(envelopePrefix):])); err == nil || got != nil {
+	if got, err := appconfig.Open(k, appBinding, base64.StdEncoding.EncodeToString(newRaw[len(envelopePrefix):])); err == nil || got != nil {
 		t.Fatal("maintenance ciphertext opened as appconfig secret")
 	}
 }

@@ -19,7 +19,7 @@ func TestRenderEnvMergesPlainAndDecryptedSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePublicKey: %v", err)
 	}
-	envelope, err := Seal(pubKey, []byte("s3cr3t"))
+	envelope, err := Seal(pubKey, Binding{Account: "bab", App: "keymail"}, []byte("s3cr3t"))
 	if err != nil {
 		t.Fatalf("Seal: %v", err)
 	}
@@ -27,7 +27,7 @@ func TestRenderEnvMergesPlainAndDecryptedSecrets(t *testing.T) {
 		"LOG_LEVEL":  {Kind: "env", Value: "debug"},
 		"SES_SECRET": {Kind: "secret", Envelope: envelope},
 	}}
-	got, err := RenderEnv(m, privKey)
+	got, err := RenderEnv(m, privKey, Binding{Account: "bab", App: "keymail"})
 	if err != nil {
 		t.Fatalf("RenderEnv: %v", err)
 	}
@@ -57,7 +57,7 @@ func TestRenderEnvRejectsValuesSystemdWouldMangle(t *testing.T) {
 		m := &Manifest{Schema: 1, App: "keymail", Vars: map[string]Var{
 			"BAD": {Kind: "env", Value: val},
 		}}
-		_, err := RenderEnv(m, nil)
+		_, err := RenderEnv(m, nil, Binding{Account: "bab", App: "keymail"})
 		if err == nil {
 			t.Errorf("%s: RenderEnv accepted %q, want an error", name, val)
 			continue
@@ -76,7 +76,7 @@ func TestRenderEnvAcceptsOrdinaryPunctuation(t *testing.T) {
 	m := &Manifest{Schema: 1, App: "keymail", Vars: map[string]Var{
 		"DATABASE_URL": {Kind: "env", Value: val},
 	}}
-	got, err := RenderEnv(m, nil)
+	got, err := RenderEnv(m, nil, Binding{Account: "bab", App: "keymail"})
 	if err != nil {
 		t.Fatalf("RenderEnv: %v", err)
 	}

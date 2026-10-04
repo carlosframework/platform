@@ -854,7 +854,7 @@ func writeSMTPEnv(ctx context.Context, s release.Store, sealPub *ecdh.PublicKey,
 	if err := appconfig.ValidVarValue(password); err != nil {
 		return fmt.Errorf("mail: minted credential for %s is not EnvironmentFile-safe: %w", passName, err)
 	}
-	env, err := appconfig.Seal(sealPub, []byte(password))
+	env, err := appconfig.Seal(sealPub, appconfig.Binding{Account: acct, App: app}, []byte(password))
 	if err != nil {
 		return fmt.Errorf("mail: seal %s: %w", passName, err)
 	}

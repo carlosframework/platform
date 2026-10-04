@@ -545,7 +545,7 @@ func openSecret(t *testing.T, priv string, v appconfig.Var) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, err := appconfig.Open(pk, v.Envelope)
+	plain, err := appconfig.Open(pk, appconfig.Binding{Account: release.OpsAccount, App: "titogo"}, v.Envelope)
 	if err != nil {
 		t.Fatalf("open envelope: %v", err)
 	}

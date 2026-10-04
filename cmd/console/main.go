@@ -267,6 +267,8 @@ func serve() {
 	// same one the server got.
 	rel := openStore()
 	dbBucket, dbRegion, dbPrefix, placement := dbDoorWiring()
+	// Before the server exists: every door that seals reads this switch.
+	appconfig.SetBoundSealing(secretsEnvelopeV2())
 	srv, err := console.NewServer(console.Config{
 		Origin:   origin,
 		Keymail:  envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
@@ -863,6 +865,25 @@ func redirectHosts() []string {
 		}
 	}
 	return out
+}
+
+// secretsEnvelopeV2 parses CONSOLE_SECRETS_ENVELOPE_V2: whether secrets this
+// console seals (relay, mail, object storage) and the CLI seals through it
+// are bound v2 envelopes (appconfig.Binding, discussion #220). Off by
+// default, because a box on a binary that predates v2 cannot open one and
+// its whole config render for that app stalls. Turn it on once every box
+// runs a build that reads v2. A value strconv.ParseBool cannot read stops
+// the boot, as for the other boolean settings.
+func secretsEnvelopeV2() bool {
+	v := strings.TrimSpace(os.Getenv("CONSOLE_SECRETS_ENVELOPE_V2"))
+	if v == "" {
+		return false
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		log.Fatalf("console: CONSOLE_SECRETS_ENVELOPE_V2 %q is not a boolean (use true or false)", v)
+	}
+	return b
 }
 
 // reservePlatformDomains parses CONSOLE_RESERVE_PLATFORM_DOMAINS, the opt-in

@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/appconfig"
@@ -825,17 +826,22 @@ func secretsPubKey() *ecdh.PublicKey {
 // encrypts. Neither present: a fatal naming both fixes — CARLOS_SECRETS_KEY
 // (the PRIVATE half) never leaves the box holding it, so there is no third
 // way to get a key here.
-func secretsPubKeyAPI(sess *apiSession, account apiAcct, app string) *ecdh.PublicKey {
+//
+// It also returns the account sqid to bind the envelopes to, which only the
+// console can supply (the flag may be a name), so the GET is made even when
+// the key comes from the environment. "" means the console does not write
+// bound envelopes (switched off, or too old); the caller seals v1 then.
+func secretsPubKeyAPI(sess *apiSession, account apiAcct, app string) (*ecdh.PublicKey, string) {
+	cfg, err := sess.configGet(context.Background(), account, app, "")
+	if err != nil {
+		log.Fatal(err)
+	}
 	if raw := os.Getenv("CARLOS_SECRETS_PUBKEY"); raw != "" {
 		k, err := appconfig.ParsePublicKey(raw, "CARLOS_SECRETS_PUBKEY")
 		if err != nil {
 			log.Fatal(err)
 		}
-		return k
-	}
-	cfg, err := sess.configGet(context.Background(), account, app, "")
-	if err != nil {
-		log.Fatal(err)
+		return k, cfg.SecretsAccount
 	}
 	if cfg.SecretsPubkey == "" {
 		log.Fatal("no CARLOS_SECRETS_PUBKEY in env and this console does not serve one — " +
@@ -845,7 +851,33 @@ func secretsPubKeyAPI(sess *apiSession, account apiAcct, app string) *ecdh.Publi
 	if err != nil {
 		log.Fatal(err)
 	}
-	return k
+	return k, cfg.SecretsAccount
+}
+
+// secretsEnvelopeV2Env reads CONSOLE_SECRETS_ENVELOPE_V2 for direct-bucket
+// `secrets set`, with the console's own rule: unset is false, and a value
+// that is not a boolean stops rather than guessing.
+func secretsEnvelopeV2Env() bool {
+	v := strings.TrimSpace(os.Getenv("CONSOLE_SECRETS_ENVELOPE_V2"))
+	if v == "" {
+		return false
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		log.Fatalf("CONSOLE_SECRETS_ENVELOPE_V2 %q is not a boolean (use true or false)", v)
+	}
+	return b
+}
+
+// sealSecretAPI seals one value for API-mode `secrets set`: bound to
+// (account, app) when the console named the account — which it does only
+// while its deployment writes v2 (CONSOLE_SECRETS_ENVELOPE_V2) — and v1
+// otherwise, which every box and every console door accepts.
+func sealSecretAPI(pub *ecdh.PublicKey, account, app string, v []byte) (string, error) {
+	if account == "" {
+		return appconfig.SealUnbound(pub, v)
+	}
+	return appconfig.SealBound(pub, appconfig.Binding{Account: account, App: app}, v)
 }
 
 func runSecretsSet(args []string) {
@@ -910,10 +942,10 @@ func runSecretsSet(args []string) {
 		// only symptom is a render failure in the hourly adopt log.
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
-		pub := secretsPubKeyAPI(sess, acct, app2)
+		pub, sealAcct := secretsPubKeyAPI(sess, acct, app2)
 		set := make(map[string]appconfig.Var, len(kv))
 		for k, v := range kv {
-			env, err := appconfig.Seal(pub, []byte(v))
+			env, err := sealSecretAPI(pub, sealAcct, app2, []byte(v))
 			if err != nil {
 				log.Fatalf("seal %s: %v", k, err)
 			}
@@ -933,16 +965,20 @@ func runSecretsSet(args []string) {
 		log.Fatal(usage)
 	}
 	pub := secretsPubKey()
+	acct := acctOf()
+	// Direct-bucket mode has no console to ask, so the deployment's switch
+	// comes from the operator's environment under the console's own name.
+	appconfig.SetBoundSealing(secretsEnvelopeV2Env())
 	sealed := make(map[string]string, len(kv))
 	for k, v := range kv {
-		env, err := appconfig.Seal(pub, []byte(v))
+		env, err := appconfig.Seal(pub, appconfig.Binding{Account: acct, App: *app}, []byte(v))
 		if err != nil {
 			log.Fatalf("seal %s: %v", k, err)
 		}
 		sealed[k] = env
 	}
 	store := openStore()
-	if err := saveSecrets(context.Background(), store, acctOf(), *app, *environment, sealed); err != nil {
+	if err := saveSecrets(context.Background(), store, acct, *app, *environment, sealed); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("%s %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), *app, bundleLabel(*environment))

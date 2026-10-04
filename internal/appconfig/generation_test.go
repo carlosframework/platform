@@ -204,7 +204,7 @@ func testEnvelope(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("ParsePublicKey: %v", err)
 	}
-	envelope, err := Seal(pubKey, []byte("shh"))
+	envelope, err := Seal(pubKey, Binding{Account: "bab", App: "keymail"}, []byte("shh"))
 	if err != nil {
 		t.Fatalf("Seal: %v", err)
 	}

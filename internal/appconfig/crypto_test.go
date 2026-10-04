@@ -21,6 +21,8 @@ func fixedScalar(b byte) []byte {
 	return s
 }
 
+var testBinding = Binding{Account: "bab", App: "keymail"}
+
 // TestSealOpenGoldenVector pins the wire format (ephPub(65) || nonce(12) ||
 // ciphertext, base64) against a fixed ephemeral key and nonce so a future
 // change to field order, sizes, or the HKDF info string breaks loudly
@@ -44,14 +46,16 @@ func TestSealOpenGoldenVector(t *testing.T) {
 
 	const wantEnvelope = "BKtNPVwwBQiJVQNbG6mW7bJMPFZfpNRwU1bRNeKQcV29Pzvpof1ONhvRxqXEJnk/4+qdPPRg1qWtCl0sgEsTaUgBAgMEBQYHCAkKCwwPFyVKJUipEHkmgC9Wpeogyu3CLH/32CzrKb0y"
 
-	got, err := sealWith(ephPriv, nonce, recipientPriv.PublicKey(), plaintext)
+	got, err := sealWith(ephPriv, nonce, recipientPriv.PublicKey(), "", hkdfInfo, nil, plaintext)
 	if err != nil {
 		t.Fatalf("sealWith: %v", err)
 	}
 	if got != wantEnvelope {
 		t.Fatalf("envelope drifted from the pinned wire format:\n got:  %s\n want: %s", got, wantEnvelope)
 	}
-	opened, err := Open(recipientPriv, got)
+	// SealUnbound is the same v1 shape; and a v1 envelope — every one in a
+	// production bucket today — opens under ANY binding (see Open).
+	opened, err := Open(recipientPriv, Binding{Account: "zzz", App: "other"}, got)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -73,11 +77,11 @@ func TestSealOpenRoundTripRandomKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePublicKey: %v", err)
 	}
-	envelope, err := Seal(pubKey, []byte("hello"))
+	envelope, err := SealBound(pubKey, testBinding, []byte("hello"))
 	if err != nil {
 		t.Fatalf("Seal: %v", err)
 	}
-	got, err := Open(privKey, envelope)
+	got, err := Open(privKey, testBinding, envelope)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -99,7 +103,7 @@ func TestOpenRejectsTamperedCiphertext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePublicKey: %v", err)
 	}
-	envelope, err := Seal(pubKey, []byte("hello"))
+	envelope, err := SealBound(pubKey, testBinding, []byte("hello"))
 	if err != nil {
 		t.Fatalf("Seal: %v", err)
 	}
@@ -109,7 +113,7 @@ func TestOpenRejectsTamperedCiphertext(t *testing.T) {
 	}
 	raw[len(raw)-1] ^= 0xFF // flip a ciphertext byte
 	tampered := base64.StdEncoding.EncodeToString(raw)
-	if _, err := Open(privKey, tampered); err == nil {
+	if _, err := Open(privKey, testBinding, tampered); err == nil {
 		t.Fatal("Open accepted tampered ciphertext, want an error")
 	}
 }
@@ -136,12 +140,19 @@ func TestCheckEnvelopeAcceptsSealed(t *testing.T) {
 		t.Fatalf("ParsePublicKey: %v", err)
 	}
 	for _, plaintext := range [][]byte{[]byte("s3kr1t"), []byte("x")} {
-		envelope, err := Seal(pubKey, plaintext)
+		envelope, err := SealBound(pubKey, testBinding, plaintext)
 		if err != nil {
 			t.Fatalf("Seal(%q): %v", plaintext, err)
 		}
 		if err := CheckEnvelope(envelope); err != nil {
 			t.Fatalf("CheckEnvelope rejected a Seal envelope for plaintext %q: %v", plaintext, err)
+		}
+		unbound, err := SealUnbound(pubKey, plaintext)
+		if err != nil {
+			t.Fatalf("SealUnbound(%q): %v", plaintext, err)
+		}
+		if err := CheckEnvelope(unbound); err != nil {
+			t.Fatalf("CheckEnvelope rejected a SealUnbound envelope for plaintext %q: %v", plaintext, err)
 		}
 	}
 }
@@ -163,9 +174,16 @@ func TestCheckEnvelopeRefusesEmptyValue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePublicKey: %v", err)
 	}
-	empty, err := Seal(pubKey, []byte{})
+	empty, err := SealBound(pubKey, testBinding, []byte{})
 	if err != nil {
 		t.Fatalf("Seal(empty): %v", err)
+	}
+	unboundEmpty, err := SealUnbound(pubKey, []byte{})
+	if err != nil {
+		t.Fatalf("SealUnbound(empty): %v", err)
+	}
+	if err := CheckEnvelope(unboundEmpty); err == nil || !strings.Contains(err.Error(), "empty value") {
+		t.Fatalf("CheckEnvelope on an unbound empty value: %v", err)
 	}
 	err = CheckEnvelope(empty)
 	if err == nil {
@@ -183,7 +201,7 @@ func TestCheckEnvelopeRefusesEmptyValue(t *testing.T) {
 	}
 	// One byte over the floor is a real secret and must survive — the
 	// shortest value this check must never eat.
-	oneByte, err := Seal(pubKey, []byte("x"))
+	oneByte, err := SealBound(pubKey, testBinding, []byte("x"))
 	if err != nil {
 		t.Fatalf("Seal(x): %v", err)
 	}

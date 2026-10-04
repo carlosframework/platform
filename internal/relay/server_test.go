@@ -598,13 +598,27 @@ func TestServerPermit(t *testing.T) {
 		"127.0.0.1", "::1", "169.254.169.254", "fe80::1", "10.0.0.1",
 		"172.16.5.5", "192.168.1.1", "fd00::1", "100.64.0.1", "172.31.9.9",
 		"0.0.0.0", "224.0.0.1",
+		// Discussion #220: "this network" beyond the unspecified address,
+		// IETF protocol assignments, benchmarking.
+		"0.1.2.3", "0.255.255.255", "192.0.0.8", "198.18.0.1", "198.19.255.254",
+		// NAT64 and 6to4 judged by the IPv4 address they carry.
+		"64:ff9b::a00:1", "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b::ac1f:909",
+		"2002:a00:1::1", "2002:a9fe:a9fe::", "2002:c0a8:101::1", "2002:0:0::1",
+		// IPv4-mapped forms are matched by the IPv4 ranges already.
+		"::ffff:10.0.0.1", "::ffff:198.18.0.1",
 	}
 	for _, ip := range refused {
 		if s.permit(client, net.ParseIP(ip)) {
 			t.Fatalf("peer %s was permitted", ip)
 		}
 	}
-	for _, ip := range []string{"203.0.113.5", "198.51.100.9", "2001:db8::1"} {
+	for _, ip := range []string{
+		"203.0.113.5", "198.51.100.9", "2001:db8::1",
+		// Neighbours of the new ranges stay reachable, and a public address
+		// behind NAT64 or 6to4 is an ordinary peer.
+		"1.0.0.1", "192.0.1.1", "198.17.255.255", "198.20.0.1",
+		"64:ff9b::808:808", "2002:808:808::1",
+	} {
 		if !s.permit(client, net.ParseIP(ip)) {
 			t.Fatalf("peer %s was refused", ip)
 		}

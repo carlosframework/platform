@@ -42,7 +42,7 @@ func TestGoldenRootSignedWrapperStillVerifies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParsePublicKey: %v", err)
 	}
-	p, err := verifyPointer(pub, []byte(goldenRootSignedWrapper), "kass", "canary/platform-adoption")
+	p, err := verifyPointer(pub, []byte(goldenRootSignedWrapper), "bab", "kass", "canary/platform-adoption")
 	if err != nil {
 		t.Fatalf("golden root-signed pointer no longer verifies: %v", err)
 	}

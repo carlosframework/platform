@@ -27,13 +27,14 @@ func ValidVarValue(val string) error {
 	return nil
 }
 
-// RenderEnv decrypts m's secret entries with priv and renders the whole
+// RenderEnv decrypts m's secret entries with priv, as the config of bind (the
+// route's account and app — see Binding), and renders the whole
 // manifest as EnvironmentFile-shaped `KEY=value\n` lines, keys sorted so
 // the output is deterministic and diffable against what's already on
 // disk. priv may be nil iff m has no "secret" entries (callers that know
 // they're only rendering plain env vars, e.g. a future env-only path,
 // don't need a key in hand).
-func RenderEnv(m *Manifest, priv *ecdh.PrivateKey) ([]byte, error) {
+func RenderEnv(m *Manifest, priv *ecdh.PrivateKey, bind Binding) ([]byte, error) {
 	keys := make([]string, 0, len(m.Vars))
 	for k := range m.Vars {
 		keys = append(keys, k)
@@ -50,7 +51,7 @@ func RenderEnv(m *Manifest, priv *ecdh.PrivateKey) ([]byte, error) {
 			if priv == nil {
 				return nil, fmt.Errorf("var %s: secret entry but no decryption key was supplied", k)
 			}
-			plain, err := Open(priv, v.Envelope)
+			plain, err := Open(priv, bind, v.Envelope)
 			if err != nil {
 				return nil, fmt.Errorf("decrypt %s: %w", k, err)
 			}

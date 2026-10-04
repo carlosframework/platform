@@ -197,13 +197,47 @@ type admitRec struct {
 
 // builtinDeny is the peer policy every relay carries whatever the operator
 // configures: loopback, link-local (the IMDS address included), RFC 1918,
-// unique-local and carrier-grade NAT space.
+// unique-local and carrier-grade NAT space; "this network" (0.0.0.0/8, which
+// Linux delivers to the local host, not only the unspecified address), the
+// IETF protocol-assignment block (192.0.0.0/24) and the benchmarking range
+// (198.18.0.0/15), none of which is a public peer (discussion #220).
+//
+// IPv6 forms that carry an IPv4 address — NAT64 (64:ff9b::/96) and 6to4
+// (2002::/16) — are not listed: they are judged by the address they embed
+// (see embeddedV4), so a NAT64 gateway cannot be used to reach 10.0.0.1 and
+// a public address behind either one still works.
 var builtinDeny = mustCIDRs(
 	"127.0.0.0/8", "::1/128",
 	"169.254.0.0/16", "fe80::/10",
 	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
 	"fc00::/7", "100.64.0.0/10",
+	"0.0.0.0/8", "192.0.0.0/24", "198.18.0.0/15",
 )
+
+// Prefixes whose addresses embed an IPv4 address: the NAT64 well-known
+// prefix carries it in the last 32 bits (RFC 6052), 6to4 in bits 16-47
+// (RFC 3056).
+var (
+	nat64Prefix = mustCIDRs("64:ff9b::/96")[0]
+	sixToFour   = mustCIDRs("2002::/16")[0]
+)
+
+// embeddedV4 returns the IPv4 address a NAT64 or 6to4 peer stands for, or
+// nil for any other address. An IPv4-mapped address (::ffff:a.b.c.d) needs
+// no help: net.IPNet.Contains already matches it against the IPv4 ranges.
+func embeddedV4(ip net.IP) net.IP {
+	ip16 := ip.To16()
+	if ip16 == nil || ip.To4() != nil {
+		return nil
+	}
+	switch {
+	case nat64Prefix.Contains(ip16):
+		return net.IPv4(ip16[12], ip16[13], ip16[14], ip16[15])
+	case sixToFour.Contains(ip16):
+		return net.IPv4(ip16[2], ip16[3], ip16[4], ip16[5])
+	}
+	return nil
+}
 
 func mustCIDRs(ss ...string) []*net.IPNet {
 	out := make([]*net.IPNet, 0, len(ss))
@@ -860,35 +894,53 @@ func (s *Server) permit(client net.Addr, peer net.IP) bool {
 		s.log("relay: permission refused for %s to %s: %s", client, peer, why)
 		return false
 	}
-	switch {
-	case peer == nil || peer.IsUnspecified():
+	if peer == nil {
 		return deny("unspecified address")
-	case peer.IsMulticast():
-		return deny("multicast address")
 	}
 	// Our own EIP is allowed: two clients that both relay here hold relay
 	// candidates on it and must reach each other.
 	if s.cfg.RelayIP != nil && peer.Equal(s.cfg.RelayIP) {
 		return true
 	}
+	if why := s.peerRefusal(peer); why != "" {
+		return deny(why)
+	}
+	// A NAT64 or 6to4 address is a route to the IPv4 address inside it, so
+	// that address has to pass too.
+	if v4 := embeddedV4(peer); v4 != nil {
+		if why := s.peerRefusal(v4); why != "" {
+			return deny(why + " (embedded in " + peer.String() + ")")
+		}
+	}
+	return true
+}
+
+// peerRefusal is permit's verdict on one address, "" when it may be reached.
+func (s *Server) peerRefusal(peer net.IP) string {
+	switch {
+	case peer.IsUnspecified():
+		return "unspecified address"
+	case peer.IsMulticast():
+		return "multicast address"
+	}
 	// ExtraAllow is the operator's (and the test fixture's) way to permit
 	// a range the built-in list denies. Empty on a real box.
 	for _, n := range s.allow {
 		if n.Contains(peer) {
-			return true
+			return ""
 		}
 	}
 	for _, n := range s.deny {
 		if n.Contains(peer) {
-			return deny("denied range " + n.String())
+			return "denied range " + n.String()
 		}
 	}
 	for _, ip := range s.local {
 		if peer.Equal(ip) {
-			return deny("the relay's own address")
+			return "the relay's own address"
 		}
 	}
-	return true
+	return ""
 }
 
 // --- metering ------------------------------------------------------------

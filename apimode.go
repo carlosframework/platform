@@ -2426,8 +2426,12 @@ type apiConfig struct {
 	Bundle        string
 	ExecDelivery  string
 	SecretsPubkey string
-	Environments  []string
-	Vars          []apiConfigVar
+	// SecretsAccount is the account sqid secrets for this app are sealed
+	// for; "" from a console that predates bound envelopes (see
+	// handleAPIConfigGet).
+	SecretsAccount string
+	Environments   []string
+	Vars           []apiConfigVar
 }
 
 // configGet reads one app's config bundle through the console — the default
@@ -2458,11 +2462,12 @@ func (s *apiSession) configGet(ctx context.Context, a apiAcct, app, environment 
 		return apiConfig{}, apiErrorFromBody(status, body)
 	}
 	var res struct {
-		Bundle        string   `json:"bundle"`
-		ExecDelivery  string   `json:"exec_delivery"`
-		SecretsPubkey string   `json:"secrets_pubkey"`
-		Environments  []string `json:"environments"`
-		Vars          []struct {
+		Bundle         string   `json:"bundle"`
+		ExecDelivery   string   `json:"exec_delivery"`
+		SecretsPubkey  string   `json:"secrets_pubkey"`
+		SecretsAccount string   `json:"secrets_account"`
+		Environments   []string `json:"environments"`
+		Vars           []struct {
 			Key   string `json:"key"`
 			Kind  string `json:"kind"`
 			Value string `json:"value"`
@@ -2472,11 +2477,12 @@ func (s *apiSession) configGet(ctx context.Context, a apiAcct, app, environment 
 		return apiConfig{}, fmt.Errorf("config: unreadable response: %w", err)
 	}
 	out := apiConfig{
-		Bundle:        res.Bundle,
-		ExecDelivery:  res.ExecDelivery,
-		SecretsPubkey: res.SecretsPubkey,
-		Environments:  res.Environments,
-		Vars:          make([]apiConfigVar, len(res.Vars)),
+		Bundle:         res.Bundle,
+		ExecDelivery:   res.ExecDelivery,
+		SecretsPubkey:  res.SecretsPubkey,
+		SecretsAccount: res.SecretsAccount,
+		Environments:   res.Environments,
+		Vars:           make([]apiConfigVar, len(res.Vars)),
 	}
 	for i, v := range res.Vars {
 		out.Vars[i] = apiConfigVar{Key: v.Key, Kind: v.Kind, Value: v.Value}

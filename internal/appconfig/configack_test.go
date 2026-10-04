@@ -45,7 +45,7 @@ func sealRelayConfig(t *testing.T, ctx context.Context, s release.Store, pub *ec
 	if err != nil {
 		t.Fatalf("relay.BuildConfig: %v", err)
 	}
-	envelope, err := Seal(pub, []byte(value))
+	envelope, err := Seal(pub, Binding{Account: acct, App: app}, []byte(value))
 	if err != nil {
 		t.Fatalf("Seal: %v", err)
 	}

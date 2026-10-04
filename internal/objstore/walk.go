@@ -816,7 +816,7 @@ func writeEnv(ctx context.Context, s release.Store, sealPub *ecdh.PublicKey,
 		if err := appconfig.ValidVarValue(half.plain); err != nil {
 			return fmt.Errorf("objstore: minted credential for %s is not EnvironmentFile-safe: %w", half.name, err)
 		}
-		env, err := appconfig.Seal(sealPub, []byte(half.plain))
+		env, err := appconfig.Seal(sealPub, appconfig.Binding{Account: acct, App: app}, []byte(half.plain))
 		if err != nil {
 			return fmt.Errorf("objstore: seal %s: %w", half.name, err)
 		}

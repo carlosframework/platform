@@ -1148,7 +1148,7 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 	// agent-ownership exists to prevent. The asymmetry with sync.go's
 	// unit path (which does apply it, unconditionally, because cache
 	// construction is unconditional there) is correct; do not "fix" it.
-	rendered, err := RenderEnv(m, priv)
+	rendered, err := RenderEnv(m, priv, routeBinding(rt))
 	if err != nil {
 		fmt.Printf("  %s: render config: %v\n", rt.Host, err)
 		return
@@ -1187,7 +1187,7 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 	bounceErr := bounceLogged(rt.Host, bounce)
 	if ack != nil {
 		a := ConfigAck{Schema: ConfigAckSchema, Host: rt.Host, Shape: shapeOf(rt), At: time.Now(), InstanceConfigETag: instETag}
-		if suffixes, err := relaySuffixesFromRelayVar(m, priv); err != nil {
+		if suffixes, err := relaySuffixesFromRelayVar(m, priv, routeBinding(rt)); err != nil {
 			fmt.Printf("  %s: config updated, but CARLOS_RELAY could not be read for the config-ack: %v\n", rt.Host, err)
 		} else {
 			a.RelaySuffixes = suffixes

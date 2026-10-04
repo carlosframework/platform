@@ -76,7 +76,7 @@ func TestGrantInDeliversToTheEnvironmentBundle(t *testing.T) {
 	if sealed.Kind != "secret" || sealed.Envelope == "" {
 		t.Fatalf("TITO_S3_SECRET_KEY = %+v, want a sealed secret", sealed)
 	}
-	plain, err := appconfig.Open(priv, sealed.Envelope)
+	plain, err := appconfig.Open(priv, appconfig.Binding{Account: "bab", App: "titogo"}, sealed.Envelope)
 	if err != nil {
 		t.Fatal(err)
 	}

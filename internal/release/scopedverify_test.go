@@ -57,7 +57,7 @@ func scopedFixture(t *testing.T, rungs []string, ttl time.Duration) (root ed2551
 // really be written.
 func signAs(t *testing.T, sg Signer, app, channel, version string) []byte {
 	t.Helper()
-	w, err := signPointer(sg, &ChannelPointer{App: app, Channel: channel, Version: version})
+	w, err := signPointer(sg, &ChannelPointer{Account: "bab", App: app, Channel: channel, Version: version})
 	if err != nil {
 		t.Fatalf("signPointer(%s): %v", channel, err)
 	}
@@ -98,7 +98,7 @@ func TestGoldenGrantSignedWrapperShapeAndVerification(t *testing.T) {
 		t.Fatalf("grant sub-object keys = %v, want %v", got, want)
 	}
 
-	p, err := verifyPointer(rootPubKey(t), []byte(goldenGrantSignedWrapper), "kass", "edge")
+	p, err := verifyPointer(rootPubKey(t), []byte(goldenGrantSignedWrapper), "bab", "kass", "edge")
 	if err != nil {
 		t.Fatalf("golden grant-signed pointer does not verify: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestVerifyEnforcesGrantScope(t *testing.T) {
 
 	for _, ch := range []string{"canary/keymail", "edge"} {
 		w := signAs(t, sg, "kass", ch, "9f3c1ad")
-		if _, err := verifyPointer(rootPub, w, "kass", ch); err != nil {
+		if _, err := verifyPointer(rootPub, w, "bab", "kass", ch); err != nil {
 			t.Errorf("in-scope channel %q did not verify: %v", ch, err)
 		}
 	}
@@ -153,7 +153,7 @@ func TestVerifyEnforcesGrantScope(t *testing.T) {
 	// promote path.
 	for _, ch := range []string{"beta", "stable"} {
 		w := forgePointerAs(t, sg, "kass", ch, "9f3c1ad", time.Now().UTC().Truncate(time.Second))
-		_, err := verifyPointer(rootPub, w, "kass", ch)
+		_, err := verifyPointer(rootPub, w, "bab", "kass", ch)
 		if err == nil {
 			t.Fatalf("out-of-scope channel %q verified", ch)
 		}
@@ -217,13 +217,13 @@ func TestExpiryGatesPromotionNotAdoption(t *testing.T) {
 	// pointer that went dark on the grant's expiry date would take a running
 	// route's channel resolution with it.
 	w := forgePointerAs(t, sg, "kass", "edge", "9f3c1ad", time.Date(2025, 2, 1, 0, 0, 0, 0, time.UTC))
-	if _, err := verifyPointer(rootPub, w, "kass", "edge"); err != nil {
+	if _, err := verifyPointer(rootPub, w, "bab", "kass", "edge"); err != nil {
 		t.Fatalf("a pointer promoted while the grant was valid stopped verifying: %v", err)
 	}
 
 	// Promoted one second after expiry: dead, and it says why.
 	late := forgePointerAs(t, sg, "kass", "edge", "9f3c1ad", g.ExpiresAt.Add(time.Second))
-	_, err := verifyPointer(rootPub, late, "kass", "edge")
+	_, err := verifyPointer(rootPub, late, "bab", "kass", "edge")
 	if err == nil {
 		t.Fatal("a pointer promoted after the grant expired verified")
 	}
@@ -232,7 +232,7 @@ func TestExpiryGatesPromotionNotAdoption(t *testing.T) {
 	}
 
 	// And the promote side refuses to sign with it at all, now.
-	if _, err := signPointer(sg, &ChannelPointer{App: "kass", Channel: "edge", Version: "9f3c1ad"}); err == nil {
+	if _, err := signPointer(sg, &ChannelPointer{Account: "bab", App: "kass", Channel: "edge", Version: "9f3c1ad"}); err == nil {
 		t.Fatal("an expired grant signed a new pointer")
 	}
 }
@@ -263,7 +263,7 @@ func TestGrantChainFailuresAreDistinct(t *testing.T) {
 
 	// (1) grant signed by a key that is not the root.
 	forged := withGrant(t, good, forgeGrantSub(t, notRoot, *sg.scope))
-	if _, err := verifyPointer(rootPub, forged, "kass", "edge"); err == nil {
+	if _, err := verifyPointer(rootPub, forged, "bab", "kass", "edge"); err == nil {
 		t.Error("a grant signed by a non-root key was honoured")
 	} else if !strings.Contains(err.Error(), "key grant signature") {
 		t.Errorf("non-root grant refusal = %q", err)
@@ -279,7 +279,7 @@ func TestGrantChainFailuresAreDistinct(t *testing.T) {
 	}
 	sub.Payload = base64.StdEncoding.EncodeToString(widerPayload)
 	tampered := withGrant(t, good, &sub)
-	if _, err := verifyPointer(rootPub, tampered, "kass", "edge"); err == nil {
+	if _, err := verifyPointer(rootPub, tampered, "bab", "kass", "edge"); err == nil {
 		t.Error("a tampered grant payload was honoured")
 	} else if !strings.Contains(err.Error(), "key grant signature") {
 		t.Errorf("tampered grant refusal = %q", err)
@@ -294,7 +294,7 @@ func TestGrantChainFailuresAreDistinct(t *testing.T) {
 		t.Fatal(err)
 	}
 	mismatched := withGrant(t, good, otherSub)
-	if _, err := verifyPointer(rootPub, mismatched, "kass", "edge"); err == nil {
+	if _, err := verifyPointer(rootPub, mismatched, "bab", "kass", "edge"); err == nil {
 		t.Error("a grant for a different key was honoured")
 	} else if !strings.Contains(err.Error(), "channel pointer signature") {
 		t.Errorf("mismatched-key refusal = %q, want it to name the POINTER signature", err)
@@ -355,7 +355,7 @@ func TestScopedPointerWithoutItsGrantIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	sw.Grant = nil
-	if _, err := verifyPointer(rootPub, mustJSON(t, sw), "kass", "edge"); err == nil {
+	if _, err := verifyPointer(rootPub, mustJSON(t, sw), "bab", "kass", "edge"); err == nil {
 		t.Fatal("a scoped signature was accepted as a root signature")
 	}
 }
@@ -368,13 +368,13 @@ func TestScopedPointerWithoutItsGrantIsRefused(t *testing.T) {
 // fails; it is what makes "a caller forgot to check" not a vulnerability.
 func TestSignPointerRefusesOutOfScope(t *testing.T) {
 	_, _, sg := scopedFixture(t, []string{RungCanary, RungEdge}, 30*24*time.Hour)
-	if _, err := signPointer(sg, &ChannelPointer{App: "kass", Channel: "stable", Version: "9f3c1ad"}); err == nil {
+	if _, err := signPointer(sg, &ChannelPointer{Account: "bab", App: "kass", Channel: "stable", Version: "9f3c1ad"}); err == nil {
 		t.Fatal("a canary/edge signer signed stable")
 	}
-	if _, err := signPointer(sg, &ChannelPointer{App: "kass", Channel: "beta", Version: "9f3c1ad"}); err == nil {
+	if _, err := signPointer(sg, &ChannelPointer{Account: "bab", App: "kass", Channel: "beta", Version: "9f3c1ad"}); err == nil {
 		t.Fatal("a canary/edge signer signed beta")
 	}
-	if _, err := signPointer(sg, &ChannelPointer{App: "kass", Channel: "edge", Version: "9f3c1ad"}); err != nil {
+	if _, err := signPointer(sg, &ChannelPointer{Account: "bab", App: "kass", Channel: "edge", Version: "9f3c1ad"}); err != nil {
 		t.Fatalf("a canary/edge signer refused edge: %v", err)
 	}
 }

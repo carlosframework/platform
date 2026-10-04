@@ -148,7 +148,7 @@ func sealedFor(t *testing.T, plaintext string) (pub, priv, envelope string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	envelope, err = appconfig.Seal(pk, []byte(plaintext))
+	envelope, err = appconfig.Seal(pk, appconfig.Binding{Account: release.OpsAccount, App: "titogo"}, []byte(plaintext))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,6 +269,34 @@ func TestAPIConfigGetSecretsPubkey(t *testing.T) {
 	}
 }
 
+// The GET names the account sqid a secret for this app is bound to — the
+// CLI may only know the account by name — and only while the deployment
+// writes bound (v2) envelopes: its presence is what makes the CLI seal v2,
+// so with CONSOLE_SECRETS_ENVELOPE_V2 off (the default) it must be absent
+// and the CLI keeps writing v1 that every box can open (discussion #220).
+func TestAPIConfigGetNamesTheSecretsAccountOnlyWhenV2IsOn(t *testing.T) {
+	fx, token := configFixture(t, "code-config-secrets-account")
+	t.Cleanup(func() { appconfig.SetBoundSealing(false) })
+
+	appconfig.SetBoundSealing(false)
+	status, out := getJSON(t, configURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("GET = %d %v", status, out)
+	}
+	if _, ok := out["secrets_account"]; ok {
+		t.Fatalf("secrets_account served with bound sealing off: %v", out["secrets_account"])
+	}
+
+	appconfig.SetBoundSealing(true)
+	status, out = getJSON(t, configURL(fx, "titogo"), token)
+	if status != http.StatusOK {
+		t.Fatalf("GET = %d %v", status, out)
+	}
+	if got := str(t, out, "secrets_account"); got != release.OpsAccount {
+		t.Fatalf("secrets_account = %q, want %q", got, release.OpsAccount)
+	}
+}
+
 // ---- PUT: the round trips ---------------------------------------------------
 
 // TestAPIConfigPutRoundTrip is the property the whole feature rests on: an
@@ -345,7 +373,7 @@ func TestAPIConfigPutRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opened, err := appconfig.Open(pk, m.Vars["BANK_KEY"].Envelope)
+	opened, err := appconfig.Open(pk, appconfig.Binding{Account: release.OpsAccount, App: "titogo"}, m.Vars["BANK_KEY"].Envelope)
 	if err != nil {
 		t.Fatalf("stored envelope does not open: %v", err)
 	}
@@ -891,7 +919,7 @@ func TestAPIConfigPutLargeEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := appconfig.Open(pk, m.Vars["BIG_KEY"].Envelope)
+	got, err := appconfig.Open(pk, appconfig.Binding{Account: release.OpsAccount, App: "titogo"}, m.Vars["BIG_KEY"].Envelope)
 	if err != nil || len(got) != 16<<10 {
 		t.Fatalf("stored envelope does not open to the plaintext: %v", err)
 	}

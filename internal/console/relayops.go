@@ -589,7 +589,7 @@ func (s *Server) relayApplyConfig(ctx context.Context, acct, app string, rec *re
 	if err != nil {
 		return err
 	}
-	env, err := appconfig.Seal(pub, []byte(value))
+	env, err := appconfig.Seal(pub, appconfig.Binding{Account: acct, App: app}, []byte(value))
 	if err != nil {
 		return err
 	}
