@@ -215,11 +215,15 @@ func (l *fakeLease) Release(context.Context) error {
 type fakeBackend struct {
 	mu         sync.Mutex
 	acquires   int
+	admits     int // AdmitConfig calls
 	restores   int
 	starts     int
 	seeds      int
 	releases   int // lease releases — the failure paths' assertion
 	acquireErr error
+	// admitErr is what AdmitConfig answers: the config gate a retained-lease
+	// respawn must ask again (amadan #213).
+	admitErr error
 	// restoreFresh is what Restore reports: a first boot (local DB absent AND
 	// no replica). False by default, so every pre-seed test doubles as the
 	// "a restored instance is never seeded" case.
@@ -343,6 +347,16 @@ func (b *fakeBackend) Acquire(context.Context, registry.Route) (Lease, error) {
 		return nil, err
 	}
 	return &fakeLease{rep: rep, b: b}, nil
+}
+
+func (b *fakeBackend) AdmitConfig(context.Context, registry.Route) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.admits++
+	if b.admitErr != nil {
+		return &errConfigRefused{err: b.admitErr}
+	}
+	return nil
 }
 
 func (b *fakeBackend) Restore(context.Context, registry.Route) (bool, error) {

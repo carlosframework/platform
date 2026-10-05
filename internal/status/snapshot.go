@@ -133,6 +133,37 @@ type Probes struct {
 	// answer (no file yet, stat failed), means unknown and the host is left
 	// out of Metrics.RouteDBBytes rather than published as 0.
 	DBBytes func(dbPath string) *int64
+
+	// ConfigRefusals is the instances this box is CURRENTLY refusing to take
+	// because it cannot provide their config (amadan #213), as the host's
+	// config guard reports them; nil when it refuses nothing. They land in
+	// the private Metrics block only: they name hosts. ConfigRefusalsTotal is
+	// how many are refused in all when the guard capped the list.
+	ConfigRefusals      []ConfigRefusal
+	ConfigRefusalsTotal int
+	// ConfigGuard is "" in the normal mode and a words-only note when the
+	// config guard's explicit bypass is in effect on this box (amadan #213).
+	ConfigGuard string
+}
+
+// ConfigRefusal is one host this box is refusing to take because it cannot
+// provide that instance's config: no CARLOS_SECRETS_KEY, one that does not
+// parse, one that does not open the sealed config, or a store read it could
+// not complete (a box that cannot tell refuses). Reason is a closed word
+// (no_key, key_unparseable, cannot_open, store_error), never error text, so
+// nothing from the store or the crypto reaches a snapshot. Since is when the
+// host was first refused in this stretch, Last the most recent refusal, and
+// Count how many wake or admission attempts were refused.
+//
+// PRIVATE, like everything under Box.Metrics: the host is a real route name.
+// It is declared here, with the other wire types of the snapshot, so the
+// readers (console, operators) need not import the host agent to decode it.
+type ConfigRefusal struct {
+	Host   string    `json:"host"`
+	Reason string    `json:"reason"`
+	Since  time.Time `json:"since"`
+	Last   time.Time `json:"last"`
+	Count  int       `json:"count"`
 }
 
 // UpstreamState is one upstream's health as the edge's prober currently sees
@@ -258,6 +289,22 @@ type BoxMetrics struct {
 	// readers. A host whose file could not be sized is absent, never 0; the
 	// whole map is omitted when no route could be sized.
 	RouteDBBytes map[string]int64 `json:"route_db_bytes,omitempty"`
+	// ConfigRefusals is the hosts this box is refusing to take because it
+	// cannot provide their config (amadan #213). It is how an operator sees
+	// that a box is keyless, or holds the wrong key, without reading its
+	// journal: a keyed sibling takes these instances, and this list says why
+	// this box did not. Hostname-bearing, so it lives in this private block
+	// and nowhere else (BuildFleet never names Metrics). Omitted when empty.
+	ConfigRefusals []ConfigRefusal `json:"config_refusals,omitempty"`
+	// ConfigRefusalsTotal is the count of refused hosts when ConfigRefusals
+	// was capped, so a long list reads as long. Omitted when zero.
+	ConfigRefusalsTotal int `json:"config_refusals_total,omitempty"`
+	// ConfigGuard says the box's admission guard is bypassed, e.g.
+	// "bypassed (CARLOS_NO_SEALED_CONFIG)": it admits placed exec instances
+	// without checking their sealed config. Omitted in the normal mode, so an
+	// operator scanning snapshots sees only the boxes that are exposed. A
+	// fixed phrase, never a value from the environment.
+	ConfigGuard string `json:"config_guard,omitempty"`
 }
 
 // AliasReading is one alias hostname's status as CollectBox saw it this
@@ -650,7 +697,8 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" ||
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
 		len(routeVersions) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 ||
-		len(routeDBBytes) > 0 || p.Alerts != nil {
+		len(routeDBBytes) > 0 || len(p.ConfigRefusals) > 0 || p.ConfigGuard != "" ||
+		p.Alerts != nil {
 		box.Metrics = &BoxMetrics{
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
 			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes,
@@ -667,6 +715,10 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			// alongside another known field above, and omitempty drops it.
 			Upstreams:    p.Upstreams,
 			RouteDBBytes: routeDBBytes,
+			// A fresh copy: the guard's own slice is its to mutate.
+			ConfigRefusals:      append([]ConfigRefusal(nil), p.ConfigRefusals...),
+			ConfigRefusalsTotal: p.ConfigRefusalsTotal,
+			ConfigGuard:         p.ConfigGuard,
 		}
 	}
 

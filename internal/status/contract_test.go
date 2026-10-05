@@ -75,10 +75,14 @@ var allowedBoxKeys = map[string][]string{
 	"":                       {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries", "metrics"},
 	"routes":                 {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication":            {"healthy", "lag_seconds"},
-	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams"},
+	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "config_refusals", "config_refusals_total", "config_guard"},
 	"metrics.route_versions": {wildcardAnyKey},
 	"metrics.upstreams":      {wildcardAnyKey},
 	"metrics.upstreams.*[]":  {"addr", "up", "since", "fails", "last_error"},
+	// config_refusals (amadan #213) names hosts and a closed reason word, in
+	// the private block only. Pinned to the field level so a future field on
+	// the refusal is a publication decision too.
+	"metrics.config_refusals[]": {"host", "reason", "since", "last", "count"},
 }
 
 // allowedFleetKeys are THE schema for Fleet's JSON output. Same friction as
@@ -289,20 +293,27 @@ func fixtureProbes() status.Probes {
 	}
 
 	return status.Probes{
-		MachineID:     "test-machine-id",
-		Region:        "us-west-1",
-		Upstreams:     upstreams,
-		MemFrac:       &memFrac,
-		DiskFrac:      &diskFrac,
-		Listening:     listening,
-		LagSecs:       &lagSecs,
-		AdoptRunning:  &adopting,
-		MemTotalBytes: &memTotal,
-		MemAvailBytes: &memAvail,
-		Load1:         &load1,
-		DiskFreeBytes: &diskFree,
-		Release:       "contract-fixture-sha", // distinct from dryrun.go's "dryrun4242sha"
-		Tunnel:        "connected",            // distinct from dryrun.go's "reconnecting"
+		MachineID: "test-machine-id",
+		Region:    "us-west-1",
+		Upstreams: upstreams,
+		// One refusal so metrics.config_refusals is exercised by the
+		// allowlist walk and not merely permitted by it.
+		ConfigRefusals: []status.ConfigRefusal{
+			{Host: "contract-refused.internal", Reason: "cannot_open", Since: time.Now().Add(-time.Hour), Last: time.Now(), Count: 2},
+		},
+		ConfigRefusalsTotal: 1,
+		ConfigGuard:         "bypassed (CARLOS_NO_SEALED_CONFIG)",
+		MemFrac:             &memFrac,
+		DiskFrac:            &diskFrac,
+		Listening:           listening,
+		LagSecs:             &lagSecs,
+		AdoptRunning:        &adopting,
+		MemTotalBytes:       &memTotal,
+		MemAvailBytes:       &memAvail,
+		Load1:               &load1,
+		DiskFreeBytes:       &diskFree,
+		Release:             "contract-fixture-sha", // distinct from dryrun.go's "dryrun4242sha"
+		Tunnel:              "connected",            // distinct from dryrun.go's "reconnecting"
 	}
 }
 

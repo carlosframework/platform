@@ -574,6 +574,30 @@ func (e *errLeaseHeld) Error() string {
 	return fmt.Sprintf("instance lease held by %q (retry in %s)", e.holder, e.retryAfter)
 }
 
+// errConfigRefused: this box cannot provide the instance's sealed config
+// (no key, the wrong key, or it could not tell), so it will not take the
+// lease (amadan #213). The condition outlives one request and a keyed
+// sibling may take the lease in the meantime, so the edge answers 503 with a
+// longer Retry-After than a lease contention gets.
+type errConfigRefused struct{ err error }
+
+func (e *errConfigRefused) Error() string {
+	return "instance config unavailable on this box: " + e.err.Error()
+}
+func (e *errConfigRefused) Unwrap() error { return e.err }
+
+// configAdmitter is the optional Backend capability behind the config gate
+// (amadan #213): AdmitConfig answers whether this box can provide rt's config.
+// Acquire asks it before taking a lease; paths that keep a lease and start a
+// child anyway (a worker's in-place respawn) ask it directly. A backend
+// without it is not gated.
+type configAdmitter interface {
+	AdmitConfig(ctx context.Context, rt registry.Route) error
+}
+
+// configRefusedRetryAfter is the Retry-After (seconds) a refused wake sends.
+const configRefusedRetryAfter = 30
+
 var errWakeTimeout = errors.New("timed out waiting for instance wake")
 
 // Service is the activator (Eleven's activatorSvc). It structurally satisfies
@@ -1826,6 +1850,12 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string) {
 			spawnVer string
 			tok      string
 			err      error
+			// refused is the config gate's answer for this respawn (amadan
+			// #213). The lease is still held, so Acquire's gate is not in
+			// the way, and a respawn onto config this box cannot provide
+			// would start a worker without its secrets while keeping the
+			// lease from a sibling that could run it.
+			refused error
 		)
 		if stopOld != nil {
 			stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
@@ -1856,11 +1886,16 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string) {
 			// Placed inside `wanted` deliberately: an abandoned respawn (the
 			// entry was stopped or replaced before we got here) must not
 			// clear a row that isn't this attempt's to touch.
-			if cerr := a.due.SetVersions(host, "", rt.Version); cerr != nil {
-				log.Printf("activator: clear worker version for %s: %v", host, cerr)
+			if g, ok := a.backend.(configAdmitter); ok {
+				refused = g.AdmitConfig(ctx, rt)
 			}
-			if tok, err = newWorkerToken(); err == nil {
-				proc, spawnVer, err = a.backend.StartWorker(ctx, rt, workerEnv(a.agentSocket(), host, tok))
+			if refused == nil {
+				if cerr := a.due.SetVersions(host, "", rt.Version); cerr != nil {
+					log.Printf("activator: clear worker version for %s: %v", host, cerr)
+				}
+				if tok, err = newWorkerToken(); err == nil {
+					proc, spawnVer, err = a.backend.StartWorker(ctx, rt, workerEnv(a.agentSocket(), host, tok))
+				}
 			}
 			cancel()
 		}
@@ -1879,6 +1914,15 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string) {
 				_ = proc.Stop(shedCtx)
 				shedCancel()
 			}
+		case refused != nil:
+			// Stand down: the old child is already gone, and nothing may
+			// start in its place. A normal stop checkpoints and releases the
+			// lease, so a keyed sibling can take it. Nothing re-wakes it here
+			// until the box can provide the config (the config gate refuses
+			// every wake before then).
+			a.beginStopLocked(e)
+			a.mu.Unlock()
+			log.Printf("activator: worker %s NOT respawned (%s): %v — standing down and releasing its lease", host, why, refused)
 		case err != nil:
 			a.mu.Unlock()
 			log.Printf("activator: WORKER %s failed to respawn (%s): %v — the sweep's crash restart takes it from here", host, why, err)
@@ -2969,9 +3013,17 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 	release, err := a.begin(r.Context(), rt, stamp)
 	if err != nil {
 		var held *errLeaseHeld
+		var refused *errConfigRefused
 		switch {
 		case errors.Is(err, ErrFenced):
 			maintenanceResponse(w, r)
+		case errors.As(err, &refused):
+			// Quiet by design: the config guard logs once per host and
+			// publishes the refusal in the box's status snapshot. A line per
+			// request here would bury that one.
+			w.Header().Set("Retry-After", strconv.Itoa(configRefusedRetryAfter))
+			edge.MarkAnswered(r)
+			http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
 		case errors.As(err, &held):
 			retry := int(held.retryAfter/time.Second) + 1
 			w.Header().Set("Retry-After", strconv.Itoa(retry))

@@ -387,6 +387,14 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 				continue
 			}
 			nr := sidecarRouteFor(rec, m, cfg.DataDir)
+			// Same admission rule as the instance pass (amadan #213): a
+			// sidecar that would start without its sealed config is not
+			// minted here. See ReconcileConfig.ConfigGate.
+			if cfg.ConfigGate != nil {
+				if err := cfg.ConfigGate(ctx, nr); err != nil {
+					continue
+				}
+			}
 			if cfg.DryRun {
 				log.Printf("provision: dry-run: would mint sidecar route %s (app %q acct %q channel %q args %s)",
 					rec.Host, rec.App, rec.Account, nr.Channel, nr.Args)

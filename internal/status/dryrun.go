@@ -108,6 +108,14 @@ const (
 
 var dryRunUpstreamNeedles = []string{dryRunUpstreamHost, dryRunUpstreamAddr}
 
+// dryRunConfigRefusalHost is the config guard's needle (amadan #213):
+// Box.Metrics.ConfigRefusals names the hosts a keyless box refuses, so the
+// same scope split applies. REQUIRED in status/boxes/*.json and BANNED in
+// every other published object.
+const dryRunConfigRefusalHost = "refused-secret.internal"
+
+var dryRunConfigRefusalNeedles = []string{dryRunConfigRefusalHost}
+
 // ScanForLeaks reports which of banned's strings appear anywhere in j. It is
 // the single implementation both DryRun's self-check and
 // contract_test.go's scanForLeaks test helper run — the test package can't
@@ -189,6 +197,12 @@ func dryRunFixtures() ([]registry.Route, Probes) {
 		DiskFreeBytes: &diskFree,
 		Release:       "dryrun4242sha",
 		Tunnel:        "reconnecting",
+		// One refused host (amadan #213), so the scope check below has
+		// something to require in the private block and ban elsewhere.
+		ConfigRefusals: []ConfigRefusal{
+			{Host: dryRunConfigRefusalHost, Reason: "no_key", Since: time.Now().Add(-time.Hour), Last: time.Now(), Count: 2},
+		},
+		ConfigRefusalsTotal: 1,
 		// The probe table, keyed by a route host and carrying a backend
 		// address — see dryRunUpstreamNeedles. One up and one down upstream,
 		// so the down one's reason string is exercised too.
@@ -341,6 +355,9 @@ func DryRun(dir string, out io.Writer) error {
 	// upstreamKeySeen is the same positive half for the probe table
 	// (dryRunUpstreamNeedles) — Box.Metrics.Upstreams, Task 6.
 	upstreamKeySeen := false
+	// configRefusalKeySeen is the same positive half for the config guard's
+	// refusal list (dryRunConfigRefusalNeedles), amadan #213.
+	configRefusalKeySeen := false
 
 	for _, key := range keys {
 		body, _, err := s.Get(ctx, key)
@@ -400,6 +417,17 @@ func DryRun(dir string, out io.Writer) error {
 			return fmt.Errorf("dry run: %s leaked an upstreams fixture %v — Upstreams must never reach the public feed", key, leaks)
 		}
 
+		// dryRunConfigRefusalNeedles: the fourth scope split. The refusal list
+		// names real hosts, so status/boxes/*.json is its one private home.
+		if strings.HasPrefix(key, "status/boxes/") {
+			if leaks := ScanForLeaks(body, dryRunConfigRefusalNeedles); len(leaks) == 0 {
+				return fmt.Errorf("dry run: %s: expected config_refusals fixtures %v, found none — ConfigRefusals not attached?", key, dryRunConfigRefusalNeedles)
+			}
+			configRefusalKeySeen = true
+		} else if leaks := ScanForLeaks(body, dryRunConfigRefusalNeedles); len(leaks) > 0 {
+			return fmt.Errorf("dry run: %s leaked a config_refusals fixture %v — ConfigRefusals must never reach the public feed", key, leaks)
+		}
+
 		// Page assets (index.html, status.css) aren't JSON and simply fail
 		// to decode here — silently skipped, since the band-digit check
 		// only means anything for objects that actually carry Load/Capacity
@@ -423,6 +451,9 @@ func DryRun(dir string, out io.Writer) error {
 	}
 	if !upstreamKeySeen {
 		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — upstreams scope check never ran")
+	}
+	if !configRefusalKeySeen {
+		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — config_refusals scope check never ran")
 	}
 
 	fmt.Fprintln(out, "dry-run: no leaks")

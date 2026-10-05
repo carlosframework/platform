@@ -277,6 +277,16 @@ func RunAgent(args []string) {
 		}
 	}
 
+	// The config guard (amadan #213), armed before the activator and every
+	// reconcile loop that asks it: a box takes an instance's lease, or mints
+	// its record, only if it can provide that instance's config. Armed
+	// whether or not the activator is, because the mint gate is the reconcile
+	// pass's. A box with no deployment store reads it as "nothing sealed
+	// anywhere" and admits as before.
+	guard := newConfigGuard(os.Getenv, openDeployStore)
+	armConfigGuard(guard)
+	guard.Announce()
+
 	var act edge.Activator
 	var svc *activator.Service
 	if cfg != nil {
@@ -305,6 +315,8 @@ func RunAgent(args []string) {
 			// so the row is due-indexed by the next tick with nothing in
 			// between. reg satisfies schedule.TimerStore directly.
 			Timers: reg,
+			// Asked inside Acquire, before the lease (amadan #213).
+			ConfigGate: configGate(),
 		}
 		if logSink != nil { // a typed-nil in the interface would NOT be nil
 			eb.Logs = logSink
@@ -2154,6 +2166,9 @@ func provisionTickConfig(getenv func(string) string) provision.ReconcileConfig {
 		DataDir: dd,
 		Now:     time.Now,
 		Inbound: inbound,
+		// The armed config guard, asked before a mint (amadan #213). Nil
+		// when none is armed (every test that does not arm one).
+		ConfigGate: configGate(),
 	}
 	// The root release public key, same source and same parser as adoptLoop's
 	// and domainsTickConfig's. It guards ONE decision in this pass: whether a
@@ -2829,6 +2844,10 @@ func statusLoop(reg *registry.Registry) {
 			// is what `carlos instances list` and `carlos routes` show as DB.
 			DBBytes: dbFileBytes,
 		}
+		// The hosts this box is refusing because it cannot provide their
+		// config (amadan #213): private Metrics only, nothing public.
+		p.ConfigRefusals, p.ConfigRefusalsTotal = configRefusalProbe()
+		p.ConfigGuard = configGuardProbe()
 
 		// A fleet box (CARLOS_FLEET set) never gets here as a contender: it
 		// self-reports only, never attempting the election at all — no
@@ -3216,7 +3235,7 @@ func openDeployStoreEnv(ctx context.Context, getenv func(string) string) (releas
 		// operator hunting for a bucket var that is deliberately absent.
 		return nil, err
 	}
-	return nil, errors.New("neither CARLOS_DEPLOYMENT_BUCKET nor CARLOS_DEPLOYMENT_DIR is set")
+	return nil, errNoDeployStore
 }
 
 // openFleetDoorStore builds the fleetapi client a bucketless fleet box adopts

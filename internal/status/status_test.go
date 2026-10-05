@@ -1444,3 +1444,79 @@ func TestCollectBoxCarriesRouteDBBytes(t *testing.T) {
 		t.Errorf("metrics = %+v with no DBBytes probe, want absent", b.Metrics)
 	}
 }
+
+// TestCollectBoxCarriesConfigRefusals (amadan #213): a box that refuses to
+// take an instance because it cannot provide that instance's config says so
+// in its private Metrics block, where an operator can see which hosts and
+// why. The hostnames never reach the public fleet.json, and a box with no
+// refusal carries no key at all.
+func TestCollectBoxCarriesConfigRefusals(t *testing.T) {
+	since := time.Date(2026, 10, 5, 9, 0, 0, 0, time.UTC)
+	refusals := []status.ConfigRefusal{
+		{Host: "refused-secret.example.com", Reason: "no_key", Since: since, Last: since.Add(time.Minute), Count: 3},
+	}
+	routes := []registry.Route{{Host: "refused-secret.example.com", Kind: "instance", Hibernate: true}}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m", ConfigRefusals: refusals, ConfigRefusalsTotal: 5}, time.Now())
+	if b.Metrics == nil {
+		t.Fatal("metrics block missing: a refusal alone should attach it")
+	}
+	if got := b.Metrics.ConfigRefusals; len(got) != 1 || got[0] != refusals[0] {
+		t.Fatalf("config_refusals = %+v, want %+v", got, refusals)
+	}
+	if b.Metrics.ConfigRefusalsTotal != 5 {
+		t.Errorf("config_refusals_total = %d, want 5", b.Metrics.ConfigRefusalsTotal)
+	}
+
+	s := teststore(t)
+	ctx := context.Background()
+	if err := status.WriteBox(ctx, s, b); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(ctx, s, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fj, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, needle := range []string{"refused-secret.example.com", "no_key", "config_refusals"} {
+		if strings.Contains(string(fj), needle) {
+			t.Errorf("fleet.json leaked %q: %s", needle, fj)
+		}
+	}
+
+	// Nothing refused: no Metrics block from this alone, no key on the wire.
+	quiet := status.CollectBox(routes, status.Probes{MachineID: "m"}, time.Now())
+	if quiet.Metrics != nil {
+		t.Errorf("metrics = %+v with no refusal, want absent", quiet.Metrics)
+	}
+	raw, _ := json.Marshal(status.CollectBox(routes, status.Probes{MachineID: "m", MemTotalBytes: new(int64)}, time.Now()))
+	if strings.Contains(string(raw), "config_refusals") {
+		t.Errorf("a box with no refusal publishes config_refusals: %s", raw)
+	}
+}
+
+// The config guard's bypass is visible in the private block, and only there.
+func TestCollectBoxCarriesTheConfigGuardBypass(t *testing.T) {
+	b := status.CollectBox(nil, status.Probes{MachineID: "m", ConfigGuard: "bypassed (CARLOS_NO_SEALED_CONFIG)"}, time.Now())
+	if b.Metrics == nil || b.Metrics.ConfigGuard != "bypassed (CARLOS_NO_SEALED_CONFIG)" {
+		t.Fatalf("metrics = %+v, want the bypass word", b.Metrics)
+	}
+	s := teststore(t)
+	ctx := context.Background()
+	if err := status.WriteBox(ctx, s, b); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(ctx, s, nil, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fj, _ := json.Marshal(f)
+	if strings.Contains(string(fj), "bypass") || strings.Contains(string(fj), "NO_SEALED") {
+		t.Errorf("fleet.json carries the bypass: %s", fj)
+	}
+	if quiet := status.CollectBox(nil, status.Probes{MachineID: "m"}, time.Now()); quiet.Metrics != nil {
+		t.Errorf("a box in the normal mode attached metrics: %+v", quiet.Metrics)
+	}
+}

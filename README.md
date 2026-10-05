@@ -276,8 +276,8 @@ own rollback: it stops new non-home regions and keeps existing ones in force.
 
 1. Stage the deployment's `CARLOS_SECRETS_KEY` on every box in every region
    that should take placed instances, and set `CARLOS_SECRETS_PUBKEY` on the
-   console. A box without the key runs placed instances with no config, no
-   secrets and no store.
+   console. A box without the key refuses to mint or wake placed exec instances
+   whose config contains sealed secrets.
 2. Roll the box release that publishes `serves_shared_pool`,
    `accepts_inbound` and `secrets_key_fp`. Check every region's
    `control/edges/*.json` carries them, and that each `secrets_key_fp` equals
@@ -601,6 +601,10 @@ no single reader owns the whole contract:
   `status/fleet.json` itself under that prefix too — moot today, since
   nothing sets a prefix on a publishing (non-fleet) box, and a fleet box
   never publishes at all (see `CARLOS_FLEET`, below).
+- A box with `CARLOS_HIBERNATE_BUCKET` set but no deployment store
+  (`CARLOS_DEPLOYMENT_BUCKET` or `CARLOS_DEPLOYMENT_DIR`) refuses placed exec
+  instances, because it cannot tell whether their config is sealed. Set
+  `CARLOS_NO_SEALED_CONFIG=1` to say this deployment has none.
 - `CARLOS_FLEET` — read by `carlos agent`'s status loop (customer-fleets
   plan, Task 5). Set (to the fleet's name) marks this agent as a fleet box:
   it still self-reports its own snapshot every tick, but never contends for

@@ -299,6 +299,15 @@ func (b *SplitBackend) pick(rt registry.Route) Backend {
 func (b *SplitBackend) Acquire(ctx context.Context, rt registry.Route) (Lease, error) {
 	return b.pick(rt).Acquire(ctx, rt)
 }
+
+// AdmitConfig dispatches like every other call: on Backing alone. A unit
+// tenant's config is the root adopt pass's, so only the exec half is gated.
+func (b *SplitBackend) AdmitConfig(ctx context.Context, rt registry.Route) error {
+	if g, ok := b.pick(rt).(configAdmitter); ok {
+		return g.AdmitConfig(ctx, rt)
+	}
+	return nil
+}
 func (b *SplitBackend) Restore(ctx context.Context, rt registry.Route) (bool, error) {
 	return b.pick(rt).Restore(ctx, rt)
 }

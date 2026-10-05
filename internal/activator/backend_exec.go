@@ -142,6 +142,14 @@ type ExecBackend struct {
 	// gate (every unit test and any box that predates the check). Wired in
 	// production by Task 6.
 	NestedOK func() error
+	// ConfigGate answers whether this box can provide rt's config (amadan
+	// #213): nil means yes, an error means refuse. Acquire asks it BEFORE
+	// lease.Acquire, so a box that would start the instance without its
+	// secrets never holds the lease, and a keyed sibling takes it instead.
+	// The gate owns its own policy, logging and operator-visible record of
+	// the refusal; this backend only honours the answer. Nil: no gate (every
+	// unit test, and a box with no deploy store to read config from).
+	ConfigGate func(ctx context.Context, rt registry.Route) error
 	// ObservePoll is how often the exit observer (unitproc.go) and a
 	// seed's cgroup-empty wait re-check unit state. 0: one second. A field
 	// so tests can shrink the wait without a package-global var shared
@@ -227,6 +235,13 @@ func (b *ExecBackend) LiveVersion(host string) (string, error) {
 // Retry-After that tracks the holder's expiry.
 func (b *ExecBackend) Acquire(ctx context.Context, rt registry.Route) (Lease, error) {
 	host := rt.Host
+	// Admission before the lease: the instance's config has to be
+	// providable from THIS box, or it must not be the one that starts it.
+	// Here, not in doWake, because this is the only place an instance or
+	// sidecar lease is taken; every wake source reaches it.
+	if err := b.AdmitConfig(ctx, rt); err != nil {
+		return nil, err
+	}
 	held, err := lease.Acquire(ctx, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), b.Cfg.Region)
 	if err != nil {
 		var he *lease.HeldError
@@ -240,6 +255,20 @@ func (b *ExecBackend) Acquire(ctx context.Context, rt registry.Route) (Lease, er
 		return nil, err
 	}
 	return &execLease{held: held, defaultDB: b.pathsFor(rt).dbPath}, nil
+}
+
+// AdmitConfig asks the config gate whether this box can provide rt's config:
+// nil means yes (or no gate), an *errConfigRefused means no. Acquire calls it
+// before the lease; the activator calls it again before an in-place worker
+// respawn, which keeps its lease and so never passes through Acquire.
+func (b *ExecBackend) AdmitConfig(ctx context.Context, rt registry.Route) error {
+	if b.ConfigGate == nil {
+		return nil
+	}
+	if err := b.ConfigGate(ctx, rt); err != nil {
+		return &errConfigRefused{err: err}
+	}
+	return nil
 }
 
 // execLease adapts *lease.Held to the Lease seam.

@@ -75,6 +75,18 @@ type ReconcileConfig struct {
 	// path; the auto-purge that does still lives in domains, still refuses
 	// without a key.
 	ReleasePub ed25519.PublicKey
+	// ConfigGate answers whether this box can provide the config of the
+	// route a record would mint (amadan #213): nil error means yes, an error
+	// means do not mint it this pass. It is handed the route the mint would
+	// create (routeFor / sidecarRouteFor), so it reads App, Account,
+	// Environment and the shape off the one renderer, and it decides for
+	// itself which shapes need config at all. A refused record is retried
+	// every pass, so a box that gains the key mints on its next tick. The
+	// gate owns its own logging and operator-visible record; this pass only
+	// honours the answer. Existing routes are not unminted by a refusal: the
+	// wake-time gate (activator.ExecBackend.ConfigGate) is what stops one
+	// starting. Nil: no gate, every record mints as before.
+	ConfigGate func(ctx context.Context, rt registry.Route) error
 }
 
 // InboundAny and InboundNone are the closed vocabulary ReconcileConfig.Inbound
@@ -934,6 +946,17 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// the additivity rule, pinned by TestRecordWireShapeIsAdditive and
 			// TestReconcileMints.
 			nr := routeFor(rec, cfg.DataDir, seed)
+			// A box that cannot provide this instance's config must not
+			// admit it: it would start without its secrets, and a keyed
+			// sibling would be left with a route that lost the race to one
+			// that was never going to work. Refused before the write, and
+			// before the dry-run line, so a dry run reports what a real pass
+			// would do.
+			if cfg.ConfigGate != nil {
+				if err := cfg.ConfigGate(ctx, nr); err != nil {
+					continue
+				}
+			}
 			if cfg.DryRun {
 				log.Printf("provision: dry-run: would mint %s route %s (app %q acct %q channel %q)",
 					nr.Kind, rec.Host, rec.App, rec.Account, rec.Channel)
