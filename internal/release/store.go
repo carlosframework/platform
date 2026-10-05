@@ -79,6 +79,30 @@ type prefixStore struct {
 	base string // always "" or ends in "/"
 }
 
+// BucketListDirs is the optional half of Store that says ListDirs answers in
+// the bucket's own shape: ListDirs("apps/") is the account directories, and
+// ListDirs("apps/<acct>/") that account's app directories, exactly as an S3
+// delimiter listing of the deployment bucket would be. A reader may then walk
+// the tree by its directories instead of listing every key under it.
+//
+// Optional, because not every Store has that shape. The fleet door scopes a
+// box to its own account and answers ListDirs("apps/") with that account's
+// APP directories, and DirStore lists by walking its whole root, so walking
+// it per app is slower than one List. A Store that does not say so is read
+// the old way.
+type BucketListDirs interface {
+	BucketShapedListDirs() bool
+}
+
+// HasBucketListDirs reports whether s promises bucket-shaped ListDirs.
+func HasBucketListDirs(s Store) bool {
+	b, ok := s.(BucketListDirs)
+	return ok && b.BucketShapedListDirs()
+}
+
+// BucketShapedListDirs: rebasing keeps the shape of the store underneath.
+func (p prefixStore) BucketShapedListDirs() bool { return HasBucketListDirs(p.Store) }
+
 // NewPrefixStore wraps s so every key is rebased under prefix. An empty
 // prefix returns s UNCHANGED (not a prefixStore with an empty base) — every
 // deployment that never sets the namespacing env var (every platform box
@@ -738,6 +762,10 @@ func (s *S3Store) ListSizes(ctx context.Context, prefix string) ([]KeySize, erro
 	}
 	return out, nil
 }
+
+// BucketShapedListDirs: S3Store IS the deployment bucket, and its ListDirs
+// is the delimiter listing of it.
+func (s *S3Store) BucketShapedListDirs() bool { return true }
 
 // ListDirs is the Delimiter:"/" listing: S3 rolls everything below one level
 // up into a CommonPrefix, so the response is bounded by the number of child

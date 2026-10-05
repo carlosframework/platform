@@ -33,6 +33,16 @@ func (f failingListStore) List(ctx context.Context, prefix string) ([]string, er
 	return f.Store.List(ctx, prefix)
 }
 
+// ListDirs fails the same prefix: the record readers walk apps/ by its
+// directories now (provision.listAppSubtree), so "the apps listing fails"
+// is a ListDirs of apps/ failing as much as a List of it.
+func (f failingListStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	if prefix == f.prefix {
+		return nil, f.err
+	}
+	return f.Store.ListDirs(ctx, prefix)
+}
+
 // failingGetStore lists fine but refuses ONE named key — the half-read that
 // would otherwise fold to a short desired set and delete the missing box's
 // records.

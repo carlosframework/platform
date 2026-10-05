@@ -21,6 +21,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
@@ -716,9 +717,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 
 	// --- collect in-scope records --------------------------------------------
-	keys, err := s.List(ctx, "apps/")
+	keys, partial, err := listAppSubtree(ctx, s, known, "instances/")
 	if err != nil {
 		return fmt.Errorf("provision: list apps: %w", err)
+	}
+	if partial {
+		readFailed = true // unseen records must not read as retired
 	}
 	recs := map[string]Record{} // host -> record, in-scope only
 	// protect holds hosts whose record KEY parsed (ParseRecordKey succeeded)
@@ -1323,13 +1327,15 @@ func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
 	if readFailed {
 		return nil, errors.New("provision: an account manifest could not be read cleanly — refusing to report a partial record set")
 	}
-	keys, err := s.List(ctx, "apps/")
+	// Sorted (listAppSubtree sorts) so the result — and anything folded
+	// from it — is stable call to call, whatever order the store lists in.
+	keys, partial, err := listAppSubtree(ctx, s, known, "instances/")
 	if err != nil {
 		return nil, fmt.Errorf("provision: list apps: %w", err)
 	}
-	// Sorted so the result — and anything folded from it — is stable
-	// call to call, whatever order the store lists in.
-	slices.Sort(keys)
+	if partial {
+		return nil, errors.New("provision: an app's records could not be listed — refusing to report a partial record set")
+	}
 	var recs []Record
 	for _, key := range keys {
 		acct, app, host, ok := ParseRecordKey(key, known)
@@ -1353,6 +1359,112 @@ func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
 		recs = append(recs, rec)
 	}
 	return recs, nil
+}
+
+// listAppSubtree returns the keys a record reader needs to see: every key
+// under apps/<acct>/<app>/<sub> for each known account and each of its apps,
+// sorted — or, on a store that cannot be walked that way, every key under
+// apps/, as the readers always listed. The callers parse every key exactly as
+// before (ParseRecordKey, ParseSidecarKey); this changes only which keys they
+// are shown.
+//
+// It exists because List(ctx, "apps/") returns every object under every app —
+// every release artifact and every log chunk — to find the records among
+// them. On the flagship on 2026-10-05 apps/ held 59,288 objects, 50,695 of
+// them logs, for 152 instance records: sixty list pages per reader, three
+// readers on every serial bump, and most of why a box took 16 to 43 seconds
+// to notice a promote (#231). The walk is one ListDirs of apps/, one per
+// known account, and one small List per app.
+//
+// It finds the same records the full listing did. A record's account is
+// always one of known (the parsers refuse any other), and its app is a
+// directory directly under the account, so no record lives anywhere the walk
+// does not look — PROVIDED ListDirs answers in the bucket's shape. Only a
+// store that says so (release.HasBucketListDirs: the S3 store, and a prefix
+// store over one) is walked; the fleet door, whose ListDirs("apps/") is its
+// own account's app directories, and DirStore, which lists by walking its
+// whole root, are listed the old way. Assuming the shape on the fleet door
+// found no records at all, and the reconcile pass would have read that as
+// every route retired.
+//
+// Failure comes in two sizes. The top-level listing failing is an error, as
+// the single List failing was. One account's or one app's listing failing is
+// PARTIAL: the keys that were listed come back, and partial reports that some
+// were not. The callers treat that as they treat a record they could not
+// read — removal is vetoed for the whole pass, everything that was seen still
+// converges — because a partial record set must never read as "the bucket
+// retired the rest", and one app's bad minute must not stop every other app's
+// routes from being minted.
+func listAppSubtree(ctx context.Context, s release.Store, known map[string]bool, sub string) (keys []string, partial bool, err error) {
+	if !release.HasBucketListDirs(s) {
+		keys, err := s.List(ctx, "apps/")
+		slices.Sort(keys) // Store.List promises no order; the walk's is sorted
+		return keys, false, err
+	}
+	accts, err := s.ListDirs(ctx, "apps/")
+	if err != nil {
+		return nil, false, err
+	}
+	var acctPrefixes []string
+	for _, ap := range accts {
+		if known[strings.TrimSuffix(strings.TrimPrefix(ap, "apps/"), "/")] {
+			acctPrefixes = append(acctPrefixes, ap)
+		}
+	}
+
+	var (
+		mu       sync.Mutex
+		prefixes []string
+		out      []string
+	)
+	fail := func(what string, err error) {
+		log.Printf("provision: listing %s: %v — its records are unseen this pass", what, err)
+		partial = true
+	}
+	// A handful at a time, accounts and apps alike: each is one small round
+	// trip, and a box walks a few dozen accounts and a few hundred apps.
+	forEach(acctPrefixes, func(ap string) {
+		apps, err := s.ListDirs(ctx, ap)
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			fail(ap, err)
+			return
+		}
+		for _, p := range apps {
+			prefixes = append(prefixes, p+sub)
+		}
+	})
+	forEach(prefixes, func(p string) {
+		keys, err := s.List(ctx, p)
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			fail(p, err)
+			return
+		}
+		out = append(out, keys...)
+	})
+	slices.Sort(out)
+	return out, partial, nil
+}
+
+// forEach runs f over items, listWalkers at a time, and returns when all
+// have finished.
+func forEach(items []string, f func(string)) {
+	const listWalkers = 8
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, listWalkers)
+	for _, it := range items {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(it string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			f(it)
+		}(it)
+	}
+	wg.Wait()
 }
 
 // poolServed reports whether pool is one this box serves. An empty

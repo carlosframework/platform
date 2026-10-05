@@ -239,9 +239,12 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 	}
 
 	// --- collect in-scope records --------------------------------------------
-	keys, err := s.List(ctx, "apps/")
+	keys, partial, err := listAppSubtree(ctx, s, known, "sidecars/")
 	if err != nil {
 		return fmt.Errorf("provision: list apps: %w", err)
+	}
+	if partial {
+		readFailed = true // unseen records must not read as retired
 	}
 	recs := map[string]SidecarRecord{} // host -> record, in-scope only
 	// protect holds hosts whose record KEY parsed but whose body could not be
