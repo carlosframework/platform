@@ -91,6 +91,20 @@ resource "aws_iam_user_policy" "host" {
         Action   = ["s3:ListBucket", "s3:GetBucketLocation"]
         Resource = [aws_s3_bucket.data.arn]
       },
+      # Host lifecycle claim, Plan 2 (spec C3, §6.2, §6.5): exact-version
+      # list, read and delete on this box's OWN data bucket. Sibling-region
+      # moves/* grants are unchanged: the destination region retires its
+      # own staging (spec N13).
+      {
+        Effect   = "Allow"
+        Action   = ["s3:GetObjectVersion", "s3:DeleteObjectVersion"]
+        Resource = ["${aws_s3_bucket.data.arn}/*"]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:ListBucketVersions"]
+        Resource = [aws_s3_bucket.data.arn]
+      },
       ],
       [for arn in var.sibling_staging_arns : {
         Effect   = "Allow"

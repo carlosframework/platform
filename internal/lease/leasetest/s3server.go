@@ -1,0 +1,222 @@
+package leasetest
+
+import (
+	"encoding/xml"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/carlosframework/platform/internal/lease"
+)
+
+type xmlVersion struct {
+	XMLName      xml.Name `xml:"Version"`
+	Key          string
+	VersionId    string
+	IsLatest     bool
+	LastModified string
+	ETag         string
+	Size         int64
+}
+
+type xmlMarker struct {
+	XMLName      xml.Name `xml:"DeleteMarker"`
+	Key          string
+	VersionId    string
+	IsLatest     bool
+	LastModified string
+}
+
+type listVersionsResult struct {
+	XMLName             xml.Name `xml:"ListVersionsResult"`
+	Name                string
+	Prefix              string
+	KeyMarker           string
+	VersionIdMarker     string
+	NextKeyMarker       string `xml:",omitempty"`
+	NextVersionIdMarker string `xml:",omitempty"`
+	MaxKeys             int
+	IsTruncated         bool
+	Entries             []any
+}
+
+func s3err(w http.ResponseWriter, status int, code string) { s3errMsg(w, status, code, code) }
+
+func s3errMsg(w http.ResponseWriter, status int, code, msg string) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(status)
+	io.WriteString(w, "<Error><Code>"+code+"</Code><Message>"+msg+"</Message></Error>")
+}
+
+// copyMarkerMsg is S3's answer to a COPY naming a delete marker's version.
+const copyMarkerMsg = "The source of a copy request may not specifically refer to a delete marker by version id."
+
+// writeErr maps a model error onto the S3 response real S3 gives.
+func writeErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, lease.ErrMirrorNotFound):
+		s3err(w, http.StatusNotFound, "NoSuchVersion")
+	case errors.Is(err, lease.ErrIsDeleteMarker):
+		w.Header().Set("x-amz-delete-marker", "true")
+		s3err(w, http.StatusMethodNotAllowed, "MethodNotAllowed")
+	case errors.Is(err, lease.ErrDestinationExists), errors.Is(err, lease.ErrExists):
+		s3err(w, http.StatusPreconditionFailed, "PreconditionFailed")
+	default:
+		s3err(w, http.StatusInternalServerError, "InternalError")
+	}
+}
+
+// NewS3Server speaks the subset of the S3 wire protocol VersionedStore uses,
+// path-style, over f, holding f.mu for each request. The second result
+// counts requests served. With serves non-empty, the endpoint answers only
+// for those request buckets (a regional endpoint); any other bucket gets
+// 301 PermanentRedirect, as S3 answers a wrong-region request. A copy's
+// source bucket may be any bucket in f.
+func NewS3Server(f *VersionedBucket, serves ...string) (http.Handler, func() int) {
+	var n atomic.Int64
+	allowed := map[string]bool{}
+	for _, b := range serves {
+		allowed[b] = true
+	}
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n.Add(1)
+		bucket, rawKey, _ := strings.Cut(strings.TrimPrefix(r.URL.EscapedPath(), "/"), "/")
+		key, err := url.PathUnescape(rawKey)
+		if err != nil {
+			s3err(w, http.StatusBadRequest, "InvalidURI")
+			return
+		}
+		q := r.URL.Query()
+		if len(allowed) > 0 && !allowed[bucket] {
+			s3err(w, http.StatusMovedPermanently, "PermanentRedirect")
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if err := f.known(bucket); err != nil {
+			s3err(w, http.StatusNotFound, "NoSuchBucket")
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && key == "" && q.Has("versions"):
+			f.serveList(w, bucket, q)
+		case r.Method == http.MethodGet && key != "":
+			body, err := f.read(bucket, key, q.Get("versionId"))
+			if err != nil {
+				writeErr(w, err)
+				return
+			}
+			w.Write(body)
+		case r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "":
+			f.serveCopy(w, r, bucket, key)
+		case r.Method == http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				s3err(w, http.StatusBadRequest, "IncompleteBody") // a failed upload stores nothing
+				return
+			}
+			if r.Header.Get("If-None-Match") != "*" {
+				s3err(w, http.StatusNotImplemented, "NotImplemented") // VersionedStore only puts create-only
+				return
+			}
+			id, err := f.putIfAbsentLocked(bucket, key, body)
+			if err != nil {
+				writeErr(w, err)
+				return
+			}
+			w.Header().Set("x-amz-version-id", id)
+			w.Header().Set("ETag", `"`+md5hex(body)+`"`)
+		case r.Method == http.MethodDelete && key != "" && q.Get("versionId") != "":
+			if err := f.deleteLocked(bucket, key, q.Get("versionId")); err != nil {
+				writeErr(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			s3err(w, http.StatusMethodNotAllowed, "MethodNotAllowed")
+		}
+	})
+	return h, func() int { return int(n.Load()) }
+}
+
+func (f *VersionedBucket) serveList(w http.ResponseWriter, bucket string, q url.Values) {
+	if err := f.fail("list", q.Get("prefix")); err != nil {
+		writeErr(w, err)
+		return
+	}
+	all := f.listAll(bucket, q.Get("prefix"))
+	km, vm := q.Get("key-marker"), q.Get("version-id-marker")
+	start := 0
+	if km != "" {
+		start = len(all) // a marker not found resumes at the end
+		for i, v := range all {
+			if v.Key == km && v.VersionID == vm {
+				start = i + 1
+				break
+			}
+		}
+	}
+	size := f.PageSize
+	if size <= 0 {
+		size = 1000
+	}
+	page := (start + size - 1) / size // pages already served before this one
+	vs, more, err := f.pageOf(all[start:], 0)
+	if f.FailListAfterPages > 0 && page >= f.FailListAfterPages {
+		err = errors.New("leasetest: injected listing failure")
+	}
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	res := listVersionsResult{Name: bucket, Prefix: q.Get("prefix"), KeyMarker: km, VersionIdMarker: vm, MaxKeys: size, IsTruncated: more}
+	for _, v := range vs {
+		lm := v.LastModified.UTC().Format(time.RFC3339)
+		if v.DeleteMarker {
+			res.Entries = append(res.Entries, xmlMarker{Key: v.Key, VersionId: v.VersionID, IsLatest: v.IsLatest, LastModified: lm})
+		} else {
+			res.Entries = append(res.Entries, xmlVersion{Key: v.Key, VersionId: v.VersionID, IsLatest: v.IsLatest, LastModified: lm, ETag: `"` + v.ETag + `"`, Size: v.Size})
+		}
+	}
+	if more && len(vs) > 0 {
+		res.NextKeyMarker, res.NextVersionIdMarker = vs[len(vs)-1].Key, vs[len(vs)-1].VersionID
+	}
+	w.Header().Set("Content-Type", "application/xml")
+	xml.NewEncoder(w).Encode(res)
+}
+
+func (f *VersionedBucket) serveCopy(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	src := strings.TrimPrefix(r.Header.Get("x-amz-copy-source"), "/")
+	srcPath, rawQ, _ := strings.Cut(src, "?")
+	if strings.ContainsAny(srcPath, "+? ") {
+		s3err(w, http.StatusBadRequest, "InvalidArgument") // AWS's encoder escapes these; a raw one is a client bug
+		return
+	}
+	sq, err := url.ParseQuery(rawQ)
+	if err != nil {
+		s3err(w, http.StatusBadRequest, "InvalidArgument")
+		return
+	}
+	unesc, err := url.PathUnescape(srcPath)
+	if err != nil {
+		s3err(w, http.StatusBadRequest, "InvalidArgument")
+		return
+	}
+	sb, sk, _ := strings.Cut(unesc, "/")
+	id, etag, err := f.copyLocked(sb, sk, sq.Get("versionId"), bucket, key, r.Header.Get("If-None-Match") == "*")
+	if errors.Is(err, lease.ErrIsDeleteMarker) {
+		s3errMsg(w, http.StatusBadRequest, "InvalidRequest", copyMarkerMsg) // a COPY is 400, not GET's 405
+		return
+	}
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.Header().Set("x-amz-version-id", id)
+	w.Header().Set("Content-Type", "application/xml")
+	io.WriteString(w, `<CopyObjectResult><ETag>"`+etag+`"</ETag><LastModified>2026-10-05T00:00:00Z</LastModified></CopyObjectResult>`)
+}
