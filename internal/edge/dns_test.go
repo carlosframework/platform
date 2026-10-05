@@ -3,6 +3,7 @@ package edge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -174,5 +175,26 @@ func TestDNSimplePresentNoZone(t *testing.T) {
 	d := newDNSimpleDNS("tok")
 	if _, err := d.present(context.Background(), "_acme-challenge.abs.nowhere.example", "v"); err == nil {
 		t.Fatal("present with no owning zone: want error, got nil")
+	}
+}
+
+// checkZone answers from the same suffix walk present uses, writes nothing,
+// and reports a missing zone as errNoZone.
+func TestDNSimpleCheckZone(t *testing.T) {
+	fake := &fakeDNSimple{zones: map[string]bool{"letsjelly.dev": true}}
+	srv := httptest.NewServer(fake.handler(t))
+	defer srv.Close()
+	t.Setenv("CARLOS_DNSIMPLE_BASE", srv.URL)
+
+	d := newDNSimpleDNS("tok")
+	if err := d.checkZone(context.Background(), "_acme-challenge.letsjelly.dev"); err != nil {
+		t.Fatalf("held zone: %v", err)
+	}
+	err := d.checkZone(context.Background(), "_acme-challenge.bad.carlos.exciting.io")
+	if !errors.Is(err, errNoZone) {
+		t.Fatalf("missing zone: err = %v, want errNoZone", err)
+	}
+	if len(fake.created) != 0 || len(fake.deleted) != 0 {
+		t.Fatalf("checkZone wrote records: created %v, deleted %v", fake.created, fake.deleted)
 	}
 }

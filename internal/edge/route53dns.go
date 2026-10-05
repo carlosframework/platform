@@ -152,7 +152,13 @@ func (r *route53DNS) hostedZoneID(ctx context.Context, fqdn string) (string, err
 			}
 		}
 	}
-	return "", fmt.Errorf("route53: no hosted zone for %s", fqdn)
+	return "", fmt.Errorf("route53: no hosted zone for %s: %w", fqdn, errNoZone)
+}
+
+// checkZone satisfies zoneChecker with the lookup present uses.
+func (r *route53DNS) checkZone(ctx context.Context, fqdn string) error {
+	_, err := r.hostedZoneID(ctx, fqdn)
+	return err
 }
 
 // waitInSync polls GetChange until the change is INSYNC or the timeout
