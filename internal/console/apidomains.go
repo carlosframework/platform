@@ -411,6 +411,33 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"host": host, "route": route, "created": res.Created})
 		return
 	}
+	// A first-route claim this app already holds stays first-route. Without
+	// this, a re-attach naming no route (how a member flips --wildcard or
+	// --catchall on it) reached resolveAliasRoute, which defaults to the
+	// app's single instance record — for a first-route app, the record the
+	// claim itself declared, at this very host — and AttachClaim then
+	// converged the claim into an alias of its own host. That self-alias
+	// still served, but every box pass logged it as shadowed by a real
+	// route, and detach no longer removed the record (its first-route
+	// branch keys on an empty Route), so the route outlived the claim.
+	// Naming the host itself as --route means the same thing and is treated
+	// the same way: a hostname cannot alias itself.
+	//
+	// Only the caller's OWN claim takes this branch, so it reveals nothing
+	// the list door does not already show them; every other case falls
+	// through to the ordinary path and its neutral refusals unchanged.
+	if want := strings.ToLower(strings.TrimSpace(in.Route)); want == "" || want == host {
+		if cur, err := domains.GetClaim(ctx, s.cfg.Releases, host); err == nil &&
+			cur.Account == acct.Sqid && cur.App == app && cur.Route == "" {
+			if in.Wildcard != nil || in.Catchall != nil {
+				if !s.setDomainCapabilities(w, r, ctx, acct, app, p, host, in.Wildcard, in.Catchall) {
+					return
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"host": host, "route": host, "created": false})
+			return
+		}
+	}
 	route, ok := s.resolveAliasRoute(ctx, w, acct, app, in.Route)
 	if !ok {
 		return
