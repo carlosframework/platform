@@ -17,16 +17,20 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/carlosframework/platform/internal/apperr"
@@ -163,6 +167,18 @@ func (s *staticSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Set before any body is written, so it lands on the tree's own 404s too
 	// (the handler serving that tree IS a version).
 	w.Header().Set("X-Carlos-Version", version)
+	// A page out of the tree is revalidated before it is reused, and so is
+	// the tree's own 404. With Last-Modified alone a browser GUESSES a
+	// freshness lifetime — typically a tenth of the file's age — and reuses
+	// its copy without asking, so a site last deployed a month ago kept
+	// showing the old page for days after the next deploy (discussion #195).
+	// no-cache is "store it, but ask first"; the ETag serveTree sets is what
+	// makes asking cost a 304. It also keeps these responses out of the
+	// edge's own shared cache, which admits only a positive lifetime — as
+	// they always were, having named none. (net/http strips the header again
+	// from the errors it writes itself, a 416 or a 400: neither is a status a
+	// browser caches on a guess.)
+	w.Header().Set("Cache-Control", "no-cache")
 	s.serveTree(dir, w, r)
 }
 
@@ -363,7 +379,26 @@ func extractSiteTar(data []byte, dst string) error {
 // serveTree answers one request from an extracted version dir:
 // http.FileServer semantics with index.html for directories and a clean 404
 // (never a directory listing) when neither the file nor an index exists.
+//
+// It serves the file itself rather than through http.ServeFile, because
+// ServeFile offers the file's mtime as Last-Modified and answers
+// If-Modified-Since from it — and an extracted file's mtime is when THIS box
+// unpacked the tree, which is not a fact about the content. It differs
+// between edges serving the same release, and it runs backwards on a
+// rollback: the tree rolled back to was unpacked before the one the browser
+// holds, so "modified since?" answers no and the browser keeps the build that
+// was withdrawn. No date is offered, so there is none to compare.
+//
+// The validator is the file's content (tagCache). What ServeFile did besides
+// is kept by hand: the refusal of a ".." element, and the redirect off a
+// trailing /index.html onto its directory.
 func (s *staticSite) serveTree(dir string, w http.ResponseWriter, r *http.Request) {
+	if containsDotDot(r.URL.Path) {
+		// The Clean below would resolve it harmlessly inside the tree; this
+		// keeps the answer ServeFile always gave such a path.
+		http.Error(w, "invalid URL path", http.StatusBadRequest)
+		return
+	}
 	// Clean rooted at "/" so no request path can climb out of the tree.
 	p := path.Clean("/" + r.URL.Path)
 	fp := filepath.Join(dir, filepath.FromSlash(p))
@@ -376,6 +411,270 @@ func (s *staticSite) serveTree(dir string, w http.ResponseWriter, r *http.Reques
 		http.NotFound(w, r)
 		return
 	}
-	// ServeFile brings Content-Type, ranges, If-Modified-Since for free.
-	http.ServeFile(w, r, fp)
+	if strings.HasSuffix(r.URL.Path, "/index.html") {
+		// Relative, as ServeFile wrote it, so it survives any prefix the
+		// request arrived under.
+		loc := "./"
+		if q := r.URL.RawQuery; q != "" {
+			loc += "?" + q
+		}
+		w.Header().Set("Location", loc)
+		w.WriteHeader(http.StatusMovedPermanently)
+		return
+	}
+	f, err := os.Open(fp)
+	if err != nil {
+		// ServeFile's mapping, kept: a file that vanished since the Stat is
+		// a 404, but one that is there and will not open is not a missing
+		// page, and must not read as one in an access log.
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			http.NotFound(w, r)
+		case errors.Is(err, fs.ErrPermission):
+			http.Error(w, "403 Forbidden", http.StatusForbidden)
+		default:
+			log.Printf("edge: static %s/%s: open %s: %v", s.app, s.channel, p, err)
+			http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
+		}
+		return
+	}
+	defer f.Close()
+	// Stat the OPEN file: its identity is what a remembered tag is checked
+	// against, and it is the file whose bytes are about to be sent.
+	if ofi, err := f.Stat(); err == nil && !ofi.IsDir() {
+		fi = ofi
+		if tag, ctype, err := staticTags.tag(r.Context(), fp, f, fi); err == nil {
+			// The type the tag was computed over is the type sent: set here,
+			// ServeContent leaves it alone.
+			w.Header().Set("ETag", tag)
+			w.Header().Set("Content-Type", ctype)
+		} else {
+			if !errors.Is(err, errTagBusy) && r.Context().Err() == nil {
+				// No tag is the honest answer: the response then carries no
+				// validator and no-cache makes the browser refetch it whole.
+				log.Printf("edge: static %s/%s: tag %s: %v", s.app, s.channel, p, err)
+			}
+			// A failed hash rewinds, but if even that failed the file's
+			// position is unknown and ServeContent would sniff its type
+			// from the middle of it.
+			if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+				log.Printf("edge: static %s/%s: rewind %s: %v", s.app, s.channel, p, serr)
+				http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
+				return
+			}
+		}
+	}
+	// ServeContent brings Content-Type, ranges and the conditional-request
+	// handling; the zero time is "no Last-Modified, and no date to test".
+	http.ServeContent(w, r, fi.Name(), time.Time{}, f)
+}
+
+// tagCache computes and remembers the entity tag of each extracted file: a
+// hash of its bytes and of the one thing besides them that decides what the
+// client receives, its Content-Type.
+//
+// The content, and nothing that merely names it. A version name is reused —
+// a pruned version re-shipped under its old name is a new release
+// (release.putImmutable), and a hostname can move between two apps that both
+// have a "v1" — so a tag made of the name would hand a browser a 304 over
+// bytes it does not hold. Hashing also means identical bytes get one tag on
+// every edge, and a file a deploy did not touch keeps its tag across it: the
+// release that changed one page does not make every browser refetch every
+// asset.
+//
+// The type is hashed in because the same bytes can be two representations.
+// /about served from an extensionless file is sniffed as text/plain; the same
+// bytes at about/index.html are text/html; and two boxes whose MIME tables
+// differ type one .md file differently. A 304 carries no Content-Type, so
+// bytes alone would leave the browser rendering the old one. The type is
+// resolved here exactly as net/http resolves it — the extension's mapping,
+// else a sniff of the first 512 bytes — and handed back with the tag, so the
+// type the tag covers is the type the response carries.
+//
+// WEAK, although such a hash is as strong as a validator gets. The edge gzips
+// compressible responses above this handler and weakens a strong tag when it
+// does (compress.go, weakenETag) — but only on the 200. A 304 and a HEAD pass
+// through as they are, so a strong tag would come back weak on the page and
+// strong on its own revalidation, and a cache may not update the one from the
+// other. Weak from the start, it reads the same on all three. The cost is
+// that If-Range falls back to the whole file.
+//
+// One cache for the process rather than one per handler: the edge rebuilds
+// every static handler on each route-table reload, and a per-handler memo
+// would re-hash every site each time a route anywhere on the box changed.
+// What makes a shared, long-lived memo safe:
+//
+//   - An entry is checked against the file it was computed FROM, not the path
+//     it was computed at (os.SameFile, size, mtime). A tree replaced on disk
+//     under a live handler — cache maintenance, then a re-shipped version of
+//     the same name extracted again — is new files, and hashes again.
+//   - A cold file is hashed once however many requests want it: the rest
+//     wait for the one in flight.
+//   - A file over tagInline hashes under a semaphore, tagHashers at a time,
+//     so a sweep of a site's large assets cannot take every core and the disk
+//     at once. Small files never queue behind them: their work is bounded by
+//     their size and they hash inline.
+//   - Nobody waits long. A tag is an optimization, and a request that has
+//     waited `wait` for a hasher or for someone else's hash is served without
+//     one (errTagBusy): correct, uncached, and tried again on the next
+//     request. Only the request doing a hash sees it through, because every
+//     later request needs the result.
+//   - It is bounded: past tagCacheMax entries it is emptied and refills on
+//     demand, which costs hashing and never correctness.
+type tagCache struct {
+	mu      sync.Mutex
+	entries map[string]tagEntry
+	flights map[string]chan struct{} // closed when the hash for that path is done
+	sem     chan struct{}
+	wait    time.Duration
+
+	// Evidence and a seam for the tests: files hashed, callers currently
+	// waiting on another's hash, and a hook run inside a hash (nil in
+	// production) so a test can hold one open.
+	hashed  atomic.Int64
+	waiting atomic.Int64
+	hold    func()
+}
+
+type tagEntry struct {
+	fi         os.FileInfo
+	tag, ctype string
+}
+
+const (
+	tagHashers  = 4
+	tagInline   = 1 << 20 // files up to this size hash without a hasher slot
+	tagWait     = 250 * time.Millisecond
+	tagCacheMax = 1 << 16
+)
+
+// errTagBusy: the tag could not be had within the wait budget. The caller
+// serves the file untagged.
+var errTagBusy = errors.New("static tag: hashers busy")
+
+func newTagCache() *tagCache {
+	return &tagCache{
+		entries: map[string]tagEntry{},
+		flights: map[string]chan struct{}{},
+		sem:     make(chan struct{}, tagHashers),
+		wait:    tagWait,
+	}
+}
+
+var staticTags = newTagCache()
+
+// current reports whether e still describes the file fi is.
+func (e tagEntry) current(fi os.FileInfo) bool {
+	return e.fi != nil && os.SameFile(e.fi, fi) && e.fi.Size() == fi.Size() && e.fi.ModTime().Equal(fi.ModTime())
+}
+
+// tag returns the entity tag and Content-Type for the open file f at fp,
+// hashing it if no current entry exists. f is left positioned at its start.
+// ctx and the wait budget bound the WAITING — on another request's hash, or
+// on a free hasher — never a hash in progress.
+func (c *tagCache) tag(ctx context.Context, fp string, f io.ReadSeeker, fi os.FileInfo) (tag, ctype string, err error) {
+	var budget <-chan time.Time
+	for {
+		c.mu.Lock()
+		if e, ok := c.entries[fp]; ok && e.current(fi) {
+			c.mu.Unlock()
+			return e.tag, e.ctype, nil
+		}
+		if budget == nil {
+			t := time.NewTimer(c.wait)
+			defer t.Stop()
+			budget = t.C
+		}
+		if flight, ok := c.flights[fp]; ok {
+			c.mu.Unlock()
+			c.waiting.Add(1)
+			select {
+			case <-flight:
+				c.waiting.Add(-1)
+				continue // look again: usually a hit, a miss if the file differs
+			case <-ctx.Done():
+				c.waiting.Add(-1)
+				return "", "", ctx.Err()
+			case <-budget:
+				c.waiting.Add(-1)
+				return "", "", errTagBusy
+			}
+		}
+		done := make(chan struct{})
+		c.flights[fp] = done
+		c.mu.Unlock()
+
+		tag, ctype, err = c.hash(ctx, budget, f, fi)
+		c.mu.Lock()
+		if err == nil {
+			if len(c.entries) >= tagCacheMax {
+				c.entries = map[string]tagEntry{}
+			}
+			c.entries[fp] = tagEntry{fi: fi, tag: tag, ctype: ctype}
+		}
+		delete(c.flights, fp)
+		c.mu.Unlock()
+		close(done)
+		return tag, ctype, err
+	}
+}
+
+func (c *tagCache) hash(ctx context.Context, budget <-chan time.Time, f io.ReadSeeker, fi os.FileInfo) (tag, ctype string, err error) {
+	if fi.Size() > tagInline {
+		select {
+		case c.sem <- struct{}{}:
+			defer func() { <-c.sem }()
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		case <-budget:
+			return "", "", errTagBusy
+		}
+	}
+	c.hashed.Add(1)
+	if c.hold != nil {
+		c.hold()
+	}
+	// From here the file is being read, and it goes back to its start on
+	// EVERY path out — a failed hash included. The caller serves the file
+	// either way, and net/http sniffs a Content-Type from wherever the file
+	// is positioned.
+	defer func() {
+		if _, serr := f.Seek(0, io.SeekStart); serr != nil && err == nil {
+			tag, ctype, err = "", "", serr
+		}
+	}()
+	// net/http's own rule (serveContent): the extension's type, else a sniff
+	// of the first 512 bytes.
+	var head [512]byte
+	n, err := io.ReadFull(f, head[:])
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return "", "", err
+	}
+	ctype = mime.TypeByExtension(filepath.Ext(fi.Name()))
+	if ctype == "" {
+		ctype = http.DetectContentType(head[:n])
+	}
+	h := sha256.New()
+	io.WriteString(h, ctype)
+	h.Write([]byte{0})
+	h.Write(head[:n])
+	if _, err := io.Copy(h, f); err != nil {
+		return "", "", err
+	}
+	return `W/"` + hex.EncodeToString(h.Sum(nil)[:16]) + `"`, ctype, nil
+}
+
+// containsDotDot reports whether a URL path has a ".." element — net/http's
+// own test, which http.ServeFile applied before this handler served files
+// itself.
+func containsDotDot(p string) bool {
+	if !strings.Contains(p, "..") {
+		return false
+	}
+	for _, el := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if el == ".." {
+			return true
+		}
+	}
+	return false
 }
