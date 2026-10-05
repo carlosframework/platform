@@ -341,9 +341,14 @@ const (
 )
 
 type actEntry struct {
-	host  string
-	route registry.Route
-	state actState
+	// bounceAfterWake is a Bounce that arrived while this INSTANCE was still
+	// waking. The wake had already read its config and execed its build, so
+	// the bounce's reason has not reached the child; wake() spends it the
+	// moment the wake finishes, before any waiting request is admitted.
+	bounceAfterWake bool
+	host            string
+	route           registry.Route
+	state           actState
 
 	ready            chan struct{} // waking: closed when the wake resolves; then check err
 	err              error         // waking: the wake's outcome
@@ -986,8 +991,16 @@ func (a *Service) wake(e *actEntry) {
 		e.staleSince = time.Time{}
 		if a.fences[e.host] != 0 {
 			a.beginStopLocked(e)
+		} else if e.bounceAfterWake {
+			// A config delivery or `carlos restart` asked for while this wake
+			// was under way (Bounce). Same spot and same reason as the fence
+			// just above: the state flips to stopping before e.ready closes,
+			// so a request waiting on the wake is never proxied to this child
+			// — it waits out the stop and wakes a fresh one.
+			e.bounceAfterWake = false
+			a.bounceLocked(e)
 		}
-		if a.OnWake != nil && a.fences[e.host] == 0 {
+		if a.OnWake != nil && e.state == actAwake {
 			// Fire-and-forget, off this goroutine: e.route is read once here,
 			// before this goroutine can be reused for anything else — the
 			// hook must never share e.host's own goroutine's fate (a wedged
@@ -1402,6 +1415,16 @@ func (a *Service) Bounce(host string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	e := a.entries[host]
+	if e != nil && e.state == actWaking && !e.worker {
+		// Not dropped: held for the end of the wake (bounceAfterWake). Still
+		// reported as no stop, because none has happened — the callers that
+		// count stops, or fall through to systemctl on false, see what they
+		// always saw. Workers keep the old rule: their restart pairs a stop
+		// with its own WakeWorker only on true (host/restart.go cycleWorkers),
+		// and a stop held for later would park one with nothing to start it.
+		e.bounceAfterWake = true
+		return false
+	}
 	if e == nil || e.state != actAwake {
 		return false
 	}

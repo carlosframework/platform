@@ -1388,7 +1388,6 @@ type fastDeps struct {
 	restartLeg   func(ctx context.Context) // the `carlos restart` check (issue #113), or a test hook
 	wakeLeg      func(ctx context.Context) // the sidecar wake check (design: sidecar members), or a test hook
 	scheduleLeg  func(ctx context.Context) // the schedule converge (spec §6.2), or a test hook; nil = not armed
-	convergeLeg  func()                    // finishes adoptions another process performed (convergeAdopted); nil = no activator armed
 	systemLeg    *systemLeg                // the platform self-update leg (spec §4); nil = not armed
 	lastSerial   int64
 	seeded       bool
@@ -1671,21 +1670,66 @@ func convergeAdopted(drifted func() map[string]string, get func(host string) (*r
 	return n
 }
 
-// adoptedCyclesPerTick is convergeAdopted's limit on the fast loop: one warm
-// instance per 2s tick. A single-instance app — the common case — converges
-// on the first tick after its adoption is stamped; an app with a dozen warm
-// instances takes under half a minute, one blip at a time.
+// adoptedCyclesPerTick is convergeAdopted's limit per run of its loop: one
+// warm instance every adoptedConvergeEvery. A single-instance app — the common
+// case — converges on the first run after its adoption is stamped; an app with
+// a dozen warm instances takes under half a minute, one blip at a time.
 const adoptedCyclesPerTick = 1
 
-// convergeLegFor builds the fast loop's converge leg over the box's
-// activator. nil for a box with none armed: there are no exec children to
-// cycle, and fastTick skips a nil leg.
+// adoptedConvergeEvery is how often the converge leg looks for a finished
+// adoption to act on.
+const adoptedConvergeEvery = 2 * time.Second
+
+// convergeLegFor builds the converge leg over the box's activator. nil for a
+// box with none armed: there are no exec children to cycle.
 func convergeLegFor(svc *activator.Service, reg *registry.Registry) func() {
 	if svc == nil {
 		return nil
 	}
 	return func() {
 		convergeAdopted(svc.Drifted, reg.Get, svc.ConvergeAdopted, adoptedCyclesPerTick)
+	}
+}
+
+// runConvergeLoop runs the converge leg every `every` until stop closes (nil:
+// for the life of the process).
+//
+// Its own loop, not a leg of fastTick, and the reason is measured: on the
+// flagship's Ireland box a fast tick ran 25 to 50 seconds whenever the serial
+// moved (a full reconcile and adopt pass over ~180 routes), and console
+// activity across every tenant moves it about once a minute. Riding the tick,
+// a stamped adoption waited ~48s for its cycle (discussion #231, 2026-10-05).
+// The leg needs none of the tick's state: it reads the activator and the
+// registry, both safe to read beside the tick, and its one write is a stop
+// under the activator's own lock — where the tick's adopt bounce is
+// version-aware (BounceAdopted), so the two cannot stop one child twice for
+// one build.
+func runConvergeLoop(leg func(), every time.Duration, stop <-chan struct{}) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			leg()
+		}
+	}
+}
+
+// slowLegAfter is when logSlow speaks: a fast-loop leg that takes longer than
+// this is worth a line, because the loop's promise is seconds.
+const slowLegAfter = 5 * time.Second
+
+// logSlow logs that what took longer than slowLegAfter, with detail. Meant
+// for a defer: the loop's latency was invisible in the journal until someone
+// reconstructed it from timestamps by hand (#231).
+func logSlow(what string, start time.Time, detail string) {
+	if d := time.Since(start); d > slowLegAfter {
+		if detail != "" {
+			detail = " (" + detail + ")"
+		}
+		log.Printf("agent: fast converge: %s took %s%s", what, d.Round(100*time.Millisecond), detail)
 	}
 }
 
@@ -1718,9 +1762,6 @@ func convergeLegFor(svc *activator.Service, reg *registry.Registry) func() {
 //     exactly those hosts — an empty sweep costs zero store reads. After
 //     the sweep, members still unstaged back off; staged members clear
 //     their backoff state.
-//
-// Between the two, every tick, the converge leg (convergeAdopted) cycles any
-// warm exec child that another process's adoption left on its old build.
 func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 	doc, _, err := release.ReadSerial(ctx, d.store)
 	switch {
@@ -1782,20 +1823,11 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 		d.systemLeg.tick(ctx, now)
 	}
 
-	// The converge leg, on EVERY tick and before the sweep's early return. It
-	// cannot ride the serial switch above: the root pass that finishes a
-	// delegated adoption does so seconds AFTER the bump this loop acted on,
-	// and nothing bumps the serial again to mark it. Nor can it ride the
-	// sweep: an already-staged edge route is never a sweep member. It reads
-	// no store, and no registry row unless a warm child has actually drifted.
-	if d.convergeLeg != nil {
-		d.convergeLeg()
-	}
-
 	members := d.fastMembers(now)
 	if len(members) == 0 {
 		return // zero store reads: no PassFilter, no bake-clock write
 	}
+	defer logSlow("fast sweep", time.Now(), fmt.Sprintf("%d routes", len(members)))
 	member := map[string]bool{}
 	for _, h := range members {
 		member[h] = true
@@ -1889,7 +1921,9 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	}
 	d.restart = restart
 	d.passOpts = opts
-	d.convergeLeg = convergeLegFor(svc, reg)
+	if leg := convergeLegFor(svc, reg); leg != nil {
+		go runConvergeLoop(leg, adoptedConvergeEvery, nil)
+	}
 	// The serial-triggered full pass set, in spec order: mint routes
 	// (reconcile), then reconcile aliases, then stage them (adopt), then deliver
 	// their config. Each error is one log line, never fatal — the hourly floors
@@ -1898,11 +1932,24 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// making it — and it is what lets a recovery promote through the console
 	// converge immediately even mid-hold.
 	d.fullPass = func(ctx context.Context) {
+		// Each stage's time, logged together when the set is slow, so the
+		// journal says WHICH stage held a promote back.
+		var took []string
+		t := time.Now()
+		mark := func(name string) {
+			took = append(took, fmt.Sprintf("%s %s", name, time.Since(t).Round(100*time.Millisecond)))
+			t = time.Now()
+		}
+		defer func(start time.Time) { logSlow("serial pass stages", start, strings.Join(took, ", ")) }(time.Now())
+
 		if err := reconcileSerialized(ctx, store, reg, provisionTickConfig(os.Getenv)); err != nil {
 			log.Printf("agent: fast converge reconcile: %v", err)
 		}
+		mark("reconcile")
 		telemetryPass(ctx, store, reg)
+		mark("telemetry")
 		runMovesPass(ctx, store)
+		mark("moves")
 		// Folded once per pass and handed in, never re-read inside the
 		// loop: this leg runs on every serial bump (a seconds cadence),
 		// and the fold is a LoadBoxes plus a List plus one Get per edges
@@ -1914,13 +1961,16 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		if err := domains.ReconcileAliases(ctx, store, reg, time.Now, deploymentRoutes, &aliasClaimCache); err != nil {
 			log.Printf("agent: fast converge alias pass: %v", err)
 		}
+		mark("aliases")
 		if err := release.Pass(ctx, reg, store, pub, optDir, restart, opts...); err != nil {
 			log.Printf("agent: fast converge adopt pass: %v", err)
 		}
+		mark("adopt")
 		if priv != nil {
 			if err := syncExecSerialized(ctx, reg, store, priv, dd, svc); err != nil {
 				log.Printf("agent: fast converge config sync: %v", err)
 			}
+			mark("config")
 		}
 	}
 	// The restart leg: this process's own children bounced here, everything

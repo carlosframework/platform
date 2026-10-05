@@ -201,3 +201,46 @@ func TestBounceAdoptedBouncesWhenTheBuildIsUnknown(t *testing.T) {
 	}
 	waitFor(t, "the bounce", func() bool { return a.entryCount() == 0 })
 }
+
+// A bounce that lands while the instance is still waking is not dropped. The
+// wake already read its config and execed its build, so whatever the bounce
+// was for — new config, a `carlos restart` — has not reached the child, and
+// nothing will ask again: config delivery bounces only when the rendered
+// file changes. The bounce is held and spent the moment the wake finishes,
+// before any waiting request is let through, so every request lands on a
+// child started after the bounce was asked for.
+func TestBounceDuringAWakeIsAppliedWhenTheWakeFinishes(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	b.startGate = make(chan struct{})
+	host := "one.example.com"
+
+	served := make(chan error, 1)
+	go func() {
+		release, err := a.beginRequest(context.Background(), testRoute(host))
+		if err == nil {
+			release()
+		}
+		served <- err
+	}()
+	waitFor(t, "the wake to reach Start", func() bool { return b.startCount() == 1 })
+
+	if a.Bounce(host) {
+		t.Fatal("Bounce reported a stop on an instance that is still waking")
+	}
+	close(b.startGate)
+
+	if err := <-served; err != nil {
+		t.Fatalf("the request waiting on the wake: %v", err)
+	}
+	// It was served by a SECOND child: the first was stopped as soon as its
+	// wake finished, and the waiting request woke a fresh one.
+	if got := b.startCount(); got != 2 {
+		t.Fatalf("children started = %d, want 2: the bounce asked for during the wake was dropped", got)
+	}
+	if !b.procs[0].isStopped() {
+		t.Fatal("the child from the wake the bounce landed in is still running")
+	}
+	if a.Bounce(host) != true {
+		t.Fatal("an ordinary bounce of the awake replacement was refused")
+	}
+}

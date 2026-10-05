@@ -1,11 +1,14 @@
 package host
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -61,24 +64,31 @@ func TestConvergeAdoptedReadsNoRouteWhenNothingDrifted(t *testing.T) {
 	}
 }
 
-// The leg runs on EVERY tick, not only on a serial move: the root pass that
-// finishes the adoption does so seconds after the bump the agent acted on, and
-// nothing bumps the serial again to mark it. It also runs on a tick with no
-// sweep members, which is the tick an already-staged edge route always gets.
-func TestFastTickRunsTheConvergeLegEveryTick(t *testing.T) {
-	env := newFastFixture(t)
-	d := env.deps(nil)
-	var legs int
-	d.convergeLeg = func() { legs++ }
-	now := time.Unix(1754640000, 0)
-	ctx := context.Background()
-	fastTick(ctx, d, now)
-	fastTick(ctx, d, now.Add(2*time.Second))
-	if legs != 2 {
-		t.Fatalf("the converge leg ran %d times over two quiet ticks, want 2", legs)
+// The leg runs on its own loop, never waiting on the fast tick: a tick that
+// takes a full reconcile and adopt pass can run tens of seconds, and a
+// stamped adoption must not wait behind it. Here the loop keeps calling the
+// leg on its own cadence, and stops when told.
+func TestConvergeLoopRunsTheLegOnItsOwnCadence(t *testing.T) {
+	calls := make(chan struct{}, 100)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		runConvergeLoop(func() { calls <- struct{}{} }, 5*time.Millisecond, stop)
+		close(done)
+	}()
+	for i := 0; i < 3; i++ {
+		select {
+		case <-calls:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the loop ran the leg %d times, want it to keep running", i)
+		}
 	}
-	d.convergeLeg = nil // a box with no activator armed
-	fastTick(ctx, d, now.Add(4*time.Second))
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the loop did not stop")
+	}
 }
 
 // The production sequence behind discussion #231, with the real pass on both
@@ -147,7 +157,7 @@ func TestRootAdoptionOfAWarmExecInstanceIsFinishedByTheAgent(t *testing.T) {
 			t.Fatalf("agent pass: %v", err)
 		}
 	}
-	d.convergeLeg = func() {
+	leg := func() {
 		convergeAdopted(
 			func() map[string]string {
 				live, _ := release.LiveVersion(env.optDir, host)
@@ -165,7 +175,8 @@ func TestRootAdoptionOfAWarmExecInstanceIsFinishedByTheAgent(t *testing.T) {
 	if err := release.BumpSerial(ctx, env.store, now); err != nil {
 		t.Fatalf("BumpSerial: %v", err)
 	}
-	fastTick(ctx, d, now.Add(10*time.Second)) // the serial move: full pass, then the leg
+	fastTick(ctx, d, now.Add(10*time.Second)) // the serial move: the agent's full pass
+	leg()                                     // the converge loop's next run
 
 	if len(bounced) != 0 {
 		t.Fatalf("the agent's pass bounced %v — it found the host already adopted, so this test no longer models the gap", bounced)
@@ -173,7 +184,7 @@ func TestRootAdoptionOfAWarmExecInstanceIsFinishedByTheAgent(t *testing.T) {
 	if want := []string{host + "@v2"}; !reflect.DeepEqual(cycled, want) {
 		t.Fatalf("cycled = %v, want %v: the warm child is still on v1 under a symlink and a stamp that both say v2", cycled, want)
 	}
-	fastTick(ctx, d, now.Add(12*time.Second))
+	leg()
 	if len(cycled) != 1 {
 		t.Fatalf("cycled again on the next tick: %v", cycled)
 	}
@@ -413,4 +424,75 @@ func TestAdoptRestartDispatchSparesAConvergedChild(t *testing.T) {
 	if got, want := backend.started(), []string{"v1", "v2"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("spawned builds = %v, want %v: the adopt dispatch left a stale child running", got, want)
 	}
+}
+
+// A leg past slowLegAfter says so in the journal, with what it was doing; a
+// quick one says nothing, because the fast loop runs every two seconds.
+func TestLogSlowSpeaksOnlyWhenSlow(t *testing.T) {
+	var buf bytes.Buffer
+	prev, flags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(prev); log.SetFlags(flags) })
+
+	logSlow("fast sweep", time.Now(), "3 routes")
+	if buf.Len() != 0 {
+		t.Fatalf("a quick leg logged %q", buf.String())
+	}
+	logSlow("serial pass stages", time.Now().Add(-2*slowLegAfter), "reconcile 9.0s, adopt 1.0s")
+	got := buf.String()
+	for _, want := range []string{"serial pass stages took 10", "(reconcile 9.0s, adopt 1.0s)"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("slow-leg line %q lacks %q", got, want)
+		}
+	}
+}
+
+// The point of the leg's own loop: it acts while the fast tick is stuck in a
+// long full pass. The pass is held open here until the leg has cycled the
+// drifted instance, which it could never do if it still rode the tick.
+func TestConvergeLoopActsWhileTheFullPassIsBusy(t *testing.T) {
+	env := newFastFixture(t)
+	d := env.deps(nil)
+	inPass, unblock := make(chan struct{}), make(chan struct{})
+	d.fullPass = func(context.Context) { close(inPass); <-unblock }
+
+	cycled := make(chan string, 1)
+	leg := func() {
+		convergeAdopted(
+			func() map[string]string { return map[string]string{"warm.test": "v2"} },
+			func(h string) (*registry.Route, error) { return &registry.Route{Host: h, Version: "v2"}, nil },
+			func(h, ver string) bool {
+				select {
+				case cycled <- h + "@" + ver:
+				default:
+				}
+				return true
+			},
+			adoptedCyclesPerTick)
+	}
+	ctx := context.Background()
+	now := time.Unix(1754640000, 0)
+	fastTick(ctx, d, now) // seeds the serial
+	if err := release.BumpSerial(ctx, env.store, now); err != nil {
+		t.Fatalf("BumpSerial: %v", err)
+	}
+	tickDone := make(chan struct{})
+	go func() { fastTick(ctx, d, now.Add(10*time.Second)); close(tickDone) }()
+	<-inPass // the tick is now stuck in its full pass
+	// Started only now, so anything it cycles was cycled DURING the pass.
+	stop := make(chan struct{})
+	defer close(stop)
+	go runConvergeLoop(leg, 5*time.Millisecond, stop)
+
+	select {
+	case got := <-cycled:
+		if got != "warm.test@v2" {
+			t.Fatalf("cycled %q", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the converge leg waited for the full pass")
+	}
+	close(unblock)
+	<-tickDone
 }
