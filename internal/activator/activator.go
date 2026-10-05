@@ -1381,11 +1381,130 @@ func (a *Service) Bounce(host string) bool {
 	if e == nil || e.state != actAwake {
 		return false
 	}
+	return a.bounceLocked(e)
+}
+
+// bounceLocked is Bounce's stop for an entry the caller has found awake,
+// under a.mu.
+func (a *Service) bounceLocked(e *actEntry) bool {
 	msg := "instance restarting (carlos restart)"
 	if e.worker {
 		msg = "sidecar restarting (carlos restart)"
 	}
 	emitEvent(a.Logs, e.route, "info", msg)
+	a.beginStopLocked(e)
+	return true
+}
+
+// BounceAdopted is Bounce for an ADOPT pass's restart callback, with one
+// thing Bounce cannot know taken into account: the callback fires after the
+// pass has repointed live/<host>, so a child already exec'd from the build the
+// symlink names has nothing to pick up, and stopping it buys a drain and a
+// wake for no change of binary.
+//
+// That child exists whenever something else finished the adoption first. A
+// root pass adopts, ConvergeAdopted cycles the instance, a request wakes it
+// onto the new build — and a slower pass that read the old symlink before all
+// of that reaches its own restart afterwards. Bounce would stop the
+// replacement; this leaves it alone.
+//
+// Everything else is Bounce: same no-op on a host that is not awake, same
+// event, same stop, and it applies to a worker exactly as Bounce does. An
+// unknown spawn version or an unreadable symlink bounces — with nothing to
+// compare, the safe reading of "adopted" is "the child may be stale".
+//
+// `carlos restart` and config delivery keep the unconditional Bounce: there
+// the request IS the reason, whatever build is running.
+func (a *Service) BounceAdopted(host string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e := a.entries[host]
+	if e == nil || e.state != actAwake {
+		return false
+	}
+	if e.spawnVersion != "" {
+		if cur, err := a.liveVer(host); err == nil && cur == e.spawnVersion {
+			return false
+		}
+	}
+	return a.bounceLocked(e)
+}
+
+// Drifted lists the awake INSTANCES whose child was exec'd from a build
+// live/<host> no longer names, each with the version the symlink names now.
+// It is the cheap half of ConvergeAdopted below: a caller polling at seconds
+// cadence asks this first and, on the ordinary tick where nothing has shipped,
+// gets nothing back and reads no registry row at all. One readlink per awake
+// instance, the same read the sweep makes.
+//
+// A read error, an unknown spawn version and an unknown symlink target are all
+// "not drifted" — the sweep's own rule (ConvergeDecision): with nothing to
+// compare there is nothing to act on. Workers are never listed; see
+// ConvergeAdopted for why they stay with the sweep.
+func (a *Service) Drifted() map[string]string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out map[string]string
+	for _, e := range a.entries {
+		if e.worker || e.state != actAwake || e.spawnVersion == "" || a.fences[e.host] != 0 {
+			continue
+		}
+		cur, err := a.liveVer(e.host)
+		if err != nil || cur == "" || cur == e.spawnVersion {
+			continue
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[e.host] = cur
+	}
+	return out
+}
+
+// ConvergeAdopted cycles host's awake instance onto ver, a version an adopt
+// pass has FINISHED adopting for it, without the sweep's ConvergeGrace. It
+// reports whether it started a cycle.
+//
+// It exists because the adoption a real box performs is delegated. The agent
+// runs sandboxed and cannot write the version store, so the root pass stages,
+// repoints live/<host> and stamps the route — and cycles no exec child,
+// because the children belong to this process. The agent's own pass then
+// finds the host up to date and never reaches its restart callback, which
+// left the sweep's grace as the only thing standing between a deploy and the
+// build it shipped (discussion #231). This is the restart half of that
+// adoption, performed by the one process that can.
+//
+// The grace is safe to skip HERE and nowhere else, because of what the caller
+// vouches for: ver is the version the route is STAMPED with, and the stamp is
+// written only after the adopting pass is done with the host — past its own
+// restart and any rollback. The sweep cannot know that; it sees a symlink
+// move and waits to learn whether it holds. ver must also still be what the
+// symlink names, checked here under the lock: a stamp the symlink has moved
+// on from is a newer adoption in flight, and its own stamp will bring the
+// caller back.
+//
+// Like Bounce it never starts anything — an instance's next request is the
+// wake half — and it is the same stop the sweep's convergence performs:
+// SIGTERM drain, final checkpoint, lease release.
+//
+// Instances only. A worker's registry version is what its child REPORTS
+// (cleared on every respawn), not what adoption stamped, so the agreement
+// this rests on does not exist for one; the sweep's convergeWorkerLocked,
+// behind the grace, remains a worker's path onto a new build.
+func (a *Service) ConvergeAdopted(host, ver string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e := a.entries[host]
+	if e == nil || e.worker || e.state != actAwake || a.fences[host] != 0 {
+		return false
+	}
+	if ver == "" || e.spawnVersion == "" || e.spawnVersion == ver {
+		return false
+	}
+	if cur, err := a.liveVer(host); err != nil || cur != ver {
+		return false
+	}
+	log.Printf("activator: %s serving %s but %s is adopted — cycling onto the new build", host, e.spawnVersion, ver)
 	a.beginStopLocked(e)
 	return true
 }

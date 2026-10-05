@@ -805,7 +805,7 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps)
 		return
 	}
 	optDir := release.OptDir()
-	restart := makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, bounceFn(svc))
+	restart := makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, adoptBounceFn(svc))
 	log.Printf("agent: adopt loop armed (hourly + jitter)")
 	// First pass shortly after boot (Eleven's OnBootSec=5min, compressed —
 	// the edge is already up by the time this fires), then hourly + jitter.
@@ -1376,6 +1376,7 @@ type fastDeps struct {
 	restartLeg   func(ctx context.Context) // the `carlos restart` check (issue #113), or a test hook
 	wakeLeg      func(ctx context.Context) // the sidecar wake check (design: sidecar members), or a test hook
 	scheduleLeg  func(ctx context.Context) // the schedule converge (spec §6.2), or a test hook; nil = not armed
+	convergeLeg  func()                    // finishes adoptions another process performed (convergeAdopted); nil = no activator armed
 	systemLeg    *systemLeg                // the platform self-update leg (spec §4); nil = not armed
 	lastSerial   int64
 	seeded       bool
@@ -1595,6 +1596,87 @@ func (d *fastDeps) observeRestart(restart func(string) error) func(string) error
 	}
 }
 
+// convergeAdopted finishes the adoptions this process delegated or never saw.
+//
+// The agent is sandboxed (carlos-edge.service: ProtectSystem=strict, no /opt
+// write), so on a real box a new version is staged, pointed live and stamped
+// by a ROOT pass — carlos-stage.service on this loop's own request, or the
+// hourly carlos-adopt.service. That pass cannot cycle an exec child
+// (rootRestartRoute: the children are this process's), and once it has run,
+// this process's own pass finds the host up to date and never reaches the
+// restart callback RestartHibernating exists to hand it. The warm child was
+// left on the old build until the activator sweep's ConvergeGrace ran out:
+// 110-200s per deploy on the flagship, past `carlos deploy`'s own watch
+// (discussion #231).
+//
+// So, for each warm instance the activator reports drifted, cycle it once the
+// route is STAMPED with the version its symlink now names. The stamp is the
+// adopting pass saying it is finished with the host (adoptHost writes it last,
+// after its restart and any rollback); a drift the stamp does not yet agree
+// with is an adoption still in flight, and this leg waits a tick for it rather
+// than race it. execBounceable keeps the usual line between the two halves: a
+// route whose process the root pass's systemctl arms can reach is never this
+// leg's to cycle.
+//
+// At most limit instances are cycled per call, in host order. One pass can
+// adopt every warm instance of an app at once — a root pass repoints them all
+// inside a few seconds — and stopping them together would drain, checkpoint
+// and later restore them together too: every host of the app blips at the
+// same moment. The activator sweep spends the same care (one convergence
+// cycle per sweep); this leg keeps it at its own cadence, so N instances
+// converge over N ticks rather than in one. Only a cycle that actually
+// started counts against the limit — a drifted host this leg must wait on
+// costs the others nothing.
+//
+// Never wakes anything — ConvergeAdopted is a stop, and a sleeper execs the
+// new build at its own next wake. drifted returning nothing is the ordinary
+// tick and costs no registry read. Returns how many it cycled.
+func convergeAdopted(drifted func() map[string]string, get func(host string) (*registry.Route, error), converge func(host, ver string) bool, limit int) int {
+	stale := drifted()
+	if len(stale) == 0 {
+		return 0
+	}
+	hosts := make([]string, 0, len(stale))
+	for host := range stale {
+		hosts = append(hosts, host)
+	}
+	sort.Strings(hosts)
+	n := 0
+	for _, host := range hosts {
+		if n >= limit {
+			break
+		}
+		live := stale[host]
+		rt, err := get(host)
+		if err != nil || rt == nil || rt.Version != live || !execBounceable(*rt) {
+			continue
+		}
+		if converge(host, live) {
+			n++
+			log.Printf("agent: %s was adopted onto %s by another pass — cycled its warm instance onto it", host, live)
+		}
+	}
+	return n
+}
+
+// adoptedCyclesPerTick is convergeAdopted's limit on the fast loop: one warm
+// instance per 2s tick. A single-instance app — the common case — converges
+// on the first tick after its adoption is stamped; an app with a dozen warm
+// instances takes under half a minute, one blip at a time.
+const adoptedCyclesPerTick = 1
+
+// convergeLegFor builds the fast loop's converge leg over the box's
+// activator. nil for a box with none armed: there are no exec children to
+// cycle, and fastTick skips a nil leg.
+func convergeLegFor(svc *activator.Service, reg *registry.Registry) func() {
+	if svc == nil {
+		return nil
+	}
+	return func() {
+		convergeAdopted(svc.Drifted, reg.Get, svc.ConvergeAdopted, adoptedCyclesPerTick)
+	}
+}
+
 // fastTick is one fast-converge tick — two independent jobs (spec §3-§4):
 //
 //  1. Serial check: one ReadSerial. The FIRST successful read only seeds
@@ -1624,6 +1706,9 @@ func (d *fastDeps) observeRestart(restart func(string) error) func(string) error
 //     exactly those hosts — an empty sweep costs zero store reads. After
 //     the sweep, members still unstaged back off; staged members clear
 //     their backoff state.
+//
+// Between the two, every tick, the converge leg (convergeAdopted) cycles any
+// warm exec child that another process's adoption left on its old build.
 func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 	doc, _, err := release.ReadSerial(ctx, d.store)
 	switch {
@@ -1683,6 +1768,16 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 	// reads no store unless a deadline has actually come due.
 	if d.systemLeg != nil {
 		d.systemLeg.tick(ctx, now)
+	}
+
+	// The converge leg, on EVERY tick and before the sweep's early return. It
+	// cannot ride the serial switch above: the root pass that finishes a
+	// delegated adoption does so seconds AFTER the bump this loop acted on,
+	// and nothing bumps the serial again to mark it. Nor can it ride the
+	// sweep: an already-staged edge route is never a sweep member. It reads
+	// no store, and no registry row unless a warm child has actually drifted.
+	if d.convergeLeg != nil {
+		d.convergeLeg()
 	}
 
 	members := d.fastMembers(now)
@@ -1749,7 +1844,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// sweep instead of the sweep re-cycling the service every tick. The
 	// remaining fields are filled in right below.
 	d := &fastDeps{reg: reg, store: store, pub: pub, optDir: optDir}
-	restart := d.observeRestart(makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, bounceFn(svc)))
+	restart := d.observeRestart(makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, adoptBounceFn(svc)))
 	// Built once, used by both pass shapes below — see fastPassOpts for the
 	// DO-NOT list and why the stage requester is per-loop, not per-tick.
 	opts := fastPassOpts(dd, stageRequester(dd), restart, makeStartRoute(reg, systemctlStartUnit))
@@ -1782,6 +1877,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	}
 	d.restart = restart
 	d.passOpts = opts
+	d.convergeLeg = convergeLegFor(svc, reg)
 	// The serial-triggered full pass set, in spec order: mint routes
 	// (reconcile), then reconcile aliases, then stage them (adopt), then deliver
 	// their config. Each error is one log line, never fatal — the hourly floors
@@ -3043,6 +3139,19 @@ func bounceFn(svc *activator.Service) func(host string) bool {
 		return nil
 	}
 	return svc.Bounce
+}
+
+// adoptBounceFn is bounceFn for an ADOPT pass's restart dispatch
+// (makeRestartRoute on adoptLoop and fastConvergeLoop): the same bounce,
+// except that a child already exec'd from the build live/<host> names is left
+// running — see activator.BounceAdopted for the interleaving that produces
+// one. `carlos restart` keeps bounceFn: a restart request cycles whatever is
+// running.
+func adoptBounceFn(svc *activator.Service) func(host string) bool {
+	if svc == nil {
+		return nil
+	}
+	return svc.BounceAdopted
 }
 
 // wakeFn adapts an activator to cycleWorkers' wake parameter, nil-safe like
