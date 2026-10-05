@@ -46,7 +46,7 @@ channel, without touching what the app's other instances serve. The bare form
 is deploy.
 
 --name defaults to the current git branch, slugified. The canary's host is
-<name>.<app>.<your account's platform domain>, and its channel is
+<name>-<app>.<your account's platform domain>, and its channel is
 canary/<name>.
 
 --environment binds the canary to one of the app's named config bundles.
@@ -202,13 +202,67 @@ func canaryNameOf(channel string) string {
 	return strings.TrimPrefix(channel, prefix)
 }
 
-// canaryHost builds README's documented scheme,
-// <canary>.<app>.<account-sqid>.<apps-domain>. domain is the instance
-// manifest's own Domain — already "<sqid>.<apps-domain>", the same value
-// deploy's mintPlatformHost builds "<app>.<domain>" from — so this never
-// composes an apps domain by hand.
+// canaryHost is <canary>-<app>.<account-sqid>.<apps-domain>: ONE label before
+// the domain. domain is the instance manifest's own Domain — already
+// "<sqid>.<apps-domain>", the same value deploy's mintPlatformHost builds
+// "<app>.<domain>" from — so this never composes an apps domain by hand.
+//
+// One label because the instance create door says so
+// (provision.ValidHost): the host becomes a bucket key segment and, on the
+// box, the <host>.sock and <host>.db path segments, and that rail is a
+// tenancy boundary this verb does not get to widen. The first version of
+// this joined name, app and domain with dots, which the door refused for
+// every create from #384 until discussion 207. The domains pass still mints
+// its own <canary>.<app>.<sqid>.<apps-domain> alias for a STATIC app's
+// canary pointer (internal/domains); that is a route it writes itself, not an
+// instance record through the door, and is a different host.
+//
+// The dash is not a separator anything parses back. ls and rm find a canary
+// by its channel (canaryNameOf), never by taking its host apart, so
+// "foo-bar" meaning canary foo of app bar or canary "foo-bar" of an app
+// of its own is not a question this code ever asks. What the join can do is
+// land two different (canary, app) pairs, or a canary and another app's
+// apex, on one label. The create door refuses those (apex.go: a label naming
+// another claimed app, and hostHolder for a host another app already
+// holds), and canaryRecordPlan refuses a host that already carries one of
+// this app's own non-canary instances.
+//
+// The label has to fit 63 bytes with the dash: see canaryLabelTooLong.
 func canaryHost(name, app, domain string) string {
-	return name + "." + app + "." + domain
+	return name + "-" + app + "." + domain
+}
+
+// canaryLabelFits reports whether name and app share one hostname label.
+func canaryLabelFits(name, app string) bool {
+	return len(name)+1+len(app) <= 63
+}
+
+// canaryHostRefusal is "" when canaryHost(name, app, ...) is a valid single
+// label, and otherwise the sentence saying why not. name is already a valid
+// canary name (validCanaryName); app is any name the platform accepts
+// (controlname.ValidApp), and only the length and a trailing dash can still
+// make the joined label invalid. Every accepted app name therefore maps one
+// of two ways, never to a host the create door will refuse for a reason
+// choosing another --name cannot fix.
+func canaryHostRefusal(name, app string) string {
+	// Refused, not repaired. Trimming the dash would map app "jam-" onto the
+	// label app "jam" already uses for the same canary name, and a mapping
+	// that quietly shares a host between two apps is the failure this whole
+	// fix exists to keep out. A leading dash cannot occur: an app name starts
+	// with a letter and the canary name is validated.
+	if strings.HasSuffix(app, "-") {
+		return canaryAppEndsInDash(app)
+	}
+	if !canaryLabelFits(name, app) {
+		return canaryLabelTooLong(name, app)
+	}
+	return ""
+}
+
+// canaryAppEndsInDash refuses an app whose name ends in a dash: app names
+// may, a hostname label may not, so no canary name can make a host for it.
+func canaryAppEndsInDash(app string) string {
+	return fmt.Sprintf("the app name %s ends in a dash, and a hostname label cannot, so no canary host can be built for it. Rename the app to use canaries.", app)
 }
 
 // gitBranch is the branch --name defaults to. Unlike gitShortHead it does not
@@ -233,6 +287,7 @@ const (
 	canaryPlanCreate    canaryPlan = iota // no record on the canary host yet
 	canaryPlanRechannel                   // the host exists, following something else
 	canaryPlanReady                       // already correct — write nothing
+	canaryPlanTaken                       // the host holds something that is not a canary
 )
 
 func (p canaryPlan) String() string {
@@ -241,6 +296,8 @@ func (p canaryPlan) String() string {
 		return "create"
 	case canaryPlanRechannel:
 		return "rechannel"
+	case canaryPlanTaken:
+		return "taken"
 	default:
 		return "ready"
 	}
@@ -330,9 +387,34 @@ func canaryRecordPlan(recs []apiInstanceRecord, host, channel string) canaryPlan
 		if r.Channel == channel {
 			return canaryPlanReady
 		}
+		// A canary host is one label now, so it can land on an ordinary
+		// instance of this very app ("probe-titogo" for canary probe, and a
+		// customer instance of that name). Rechannelling is for moving a
+		// canary between canary/* channels; it must never carry somebody's
+		// instance onto one.
+		if canaryNameOf(r.Channel) == "" {
+			return canaryPlanTaken
+		}
 		return canaryPlanRechannel
 	}
 	return canaryPlanCreate
+}
+
+// canaryHostChannel is the channel of the record sitting on host, from the
+// same source canaryPlanFor decided from, or "" when there is none.
+func canaryHostChannel(pre canaryPreflight, recs []apiInstanceRecord, host string) string {
+	if pre.Host != "" {
+		if pre.Found {
+			return pre.Rec.Channel
+		}
+		return ""
+	}
+	for _, r := range recs {
+		if r.Host == host {
+			return r.Channel
+		}
+	}
+	return ""
 }
 
 // canaryRecords filters an app's instance records down to its canaries. The
@@ -450,6 +532,12 @@ func runCanaryDeploy(args []string) {
 
 	channel := canaryChannel(canary)
 
+	// The name and the app share ONE hostname label (canaryHost), so this is
+	// a refusal before the first read, let alone a write.
+	if why := canaryHostRefusal(canary, app2); why != "" {
+		log.Fatalf("canary: %s", why)
+	}
+
 	// --region is checked with reads only, before the first write (the
 	// instancesEnable PUT below): nothing changes when it is refused.
 	var pre canaryPreflight
@@ -497,6 +585,8 @@ func runCanaryDeploy(args []string) {
 	// direct read of the canary's own record (codex plan-R5 1).
 	plan := canaryPlanFor(pre, recs, host, channel)
 	switch plan {
+	case canaryPlanTaken:
+		log.Fatalf("canary: %s", canaryHostTaken(host, canaryHostChannel(pre, recs, host)))
 	case canaryPlanCreate:
 		rec, cerr := sess.instanceCreate(ctx, acct, app2, host, strings.TrimSpace(*regionFlag), channel, recKind, env, nil, nil, nil)
 		if cerr != nil {
@@ -679,4 +769,21 @@ func runCanaryRemove(args []string) {
 	}
 	fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("removed"), rec.Host)
 	mutedf(stdout, "%s itself remains and lapses at the end of its lease — nothing follows it now\n", channel)
+}
+
+// ---- refusals -------------------------------------------------------------
+
+// canaryLabelTooLong refuses a canary whose name and app do not fit one
+// hostname label together. The host is one label, <canary>-<app>, because the
+// create door takes exactly one label before the account's domain; a DNS
+// label holds 63 bytes, and the dash is one of them.
+func canaryLabelTooLong(name, app string) string {
+	return fmt.Sprintf("the host label %s-%s would be %d characters, and a hostname label holds at most 63. Use a shorter --name.",
+		name, app, len(name)+1+len(app))
+}
+
+// canaryHostTaken refuses a canary whose host already carries something
+// that is not a canary. channel is what that record follows.
+func canaryHostTaken(host, channel string) string {
+	return fmt.Sprintf("%s already exists and follows %s, which is not a canary channel. Choose another --name.", host, channel)
 }

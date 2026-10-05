@@ -35,7 +35,7 @@ func hasRefusalLine(out, want string) bool {
 // Two identical runs per case: the same refusal both times, and no write,
 // no new record, no manifest and no upload, before or after.
 func TestCanaryRegionRefusesBeforeAnyWrite(t *testing.T) {
-	const existing = "probe.titogo.bab.oncarlos.test"
+	const existing = "probe-titogo.bab.oncarlos.test"
 	cases := []struct {
 		name, mode, region string
 		fleet, canary      bool
@@ -119,7 +119,7 @@ func TestCanaryRegionRefusesBeforeAnyWrite(t *testing.T) {
 // On its own channel it is left as it is; on another it is rechannelled.
 // Either way there is no create request and the run goes on to ship.
 func TestCanaryRegionReusesACanaryPastTheListCap(t *testing.T) {
-	const existing = "probe.titogo.bab.oncarlos.test"
+	const existing = "probe-titogo.bab.oncarlos.test"
 	for _, c := range []struct{ name, channel, env string }{
 		{"same channel", "canary/probe", ""},
 		{"different channel", "canary/old", ""},

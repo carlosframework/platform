@@ -751,6 +751,44 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
+	// The sibling check above names apps; this one names HOSTS. Records are
+	// keyed per app, so another app of this account may already hold the very
+	// host this one is asking for without being called by its label: canary
+	// "a" of app "b-c" and canary "a-b" of app "c" are both a-b-c (the flat
+	// canary host, discussion 207). The provisioning pass would keep one
+	// record and skip the other, so the loser would look created and serve
+	// nothing. Refused here, for every host, on the same fail-closed terms as
+	// the apex checks; a host this app already holds falls through to the
+	// create's own "already exists".
+	//
+	// KNOWN LIMIT, filed as amadan discussion 232: this is a check, then a
+	// write, and CreateRecord's conditional write protects only this app's
+	// own account/app/host key. Two creates for one host from two different
+	// apps, racing, can both pass and both be written; the provisioning pass
+	// then keeps one and skips the other ("duplicate host"). Closing that
+	// needs host-scoped atomic ownership, which is a gap in the instance door
+	// that predates the flat canary host and is not built here. The
+	// sequential case, the common one, is closed.
+	switch hold, err := s.hostHolder(ctx, acct, host, app); {
+	case err != nil:
+		log.Printf("console: api instances create %s/%s: host holder check %s: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusInternalServerError, "could not check the host — try again")
+		return
+	case hold != nil:
+		jsonError(w, http.StatusConflict, hostHeldSentence(host, hold))
+		return
+	}
+	// An attached alias has no record and may have no route yet, so the
+	// holder check cannot see it; its authoritative claim is one read.
+	switch hold, err := s.hostClaimHolder(ctx, acct, host, app); {
+	case err != nil:
+		log.Printf("console: api instances create %s/%s: host claim check %s: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusInternalServerError, "could not check the host — try again")
+		return
+	case hold != nil:
+		jsonError(w, http.StatusConflict, claimHeldSentence(host, hold))
+		return
+	}
 	// A fleet-placed app (customer-fleets plan, `carlos apps place`) governs
 	// every one of its instances' Region uniformly — spec's "one flag on the
 	// app, all its instances follow" (appPlacement, fleets.go) — so when a

@@ -38,10 +38,10 @@ func TestCanaryRegionCheck(t *testing.T) {
 	regionUnknownFleet := apiRegionsResult{Regions: names, Default: "ie", AppDefault: &apiAppDefault{PlacementKnown: true, Reason: "fleet", InstanceDomain: "go.tito.io"}}
 	regionUnknown := apiRegionsResult{Regions: names, Default: "ie", AppDefault: &apiAppDefault{PlacementKnown: true, InstanceDomain: "go.tito.io"}}
 	boom := errors.New("timeout")
-	const host = "c.blog.go.tito.io"
+	const host = "c-blog.go.tito.io"
 	existingUK := apiInstanceRecord{Host: host, Region: "uk"}
 	existingHome := apiInstanceRecord{Host: host, Region: ""}
-	other := apiInstanceRecord{Host: "d.blog.go.tito.io", Region: "uk"}
+	other := apiInstanceRecord{Host: "d-blog.go.tito.io", Region: "uk"}
 	cases := []struct {
 		name    string
 		res     apiRegionsResult
@@ -98,7 +98,7 @@ func TestCanaryRegionCheck(t *testing.T) {
 // codex plan-R5 1: with --region, the direct read decides the plan, even
 // when the capped list does not show the record at all.
 func TestCanaryPlanFor(t *testing.T) {
-	const host, ch = "c.blog.go.tito.io", "canary/c"
+	const host, ch = "c-blog.go.tito.io", "canary/c"
 	listed := []apiInstanceRecord{{Host: host, Channel: ch}}
 	cases := []struct {
 		name string

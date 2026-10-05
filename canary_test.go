@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/controlname"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -113,14 +115,51 @@ func TestCanaryNameWithNothingToGoOnIsRefused(t *testing.T) {
 	}
 }
 
-// The host is README's documented scheme: <canary>.<app>.<account-sqid>.<apps-domain>.
-// The manifest's domain is already "<sqid>.<apps-domain>", the same value
-// deploy's mintPlatformHost builds "<app>.<domain>" from.
-func TestCanaryHostFollowsTheDocumentedScheme(t *testing.T) {
-	got := canaryHost("new-queue", "jam", "bab.oncarlos.com")
-	want := "new-queue.jam.bab.oncarlos.com"
+// The host is <canary>-<app>.<account-sqid>.<apps-domain>: one label before
+// the domain, because the instance create door takes exactly one (discussion
+// 207). The manifest's domain is already "<sqid>.<apps-domain>", the same
+// value deploy's mintPlatformHost builds "<app>.<domain>" from.
+func TestCanaryHostIsOneLabelBeforeTheDomain(t *testing.T) {
+	const domain = "bab.oncarlos.com"
+	got := canaryHost("new-queue", "jam", domain)
+	want := "new-queue-jam.bab.oncarlos.com"
 	if got != want {
 		t.Errorf("canaryHost = %q, want %q", got, want)
+	}
+	// The create door's own predicate, not a restatement of it.
+	if !provision.ValidHost(got, domain) {
+		t.Errorf("provision.ValidHost(%q, %q) = false: the create door would refuse this canary", got, domain)
+	}
+	// The widest label that fits: name + "-" + app = 63.
+	name := strings.Repeat("n", 63-1-len("jam"))
+	if h := canaryHost(name, "jam", domain); !canaryLabelFits(name, "jam") || !provision.ValidHost(h, domain) {
+		t.Errorf("a 63-byte label was refused: fits=%v host=%q", canaryLabelFits(name, "jam"), h)
+	}
+}
+
+// name + "-" + app is one hostname label: 63 bytes, the dash counted. A name
+// validCanaryName accepts on its own can still be too long beside the app.
+func TestCanaryLabelFitsOneLabel(t *testing.T) {
+	for _, tc := range []struct {
+		name, app string
+		want      bool
+	}{
+		{"new-queue", "jam", true},
+		{strings.Repeat("n", 59), "jam", true},  // 59 + 1 + 3 = 63
+		{strings.Repeat("n", 60), "jam", false}, // 64
+		{strings.Repeat("n", 63), "a", false},   // a valid name, no room for the app
+		{"a", strings.Repeat("p", 61), true},    // 1 + 1 + 61 = 63
+		{"a", strings.Repeat("p", 62), false},
+	} {
+		if got := canaryLabelFits(tc.name, tc.app); got != tc.want {
+			t.Errorf("canaryLabelFits(%d bytes, %d bytes) = %v, want %v", len(tc.name), len(tc.app), got, tc.want)
+		}
+	}
+	msg := canaryLabelTooLong(strings.Repeat("n", 60), "jam")
+	for _, want := range []string{"64 characters", "63", "--name"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("refusal %q does not say %q", msg, want)
+		}
 	}
 }
 
@@ -134,7 +173,7 @@ func TestCanaryChannelIsNamespaced(t *testing.T) {
 // no-write case matters — a redeploy of the same canary must not PATCH a
 // record that is already correct.
 func TestCanaryRecordPlan(t *testing.T) {
-	const host = "new-queue.jam.bab.oncarlos.com"
+	const host = "new-queue-jam.bab.oncarlos.com"
 	const ch = "canary/new-queue"
 	other := apiInstanceRecord{Host: "jam.bab.oncarlos.com", Channel: "stable"}
 
@@ -149,8 +188,13 @@ func TestCanaryRecordPlan(t *testing.T) {
 			[]apiInstanceRecord{other, {Host: host, Channel: ch}}, canaryPlanReady},
 		{"canary host parked on another channel",
 			[]apiInstanceRecord{other, {Host: host, Channel: "canary/old"}}, canaryPlanRechannel},
-		{"canary host somehow on stable",
-			[]apiInstanceRecord{{Host: host, Channel: "stable"}}, canaryPlanRechannel},
+		// One label now: the canary's host can be an ordinary instance of
+		// the same app. Rechannelling is for canaries; an instance that is
+		// not on a canary/* channel is refused, whatever it follows.
+		{"an instance of the app on the canary's host",
+			[]apiInstanceRecord{{Host: host, Channel: "stable"}}, canaryPlanTaken},
+		{"a bare canary channel is not a canary/* channel",
+			[]apiInstanceRecord{{Host: host, Channel: "canary"}}, canaryPlanTaken},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := canaryRecordPlan(tc.recs, host, ch); got != tc.want {
@@ -188,14 +232,14 @@ func TestCanaryLeaseLabel(t *testing.T) {
 func TestCanaryRecordForNamePicksExactlyOne(t *testing.T) {
 	recs := []apiInstanceRecord{
 		{Host: "jam.bab.oncarlos.com", Channel: "stable"},
-		{Host: "old.jam.bab.oncarlos.com", Channel: "canary/old"},
-		{Host: "new-queue.jam.bab.oncarlos.com", Channel: "canary/new-queue"},
+		{Host: "old-jam.bab.oncarlos.com", Channel: "canary/old"},
+		{Host: "new-queue-jam.bab.oncarlos.com", Channel: "canary/new-queue"},
 	}
 	got, ok := canaryRecordForChannel(recs, "canary/new-queue")
 	if !ok {
 		t.Fatal("no record found for canary/new-queue")
 	}
-	if got.Host != "new-queue.jam.bab.oncarlos.com" {
+	if got.Host != "new-queue-jam.bab.oncarlos.com" {
 		t.Errorf("host = %q, want the new-queue record", got.Host)
 	}
 	if _, ok := canaryRecordForChannel(recs, "canary/nope"); ok {
@@ -207,12 +251,12 @@ func TestCanaryRecordForNamePicksExactlyOne(t *testing.T) {
 func TestCanaryRecordsFiltersToCanaryChannels(t *testing.T) {
 	recs := []apiInstanceRecord{
 		{Host: "jam.bab.oncarlos.com", Channel: "stable"},
-		{Host: "old.jam.bab.oncarlos.com", Channel: "canary/old"},
-		{Host: "eu.jam.bab.oncarlos.com", Channel: "edge"},
-		{Host: "new-queue.jam.bab.oncarlos.com", Channel: "canary/new-queue"},
+		{Host: "old-jam.bab.oncarlos.com", Channel: "canary/old"},
+		{Host: "eu-jam.bab.oncarlos.com", Channel: "edge"},
+		{Host: "new-queue-jam.bab.oncarlos.com", Channel: "canary/new-queue"},
 		// A bare "canary" is NOT a canary/* channel — the same boundary
 		// internal/host/agent.go's isCanaryRoute draws.
-		{Host: "bare.jam.bab.oncarlos.com", Channel: "canary"},
+		{Host: "bare-jam.bab.oncarlos.com", Channel: "canary"},
 	}
 	got := canaryRecords(recs)
 	if len(got) != 2 {
@@ -262,5 +306,84 @@ func TestCanaryIsDispatchedNotStubbed(t *testing.T) {
 func TestCanaryTakesTheUpdateHint(t *testing.T) {
 	if noHintVerbs["canary"] {
 		t.Error("canary is still in noHintVerbs — it was listed there while it was a stub")
+	}
+}
+
+// The refusal names the channel the record on the host follows, from the
+// same source the plan was decided from: the direct read under --region, the
+// list otherwise.
+func TestCanaryHostChannelReadsWhatThePlanDecidedFrom(t *testing.T) {
+	const host = "probe-jam.bab.oncarlos.com"
+	recs := []apiInstanceRecord{{Host: host, Channel: "stable"}, {Host: "other-jam.bab.oncarlos.com", Channel: "edge"}}
+	if got := canaryHostChannel(canaryPreflight{}, recs, host); got != "stable" {
+		t.Errorf("from the list = %q, want stable", got)
+	}
+	pre := canaryPreflight{Host: host, Rec: apiInstanceRecord{Host: host, Channel: "beta"}, Found: true}
+	if got := canaryHostChannel(pre, recs, host); got != "beta" {
+		t.Errorf("from the direct read = %q, want beta", got)
+	}
+	if got := canaryHostChannel(canaryPreflight{Host: host}, recs, host); got != "" {
+		t.Errorf("direct read found nothing, got %q", got)
+	}
+	if msg := canaryHostTaken(host, "stable"); !strings.Contains(msg, host) || !strings.Contains(msg, "stable") {
+		t.Errorf("refusal %q names neither the host nor its channel", msg)
+	}
+}
+
+// Every app name the platform accepts has to map to a canary host that is
+// either valid or refused up front. App names allow a trailing dash
+// (controlname.ValidApp: ^[a-z][a-z0-9-]{0,31}$) and DNS labels do not, so
+// app "jam-" would make "probe-jam-" for EVERY canary name, and choosing
+// another --name cannot help. Exhaustive over a small alphabet that holds
+// every character class and the dash positions: when the refusal is empty
+// the host must pass the create door's own predicate.
+func TestCanaryHostIsValidOrRefusedForEveryAppName(t *testing.T) {
+	const domain = "bab.oncarlos.com"
+	var words func(n int) []string
+	words = func(n int) []string {
+		if n == 0 {
+			return []string{""}
+		}
+		var out []string
+		for _, w := range words(n - 1) {
+			for _, c := range "a1-" {
+				out = append(out, w+string(c))
+			}
+		}
+		return out
+	}
+	var names, apps []string
+	for n := 1; n <= 4; n++ {
+		for _, w := range words(n) {
+			if validCanaryName(w) {
+				names = append(names, w)
+			}
+			if controlname.ValidApp(w) {
+				apps = append(apps, w)
+			}
+		}
+	}
+	// A real-length app ending in a dash, and the one at the 32-byte limit.
+	apps = append(apps, "jam-", strings.Repeat("a", 31)+"-", strings.Repeat("a", 32))
+	refused, accepted := 0, 0
+	for _, app := range apps {
+		for _, name := range names {
+			why := canaryHostRefusal(name, app)
+			ok := provision.ValidHost(canaryHost(name, app, domain), domain)
+			switch {
+			case why == "" && !ok:
+				t.Fatalf("app %q, canary %q: host %q is not valid and nothing refused it", app, name, canaryHost(name, app, domain))
+			case why != "" && ok && canaryLabelFits(name, app):
+				t.Fatalf("app %q, canary %q: refused (%s) though %q is a valid host", app, name, why, canaryHost(name, app, domain))
+			}
+			if why == "" {
+				accepted++
+			} else {
+				refused++
+			}
+		}
+	}
+	if accepted == 0 || refused == 0 {
+		t.Fatalf("the sweep saw %d accepted and %d refused; it proves nothing", accepted, refused)
 	}
 }

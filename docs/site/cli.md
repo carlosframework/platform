@@ -306,10 +306,10 @@ carlos canary --app jam ./jam
 
 The name defaults to the current git branch, slugified; `--name` overrides
 it. A branch called `new-queue` gives you the channel `canary/new-queue` and
-the host `new-queue.jam.<your account>.<apps domain>`. Since the same string
+the host `new-queue-jam.<your account>.<apps domain>`. Since the same string
 has to be both a channel segment and a hostname label, an explicit `--name`
 is checked rather than quietly repaired — lowercase letters, digits and
-dashes.
+dashes. The name and the app share one hostname label, so together they can be at most 63 characters.
 
 `--region <code>` places a new canary in that region (default: the app's
 region). It is refused for an existing canary in another region, and for an
@@ -330,7 +330,7 @@ requests on the canary host, so the canary serves GETs perfectly and fails
 every form submission. The verb says so when you leave the flag off.
 
 ```sh
-carlos env --app jam --environment jam-canary JAM_ORIGIN=https://new-queue.jam.bab.oncarlos.com
+carlos env --app jam --environment jam-canary JAM_ORIGIN=https://new-queue-jam.bab.oncarlos.com
 carlos canary --app jam --environment jam-canary ./jam
 ```
 
@@ -624,7 +624,7 @@ and refuses every POST. Write the bundle with `carlos env --environment`,
 bind it here, then restart the instance to pick the values up.
 
 ```sh
-carlos instances set-environment --app jam --host new-queue.jam.bab.oncarlos.com --environment jam-canary
+carlos instances set-environment --app jam --host new-queue-jam.bab.oncarlos.com --environment jam-canary
 ```
 
 Without `--region`, a new instance starts in the app's region. An instance in a fleet starts where the fleet runs, and a pooled, static or replica instance starts in the home region.

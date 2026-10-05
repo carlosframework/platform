@@ -19,6 +19,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/provision"
 )
 
@@ -80,6 +81,29 @@ func (s *Server) apexHolder(ctx context.Context, acct *Account, name string) (*a
 	if host == "" {
 		return nil, nil
 	}
+	return s.hostHolder(ctx, acct, host, name)
+}
+
+// hostHolder answers whether host is already held by an app of acct other
+// than own — nil when it is free, or when the only holder is own itself.
+// apexHolder is this question asked of an app's platform apex; the instance
+// create door asks it of whatever host a record is about to claim, because
+// instance records are keyed per app (provision.RecordKey) and nothing in
+// the key stops two apps of one account from both writing the same host. The
+// provisioning pass would then keep whichever record it listed first and
+// skip the other with a log line (provision/reconcile.go, "duplicate host"),
+// so the loser looks created and serves nothing, or serves the other app's
+// process under its own name.
+//
+// A flat canary host (<canary>-<app>.<domain>, discussion 207) is how that
+// became easy to reach: canary "a" of app "b-c" and canary "a-b" of app "c"
+// are the same label.
+//
+// Where a holder could be, and the fail-closed rule, are apexHolder's: a
+// route at the host, whatever put it there, and an instance record at it
+// under any other app of the account, live or trashed.
+func (s *Server) hostHolder(ctx context.Context, acct *Account, host, own string) (*apexHold, error) {
+	name := own
 	if s.cfg.Registry != "" {
 		reg, err := openRegistry(s.cfg.Registry)
 		if err != nil {
@@ -137,6 +161,47 @@ func (s *Server) apexHolder(ctx context.Context, acct *Account, name string) (*a
 	return nil, nil
 }
 
+// hostClaimHolder is the other half of hostHolder: the global hostname claim
+// (domains.ClaimKey, one object per host whoever asks) that an attached alias
+// is derived from. An alias has no instance record and, until the domains
+// pass materializes it, no route either, so hostHolder cannot see it; the
+// claim is the authoritative record and one GET. A route minted at a host
+// somebody else has claimed would shadow their alias at the edge.
+//
+// It returns who the claim belongs to when that is not own in acct, nil when
+// there is no claim or it is own's. A claim of another account comes back
+// with only OtherAccount set and no Holder: domains.ErrHostUnavailable is
+// deliberately neutral about who owns a hostname, and this door must not be a
+// way round that. Anything but "no such claim" is an error: it fails closed.
+func (s *Server) hostClaimHolder(ctx context.Context, acct *Account, host, own string) (*apexHold, error) {
+	if s.cfg.Releases == nil {
+		return nil, nil
+	}
+	c, err := domains.GetClaim(ctx, s.cfg.Releases, host)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, &apexErr{bucket: true, err: err}
+	}
+	switch {
+	case c.Account != acct.Sqid:
+		return &apexHold{OtherAccount: c.Account}, nil
+	case c.App != own:
+		return &apexHold{Holder: c.App}, nil
+	}
+	return nil, nil
+}
+
+// claimHeldSentence is hostHeldSentence for a hostname claim. A claim of
+// another account is refused without saying whose or that it is a claim.
+func claimHeldSentence(host string, hold *apexHold) string {
+	if hold.OtherAccount != "" {
+		return hostHeldSentence(host, nil)
+	}
+	return hostHeldSentence(host, hold)
+}
+
 // apexHeldSentence is the refusal, in one voice for every door that gives
 // it, with the advice that fits who holds the host.
 func apexHeldSentence(host string, hold *apexHold) string {
@@ -155,6 +220,26 @@ func apexHeldSentence(host string, hold *apexHold) string {
 	}
 	return host + " — this app's platform address — is already an instance of " + hold.Holder +
 		"; remove that instance first, or choose another name"
+}
+
+// hostHeldSentence is the instance create door's refusal for a host another
+// app of the account already holds (hostHolder), with the advice that fits
+// who holds it. It does not claim the host is anyone's apex: that is
+// apexHeldSentence's case, and the door's own apex check answers it first.
+func hostHeldSentence(host string, hold *apexHold) string {
+	switch {
+	case hold == nil:
+		return host + " is already held"
+	case hold.OtherAccount != "" && hold.Holder != "":
+		return host + " is already routed to " + hold.Holder + " in account " + hold.OtherAccount + "; that is an operator repair"
+	case hold.OtherAccount != "":
+		return host + " is already routed for account " + hold.OtherAccount + "; that is an operator repair"
+	case hold.Holder == "":
+		return host + " already has a route with no app; an operator has to remove it first"
+	case hold.Trashed:
+		return host + " is already held by " + hold.Holder + ", which is in the trash; choose another address"
+	}
+	return host + " is already held by " + hold.Holder + "; choose another address"
 }
 
 // ReportApexSquats logs, once, every route that sits at an app's platform apex
