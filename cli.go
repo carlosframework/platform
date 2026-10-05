@@ -3429,11 +3429,48 @@ func printLiveBoxes(w io.Writer, boxes []status.Box, now time.Time) {
 			fmt.Fprintf(w, "%-24s %-12s ok (no metrics block — pre-upgrade host)\n", b.Label, orDash(b.Region))
 			continue
 		}
-		fmt.Fprintf(w, "%-24s %-12s release=%s tunnel=%s mem=%s/%s load=%s disk-free=%s\n",
+		fmt.Fprintf(w, "%-24s %-12s release=%s tunnel=%s mem=%s/%s load=%s disk-free=%s alerts=%s\n",
 			b.Label, orDash(b.Region), orDash(m.Release), orDash(m.Tunnel),
 			humanBytes(m.MemAvailBytes), humanBytes(m.MemTotalBytes),
-			humanFloat(m.Load1), humanBytes(m.DiskFreeBytes))
+			humanFloat(m.Load1), humanBytes(m.DiskFreeBytes), alertsWord(m.Alerts))
 	}
+}
+
+// alertsWord renders a box's alert-sink answer for the live listing. "not
+// delivered" is spelled out because it is the state discussion #192 found
+// silent for weeks: a box whose own disk, memory and cpu rules have nowhere
+// to send. A box that predates the field did not say, so it is a dash.
+func alertsWord(a *status.AlertDelivery) string {
+	if a == nil {
+		return "-"
+	}
+	var sinks []string
+	if a.Webhook {
+		sinks = append(sinks, "webhook")
+	}
+	if a.SNS {
+		sinks = append(sinks, "sns")
+	}
+	if len(sinks) == 0 && !a.SNSUnavailable {
+		return "not-delivered"
+	}
+	out := strings.Join(sinks, "+")
+	if a.SNSUnavailable {
+		// A topic is configured but its client could not be built. Alone it
+		// is the whole answer; next to a working sink it is a warning.
+		if out == "" {
+			out = "sns-unavailable"
+		} else {
+			out += " (sns-unavailable)"
+		}
+	}
+	if a.WebhookFailures > 0 {
+		out += fmt.Sprintf(" (webhook failed %d)", a.WebhookFailures)
+	}
+	if a.SNSFailures > 0 {
+		out += fmt.Sprintf(" (sns failed %d)", a.SNSFailures)
+	}
+	return out
 }
 
 // orDash, humanBytes and humanFloat render one field of a metrics block.

@@ -99,6 +99,51 @@ func TestPrintLiveBoxesSortsByLabel(t *testing.T) {
 	}
 }
 
+// TestPrintLiveBoxesSaysWhetherAlertsAreDelivered is discussion #192's
+// visibility ask: a box with no alert sink must read as not delivered in the
+// operator's own listing, not as silence. A box that predates the field
+// prints a dash, since it did not say. A sink whose client could not be
+// built reads as unavailable, never as a working sink.
+func TestPrintLiveBoxesSaysWhetherAlertsAreDelivered(t *testing.T) {
+	now := time.Now()
+	var buf bytes.Buffer
+	printLiveBoxes(&buf, []status.Box{
+		{GeneratedAt: now, Label: "a-none", Metrics: &status.BoxMetrics{Alerts: &status.AlertDelivery{}}},
+		{GeneratedAt: now, Label: "b-sns", Metrics: &status.BoxMetrics{Alerts: &status.AlertDelivery{SNS: true}}},
+		{GeneratedAt: now, Label: "c-both", Metrics: &status.BoxMetrics{Alerts: &status.AlertDelivery{Webhook: true, SNS: true, SNSFailures: 3}}},
+		{GeneratedAt: now, Label: "d-old", Metrics: &status.BoxMetrics{Tunnel: "connected"}},
+		{GeneratedAt: now, Label: "e-unavail", Metrics: &status.BoxMetrics{Alerts: &status.AlertDelivery{SNSUnavailable: true, SNSFailures: 1}}},
+		{GeneratedAt: now, Label: "f-hook-unavail", Metrics: &status.BoxMetrics{Alerts: &status.AlertDelivery{Webhook: true, SNSUnavailable: true}}},
+	}, now)
+	want := map[string]string{
+		"a-none":         "alerts=not-delivered",
+		"b-sns":          "alerts=sns\n",
+		"c-both":         "alerts=webhook+sns (sns failed 3)",
+		"d-old":          "alerts=-",
+		"e-unavail":      "alerts=sns-unavailable (sns failed 1)",
+		"f-hook-unavail": "alerts=webhook (sns-unavailable)",
+	}
+	lines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
+	if len(lines) != len(want) {
+		t.Fatalf("got %d rows, want %d:\n%s", len(lines), len(want), buf.String())
+	}
+	for label, frag := range want {
+		var rows []string
+		for _, line := range lines {
+			if strings.HasPrefix(line, label+" ") {
+				rows = append(rows, line)
+			}
+		}
+		if len(rows) != 1 {
+			t.Errorf("%s: appears on %d rows, want exactly 1:\n%s", label, len(rows), buf.String())
+			continue
+		}
+		if !strings.Contains(rows[0]+"\n", frag) {
+			t.Errorf("%s: want %q in %q", label, frag, rows[0])
+		}
+	}
+}
+
 func TestHumanBytesAndFloat(t *testing.T) {
 	for _, c := range []struct {
 		in   *int64

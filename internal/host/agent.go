@@ -2791,6 +2791,10 @@ func statusLoop(reg *registry.Registry) {
 			// carlos-restart.path is a box where `carlos restart` answers
 			// "requested" and nothing cycles until the hourly pass (issue #113).
 			RestartPathRunning: restartPathActive(),
+			// Whether this box's own alert rules have anywhere to deliver,
+			// read from the env the metrics loop's sinks are built from
+			// (discussion #192: an unset webhook was silent for weeks).
+			Alerts: alertDeliveryProbe(os.Getenv, nil),
 			// ExpiredCanaries answers spec §5 for this box's own routes; see
 			// countExpiredCanaries and the canaryStore/canaryPub comment above.
 			ExpiredCanaries: countExpiredCanaries(ctx, routes, canaryStore, canaryPub, time.Now()),

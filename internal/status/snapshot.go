@@ -80,6 +80,9 @@ type Probes struct {
 	// zero; 0 is itself a real, confident answer when every canary route on
 	// the box is fresh, or there are none at all.
 	ExpiredCanaries *int
+	// Alerts is the box's alert-sink answer (see AlertDelivery), carried
+	// into Box.Metrics. nil means "never asked".
+	Alerts *AlertDelivery
 
 	// MemTotalBytes, MemAvailBytes, Load1, and DiskFreeBytes are the raw
 	// numbers MemFrac/DiskFrac above are already computed FROM — CollectBox
@@ -185,6 +188,13 @@ type BoxMetrics struct {
 	Platform      string       `json:"platform,omitempty"`       // runtime.GOOS-runtime.GOARCH
 	SystemChannel string       `json:"system_channel,omitempty"` // CARLOS_SYSTEM_CHANNEL
 	System        *SystemState `json:"system,omitempty"`         // last self-update outcome
+	// Alerts is where this box's own alert rules (metrics.Evaluate) can send
+	// a fire or clear, and how many sends have failed since the agent
+	// started. nil means the box did not say (a snapshot from before the
+	// field existed), which is not the same as an AlertDelivery whose sinks
+	// are both off: that is a box that says it has nowhere to deliver.
+	// Private, like the rest of this block: BuildFleet never copies Metrics.
+	Alerts *AlertDelivery `json:"alerts,omitempty"`
 	// InstanceID is the cloud machine this box IS — read from the instance
 	// metadata service by the box itself (status.InstanceID). "" means no
 	// cloud machine owns it: a Pi, a laptop, someone else's hardware.
@@ -269,6 +279,30 @@ type AliasReading struct {
 	DNSCheckedAt  int64 `json:"dns_checked_at,omitempty"`
 	CertExpiresAt int64 `json:"cert_expires_at,omitempty"`
 }
+
+// AlertDelivery is the box's own answer to "if a rule fires, does anyone
+// hear it": which sinks the agent has, and how many sends to them have
+// failed. It exists because an unset CARLOS_ALERT_WEBHOOK used to be
+// silent, and the flagship's disk, memory and cpu alerts went nowhere for
+// weeks (discussion #192). Webhook is CARLOS_ALERT_WEBHOOK set. SNS is
+// CARLOS_ALERT_SNS_TOPIC_ARN set to a topic ARN the agent can use; a
+// malformed value reads false, because it is not a sink. SNS is the state
+// of the sink the agent actually built, not of the env: when a topic ARN is
+// set but the agent could not build its SNS client (no region, a missing
+// profile), SNS is false and SNSUnavailable is true, so the box never reads
+// as having a sink it cannot use. Failures count sends (and that failed
+// build) since the agent process started, so a role without sns:Publish
+// shows up here and not only in the journal.
+type AlertDelivery struct {
+	Webhook         bool  `json:"webhook"`
+	SNS             bool  `json:"sns"`
+	SNSUnavailable  bool  `json:"sns_unavailable,omitempty"`
+	WebhookFailures int64 `json:"webhook_failures,omitempty"`
+	SNSFailures     int64 `json:"sns_failures,omitempty"`
+}
+
+// Delivered is whether at least one sink is configured.
+func (a AlertDelivery) Delivered() bool { return a.Webhook || a.SNS }
 
 // RouteCounts is aggregate-only: no host, no socket path, just how many.
 // Awake/Asleep stay null together whenever the socket table can't be read in
@@ -616,13 +650,14 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" ||
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
 		len(routeVersions) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 ||
-		len(routeDBBytes) > 0 {
+		len(routeDBBytes) > 0 || p.Alerts != nil {
 		box.Metrics = &BoxMetrics{
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
 			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes,
 			Release: p.Release, Tunnel: p.Tunnel,
 			Platform: p.Platform, SystemChannel: p.SystemChannel, System: p.System,
 			InstanceID:    p.InstanceID,
+			Alerts:        p.Alerts,
 			RouteVersions: routeVersions,
 			Aliases:       aliasReadings,
 			// Carried through as the prober handed it over: proberSet.State

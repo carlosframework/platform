@@ -48,3 +48,44 @@ func TestBoxMetricsCarryThePlatformSelfUpdateState(t *testing.T) {
 		t.Fatalf("fleet.json leaked the private metrics: %s", fb)
 	}
 }
+
+// TestBoxMetricsCarryAlertDelivery pins discussion #192's visibility ask: a
+// box says whether its own alert rules have anywhere to deliver, an
+// all-off answer is published (it is the answer that matters), the field
+// alone makes a metrics block, and the public fleet feed never sees it.
+func TestBoxMetricsCarryAlertDelivery(t *testing.T) {
+	at := time.Date(2026, 10, 5, 9, 0, 0, 0, time.UTC)
+
+	none := CollectBox(nil, Probes{Alerts: &AlertDelivery{}}, at)
+	if none.Metrics == nil || none.Metrics.Alerts == nil || none.Metrics.Alerts.Delivered() {
+		t.Fatalf("an all-off answer must publish as not delivered: %+v", none.Metrics)
+	}
+	out, _ := json.Marshal(none)
+	if !strings.Contains(string(out), `"alerts":{"webhook":false,"sns":false}`) {
+		t.Errorf("json lacks the explicit all-off alerts block: %s", out)
+	}
+
+	unknown := CollectBox(nil, Probes{Release: "v1"}, at)
+	if unknown.Metrics == nil || unknown.Metrics.Alerts != nil {
+		t.Errorf("an unasked box must publish no alerts key: %+v", unknown.Metrics)
+	}
+
+	sns := CollectBox(nil, Probes{Alerts: &AlertDelivery{SNS: true, SNSFailures: 2}}, at)
+	out, _ = json.Marshal(sns)
+	if !strings.Contains(string(out), `"sns":true`) || !strings.Contains(string(out), `"sns_failures":2`) {
+		t.Errorf("json lacks the sns sink or its failures: %s", out)
+	}
+
+	s := release.NewDirStore(t.TempDir())
+	if err := WriteBox(context.Background(), s, none); err != nil {
+		t.Fatal(err)
+	}
+	f, err := BuildFleet(context.Background(), s, nil, at, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb, _ := json.Marshal(f)
+	if strings.Contains(string(fb), "alerts") || strings.Contains(string(fb), "webhook") {
+		t.Fatalf("fleet.json leaked the alert-sink state: %s", fb)
+	}
+}

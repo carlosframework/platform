@@ -689,6 +689,23 @@ for the full design.
 - `CARLOS_ALERT_WEBHOOK` — optional; the agent POSTs the alert JSON here on
   fire and on clear. Unset simply skips the webhook channel (keymail
   delivery and the console UI channel are unaffected).
+- `CARLOS_ALERT_SNS_TOPIC_ARN` — optional; the agent publishes each fire and
+  clear to this SNS topic as a plain-text email-sized message, signed with
+  the box's instance role (which needs `sns:Publish` on the topic). The
+  region is read from the ARN, not from `AWS_REGION`. Set it to the box's
+  own region's alerts topic and anyone subscribed to that topic gets the
+  email. Either sink works alone and both may be set. A failed send is
+  logged and counted, never fatal. The SDK tries a retryable failure up to
+  three times within ten seconds. After that, a later tick does not send
+  that alert again, unless the same tick's bucket write also failed, which
+  repeats the whole transition on the next tick. A value that is not an SNS
+  topic ARN (a subscription ARN, for example) is logged and the sink stays
+  off. So does a client that cannot be built, which `carlos status --live`
+  shows as `alerts=sns-unavailable`.
+- With neither sink set, the box says so: the agent logs `NO SINK
+  CONFIGURED` at start, and the box's private status snapshot carries
+  `metrics.alerts` with both sinks false, which `carlos status --live` prints
+  as `alerts=not-delivered`.
 - `CARLOS_ALERT_DISK_PCT` / `CARLOS_ALERT_MEM_PCT` / `CARLOS_ALERT_CPU_PCT` —
   optional threshold overrides for the built-in disk / memory / host-CPU
   rules, as percent integers 0-100 (e.g. `95`). Anything else is ignored

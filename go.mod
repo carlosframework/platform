@@ -81,6 +81,7 @@ require (
 
 require (
 	amadan.net/carlos/platform.git/launchctx v0.0.0
+	github.com/aws/aws-sdk-go-v2/service/sns v1.43.0
 	github.com/oschwald/maxminddb-golang v1.13.1
 )
 

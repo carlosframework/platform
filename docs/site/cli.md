@@ -1561,9 +1561,15 @@ carlos economics backhaul --period mtd
 ### carlos status
 
 `--live` prints what every box in the fleet last reported about itself:
-release, tunnel state, memory, load, free disk. A box that has stopped
-reporting shows as UNREACHABLE with how long it has been dark, and none of
-its stale readings.
+release, tunnel state, memory, load, free disk, and whether its own alerts
+have anywhere to go. A box that has stopped reporting shows as UNREACHABLE
+with how long it has been dark, and none of its stale readings.
+
+The last column reads `alerts=sns`, `alerts=webhook` or `alerts=webhook+sns`
+when a box can deliver its alerts, and `alerts=not-delivered` when it has no
+sink configured. `alerts=sns-unavailable` means a topic is set but the box
+could not build its SNS client, so nothing is delivered through it. A dash
+means the box runs an older binary and did not say.
 
 ```sh
 carlos status --live

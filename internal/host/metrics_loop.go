@@ -442,7 +442,8 @@ func pruneStaleRaw(ctx context.Context, s release.Store, box string, now time.Ti
 // alertTick evaluates rules against latest and, when that produces a
 // firing/clearing transition (Evaluate emits Events exactly on those — see
 // its own doc comment), publishes the new state to metrics.AlertKey(box)
-// and posts each event to webhookURL ("" skips the webhook).
+// and delivers each event to sinks (alertsink.go: the webhook, the SNS topic,
+// either, both or neither; nil is none).
 //
 // Retry semantics on a publish failure are the crux of this function: *st
 // is the caller's durable record of "what has been reliably told to the
@@ -459,10 +460,9 @@ func pruneStaleRaw(ctx context.Context, s release.Store, box string, now time.Ti
 // once *st already says "firing", every later tick just confirms it's
 // still firing with no new event and nothing left to retry.
 //
-// The webhook post is still attempted this tick regardless of whether
-// publish succeeded — it's independently fire-and-forget, logged and
-// otherwise ignored on failure, same as before; it does not gate whether
-// *st advances. Local persistence to statePath is also unconditionally
+// Delivery to the sinks is still attempted this tick regardless of whether
+// publish succeeded — it's independently fire-and-forget, logged and counted
+// on failure, never returned; it does not gate whether *st advances. Local persistence to statePath is also unconditionally
 // best-effort (a failure is logged, never returned or allowed to block
 // publish/webhook — see round 1's fix, since the local write is most likely
 // to fail exactly when the disk rule is the one firing), but it always
@@ -483,8 +483,8 @@ func pruneStaleRaw(ctx context.Context, s release.Store, box string, now time.Ti
 // rules (disk, lag; sustain 0) retry the same way, just starting from
 // their very first over-threshold tick instead of a sustain deadline.
 func alertTick(ctx context.Context, s release.Store, box string, rules metrics.Rules,
-	st *metrics.AlertState, latest metrics.Sample, statePath, webhookURL string,
-	post func(url string, body []byte) error) error {
+	st *metrics.AlertState, latest metrics.Sample, statePath string,
+	sinks *alertSinks) error {
 
 	obs := metrics.Observation{
 		At:       latest.At,
@@ -506,19 +506,9 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 	}
 
 	// Fire-and-forget, independent of publish's outcome: an event still
-	// deserves a webhook attempt even if the store write for it failed.
+	// deserves a delivery attempt even if the store write for it failed.
 	for _, ev := range events {
-		if webhookURL == "" {
-			continue
-		}
-		evBody, err := json.Marshal(ev)
-		if err != nil {
-			log.Printf("host: alert event %s: marshal: %v", ev.Rule, err)
-			continue
-		}
-		if err := post(webhookURL, evBody); err != nil {
-			log.Printf("host: alert webhook post (rule %s): %v", ev.Rule, err)
-		}
+		sinks.deliver(ctx, rules, latest.At, ev)
 	}
 
 	committed := *st
@@ -811,7 +801,7 @@ func metricsLoop(execRoot string, stampedUnits func() []string) {
 	st := loadAlertState(statePath, box)
 	rules := metrics.RulesFromEnv(os.Getenv)
 	logRejectedAlertOverrides(os.Getenv)
-	webhookURL := os.Getenv("CARLOS_ALERT_WEBHOOK")
+	sinks := buildAlertSinks(ctx, os.Getenv, &processAlertCounters, newSNSClient)
 
 	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to %s", target)
 
@@ -824,7 +814,7 @@ func metricsLoop(execRoot string, stampedUnits func() []string) {
 
 		sm.tick(probes)
 		latest := sm.buf[len(sm.buf)-1]
-		if err := alertTick(ctx, s, box, rules, &st, latest, statePath, webhookURL, httpPostWebhook); err != nil {
+		if err := alertTick(ctx, s, box, rules, &st, latest, statePath, sinks); err != nil {
 			log.Printf("agent: alert tick: %v", err)
 		}
 
