@@ -272,6 +272,8 @@ start the console logs "possible placement discrepancy" lines, and the
 interval tells you which to review. Turning the switch off is the feature's
 own rollback: it stops new non-home regions and keeps existing ones in force.
 
+The first release that understands app regions is v0.23.0.
+
 **Turning app regions on.** In order:
 
 1. Stage the deployment's `CARLOS_SECRETS_KEY` on every box in every region
