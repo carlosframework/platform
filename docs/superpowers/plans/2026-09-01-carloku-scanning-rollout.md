@@ -1,3 +1,5 @@
+> **2026-10-05:** steps 2 and 4 are superseded by docs/superpowers/specs/2026-10-04-scanner-host-rollout-design.md. clamd runs on its own box, the switch is carlos system antivirus enable, and CARLOS_STORE_SCANNER is deprecated. Steps 5 to 8 and the watch list still stand.
+
 # Rolling object-storage scanning out to Carloku
 
 **Not TDD tasks — an ordered operational sequence.** Do not start it until the

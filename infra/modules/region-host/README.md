@@ -102,6 +102,10 @@ platform-update script, re-run `carlos bootstrap` so any new unit is
 installed and armed; a stage relay that is not armed fails silently, which
 looks exactly like a deploy that did nothing.
 
+## Object-storage scanning
+
+`store_scanning = true` lets this host's role read and tag objects under `store_bucket_prefix` (`s3:GetObject`, `s3:GetObjectTagging` and `s3:PutObjectTagging`), which is what the console's virus scanner needs. It is off by default, so a deployment that has not switched scanning on plans no change and its console still never reads tenant data. Set it on the console's box only, and only on a deployment that runs a [scanner-host](../scanner-host/README.md). It requires `store_bucket_prefix`.
+
 ## Checking it worked
 
 ```sh

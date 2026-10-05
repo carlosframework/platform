@@ -206,6 +206,12 @@ variable "store_user_path" {
   default     = "/carlos-store/"
 }
 
+variable "store_scanning" {
+  description = "Let this host's role READ and TAG objects under store_bucket_prefix, which is what the console's virus scanner needs (s3:GetObject, s3:GetObjectTagging, s3:PutObjectTagging). Off by default: without it the console provisions stores and never reads tenant data. Set it only on the box that runs the console, and only on a deployment that runs a scanner (infra/modules/scanner-host). Requires store_bucket_prefix."
+  type        = bool
+  default     = false
+}
+
 variable "relay" {
   description = "Open the platform STUN/TURN relay's ports (udp+tcp 3478, udp 49152-65535). Off by default; a box also needs /etc/carlos/relay-masters before the unit starts."
   type        = bool

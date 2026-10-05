@@ -624,6 +624,8 @@ resource "aws_iam_role_policy" "host_store" {
       # ListBucket on the bucket and DeleteObject under it; teardown needs
       # DeleteBucket. No GetObject: the console provisions stores, it does not
       # read tenant data, and the economics sweep sizes buckets with ListBucket.
+      # (Scanning is the exception, and it is a separate policy behind
+      # store_scanning, below.)
       {
         Effect   = "Allow"
         Action   = ["s3:CreateBucket", "s3:DeleteBucket", "s3:ListBucket", "s3:GetBucketLocation"]
@@ -682,4 +684,37 @@ resource "aws_iam_role_policy" "host_store" {
       },
     ]
   })
+}
+
+# ---- object storage scanning (opt-in) --------------------------------------
+#
+# The one grant that lets this role read tenant object bytes, so it is its own
+# policy behind its own switch: a deployment that has not turned scanning on
+# plans no change here, and the sentence in host_store above ("it does not
+# read tenant data") stays true for it.
+#
+# Exactly the calls the scanner makes. HeadObject is authorised by GetObject;
+# ListObjectsV2 is already in host_store. Store buckets use SSE-S3, so there is
+# no KMS statement. PutObjectTagging is how a verdict is written; the store
+# user boundary deliberately lacks it, so an app cannot write one itself.
+resource "aws_iam_role_policy" "host_store_scan" {
+  count = var.store_scanning ? 1 : 0
+  name  = "${var.iam_name}-store-scan"
+  role  = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:GetObjectTagging", "s3:PutObjectTagging"]
+        Resource = "arn:aws:s3:::${var.store_bucket_prefix}*/*"
+      },
+    ]
+  })
+  lifecycle {
+    precondition {
+      condition     = var.store_bucket_prefix != ""
+      error_message = "store_scanning needs store_bucket_prefix: with no prefix there are no object stores on this deployment to scan, and the grant would name every bucket in the account."
+    }
+  }
 }

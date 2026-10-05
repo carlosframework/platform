@@ -306,3 +306,66 @@ func TestDialRefusesEmptyAddress(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// With AlertExceedsMax on, clamd reports an archive it could only partly scan
+// as a FOUND whose signature names the limit. That is not an infection and it
+// is not clean: nothing was judged, so it is the same status as an object too
+// large to stream. Recording it clean would sign a verdict over bytes nobody
+// read; recording it infected would make enforce block large honest archives.
+func TestLimitHeuristicIsSizeExceededNotInfected(t *testing.T) {
+	for _, limit := range []string{"MaxScanSize", "MaxFileSize", "MaxFiles", "MaxRecursion"} {
+		reply := "stream: Heuristics.Limits.Exceeded." + limit + " FOUND\x00"
+		res := replyFixture(t, reply)
+		if res.Status != StatusSizeExceeded {
+			t.Errorf("%s: status = %v, want size-exceeded", limit, res.Status)
+		}
+		if res.Signature != "" {
+			t.Errorf("%s: a limit is not a signature, got %q", limit, res.Signature)
+		}
+		if !strings.Contains(res.Raw, limit) {
+			t.Errorf("%s: the engine's own words did not survive: %q", limit, res.Raw)
+		}
+	}
+}
+
+// Older engines name the limit without saying which one.
+func TestBareLimitHeuristicIsSizeExceeded(t *testing.T) {
+	res := replyFixture(t, "stream: Heuristics.Limits.Exceeded FOUND\x00")
+	if res.Status != StatusSizeExceeded {
+		t.Fatalf("status = %v, want size-exceeded", res.Status)
+	}
+}
+
+// A scan that ran out of TIME depends on load, not on the bytes, so it must be
+// retried. StatusError becomes a failed verdict, which every sweep re-issues;
+// size-exceeded becomes skipped, which is carried forward until the object
+// changes. Filing a timeout under skipped would exclude the object for good.
+func TestScanTimeLimitIsAnErrorSoItIsRetried(t *testing.T) {
+	res := replyFixture(t, "stream: Heuristics.Limits.Exceeded.MaxScanTime FOUND\x00")
+	if res.Status != StatusError {
+		t.Fatalf("status = %v, want error", res.Status)
+	}
+	if !strings.Contains(res.Raw, "MaxScanTime") {
+		t.Fatalf("the engine's own words did not survive: %q", res.Raw)
+	}
+}
+
+// The match is on the SIGNATURE, as a prefix. A real signature that happens to
+// carry the phrase elsewhere in its name is still an infection, and so is one
+// that only begins with something similar.
+func TestLookalikeSignaturesAreStillInfected(t *testing.T) {
+	for _, sig := range []string{
+		"Win.Heuristics.Limits.Exceeded.Fake",
+		"Heuristics.Limits.ExceededButNot",
+		"Heuristics.Phishing.Email.SpoofedDomain",
+		"Eicar-Signature",
+	} {
+		res := replyFixture(t, "stream: "+sig+" FOUND\x00")
+		if res.Status != StatusInfected {
+			t.Errorf("%s: status = %v, want infected", sig, res.Status)
+		}
+		if res.Signature != sig {
+			t.Errorf("signature = %q, want %q", res.Signature, sig)
+		}
+	}
+}

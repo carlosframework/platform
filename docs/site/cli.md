@@ -1070,7 +1070,7 @@ otherwise leave the denial in place with no way to clear it.
 numbers — how many objects were scanned, and how many were not. They are not
 complements. An object too large to stream past the engine was never judged at
 all, and a bucket full of them could report zero infections while nothing had
-actually been looked at. A sweep still in progress says so and says which
+actually been looked at. An archive that expands past the engine's limits is counted as not scanned, the same as an object too large to stream. A sweep still in progress says so and says which
 numbers are stale; a first sweep that has not finished claims no coverage at
 all. Signature-database age is printed, and called out when it is old, because
 a clean verdict from three-month-old definitions is a weaker claim than a
@@ -1084,16 +1084,18 @@ how many it carried forward, so the two are never confused.
 objects are recorded and still readable. `carlos store status` says which of
 the two you have.
 
-The operator side is six environment variables on the console:
+The operator side is six environment variables on the console. Setting `CARLOS_CLAMD_ADDR` wires an engine. It does not switch scanning on. The switch is `carlos system antivirus enable`.
 
 | variable | default | meaning |
 | --- | --- | --- |
-| `CARLOS_STORE_SCANNER` | unset | `clamav` is the only engine this build accepts. Unset means no scanning at all. |
-| `CARLOS_CLAMD_SOCKET` | `/run/clamav/clamd.ctl` | the unix socket to reach `clamd` on |
-| `CARLOS_CLAMD_MAX_BYTES` | 25 MB | objects larger than this are recorded as skipped without being fetched; mirror `clamd`'s own `StreamMaxLength` |
+| `CARLOS_CLAMD_ADDR` | unset | where to reach `clamd`: `host:port`, or a socket path beginning `/`. Unset means no scanning at all. A [scanner host](https://github.com/carlosframework/platform/tree/main/infra/modules/scanner-host) module output gives you this value. |
+| `CARLOS_SCAN_TAG_KEY` | unset | required once an address is set, and the console refuses to boot without it. It signs every verdict, so keep it: without it, stored verdicts cannot be verified. |
+| `CARLOS_CLAMD_MAX_BYTES` | 25 MiB | objects larger than this are recorded as skipped without being fetched. Set it equal to `clamd`'s own `StreamMaxLength`. |
 | `CARLOS_CLAMD_MAX_SIG_AGE` | 168h | how old the signature database may get before `scan status` warns |
 | `CARLOS_STORE_SCAN_BUDGET` | 60s | how much scanning one app gets per hourly tick |
-| `CARLOS_STORE_SCAN_INTERVAL` | 24h | the floor before a *completed* sweep is run again. A sweep still in progress ignores it — that is how a bucket bigger than one budget ever finishes. |
+| `CARLOS_STORE_SCAN_INTERVAL` | 24h | the floor before a *completed* sweep is run again. A sweep still in progress ignores it. That is how a bucket bigger than one budget ever finishes. |
+
+`CARLOS_CLAMD_SOCKET` is still accepted as another name for `CARLOS_CLAMD_ADDR`. `CARLOS_STORE_SCANNER=clamav` is deprecated: it still wires the default socket `/run/clamav/clamd.ctl` and seeds the switch once, and the console logs a warning on every boot while it is set. `CARLOS_SCAN_TAG_KEY_PREVIOUS` is optional and holds the old key while you rotate.
 
 The budget arithmetic is worth stating rather than discovering. An hourly tick
 at 60s is 24 minutes of scanning per app per day; at a few hundred objects a
@@ -1102,9 +1104,7 @@ The default is honest for small and medium stores. A deployment with large ones
 raises the budget or shortens the tick, and `scan status` says when a sweep has
 spanned more than one tick rather than implying its numbers are current.
 
-Setting `CARLOS_STORE_SCANNER` without `CARLOS_STORE_BACKEND` is refused at
-boot — a scanner with no object stores to scan is a misconfiguration, and one
-loud failure beats a pass that silently finds nothing forever.
+Setting `CARLOS_CLAMD_ADDR` without `CARLOS_STORE_BACKEND` is refused at boot. A scanner with no object stores to scan is a misconfiguration, and one loud failure beats a pass that silently finds nothing forever.
 
 Wiring an engine is not the same as switching scanning on. The deployment-wide
 switch is `carlos system antivirus` — see [carlos system](#carlos-system).

@@ -39,6 +39,7 @@ const (
 	// because it is larger than StreamMaxLength. This is deliberately NOT
 	// StatusError: nothing failed, the object simply was not judged, and an
 	// audit that cannot tell those apart is not worth keeping.
+	// It also covers clamd's limit heuristics (an archive that expands past MaxScanSize, MaxFileSize, MaxFiles or MaxRecursion), which arrive as FOUND when AlertExceedsMax is on.
 	StatusSizeExceeded Status = "size-exceeded"
 	// StatusError is the engine reading the stream and failing on it.
 	StatusError Status = "error"
@@ -77,6 +78,11 @@ const (
 	// the same order of magnitude and the frame header is 4 bytes, so this
 	// keeps the framing overhead under a thousandth.
 	chunkSize = 64 * 1024
+
+	// clamd's names for "I stopped before the end". With AlertExceedsMax yes it
+	// reports them as FOUND, which parseReply must not read as an infection.
+	limitHeuristic         = "Heuristics.Limits.Exceeded"
+	limitHeuristicScanTime = "Heuristics.Limits.Exceeded.MaxScanTime"
 )
 
 func (t Timeouts) withDefaults() Timeouts {
@@ -265,6 +271,13 @@ func (c *Client) Version(ctx context.Context) (string, error) {
 	return c.readReply(ctx, conn)
 }
 
+// isLimitHeuristic reports whether sig names a scan limit rather than malware.
+// A prefix on the signature, with the dot, so neither a longer first component
+// nor a real signature carrying the phrase elsewhere can match.
+func isLimitHeuristic(sig string) bool {
+	return sig == limitHeuristic || strings.HasPrefix(sig, limitHeuristic+".")
+}
+
 // parseReply maps clamd's one-line answers onto a Status.
 //
 // The size check comes first and deliberately: the refusal arrives as
@@ -278,8 +291,20 @@ func parseReply(reply string) Result {
 	case strings.HasSuffix(reply, " OK"):
 		res.Status = StatusClean
 	case strings.HasSuffix(reply, " FOUND"):
-		res.Status = StatusInfected
-		res.Signature = signatureOf(reply)
+		sig := signatureOf(reply)
+		switch {
+		case sig == limitHeuristicScanTime:
+			// Load-dependent, so retried: an error becomes a failed verdict,
+			// which every sweep re-issues.
+			res.Status = StatusError
+		case isLimitHeuristic(sig):
+			// Deterministic for these bytes and this config, and nothing was
+			// judged: the same fact as an object too large to stream.
+			res.Status = StatusSizeExceeded
+		default:
+			res.Status = StatusInfected
+			res.Signature = sig
+		}
 	default:
 		res.Status = StatusError
 	}
