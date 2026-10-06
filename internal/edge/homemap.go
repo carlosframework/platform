@@ -708,6 +708,21 @@ func (m *homeMap) Home(host string) (eip, box string, ok bool) {
 	return h.eip, h.box, true
 }
 
+// ExactHome is Home without the one-label wildcard fallback: the dial target
+// another box published for exactly host. The edge asks it when its own
+// answer for host came only through a local "*.<parent>" key, so that an
+// exact name served elsewhere still wins (ServeHTTP). Fail-closed without a
+// self label, exactly as Home is.
+func (m *homeMap) ExactHome(host string) (eip, box string, ok bool) {
+	if m == nil || m.self == "" {
+		return "", "", false
+	}
+	if h, found := m.snapshot().hosts[host]; found && h.dial {
+		return h.eip, h.box, true
+	}
+	return "", "", false
+}
+
 // lookupHome is Home's lookup, answering the whole winning entry from one
 // snapshot read. Home and Owner both go through it, so they can never pick
 // different entries for the same host.

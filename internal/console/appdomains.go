@@ -16,9 +16,12 @@ package console
 import (
 	"context"
 	"crypto/subtle"
+	"log"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/domains"
 )
 
 // handleAppDomainAttach claims a host for the app and, when the app has no
@@ -44,6 +47,26 @@ func (s *Server) handleAppDomainAttach(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	// "*.<parent>" is an instance catch-all (domaincatchall.go). The owner
+	// gate above is the person check: a session is always a person.
+	if parent, ok := domains.ParseInstanceCatchallHost(host); ok {
+		if channel != "" {
+			s.renderAppSettingsForm(w, r, http.StatusUnprocessableEntity, "domains",
+				"an instance catch-all takes no channel — each instance keeps its own", map[string]string{"domain": host})
+			return
+		}
+		ref := s.catchallAppReady(ctx, acct, app)
+		if ref == nil {
+			_, ref = s.attachInstanceCatchall(ctx, acct, app, parent, addr, "")
+		}
+		if ref != nil {
+			s.renderDoorRefusal(w, r, ref)
+			return
+		}
+		s.setFlash(w, "ok", "Attached "+domains.InstanceCatchallHost(parent)+" — each instance now also answers at <label>."+parent+".")
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "domains"), http.StatusSeeOther)
+		return
+	}
 	res, ref := s.attachDomain(ctx, acct, app, host, "", channel, addr)
 	if ref != nil {
 		if ref.Status == http.StatusUnprocessableEntity {
@@ -88,6 +111,16 @@ func (s *Server) handleAppDomainDetach(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	if parent, ok := domains.ParseInstanceCatchallHost(host); ok {
+		if _, err := s.detachInstanceCatchall(ctx, acct, app, parent, addr); err != nil {
+			log.Printf("console: detach %s/%s %s: %v", acct.Sqid, app, host, err)
+			s.renderMessage(w, r, http.StatusBadGateway, "Refused", "Could not detach the catch-all — try again.")
+			return
+		}
+		s.setFlash(w, "ok", "Detached "+host+".")
+		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "domains"), http.StatusSeeOther)
+		return
+	}
 	if ref := s.detachDomain(ctx, acct, app, host, addr); ref != nil {
 		s.renderDoorRefusal(w, r, ref)
 		return

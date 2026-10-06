@@ -673,8 +673,16 @@ func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string,
 		reading, seen := readings[host]
 		return domainState(reading, seen, warm[host], now)
 	}
+	claimed := make(map[string]bool, len(claims))
+	for _, c := range claims {
+		claimed[c.Host] = true
+	}
 	for _, c := range claims {
 		if c.Account != acct.Sqid || c.App != app {
+			continue
+		}
+		if c.Instances {
+			out = append(out, s.catchallDomainViews(ctx, acct, app, c, claimed, readings, warm, now)...)
 			continue
 		}
 		if i, ok := have[strings.ToLower(c.Host)]; ok {

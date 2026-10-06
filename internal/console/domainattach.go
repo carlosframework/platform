@@ -147,8 +147,8 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 
 	// --- alias attach: the app already has a route to serve from ---------
 	if route != "" {
-		if s.deploymentRouteTaken(ctx, host, acct.Sqid, app) {
-			return attachResult{}, claimRefusal(host, domains.ErrHostUnavailable)
+		if ref := s.heldElsewhere(ctx, host, acct.Sqid, app); ref != nil {
+			return attachResult{}, ref
 		}
 		created, changed, err := domains.AttachClaim(ctx, s.cfg.Releases, claim)
 		if err != nil {
@@ -177,8 +177,8 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	if ref != nil {
 		return attachResult{}, ref
 	}
-	if s.deploymentRouteTaken(ctx, host, acct.Sqid, app) {
-		return attachResult{}, claimRefusal(host, domains.ErrHostUnavailable)
+	if ref := s.heldElsewhere(ctx, host, acct.Sqid, app); ref != nil {
+		return attachResult{}, ref
 	}
 	created, changed, err := domains.AttachClaim(ctx, s.cfg.Releases, claim)
 	if err != nil {

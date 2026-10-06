@@ -15,7 +15,9 @@ import (
 	"log"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -43,6 +45,166 @@ const maxWildcardDomains = 32
 // primary, not a Kind=="sidecar" row at all.
 const sidecarSuffix = ".sidecar.internal"
 
+// maxInstanceAliases caps the alias rows instance catch-alls derive on one
+// box. Every alias row costs a serial DNS lookup in the box's health stamp
+// and about 140 bytes in its status snapshot, which readers skip whole
+// above 1 MiB — and a skipped box drops out of the deployment's route and
+// edge-address folds. The cap keeps a large app from carrying a box past
+// that. Deterministic (claims in list order, routes in host order), so a
+// rerun keeps the same names; the overflow is logged, never silent.
+const maxInstanceAliases = 1000
+
+// instanceCatchallSaid holds the instance catch-alls whose refusal has
+// already been logged by this process, keyed by claim host and reason. The
+// pass runs every couple of seconds on every box, and a catch-all left
+// without its parent claim is a standing state, not an event.
+var instanceCatchallSaid sync.Map
+
+func sayInstanceCatchallOnce(host, reason string) {
+	if _, said := instanceCatchallSaid.LoadOrStore(host+"\x00"+reason, true); !said {
+		log.Printf("domains: instance catch-all %s: %s", host, reason)
+	}
+}
+
+// deriveInstanceAliases adds the alias rows the instance catch-alls derive
+// (Claim.Instances): for each catch-all "*.<parent>", one row
+// <label>.<parent> -> <instance host> per LOCAL instance route of the
+// claim's account and app, where <label> is the route's Slug — the first
+// label of an instance host, which is what the instance create door makes
+// it. The rows are the same rows an exact alias claim for each name would
+// produce, so every reader of route_aliases (the edge, the edges file, the
+// readings sweep, the issuer) treats them exactly as it treats those.
+//
+// What a derived name never beats, in order:
+//
+//   - a claim on that exact name, WHOEVER holds it — judged from the
+//     bucket LISTING, so a claim whose body failed to read this pass still
+//     wins. An exact claim is a
+//     decision somebody made about this one name; a derived name is a
+//     default. This is also what lets a same-account exact claim (www,
+//     auth) or another app's exact claim sit beside the catch-all without
+//     a special case.
+//   - a real route on this box, or one any live box in the deployment
+//     publishes (deploymentRoutes) — "routes always win", as for every
+//     alias.
+//
+// The catch-all itself is honoured only while its parent's own claim is
+// held by the same account (AttachInstanceCatchall's door rule, re-checked
+// here because the parent claim can be released afterwards). Any other
+// field on the claim (Route, Wildcard, Catchall, Paths) means it was not
+// written by the door, and it derives nothing.
+//
+// Instance routes are taken from this box's registry, so each box derives
+// the names of the instances it serves — the same per-box scope the plain
+// alias half has — and a name follows its instance when the instance moves.
+// Only provisioned, non-sidecar, non-replica rows whose Slug is a single
+// label prefixing their host count. That excludes hand-added routes (whose
+// account column may be a legacy name that reads as ops), replica rows (a
+// replica serves its home's account from another box under its own host;
+// the name belongs to the home) and first-route static rows (no Slug).
+//
+// A label two of the app's instances share derives NO name. That can only
+// happen after an operator changed the app's manifest domain between them
+// (every host under one domain has its own label), and the two instances
+// may well be homed on different boxes: a rule each box applied to its own
+// routes would map the one name to two databases depending on which edge a
+// request landed on. The duplicate is seen deployment-wide, from the app's
+// instance records in the bucket (labelHosts), so every box refuses alike,
+// and the refusal is logged.
+//
+// labelHosts is asked once per catch-all, and only when this box has an
+// instance it could name. If it fails, the catch-all's existing rows are
+// kept as they are for this pass rather than dropped: a listing blip must
+// not take every team's name down.
+func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []registry.Route, byHost map[string]registry.Route, existing []registry.RouteAlias, deploymentRoutes map[string]bool, desired map[string]bool, labelHosts func(account, app string) (map[string]int, error), reg *registry.Registry, now func() time.Time) {
+	claimed := make(map[string]Claim, len(claims))
+	for _, c := range claims {
+		claimed[c.Host] = c
+	}
+	derived := 0
+	have := make(map[string]registry.RouteAlias, len(existing))
+	for _, a := range existing {
+		have[a.Alias] = a
+	}
+	for _, c := range claims {
+		if !c.Instances {
+			continue
+		}
+		parent, ok := ParseInstanceCatchallHost(c.Host)
+		if !ok || InstanceCatchallHost(parent) != c.Host {
+			sayInstanceCatchallOnce(c.Host, "refused: not a normalised *.<parent> hostname")
+			continue
+		}
+		if c.Route != "" || c.Wildcard || c.Catchall || len(c.Paths) > 0 {
+			sayInstanceCatchallOnce(c.Host, "refused: the claim carries a route, wildcard, catchall or paths, which no door writes on a catch-all")
+			continue
+		}
+		if strings.HasSuffix(parent, sidecarSuffix) {
+			sayInstanceCatchallOnce(c.Host, "refused: reserved sidecar suffix")
+			continue
+		}
+		if apex, held := claimed[parent]; !held || apex.Account != c.Account {
+			sayInstanceCatchallOnce(c.Host, "inert: its parent "+parent+" is not claimed by account "+c.Account)
+			continue
+		}
+		var hostsOf map[string]int
+		for _, rt := range routes {
+			if !rt.Provisioned || rt.IsSidecar() || rt.Replica || rt.App != c.App || release.RouteAccount(rt) != c.Account {
+				continue
+			}
+			label := rt.Slug
+			if !hostLabelRe.MatchString(label) || !strings.HasPrefix(rt.Host, label+".") {
+				continue
+			}
+			if hostsOf == nil {
+				counts, err := labelHosts(c.Account, c.App)
+				if err != nil {
+					log.Printf("domains: instance catch-all %s: list the app's instances: %v — keeping its names as they are this pass", c.Host, err)
+					for _, a := range existing {
+						if a.Account == c.Account && a.App == c.App && strings.HasSuffix(a.Alias, "."+parent) &&
+							!strings.Contains(strings.TrimSuffix(a.Alias, "."+parent), ".") {
+							desired[a.Alias] = true
+						}
+					}
+					break
+				}
+				hostsOf = counts
+			}
+			if hostsOf[label] > 1 {
+				sayInstanceCatchallOnce(c.Host, "label "+label+" is shared by "+strconv.Itoa(hostsOf[label])+" instances of "+c.App+" (its instance domain was changed); "+label+"."+parent+" serves none of them until one is deleted")
+				continue
+			}
+			name := label + "." + parent
+			if n, ok := NormalizeAliasHost(name); !ok || n != name {
+				continue // too long once joined to parent
+			}
+			// listed, not claimed: a claim whose body could not be read this
+			// pass is still a claim (ClaimCache.listWithHosts).
+			if listed[name] {
+				continue
+			}
+			if _, taken := byHost[name]; taken || deploymentRoutes[name] || desired[name] {
+				continue
+			}
+			if derived >= maxInstanceAliases {
+				sayInstanceCatchallOnce(c.Host, "this box is at its cap of "+strconv.Itoa(maxInstanceAliases)+" derived names; the rest of the app's instances here serve on their own hosts only")
+				break
+			}
+			derived++
+			desired[name] = true
+			if a, ok := have[name]; ok && a.Host == rt.Host && a.Account == c.Account && a.App == c.App {
+				continue // already the row we want: no write, so no reload
+			}
+			if err := reg.UpsertAlias(registry.RouteAlias{
+				Alias: name, Host: rt.Host, Account: c.Account, App: c.App,
+				CreatedAt: now().Unix(),
+			}); err != nil {
+				log.Printf("domains: upsert instance alias %s: %v", name, err)
+			}
+		}
+	}
+}
+
 // ReconcileAliases derives route_aliases, wildcard_domains and route_paths
 // from the global claim records. All three tables are wholly pass-owned:
 // every row traces to a claim, so removal needs no ownership flag. The
@@ -66,7 +228,7 @@ const sidecarSuffix = ".sidecar.internal"
 // call against one plus a GET per claim in the deployment, every few
 // seconds, on every box. nil is legal and means today's uncached fold.
 func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Registry, now func() time.Time, deploymentRoutes map[string]bool, cache *ClaimCache) error {
-	claims, err := cache.List(ctx, s)
+	claims, listed, err := cache.listWithHosts(ctx, s)
 	if err != nil {
 		return err
 	}
@@ -360,6 +522,8 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 			}
 		}
 	}
+	deriveInstanceAliases(claims, listed, routes, byHost, existing, deploymentRoutes, desired,
+		func(account, app string) (map[string]int, error) { return InstanceLabelCounts(ctx, s, account, app) }, reg, now)
 	for _, a := range existing {
 		if !desired[a.Alias] {
 			if err := reg.DeleteAlias(a.Alias); err != nil {

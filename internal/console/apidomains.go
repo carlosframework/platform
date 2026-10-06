@@ -360,6 +360,37 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusForbidden, platformOperatorMsg)
 		return
 	}
+	// "*.<parent>" is an instance catch-all (domaincatchall.go), not a
+	// hostname: it names no route, carries no capabilities and has no
+	// platform form, so every other field is refused rather than ignored.
+	// A person's act, like `carlos instances enable`: a catch-all is
+	// standing policy over every unclaimed name under parent, which a
+	// credential the app holds must not be able to set for itself.
+	if parent, ok := domains.ParseInstanceCatchallHost(in.Host); ok {
+		if !s.apiPerson(w, r) {
+			return
+		}
+		if in.Route != "" || in.Kind != "" || in.Channel != "" || in.Wildcard != nil || in.Catchall != nil || in.Platform {
+			jsonError(w, http.StatusBadRequest,
+				"an instance catch-all takes no route, kind, channel, wildcard, catchall or platform — it serves each instance at <label>."+parent)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+		defer cancel()
+		if ref := s.catchallAppReady(ctx, acct, app); ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+		created, ref := s.attachInstanceCatchall(ctx, acct, app, parent, principal, message)
+		if ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"host": domains.InstanceCatchallHost(parent), "route": "", "created": created, "instances": true,
+		})
+		return
+	}
 	// Path-traversal defence stated as such: this hostname becomes a bucket
 	// key segment (domains/<host>.json) and, on the box, a registry alias row
 	// and a certificate name. Nothing below runs until it is a well-formed,
@@ -464,8 +495,8 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	// can refuse first, the two 409s are indistinguishable in status, body
 	// AND reachability. Anything added to this branch later belongs above
 	// this line, not below it.
-	if s.deploymentRouteTaken(ctx, host, acct.Sqid, app) {
-		jsonError(w, http.StatusConflict, hostUnavailableMsg)
+	if ref := s.heldElsewhere(ctx, host, acct.Sqid, app); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
 	created, changed, err := domains.AttachClaim(ctx, s.cfg.Releases, domains.Claim{
@@ -849,6 +880,24 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	principal := auditActor(p, acct)
+	// An instance catch-all is released by a person, as it was set by one,
+	// and never through the first-route branch below: a catch-all has an
+	// empty Route too, and that branch deletes a provision record.
+	if parent, ok := domains.ParseInstanceCatchallHost(r.PathValue("host")); ok {
+		if !s.apiPerson(w, r) {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+		defer cancel()
+		removed, err := s.detachInstanceCatchall(ctx, acct, app, parent, principal)
+		if err != nil {
+			log.Printf("console: api domains detach %s/%s *.%s: %v", acct.Sqid, app, parent, err)
+			jsonError(w, http.StatusBadGateway, "could not detach the hostname — try again")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"host": domains.InstanceCatchallHost(parent), "removed": removed})
+		return
+	}
 	// Shape-checked before the key builder, not after: a {host} segment
 	// arrives percent-decoded, so "..%2f..%2finstances.json" reaches this
 	// handler as a path with separators in it, and ClaimKey would happily
@@ -951,6 +1000,18 @@ type domainListItem struct {
 	// so an app need not parse the sentence. Records sharing a "set" are one
 	// alternative; a client picks one set per name.
 	Records []dnsRecord `json:"records,omitempty"`
+	// Instances marks an instance catch-all row ("*.<parent>",
+	// domaincatchall.go). Via names the catch-all a row was derived from:
+	// such a row is a name the fleet reports serving for one of the app's
+	// instances, not a claim of its own, so it cannot be detached by name.
+	// Both additive and omitted otherwise.
+	Instances bool   `json:"instances,omitempty"`
+	Via       string `json:"via,omitempty"`
+	// Reserves, on an instance catch-all's row, is which one-label names
+	// under its parent other accounts are refused: "all" once the account
+	// has proved the parent in DNS (domains.CatchallProofName), otherwise
+	// "instances" — only the names of instances that exist. Additive.
+	Reserves string `json:"reserves,omitempty"`
 }
 
 // handleAPIDomainList answers `carlos domains list`: this app's claims, each
@@ -992,7 +1053,9 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 	// inside domainListCNAMELookupCap: sorting after the loop would let the
 	// store's arbitrary iteration order pick a different 8 hosts every call.
 	var mine []domains.Claim
+	claimed := make(map[string]bool, len(claims))
 	for _, c := range claims {
+		claimed[c.Host] = true
 		if c.Account == acct.Sqid && c.App == app {
 			mine = append(mine, c)
 		}
@@ -1009,6 +1072,10 @@ func (s *Server) handleAPIDomainList(w http.ResponseWriter, r *http.Request) {
 		// same host-sorted order the answer itself uses) simply omit
 		// delegation_status — the same "nothing to report yet" reading a
 		// disabled wildcard or an unset zone already gets, never an error.
+		if c.Instances {
+			out = append(out, s.catchallListItems(ctx, acct, app, c, claimed, readings, warm, targets, now)...)
+			continue
+		}
 		delegation := c.Wildcard && s.delegationZone != "" && lookups < domainListCNAMELookupCap
 		if delegation {
 			lookups++
@@ -1087,6 +1154,40 @@ func (s *Server) domainItem(ctx context.Context, c domains.Claim, readings map[s
 func (s *Server) handleAPIDomainGet(w http.ResponseWriter, r *http.Request) {
 	_, acct, app, ok := s.instanceGate(w, r)
 	if !ok {
+		return
+	}
+	// An instance catch-all answers with its own row and the names it
+	// derives, the list door's rows for it. Same 404 for a catch-all this
+	// app does not hold as for one nobody does.
+	if parent, ok := domains.ParseInstanceCatchallHost(r.PathValue("host")); ok {
+		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+		defer cancel()
+		claims, err := s.claims.List(ctx, s.cfg.Releases)
+		if err != nil {
+			log.Printf("console: api domain get %s/%s *.%s: %v", acct.Sqid, app, parent, err)
+			jsonError(w, http.StatusBadGateway, "could not read the hostname")
+			return
+		}
+		host := domains.InstanceCatchallHost(parent)
+		claimed := make(map[string]bool, len(claims))
+		var mine *domains.Claim
+		for i, c := range claims {
+			claimed[c.Host] = true
+			if c.Host == host && c.Account == acct.Sqid && c.App == app && c.Instances {
+				mine = &claims[i]
+			}
+		}
+		if mine == nil {
+			jsonError(w, http.StatusNotFound, "no such hostname")
+			return
+		}
+		now := time.Now()
+		items := s.catchallListItems(ctx, acct, app, *mine, claimed, aliasReadings(ctx, s.cfg.Releases, now),
+			warmRecords(ctx, s.cfg.Releases), s.dnsTargets(), now)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"domain": items[0], "derived": items[1:],
+			"deployment": s.domainCapability(ctx, acct.Sqid, app), "paths": map[string]string{},
+		})
 		return
 	}
 	// Shape-checked BEFORE the key builder, exactly as the detach door does:

@@ -342,6 +342,11 @@ func newFakeDomainsConsole(t *testing.T) *fakeDomainsConsole {
 					// answer yet) and never with a "Create:" instruction.
 					{"host": "flaky.example.com", "route": "default.go.tito.io", "status": "live",
 						"dns_status": "unresolved"},
+					// An instance catch-all and one name derived from it.
+					{"host": "*.teams.example.com", "route": "", "status": "live", "state": "live",
+						"instances": true},
+					{"host": "acme.teams.example.com", "route": "acme.go.tito.io", "status": "live", "state": "live",
+						"dns_status": "pointing", "via": "*.teams.example.com"},
 				},
 			})
 		default:
@@ -743,5 +748,46 @@ func TestRunDomainsAttachPlatformFlag(t *testing.T) {
 	runDomains([]string{"attach", "-app", "tito", "--platform", "carloku.example.com"})
 	if !fc.lastAttachBody.Platform || fc.lastAttachBody.Host != "carloku.example.com" {
 		t.Fatalf("--platform body = %+v, want platform true", fc.lastAttachBody)
+	}
+}
+
+// TestRunDomainsInstanceCatchall: the star is the whole instruction — the
+// body carries the host and nothing else — and the list marks the
+// catch-all and the names derived from it.
+func TestRunDomainsInstanceCatchall(t *testing.T) {
+	fc := domainsCLIFixture(t)
+	fc.attachCreated = true
+	buf := captureStdout(t)
+	runDomains([]string{"attach", "-app", "tito", "*.teams.example.com"})
+	if b := fc.lastAttachBody; b.Host != "*.teams.example.com" || b.Route != "" || b.Wildcard != nil || b.Catchall != nil || b.Platform {
+		t.Fatalf("console saw body %+v", b)
+	}
+	if out := buf.String(); !strings.Contains(out, "attached *.teams.example.com -> <label>.teams.example.com for each instance") {
+		t.Fatalf("stdout = %q", out)
+	}
+
+	buf = captureStdout(t)
+	runDomains([]string{"list", "-app", "tito"})
+	var head, derived string
+	for _, l := range strings.Split(buf.String(), "\n") {
+		if strings.HasPrefix(l, "*.teams.example.com") {
+			head = l
+		}
+		if strings.HasPrefix(l, "acme.teams.example.com") {
+			derived = l
+		}
+	}
+	if !strings.Contains(head, "per-instance") || !strings.Contains(head, "instances") {
+		t.Fatalf("catch-all row = %q", head)
+	}
+	if !strings.Contains(derived, "acme.go.tito.io") || !strings.Contains(derived, "via *.teams.example.com") {
+		t.Fatalf("derived row = %q", derived)
+	}
+
+	fc.detachRemoved = true
+	buf = captureStdout(t)
+	runDomains([]string{"detach", "-app", "tito", "*.teams.example.com"})
+	if !strings.HasSuffix(fc.lastDetachPath, "/domains/*.teams.example.com") {
+		t.Fatalf("detach path = %s", fc.lastDetachPath)
 	}
 }

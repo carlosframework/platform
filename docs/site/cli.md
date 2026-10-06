@@ -826,6 +826,48 @@ zone. A deployment that hosts apps for other people sets
 refuses every name under the apps domain and under its own hostname, because
 those names belong to the operator and not to a tenant.
 
+#### One name per instance: `*.<parent>`
+
+For an app with instances, attaching `*.<parent>` gives every instance a
+name under your own domain. An instance at `acme.bab.oncarlos.com` then also
+answers at `acme.example.com`. The label is the first part of the
+instance's own hostname.
+
+```sh
+carlos domains attach --app teams example.com --route www.bab.oncarlos.com
+carlos domains attach --app teams '*.example.com'
+carlos domains list --app teams
+```
+
+- **Create the instance, get the name.** A new instance gets its name with
+  no further call, and a deleted one loses it.
+- **Prerequisites.** `<parent>` itself must already be attached to an app in
+  the same account. Any app will do; a static site is common. A wildcard DNS
+  record (`*`) for `<parent>` must point at this deployment.
+- **Who can attach it.** Only a signed-in person can attach or detach a
+  catch-all, never the app's own token. Quote the star, or your shell
+  expands it.
+- **What wins over it.** A hostname that has its own claim always wins over
+  the catch-all, so `www.example.com` can still go to a different app.
+- **What it reserves.** While the catch-all is attached, no other account
+  can claim the name of one of your instances. Publish the TXT record
+  `_carlos-catchall.<parent>` = `carlos-catchall-account=<your account
+  sqid>` and it reserves **every** `<label>.<parent>`, so a new team's name
+  is safe before the team exists. `carlos domains list` shows which,
+  `reserves:all` or `reserves:instances`, and names the record when it is
+  missing.
+- **In `list`.** The catch-all shows as `per-instance` / `instances`, and
+  each name the fleet is serving follows it, marked `via *.example.com`.
+
+Each name gets its own certificate, as any attached hostname does. Let's
+Encrypt limits how many new certificates one domain gets in a week. An app
+expecting many new instances a week should also enable `--wildcard` on
+`<parent>`'s own claim, so one certificate covers every name.
+
+```sh
+carlos domains detach --app teams '*.example.com'
+```
+
 ### carlos features
 
 Sets or lists an app's own feature flags — switches the app defines, the
