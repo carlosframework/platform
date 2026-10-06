@@ -237,6 +237,18 @@ run "logging_cannot_kill_init" {
   }
 }
 
+run "freshclam_uses_its_packaged_config" {
+  command = plan
+  assert {
+    condition     = !strcontains(local.init_script, "freshclam --config-file") && !strcontains(local.init_script, "/run/freshclam")
+    error_message = "Debian's AppArmor profile confines freshclam to its config under /etc/clamav: a config passed from anywhere else cannot be read and freshclam fails at once"
+  }
+  assert {
+    condition     = strcontains(local.init_script, "until freshclam; do")
+    error_message = "the first signatures must come from plain freshclam with the packaged config"
+  }
+}
+
 run "another_vpc_needs_a_subnet" {
   command = plan
   override_data {
