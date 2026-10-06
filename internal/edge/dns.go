@@ -36,6 +36,23 @@ type dnsProvider interface {
 	present(ctx context.Context, fqdn, value string) (cleanup func(context.Context) error, err error)
 }
 
+// errNoZone is a provider's answer that none of the zones it can write
+// holds a name. It is a configuration fact, not a transient one: the zone is
+// in another account or another provider, and asking again in an hour will
+// get the same answer.
+var errNoZone = errors.New("no zone for this name in the configured DNS provider")
+
+// zoneChecker is implemented by a provider that can say, writing nothing,
+// whether present could publish a record at fqdn. The wildcard manager asks
+// before it places an ACME order, so a parent the provider cannot answer for
+// costs a zone lookup rather than an order the CA will never see completed.
+//
+// Optional on purpose: a provider without it (a test fake) behaves as
+// before, and present's own error remains the backstop.
+type zoneChecker interface {
+	checkZone(ctx context.Context, fqdn string) error
+}
+
 // dnsProviderFromEnv selects the DNS-01 backend:
 //
 //   - unset / CARLOS_DNS_PROVIDER=dnsimple → DNSimple; needs
@@ -128,7 +145,13 @@ func (d *dnsimpleDNS) zoneFor(ctx context.Context, fqdn string) (zone, name stri
 			return cand, strings.Join(labels[:i], "."), nil
 		}
 	}
-	return "", "", fmt.Errorf("dnsimple: no zone found for %s", fqdn)
+	return "", "", fmt.Errorf("dnsimple: no zone found for %s: %w", fqdn, errNoZone)
+}
+
+// checkZone satisfies zoneChecker with the same suffix walk present uses.
+func (d *dnsimpleDNS) checkZone(ctx context.Context, fqdn string) error {
+	_, _, err := d.zoneFor(ctx, fqdn)
+	return err
 }
 
 func (d *dnsimpleDNS) zoneExists(ctx context.Context, zone string) (bool, error) {

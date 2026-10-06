@@ -522,10 +522,19 @@ func (w *wildcardManager) pass() time.Duration {
 		err := w.obtain(ctx, p)
 		cancel()
 		if err != nil {
-			log.Printf("edge: wildcard *.%s: %v — per-host issuance keeps covering; retrying in 1h", p, err)
-			delay = time.Hour
+			// A missing zone is configuration, not a blip: asking hourly would
+			// only repeat the line. It is still re-checked, twice a day, so a
+			// zone added to the provider later is picked up without a restart.
+			retry := time.Hour
+			if errors.Is(err, errNoZone) {
+				retry = noZoneRetry
+			}
+			log.Printf("edge: wildcard *.%s: %v — per-host issuance keeps covering; retrying in %s", p, err, retry)
+			if retry < delay {
+				delay = retry
+			}
 			w.mu.Lock()
-			w.nextAttempt[p] = time.Now().Add(time.Hour)
+			w.nextAttempt[p] = time.Now().Add(retry)
 			w.mu.Unlock()
 			continue
 		}
@@ -577,9 +586,26 @@ func (w *wildcardManager) logStandDown(parents int) {
 	log.Printf("edge: wildcard: %d parent(s) need issuance but this box is not the deployment's certificate issuer — serving what the issuer publishes", parents)
 }
 
+// noZoneRetry is how long a parent whose challenge zone the DNS provider
+// does not hold waits before it is looked at again (see pass).
+const noZoneRetry = 12 * time.Hour
+
 // obtain runs one full ACME DNS-01 issuance for *.parent and swaps the
 // result in.
 func (w *wildcardManager) obtain(ctx context.Context, parent string) error {
+	// Before the CA hears anything: can the provider publish the challenge
+	// at all? A parent whose zone lives elsewhere (per-account platform
+	// parents on a deployment whose apps domain is not in the provider's
+	// account, the case that found this) would otherwise place an order
+	// every hour, fail at present, and deactivate it again — no harm to the
+	// rate limits, since the authorization is deactivated and never
+	// validated, but a pointless round trip to the CA and a journal line per
+	// parent per hour. The lookup is the one present would make first.
+	if zc, ok := w.dns.(zoneChecker); ok {
+		if err := zc.checkZone(ctx, w.challengeFQDN(parent)); err != nil {
+			return fmt.Errorf("cannot publish the DNS-01 challenge: %w", err)
+		}
+	}
 	acctKey, err := w.accountKey(ctx)
 	if err != nil {
 		return fmt.Errorf("account key: %v", err)
