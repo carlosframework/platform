@@ -108,7 +108,10 @@ func AdmitWriter(in Admission) func(*Claim) error {
 			if !in.KeepStamp {
 				h.Stamp = entry.Session
 			}
-			if !in.PredecessorCertified && in.Coverage == "" {
+			// A predecessor with no writer (a created incarnation's first
+			// admission: writer_box "") acknowledged nothing, so there is
+			// nothing to declare; every declaration names a box (§6.4a).
+			if !in.PredecessorCertified && in.Coverage == "" && predecessor.Box != "" {
 				entry.WritesLost = &WritesLost{Box: predecessor.Box, Generation: predecessor.Generation, Session: predecessor.Session, RemoteMaxTXID: in.RemoteMaxTXID}
 			}
 		}

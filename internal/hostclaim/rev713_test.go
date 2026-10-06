@@ -537,3 +537,42 @@ func TestCompleteObligationDoesNotCoverAdmissions(t *testing.T) {
 		})
 	}
 }
+
+// A created incarnation's first admission declares nothing: its predecessor
+// has no writer, so no write was ever acknowledged (moves 7.17 note 2).
+func TestAdmitWriterFirstAdmissionAfterCreateDeclaresNothing(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	o := servingClaim(t, ctx, s)
+	if o.Claim.Holder.WriterBox != "" || len(o.Claim.Holder.Admissions) != 0 {
+		t.Fatalf("fixture is not a fresh create: %+v", o.Claim.Holder)
+	}
+	o = updateGenerationTest(t, ctx, s, o, AdmitWriter(Admission{Region: "ie", Box: o.Claim.Op.Exec, Mode: "cold", NewGeneration: "G1"}))
+	first := o.Claim.Holder.Admissions[0]
+	if first.WritesLost != nil || len(first.AdditionalWritesLost) != 0 {
+		t.Fatalf("first admission declared a loss: %+v", first)
+	}
+	// The next uncertified cold admission does declare its predecessor.
+	o = updateGenerationTest(t, ctx, s, o, AdmitWriter(Admission{Region: "ie", ObservedSession: o.Claim.Holder.Session, ObservedGeneration: "G1", Box: o.Claim.Op.Exec, Mode: "cold", NewGeneration: "G2"}))
+	second := o.Claim.Holder.Admissions[1]
+	if second.WritesLost == nil || second.WritesLost.Box == "" || second.WritesLost.Generation != "G1" {
+		t.Fatalf("second admission = %+v", second)
+	}
+}
+
+// writes_lost keeps its wire shape when a real predecessor is declared.
+func TestWritesLostJSONShape(t *testing.T) {
+	b, err := json.Marshal(AdmissionRecord{Region: "ie", Session: 4, Box: "boxB", Generation: "G2", Mode: "cold",
+		WritesLost: &WritesLost{Box: "boxA", Generation: "G1", Session: 3, RemoteMaxTXID: 42}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"box": "boxA", "generation": "G1", "session": float64(3), "remote_max_txid": float64(42)}
+	if !reflect.DeepEqual(got["writes_lost"], want) {
+		t.Fatalf("writes_lost = %v, want %v", got["writes_lost"], want)
+	}
+}
