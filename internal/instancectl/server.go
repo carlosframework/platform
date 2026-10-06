@@ -51,6 +51,21 @@ type Server struct {
 	ProbeEvery time.Duration
 	Logf       func(string, ...any)
 
+	// ExeRoot is where ensureExe lays out each instance's view of its own
+	// build (#214 item 2); empty skips it, for tests of other verbs.
+	ExeRoot string
+	// ResolvConf is the box's resolv.conf and ResolvedConf resolved's
+	// upstream list; whichever an instance sees (resolverFile) has its
+	// nameservers re-opened through the egress fence before every probe
+	// (#214 item 3).
+	ResolvConf   string
+	ResolvedConf string
+	// DataRoot is the instance data tree, and Statfs reports its free and
+	// total bytes; a nil Statfs skips the disk floors (#214 item 1).
+	DataRoot  string
+	Statfs    func(path string) (avail, total uint64, err error)
+	DiskEvery time.Duration
+
 	// cgroupWaitBudget bounds a wait for an empty cgroup; tests shorten it.
 	cgroupWaitBudget time.Duration
 
@@ -78,12 +93,18 @@ func Run(args []string) {
 			out, err := exec.CommandContext(ctx, "systemctl", args...).CombinedOutput()
 			return string(out), err
 		},
-		PeerOK:     productionPeerOK(),
-		CgroupRoot: "/sys/fs/cgroup",
-		ProbeOut:   filepath.Join(controlsock.Dir, "probe.out"),
-		FixtureOK:  probeFixturesOK,
-		ProbeEvery: 5 * time.Minute,
-		Logf:       log.Printf,
+		PeerOK:       productionPeerOK(),
+		CgroupRoot:   "/sys/fs/cgroup",
+		ProbeOut:     filepath.Join(controlsock.Dir, "probe.out"),
+		FixtureOK:    probeFixturesOK,
+		ProbeEvery:   5 * time.Minute,
+		Logf:         log.Printf,
+		ExeRoot:      filepath.Join(controlsock.Dir, "exe"),
+		ResolvConf:   "/etc/resolv.conf",
+		ResolvedConf: ResolvedConf,
+		DataRoot:     "/data/instances",
+		Statfs:       statfsBytes,
+		DiskEvery:    30 * time.Second,
 	}
 	ln, activated, err := activatedListener()
 	if err != nil {
@@ -100,6 +121,7 @@ func Run(args []string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go s.probeLoop(ctx)
+	go s.diskLoop(ctx)
 	if err := s.Serve(ctx, ln); err != nil {
 		log.Fatalf("instance-control: %v", err)
 	}
@@ -237,11 +259,17 @@ func parseRequest(r *http.Request, roles []Role, wantTier bool) (request, error)
 	return req, nil
 }
 
+// setTier writes the whole tier onto the host slice in one call: the
+// memory caps, and the CPU and IO shares that follow from the same tier
+// (#214 item 1). Seed, instance and sidecar share all of it.
 func (s *Server) setTier(ctx context.Context, host string, tier cgroup.Limit) error {
 	max := strconv.FormatInt(tier.MemoryMax, 10)
 	high := strconv.FormatInt(cgroup.HighOf(tier.MemoryMax), 10)
+	sh := cgroup.SharesOf(tier)
 	_, err := s.Systemctl(ctx, "set-property", "--runtime", SliceName(host),
-		"MemoryMax="+max, "MemoryHigh="+high, "MemorySwapMax="+max)
+		"MemoryMax="+max, "MemoryHigh="+high, "MemorySwapMax="+max,
+		"CPUWeight="+strconv.Itoa(sh.CPUWeight), "CPUQuota="+strconv.Itoa(sh.CPUQuotaPercent)+"%",
+		"IOWeight="+strconv.Itoa(sh.IOWeight))
 	return err
 }
 
@@ -259,6 +287,9 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	unit := UnitName(req.role, req.host)
+	if s.refuseStart(w, req.host, unit) {
+		return
+	}
 	if err := s.setTier(ctx, req.host, req.tier); err != nil {
 		http.Error(w, "set-property: "+err.Error(), http.StatusBadGateway)
 		return
@@ -317,6 +348,9 @@ func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	unit := UnitName(RoleSeed, req.host)
+	if s.refuseStart(w, req.host, unit) {
+		return
+	}
 	if err := s.setTier(ctx, req.host, req.tier); err != nil {
 		http.Error(w, "set-property: "+err.Error(), http.StatusBadGateway)
 		return
@@ -594,6 +628,21 @@ func (s *Server) RunProbe(ctx context.Context) {
 	if err := s.FixtureOK(); err != nil {
 		set(ProbeReport{Lines: []VerdictLine{{Check: "fixture", Verdict: "fail", Detail: err.Error()}}})
 		return
+	}
+	// The probe binds the same /opt view an instance does, so its sources
+	// must exist (#214 item 2), and the resolver allow it checks must be
+	// in place (#214 item 3).
+	if s.ExeRoot != "" {
+		if err := ensureExe(s.ExeRoot, ProbeDirName, SystemBinary, ProbeDirName); err != nil {
+			set(ProbeReport{Lines: []VerdictLine{{Check: "probe-exe", Verdict: "fail", Detail: err.Error()}}})
+			return
+		}
+	}
+	if s.ResolvConf != "" {
+		if err := s.allowResolvers(ctx); err != nil {
+			set(ProbeReport{Lines: []VerdictLine{{Check: "resolver-allow", Verdict: "fail", Detail: err.Error()}}})
+			return
+		}
 	}
 	if out, err := s.Systemctl(ctx, "start", probeUnit); err != nil {
 		set(ProbeReport{Lines: []VerdictLine{{Check: "probe-unit", Verdict: "fail", Detail: strings.TrimSpace(out + " " + err.Error())}}})

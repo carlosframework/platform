@@ -61,6 +61,35 @@ var (
 	TierChildren = Limit{MemoryMax: 1 << 30}
 )
 
+// Shares is the CPU and IO half of a tier (#214 item 1). Memory alone let
+// one tenant take every core, or the disk's whole queue, from every other
+// tenant on the box. Like the memory caps these are PLATFORM-chosen: the
+// tier a route gets is decided by its manifest's one bit (children), and
+// its shares follow from the tier, so nothing new travels on the wire and
+// no number comes from a manifest.
+//
+// The weights are the kernel's default, written explicitly: a weight is
+// what makes the per-host slices take turns under contention, and setting
+// one is also what turns the controller on for the subtree. The quota is
+// the hard ceiling, in percent of one CPU. IOWeight is honoured only where
+// the disk has a weight-aware controller (io.cost or BFQ); the probe
+// reports whether this box has one.
+type Shares struct {
+	CPUWeight       int
+	CPUQuotaPercent int
+	IOWeight        int
+}
+
+// SharesOf is the tier's shares. A forking family gets two CPUs' worth of
+// quota, as it gets twice the memory; anything else, including a limit
+// that is not a tier, gets one: the smaller, and so the safe direction.
+func SharesOf(l Limit) Shares {
+	if l == TierChildren {
+		return Shares{CPUWeight: 100, CPUQuotaPercent: 200, IOWeight: 100}
+	}
+	return Shares{CPUWeight: 100, CPUQuotaPercent: 100, IOWeight: 100}
+}
+
 // HighOf is the memory.high for a memory.max: 90 percent, computed as the
 // cgroup manager always has, so a unit tier and an exec-child tier are the
 // same number.

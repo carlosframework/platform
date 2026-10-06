@@ -46,6 +46,12 @@ StandardError=inherit
 # The instance's own two directories, the only writable data paths.
 BindPaths=/data/instances/%I /run/carlos/instances/%I
 ReadWritePaths=/data/instances/%I /run/carlos/instances/%I
+# Its own build, and no other app's (#214 item 2). The namespace block
+# empties /opt/carlos; these put back /opt/carlos/live/<host>, a link to
+# ../app, and /opt/carlos/app, which PID 1 binds by chasing the source
+# link to this host's live build at every start. The control service
+# writes both sources before it starts the unit.
+BindReadOnlyPaths=/run/carlos-control/exe/%I/app:/opt/carlos/app /run/carlos-control/exe/%I/live:/opt/carlos/live
 
 # --- the namespace (titogo@.service, 2026-07-31 design, on systemd 257) ---
 ProtectSystem=strict
@@ -56,6 +62,13 @@ TemporaryFileSystem=/run/carlos:ro
 # /var/lib as a class. An instance needs nothing from either.
 TemporaryFileSystem=/var/cache:ro
 TemporaryFileSystem=/var/lib:ro
+# The version store holds every app's build on the box, world-readable so
+# a unit can exec its own (#214 item 2). An instance sees none of it: an
+# empty /opt/carlos with the platform binary that ExecStart= and
+# ExecStopPost= run put back, and, outside this block because it is per
+# instance, its own build at /opt/carlos/live/<host>.
+TemporaryFileSystem=/opt/carlos:ro
+BindReadOnlyPaths=/opt/carlos/carlos
 # Root-written credentials a carlos-GROUP process may read live here:
 # /etc/carlos/relay-masters is root:carlos 0640 for carlos-relay.service,
 # and an instance's Group=carlos would read it too (codex R10-1). An
@@ -73,6 +86,15 @@ PrivateDevices=yes
 # and every instance is uid carlos, so a sibling's shared memory would be
 # one open away. Each unit gets its own, charged to its own cgroup.
 TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
+# POSIX message queues and SysV IPC belong to an IPC namespace, and every
+# instance is uid carlos, so a sibling's queue would be one mq_open away
+# (#178). PrivateIPC= gives each unit its own namespace, and mq_open()
+# goes through that namespace's own internal mount. PrivateDevices=
+# carries the host's /dev/mqueue into the private /dev the way it carries
+# /dev/shm, and that mount would still list and open the host namespace's
+# queues, so it is replaced the same way.
+PrivateIPC=yes
+TemporaryFileSystem=/dev/mqueue:ro
 # /sys/fs/cgroup read-only: the edge's delegated subtree is carlos-owned,
 # and its cgroup.kill / cgroup.freeze would otherwise be one write away
 # for a same-uid tenant (codex R9-1).
@@ -84,7 +106,32 @@ RestrictNamespaces=yes
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
+# Abstract unix sockets live in the network namespace, which instances
+# share with the box because they need outbound TCP, and the line above
+# cannot tell them from path sockets (#178). The trampoline scopes them
+# with Landlock before it execs the app (instanceexec.ScopeAbstractUnix):
+# an instance can connect only to abstract sockets its own processes
+# bound. A sibling can still bind a name first; that is a refusal of
+# service, never a connection.
+#
+# Egress (#214 item 3): the internet, and nothing on the box or private.
+# Loopback is where the console and other tenants' addr upstreams listen;
+# RFC 1918, ULA, link-local and CGNAT are the VPC, other boxes and the
+# cloud's internal services. IMDS stays named so the property is
+# greppable. A cgroup filter: it drops in both directions for every
+# socket the unit opens. The one thing an instance needs from these
+# ranges is the box's DNS resolver, so the control service re-opens
+# exactly the nameservers the instance sees with IPAddressAllow= on
+# carlos-instances.slice (an allow wins, and a slice's lists reach every
+# unit below it). The probe checks both halves.
+IPAddressDeny=localhost multicast 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 169.254.169.254/32 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 240.0.0.0/4 64:ff9b::/96 fc00::/7 fd00:ec2::254/128 fe80::/10 fec0::/10
+# An allow opens an address both ways and on every port, so a loopback
+# resolver can never be opened: a tenant could bind systemd-resolved's
+# 127.0.0.53 itself and reach every listener bound to all addresses
+# through it. Where resolved runs, instances resolve through its
+# upstreams instead, and the control service opens those. The "-" makes
+# this a no-op on a box without resolved.
+BindReadOnlyPaths=-/run/systemd/resolve/resolv.conf:/etc/resolv.conf
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

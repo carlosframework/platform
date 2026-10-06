@@ -188,3 +188,14 @@ func probeFixturesOK() error {
 	}
 	return nil
 }
+
+// statfsBytes is the free space an unprivileged writer can use (f_bavail,
+// so root's reserved blocks do not count) and the filesystem's size.
+func statfsBytes(path string) (avail, total uint64, err error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return 0, 0, err
+	}
+	bs := uint64(st.Bsize)
+	return st.Bavail * bs, st.Blocks * bs, nil
+}

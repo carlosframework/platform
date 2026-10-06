@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/instancectl"
@@ -51,6 +53,26 @@ type probeEnv struct {
 	// nosymfollow mount, so the real check would fail there for a reason
 	// unrelated to the property under test in the other cases.
 	symlinkCheck func(dir string) error
+
+	// The hardening of #214 and #178.
+	optRoot    string // /opt/carlos, which must hold only this unit's own build
+	resolvConf string // /etc/resolv.conf, whose resolvers must be reachable
+	devMqueue  string // /dev/mqueue, which must not be the host's
+	// ipcInode is this process's IPC namespace inode; the box's own is
+	// initIPCInode.
+	ipcInode func() (uint64, error)
+	// abstractScoped proves the trampoline's Landlock scope on this
+	// kernel: nil when a scoped connect to an outside abstract name was
+	// refused with EPERM.
+	abstractScoped func() error
+	// selfCgroup is this unit's own cgroup directory, where the probe
+	// unit's CPUQuota=, CPUWeight= and IOWeight= must have landed.
+	selfCgroup func() (string, error)
+	// ioEnforced says whether io.weight has a controller behind it.
+	ioEnforced func(selfCgroup string) bool
+	// localAddrs are this box's interface addresses (the network
+	// namespace is the box's).
+	localAddrs func() ([]netip.Addr, error)
 }
 
 // cgroupMountpoint is the fixed system path the cgroup-ro-mount check
@@ -96,7 +118,43 @@ func productionProbeEnv() probeEnv {
 		mountNoSym:   instancefs.MountNoSymfollow,
 		mountOption:  instancefs.MountOptionOf,
 		symlinkCheck: realSymlinkCheck,
+
+		optRoot: "/opt/carlos", resolvConf: "/etc/resolv.conf", devMqueue: "/dev/mqueue",
+		ipcInode:       ipcNamespaceInode,
+		abstractScoped: realAbstractCheck,
+		selfCgroup:     ownCgroupDir,
+		ioEnforced:     ioWeightEnforced,
+		localAddrs:     interfaceAddrs,
 	}
+}
+
+// interfaceAddrs lists the box's addresses, zones and prefixes dropped.
+func interfaceAddrs() ([]netip.Addr, error) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, a := range addrs {
+		if p, err := netip.ParsePrefix(a.String()); err == nil {
+			out = append(out, p.Addr().WithZone("").Unmap())
+		}
+	}
+	return out, nil
+}
+
+// ownCgroupDir is /sys/fs/cgroup plus this process's unified-hierarchy
+// path from /proc/self/cgroup.
+func ownCgroupDir() (string, error) {
+	b, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return "", err
+	}
+	rel, ok := cgroup.ParseSelfCgroup(string(b))
+	if !ok {
+		return "", errors.New("no cgroup v2 path in /proc/self/cgroup")
+	}
+	return filepath.Join(cgroupMountpoint, rel), nil
 }
 
 func listNames(dir string) ([]string, error) {
@@ -228,10 +286,10 @@ func runChecks(e probeEnv) instancectl.ProbeReport {
 	default:
 		add("imds-v6", "fail", fmt.Sprintf("sendto = %v", v6))
 	}
-	lo := e.sendUDP("udp4", "127.0.0.1:9")
-	pass("loopback", fmt.Sprintf("sendto = %v", lo), lo == nil)
 	tcp := e.connectTCP("169.254.169.254:80", 2*time.Second)
 	pass("imds-tcp", fmt.Sprintf("connect = %v", tcp), tcp != nil)
+
+	hardeningChecks(e, add, pass)
 
 	r.Ready = true
 	for _, l := range r.Lines {
