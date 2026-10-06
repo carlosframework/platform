@@ -19,10 +19,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/mail"
 	"os/exec"
 	"strings"
 	"testing"
@@ -893,6 +897,51 @@ func TestRunEmailTestFlowRevokesOnFailureToo(t *testing.T) {
 	}
 	if !fc.credRevoked {
 		t.Fatal("a failed send must still revoke the temporary credential")
+	}
+}
+
+// The test message is multipart/alternative with a plain and an HTML part,
+// and a real MIME parser has to read both back out of it. A malformed
+// boundary would still be "accepted for delivery" by SES and then render as
+// raw MIME in the recipient's client, which nothing else here would catch.
+func TestBuildTestMessageIsMultipartAlternative(t *testing.T) {
+	raw := buildTestMessage("noreply@example.com", "friend@example.com")
+	msg, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("not a parseable message: %v", err)
+	}
+	if got := msg.Header.Get("MIME-Version"); got != "1.0" {
+		t.Errorf("MIME-Version = %q, want 1.0", got)
+	}
+	mt, params, err := mime.ParseMediaType(msg.Header.Get("Content-Type"))
+	if err != nil || mt != "multipart/alternative" {
+		t.Fatalf("Content-Type = %q (%v), want multipart/alternative", msg.Header.Get("Content-Type"), err)
+	}
+	mr := multipart.NewReader(msg.Body, params["boundary"])
+	var types []string
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("reading part %d: %v", len(types)+1, err)
+		}
+		pt, _, _ := mime.ParseMediaType(part.Header.Get("Content-Type"))
+		body, _ := io.ReadAll(part)
+		if !strings.Contains(string(body), "carlos email test") {
+			t.Errorf("%s part has no body text: %q", pt, body)
+		}
+		types = append(types, pt)
+	}
+	// Plain first: a client shows the LAST alternative it can render.
+	if strings.Join(types, ",") != "text/plain,text/html" {
+		t.Errorf("parts = %v, want [text/plain text/html]", types)
+	}
+	for _, line := range strings.Split(string(raw), "\r\n") {
+		if len(line) > 998 {
+			t.Errorf("line of %d bytes exceeds RFC 5322's 998", len(line))
+		}
 	}
 }
 
