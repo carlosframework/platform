@@ -130,6 +130,13 @@ type Edge struct {
 	// environment; see steeringprobe.go for why it is a serving concern at
 	// all.
 	steeringHost string
+	// appsDomain is the platform apps domain (PLATFORM_APPS_DOMAIN,
+	// normalized), read once in New; cookieLogged is the set of route hosts
+	// whose cookie rewrite has been logged. Both serve cookiescope.go. ""
+	// disables the rewrite, which is every test Edge and every deployment
+	// without an apps domain.
+	appsDomain   string
+	cookieLogged sync.Map // route host → true
 	// Static serving config (EnableStatic): the deployment store the site
 	// tars are fetched from, the release pubkey channel pointers must verify
 	// against, and the on-box cache the trees are extracted into. staticStore
@@ -334,7 +341,7 @@ type upstream struct {
 // New builds an Edge over reg and performs the startup reload. act may be nil
 // (no hibernation).
 func New(reg *registry.Registry, act Activator) (*Edge, error) {
-	e := &Edge{reg: reg, act: act, gate: gate.New(), probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv()}
+	e := &Edge{reg: reg, act: act, gate: gate.New(), probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv()}
 	if err := e.Reload(); err != nil {
 		return nil, err
 	}
@@ -641,7 +648,7 @@ func (e *Edge) Reload() error {
 		// wins outright rather than silently falling back to a stale Addr.
 		case t.Tunnel != "" && e.tunnels != nil:
 			p := tunnelProxy(t.Tunnel, e.tunnels)
-			p.ModifyResponse = e.purgeModifier(t)
+			p.ModifyResponse = e.responseModifier(t)
 			proxy = p
 			viaTunnel = true
 		// Fleet placement (Region == "fleet/<name>", registry.FleetPlacement) is
@@ -656,12 +663,12 @@ func (e *Edge) Reload() error {
 		// locally as a `-tunnel`-bound one; see the hibernation comment below.
 		case isFleetPlaced && e.tunnels != nil:
 			p := fleetProxy(fleet, t.FleetBox, e.tunnels)
-			p.ModifyResponse = e.purgeModifier(t)
+			p.ModifyResponse = e.responseModifier(t)
 			proxy = p
 			viaTunnel = true
 		case t.Socket != "":
 			p := unixProxy(t.Socket)
-			p.ModifyResponse = e.purgeModifier(t)
+			p.ModifyResponse = e.responseModifier(t)
 			proxy = p
 		// TCP upstreams. The gate is AddrList (registry), not t.Addr, so a
 		// multi-upstream route — which writes the Addrs column and leaves the
@@ -713,7 +720,7 @@ func (e *Edge) Reload() error {
 				probeSpecs[t.Host] = probeSpec{Host: t.Host, Addrs: addrs, Health: h}
 				p = multiProxy(t.Host, e.probers)
 			}
-			p.ModifyResponse = e.purgeModifier(t)
+			p.ModifyResponse = e.responseModifier(t)
 			proxy = p
 		case t.Kind == "static":
 			proxy = e.staticHandlerFor(t)
@@ -1727,6 +1734,8 @@ func (e *Edge) cacheMaxBody() int {
 //   - Cache-Control: private — the app itself saying "one visitor only".
 //   - Set-Cookie — the response carries per-visitor state (a session id, a
 //     CSRF token); replaying it would hand that cookie to later visitors.
+//     As a trailer too (hasTrailerSetCookie): the cached header map replays
+//     trailers on every hit.
 //   - an Authorization header on the REQUEST — the response is presumed
 //     private per RFC 9111 §3.5, unless Cache-Control explicitly says public,
 //     which is the app asserting the response is safe to share.
@@ -1753,7 +1762,7 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	if !ok || ttl <= 0 {
 		return
 	}
-	if len(rec.Header().Values("Set-Cookie")) > 0 {
+	if len(rec.Header().Values("Set-Cookie")) > 0 || hasTrailerSetCookie(rec.Header()) {
 		return
 	}
 	if len(rec.request.Header.Values("Authorization")) > 0 && !hasCCDirective(cc, "public") {
@@ -1792,6 +1801,21 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 		StoredAt:   time.Now(),
 		TTL:        ttl,
 	})
+}
+
+// hasTrailerSetCookie reports whether h carries a Set-Cookie TRAILER. An
+// undeclared trailer reaches the recorder under the raw key
+// "Trailer:Set-Cookie" (httputil re-adds it with http.TrailerPrefix after the
+// body), which the Set-Cookie check above never sees, and writeCached would
+// replay it to every later visitor as a trailer. The key is not canonical
+// (the colon stops CanonicalMIMEHeaderKey), so it is matched by hand.
+func hasTrailerSetCookie(h http.Header) bool {
+	for k, v := range h {
+		if name, ok := strings.CutPrefix(k, http.TrailerPrefix); ok && strings.EqualFold(name, "Set-Cookie") && len(v) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // joinHeader returns every line of one header field as a single comma-joined

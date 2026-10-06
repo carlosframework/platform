@@ -850,6 +850,14 @@ owns the whole zone. A deployment that hosts apps for other people sets
 refuses every name under the apps domain and under its own hostname, because
 those names belong to the operator and not to a tenant.
 
+On a platform hostname, an app can set cookies for its own hostname or for
+its own account's platform domain (`<your-account>.<apps-domain>`), so your
+apps can share a cookie. Browsers would otherwise let an app set a cookie
+for the whole apps domain, and every other account's apps would get it. So
+when a cookie's `Domain` names anything wider, or another account, the edge
+removes the `Domain` and the cookie only goes back to the hostname that set
+it. Custom domains are left as they are.
+
 #### One name per instance: `*.<parent>`
 
 For an app with instances, attaching `*.<parent>` gives every instance a
