@@ -45,6 +45,11 @@ type apiStatusLayoutBox struct {
 	// directory: the nested rows are not isolated until none remains on
 	// the box. Additive; an old CLI ignores it.
 	Mixed bool `json:"mixed,omitempty"`
+	// Default is set when the box is nested by the deployment's default
+	// rather than a recorded intent; DefaultBlocked is why the default is
+	// not in force on a box whose mode is none (design §8.6). Additive.
+	Default        bool   `json:"default,omitempty"`
+	DefaultBlocked string `json:"default_blocked,omitempty"`
 }
 
 // layoutMixed is the Mixed rule: a row that runs as the agent's uid with
@@ -109,11 +114,13 @@ func (s *Server) handleAPIStatusLayout(w http.ResponseWriter, r *http.Request) {
 		}
 		sort.Slice(rows, func(i, j int) bool { return rows[i].Host < rows[j].Host })
 		out = append(out, apiStatusLayoutBox{
-			Box:   b.Label,
-			Mode:  b.Metrics.Layout.Mode,
-			Stale: status.BoxStale(b, now, status.SnapshotPeriod),
-			Rows:  rows,
-			Mixed: layoutMixed(b.Metrics.Layout.Mode, rows),
+			Box:            b.Label,
+			Mode:           b.Metrics.Layout.Mode,
+			Stale:          status.BoxStale(b, now, status.SnapshotPeriod),
+			Rows:           rows,
+			Mixed:          layoutMixed(b.Metrics.Layout.Mode, rows),
+			Default:        b.Metrics.Layout.Default,
+			DefaultBlocked: b.Metrics.Layout.DefaultBlocked,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Box < out[j].Box })

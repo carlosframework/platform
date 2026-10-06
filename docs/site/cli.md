@@ -1753,6 +1753,8 @@ Every instance the activator runs used to live in one shared directory as one us
 
 `layout migrate` is refused while any box in scope runs a platform release from before the layout, so a fleet is rolled forward first and migrated second.
 
+You rarely need `migrate` at all. With no intent recorded, a box uses the nested layout by default as soon as its isolation is ready (the probe passes), and moves its instances on its own, with the same hour of grace for an awake one. `carlos status --layout` marks such a box `(nested by default)`, and says why a box the default has not reached is still flat. To keep box-by-box control, record `migrate --box` or `revert` first; a recorded intent always wins. A deployment that is not ready for this at all puts `CARLOS_LAYOUT_DEFAULT=flat` in each box's host.env.
+
 `layout revert` moves them back. The order for rolling the platform back to a release from before the layout is: `layout revert`, wait until `carlos status --layout` shows every instance `flat`, then `system rollback`. The console will not move a channel pointer onto such a release while any box reports otherwise, and a revert is refused while a maintenance worker is attached to a box in scope. `layout status` prints the recorded intent; what each box has done is `carlos status --layout`.
 
 ```sh
@@ -1765,7 +1767,7 @@ carlos system layout status
 
 Ops account owners and `CARLOS_SYSTEM_OPERATORS`, like `update` and `rollback`.
 
-A box is put on canary with `CARLOS_SYSTEM_CHANNEL=canary` in its host.env.
+A box is put on canary with `CARLOS_SYSTEM_CHANNEL=canary` in its host.env, and opts out of the nested instance layout by default with `CARLOS_LAYOUT_DEFAULT=flat` there.
 Boxes that have not reported a platform yet count as stable. `carlos system
 apply` is the root oneshot behind `carlos-system-update.service`; it is not
 for operators. The console is an app — update it with `carlos deploy --app

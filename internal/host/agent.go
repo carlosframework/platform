@@ -93,6 +93,10 @@
 //     datacenter.
 //   - CARLOS_SYSTEM_CHANNEL — platform channel this box follows for
 //     self-update, canary|stable (default stable).
+//   - CARLOS_LAYOUT_DEFAULT — the instance layout this box converges to
+//     when no layout intent is recorded, nested|flat (default nested;
+//     isolated-exec design §8.6, "Nested by default"). Nested applies only
+//     on a box whose isolation is ready; a recorded intent always wins.
 //   - STATUS_HOST / STATUS_PUBLIC — NOT read anywhere in this file. They
 //     gate whether ops/tofu fronts the bucket's published status/ prefix
 //     with a public hostname; recorded here only so the fleet status
@@ -1107,7 +1111,9 @@ func reconcileSerialized(ctx context.Context, s release.Store, reg *registry.Reg
 	// through, because the intent is read from the store this pass has in
 	// hand and scoped to the label this box publishes under.
 	if cfg.Layout == nil {
-		cfg.Layout = mintLayoutIntent
+		cfg.Layout = func(ctx context.Context, s release.Store) (string, error) {
+			return mintLayoutIntentWith(ctx, s, reg.List)
+		}
 	}
 	return errors.Join(
 		provision.Reconcile(ctx, s, reg, cfg),
@@ -2177,12 +2183,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// The layout leg: this box's label is the one its status publishes
 	// under, which is the label an operator scopes a layout request to.
 	layoutBox := metricsBoxLabel(os.Getenv, readMachineID())
-	layoutPasses := &layoutLeg{}
-	layoutPasses.run = func(ctx context.Context) {
-		if runLayoutLeg(ctx, store, layoutBox) {
-			layoutPasses.retryLater(ctx, awakeRetry)
-		}
-	}
+	layoutPasses := newLayoutLeg(ctx, func(ctx context.Context) bool { return runLayoutLeg(ctx, store, layoutBox) })
 	d.layoutLeg = layoutPasses.kick
 	// The platform self-update leg (spec §4): the sandboxed half, which only
 	// ever fetches into /data and writes a request. It lives here rather than

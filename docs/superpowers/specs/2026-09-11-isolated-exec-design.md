@@ -1,6 +1,6 @@
 # Isolated exec — every exec-backed instance in its own namespace
 
-**Date:** 2026-09-11 · **Status:** revision 16; codex verdict after
+**Date:** 2026-09-11 · **Status:** revision 17; codex verdict after
 round 11 is **accept with corrections**, and the one correction is
 applied here (54 findings over 11 rounds, all accepted; §13); a
 whole-branch final review (plan 2) found six further items, fixed in
@@ -1769,6 +1769,47 @@ fails only on a line that names the property that is missing.
    there, not even for one pass. `DefaultDBPath`/`DefaultSocket` stay
    flat for every other caller until the next release.
 
+**Nested by default (revision 17, Paul's decision 2026-10-06).** From
+the release that carries plan 5 (v0.25.0), nested is the default, not an
+opt-in. When `control/layout.json` is absent, the effective intent on a
+box is `nested` **if and only if the box is ready**: the deployment's
+default is nested (`CARLOS_LAYOUT_DEFAULT` in host.env is unset or
+`nested`; `flat` is the per-deployment opt-out, for a self-hoster whose
+boxes are not ready), the running build is at or above `LayoutFloor`
+when it can be placed (a build that evaluates the rule carries the pass
+by construction, so an unplaceable dev build passes and a mis-tagged
+release below the floor does not), and the nested gate of §8.5 answers:
+`instancefs.SelfCheck`, the three `nosymfollow` mounts, and the control
+service's probe verdict. A box that is not ready behaves exactly as
+before the default (flat, mints flat) and says why in its status
+report (`layout.default_blocked`); a box that is nested by default says
+so (`layout.default`), so `carlos status --layout` can tell a box that
+was migrated on purpose from one that moved on its own.
+
+A recorded intent always wins: an explicit `flat` is the opt-out, an
+explicit `nested` behaves as today, and `--box` scoping is how an
+operator keeps box-by-box control. The default never forces: the awake
+grace, the holds and the quarantine of plan 4 apply as they do under a
+recorded intent. The console's guards need no new rule: the downgrade
+guard and the migrate guard judge what each box REPORTS (its rows and
+its running release), so a box that is nested by default is treated
+exactly like one under an explicit intent wherever it reports nested
+rows. `carlos add` cannot reach the gate from an operator's shell, so
+with no intent recorded it mints nested only when the box's registry
+already holds an activator-managed row at the nested paths; a fresh
+box's first hand-added row is minted flat and moved by the pass on the
+next serial move.
+
+Rollout, restated: the flagship cuts v0.25.0 with this in, rolls it, and
+each box migrates on its own once its probe reports ready. An operator
+who wants box-by-box control records `carlos system layout migrate
+--box` (or `revert`) first; the recorded intent then governs.
+
+Why a default and not a verb: the §1.2 list is what every flat tenant
+can reach, and a fleet that stays flat because nobody ran a verb is a
+fleet that stays exposed by omission. The gate is what makes the default
+safe to have: a box that cannot isolate does nothing, loudly.
+
 **The roll script and the planner.** `update-platform-binary.sh:52-70`
 (pinfra) enables units by name; it gains `carlos-instance-control.socket`,
 the three mount units and the probe, before it restarts the edge, and
@@ -2201,5 +2242,6 @@ rollback runs the old binary).
 - R12 (final review, plan 2): cgroup-ro targets the edge's delegated cgroup.procs; DAC precedes the mount flag so a root-owned file answers EACCES.
 - R13 (task 4 review, plan 3): after a stop the activator requested, a unit reporting a foreign or absent invocation proves the old invocation over without the cgroup gate (§6.5); the observer never stops an invocation it did not start once its own stop was requested.
 - R14 (plan 4, 2026-10-04; recorded in revision 16): the per-host layout view is `carlos status --layout`, beside `--instances` and under the same operator gate, not `carlos instances --layout`: the instances verb lists the local registry, and the layout report lives in each box's private status snapshot, which only the console reads (§8.4).
+- R17 (plan 5 follow-up, Paul's decision 2026-10-06; revision 17): nested is the default when no intent is recorded, gated on the box's readiness; `CARLOS_LAYOUT_DEFAULT=flat` is the deployment opt-out and a recorded `flat` intent the fleet opt-out (§8.6, "Nested by default").
 - R15 (first roll, 2026-09-12; fixed 2026-09-25): the probe on dev's boxes answered `ready: false` twice, and the review of the fix found a third gap. (a) `RestrictSUIDSGID=yes` makes `openat2` fail with ENOSYS on systemd 257, because systemd cannot read the mode inside `open_how` and so blocks the whole call; every `instancefs` open in the namespace is an `openat2`. The line is dropped from all four templates. What it guarded is covered another way: with no capabilities an instance can only make a set-id file owned by `carlos`, which gains nothing for another `carlos` process; `NoNewPrivileges=yes` voids it inside the namespace; and no other uid can reach one (the tenant trees are `nosuid`, and `PrivateTmp=`'s `/tmp` and `/var/tmp` sit under a root 0700 directory, `/var/tmp` being on the root filesystem and not `nosuid`). (b) `control-unreachable` checked `Lstat`, but `InaccessiblePaths=` leaves a mode 000 root-owned node at the path. The check is now what a tenant could do, a listing of the directory and a dial of the socket, and passes only when both are refused for permission or absence; a refused connection or a timeout proves the path reachable and fails. (c) `PrivateDevices=` bind-mounts the host's `/dev/shm`, so every instance, all uid `carlos`, shared one; each unit now gets its own tmpfs there, and the probe's `shm-private` check plants a file in the host's `/dev/shm` (the control service's tmpfiles fixture) and fails if it is visible. POSIX message queues and abstract unix sockets are still box-wide; they are a follow-up (§11). (d) 2026-10-04, plan 4: `carlos-edge.service` carried the same line, and the agent runs there: its nested `instancefs` opens and every rename of the layout pass are `openat2` calls, so the first `layout migrate` would have met ENOSYS on its first host. The line is dropped from the edge unit too. The argument in (a) carries: the edge's one capability, `CAP_NET_BIND_SERVICE`, does not bear on set-id files (that takes `CAP_CHOWN`, `CAP_FSETID` or `CAP_SETUID`), so anything the agent could mark set-id is owned by `carlos`, and the agent and its flat children run under `NoNewPrivileges=`. An `openat` fallback in `instancefs` was considered and rejected: it would be a second resolution path, exercised in production only when the hardening had regressed, and it would route around the regression rather than report it. Instead the agent runs `instancefs.SelfCheck` in its own unit at start, and the nested-wake gate (§8.5) asks it first, so a blocked `openat2` refuses nested wakes and the layout pass with the directive named.
 - R16 (plan 4 review, 2026-10-04): three gaps in the pass while flat tenants still share the agent's uid. (a) A tenant could make its own future directory under `/data/.instances` ahead of the pass and hard-link a sibling's database or `litestream.env` into it (its own uid's files, so `protected_hardlinks` allows it); `EnsureDirs` accepted the directory and the destination check looked only at the planned names. Now a migration refuses an instance directory holding any entry the plan does not name, refuses any file about to move that has more than one name (the shadow directory walked), and checks both again after the renames and before the row flips; a failure there keeps the journal at `files` and the host fenced. (b) Deferring an awake host (plan 4 amendment, "when it is asleep") was unbounded, so a tenant that never idled kept raw-path access to its nested siblings for good. The deferral is bounded: an hour of grace (`layout.DefaultAwakeGrace`), after which the pass stops the host as §8.2 step 2 always allowed and moves it; the serial leg re-runs on its own ten minutes after any deferral so the bound holds on a quiet fleet; the intent gains `force` for an operator who wants no grace; and `carlos status --layout` warns on every box with nested rows beside flat ones, because that box is not isolated yet. (c) Files moved aside at a destination (`<name>.aside-<unix>`) were kept inside the instance directory, readable by the tenant that gets the directory; they are kept under `/data/layout/aside` now, which no instance namespace contains. Still open: a flat tenant that is running while another host moves can plant between the check and the rename; the check is against what was planted before the pass arrived, and the closure is the bound in (b). (d) Re-check: (a)'s refusals were themselves escapable: a tenant could keep its own move refused with one syscall (`ln /data/B.db /data/.x`, or a file in its own future directory), and because the pass lifted its fence on a refusal the host woke flat again on its next request, for as long as it kept the refusal alive. The rule is now fail-closed on the way to nested: a flat host that has been stopped for its move and is then refused stays fenced and down (the pass keeps the fence, as it already did after a failed handover), status reports it `fenced` with the refusal (`held down after a refused move to nested`), every later pass retries from the kept fence and releases the host once it has moved, and a flat intent lifts the fence. A nested host refused its revert is not held: it is already isolated. The mixed-layout warning counts `foreign` and `external` rows beside `flat` ones, since all three run as uid carlos with no namespace; and the second-name refusal reports the inode and the `find <data> -xdev -samefile <path>` that lists the other names. (e) Landing follow-ups: a planted ENTRY in a host's future directory is no longer a refusal (one `touch` by a sibling would have held the host down until an operator acted, and the hold outlived the sibling's own migration); it is renamed into `/data/layout/aside/<host>/` with a random, no-replace name and the move goes on, logged and shown in status as a note. The hold stays for a second name (`nlink > 1`, no safe automatic fix) and for a symlink at the instance directory. The hold is persisted as `/data/layout/<host>.hold` and restored at agent start before anything wakes, by re-deriving it from the files: the marker is a hint to re-check, not the authority, because every file under `/data` is uid carlos's and a flat tenant can unlink it; a deleted marker therefore costs one grace after one restart, after which the next pass meets the same refusal and holds again, and a marker whose reason is gone is dropped rather than honoured. The serial leg re-runs on its own after a held result, as it does after a deferral, so a cleared reason is acted on within ten minutes on a quiet fleet.

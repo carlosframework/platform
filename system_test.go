@@ -253,8 +253,10 @@ func TestPrintSystemAntivirusWarnsOnStaleSignatures(t *testing.T) {
 func TestPrintSystemLayoutStatus(t *testing.T) {
 	var b strings.Builder
 	printSystemLayoutStatus(&b, systemLayoutResponse{Mode: "none"})
-	if !strings.Contains(b.String(), "no layout intent recorded") {
-		t.Errorf("none: %q", b.String())
+	for _, want := range []string{"no layout intent recorded; boxes use the nested layout by default once their isolation is ready", "CARLOS_LAYOUT_DEFAULT=flat", "carlos system layout revert", "carlos status --layout"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("none lacks %q: %q", want, b.String())
+		}
 	}
 	b.Reset()
 	printSystemLayoutStatus(&b, systemLayoutResponse{Mode: "nested", Box: "kass-1", RequestedAt: "2026-10-06T10:00:00Z", Force: true})

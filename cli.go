@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/edge"
@@ -81,21 +82,33 @@ func refuseAddNested(host string, existing *registry.Route, dataDir string) erro
 }
 
 // addMintsNested reports whether `carlos add` on this box mints the
-// nested defaults: the box's layout intent names nested. With no deploy
-// store in the environment (a box before its bootstrap, a dev shell) the
-// answer is flat, as it always was. An intent that cannot be read is an
-// error, not a guess: a flat row on a nested box is the thing this exists
-// to prevent, and the operator can pass --socket and --db to say so
+// nested defaults: the box's layout intent names nested, or, with no
+// intent recorded, the box is already nested by default, which this verb
+// can only tell from the registry (nestedByEvidence: an activator-managed
+// row already at the nested paths), because the agent's readiness gate is
+// not reachable from an operator's shell. With no deploy store in the
+// environment (a box before its bootstrap, a dev shell) the registry's
+// evidence is all there is. A recorded flat intent is the opt-out and
+// wins over the evidence. An intent that cannot be read is an error, not
+// a guess: a flat row on a nested box is the thing this exists to
+// prevent, and the operator can pass --socket and --db to say so
 // explicitly.
-func addMintsNested(ctx context.Context, store release.Store, boxLabel func() string) (bool, error) {
-	if store == nil {
-		return false, nil
+func addMintsNested(ctx context.Context, store release.Store, boxLabel func() string, routes []registry.Route, dd string) (bool, error) {
+	if store != nil {
+		in, found, err := release.LoadLayoutIntent(ctx, store, boxLabel())
+		if err != nil {
+			return false, fmt.Errorf("could not read the box's layout intent, so the row's paths cannot be chosen: %v. Retry, or pass --socket and --db", err)
+		}
+		if found {
+			return in.Mode == release.LayoutModeNested, nil
+		}
 	}
-	in, found, err := release.LoadLayoutIntent(ctx, store, boxLabel())
-	if err != nil {
-		return false, fmt.Errorf("could not read the box's layout intent, so the row's paths cannot be chosen: %v. Retry, or pass --socket and --db", err)
+	for _, rt := range routes {
+		if activator.ActivatorManaged(rt) && provision.NestedPaths(dd, rt) {
+			return true, nil
+		}
 	}
-	return found && in.Mode == release.LayoutModeNested, nil
+	return false, nil
 }
 
 // boxLabelForAdd is the label this box's status publishes under, which is
@@ -184,7 +197,12 @@ func runAdd(args []string) {
 	if *kind == "instance" && *backing == "" && *hibernate && *addr == "" &&
 		*socket == provision.DefaultSocket(host) && *dbPath == provision.DefaultDBPath(dataDir(), host) {
 		store, _ := deploymentReadSeam()
-		nested, err := addMintsNested(context.Background(), store, boxLabelForAdd)
+		var evidence []registry.Route
+		if r, err := registry.Open(*reg); err == nil {
+			evidence, _ = r.List()
+			r.Close()
+		}
+		nested, err := addMintsNested(context.Background(), store, boxLabelForAdd, evidence, dataDir())
 		if err != nil {
 			log.Fatalf("add %s: %v", host, err)
 		}

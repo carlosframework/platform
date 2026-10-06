@@ -685,7 +685,9 @@ func systemLayoutDoorError(st int, body []byte) error {
 // which the line points at.
 func printSystemLayoutStatus(w io.Writer, out systemLayoutResponse) {
 	if out.Mode == "none" {
-		fmt.Fprintln(w, "no layout intent recorded; every box keeps the flat layout")
+		fmt.Fprintln(w, "no layout intent recorded; boxes use the nested layout by default once their isolation is ready (CARLOS_LAYOUT_DEFAULT=flat in a box's host.env opts it out)")
+		fmt.Fprintln(w, "to choose the layout yourself, record one: carlos system layout migrate [--box <label>] or carlos system layout revert")
+		fmt.Fprintln(w, "which boxes are nested, and which by default: carlos status --layout")
 		return
 	}
 	scope := "every box"
@@ -711,6 +713,11 @@ its own files and nothing else. revert records "flat" and moves them back; run
 it, and wait for carlos status --layout to show every instance flat, before
 rolling the platform back to a release from before the layout. status prints
 the recorded intent.
+
+With no intent recorded, a box whose isolation is ready uses the nested
+layout by default (CARLOS_LAYOUT_DEFAULT in its host.env; flat opts out).
+revert is the fleet-wide opt-out; migrate --box is how to move one box at a
+time instead.
 
 --box scopes the request to one box, so a fleet moves one box at a time.
 --force stops an awake instance for its move at once instead of giving it an

@@ -153,6 +153,10 @@ type statusLayoutBox struct {
 	Stale bool              `json:"stale"`
 	Rows  []statusLayoutRow `json:"rows"`
 	Mixed bool              `json:"mixed"`
+	// Default: nested by the deployment's default, not a recorded intent;
+	// DefaultBlocked: why the default is not in force on this box.
+	Default        bool   `json:"default"`
+	DefaultBlocked string `json:"default_blocked"`
 }
 
 func (s *apiSession) statusLayoutList(ctx context.Context) ([]statusLayoutBox, error) {
@@ -213,6 +217,12 @@ func printStatusLayout(w io.Writer, boxes []statusLayoutBox) {
 		if b.Stale {
 			name += " (stale)"
 		}
+		// Nested by default is said on the box, not implied by its rows:
+		// an operator reading nested rows must be able to tell a box that
+		// was migrated on purpose from one that moved on its own.
+		if b.Default {
+			name += " (nested by default)"
+		}
 		for _, r := range b.Rows {
 			// A note is an event, not a refusal; it shares the column so
 			// the heading stays the approved one.
@@ -247,6 +257,14 @@ func printStatusLayout(w io.Writer, boxes []statusLayoutBox) {
 	for _, b := range boxes {
 		if b.Mixed {
 			fmt.Fprintf(w, "\nWARNING: %s runs nested instances beside flat, foreign or external ones, which share the agent's user and its view of /data. Nested isolation on this box is not in force until none of those remains.\n", b.Box)
+		}
+	}
+	// A box the default has not reached says why, once per box, so an
+	// operator waiting for a fleet to move on its own can see what each
+	// box is waiting for.
+	for _, b := range boxes {
+		if b.DefaultBlocked != "" && !b.Stale {
+			fmt.Fprintf(w, "\n%s is not nested by default: %s\n", b.Box, b.DefaultBlocked)
 		}
 	}
 	// Boxes that disagree about their mode are the other loud case: a

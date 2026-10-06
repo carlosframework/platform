@@ -75,7 +75,7 @@ func TestAPIStatusLayoutListsBoxesRowsAndStale(t *testing.T) {
 	now := time.Now()
 
 	seedLayoutBox(t, fx.rel, "fresh-box", now, &status.LayoutReport{
-		Mode: "nested",
+		Mode: "nested", Default: true,
 		Rows: map[string]status.RowLayout{
 			"a.example.com": {Layout: "nested"},
 			"b.example.com": {Layout: "foreign", Reason: "db and socket are neither default"},
@@ -83,7 +83,7 @@ func TestAPIStatusLayoutListsBoxesRowsAndStale(t *testing.T) {
 	})
 	// Stale: past staleFactor(3)*SnapshotPeriod(5m) = 15 minutes dark.
 	seedLayoutBox(t, fx.rel, "stale-box", now.Add(-20*time.Minute), &status.LayoutReport{
-		Mode: "flat",
+		Mode: "flat", DefaultBlocked: "isolation not ready: probe fixture absent",
 		Rows: map[string]status.RowLayout{"c.example.com": {Layout: "flat"}},
 	})
 
@@ -125,6 +125,12 @@ func TestAPIStatusLayoutListsBoxesRowsAndStale(t *testing.T) {
 	}
 
 	fresh := byLabel["fresh-box"]
+	if !fresh.Default || fresh.DefaultBlocked != "" {
+		t.Errorf("fresh-box = %+v, want Default carried through from the snapshot", fresh)
+	}
+	if stale := byLabel["stale-box"]; stale.Default || stale.DefaultBlocked != "isolation not ready: probe fixture absent" {
+		t.Errorf("stale-box = %+v, want DefaultBlocked carried through", stale)
+	}
 	if !fresh.Mixed {
 		t.Errorf("fresh-box has a nested row beside a foreign one (uid carlos, no namespace) and is not marked mixed: %+v", fresh)
 	}
