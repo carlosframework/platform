@@ -1399,3 +1399,46 @@ func TestRefuseAddNested(t *testing.T) {
 		t.Fatalf("refuseAddNested(flat) = %v, want nil", err)
 	}
 }
+
+// `carlos add` mints the nested defaults only when the box's layout
+// intent names nested; no store means flat as before, and an unreadable
+// intent is a refusal, not a guess.
+func TestAddMintsNestedOnlyUnderANestedIntent(t *testing.T) {
+	ctx := context.Background()
+	label := func() string { return "kass-1" }
+	if nested, err := addMintsNested(ctx, nil, label); err != nil || nested {
+		t.Fatalf("no store = %v %v, want flat", nested, err)
+	}
+	s := release.NewDirStore(t.TempDir())
+	if nested, err := addMintsNested(ctx, s, label); err != nil || nested {
+		t.Fatalf("no intent = %v %v, want flat", nested, err)
+	}
+	if _, err := release.AppendLayoutIntent(ctx, s, release.LayoutIntent{Mode: release.LayoutModeNested, Scope: release.LayoutScope{Box: "kass-2"}}); err != nil {
+		t.Fatal(err)
+	}
+	if nested, err := addMintsNested(ctx, s, label); err != nil || nested {
+		t.Fatalf("another box's intent = %v %v, want flat", nested, err)
+	}
+	if _, err := release.AppendLayoutIntent(ctx, s, release.LayoutIntent{Mode: release.LayoutModeNested, Scope: release.LayoutScope{Box: "kass-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if nested, err := addMintsNested(ctx, s, label); err != nil || !nested {
+		t.Fatalf("this box's nested intent = %v %v, want nested", nested, err)
+	}
+	if _, err := release.AppendLayoutIntent(ctx, s, release.LayoutIntent{Mode: release.LayoutModeFlat}); err != nil {
+		t.Fatal(err)
+	}
+	if nested, err := addMintsNested(ctx, s, label); err != nil || nested {
+		t.Fatalf("a later fleet-wide flat intent = %v %v, want flat", nested, err)
+	}
+	// Unreadable (a newer schema): refused with the retry named.
+	if err := s.Delete(ctx, release.LayoutIntentKey()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put(ctx, release.LayoutIntentKey(), []byte(`{"schema":2,"requests":[]}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := addMintsNested(ctx, s, label); err == nil || !strings.Contains(err.Error(), "pass --socket and --db") {
+		t.Fatalf("unreadable intent = %v, want a refusal naming the flags", err)
+	}
+}

@@ -1730,7 +1730,7 @@ list is for people who roll releases without owning the account. It covers
 console signs an uploaded build with the deployment key and every box runs it,
 so only an owner can ship one.
 
-A box that has isolated instances refuses to install a platform release from before the instance layout, whether by update or rollback, until its layout has been reverted and every instance reports `flat`.
+A box that has isolated instances refuses to install a platform release from before the instance layout, whether by update or rollback, until its layout has been reverted and every instance reports `flat`. The box judges the candidate by the units it ships and, when the candidate's version is a release number, by that number against the first release on which isolated instances run; a locally built binary named by a commit is judged by its units alone. The console refuses the same move before it reaches a box: `update` to a named release from before the layout, or `rollback` onto one, is refused while any box reports an instance that is `nested`, `fenced` or `conflict`, or has not reported its layout at all.
 
 ```sh
 carlos system update --channel canary
@@ -1738,6 +1738,24 @@ carlos system status --channel canary
 carlos system update --channel stable --spread 10m
 carlos system rollback --channel stable
 ```
+
+#### Instance layout
+
+Every instance the activator runs used to live in one shared directory as one user, where it could read its neighbours' files. `layout migrate` moves them out: each instance gets its own directory and, from its next wake, its own mount and pid namespace, where it sees its own files and nothing else. An instance that is asleep is moved at once; one that is awake is left for up to an hour to go to sleep, then stopped briefly and moved. `--force` skips the hour. `--box` scopes the request to one box, so a fleet moves one box at a time with `carlos status --layout` showing each box's rows turn `nested`. Once a box's layout is `nested`, a newly provisioned instance on it starts out `nested`; it is never created in the shared directory first.
+
+`layout migrate` is refused while any box in scope runs a platform release from before the layout, so a fleet is rolled forward first and migrated second.
+
+`layout revert` moves them back. The order for rolling the platform back to a release from before the layout is: `layout revert`, wait until `carlos status --layout` shows every instance `flat`, then `system rollback`. The console will not move a channel pointer onto such a release while any box reports otherwise, and a revert is refused while a maintenance worker is attached to a box in scope. `layout status` prints the recorded intent; what each box has done is `carlos status --layout`.
+
+```sh
+carlos system layout migrate --box kass-1
+carlos status --layout
+carlos system layout migrate
+carlos system layout revert --force
+carlos system layout status
+```
+
+Ops account owners and `CARLOS_SYSTEM_OPERATORS`, like `update` and `rollback`.
 
 A box is put on canary with `CARLOS_SYSTEM_CHANNEL=canary` in its host.env.
 Boxes that have not reported a platform yet count as stable. `carlos system

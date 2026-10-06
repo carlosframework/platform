@@ -9,7 +9,9 @@ package host
 
 import (
 	"context"
+	"fmt"
 	"log"
+	"os"
 	"os/user"
 	"strconv"
 	"strings"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/layout"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -58,17 +61,24 @@ func noteLayoutIntent(mode string) { layoutIntentSeen.Store(&mode) }
 // Classify — the same classification a wake would see, so status never
 // says something different from what the activator actually does.
 //
-// nil means no activator is armed on this box, so there is no pass and
-// nothing to report; the caller (statusLoop) leaves Probes.Layout nil,
-// which CollectBox carries through as an absent key, never a guessed mode.
+// With no activator armed there is no pass and no Classify, but the box
+// is not silent either: it reports Mode "unmanaged" with every
+// instance-kind row judged by path shape alone (provision.NestedPaths),
+// because the one thing a reader needs to know about such a box is
+// whether a downgrade would strand a nested database, and that is a fact
+// about paths, not about wakes. Nothing wakes a hibernate-flagged row on
+// such a box, so no row there is managed, and the console's downgrade
+// guard (layoutguard.go) treats the report like any other: a row named
+// nested blocks, flat rows do not. Silence from a box at or above the
+// floor would otherwise block its fleet's rollback for good.
 //
-// routes is the same list the caller already read for its other probes —
+// routes is the same list the caller already read for its other probes;
 // this never lists the registry itself, mirroring every other probe in
 // this file.
 func layoutStatusReport(routes []registry.Route) *status.LayoutReport {
 	pass := armedLayoutPass.Load()
 	if pass == nil {
-		return nil
+		return unmanagedLayoutReport(routes)
 	}
 	mode := lastLayoutIntent()
 	if mode == "" {
@@ -99,6 +109,42 @@ func layoutStatusReport(routes []registry.Route) *status.LayoutReport {
 		}
 	}
 	return &status.LayoutReport{Mode: mode, Rows: rows}
+}
+
+// LayoutModeUnmanaged is the report Mode of a box with no activator armed:
+// no pass runs there and no hibernate-flagged row ever wakes, so its rows
+// are judged by path shape alone (see layoutStatusReport).
+const LayoutModeUnmanaged = "unmanaged"
+
+// unmanagedLayoutReport is layoutStatusReport's answer with no pass armed.
+// Instance-kind rows only, as the managed report: fenced when a journal or
+// hold marker names the host (a move was in flight, or a refused move kept
+// the host down, when the activator went away, and the files are still
+// where recovery expects them), nested by path shape, external for an
+// unflagged socket route, flat otherwise. The fenced check comes first,
+// as in activator.Classify: a mid-move host's row can still carry flat
+// paths while its files are already between two directories.
+func unmanagedLayoutReport(routes []registry.Route) *status.LayoutReport {
+	rows := map[string]status.RowLayout{}
+	dd := provisionTickConfig(os.Getenv).DataDir
+	for _, rt := range routes {
+		if rt.Kind != "instance" {
+			continue
+		}
+		switch {
+		case layout.JournalPresent(dd, rt.Host):
+			rows[rt.Host] = status.RowLayout{Layout: string(activator.LayoutFenced), Reason: "layout migration in flight; see " + provision.LayoutJournalPath(dd, rt.Host) + " (no activator on this box to recover it)"}
+		case layout.HoldMarkerPresent(dd, rt.Host):
+			rows[rt.Host] = status.RowLayout{Layout: string(activator.LayoutFenced), Reason: "held down after a refused move to nested (no activator on this box to retry it)"}
+		case provision.NestedPaths(dd, rt):
+			rows[rt.Host] = status.RowLayout{Layout: string(activator.LayoutNested), Reason: "no activator on this box; judged by path shape"}
+		case rt.Socket != "" && !rt.Hibernate:
+			rows[rt.Host] = status.RowLayout{Layout: "external"}
+		case rt.Hibernate && rt.Socket != "":
+			rows[rt.Host] = status.RowLayout{Layout: string(activator.LayoutFlat)}
+		}
+	}
+	return &status.LayoutReport{Mode: LayoutModeUnmanaged, Rows: rows}
 }
 
 // reloadRouting asks the live edge to rebuild its routes now, if there is
@@ -393,4 +439,22 @@ func logLayoutResults(rs []layout.Result) (retry bool) {
 		log.Printf("layout: deferred until asleep -> %s", strings.Join(awake, ", "))
 	}
 	return retry || len(awake) > 0
+}
+
+// mintLayoutIntent is provision.ReconcileConfig.Layout for this box: the
+// mode of the newest intent addressing its label, "" when none does. An
+// unreadable intent is an error, and the reconciler defers its mints
+// rather than minting flat on a box the fleet may want nested. The same
+// read the layout leg makes, so a mint and a pass agree.
+func mintLayoutIntent(ctx context.Context, store release.Store) (string, error) {
+	in, found, err := release.LoadLayoutIntent(ctx, store, BoxLabel())
+	switch {
+	case err != nil:
+		return "", err
+	case !found:
+		return release.LayoutModeNone, nil
+	case !release.ValidLayoutMode(in.Mode):
+		return "", fmt.Errorf("layout intent %s names mode %q, which this binary does not know", in.ID, in.Mode)
+	}
+	return in.Mode, nil
 }

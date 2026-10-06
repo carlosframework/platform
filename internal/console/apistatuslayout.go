@@ -39,21 +39,25 @@ type apiStatusLayoutBox struct {
 	Mode  string               `json:"mode"`
 	Stale bool                 `json:"stale"`
 	Rows  []apiStatusLayoutRow `json:"rows"`
-	// Mixed is set when the box has a nested row beside a flat, foreign
-	// or external one. Each of those runs as the agent's uid in the
+	// Mixed is set when the box has a flat, foreign or external row
+	// beside a nested one, or under a nested intent. Each of those runs as the agent's uid in the
 	// agent's mount namespace, so it reaches every nested sibling's raw
 	// directory: the nested rows are not isolated until none remains on
 	// the box. Additive; an old CLI ignores it.
 	Mixed bool `json:"mixed,omitempty"`
 }
 
-// layoutMixed is the Mixed rule: at least one nested row beside at least
-// one row that runs as the agent's uid with no namespace, which is a flat
-// row, a foreign one (paths the pass leaves alone, spawned the flat way)
-// or an external one (another supervisor's process, also uid carlos).
+// layoutMixed is the Mixed rule: a row that runs as the agent's uid with
+// no namespace, which is a flat row, a foreign one (paths the pass leaves
+// alone, spawned the flat way) or an external one (another supervisor's
+// process, also uid carlos), on a box that is nested, either by a nested
+// row beside it or by the box's intent (mode) being nested. The second
+// half (plan 5) keeps the warning loud for a box that has gone nested but
+// whose only remaining rows are the ones the pass cannot move: with no
+// nested row left to stand beside, they would otherwise read as clean.
 // Fenced and conflict rows are stopped and count for neither side.
-func layoutMixed(rows []apiStatusLayoutRow) bool {
-	nested, unisolated := false, false
+func layoutMixed(mode string, rows []apiStatusLayoutRow) bool {
+	nested, unisolated := mode == "nested", false
 	for _, r := range rows {
 		switch r.Layout {
 		case "nested":
@@ -109,7 +113,7 @@ func (s *Server) handleAPIStatusLayout(w http.ResponseWriter, r *http.Request) {
 			Mode:  b.Metrics.Layout.Mode,
 			Stale: status.BoxStale(b, now, status.SnapshotPeriod),
 			Rows:  rows,
-			Mixed: layoutMixed(rows),
+			Mixed: layoutMixed(b.Metrics.Layout.Mode, rows),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Box < out[j].Box })

@@ -436,6 +436,15 @@ func removeHoldMarker(dataDir, host string) {
 	}
 }
 
+// HoldMarkerPresent reports whether host has a hold marker, without reading
+// it. Lstat, like JournalPresent, and an error other than "not exist"
+// counts as present: a marker this process cannot stat is not proof there
+// is none.
+func HoldMarkerPresent(dataDir, host string) bool {
+	_, err := os.Lstat(filepath.Join(journalDir(dataDir), holdMarkerName(host)))
+	return !errors.Is(err, os.ErrNotExist)
+}
+
 // HoldMarkers lists the hosts with a hold marker in the layout directory.
 func HoldMarkers(dataDir string) ([]string, error) {
 	entries, err := os.ReadDir(journalDir(dataDir))

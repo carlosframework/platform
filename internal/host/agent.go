@@ -1101,6 +1101,14 @@ var reconcileMu sync.Mutex
 func reconcileSerialized(ctx context.Context, s release.Store, reg *registry.Registry, cfg provision.ReconcileConfig) error {
 	reconcileMu.Lock()
 	defer reconcileMu.Unlock()
+	// A fresh row is minted at the layout this box's intent names
+	// (ReconcileConfig.Layout): nested on a nested box, so a new tenant
+	// never runs flat there. Set here, the one place both callers pass
+	// through, because the intent is read from the store this pass has in
+	// hand and scoped to the label this box publishes under.
+	if cfg.Layout == nil {
+		cfg.Layout = mintLayoutIntent
+	}
 	return errors.Join(
 		provision.Reconcile(ctx, s, reg, cfg),
 		provision.ReconcileSidecars(ctx, s, reg, cfg),
@@ -3068,10 +3076,11 @@ func statusLoop(reg *registry.Registry) {
 			// One stat (two with a WAL) per database route per tick, which
 			// is what `carlos instances list` and `carlos routes` show as DB.
 			DBBytes: dbFileBytes,
-			// Layout is nil until this box has armed a layout pass (an
-			// activator running, past startup recovery) — see
-			// layoutStatusReport's own doc comment for why nil is the
-			// right absence to publish rather than a guessed mode.
+			// Layout is the armed pass's classification of every
+			// instance-kind row, or, with no activator on this box, the
+			// rows judged by path shape under Mode "unmanaged" — see
+			// layoutStatusReport's own doc comment for why a box with no
+			// pass still says something rather than nothing.
 			Layout: layoutStatusReport(routes),
 		}
 		// The hosts this box is refusing because it cannot provide their

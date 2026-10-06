@@ -425,17 +425,21 @@ func TestSystemUpdateFromAnUpload(t *testing.T) {
 	}
 }
 
+// Versions here are at or above release.LayoutFloor: since plan 5 the
+// rollback door judges the release it would move back to, and a version
+// that cannot be placed against the floor is refused while any box reports
+// no layout (layoutguard_test.go covers that side).
 func TestSystemStatusAndRollback(t *testing.T) {
 	fx := newConsoleFixture(t)
 	owner := cliToken(t, fx, "paul@keymail.dev", "code-sys-status")
-	seedBox(t, fx, "ie", "linux-arm64", "canary", "v1")
+	seedBox(t, fx, "ie", "linux-arm64", "canary", "v0.25.0")
 	sg := release.RootSigner(fx.priv)
 	rel := func(v string) release.SystemRelease {
 		return release.SystemRelease{Version: v, Artifacts: map[string]release.SystemArtifact{"linux-arm64": {Key: release.SystemArtifactKey(v, "linux-arm64"), SHA256: strings.Repeat("a", 64)}}}
 	}
-	release.PromoteSystem(context.Background(), fx.rel, sg, "router", "canary", rel("v1"), release.SystemPromoteOptions{})
+	release.PromoteSystem(context.Background(), fx.rel, sg, "router", "canary", rel("v0.25.0"), release.SystemPromoteOptions{})
 	time.Sleep(1100 * time.Millisecond)
-	release.PromoteSystem(context.Background(), fx.rel, sg, "router", "canary", rel("v2"), release.SystemPromoteOptions{})
+	release.PromoteSystem(context.Background(), fx.rel, sg, "router", "canary", rel("v0.26.0"), release.SystemPromoteOptions{})
 	st, out := getJSON(t, fx.ts.URL+"/api/cli/system/status", owner)
 	if st != http.StatusOK {
 		t.Fatalf("status = %d %v", st, out)
@@ -445,12 +449,12 @@ func TestSystemStatusAndRollback(t *testing.T) {
 		t.Fatalf("boxes = %v", boxes)
 	}
 	b := boxes[0].(map[string]any)
-	if b["label"] != "ie" || b["release"] != "v1" || b["target"] != "v2" || b["channel"] != "canary" {
+	if b["label"] != "ie" || b["release"] != "v0.25.0" || b["target"] != "v0.26.0" || b["channel"] != "canary" {
 		t.Fatalf("box row = %v", b)
 	}
 	time.Sleep(1100 * time.Millisecond)
 	st, out = postJSON(t, fx.ts.URL+"/api/cli/system/rollback", map[string]string{"channel": "canary"}, owner)
-	if st != http.StatusOK || str(t, out, "version") != "v1" {
+	if st != http.StatusOK || str(t, out, "version") != "v0.25.0" {
 		t.Fatalf("rollback = %d %v", st, out)
 	}
 	if st, out = postJSON(t, fx.ts.URL+"/api/cli/system/rollback", map[string]string{"channel": "canary"}, owner); st != http.StatusConflict {

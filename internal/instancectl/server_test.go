@@ -529,3 +529,104 @@ func TestWaitCgroupEmptyTreatsAnAbsentCgroupAsEmpty(t *testing.T) {
 		t.Errorf("absent cgroup: %v", err)
 	}
 }
+
+// fakeRun answers inspectMountpoints' unshare invocations by the
+// mountpoint named in the command: the listing under each raw directory,
+// or an exec failure.
+type fakeRun struct {
+	listings map[string]string // "/data/instances" -> ls -A output
+	err      error
+	calls    []string
+}
+
+func (f *fakeRun) run(_ context.Context, args ...string) (string, error) {
+	line := strings.Join(args, " ")
+	f.calls = append(f.calls, line)
+	if f.err != nil {
+		return "", f.err
+	}
+	for where, out := range f.listings {
+		if strings.Contains(line, "ls -A "+where) {
+			return out, nil
+		}
+	}
+	return "", nil
+}
+
+func probeOK(t *testing.T, s *Server) {
+	t.Helper()
+	b, _ := json.Marshal(ProbeReport{Ready: true, Lines: []VerdictLine{{Check: "pid1", Verdict: "ok"}}})
+	if err := os.WriteFile(s.ProbeOut, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.RunProbe(context.Background())
+}
+
+// Both raw directories empty: two ok lines, and readiness follows the
+// probe alone.
+func TestMountpointInspectionCleanIsReady(t *testing.T) {
+	run := &fakeRun{}
+	s, c := newServer(t, &fakeCtl{}, func(s *Server) { s.Run = run.run })
+	s.InspectMountpoints(context.Background())
+	probeOK(t, s)
+	if resp, err := c.Get("http://unix/ready"); err != nil || resp.StatusCode != 204 {
+		t.Fatalf("ready = %v %v, want 204", resp, err)
+	}
+	rep, ready := s.Ready()
+	if !ready || len(rep.Lines) != 3 || rep.Lines[0].Check != "mountpoint-data-instances" || rep.Lines[0].Verdict != "ok" || rep.Lines[1].Check != "mountpoint-run-carlos-instances" {
+		t.Fatalf("report = %+v", rep)
+	}
+	if len(run.calls) != 2 || !strings.HasPrefix(run.calls[0], "unshare -m --propagation private sh -c umount /data/instances") {
+		t.Errorf("calls = %q", run.calls)
+	}
+}
+
+// Files under the raw /data/instances: the report carries a failing
+// mountpoint line and /ready is 503 even after a passing probe, on every
+// probe after it.
+func TestMountpointHeldFilesBlockReadiness(t *testing.T) {
+	run := &fakeRun{listings: map[string]string{"/data/instances": "a.example.com\nb.example.com\n"}}
+	s, c := newServer(t, &fakeCtl{}, func(s *Server) { s.Run = run.run })
+	s.InspectMountpoints(context.Background())
+	for i := 0; i < 2; i++ {
+		probeOK(t, s)
+		resp, err := c.Get("http://unix/ready")
+		if err != nil || resp.StatusCode != 503 {
+			t.Fatalf("probe %d: ready = %v %v, want 503", i, resp, err)
+		}
+		var got ProbeReport
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil || got.Ready {
+			t.Fatalf("body = %+v %v", got, err)
+		}
+		l := got.Lines[0]
+		if l.Check != "mountpoint-data-instances" || l.Verdict != "fail" || !strings.Contains(l.Detail, "mountpoint held files while unmounted: 2 entries under /data/instances") {
+			t.Errorf("line = %+v", l)
+		}
+		if got.Lines[1].Verdict != "ok" || got.Lines[2].Check != "pid1" {
+			t.Errorf("lines = %+v", got.Lines)
+		}
+	}
+}
+
+// unshare cannot run: both lines are unverified, in the report, and
+// readiness follows the probe alone.
+func TestMountpointInspectionUnverifiedDoesNotBlock(t *testing.T) {
+	run := &fakeRun{err: errors.New("exec: \"unshare\": executable file not found in $PATH")}
+	s, c := newServer(t, &fakeCtl{}, func(s *Server) { s.Run = run.run })
+	s.InspectMountpoints(context.Background())
+	probeOK(t, s)
+	if resp, err := c.Get("http://unix/ready"); err != nil || resp.StatusCode != 204 {
+		t.Fatalf("ready = %v %v, want 204", resp, err)
+	}
+	rep, _ := s.Ready()
+	if len(rep.Lines) != 3 || rep.Lines[0].Verdict != "unverified" || !strings.Contains(rep.Lines[0].Detail, "unshare") {
+		t.Fatalf("report = %+v", rep)
+	}
+	// A failing probe is still a failing probe.
+	b, _ := json.Marshal(ProbeReport{Ready: false, Lines: []VerdictLine{{Check: "pid1", Verdict: "fail"}}})
+	os.WriteFile(s.ProbeOut, b, 0o644)
+	s.RunProbe(context.Background())
+	if resp, _ := c.Get("http://unix/ready"); resp.StatusCode != 503 {
+		t.Error("a failing probe read as ready")
+	}
+}

@@ -401,11 +401,17 @@ func TestApplyStagesTheCandidateFromARootOwnedCopy(t *testing.T) {
 // applyHappy sets up a v1 box with a v2 candidate whose fake bootstrap
 // plan adds carlos-new-only.path and drops carlos-old-only.timer.
 func applyHappy(t *testing.T) (*applyFixture, systemRequest) {
+	return applyHappyVersion(t, "v2")
+}
+
+// applyHappyVersion is applyHappy with the candidate's version named, for
+// the guards that place a version against release.LayoutFloor.
+func applyHappyVersion(t *testing.T, version string) (*applyFixture, systemRequest) {
 	f := newApplyFixture(t, "stable", "v1")
-	body := []byte("#!/bin/sh\necho carlos v2\n")
-	req := f.promote("v2", body, false)
+	body := []byte("#!/bin/sh\necho carlos " + version + "\n")
+	req := f.promote(version, body, false)
 	staged := filepath.Join(f.a.stagingDir(), "carlos")
-	f.answer["version:"+staged] = "carlos v2\n"
+	f.answer["version:"+staged] = "carlos " + version + "\n"
 	f.answer["plan:"+staged] = `{"enabled":["carlos-edge.service","carlos-adopt.timer","carlos-adopt.path","carlos-stage.path","carlos-restart.path","carlos-system-update.path","carlos-system-recover.service","carlos-new-only.path"],"inert":["carlos-restore-verify.timer"]}`
 	f.answer["units:"+staged] = "carlos-edge.service carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-system-update.path carlos-system-update.service carlos-system-recover.service carlos-new-only.path"
 	// The unit v1 owns and v2 drops is on the box, so removing it is a
@@ -1455,6 +1461,54 @@ func TestApplyInstallsAPostLayoutCandidateOverNestedRows(t *testing.T) {
 	}
 	if opened {
 		t.Error("the guard opened the registry for a candidate that ships the layout")
+	}
+}
+
+// A candidate that ships the mount units but reports a version below
+// release.LayoutFloor (v0.20.0 to v0.24.2: mounts, but an edge unit on
+// which nested rows cannot wake) is refused over a nested row all the same.
+// This is the box's own line of defence against `carlos system update
+// --file`, which the console's guard does not judge. Flat rows let it in.
+func TestApplyRefusesAMountedButBelowFloorCandidateOverANestedRow(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rows   []registry.Route
+		want   string
+		reason string
+	}{
+		{"nested row", nil, systemOutcomeRefused, "v0.24.2 predates the instance layout, and this box still has: acme.example.com"},
+		{"flat rows", nil, systemOutcomeApplied, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, req := applyHappyVersion(t, "v0.24.2")
+			f.postLayout()
+			dd := f.a.dataDir
+			if tc.name == "nested row" {
+				f.seedRoutes(flatRow(dd, "flat.example.com"), nestedRow(dd, "acme.example.com"))
+			} else {
+				f.seedRoutes(flatRow(dd, "flat.example.com"), flatRow(dd, "acme.example.com"))
+			}
+			if err := f.a.Run(context.Background(), false); err != nil {
+				t.Fatal(err)
+			}
+			r := f.result()
+			if r == nil || r.Outcome != tc.want || !r.matches("stable", "v0.24.2", req.PromotedAt) {
+				t.Fatalf("result = %+v, want %s", r, tc.want)
+			}
+			if tc.reason != "" && !strings.Contains(r.Reason, tc.reason) {
+				t.Fatalf("reason = %q, want it to contain %q", r.Reason, tc.reason)
+			}
+		})
+	}
+	// At the floor the unit set is what counts, and it ships the mounts.
+	f, req := applyHappyVersion(t, "v0.25.0")
+	f.postLayout()
+	f.seedRoutes(nestedRow(f.a.dataDir, "acme.example.com"))
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied || !r.matches("stable", "v0.25.0", req.PromotedAt) {
+		t.Fatalf("v0.25.0 over a nested row = %+v, want applied", r)
 	}
 }
 

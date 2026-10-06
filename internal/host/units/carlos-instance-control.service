@@ -12,6 +12,16 @@
 # main process (SO_PEERCRED uid carlos, pid == MainPID of
 # carlos-edge.service): a flat tenant is a child of that pid, never the pid
 # itself, and a nested tenant cannot reach the socket at all.
+#
+# At start it also looks UNDER the two instance bind mounts (unshare -m in
+# a private namespace, umount, list; design §8.2, "Recovery for a layout
+# that was unmounted anyway"). Files left in the raw mountpoint directory
+# while the layout was unmounted would otherwise be hidden by the mount and
+# invisible to the layout pass's destination check; a held file is a
+# failing line in every probe report and keeps /ready refusing nested wakes
+# until an operator moves or removes it and restarts this service. Root is
+# what makes that inspection possible: the private namespace and the umount
+# need CAP_SYS_ADMIN. ProtectSystem=strict leaves /data and /run visible.
 [Unit]
 Description=carlos instance control (root: start/stop carlos-instance*@ units for the agent)
 Requires=carlos-instance-control.socket data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
