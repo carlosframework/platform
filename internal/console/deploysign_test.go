@@ -249,3 +249,37 @@ func TestDeployPromoteCannotFastTrack(t *testing.T) {
 		})
 	}
 }
+
+// TestDeployRollbackSignerFailureSaysRolledBack: when the request-local
+// signer cannot be built on a rollback, the 503 says what did not happen —
+// a rollback (approved copy D26r), not D26's "Nothing was promoted." The
+// signer is made to fail with a credential name the grant format refuses;
+// only the store's own non-empty check stands between such a row and the
+// door, and the mint doors never write one.
+func TestDeployRollbackSignerFailureSaysRolledBack(t *testing.T) {
+	fx, person, _ := deployFixture(t)
+	for _, v := range []string{"v1", "v2"} {
+		if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/hello/promote",
+			map[string]any{"version": v, "channel": "edge"}, person); status != http.StatusOK {
+			t.Fatalf("person promote %s = %d %v", v, status, out)
+		}
+	}
+	bad, err := fx.st.NewServicePrincipalScoped(OpsAccountID, "bad name!", "hello", svcrole.Deploy,
+		[]string{"canary", "edge"}, "paul@keymail.dev", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/hello/rollback",
+		map[string]any{"channel": "edge"}, bad)
+	const want = "could not prepare a signing key for this deploy credential. Nothing was rolled back."
+	if status != http.StatusServiceUnavailable || str(t, out, "error") != want {
+		t.Fatalf("rollback with a failing signer = %d %v, want 503 %q", status, out, want)
+	}
+	cp, err := release.Channel(context.Background(), fx.rel, fx.pub, "bab", "hello", "edge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.Version != "v2" {
+		t.Fatalf("edge = %q after a refused rollback, want v2", cp.Version)
+	}
+}

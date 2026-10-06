@@ -1117,7 +1117,7 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		sg, serr := s.deploySigner(p)
 		if serr != nil {
 			log.Printf("console: deploy signer for %s/%s: %v", acct.Sqid, app, serr)
-			jsonError(w, http.StatusServiceUnavailable, "could not prepare a signing key for this deploy credential. Nothing was promoted.")
+			jsonError(w, http.StatusServiceUnavailable, "could not prepare a signing key for this deploy credential. Nothing was rolled back.")
 			return
 		}
 		signer = sg
