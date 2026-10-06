@@ -35,6 +35,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -45,9 +46,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/smtp"
+	"net/textproto"
 	"net/url"
 	"os"
 	"sort"
@@ -1632,16 +1635,42 @@ func sendTestMessage(creds apiEmailCredsReply, to string) (string, error) {
 	return "accepted for delivery", nil
 }
 
+// buildTestMessage is multipart/alternative, a plain part and an HTML part,
+// because that is the shape most real app mail takes. The transport takes any
+// MIME message the app builds (SendRawEmail, nothing inspects the body), and
+// sending the common case is what lets this command say that HTML mail gets
+// through as well as plain text.
 func buildTestMessage(from, to string) []byte {
 	now := time.Now().UTC().Format(time.RFC1123Z)
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	parts := []struct{ ctype, text string }{
+		{"text/plain; charset=utf-8", "This is a test message sent by `carlos email test` to prove this app's " +
+			"email sending actually works, not just that it was configured.\r\n"},
+		{"text/html; charset=utf-8", "<p>This is a test message sent by <code>carlos email test</code> to prove " +
+			"this app's email sending <strong>actually works</strong>, not just that it was configured.</p>\r\n"},
+	}
+	for _, p := range parts {
+		pw, err := mw.CreatePart(textproto.MIMEHeader{
+			"Content-Type":              {p.ctype},
+			"Content-Transfer-Encoding": {"7bit"},
+		})
+		if err != nil {
+			panic(err) // writes to a bytes.Buffer cannot fail
+		}
+		io.WriteString(pw, p.text)
+	}
+	mw.Close()
+
 	var b strings.Builder
 	fmt.Fprintf(&b, "From: %s\r\n", from)
 	fmt.Fprintf(&b, "To: %s\r\n", to)
 	fmt.Fprintf(&b, "Subject: CARLOS email test\r\n")
 	fmt.Fprintf(&b, "Date: %s\r\n", now)
+	fmt.Fprintf(&b, "MIME-Version: 1.0\r\n")
+	fmt.Fprintf(&b, "Content-Type: multipart/alternative; boundary=%q\r\n", mw.Boundary())
 	fmt.Fprintf(&b, "\r\n")
-	fmt.Fprintf(&b, "This is a test message sent by `carlos email test` to prove this app's "+
-		"email sending actually works, not just that it was configured.\r\n")
+	b.Write(body.Bytes())
 	return []byte(b.String())
 }
 

@@ -1265,7 +1265,11 @@ add the domain back.
 It sends through a throwaway standalone credential it mints and revokes
 around the send, so it never needs the delivered credential's password, and
 it proves that mail leaves the building rather than that the console believes
-it should.
+it should. The message is `multipart/alternative`, a plain-text part and an
+HTML part, which is the shape most app mail takes. Your app can send any MIME
+message it builds over the delivered SMTP credential: plain text, HTML,
+multipart, attachments. Nothing on the platform side reads or rewrites the
+body.
 
 `status` shows every domain's per-region verification state, the day's count
 against the cap, and whether sending is paused.
