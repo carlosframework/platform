@@ -334,6 +334,17 @@ func (s *Server) handleAPISystemUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		spread = d
 	}
+	// A named release below the layout floor is refused here, before a
+	// job starts, while any box reports a nested, fenced or conflict row
+	// or no layout at all (layoutguard.go). Only a named version can be
+	// judged: "the latest public release" is resolved inside the job and
+	// is never below the floor, since the floor is a past release.
+	if in.Version != "" && in.Upload == "" {
+		if reason := s.layoutDowngradeBlocked(r.Context(), in.Version); reason != "" {
+			jsonError(w, http.StatusConflict, reason)
+			return
+		}
+	}
 	id, job, busy := s.startSystemJob(in.Component, in.Channel)
 	if busy != "" {
 		writeJSON(w, http.StatusConflict, map[string]string{
@@ -703,6 +714,17 @@ func (s *Server) handleAPISystemRollback(w http.ResponseWriter, r *http.Request)
 	if in.Channel != release.RungCanary && in.Channel != release.RungStable {
 		jsonError(w, http.StatusBadRequest, "channel must be canary or stable")
 		return
+	}
+	// The rollback target is the pointer's History[0], exactly what
+	// RollbackSystem will move to; it is read first so the layout guard
+	// can judge it before the pointer moves (design §8.2, "The console's
+	// rollback door"). A pointer that cannot be read here is left for
+	// RollbackSystem to report in its own words below.
+	if cur, _, err := release.GetSystemPointer(r.Context(), s.cfg.Releases, s.cfg.ReleasePub, in.Component, in.Channel); err == nil && len(cur.History) > 0 {
+		if reason := s.layoutDowngradeBlocked(r.Context(), cur.History[0].Version); reason != "" {
+			jsonError(w, http.StatusConflict, reason)
+			return
+		}
 	}
 	p, err := release.RollbackSystem(r.Context(), s.cfg.Releases, release.RootSigner(s.cfg.Key), in.Component, in.Channel, addr)
 	switch {

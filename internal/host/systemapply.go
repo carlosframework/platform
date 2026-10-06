@@ -375,7 +375,16 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 	// order is enforced"). The candidate's own staged unit set is the
 	// evidence of which kind of release it is. Refused here, before the
 	// journal, so a refusal leaves the box exactly as it was.
-	if !slices.Contains(newUnits, layoutMountUnit) {
+	//
+	// The unit set is not the whole story: v0.20.0 to v0.24.2 ship the
+	// mounts and still cannot wake a nested row (their edge unit keeps
+	// RestrictSUIDSGID=, so the agent's openat2 fails; release.LayoutFloor),
+	// and `carlos system update --file` reaches this guard with no console
+	// check ahead of it. So a candidate whose reported version parses and
+	// is below the floor is refused on the same terms. A version that
+	// cannot be parsed (a local build named by a sha) is judged by its
+	// unit set alone, as before; docs/site/cli.md says so.
+	if !slices.Contains(newUnits, layoutMountUnit) || release.BelowFloor(target, release.LayoutFloor) {
 		if reasons := a.layoutReversalReasons(); len(reasons) > 0 {
 			return a.record(req, fmt.Errorf("%w: "+systemApplyLayoutRefusal, errSystemRefused, target, strings.Join(reasons, ", ")))
 		}

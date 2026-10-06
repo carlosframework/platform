@@ -153,3 +153,29 @@ func TestStatusLayoutListDecodesBoxes(t *testing.T) {
 		t.Fatalf("boxes = %+v", boxes)
 	}
 }
+
+// Boxes that disagree about their mode get one warning naming both
+// sides; a stale box is left out of it, and agreement gets none.
+func TestPrintStatusLayoutWarnsWhenBoxesDisagreeAboutTheMode(t *testing.T) {
+	boxes := []statusLayoutBox{
+		{Box: "kass-1", Mode: "nested", Rows: []statusLayoutRow{{Host: "a.example.com", Layout: "nested"}}},
+		{Box: "kass-2", Mode: "none", Rows: []statusLayoutRow{{Host: "b.example.com", Layout: "flat"}}},
+		{Box: "kass-3", Mode: "flat", Rows: []statusLayoutRow{{Host: "c.example.com", Layout: "flat"}}},
+		{Box: "kass-4", Mode: "none", Stale: true, Rows: []statusLayoutRow{{Host: "d.example.com", Layout: "flat"}}},
+	}
+	var buf bytes.Buffer
+	printStatusLayout(&buf, boxes)
+	out := buf.String()
+	want := "WARNING: kass-1 is nested while kass-2 and kass-3 are not: an instance placed or moved onto a box that is not nested starts flat there."
+	if !strings.Contains(out, want) {
+		t.Fatalf("disagreeing boxes not warned about:\n%s", out)
+	}
+	if strings.Contains(out, "kass-4") && strings.Contains(out[strings.Index(out, "WARNING"):], "kass-4") {
+		t.Errorf("a stale box was counted:\n%s", out)
+	}
+	buf.Reset()
+	printStatusLayout(&buf, boxes[:1])
+	if strings.Contains(buf.String(), "WARNING") {
+		t.Errorf("an agreeing fleet warned:\n%s", buf.String())
+	}
+}

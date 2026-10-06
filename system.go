@@ -47,7 +47,9 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 	switch args[0] {
 	// antivirus is a FAMILY, not a leaf: its own sub-verbs come back
 	// untouched in rest for runSystemAntivirusVerb to read.
-	case "update", "status", "rollback", "apply", "antivirus", "help", "-h", "--help":
+	// layout is a family too: migrate|revert|status stay in rest for
+	// runSystemLayout.
+	case "update", "status", "rollback", "apply", "antivirus", "layout", "help", "-h", "--help":
 		return args[0], args[1:], component
 	}
 	return "", args, component
@@ -66,6 +68,8 @@ func runSystem(args []string) {
 		runSystemRollback(rest)
 	case "antivirus":
 		runSystemAntivirusVerb(rest)
+	case "layout":
+		runSystemLayout(rest)
 	case "help", "-h", "--help":
 		systemUsage()
 	default:
@@ -104,6 +108,8 @@ The platform's own binary (ops account owners and CARLOS_SYSTEM_OPERATORS):
   status    every box: platform, channel, running build, channel target, last apply outcome
   rollback  point a channel back at the release before this one
   apply     (root oneshot behind carlos-system-update.service; not for operators)
+  layout    migrate|revert|status: move every instance into its own directory
+            and namespace, or back; see carlos system layout help
 
 Deployment-wide settings (CARLOS_STORE_OPERATORS):
 
@@ -567,3 +573,146 @@ func printSystemAntivirus(w io.Writer, res apiSystemAntivirusReply) {
 	mutedf(w, "  this alone scans nothing: a member requests scanning for their app,")
 	mutedf(w, "  and an operator grants it per store (carlos store scan grant)")
 }
+
+// ---- carlos system layout ----------------------------------------------
+
+// runSystemLayout is `carlos system layout migrate|revert|status`
+// (isolated-exec design §8.2). migrate and revert record an intent through
+// the console's layout door and return at once: the boxes in scope
+// converge on their next serial move, and `carlos status --layout` is the
+// view of that. --force maps to the intent's Force field: an awake
+// instance is stopped for its move now instead of waiting out its grace.
+func runSystemLayout(args []string) {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, systemLayoutUsage)
+		os.Exit(2)
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "help", "-h", "--help":
+		fmt.Fprint(os.Stderr, systemLayoutUsage)
+		return
+	case "status", "migrate", "revert":
+	default:
+		fmt.Fprintf(os.Stderr, "system layout: unknown verb %q\n\n%s", sub, systemLayoutUsage)
+		os.Exit(2)
+	}
+	fs := flag.NewFlagSet("system layout "+sub, flag.ExitOnError)
+	consoleFlag := consoleOption(fs, "console origin (default: the only logged-in one)")
+	box := fs.String("box", "", "one box's label; the default is every box")
+	force := fs.Bool("force", false, "stop awake instances for the move now instead of waiting for them to sleep (migrate and revert)")
+	yes := fs.Bool("yes", false, "do not ask")
+	fs.Usage = flagUsage(fs, systemLayoutUsage)
+	fs.Parse(rest)
+	sess := requireDeployAPISession(*consoleFlag)
+	ctx := context.Background()
+
+	if sub == "status" {
+		st, body, err := sess.getJSON(ctx, "/api/cli/system/layout")
+		if err != nil {
+			log.Fatalf("carlos system layout status: %v", err)
+		}
+		if st != http.StatusOK {
+			log.Fatalf("carlos system layout status: %s", systemLayoutDoorError(st, body))
+		}
+		var out systemLayoutResponse
+		if err := json.Unmarshal(body, &out); err != nil {
+			log.Fatalf("carlos system layout status: unreadable response: %v", err)
+		}
+		printSystemLayoutStatus(stdout, out)
+		return
+	}
+
+	mode, what := "nested", "move every instance on %s into its own directory and namespace"
+	if sub == "revert" {
+		mode, what = "flat", "move every isolated instance on %s back to the shared directory"
+	}
+	scope := "every box"
+	if *box != "" {
+		scope = "box " + *box
+	}
+	if !*yes {
+		if !interactiveTerminal() {
+			log.Fatal("no terminal to confirm on; pass --yes")
+		}
+		how := "each one is stopped and moved while it is asleep, or after an hour awake"
+		if *force {
+			how = "awake instances are stopped for the move at once"
+		}
+		if !promptYes(stdout, fmt.Sprintf(what+"? %s [y/N] ", scope, how)) {
+			return
+		}
+	}
+	st, body, err := sess.postJSON(ctx, "/api/cli/system/layout", map[string]any{"mode": mode, "box": *box, "force": *force})
+	if err != nil {
+		log.Fatalf("carlos system layout %s: %v", sub, err)
+	}
+	if st != http.StatusOK {
+		log.Fatalf("carlos system layout %s: %s", sub, systemLayoutDoorError(st, body))
+	}
+	fmt.Fprintf(stdout, "%s layout %s for %s; boxes converge on their next serial move. Watch with: carlos status --layout\n",
+		colorFor(stdout).ok("recorded"), mode, scope)
+}
+
+// systemLayoutResponse is the layout door's answer (console
+// apiSystemLayoutResponse). Mode "none" means nothing was ever recorded.
+type systemLayoutResponse struct {
+	Mode        string `json:"mode"`
+	Box         string `json:"box"`
+	ID          string `json:"id"`
+	RequestedAt string `json:"requested_at"`
+	Force       bool   `json:"force"`
+}
+
+// systemLayoutDoorError is apiErrorFromBody with the one answer this door
+// adds: a bare 404 from a console that predates the door, which the
+// generic membership message would misdescribe.
+func systemLayoutDoorError(st int, body []byte) error {
+	if st == http.StatusNotFound {
+		var e struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(body, &e) != nil || e.Error == "" {
+			return errors.New("not found. this needs an owner of the ops account or an address on CARLOS_SYSTEM_OPERATORS, " +
+				"or this console predates `carlos system layout` (deploy a console built from current main)")
+		}
+	}
+	return apiErrorFromBody(st, body)
+}
+
+// printSystemLayoutStatus renders the recorded intent. It is the fleet's
+// INTENT, not what the boxes have done: that is `carlos status --layout`,
+// which the line points at.
+func printSystemLayoutStatus(w io.Writer, out systemLayoutResponse) {
+	if out.Mode == "none" {
+		fmt.Fprintln(w, "no layout intent recorded; every box keeps the flat layout")
+		return
+	}
+	scope := "every box"
+	if out.Box != "" {
+		scope = "box " + out.Box
+	}
+	force := ""
+	if out.Force {
+		force = ", force"
+	}
+	fmt.Fprintf(w, "intent: %s for %s (recorded %s%s)\n", out.Mode, scope, out.RequestedAt, force)
+	fmt.Fprintln(w, "what each box has done: carlos status --layout")
+}
+
+const systemLayoutUsage = `usage: carlos system layout migrate [--box <label>] [--force] [--yes]
+       carlos system layout revert  [--box <label>] [--force] [--yes]
+       carlos system layout status
+
+migrate records the intent "nested": every instance the activator manages on
+the boxes in scope is stopped while asleep, moved into its own directory, and
+from its next wake runs in its own mount and pid namespace, where it can read
+its own files and nothing else. revert records "flat" and moves them back; run
+it, and wait for carlos status --layout to show every instance flat, before
+rolling the platform back to a release from before the layout. status prints
+the recorded intent.
+
+--box scopes the request to one box, so a fleet moves one box at a time.
+--force stops an awake instance for its move at once instead of giving it an
+hour to go to sleep first. Ops account owners and CARLOS_SYSTEM_OPERATORS.
+`

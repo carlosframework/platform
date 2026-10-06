@@ -206,6 +206,10 @@ var closedDoors = []string{
 	"GET /api/cli/system/jobs/{id}",
 	"PUT /api/cli/system/upload",
 	"POST /api/cli/system/rollback",
+	// The layout door (plan 5): the fleet's instance layout is the
+	// substrate every tenant sits inside, the same cut as the five above.
+	"GET /api/cli/system/layout",
+	"POST /api/cli/system/layout",
 }
 
 // TestEveryCLIDoorNamesItsRoles is the default-deny guarantee for the
@@ -819,8 +823,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 37 {
-		t.Errorf("walked %d closed doors, want all %d (and 37 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, the layout read, five system doors, two deployment-wide antivirus, and four store-entitlement doors)",
+	if seen != len(closedDoors) || seen != 39 {
+		t.Errorf("walked %d closed doors, want all %d (and 39 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, the layout read, seven system doors, two deployment-wide antivirus, and four store-entitlement doors)",
 			seen, len(closedDoors))
 	}
 }

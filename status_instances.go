@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strings"
 )
 
 // statusInstanceRow is one awake instance, as the console answers it
@@ -239,15 +240,50 @@ func printStatusLayout(w io.Writer, boxes []statusLayoutBox) {
 	for _, l := range lines {
 		fmt.Fprintf(w, "%s  %s  %s  %s\n", l.box, l.host, l.layout, dashIfEmpty(l.reason))
 	}
-	// A box with nested rows beside flat, foreign or external ones is the
-	// loud case: each of those still shares the agent's uid and mount
-	// namespace, so the nested rows on that box are not isolated from it
-	// yet.
+	// A box with flat, foreign or external rows beside nested ones, or
+	// under a nested intent, is the loud case: each of those still shares
+	// the agent's uid and mount namespace, so the nested rows on that box
+	// are not isolated from it yet.
 	for _, b := range boxes {
 		if b.Mixed {
 			fmt.Fprintf(w, "\nWARNING: %s runs nested instances beside flat, foreign or external ones, which share the agent's user and its view of /data. Nested isolation on this box is not in force until none of those remains.\n", b.Box)
 		}
 	}
+	// Boxes that disagree about their mode are the other loud case: a
+	// box-scoped intent covers the boxes it names, and an instance placed
+	// or relocated onto a box outside it is minted flat there (#126, the
+	// Region HA 1b note). Said once, naming both sides.
+	if nested, other := layoutModeSplit(boxes); len(nested) > 0 && len(other) > 0 {
+		fmt.Fprintf(w, "\nWARNING: %s nested while %s not: an instance placed or moved onto a box that is not nested starts flat there. Run carlos system layout migrate without --box once every box is ready.\n",
+			boxList(nested), boxList(other))
+	}
+}
+
+// layoutModeSplit sorts the boxes by mode: nested, and anything else
+// (flat, none, unreadable). Stale boxes are left out: their mode is what
+// they last said, not what they are.
+func layoutModeSplit(boxes []statusLayoutBox) (nested, other []string) {
+	for _, b := range boxes {
+		if b.Stale {
+			continue
+		}
+		if b.Mode == "nested" {
+			nested = append(nested, b.Box)
+		} else {
+			other = append(other, b.Box)
+		}
+	}
+	sort.Strings(nested)
+	sort.Strings(other)
+	return nested, other
+}
+
+// boxList is "kass-1 is" or "kass-1 and kass-2 are", for a sentence.
+func boxList(labels []string) string {
+	if len(labels) == 1 {
+		return labels[0] + " is"
+	}
+	return strings.Join(labels[:len(labels)-1], ", ") + " and " + labels[len(labels)-1] + " are"
 }
 
 // cpuCell renders a fraction of one core. A nil reading prints as a dash: the

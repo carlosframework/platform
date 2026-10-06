@@ -59,6 +59,17 @@ type ReconcileConfig struct {
 	// both gates below compare this field with exact string equality
 	// against InboundNone, so an un-folded value would defeat them silently.
 	Inbound string
+	// Layout answers which layout this box's intent names, "" or
+	// release.LayoutModeFlat for flat and release.LayoutModeNested for
+	// nested, read from the deploy store the pass already has in hand
+	// (isolated-exec design §8.6 step 5, brought forward in plan 5): a row
+	// minted on a nested box is minted at the nested paths, never flat
+	// and then migrated, so a new tenant never runs flat beside nested
+	// siblings, not even for one pass. An error defers every mint on this
+	// pass rather than guessing: a box that cannot tell its layout must
+	// not mint a flat row the fleet may want nested. Nil is flat (tests,
+	// and a caller with no intent to read).
+	Layout func(ctx context.Context, s release.Store) (string, error)
 	// DryRun reports what the pass would do and writes nothing — not to the
 	// registry, not anywhere. The backfill mitigation (design §4.3): a
 	// production route is adopted only after someone has read what adopting
@@ -374,7 +385,13 @@ func (cfg ReconcileConfig) inScope(region, pool string, everywhere bool) bool {
 // exclusion set from `r.Hibernate && r.DBPath != ""`, so a hibernating route
 // whose row carried no path would be swept up by the dataDir glob and
 // replicated box-wide as if it never slept.
-func routeFor(rec Record, dataDir, seed string) registry.Route {
+//
+// nested mints the derived paths at the nested layout's helpers instead
+// (InstanceDir, NestedSocket): the shape the layout pass would otherwise
+// move a flat row to. Only the mint branch passes true, from
+// ReconcileConfig.Layout; the drift and adoption comparisons derive flat
+// and judge a nested row by NestedPaths.
+func routeFor(rec Record, dataDir, seed string, nested bool) registry.Route {
 	rt := registry.Route{
 		Host: rec.Host, Slug: rec.Slug, Kind: rec.KindOrDefault(), Unit: rec.Unit,
 		App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
@@ -389,9 +406,40 @@ func routeFor(rec Record, dataDir, seed string) registry.Route {
 	if rec.DerivesPaths() {
 		rt.Socket = DefaultSocket(rec.Host)
 		rt.DBPath = DefaultDBPath(dataDir, rec.Host)
+		// Only an activator-managed row has a nested shape: an unflagged
+		// socket route is another supervisor's process, whose paths stay
+		// flat in every release (design §8.2 step 1).
+		if nested && rt.Hibernate {
+			rt.Socket = NestedSocket(rec.Host)
+			rt.DBPath = NestedDBPath(dataDir, rec.Host)
+		}
 	}
 	rt.Addr, rt.Addrs, rt.Health = upstreamCols(rec)
 	return rt
+}
+
+// mintLayoutReader answers "mint nested?" for one pass, asking cfg.Layout
+// at most once and only when a mint needs the answer. A nil Layout is
+// flat. The answer is cached error and all: a store that failed once this
+// pass is not asked again per record.
+func mintLayoutReader(ctx context.Context, s release.Store, cfg ReconcileConfig) func() (bool, error) {
+	var (
+		asked  bool
+		nested bool
+		err    error
+	)
+	return func() (bool, error) {
+		if cfg.Layout == nil {
+			return false, nil
+		}
+		if !asked {
+			asked = true
+			var mode string
+			mode, err = cfg.Layout(ctx, s)
+			nested = err == nil && mode == release.LayoutModeNested
+		}
+		return nested, err
+	}
 }
 
 // upstreamCols renders a record's THREE upstream columns exactly as a minted
@@ -988,6 +1036,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	for _, rt := range routes {
 		byHost[rt.Host] = rt
 	}
+	mintLayout := mintLayoutReader(ctx, s, cfg)
 
 	for _, rec := range recs {
 		if trashedFor(rec.Account, rec.App) {
@@ -1022,7 +1071,16 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// exact route this branch hardcoded before they existed — that is
 			// the additivity rule, pinned by TestRecordWireShapeIsAdditive and
 			// TestReconcileMints.
-			nr := routeFor(rec, cfg.DataDir, seed)
+			// The box's layout decides the paths a fresh row is minted at.
+			// Read once per pass, lazily, so a pass with nothing to mint
+			// never reads it; a read that fails defers every mint on this
+			// pass (ReconcileConfig.Layout).
+			nested, lerr := mintLayout()
+			if lerr != nil {
+				log.Printf("provision: %s: not minting this pass: the box's layout intent could not be read: %v", rec.Host, lerr)
+				continue
+			}
+			nr := routeFor(rec, cfg.DataDir, seed, nested)
 			// A box that cannot provide this instance's config must not
 			// admit it: it would start without its secrets, and a keyed
 			// sibling would be left with a route that lost the race to one
@@ -1124,7 +1182,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// by design (the layout pass moved them), so when that is the
 			// only difference the line says so, rather than pointing an
 			// operator at `carlos remove`.
-			want := routeFor(rec, cfg.DataDir, seed)
+			want := routeFor(rec, cfg.DataDir, seed, false)
 			unitDrift := rec.Unit != "" && want.Unit != existing.Unit
 			if want.Kind != existing.Kind || unitDrift ||
 				want.Socket != existing.Socket || want.DBPath != existing.DBPath {
@@ -1148,7 +1206,10 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// as before: adoption grants this pass's removal phase authority
 			// over the row, so the match test is the only thing standing
 			// between a backfill and a retired production route.
-			want := routeFor(rec, cfg.DataDir, seed)
+			// A hand-added row on a nested box (`carlos add` there mints
+			// nested too) matches the record at the nested paths; the row's
+			// own shape says which derivation to compare against.
+			want := routeFor(rec, cfg.DataDir, seed, NestedPaths(cfg.DataDir, existing))
 			if reason := shapeMismatch(existing, want); reason != "" {
 				log.Printf("provision: %s exists but is not the route this record describes (%s) — leaving it alone",
 					rec.Host, reason)

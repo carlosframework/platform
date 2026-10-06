@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -109,6 +110,26 @@ func LoadLayoutIntent(ctx context.Context, s Store, boxLabel string) (*LayoutInt
 	return nil, false, nil
 }
 
+// LoadLayoutIntents reads the whole log, every scope. found=false means
+// the object is absent. The console door's status read uses it to show the
+// newest request whatever box it addresses; a box reads LoadLayoutIntent,
+// which answers for its own label.
+func LoadLayoutIntents(ctx context.Context, s Store) (*LayoutIntents, bool, error) {
+	key := LayoutIntentKey()
+	raw, _, err := s.Get(ctx, key)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	g, err := parseLayoutIntents(key, raw)
+	if err != nil {
+		return nil, false, err
+	}
+	return g, true, nil
+}
+
 // AppendLayoutIntent records one request, oldest-first, after every request
 // already in the log, and returns the stamped request it wrote. ID and
 // RequestedAt are stamped here when the caller leaves them empty, so a
@@ -169,4 +190,57 @@ func AppendLayoutIntent(ctx context.Context, s Store, in LayoutIntent) (LayoutIn
 		return in, nil
 	}
 	return LayoutIntent{}, fmt.Errorf("layout intent: %s is being written by someone else; nothing was requested; try again: %w", key, lastErr)
+}
+
+// LayoutFloor is the first platform release on which a nested row WAKES:
+// the one cut from a main that contains plan 4 (7b7d3026), whose edge unit
+// drops RestrictSUIDSGID= so the agent's openat2 calls work. v0.20.0 to
+// v0.24.2 carry the instance mount units, so a nested row's data is safe on
+// them, but the agent cannot open a nested directory there and the row
+// never wakes, which is an outage; so the floor is the release that works,
+// not the release that merely keeps the files. No tag contains 7b7d3026 at
+// the time of writing (latest v0.24.2), so this names the next: v0.25.0
+// MUST be cut from a main that contains 7b7d3026.
+//
+// Both console system doors refuse a pointer move below this floor while
+// any box could hold a nested row, and the layout door refuses `migrate`
+// while any box in scope runs below it. The box-side guard
+// (host/systemapply.go) judges the candidate's staged unit set, and, when
+// the box holds nested rows, the candidate's own reported version against
+// this floor. TestLayoutFloorIsTheFirstReleaseWhereNestedRowsWake pins it.
+var LayoutFloor = SemVer{Major: 0, Minor: 25, Patch: 0}
+
+// ParseReleaseVersion parses a release tag with or without its leading v.
+func ParseReleaseVersion(version string) (SemVer, bool) {
+	return ParseSemVer(strings.TrimPrefix(version, "v"))
+}
+
+// BelowFloor reports whether version parses and is below floor. A tag that
+// does not parse is false: the caller decides what an unplaceable version
+// means for its own rule.
+func BelowFloor(version string, floor SemVer) bool {
+	v, ok := ParseReleaseVersion(version)
+	return ok && v.Compare(floor) < 0
+}
+
+// PreLayout reports whether a release tag predates the layout. A tag that
+// does not parse as a version is treated as pre-layout: refusing is the
+// safe answer for a release nobody can place against the floor, and the
+// refusal names the tag so an operator can see why.
+func PreLayout(version string) bool {
+	v, ok := ParseReleaseVersion(version)
+	if !ok {
+		return true
+	}
+	return v.Compare(LayoutFloor) < 0
+}
+
+// RecordLayoutIntent is the console door's writer (plan 5): one request,
+// stamped here, appended under CAS by AppendLayoutIntent. force asks the
+// boxes in scope to stop an awake host for its move at once rather than
+// wait out its awake grace (LayoutIntent.Force). actor is recorded by the
+// console's own audit row, not in the object: the object is read by every
+// box, and an operator's address has no business in a box's view.
+func RecordLayoutIntent(ctx context.Context, s Store, mode, box string, force bool) (LayoutIntent, error) {
+	return AppendLayoutIntent(ctx, s, LayoutIntent{Mode: mode, Scope: LayoutScope{Box: box}, Force: force})
 }

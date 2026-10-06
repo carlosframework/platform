@@ -66,12 +66,23 @@ type Server struct {
 	Statfs    func(path string) (avail, total uint64, err error)
 	DiskEvery time.Duration
 
+	// Run executes one command as root and returns its combined output;
+	// production is exec.CommandContext, tests record. Only
+	// inspectMountpoints uses it, and every argument it passes is a
+	// constant: nothing from a request reaches it.
+	Run func(ctx context.Context, args ...string) (string, error)
+
 	// cgroupWaitBudget bounds a wait for an empty cgroup; tests shorten it.
 	cgroupWaitBudget time.Duration
 
 	mu     sync.Mutex
 	report ProbeReport
 	probed bool
+	// startLines is inspectMountpoints' verdict, taken once at start and
+	// folded into every report RunProbe stores. A failing line keeps the
+	// box not ready whatever the probe says, until an operator clears the
+	// files and restarts the service.
+	startLines []VerdictLine
 }
 
 const (
@@ -91,6 +102,10 @@ func Run(args []string) {
 	s := &Server{
 		Systemctl: func(ctx context.Context, args ...string) (string, error) {
 			out, err := exec.CommandContext(ctx, "systemctl", args...).CombinedOutput()
+			return string(out), err
+		},
+		Run: func(ctx context.Context, args ...string) (string, error) {
+			out, err := exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput()
 			return string(out), err
 		},
 		PeerOK:       productionPeerOK(),
@@ -120,6 +135,7 @@ func Run(args []string) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	s.InspectMountpoints(ctx)
 	go s.probeLoop(ctx)
 	go s.diskLoop(ctx)
 	if err := s.Serve(ctx, ln); err != nil {
@@ -663,5 +679,85 @@ func (s *Server) RunProbe(ctx context.Context) {
 			s.logf("instance-control: probe: %s %s %s", l.Check, l.Verdict, l.Detail)
 		}
 	}
-	set(r)
+	set(s.withStartLines(r))
+}
+
+// mountpoints are the two bind mounts whose underlying directories
+// inspectMountpoints looks under (design §8.2, "Recovery for a layout that
+// was unmounted anyway").
+var mountpoints = []struct{ name, where string }{
+	{"data-instances", "/data/instances"},
+	{"run-carlos-instances", "/run/carlos/instances"},
+}
+
+// InspectMountpoints runs inspectMountpoints once and keeps its lines for
+// every later report. Run calls it before the probe loop starts.
+func (s *Server) InspectMountpoints(ctx context.Context) {
+	lines := s.inspectMountpoints(ctx)
+	for _, l := range lines {
+		if l.Verdict != "ok" {
+			s.logf("instance-control: %s %s %s", l.Check, l.Verdict, l.Detail)
+		}
+	}
+	s.mu.Lock()
+	s.startLines = lines
+	s.mu.Unlock()
+}
+
+// inspectMountpoints looks UNDER the two bind mounts: in a private mount
+// namespace it unmounts each bind and lists the raw mountpoint directory.
+// Anything there was written while the layout was unmounted (an operator
+// removing units by hand, a boot without the mounts), and the layout
+// pass's destination check would otherwise never see it: the mount hides
+// it, and the old binary would restore a second database over it on the
+// next unmount. The verdict is taken once at start, as root, because
+// unmounting in a private namespace needs CAP_SYS_ADMIN; it clears only
+// when an operator moves or removes the files and restarts the service.
+// An inspection that cannot run (no unshare, no permission) is
+// unverified, and does not block readiness on its own: the probe's own
+// checks stand, and the unverified line is in every report for the
+// operator to see.
+func (s *Server) inspectMountpoints(ctx context.Context) []VerdictLine {
+	if s.Run == nil {
+		return nil
+	}
+	var lines []VerdictLine
+	for _, m := range mountpoints {
+		// The listing runs after the umount so it reads the underlying
+		// directory; a umount that fails because nothing is mounted there
+		// is fine (the listing is then of the directory itself, which is
+		// what an unmounted layout looks like), so its error is dropped.
+		out, err := s.Run(ctx, "unshare", "-m", "--propagation", "private", "sh", "-c",
+			"umount "+m.where+" 2>/dev/null; ls -A "+m.where)
+		if err != nil {
+			lines = append(lines, VerdictLine{Check: "mountpoint-" + m.name, Verdict: "unverified", Detail: strings.TrimSpace(out + " " + err.Error())})
+			continue
+		}
+		if n := len(strings.Fields(out)); n > 0 {
+			lines = append(lines, VerdictLine{Check: "mountpoint-" + m.name, Verdict: "fail",
+				Detail: fmt.Sprintf("mountpoint held files while unmounted: %d entries under %s; move or remove them, then restart carlos-instance-control", n, m.where)})
+			continue
+		}
+		lines = append(lines, VerdictLine{Check: "mountpoint-" + m.name, Verdict: "ok"})
+	}
+	return lines
+}
+
+// withStartLines prepends the start inspection to a probe report and
+// recomputes Ready: the probe's own verdict, and no start line failing.
+// A copy, so the stored report never aliases the probe's slice.
+func (s *Server) withStartLines(r ProbeReport) ProbeReport {
+	s.mu.Lock()
+	start := append([]VerdictLine(nil), s.startLines...)
+	s.mu.Unlock()
+	if len(start) == 0 {
+		return r
+	}
+	out := ProbeReport{Ready: r.Ready, Lines: append(start, r.Lines...)}
+	for _, l := range start {
+		if l.Verdict == "fail" {
+			out.Ready = false
+		}
+	}
+	return out
 }

@@ -731,6 +731,11 @@ type Config struct {
 	// only an owner can put an unreleased build on it. Empty is the
 	// owner-only console that existed before the list.
 	SystemOperators []string
+	// WorkerHeads lists the deployment's maintenance worker heads (#132)
+	// for the layout door's revert interlock (layoutRevertBlocked). Nil
+	// means no reader is wired, which is every console today: the head
+	// store has no key or reader on main yet.
+	WorkerHeads func(ctx context.Context) ([]release.WorkerHead, error)
 	// PlatformDomain is the domain relay hostnames are built under
 	// (CARLOS_PLATFORM_DOMAIN; flagship: "oncarlos.com"), so an enabled
 	// app is handed stun:relay.<region>.<PlatformDomain>:3478 and its two

@@ -21,6 +21,10 @@ func TestSystemVerbAcceptsTheComponentForm(t *testing.T) {
 		{[]string{"antivirus", "status"}, "antivirus", "router", 1},
 		{[]string{"antivirus", "enable", "--console", "x"}, "antivirus", "router", 3},
 		{[]string{"antivirus"}, "antivirus", "router", 0},
+		// layout is a family too: its sub-verb and flags stay in rest.
+		{[]string{"layout", "migrate", "--box", "x"}, "layout", "router", 3},
+		{[]string{"layout", "revert", "--force", "--yes"}, "layout", "router", 3},
+		{[]string{"layout", "status"}, "layout", "router", 1},
 		{[]string{}, "", "router", 0},
 		{[]string{"router"}, "", "router", 0},
 	}
@@ -243,5 +247,25 @@ func TestPrintSystemAntivirusWarnsOnStaleSignatures(t *testing.T) {
 	})
 	if !strings.Contains(b.String(), "days old") {
 		t.Fatalf("stale definitions were not called out:\n%s", b.String())
+	}
+}
+
+func TestPrintSystemLayoutStatus(t *testing.T) {
+	var b strings.Builder
+	printSystemLayoutStatus(&b, systemLayoutResponse{Mode: "none"})
+	if !strings.Contains(b.String(), "no layout intent recorded") {
+		t.Errorf("none: %q", b.String())
+	}
+	b.Reset()
+	printSystemLayoutStatus(&b, systemLayoutResponse{Mode: "nested", Box: "kass-1", RequestedAt: "2026-10-06T10:00:00Z", Force: true})
+	for _, want := range []string{"intent: nested for box kass-1", "2026-10-06T10:00:00Z, force", "carlos status --layout"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, b.String())
+		}
+	}
+	b.Reset()
+	printSystemLayoutStatus(&b, systemLayoutResponse{Mode: "flat", RequestedAt: "2026-10-06T10:00:00Z"})
+	if !strings.Contains(b.String(), "intent: flat for every box (recorded 2026-10-06T10:00:00Z)") {
+		t.Errorf("fleet: %q", b.String())
 	}
 }

@@ -80,6 +80,29 @@ func refuseAddNested(host string, existing *registry.Route, dataDir string) erro
 	return nil
 }
 
+// addMintsNested reports whether `carlos add` on this box mints the
+// nested defaults: the box's layout intent names nested. With no deploy
+// store in the environment (a box before its bootstrap, a dev shell) the
+// answer is flat, as it always was. An intent that cannot be read is an
+// error, not a guess: a flat row on a nested box is the thing this exists
+// to prevent, and the operator can pass --socket and --db to say so
+// explicitly.
+func addMintsNested(ctx context.Context, store release.Store, boxLabel func() string) (bool, error) {
+	if store == nil {
+		return false, nil
+	}
+	in, found, err := release.LoadLayoutIntent(ctx, store, boxLabel())
+	if err != nil {
+		return false, fmt.Errorf("could not read the box's layout intent, so the row's paths cannot be chosen: %v. Retry, or pass --socket and --db", err)
+	}
+	return found && in.Mode == release.LayoutModeNested, nil
+}
+
+// boxLabelForAdd is the label this box's status publishes under, which is
+// what a layout intent's scope names. A function value so runAdd's `host`
+// string does not shadow the package.
+var boxLabelForAdd = func() string { return host.BoxLabel() }
+
 func runAdd(args []string) {
 	fs := flag.NewFlagSet("add", flag.ExitOnError)
 	reg := fs.String("registry", defaultRegistry(), "registry database")
@@ -152,6 +175,22 @@ func runAdd(args []string) {
 	// is replicated by nobody.
 	if *dbPath == "" && *kind == "instance" && *backing != registry.BackingUnit {
 		*dbPath = provision.DefaultDBPath(dataDir(), host)
+	}
+	// On a box whose layout intent is nested, a row this verb would make
+	// activator-managed gets the nested defaults (design §8.6 step 5,
+	// plan 5): it starts out isolated instead of running flat for a pass
+	// and being moved. Explicit --socket or --db is the operator's own
+	// choice and is left alone (the pass reports it foreign).
+	if *kind == "instance" && *backing == "" && *hibernate && *addr == "" &&
+		*socket == provision.DefaultSocket(host) && *dbPath == provision.DefaultDBPath(dataDir(), host) {
+		store, _ := deploymentReadSeam()
+		nested, err := addMintsNested(context.Background(), store, boxLabelForAdd)
+		if err != nil {
+			log.Fatalf("add %s: %v", host, err)
+		}
+		if nested {
+			*socket, *dbPath = provision.NestedSocket(host), provision.NestedDBPath(dataDir(), host)
+		}
 	}
 	// A hibernating unit tenant stops and starts with systemd, not the
 	// agent — box-wide litestream (root) is the ONLY thing that can

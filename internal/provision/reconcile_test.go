@@ -1072,7 +1072,7 @@ func TestReconcileConvergesLegacyAddrToAddrs(t *testing.T) {
 	// (shapeMismatch is the adoption gate AND the drift test — the two failures
 	// the un-cleared addr caused, asserted at their source).
 	seed := seedJSON(&Manifest{Seed: []string{"seed"}}) // setup()'s manifest
-	if reason := shapeMismatch(after, routeFor(rec, cfg.DataDir, seed)); reason != "" {
+	if reason := shapeMismatch(after, routeFor(rec, cfg.DataDir, seed, false)); reason != "" {
 		t.Errorf("converged row still diverges from its record (%s) — the pass would log this every tick and refuse re-adoption", reason)
 	}
 
@@ -2655,7 +2655,7 @@ func TestEverywhereClassAgreesAcrossRecordAndRow(t *testing.T) {
 				t.Fatalf("fixture is not a shape this pass would ever see: %v", err)
 			}
 			fromRecord := everywhereClass(f.rec)
-			fromRow := everywhereRoute(routeFor(f.rec, "/data", `["seed"]`))
+			fromRow := everywhereRoute(routeFor(f.rec, "/data", `["seed"]`, false))
 			if fromRecord != fromRow {
 				t.Fatalf("class disagrees across the mint and removal gates: everywhereClass = %v, "+
 					"everywhereRoute(routeFor(...)) = %v — a record this box mints must be a row it can retire",
@@ -2674,7 +2674,7 @@ func TestEverywhereClassAgreesAcrossRecordAndRow(t *testing.T) {
 func TestRouteForCarriesAddrsAndHealth(t *testing.T) {
 	rec := Record{Host: "m.example.com", App: "web", Account: "bab", Channel: "stable",
 		Kind: "service", Addrs: []string{"10.0.0.1:3000", "10.0.0.2:3000"}}
-	rt := routeFor(rec, "/data", "seed")
+	rt := routeFor(rec, "/data", "seed", false)
 	if rt.Addrs != "10.0.0.1:3000,10.0.0.2:3000" {
 		t.Fatalf("Addrs = %q", rt.Addrs)
 	}
@@ -2687,7 +2687,7 @@ func TestRouteForCarriesAddrsAndHealth(t *testing.T) {
 	}
 	// Legacy single-addr record: byte-identical route to before this change.
 	old := Record{Host: "s.example.com", App: "web", Account: "bab", Channel: "stable", Kind: "service", Addr: "10.0.0.9:3000"}
-	ort := routeFor(old, "/data", "seed")
+	ort := routeFor(old, "/data", "seed", false)
 	if ort.Addrs != "" || ort.Health != "" || ort.Addr != "10.0.0.9:3000" {
 		t.Fatalf("legacy record's route changed shape: %+v", ort)
 	}
@@ -2703,7 +2703,7 @@ func TestRouteForMaterializesPartialHealthDefaults(t *testing.T) {
 	rec := Record{Host: "m.example.com", App: "web", Account: "bab", Channel: "stable",
 		Kind: "service", Addrs: []string{"10.0.0.1:3000", "10.0.0.2:3000"},
 		Health: &Health{Path: "/healthz"}}
-	rt := routeFor(rec, "/data", "seed")
+	rt := routeFor(rec, "/data", "seed", false)
 	var h Health
 	if err := json.Unmarshal([]byte(rt.Health), &h); err != nil {
 		t.Fatalf("health JSON = %q (%v)", rt.Health, err)
@@ -2851,11 +2851,11 @@ func TestReconcileUnsetInboundMintsAsBefore(t *testing.T) {
 // onto the route, byte for byte — no derivation, unlike Hibernate/StatusNamed.
 func TestRouteForCarriesSteering(t *testing.T) {
 	rec := Record{Host: "m.example.com", App: "web", Account: "bab", Channel: "stable", Steering: "latency"}
-	if got := routeFor(rec, "/data", "seed").Steering; got != "latency" {
+	if got := routeFor(rec, "/data", "seed", false).Steering; got != "latency" {
 		t.Fatalf("Steering = %q, want latency", got)
 	}
 	unsteered := Record{Host: "s.example.com", App: "web", Account: "bab", Channel: "stable"}
-	if got := routeFor(unsteered, "/data", "seed").Steering; got != "" {
+	if got := routeFor(unsteered, "/data", "seed", false).Steering; got != "" {
 		t.Fatalf("Steering = %q, want empty for a record that never mentioned it", got)
 	}
 }
@@ -3048,5 +3048,105 @@ func TestReplicaNeverEverywhereClass(t *testing.T) {
 	}
 	if everywhereRoute(registry.Route{Replica: true, Kind: "static"}) {
 		t.Error("everywhereRoute(replica row) = true — the removal-phase half of the same question")
+	}
+}
+
+// A fresh row on a box whose layout intent is nested is minted at the
+// nested paths (design §8.6 step 5, plan 5), never flat and then moved. A
+// flat or absent intent mints the flat defaults as before; an unflagged
+// (externally supervised) socket route stays flat whatever the intent; an
+// intent that cannot be read defers the mint rather than guessing.
+func TestReconcileMintsNestedUnderANestedIntent(t *testing.T) {
+	s, sqid := setup(t)
+	off := false
+	recs := []Record{
+		acmeRecord(sqid),
+		{Schema: 1, Host: "router.go.tito.io", Slug: "router", App: "tito", Account: sqid,
+			Pool: "tito", Region: "ie", Channel: "stable", Hibernate: &off, CreatedAt: time.Now()},
+	}
+	for _, rec := range recs {
+		if err := CreateRecord(ctx, s, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data",
+		Layout: func(context.Context, release.Store) (string, error) { return release.LayoutModeNested, nil }}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got := *mustGet(t, reg, "acme.go.tito.io")
+	if got.DBPath != NestedDBPath("/data", "acme.go.tito.io") || got.Socket != NestedSocket("acme.go.tito.io") || !got.Hibernate {
+		t.Errorf("minted under a nested intent = db %q socket %q hibernate %v, want the nested paths", got.DBPath, got.Socket, got.Hibernate)
+	}
+	ext := *mustGet(t, reg, "router.go.tito.io")
+	if ext.DBPath != DefaultDBPath("/data", "router.go.tito.io") || ext.Socket != DefaultSocket("router.go.tito.io") {
+		t.Errorf("an unflagged socket route minted nested: db %q socket %q", ext.DBPath, ext.Socket)
+	}
+	// The next pass sees the nested row as the record's own, not drift,
+	// and converges nothing on it.
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if again := *mustGet(t, reg, "acme.go.tito.io"); again.DBPath != got.DBPath || again.Socket != got.Socket {
+		t.Errorf("second pass moved the row: %+v", again)
+	}
+
+	// Flat intent, and no intent: the flat defaults.
+	for name, layout := range map[string]func(context.Context, release.Store) (string, error){
+		"flat": func(context.Context, release.Store) (string, error) { return release.LayoutModeFlat, nil },
+		"none": func(context.Context, release.Store) (string, error) { return release.LayoutModeNone, nil },
+		"nil":  nil,
+	} {
+		reg := regWith(t)
+		if err := Reconcile(ctx, s, reg, ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data", Layout: layout}); err != nil {
+			t.Fatal(err)
+		}
+		if got := *mustGet(t, reg, "acme.go.tito.io"); got.DBPath != "/data/acme.go.tito.io.db" {
+			t.Errorf("%s intent: db %q, want the flat default", name, got.DBPath)
+		}
+	}
+
+	// Unreadable: nothing is minted this pass, and the pass itself is not
+	// an error (the records are retried next pass).
+	reg = regWith(t)
+	calls := 0
+	cfg.Layout = func(context.Context, release.Store) (string, error) { calls++; return "", errors.New("store down") }
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := reg.Get("acme.go.tito.io"); err != nil || rt != nil {
+		t.Errorf("a row was minted while the intent was unreadable: %+v %v", rt, err)
+	}
+	if calls != 1 {
+		t.Errorf("the intent was read %d times in one pass, want once", calls)
+	}
+}
+
+// A hand-added row at the nested paths (`carlos add` on a nested box) is
+// the record's route and is adopted, exactly as a flat hand-added one is.
+func TestReconcileAdoptsAHandAddedNestedRoute(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	rec.Channel = "edge"
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	handAdded := registry.Route{
+		Host: "acme.go.tito.io", Slug: "acme", Kind: "instance",
+		Socket: NestedSocket("acme.go.tito.io"), DBPath: NestedDBPath("/data", "acme.go.tito.io"),
+		App: "tito", Account: sqid, Pool: "tito", Region: "ie",
+		Channel: "stable", Hibernate: true, Status: "ready",
+	}
+	reg := regWith(t, handAdded)
+	if err := Reconcile(ctx, s, reg, ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}); err != nil {
+		t.Fatal(err)
+	}
+	got := *mustGet(t, reg, "acme.go.tito.io")
+	if !got.Provisioned || got.Channel != "edge" {
+		t.Fatalf("a nested hand-added route was not adopted: %+v", got)
+	}
+	if got.DBPath != handAdded.DBPath || got.Socket != handAdded.Socket {
+		t.Errorf("adoption rewrote the nested paths: %+v", got)
 	}
 }

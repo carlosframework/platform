@@ -500,10 +500,83 @@ func TestSyncExecSerializedSkipsAHostWithALayoutJournal(t *testing.T) {
 // omission rule (R15): with no activator, and so no layout pass, there is
 // nothing to move and nothing to report — the status snapshot must omit the
 // block entirely rather than guess at a mode.
-func TestLayoutStatusReportWithNoPassArmedIsNil(t *testing.T) {
+// With no pass armed (no activator on the box) the report is not nil but
+// "unmanaged": rows judged by path shape, so the console's downgrade guard
+// can still tell a nested database from a flat one, and a box that never
+// arms an activator does not block its fleet's rollback by silence.
+func TestLayoutStatusReportWithNoPassArmedIsUnmanagedByPathShape(t *testing.T) {
 	resetLayoutGlobals(t)
-	if got := layoutStatusReport(nil); got != nil {
-		t.Fatalf("report = %+v, want nil with no pass armed", got)
+	t.Setenv("CARLOS_DATA_DIR", "/data")
+	got := layoutStatusReport([]registry.Route{
+		{Host: "nested.example.com", Kind: "instance", Hibernate: true, DBPath: provision.NestedDBPath("/data", "nested.example.com"), Socket: provision.NestedSocket("nested.example.com")},
+		// Unflagged but under the instance tree: still nested by shape.
+		{Host: "unflagged.example.com", Kind: "instance", DBPath: provision.NestedDBPath("/data", "unflagged.example.com"), Socket: provision.NestedSocket("unflagged.example.com")},
+		{Host: "flat.example.com", Kind: "instance", Hibernate: true, DBPath: provision.DefaultDBPath("/data", "flat.example.com"), Socket: provision.DefaultSocket("flat.example.com")},
+		{Host: "external.example.com", Kind: "instance", Socket: provision.DefaultSocket("external.example.com")},
+		{Host: "side.example.com", Kind: "sidecar"},
+		{Host: "static.example.com", Kind: "static"},
+	})
+	if got == nil || got.Mode != LayoutModeUnmanaged {
+		t.Fatalf("report = %+v, want Mode unmanaged with no pass armed", got)
+	}
+	want := map[string]string{"nested.example.com": "nested", "unflagged.example.com": "nested", "flat.example.com": "flat", "external.example.com": "external"}
+	if len(got.Rows) != len(want) {
+		t.Fatalf("rows = %+v, want %v", got.Rows, want)
+	}
+	for host, layout := range want {
+		if got.Rows[host].Layout != layout {
+			t.Errorf("%s = %+v, want %s", host, got.Rows[host], layout)
+		}
+	}
+}
+
+// A host mid-move (journal) or held after a refused move (hold marker) is
+// fenced on an unmanaged box too, whatever its row's paths say: the
+// files may be between two directories, and the console's downgrade guard
+// must not read the flat-pathed row as flat.
+func TestUnmanagedLayoutReportFencesAJournalledOrHeldHost(t *testing.T) {
+	resetLayoutGlobals(t)
+	dd := t.TempDir()
+	t.Setenv("CARLOS_DATA_DIR", dd)
+	if err := os.MkdirAll(filepath.Join(dd, "layout"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(provision.LayoutJournalPath(dd, "moving.example.com"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dd, "layout", "held.example.com.hold"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	flat := func(host string) registry.Route {
+		return registry.Route{Host: host, Kind: "instance", Hibernate: true, DBPath: provision.DefaultDBPath(dd, host), Socket: provision.DefaultSocket(host)}
+	}
+	got := layoutStatusReport([]registry.Route{flat("moving.example.com"), flat("held.example.com"), flat("flat.example.com")})
+	want := map[string]string{"moving.example.com": "fenced", "held.example.com": "fenced", "flat.example.com": "flat"}
+	if len(got.Rows) != len(want) {
+		t.Fatalf("rows = %+v, want %v", got.Rows, want)
+	}
+	for host, layout := range want {
+		if got.Rows[host].Layout != layout {
+			t.Errorf("%s = %+v, want %s", host, got.Rows[host], layout)
+		}
+	}
+}
+
+// mintLayoutIntent (ReconcileConfig.Layout for this box): an absent intent
+// object is "" with no error, so mints proceed flat; only a real read
+// failure, or a request this binary cannot read, is an error that defers
+// them.
+func TestMintLayoutIntentAbsentIsFlatAndUnreadableIsAnError(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	if mode, err := mintLayoutIntent(ctx, s); err != nil || mode != "" {
+		t.Fatalf("absent object = %q %v, want \"\" and no error", mode, err)
+	}
+	if _, err := s.Put(ctx, release.LayoutIntentKey(), []byte(`{"schema":2,"requests":[]}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mintLayoutIntent(ctx, s); err == nil {
+		t.Fatal("a newer schema must be an error, so the reconciler defers rather than mints flat")
 	}
 }
 

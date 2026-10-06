@@ -181,8 +181,24 @@ func TestLayoutMixedNeedsANestedAndAFlatRow(t *testing.T) {
 		{[]string{"foreign", "external", "flat"}, false},
 		{nil, false},
 	} {
-		if got := layoutMixed(rows(tc.layouts...)); got != tc.want {
-			t.Errorf("layoutMixed(%v) = %v, want %v", tc.layouts, got, tc.want)
+		if got := layoutMixed("flat", rows(tc.layouts...)); got != tc.want {
+			t.Errorf("layoutMixed(flat, %v) = %v, want %v", tc.layouts, got, tc.want)
+		}
+	}
+	// Under a nested intent an unisolated row is mixed with or without a
+	// nested sibling; an all-nested or empty box is not.
+	for _, tc := range []struct {
+		layouts []string
+		want    bool
+	}{
+		{[]string{"foreign", "external"}, true},
+		{[]string{"flat"}, true},
+		{[]string{"nested", "nested"}, false},
+		{[]string{"fenced"}, false},
+		{nil, false},
+	} {
+		if got := layoutMixed("nested", rows(tc.layouts...)); got != tc.want {
+			t.Errorf("layoutMixed(nested, %v) = %v, want %v", tc.layouts, got, tc.want)
 		}
 	}
 }
