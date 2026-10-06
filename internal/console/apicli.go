@@ -27,6 +27,7 @@ import (
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/svcrole"
 	"github.com/carlosframework/platform/internal/version"
 )
 
@@ -775,6 +776,10 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not read the pipeline for "+app)
 		return
 	}
+	if err := deployScopeAllows(p, pipe != nil, channel, req.Hotfix); err != nil {
+		s.writeDeployRefusal(w, err)
+		return
+	}
 	// A person with ops membership may roll the control plane; a service
 	// credential may not. This is the flag's promote-side job — the whole of
 	// it. Gating a PERSON here would break `carlos deploy -app console`, the
@@ -877,9 +882,28 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		}
 		hotfix = false
 	}
-	res, err := release.PromoteOnLadder(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, version,
-		release.PromoteOptions{Actor: addr, Hotfix: hotfix})
+	signer := release.RootSigner(s.cfg.Key)
+	var authorize func(*release.Pipeline) error
+	if p.Kind == PrincipalService && p.Role == svcrole.Deploy {
+		sg, serr := s.deploySigner(p)
+		if serr != nil {
+			log.Printf("console: deploy signer for %s/%s: %v", acct.Sqid, app, serr)
+			jsonError(w, http.StatusServiceUnavailable, "could not prepare a signing key for this deploy credential. Nothing was promoted.")
+			return
+		}
+		signer = sg
+		authorize = func(pp *release.Pipeline) error {
+			return deployScopeAllows(p, pp != nil, channel, req.Hotfix)
+		}
+	}
+	res, err := signer.PromoteOnLadder(ctx, s.cfg.Releases, acct.Sqid, app, channel, version,
+		release.PromoteOptions{Actor: addr, Hotfix: hotfix, Authorize: authorize})
 	if err != nil {
+		var ae *release.AuthorizationError
+		if errors.As(err, &ae) {
+			s.writeDeployRefusal(w, ae.Err)
+			return
+		}
 		log.Printf("console: api promote %s %s -> %s: %v", app, version, channel, err)
 		// The ladder's own refusal text names the rungs — as useful over the
 		// API as it is on the app page.
@@ -1005,6 +1029,17 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "invalid channel name")
 		return
 	}
+	// A deploy credential never gets the legacy stable text below: it is not
+	// a passkey it lacks, it is a rung it does not hold (spec §7.3, D22).
+	// This early call only ever produces a refusal; for stable
+	// deployScopeAllows refuses whatever the pipeline says, and the full check
+	// after the pipeline read stays as it is. Every other principal gets nil.
+	if rung, _ := release.Rung(channel); rung == release.RungStable {
+		if err := deployScopeAllows(p, false, channel, false); err != nil {
+			s.writeDeployRefusal(w, err)
+			return
+		}
+	}
 	if rung, _ := release.Rung(channel); rung == release.RungStable {
 		writeJSON(w, http.StatusForbidden, map[string]string{
 			"error":       "stable needs a passkey — finish in the console",
@@ -1018,6 +1053,10 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	if perr != nil {
 		log.Printf("console: api rollback %s/%s: read pipeline: %v", acct.Sqid, app, perr)
 		jsonError(w, http.StatusBadGateway, "could not read the pipeline for "+app)
+		return
+	}
+	if err := deployScopeAllows(p, pipe != nil, channel, false); err != nil {
+		s.writeDeployRefusal(w, err)
 		return
 	}
 	cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, channel)
@@ -1072,7 +1111,26 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if err := release.Rollback(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel); err != nil {
+	signer := release.RootSigner(s.cfg.Key)
+	var authorize func(*release.Pipeline) error
+	if p.Kind == PrincipalService && p.Role == svcrole.Deploy {
+		sg, serr := s.deploySigner(p)
+		if serr != nil {
+			log.Printf("console: deploy signer for %s/%s: %v", acct.Sqid, app, serr)
+			jsonError(w, http.StatusServiceUnavailable, "could not prepare a signing key for this deploy credential. Nothing was promoted.")
+			return
+		}
+		signer = sg
+		authorize = func(pp *release.Pipeline) error {
+			return deployScopeAllows(p, pp != nil, channel, false)
+		}
+	}
+	if err := signer.RollbackAuthorized(ctx, s.cfg.Releases, acct.Sqid, app, channel, authorize); err != nil {
+		var ae *release.AuthorizationError
+		if errors.As(err, &ae) {
+			s.writeDeployRefusal(w, ae.Err)
+			return
+		}
 		log.Printf("console: api rollback %s %s: %v", app, channel, err)
 		jsonError(w, http.StatusConflict, err.Error())
 		return

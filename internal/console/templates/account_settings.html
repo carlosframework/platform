@@ -60,7 +60,7 @@
   <p><strong>New secret for {{.Name}}:</strong></p>
   {{end}}
   {{else}}
-  <p><strong>Minted {{.Name}} — role {{.Role}}, over {{.Scope}}:</strong></p>
+  {{if .Rungs}}<p><strong>Minted {{.Name}}: role {{.Role}}, over {{.Scope}}, rungs {{.Rungs}}:</strong></p>{{else}}<p><strong>Minted {{.Name}} — role {{.Role}}, over {{.Scope}}:</strong></p>{{end}}
   {{end}}
   <p><code>CARLOS_SERVICE_TOKEN={{.Token}}</code></p>
   <p class="small">Shown once. Only its hash is stored — a lost secret means rotate, not another
@@ -102,7 +102,7 @@
 <div class="tablewrap">
 <table>
   <tr>
-    <th>Name</th><th>Role</th><th>Scope</th><th>Label</th>
+    <th>Name</th><th>Role</th><th>Scope</th><th>Rungs</th><th>Label</th>
     <th>Secret since</th><th>Last used</th><th>Minted by</th><th></th>
   </tr>
   {{range .Services}}
@@ -110,6 +110,7 @@
     <td>{{if .Name}}{{.Name}}{{else}}<span class="small">(unnamed)</span>{{end}}</td>
     <td>{{.Role}}</td>
     <td>{{if .App}}app {{.App}}{{else}}account-wide{{end}}</td>
+    <td>{{emptyOrDash .RungList}}</td>
     <td>{{emptyOrDash .Label}}</td>
     <td>{{if .RotatedAt.IsZero}}—{{else}}{{fmtTime .RotatedAt}}{{end}}</td>
     <td>{{if .LastUsed.IsZero}}—{{else}}{{fmtTime .LastUsed}}{{end}}</td>
@@ -151,6 +152,8 @@
     <option value="">the whole account</option>
     {{range .ServiceApps}}<option value="{{.}}">app {{.}}</option>{{end}}
   </select>
+  <span class="small">Rungs, for a deploy credential:</span>
+  {{range .ServiceRungs}}<label class="small"><input type="checkbox" name="rungs" value="{{.}}"> {{.}}</label>{{end}}
   <button type="submit">Mint credential</button>
 </form>
 <p class="small">The secret is shown once, on the next screen, and is never recoverable from here.

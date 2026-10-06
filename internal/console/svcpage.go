@@ -80,6 +80,7 @@ package console
 import (
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -104,6 +105,9 @@ type ServiceSecretView struct {
 	Name  string
 	Role  string
 	Scope string // "the whole account" or "app <name>"
+	// Rungs is a deploy credential's rungs, "canary, edge"; empty for every
+	// other role.
+	Rungs string
 	Token string
 	// Doors is what the credential may actually reach, read from the SAME
 	// role table the gate consults (doorsFor) — the create response's
@@ -176,6 +180,7 @@ func (s *Server) servicePane(p *page, acct *Account) {
 	for _, role := range svcrole.All() {
 		p.ServiceRoles = append(p.ServiceRoles, string(role))
 	}
+	p.ServiceRungs = deployRungs
 	// The mint form's app choices. A select rather than a text box because
 	// the door refuses an app this account does not hold anyway, and a typo
 	// that costs a round trip through the passkey is a bad trade. A failed
@@ -293,6 +298,27 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 			"and an account-wide one would reach every app in this account. Nothing was minted.")
 		return
 	}
+	// The rung refusals, same reasoning: the store stays the authority and
+	// these spare the owner a passkey trip for an impossible request.
+	canon, rerr := canonicalRungs(r.Form["rungs"])
+	var ue *UnknownRungError
+	switch {
+	case errors.Is(rerr, ErrStableNotDelegable):
+		back("err", "Stable cannot be delegated. Moving it needs a passkey in the console. Nothing was minted.")
+		return
+	case errors.As(rerr, &ue):
+		back("err", fmt.Sprintf("“%s” is not a rung. Choose canary, edge or beta. Nothing was minted.", ue.Rung))
+		return
+	case role == svcrole.Deploy && app == "":
+		back("err", "A deploy credential must name one app. Nothing was minted.")
+		return
+	case role == svcrole.Deploy && canon == "":
+		back("err", "A deploy credential must name at least one rung: canary, edge or beta. Nothing was minted.")
+		return
+	case role != svcrole.Deploy && canon != "":
+		back("err", "Only a deploy credential takes rungs. Nothing was minted.")
+		return
+	}
 	if app != "" {
 		found, err := s.store.HasAppIn(acct.ID, app)
 		if err != nil {
@@ -308,7 +334,7 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
-	secret, err := s.store.NewServicePrincipal(acct.ID, name, app, role, addr, time.Now())
+	secret, err := s.store.NewServicePrincipalScoped(acct.ID, name, app, role, r.Form["rungs"], addr, time.Now())
 	if err != nil {
 		// The sentinel, not a string match: a name collision is the owner's
 		// to fix and a busy database is not.
@@ -326,6 +352,26 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 				"and an account-wide one would reach every app in this account. Nothing was minted.")
 			return
 		}
+		// The store is the authority; these arms say the same words as the
+		// pre-checks above if one of them ever drifts.
+		var ue *UnknownRungError
+		switch {
+		case errors.Is(err, ErrAccountScopedDeploy):
+			back("err", "A deploy credential must name one app. Nothing was minted.")
+			return
+		case errors.Is(err, ErrDeployNeedsRungs):
+			back("err", "A deploy credential must name at least one rung: canary, edge or beta. Nothing was minted.")
+			return
+		case errors.Is(err, ErrStableNotDelegable):
+			back("err", "Stable cannot be delegated. Moving it needs a passkey in the console. Nothing was minted.")
+			return
+		case errors.As(err, &ue):
+			back("err", fmt.Sprintf("“%s” is not a rung. Choose canary, edge or beta. Nothing was minted.", ue.Rung))
+			return
+		case errors.Is(err, ErrRungsNeedDeploy):
+			back("err", "Only a deploy credential takes rungs. Nothing was minted.")
+			return
+		}
 		log.Printf("console: service create %s/%s: %v", acct.Sqid, name, err)
 		back("err", "Could not mint the credential — try again.")
 		return
@@ -336,10 +382,14 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 	scope := serviceScopeWords(app)
 	// serviceAuditKey, so an app-scoped credential's grant lands in THAT
 	// app's activity feed — the one place its owner looks (C38).
-	s.audit(acct, serviceAuditKey(name, app), addr, "service-create",
-		"minted service credential "+name+" with role "+string(role)+" over "+scope+" (console)")
+	detail := "minted service credential " + name + " with role " + string(role) + " over " + scope + " (console)"
+	if role == svcrole.Deploy {
+		detail = fmt.Sprintf("minted service credential %s with role deploy over app %s, rungs %s (%s)", name, app, canon, "console")
+	}
+	s.audit(acct, serviceAuditKey(name, app), addr, "service-create", detail)
 	s.renderServiceSecret(w, r, addr, raw, acct, &ServiceSecretView{
 		Name: name, Role: string(role), Scope: scope, App: app,
+		Rungs: strings.ReplaceAll(canon, ",", ", "),
 		Token: secret, Doors: s.doorsFor(role), ScopeKnown: true,
 	})
 }

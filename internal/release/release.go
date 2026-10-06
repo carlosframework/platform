@@ -692,6 +692,13 @@ func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, c
 // migration verb, the tests, anything moving a pointer mechanically — have no
 // promotion to record; a promotion a person made does.
 func (sg Signer) Promote(ctx context.Context, s Store, acct, app, channel, version string, rec ...Promotion) error {
+	return sg.promote(ctx, s, acct, app, channel, version, nil, rec...)
+}
+
+// promote is Promote with an optional authorize hook, called on a pipeline
+// read after the pointer read and before the conditional write. nil means no
+// hook and no extra reads.
+func (sg Signer) promote(ctx context.Context, s Store, acct, app, channel, version string, authorize func(*Pipeline) error, rec ...Promotion) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("promote: invalid account %q", acct)
 	}
@@ -742,6 +749,18 @@ func (sg Signer) Promote(ctx context.Context, s Store, acct, app, channel, versi
 	default:
 		return err
 	}
+	if authorize != nil {
+		// Between the pointer read and the conditional write, so the write
+		// lands only if the pointer is still what was authorized against
+		// (spec §7.2, G1 and G2).
+		pipe, perr := GetPipeline(ctx, s, pub, acct, app)
+		if perr != nil {
+			return fmt.Errorf("promote: cannot read the pipeline for %s/%s: %w", acct, app, perr)
+		}
+		if aerr := authorize(pipe); aerr != nil {
+			return &AuthorizationError{Err: aerr}
+		}
+	}
 	next := &ChannelPointer{Account: acct, App: app, Channel: channel, Version: version,
 		History: old.History, Audit: old.Audit}
 	if old.Version != "" && old.Version != version {
@@ -773,6 +792,12 @@ type PromoteOptions struct {
 	// Actor is who is promoting, recorded in the pointer's audit trail: a
 	// console member's address, or the operator's user@host at the CLI.
 	Actor string
+	// Authorize, when set, is called with the app's pipeline as read at each
+	// point a write could depend on it: the ladder's read, the repeat path,
+	// and between the pointer read and the conditional write. A non-nil
+	// error refuses the promotion as an *AuthorizationError. nil means
+	// today's behaviour exactly, with no extra reads.
+	Authorize func(p *Pipeline) error
 }
 
 // PromoteResult says what a ladder promotion actually did, so the caller can
@@ -886,6 +911,15 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 	// must not fail, whichever rung the build has since climbed to.
 	if cur, _, err := s.Get(ctx, ChannelKey(acct, app, channel)); err == nil {
 		if p, verr := verifyPointer(pub, cur, acct, app, channel); verr == nil && p.Version == version {
+			if opt.Authorize != nil {
+				pipe, perr := GetPipeline(ctx, s, pub, acct, app)
+				if perr != nil {
+					return res, fmt.Errorf("promote: cannot read the pipeline for %s/%s: %w", acct, app, perr)
+				}
+				if aerr := opt.Authorize(pipe); aerr != nil {
+					return res, &AuthorizationError{Err: aerr}
+				}
+			}
 			res.NoOp = true
 			// The same fallback res.To takes above, for the same reason: the
 			// build IS on this channel (that is what makes this a repeat), so
@@ -931,6 +965,11 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 	if perr != nil {
 		return res, fmt.Errorf("promote: cannot read the pipeline for %s/%s: %w", acct, app, perr)
 	}
+	if opt.Authorize != nil {
+		if aerr := opt.Authorize(pipe); aerr != nil {
+			return res, &AuthorizationError{Err: aerr}
+		}
+	}
 	var from string
 	var err error
 	if pipe != nil {
@@ -957,7 +996,7 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 		}
 	}
 	rec := Promotion{From: res.From, To: res.To, Actor: opt.Actor, Hotfix: opt.Hotfix}
-	if err := sg.Promote(ctx, s, acct, app, channel, version, rec); err != nil {
+	if err := sg.promote(ctx, s, acct, app, channel, version, opt.Authorize, rec); err != nil {
 		return res, err
 	}
 	stableTag(ctx, s, acct, app, version, opt.Actor, &res)
@@ -1029,6 +1068,13 @@ func Rollback(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, 
 // outside the scope needs the root key, which is the same answer as moving it
 // forward.
 func (sg Signer) Rollback(ctx context.Context, s Store, acct, app, channel string) error {
+	return sg.RollbackAuthorized(ctx, s, acct, app, channel, nil)
+}
+
+// RollbackAuthorized is Rollback with an optional authorize hook, called on a
+// pipeline read after the pointer read and before the conditional write. nil
+// means no hook and no extra reads.
+func (sg Signer) RollbackAuthorized(ctx context.Context, s Store, acct, app, channel string, authorize func(*Pipeline) error) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("rollback: invalid account %q", acct)
 	}
@@ -1050,6 +1096,15 @@ func (sg Signer) Rollback(ctx context.Context, s Store, acct, app, channel strin
 	}
 	if len(old.History) == 0 {
 		return fmt.Errorf("rollback: %s/%s has no previous version recorded", app, channel)
+	}
+	if authorize != nil {
+		pipe, perr := GetPipeline(ctx, s, pub, acct, app)
+		if perr != nil {
+			return fmt.Errorf("rollback: cannot read the pipeline for %s/%s: %w", acct, app, perr)
+		}
+		if aerr := authorize(pipe); aerr != nil {
+			return &AuthorizationError{Err: aerr}
+		}
 	}
 	next := &ChannelPointer{
 		Account: acct,

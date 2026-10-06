@@ -82,7 +82,17 @@ func e2eGet(t *testing.T, base, host, path string) (int, string) {
 func carlosTestEnv(t *testing.T, extra ...string) []string {
 	t.Helper()
 	scratch := t.TempDir()
-	env := append(os.Environ(),
+	// An inherited CARLOS_SERVICE_TOKEN (a CI shell that exports one) would
+	// make any child that also sets CARLOS_DEPLOYMENT_DIR fail resolveMode's
+	// token-plus-store refusal, so it is dropped here. It is filtered rather
+	// than blanked: a test that passes its own token in extra still wins.
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "CARLOS_SERVICE_TOKEN=") {
+			env = append(env, kv)
+		}
+	}
+	env = append(env,
 		"CARLOS_CREDENTIALS="+filepath.Join(scratch, "credentials"),
 		"HOME="+scratch,
 		"CARLOS_CONSOLE=",

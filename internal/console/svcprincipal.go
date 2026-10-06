@@ -52,6 +52,10 @@ type Principal struct {
 	App       string // "" means account-scoped
 	Role      svcrole.Role
 	Name      string // "" for a person and for legacy kind='app' rows
+	// Rungs is a deploy credential's scope, in ladder order. nil for every
+	// other role, and never empty for a deploy principal: CLIPrincipal
+	// refuses a deploy row it cannot read a scope from.
+	Rungs []string
 }
 
 // ErrServiceNameTaken is returned by NewServicePrincipal when the account
@@ -75,11 +79,11 @@ func (s *Store) CLIPrincipal(rawToken string, now time.Time) (Principal, bool) {
 		return Principal{}, false
 	}
 	hash := hashToken(rawToken)
-	var storedHash, addr, kind, app, role, name string
+	var storedHash, addr, kind, app, role, name, rungs string
 	var accountID, expires, revoked int64
-	err := s.db.QueryRow(`SELECT token_hash, address, kind, account_id, app, role, name, expires_at, revoked_at
+	err := s.db.QueryRow(`SELECT token_hash, address, kind, account_id, app, role, name, expires_at, revoked_at, rungs
 FROM cli_tokens WHERE token_hash = ?`, hash).
-		Scan(&storedHash, &addr, &kind, &accountID, &app, &role, &name, &expires, &revoked)
+		Scan(&storedHash, &addr, &kind, &accountID, &app, &role, &name, &expires, &revoked, &rungs)
 	if err != nil {
 		return Principal{}, false
 	}
@@ -127,7 +131,20 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 		if !ok {
 			return Principal{}, false
 		}
-		p = Principal{Kind: PrincipalService, Address: addr, AccountID: accountID, App: app, Role: r, Name: name}
+		var scope []string
+		if r == svcrole.Deploy {
+			// Fail closed: a deploy row with no readable scope, or with no
+			// app, is not treated as unscoped (spec §5.5).
+			scope, ok = parseStoredRungs(rungs)
+			if !ok || app == "" {
+				return Principal{}, false
+			}
+		} else if rungs != "" {
+			// Rungs on any other role would read as a limit and enforce
+			// nothing; a row this console did not write does not resolve.
+			return Principal{}, false
+		}
+		p = Principal{Kind: PrincipalService, Address: addr, AccountID: accountID, App: app, Role: r, Name: name, Rungs: scope}
 	default:
 		return Principal{}, false
 	}
@@ -136,6 +153,22 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 	s.db.Exec(`UPDATE cli_tokens SET last_used = ? WHERE token_hash = ?`, now.Unix(), hash)
 	return p, true
 }
+
+// ErrAccountScopedService is a Service credential minted without an app. It is
+// its own sentinel because the mint doors match sentinels rather than strings,
+// and a scope refusal is the caller's to fix while a busy database is not.
+var ErrAccountScopedService = errors.New("console: a service-role credential must be bound to one app")
+
+// ErrAccountScopedDeploy is a deploy credential minted without an app.
+var ErrAccountScopedDeploy = errors.New("console: a deploy credential must be bound to one app")
+
+// ErrDeployNeedsRungs is a deploy credential minted with no rungs. There is
+// no default set: the minter says what the credential may move.
+var ErrDeployNeedsRungs = errors.New("console: a deploy credential needs at least one rung")
+
+// ErrRungsNeedDeploy is rungs named for any other role, where they would
+// read as a limit and enforce nothing.
+var ErrRungsNeedDeploy = errors.New("console: only a deploy credential takes rungs")
 
 // NewServicePrincipal mints a credential a SERVER holds, scoped to one
 // account and — optionally — one app within it, and carrying exactly one
@@ -163,12 +196,14 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 // rotated_at is stamped equal to created_at at mint: the current secret
 // began exactly when the credential did. RotateServicePrincipal advances it
 // on every later rotation without touching created_at.
-// ErrAccountScopedService is a Service credential minted without an app. It is
-// its own sentinel because the mint doors match sentinels rather than strings,
-// and a scope refusal is the caller's to fix while a busy database is not.
-var ErrAccountScopedService = errors.New("console: a service-role credential must be bound to one app")
-
 func (s *Store) NewServicePrincipal(accountID int64, name, app string, role svcrole.Role, mintedBy string, now time.Time) (string, error) {
+	return s.NewServicePrincipalScoped(accountID, name, app, role, nil, mintedBy, now)
+}
+
+// NewServicePrincipalScoped is NewServicePrincipal with a rung scope, which
+// only a deploy credential takes. The rules live here rather than in a
+// handler for the reason the Service rule does: there are two mint doors.
+func (s *Store) NewServicePrincipalScoped(accountID int64, name, app string, role svcrole.Role, rungs []string, mintedBy string, now time.Time) (string, error) {
 	if name == "" {
 		return "", errors.New("console: a service credential needs a name")
 	}
@@ -189,6 +224,20 @@ func (s *Store) NewServicePrincipal(accountID int64, name, app string, role svcr
 	if role == svcrole.Service && app == "" {
 		return "", ErrAccountScopedService
 	}
+	canon, err := canonicalRungs(rungs)
+	if err != nil {
+		return "", err
+	}
+	if role == svcrole.Deploy {
+		if app == "" {
+			return "", ErrAccountScopedDeploy
+		}
+		if canon == "" {
+			return "", ErrDeployNeedsRungs
+		}
+	} else if canon != "" {
+		return "", ErrRungsNeedDeploy
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return "", err
@@ -207,9 +256,9 @@ func (s *Store) NewServicePrincipal(accountID int64, name, app string, role svcr
 		return "", err
 	}
 	if _, err := tx.Exec(`INSERT INTO cli_tokens
-(token_hash, address, label, remote_addr, created_at, rotated_at, expires_at, kind, account_id, app, role, name)
-VALUES (?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?)`,
-		hashToken(raw), mintedBy, now.Unix(), now.Unix(), cliKindService, accountID, app, string(role), name); err != nil {
+(token_hash, address, label, remote_addr, created_at, rotated_at, expires_at, kind, account_id, app, role, name, rungs)
+VALUES (?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+		hashToken(raw), mintedBy, now.Unix(), now.Unix(), cliKindService, accountID, app, string(role), name, canon); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
@@ -229,7 +278,7 @@ VALUES (?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?)`,
 // stays out of CLITokens.
 func (s *Store) ServicePrincipals(accountID int64) ([]CLIToken, error) {
 	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, kind, account_id, app,
-role, name, created_at, expires_at, last_used, revoked_at, rotated_at
+role, name, created_at, expires_at, last_used, revoked_at, rotated_at, rungs
 FROM cli_tokens WHERE account_id = ? AND kind IN (?, ?) AND revoked_at = 0
 ORDER BY created_at DESC, token_hash`, accountID, cliKindService, cliKindApp)
 	if err != nil {

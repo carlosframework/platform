@@ -1416,15 +1416,21 @@ signup. Reach is fixed at mint, so adding you to another account later does
 not widen it, and it has its own rate-limit budget.
 
 ```sh
-carlos services create --role publish --app hello ci-shipper
+carlos services create --role deploy --app hello --rungs canary,edge ci-shipper
 ```
 
-Pick the narrowest role that works. `publish` ships releases; `instance`
+Pick the narrowest role that works. `publish` ships releases and manages the app; `instance`
 provisions an app's instances — create, delete, upstreams and moves, plus its
 domains and logs — which is the role a self-serve signup path wants; `operate`
 administers; and `admin` includes `store grant`, which mints a path-scoped IAM
 user, so treat that one as a real handover. `--app` binds the credential to
 one app, which also means it cannot create apps.
+
+`deploy` is for a CI pipeline: it ships, and promotes or rolls back only
+the rungs named with `--rungs` (`canary`, `edge`, `beta`; never `stable`).
+It must name one app and cannot hotfix. If the app has a pipeline, it may
+move `canary/<name>` channels only. CI reads it from
+`CARLOS_SERVICE_TOKEN` with `CARLOS_CONSOLE`.
 
 One door stays shut to every role: `carlos instances enable`, which writes the
 manifest bounding which domain, pool and regions an instance may be created

@@ -31,6 +31,12 @@ const (
 	// Publish is the deploy loop: claim an app, ship, promote, roll back,
 	// manage its hostnames, retire it.
 	Publish Role = "publish"
+	// Deploy is a deploy pipeline's credential: ship, and promote or roll
+	// back only the rungs the credential was minted with. It is always bound
+	// to one app, and it never reaches app lifecycle, retention or domains.
+	// The rungs live on the credential, not here: this package knows roles,
+	// not channels (spec 2026-10-05-deploy-credential-design.md §5).
+	Deploy Role = "deploy"
 	// Instance is the LEGACY app-token authority, defined by observation of
 	// today's call sites rather than by its name — it includes domains and
 	// logs. See the console's role table and spec §5.
@@ -49,14 +55,14 @@ const (
 	// TestInstanceRoleMatchesTodaysAppTokenReach pins Instance to exactly the
 	// doors it reaches today, and this role exists so that pin can hold.
 	Service Role = "service"
-	// Admin is the union of the four above plus ledgers, store and place.
+	// Admin is the union of the five above plus ledgers, store and place.
 	// It is NOT "everything harmless": store grant mints a path-scoped IAM
 	// user, which is a real handover.
 	Admin Role = "admin"
 )
 
 // catalogue is the whole vocabulary, in the order All returns it.
-var catalogue = []Role{Publish, Instance, Operate, Service, Admin}
+var catalogue = []Role{Publish, Deploy, Instance, Operate, Service, Admin}
 
 // All returns the catalogue. The slice is copied so a caller cannot edit the
 // vocabulary by writing through it.

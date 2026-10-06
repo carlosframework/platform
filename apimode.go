@@ -43,6 +43,11 @@ import (
 	"github.com/carlosframework/platform/internal/schedule"
 )
 
+// serviceSessionLabel stands in for the address in "using X as Y" lines
+// when the session is a service token: the CLI has no door that tells it
+// the credential's name, and a person's whoami does not answer for one.
+const serviceSessionLabel = "a service credential (CARLOS_SERVICE_TOKEN)"
+
 // apiSession is the resolved API mode: which console, as whom. console and
 // address are carried for messages (Task 5's "logged in to X as Y" lines),
 // not used by the calls below.
@@ -90,6 +95,12 @@ type apiSession struct {
 // meaning it gets bucket access instead, with no signal that their flag was
 // ignored. A BARE env with no --console still wins silently, unchanged: that
 // half of §1 (operators, CI, box-side scripts) is deliberately untouched.
+//
+// CARLOS_SERVICE_TOKEN is CI's way in (spec §8): with it set, API mode runs
+// as that token against the console named by --console or CARLOS_CONSOLE,
+// and nothing else is consulted: no config default, no stored credential,
+// no credentials file. A token beside a store env is refused, as --console
+// is, because the two name different places to send the work.
 func resolveMode(consoleFlag string) (*apiSession, error) {
 	bucketSet := os.Getenv("CARLOS_DEPLOYMENT_BUCKET") != ""
 	dirSet := os.Getenv("CARLOS_DEPLOYMENT_DIR") != ""
@@ -97,8 +108,29 @@ func resolveMode(consoleFlag string) (*apiSession, error) {
 		return nil, errors.New("--console conflicts with CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR " +
 			"— unset the env to use the console, or drop --console")
 	}
+	token := os.Getenv("CARLOS_SERVICE_TOKEN")
+	if token != "" && (bucketSet || dirSet) {
+		return nil, errors.New("CARLOS_SERVICE_TOKEN and CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR are both set. The token works through the console and the store variables go straight to the bucket. Unset one of them.")
+	}
 	if bucketSet || dirSet {
 		return nil, nil
+	}
+	if token != "" {
+		// CI's path (spec §8): the console is named outright, never taken
+		// from a config default or a stored credential, and the credentials
+		// file is not read.
+		console := consoleFlag
+		if console == "" {
+			console = os.Getenv("CARLOS_CONSOLE")
+		}
+		if console == "" {
+			return nil, errors.New("CARLOS_SERVICE_TOKEN is set but no console is named: set CARLOS_CONSOLE or pass --console")
+		}
+		origin, err := normalizeConsole(console)
+		if err != nil {
+			return nil, err
+		}
+		return &apiSession{c: newConsoleClient(origin, token), console: origin, address: serviceSessionLabel}, nil
 	}
 	cred, err := loggedInCredential(consoleFlag)
 	if err != nil {
@@ -4292,6 +4324,9 @@ type apiServiceView struct {
 	Rotated  string `json:"rotated"`
 	LastUsed string `json:"last_used"`
 	MintedBy string `json:"minted_by"`
+	// Rungs is a deploy credential's rungs, canonical order; empty for every
+	// other role (the console never sends null).
+	Rungs []string `json:"rungs"`
 }
 
 // createService mints one account-owned service credential, optionally
@@ -4303,22 +4338,24 @@ type apiServiceView struct {
 // (handleAPIServiceCreate's doorsFor) — read at print time, not
 // hand-maintained here, so this client cannot drift from what the
 // credential will actually be admitted to.
-func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, app string) (token string, doors []string, err error) {
+func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, app string, rungs []string) (token string, doors []string, gotRungs []string, err error) {
 	in := struct {
-		Name string `json:"name"`
-		Role string `json:"role"`
-		App  string `json:"app"`
-	}{name, role, app}
+		Name  string   `json:"name"`
+		Role  string   `json:"role"`
+		App   string   `json:"app"`
+		Rungs []string `json:"rungs,omitempty"`
+	}{name, role, app, rungs}
 	status, body, err := s.postJSON(ctx, servicePath(a, ""), in)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	if status != http.StatusCreated {
-		return "", nil, apiErrorFromBody(status, body)
+		return "", nil, nil, apiErrorFromBody(status, body)
 	}
 	var res struct {
 		Token string   `json:"token"`
 		Doors []string `json:"doors"`
+		Rungs []string `json:"rungs"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
 		// The 201 already happened: the credential exists server-side and
@@ -4326,11 +4363,11 @@ func (s *apiSession) createService(ctx context.Context, a apiAcct, name, role, a
 		// — was in this unreadable body. Silence here would leave the
 		// operator not knowing the mint even landed. Point at the one way
 		// to recover a working secret for it.
-		return "", nil, fmt.Errorf("services create %s: minted, but the response was unreadable (%v) — "+
+		return "", nil, nil, fmt.Errorf("services create %s: minted, but the response was unreadable (%v) — "+
 			"the credential exists and its only plaintext copy is lost; check `carlos services ls` "+
 			"and rotate it", name, err)
 	}
-	return res.Token, res.Doors, nil
+	return res.Token, res.Doors, res.Rungs, nil
 }
 
 // listServices asks the console for every LIVE credential the caller's

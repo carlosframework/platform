@@ -23,6 +23,7 @@ package console
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"regexp"
@@ -62,6 +63,9 @@ type serviceView struct {
 	// rendered rather than omitted so "bound to nothing" and "bound to an
 	// app whose name did not survive the wire" cannot be confused.
 	App string `json:"app"`
+	// Rungs is a deploy credential's ladder bound, canonical order. An
+	// empty array, never null, for every other row.
+	Rungs []string `json:"rungs"`
 	// Created is when the credential was GRANTED; Rotated is when its
 	// current secret began. The two answer different questions — how long
 	// has this existed, and how old is the secret in use right now — and a
@@ -170,6 +174,9 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 		Name string `json:"name"`
 		Role string `json:"role"`
 		App  string `json:"app"`
+		// Rungs is the deploy credential's ladder bound: the rungs it may
+		// move. Required for role deploy, refused for every other role.
+		Rungs []string `json:"rungs"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -216,7 +223,7 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	actor := auditActor(p, acct)
-	secret, err := s.store.NewServicePrincipal(acct.ID, name, app, role, actor, time.Now())
+	secret, err := s.store.NewServicePrincipalScoped(acct.ID, name, app, role, req.Rungs, actor, time.Now())
 	if err != nil {
 		// The sentinel, not a string match: a name collision is the
 		// caller's to fix and a busy database is not, and the two must not
@@ -231,6 +238,24 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 					"and an account-wide one would reach every app in the account")
 			return
 		}
+		var ue *UnknownRungError
+		switch {
+		case errors.Is(err, ErrAccountScopedDeploy):
+			jsonError(w, http.StatusBadRequest, "a deploy credential must name one app (--app)")
+			return
+		case errors.Is(err, ErrDeployNeedsRungs):
+			jsonError(w, http.StatusBadRequest, "a deploy credential must name its rungs (--rungs): canary, edge or beta")
+			return
+		case errors.Is(err, ErrStableNotDelegable):
+			jsonError(w, http.StatusBadRequest, "stable cannot be delegated: moving it needs a passkey in the console")
+			return
+		case errors.As(err, &ue):
+			jsonError(w, http.StatusBadRequest, fmt.Sprintf("unknown rung %q: one of canary, edge, beta", ue.Rung))
+			return
+		case errors.Is(err, ErrRungsNeedDeploy):
+			jsonError(w, http.StatusBadRequest, "only a deploy credential takes rungs")
+			return
+		}
 		log.Printf("console: service create %s/%s: %v", acct.Sqid, name, err)
 		jsonError(w, http.StatusInternalServerError, "could not mint the credential — try again")
 		return
@@ -239,12 +264,21 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 	if app != "" {
 		scope = "app " + app
 	}
-	s.audit(acct, serviceAuditKey(name, app), actor, "service-create",
-		"minted service credential "+name+" with role "+string(role)+" over "+scope+" (cli)")
+	canon, _ := canonicalRungs(req.Rungs) // already validated by the mint
+	rungs := []string{}
+	if canon != "" {
+		rungs = strings.Split(canon, ",")
+	}
+	detail := "minted service credential " + name + " with role " + string(role) + " over " + scope + " (cli)"
+	if role == svcrole.Deploy {
+		detail = fmt.Sprintf("minted service credential %s with role deploy over app %s, rungs %s (%s)", name, app, canon, "cli")
+	}
+	s.audit(acct, serviceAuditKey(name, app), actor, "service-create", detail)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"name":    name,
 		"role":    string(role),
 		"app":     app,
+		"rungs":   rungs,
 		"account": acct.Sqid,
 		"token":   secret,
 		"doors":   s.doorsFor(role),
@@ -270,12 +304,17 @@ func (s *Server) handleAPIServiceList(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]serviceView, 0, len(rows))
 	for _, t := range rows {
+		rungs := []string{}
+		if t.Rungs != "" {
+			rungs = strings.Split(t.Rungs, ",")
+		}
 		out = append(out, serviceView{
 			ID:       t.ID,
 			Name:     t.Name,
 			Label:    t.Label,
 			Role:     t.Role,
 			App:      t.App,
+			Rungs:    rungs,
 			Created:  serviceStamp(t.CreatedAt),
 			Rotated:  serviceStamp(t.RotatedAt),
 			LastUsed: serviceStamp(t.LastUsed),

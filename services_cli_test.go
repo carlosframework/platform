@@ -27,11 +27,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -104,7 +106,7 @@ func TestAPISessionServiceCreateAndList(t *testing.T) {
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	token, doors, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "")
+	token, doors, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil)
 	if err != nil {
 		t.Fatalf("createService: %v", err)
 	}
@@ -141,7 +143,7 @@ func TestAPISessionServiceCreateExactAccountID(t *testing.T) {
 	}))
 	defer ts.Close()
 	s := newTestSession(ts.URL)
-	if _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab", Exact: true}, "x", "publish", ""); err != nil {
+	if _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab", Exact: true}, "x", "publish", "", nil); err != nil {
 		t.Fatalf("createService: %v", err)
 	}
 	if gotQuery != "exact=sqid" {
@@ -158,7 +160,7 @@ func TestAPISessionServiceCreateDuplicateName(t *testing.T) {
 	}))
 	defer ts.Close()
 	s := newTestSession(ts.URL)
-	if _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", ""); err == nil ||
+	if _, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil); err == nil ||
 		err.Error() != "a credential named amadan-hub already exists in this account" {
 		t.Fatalf("createService duplicate = %v, want the server's sentence", err)
 	}
@@ -223,7 +225,7 @@ func TestAPISessionServiceDoorsSurfaceServerErrors(t *testing.T) {
 	s := newTestSession(ts.URL)
 	acct := apiAcct{Seg: "bab"}
 
-	if _, _, err := s.createService(context.Background(), acct, "x", "publish", ""); err == nil {
+	if _, _, _, err := s.createService(context.Background(), acct, "x", "publish", "", nil); err == nil {
 		t.Fatal("createService against a 403 must error")
 	}
 	if _, err := s.listServices(context.Background(), acct); err == nil {
@@ -251,7 +253,7 @@ func TestAPISessionServiceCreateUnreadableBodyTellsOperatorToRecover(t *testing.
 	defer ts.Close()
 	s := newTestSession(ts.URL)
 
-	_, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "")
+	_, _, _, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "amadan-hub", "publish", "", nil)
 	if err == nil {
 		t.Fatal("createService with an unreadable 201 body must error")
 	}
@@ -825,5 +827,60 @@ func TestServicesDirectBucketModeRefusesWithServicesSpecificMessage(t *testing.T
 	}
 	if !strings.Contains(string(out), "services works through a console") {
 		t.Fatalf("output missing the services-specific direct-bucket-mode message:\n%s", out)
+	}
+}
+
+// TestAPISessionServiceCreateCarriesRungs: the request body carries the
+// rungs exactly as given, the response's canonical order comes back as the
+// third return, and a listing row's rungs decode into apiServiceView.Rungs.
+func TestAPISessionServiceCreateCarriesRungs(t *testing.T) {
+	var gotRaw []byte
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			gotRaw, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusCreated)
+			w.Write([]byte(`{"token":"t","doors":[],"rungs":["canary","edge"]}`))
+			return
+		}
+		w.Write([]byte(`{"services":[{"id":"x","name":"ci","role":"deploy","app":"hello","rungs":["edge"]}]}`))
+	}))
+	defer ts.Close()
+	s := newTestSession(ts.URL)
+
+	_, _, gotRungs, err := s.createService(context.Background(), apiAcct{Seg: "bab"}, "ci", "deploy", "hello", []string{"edge", "canary"})
+	if err != nil {
+		t.Fatalf("createService: %v", err)
+	}
+	if !strings.Contains(string(gotRaw), `"rungs":["edge","canary"]`) {
+		t.Fatalf("request body = %s, want it to carry \"rungs\":[\"edge\",\"canary\"]", gotRaw)
+	}
+	if want := []string{"canary", "edge"}; !reflect.DeepEqual(gotRungs, want) {
+		t.Fatalf("gotRungs = %v, want %v", gotRungs, want)
+	}
+
+	rows, err := s.listServices(context.Background(), apiAcct{Seg: "bab"})
+	if err != nil {
+		t.Fatalf("listServices: %v", err)
+	}
+	if len(rows) != 1 || !reflect.DeepEqual(rows[0].Rungs, []string{"edge"}) {
+		t.Fatalf("listServices rows = %+v, want one row with Rungs [edge]", rows)
+	}
+}
+
+// TestServicesCreatePrintsTheRungsForADeployCredential: a deploy credential's
+// first line names its rungs; every other role keeps today's line.
+func TestServicesCreatePrintsTheRungsForADeployCredential(t *testing.T) {
+	buf := captureStdout(t)
+	printServiceCreated("bab", "ci", "deploy", "hello", []string{"canary", "edge"}, "tok", nil)
+	first, _, _ := strings.Cut(buf.String(), "\n")
+	if want := "minted service:bab/ci (role deploy, app hello, rungs canary, edge)"; first != want {
+		t.Fatalf("first line = %q, want %q", first, want)
+	}
+
+	buf2 := captureStdout(t)
+	printServiceCreated("bab", "hub", "publish", "", nil, "tok", nil)
+	first, _, _ = strings.Cut(buf2.String(), "\n")
+	if want := "minted service:bab/hub (role publish, account-wide)"; first != want {
+		t.Fatalf("publish first line = %q, want %q", first, want)
 	}
 }

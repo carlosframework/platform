@@ -1721,6 +1721,7 @@ type page struct {
 	Services        []CLIToken
 	ServicesUnknown bool
 	ServiceRoles    []string // the mint form's role choices, from svcrole.All
+	ServiceRungs    []string // the mint form's rung choices, deploy only
 	ServiceApps     []string // the mint form's scope choices: this account's apps
 	// ServiceSecret is the once-only block, set ONLY on the response to the
 	// create or rotate POST that produced it — never redirected to, never

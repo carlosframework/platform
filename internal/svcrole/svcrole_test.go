@@ -113,3 +113,23 @@ func TestEmptyDistinguishesTheTwoForms(t *testing.T) {
 		t.Error("Allow(Publish).Empty() = true; Empty must not be unconditionally true")
 	}
 }
+
+func TestDeployIsMintableAndNarrow(t *testing.T) {
+	got, ok := Parse("deploy")
+	if !ok || got != Deploy {
+		t.Fatalf("Parse(\"deploy\") = %q, %v", got, ok)
+	}
+	all := All()
+	if len(all) < 2 || all[0] != Publish || all[1] != Deploy {
+		t.Fatalf("All() = %v; want deploy right after publish", all)
+	}
+	// Existing doors do not admit it: adding a role must not widen anything.
+	for _, door := range []Set{Allow(Publish), Allow(Instance), Allow(Operate), Allow(Service)} {
+		if door.Permits(Deploy) {
+			t.Fatalf("%v admits deploy", door.Roles())
+		}
+	}
+	if !Allow(Deploy).Permits(Admin) {
+		t.Fatal("Allow adds Admin to every set; that changed")
+	}
+}
