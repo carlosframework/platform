@@ -1307,3 +1307,95 @@ func TestRouteRefusesReservedSuffixWiredIn(t *testing.T) {
 		t.Fatalf("the suffix row must be named in a skip line, not silently dropped:\n%s", out)
 	}
 }
+
+// A nested row must stay activator-managed so the layout revert can stop
+// it: `carlos route --hibernate=false` refuses one, by path shape and
+// whatever else the row says.
+func TestRefuseUnflagNested(t *testing.T) {
+	host := "acme.example.com"
+	nested := registry.Route{Host: host, Kind: "instance", Hibernate: true,
+		DBPath: provision.NestedDBPath("/data", host), Socket: provision.NestedSocket(host)}
+	err := refuseUnflagNested(nested, "/data")
+	want := "route: acme.example.com: its paths are nested. revert the layout first; a nested instance must stay managed so the revert can stop it"
+	if err == nil || err.Error() != want {
+		t.Fatalf("refuseUnflagNested(nested) = %v, want %q", err, want)
+	}
+	flat := nested
+	flat.DBPath, flat.Socket = provision.DefaultDBPath("/data", host), provision.DefaultSocket(host)
+	if err := refuseUnflagNested(flat, "/data"); err != nil {
+		t.Fatalf("refuseUnflagNested(flat) = %v, want nil", err)
+	}
+}
+
+// writeLayoutJournal puts a journal for host under dataDir/layout. The
+// guards only ask whether one is there, so its contents do not matter.
+func writeLayoutJournal(t *testing.T, dataDir, host string) {
+	t.Helper()
+	path := provision.LayoutJournalPath(dataDir, host)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A row whose paths are still flat can be mid-move: the journal is what
+// says so. Unflagging it would take it out of the management recovery
+// needs, so the guard refuses it with the same approved text.
+func TestRefuseUnflagNestedRefusesAFlatRowWithAJournal(t *testing.T) {
+	host := "acme.example.com"
+	dd := t.TempDir()
+	flat := registry.Route{Host: host, Kind: "instance", Hibernate: true,
+		DBPath: provision.DefaultDBPath(dd, host), Socket: provision.DefaultSocket(host)}
+	writeLayoutJournal(t, dd, host)
+	err := refuseUnflagNested(flat, dd)
+	want := "route: acme.example.com: its paths are nested. revert the layout first; a nested instance must stay managed so the revert can stop it"
+	if err == nil || err.Error() != want {
+		t.Fatalf("refuseUnflagNested(flat, journal) = %v, want %q", err, want)
+	}
+}
+
+// A re-add over a host with a journal would rewrite the row a recovery is
+// about to check and flip, row or no row, so it refuses too.
+func TestRefuseAddNestedRefusesAHostWithAJournal(t *testing.T) {
+	host := "acme.example.com"
+	dd := t.TempDir()
+	flat := &registry.Route{Host: host, Kind: "instance", DBPath: provision.DefaultDBPath(dd, host), Socket: provision.DefaultSocket(host)}
+	writeLayoutJournal(t, dd, host)
+	want := "add acme.example.com: its paths are nested. revert the layout first; re-adding it would point it back at the shared directory"
+	for name, existing := range map[string]*registry.Route{"flat row": flat, "no row": nil} {
+		if err := refuseAddNested(host, existing, dd); err == nil || err.Error() != want {
+			t.Errorf("%s: refuseAddNested = %v, want %q", name, err, want)
+		}
+	}
+	// A journal this process cannot even read the target of still counts.
+	other := "other.example.com"
+	if err := os.Symlink("/nonexistent", provision.LayoutJournalPath(dd, other)); err != nil {
+		t.Fatal(err)
+	}
+	if err := refuseAddNested(other, nil, dd); err == nil {
+		t.Error("a dangling journal symlink was not taken as a journal")
+	}
+}
+
+// `carlos add` over an existing nested host would rewrite its paths to the
+// flat defaults and strand the files under the instance tree, so it
+// refuses. A new host, and a re-add of a flat one, go ahead.
+func TestRefuseAddNested(t *testing.T) {
+	host := "acme.example.com"
+	nested := &registry.Route{Host: host, Kind: "instance", Hibernate: true,
+		DBPath: provision.NestedDBPath("/data", host), Socket: provision.NestedSocket(host)}
+	err := refuseAddNested(host, nested, "/data")
+	want := "add acme.example.com: its paths are nested. revert the layout first; re-adding it would point it back at the shared directory"
+	if err == nil || err.Error() != want {
+		t.Fatalf("refuseAddNested(nested) = %v, want %q", err, want)
+	}
+	if err := refuseAddNested(host, nil, "/data"); err != nil {
+		t.Fatalf("refuseAddNested(new host) = %v, want nil", err)
+	}
+	flat := &registry.Route{Host: host, Kind: "instance", DBPath: provision.DefaultDBPath("/data", host), Socket: provision.DefaultSocket(host)}
+	if err := refuseAddNested(host, flat, "/data"); err != nil {
+		t.Fatalf("refuseAddNested(flat) = %v, want nil", err)
+	}
+}

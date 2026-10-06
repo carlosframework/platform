@@ -114,7 +114,7 @@ func runLitestream(args []string) {
 	if err != nil {
 		log.Fatalf("litestream: open registry %s: %v", rp, err)
 	}
-	dbs, skipped, err := FleetDBsWithSkipped(reg, dir)
+	dbs, skipped, err := FleetDBsWithSkipped(reg, dir, LayoutJournalPresent(dir))
 	if err != nil {
 		log.Fatalf("litestream: %v", err)
 	}

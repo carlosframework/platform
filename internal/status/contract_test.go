@@ -72,13 +72,23 @@ var allowedBoxKeys = map[string][]string{
 	// objects rather than plain strings: "metrics.upstreams.*[]" pins the
 	// per-upstream fields, so a future field on UpstreamState is a deliberate
 	// publication decision too, not a silent ride-along.
+	// "metrics.layout" (Task 5, isolated-exec plan 4) is the box's layout
+	// report: which mode it last converged to, and — hostname-keyed, same
+	// reasoning as metrics.route_versions and metrics.upstreams just above —
+	// every instance-kind route's word from the layout pass's own Classify.
+	// Safe on the identical structural ground: BuildFleet's field-by-field
+	// copy never names "metrics", so no hostname here can reach FleetBox or
+	// fleet.json regardless of what this map holds.
 	"":                       {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries", "metrics"},
 	"routes":                 {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication":            {"healthy", "lag_seconds"},
-	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "config_refusals", "config_refusals_total", "config_guard"},
+	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "config_guard"},
 	"metrics.route_versions": {wildcardAnyKey},
 	"metrics.upstreams":      {wildcardAnyKey},
 	"metrics.upstreams.*[]":  {"addr", "up", "since", "fails", "last_error"},
+	"metrics.layout":         {"mode", "rows"},
+	"metrics.layout.rows":    {wildcardAnyKey},
+	"metrics.layout.rows.*":  {"layout", "reason", "note"},
 	// config_refusals (amadan #213) names hosts and a closed reason word, in
 	// the private block only. Pinned to the field level so a future field on
 	// the refusal is a publication decision too.
@@ -292,10 +302,24 @@ func fixtureProbes() status.Probes {
 		},
 	}
 
+	// One flat row and one foreign row, so both the bare "layout" field
+	// (mode) and the wildcarded, host-keyed "rows" map — including a row
+	// that carries a reason — are actually exercised by the allowlist walk,
+	// the same reasoning fixtureProbes' own comment gives for upstreams.
+	layoutReport := &status.LayoutReport{
+		Mode: "flat",
+		Rows: map[string]status.RowLayout{
+			"contract-layout.internal": {Layout: "flat"},
+			"contract-foreign.internal": {Layout: "foreign",
+				Reason: `db "x" socket "y" are neither the flat nor the nested defaults`},
+		},
+	}
+
 	return status.Probes{
 		MachineID: "test-machine-id",
 		Region:    "us-west-1",
 		Upstreams: upstreams,
+		Layout:    layoutReport,
 		// One refusal so metrics.config_refusals is exercised by the
 		// allowlist walk and not merely permitted by it.
 		ConfigRefusals: []status.ConfigRefusal{

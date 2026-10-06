@@ -15,6 +15,7 @@ var (
 	ErrFenced            = errors.New("activator: maintenance fence active")
 	ErrFenceGeneration   = errors.New("activator: maintenance generation refused")
 	ErrStopUnproven      = errors.New("activator: stop evidence unavailable")
+	ErrFenceHeld         = errors.New("activator: another maintenance fence is held")
 )
 
 // StopEvidence records local process and replica closure. It grants no lease,
@@ -48,6 +49,21 @@ func (o *stopObservation) complete() bool {
 // ErrStopUnproven guarantees this call installed a fence, but proves no stop.
 // A missing entry is not evidence that a prior process or replica stopped.
 func (a *Service) FenceAndStop(ctx context.Context, host string, generation uint64) (*StopEvidence, error) {
+	return a.fenceAndStop(ctx, host, generation, false)
+}
+
+// FenceAndStopIfUnfenced is FenceAndStop for a caller that must never take
+// over somebody else's fence. FenceAndStop replaces a fence at a lower
+// generation, and a caller that then lifts its own generation reopens
+// admission the other operation closed. Here the check and the install
+// happen under the same lock: if any fence is held for host, of any
+// generation, it answers ErrFenceHeld, installs nothing and stops nothing.
+// Otherwise it is FenceAndStop, answers included.
+func (a *Service) FenceAndStopIfUnfenced(ctx context.Context, host string, generation uint64) (*StopEvidence, error) {
+	return a.fenceAndStop(ctx, host, generation, true)
+}
+
+func (a *Service) fenceAndStop(ctx context.Context, host string, generation uint64, exclusive bool) (*StopEvidence, error) {
 	if a == nil || !controlname.ValidHostShape(host) || generation == 0 {
 		return nil, ErrFenceGeneration
 	}
@@ -81,7 +97,14 @@ func (a *Service) FenceAndStop(ctx context.Context, host string, generation uint
 		if a.fences == nil {
 			a.fences = make(map[string]uint64)
 		}
-		if prior := a.fences[host]; prior > generation {
+		prior := a.fences[host]
+		// Only before this call installs: on a later round of the loop the
+		// fence held is this call's own.
+		if exclusive && !installed && prior != 0 {
+			a.mu.Unlock()
+			return nil, ErrFenceHeld
+		}
+		if prior > generation {
 			a.mu.Unlock()
 			return nil, ErrFenceGeneration
 		}
@@ -168,6 +191,45 @@ func (a *Service) wakeAllowed(host string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.fences[host] == 0
+}
+
+// Fenced reports whether a maintenance fence is installed for host right
+// now. It is the layout pass's own affirmative read of the same map
+// wakeAllowed checks, so a pass deciding whether it is safe to install its
+// own fence can ask the question the way it is phrased in its own logic,
+// rather than negating an admission check meant for something else.
+func (a *Service) Fenced(host string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.fences[host] != 0
+}
+
+// FenceGeneration is the generation of the fence installed for host right
+// now, or 0 when there is none. The layout pass uses it to tell a fence it
+// kept itself from another operation's, since both answer ErrFenceHeld to
+// its exclusive install.
+func (a *Service) FenceGeneration(host string) uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.fences[host]
+}
+
+// StopUncertain reports whether host's process state cannot yet be trusted
+// as stopped: either an entry for it is still live right now, in any state
+// (waking, awake or stopping), or the last recorded stop observation never
+// finished every check FenceAndStop requires for proof. A pass that meets
+// ErrStopUnproven for an entry-less host still needs this before it can tell
+// "nothing was ever running" apart from "something was running and its
+// closure was never confirmed"; only the first of those is safe to treat as
+// a completed stop.
+func (a *Service) StopUncertain(host string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.entries[host] != nil {
+		return true
+	}
+	outcome, ok := a.stopHistory[host]
+	return ok && !outcome.complete()
 }
 func (a *Service) rememberStopLocked(host string, observation *stopObservation) {
 	if a.stopHistory == nil {

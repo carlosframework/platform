@@ -1289,6 +1289,25 @@ func NestedSocket(host string) string {
 	return filepath.Join(InstanceRunDir(host), "app.sock")
 }
 
+// NestedPaths reports whether a row's database or socket sits anywhere
+// under the nested layout's trees: <dataDir>/instances/ or
+// <SocketDir>/instances/. It reads the path shape only, whatever the row's
+// flags, backing or exact file names say.
+//
+// That is deliberately looser than activator.Classify, which calls a row
+// nested only when both paths equal the nested defaults. The downgrade
+// guards (design §8.2, "That order is enforced") use this test instead:
+// a row can leave management or be hand-edited and still have its files
+// under the instance tree, and a release before the layout, an unflag or
+// a re-add would mishandle it all the same. Do not merge the two.
+//
+// Both paths are cleaned first, so a hand-edited row with a doubled slash
+// or a dot segment is judged by the place it names.
+func NestedPaths(dataDir string, rt registry.Route) bool {
+	return strings.HasPrefix(filepath.Clean(rt.DBPath), filepath.Join(dataDir, "instances")+"/") ||
+		strings.HasPrefix(filepath.Clean(rt.Socket), filepath.Join(SocketDir, "instances")+"/")
+}
+
 // LogSocket is the agent's per-role log listener for a host (design
 // §6.4): outside every tenant mount, keyed by the identifier.
 func LogSocket(host, role string) string {
@@ -1302,6 +1321,15 @@ func LogSocket(host, role string) string {
 // for it here.
 func LayoutJournalPath(dataDir, host string) string {
 	return filepath.Join(dataDir, "layout", host+".json")
+}
+
+// LayoutJournalExists reports whether a journal is at LayoutJournalPath.
+// It Lstats, so a dangling symlink there counts, and any error other than
+// "not exist" counts too: a journal this process cannot even stat is not
+// proof there isn't one.
+func LayoutJournalExists(dataDir, host string) bool {
+	_, err := os.Lstat(LayoutJournalPath(dataDir, host))
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 // IsControlEndpoint reports whether path is the control channel or

@@ -65,6 +65,21 @@ func reservedSlugs() map[string]bool {
 	return out
 }
 
+// refuseAddNested stops a re-add of a host whose row is on the nested
+// layout. Upsert overwrites the socket, database path and hibernate flag
+// with this verb's flat defaults, which would leave the row pointing at
+// the shared directory over files that live under the instance tree, and
+// the next wake would restore a second database there (design §8.2,
+// downgrade rules). A host with a layout journal is mid-move, row or no
+// row, and a re-add would rewrite what recovery is about to check, so it
+// is refused the same way. A host with no row, or a flat one, goes ahead.
+func refuseAddNested(host string, existing *registry.Route, dataDir string) error {
+	if (existing != nil && provision.NestedPaths(dataDir, *existing)) || provision.LayoutJournalExists(dataDir, host) {
+		return fmt.Errorf("add %s: its paths are nested. revert the layout first; re-adding it would point it back at the shared directory", host)
+	}
+	return nil
+}
+
 func runAdd(args []string) {
 	fs := flag.NewFlagSet("add", flag.ExitOnError)
 	reg := fs.String("registry", defaultRegistry(), "registry database")
@@ -194,6 +209,9 @@ func runAdd(args []string) {
 	existing, err := r.Get(host)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if err := refuseAddNested(host, existing, dataDir()); err != nil {
+		log.Fatalf("%v", err)
 	}
 	route := registry.Route{
 		Host: host, Slug: *slug, Kind: *kind, Socket: *socket, Addr: *addr,
@@ -1375,6 +1393,20 @@ func portGrantConflict(routes []registry.Route, host, tok string) error {
 	return nil
 }
 
+// refuseUnflagNested stops `carlos route --hibernate=false` on a row whose
+// paths are nested. Clearing the flag takes the row out of the activator's
+// management, and the layout revert only quiesces and moves rows the
+// activator manages, so the row's files would be stranded under the
+// instance tree (design §8.2, downgrade rules). The test is by path shape,
+// whatever else the row says, or by a layout journal, which means the row
+// is mid-move and recovery needs it managed.
+func refuseUnflagNested(rt registry.Route, dataDir string) error {
+	if provision.NestedPaths(dataDir, rt) || provision.LayoutJournalExists(dataDir, rt.Host) {
+		return fmt.Errorf("route: %s: its paths are nested. revert the layout first; a nested instance must stay managed so the revert can stop it", rt.Host)
+	}
+	return nil
+}
+
 // runRouteHibernate flips the per-route hibernation opt-in — the first CLI
 // caller registry.SetHibernate has ever had — behind the one rail that makes
 // the capability model coherent: a route whose release declares `daemon` may
@@ -1432,6 +1464,11 @@ func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool)
 		}
 		if daemon {
 			log.Fatalf("route: %s: %s (%s)", rt.Host, daemonHibernateRefusal, note)
+		}
+	}
+	if !on {
+		if err := refuseUnflagNested(rt, dataDir()); err != nil {
+			log.Fatalf("%v", err)
 		}
 	}
 	prefix := ""
@@ -3306,6 +3343,7 @@ func runKeygen(args []string) {
 const statusUsage = `usage: carlos status --dry-run <dir>
        carlos status --live
        carlos status --instances [--account <sqid>]
+       carlos status --layout
 
   --dry-run <dir>  build a throwaway fleet stuffed with fixture secrets
                    (hostnames, a machine id, mid-band fractions), run it
@@ -3336,6 +3374,13 @@ const statusUsage = `usage: carlos status --dry-run <dir>
                     route registry, so an instance on another box in a fleet
                     can land under (platform). Both limits print with the
                     table.
+
+  --layout          which layout each instance is on, one row per host, box by
+                    box: flat (shared /data), nested (its own directory), fenced
+                    (mid-move, will not wake), conflict (two paths claim it,
+                    will not wake), foreign (paths the pass will not touch) or
+                    external (another supervisor owns it). Operator only, through
+                    the console, like --instances.
 `
 
 // RunStatus is the "carlos status" verb: a fixture dry-run and a live read of
@@ -3348,6 +3393,7 @@ func RunStatus(args []string) {
 	liveFlag := fs.Bool("live", false, "read status/boxes/*.json from the status bucket and print per-host metrics")
 	instancesFlag := fs.Bool("instances", false, "one row per awake instance across the fleet, with the account and app it belongs to (operator only, through the console)")
 	acctFilter := fs.String("account", "", "narrow --instances to one account (sqid)")
+	layoutFlag := fs.Bool("layout", false, "which layout each instance is on, one row per host, box by box (operator only, through the console, like --instances)")
 	consoleFlag := consoleOption(fs, "console to ask (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, statusUsage)
 	fs.Parse(args)
@@ -3360,6 +3406,15 @@ func RunStatus(args []string) {
 		// own bucket credentials; this deliberately needs none, which is the
 		// whole point (discussion #11: the alternative was `aws s3 cp`).
 		if err := statusInstances(os.Stdout, *consoleFlag, *acctFilter); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if *layoutFlag {
+		// Console-backed for the identical reason --instances is: the
+		// layout report lives in each box's own private snapshot, and the
+		// console already reads it for its operator page.
+		if err := statusLayout(os.Stdout, *consoleFlag); err != nil {
 			log.Fatal(err)
 		}
 		return

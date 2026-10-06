@@ -481,6 +481,10 @@ func (s *Server) registerCLIRoutes() {
 	// handler, since cliRoute's role set can only narrow SERVICE principals
 	// and a person always passes through it.
 	s.cliRoute("GET /api/cli/status/instances", svcrole.Set{}, s.handleAPIStatusInstances)
+	// carlos status --layout (plan 4, task 5): which layout each instance is
+	// on, box by box. Same posture as the door above — an empty role set, the
+	// operator check inside the handler.
+	s.cliRoute("GET /api/cli/status/layout", svcrole.Set{}, s.handleAPIStatusLayout)
 	// The literal `new` mirrors the browser door (/a/{sqid}/apps/new); no
 	// bare POST .../{app} route exists to collide with, and the mux prefers
 	// the literal if one ever does.

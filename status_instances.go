@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 )
 
 // statusInstanceRow is one awake instance, as the console answers it
@@ -131,6 +132,122 @@ func printStatusInstances(w io.Writer, rows []statusInstanceRow, account string)
 	// way `carlos routes` says whose routes it is showing.
 	mutedf(w, "(accounts are joined against the console's own box's route registry; "+
 		"an instance on another box in a fleet can land under (platform))")
+}
+
+// statusLayoutRow is one host's layout, as the console answers it
+// (internal/console/apistatuslayout.go). Declared here rather than
+// imported, the same wire-struct convention statusInstanceRow above
+// follows.
+type statusLayoutRow struct {
+	Host   string `json:"host"`
+	Layout string `json:"layout"`
+	Reason string `json:"reason"`
+	Note   string `json:"note"`
+}
+
+// statusLayoutBox is one box's layout report.
+type statusLayoutBox struct {
+	Box   string            `json:"box"`
+	Mode  string            `json:"mode"`
+	Stale bool              `json:"stale"`
+	Rows  []statusLayoutRow `json:"rows"`
+	Mixed bool              `json:"mixed"`
+}
+
+func (s *apiSession) statusLayoutList(ctx context.Context) ([]statusLayoutBox, error) {
+	status, body, err := s.getJSON(ctx, "/api/cli/status/layout")
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			// The same bare 404 an unknown route gives, and for the same
+			// reason statusInstanceList's own comment gives: the answer
+			// names every box's own layout, so the refusal must say
+			// nothing about whether the caller holds the operator bit.
+			return nil, errors.New("not found. this needs the fleet-operator bit on your account, " +
+				"or this console predates `carlos status --layout` (deploy a console built from current main)")
+		}
+		return nil, apiErrorFromBody(status, body)
+	}
+	var out struct {
+		Boxes []statusLayoutBox `json:"boxes"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("status layout: unreadable response: %w", err)
+	}
+	return out.Boxes, nil
+}
+
+func statusLayout(w io.Writer, consoleFlag string) error {
+	sess, err := resolveMode(consoleFlag)
+	if err != nil {
+		return err
+	}
+	if sess == nil {
+		return errors.New("carlos status --layout works through a console, and this shell is in direct bucket mode\n" +
+			"(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). Unset the store env and run:\n" +
+			"carlos auth login --console <url>")
+	}
+	boxes, err := sess.statusLayoutList(context.Background())
+	if err != nil {
+		return fmt.Errorf("status --layout: %w", err)
+	}
+	printStatusLayout(w, boxes)
+	return nil
+}
+
+// printStatusLayout renders the door's answer as one row per host, sorted
+// by box then host so two runs diff on the fleet rather than on request
+// order — the door itself sorts, but a caller's own render must not depend
+// on that staying true. The heading is the approved copy verbatim; rows are
+// laid out to match it rather than through a tabwriter, whose dynamic
+// column widths would drift the heading away from what was reviewed the
+// moment any cell is wider than its header word.
+func printStatusLayout(w io.Writer, boxes []statusLayoutBox) {
+	type line struct{ box, host, layout, reason string }
+	var lines []line
+	for _, b := range boxes {
+		name := b.Box
+		if b.Stale {
+			name += " (stale)"
+		}
+		for _, r := range b.Rows {
+			// A note is an event, not a refusal; it shares the column so
+			// the heading stays the approved one.
+			reason := r.Reason
+			if r.Note != "" {
+				if reason != "" {
+					reason += "; "
+				}
+				reason += r.Note
+			}
+			lines = append(lines, line{name, r.Host, r.Layout, reason})
+		}
+	}
+	if len(lines) == 0 {
+		mutedf(w, "no boxes have reported a layout yet")
+		return
+	}
+	sort.Slice(lines, func(i, j int) bool {
+		if lines[i].box != lines[j].box {
+			return lines[i].box < lines[j].box
+		}
+		return lines[i].host < lines[j].host
+	})
+	fmt.Fprintln(w, "BOX  HOST  LAYOUT  REASON")
+	for _, l := range lines {
+		fmt.Fprintf(w, "%s  %s  %s  %s\n", l.box, l.host, l.layout, dashIfEmpty(l.reason))
+	}
+	// A box with nested rows beside flat, foreign or external ones is the
+	// loud case: each of those still shares the agent's uid and mount
+	// namespace, so the nested rows on that box are not isolated from it
+	// yet.
+	for _, b := range boxes {
+		if b.Mixed {
+			fmt.Fprintf(w, "\nWARNING: %s runs nested instances beside flat, foreign or external ones, which share the agent's user and its view of /data. Nested isolation on this box is not in force until none of those remains.\n", b.Box)
+		}
+	}
 }
 
 // cpuCell renders a fraction of one core. A nil reading prints as a dash: the

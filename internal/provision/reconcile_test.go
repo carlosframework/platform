@@ -714,6 +714,156 @@ func TestReconcileConvergingHibernateOffClearsTheReplicationRung(t *testing.T) {
 	}
 }
 
+// nestRow moves a minted flat row onto the nested layout the way the layout
+// pass's compare-and-swap does, so a test can meet a nested row without the
+// pass itself.
+func nestRow(t *testing.T, reg *registry.Registry, dataDir, host string) {
+	t.Helper()
+	if err := reg.SetInstancePaths(host, DefaultDBPath(dataDir, host), DefaultSocket(host),
+		NestedDBPath(dataDir, host), NestedSocket(host)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A record that stops a nested row hibernating is not applied: the row would
+// leave the activator's management with its files under the instance tree,
+// and the revert pass only quiesces rows the activator manages.
+func TestReconcileKeepsANestedRowFlagged(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	on := true
+	rec.Hibernate = &on
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	nestRow(t, reg, cfg.DataDir, rec.Host)
+
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	off := false
+	rec.Hibernate = &off
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !mustGet(t, reg, rec.Host).Hibernate {
+		t.Fatal("the record cleared hibernate on a nested row")
+	}
+	want := "provision: acme.go.tito.io: record asks to clear hibernate but the row's paths are nested; revert the layout first"
+	if !strings.Contains(logged.String(), want) {
+		t.Errorf("no refusal logged; want %q in:\n%s", want, logged.String())
+	}
+	if strings.Contains(logged.String(), "converged acme.go.tito.io hibernate") {
+		t.Errorf("a converge was logged over the refusal:\n%s", logged.String())
+	}
+
+	// A flat row still converges off: the refusal is by path shape.
+	flat := acmeRecord(sqid)
+	flat.Host, flat.Slug = "flat.go.tito.io", "flat"
+	flat.Hibernate = &on
+	if err := CreateRecord(ctx, s, flat); err != nil {
+		t.Fatal(err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	flat.Hibernate = &off
+	putReplace(t, s, RecordKey(sqid, "tito", flat.Host), mustJSON(t, flat))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if mustGet(t, reg, flat.Host).Hibernate {
+		t.Error("a flat row's hibernate did not converge off")
+	}
+}
+
+// A flat row with a layout journal is mid-move, and clearing its flag
+// would strand it the same way, so the record is not applied and the same
+// approved line is logged.
+func TestReconcileKeepsAFlatRowFlaggedWhileAJournalExists(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	on := true
+	rec.Hibernate = &on
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: t.TempDir()}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	journal := LayoutJournalPath(cfg.DataDir, rec.Host)
+	if err := os.MkdirAll(filepath.Dir(journal), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journal, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	off := false
+	rec.Hibernate = &off
+	putReplace(t, s, RecordKey(sqid, "tito", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if NestedPaths(cfg.DataDir, *mustGet(t, reg, rec.Host)) {
+		t.Fatal("setup: the row is nested; this test is about a flat row")
+	}
+	if !mustGet(t, reg, rec.Host).Hibernate {
+		t.Fatal("the record cleared hibernate on a row with a layout journal")
+	}
+	want := "provision: acme.go.tito.io: record asks to clear hibernate but the row's paths are nested; revert the layout first"
+	if !strings.Contains(logged.String(), want) {
+		t.Errorf("no refusal logged; want %q in:\n%s", want, logged.String())
+	}
+}
+
+// A nested row's paths differ from the record's flat derivation by design,
+// so the drift log names the layout rather than a shape mismatch that
+// points the operator at `carlos remove`.
+func TestReconcileNestedRowIsNotShapeDrift(t *testing.T) {
+	s, sqid := setup(t)
+	rec := acmeRecord(sqid)
+	on := true
+	rec.Hibernate = &on
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	nestRow(t, reg, cfg.DataDir, rec.Host)
+
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("provision: acme.go.tito.io: row is on the nested layout (db %q socket %q); the record's shared paths are not drift",
+		NestedDBPath(cfg.DataDir, rec.Host), NestedSocket(rec.Host))
+	if !strings.Contains(logged.String(), want) {
+		t.Errorf("want %q in:\n%s", want, logged.String())
+	}
+	if strings.Contains(logged.String(), "different route SHAPE") {
+		t.Errorf("a nested row was reported as shape drift:\n%s", logged.String())
+	}
+}
+
 // StatusNamed is converged, so it carries Hibernate's tri-state for
 // Hibernate's reason: explicit true reaches the row, explicit false CLEARS
 // it, and absent is not an answer at all.

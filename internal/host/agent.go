@@ -149,7 +149,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
 	"math/rand/v2"
 	"net"
@@ -180,6 +179,7 @@ import (
 	"github.com/carlosframework/platform/internal/fleetapi"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
+	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -332,14 +332,25 @@ func RunAgent(args []string) {
 			// A journal that cannot be read is not proof there isn't one: an
 			// EACCES or EIO on /data/layout must fence the row rather than
 			// wake it as if nothing were in flight, so only a definite
-			// ErrNotExist counts as "no journal".
-			Journal: func(host string) bool {
-				_, err := os.Stat(provision.LayoutJournalPath(dd, host))
-				return !errors.Is(err, fs.ErrNotExist)
-			},
-			Peers: reg.List,
+			// ErrNotExist counts as "no journal". It is the pass's own
+			// predicate, an Lstat, so a symlink planted at the journal path
+			// fences the host rather than being followed.
+			Journal: func(host string) bool { return layout.JournalPresent(dd, host) },
+			Peers:   reg.List,
 		}
-		eb.NestedOK = nestedGate(instancefs.MountNoSymfollow, eb.Control.Ready)
+		// The layout pass is handed this same gate below, so it never makes
+		// a nested tenant this backend would refuse to start. The gate's
+		// first question is about this process itself: the probe of design
+		// §8.5 runs under the instance templates' unit text and cannot see
+		// the edge's, and RestrictSUIDSGID= on carlos-edge.service once made
+		// every openat2 the agent issues answer ENOSYS (#126). A box in
+		// that state wakes nothing nested and migrates nothing, and says
+		// why, instead of failing on the first host's first open.
+		selfCheck := func() error { return instancefs.SelfCheck(dd) }
+		if err := selfCheck(); err != nil {
+			log.Printf("agent: %v (nested wakes and the layout pass refuse until the unit is fixed)", err)
+		}
+		eb.NestedOK = nestedGate(selfCheck, instancefs.MountNoSymfollow, eb.Control.Ready)
 		svc = activator.New(*cfg, &activator.SplitBackend{
 			Exec: eb,
 			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
@@ -376,12 +387,29 @@ func RunAgent(args []string) {
 		// channel that never answers logs and moves on, and the box is no
 		// worse off than before this existed (a leftover unit that keeps
 		// running is exactly what an agent restart left before this pass).
-		if sw, err := eb.Control.Sweep(context.Background()); err != nil {
-			log.Printf("agent: instance sweep: %v (nested wakes refuse until the channel answers)", err)
-		} else if len(sw.Units) > 0 {
-			log.Printf("agent: swept %d instance unit(s) left from a previous agent: %v", len(sw.Units), sw.Units)
-		}
-		svc.Start()
+		//
+		// Then layout recovery (design §8.2, "Recovery is the journal"):
+		// every journal a previous agent left is completed, and the host
+		// converged to the fleet's intent, before Start can wake anything.
+		// The pass is published only after that, so the serial leg never
+		// runs beside recovery.
+		startActivator(context.Background(),
+			func(ctx context.Context) error {
+				sw, err := eb.Control.Sweep(ctx)
+				if err != nil {
+					log.Printf("agent: instance sweep: %v (nested wakes refuse until the channel answers)", err)
+				} else if len(sw.Units) > 0 {
+					log.Printf("agent: swept %d instance unit(s) left from a previous agent: %v", len(sw.Units), sw.Units)
+				}
+				return err
+			},
+			func(ctx context.Context, swept bool) {
+				pass := newLayoutPass(reg, svc, dd, eb.NestedOK, swept)
+				intent := startupRecoveryIntent(ctx, dd, openDeployStore, metricsBoxLabel(os.Getenv, readMachineID()))
+				recoverLayoutAtStart(ctx, pass, intent)
+				armedLayoutPass.Store(pass)
+			},
+			svc.Start)
 		act = svc
 		log.Printf("agent: hibernation activator armed (bucket %s, idle %s)", cfg.Bucket, cfg.Idle)
 
@@ -553,6 +581,10 @@ func RunAgent(args []string) {
 		// the loop always sees the CURRENT probe set: Reload replaces probers
 		// behind this handle without the heartbeat needing to be re-wired.
 		setUpstreamSource(e.UpstreamStates)
+		// The layout pass reloads routing through this as soon as a move
+		// commits, instead of waiting for the 2s registry poll.
+		reload := func() { _ = e.Reload() }
+		layoutReload.Store(&reload)
 		m := edge.NewUsageMeter()
 		e.EnableUsage(m)
 		// Same arming point as the meter: the edge observes an upstream 5xx
@@ -709,14 +741,19 @@ func serveAgentSocket(ctx context.Context, path string, serve func(context.Conte
 }
 
 // nestedGate is what an isolated wake requires of the box (design §8.5,
-// §8.6): the three nosymfollow mounts a nested instance's tree depends on,
-// and a control service that reports ready. The answer is recomputed on
+// §8.6): this process able to make the openat2 call instancefs is built on
+// (self; the edge unit's own hardening is what can take it away, #126),
+// the three nosymfollow mounts a nested instance's tree depends on, and a
+// control service that reports ready. The answer is recomputed on
 // every wake (the mounts are cheap to read; /ready is one short request),
 // so a box that becomes ready needs no agent restart and a box that stops
 // being ready refuses the very next wake rather than the stale verdict a
 // once-at-startup check would give.
-func nestedGate(mounts func(string) (bool, error), ready func(context.Context) error) func() error {
+func nestedGate(self func() error, mounts func(string) (bool, error), ready func(context.Context) error) func() error {
 	return func() error {
+		if err := self(); err != nil {
+			return err
+		}
 		for _, m := range []string{"/data/instances", "/run/carlos/instances", "/run/carlos/logs"} {
 			ok, err := mounts(m)
 			if err != nil {
@@ -936,7 +973,8 @@ var configSyncMu sync.Mutex
 func syncExecSerialized(ctx context.Context, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service) error {
 	configSyncMu.Lock()
 	defer configSyncMu.Unlock()
-	return appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc), os.Getenv("PLATFORM_APPS_DOMAIN"), configAckFunc(ctx, store, "agent"))
+	return appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc), os.Getenv("PLATFORM_APPS_DOMAIN"), configAckFunc(ctx, store, "agent"),
+		appconfig.SkipFenced(func(host string) bool { return layout.JournalPresent(dd, host) }))
 }
 
 // configAckFunc builds the callback config sync's two passes (the root
@@ -1428,6 +1466,7 @@ type fastDeps struct {
 	restartLeg   func(ctx context.Context) // the `carlos restart` check (issue #113), or a test hook
 	wakeLeg      func(ctx context.Context) // the sidecar wake check (design: sidecar members), or a test hook
 	scheduleLeg  func(ctx context.Context) // the schedule converge (spec §6.2), or a test hook; nil = not armed
+	layoutLeg    func(ctx context.Context) // the layout pass (isolated-exec design §8.2), or a test hook; nil = not armed
 	systemLeg    *systemLeg                // the platform self-update leg (spec §4); nil = not armed
 	lastSerial   int64
 	seeded       bool
@@ -1797,7 +1836,9 @@ func logSlow(what string, start time.Time, detail string) {
 //     provisioning change and a wake request together, and it must run on
 //     a box with no CARLOS_SECRETS_KEY too.
 //     The schedule converge (schedule spec §6.2) is a further leg on that same
-//     move, last, for both of the same reasons — see the call site.
+//     move, for both of the same reasons; see the call site. The layout
+//     leg (isolated-exec design §8.2) follows it and only starts a pass in
+//     the background; the system leg's observe comes last.
 //  2. Fast sweep: fastMembers, and only when non-empty one PassFilter over
 //     exactly those hosts — an empty sweep costs zero store reads. After
 //     the sweep, members still unstaged back off; staged members clear
@@ -1840,6 +1881,15 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 			// still run on a box with no CARLOS_SECRETS_KEY.
 			if d.scheduleLeg != nil {
 				d.scheduleLeg(ctx)
+			}
+			// The layout pass converges to the fleet's recorded layout on
+			// every move, after the pass set has minted and staged whatever
+			// the move carried, so a freshly minted row is seen. It only
+			// starts the pass: the pass runs on its own goroutine, because
+			// it can wait on stops, and nothing above or below may wait on
+			// it.
+			if d.layoutLeg != nil {
+				d.layoutLeg(ctx)
 			}
 			// The platform self-update leg rides the move too, last: a
 			// `carlos system update` is a console action like any other, and
@@ -2041,6 +2091,16 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// declarations. Nil when the box has no scheduled work armed, which
 	// fastTick tolerates.
 	d.scheduleLeg = scheduleLegFor(sd)
+	// The layout leg: this box's label is the one its status publishes
+	// under, which is the label an operator scopes a layout request to.
+	layoutBox := metricsBoxLabel(os.Getenv, readMachineID())
+	layoutPasses := &layoutLeg{}
+	layoutPasses.run = func(ctx context.Context) {
+		if runLayoutLeg(ctx, store, layoutBox) {
+			layoutPasses.retryLater(ctx, awakeRetry)
+		}
+	}
+	d.layoutLeg = layoutPasses.kick
 	// The platform self-update leg (spec §4): the sandboxed half, which only
 	// ever fetches into /data and writes a request. It lives here rather than
 	// in a loop of its own because the spread deadline needs a seconds
@@ -2933,6 +2993,11 @@ func statusLoop(reg *registry.Registry) {
 			// One stat (two with a WAL) per database route per tick, which
 			// is what `carlos instances list` and `carlos routes` show as DB.
 			DBBytes: dbFileBytes,
+			// Layout is nil until this box has armed a layout pass (an
+			// activator running, past startup recovery) — see
+			// layoutStatusReport's own doc comment for why nil is the
+			// right absence to publish rather than a guessed mode.
+			Layout: layoutStatusReport(routes),
 		}
 		// The hosts this box is refusing because it cannot provide their
 		// config (amadan #213): private Metrics only, nothing public.

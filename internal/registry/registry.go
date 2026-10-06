@@ -12,6 +12,7 @@ package registry
 import (
 	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -1166,6 +1167,40 @@ func (r *Registry) SetDBPath(host, from, to string) error {
 			return serr
 		}
 		return fmt.Errorf("db_path for %q changed underneath this pass (now %q) — leaving it alone; the next pass decides against the new value", host, cur)
+	}
+	return nil
+}
+
+// ErrPathsChanged is SetInstancePaths's answer when the row's two path
+// columns no longer hold the values the caller compared against.
+var ErrPathsChanged = errors.New("registry: instance paths changed underneath this pass")
+
+// SetInstancePaths moves a row between the flat and the nested layout
+// (isolated-exec design §8.2 step 8): one UPDATE guarded by BOTH columns'
+// current values, so a row that was migrated, reverted or re-added between
+// the pass's read and its write is left exactly as it is, and the caller
+// learns what it holds now. It is SetDBPath's sibling; the two columns are
+// swapped together because a row with one flat path and one nested path is
+// neither layout, and every consumer would refuse it.
+func (r *Registry) SetInstancePaths(host, fromDB, fromSock, toDB, toSock string) error {
+	res, err := r.sql.Exec(`UPDATE routes SET db_path = ?, socket = ? WHERE host = ? AND db_path = ? AND socket = ?`, toDB, toSock, host, fromDB, fromSock)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		var curDB, curSock string
+		serr := r.sql.QueryRow(`SELECT db_path, socket FROM routes WHERE host = ?`, host).Scan(&curDB, &curSock)
+		if serr == sql.ErrNoRows {
+			return fmt.Errorf("no route for host %q", host)
+		}
+		if serr != nil {
+			return serr
+		}
+		return fmt.Errorf("%w: %s now holds db %q socket %q", ErrPathsChanged, host, curDB, curSock)
 	}
 	return nil
 }

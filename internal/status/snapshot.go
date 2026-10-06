@@ -134,6 +134,15 @@ type Probes struct {
 	// out of Metrics.RouteDBBytes rather than published as 0.
 	DBBytes func(dbPath string) *int64
 
+	// Layout is the box's layout report (isolated-exec design §8.4): which
+	// mode the box last converged to and, per instance-kind route, the word
+	// the layout pass's own Classify gave it. The caller (internal/host's
+	// statusLoop) builds it from the armed layout.Pass and the routes it
+	// already listed; nil means no pass is armed on this box, which
+	// CollectBox carries straight through as "nothing to report" rather
+	// than guess at a mode. Hostname-keyed, like Aliases and RouteVersions
+	// above, which is why it lands in Box.Metrics and nowhere else.
+	Layout *LayoutReport
 	// ConfigRefusals is the instances this box is CURRENTLY refusing to take
 	// because it cannot provide their config (amadan #213), as the host's
 	// config guard reports them; nil when it refuses nothing. They land in
@@ -144,6 +153,33 @@ type Probes struct {
 	// ConfigGuard is "" in the normal mode and a words-only note when the
 	// config guard's explicit bypass is in effect on this box (amadan #213).
 	ConfigGuard string
+}
+
+// RowLayout is one instance-kind route's layout, as the box's layout pass
+// classified it (activator.Classify): Layout is one of flat, nested,
+// fenced, conflict, foreign or external, and Reason carries the detail for
+// anything but flat and nested — a path, or another row's host — which is
+// why it is never shown on the console's instance page (see
+// instancepage.go's handleAppInstance): a member sees the word, an operator
+// reading status/boxes/<label>.json sees the reason too.
+type RowLayout struct {
+	Layout string `json:"layout"`
+	Reason string `json:"reason,omitempty"`
+	// Note is the last event the pass recorded for the host that was not
+	// a refusal: what a move quarantined out of the instance directory or
+	// kept aside, and when. Paths, so private like Reason.
+	Note string `json:"note,omitempty"`
+}
+
+// LayoutReport is one box's whole layout picture: Mode is the intent the
+// box last converged to ("none" before any is recorded, "unreadable" when
+// the last read of it failed or named a mode this binary does not know,
+// otherwise "flat" or "nested"), and Rows is every instance-kind route on
+// the box, keyed by host. It carries real hostnames, so — like RowLayout
+// above — it is private: BoxMetrics.Layout, never a field on Box itself.
+type LayoutReport struct {
+	Mode string               `json:"mode"`
+	Rows map[string]RowLayout `json:"rows"`
 }
 
 // ConfigRefusal is one host this box is refusing to take because it cannot
@@ -289,6 +325,13 @@ type BoxMetrics struct {
 	// readers. A host whose file could not be sized is absent, never 0; the
 	// whole map is omitted when no route could be sized.
 	RouteDBBytes map[string]int64 `json:"route_db_bytes,omitempty"`
+	// Layout is Probes.Layout carried straight through — the box's layout
+	// report, hostname-keyed like RouteVersions and RouteDBBytes above, and
+	// private for the identical reason: BuildFleet copies Box's fields into
+	// FleetBox one at a time by name and never names Metrics, so this can
+	// never reach the public fleet.json. nil (the field absent) means the
+	// box has no layout pass armed, not "every route reports flat".
+	Layout *LayoutReport `json:"layout,omitempty"`
 	// ConfigRefusals is the hosts this box is refusing to take because it
 	// cannot provide their config (amadan #213). It is how an operator sees
 	// that a box is keyless, or holds the wrong key, without reading its
@@ -697,7 +740,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" ||
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
 		len(routeVersions) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 ||
-		len(routeDBBytes) > 0 || len(p.ConfigRefusals) > 0 || p.ConfigGuard != "" ||
+		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || p.ConfigGuard != "" ||
 		p.Alerts != nil {
 		box.Metrics = &BoxMetrics{
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
@@ -715,6 +758,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			// alongside another known field above, and omitempty drops it.
 			Upstreams:    p.Upstreams,
 			RouteDBBytes: routeDBBytes,
+			Layout:       p.Layout,
 			// A fresh copy: the guard's own slice is its to mutate.
 			ConfigRefusals:      append([]ConfigRefusal(nil), p.ConfigRefusals...),
 			ConfigRefusalsTotal: p.ConfigRefusalsTotal,

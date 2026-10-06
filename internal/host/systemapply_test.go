@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -113,6 +115,12 @@ func newApplyFixture(t *testing.T, channel, build string) *applyFixture {
 		probeEdge:           func() error { return f.probeErr },
 		edgeStartedThisBoot: func() bool { return f.edgeStartedThisBoot },
 		logf:                t.Logf,
+	}
+	// The layout guard opens the registry only for a candidate that
+	// predates the layout, and closes it; an empty one in the fake data dir
+	// is a flat box.
+	f.a.openRegistry = func() (*registry.Registry, error) {
+		return registry.Open(filepath.Join(f.a.dataDir, "registry.db"))
 	}
 	os.MkdirAll(systemRootDir(f.a.optDir), 0o755)
 	os.MkdirAll(filepath.Join(f.a.etcDir, "systemd", "system"), 0o755)
@@ -1352,4 +1360,166 @@ func armCalls(t *testing.T, plan bootstrapPlan) (enabled, started []string) {
 		t.Fatal(err)
 	}
 	return enabled, started
+}
+
+// seedRoutes writes rows into the fixture's registry and closes it, so the
+// guard's own open is the only one held when Run reads it.
+func (f *applyFixture) seedRoutes(routes ...registry.Route) {
+	f.t.Helper()
+	reg, err := registry.Open(filepath.Join(f.a.dataDir, "registry.db"))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer reg.Close()
+	for _, rt := range routes {
+		if err := reg.Upsert(rt); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+func flatRow(dataDir, host string) registry.Route {
+	return registry.Route{Host: host, Kind: "instance", App: "tito", Channel: "stable", Hibernate: true, Status: "ready",
+		DBPath: provision.DefaultDBPath(dataDir, host), Socket: provision.DefaultSocket(host)}
+}
+
+func nestedRow(dataDir, host string) registry.Route {
+	rt := flatRow(dataDir, host)
+	rt.DBPath, rt.Socket = provision.NestedDBPath(dataDir, host), provision.NestedSocket(host)
+	return rt
+}
+
+// postLayout gives the fixture's candidate the mount unit the layout ships
+// with, which is what makes it a release that understands nested rows.
+func (f *applyFixture) postLayout() {
+	staged := filepath.Join(f.a.stagingDir(), "carlos")
+	f.answer["units:"+staged] += " data-instances.mount"
+}
+
+// A pre-layout candidate would remove the mount units and then serve a
+// nested row from an empty mountpoint directory, so the apply refuses it
+// before anything on the box changes, and names the row in the way.
+func TestApplyRefusesAPreLayoutCandidateOverANestedRow(t *testing.T) {
+	f, req := applyHappy(t)
+	f.seedRoutes(flatRow(f.a.dataDir, "flat.example.com"), nestedRow(f.a.dataDir, "acme.example.com"))
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeRefused || !r.matches("stable", "v2", req.PromotedAt) {
+		t.Fatalf("result = %+v", r)
+	}
+	want := "refused: v2 predates the instance layout, and this box still has: acme.example.com. " +
+		"revert the layout and wait for every row to report flat before installing it"
+	if r.Reason != want {
+		t.Fatalf("reason = %q\nwant     %q", r.Reason, want)
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Fatalf("a refused apply wrote a journal: %+v", j)
+	}
+	if bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir)); !strings.Contains(string(bin), "carlos v1") {
+		t.Fatal("a refused apply swapped the binary")
+	}
+	if f.called("systemctl stop") || f.called("systemctl restart") {
+		t.Fatalf("a refused apply touched systemd: %v", f.calls)
+	}
+}
+
+func TestApplyInstallsAPreLayoutCandidateOverFlatRows(t *testing.T) {
+	f, req := applyHappy(t)
+	f.seedRoutes(flatRow(f.a.dataDir, "flat.example.com"), flatRow(f.a.dataDir, "acme.example.com"))
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied || !r.matches("stable", "v2", req.PromotedAt) {
+		t.Fatalf("result = %+v", r)
+	}
+}
+
+// A candidate that ships the mount units understands nested rows, so the
+// guard never even opens the registry for it.
+func TestApplyInstallsAPostLayoutCandidateOverNestedRows(t *testing.T) {
+	f, req := applyHappy(t)
+	f.postLayout()
+	f.seedRoutes(nestedRow(f.a.dataDir, "acme.example.com"))
+	opened := false
+	f.a.openRegistry = func() (*registry.Registry, error) {
+		opened = true
+		return nil, errors.New("not reached")
+	}
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied || !r.matches("stable", "v2", req.PromotedAt) {
+		t.Fatalf("result = %+v", r)
+	}
+	if opened {
+		t.Error("the guard opened the registry for a candidate that ships the layout")
+	}
+}
+
+// A registry the guard cannot read cannot vouch that nothing is nested.
+func TestApplyRefusesAPreLayoutCandidateWhenTheRegistryWillNotOpen(t *testing.T) {
+	f, _ := applyHappy(t)
+	f.a.openRegistry = func() (*registry.Registry, error) { return nil, errors.New("registry.db: disk I/O error") }
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeRefused || !strings.Contains(r.Reason, "registry.db: disk I/O error") ||
+		!strings.Contains(r.Reason, "predates the instance layout") {
+		t.Fatalf("result = %+v", r)
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Fatalf("a refused apply wrote a journal: %+v", j)
+	}
+}
+
+// Every row a pre-layout release would mishandle is named once: nested by
+// path shape whatever its flags, fenced by a journal, and a journal whose
+// row is gone. Flat rows are not named.
+func TestLayoutReversalIncompleteNamesEveryRowInTheWay(t *testing.T) {
+	dd := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dd, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	unflagged := nestedRow(dd, "unflagged.example.com")
+	unflagged.Hibernate = false
+	for _, rt := range []registry.Route{
+		flatRow(dd, "flat.example.com"),
+		nestedRow(dd, "nested.example.com"),
+		unflagged,
+		flatRow(dd, "moving.example.com"),
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.MkdirAll(filepath.Join(dd, "layout"), 0o700)
+	for _, h := range []string{"moving.example.com", "gone.example.com"} {
+		os.WriteFile(provision.LayoutJournalPath(dd, h), []byte("{}"), 0o600)
+	}
+	// A journal's temp file is not a journal.
+	os.WriteFile(filepath.Join(dd, "layout", ".other.example.com.tmp-1"), []byte("{}"), 0o600)
+
+	got := layoutReversalIncomplete(reg, dd)
+	want := []string{"gone.example.com", "moving.example.com", "nested.example.com", "unflagged.example.com"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("reasons = %q, want %q", got, want)
+	}
+
+	flatOnly := t.TempDir()
+	reg2, err := registry.Open(filepath.Join(flatOnly, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg2.Close()
+	if err := reg2.Upsert(flatRow(flatOnly, "flat.example.com")); err != nil {
+		t.Fatal(err)
+	}
+	if got := layoutReversalIncomplete(reg2, flatOnly); len(got) != 0 {
+		t.Fatalf("a flat box reported %q", got)
+	}
 }

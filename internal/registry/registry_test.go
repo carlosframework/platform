@@ -2,6 +2,7 @@ package registry
 
 import (
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -2798,4 +2799,35 @@ func mustRoute(t *testing.T, reg *Registry, host string) Route {
 		t.Fatalf("no route %s", host)
 	}
 	return *got
+}
+
+// TestSetInstancePathsIsACompareAndSwapOnBothColumns: SetInstancePaths moves
+// a row between the flat and the nested layout by one UPDATE guarded by BOTH
+// path columns' current values, so a row a concurrent pass already moved,
+// reverted or re-added is left exactly as it is rather than overwritten.
+func TestSetInstancePathsIsACompareAndSwapOnBothColumns(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.Upsert(Route{Host: "h.example.com", Kind: "instance", Socket: "/run/carlos/h.example.com.sock", DBPath: "/data/h.example.com.db"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetInstancePaths("h.example.com", "/data/h.example.com.db", "/run/carlos/h.example.com.sock", "/data/instances/h.example.com/h.example.com.db", "/run/carlos/instances/h.example.com/app.sock"); err != nil {
+		t.Fatalf("CAS from the current values: %v", err)
+	}
+	rt := mustRoute(t, r, "h.example.com")
+	if rt.DBPath != "/data/instances/h.example.com/h.example.com.db" || rt.Socket != "/run/carlos/instances/h.example.com/app.sock" {
+		t.Fatalf("row after CAS = %q %q", rt.DBPath, rt.Socket)
+	}
+	// A second CAS from the OLD values misses on both columns and names the current ones.
+	err := r.SetInstancePaths("h.example.com", "/data/h.example.com.db", "/run/carlos/h.example.com.sock", "/x", "/y")
+	if !errors.Is(err, ErrPathsChanged) || !strings.Contains(err.Error(), "/data/instances/h.example.com/h.example.com.db") {
+		t.Fatalf("stale CAS = %v", err)
+	}
+	// A CAS where only ONE column matches also misses: both must agree.
+	err = r.SetInstancePaths("h.example.com", "/data/instances/h.example.com/h.example.com.db", "/run/carlos/h.example.com.sock", "/x", "/y")
+	if !errors.Is(err, ErrPathsChanged) {
+		t.Fatalf("half-matching CAS = %v", err)
+	}
+	if err := r.SetInstancePaths("absent.example.com", "a", "b", "c", "d"); err == nil || strings.Contains(err.Error(), "changed") {
+		t.Fatalf("absent host = %v, want a no-route error", err)
+	}
 }

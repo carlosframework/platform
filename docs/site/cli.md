@@ -1649,6 +1649,34 @@ fleet-wide while the account each one is attributed to comes from the
 console's own box's route registry, so on a multi-box deployment an instance
 running elsewhere can show up under `(platform)` rather than under its tenant.
 
+`--layout` shows which layout each instance is on, box by box. `flat` is the
+shared `/data` every instance used to live in. `nested` is the instance's own
+directory, where it cannot see its neighbours. `fenced` means a move between
+the two is in progress or stopped part way, and `conflict` means two routes
+claim the same directory; neither wakes until that is resolved. `foreign`
+rows have paths the layout pass does not recognise and leaves alone, and
+`external` rows are run by another supervisor. Like `--instances`, it goes
+through the console and is operator only.
+
+A box that runs `nested` instances beside `flat`, `foreign` or `external`
+ones gets a warning after the table. Each of those still shares the agent's
+user and view of `/data`, so the nested ones on that box are not isolated
+until none remains. An instance that is awake when the layout changes is left
+running for up to an hour so it can move while asleep; after that it is
+stopped briefly and moved, and wakes nested on its next request. The `REASON`
+column says how long it has left. Anything found in an instance's new
+directory that the move did not put there is set aside under
+`/data/layout/aside/<host>/` and the move goes on; the `REASON` column notes
+what was set aside and when. An instance that has been stopped for its move
+and then cannot be moved (a file of its has a second name, or its directory
+is a symlink) stays stopped and shows as `fenced` with the reason, across
+agent restarts, until the reason is cleared or the layout is reverted; it
+never goes back to running flat on its own.
+
+```sh
+carlos status --layout
+```
+
 `--dry-run <dir>` is the self-hoster's leak check. It builds a throwaway fleet
 stuffed with fixture secrets, runs it through the real publish path into a
 scratch directory, reads every published object back, and fails if any
@@ -1677,6 +1705,8 @@ list is for people who roll releases without owning the account. It covers
 `status`, `update` from a public release, and `rollback`, but not `--file`: the
 console signs an uploaded build with the deployment key and every box runs it,
 so only an owner can ship one.
+
+A box that has isolated instances refuses to install a platform release from before the instance layout, whether by update or rollback, until its layout has been reverted and every instance reports `flat`.
 
 ```sh
 carlos system update --channel canary

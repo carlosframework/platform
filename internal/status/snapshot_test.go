@@ -49,6 +49,57 @@ func TestBoxMetricsCarryThePlatformSelfUpdateState(t *testing.T) {
 	}
 }
 
+// TestCollectBoxCarriesTheLayoutReport pins Task 5's Probes.Layout: it
+// round-trips through CollectBox into Box.Metrics.Layout and onto the wire
+// under its json names, and a Probes with none produces no "layout" key at
+// all — the same "unknown stays absent, never a guess" rule every other
+// Metrics field follows.
+func TestCollectBoxCarriesTheLayoutReport(t *testing.T) {
+	at := time.Date(2026, 9, 25, 9, 0, 0, 0, time.UTC)
+	report := &LayoutReport{
+		Mode: "nested",
+		Rows: map[string]RowLayout{
+			"h.example.com": {Layout: "nested"},
+			"f.example.com": {Layout: "foreign", Reason: `db "x" socket "y" are neither the flat nor the nested defaults`},
+			"q.example.com": {Layout: "nested", Note: "migrated at 2026-10-06T00:00:00Z: kept aside /data/layout/aside/q.example.com/creds.q-1-ab"},
+		},
+	}
+	b := CollectBox(nil, Probes{Layout: report}, at)
+	if b.Metrics == nil || b.Metrics.Layout == nil {
+		t.Fatalf("metrics.layout missing: %+v", b.Metrics)
+	}
+	if b.Metrics.Layout.Mode != "nested" {
+		t.Errorf("mode = %q, want nested", b.Metrics.Layout.Mode)
+	}
+	if row := b.Metrics.Layout.Rows["h.example.com"]; row.Layout != "nested" || row.Reason != "" {
+		t.Errorf("h.example.com row = %+v", row)
+	}
+	if row := b.Metrics.Layout.Rows["f.example.com"]; row.Layout != "foreign" || row.Reason == "" {
+		t.Errorf("f.example.com row = %+v", row)
+	}
+	out, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"layout":{"mode":"nested"`, `"h.example.com":{"layout":"nested"}`, `"f.example.com":{"layout":"foreign","reason":`, `"q.example.com":{"layout":"nested","note":"migrated at`} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("json lacks %s: %s", want, out)
+		}
+	}
+
+	// A Probes with no Layout at all publishes no "layout" key — not the
+	// field present-and-null, absent entirely, same as every other Metrics
+	// field with nothing to report.
+	b2 := CollectBox(nil, Probes{Release: "v1"}, at)
+	out2, err := json.Marshal(b2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out2), `"layout"`) {
+		t.Fatalf("layout key present with no Layout probe: %s", out2)
+	}
+}
+
 // TestBoxMetricsCarryAlertDelivery pins discussion #192's visibility ask: a
 // box says whether its own alert rules have anywhere to deliver, an
 // all-off answer is published (it is the answer that matters), the field

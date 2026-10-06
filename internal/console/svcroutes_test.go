@@ -121,6 +121,11 @@ var closedDoors = []string{
 	// later. The operator check itself is in the handler, because cliRoute's
 	// Set only narrows service principals and a person always passes it.
 	"GET /api/cli/status/instances",
+	// carlos status --layout (plan 4, task 5): the same fleet-wide,
+	// subject-shaped cut as the door above — which layout every instance on
+	// every box is on is an operator's view, not any one app's, so no
+	// service role is the right holder here either.
+	"GET /api/cli/status/layout",
 	// Enrolling a BOX into a fleet, and rotating or detaching one, is a
 	// human act with a machine's credentials as its output. Same cut.
 	"POST /api/cli/fleets/{account}/new",
@@ -814,8 +819,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 36 {
-		t.Errorf("walked %d closed doors, want all %d (and 36 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, five system doors, two deployment-wide antivirus, and four store-entitlement doors)",
+	if seen != len(closedDoors) || seen != 37 {
+		t.Errorf("walked %d closed doors, want all %d (and 37 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, the layout read, five system doors, two deployment-wide antivirus, and four store-entitlement doors)",
 			seen, len(closedDoors))
 	}
 }
