@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -439,12 +439,12 @@ func runMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec prov
 		// §8.2) is fenced here exactly as Classify fences it for a wake: its
 		// DB may be mid-copy between the flat and nested paths, and neither
 		// location is safe to checkpoint or purge until the journal clears.
-		// Retried next pass, like every other not-yet-ready state above. A
-		// journal that cannot be read is not proof there isn't one, so only
-		// a definite ErrNotExist counts as "no journal": anything else
-		// fences rather than risks the move against a migration this box
-		// simply failed to see.
-		if _, err := os.Stat(provision.LayoutJournalPath(cfg.DataDir, rec.Host)); !errors.Is(err, fs.ErrNotExist) {
+		// Retried next pass, like every other not-yet-ready state above.
+		// JournalPresent Lstats rather than Stats, so a dangling symlink at
+		// the journal path still fences: the pass, the activator, SyncExec
+		// and litestream all share this one predicate for "held", and a
+		// journal this box cannot even read is not proof there isn't one.
+		if layout.JournalPresent(cfg.DataDir, rec.Host) {
 			log.Printf("moves: %s: layout migration in flight; leaving the move for the next pass", rec.Host)
 			return nil
 		}

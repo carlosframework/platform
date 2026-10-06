@@ -1064,7 +1064,17 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// the flip rather than left for an operator to notice, because
 			// it is the one operator-typed value a converge tick can
 			// silently spend.
-			if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate {
+			//
+			// A nested row keeps its flag whatever the record says: only a
+			// row the activator manages is one the layout revert can stop
+			// and move back, so clearing the flag would strand its files
+			// under the instance tree (design §8.2, downgrade rules). A row
+			// with a layout journal is mid-move whatever its paths say, and
+			// recovery needs it managed just the same.
+			if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate && !*rec.Hibernate &&
+				(NestedPaths(cfg.DataDir, existing) || LayoutJournalExists(cfg.DataDir, rec.Host)) {
+				log.Printf("provision: %s: record asks to clear hibernate but the row's paths are nested; revert the layout first", rec.Host)
+			} else if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate {
 				dropped := ""
 				if !*rec.Hibernate && existing.Replication != "" {
 					dropped = fmt.Sprintf(" (replication %q cleared: only a hibernating route's rung is read)", existing.Replication)
@@ -1109,15 +1119,26 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			// widened to prevent. What remains are the columns nothing
 			// converges in place: the route CLASS and the two filesystem paths
 			// derived from it.
-			if want := routeFor(rec, cfg.DataDir, seed); want.Kind != existing.Kind ||
-				(rec.Unit != "" && want.Unit != existing.Unit) ||
+			//
+			// A nested row's paths differ from the record's flat derivation
+			// by design (the layout pass moved them), so when that is the
+			// only difference the line says so, rather than pointing an
+			// operator at `carlos remove`.
+			want := routeFor(rec, cfg.DataDir, seed)
+			unitDrift := rec.Unit != "" && want.Unit != existing.Unit
+			if want.Kind != existing.Kind || unitDrift ||
 				want.Socket != existing.Socket || want.DBPath != existing.DBPath {
-				log.Printf("provision: %s: record describes a different route SHAPE than the row "+
-					"(kind %q/%q unit %q/%q socket %q/%q db %q/%q) — not converged in place; "+
-					"`carlos remove %s` purges this route's capability grants (registry.Delete's contract, "+
-					"not a bug) before the next pass re-mints it, so treat that as a last resort, not a routine fix",
-					rec.Host, want.Kind, existing.Kind, want.Unit, existing.Unit,
-					want.Socket, existing.Socket, want.DBPath, existing.DBPath, rec.Host)
+				if want.Kind == existing.Kind && !unitDrift && NestedPaths(cfg.DataDir, existing) {
+					log.Printf("provision: %s: row is on the nested layout (db %q socket %q); the record's shared paths are not drift",
+						rec.Host, existing.DBPath, existing.Socket)
+				} else {
+					log.Printf("provision: %s: record describes a different route SHAPE than the row "+
+						"(kind %q/%q unit %q/%q socket %q/%q db %q/%q) — not converged in place; "+
+						"`carlos remove %s` purges this route's capability grants (registry.Delete's contract, "+
+						"not a bug) before the next pass re-mints it, so treat that as a last resort, not a routine fix",
+						rec.Host, want.Kind, existing.Kind, want.Unit, existing.Unit,
+						want.Socket, existing.Socket, want.DBPath, existing.DBPath, rec.Host)
+				}
 			}
 		default:
 			// A route exists that this pass did not mint. If it is the same

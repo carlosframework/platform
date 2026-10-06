@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -1096,6 +1097,38 @@ func TestNestedHelpersAreKeyedByInstanceID(t *testing.T) {
 	}
 	if got, want := LogSocket(long, "sidecar"), "/run/carlos/logs/"+iid+".sidecar.sock"; got != want {
 		t.Errorf("LogSocket = %q, want %q", got, want)
+	}
+}
+
+// NestedPaths is a path-shape test and nothing more: it must answer true
+// for a row that left management (unflagged, unit-backed) and for a row
+// whose paths are nested but not the exact defaults, because the downgrade
+// guards have to see every row a pre-layout release would mishandle.
+func TestNestedPathsIsShapeOnly(t *testing.T) {
+	host := "acme.example.com"
+	for _, tc := range []struct {
+		name string
+		rt   registry.Route
+		want bool
+	}{
+		{"flat defaults", registry.Route{Host: host, Hibernate: true, DBPath: DefaultDBPath("/data", host), Socket: DefaultSocket(host)}, false},
+		{"nested defaults", registry.Route{Host: host, Hibernate: true, DBPath: NestedDBPath("/data", host), Socket: NestedSocket(host)}, true},
+		{"nested and unflagged", registry.Route{Host: host, DBPath: NestedDBPath("/data", host), Socket: NestedSocket(host)}, true},
+		{"nested db only, off the default name", registry.Route{Host: host, Backing: registry.BackingUnit, DBPath: "/data/instances/other/x.db"}, true},
+		{"nested socket only", registry.Route{Host: host, Socket: "/run/carlos/instances/zz/app.sock"}, true},
+		{"the instances directory itself", registry.Route{Host: host, DBPath: "/data/instances", Socket: "/run/carlos/instances"}, false},
+		{"a sibling that shares the prefix", registry.Route{Host: host, DBPath: "/data/instances-old/x.db", Socket: "/run/carlos/instancesx/app.sock"}, false},
+		{"another data dir", registry.Route{Host: host, DBPath: "/srv/instances/a/a.db"}, false},
+		// A hand-edited row is read as the kernel would resolve it.
+		{"a doubled slash in the db", registry.Route{Host: host, DBPath: "/data//instances/a/a.db"}, true},
+		{"a doubled slash in the socket", registry.Route{Host: host, Socket: "/run/carlos//instances/zz/app.sock"}, true},
+		{"a dot segment in the db", registry.Route{Host: host, DBPath: "/data/./instances/a/a.db"}, true},
+		{"a dot segment in the socket", registry.Route{Host: host, Socket: "/run/carlos/./instances/zz/app.sock"}, true},
+		{"a dot-dot segment that leaves the tree", registry.Route{Host: host, DBPath: "/data/instances/../a.db"}, false},
+	} {
+		if got := NestedPaths("/data/", tc.rt); got != tc.want {
+			t.Errorf("%s: NestedPaths = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

@@ -350,6 +350,36 @@ func TestMovesPassCutFencedWhenTheJournalCannotBeRead(t *testing.T) {
 	}
 }
 
+// TestMovesPassCutFencedByDanglingJournalSymlink pins the same fence for a
+// dangling symlink at the journal path: os.Stat follows the link and reports
+// ErrNotExist for a target that is gone, which would read as "no journal"
+// even though something still sits at the path. Lstat sees the link itself
+// and does not resolve it, so the cut must fence here exactly as it does for
+// a regular journal file.
+func TestMovesPassCutFencedByDanglingJournalSymlink(t *testing.T) {
+	h := newMoveHarness(t)
+	host := "a.go.example.com"
+	h.record(t, host, provision.MoveRequest("uk", time.Now()), provision.MovePromoteReady(time.Now()), provision.MoveMarkCutting())
+	h.f.put("data-ie", "instances/"+host+"/generations/g/snapshot", "e1")
+	journal := provision.LayoutJournalPath(h.cfg.DataDir, host)
+	if err := os.MkdirAll(filepath.Dir(journal), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(filepath.Dir(journal), "gone.json"), journal); err != nil {
+		t.Fatal(err)
+	}
+	h.quiet = true
+	if err := movesPass(context.Background(), h.s, h.worker()); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.f.ops) != 0 {
+		t.Fatalf("cut proceeded past a dangling journal symlink: %v", h.f.ops)
+	}
+	if got := h.read(t, host); got.Region != "ie" || got.Move.State != provision.MoveCutting {
+		t.Fatalf("cut state advanced past a dangling journal symlink: %+v", got)
+	}
+}
+
 // A cutting move for a nested row checkpoints the row's OWN DBPath, not the
 // legacy <DataDir>/<host>.db guess: a nested row's DB lives under
 // provision.InstanceDir and the flat guess names a file that was never

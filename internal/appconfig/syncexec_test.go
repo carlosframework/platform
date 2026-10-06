@@ -176,6 +176,64 @@ func TestSyncExecWritesANestedRouteIntoItsInstanceDir(t *testing.T) {
 	}
 }
 
+// TestSyncExecSkipsAHostTheLayoutPassHolds pins the second net under the
+// layout pass: a host with a migration journal is between two directories,
+// so SyncExec writes no bundle for it at either path, bounces nothing, and
+// says why, while a sibling on the same pass converges as usual.
+func TestSyncExecSkipsAHostTheLayoutPassHolds(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatalf("SetEnv: %v", err)
+	}
+	held, sibling := "inst.example.com", "other.example.com"
+	if err := os.MkdirAll(provision.InstanceDir(dd, held), 0o755); err != nil {
+		t.Fatalf("mkdir instance dir: %v", err)
+	}
+	for _, rt := range []registry.Route{
+		{Host: held, Kind: "instance", App: "eleven", Account: "bab",
+			Status: "ready", DBPath: provision.NestedDBPath(dd, held), Socket: provision.NestedSocket(held)},
+		{Host: sibling, Kind: "instance", App: "eleven", Account: "bab",
+			Status: "ready", Socket: "/run/carlos/" + sibling + ".sock"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatalf("Upsert: %v", err)
+		}
+	}
+	var bounced []string
+	bounce := func(h string) error { bounced = append(bounced, h); return nil }
+	var asked []string
+	fenced := func(h string) bool { asked = append(asked, h); return h == held }
+	out := captureStdout(t, func() {
+		if err := SyncExec(ctx, reg, s, pk, dd, bounce, "", nil, SkipFenced(fenced)); err != nil {
+			t.Fatalf("SyncExec: %v", err)
+		}
+	})
+	for _, path := range []string{
+		filepath.Join(provision.InstanceDir(dd, held), held+".config.env"),
+		filepath.Join(dd, held+".config.env"),
+	} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("a held host's bundle was written at %s (err %v)", path, err)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(dd, sibling+".config.env")); err != nil || string(got) != "LOG_LEVEL=debug\n" {
+		t.Errorf("sibling bundle = %q, %v", got, err)
+	}
+	if len(bounced) != 1 || bounced[0] != sibling {
+		t.Errorf("bounced = %v, want exactly [%s]", bounced, sibling)
+	}
+	if !strings.Contains(out, held+": layout migration in flight; bundle not written this pass") {
+		t.Errorf("the skip was not reported:\n%s", out)
+	}
+	if !slices.Contains(asked, held) || !slices.Contains(asked, sibling) {
+		t.Errorf("fenced was asked about %v", asked)
+	}
+}
+
 // TestSyncExecFIFOAtANestedBundleDoesNotHangThePass pins the review fix: a
 // nested row's existing bundle is read through instancefs, so a FIFO a
 // tenant planted at that name (isolated-exec design §3.3, no tenant-planted

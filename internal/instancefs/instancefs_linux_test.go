@@ -260,3 +260,26 @@ func TestReadBeneathLimitRefusesALargeFile(t *testing.T) {
 		t.Fatalf("exact limit: %d bytes, %v", len(got), err)
 	}
 }
+
+// TestSelfCheckPassesWhereOpenat2Works pins the shape of the agent's own
+// openat2 check: a plain directory passes, a symlinked one is refused as a
+// symlink (the same rule as every other open here), and a missing one
+// reports its own error rather than ErrOpenat2Unavailable, which is kept
+// for the one answer that means the call itself was blocked.
+func TestSelfCheckPassesWhereOpenat2Works(t *testing.T) {
+	dir := t.TempDir()
+	if err := SelfCheck(dir); err != nil {
+		t.Fatalf("SelfCheck(%s) = %v, want nil", dir, err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := SelfCheck(link); !errors.Is(err, ErrSymlink) {
+		t.Errorf("SelfCheck(symlink) = %v, want ErrSymlink", err)
+	}
+	err := SelfCheck(filepath.Join(dir, "missing"))
+	if err == nil || errors.Is(err, ErrOpenat2Unavailable) {
+		t.Errorf("SelfCheck(missing) = %v, want ENOENT and not ErrOpenat2Unavailable", err)
+	}
+}

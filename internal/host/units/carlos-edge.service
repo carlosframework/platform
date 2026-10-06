@@ -51,7 +51,26 @@ ProtectProc=invisible
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 RestrictRealtime=yes
-RestrictSUIDSGID=yes
+# No RestrictSUIDSGID=: systemd cannot read the mode inside openat2's
+# open_how, so it refuses openat2 outright (ENOSYS), and the agent's every
+# open under an instance directory, and every rename of the layout pass,
+# is an openat2 (isolated-exec design R15; the templates lost the line
+# first and this unit was found still carrying it, #126). R15's reasoning
+# for the templates carries here, and the one capability this unit holds
+# does not change it: a set-id file is a threat through CAP_CHOWN,
+# CAP_FSETID or CAP_SETUID, none of which is in the bounding set, so
+# anything the agent could mark set-id is owned by carlos and gains carlos
+# only to a process that is not already carlos and is not under
+# no_new_privs. The agent and its flat children run under
+# NoNewPrivileges=; the nested templates hold no capabilities and see only
+# their own directories; /run is nosuid, and the instance trees under
+# /data are mounted nosuid. The agent passes no set-id bit anywhere
+# (instancefs strips modes to their permission bits), so what is left is a
+# compromised agent handing its own uid to a lower-privileged unit, which
+# is no gain for an attacker that already has it. The agent checks openat2
+# in its own unit at start (instancefs.SelfCheck) and refuses nested wakes
+# and the layout pass while the call is blocked, so this line coming back
+# is loud, not a half-migrated host.
 LockPersonality=yes
 # Pure Go — the binary never maps writable+executable memory.
 MemoryDenyWriteExecute=yes

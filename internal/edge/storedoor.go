@@ -356,6 +356,8 @@ func canonicalPrefix(raw string) (string, bool) {
 //	bootstrap/carlos                  the sanctioned self-update path (F7);
 //	                                  stays until update-platform-binary.sh
 //	                                  is retired (spec §10)
+//	control/layout.json               the fleet's layout intent (isolated-exec
+//	                                  design §8.2) — see release.LayoutIntentKey()
 //	control/system/<c>/<ch>.json      its platform channel pointer (system
 //	                                  update spec §3) — see systemReadKey
 //	bootstrap/router/<v>/<asset>      a mirrored platform artifact — see
@@ -377,6 +379,12 @@ func canonicalPrefix(raw string) (string, bool) {
 // binding takeover guard and the heartbeat both read their own object first.
 // It grants access to nothing beyond what aclWrite already grants.
 //
+// control/layout.json is not in F3's enumeration either, and is granted for
+// the same reason control/serial is: every box needs the fleet's layout
+// intent to converge (isolated-exec design §8.2), and the object holds
+// nothing more than a mode and a box label, never tenant data. Write stays
+// console-only: aclWrite never answers true for it.
+//
 // domains/ is different in kind, not degree (#151): a claim record
 // (domains.Claim) is a hostname→account/app/route binding, and that binding
 // is cross-tenant-readable BY DESIGN — it is exactly the information DNS and
@@ -391,7 +399,7 @@ func aclRead(sqid, fleet, key string) bool {
 		return false
 	}
 	switch key {
-	case "control/serial", "bootstrap/carlos":
+	case "control/serial", "bootstrap/carlos", release.LayoutIntentKey():
 		return true
 	}
 	if systemReadKey(key) {

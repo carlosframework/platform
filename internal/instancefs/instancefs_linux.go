@@ -42,6 +42,28 @@ func openDir(dir string) (int, error) {
 	return fd, nil
 }
 
+// SelfCheck is the one call a process makes before it trusts the rest of
+// this package: it opens dir exactly as openDir does and reports whether
+// the kernel let the call through at all. It exists because a seccomp
+// filter is invisible from inside: the agent would learn of one from the
+// first nested open that fails, which is to say from a layout migration
+// half-way through its first host. ENOSYS is ErrOpenat2Unavailable, named
+// so a gate can say what to fix; any other error is dir's own and is
+// returned as it is. The probe unit of design §8.5 runs under the
+// instance templates' text and so cannot see the edge unit's; this is the
+// edge's own check, run by the agent in its own unit.
+func SelfCheck(dir string) error {
+	fd, err := openDir(dir)
+	if err != nil {
+		if errors.Is(err, unix.ENOSYS) {
+			return fmt.Errorf("%w: %s", ErrOpenat2Unavailable, dir)
+		}
+		return err
+	}
+	unix.Close(fd)
+	return nil
+}
+
 // OpenBeneath opens name under dir with openat2, following no symlink at
 // any component and never leaving dir. Every open, whatever its flags,
 // carries O_NONBLOCK on the wire and is then checked with fstat: a FIFO

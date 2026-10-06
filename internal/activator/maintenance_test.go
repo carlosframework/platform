@@ -629,3 +629,139 @@ func TestMaintenanceFailedAcquireReleasesReturnedLease(t *testing.T) {
 		t.Fatal("failed acquisition became stop proof", err)
 	}
 }
+
+// TestFencedReportsAnInstalledFenceUntilItIsLifted: Fenced is the layout
+// pass's own affirmative read of what FenceAndStop and LiftFence leave
+// behind, so it must agree with them at every step rather than invert
+// wakeAllowed's private sense of the same map.
+func TestFencedReportsAnInstalledFenceUntilItIsLifted(t *testing.T) {
+	a, e, _, _, _ := maintenanceAwake(t)
+	if a.Fenced(e.host) {
+		t.Fatal("fence reported before one was installed")
+	}
+	if _, err := a.FenceAndStop(maintenanceContext(t, time.Second), e.host, 1); err != nil {
+		t.Fatal(err)
+	}
+	if !a.Fenced(e.host) {
+		t.Fatal("fence not reported as installed")
+	}
+	if !a.LiftFence(e.host, 1) {
+		t.Fatal("LiftFence reported nothing to release")
+	}
+	if a.Fenced(e.host) {
+		t.Fatal("fence still reported after it was released")
+	}
+}
+
+// TestFenceGenerationReportsTheHeldGeneration: the layout pass tells its
+// own kept fence from another operation's by the generation, so the read
+// must say exactly which generation holds, and 0 once none does.
+func TestFenceGenerationReportsTheHeldGeneration(t *testing.T) {
+	a, e, _, _, _ := maintenanceAwake(t)
+	if g := a.FenceGeneration(e.host); g != 0 {
+		t.Fatalf("generation %d before any fence", g)
+	}
+	if _, err := a.FenceAndStop(maintenanceContext(t, time.Second), e.host, 9); err != nil {
+		t.Fatal(err)
+	}
+	if g := a.FenceGeneration(e.host); g != 9 {
+		t.Fatalf("generation = %d, want 9", g)
+	}
+	a.LiftFence(e.host, 9)
+	if g := a.FenceGeneration(e.host); g != 0 {
+		t.Fatalf("generation %d after the lift", g)
+	}
+}
+
+// TestStopUncertainCoversLiveEntriesAndIncompleteHistory: a pass deciding
+// whether ErrStopUnproven can be treated as a completed stop needs both
+// halves of this: an entry that is still live right now (waking, awake or
+// stopping), and a past stop observation that never finished every check.
+// It must answer false for a host it has never seen at all, since that is
+// not evidence of anything.
+func TestStopUncertainCoversLiveEntriesAndIncompleteHistory(t *testing.T) {
+	a, e, main, _, _ := maintenanceAwake(t)
+
+	if !a.StopUncertain(e.host) {
+		t.Fatal("a live entry must read as stop-uncertain")
+	}
+	if a.StopUncertain("never-seen.example") {
+		t.Fatal("a host with no entry and no history must not read as uncertain")
+	}
+
+	// Drive the entry through an ordinary stop that fails, which removes the
+	// entry but leaves an incomplete observation in stopHistory.
+	main.err = errors.New("stop refused")
+	a.mu.Lock()
+	a.beginStopLocked(e)
+	done := e.stopped
+	a.mu.Unlock()
+	<-done
+	if a.Owns(e.host) {
+		t.Fatal("entry should have been forgotten once the stop finished")
+	}
+	if !a.StopUncertain(e.host) {
+		t.Fatal("an incomplete stop observation must read as uncertain")
+	}
+
+	// A different host's clean stop completes its observation and leaves no
+	// live entry either. StopUncertain must read false for it, proving the
+	// predicate is per-host rather than sticky once anything has failed.
+	clean, ce, _, _, _ := maintenanceAwake(t)
+	if proof, err := clean.FenceAndStop(maintenanceContext(t, time.Second), ce.host, 1); err != nil || !proof.Matches(ce.host, 1) {
+		t.Fatalf("checked clean stop: %v", err)
+	}
+	if clean.StopUncertain(ce.host) {
+		t.Fatal("a complete stop observation with no live entry must not read as uncertain")
+	}
+}
+
+// TestFenceAndStopIfUnfencedRefusesAnyHeldFence: the layout pass shares the
+// one fence slot per host with the residence move, and FenceAndStop would
+// replace a lower generation. The exclusive variant decides under the same
+// lock that installs, so a fence of any generation, lower, equal or
+// higher, refuses it and stays exactly as it was, and nothing is stopped.
+func TestFenceAndStopIfUnfencedRefusesAnyHeldFence(t *testing.T) {
+	for _, held := range []uint64{5, 10, 20} {
+		t.Run(fmt.Sprint(held), func(t *testing.T) {
+			a, e, main, _, _ := maintenanceAwake(t)
+			a.mu.Lock()
+			a.fences = map[string]uint64{e.host: held}
+			a.mu.Unlock()
+			_, err := a.FenceAndStopIfUnfenced(maintenanceContext(t, time.Second), e.host, 10)
+			if !errors.Is(err, ErrFenceHeld) {
+				t.Fatalf("err = %v, want ErrFenceHeld", err)
+			}
+			a.mu.Lock()
+			got := a.fences[e.host]
+			a.mu.Unlock()
+			if got != held {
+				t.Fatalf("held fence is %d, want %d", got, held)
+			}
+			if main.calls.Load() != 0 || !a.Owns(e.host) {
+				t.Fatal("a refused exclusive fence stopped the host")
+			}
+		})
+	}
+}
+
+// TestFenceAndStopIfUnfencedIsFenceAndStopOnAnUnfencedHost: with no fence
+// held it installs, stops and proves exactly as FenceAndStop does.
+func TestFenceAndStopIfUnfencedIsFenceAndStopOnAnUnfencedHost(t *testing.T) {
+	a, e, _, _, _ := maintenanceAwake(t)
+	proof, err := a.FenceAndStopIfUnfenced(maintenanceContext(t, time.Second), e.host, 7)
+	if err != nil || !proof.Matches(e.host, 7) {
+		t.Fatalf("exclusive fence on an unfenced awake host: %v", err)
+	}
+	if !a.Fenced(e.host) || a.Owns(e.host) {
+		t.Fatal("not fenced and stopped")
+	}
+	// An entry-less host with no stop on record answers ErrStopUnproven
+	// with its fence installed, as FenceAndStop does.
+	if _, err := a.FenceAndStopIfUnfenced(maintenanceContext(t, time.Second), "idle.example", 3); !errors.Is(err, ErrStopUnproven) {
+		t.Fatalf("entry-less host: %v", err)
+	}
+	if !a.LiftFence("idle.example", 3) {
+		t.Fatal("the unproven exclusive fence was not installed at its generation")
+	}
+}

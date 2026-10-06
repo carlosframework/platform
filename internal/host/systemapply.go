@@ -16,10 +16,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/cliflag"
+	"github.com/carlosframework/platform/internal/layout"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/version"
 )
@@ -28,6 +33,13 @@ import (
 // carlos-system-update.service (or --recover from carlos-system-recover).
 // Every box-changing step is journaled first; every run begins with
 // recovery; root reads ONE file under /data and treats it as a hint.
+//
+// The layout guard (layoutReversalReasons) also touches /data: it opens
+// the registry, lists /data/layout, and Lstats the journals there. That
+// grants no new privilege. Root's adopt, stage and restart passes already
+// open the same registry, the listing and the Lstats follow no symlink
+// and read no journal's contents, and all the guard can do with what it
+// finds is refuse the install.
 
 const (
 	systemEdgeUnit      = "carlos-edge"
@@ -125,6 +137,19 @@ func openSystemStore(ctx context.Context) (release.Store, ed25519.PublicKey, err
 	return store, pub, nil
 }
 
+// openSystemRegistry is the production openRegistry: the box's registry,
+// opened as the root passes open it so any WAL files the open creates end
+// up owned by the service user, and wrapped with its path so a refusal
+// that names an open error says which file.
+func openSystemRegistry(dataDir string) (*registry.Registry, error) {
+	path := filepath.Join(dataDir, "registry.db")
+	reg, err := openServiceRegistry(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return reg, nil
+}
+
 // productionSysOps is the real box behind the seam.
 func productionSysOps() sysOps {
 	return sysOps{
@@ -179,7 +204,11 @@ type systemApplier struct {
 	// openStore is called once, by verifyPointer, and only on a run that
 	// has a request to answer. --recover never calls it: see
 	// openSystemStore for why that matters at boot.
-	openStore      func(ctx context.Context) (release.Store, ed25519.PublicKey, error)
+	openStore func(ctx context.Context) (release.Store, ed25519.PublicKey, error)
+	// openRegistry is called only when the candidate predates the instance
+	// layout, to see whether anything on the box is still nested. Nil means
+	// openSystemRegistry over dataDir.
+	openRegistry   func() (*registry.Registry, error)
 	channel        string
 	optDir         string
 	dataDir        string
@@ -339,6 +368,17 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 	newPlan, newUnits, err := a.stagePlan(ctx, staged, newDir)
 	if err != nil {
 		return a.record(req, fmt.Errorf("%w: candidate bootstrap: %v", errSystemRefused, err))
+	}
+	// A release before the instance layout ships no data-instances.mount,
+	// so installing it disables the mount units and then serves every
+	// nested row from an empty mountpoint directory (design §8.2, "That
+	// order is enforced"). The candidate's own staged unit set is the
+	// evidence of which kind of release it is. Refused here, before the
+	// journal, so a refusal leaves the box exactly as it was.
+	if !slices.Contains(newUnits, layoutMountUnit) {
+		if reasons := a.layoutReversalReasons(); len(reasons) > 0 {
+			return a.record(req, fmt.Errorf("%w: "+systemApplyLayoutRefusal, errSystemRefused, target, strings.Join(reasons, ", ")))
+		}
 	}
 	// Only the unit set is taken from the return: a rollback picks this
 	// staging up as it stands, plan.json and all, rather than exec'ing the
@@ -503,6 +543,71 @@ func (a *systemApplier) stagePlan(ctx context.Context, binary, dir string) (boot
 		return bootstrapPlan{}, nil, err
 	}
 	return plan, units, nil
+}
+
+// layoutMountUnit is the unit whose presence in a candidate's staged set
+// marks a release that understands the nested layout.
+const layoutMountUnit = "data-instances.mount"
+
+// systemApplyLayoutRefusal takes the release and the rows in its way.
+const systemApplyLayoutRefusal = "%s predates the instance layout, and this box still has: %s. revert the layout and wait for every row to report flat before installing it"
+
+// layoutReversalReasons opens the registry and lists what stands in the
+// way of a release before the layout. A registry that will not open cannot
+// vouch that nothing is nested, so its error is itself a reason.
+func (a *systemApplier) layoutReversalReasons() []string {
+	open := a.openRegistry
+	if open == nil {
+		open = func() (*registry.Registry, error) { return openSystemRegistry(a.dataDir) }
+	}
+	reg, err := open()
+	if err != nil {
+		return []string{err.Error()}
+	}
+	defer reg.Close()
+	return layoutReversalIncomplete(reg, a.dataDir)
+}
+
+// layoutReversalIncomplete names, once each and sorted, every host a
+// release before the layout would mishandle: a row whose paths are nested
+// by shape (provision.NestedPaths, whatever its flags, so a row that left
+// management is still seen), a row the layout pass's own classification
+// calls fenced or in conflict, and a host with a migration journal whether
+// or not its row still exists. A registry that cannot be listed, or a
+// journal directory that cannot be read, is named as such rather than
+// taken for an empty box.
+func layoutReversalIncomplete(reg *registry.Registry, dataDir string) []string {
+	named := map[string]bool{}
+	var extra []string
+	routes, err := reg.List()
+	if err != nil {
+		extra = append(extra, err.Error())
+	}
+	pass := layout.Pass{Registry: reg, DataDir: dataDir}
+	for _, rt := range routes {
+		if provision.NestedPaths(dataDir, rt) {
+			named[rt.Host] = true
+			continue
+		}
+		if l, _ := pass.Classify(rt, routes); l == activator.LayoutFenced || l == activator.LayoutConflict {
+			named[rt.Host] = true
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(dataDir, "layout"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		extra = append(extra, err.Error())
+	}
+	for _, e := range entries {
+		if host, ok := strings.CutSuffix(e.Name(), ".json"); ok && !strings.HasPrefix(host, ".") && layout.JournalPresent(dataDir, host) {
+			named[host] = true
+		}
+	}
+	reasons := make([]string, 0, len(named)+len(extra))
+	for h := range named {
+		reasons = append(reasons, h)
+	}
+	slices.Sort(reasons)
+	return append(reasons, extra...)
 }
 
 func (a *systemApplier) journal(j systemJournal) error {

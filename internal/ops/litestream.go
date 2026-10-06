@@ -22,6 +22,7 @@ package ops
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -32,6 +33,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -321,14 +323,30 @@ func consoleDBPath(dataDir string) string {
 }
 
 func FleetDBs(reg *registry.Registry, dataDir string) ([]string, error) {
-	dbs, _, err := FleetDBsWithSkipped(reg, dataDir)
+	dbs, _, err := FleetDBsWithSkipped(reg, dataDir, nil)
 	return dbs, err
+}
+
+// LayoutJournalPresent is the layout pass's "held" predicate for dataDir: a
+// host has a migration journal unless its journal path is definitely absent.
+// A journal that cannot be read is not proof there is none. It is the same
+// test internal/layout's JournalPresent makes, spelled out here so this
+// package does not depend on the pass.
+func LayoutJournalPresent(dataDir string) func(host string) bool {
+	return func(host string) bool {
+		_, err := os.Lstat(provision.LayoutJournalPath(dataDir, host))
+		return !errors.Is(err, os.ErrNotExist)
+	}
 }
 
 // FleetDBsWithSkipped is FleetDBs, plus the files under dataDir it declined to
 // claim — see the "glob proposes, registry disposes" note inside. The verb
 // prints them; nothing here is dropped without being named.
-func FleetDBsWithSkipped(reg *registry.Registry, dataDir string) (dbs []string, skipped []string, err error) {
+//
+// fenced, when non-nil, names hosts the layout pass holds mid-move. Such a
+// host's row does not claim its database, so the file is named among the
+// skipped instead of being replicated from a directory it is leaving.
+func FleetDBsWithSkipped(reg *registry.Registry, dataDir string, fenced func(host string) bool) (dbs []string, skipped []string, err error) {
 	routes, err := reg.List()
 	if err != nil {
 		return nil, nil, err
@@ -384,9 +402,10 @@ func FleetDBsWithSkipped(reg *registry.Registry, dataDir string) (dbs []string, 
 		filepath.Clean(consoleDBPath(dataDir)):                true,
 	}
 	for _, r := range routes {
-		if r.DBPath != "" {
-			claimed[filepath.Clean(r.DBPath)] = true
+		if r.DBPath == "" || (fenced != nil && fenced(r.Host)) {
+			continue
 		}
+		claimed[filepath.Clean(r.DBPath)] = true
 	}
 	var globbed []string
 	for _, p := range matches {

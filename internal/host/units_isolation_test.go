@@ -35,11 +35,35 @@ func TestCarlosSliceCarriesTheOuterWall(t *testing.T) {
 			t.Errorf("carlos-edge.service still carries %q; the wall is the slice's now", never)
 		}
 	}
-	// What must NOT change on the edge unit.
+	// What must NOT change on the edge unit. The bounding set and
+	// NoNewPrivileges= are here because dropping RestrictSUIDSGID= (below)
+	// rests on them: with no CAP_CHOWN, CAP_FSETID or CAP_SETUID a set-id
+	// file the agent makes is owned by carlos, and under no_new_privs its
+	// own children ignore the bit.
 	for _, keep := range []string{"OOMPolicy=continue", "Delegate=cpu memory io pids", "User=carlos",
-		"AmbientCapabilities=CAP_NET_BIND_SERVICE", "ReadWritePaths=/data /run/carlos", "RestrictNamespaces=yes"} {
+		"AmbientCapabilities=CAP_NET_BIND_SERVICE", "CapabilityBoundingSet=CAP_NET_BIND_SERVICE", "NoNewPrivileges=yes",
+		"ReadWritePaths=/data /run/carlos", "RestrictNamespaces=yes"} {
 		if !strings.Contains(e, keep) {
 			t.Errorf("carlos-edge.service lost %q", keep)
+		}
+	}
+	// RestrictSUIDSGID= makes openat2 answer ENOSYS, and the agent runs in
+	// this unit: its nested opens and every rename of the layout pass are
+	// openat2 calls (#126, the plan 4 blocker). The probe cannot see this
+	// unit's text, so the test pins it.
+	for _, line := range strings.Split(e, "\n") {
+		if strings.HasPrefix(line, "RestrictSUIDSGID=") {
+			t.Errorf("carlos-edge.service carries %q, which blocks openat2 for the agent", line)
+		}
+	}
+	// The same argument needs every other unit that runs as carlos, or
+	// could execute something under /data, to ignore set-id bits too:
+	// /data itself carries no nosuid, so NoNewPrivileges= on each of them
+	// is what makes a set-id file the agent could make worthless to them.
+	for _, name := range []string{"carlos-app@.service", "carlos-relay.service", "carlos-litestream.service",
+		"carlos-hibernate-verify.service", "carlos-restore-verify.service"} {
+		if !strings.Contains(readUnit(t, name), "NoNewPrivileges=yes") {
+			t.Errorf("%s lacks NoNewPrivileges=yes; the edge unit's dropped RestrictSUIDSGID= rests on it", name)
 		}
 	}
 	i := readUnit(t, "carlos-instances.slice")

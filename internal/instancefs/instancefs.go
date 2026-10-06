@@ -40,6 +40,20 @@ var ErrEscapes = errors.New("instancefs: path escapes its directory")
 // the files this package reads on a tenant's behalf.
 var ErrNotRegular = errors.New("instancefs: not a regular file")
 
+// ErrOpenat2Unavailable is what SelfCheck returns when this process cannot
+// make the openat2 call every function here is built on. The one cause
+// seen in practice is the unit's own hardening: systemd's RestrictSUIDSGID=
+// cannot read the mode inside open_how, so it refuses openat2 outright with
+// ENOSYS (#126, first roll). A kernel before 5.6 answers the same way.
+var ErrOpenat2Unavailable = errors.New("instancefs: openat2 is refused in this process (ENOSYS): the unit carries RestrictSUIDSGID=, or the kernel predates 5.6")
+
+// DirStat is what EnsureDirBeneath and StatDir found: the mode in
+// os.FileMode form (setgid included) and the owning uid and gid.
+type DirStat struct {
+	Mode     os.FileMode
+	UID, GID int
+}
+
 // cleanRel validates name as a relative path that stays inside dir.
 func cleanRel(name string) (string, error) {
 	if name == "" || filepath.IsAbs(name) {
@@ -50,6 +64,16 @@ func cleanRel(name string) (string, error) {
 		return "", ErrEscapes
 	}
 	return c, nil
+}
+
+// bareName validates name as exactly one path component: the directory
+// operations act on one entry beneath an fd, and a name carrying a slash
+// would resolve through intermediate components that fd never vetted.
+func bareName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+		return ErrEscapes
+	}
+	return nil
 }
 
 // ReadBeneath is OpenBeneath followed by reading the whole file.

@@ -1,12 +1,15 @@
 package console
 
 import (
-	"github.com/carlosframework/platform/internal/registry"
 	"net/http"
 	"net/url"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 func TestInstanceGroupingPaginatesWithoutLoss(t *testing.T) {
@@ -220,3 +223,52 @@ func TestInstanceDetailRendersFlashBeforeNavigation(t *testing.T) {
 		t.Fatalf("flash=%d nav=%d", flash, nav)
 	}
 }
+
+// TestInstanceDetailShowsLayoutWord pins R10: the instance page's Layout
+// fact shows the WORD a box's report gives this host, never the reason —
+// proven here with a foreign row, whose reason names paths a member has no
+// business seeing.
+func TestInstanceDetailShowsLayoutWord(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	seedLayoutBox(t, fx.rel, "box-a", time.Now(), &status.LayoutReport{
+		Mode: "nested",
+		Rows: map[string]status.RowLayout{
+			"kass.carlosapp.dev": {Layout: "foreign", Reason: "db \"/secret/path\" is not the flat or nested default"},
+		},
+	})
+	httpStatus, _, body := get(t, c, fx.u("/apps/kass/instances/kass.carlosapp.dev"))
+	if httpStatus != http.StatusOK {
+		t.Fatalf("%d: %s", httpStatus, body)
+	}
+	if !strings.Contains(body, "<dt>Layout</dt><dd>foreign</dd>") {
+		t.Errorf("missing the layout fact showing the word: %s", body)
+	}
+	if strings.Contains(body, "/secret/path") {
+		t.Errorf("the reason leaked onto the page: %s", body)
+	}
+}
+
+// TestInstanceDetailShowsLayoutUnknownWithNoReport: a box that has never
+// reported this host's layout (predates layout reporting, or has armed no
+// pass) must not silently omit the fact — the approved fallback text says
+// so, byte for byte.
+func TestInstanceDetailShowsLayoutUnknownWithNoReport(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInPaul(t, fx)
+	httpStatus, _, body := get(t, c, fx.u("/apps/kass/instances/kass.carlosapp.dev"))
+	if httpStatus != http.StatusOK {
+		t.Fatalf("%d: %s", httpStatus, body)
+	}
+	if !strings.Contains(body, "<dt>Layout</dt><dd>not reported yet</dd>") {
+		t.Errorf("missing the unknown-layout fallback: %s", body)
+	}
+}
+
+// The nil-Releases shape is not separately tested here: appPage's own
+// Assemble already dereferences cfg.Releases (assembleChannels, view.go)
+// before handleAppInstance's layout read ever runs, so the whole instance
+// page panics on that configuration regardless of this feature — a
+// pre-existing gap in Assemble (R10: "do not touch"), not one this task
+// introduces. The `s.cfg.Releases != nil` guard above is still correct
+// defensive code for the day Assemble stops assuming a bucket.

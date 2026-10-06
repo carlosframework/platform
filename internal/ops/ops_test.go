@@ -773,7 +773,7 @@ func TestFleetDBsSkipsUnclaimedFilesAndSaysSo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dbs, skipped, err := FleetDBsWithSkipped(reg, dir)
+	dbs, skipped, err := FleetDBsWithSkipped(reg, dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -788,5 +788,85 @@ func TestFleetDBsSkipsUnclaimedFilesAndSaysSo(t *testing.T) {
 	}
 	if !slices.Contains(skipped, stray) {
 		t.Fatalf("the unclaimed file was dropped SILENTLY — skipped = %v", skipped)
+	}
+}
+
+// A host with a layout migration journal is between two directories, so
+// the generator claims neither of its database paths: its file is named
+// among the skipped rather than replicated from a place it is leaving.
+func TestFleetDBsSkipsAHostTheLayoutPassHolds(t *testing.T) {
+	dir := t.TempDir()
+	reg, err := registry.Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := filepath.Join(dir, "held.example.com.db")
+	kept := filepath.Join(dir, "kept.example.com.db")
+	for _, p := range []string{held, kept} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rt := range []registry.Route{
+		{Host: "held.example.com", DBPath: held},
+		{Host: "kept.example.com", DBPath: kept},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	journal := provision.LayoutJournalPath(dir, "held.example.com")
+	if err := os.MkdirAll(filepath.Dir(journal), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journal, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dbs, skipped, err := FleetDBsWithSkipped(reg, dir, LayoutJournalPresent(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(dbs, held) {
+		t.Fatalf("a held host's database joined the replication set: %v", dbs)
+	}
+	if !slices.Contains(skipped, held) {
+		t.Fatalf("a held host's database was dropped silently: skipped = %v", skipped)
+	}
+	if !slices.Contains(dbs, kept) {
+		t.Fatalf("a host with no journal was skipped: %v", dbs)
+	}
+
+	// No hook is the old behaviour: every route's database is claimed.
+	dbs, _, err = FleetDBsWithSkipped(reg, dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(dbs, held) {
+		t.Fatalf("with no hook the held host was skipped: %v", dbs)
+	}
+}
+
+// LayoutJournalPresent answers true for anything at the journal path that
+// is not definitely absent, a dangling symlink included: a journal that
+// cannot be read is not proof there is none.
+func TestLayoutJournalPresentIsLstatNotAbsent(t *testing.T) {
+	dir := t.TempDir()
+	present := LayoutJournalPresent(dir)
+	if present("a.example.com") {
+		t.Fatal("no journal directory, but a journal was reported")
+	}
+	link := provision.LayoutJournalPath(dir, "a.example.com")
+	if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "nowhere"), link); err != nil {
+		t.Fatal(err)
+	}
+	if !present("a.example.com") {
+		t.Fatal("a dangling symlink at the journal path was read as no journal")
+	}
+	if present("b.example.com") {
+		t.Fatal("another host was reported held")
 	}
 }

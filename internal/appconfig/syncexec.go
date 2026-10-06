@@ -92,7 +92,13 @@ func ConfigEnvPath(dataDir string, rt registry.Route) string {
 // route whose file is REMOVED (manifest absent) gets no ack: there is
 // nothing for a route to have adopted once its config is gone, and a
 // removal is not one of spec §5's three delivery shapes.
-func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, appsDomain string, ack func(ConfigAck)) error {
+//
+// opts adjust one pass; see SkipFenced.
+func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, appsDomain string, ack func(ConfigAck), opts ...SyncOption) error {
+	var o syncOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	routes, err := reg.List()
 	if err != nil {
 		return err
@@ -408,6 +414,15 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		if !in {
 			continue
 		}
+		// A host the layout pass holds has its files between two
+		// directories, and either path this pass could pick would be the
+		// wrong one by the time the pass finishes. Nothing is written or
+		// removed for it; the next pass after the move renders it where the
+		// row then says.
+		if o.fenced != nil && o.fenced(rt.Host) {
+			fmt.Printf("  %s: layout migration in flight; bundle not written this pass\n", rt.Host)
+			continue
+		}
 		k := groupKey{release.RouteAccount(rt), rt.App, rt.Environment}
 		// Insist the group was really resolved rather than taking the map's
 		// zero value: a zero resolution reads as "absent", which on this
@@ -624,6 +639,25 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 	}
 	reapConfigEnv(routes, dataDir)
 	return nil
+}
+
+// SyncOption adjusts one SyncExec pass. The options are variadic so the
+// ordinary call keeps its shape.
+type SyncOption func(*syncOptions)
+
+type syncOptions struct {
+	fenced func(host string) bool
+}
+
+// SkipFenced makes SyncExec leave alone every in-scope route for which
+// fenced reports true: no bundle is written, removed or bounced for it,
+// and the pass says so. The agent passes the layout pass's journal
+// predicate. The pass also holds the agent's config-sync lock while it
+// moves a host, so this is the second net: it covers a journal that
+// outlives one pass, such as a completed revert held until the intent can
+// be read.
+func SkipFenced(fenced func(host string) bool) SyncOption {
+	return func(o *syncOptions) { o.fenced = fenced }
 }
 
 // execRouteBase is the lifecycle-managed-instance shape every exec route

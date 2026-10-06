@@ -21,6 +21,8 @@ func WriteAtomic(dir, name string, data []byte, perm os.FileMode) error {
 	return errors.ErrUnsupported
 }
 
+func SelfCheck(dir string) error { return errors.ErrUnsupported }
+
 func MountOptionOf(mountpoint, opt string) (bool, error) { return false, errors.ErrUnsupported }
 
 func MountNoSymfollow(mountpoint string) (bool, error) {
@@ -28,3 +30,33 @@ func MountNoSymfollow(mountpoint string) (bool, error) {
 }
 
 func mountinfoLineHas(line, mountpoint, option string) bool { return false }
+
+func EnsureDirBeneath(dir, name string, perm os.FileMode) (DirStat, error) {
+	if err := bareName(name); err != nil {
+		return DirStat{}, err
+	}
+	return DirStat{}, errors.ErrUnsupported
+}
+
+func StatDir(dir string) (DirStat, error) { return DirStat{}, errors.ErrUnsupported }
+
+func RenameBetween(srcDir, srcName, dstDir, dstName string) error {
+	if err := bareName(srcName); err != nil {
+		return err
+	}
+	if err := bareName(dstName); err != nil {
+		return err
+	}
+	return errors.ErrUnsupported
+}
+
+func RenameBetweenNoReplace(srcDir, srcName, dstDir, dstName string) error {
+	return RenameBetween(srcDir, srcName, dstDir, dstName)
+}
+
+func RemoveBeneath(dir, name string) error {
+	if err := bareName(name); err != nil {
+		return err
+	}
+	return errors.ErrUnsupported
+}

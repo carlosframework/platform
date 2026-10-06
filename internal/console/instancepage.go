@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 type instanceDetail struct {
@@ -15,6 +16,32 @@ type instanceDetail struct {
 	TargetVersion string
 	TargetErr     string
 	Aliases       []string
+	// Layout is the WORD the box's layout pass classified this host as
+	// (flat, nested, fenced, conflict, foreign, external) — never the
+	// reason, which can carry a path (R10). The approved fallback text
+	// when no box's report names this host.
+	Layout string
+}
+
+// layoutUnknownCopy is console.instance.layout.unknown (approved copy):
+// what a member sees when no box's snapshot has reported this host's
+// layout at all — a box running code from before layout reporting
+// existed, or one whose activator has not armed a pass yet.
+const layoutUnknownCopy = "not reported yet"
+
+// layoutWordFor is R10's join: the first box whose layout report names
+// host wins, and only the word is carried through — the reason is an
+// operator-only detail (it can carry a path), never shown to a member.
+func layoutWordFor(boxes []status.Box, host string) string {
+	for _, b := range boxes {
+		if b.Metrics == nil || b.Metrics.Layout == nil {
+			continue
+		}
+		if row, ok := b.Metrics.Layout.Rows[host]; ok {
+			return row.Layout
+		}
+	}
+	return layoutUnknownCopy
 }
 
 type instanceGroup struct {
@@ -140,11 +167,20 @@ func (s *Server) handleAppInstance(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	detail := &instanceDetail{Row: rows[0]}
+	detail := &instanceDetail{Row: rows[0], Layout: layoutUnknownCopy}
 	for _, ch := range p.Detail.Channels {
 		if ch.Name == selected.Channel {
 			detail.TargetVersion, detail.TargetErr = ch.Version, ch.Err
 			break
+		}
+	}
+	// One LoadBoxes read (plus fleet boxes, through the same systemBoxes
+	// helper the console's other box readers use) — nil Releases or a read
+	// error both leave the approved unknown text already set above, the
+	// same soft-degrade the alias lookup just below gives a broken registry.
+	if s.cfg.Releases != nil {
+		if boxes, _, err := s.systemBoxes(r.Context(), false); err == nil {
+			detail.Layout = layoutWordFor(boxes, host)
 		}
 	}
 	if reg, err := openRegistry(s.cfg.Registry); err == nil {

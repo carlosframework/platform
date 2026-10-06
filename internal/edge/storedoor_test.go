@@ -118,6 +118,10 @@ func TestStoreDoorACLMatrix(t *testing.T) {
 		{"bootstrap/router.sig", opRead, false, "nothing else under bootstrap/"},
 		{"bootstrap/router/../../x", opRead, false, "traversal is refused by canonicalKey before the ACL"},
 		{"control/system/../serial", opRead, false, "…on both prefixes"},
+		{release.LayoutIntentKey(), opRead, true, "every box needs the fleet's layout intent to converge"},
+		{release.LayoutIntentKey(), opWrite, false, "a box must never author the fleet's layout intent"},
+		{release.LayoutIntentKey(), opDelete, false, "nor delete it"},
+		{"control/layout.json2", opRead, false, "the allowlist is exact, not a prefix"},
 
 		// --- own account estate ---
 		// The account manifest is accounts/<sqid>/account.json
@@ -225,6 +229,27 @@ func TestStoreDoorACLMatrix(t *testing.T) {
 		if got != row.want {
 			t.Errorf("acl %s %q = %v, want %v (%s)", row.op, row.key, got, row.want, row.why)
 		}
+	}
+}
+
+// TestAclReadLayoutIntentNeedsBothIdentities pins the same empty-sqid,
+// empty-fleet guard aclRead already applies to every other key: an
+// authenticated identity is required before the allowlist is even
+// consulted, so a request that never resolved a fleet row cannot read the
+// layout intent either.
+func TestAclReadLayoutIntentNeedsBothIdentities(t *testing.T) {
+	key := release.LayoutIntentKey()
+	if !aclRead(testSqid, testFleet, key) {
+		t.Errorf("aclRead(%q, %q, %q) = false, want true", testSqid, testFleet, key)
+	}
+	if aclRead("", testFleet, key) {
+		t.Errorf("aclRead(\"\", %q, %q) = true, want false", testFleet, key)
+	}
+	if aclRead(testSqid, "", key) {
+		t.Errorf("aclRead(%q, \"\", %q) = true, want false", testSqid, key)
+	}
+	if aclWrite(testSqid, testFleet, key) {
+		t.Errorf("aclWrite(%q, %q, %q) = true, want false", testSqid, testFleet, key)
 	}
 }
 

@@ -2,6 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -39,5 +43,113 @@ func TestPrintStatusInstancesLabelsPlatformAndStatesItsLimits(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
+	}
+}
+
+// TestPrintStatusLayoutRendersSortedAndMarksStale pins the CLI table for
+// `carlos status --layout` (R21): the approved heading, byte for byte; rows
+// sorted by box then host regardless of the order the door answered in; and
+// a stale box's name suffixed with the approved stale marker.
+func TestPrintStatusLayoutRendersSortedAndMarksStale(t *testing.T) {
+	boxes := []statusLayoutBox{
+		{Box: "zeta", Mode: "flat", Stale: false, Rows: []statusLayoutRow{
+			{Host: "z.example.com", Layout: "flat"},
+		}},
+		{Box: "alpha", Mode: "nested", Stale: true, Rows: []statusLayoutRow{
+			{Host: "b.example.com", Layout: "foreign", Reason: "db and socket are neither default"},
+			{Host: "a.example.com", Layout: "nested"},
+		}},
+	}
+	var buf bytes.Buffer
+	printStatusLayout(&buf, boxes)
+	out := buf.String()
+
+	if !strings.Contains(out, "BOX  HOST  LAYOUT  REASON") {
+		t.Fatalf("missing the approved heading:\n%s", out)
+	}
+	if !strings.Contains(out, "alpha (stale)") {
+		t.Errorf("stale box not marked:\n%s", out)
+	}
+	if strings.Contains(out, "zeta (stale)") {
+		t.Errorf("fresh box marked stale:\n%s", out)
+	}
+
+	// Sorted by box then host: alpha's two rows (host-sorted) come before
+	// zeta's, regardless of the door's own order.
+	aIdx := strings.Index(out, "a.example.com")
+	bIdx := strings.Index(out, "b.example.com")
+	zIdx := strings.Index(out, "z.example.com")
+	if aIdx < 0 || bIdx < 0 || zIdx < 0 || !(aIdx < bIdx && bIdx < zIdx) {
+		t.Fatalf("rows not sorted box-then-host:\n%s", out)
+	}
+	if !strings.Contains(out, "db and socket are neither default") {
+		t.Errorf("missing the foreign row's reason:\n%s", out)
+	}
+	if strings.Contains(out, "WARNING") {
+		t.Errorf("no box is mixed, yet a warning printed:\n%s", out)
+	}
+}
+
+// A box the door marks mixed (nested rows beside flat ones) gets a warning
+// after the table naming it: on that box the nested rows are not isolated
+// from the flat tenant that still shares the agent's uid.
+func TestPrintStatusLayoutWarnsOnAMixedBox(t *testing.T) {
+	boxes := []statusLayoutBox{
+		{Box: "kass-1", Mode: "nested", Mixed: true, Rows: []statusLayoutRow{
+			{Host: "a.example.com", Layout: "nested"},
+			{Host: "b.example.com", Layout: "flat", Reason: "awake (stopped for the move in 40m0s unless it sleeps first)"},
+		}},
+		{Box: "kass-2", Mode: "nested", Rows: []statusLayoutRow{{Host: "c.example.com", Layout: "nested"}}},
+	}
+	var buf bytes.Buffer
+	printStatusLayout(&buf, boxes)
+	out := buf.String()
+	if !strings.Contains(out, "WARNING: kass-1 runs nested instances beside flat, foreign or external ones") {
+		t.Fatalf("mixed box not warned about:\n%s", out)
+	}
+	if strings.Contains(out, "WARNING: kass-2") {
+		t.Errorf("an all-nested box warned about:\n%s", out)
+	}
+}
+
+// TestStatusLayoutListTranslatesNotFound pins the approved 404 message
+// (cli.status.layout.notfound), byte for byte — the same "not found" this
+// console gives a non-operator or predates the door with, which is why the
+// message covers both readings.
+func TestStatusLayoutListTranslatesNotFound(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	_, err := newTestSession(ts.URL).statusLayoutList(context.Background())
+	if err == nil {
+		t.Fatal("want an error on 404")
+	}
+	want := "not found. this needs the fleet-operator bit on your account, or this console predates `carlos status --layout` (deploy a console built from current main)"
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err.Error(), want)
+	}
+}
+
+// TestStatusLayoutListDecodesBoxes pins the fetch half: the door's
+// {"boxes":[...]} shape decodes into statusLayoutBox/statusLayoutRow.
+func TestStatusLayoutListDecodesBoxes(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/cli/status/layout" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"boxes":[{"box":"ie","mode":"nested","stale":false,"rows":[{"host":"h.example.com","layout":"nested"}]}]}`)
+	}))
+	defer ts.Close()
+
+	boxes, err := newTestSession(ts.URL).statusLayoutList(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(boxes) != 1 || boxes[0].Box != "ie" || boxes[0].Mode != "nested" || boxes[0].Stale ||
+		len(boxes[0].Rows) != 1 || boxes[0].Rows[0].Host != "h.example.com" || boxes[0].Rows[0].Layout != "nested" {
+		t.Fatalf("boxes = %+v", boxes)
 	}
 }
