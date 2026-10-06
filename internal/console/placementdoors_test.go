@@ -59,6 +59,7 @@ func TestCreateDoorLetsStaticIntoANonHostingRegion(t *testing.T) {
 // it needs the region to exist, not to host.
 func TestCreateDoorLetsAddrBackedServiceIntoANonHostingRegion(t *testing.T) {
 	fx, token := instanceFixture(t, "code-inst-svctonohost")
+	letStateUpstreams(t, fx, "alice@keymail.dev")
 	m := titoManifest()
 	m.Regions = nil
 	m.Pool = ""

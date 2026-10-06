@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -923,6 +924,7 @@ func TestAPIInstanceListHealthAndFilters(t *testing.T) {
 // suffix rule refuses).
 func TestAPIInstanceCreateCarriesRouteShape(t *testing.T) {
 	fx, token := instanceFixture(t, "code-inst-shape")
+	letStateUpstreams(t, fx, "alice@keymail.dev")
 	enableInstances(t, fx, "titogo", titoManifest())
 	u := instancesURL(fx, "bab", "titogo")
 
@@ -1027,6 +1029,7 @@ func updateURL(fx *consoleFixture, acct, app, host string) string {
 // a bucket write and a fleet-wide wake.
 func TestAPIInstanceUpdateUpstreams(t *testing.T) {
 	fx, token := instanceFixture(t, "code-inst-patch")
+	letStateUpstreams(t, fx, "alice@keymail.dev")
 	enableInstances(t, fx, "titogo", titoManifest())
 	u := instancesURL(fx, "bab", "titogo")
 	if status, _, out := rawReq(t, http.MethodPost, u, token,
@@ -1165,6 +1168,7 @@ func TestAPIInstanceUpdateUpstreams(t *testing.T) {
 // of the three answers.
 func TestAPIInstanceUpdateRefusesShapeTransitions(t *testing.T) {
 	fx, token := instanceFixture(t, "code-inst-patch-shape")
+	letStateUpstreams(t, fx, "alice@keymail.dev")
 	enableInstances(t, fx, "titogo", titoManifest())
 	u := instancesURL(fx, "bab", "titogo")
 	// A socket-backed instance (the ordinary provisioned tenant) and an
@@ -1235,6 +1239,7 @@ func TestAPIInstanceUpdateRefusesShapeTransitions(t *testing.T) {
 // paid for; a new route is exactly where it gets forgotten.
 func TestAPIInstanceUpdateRefusalMatrix(t *testing.T) {
 	fx, member := instanceFixture(t, "code-inst-patch-refuse")
+	letStateUpstreams(t, fx, "alice@keymail.dev")
 	enableInstances(t, fx, "titogo", titoManifest())
 	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), member,
 		`{"host":"ha.go.tito.io","region":"ie","kind":"service","addrs":["127.0.0.1:7001"]}`); status != http.StatusCreated {
@@ -1278,10 +1283,10 @@ func TestAPIInstanceUpdateRefusalMatrix(t *testing.T) {
 	if !slices.Equal(rec.Addrs, []string{"127.0.0.1:7001"}) {
 		t.Fatalf("a refused patch reached the record: %+v", rec)
 	}
-	// An app token MAY patch its own app's instance: this is the door a
-	// signup-time app uses to repoint its own upstreams.
+	// An app token MAY patch its own app's instance. Stating a NEW upstream
+	// is an operator's alone (refuseMemberUpstreams), so it patches the probe.
 	if status, _, out := rawReq(t, http.MethodPatch, updateURL(fx, "bab", "titogo", "ha.go.tito.io"),
-		appTok, body); status != http.StatusOK {
+		appTok, `{"probe":{"path":"/up"}}`); status != http.StatusOK {
 		t.Fatalf("app token patching its own app = %d %s, want 200", status, out)
 	}
 	// And a console with no deployment bucket answers 503, not a panic.
@@ -1310,6 +1315,7 @@ func (s staleETagStore) Get(ctx context.Context, key string) ([]byte, string, er
 // announced: no write landed, so there is no news.
 func TestAPIInstanceUpdateLostRace(t *testing.T) {
 	fx, token := instanceFixture(t, "code-inst-patch-race")
+	letStateUpstreams(t, fx, "alice@keymail.dev")
 	enableInstances(t, fx, "titogo", titoManifest())
 	if status, _, out := rawReq(t, http.MethodPost, instancesURL(fx, "bab", "titogo"), token,
 		`{"host":"ha.go.tito.io","region":"ie","kind":"service","addrs":["127.0.0.1:7001"]}`); status != http.StatusCreated {
@@ -1351,6 +1357,7 @@ func sharedPoolManifest() provision.Manifest {
 // disturbs the addrs/probe fields this same door already owns.
 func TestAPIInstanceUpdateSteeringRoundTrip(t *testing.T) {
 	fx, token := instanceFixture(t, "code-inst-steer-round")
+	letStateUpstreams(t, fx, "alice@keymail.dev")
 	enableInstances(t, fx, "titogo", sharedPoolManifest())
 	u := instancesURL(fx, "bab", "titogo")
 	if status, _, out := rawReq(t, http.MethodPost, u, token,
@@ -1449,6 +1456,7 @@ func lastEventDetail(t *testing.T, fx *consoleFixture, app string) string {
 // claim a change the request didn't make (or omit one it did).
 func TestAPIInstanceUpdateAuditNamesChangedFields(t *testing.T) {
 	fx, token := instanceFixture(t, "code-inst-audit-fields")
+	letStateUpstreams(t, fx, "alice@keymail.dev")
 	enableInstances(t, fx, "titogo", sharedPoolManifest())
 	u := instancesURL(fx, "bab", "titogo")
 	if status, _, out := rawReq(t, http.MethodPost, u, token,
@@ -2468,6 +2476,7 @@ func TestAPIInstanceCreateStaticInAPoolDoesNotSteer(t *testing.T) {
 // the same flag back.
 func TestAPIInstanceUpdateGateRoundTrip(t *testing.T) {
 	fx, token := instanceFixture(t, "code-inst-gate-round")
+	letStateUpstreams(t, fx, "alice@keymail.dev")
 	enableInstances(t, fx, "titogo", sharedPoolManifest())
 	u := instancesURL(fx, "bab", "titogo")
 	if status, _, out := rawReq(t, http.MethodPost, u, token,
@@ -2535,6 +2544,7 @@ func TestAPIInstanceUpdateGateRoundTrip(t *testing.T) {
 // would otherwise land in a log or a terminal's scrollback.
 func TestAPIInstanceUpdateGateRefusals(t *testing.T) {
 	fx, token := instanceFixture(t, "code-inst-gate-refuse")
+	letStateUpstreams(t, fx, "alice@keymail.dev")
 	enableInstances(t, fx, "titogo", sharedPoolManifest())
 	u := instancesURL(fx, "bab", "titogo")
 	if status, _, out := rawReq(t, http.MethodPost, u, token,
@@ -2681,5 +2691,140 @@ func TestAPIInstanceCreateReplicaFields(t *testing.T) {
 		if strings.Contains(string(plain), k) {
 			t.Errorf("a shapeless create wrote %s into the record: %s", k, plain)
 		}
+	}
+}
+
+// letStateUpstreams gives addr the operator bit. Only an operator may point
+// an instance at its own backends (refuseMemberUpstreams), so tests about
+// something else that need an addr-backed record use this to make one.
+func letStateUpstreams(t *testing.T, fx *consoleFixture, addr string) {
+	t.Helper()
+	if err := fx.st.SetOperator(addr, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAPIInstanceUpstreamsAreOperatorOnly: a member may not point an
+// instance at its own backends, at any address, public included — the edge
+// dials these from inside the platform, and a member's could reach the box's
+// own services or another tenant's private upstream (discussion 214, item 4;
+// Paul's ruling on discussion 50, option a). Operators keep the old rail,
+// which is where the platform's own addr-backed routes point.
+//
+// Nothing a member already has is taken away: a record an operator pointed
+// somewhere keeps its upstreams through a member's unrelated PATCH, and the
+// member may restate or drop the addresses already on it.
+func TestAPIInstanceUpstreamsAreOperatorOnly(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-internal")
+	enableInstances(t, fx, "titogo", titoManifest())
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	operator := cliToken(t, fx, "paul@keymail.dev", "code-inst-internal-op")
+	u := instancesURL(fx, "bab", "titogo")
+	const refusal = "only a platform operator can point an instance at its own backends"
+
+	for _, addr := range []string{"203.0.113.7:443", "127.0.0.1:8090", "10.0.0.5:3000", "[fd00::5]:3000"} {
+		body := `{"host":"in.go.tito.io","region":"ie","kind":"service","addrs":["` + addr + `"]}`
+		status, _, out := rawReq(t, http.MethodPost, u, member, body)
+		if status != http.StatusForbidden || !strings.Contains(out, refusal) {
+			t.Errorf("member create with %s = %d %s, want 403 %q", addr, status, out, refusal)
+		}
+	}
+	if _, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "in.go.tito.io"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused create left a record behind: %v", err)
+	}
+	// A member's create that states no upstream is untouched by the rail.
+	if status, _, out := rawReq(t, http.MethodPost, u, member, `{"host":"plain.go.tito.io","region":"ie"}`); status != http.StatusCreated {
+		t.Fatalf("member create without addrs = %d %s, want 201", status, out)
+	}
+
+	// The operator's create is the platform's own path, unchanged.
+	if status, _, out := rawReq(t, http.MethodPost, u, operator,
+		`{"host":"in.go.tito.io","region":"ie","kind":"service","addrs":["127.0.0.1:7001","127.0.0.1:7002"]}`); status != http.StatusCreated {
+		t.Fatalf("operator create with loopback = %d %s, want 201", status, out)
+	}
+	pu := updateURL(fx, "bab", "titogo", "in.go.tito.io")
+
+	// A member's PATCH of other fields leaves the upstreams standing.
+	for _, body := range []string{`{"probe":{"path":"/up"}}`, `{"environment":"acme"}`, `{"steering":""}`} {
+		if status, _, out := rawReq(t, http.MethodPatch, pu, member, body); status != http.StatusOK {
+			t.Fatalf("member patch %s on an operator-made route = %d %s, want 200", body, status, out)
+		}
+	}
+	stored, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "in.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(stored.Addrs, []string{"127.0.0.1:7001", "127.0.0.1:7002"}) {
+		t.Fatalf("stored addrs after member patches = %v, want the operator's pair untouched", stored.Addrs)
+	}
+	// It may not add one, public or not...
+	for _, body := range []string{`{"addrs":["127.0.0.1:7001","192.168.1.1:7003"]}`, `{"addrs":["127.0.0.1:7001","203.0.113.7:443"]}`} {
+		if status, _, out := rawReq(t, http.MethodPatch, pu, member, body); status != http.StatusForbidden || !strings.Contains(out, refusal) {
+			t.Fatalf("member patch %s = %d %s, want 403 %q", body, status, out, refusal)
+		}
+	}
+	// ...but may restate what is there, or drop a dead one.
+	for _, body := range []string{`{"addrs":["127.0.0.1:7002","127.0.0.1:7001"]}`, `{"addrs":["127.0.0.1:7001"]}`} {
+		if status, _, out := rawReq(t, http.MethodPatch, pu, member, body); status != http.StatusOK {
+			t.Fatalf("member patch %s = %d %s, want 200", body, status, out)
+		}
+	}
+	// The operator's PATCH keeps the old rail.
+	if status, _, out := rawReq(t, http.MethodPatch, pu, operator, `{"addrs":["10.0.0.5:7001"]}`); status != http.StatusOK {
+		t.Fatalf("operator patch to a private addr = %d %s, want 200", status, out)
+	}
+	stored, err = provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "in.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(stored.Addrs, []string{"10.0.0.5:7001"}) {
+		t.Fatalf("stored addrs = %v, want the operator's", stored.Addrs)
+	}
+
+	// A service credential is not a person, operator or not.
+	appTok, err := fx.st.NewAppToken(OpsAccountID, "titogo", "paul@keymail.dev", "ci", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, _, out := rawReq(t, http.MethodPatch, pu, appTok, `{"addrs":["10.0.0.6:7001"]}`); status != http.StatusForbidden {
+		t.Fatalf("app token patch to a new addr = %d %s, want 403", status, out)
+	}
+}
+
+// TestExistingUpstreamRecordsKeepServing: records already in the bucket with
+// upstreams — including the legacy single Addr, written before this rail by
+// whoever could then — still pass the shape rail the box reconciles with
+// (which this branch does not touch; reconcile_test.go's addr-backed
+// records cover the minting) and survive a member's PATCH of unrelated
+// fields. The rail governs only what a member newly states.
+func TestExistingUpstreamRecordsKeepServing(t *testing.T) {
+	fx, member := instanceFixture(t, "code-inst-legacy")
+	enableInstances(t, fx, "titogo", titoManifest())
+	rec := provision.Record{Schema: 1, Host: "legacy.go.tito.io", Slug: "legacy", App: "titogo",
+		Account: "bab", Pool: "tito", Region: "ie", Channel: "stable", Kind: "service",
+		Addr: "10.0.0.1:8090", CreatedAt: time.Now().UTC(), CreatedBy: "alice@keymail.dev"}
+	if err := provision.ValidateShape(rec); err != nil {
+		t.Fatalf("an existing private-addr record no longer validates: %v", err)
+	}
+	if err := provision.CreateRecord(context.Background(), fx.rel, rec); err != nil {
+		t.Fatal(err)
+	}
+	pu := updateURL(fx, "bab", "titogo", "legacy.go.tito.io")
+	if status, _, out := rawReq(t, http.MethodPatch, pu, member, `{"probe":{"path":"/up"}}`); status != http.StatusOK {
+		t.Fatalf("member probe patch on a legacy addr record = %d %s, want 200", status, out)
+	}
+	got, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "legacy.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.AddrsOrDefault(), []string{"10.0.0.1:8090"}) {
+		t.Fatalf("upstreams after a member probe patch = %v, want the record's own", got.AddrsOrDefault())
+	}
+	// Restating the legacy addr through the addrs door moves it into the set,
+	// as an operator's PATCH would; that is not a new upstream.
+	if status, _, out := rawReq(t, http.MethodPatch, pu, member, `{"addrs":["10.0.0.1:8090"]}`); status != http.StatusOK {
+		t.Fatalf("member restating the legacy addr = %d %s, want 200", status, out)
 	}
 }

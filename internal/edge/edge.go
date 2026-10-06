@@ -51,6 +51,7 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/carlosframework/platform/internal/apperr"
+	"github.com/carlosframework/platform/internal/edgeproof"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/provision"
@@ -1400,6 +1401,9 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// On a request carrying no X-Carlos-Hop this is one Header.Get and
 	// nothing else.
 	r, hopped := e.acceptHop(r, host)
+	// The forwarded-for proof's key (forwardproof.go), after the hop has
+	// settled which X-Forwarded-For this edge will send on.
+	r = e.withForwardKey(r)
 
 	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
 	// A local match through a one-label "*.<parent>" key (a route
@@ -2861,6 +2865,13 @@ func backhaulProxy(host, eip, box, auth string, tr http.RoundTripper, logThrottl
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			setForwarded(pr)
+			// No forwarded-for proof across a hop. The proof is for the
+			// upstream the home edge dials, and the home edge signs that
+			// itself. An older home edge would pass this one through
+			// untouched, and the console would take it as the sign that its
+			// own edge signs, while its local traffic carried none
+			// (edgeproof.go's rollout rule, in internal/console).
+			pr.Out.Header.Del(edgeproof.Header)
 			pr.Out.URL.Scheme = "https"
 			pr.Out.URL.Host = host   // SNI + verification + pool key; the dial is the transport's
 			pr.Out.Host = pr.In.Host // the home edge routes on the real hostname

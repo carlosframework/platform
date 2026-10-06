@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edgeproof"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -675,6 +676,7 @@ func TestOrdinaryClientForgedXFFIsStillDiscarded(t *testing.T) {
 type homeEdgeSeen struct {
 	n                    int
 	sni, host, hop, auth string
+	proof                string
 	xff                  []string
 }
 
@@ -716,6 +718,7 @@ func fakeHomeEdge(t *testing.T, h http.Handler) (*homeEdgeRecord, string) {
 		rec.seen.hop = r.Header.Get(hopHeader)
 		rec.seen.auth = r.Header.Get(hopAuthHeader)
 		rec.seen.xff = r.Header.Values("X-Forwarded-For")
+		rec.seen.proof = r.Header.Get(edgeproof.Header)
 		rec.mu.Unlock()
 		h.ServeHTTP(w, r)
 	}))

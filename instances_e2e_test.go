@@ -50,6 +50,11 @@ func TestE2EInstancesThroughConsole(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cst.Close() })
+	// The -addr / set-upstreams leg below states upstreams, which only a
+	// platform operator may do.
+	if err := cst.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
 
 	var srv *console.Server
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

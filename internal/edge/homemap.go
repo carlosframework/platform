@@ -1048,6 +1048,9 @@ func (m *homeMap) logStaleHop(host string) {
 // before it.
 func setForwarded(pr *httputil.ProxyRequest) {
 	pr.SetXForwarded()
+	// Last, whichever branch below returns: the proof signs the chain as it
+	// finally leaves (forwardproof.go).
+	defer signForwarded(pr)
 	// A door request is a request from this box (door.go): its RemoteAddr is
 	// already the box's public address, so SetXForwarded wrote the right
 	// chain. Only the scheme differs from the public route to the same URL,

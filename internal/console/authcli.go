@@ -891,6 +891,11 @@ func (s *Server) registerCLIRoutes() {
 // client typed, and honouring it would let one caller present a fresh "IP"
 // per request and walk straight past every per-IP limit below.
 //
+// Loopback is not the edge alone, though: any process on this box can
+// connect to it. A loopback peer's chain is therefore believed only with the
+// edge's signature beside it (forwardedByEdge, edgeproof.go); without one the
+// request counts against the peer address like any other.
+//
 // When the peer is trusted, the LAST element is the one to take: the edge
 // appends its own view of the peer with SetXForwarded, so everything before
 // it may have been supplied by the client.
@@ -902,11 +907,18 @@ func (s *Server) clientIP(r *http.Request) string {
 	if !s.trustsProxy(host) {
 		return host
 	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
-			return ip
-		}
+	// Every line, joined: that is the chain the edge signed, and a second
+	// line is how a client would try to slip its own element in.
+	xff := strings.Join(r.Header.Values("X-Forwarded-For"), ", ")
+	if xff == "" {
+		return host
+	}
+	if isLoopbackPeer(host) && !s.forwardedByEdge(r, xff) {
+		return host
+	}
+	parts := strings.Split(xff, ",")
+	if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
+		return ip
 	}
 	return host
 }

@@ -80,11 +80,11 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edgeproof"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -92,13 +92,13 @@ import (
 // deployment. Named beside the storedoor ACL tripwire
 // (TestDoorNeverServesCertMaterial), which refuses to serve it — a fleet
 // box authenticating through the store door must never read this key.
-const meshKeyKey = "control/edge-mesh-key"
+const meshKeyKey = edgeproof.MeshKeyObject
 
 // meshKeyNextKey is the rotation successor, mirrored alongside meshKeyKey
 // only while a rotation is in flight. Promoting it (copy over meshKeyKey,
 // delete this object) is a runbook step, not code this task ships — see the
 // file header.
-const meshKeyNextKey = meshKeyKey + ".next"
+const meshKeyNextKey = edgeproof.NextMeshKeyObject
 
 // meshKeyBytes is the random key length before hex encoding: 256 bits,
 // matched to the HMAC-SHA256 hop signature below.
@@ -147,51 +147,21 @@ func MintMeshKey(ctx context.Context, s release.Store) error {
 	return mintMeshKey(ctx, s)
 }
 
-// getMeshKeyHex reads and hex-decodes one mirrored mesh-key object, folding
-// "does not exist" (os.ErrNotExist) into (nil, nil) — the ordinary case for
-// meshKeyNextKey outside a rotation window, and for meshKeyKey itself before
-// the housekeeper's first tick on a brand new deployment.
-func getMeshKeyHex(ctx context.Context, s release.Store, key string) ([]byte, error) {
-	body, _, err := s.Get(ctx, key)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("mesh key: get %s: %w", key, err)
-	}
-	dec, err := hex.DecodeString(string(body))
-	if err != nil {
-		return nil, fmt.Errorf("mesh key: %s: not valid hex: %w", key, err)
-	}
-	return dec, nil
-}
-
 // loadMeshKeys is the dual-accept read side's key material access: it reads
 // BOTH control/edge-mesh-key and control/edge-mesh-key.next. current is nil
 // only before the housekeeper has minted anything; next is nil the whole
 // rest of the time — nearly always, since a rotation is a deliberate,
 // short-lived operator action.
 //
-// A decode failure on meshKeyNextKey does NOT propagate: .next is written
-// by hand during a rotation (there is no code in this task that writes it),
-// so one bad upload is a real possibility, and the safe response to "I
-// can't read the rotation successor" is to act as though no rotation is in
-// flight — not to take every hop fleet-wide down by refusing the perfectly
-// good current key alongside it. The failure is loud (an operator mistake
-// worth paging on), just not fatal to this call. A decode failure on
-// meshKeyKey itself DOES propagate: that is the live, day-to-day signing
-// and verifying key, and there is no safe fallback for it being unreadable.
+// The read itself lives in internal/edgeproof, because the console reads the
+// same pair to check the edge's forwarded-for proof and must not import this
+// package. Its failure rules are the ones this read always had: a bad .next
+// is logged and treated as no rotation in flight (it is written by hand, and
+// one bad upload must not take every hop down with the good current key); a
+// bad current key fails the call, since there is no safe fallback for the
+// live key being unreadable.
 func loadMeshKeys(ctx context.Context, s release.Store) (current, next []byte, err error) {
-	current, err = getMeshKeyHex(ctx, s, meshKeyKey)
-	if err != nil {
-		return nil, nil, err
-	}
-	next, nextErr := getMeshKeyHex(ctx, s, meshKeyNextKey)
-	if nextErr != nil {
-		log.Printf("edge: mesh key: %s is unreadable, treating as no rotation in flight until fixed: %v", meshKeyNextKey, nextErr)
-		next = nil
-	}
-	return current, next, nil
+	return edgeproof.LoadKeys(ctx, s)
 }
 
 // signingKey is which of the two mirrored keys a signer should use: .next

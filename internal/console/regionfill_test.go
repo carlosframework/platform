@@ -56,7 +56,8 @@ func mustCreate(t *testing.T, u, token, body string) fillRec {
 }
 
 func TestFillFromTheAppRegion(t *testing.T) {
-	_, token, u := fillFixture(t, "uk")
+	fx, token, u := fillFixture(t, "uk")
+	letStateUpstreams(t, fx, "alice@keymail.dev") // one case below is addr-backed
 	if rec := mustCreate(t, u, token, `{"host":"a.go.tito.io"}`); rec.Region != "uk" || rec.RegionFrom != "app" || rec.RegionName != ukPlace {
 		t.Fatalf("fill = %+v", rec)
 	}
@@ -231,6 +232,7 @@ func TestAppDerivedRefusals(t *testing.T) {
 // region keyless, and only for what needs config on the box.
 func TestExplicitCreateIntoAKeylessRegion(t *testing.T) {
 	fx, token, u := fillFixture(t, "")
+	letStateUpstreams(t, fx, "alice@keymail.dev") // one case below is addr-backed
 	setEdges(t, fx, map[string]string{"uk-box": ukNoKey})
 	if status, _, out := create(t, u, token, `{"host":"a.go.tito.io","region":"uk"}`); status != http.StatusBadRequest || !strings.Contains(out, msgNoSecretsKey("uk")) {
 		t.Fatalf("keyless instance = %d %s, want C31", status, out)
