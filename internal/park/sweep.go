@@ -137,9 +137,6 @@ func Decide(obs hostclaim.Observed, v View, versions []lease.ObjectVersion, lega
 		if err != nil || x.VersionID == "" || seen[ref(x)] {
 			return Decision{}, ErrUnsafe
 		}
-		if strings.HasPrefix(x.Key, "moves/"+c.Host+"/") {
-			loc = "moves/" + c.Host
-		}
 		seen[ref(x)] = true
 		if isLock(c.Host, loc, x.Key) {
 			continue

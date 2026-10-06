@@ -81,7 +81,7 @@ func AdmitWriter(in Admission) func(*Claim) error {
 		}
 		for _, loss := range in.AdditionalWritesLost {
 			writer := writerSession{loss.Box, loss.Session}
-			if loss.Box == "" || loss.Session == 0 || loss.Generation == "" || seen[writer] {
+			if loss.Box == "" || (loss.Session == 0) != (loss.Generation == "") || seen[writer] {
 				return ErrWrongState
 			}
 			seen[writer] = true

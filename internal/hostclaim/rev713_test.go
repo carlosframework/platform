@@ -354,8 +354,61 @@ func TestAdmitWriterAdditionalWritesLost(t *testing.T) {
 	assertAdmissionStored(t, ctx, s, o)
 }
 
+func TestAdoptLostTargetReturnDeclaresLegacySource(t *testing.T) {
+	ctx := t.Context()
+	s := release.NewDirStore(t.TempDir())
+	o, err := Read(ctx, s, testHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o = updateGenerationTest(t, ctx, s, o, Adopt(newHolder(), "boxS", nil, nil, "adopt", counter()))
+	cut := WritesLost{Box: o.Claim.Holder.WriterBox, Session: o.Claim.Holder.Session, Generation: o.Claim.Holder.Generation, RemoteMaxTXID: 17}
+	if cut.Box != "boxS" || cut.Session != 0 || cut.Generation != "" {
+		t.Fatalf("legacy cut = %+v", cut)
+	}
+	o = updateGenerationTest(t, ctx, s, o, func(c *Claim) error {
+		if err := StartGuard(c, []string{"ie", "uk"}, []string{"boxS", "boxT"}); err != nil {
+			return err
+		}
+		c.Op = Op{Kind: KindMoving, ID: "move", Phase: "cut", Exec: "boxS", Participants: []string{"boxS", "boxT"}, Journal: map[string]string{"src_covered": "false"}}
+		return nil
+	})
+	o = updateGenerationTest(t, ctx, s, o, func(c *Claim) error {
+		c.Op.Kind, c.Op.Phase, c.Op.Exec = KindLanding, "probe", "boxT"
+		return nil
+	})
+	o = updateGenerationTest(t, ctx, s, o, AdmitWriter(Admission{
+		ObservedOpID: "move", ObservedPhase: "probe", ObservedSession: cut.Session, ObservedGeneration: cut.Generation,
+		Region: "uk", PredecessorRegion: "ie", Box: "boxT", Mode: "cold", NewGeneration: "GT", RemoteMaxTXID: cut.RemoteMaxTXID,
+	}))
+	target := o.Claim.Holder.Admissions[0]
+	if !reflect.DeepEqual(target.WritesLost, &cut) {
+		t.Fatalf("primary legacy loss = %+v, want %+v", target.WritesLost, cut)
+	}
+	o = updateGenerationTest(t, ctx, s, o, func(c *Claim) error {
+		c.Holder.Generation = cut.Generation
+		c.Lost = append(c.Lost, "boxT")
+		c.Op.Kind, c.Op.Phase, c.Op.Exec = KindReverting, "return", "boxS"
+		return nil
+	})
+	in := Admission{
+		ObservedOpID: "move", ObservedPhase: "return", ObservedSession: target.Session, ObservedGeneration: cut.Generation,
+		Region: "ie", Box: "boxS", Mode: "cold", NewGeneration: "GS2", RemoteMaxTXID: 42, AdditionalWritesLost: []WritesLost{cut},
+	}
+	o = updateGenerationTest(t, ctx, s, o, AdmitWriter(in))
+	last := o.Claim.Holder.Admissions[len(o.Claim.Holder.Admissions)-1]
+	wantPrimary := &WritesLost{Box: target.Box, Session: target.Session, Generation: target.Generation, RemoteMaxTXID: 42}
+	if !reflect.DeepEqual(last.WritesLost, wantPrimary) || !reflect.DeepEqual(last.AdditionalWritesLost, []WritesLost{cut}) {
+		t.Fatalf("return losses = %+v, %+v", last.WritesLost, last.AdditionalWritesLost)
+	}
+	if _, err := Update(ctx, s, o, AdmitWriter(in)); !errors.Is(err, ErrWrongState) {
+		t.Fatalf("repeated admission = %v", err)
+	}
+	assertAdmissionStored(t, ctx, s, o)
+}
+
 func TestAdmitWriterAdditionalWritesLostValidation(t *testing.T) {
-	for _, name := range []string{"empty box", "zero session", "empty generation", "duplicate session", "duplicate predecessor", "same box different session", "same session different box", "root generation", "warm", "sealed"} {
+	for _, name := range []string{"empty box", "zero session", "empty generation", "duplicate session", "duplicate predecessor", "same box different session", "same session different box", "root generation", "legacy identity", "legacy empty box", "duplicate legacy", "warm", "sealed"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			s := release.NewDirStore(t.TempDir())
@@ -374,6 +427,11 @@ func TestAdmitWriterAdditionalWritesLostValidation(t *testing.T) {
 				loss.Box, loss.Session = o.Claim.Holder.WriterBox, o.Claim.Holder.Session
 			case "root generation":
 				loss.Generation = RootGeneration
+			case "legacy identity", "legacy empty box", "duplicate legacy":
+				loss.Session, loss.Generation = 0, ""
+				if name == "legacy empty box" {
+					loss.Box = ""
+				}
 			case "warm":
 				in.Mode, in.NewGeneration, in.PredecessorCertified = "warm", "", true
 				in.Region = "uk"
@@ -382,6 +440,8 @@ func TestAdmitWriterAdditionalWritesLostValidation(t *testing.T) {
 			}
 			in.AdditionalWritesLost = []WritesLost{loss}
 			switch name {
+			case "duplicate legacy":
+				in.AdditionalWritesLost = append(in.AdditionalWritesLost, loss)
 			case "duplicate session", "same box different session", "same session different box":
 				second := loss
 				second.Generation, second.RemoteMaxTXID = "other", 99
@@ -395,7 +455,7 @@ func TestAdmitWriterAdditionalWritesLostValidation(t *testing.T) {
 			}
 			next, err := Update(ctx, s, o, AdmitWriter(in))
 			switch name {
-			case "empty box", "zero session", "empty generation", "duplicate session", "duplicate predecessor":
+			case "empty box", "zero session", "empty generation", "duplicate session", "duplicate predecessor", "legacy empty box", "duplicate legacy":
 				if !errors.Is(err, ErrWrongState) {
 					t.Fatalf("invalid loss admission = %v", err)
 				}

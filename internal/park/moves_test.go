@@ -45,13 +45,13 @@ func TestMovesScopeParksExactPrefixAndResumes(t *testing.T) {
 			f := movesFixture(t, op)
 			p := f.ob.Park.Location + "/"
 			expected := map[Ref]string{}
-			for _, name := range []string{"return/data", "other-op/data"} {
+			for _, name := range []string{"replica/0000/data", "seal.json"} {
 				for _, body := range []string{"old", "new"} {
 					id := f.b.Put("data", p+name, []byte(body))
 					expected[Ref{p + name, id}] = body
 				}
 			}
-			f.b.BareDelete("data", p+"return/data")
+			f.b.BareDelete("data", p+"replica/0000/data")
 			lock := Ref{p + "lock.json", f.b.Put("data", p+"lock.json", []byte("lease"))}
 			untouched := map[Ref]string{lock: "lease"}
 			keys := []string{"instances/" + f.w.Host + "/0000/data", "instances/" + f.w.Host + "/" + f.ob.Park.Incarnation + "/live/data", "moves/other.example/move-1/data", "moves/" + f.w.Host + "-other/move-1/data"}

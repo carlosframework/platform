@@ -150,16 +150,12 @@ func isMovesScope(host, location string) bool {
 	base := "moves/" + host
 	return location == base || strings.HasPrefix(location, base+"/")
 }
-func prefixes(host, location string) []string {
-	if isMovesScope(host, location) {
-		return []string{location + "/"}
-	}
-	suffix := strings.TrimPrefix(location, "instances/"+host)
-	return []string{location + "/", "moves/" + host + suffix + "/"}
+func prefixes(location string) []string {
+	return []string{location + "/"}
 }
 
 // locationOf partitions legacy level/generation children from hex incarnation
-// children, including objects in moves/. No retired-incarnations lookup.
+// children. No retired-incarnations lookup.
 func locationOf(host, key string) (string, error) {
 	for _, root := range []string{"instances/", "moves/"} {
 		base := root + host + "/"
@@ -169,6 +165,9 @@ func locationOf(host, key string) (string, error) {
 		tail := strings.TrimPrefix(key, base)
 		if tail == "" {
 			return "", ErrUnsafe
+		}
+		if root == "moves/" {
+			return root + host, nil
 		}
 		first, _, child := strings.Cut(tail, "/")
 		if child && hex64(first) {
@@ -186,7 +185,7 @@ func scopeContains(host, location, key string) (bool, error) {
 	return loc == location, err
 }
 func isLock(host, location, key string) bool {
-	for _, p := range prefixes(host, location) {
+	for _, p := range prefixes(location) {
 		if key == p+"lock.json" {
 			return true
 		}
@@ -195,7 +194,7 @@ func isLock(host, location, key string) bool {
 }
 func (e Engine) list(ctx context.Context, host, location string) ([]lease.ObjectVersion, error) {
 	var out []lease.ObjectVersion
-	for _, p := range prefixes(host, location) {
+	for _, p := range prefixes(location) {
 		vs, err := e.Store.ListVersions(ctx, e.Bucket, p)
 		if err != nil {
 			return nil, err
@@ -227,7 +226,7 @@ func archiveBase(host string, o hostclaim.Obligation) string {
 	return "parked/" + o.Park.Incarnation + "/" + host + "/" + o.Retirement + "/"
 }
 func destination(host string, o hostclaim.Obligation, v lease.ObjectVersion) string {
-	for _, p := range prefixes(host, o.Park.Location) {
+	for _, p := range prefixes(o.Park.Location) {
 		if strings.HasPrefix(v.Key, p) {
 			kind := strings.SplitN(p, "/", 2)[0]
 			return archiveBase(host, o) + kind + "/" + strings.TrimPrefix(v.Key, p) + "@" + url.QueryEscape(v.VersionID)
