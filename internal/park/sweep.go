@@ -1,0 +1,319 @@
+package park
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/lease"
+)
+
+// View is a moves-owned, completely read snapshot bound to one claim ETag.
+// GenerationOf is a pure classifier for any exact reference, including a
+// version already deleted by a previous attempt. It does no storage I/O.
+// Pinned includes the exact noncurrent versions needed by the installed root.
+// MarkerKnown means its read succeeded; an absent marker may denote @root.
+type View struct {
+	ClaimETag, Region, AuthoritativeRegion string
+	MarkerKnown                            bool
+	MarkerGeneration                       string
+	Marker                                 Ref
+	Pinned                                 map[Ref]bool
+	GenerationOf                           func(Ref) (string, bool)
+}
+type Alert struct{ Location, Reason string }
+type Candidate struct{ Location, Incarnation, Generation string }
+type Decision struct {
+	Candidates []Candidate
+	Alerts     []Alert
+}
+
+func generation(s string) string {
+	if s == "" {
+		return hostclaim.RootGeneration
+	}
+	return s
+}
+
+func protected(c *hostclaim.Claim, v View, location string) (map[string]bool, error) {
+	live := map[string]bool{}
+	if c.Holder == nil || c.Op.Kind == hostclaim.KindParking {
+		return live, nil
+	}
+	if v.AuthoritativeRegion == "" {
+		return nil, ErrUnsafe
+	}
+	if v.Region != v.AuthoritativeRegion {
+		return live, nil
+	}
+	if !v.MarkerKnown || v.GenerationOf == nil {
+		return nil, ErrUnsafe
+	}
+	for r, on := range v.Pinned {
+		if on {
+			g, ok := v.GenerationOf(r)
+			if !ok {
+				return nil, ErrUnsafe
+			}
+			live[generation(g)] = true
+		}
+	}
+	h := c.Holder
+	if location != "" && location != h.Location && !strings.HasPrefix(location, h.Location+"/") && !strings.HasPrefix(h.Location, location+"/") {
+		return live, nil
+	}
+	current := generation(h.Generation)
+	marker := generation(v.MarkerGeneration)
+	live[current] = true
+	live[marker] = true
+	if current == marker {
+		return live, nil
+	}
+	// Walk the recorded chronological predecessor chain backwards. Warm
+	// admissions do not form cold unfinished links and cannot bridge a gap.
+	want, region := current, v.AuthoritativeRegion
+	for i := len(h.Admissions) - 1; i >= 0; i-- {
+		a := h.Admissions[i]
+		if generation(a.Generation) != want || a.Region != region {
+			continue
+		}
+		if a.Mode != "cold" {
+			return nil, ErrUnsafe
+		}
+		pred := generation(a.Predecessor)
+		if pred == want {
+			return nil, ErrUnsafe
+		}
+		want = pred
+		region = a.PredecessorRegion
+		if region == "" || region == v.AuthoritativeRegion {
+			if a.Covered {
+				return nil, ErrUnsafe
+			}
+			live[want] = true
+		}
+		if want == marker {
+			if region != "" && region != v.AuthoritativeRegion {
+				return nil, ErrUnsafe
+			}
+			return live, nil
+		}
+	}
+	return nil, ErrUnsafe
+}
+
+// Decide uses a complete namespace version listing supplied by Discover.
+// LegacyIncarnation is a caller-supplied, evidenced archive label only. It is
+// never used to discover locations, and its absence refuses legacy cleanup.
+func Decide(obs hostclaim.Observed, v View, versions []lease.ObjectVersion, legacyIncarnation string) (Decision, error) {
+	var d Decision
+	if obs.Absent || obs.Claim == nil || obs.ETag == "" || v.ClaimETag != obs.ETag || v.Region == "" {
+		return d, ErrUnsafe
+	}
+	c := obs.Claim
+	if err := c.Validate(); err != nil {
+		return d, err
+	}
+	joining := c.Holder == nil && c.Op.Kind == hostclaim.KindParking && c.Op.Intent["park_sweep"] == "v1"
+	if !c.Free() && c.Op.Kind != hostclaim.KindServing && !joining {
+		return d, nil
+	}
+	for _, o := range c.Obligations {
+		if o.Region == v.Region {
+			return d, nil
+		}
+	}
+	live, liveErr := protected(c, v, "")
+	if liveErr != nil && c.Holder != nil {
+		d.Alerts = append(d.Alerts, Alert{c.Holder.Location, "marker does not match the claim or an unfinished admission run"})
+	}
+	groups := map[Candidate]bool{}
+	seen := map[Ref]bool{}
+	for _, x := range versions {
+		loc, err := locationOf(c.Host, x.Key)
+		if err != nil || x.VersionID == "" || seen[ref(x)] {
+			return Decision{}, ErrUnsafe
+		}
+		if strings.HasPrefix(x.Key, "moves/"+c.Host+"/") {
+			loc = "moves/" + c.Host
+		}
+		seen[ref(x)] = true
+		if isLock(c.Host, loc, x.Key) {
+			continue
+		}
+		candidate := Candidate{Location: loc}
+		if tail := strings.TrimPrefix(loc, "instances/"+c.Host+"/"); tail != loc {
+			candidate.Incarnation = tail
+		} else {
+			candidate.Incarnation = legacyIncarnation
+		}
+		if c.Holder != nil && loc == c.Holder.Location && v.Region == v.AuthoritativeRegion {
+			if liveErr != nil {
+				continue
+			}
+			if x.Key == v.Marker.Key || v.Pinned[ref(x)] {
+				continue
+			}
+			g, ok := v.GenerationOf(ref(x))
+			if !ok {
+				return Decision{}, ErrUnsafe
+			}
+			g = generation(g)
+			if live[g] {
+				continue
+			}
+			candidate.Generation = g
+			candidate.Incarnation = c.Holder.Incarnation
+		}
+		if !hex64(candidate.Incarnation) {
+			return Decision{}, ErrUnsafe
+		}
+		groups[candidate] = true
+	}
+	for c := range groups {
+		d.Candidates = append(d.Candidates, c)
+	}
+	sort.Slice(d.Candidates, func(i, j int) bool {
+		a, b := d.Candidates[i], d.Candidates[j]
+		if a.Location == b.Location {
+			return a.Generation < b.Generation
+		}
+		return a.Location < b.Location
+	})
+	return d, nil
+}
+
+// Discover expands both namespaces across every version page. This is a
+// conservative superset of delimiter discovery: deriving first child prefixes
+// from the complete version listing also discovers marker-only locations.
+func (e Engine) Discover(ctx context.Context, host string) ([]lease.ObjectVersion, error) {
+	var out []lease.ObjectVersion
+	for _, p := range []string{"instances/" + host + "/", "moves/" + host + "/"} {
+		vs, err := e.Store.ListVersions(ctx, e.Bucket, p)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, vs...)
+	}
+	return out, nil
+}
+
+func parkedGenerations(c *hostclaim.Claim, v View, chores []hostclaim.Obligation, versions []lease.ObjectVersion) ([]string, error) {
+	if c.Holder == nil || len(c.Holder.Admissions) == 0 {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	for _, o := range chores {
+		if o.Park.Location != c.Holder.Location || o.Park.Incarnation != c.Holder.Incarnation {
+			continue
+		}
+		for _, x := range versions {
+			if !strings.HasPrefix(x.Key, c.Holder.Location+"/") || isLock(c.Host, o.Park.Location, x.Key) || x.Key == v.Marker.Key {
+				continue
+			}
+			inScope, err := scopeContains(c.Host, o.Park.Location, x.Key)
+			if err != nil {
+				return nil, err
+			}
+			if !inScope {
+				continue
+			}
+			if v.GenerationOf == nil {
+				return nil, ErrUnsafe
+			}
+			g, ok := v.GenerationOf(ref(x))
+			if !ok {
+				return nil, ErrUnsafe
+			}
+			g = generation(g)
+			if o.Kind != "park-generation" || o.Generation == g {
+				seen[g] = true
+			}
+		}
+	}
+	var generations []string
+	for g := range seen {
+		generations = append(generations, g)
+	}
+	sort.Strings(generations)
+	return generations, nil
+}
+
+// Sweep queues every decision in one claim CAS; Run is the common executor.
+// EvidenceAt is genuine prior stop/fence evidence for the residue. A sweep
+// must not substitute now for evidence, even on a free host.
+func (e Engine) Sweep(ctx context.Context, host, legacyIncarnation string, evidenceAt time.Time, requestLimit time.Duration) (Decision, error) {
+	var empty Decision
+	if e.View == nil || e.NewID == nil || e.Authorize == nil {
+		return empty, ErrUnsafe
+	}
+	obs, err := hostclaim.Read(ctx, e.Claims, host)
+	if err != nil {
+		return empty, err
+	}
+	v, err := e.View(ctx, obs)
+	if err != nil {
+		return empty, err
+	}
+	vs, err := e.Discover(ctx, host)
+	if err != nil {
+		return empty, err
+	}
+	d, err := Decide(obs, v, vs, legacyIncarnation)
+	if err != nil || len(d.Candidates) == 0 {
+		return d, err
+	}
+	var op string
+	if obs.Claim.Holder != nil {
+		op = fmt.Sprintf("session:%d", obs.Claim.Holder.Session)
+	} else if obs.Claim.Op.Kind == hostclaim.KindParking {
+		op = obs.Claim.Op.ID
+	} else {
+		op = e.NewID()
+		if !token(op) {
+			return d, ErrUnsafe
+		}
+	}
+	chores := make([]hostclaim.Obligation, 0, len(d.Candidates))
+	for _, x := range d.Candidates {
+		o := hostclaim.Obligation{ID: e.NewID(), Op: op, Kind: "park-replica", Region: e.Region, Generation: x.Generation, Retirement: e.NewID(), Owner: "region:" + e.Region, Park: &hostclaim.ParkScope{Location: x.Location, Incarnation: x.Incarnation, EvidenceAt: evidenceAt, RequestLimit: requestLimit}}
+		if x.Generation != "" {
+			o.Kind = "park-generation"
+		}
+		if !token(o.ID) || validateScope(host, o) != nil {
+			return d, ErrUnsafe
+		}
+		if err := e.Authorize(ctx, obs, o); err != nil {
+			return d, err
+		}
+		chores = append(chores, o)
+	}
+	generations, err := parkedGenerations(obs.Claim, v, chores, vs)
+	if err != nil {
+		return d, err
+	}
+	_, err = hostclaim.Update(ctx, e.Claims, obs, func(c *hostclaim.Claim) error {
+		if c.Holder != nil {
+			if err := hostclaim.CoverParkedPredecessors(obs.Claim.Op.ID, obs.Claim.Op.Phase, e.Region, generations)(c); err != nil {
+				return err
+			}
+		}
+		if c.Free() {
+			c.Op = hostclaim.Op{Kind: hostclaim.KindParking, ID: op, Intent: map[string]string{"park_sweep": "v1"}}
+		}
+		c.Obligations = append(c.Obligations, chores...)
+		return nil
+	})
+	if err != nil {
+		return d, err
+	}
+	for _, o := range chores {
+		if err := e.Run(ctx, Work{host, o.ID, o.Op}); err != nil {
+			return d, fmt.Errorf("sweep %s: %w", o.ID, err)
+		}
+	}
+	return d, nil
+}

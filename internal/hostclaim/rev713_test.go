@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -54,7 +55,7 @@ func TestAdmitWriterReturnRegion(t *testing.T) {
 }
 
 func TestAdmitWriterPendingParkCoverage(t *testing.T) {
-	for _, name := range []string{"whole predecessor region", "no park", "other region", "generation only", "local only"} {
+	for _, name := range []string{"whole predecessor region", "scoped holder location", "no park", "other region", "generation only", "local only", "scoped other location"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			s := release.NewDirStore(t.TempDir())
@@ -72,6 +73,12 @@ func TestAdmitWriterPendingParkCoverage(t *testing.T) {
 					ob.Kind, ob.Generation = "park-generation", "GT"
 				case "local only":
 					ob.Kind, ob.Region, ob.Owner, ob.Box = "park-local", "", "box:boxT", "boxT"
+				case "scoped holder location", "scoped other location":
+					loc := c.Holder.Location
+					if name == "scoped other location" {
+						loc = "moves/" + c.Host + "/oldmove"
+					}
+					ob.Park = &ParkScope{Location: loc, Incarnation: c.Holder.Incarnation, EvidenceAt: time.Unix(1, 0).UTC(), RequestLimit: time.Second}
 				}
 				c.Obligations = []Obligation{ob}
 				return nil
@@ -82,7 +89,7 @@ func TestAdmitWriterPendingParkCoverage(t *testing.T) {
 				Box: "boxS", Mode: "cold", Region: "ie", NewGeneration: "GS2",
 			}))
 			last := o.Claim.Holder.Admissions[1]
-			if last.Covered != (name == "whole predecessor region") || last.PredecessorRegion != "uk" || last.WritesLost == nil {
+			if last.Covered != (name == "whole predecessor region" || name == "scoped holder location") || last.PredecessorRegion != "uk" || last.WritesLost == nil {
 				t.Fatalf("return admission = %+v", last)
 			}
 			if !reflect.DeepEqual(before.Claim.Obligations, o.Claim.Obligations) {

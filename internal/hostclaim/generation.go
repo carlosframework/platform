@@ -94,7 +94,11 @@ func AdmitWriter(in Admission) func(*Claim) error {
 			AdditionalWritesLost: append([]WritesLost(nil), in.AdditionalWritesLost...),
 		}
 		for _, ob := range c.Obligations {
-			if ob.Kind == "park-replica" && ob.Region == entry.PredecessorRegion {
+			// Only a park of the holder's whole location retires the
+			// predecessor; a scoped park of another location (an old
+			// incarnation's residue, a staging prefix) does not.
+			if ob.Kind == "park-replica" && ob.Region == entry.PredecessorRegion &&
+				(ob.Park == nil || ob.Park.Location == h.Location) {
 				entry.Covered = true
 				break
 			}
