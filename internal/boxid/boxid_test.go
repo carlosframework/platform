@@ -1,6 +1,7 @@
 package boxid
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -13,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"os"
 	"testing"
 	"time"
 
@@ -53,145 +55,154 @@ func (s signer) record(t *testing.T, box, account, region, instance string) (Rec
 		t.Fatal(err)
 	}
 	rec := Record{V: 1, Box: box, IdentityDocument: base64.StdEncoding.EncodeToString(doc),
-		IdentitySignature: base64.StdEncoding.EncodeToString(sig), WrittenAt: "2026-10-05T00:00:00Z"}
+		IdentitySignature: base64.StdEncoding.EncodeToString(sig), WrittenAt: "2026-10-06T00:00:00Z"}
 	raw, _ := json.Marshal(rec)
 	return rec, raw
 }
 
+// verifier certifies eu-west-1 and eu-west-2 with the same key, so a test
+// can show that a supported but wrong region is still refused.
 func (s signer) verifier() Verifier {
-	return Verifier{Account: "111122223333", Certs: map[string]*x509.Certificate{"eu-west-1": s.cert}}
+	return Verifier{Account: "111122223333", Certs: map[string]*x509.Certificate{"eu-west-1": s.cert, "eu-west-2": s.cert}}
 }
 
-func TestAutoScalingBoxVerifiesWhenIDIsItsInstance(t *testing.T) {
+func expect(box string) Expect { return Expect{Box: box, AWSRegion: "eu-west-1"} }
+
+func TestEnrollProvesTheCloudOfALabel(t *testing.T) {
 	s := newSigner(t)
-	rec, raw := s.record(t, "i-0abc", "111122223333", "eu-west-1", "i-0abc")
-	id, err := s.verifier().Verify(rec, raw, nil)
+	_, raw := s.record(t, "annie-welding", "111122223333", "eu-west-1", "i-0abc")
+	ev, err := s.verifier().Enroll(raw, expect("annie-welding"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id.InstanceID != "i-0abc" || id.Region != "eu-west-1" || id.AccountID != "111122223333" {
-		t.Fatalf("identity = %+v", id)
+	sum := sha256.Sum256(raw)
+	want := Evidence{Box: "annie-welding", RecordSHA256: hex.EncodeToString(sum[:]),
+		Cloud: Cloud{Provider: "aws", Account: "111122223333", Region: "eu-west-1", InstanceID: "i-0abc"}}
+	if ev != want {
+		t.Fatalf("evidence = %+v\nwant       %+v", ev, want)
+	}
+	if !ev.Cloud.Complete() {
+		t.Fatal("a proven cloud is not complete")
 	}
 }
 
-// Review Focus 5: a valid document for instance A under box id B.
-func TestRecordUnderAnotherInstancesIDIsRefused(t *testing.T) {
+func TestEnrollRefusals(t *testing.T) {
+	s, other := newSigner(t), newSigner(t)
+	good := func() []byte {
+		_, raw := s.record(t, "annie-welding", "111122223333", "eu-west-1", "i-0abc")
+		return raw
+	}
+	cases := map[string]struct {
+		raw []byte
+		e   Expect
+	}{
+		"wrong account": {func() []byte {
+			_, raw := s.record(t, "annie-welding", "999999999999", "eu-west-1", "i-0abc")
+			return raw
+		}(), expect("annie-welding")},
+		"region with no certificate": {func() []byte {
+			_, raw := s.record(t, "annie-welding", "111122223333", "ap-south-1", "i-0abc")
+			return raw
+		}(), Expect{Box: "annie-welding", AWSRegion: "ap-south-1"}},
+		"a supported region that is not the placement's": {func() []byte {
+			_, raw := s.record(t, "annie-welding", "111122223333", "eu-west-2", "i-0abc")
+			return raw
+		}(), expect("annie-welding")},
+		"signed by someone else": {func() []byte {
+			_, raw := other.record(t, "annie-welding", "111122223333", "eu-west-1", "i-0abc")
+			return raw
+		}(), expect("annie-welding")},
+		"document altered after signing": {func() []byte {
+			r, _ := s.record(t, "annie-welding", "111122223333", "eu-west-1", "i-0abc")
+			doc, _ := json.Marshal(map[string]string{"accountId": "111122223333", "region": "eu-west-1", "instanceId": "i-0zzz"})
+			r.IdentityDocument = base64.StdEncoding.EncodeToString(doc)
+			raw, _ := json.Marshal(r)
+			return raw
+		}(), expect("annie-welding")},
+		"record names another box":    {good(), expect("bert-sawing")},
+		"reference is not a label":    {good(), expect("annie.welding")},
+		"no expected region":          {good(), Expect{Box: "annie-welding"}},
+		"tofu names another instance": {good(), Expect{Box: "annie-welding", AWSRegion: "eu-west-1", TofuInstanceID: "i-0zzz"}},
+		// A good, signed record plus one field: only DisallowUnknownFields
+		// can refuse it.
+		"unknown field in the record": {append(bytes.TrimSuffix(good(), []byte("}")), []byte(`,"extra":1}`)...), expect("annie-welding")},
+		"trailing data":               {append(good(), []byte(`{}`)...), expect("annie-welding")},
+		"version 2": {func() []byte {
+			r, _ := s.record(t, "annie-welding", "111122223333", "eu-west-1", "i-0abc")
+			r.V = 2
+			raw, _ := json.Marshal(r)
+			return raw
+		}(), expect("annie-welding")},
+		"reference enrolled elsewhere": {good(), Expect{Box: "annie-welding", AWSRegion: "eu-west-1", Roster: []Enrolled{{Box: "annie-welding", Cloud: Cloud{InstanceID: "i-0old"}}}}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if ev, err := s.verifier().Enroll(tc.raw, tc.e); !errors.Is(err, ErrUnverified) {
+				t.Fatalf("evidence = %+v, err = %v; want ErrUnverified", ev, err)
+			}
+		})
+	}
+}
+
+// Review Focus 1: box A's record, intact and validly signed, copied under
+// box B's key with its box field rewritten. The signature still verifies,
+// because the box field is not signed. Only the roster check refuses it.
+func TestEnrollRefusesAnInstanceAlreadyEnrolledUnderAnotherReference(t *testing.T) {
 	s := newSigner(t)
-	rec, raw := s.record(t, "i-0other", "111122223333", "eu-west-1", "i-0abc")
-	if _, err := s.verifier().Verify(rec, raw, nil); !errors.Is(err, ErrUnverified) {
+	_, raw := s.record(t, "bert-sawing", "111122223333", "eu-west-1", "i-0abc")
+	roster := []Enrolled{{Box: "annie-welding", Cloud: Cloud{Provider: "aws", Account: "111122223333", Region: "eu-west-1", InstanceID: "i-0abc"}}}
+	if _, err := s.verifier().Enroll(raw, Expect{Box: "bert-sawing", AWSRegion: "eu-west-1", Roster: roster}); !errors.Is(err, ErrUnverified) {
 		t.Fatalf("err = %v, want ErrUnverified", err)
 	}
-}
-
-func TestRefusals(t *testing.T) {
-	s, other := newSigner(t), newSigner(t)
-	cases := map[string]func() (Record, []byte, Verifier){
-		"wrong account": func() (Record, []byte, Verifier) {
-			r, raw := s.record(t, "i-0abc", "999999999999", "eu-west-1", "i-0abc")
-			return r, raw, s.verifier()
-		},
-		"region with no certificate": func() (Record, []byte, Verifier) {
-			r, raw := s.record(t, "i-0abc", "111122223333", "ap-south-1", "i-0abc")
-			return r, raw, s.verifier()
-		},
-		"signed by someone else": func() (Record, []byte, Verifier) {
-			r, raw := other.record(t, "i-0abc", "111122223333", "eu-west-1", "i-0abc")
-			return r, raw, s.verifier()
-		},
-		"document altered after signing": func() (Record, []byte, Verifier) {
-			r, _ := s.record(t, "i-0abc", "111122223333", "eu-west-1", "i-0abc")
-			doc, _ := json.Marshal(map[string]string{"accountId": "111122223333", "region": "eu-west-1", "instanceId": "i-0zzz"})
-			r.IdentityDocument, r.Box = base64.StdEncoding.EncodeToString(doc), "i-0zzz"
-			raw, _ := json.Marshal(r)
-			return r, raw, s.verifier()
-		},
-		"empty box": func() (Record, []byte, Verifier) {
-			r, raw := s.record(t, "", "111122223333", "eu-west-1", "i-0abc")
-			return r, raw, s.verifier()
-		},
-	}
-	for name, mk := range cases {
-		t.Run(name, func(t *testing.T) {
-			r, raw, v := mk()
-			if _, err := v.Verify(r, raw, nil); !errors.Is(err, ErrUnverified) {
-				t.Fatalf("err = %v, want ErrUnverified", err)
-			}
-		})
+	// The same box re-enrolled as the same instance is not a conflict.
+	roster[0].Box = "bert-sawing"
+	if _, err := s.verifier().Enroll(raw, Expect{Box: "bert-sawing", AWSRegion: "eu-west-1", Roster: roster}); err != nil {
+		t.Fatalf("re-enrolling the same instance: %v", err)
 	}
 }
 
-func TestLegacyLabelNeedsABindNamingThisExactRecord(t *testing.T) {
+func TestEnrollAcceptsTheTofuInstanceForALegacyReference(t *testing.T) {
 	s := newSigner(t)
-	rec, raw := s.record(t, "annie-welding", "111122223333", "eu-west-1", "i-0abc")
-	if _, err := s.verifier().Verify(rec, raw, nil); !errors.Is(err, ErrUnverified) {
-		t.Fatalf("no bind: err = %v, want ErrUnverified", err)
-	}
-	sum := sha256.Sum256(raw)
-	good := &Bind{RecordSHA256: hex.EncodeToString(sum[:]), InstanceID: "i-0abc", TofuInstanceID: "i-0abc", Operator: "paul", At: "2026-10-05T00:00:00Z"}
-	if _, err := s.verifier().Verify(rec, raw, good); err != nil {
-		t.Fatalf("good bind: %v", err)
-	}
-	for name, b := range map[string]Bind{
-		"another record's hash":  {RecordSHA256: "00", InstanceID: "i-0abc", TofuInstanceID: "i-0abc", Operator: "paul"},
-		"tofu names another box": {RecordSHA256: good.RecordSHA256, InstanceID: "i-0abc", TofuInstanceID: "i-0zzz", Operator: "paul"},
-		"bind names another box": {RecordSHA256: good.RecordSHA256, InstanceID: "i-0zzz", TofuInstanceID: "i-0zzz", Operator: "paul"},
-		"no operator":            {RecordSHA256: good.RecordSHA256, InstanceID: "i-0abc", TofuInstanceID: "i-0abc"},
-	} {
-		b := b
-		t.Run(name, func(t *testing.T) {
-			if _, err := s.verifier().Verify(rec, raw, &b); !errors.Is(err, ErrUnverified) {
-				t.Fatalf("err = %v, want ErrUnverified", err)
-			}
-		})
+	_, raw := s.record(t, "annie-welding", "111122223333", "eu-west-1", "i-0abc")
+	if _, err := s.verifier().Enroll(raw, Expect{Box: "annie-welding", AWSRegion: "eu-west-1", TofuInstanceID: "i-0abc"}); err != nil {
+		t.Fatal(err)
 	}
 }
 
 func TestPublishIsCreateOnlyAndIdempotent(t *testing.T) {
 	ctx, st, s := context.Background(), release.NewDirStore(t.TempDir()), newSigner(t)
-	rec, _ := s.record(t, "i-0abc", "111122223333", "eu-west-1", "i-0abc")
+	rec, _ := s.record(t, "annie-welding", "111122223333", "eu-west-1", "i-0abc")
 	if err := Publish(ctx, st, rec); err != nil {
 		t.Fatal(err)
 	}
 	if err := Publish(ctx, st, rec); err != nil {
 		t.Fatalf("republishing the same record: %v", err)
 	}
-	other, _ := s.record(t, "i-0abc", "111122223333", "eu-west-1", "i-0abc")
+	other := rec
 	other.WrittenAt = "2027-01-01T00:00:00Z"
 	if err := Publish(ctx, st, other); !errors.Is(err, release.ErrCASConflict) {
 		t.Fatalf("a different record for the same box: err = %v, want ErrCASConflict", err)
 	}
-	got, raw, bind, err := Load(ctx, st, "i-0abc")
-	if err != nil || got.WrittenAt != rec.WrittenAt || len(raw) == 0 || bind != nil {
-		t.Fatalf("Load = %+v, %d bytes, bind %v, err %v", got, len(raw), bind, err)
+	raw, err := Load(ctx, st, "annie-welding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.verifier().Enroll(raw, expect("annie-welding")); err != nil {
+		t.Fatalf("the published record does not enroll: %v", err)
 	}
 }
 
-func TestLoadReadsABindWhenThereIsOne(t *testing.T) {
+func TestPublishAndLoadRefuseAReferenceThatIsNotALabel(t *testing.T) {
 	ctx, st, s := context.Background(), release.NewDirStore(t.TempDir()), newSigner(t)
-	rec, _ := s.record(t, "annie-welding", "111122223333", "eu-west-1", "i-0abc")
-	if err := Publish(ctx, st, rec); err != nil {
-		t.Fatal(err)
+	rec, _ := s.record(t, "x.bind", "111122223333", "eu-west-1", "i-0abc")
+	if err := Publish(ctx, st, rec); err == nil {
+		t.Fatal("published under a reference with a dot")
 	}
-	body, _ := json.Marshal(Bind{RecordSHA256: "aa", InstanceID: "i-0abc", TofuInstanceID: "i-0abc", Operator: "paul"})
-	if _, err := st.Put(ctx, BindKey("annie-welding"), body, ""); err != nil {
-		t.Fatal(err)
-	}
-	_, _, bind, err := Load(ctx, st, "annie-welding")
-	if err != nil || bind == nil || bind.Operator != "paul" {
-		t.Fatalf("bind = %+v, err %v", bind, err)
-	}
-}
-
-// Review Focus 5, the storage half: box A's own record, unchanged and
-// validly signed, stored under box B's key must not load as B.
-func TestLoadRefusesAnotherBoxesRecordUnderThisKey(t *testing.T) {
-	ctx, st, s := context.Background(), release.NewDirStore(t.TempDir()), newSigner(t)
-	_, raw := s.record(t, "i-0aaa", "111122223333", "eu-west-1", "i-0aaa")
-	if _, err := st.Put(ctx, Key("i-0bbb"), raw, ""); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, _, err := Load(ctx, st, "i-0bbb"); !errors.Is(err, ErrUnverified) {
+	if _, err := Load(ctx, st, "../edges/x"); !errors.Is(err, ErrUnverified) {
 		t.Fatalf("err = %v, want ErrUnverified", err)
+	}
+	if _, err := Load(ctx, st, "nobody-here"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("err = %v, want os.ErrNotExist", err)
 	}
 }
 
@@ -209,5 +220,17 @@ func TestEmbeddedCertsCoverTheFlagshipRegions(t *testing.T) {
 		if c.PublicKeyAlgorithm != x509.RSA {
 			t.Errorf("%s: %v key; the base64-signature certificate is RSA (the PKCS7 one is DSA: wrong tab)", region, c.PublicKeyAlgorithm)
 		}
+	}
+}
+
+// Final review 2: a reference already on the roster with no proven cloud
+// yet (a box predating region HA) enrolls once, against its tofu id. Only
+// an entry that already names another instance refuses the reference.
+func TestEnrollAcceptsARosterEntryWithNoCloudYet(t *testing.T) {
+	s := newSigner(t)
+	_, raw := s.record(t, "annie-welding", "111122223333", "eu-west-1", "i-0abc")
+	roster := []Enrolled{{Box: "annie-welding"}}
+	if _, err := s.verifier().Enroll(raw, Expect{Box: "annie-welding", AWSRegion: "eu-west-1", TofuInstanceID: "i-0abc", Roster: roster}); err != nil {
+		t.Fatalf("a roster entry with no cloud yet: %v", err)
 	}
 }

@@ -72,35 +72,3 @@ func TestADamagedMarkerIsAnErrorNotAbsence(t *testing.T) {
 		t.Fatalf("found=%v err=%v: a damaged marker must be an error", found, err)
 	}
 }
-
-func TestWarmCopyTrusted(t *testing.T) {
-	want := Installation{Incarnation: "inc1", Generation: "g-op7", Stamp: 41}
-	good := InstallMarker{Incarnation: "inc1", Generation: "g-op7", Stamp: 41, DBMarker: "dbm", FilesSeq: 9}
-	if !WarmCopyTrusted(want, 41, good, true, "dbm") {
-		t.Fatal("a complete, current installation was not trusted")
-	}
-	for name, tc := range map[string]struct {
-		active int64
-		m      InstallMarker
-		found  bool
-		db     string
-	}{
-		"no marker: crashed before the install finished": {41, InstallMarker{}, false, "dbm"},
-		"authority without evidence":                     {41, InstallMarker{Incarnation: "inc1", Generation: "g-op7", Stamp: 40, DBMarker: "dbm"}, true, "dbm"},
-		"evidence without authority":                     {40, good, true, "dbm"},
-		"no authority at all":                            {0, good, true, "dbm"},
-		"another generation":                             {41, InstallMarker{Incarnation: "inc1", Generation: "g-op6", Stamp: 41, DBMarker: "dbm"}, true, "dbm"},
-		"another incarnation":                            {41, InstallMarker{Incarnation: "inc0", Generation: "g-op7", Stamp: 41, DBMarker: "dbm"}, true, "dbm"},
-		"the database is not the one installed":          {41, good, true, "other"},
-		"the database has no marker":                     {41, good, true, ""},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if WarmCopyTrusted(want, tc.active, tc.m, tc.found, tc.db) {
-				t.Fatal("trusted")
-			}
-		})
-	}
-	if WarmCopyTrusted(Installation{}, 0, InstallMarker{}, true, "") {
-		t.Fatal("an empty claim matched an empty marker")
-	}
-}

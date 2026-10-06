@@ -10,27 +10,17 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 )
 
-// InstallMarker is a box's own record that it finished installing one
-// generation of a host: the database restored and synced, the files
-// applied, the wake state imported (region HA spec 1 §5.5). It is written
-// last, so its presence vouches for all of them.
-//
-// It is evidence, not authority. Authority is the claim naming this box,
-// which the box holds as its active stamp. A box that crashed mid-install
-// has authority and no marker, and must restore.
+// InstallMarker is a box's own note that it finished a local install of
+// one generation of a host. Nothing reads it to trust a local database:
+// claim ruling R6 has every admitted writer purge and restore from the
+// certified remote (region HA spec 1 H13, §5.5 withdrawn). It is kept for
+// relocation's local install journal (§5.8), which plan 1b does not build.
 type InstallMarker struct {
 	Incarnation string `json:"incarnation"`
 	Generation  string `json:"generation"`
 	Stamp       int64  `json:"stamp"`
 	DBMarker    string `json:"db_marker"`
 	FilesSeq    int64  `json:"files_seq"`
-}
-
-// Installation is what the claim says is current for a host.
-type Installation struct {
-	Incarnation string
-	Generation  string
-	Stamp       int64
 }
 
 func InstallMarkerPath(dataDir, host string) string {
@@ -100,23 +90,4 @@ func RemoveInstallMarker(dataDir, host string) error {
 		return nil
 	}
 	return err
-}
-
-// WarmCopyTrusted is invariant HA3: a box may skip restore and serve its
-// local copy only when it has authority for the current installation
-// (activeStamp equals the claim's stamp) AND evidence that it finished
-// installing exactly that one (the marker matches the claim, and the
-// database on disk is the one the marker was written for).
-//
-// dbMarker is the generation marker read from beside the local database.
-// Every empty value fails: nothing matches by being absent on both sides.
-func WarmCopyTrusted(want Installation, activeStamp int64, m InstallMarker, found bool, dbMarker string) bool {
-	if !found || want.Stamp == 0 || want.Incarnation == "" || want.Generation == "" || dbMarker == "" {
-		return false
-	}
-	return activeStamp == want.Stamp &&
-		m.Stamp == want.Stamp &&
-		m.Incarnation == want.Incarnation &&
-		m.Generation == want.Generation &&
-		m.DBMarker == dbMarker
 }

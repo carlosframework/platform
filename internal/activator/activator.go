@@ -1165,7 +1165,11 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// happen *under* the lock (restoring without it could later shadow newer
 	// S3 state written by the true holder). When it's still on disk it is the
 	// warm cache: on one box, with the lease held, the local copy can only be
-	// what we ourselves checkpointed at the last sleep.
+	// what we ourselves checkpointed at the last sleep. That holds only while
+	// a region has one box. Claim ruling R6 ends it (region HA spec 1 H13):
+	// once wakes are admitted by hostclaim's AdmitWriter, every admitted
+	// writer purges its local copy and restores from the certified remote,
+	// and no marker is ever read to skip that.
 	fresh, err := a.backend.Restore(ctx, rt)
 	if err != nil {
 		w.stopOutcome.leaseReleased = lease.Release(ctx) == nil

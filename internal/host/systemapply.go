@@ -108,6 +108,7 @@ func RunSystemApply(args []string) {
 		ops: productionSysOps(), openStore: openSystemStore, channel: channel,
 		optDir: release.OptDir(), dataDir: dataDir(), etcDir: "/etc", build: version.Build,
 		platform: runtime.GOOS + "-" + runtime.GOARCH, gateWait: systemGateWait, soak: systemGateSoak,
+		regionHA: regionHAEnabled(os.Getenv),
 	}
 	if err := a.Run(ctx, *recover); err != nil {
 		log.Fatalf("%v", err)
@@ -216,6 +217,10 @@ type systemApplier struct {
 	build          string // version.Build of THIS process
 	platform       string // "<goos>-<goarch>"; the caller sets it from runtime
 	gateWait, soak time.Duration
+	// regionHA is CARLOS_REGION_HA: root writes its update-begun marker and
+	// refuses an update while this box takes part in a claim operation
+	// (region HA spec 1 §5.10; systemparticipation.go).
+	regionHA bool
 }
 
 func (a *systemApplier) rootDir() string         { return systemRootDir(a.optDir) }
@@ -259,6 +264,9 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) error {
 		return nil
 	}
 	defer os.RemoveAll(a.stagingDir())
+	// Whatever this run does, a finished or recovered update leaves no
+	// update-begun marker behind (spec §5.10).
+	defer a.settleUpdateBegun()
 
 	recovered, err := a.recoverIfNeeded(ctx)
 	if err != nil {
@@ -386,6 +394,15 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 	_, prevUnits, err := a.stagePlan(ctx, systemPrevPath(a.optDir), prevDir)
 	if err != nil {
 		return a.record(req, fmt.Errorf("%w: carlos.prev bootstrap: %v", errSystemRefused, err))
+	}
+	// Region HA (spec 1 §5.10): the marker, then the participation check,
+	// before the first step that changes the box. Either failing defers the
+	// update, which the agent retries; the box is left exactly as it was.
+	if err := a.beginExecutableChange(target, req.PromotedAt); err != nil {
+		if !errors.Is(err, errSystemDeferred) {
+			err = fmt.Errorf("%w: update-begun marker: %v", errSystemDeferred, err)
+		}
+		return a.record(req, err)
 	}
 	// PromotedAt rides along for the whole transaction: it is half of the
 	// tuple a recovery has to answer for.

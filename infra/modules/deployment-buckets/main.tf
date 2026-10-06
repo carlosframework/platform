@@ -60,14 +60,23 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "data" {
   }
 }
 
-# --- Box records (region HA spec 1 §5.1) -----------------------------------
-# control/boxes/<id>.json binds a box's name to one AWS instance, and
-# control/boxes/<id>.bind.json is an operator's word for a legacy label.
-# Both are written once and never changed. Storage enforces that, so no
-# bug or stolen box credential can rebind a name to another machine.
+# --- Box evidence (region HA spec 1 §5.1, §5.9, §6) ------------------------
+# control/boxes/<ref>.json is a box's AWS-signed identity, the evidence its
+# enrollment reads. control/box-volumes/, control/box-enrollment/ and
+# control/box-fences/ are the volume records, membership confirmations
+# and termination fence records regional workers write. Every one is
+# written once and never changed or deleted. Storage enforces that, so no
+# bug or stolen box credential can rewrite the evidence behind a decision.
+# (control/boxes/*.bind.json is no longer written: enrollment replaced the
+# operator bind. Its statement stays harmless until operator_role_arns is
+# retired with it.)
 #
-# EVERY statement here names control/boxes/ and nothing wider. A broad Deny
-# on this bucket has broken lease releases before.
+# EVERY statement here names one of these prefixes and nothing wider. A
+# broad Deny on this bucket has broken lease releases before.
+
+locals {
+  box_evidence_prefixes = ["control/boxes", "control/box-volumes", "control/box-enrollment", "control/box-fences"]
+}
 
 resource "aws_s3_bucket_policy" "deployment_box_records" {
   bucket     = aws_s3_bucket.deployment.id
@@ -76,13 +85,13 @@ resource "aws_s3_bucket_policy" "deployment_box_records" {
     Version = "2012-10-17"
     Statement = [
       {
-        # A record or bind may be created, never replaced. The qualifier
-        # leaves multipart preparation alone and still covers its completion.
+        # Evidence may be created, never replaced. The qualifier leaves
+        # multipart preparation alone and still covers its completion.
         Sid       = "BoxRecordsAreCreateOnly"
         Effect    = "Deny"
         Principal = "*"
         Action    = "s3:PutObject"
-        Resource  = "${aws_s3_bucket.deployment.arn}/control/boxes/*"
+        Resource  = [for p in local.box_evidence_prefixes : "${aws_s3_bucket.deployment.arn}/${p}/*"]
         Condition = {
           Null = { "s3:if-none-match" = "true" }
           Bool = { "s3:ObjectCreationOperation" = "true" }
@@ -93,7 +102,7 @@ resource "aws_s3_bucket_policy" "deployment_box_records" {
         Effect    = "Deny"
         Principal = "*"
         Action    = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
-        Resource  = "${aws_s3_bucket.deployment.arn}/control/boxes/*"
+        Resource  = [for p in local.box_evidence_prefixes : "${aws_s3_bucket.deployment.arn}/${p}/*"]
       },
       {
         # With no operators named, the list is one ARN nobody has, so the

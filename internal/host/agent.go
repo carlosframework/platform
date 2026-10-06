@@ -522,6 +522,9 @@ func RunAgent(args []string) {
 	go retentionLoop(reg)
 	go registrySnapshotLoop(reg)
 	go edgesFileLoop(reg)
+	// Region HA enrollment evidence (spec 1 §5.1): once, at start, and only
+	// with CARLOS_REGION_HA on. See boxrecord.go.
+	go boxRecordLoop()
 	// The mesh key's own loop (multi-region backhaul spec, Part 3 Task 2) —
 	// deliberately NOT a duty riding retentionLoop's tick: that loop returns
 	// early, never arming at all, on a box missing CARLOS_RELEASE_PUBKEY,

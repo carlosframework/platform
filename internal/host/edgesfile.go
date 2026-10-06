@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 
@@ -157,8 +158,7 @@ const capRegionHA1 = "region-ha-1"
 // edgesFileCapabilities publishes region-ha-1 only when CARLOS_REGION_HA is
 // set to something other than "" or "0".
 func edgesFileCapabilities(getenv func(string) string) []string {
-	switch strings.TrimSpace(getenv("CARLOS_REGION_HA")) {
-	case "", "0":
+	if !regionHAEnabled(getenv) {
 		return nil
 	}
 	return []string{capRegionHA1}
@@ -338,6 +338,13 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 // period stale. On every other pass a headroom change alone is not a
 // reason to write.
 func edgesFileWrite(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool) error {
+	return edgesFileWriteClaims(ctx, s, reg, ident, eip, last, refresh, nil)
+}
+
+// edgesFileWriteClaims is edgesFileWrite with the claim reader region HA
+// adds (edgesclaims.go). claims is nil unless CARLOS_REGION_HA is on, and
+// nil publishes exactly what edgesFileWrite always has.
+func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool, claims *edgesClaims) error {
 	box := ident.Box
 	routes, err := reg.List()
 	if err != nil {
@@ -392,6 +399,10 @@ func edgesFileWrite(ctx context.Context, s release.Store, reg *registry.Registry
 		// the account apex that rides along.
 		hosts[r.Host] = edgeHost{Role: "home", Platform: r.Platform || r.Provisioned, Replica: r.Replica}
 	}
+	// Region HA (spec 1 §5.4): a relocatable host is home only on the box
+	// its claim names, stamped with the installation. Before owners and
+	// aliases, so an alias of a withheld host is withheld with it.
+	applyEdgesClaims(ctx, claims, routes, hosts)
 	// Owners (#175 P7): computed over the served rows alone, before any alias
 	// or catch-all joins the map, so an alias can only ever inherit a route's.
 	paths, err := reg.ListPaths()
@@ -455,7 +466,11 @@ func edgesFileWrite(ctx context.Context, s release.Store, reg *registry.Registry
 		// included, so the alias's owner is the primary's, never the alias
 		// row's own columns.
 		acct, app := owners[a.Host].owner()
-		hosts[a.Alias] = edgeHost{Role: "home", Alias: true, Account: acct, App: app}
+		// The alias is served by its primary's installation, so it carries
+		// the primary's stamp (region HA HA4): an unstamped alias would tie
+		// with a dead predecessor's and the edge would keep the first box
+		// by name.
+		hosts[a.Alias] = edgeHost{Role: "home", Alias: true, Account: acct, App: app, Stamp: hosts[a.Host].Stamp}
 	}
 
 	// Replica placements (#162): a row minted from a role=replica record —
@@ -530,8 +545,10 @@ func edgesFileWrite(ctx context.Context, s release.Store, reg *registry.Registry
 		// mark means, so say so.
 		role, alias := "wildcard", false
 		var acct, app string
+		var stamp int64
 		if primary, served := catchallServed[wd.Host]; served {
 			role, alias = "home", true
+			stamp = hosts[primary].Stamp // the dial half is the primary's installation
 			// The owner is the wildcard claim's, and only when the primary
 			// the catch-all is served by (with its prefixes) agrees with it:
 			// every route behind the name has to have one owner.
@@ -539,7 +556,7 @@ func edgesFileWrite(ctx context.Context, s release.Store, reg *registry.Registry
 			o.add(wd.Account, wd.App)
 			acct, app = o.owner()
 		}
-		hosts[key] = edgeHost{Role: role, Wildcard: true, Alias: alias, Account: acct, App: app}
+		hosts[key] = edgeHost{Role: role, Wildcard: true, Alias: alias, Account: acct, App: app, Stamp: stamp}
 	}
 
 	if eip == "" && *last != nil {
@@ -735,11 +752,20 @@ func edgesFileLoop(reg *registry.Registry) {
 		Capabilities:          edgesFileCapabilities(os.Getenv),
 	}
 	dataDir := provisionTickConfig(os.Getenv).DataDir
+	// Region HA reads each relocatable host's claim (spec 1 §5.4); off, the
+	// file is exactly what it always was.
+	var claims *edgesClaims
+	if regionHAEnabled(os.Getenv) {
+		claims = newEdgesClaims(box, func(ctx context.Context, host string) (hostclaim.Observed, error) {
+			return hostclaim.Read(ctx, store, host)
+		})
+	}
 	log.Printf("agent: edges file loop armed (5min + jitter, and %s after a registry change, %s)", edgesFileWatchInterval, edgesFileKey(box))
 	last := seedEdgesFileGate(ctx, store, box)
 	sched := newEdgesFileSchedule(time.Now(), func() time.Duration {
 		return 5*time.Minute + rand.N(time.Minute)
 	})
+	state := &edgesLoopState{sched: sched, claims: claims}
 	tick := time.NewTicker(edgesFileWatchInterval)
 	defer tick.Stop()
 	fpErrs, passErrs := 0, 0
@@ -759,14 +785,14 @@ func edgesFileLoop(reg *registry.Registry) {
 		} else {
 			fpErrs = 0
 		}
-		if !sched.due(now, fp, err == nil) {
+		if !state.due(now, fp, err == nil) {
 			continue
 		}
-		if sched.timed {
+		if state.timed() {
 			eip = readPublicIP()
 		}
 		ident.Headroom = headroomFor(ident.Capabilities, dataDir, reg)
-		err = edgesFileWrite(ctx, store, reg, ident, eip, &last, sched.timed)
+		err = edgesFileWriteClaims(ctx, store, reg, ident, eip, &last, state.timed(), claims)
 		if err != nil {
 			// Throttled: a bucket that refuses every write (an IAM Deny, an
 			// outage) is retried on a backoff, and each retry must not be a
@@ -778,7 +804,7 @@ func edgesFileLoop(reg *registry.Registry) {
 		} else {
 			passErrs = 0
 		}
-		sched.done(now, err == nil)
+		state.done(now, err == nil)
 	}
 }
 

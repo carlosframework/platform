@@ -1,6 +1,8 @@
 package console
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"slices"
 	"sort"
 
@@ -16,44 +18,56 @@ type boxCandidate struct {
 	Awake                   int
 }
 
+// rosterBox is what the roster (control/host-actors.json, claim D7) says
+// about one active box: the placement it is enrolled in and the cloud
+// identity enrollment proved from its boxid record (spec §5.1, H11). The
+// caller passes active entries only.
+type rosterBox struct {
+	Placement string
+	Cloud     boxid.Cloud
+}
+
 // eligibleBoxes is regionCandidates' predicate applied to one box at a time,
-// plus what a multi-box region adds: a verified box record that agrees with
-// the file's box_id and whose signed region is awsRegion (the AWS region
-// the caller expects for this placement), the HA capability, not draining,
-// not lost. Two boxes
-// that each satisfy half of it never add up to one.
+// plus what a multi-box region adds: a roster entry for the file's box_id,
+// enrolled in this placement, whose proven cloud is in awsRegion (the AWS
+// region the roster records for this placement), the HA capability, not
+// draining, not lost. Two boxes that each satisfy half of it never add up
+// to one. The edges file is evidence of liveness and configuration only:
+// identity and region come from the roster (spec §5.1).
 //
 // An incomplete snapshot offers nothing: an unread file could be the one
 // box that would change the answer.
-func eligibleBoxes(snap edgesSnapshot, verified map[string]boxid.Identity, placement, awsRegion, homeName, expectedFP string, lost map[string]bool) []boxCandidate {
+func eligibleBoxes(snap edgesSnapshot, roster map[string]rosterBox, placement, awsRegion, homeName, expectedFP string, lost map[string]bool) []boxCandidate {
 	if !snap.complete() || expectedFP == "" || awsRegion == "" {
 		return nil
 	}
+	home := func(code string) string {
+		if homeName != "" && code == homeName {
+			return ""
+		}
+		return code
+	}
 	var out []boxCandidate
 	for _, f := range snap.Files {
-		code := f.Placement
-		if code == "" || (homeName != "" && code == homeName) {
-			code = ""
-		}
-		want := placement
-		if homeName != "" && want == homeName {
-			want = ""
-		}
-		id, ok := verified[f.BoxID]
+		want := home(placement)
+		rb, ok := roster[f.BoxID]
 		switch {
-		case code != want:
+		case home(f.Placement) != want:
 		case !f.Fresh, f.EIP == "", f.BoxID == "":
-		case !ok || id.InstanceID == "":
-		case id.Region != awsRegion, f.Region != awsRegion:
-			// The placement code is the box's own word. The AWS region is
-			// signed: a box whose identity is in another region is not in
-			// this placement, whatever its file says.
+		case !ok || !rb.Cloud.Complete():
+		case home(rb.Placement) != want:
+			// The file's placement is the box's own word; the roster's is
+			// the enrollment's. Both must agree.
+		case rb.Cloud.Region != awsRegion, f.Region != awsRegion:
+			// The AWS region was proven at enrollment: a box enrolled in
+			// another region is not in this placement, whatever its file
+			// says.
 		case !isTrue(f.HibernationConfigured), !isTrue(f.ServesSharedPool), !isTrue(f.AcceptsInbound):
 		case f.SecretsKeyFP != expectedFP:
 		case !slices.Contains(f.Capabilities, "region-ha-1"):
 		case f.Draining, lost[f.BoxID]:
 		default:
-			c := boxCandidate{BoxID: f.BoxID, Region: id.Region}
+			c := boxCandidate{BoxID: f.BoxID, Region: rb.Cloud.Region}
 			if f.Headroom != nil {
 				c.MemFreeMiB, c.DiskFreeMiB, c.Awake = f.Headroom.MemFreeMiB, f.Headroom.DiskFreeMiB, f.Headroom.Awake
 			}
@@ -70,12 +84,18 @@ type boxLoad struct {
 	Apps  map[string]int // "acct/app" -> hosts of that app
 }
 
-// chooseBox is spec 1 §5.2's interim rule until spec 2: prefer a box that
-// runs no instance of this app (soft spread: it never refuses), then the
-// fewest hosts overall, then the lowest box id.
-func chooseBox(cands []boxCandidate, running map[string]boxLoad, app string) (boxCandidate, bool) {
+// chooseBox is spec 1 §5.2's choose() until spec 2 (H12): prefer a box
+// that runs no instance of this app (soft spread: it never refuses), then
+// the fewest hosts overall, then the greatest hexadecimal SHA-256 of
+// host + "\x00" + box reference (claim P5-D2), then the smallest reference
+// if two hashes are equal.
+func chooseBox(host string, cands []boxCandidate, running map[string]boxLoad, app string) (boxCandidate, bool) {
 	if len(cands) == 0 {
 		return boxCandidate{}, false
+	}
+	tie := func(ref string) string {
+		sum := sha256.Sum256([]byte(host + "\x00" + ref))
+		return hex.EncodeToString(sum[:])
 	}
 	best := cands[0]
 	for _, c := range cands[1:] {
@@ -88,6 +108,10 @@ func chooseBox(cands []boxCandidate, running map[string]boxLoad, app string) (bo
 			}
 		case cl.Hosts != bl.Hosts:
 			if cl.Hosts < bl.Hosts {
+				best = c
+			}
+		case tie(c.BoxID) != tie(best.BoxID):
+			if tie(c.BoxID) > tie(best.BoxID) {
 				best = c
 			}
 		case c.BoxID < best.BoxID:
