@@ -736,95 +736,101 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// back — every other record still converges/removes normally the same
 	// pass.
 	protect := map[string]bool{}
+	var recordKeys []string
 	for _, key := range keys {
-		acct, app, host, ok := ParseRecordKey(key, known)
-		if !ok {
-			continue
+		if _, _, _, ok := ParseRecordKey(key, known); ok {
+			recordKeys = append(recordKeys, key)
 		}
-		raw, _, err := s.Get(ctx, key)
-		if err != nil {
-			log.Printf("provision: skipping record %s: read failed: %v", key, err)
-			// The record's absence from recs below must not read as "the
-			// bucket retired it" — a transient Get failure disables removal
-			// for the whole pass, same as an unreadable account manifest.
-			readFailed = true
-			continue
+	}
+	for _, part := range chunks(recordKeys) {
+		bodies := getEach(ctx, s, part)
+		for _, key := range part {
+			acct, app, host, _ := ParseRecordKey(key, known)
+			raw, err := bodies[key].body, bodies[key].err
+			if err != nil {
+				log.Printf("provision: skipping record %s: read failed: %v", key, err)
+				// The record's absence from recs below must not read as "the
+				// bucket retired it" — a transient Get failure disables removal
+				// for the whole pass, same as an unreadable account manifest.
+				readFailed = true
+				continue
+			}
+			rec, err := DecodeRecord(raw)
+			if err != nil {
+				log.Printf("provision: skipping record %s: malformed: %v", key, err)
+				protect[host] = true
+				continue
+			}
+			if rec.Host != host || rec.Account != acct || rec.App != app {
+				log.Printf("provision: skipping record %s: disagrees with its own path (host=%q account=%q app=%q)",
+					key, rec.Host, rec.Account, rec.App)
+				protect[host] = true
+				continue
+			}
+			// The record IS the authorization, and this pass turns its host into
+			// a socket path and a database path (DefaultSocket/DefaultDBPath)
+			// and a registry primary key. The console's create door enforces
+			// this same shape — but a door is not a guarantee about what is
+			// already in the bucket: anything with bucket write access, and any
+			// record written by a different (older, or future) writer, arrives
+			// here unexamined. Both doors hold the invariant, neither trusts
+			// the other. Protected like a corrupted body, and for the same
+			// reason: a record that cannot be used is not a record that was
+			// retired.
+			if !ValidHostShape(rec.Host) {
+				log.Printf("provision: skipping record %s: host %q is not a hostname", key, rec.Host)
+				protect[host] = true
+				continue
+			}
+			// ValidateShape is the console create door's policy check — but a
+			// door is not a guarantee about what is already in the bucket (the
+			// same reasoning as the host-shape check just above). This pass
+			// materializes whatever it finds, so a record whose Kind/Addr/Unit/
+			// Environment combination is malformed must be caught here too, or
+			// a bad value becomes a live route. Protected like a corrupted
+			// body: the record is there, it just cannot be used.
+			if err := ValidateShape(rec); err != nil {
+				log.Printf("provision: skipping record %s: invalid shape: %v", key, err)
+				protect[host] = true
+				continue
+			}
+			// ValidateShape deliberately does not inspect Channel (it validates
+			// shape fields, and Channel is not one), but a channel-less record
+			// must not become — or converge — a route pinned to no channel:
+			// that is issue #130's failure mode arriving through a different
+			// door than the one Task 3 closed. Protected like a corrupted body:
+			// the record is there, it just cannot be used.
+			if rec.Channel == "" {
+				log.Printf("provision: skipping record %s: empty channel", key)
+				protect[host] = true
+				continue
+			}
+			// Scope. For a home-boxed record this is the region/pool test it
+			// always was; for a static or public-addr one the region half widens
+			// to every platform box in the deployment (everywhereClass, above).
+			// A replica record narrows it: it belongs ONLY to the box whose
+			// placement is the record's own Region — the placement the create
+			// door validated as armed — so a replica record minted on the wrong
+			// region would mint a route with no mirror behind it and no lease
+			// speaking to it, a process holding live order data nobody
+			// authorized into that region (the residence rule, #162). Every
+			// other box skips it exactly like any other out-of-scope record;
+			// the replica's own box sees Region == cfg.Region through the
+			// ordinary test above.
+			if !cfg.inScope(rec.Region, rec.Pool, everywhereClass(rec)) {
+				continue // another agent's jurisdiction, not this pass's business
+			}
+			// Two accounts writing the same host is a collision this pass
+			// cannot arbitrate silently: whichever record this listing reaches
+			// FIRST wins the host, and the loser is skipped loudly rather than
+			// overwriting the winner in the map with no trace of the conflict.
+			if prev, dup := recs[rec.Host]; dup {
+				log.Printf("provision: duplicate host %s: keeping %s, skipping %s", rec.Host,
+					RecordKey(prev.Account, prev.App, prev.Host), RecordKey(rec.Account, rec.App, rec.Host))
+				continue
+			}
+			recs[rec.Host] = rec
 		}
-		rec, err := DecodeRecord(raw)
-		if err != nil {
-			log.Printf("provision: skipping record %s: malformed: %v", key, err)
-			protect[host] = true
-			continue
-		}
-		if rec.Host != host || rec.Account != acct || rec.App != app {
-			log.Printf("provision: skipping record %s: disagrees with its own path (host=%q account=%q app=%q)",
-				key, rec.Host, rec.Account, rec.App)
-			protect[host] = true
-			continue
-		}
-		// The record IS the authorization, and this pass turns its host into
-		// a socket path and a database path (DefaultSocket/DefaultDBPath)
-		// and a registry primary key. The console's create door enforces
-		// this same shape — but a door is not a guarantee about what is
-		// already in the bucket: anything with bucket write access, and any
-		// record written by a different (older, or future) writer, arrives
-		// here unexamined. Both doors hold the invariant, neither trusts
-		// the other. Protected like a corrupted body, and for the same
-		// reason: a record that cannot be used is not a record that was
-		// retired.
-		if !ValidHostShape(rec.Host) {
-			log.Printf("provision: skipping record %s: host %q is not a hostname", key, rec.Host)
-			protect[host] = true
-			continue
-		}
-		// ValidateShape is the console create door's policy check — but a
-		// door is not a guarantee about what is already in the bucket (the
-		// same reasoning as the host-shape check just above). This pass
-		// materializes whatever it finds, so a record whose Kind/Addr/Unit/
-		// Environment combination is malformed must be caught here too, or
-		// a bad value becomes a live route. Protected like a corrupted
-		// body: the record is there, it just cannot be used.
-		if err := ValidateShape(rec); err != nil {
-			log.Printf("provision: skipping record %s: invalid shape: %v", key, err)
-			protect[host] = true
-			continue
-		}
-		// ValidateShape deliberately does not inspect Channel (it validates
-		// shape fields, and Channel is not one), but a channel-less record
-		// must not become — or converge — a route pinned to no channel:
-		// that is issue #130's failure mode arriving through a different
-		// door than the one Task 3 closed. Protected like a corrupted body:
-		// the record is there, it just cannot be used.
-		if rec.Channel == "" {
-			log.Printf("provision: skipping record %s: empty channel", key)
-			protect[host] = true
-			continue
-		}
-		// Scope. For a home-boxed record this is the region/pool test it
-		// always was; for a static or public-addr one the region half widens
-		// to every platform box in the deployment (everywhereClass, above).
-		// A replica record narrows it: it belongs ONLY to the box whose
-		// placement is the record's own Region — the placement the create
-		// door validated as armed — so a replica record minted on the wrong
-		// region would mint a route with no mirror behind it and no lease
-		// speaking to it, a process holding live order data nobody
-		// authorized into that region (the residence rule, #162). Every
-		// other box skips it exactly like any other out-of-scope record;
-		// the replica's own box sees Region == cfg.Region through the
-		// ordinary test above.
-		if !cfg.inScope(rec.Region, rec.Pool, everywhereClass(rec)) {
-			continue // another agent's jurisdiction, not this pass's business
-		}
-		// Two accounts writing the same host is a collision this pass
-		// cannot arbitrate silently: whichever record this listing reaches
-		// FIRST wins the host, and the loser is skipped loudly rather than
-		// overwriting the winner in the map with no trace of the conflict.
-		if prev, dup := recs[rec.Host]; dup {
-			log.Printf("provision: duplicate host %s: keeping %s, skipping %s", rec.Host,
-				RecordKey(prev.Account, prev.App, prev.Host), RecordKey(rec.Account, rec.App, rec.Host))
-			continue
-		}
-		recs[rec.Host] = rec
 	}
 
 	// --- manifest seed cache, per (acct, app), lazily -------------------------
@@ -834,6 +840,58 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// never safe to feed the converge branch below — SetSeed-ing an existing
 	// route to "" on a transient blip would erase a working seed for a
 	// reason that has nothing to do with the manifest actually changing.
+	// Each app with records costs two reads below (its manifest and its trash
+	// marker), made lazily, one at a time, inside the record loop. Both are
+	// read here first, eight at a time, for every app the records name; the
+	// lookups below then judge exactly what they judged before, from these
+	// results, and read for themselves only for an app not prefetched (a
+	// route's app with no record, at removal time).
+	// The manifest is kept only as the seed it renders to, never whole: the
+	// lookup below has always reduced it to that at once.
+	type manifestRead struct {
+		seed string
+		err  error
+	}
+	type tombRead struct {
+		tomb *release.AppTombstone
+		err  error
+	}
+	var recApps []string
+	appOf := map[string]acctApp{}
+	for _, rec := range recs {
+		k := acctApp{rec.Account, rec.App}
+		id := rec.Account + "/" + rec.App
+		if _, seen := appOf[id]; !seen {
+			appOf[id] = k
+			recApps = append(recApps, id)
+		}
+	}
+	slices.Sort(recApps)
+	manifests := map[acctApp]manifestRead{}
+	tombs := map[acctApp]tombRead{}
+	var prefetchMu sync.Mutex
+	forEach(recApps, func(id string) {
+		k := appOf[id]
+		// Trash first, as the record loop asks: an app in the trash, or one
+		// whose marker will not read, is never minted for, so its manifest
+		// was never read and is not read here either.
+		tomb, terr := release.ReadAppTombstone(ctx, s, k.acct, k.app)
+		prefetchMu.Lock()
+		tombs[k] = tombRead{tomb, terr}
+		prefetchMu.Unlock()
+		if tomb != nil || terr != nil {
+			return
+		}
+		m, merr := GetManifest(ctx, s, k.acct, k.app)
+		r := manifestRead{err: merr}
+		if merr == nil {
+			r.seed = seedJSON(m)
+		}
+		prefetchMu.Lock()
+		manifests[k] = r
+		prefetchMu.Unlock()
+	})
+
 	seedCache := map[acctApp]string{}
 	seedKnown := map[acctApp]bool{}
 	seenManifest := map[acctApp]bool{}
@@ -843,7 +901,16 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			return seedCache[k], seedKnown[k]
 		}
 		seenManifest[k] = true
-		m, err := GetManifest(ctx, s, acct, app)
+		var rendered string
+		var err error
+		if r, ok := manifests[k]; ok {
+			rendered, err = r.seed, r.err
+		} else {
+			var m *Manifest
+			if m, err = GetManifest(ctx, s, acct, app); err == nil {
+				rendered = seedJSON(m)
+			}
+		}
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				seedCache[k], seedKnown[k] = "", true // absent manifest: confirmed no seed
@@ -857,7 +924,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			readFailed = true
 			return "", false
 		}
-		seedCache[k], seedKnown[k] = seedJSON(m), true
+		seedCache[k], seedKnown[k] = rendered, true
 		return seedCache[k], seedKnown[k]
 	}
 
@@ -893,7 +960,13 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			return trashCache[k]
 		}
 		trashSeen[k] = true
-		tomb, err := release.ReadAppTombstone(ctx, s, acct, app)
+		var tomb *release.AppTombstone
+		var err error
+		if r, ok := tombs[k]; ok {
+			tomb, err = r.tomb, r.err
+		} else {
+			tomb, err = release.ReadAppTombstone(ctx, s, acct, app)
+		}
 		switch {
 		case err != nil:
 			log.Printf("provision: trash marker for %s/%s unreadable: %v — not minting for this app", acct, app, err)
@@ -1216,32 +1289,38 @@ func knownAccounts(ctx context.Context, s release.Store) (known map[string]bool,
 	if err != nil {
 		return nil, false, fmt.Errorf("provision: list accounts: %w", err)
 	}
+	var manifestKeys []string
 	for _, key := range keys {
-		sqid, ok := domains.AccountManifestSqid(key)
-		if !ok {
-			continue
+		if _, ok := domains.AccountManifestSqid(key); ok {
+			manifestKeys = append(manifestKeys, key)
 		}
-		body, _, err := s.Get(ctx, key)
-		if err != nil {
-			log.Printf("provision: skipping %s: read failed: %v", key, err)
-			readFailed = true
-			continue
+	}
+	for _, part := range chunks(manifestKeys) {
+		bodies := getEach(ctx, s, part)
+		for _, key := range part {
+			sqid, _ := domains.AccountManifestSqid(key)
+			body, err := bodies[key].body, bodies[key].err
+			if err != nil {
+				log.Printf("provision: skipping %s: read failed: %v", key, err)
+				readFailed = true
+				continue
+			}
+			var m domains.AccountManifest
+			if err := json.Unmarshal(body, &m); err != nil || m.ID <= 0 || m.Sqid == "" {
+				log.Printf("provision: skipping %s: malformed account manifest: %v", key, err)
+				readFailed = true
+				continue
+			}
+			if m.Sqid != sqid || domains.Sqid(m.ID) != sqid {
+				log.Printf("provision: skipping %s: sqid %q/%q is not Sqid(%d)=%q", key, sqid, m.Sqid, m.ID, domains.Sqid(m.ID))
+				readFailed = true
+				continue
+			}
+			if m.Deleted() {
+				continue
+			}
+			known[sqid] = true
 		}
-		var m domains.AccountManifest
-		if err := json.Unmarshal(body, &m); err != nil || m.ID <= 0 || m.Sqid == "" {
-			log.Printf("provision: skipping %s: malformed account manifest: %v", key, err)
-			readFailed = true
-			continue
-		}
-		if m.Sqid != sqid || domains.Sqid(m.ID) != sqid {
-			log.Printf("provision: skipping %s: sqid %q/%q is not Sqid(%d)=%q", key, sqid, m.Sqid, m.ID, domains.Sqid(m.ID))
-			readFailed = true
-			continue
-		}
-		if m.Deleted() {
-			continue
-		}
-		known[sqid] = true
 	}
 	return known, readFailed, nil
 }
@@ -1336,27 +1415,33 @@ func ListAllRecords(ctx context.Context, s release.Store) ([]Record, error) {
 	if partial {
 		return nil, errors.New("provision: an app's records could not be listed — refusing to report a partial record set")
 	}
-	var recs []Record
+	var recordKeys []string
 	for _, key := range keys {
-		acct, app, host, ok := ParseRecordKey(key, known)
-		if !ok {
-			continue
+		if _, _, _, ok := ParseRecordKey(key, known); ok {
+			recordKeys = append(recordKeys, key)
 		}
-		raw, _, err := s.Get(ctx, key)
-		if err != nil {
-			return nil, fmt.Errorf("provision: read record %s: %w", key, err)
+	}
+	var recs []Record
+	for _, part := range chunks(recordKeys) {
+		bodies := getEach(ctx, s, part)
+		for _, key := range part {
+			acct, app, host, _ := ParseRecordKey(key, known)
+			raw, err := bodies[key].body, bodies[key].err
+			if err != nil {
+				return nil, fmt.Errorf("provision: read record %s: %w", key, err)
+			}
+			rec, err := DecodeRecord(raw)
+			if err != nil {
+				log.Printf("provision: skipping record %s: malformed: %v", key, err)
+				continue
+			}
+			if rec.Host != host || rec.Account != acct || rec.App != app {
+				log.Printf("provision: skipping record %s: disagrees with its own path (host=%q account=%q app=%q)",
+					key, rec.Host, rec.Account, rec.App)
+				continue
+			}
+			recs = append(recs, rec)
 		}
-		rec, err := DecodeRecord(raw)
-		if err != nil {
-			log.Printf("provision: skipping record %s: malformed: %v", key, err)
-			continue
-		}
-		if rec.Host != host || rec.Account != acct || rec.App != app {
-			log.Printf("provision: skipping record %s: disagrees with its own path (host=%q account=%q app=%q)",
-				key, rec.Host, rec.Account, rec.App)
-			continue
-		}
-		recs = append(recs, rec)
 	}
 	return recs, nil
 }
@@ -1447,6 +1532,63 @@ func listAppSubtree(ctx context.Context, s release.Store, known map[string]bool,
 	})
 	slices.Sort(out)
 	return out, partial, nil
+}
+
+// readChunk is how many keys a judging loop prefetches at once: enough to keep
+// listWalkers busy, few enough that a large record set is never held in
+// memory whole, and that a loop stopping at its first bad read has read only
+// a chunk ahead of it.
+const readChunk = 64
+
+// chunks splits keys into runs of at most readChunk, in order.
+func chunks(keys []string) [][]string {
+	var out [][]string
+	for len(keys) > readChunk {
+		out = append(out, keys[:readChunk])
+		keys = keys[readChunk:]
+	}
+	if len(keys) > 0 {
+		out = append(out, keys)
+	}
+	return out
+}
+
+// fetched is one prefetched object: its body, or why it could not be read.
+type fetched struct {
+	body []byte
+	err  error
+}
+
+// getEach reads every key in keys, listWalkers at a time, and returns each
+// one's body or error by key.
+//
+// The record readers used to Get each record in turn inside the loop that
+// judged it. With 152 records on the flagship that was the bulk of a 12.5s
+// reconcile and a 6.3s moves pass on every serial bump (#231, measured on the
+// box with the fast loop's stage timing). The loops are unchanged: they still
+// visit keys in the same order and judge each one exactly as before, only
+// reading the body from here rather than from the store. A key's read error
+// is that key's, as it was.
+//
+// Callers prefetch one chunk (chunks) at a time and judge it before the next.
+// A context already cancelled reads nothing: every key reports ctx.Err(), so
+// a judging loop sees a read failure for it, never a missing body.
+func getEach(ctx context.Context, s release.Store, keys []string) map[string]fetched {
+	out := make(map[string]fetched, len(keys))
+	if err := ctx.Err(); err != nil {
+		for _, k := range keys {
+			out[k] = fetched{err: err}
+		}
+		return out
+	}
+	var mu sync.Mutex
+	forEach(keys, func(k string) {
+		body, _, err := s.Get(ctx, k)
+		mu.Lock()
+		out[k] = fetched{body: body, err: err}
+		mu.Unlock()
+	})
+	return out
 }
 
 // forEach runs f over items, listWalkers at a time, and returns when all

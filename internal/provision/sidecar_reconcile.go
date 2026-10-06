@@ -255,94 +255,100 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 	// then delete every sidecar in scope. Narrower than readFailed (which
 	// vetoes removal for the whole pass): only the unusable host is held back.
 	protect := map[string]bool{}
+	var recordKeys []string
 	for _, key := range keys {
-		acct, app, name, ok := ParseSidecarKey(key, known)
-		if !ok {
-			continue
+		if _, _, _, ok := ParseSidecarKey(key, known); ok {
+			recordKeys = append(recordKeys, key)
 		}
-		// Derived from the KEY, never from the body: the body is what is
-		// under suspicion in every branch below.
-		host := SidecarHost(name, app, acct)
-		raw, _, err := s.Get(ctx, key)
-		if err != nil {
-			log.Printf("provision: skipping sidecar record %s: read failed: %v", key, err)
-			// Its absence from recs below must not read as "the bucket retired
-			// it" — a transient Get failure disables removal for the whole
-			// pass, same as an unreadable account manifest.
-			readFailed = true
-			continue
+	}
+	for _, part := range chunks(recordKeys) {
+		bodies := getEach(ctx, s, part)
+		for _, key := range part {
+			acct, app, name, _ := ParseSidecarKey(key, known)
+			// Derived from the KEY, never from the body: the body is what is
+			// under suspicion in every branch below.
+			host := SidecarHost(name, app, acct)
+			raw, err := bodies[key].body, bodies[key].err
+			if err != nil {
+				log.Printf("provision: skipping sidecar record %s: read failed: %v", key, err)
+				// Its absence from recs below must not read as "the bucket retired
+				// it" — a transient Get failure disables removal for the whole
+				// pass, same as an unreadable account manifest.
+				readFailed = true
+				continue
+			}
+			var rec SidecarRecord
+			if err := json.Unmarshal(raw, &rec); err != nil {
+				log.Printf("provision: skipping sidecar record %s: malformed: %v", key, err)
+				protect[host] = true
+				continue
+			}
+			if rec.Name != name || rec.Account != acct || rec.App != app {
+				log.Printf("provision: skipping sidecar record %s: disagrees with its own path (name=%q account=%q app=%q)",
+					key, rec.Name, rec.Account, rec.App)
+				protect[host] = true
+				continue
+			}
+			// ValidateSidecarShape is the console create door's policy check — but
+			// a door is not a guarantee about what is already in the bucket:
+			// anything with bucket write access, and any record written by a
+			// different (older, or future) writer, arrives here unexamined. Both
+			// doors hold the invariant, neither trusts the other. Protected like a
+			// corrupted body, and for the same reason: a record that cannot be
+			// used is not a record that was retired.
+			if err := ValidateSidecarShape(rec); err != nil {
+				log.Printf("provision: skipping sidecar record %s: invalid shape: %v", key, err)
+				protect[host] = true
+				continue
+			}
+			// The host is DERIVED from the identity, never taken on trust: it
+			// becomes a database path and a registry primary key, and a record
+			// free to state its own host could name any row on the box.
+			if rec.Host != host {
+				log.Printf("provision: skipping sidecar record %s: host %q is not %q", key, rec.Host, host)
+				protect[host] = true
+				continue
+			}
+			// ValidateSidecarShape deliberately does not inspect Channel (it
+			// validates shape fields, and Channel is not one), but a channel-less
+			// record must not become — or converge — a route pinned to no channel:
+			// such a row resolves no release, so it has no build to exec, and the
+			// worker boot pass would try to run it against a symlink that does not
+			// exist. The console stamps a channel at create, so a record without
+			// one is malformed. Protected like a corrupted body: the record is
+			// there, it just cannot be used.
+			if rec.Channel == "" {
+				log.Printf("provision: skipping sidecar record %s: empty channel", key)
+				protect[host] = true
+				continue
+			}
+			if rec.Region != cfg.Region || !poolServed(cfg.Pools, rec.Pool) {
+				continue // another agent's jurisdiction, not this pass's business
+			}
+			// Placement is the third scope axis (design §8), and it is applied
+			// HERE, beside region and pool, precisely so it behaves like them: a
+			// record this box may not run never enters recs, and the removal phase
+			// below therefore evacuates any row it left behind. "none" is a
+			// property of the BOX's network; "no-inbound" is a requirement of the
+			// WORKLOAD — the point of the two halves being independent is that a
+			// member gets a mechanical guarantee rather than an operator's promise,
+			// which a row left running on an inbound box would not be.
+			if m, _ := manifestFor(acct, app); !placeable(rec, m, cfg) {
+				log.Printf("provision: sidecar %s is not placeable here: it asks for %q placement and this box accepts inbound work (CARLOS_INBOUND=%q)",
+					rec.Host, sidecarPlacement(rec, m), cfg.Inbound)
+				continue
+			}
+			// Two records claiming one host is a collision this pass cannot
+			// arbitrate silently: whichever this listing reaches FIRST wins, and
+			// the loser is skipped loudly rather than overwriting the winner in
+			// the map with no trace of the conflict.
+			if prev, dup := recs[rec.Host]; dup {
+				log.Printf("provision: duplicate sidecar host %s: keeping %s, skipping %s", rec.Host,
+					SidecarRecordKey(prev.Account, prev.App, prev.Name), key)
+				continue
+			}
+			recs[rec.Host] = rec
 		}
-		var rec SidecarRecord
-		if err := json.Unmarshal(raw, &rec); err != nil {
-			log.Printf("provision: skipping sidecar record %s: malformed: %v", key, err)
-			protect[host] = true
-			continue
-		}
-		if rec.Name != name || rec.Account != acct || rec.App != app {
-			log.Printf("provision: skipping sidecar record %s: disagrees with its own path (name=%q account=%q app=%q)",
-				key, rec.Name, rec.Account, rec.App)
-			protect[host] = true
-			continue
-		}
-		// ValidateSidecarShape is the console create door's policy check — but
-		// a door is not a guarantee about what is already in the bucket:
-		// anything with bucket write access, and any record written by a
-		// different (older, or future) writer, arrives here unexamined. Both
-		// doors hold the invariant, neither trusts the other. Protected like a
-		// corrupted body, and for the same reason: a record that cannot be
-		// used is not a record that was retired.
-		if err := ValidateSidecarShape(rec); err != nil {
-			log.Printf("provision: skipping sidecar record %s: invalid shape: %v", key, err)
-			protect[host] = true
-			continue
-		}
-		// The host is DERIVED from the identity, never taken on trust: it
-		// becomes a database path and a registry primary key, and a record
-		// free to state its own host could name any row on the box.
-		if rec.Host != host {
-			log.Printf("provision: skipping sidecar record %s: host %q is not %q", key, rec.Host, host)
-			protect[host] = true
-			continue
-		}
-		// ValidateSidecarShape deliberately does not inspect Channel (it
-		// validates shape fields, and Channel is not one), but a channel-less
-		// record must not become — or converge — a route pinned to no channel:
-		// such a row resolves no release, so it has no build to exec, and the
-		// worker boot pass would try to run it against a symlink that does not
-		// exist. The console stamps a channel at create, so a record without
-		// one is malformed. Protected like a corrupted body: the record is
-		// there, it just cannot be used.
-		if rec.Channel == "" {
-			log.Printf("provision: skipping sidecar record %s: empty channel", key)
-			protect[host] = true
-			continue
-		}
-		if rec.Region != cfg.Region || !poolServed(cfg.Pools, rec.Pool) {
-			continue // another agent's jurisdiction, not this pass's business
-		}
-		// Placement is the third scope axis (design §8), and it is applied
-		// HERE, beside region and pool, precisely so it behaves like them: a
-		// record this box may not run never enters recs, and the removal phase
-		// below therefore evacuates any row it left behind. "none" is a
-		// property of the BOX's network; "no-inbound" is a requirement of the
-		// WORKLOAD — the point of the two halves being independent is that a
-		// member gets a mechanical guarantee rather than an operator's promise,
-		// which a row left running on an inbound box would not be.
-		if m, _ := manifestFor(acct, app); !placeable(rec, m, cfg) {
-			log.Printf("provision: sidecar %s is not placeable here: it asks for %q placement and this box accepts inbound work (CARLOS_INBOUND=%q)",
-				rec.Host, sidecarPlacement(rec, m), cfg.Inbound)
-			continue
-		}
-		// Two records claiming one host is a collision this pass cannot
-		// arbitrate silently: whichever this listing reaches FIRST wins, and
-		// the loser is skipped loudly rather than overwriting the winner in
-		// the map with no trace of the conflict.
-		if prev, dup := recs[rec.Host]; dup {
-			log.Printf("provision: duplicate sidecar host %s: keeping %s, skipping %s", rec.Host,
-				SidecarRecordKey(prev.Account, prev.App, prev.Name), key)
-			continue
-		}
-		recs[rec.Host] = rec
 	}
 
 	trashed := trashGate(ctx, s, "sidecar")
