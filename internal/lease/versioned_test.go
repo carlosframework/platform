@@ -2,6 +2,8 @@ package lease_test
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -93,5 +95,54 @@ func TestVersionedS3CopyEscapesLikeAWS(t *testing.T) {
 	}
 	if cur, ok := m.Current("other", "dst/k"); !ok || string(cur) != "old" {
 		t.Fatalf("copied %q, want the pinned old version", cur)
+	}
+}
+
+func TestVersionedS3RangeWire(t *testing.T) {
+	m := leasetest.NewVersionedBucket()
+	m.AddBucket("data")
+	key := "dir/a b+c%?d"
+	id := m.Put("data", key, []byte("original"))
+	m.Put("data", key, []byte("replacement"))
+	handler, _ := leasetest.NewS3Server(m, "data")
+	for _, tc := range []struct {
+		length                     int64
+		header, contentRange, body string
+	}{
+		{3, "bytes=2-4", "bytes 2-4/8", "igi"},
+		{-1, "bytes=2-", "bytes 2-7/8", "iginal"},
+	} {
+		t.Run(tc.header, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Query().Get("versionId") != id || r.Header.Get("Range") != tc.header {
+					t.Errorf("request = %s %s, Range %q", r.Method, r.URL, r.Header.Get("Range"))
+				}
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, r)
+				if rec.Code != http.StatusPartialContent || rec.Header().Get("Content-Range") != tc.contentRange || rec.Body.String() != tc.body {
+					t.Errorf("response = %d %v %q", rec.Code, rec.Header(), rec.Body.String())
+				}
+				for k, values := range rec.Header() {
+					w.Header()[k] = values
+				}
+				w.WriteHeader(rec.Code)
+				w.Write(rec.Body.Bytes())
+			}))
+			defer srv.Close()
+			st := lease.NewVersionedS3WithClients(map[string]*awss3.Client{"data": wireClient(t, srv.URL)})
+			ranged, ok := st.(lease.VersionRangeOpener)
+			if !ok {
+				t.Fatal("S3 store lacks ranged version reads")
+			}
+			rc, err := ranged.OpenVersionRange(t.Context(), "data", key, id, 2, tc.length)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(rc)
+			rc.Close()
+			if err != nil || string(body) != tc.body {
+				t.Fatalf("read = %q, %v", body, err)
+			}
+		})
 	}
 }

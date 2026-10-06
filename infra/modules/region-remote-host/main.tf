@@ -96,11 +96,18 @@ resource "aws_iam_user_policy" "host" {
       # moves/* grants are unchanged: the destination region retires its
       # own staging (spec N13).
       {
+        Sid      = "PullDoorObjectVersions"
         Effect   = "Allow"
-        Action   = ["s3:GetObjectVersion", "s3:DeleteObjectVersion"]
+        Action   = ["s3:GetObjectVersion"]
         Resource = ["${aws_s3_bucket.data.arn}/*"]
       },
       {
+        Effect   = "Allow"
+        Action   = ["s3:DeleteObjectVersion"]
+        Resource = ["${aws_s3_bucket.data.arn}/*"]
+      },
+      {
+        Sid      = "PullDoorVersionList"
         Effect   = "Allow"
         Action   = ["s3:ListBucketVersions"]
         Resource = [aws_s3_bucket.data.arn]

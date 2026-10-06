@@ -521,3 +521,24 @@ func TestRestoreToRetriesABusyFirstOpen(t *testing.T) {
 		t.Fatalf("restored %d rows, want %d", rows, 2*dbdoortest.Rows)
 	}
 }
+
+func TestDownloadTempFileFailure(t *testing.T) {
+	for _, supplied := range []bool{false, true} {
+		t.Run(strconv.FormatBool(supplied), func(t *testing.T) {
+			var rc io.ReadCloser
+			var open atomic.Int32
+			if supplied {
+				open.Store(1)
+				rc = &countingBody{ReadCloser: io.NopCloser(strings.NewReader("unused")), open: &open}
+			}
+			r := &recorder{dir: filepath.Join(t.TempDir(), "missing")}
+			got, err := r.download(t.Context(), rc, 0, 1, 1, 0, 0)
+			if got != nil || !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("download = %v, %v", got, err)
+			}
+			if open.Load() != 0 {
+				t.Fatal("supplied reader leaked")
+			}
+		})
+	}
+}

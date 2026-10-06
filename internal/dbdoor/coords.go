@@ -32,17 +32,21 @@ const MaxLevel = 9
 // MaxTXID are MANDATORY: Restore rejects Size < ltx.HeaderSize and
 // ResumableReader uses Size to detect a premature EOF.
 type LTXFile struct {
-	Level     int       `json:"level"`
-	MinTXID   uint64    `json:"min_txid"`
-	MaxTXID   uint64    `json:"max_txid"`
-	Size      int64     `json:"size"`
-	CreatedAt time.Time `json:"created_at"`
+	Handle        string    `json:"handle,omitempty"`
+	SnapshotCRC64 *uint64   `json:"snapshot_crc64,omitempty"`
+	Level         int       `json:"level"`
+	MinTXID       uint64    `json:"min_txid"`
+	MaxTXID       uint64    `json:"max_txid"`
+	Size          int64     `json:"size"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
-// ListResponse is ordered by MinTXID ASCENDING: restoreLevelCursor assumes
-// filename order, which S3 gives because the names are zero-padded hex.
+// ListResponse contains one ordered level, or a complete restore plan with
+// its root first. Clients retain a complete plan across level requests.
 type ListResponse struct {
-	Files []LTXFile `json:"files"`
+	Protocol int       `json:"protocol,omitempty"`
+	Plan     bool      `json:"plan,omitempty"`
+	Files    []LTXFile `json:"files"`
 }
 
 // Base is the door's root for one instance: everything below it is a

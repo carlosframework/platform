@@ -254,6 +254,31 @@ func (f *VersionedBucket) OpenVersion(ctx context.Context, bucket, key, versionI
 	return io.NopCloser(bytes.NewReader(b)), nil
 }
 
+func versionRange(body []byte, offset, length int64) ([]byte, error) {
+	if offset < 0 || length == 0 || (length > 0 && offset > (1<<63-1)-(length-1)) || offset >= int64(len(body)) {
+		return nil, fmt.Errorf("leasetest: invalid version range")
+	}
+	n := int64(len(body)) - offset
+	if length > 0 && length < n {
+		n = length
+	}
+	return body[offset : offset+n], nil
+}
+
+func (f *VersionedBucket) OpenVersionRange(ctx context.Context, bucket, key, versionID string, offset, length int64) (io.ReadCloser, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b, err := f.read(bucket, key, versionID)
+	if err != nil {
+		return nil, err
+	}
+	b, err = versionRange(b, offset, length)
+	if err != nil {
+		return nil, err
+	}
+	return io.NopCloser(bytes.NewReader(b)), nil
+}
+
 func (f *VersionedBucket) copyLocked(srcBucket, srcKey, srcVersionID, dstBucket, dstKey string, createOnly bool) (string, string, error) {
 	if srcVersionID == "" {
 		return "", "", lease.ErrNoVersionID
@@ -338,3 +363,5 @@ func (f *VersionedBucket) PutIfAbsent(ctx context.Context, bucket, key string, b
 }
 
 var _ lease.VersionedStore = (*VersionedBucket)(nil)
+
+var _ lease.VersionRangeOpener = (*VersionedBucket)(nil)

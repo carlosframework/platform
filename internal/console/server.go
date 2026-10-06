@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/lease"
 	"html/template"
 	"log"
 	"math"
@@ -455,8 +456,10 @@ const (
 
 // Config is everything the server reads its world through.
 type Config struct {
-	Origin  string // the console's public origin — the OAuth client_id
-	Keymail string // keymail base URL
+	HostClaim  bool
+	DBVersions lease.VersionedStore
+	Origin     string // the console's public origin — the OAuth client_id
+	Keymail    string // keymail base URL
 	// Registry is the path to the platform registry DB. Read-mostly (routes,
 	// domains, alerts), but fleets.go's fleet/box/placement doors (customer
 	// fleets plan, Task 7) genuinely write through it via openRegistry
@@ -741,8 +744,9 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
-	cfg   Config
-	store *Store
+	dbHandleKey []byte
+	cfg         Config
+	store       *Store
 	// appRegionOf and beforeClaimInsert are TEST SEAMS (nil in
 	// production): a store failure on the app-region read (C20), and a
 	// competing insert landing after the region was resolved.
@@ -1083,6 +1087,9 @@ func normalizeDelegationZone(raw string) string {
 // NewServer wires a server over an opened Store, loading (or minting) the
 // console's Keymail signing key.
 func NewServer(cfg Config, st *Store) (*Server, error) {
+	if cfg.HostClaim && cfg.HibernateBucket != "" && cfg.dbClaimRegion() == "" {
+		return nil, fmt.Errorf("CARLOS_HOST_CLAIM: %s", "region is required")
+	}
 	cfg.Origin = strings.TrimSuffix(cfg.Origin, "/")
 	// originHost is what a RedirectHosts entry must never equal: redirecting
 	// the console's own origin to itself is a loop, not a retirement.
@@ -1191,6 +1198,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
 	// The db door's production replica reader (apidb.go); tests repoint it.
+	if cfg.HostClaim {
+		s.dbHandleKey = dbHandleSecret(key)
+	}
 	s.dbReplica = s.cachedReadReplica
 	s.dbStreams = newDBStreamLimits(dbMaxStreams, dbMaxStreamsPerPrincipal)
 	s.dbStreamIdle = dbStreamIdleDefault

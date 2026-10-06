@@ -63,6 +63,13 @@ type VersionedStore interface {
 	PutIfAbsent(ctx context.Context, bucket, key string, body []byte) (versionID string, err error)
 }
 
+// VersionRangeOpener optionally streams a range of one exact object version.
+// A negative length reads to the end; a positive length bounds the read.
+// Zero length and negative offsets are invalid. Errors match OpenVersion.
+type VersionRangeOpener interface {
+	OpenVersionRange(ctx context.Context, bucket, key, versionID string, offset, length int64) (io.ReadCloser, error)
+}
+
 // versionedS3 binds every bucket to its own regional client explicitly.
 // An unbound bucket is an error, never a guess.
 type versionedS3 struct {
@@ -164,6 +171,24 @@ func mapReadErr(err error) error {
 }
 
 func (s *versionedS3) OpenVersion(ctx context.Context, bucket, key, versionID string) (io.ReadCloser, error) {
+	return s.openVersion(ctx, bucket, key, versionID, nil)
+}
+
+func (s *versionedS3) OpenVersionRange(ctx context.Context, bucket, key, versionID string, offset, length int64) (io.ReadCloser, error) {
+	if versionID == "" {
+		return nil, ErrNoVersionID
+	}
+	if offset < 0 || length == 0 || (length > 0 && offset > (1<<63-1)-(length-1)) {
+		return nil, errors.New("lease: invalid version range")
+	}
+	rangeHeader := fmt.Sprintf("bytes=%d-", offset)
+	if length > 0 {
+		rangeHeader += fmt.Sprint(offset + length - 1)
+	}
+	return s.openVersion(ctx, bucket, key, versionID, &rangeHeader)
+}
+
+func (s *versionedS3) openVersion(ctx context.Context, bucket, key, versionID string, byteRange *string) (io.ReadCloser, error) {
 	if versionID == "" {
 		return nil, ErrNoVersionID
 	}
@@ -171,7 +196,7 @@ func (s *versionedS3) OpenVersion(ctx context.Context, bucket, key, versionID st
 	if err != nil {
 		return nil, err
 	}
-	out, err := c.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: aws.String(versionID)})
+	out, err := c.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: aws.String(versionID), Range: byteRange})
 	if err != nil {
 		if m := mapReadErr(err); m != err {
 			return nil, m
@@ -266,3 +291,5 @@ func (s *versionedS3) PutIfAbsent(ctx context.Context, bucket, key string, body 
 }
 
 var _ VersionedStore = (*versionedS3)(nil)
+
+var _ VersionRangeOpener = (*versionedS3)(nil)

@@ -3,9 +3,11 @@ package leasetest
 import (
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -109,6 +111,29 @@ func NewS3Server(f *VersionedBucket, serves ...string) (http.Handler, func() int
 			if err != nil {
 				writeErr(w, err)
 				return
+			}
+			if hdr := r.Header.Get("Range"); hdr != "" {
+				span, ok := strings.CutPrefix(hdr, "bytes=")
+				start, end, dash := strings.Cut(span, "-")
+				offset, startErr := strconv.ParseInt(start, 10, 64)
+				length := int64(-1)
+				if end != "" {
+					last, endErr := strconv.ParseInt(end, 10, 64)
+					if endErr != nil || last < offset || last-offset == 1<<63-1 {
+						s3err(w, http.StatusRequestedRangeNotSatisfiable, "InvalidRange")
+						return
+					}
+					length = last - offset + 1
+				}
+				total := len(body)
+				body, err = versionRange(body, offset, length)
+				if !ok || !dash || startErr != nil || err != nil {
+					s3err(w, http.StatusRequestedRangeNotSatisfiable, "InvalidRange")
+					return
+				}
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, offset+int64(len(body))-1, total))
+				w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+				w.WriteHeader(http.StatusPartialContent)
 			}
 			w.Write(body)
 		case r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "":

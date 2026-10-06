@@ -105,6 +105,91 @@ func RunVersionedStoreContract(t *testing.T, mk Maker) {
 		}
 	})
 
+	t.Run("range by exact version", func(t *testing.T) {
+		st, m, b, served := mk(t)
+		ranged, ok := st.(lease.VersionRangeOpener)
+		if !ok {
+			t.Skip("store does not support ranged version reads")
+		}
+		key := "dir/a b+c%?d"
+		id := m.Put(b, key, []byte("original"))
+		m.Put(b, key, []byte("replacement"))
+		marker := m.BareDelete(b, key)
+		for _, tc := range []struct {
+			name           string
+			offset, length int64
+			want           string
+		}{
+			{"bounded", 2, 3, "igi"},
+			{"to end", 3, -1, "ginal"},
+			{"past end", 6, 100, "al"},
+			{"whole", 0, -1, "original"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rc, err := ranged.OpenVersionRange(ctx, b, key, id, tc.offset, tc.length)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := io.ReadAll(rc)
+				closeErr := rc.Close()
+				if err != nil || closeErr != nil || string(body) != tc.want {
+					t.Fatalf("range = %q, %v, close %v; want %q", body, err, closeErr, tc.want)
+				}
+			})
+		}
+		for _, tc := range []struct {
+			name, bucket, version string
+			offset, length        int64
+			want                  error
+			local                 bool
+		}{
+			{"missing version ID", b, "", 0, 1, lease.ErrNoVersionID, true},
+			{"negative offset", b, id, -1, 1, nil, true},
+			{"zero length", b, id, 0, 0, nil, true},
+			{"overflow", b, id, 2, 1<<63 - 1, nil, true},
+			{"unsatisfiable", b, id, 8, -1, nil, false},
+			{"missing version", b, "missing", 0, 1, lease.ErrMirrorNotFound, false},
+			{"marker", b, marker, 0, 1, lease.ErrIsDeleteMarker, false},
+			{"missing bucket", "nobucket", id, 0, 1, nil, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				before := 0
+				if served != nil {
+					before = served()
+				}
+				rc, err := ranged.OpenVersionRange(ctx, tc.bucket, key, tc.version, tc.offset, tc.length)
+				if rc != nil {
+					rc.Close()
+				}
+				if err == nil || (tc.want != nil && !errors.Is(err, tc.want)) {
+					t.Fatalf("range error = %v; want %v", err, tc.want)
+				}
+				if tc.want == nil && errors.Is(err, lease.ErrMirrorNotFound) {
+					t.Fatalf("range error was treated as missing version: %v", err)
+				}
+				if tc.local && served != nil && served() != before {
+					t.Fatal("invalid range sent a request")
+				}
+			})
+		}
+		if err := st.DeleteVersion(ctx, b, key, id); err != nil {
+			t.Fatal(err)
+		}
+		if rc, err := ranged.OpenVersionRange(ctx, b, key, id, 2, 3); !errors.Is(err, lease.ErrMirrorNotFound) {
+			if rc != nil {
+				rc.Close()
+			}
+			t.Fatalf("deleted version range = %v", err)
+		}
+		m.FailOn = func(op, key string) error { return errors.New("offline") }
+		if rc, err := ranged.OpenVersionRange(ctx, b, key, id, 2, 3); err == nil || errors.Is(err, lease.ErrMirrorNotFound) {
+			if rc != nil {
+				rc.Close()
+			}
+			t.Fatalf("failed range = %v", err)
+		}
+	})
+
 	t.Run("copy by exact version; create-only; markers", func(t *testing.T) {
 		st, m, b, _ := mk(t)
 		k := "src/a b+c%?d"

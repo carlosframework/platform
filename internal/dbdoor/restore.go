@@ -81,6 +81,16 @@ func RestoreTo(ctx context.Context, c *Client, parent string) (*Restored, error)
 			break
 		}
 		removeCopy(out)
+		rec.mu.Lock()
+		checkFailed := rec.checkFailed
+		rec.mu.Unlock()
+		if checkFailed {
+			os.RemoveAll(dir)
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
+			return nil, ErrCheckFailed
+		}
 		vanished := errors.Is(err, os.ErrNotExist) || rec.sawVanish()
 		if attempt == 0 && vanished && ctx.Err() == nil {
 			continue
@@ -139,11 +149,12 @@ func removeCopy(out string) {
 // newest file opened is the copy's "as of" (R1).
 type recorder struct {
 	*Client
-	dir      string // the private directory each file is downloaded into
-	mu       sync.Mutex
-	vanished bool
-	maxTXID  ltx.TXID
-	header   *bytes.Buffer // first ltx.HeaderSize bytes of the maxTXID file
+	dir         string // the private directory each file is downloaded into
+	mu          sync.Mutex
+	vanished    bool
+	checkFailed bool
+	maxTXID     ltx.TXID
+	header      *bytes.Buffer // first ltx.HeaderSize bytes of the maxTXID file
 }
 
 func (r *recorder) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
@@ -187,7 +198,9 @@ const dbDownloadMaxStalls = 5
 func (r *recorder) download(ctx context.Context, rc io.ReadCloser, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
 	f, err := os.CreateTemp(r.dir, "ltx-*")
 	if err != nil {
-		rc.Close()
+		if rc != nil {
+			rc.Close()
+		}
 		return nil, err
 	}
 	fail := func(err error) (io.ReadCloser, error) {
@@ -258,7 +271,31 @@ func (r *recorder) download(ctx context.Context, rc io.ReadCloser, level int, mi
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return fail(err)
 	}
+	if err := r.verifyPinnedSnapshot(ctx, f, level, minTXID, maxTXID, offset, written); err != nil {
+		r.mu.Lock()
+		r.checkFailed = true
+		r.mu.Unlock()
+		return fail(err)
+	}
 	return &downloaded{ctx: ctx, File: f}, nil
+}
+
+func (r *recorder) verifyPinnedSnapshot(ctx context.Context, f *os.File, level int, lo, hi ltx.TXID, offset, written int64) error {
+	r.handles.mu.Lock()
+	meta := r.handles.files[GetTail(level, uint64(lo), uint64(hi))]
+	r.handles.mu.Unlock()
+	if meta.SnapshotCRC64 == nil {
+		return nil
+	}
+	if offset != 0 || written != meta.Size {
+		return ErrCheckFailed
+	}
+	dec := ltx.NewDecoder(&downloaded{ctx: ctx, File: f})
+	if err := dec.Verify(); err != nil || uint64(dec.Trailer().FileChecksum) != *meta.SnapshotCRC64 {
+		return ErrCheckFailed
+	}
+	_, err := f.Seek(0, io.SeekStart)
+	return err
 }
 
 // downloaded is a file read once and removed on Close.

@@ -31,6 +31,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/dbdoor"
+	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -91,6 +92,7 @@ const dbAuditAction = "db-read"
 
 // dbRequest is what dbGate resolves for both handlers.
 type dbRequest struct {
+	claim  hostclaim.Observed
 	acct   *Account
 	actor  string
 	app    string
@@ -161,6 +163,20 @@ func (s *Server) dbGate(w http.ResponseWriter, r *http.Request) (dbRequest, bool
 		log.Printf("console: api db %s/%s/%s: resolve: %v", acct.Sqid, app, host, err)
 		jsonError(w, http.StatusBadGateway, "could not read the replica. Try again.")
 		return dbRequest{}, false
+	}
+	if s.cfg.HostClaim {
+		g := dbRequest{acct: acct, actor: actor, app: app, host: host}
+		if s.cfg.DBVersions == nil {
+			jsonError(w, http.StatusServiceUnavailable, "this console has no versioned database reader")
+			return dbRequest{}, false
+		}
+		g.claim, err = s.dbClaim(ctx, g, *rec)
+		if err != nil {
+			s.dbClaimFailure(w, r, g, err)
+			return dbRequest{}, false
+		}
+		g.prefix = g.claim.Claim.Holder.Location
+		return g, true
 	}
 	rd, err := s.dbReplica(ctx, prefix)
 	if err != nil {
@@ -244,6 +260,16 @@ func (s *Server) handleAPIDBList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if s.cfg.HostClaim {
+		out, err := s.listDBVersions(r.Context(), g, level)
+		if err != nil {
+			s.dbClaimFailure(w, r, g, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
 	itr, err := g.rd.LTXFiles(r.Context(), level, 0, false)
 	if err != nil {
 		s.dbStoreFailure(w, g, fmt.Sprintf("list level %d", level), err)
@@ -288,11 +314,26 @@ func (s *Server) handleAPIDBGet(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	var pinned *dbVersionReader
+	if s.cfg.HostClaim {
+		pinned, err = s.pinnedDBReader(r, g, level, minTXID, maxTXID)
+		if err != nil {
+			s.dbClaimFailure(w, r, g, err)
+			return
+		}
+		g.rd = pinned
+	}
 	rangeHdr := r.Header.Get("Range")
 	offset, size, err := dbdoor.ParseRange(rangeHdr)
 	if err != nil {
 		jsonError(w, http.StatusRequestedRangeNotSatisfiable, "unsupported range")
 		return
+	}
+	if pinned != nil {
+		if _, err := dbVersionRange(pinned.handle.Size, offset, size); err != nil {
+			jsonError(w, http.StatusRequestedRangeNotSatisfiable, "unsupported range")
+			return
+		}
 	}
 	if !s.dbStreams.acquire(g.actor) {
 		w.Header().Set("Retry-After", dbStreamRetryAfter)
@@ -330,6 +371,12 @@ func (s *Server) handleAPIDBGet(w http.ResponseWriter, r *http.Request) {
 	s.auditActivity(g.acct, g.app, g.actor, Activity{
 		Action: dbAuditAction, TargetType: "instance", Target: g.host, Detail: detail,
 	})
+	if pinned != nil {
+		if err := dbVersionHeaders(w, r, pinned.handle.Size, offset, size); err != nil {
+			jsonError(w, http.StatusRequestedRangeNotSatisfiable, "unsupported range")
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	status := http.StatusOK

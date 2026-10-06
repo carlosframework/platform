@@ -33,8 +33,9 @@ type Doer func(ctx context.Context, tail string, header http.Header) (*http.Resp
 // errReadOnly and have no other body. It must never implement
 // litestream.ReplicaClientV3, or Restore would take the v0.3 path.
 type Client struct {
-	do     Doer
-	logger *slog.Logger
+	handles dbHandleState
+	do      Doer
+	logger  *slog.Logger
 }
 
 // NewClient returns a read-only replica client that reads through do.
@@ -79,6 +80,20 @@ func (c *Client) SetLogger(l *slog.Logger) { c.logger = l }
 // useMetadata is ignored; nothing in a non-timestamp restore reads
 // CreatedAt except debug logs.
 func (c *Client) LTXFiles(ctx context.Context, level int, seek ltx.TXID, _ bool) (ltx.FileIterator, error) {
+	c.handles.listMu.Lock()
+	defer c.handles.listMu.Unlock()
+	files, ok := c.planFiles(level)
+	if !ok {
+		var err error
+		files, err = c.listFiles(ctx, level)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return fileIterator(files, level, seek), nil
+}
+
+func (c *Client) listFiles(ctx context.Context, level int) ([]LTXFile, error) {
 	res, err := c.do(ctx, ListTail(level), http.Header{})
 	if err != nil {
 		return nil, err
@@ -91,8 +106,12 @@ func (c *Client) LTXFiles(ctx context.Context, level int, seek ltx.TXID, _ bool)
 	if err := json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(&list); err != nil {
 		return nil, fmt.Errorf("dbdoor: unreadable listing for level %d: %w", level, err)
 	}
-	infos := make([]*ltx.FileInfo, 0, len(list.Files))
-	for _, f := range list.Files {
+	return c.rememberFiles(level, list)
+}
+
+func fileIterator(files []LTXFile, level int, seek ltx.TXID) ltx.FileIterator {
+	infos := make([]*ltx.FileInfo, 0, len(files))
+	for _, f := range files {
 		if ltx.TXID(f.MinTXID) < seek {
 			continue
 		}
@@ -101,7 +120,7 @@ func (c *Client) LTXFiles(ctx context.Context, level int, seek ltx.TXID, _ bool)
 			Size: f.Size, CreatedAt: f.CreatedAt,
 		})
 	}
-	return ltx.NewFileInfoSliceIterator(infos), nil
+	return ltx.NewFileInfoSliceIterator(infos)
 }
 
 // OpenLTXFile opens one file by coordinate, sending the S3 client's exact
@@ -109,6 +128,13 @@ func (c *Client) LTXFiles(ctx context.Context, level int, seek ltx.TXID, _ bool)
 // RestoreTo tell a file that vanished under the plan from a refusal.
 func (c *Client) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
 	h := http.Header{}
+	handle, err := c.fileHandle(level, uint64(minTXID), uint64(maxTXID))
+	if err != nil {
+		return nil, err
+	}
+	if handle != "" {
+		h.Set(HandleHeader, handle)
+	}
 	h.Set("Range", RangeHeader(offset, size))
 	res, err := c.do(ctx, GetTail(level, uint64(minTXID), uint64(maxTXID)), h)
 	if err != nil {
@@ -116,6 +142,10 @@ func (c *Client) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID lt
 	}
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusPartialContent:
+		if handle != "" && res.Header.Get(HandleHeader) != handle {
+			res.Body.Close()
+			return nil, errors.New("dbdoor: console did not enforce the pinned handle")
+		}
 		return res.Body, nil
 	case http.StatusNotFound:
 		res.Body.Close()
