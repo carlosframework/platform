@@ -10,6 +10,7 @@ package registry
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 )
@@ -65,6 +66,36 @@ WHERE timers.kind=excluded.kind`,
 		return ErrTimerKind
 	}
 	return nil
+}
+
+// ReplaceTimers makes host's timer rows exactly rows, in one transaction,
+// keeping every column as given: next_at, due_at, attempts and
+// registration included. It is how an installation imports the wake state
+// it was handed (region HA spec 1 §5.7, moves spec §9.4).
+//
+// UpsertTimer is the wrong tool for that: it mints a fresh registration
+// and resets the runner's bookkeeping on a rearm.
+func (r *Registry) ReplaceTimers(host string, rows []Timer) error {
+	for _, t := range rows {
+		if t.Host != host {
+			return fmt.Errorf("registry: timer %q is for host %q, not %q", t.Name, t.Host, host)
+		}
+	}
+	tx, err := r.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM timers WHERE host = ?`, host); err != nil {
+		return err
+	}
+	for _, t := range rows {
+		if _, err := tx.Exec(`INSERT INTO timers (`+timerCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			t.Host, t.Name, t.Kind, t.Spec, t.Path, t.NextAt, t.LastAt, t.LastStatus, t.LastMs, t.Attempts, t.CreatedAt, t.DueAt, t.Registration); err != nil {
+			return fmt.Errorf("registry: insert timer %q: %w", t.Name, err)
+		}
+	}
+	return tx.Commit()
 }
 
 func (r *Registry) GetTimer(host, name string) (*Timer, error) {

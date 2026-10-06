@@ -874,3 +874,30 @@ func TestRegionCandidatesCopyMatchesTheRecord(t *testing.T) {
 		t.Errorf("the record maps %s to regioncandidates.go, want O6,O7,O13,O14,O15", got)
 	}
 }
+
+func TestEdgesViewParsesBoxEvidenceAndToleratesItsAbsence(t *testing.T) {
+	ctx, s := context.Background(), release.NewDirStore(t.TempDir())
+	with := `{"v":1,"box":"i-0abc","eip":"1.2.3.4","region":"eu-west-2","placement":"uk","hosts":{},"box_id":"i-0abc","capabilities":["region-ha-1"],"draining":true,"headroom":{"mem_free_mib":2210,"disk_free_mib":31200,"awake":14}}`
+	without := `{"v":1,"box":"old-box","eip":"5.6.7.8","region":"eu-west-1","hosts":{}}`
+	for k, b := range map[string]string{"i-0abc": with, "old-box": without} {
+		if _, err := s.Put(ctx, "control/edges/"+k+".json", []byte(b), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, err := readEdgesSnapshot(ctx, s)
+	if err != nil || !snap.Complete {
+		t.Fatalf("snap complete=%v err=%v", snap.Complete, err)
+	}
+	by := map[string]edgesFilePlacementView{}
+	for _, f := range snap.Files {
+		by[f.Box] = f
+	}
+	n := by["i-0abc"]
+	if n.BoxID != "i-0abc" || len(n.Capabilities) != 1 || !n.Draining || n.Headroom == nil || n.Headroom.Awake != 14 {
+		t.Fatalf("new box parsed as %+v", n)
+	}
+	o := by["old-box"]
+	if o.BoxID != "" || o.Capabilities != nil || o.Draining || o.Headroom != nil {
+		t.Fatalf("old box parsed as %+v", o)
+	}
+}

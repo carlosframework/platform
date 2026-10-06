@@ -155,6 +155,8 @@ type edgesHostView struct {
 	// them. The edge-local door refuses a remote host with no owner.
 	Account string `json:"account,omitempty"`
 	App     string `json:"app,omitempty"`
+	// Stamp orders two boxes' claims on one host: see foldHomes.
+	Stamp int64 `json:"stamp,omitempty"`
 }
 
 // homeEntry is one folded answer: where to dial, and which box that is.
@@ -173,6 +175,8 @@ type homeEntry struct {
 	// account and app are the owner the dial target's box published. They
 	// travel with eip and box and are never merged across entries.
 	account, app string
+	// stamp is the dial winner's installation stamp, 0 when unstamped.
+	stamp int64
 }
 
 // homeSnapshot is one poll's result, swapped in whole and immutable once
@@ -326,7 +330,14 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 	if failed > 0 {
 		m.logPartialPoll(failed, tried, lastErr)
 	}
-	snap := &homeSnapshot{files: next, hosts: foldHomes(next, m.self)}
+	hosts, tied := foldHomes(next, m.self)
+	if len(tied) > 0 {
+		// One claim revision names one executor, so two boxes publishing
+		// one host at the same stamp is a fault upstream. The fold stays
+		// deterministic; say so once a refresh.
+		log.Printf("edge: home map: %d host(s) published by two boxes at the same installation stamp, e.g. %s", len(tied), tied[0])
+	}
+	snap := &homeSnapshot{files: next, hosts: hosts}
 	m.mu.Lock()
 	m.snap = snap
 	wake := m.hostsWake
@@ -535,7 +546,7 @@ func (m *homeMap) logPartialPoll(failed, tried int, err error) {
 // split-and-wrong: the whole fleet aiming at one box is a condition that heals
 // on the next publish, where half the fleet aiming at each is a condition that
 // looks fine from any single box.
-func foldHomes(files map[string]edgesFileView, self string) map[string]homeEntry {
+func foldHomes(files map[string]edgesFileView, self string) (map[string]homeEntry, []string) {
 	keys := make([]string, 0, len(files))
 	for k := range files {
 		keys = append(keys, k)
@@ -573,7 +584,7 @@ func foldHomes(files map[string]edgesFileView, self string) map[string]homeEntry
 				continue
 			}
 			in := homeEntry{eip: f.EIP, box: f.Box, platform: h.Platform && !h.Alias && !h.Wildcard, alias: h.Alias, wildcard: h.Wildcard, dial: h.Role == edgeRoleHome,
-				account: h.Account, app: h.App}
+				account: h.Account, app: h.App, stamp: h.Stamp}
 			prev, dup := hosts[host]
 			if !dup {
 				hosts[host] = in
@@ -591,14 +602,81 @@ func foldHomes(files map[string]edgesFileView, self string) map[string]homeEntry
 			merged := prev
 			merged.platform = prev.platform || in.platform
 			merged.wildcard = prev.wildcard || in.wildcard
-			if in.dial && (!prev.dial || (prev.alias && !in.alias)) {
+			if dialBeats(in, prev) {
 				merged.eip, merged.box, merged.alias, merged.dial = in.eip, in.box, in.alias, true
-				merged.account, merged.app = in.account, in.app
+				merged.account, merged.app, merged.stamp = in.account, in.app, in.stamp
 			}
 			hosts[host] = merged
 		}
 	}
-	return hosts
+	return hosts, tiedStamps(files)
+}
+
+// tiedStamps lists, sorted, the hosts that two boxes publish as home at
+// the same positive stamp. It looks at every file, this box's own
+// included, and at every pair, not only at whichever entry won the dial:
+// in a two-box region each box must be able to see that it and its
+// neighbour disagree, and a third box's higher stamp must not hide a tie
+// between two others.
+//
+// Unstamped duplicates are not reported. They are normal: a static site
+// or a public address route runs on every box, and every box publishes it.
+func tiedStamps(files map[string]edgesFileView) []string {
+	type key struct {
+		host  string
+		stamp int64
+	}
+	boxes := map[key]map[string]bool{}
+	for _, f := range files {
+		if f.Box == "" {
+			continue
+		}
+		for host, h := range f.Hosts {
+			if host == "" || h.Role != edgeRoleHome || h.Stamp <= 0 {
+				continue
+			}
+			k := key{host, h.Stamp}
+			if boxes[k] == nil {
+				boxes[k] = map[string]bool{}
+			}
+			boxes[k][f.Box] = true
+		}
+	}
+	seen := map[string]bool{}
+	var tied []string
+	for k, set := range boxes {
+		if len(set) > 1 && !seen[k.host] {
+			seen[k.host] = true
+			tied = append(tied, k.host)
+		}
+	}
+	slices.Sort(tied)
+	return tied
+}
+
+// dialBeats reports whether a later file's entry takes the dial from the
+// one already folded. In order:
+//
+//   - only a dial target can take it, and any dial target beats none;
+//   - a ROUTE beats an ALIAS whatever else is true (#287);
+//   - between two of the same kind, the newer installation wins: a stamped
+//     entry beats an unstamped one, and a higher stamp beats a lower one
+//     (region HA spec 1 HA4). A dead box's file lingers; its successor's
+//     stamp is always higher, so the stale one loses without any liveness
+//     rule;
+//   - otherwise the earlier file keeps it, which is the first box in
+//     sorted order, as before.
+func dialBeats(in, prev homeEntry) bool {
+	if !in.dial {
+		return false
+	}
+	if !prev.dial {
+		return true
+	}
+	if prev.alias != in.alias {
+		return prev.alias && !in.alias
+	}
+	return in.stamp > prev.stamp
 }
 
 func (m *homeMap) snapshot() *homeSnapshot {

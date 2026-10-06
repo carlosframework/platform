@@ -115,3 +115,27 @@ curl -sI --resolve <host>:443:<eip> https://<host>/ | grep -i x-carlos-version
 
 Use `--resolve` against the box's own EIP rather than trusting DNS: a stale
 answer from a resolver has produced more than one false "verified" report.
+
+## Termination evidence
+
+The module creates a queue, `<iam_name>-terminations`, that receives an
+event whenever an EC2 instance in this account and region reaches
+`terminated`. Region HA reads it to prove a dead box is gone before its
+instances run elsewhere. Only the module's own EventBridge rule can write
+to the queue, and the box role can only read and delete from it.
+
+After the first apply, check that nobody but the rule can write to it.
+From an administrator's session:
+
+    aws sqs send-message --queue-url <termination_queue_url> --message-body '{"forged":true}'
+
+must fail with `AccessDenied`. Then terminate a throwaway instance in the
+region and confirm its event arrives.
+
+The root volume is deleted when the instance is terminated. Region HA
+depends on that: a terminated box must leave no disk behind.
+
+Open item for region HA plan 1b: the box role's `ec2:DescribeInstances`
+is unconditioned, because the infrastructure inventory reads every
+region. The HA spec asks for an `ec2:Region` condition on the call the
+placer makes. Decide there whether that is a second, narrower statement.

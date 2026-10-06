@@ -454,3 +454,80 @@ func TestUnchangedTimerUpsertConcurrentWithCompletion(t *testing.T) {
 		}
 	}
 }
+
+func TestReplaceTimersSwapsAHostsRowsExactly(t *testing.T) {
+	r := openTimersReg(t)
+	for _, tm := range []Timer{
+		{Host: "a.test", Name: "old", Kind: "schedule", Spec: "@every 1m", Path: "/t", NextAt: 100, CreatedAt: 1},
+		{Host: "b.test", Name: "other", Kind: "schedule", Spec: "@every 1m", Path: "/t", NextAt: 100, CreatedAt: 1},
+	} {
+		if err := r.UpsertTimer(tm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := []Timer{
+		{Host: "a.test", Name: "nightly", Kind: "schedule", Spec: "0 3 * * *", Path: "/n", NextAt: 5000, LastAt: 4000,
+			LastStatus: "ok", LastMs: 12, Attempts: 2, CreatedAt: 10, DueAt: 4900, Registration: "reg-nightly"},
+		{Host: "a.test", Name: "once-1", Kind: "once", Spec: "2026-10-06T00:00:00Z", Path: "/o", NextAt: 6000, CreatedAt: 11, DueAt: 6000, Registration: "reg-once"},
+	}
+	if err := r.ReplaceTimers("a.test", rows); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.TimersFor("a.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("a.test has %d timers, want 2: %+v", len(got), got)
+	}
+	n := got[0] // ordered by name: nightly, once-1
+	if n.Name != "nightly" || n.NextAt != 5000 || n.LastAt != 4000 || n.LastStatus != "ok" || n.LastMs != 12 ||
+		n.Attempts != 2 || n.CreatedAt != 10 || n.DueAt != 4900 || n.Registration != "reg-nightly" {
+		t.Fatalf("bookkeeping not preserved: %+v", n)
+	}
+	if other, _ := r.TimersFor("b.test"); len(other) != 1 {
+		t.Fatalf("b.test has %d timers, want 1: another host's rows were touched", len(other))
+	}
+}
+
+func TestReplaceTimersIsAllOrNothing(t *testing.T) {
+	r := openTimersReg(t)
+	if err := r.UpsertTimer(Timer{Host: "a.test", Name: "keep", Kind: "schedule", Spec: "@every 1m", Path: "/t", NextAt: 100, CreatedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// Two rows with one name: the delete and the first insert succeed, the
+	// second insert breaks the primary key. Without a transaction the host
+	// would be left with "dup" and without "keep".
+	dup := []Timer{
+		{Host: "a.test", Name: "dup", Kind: "schedule", Spec: "@every 1m", Path: "/t", NextAt: 1, CreatedAt: 1},
+		{Host: "a.test", Name: "dup", Kind: "schedule", Spec: "@every 2m", Path: "/t", NextAt: 1, CreatedAt: 1},
+	}
+	if err := r.ReplaceTimers("a.test", dup); err == nil {
+		t.Fatal("two rows with one name were accepted")
+	}
+	got, _ := r.TimersFor("a.test")
+	if len(got) != 1 || got[0].Name != "keep" {
+		t.Fatalf("a failed replace changed the rows: %+v", got)
+	}
+}
+
+func TestReplaceTimersRefusesARowForAnotherHost(t *testing.T) {
+	r := openTimersReg(t)
+	rows := []Timer{{Host: "elsewhere.test", Name: "y", Kind: "schedule", Spec: "@every 1m", Path: "/t", NextAt: 1, CreatedAt: 1}}
+	if err := r.ReplaceTimers("a.test", rows); err == nil {
+		t.Fatal("a row for another host was accepted")
+	}
+}
+
+func TestReplaceTimersWithNoRowsClearsTheHost(t *testing.T) {
+	r := openTimersReg(t)
+	if err := r.UpsertTimer(Timer{Host: "a.test", Name: "gone", Kind: "schedule", Spec: "@every 1m", Path: "/t", NextAt: 100, CreatedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ReplaceTimers("a.test", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := r.TimersFor("a.test"); len(got) != 0 {
+		t.Fatalf("rows left: %+v", got)
+	}
+}

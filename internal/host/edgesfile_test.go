@@ -1326,3 +1326,157 @@ func TestEdgesFileSecretsKeyFingerprint(t *testing.T) {
 		}
 	}
 }
+
+func TestEdgesFileCapabilityFollowsTheFlag(t *testing.T) {
+	env := func(v string) func(string) string {
+		return func(k string) string {
+			if k == "CARLOS_REGION_HA" {
+				return v
+			}
+			return ""
+		}
+	}
+	if got := edgesFileCapabilities(env("")); len(got) != 0 {
+		t.Fatalf("unset: %v", got)
+	}
+	if got := edgesFileCapabilities(env("1")); len(got) != 1 || got[0] != "region-ha-1" {
+		t.Fatalf("set: %v", got)
+	}
+	if got := edgesFileCapabilities(env("0")); len(got) != 0 {
+		t.Fatalf("\"0\" is off: %v", got)
+	}
+}
+
+func TestEdgesFileRawWireBodyCarriesBoxEvidence(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	var last []byte
+	ident := edgesFile{Box: "annie", BoxID: "i-0abc", Capabilities: []string{"region-ha-1"},
+		Headroom: &edgeHeadroom{MemFreeMiB: 2210, DiskFreeMiB: 31200, Awake: 14}}
+	if err := edgesFilePass(context.Background(), s, reg, ident, "1.2.3.4", &last); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := s.Get(context.Background(), "control/edges/annie.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		"box_id":       `"i-0abc"`,
+		"capabilities": `["region-ha-1"]`,
+		"headroom":     `{"mem_free_mib":2210,"disk_free_mib":31200,"awake":14}`,
+	} {
+		if string(raw[key]) != want {
+			t.Errorf("%s = %s, want %s", key, raw[key], want)
+		}
+	}
+	if _, ok := raw["draining"]; ok {
+		t.Error("draining:false must be omitted")
+	}
+}
+
+func TestEdgesFileOmitsBoxEvidenceWhenAbsent(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+	var last []byte
+	if err := edgesFilePass(context.Background(), s, reg, edgesFile{Box: "annie"}, "1.2.3.4", &last); err != nil {
+		t.Fatal(err)
+	}
+	body, _, _ := s.Get(context.Background(), "control/edges/annie.json")
+	for _, key := range []string{"box_id", "capabilities", "draining", "headroom"} {
+		if bytes.Contains(body, []byte(`"`+key+`"`)) {
+			t.Errorf("%s present in %s", key, body)
+		}
+	}
+}
+
+func TestEdgesFileHeadroomAloneDoesNotRewriteTheFile(t *testing.T) {
+	st := &putCountingStore{Store: release.NewDirStore(t.TempDir())}
+	reg := edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	var last []byte
+	ident := edgesFile{Box: "annie", Headroom: &edgeHeadroom{MemFreeMiB: 100}}
+	if err := edgesFilePass(context.Background(), st, reg, ident, "1.2.3.4", &last); err != nil {
+		t.Fatal(err)
+	}
+	ident.Headroom = &edgeHeadroom{MemFreeMiB: 99}
+	if err := edgesFilePass(context.Background(), st, reg, ident, "1.2.3.4", &last); err != nil {
+		t.Fatal(err)
+	}
+	if st.puts != 1 {
+		t.Fatalf("puts = %d, want 1: a headroom change alone is not a reason to write", st.puts)
+	}
+}
+
+// The loop's timed pass refreshes headroom even when nothing else moved.
+func TestEdgesFileTimedPassRefreshesHeadroom(t *testing.T) {
+	st := &putCountingStore{Store: release.NewDirStore(t.TempDir())}
+	reg := edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	var last []byte
+	ident := edgesFile{Box: "annie", Headroom: &edgeHeadroom{MemFreeMiB: 100}}
+	if err := edgesFileWrite(context.Background(), st, reg, ident, "1.2.3.4", &last, false); err != nil {
+		t.Fatal(err)
+	}
+	ident.Headroom = &edgeHeadroom{MemFreeMiB: 42}
+	if err := edgesFileWrite(context.Background(), st, reg, ident, "1.2.3.4", &last, true); err != nil {
+		t.Fatal(err)
+	}
+	if st.puts != 2 {
+		t.Fatalf("puts = %d, want 2: the timed pass must publish the new reading", st.puts)
+	}
+	body, _, err := st.Get(context.Background(), "control/edges/annie.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f edgesFile
+	if err := json.Unmarshal(body, &f); err != nil || f.Headroom == nil || f.Headroom.MemFreeMiB != 42 {
+		t.Fatalf("published headroom = %+v, err %v", f.Headroom, err)
+	}
+	// A box that publishes no headroom keeps today's behaviour exactly:
+	// a timed pass with nothing changed writes nothing.
+	plain := &putCountingStore{Store: release.NewDirStore(t.TempDir())}
+	var plainLast []byte
+	for i := 0; i < 2; i++ {
+		if err := edgesFileWrite(context.Background(), plain, reg, edgesFile{Box: "betty"}, "1.2.3.4", &plainLast, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if plain.puts != 1 {
+		t.Fatalf("puts = %d, want 1 for a box with no headroom", plain.puts)
+	}
+}
+
+// A restart must not rewrite an unchanged file just because the stored
+// copy carries a headroom reading.
+func TestEdgesFileSeededGateIgnoresStoredHeadroom(t *testing.T) {
+	st := &putCountingStore{Store: release.NewDirStore(t.TempDir())}
+	reg := edgesTestRegistry(t)
+	seedRoute(t, reg, "app.example.com")
+	var last []byte
+	ident := edgesFile{Box: "annie", Headroom: &edgeHeadroom{MemFreeMiB: 100}}
+	if err := edgesFilePass(context.Background(), st, reg, ident, "1.2.3.4", &last); err != nil {
+		t.Fatal(err)
+	}
+	seeded := seedEdgesFileGate(context.Background(), st, "annie")
+	ident.Headroom = &edgeHeadroom{MemFreeMiB: 7}
+	if err := edgesFilePass(context.Background(), st, reg, ident, "1.2.3.4", &seeded); err != nil {
+		t.Fatal(err)
+	}
+	if st.puts != 1 {
+		t.Fatalf("puts = %d, want 1", st.puts)
+	}
+}
+
+func TestEdgesFileStampIsOmittedWhenZero(t *testing.T) {
+	b, _ := json.Marshal(edgeHost{Role: "home"})
+	if bytes.Contains(b, []byte("stamp")) {
+		t.Fatalf("zero stamp on the wire: %s", b)
+	}
+	b, _ = json.Marshal(edgeHost{Role: "home", Stamp: 41})
+	if !bytes.Contains(b, []byte(`"stamp":41`)) {
+		t.Fatalf("stamp missing: %s", b)
+	}
+}

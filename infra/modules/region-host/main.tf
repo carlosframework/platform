@@ -487,6 +487,9 @@ resource "aws_instance" "host" {
     volume_size = var.root_volume_size
     volume_type = "gp3"
     encrypted   = true
+    # A terminated box must leave no disk behind: termination is the proof
+    # that its instances may run elsewhere (region HA spec 1 §5.9).
+    delete_on_termination = true
   }
   tags = { Name = var.name }
   # The AMI data source floats (most_recent): without this, a newer
@@ -717,4 +720,78 @@ resource "aws_iam_role_policy" "host_store_scan" {
       error_message = "store_scanning needs store_bucket_prefix: with no prefix there are no object stores on this deployment to scan, and the grant would name every bucket in the account."
     }
   }
+}
+
+# --- Termination evidence (region HA spec 1 §5.9) ---------------------------
+# EC2 tells EventBridge when an instance in this account and region reaches
+# "terminated"; the rule forwards that to a queue the region's boxes read.
+# Delivery is best-effort on AWS's side: the queue keeps what arrived, and a
+# box that finds nothing here still asks EC2 directly.
+
+resource "aws_sqs_queue" "terminations" {
+  name                      = "${var.iam_name}-terminations"
+  message_retention_seconds = 1209600 # 14 days, the maximum
+  sqs_managed_sse_enabled   = true
+}
+
+resource "aws_cloudwatch_event_rule" "terminations" {
+  name        = "${var.iam_name}-terminations"
+  description = "EC2 instances reaching terminated, for region HA failover."
+  event_pattern = jsonencode({
+    source        = ["aws.ec2"]
+    "detail-type" = ["EC2 Instance State-change Notification"]
+    detail        = { state = ["terminated"] }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "terminations" {
+  rule = aws_cloudwatch_event_rule.terminations.name
+  arn  = aws_sqs_queue.terminations.arn
+}
+
+# Only this rule may put a message on the queue. A message is evidence, so
+# who can write one matters as much as who can read one.
+#
+# The Allow alone is not enough: a principal in this account with its own
+# sqs:SendMessage grant (an admin role, a wildcard policy) could still post
+# a forged event, because an identity policy and a queue policy add up.
+# The Deny closes that. It matches every send whose source is not this
+# rule, including one with no source at all, which is what a direct
+# SendMessage from a role looks like.
+resource "aws_sqs_queue_policy" "terminations" {
+  queue_url = aws_sqs_queue.terminations.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "TheTerminationRuleMaySend"
+        Effect    = "Allow"
+        Principal = { Service = "events.amazonaws.com" }
+        Action    = "sqs:SendMessage"
+        Resource  = aws_sqs_queue.terminations.arn
+        Condition = { ArnEquals = { "aws:SourceArn" = aws_cloudwatch_event_rule.terminations.arn } }
+      },
+      {
+        Sid       = "NobodyElseMaySend"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "sqs:SendMessage"
+        Resource  = aws_sqs_queue.terminations.arn
+        Condition = { ArnNotEquals = { "aws:SourceArn" = aws_cloudwatch_event_rule.terminations.arn } }
+      },
+    ]
+  })
+}
+
+resource "aws_iam_role_policy" "host_terminations" {
+  name = "${var.iam_name}-terminations"
+  role = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
+      Resource = aws_sqs_queue.terminations.arn
+    }]
+  })
 }

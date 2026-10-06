@@ -1,0 +1,358 @@
+package hostfiles
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// syncDir makes a directory's entries durable. A test seam.
+var syncDir = func(root *os.Root, rel string) error {
+	d, err := root.Open(filepath.FromSlash(rel))
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+type RestoreStats struct {
+	Written, Removed int
+	Skipped          []string // paths the manifest holds as present but unpublished
+	Superseded       []string // live paths not written: a live entry above or below them is newer
+}
+
+// Restore writes into dir what the manifest under prefix names and removes
+// what it tombstones: every tombstoned entry is removed, every published one
+// written, and the skipped ones reported. It does not delete files the
+// manifest does not name. It reads nothing but the manifest and the objects
+// the manifest names, and verifies each object against the hash the manifest
+// records.
+//
+// Every path is validated before anything is touched, so a manifest with
+// one bad path changes nothing. Every file operation goes through an
+// os.Root opened on dir, so nothing is written or removed outside it even
+// if dir already holds a symlink pointing elsewhere.
+//
+// When Restore returns nil, what it did is durable: each file was synced
+// before its rename, and every directory in which a name was created,
+// replaced or removed has been synced since. A caller may record the
+// installation as complete on that basis, and on no weaker one.
+func Restore(ctx context.Context, s release.Store, prefix, dir string) (Manifest, RestoreStats, error) {
+	var st RestoreStats
+	m, _, _, err := load(ctx, s, prefix)
+	if err != nil {
+		return Manifest{}, st, err
+	}
+	var live, dead []string
+	for name, e := range m.Platform {
+		if err := checkEntry(e); err != nil {
+			return Manifest{}, st, fmt.Errorf("hostfiles: platform item %q: %w", name, err)
+		}
+	}
+	for p, e := range m.Entries {
+		if _, err := CleanPath(p); err != nil {
+			return Manifest{}, st, err
+		}
+		if err := checkEntry(e); err != nil {
+			return Manifest{}, st, fmt.Errorf("hostfiles: %s: %w", p, err)
+		}
+		if e.Deleted {
+			dead = append(dead, p)
+		} else {
+			live = append(live, p)
+		}
+	}
+	if len(live)+len(dead) == 0 {
+		return m, st, nil
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return Manifest{}, st, fmt.Errorf("hostfiles: restore into %s: %w", dir, err)
+	}
+	defer root.Close()
+
+	// Tombstones first, deepest first, so a directory that became a file
+	// is emptied before the file is written over it.
+	// Every directory on the way to a path the manifest speaks of, live or
+	// tombstoned, is a directory whose entries this restore may have
+	// changed: now, or in an earlier attempt that removed or created the
+	// name and then failed before its sync. So the set does not depend on
+	// what this call happened to find already done.
+	touched := map[string]bool{".": true}
+	mark := func(p string) {
+		for d := path.Dir(p); d != "."; d = path.Dir(d) {
+			touched[d] = true
+		}
+	}
+	sort.Slice(dead, func(i, j int) bool {
+		di, dj := strings.Count(dead[i], "/"), strings.Count(dead[j], "/")
+		if di != dj {
+			return di > dj
+		}
+		return dead[i] < dead[j]
+	})
+	for _, p := range dead {
+		mark(p)
+		removed, err := removeInside(root, p)
+		if err != nil {
+			return Manifest{}, st, fmt.Errorf("hostfiles: remove %s: %w", p, err)
+		}
+		if removed {
+			st.Removed++
+		}
+	}
+	sort.Strings(live)
+	// A live file and a live entry beneath it cannot both exist. The newer
+	// one (higher Seq) wins; the other is superseded and left alone.
+	isLive := make(map[string]bool, len(live))
+	for _, p := range live {
+		isLive[p] = true
+	}
+	loser := map[string]bool{}
+	for _, p := range live {
+		for a := path.Dir(p); a != "."; a = path.Dir(a) {
+			if !isLive[a] {
+				continue
+			}
+			if m.Entries[a].Seq > m.Entries[p].Seq {
+				loser[p] = true
+			} else {
+				loser[a] = true
+			}
+		}
+	}
+	for _, p := range live {
+		if loser[p] {
+			st.Superseded = append(st.Superseded, p)
+		}
+	}
+	for _, p := range live {
+		if loser[p] {
+			continue
+		}
+		e := m.Entries[p]
+		if e.Skipped != "" {
+			st.Skipped = append(st.Skipped, p)
+			continue
+		}
+		mark(p)
+		body, err := fetch(ctx, s, prefix, e)
+		if err != nil {
+			return Manifest{}, st, fmt.Errorf("hostfiles: %s: %w", p, err)
+		}
+		if err := writeInside(root, p, body, os.FileMode(e.Mode&0o777)); err != nil {
+			return Manifest{}, st, fmt.Errorf("hostfiles: write %s: %w", p, err)
+		}
+		st.Written++
+	}
+	// Sync the directories that survive, deepest first and the root last,
+	// so a directory is durable before the entry that names it is. One
+	// that no longer exists as a real directory (it was emptied and then
+	// replaced by a file, or it sat under a path that became a file) has
+	// nothing to sync: the directory above it records its going.
+	dirs := make([]string, 0, len(touched))
+	for d := range touched {
+		dirs = append(dirs, d)
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		if (dirs[i] == ".") != (dirs[j] == ".") {
+			return dirs[j] == "."
+		}
+		di, dj := strings.Count(dirs[i], "/"), strings.Count(dirs[j], "/")
+		if di != dj {
+			return di > dj
+		}
+		return dirs[i] < dirs[j]
+	})
+	for _, d := range dirs {
+		if d != "." {
+			if ok, err := realParents(root, d+"/x"); err != nil {
+				return Manifest{}, st, fmt.Errorf("hostfiles: sync directory %s: %w", d, err)
+			} else if !ok {
+				continue
+			}
+		}
+		if err := syncDir(root, d); err != nil {
+			return Manifest{}, st, fmt.Errorf("hostfiles: sync directory %s: %w", d, err)
+		}
+	}
+	return m, st, nil
+}
+
+// ReadPlatform returns a platform-managed item's bytes, verified. A name
+// the manifest does not hold is os.ErrNotExist.
+func ReadPlatform(ctx context.Context, s release.Store, prefix string, m Manifest, name string) ([]byte, error) {
+	e, ok := m.Platform[name]
+	if !ok {
+		return nil, fmt.Errorf("hostfiles: platform item %q: %w", name, os.ErrNotExist)
+	}
+	return fetch(ctx, s, prefix, e)
+}
+
+// checkEntry refuses a published entry whose object is not the one this
+// package would have written for it, or whose size it could never have
+// published. Tombstones and skipped entries name no object.
+func checkEntry(e Entry) error {
+	if e.Deleted || e.Skipped != "" {
+		return nil
+	}
+	if len(e.SHA256) != 64 || strings.Trim(e.SHA256, "0123456789abcdef") != "" {
+		return fmt.Errorf("sha256 %q is not 64 lowercase hex characters", e.SHA256)
+	}
+	if want := objectKey(e.Seq, e.SHA256); e.Object != want {
+		return fmt.Errorf("object %q is not %q", e.Object, want)
+	}
+	if e.Size < 0 || e.Size > MaxFileBytes {
+		return fmt.Errorf("size %d is outside 0 to %d", e.Size, MaxFileBytes)
+	}
+	return nil
+}
+
+func fetch(ctx context.Context, s release.Store, prefix string, e Entry) ([]byte, error) {
+	if err := checkEntry(e); err != nil {
+		return nil, err
+	}
+	body, _, err := s.Get(ctx, prefix+e.Object)
+	if err != nil {
+		return nil, err
+	}
+	if got := sum(body); got != e.SHA256 {
+		return nil, fmt.Errorf("object %s has sha256 %s, the manifest says %s", e.Object, got, e.SHA256)
+	}
+	if int64(len(body)) != e.Size {
+		return nil, fmt.Errorf("object %s has size %d, the manifest says %d", e.Object, len(body), e.Size)
+	}
+	return body, nil
+}
+
+// realParents reports whether every ancestor of rel inside root is a real
+// directory: not a symlink, not a file, not missing.
+func realParents(root *os.Root, rel string) (bool, error) {
+	parts := strings.Split(rel, "/")
+	cur := ""
+	for _, part := range parts[:len(parts)-1] {
+		cur = path.Join(cur, part)
+		fi, err := root.Lstat(filepath.FromSlash(cur))
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !fi.IsDir() {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// removeInside removes rel if it is a file of ours. A path whose ancestor
+// is a symlink, a file or missing is not ours to remove and is left alone:
+// that is how a tombstone for "a/b" behaves once "a" has become a file,
+// and why a symlinked ancestor never lets a delete reach outside root.
+func removeInside(root *os.Root, rel string) (bool, error) {
+	ok, err := realParents(root, rel)
+	if err != nil || !ok {
+		return false, err
+	}
+	name := filepath.FromSlash(rel)
+	fi, err := root.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if fi.IsDir() {
+		// The path is a directory now: a later entry lives under it, and
+		// the tombstone is for a file that no longer exists.
+		return false, nil
+	}
+	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	return true, nil
+}
+
+// writeInside writes rel atomically inside root. Anything in the way that
+// is not a real directory (a file where a directory must be, a symlink)
+// is removed first, and a directory where the file must be is removed
+// with its contents: the manifest is the truth about this tree.
+func writeInside(root *os.Root, rel string, body []byte, mode os.FileMode) error {
+	if mode == 0 {
+		mode = 0o600
+	}
+	parent := path.Dir(rel)
+	if parent != "." {
+		cur := ""
+		for _, part := range strings.Split(parent, "/") {
+			cur = path.Join(cur, part)
+			fi, err := root.Lstat(filepath.FromSlash(cur))
+			if errors.Is(err, fs.ErrNotExist) {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			if !fi.IsDir() {
+				if err := root.Remove(filepath.FromSlash(cur)); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		if err := root.MkdirAll(filepath.FromSlash(parent), 0o755); err != nil {
+			return err
+		}
+	}
+	name := filepath.FromSlash(rel)
+	if fi, err := root.Lstat(name); err == nil && fi.IsDir() {
+		if err := root.RemoveAll(name); err != nil {
+			return err
+		}
+	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmp := filepath.FromSlash(path.Join(parent, ".carlos-restore-"+hex.EncodeToString(rnd[:])))
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	done := false
+	defer func() {
+		if !done {
+			f.Close()
+			root.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(body); err != nil {
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := root.Rename(tmp, name); err != nil {
+		return err
+	}
+	done = true
+	return nil
+}

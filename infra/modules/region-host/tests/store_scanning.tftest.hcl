@@ -7,6 +7,13 @@ override_data {
   values = { ids = ["vpc-0aaaaaaaaaaaaaaaa"] }
 }
 
+# The termination queue's ARN feeds an EventBridge target, which the provider
+# validates as an ARN; the mock's random string is not one.
+override_resource {
+  target = aws_sqs_queue.terminations
+  values = { arn = "arn:aws:sqs:eu-west-1:123456789012:carlos-test-host-terminations" }
+}
+
 variables {
   name                  = "carlos-test-ie"
   sg_description        = "carlos test host"

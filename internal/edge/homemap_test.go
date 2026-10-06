@@ -1633,3 +1633,126 @@ func TestOwnerOfARouteReplacingAnAliasIsTheRoutes(t *testing.T) {
 		t.Fatalf("Home(ownerless.test) = %s, want carol", box)
 	}
 }
+
+func TestHomeMapHigherStampWinsWhateverTheSortOrder(t *testing.T) {
+	s := meshTestStore(t)
+	// "annie" sorts first and is the dead box; "betty" holds the newer installation.
+	putJSON(t, s, "control/edges/annie.json", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{"shop.test":{"role":"home","stamp":41}}}`)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"shop.test":{"role":"home","stamp":57}}}`)
+	m := newHomeMap(s, "carol")
+	refreshHomeMap(t, m)
+	if eip, box, ok := m.Home("shop.test"); !ok || box != "betty" || eip != "2.2.2.2" {
+		t.Fatalf("Home = %q %q %v, want betty", eip, box, ok)
+	}
+	// And the other way round, so it is the stamp and not the name.
+	putJSON(t, s, "control/edges/annie.json", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{"shop.test":{"role":"home","stamp":90}}}`)
+	refreshHomeMap(t, m)
+	if _, box, _ := m.Home("shop.test"); box != "annie" {
+		t.Fatalf("Home box = %q, want annie", box)
+	}
+}
+
+func TestHomeMapStampedBeatsUnstamped(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/annie.json", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{"shop.test":{"role":"home"}}}`)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"shop.test":{"role":"home","stamp":3}}}`)
+	m := newHomeMap(s, "carol")
+	refreshHomeMap(t, m)
+	if _, box, _ := m.Home("shop.test"); box != "betty" {
+		t.Fatalf("Home box = %q, want betty", box)
+	}
+}
+
+func TestHomeMapUnstampedKeepsTodaysRule(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/annie.json", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{"shop.test":{"role":"home","alias":true}}}`)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"shop.test":{"role":"home"}}}`)
+	m := newHomeMap(s, "carol")
+	refreshHomeMap(t, m)
+	if _, box, _ := m.Home("shop.test"); box != "betty" {
+		t.Fatalf("a route still beats an alias: got %q", box)
+	}
+	putJSON(t, s, "control/edges/annie.json", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{"shop.test":{"role":"home"}}}`)
+	refreshHomeMap(t, m)
+	if _, box, _ := m.Home("shop.test"); box != "annie" {
+		t.Fatalf("two plain routes: first box in sorted order; got %q", box)
+	}
+}
+
+func TestHomeMapAStampedAliasDoesNotBeatAnUnstampedRoute(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/annie.json", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{"shop.test":{"role":"home"}}}`)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"shop.test":{"role":"home","alias":true,"stamp":9}}}`)
+	m := newHomeMap(s, "carol")
+	refreshHomeMap(t, m)
+	if _, box, _ := m.Home("shop.test"); box != "annie" {
+		t.Fatalf("got %q: #287's rule (a route beats an alias) comes before stamps", box)
+	}
+}
+
+func TestHomeMapAStampedEntryWithNoDialAddressDoesNotWin(t *testing.T) {
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/annie.json", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":{"shop.test":{"role":"home","stamp":2}}}`)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"","hosts":{"shop.test":{"role":"home","stamp":99}}}`)
+	m := newHomeMap(s, "carol")
+	refreshHomeMap(t, m)
+	if eip, box, ok := m.Home("shop.test"); !ok || box != "annie" || eip != "1.1.1.1" {
+		t.Fatalf("Home = %q %q %v, want annie: a box nothing can dial is skipped today and stays skipped", eip, box, ok)
+	}
+}
+
+func file(box, eip string, hosts map[string]edgesHostView) edgesFileView {
+	return edgesFileView{V: 1, Box: box, EIP: eip, Hosts: hosts}
+}
+
+func TestHomeMapReportsTwoBoxesAtTheSameStamp(t *testing.T) {
+	files := map[string]edgesFileView{
+		"control/edges/annie.json": file("annie", "1.1.1.1", map[string]edgesHostView{
+			"tied.test": {Role: "home", Stamp: 7}, "fine.test": {Role: "home", Stamp: 7}, "plain.test": {Role: "home"}}),
+		"control/edges/betty.json": file("betty", "2.2.2.2", map[string]edgesHostView{
+			"tied.test": {Role: "home", Stamp: 7}, "fine.test": {Role: "home", Stamp: 9}, "plain.test": {Role: "home"}}),
+	}
+	hosts, tied := foldHomes(files, "carol")
+	if len(tied) != 1 || tied[0] != "tied.test" {
+		t.Fatalf("tied = %v, want [tied.test]: unstamped duplicates are normal (static sites run on every box) and are not reported", tied)
+	}
+	if hosts["tied.test"].box != "annie" {
+		t.Fatalf("a tie keeps the first box in sorted order; got %q", hosts["tied.test"].box)
+	}
+	if hosts["fine.test"].box != "betty" {
+		t.Fatalf("fine.test box = %q", hosts["fine.test"].box)
+	}
+}
+
+// A tie between two boxes is reported even when a third box holds a higher
+// stamp and wins the dial: the report does not depend on the winner.
+func TestHomeMapReportsATieBelowTheWinner(t *testing.T) {
+	files := map[string]edgesFileView{
+		"control/edges/annie.json": file("annie", "1.1.1.1", map[string]edgesHostView{"h.test": {Role: "home", Stamp: 9}}),
+		"control/edges/betty.json": file("betty", "2.2.2.2", map[string]edgesHostView{"h.test": {Role: "home", Stamp: 7}}),
+		"control/edges/carol.json": file("carol", "3.3.3.3", map[string]edgesHostView{"h.test": {Role: "home", Stamp: 7}}),
+	}
+	hosts, tied := foldHomes(files, "dave")
+	if len(tied) != 1 || tied[0] != "h.test" {
+		t.Fatalf("tied = %v, want [h.test]", tied)
+	}
+	if hosts["h.test"].box != "annie" {
+		t.Fatalf("the highest stamp still wins the dial; got %q", hosts["h.test"].box)
+	}
+}
+
+// In a two-box region each box excludes itself from routing. It must
+// still see that it and its neighbour publish one host at one stamp.
+func TestHomeMapReportsATieWithThisBoxItself(t *testing.T) {
+	files := map[string]edgesFileView{
+		"control/edges/annie.json": file("annie", "1.1.1.1", map[string]edgesHostView{"h.test": {Role: "home", Stamp: 7}}),
+		"control/edges/betty.json": file("betty", "2.2.2.2", map[string]edgesHostView{"h.test": {Role: "home", Stamp: 7}}),
+	}
+	hosts, tied := foldHomes(files, "annie")
+	if len(tied) != 1 || tied[0] != "h.test" {
+		t.Fatalf("tied = %v, want [h.test]", tied)
+	}
+	if hosts["h.test"].box != "betty" {
+		t.Fatalf("this box is still excluded from its own routing; got %q", hosts["h.test"].box)
+	}
+}

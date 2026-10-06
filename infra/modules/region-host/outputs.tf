@@ -37,3 +37,8 @@ output "vpc_cidr" {
   description = "CIDR of the VPC the host lives in — the value for CARLOS_RELAY_DENY_CIDRS on a box that runs the relay."
   value       = data.aws_vpc.host.cidr_block
 }
+
+output "termination_queue_url" {
+  description = "The queue that receives this region's EC2 terminated events."
+  value       = aws_sqs_queue.terminations.id
+}

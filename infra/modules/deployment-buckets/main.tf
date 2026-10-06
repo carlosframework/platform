@@ -59,3 +59,56 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "data" {
     apply_server_side_encryption_by_default { sse_algorithm = "AES256" }
   }
 }
+
+# --- Box records (region HA spec 1 §5.1) -----------------------------------
+# control/boxes/<id>.json binds a box's name to one AWS instance, and
+# control/boxes/<id>.bind.json is an operator's word for a legacy label.
+# Both are written once and never changed. Storage enforces that, so no
+# bug or stolen box credential can rebind a name to another machine.
+#
+# EVERY statement here names control/boxes/ and nothing wider. A broad Deny
+# on this bucket has broken lease releases before.
+
+resource "aws_s3_bucket_policy" "deployment_box_records" {
+  bucket     = aws_s3_bucket.deployment.id
+  depends_on = [aws_s3_bucket_public_access_block.deployment]
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        # A record or bind may be created, never replaced. The qualifier
+        # leaves multipart preparation alone and still covers its completion.
+        Sid       = "BoxRecordsAreCreateOnly"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:PutObject"
+        Resource  = "${aws_s3_bucket.deployment.arn}/control/boxes/*"
+        Condition = {
+          Null = { "s3:if-none-match" = "true" }
+          Bool = { "s3:ObjectCreationOperation" = "true" }
+        }
+      },
+      {
+        Sid       = "BoxRecordsAreNeverDeleted"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
+        Resource  = "${aws_s3_bucket.deployment.arn}/control/boxes/*"
+      },
+      {
+        # With no operators named, the list is one ARN nobody has, so the
+        # Deny covers everyone.
+        Sid       = "OnlyOperatorsWriteBinds"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:PutObject"
+        Resource  = "${aws_s3_bucket.deployment.arn}/control/boxes/*.bind.json"
+        Condition = {
+          ArnNotLike = {
+            "aws:PrincipalArn" = length(var.operator_role_arns) > 0 ? var.operator_role_arns : ["arn:aws:iam::000000000000:role/nobody"]
+          }
+        }
+      },
+    ]
+  })
+}

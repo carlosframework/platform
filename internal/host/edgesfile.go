@@ -80,6 +80,11 @@ type edgeHost struct {
 	// it remotely. Additive (omitempty).
 	Account string `json:"account,omitempty"`
 	App     string `json:"app,omitempty"`
+	// Stamp is the claim's holder.stamp for the installation this box is
+	// serving (region HA spec 1 HA4). 0 = unstamped: no claim, or a writer
+	// that predates it. Two files claiming one host are settled by the
+	// higher stamp on the edge (homemap.go foldHomes).
+	Stamp int64 `json:"stamp,omitempty"`
 }
 
 // hostOwner folds the owners of every route served under one hostname. Any
@@ -136,6 +141,43 @@ func servedOwners(routes []registry.Route, served map[string]edgeHost, paths []r
 		}
 	}
 	return owners
+}
+
+// edgeHeadroom is this box's spare capacity at the time the file was
+// written. Zero values mean "could not read", never "none left": a chooser
+// ranks an unreadable box last, it does not exclude it.
+type edgeHeadroom struct {
+	MemFreeMiB  int64 `json:"mem_free_mib"`
+	DiskFreeMiB int64 `json:"disk_free_mib"`
+	Awake       int   `json:"awake"`
+}
+
+const capRegionHA1 = "region-ha-1"
+
+// edgesFileCapabilities publishes region-ha-1 only when CARLOS_REGION_HA is
+// set to something other than "" or "0".
+func edgesFileCapabilities(getenv func(string) string) []string {
+	switch strings.TrimSpace(getenv("CARLOS_REGION_HA")) {
+	case "", "0":
+		return nil
+	}
+	return []string{capRegionHA1}
+}
+
+// awakeCount is how many routes this box has running now. An error reads
+// as zero: headroom is advisory.
+func awakeCount(reg *registry.Registry) int {
+	routes, err := reg.List()
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, r := range routes {
+		if r.Status == "ready" && !r.Hibernate {
+			n++
+		}
+	}
+	return n
 }
 
 // edgesFile is the wire shape at edgesFileKey(box), schema v1 (spec Part 3):
@@ -226,6 +268,22 @@ type edgesFile struct {
 	// R9). The console requires it to equal the fingerprint of its own
 	// CARLOS_SECRETS_PUBKEY before it places anything here automatically.
 	SecretsKeyFP string `json:"secrets_key_fp,omitempty"`
+	// BoxID is the name claims use for this box (region HA spec 1 §2).
+	// Today it is the box's label: every box predates region HA and keeps
+	// it. Plan 1b adds instance ids for Auto Scaling boxes, from a positive
+	// signal rather than from being on EC2. It is NOT evidence of identity:
+	// that is the box record (internal/boxid). A reader compares the two and
+	// treats a mismatch as an ineligible box.
+	BoxID string `json:"box_id,omitempty"`
+	// Capabilities gates multi-box regions (spec §8): "region-ha-1" once
+	// CARLOS_REGION_HA is on.
+	Capabilities []string `json:"capabilities,omitempty"`
+	// Draining is set while the placer empties this box (spec 4).
+	Draining bool `json:"draining,omitempty"`
+	// Headroom is what placement chooses by (spec 2). It is refreshed when
+	// the file is written for another reason and on the loop's own tick; a
+	// headroom change alone never forces a write (see edgesFileWrite).
+	Headroom *edgeHeadroom `json:"headroom,omitempty"`
 
 	Generation string              `json:"generation"`
 	Hosts      map[string]edgeHost `json:"hosts"`
@@ -271,6 +329,15 @@ var withheldAliasSaid sync.Map
 // once by the loop; eip is passed per pass because it is re-probed every
 // tick and held across blanks (below). Hosts are derived here.
 func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte) error {
+	return edgesFileWrite(ctx, s, reg, ident, eip, last, false)
+}
+
+// edgesFileWrite is edgesFilePass with one more input. refresh is true on
+// the loop's own timed pass: the file is then written even if nothing but
+// its headroom reading changed, so headroom is never more than one timer
+// period stale. On every other pass a headroom change alone is not a
+// reason to write.
+func edgesFileWrite(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool) error {
 	box := ident.Box
 	routes, err := reg.List()
 	if err != nil {
@@ -484,11 +551,13 @@ func edgesFilePass(ctx context.Context, s release.Store, reg *registry.Registry,
 
 	f := ident
 	f.V, f.EIP, f.Hosts, f.Generation = 1, eip, hosts, ""
-	gate, err := json.Marshal(f)
+	gateCopy := f
+	gateCopy.Headroom = nil // a changing reading is not, by itself, a reason to write
+	gate, err := json.Marshal(gateCopy)
 	if err != nil {
 		return fmt.Errorf("edges: marshal: %w", err)
 	}
-	if bytes.Equal(gate, *last) {
+	if bytes.Equal(gate, *last) && !(refresh && f.Headroom != nil) {
 		return nil
 	}
 
@@ -536,6 +605,7 @@ func seedEdgesFileGate(ctx context.Context, s release.Store, box string) []byte 
 		return nil
 	}
 	prior.Generation = ""
+	prior.Headroom = nil // the gate never includes headroom: see edgesFileWrite
 	gate, err := json.Marshal(prior)
 	if err != nil {
 		return nil
@@ -661,7 +731,10 @@ func edgesFileLoop(reg *registry.Registry) {
 		ServesSharedPool:      sharedPool,
 		AcceptsInbound:        inbound,
 		SecretsKeyFP:          edgesFileSecretsFP(os.Getenv),
+		BoxID:                 box,
+		Capabilities:          edgesFileCapabilities(os.Getenv),
 	}
+	dataDir := provisionTickConfig(os.Getenv).DataDir
 	log.Printf("agent: edges file loop armed (5min + jitter, and %s after a registry change, %s)", edgesFileWatchInterval, edgesFileKey(box))
 	last := seedEdgesFileGate(ctx, store, box)
 	sched := newEdgesFileSchedule(time.Now(), func() time.Duration {
@@ -692,7 +765,8 @@ func edgesFileLoop(reg *registry.Registry) {
 		if sched.timed {
 			eip = readPublicIP()
 		}
-		err = edgesFilePass(ctx, store, reg, ident, eip, &last)
+		ident.Headroom = headroomFor(ident.Capabilities, dataDir, reg)
+		err = edgesFileWrite(ctx, store, reg, ident, eip, &last, sched.timed)
 		if err != nil {
 			// Throttled: a bucket that refuses every write (an IAM Deny, an
 			// outage) is retried on a backoff, and each retry must not be a

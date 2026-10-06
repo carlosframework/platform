@@ -59,10 +59,20 @@ type edgesFilePlacementView struct {
 	// predating them (unknown). SecretsKeyFP: absent = no key, or a writer
 	// predating it; AcceptsInbound's presence tells the two apart
 	// (nearest-region spec §6.1, R9).
-	ServesSharedPool *bool                      `json:"serves_shared_pool"`
-	AcceptsInbound   *bool                      `json:"accepts_inbound"`
-	SecretsKeyFP     string                     `json:"secrets_key_fp"`
-	Hosts            map[string]json.RawMessage `json:"hosts"`
+	ServesSharedPool *bool  `json:"serves_shared_pool"`
+	AcceptsInbound   *bool  `json:"accepts_inbound"`
+	SecretsKeyFP     string `json:"secrets_key_fp"`
+	// Box evidence (region HA spec 1 §5.1). All absent on a writer that
+	// predates it: BoxID "", Capabilities nil, Draining false, Headroom nil.
+	BoxID        string   `json:"box_id"`
+	Capabilities []string `json:"capabilities"`
+	Draining     bool     `json:"draining"`
+	Headroom     *struct {
+		MemFreeMiB  int64 `json:"mem_free_mib"`
+		DiskFreeMiB int64 `json:"disk_free_mib"`
+		Awake       int   `json:"awake"`
+	} `json:"headroom"`
+	Hosts map[string]json.RawMessage `json:"hosts"`
 	// Fresh is not on the wire: readLiveEdgesSnapshot sets it when the
 	// box's own status snapshot is still fresh (status.BoxStale). An edges
 	// file is not liveness, see readLiveEdgesSnapshot.
