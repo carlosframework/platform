@@ -1202,10 +1202,16 @@ const stageRequestMarker = "stage-requested"
 // touched only when a generation etag MOVES, which is naturally rare — a
 // blocked stage repeats on every tick of a loop that runs every 2-3 seconds,
 // so an untouched throttle would ask systemd to start a root pass ~30 times a
-// minute and each pass would re-block behind the one before it. One request a
-// minute is far below the hourly floor it improves on and far above the rate a
-// pass takes to finish.
-const stageRequestEvery = time.Minute
+// minute and each pass would re-block behind the one before it.
+//
+// Fifteen seconds, and a request inside the window is DEFERRED to its end,
+// never dropped (stageThrottle). It was a minute and dropped, and a second
+// release inside the minute then waited for whatever next moved the serial:
+// 98 extra seconds on the flagship on 2026-10-06 (#231). A root pass takes
+// about eight seconds, and the window has to outlast it: carlos-stage.path
+// watches with PathChanged, and systemd does not act on a change made while
+// carlos-stage.service is still running.
+const stageRequestEvery = 15 * time.Second
 
 // stageRequester returns a release.OnStageBlocked callback that touches the
 // marker at most once per stageRequestEvery. The closure holds the clock, so
@@ -1216,23 +1222,57 @@ const stageRequestEvery = time.Minute
 // cannot be written costs latency, never correctness, because
 // carlos-adopt.timer remains the floor underneath it.
 func stageRequester(dd string) func(host, ver string, err error) {
-	var mu sync.Mutex
-	var last time.Time
-	return func(host, ver string, _ error) {
-		mu.Lock()
-		if !last.IsZero() && time.Since(last) < stageRequestEvery {
-			mu.Unlock()
-			return
-		}
-		last = time.Now()
-		mu.Unlock()
-		if err := os.WriteFile(filepath.Join(dd, stageRequestMarker),
-			[]byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644); err != nil {
-			log.Printf("agent: cannot request root stage for %s %s: %v", host, ver, err)
-			return
-		}
-		log.Printf("agent: %s needs %s staged and this process cannot write the version store — asked for a root pass", host, ver)
+	t := &stageThrottle{every: stageRequestEvery, now: time.Now, after: func(d time.Duration, f func()) { time.AfterFunc(d, f) },
+		write: func(host, ver string) {
+			if err := os.WriteFile(filepath.Join(dd, stageRequestMarker),
+				[]byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644); err != nil {
+				log.Printf("agent: cannot request root stage for %s %s: %v", host, ver, err)
+				return
+			}
+			log.Printf("agent: %s needs %s staged and this process cannot write the version store — asked for a root pass", host, ver)
+		}}
+	return func(host, ver string, _ error) { t.request(host, ver) }
+}
+
+// stageThrottle writes at most once per every, measured from the end of one
+// write to the start of the next. While a write is scheduled (busy), every
+// request rides it: a deferred write owns the window however late its timer
+// fires. A request inside the window schedules one write for the window's
+// end, so none waits longer than every after the write before it.
+type stageThrottle struct {
+	every time.Duration
+	now   func() time.Time
+	after func(time.Duration, func())
+	write func(host, ver string)
+	mu    sync.Mutex
+	last  time.Time // when the last write finished
+	busy  bool
+}
+
+func (t *stageThrottle) request(host, ver string) {
+	t.mu.Lock()
+	if t.busy {
+		t.mu.Unlock()
+		return
 	}
+	t.busy = true
+	// The write runs under the lock: a request made once the marker has
+	// changed may concern a pointer root has already read, so it waits for
+	// the write to finish and schedules the next window, rather than
+	// riding a write that cannot answer it.
+	do := func() {
+		t.mu.Lock()
+		t.write(host, ver)
+		t.busy, t.last = false, t.now()
+		t.mu.Unlock()
+	}
+	if since := t.now().Sub(t.last); !t.last.IsZero() && since < t.every {
+		t.mu.Unlock()
+		t.after(t.every-since, do)
+		return
+	}
+	t.mu.Unlock()
+	do()
 }
 
 // configGenLoop is the fast-converge shape applied to issue #44: a config
@@ -1435,7 +1475,7 @@ type restartFailure struct {
 // for: a canary is promoted to be picked up in seconds, and staging is
 // the one step of that pickup this process cannot perform. Throttled
 // inside stageRequester — this tick is 2-3 seconds, the request is at
-// most one a minute (the requester is built ONCE per loop, so the budget
+// most one per stageRequestEvery (the requester is built ONCE per loop, so the budget
 // is the loop's, not one tick's).
 //
 // RestartHibernating IS wired here too, and for the same reason as on
@@ -3600,7 +3640,7 @@ func RunAdopt(args []string) {
 	//
 	// -stage-only drops the nag and keeps everything else. It is what
 	// carlos-stage.service runs when the agent relays a version it could not
-	// stage: that request arrives at most once a minute per loop, and the nag
+	// stage: that request arrives at most once per stageRequestEvery per loop, and the nag
 	// is an HOURLY visibility feature — firing it per request would flood the
 	// journal with the same expired-canary lines, which is precisely what the
 	// option's own doc comment says never to do. The capability converge and
