@@ -2,6 +2,8 @@ package domains
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -76,13 +78,45 @@ const modSettle = 2 * time.Second
 // Claim is a value type with no reference fields, so cached entries cannot
 // be mutated through it.
 func (c *ClaimCache) List(ctx context.Context, s release.Store) ([]Claim, error) {
+	claims, _, err := c.listWithHosts(ctx, s)
+	return claims, err
+}
+
+// claimHostFromKey is the hostname a claim key names (ClaimKey's inverse).
+func claimHostFromKey(key string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(key, ClaimsPrefix), ".json")
+}
+
+// listWithHosts is List plus the hostname of every key the LISTING showed,
+// whether or not its body could be read this pass. A rule of the form "a
+// claim on this name, whoever holds it, wins" must be decided from the
+// listing: a body whose GET failed (a transient store error) is missing from
+// the claims, and deciding from those would let a default take the name for
+// that pass — failing open on exactly the blip it should ride out.
+func (c *ClaimCache) listWithHosts(ctx context.Context, s release.Store) ([]Claim, map[string]bool, error) {
 	lister, ok := s.(release.ModLister)
 	if c == nil || !ok {
-		return ListClaims(ctx, s)
+		keys, err := s.List(ctx, ClaimsPrefix)
+		if err != nil {
+			return nil, nil, fmt.Errorf("domains: list claims: %w", err)
+		}
+		hosts := make(map[string]bool, len(keys))
+		var claims []Claim
+		for _, key := range keys {
+			hosts[claimHostFromKey(key)] = true
+			if cl, ok, _ := readClaim(ctx, s, key); ok {
+				claims = append(claims, cl)
+			}
+		}
+		return claims, hosts, nil
 	}
 	listed, err := lister.ListMod(ctx, ClaimsPrefix)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	hosts := make(map[string]bool, len(listed))
+	for _, km := range listed {
+		hosts[claimHostFromKey(km.Key)] = true
 	}
 	now := time.Now()
 	c.mu.Lock()
@@ -120,7 +154,7 @@ func (c *ClaimCache) List(ctx context.Context, s release.Store) ([]Claim, error)
 	// IS the eviction, so a detached claim leaves the cache on the same pass
 	// it leaves the listing, with no separate invalidation to forget.
 	c.entries = next
-	return claims, nil
+	return claims, hosts, nil
 }
 
 // Reset drops everything. Nothing in this package needs it; it exists so a

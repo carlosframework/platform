@@ -881,6 +881,9 @@ type Server struct {
 	// post-construction.
 	delegationZone string
 	lookupCNAME    func(ctx context.Context, host string) (string, error)
+	// lookupTXT reads an instance catch-all's ownership proof
+	// (domains.CatchallProofName). Same seam, same default resolver.
+	lookupTXT func(ctx context.Context, name string) ([]string, error)
 	// steeringHost is cfg.SteeringHost, normalized once here — see
 	// dnsTargets, the one reader.
 	steeringHost string
@@ -1141,6 +1144,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		delegationZone: normalizeDelegationZone(cfg.DelegationZone),
 		steeringHost:   normalizeSteeringHost(cfg.SteeringHost),
 		lookupCNAME:    net.DefaultResolver.LookupCNAME,
+		lookupTXT:      net.DefaultResolver.LookupTXT,
 		storeWalks:     newStoreWalkLocks(),
 		// This process's identity in the relay writer lease. Random rather
 		// than derived from the host: two consoles on one box during a

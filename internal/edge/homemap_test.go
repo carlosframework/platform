@@ -1756,3 +1756,28 @@ func TestHomeMapReportsATieWithThisBoxItself(t *testing.T) {
 		t.Fatalf("this box is still excluded from its own routing; got %q", hosts["h.test"].box)
 	}
 }
+
+// A route catch-all here does not beat another box's EXACT host: the
+// precedence one box keeps (exact, then "*.<parent>") holds across boxes.
+// A label nobody serves exactly still falls to the local catch-all.
+func TestLocalWildcardYieldsToARemoteExactHost(t *testing.T) {
+	e, m, _ := hopEdge(t, "annie", "*.example.com")
+	rec, eip := fakeHomeEdge(t, nil)
+	homedOn(t, m, "betty", eip, "acme.example.com")
+
+	resp := hopRequest(t, e, "acme.example.com", nil)
+	if body := readBody(t, resp); resp.StatusCode != http.StatusOK || body != homeEdgeBody {
+		t.Fatalf("acme.example.com = %d %q, want the home edge's answer — another box serves it exactly", resp.StatusCode, body)
+	}
+	if n := rec.get().n; n != 1 {
+		t.Fatalf("home edge saw %d request(s), want 1", n)
+	}
+
+	resp = hopRequest(t, e, "other.example.com", nil)
+	if body := readBody(t, resp); resp.StatusCode != http.StatusOK || !strings.HasPrefix(body, "xff=") {
+		t.Fatalf("other.example.com = %d %q, want the LOCAL catch-all — nobody serves it exactly", resp.StatusCode, body)
+	}
+	if n := rec.get().n; n != 1 {
+		t.Fatalf("home edge saw %d request(s), want still 1", n)
+	}
+}

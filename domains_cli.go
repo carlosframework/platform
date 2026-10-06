@@ -27,6 +27,12 @@ const domainsUsage = `usage: carlos domains <attach|detach|list|paths> [flags]
                   one changes it, an unset flag leaves it as it was.
                   --platform attaches a hostname in this deployment's own
                   domains. Platform operators only.
+  attach --app <a> '*.<parent>'
+                  an instance catch-all: each of the app's instances also
+                  answers at <label>.<parent>, where <label> is its host's
+                  first label. <parent> must already be attached to an app
+                  in this account. Signed-in people only; takes no other
+                  flag. Detach it with: detach --app <a> '*.<parent>'.
   detach --app <a> [flags] <hostname>
                   release a hostname claim
   list   --app <a> [flags]
@@ -127,6 +133,10 @@ func runDomainsAttach(args []string) {
 	})
 	if err != nil {
 		log.Fatalf("domains attach: %v", err)
+	}
+	if strings.HasPrefix(host, "*.") {
+		// An instance catch-all: no route of its own to report.
+		resolvedRoute = "<label>." + strings.TrimPrefix(host, "*.") + " for each instance"
 	}
 	if created {
 		fmt.Fprintf(stdout, "%s %s -> %s\n", colorFor(stdout).ok("attached"), host, resolvedRoute)
@@ -264,6 +274,21 @@ func runDomainsList(args []string) {
 		if r.Catchall {
 			catchall = "yes"
 		}
+		// An instance catch-all has no single route: each instance serves
+		// at <label>.<parent>. Its derived names follow it, marked with the
+		// catch-all they came from.
+		route := r.Route
+		switch {
+		case r.Instances:
+			// Which labels it holds against other accounts: all of them once
+			// the parent is proved in DNS, else only existing instances'.
+			route, catchall = "per-instance", "instances"
+			if r.Reserves != "" {
+				catchall += "(reserves:" + r.Reserves + ")"
+			}
+		case r.Via != "":
+			catchall = "via " + r.Via
+		}
 		delegation := r.DelegationStatus
 		if delegation == "" {
 			delegation = "-"
@@ -273,7 +298,7 @@ func runDomainsList(args []string) {
 			guidance = "-"
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.Host, r.Route, state, dns, cert, wildcard, catchall, delegation, guidance)
+			r.Host, route, state, dns, cert, wildcard, catchall, delegation, guidance)
 	}
 	w.Flush()
 }

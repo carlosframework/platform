@@ -22,6 +22,15 @@ type deletableStore struct {
 	root string
 }
 
+// DeleteIfMatch passes the conditional delete through to the wrapped store,
+// as every production store offers it (S3Store, DirStore). Embedding the
+// interface alone would hide it, and a caller that must never fall back to
+// an unconditional delete (domains.DetachClaim on an instance catch-all)
+// would then refuse every time.
+func (d *deletableStore) DeleteIfMatch(ctx context.Context, key, etag string) error {
+	return release.DeleteIfMatch(ctx, d.Store, key, etag)
+}
+
 func (d *deletableStore) Delete(_ context.Context, key string) error {
 	if key == "" || strings.HasPrefix(key, "/") {
 		return fmt.Errorf("deletablestore: invalid key %q", key)

@@ -71,6 +71,193 @@ type Claim struct {
 	// lost delta desyncs the two systems silently, whereas a wholesale
 	// republish is always a full repair.
 	Paths map[string]string `json:"paths,omitempty"`
+	// Instances marks an instance catch-all: a claim whose Host is
+	// "*.<parent>" (InstanceCatchallHost) and which serves each of its
+	// app's instances at <label>.<parent>, where <label> is the instance
+	// host's own first label. The box derives one ordinary alias row per
+	// local instance (ReconcileAliases); nothing else about such a claim is
+	// used — it never names a Route, a Wildcard, a Catchall or Paths.
+	//
+	// Additive, and inert on a binary that predates it, by construction
+	// rather than by luck: such a binary decodes this claim as one with no
+	// Route (no alias), no Wildcard (no cert parent, no catch-all) and no
+	// Paths — the shape every pass already skips. No door accepts a "*" in
+	// a hostname (NormalizeAliasHost), so an older console cannot rewrite or
+	// detach it either. Declared here for the round-trip reason above.
+	Instances bool `json:"instances,omitempty"`
+}
+
+// InstanceCatchallHost is the claim host of parent's instance catch-all:
+// "*.<parent>". Using the star as the key is what makes the catch-all
+// globally unique per parent through the same bucket key gate every other
+// claim uses, and no attach door can produce it (NormalizeAliasHost refuses
+// "*"), so it cannot collide with an ordinary claim.
+func InstanceCatchallHost(parent string) string { return "*." + parent }
+
+// ParseInstanceCatchallHost reports whether raw names an instance catch-all
+// ("*.<parent>", case and one trailing dot forgiven) and returns the
+// normalised parent. The parent is held to NormalizeAliasHost's rules, so it
+// has an interior dot: "*.dev" is never a catch-all.
+func ParseInstanceCatchallHost(raw string) (parent string, ok bool) {
+	rest, ok := strings.CutPrefix(strings.ToLower(raw), "*.")
+	if !ok {
+		return "", false
+	}
+	return NormalizeAliasHost(rest)
+}
+
+// instanceRecordsPrefix is where an app's instance records live:
+// provision.RecordsPrefix, spelled here for the import-cycle reason
+// hostLabelRe gives (internal/provision imports this package).
+func instanceRecordsPrefix(account, app string) string {
+	return release.AppPrefix(account, app) + "instances/"
+}
+
+// InstanceLabelCounts counts the app's instance records by the first label
+// of their host, from the record KEYS alone (one listing, no bodies): the
+// deployment-wide view of which labels the app's instances use, whatever
+// box serves them and whatever instance domain each was created under.
+// Replica records are counted too; they have labels of their own, so they
+// never inflate another instance's count.
+func InstanceLabelCounts(ctx context.Context, s release.Store, account, app string) (map[string]int, error) {
+	prefix := instanceRecordsPrefix(account, app)
+	keys, err := s.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	counts := map[string]int{}
+	for _, key := range keys {
+		host, ok := strings.CutSuffix(strings.TrimPrefix(key, prefix), ".json")
+		if !ok || host == "" || strings.Contains(host, "/") {
+			continue
+		}
+		label, _, _ := strings.Cut(host, ".")
+		counts[label]++
+	}
+	return counts, nil
+}
+
+// CatchallProofName and CatchallProofValue are the TXT record that proves an
+// account controls an instance catch-all's parent in DNS:
+// _carlos-catchall.<parent> = "carlos-catchall-account=<sqid>". The value
+// names the account, so one account's proof is no use to another — the same
+// shape as the mail ownership proof (internal/mail, #216). With it, the
+// catch-all reserves every one-label name under the parent at the attach
+// door, not only the names of instances that already exist.
+func CatchallProofName(parent string) string { return "_carlos-catchall." + parent }
+
+func CatchallProofValue(account string) string { return "carlos-catchall-account=" + account }
+
+// ErrParentNotHeld is returned by AttachInstanceCatchall when parent itself
+// is not claimed by the caller's account. One error for both "nobody holds
+// it" and "another account holds it", so this door says nothing the attach
+// door would not.
+var ErrParentNotHeld = errors.New("parent hostname not held by this account")
+
+// AttachInstanceCatchall writes parent's instance catch-all for account's
+// app, create-only by key like AttachClaim. The same app asking again is an
+// idempotent no-op; anyone else (another account, or another app of this
+// one) gets ErrHostUnavailable.
+//
+// The parent must be claimed by the SAME account, by any of its apps. With
+// wildcard DNS pointing at the edge, a catch-all is a claim on every
+// unclaimed name under parent at once, so it may only be made by whoever
+// already holds parent. The box re-checks this on every pass
+// (ReconcileAliases), so a catch-all whose parent claim is later released
+// goes inert rather than outliving it.
+//
+// The check and the write are two objects and not atomic. The race it
+// leaves is the parent claim being released between them, which the box
+// check answers.
+func AttachInstanceCatchall(ctx context.Context, s release.Store, parent, account, app, createdAt, createdBy string) (created bool, err error) {
+	apex, err := GetClaim(ctx, s, parent)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, ErrParentNotHeld
+	} else if err != nil {
+		return false, err
+	}
+	if apex.Account != account {
+		return false, ErrParentNotHeld
+	}
+	host := InstanceCatchallHost(parent)
+	body, err := json.Marshal(Claim{
+		Schema: 1, Host: host, Account: account, App: app,
+		CreatedAt: createdAt, CreatedBy: createdBy, Instances: true,
+	})
+	if err != nil {
+		return false, err
+	}
+	for attempt := 0; ; attempt++ {
+		cur, etag, err := getClaimETag(ctx, s, host)
+		if errors.Is(err, os.ErrNotExist) {
+			etag = ""
+		} else if err != nil {
+			return false, err
+		} else if cur.Account == account && cur.App == app && cur.Instances {
+			return false, nil
+		} else if cur.Instances && cur.Account == apex.Account {
+			// Live: its account still holds the parent. Ours to refuse.
+			return false, ErrHostUnavailable
+		} else if !cur.Instances {
+			return false, ErrHostUnavailable // not a catch-all: no door writes this key otherwise
+		}
+		// Absent, or a catch-all left behind by an account that no longer
+		// holds the parent. The second is inert everywhere already (the box
+		// and ForeignInstanceCatchall both re-check the parent), so the new
+		// holder of the parent replaces it rather than meeting a squat.
+		if _, err := s.Put(ctx, ClaimKey(host), body, etag); err == nil {
+			return true, nil
+		} else if errors.Is(err, release.ErrCASConflict) && attempt == 0 {
+			continue // lost a race — re-read and judge the winner
+		} else {
+			return false, err
+		}
+	}
+}
+
+// ForeignInstanceCatchall returns the live instance catch-all, held by an
+// account OTHER than account, whose parent is one label above host — or nil.
+// The attach doors use it to refuse such a host when the catch-all's app
+// actually runs an instance at that label (the console checks the record;
+// this package cannot import provision). Without that refusal another
+// account could claim a live instance's public name, and its exact claim
+// would beat the derived alias.
+//
+// Only one label under the parent, because that is all a catch-all serves.
+// Deeper names are ordinary names, open to anyone as they always were.
+//
+// "Live" is the box's rule: the catch-all's account still holds the parent.
+// A catch-all whose parent was released, or moved to another account,
+// serves nothing and is reported as nil.
+//
+// One GET (usually a 404), and a second only when another account's
+// catch-all sits over the name. A read failure is returned rather than
+// answered either way: the door turns it into a retryable error, never a
+// refusal that reads as "someone holds this" or a pass that skips the guard.
+func ForeignInstanceCatchall(ctx context.Context, s release.Store, host, account string) (*Claim, error) {
+	_, parent, ok := strings.Cut(host, ".")
+	if !ok || !strings.Contains(parent, ".") {
+		return nil, nil
+	}
+	c, err := GetClaim(ctx, s, InstanceCatchallHost(parent))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	if !c.Instances || c.Account == account {
+		return nil, nil
+	}
+	apex, err := GetClaim(ctx, s, parent)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	if apex.Account != c.Account {
+		return nil, nil
+	}
+	return c, nil
 }
 
 // ErrHostUnavailable is returned by AttachClaim when host is already claimed
@@ -168,8 +355,15 @@ func AttachClaim(ctx context.Context, s release.Store, c Claim) (created, change
 // rather than erroring, the same neutrality AttachClaim's ErrHostUnavailable
 // observes — a caller must not learn who the real owner is by probing
 // detach. An already-absent claim is likewise quiet: detach is idempotent.
+//
+// An instance catch-all is deleted only at the revision this call read
+// (release.DeleteIfMatch). It is the one claim that can change hands in
+// place — AttachInstanceCatchall replaces a dead one for the parent's new
+// holder — so an old owner's detach that read its own claim must not land
+// after that replacement and delete the new owner's. A changed claim
+// answers removed=false, like any claim that is not the caller's.
 func DetachClaim(ctx context.Context, s release.Store, host, account, app string) (bool, error) {
-	cur, err := GetClaim(ctx, s, host)
+	cur, etag, err := getClaimETag(ctx, s, host)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -178,6 +372,16 @@ func DetachClaim(ctx context.Context, s release.Store, host, account, app string
 	}
 	if cur.Account != account || cur.App != app {
 		return false, nil
+	}
+	if cur.Instances {
+		err := release.DeleteIfMatch(ctx, s, ClaimKey(host), etag)
+		if errors.Is(err, release.ErrCASConflict) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	if err := s.Delete(ctx, ClaimKey(host)); err != nil {
 		return false, err
@@ -310,7 +514,10 @@ func SetClaimCapabilities(ctx context.Context, s release.Store, host, account, a
 		} else if err != nil {
 			return false, err
 		}
-		if cur.Account != account || cur.App != app {
+		// An instance catch-all has no capabilities to set: it answers as a
+		// claim the caller does not hold. No door reaches this with a "*"
+		// host; the check keeps it true for any caller that ever does.
+		if cur.Account != account || cur.App != app || cur.Instances {
 			return false, ErrHostUnavailable
 		}
 		if cur.Wildcard == wildcard && cur.Catchall == catchall {
@@ -417,7 +624,8 @@ func SetClaimPaths(ctx context.Context, s release.Store, host, account, app stri
 		} else if err != nil {
 			return false, err
 		}
-		if cur.Account != account || cur.App != app {
+		// Nor prefix maps: the same answer, for the same reason.
+		if cur.Account != account || cur.App != app || cur.Instances {
 			return false, ErrHostUnavailable
 		}
 		if samePaths(cur.Paths, paths) {

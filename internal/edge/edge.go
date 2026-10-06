@@ -1140,6 +1140,13 @@ func lookupIn(m map[string]upstream, host string) (upstream, bool) {
 // routability check in httpFallbackHandler asks only whether this box serves
 // the hostname at all, and giving that question a path would make a
 // hostname's routability depend on which URL happened to ask.
+// servesExactly reports whether this box's table has host as an exact key,
+// as opposed to answering it only through a "*.<parent>" fallback.
+func (e *Edge) servesExactly(host string) bool {
+	_, ok := e.current()[host]
+	return ok
+}
+
 func (e *Edge) lookupUpstream(host string) (upstream, bool) {
 	return lookupIn(e.current(), host)
 }
@@ -1395,6 +1402,20 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r, hopped := e.acceptHop(r, host)
 
 	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
+	// A local match through a one-label "*.<parent>" key (a route
+	// catch-all) does not beat ANOTHER box's exact host. That is the same
+	// precedence one box keeps (lookupIn: exact first, then the star),
+	// extended across the deployment: without it, a parent's route
+	// catch-all on this box would swallow a name another box serves
+	// exactly — an instance catch-all's derived name, or any alias homed
+	// elsewhere — for every request that landed here. An arrived hop and a
+	// door call keep the local answer: neither may start a backhaul of its
+	// own here.
+	if ok && !hopped && !isDoor && !e.servesExactly(host) {
+		if eip, box, remote := e.homes.Load().ExactHome(host); remote && e.backhaulTo(w, r, host, eip, box) {
+			return
+		}
+	}
 	if !ok {
 		if hopped {
 			// A PROVEN hop from a sibling edge, for a host that has moved (or

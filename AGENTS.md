@@ -448,3 +448,33 @@ wildcard or catchall, publish its paths or detach it. These checks read the
 hostname, never the claim, so they reveal nothing about who holds it. The
 browser form has no platform door. Its attach refuses platform names to
 everyone, and its detach admits the operator.
+
+## Instance catch-alls (James, 2026-10-05)
+
+A claim on `*.<parent>` (`carlos domains attach --app <a> '*.<parent>'`)
+serves each of the app's instances at `<label>.<parent>`. Every box derives
+ordinary `route_aliases` rows from it for its own instance routes
+(`domains.ReconcileAliases`). The design is
+`docs/superpowers/specs/2026-10-05-instance-catchall-design.md`. Four rules
+hold it together; keep all of them:
+
+- **Only a person, in the account that holds `<parent>`'s own claim, may
+  attach one.** The box re-checks the parent on every pass, and a catch-all
+  whose parent has left the account is inert.
+- **An exact claim on a derived name always wins, whoever holds it.** A
+  real route also wins over a derived name.
+- **While a catch-all is live, the attach doors refuse other accounts the
+  names it reserves**, with the neutral 409. Without that, any account
+  could claim a team's name, and its exact claim would win.
+  - It reserves **every** one-label name under the parent once the account
+    proves the parent in DNS: TXT `_carlos-catchall.<parent>` =
+    `carlos-catchall-account=<sqid>`, checked live.
+  - Otherwise it reserves only the labels of the app's existing instances,
+    under any instance domain, so an unproven apex claim cannot block a
+    whole domain.
+  - It never refuses the caller's own existing claim.
+  - The box decides "claimed" from the bucket listing, never from the
+    bodies that decoded.
+  - A label two instances share derives nothing.
+- **Derivation takes only provisioned, non-sidecar, non-replica routes of
+  the claim's own account and app.**

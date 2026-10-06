@@ -3752,6 +3752,11 @@ type apiDomainRecord struct {
 	Reason  string               `json:"reason,omitempty"`
 	Detail  string               `json:"detail,omitempty"`
 	Records []apiDomainDNSRecord `json:"records,omitempty"`
+	// Instances marks an instance catch-all ("*.<parent>"); Via names the
+	// catch-all a derived row came from. Both absent from an older console.
+	Instances bool   `json:"instances,omitempty"`
+	Via       string `json:"via,omitempty"`
+	Reserves  string `json:"reserves,omitempty"`
 }
 
 // apiDomainDNSRecord is one record the member must create (#299 §2b) — the

@@ -90,6 +90,11 @@ at its platform domain; attaching adds addresses, it never removes one.</p>{{end
 attached, the row above says exactly what to create. The platform obtains the
 certificate itself and renews it, so nothing has to visit the domain
 first.</p>
+<p class="small">For an app with instances, attaching <code>*.example.com</code>
+makes each instance also answer at <code>&lt;label&gt;.example.com</code>, where
+the label is the first part of its own hostname. <code>example.com</code> must
+already be attached to an app in this account, and a wildcard DNS record
+(<code>*</code>) must point here.</p>
 {{end}}
 
 <h2>Password gate</h2>
