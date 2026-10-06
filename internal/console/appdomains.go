@@ -82,6 +82,11 @@ func (s *Server) handleAppDomainAttach(w http.ResponseWriter, r *http.Request) {
 	if res.FirstRoute {
 		msg = "Attached " + host + " as the app's first route, following " + res.Channel + "."
 	}
+	if res.Pending {
+		// #215: stored, not served. The flash carries the exact record, so
+		// the member never has to go looking for what to do next.
+		msg = "Saved " + host + ", but it is not live yet. " + verifyGuidance(res.Verify)
+	}
 	s.setFlash(w, "ok", msg)
 	http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "domains"), http.StatusSeeOther)
 }

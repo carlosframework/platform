@@ -12,12 +12,13 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"os"
 	"sort"
 	"strings"
 	"time"
 )
 
-const domainsUsage = `usage: carlos domains <attach|detach|list|paths> [flags]
+const domainsUsage = `usage: carlos domains <attach|verify|detach|list|paths> [flags]
 
   attach --app <a> [--route <r>] [--wildcard] [--catchall] [--platform] [flags] <hostname>
                   claim a customer's hostname for the app, pointed at
@@ -27,12 +28,19 @@ const domainsUsage = `usage: carlos domains <attach|detach|list|paths> [flags]
                   one changes it, an unset flag leaves it as it was.
                   --platform attaches a hostname in this deployment's own
                   domains. Platform operators only.
+                  Where the deployment requires proof of control, the
+                  hostname is not served until you add the TXT record
+                  attach prints.
   attach --app <a> '*.<parent>'
                   an instance catch-all: each of the app's instances also
                   answers at <label>.<parent>, where <label> is its host's
                   first label. <parent> must already be attached to an app
                   in this account. Signed-in people only; takes no other
                   flag. Detach it with: detach --app <a> '*.<parent>'.
+  verify --app <a> [--channel <c>] [flags] <hostname>
+                  check the TXT record and, once it is there, make the
+                  hostname live. --channel is for a hostname that will be
+                  the app's first route, when the app follows several.
   detach --app <a> [flags] <hostname>
                   release a hostname claim
   list   --app <a> [flags]
@@ -57,6 +65,9 @@ at its next domains pass.
 const domainsAttachUsage = `usage: carlos domains attach --app <a> [--route <r>] [--wildcard] [--catchall] [--platform] [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
 `
 
+const domainsVerifyUsage = `usage: carlos domains verify --app <a> [--channel <c>] [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
+`
+
 const domainsDetachUsage = `usage: carlos domains detach --app <a> [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
 `
 
@@ -74,6 +85,9 @@ func runDomains(args []string) {
 		switch args[0] {
 		case "attach":
 			runDomainsAttach(args[1:])
+			return
+		case "verify":
+			runDomainsVerify(args[1:])
 			return
 		case "detach":
 			runDomainsDetach(args[1:])
@@ -127,12 +141,24 @@ func runDomainsAttach(args []string) {
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, domainsAttachUsage)
 	ctx := context.Background()
-	created, resolvedRoute, err := sess.postDomainAttach(ctx, acct, app2, domainAttachIn{
+	res, err := sess.postDomainAttachFull(ctx, acct, app2, domainAttachIn{
 		Host: host, Route: strings.TrimSpace(*route),
 		Wildcard: wildcardArg, Catchall: catchallArg, Platform: *platform,
 	})
 	if err != nil {
 		log.Fatalf("domains attach: %v", err)
+	}
+	created, resolvedRoute := res.Created, res.Route
+	if !res.Verified {
+		// Stored, not served (#215). Said first, before any "attached"
+		// wording a member would read as "it's live".
+		fmt.Fprintf(stdout, "%s %s -> %s, waiting for you to prove you control it\n", colorFor(stdout).warn("reserved"), host, resolvedRoute)
+		if !printDomainDNSLine(ctx, sess, acct, app2, host) {
+			printDomainVerifyHint(res.Verify, app2, host)
+			return
+		}
+		printDomainVerifyHint(nil, app2, host)
+		return
 	}
 	if strings.HasPrefix(host, "*.") {
 		// An instance catch-all: no route of its own to report.
@@ -156,10 +182,13 @@ func runDomainsAttach(args []string) {
 // not reached yet with no readable answer) — the attach line above already
 // reported the thing that matters (whether the write happened), so a DNS
 // line this call cannot back up is skipped rather than guessed at.
-func printDomainDNSLine(ctx context.Context, sess *apiSession, acct apiAcct, app, host string) {
+//
+// It reports whether it printed anything, so a caller with something it must
+// not leave unsaid (the proof record) can say it itself when this could not.
+func printDomainDNSLine(ctx context.Context, sess *apiSession, acct apiAcct, app, host string) bool {
 	domains, err := sess.domainList(ctx, acct, app)
 	if err != nil {
-		return
+		return false
 	}
 	for _, d := range domains {
 		if d.Host != host {
@@ -175,11 +204,11 @@ func printDomainDNSLine(ctx context.Context, sess *apiSession, acct apiAcct, app
 				fmt.Fprintf(stdout, "STATE: %s\n", d.State)
 			}
 			printDomainRecords(d.Records)
-			return
+			return true
 		}
 		if d.DNSStatus == "pointing" {
 			fmt.Fprintln(stdout, "DNS: pointing")
-			return
+			return true
 		}
 		dns := d.DNSStatus
 		if dns == "" {
@@ -190,8 +219,79 @@ func printDomainDNSLine(ctx context.Context, sess *apiSession, acct apiAcct, app
 		} else {
 			fmt.Fprintf(stdout, "DNS: %s\n", dns)
 		}
+		return true
+	}
+	return false
+}
+
+// printDomainVerifyHint says exactly which record proves control of host
+// and what to run once it exists. A console that sent no record (it cannot
+// happen with verified false, but an answer is not a promise) gets the
+// command alone.
+func printDomainVerifyHint(v *apiDomainDNSRecord, app, host string) {
+	if v != nil && v.Name != "" {
+		fmt.Fprintf(stdout, "Add:  TXT %s -> %s\n", v.Name, v.Value)
+	}
+	fmt.Fprintf(stdout, "Then: carlos domains verify --app %s %s\n", app, host)
+}
+
+// runDomainsVerify proves control of an attached hostname (#215). It is the
+// attach door again rather than a door of its own: repeating an attach is
+// what verifies a pending claim, because the door looks the TXT record up
+// whenever the claim is still pending. This verb only works out WHICH
+// attach to repeat — the claim's own route, or a first route for a claim
+// that has none — so the member does not have to remember how it was made.
+func runDomainsVerify(args []string) {
+	fs := flag.NewFlagSet("domains verify", flag.ExitOnError)
+	app := appFlag(fs, "app the hostname belongs to")
+	channel := fs.String("channel", "", "channel a first-route hostname serves (only needed when the app follows several)")
+	consoleFlag := consoleOption(fs, "console to verify through (default: the only logged-in one)")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, domainsVerifyUsage)
+	fs.Parse(args)
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(fs.Arg(0)), "."))
+	if host == "" || fs.NArg() > 1 {
+		log.Fatal(domainsVerifyUsage)
+	}
+	sess := requireAPISession("verify", *consoleFlag)
+	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, domainsVerifyUsage)
+	ctx := context.Background()
+	recs, err := sess.domainList(ctx, acct, app2)
+	if err != nil {
+		log.Fatalf("domains verify: %v", err)
+	}
+	var cur *apiDomainRecord
+	for i := range recs {
+		if recs[i].Host == host {
+			cur = &recs[i]
+		}
+	}
+	if cur == nil {
+		log.Fatalf("domains verify: %s is not attached to %s — carlos domains attach it first", host, app2)
+	}
+	if domainVerified(*cur) {
+		fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("verified"), host)
+		printDomainDNSLine(ctx, sess, acct, app2, host)
 		return
 	}
+	kind, route := "", cur.Route
+	if route == "" || route == host {
+		kind, route = "static", ""
+	}
+	res, err := sess.domainAttachFull(ctx, acct, app2, host, route, kind, strings.TrimSpace(*channel), nil, nil)
+	if err != nil {
+		log.Fatalf("domains verify: %v", err)
+	}
+	if !res.Verified {
+		fmt.Fprintf(stdout, "%s %s: the TXT record is not there yet (DNS changes can take a few minutes to show)\n", colorFor(stdout).warn("not verified"), host)
+		printDomainVerifyHint(res.Verify, app2, host)
+		os.Exit(1)
+	}
+	fmt.Fprintf(stdout, "%s %s -> %s\n", colorFor(stdout).ok("verified"), host, res.Route)
+	printDomainDNSLine(ctx, sess, acct, app2, host)
 }
 
 func runDomainsDetach(args []string) {

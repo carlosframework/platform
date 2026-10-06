@@ -312,6 +312,7 @@ func serve() {
 		DenyDomains:               denyDomains(),
 		TunnelHost:                tunnelHost(),
 		ReservePlatformDomains:    reservePlatformDomains(),
+		DomainProof:               domainProof(),
 		StoreProvisioner:          storeProvisioner,
 		StoreScanner:              storeScanner,
 		ScanSeedFromDeprecatedEnv: seedAntivirus,
@@ -923,6 +924,22 @@ func reservePlatformDomains() bool {
 	b, err := strconv.ParseBool(v)
 	if err != nil {
 		log.Fatalf("console: CONSOLE_RESERVE_PLATFORM_DOMAINS %q is not a boolean (use true or false)", v)
+	}
+	return b
+}
+
+// domainProof parses CONSOLE_DOMAIN_PROOF, the opt-in for proof of control
+// on custom hostnames (#215, console.Config.DomainProof). Unset means false;
+// a value strconv.ParseBool cannot read stops the boot, for the reason
+// reservePlatformDomains gives.
+func domainProof() bool {
+	v := strings.TrimSpace(os.Getenv("CONSOLE_DOMAIN_PROOF"))
+	if v == "" {
+		return false
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		log.Fatalf("console: CONSOLE_DOMAIN_PROOF %q is not a boolean (use true or false)", v)
 	}
 	return b
 }

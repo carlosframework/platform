@@ -429,6 +429,10 @@ one person owns, and the rule refused ordinary names there. Every deployment
 still refuses the console's own hostnames by exact name, the steering host,
 CONSOLE_DENY_DOMAINS, and a hostname another app's route holds.
 
+Two refusals do NOT depend on the setting (#215): every deployment refuses a
+name in another live account's `<sqid>.<apps-domain>` namespace, and a first
+route under a sqid-shaped namespace that is not the caller's own.
+
 ## The operator's own hostnames (#209, Paul, 2026-10-03)
 
 The deny list has two tiers (domainHostPolicy, internal/console/domainpolicy.go).
@@ -478,3 +482,18 @@ hold it together; keep all of them:
   - A label two instances share derives nothing.
 - **Derivation takes only provisioned, non-sidecar, non-replica routes of
   the claim's own account and app.**
+
+## Proof of control for custom domains is opt-in (#215, 2026-10-04)
+
+With CONSOLE_DOMAIN_PROOF=true, an attached hostname is stored pending and is
+neither routed nor given a certificate until a TXT record at
+`_carlos-challenge.<host>` carries the account's token (`carlos domains
+verify`). A pending claim yields to a proven attach from another account, and
+lapses after seven days. Without it, attach is first-writer-wins exactly as
+before: an account can take over a name whose DNS already points at the
+edge, or hold any name it never controlled. A deployment that hosts apps for
+other people must set it. Roll the fleet first: a box from before #215 reads
+a pending claim as live and routes it. The default is off because the
+2026-08-26/27 scope ruling kept first-writer-wins; turning it on per
+deployment is the operator's decision. A pending claim does not hold a
+parent for an instance catch-all.

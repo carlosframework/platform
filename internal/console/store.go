@@ -945,11 +945,13 @@ func (s *Store) AccountByID(id int64) (*Account, error) {
 // marked row instead of pretending it does not exist. deleted reports which
 // case this was, so the account struct itself needs no new field for it.
 //
-// The ONLY caller is meant to be materialization: the whole point of keeping
-// a tombstoned row (see DeleteAccount) is that the pass which decides whether
-// to re-birth an account from its bucket manifest must be able to tell "never
-// seen" from "seen, and deleted" — every other door in the console asks the
-// filtered question instead.
+// The callers are materialization and the /domains doors' namespace check
+// (otherAccountsNamespace, which reserves a deleted account's namespace too).
+// Materialization is why it exists: the whole point of keeping a tombstoned
+// row (see DeleteAccount) is that the pass which decides whether to re-birth
+// an account from its bucket manifest must be able to tell "never seen" from
+// "seen, and deleted". Every other door in the console asks the filtered
+// question instead.
 func (s *Store) AccountAnyBySqid(sqid string) (*Account, bool, error) {
 	var a Account
 	var created, deletedAt int64

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/certwarm"
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -60,6 +61,13 @@ const (
 	// Deliberately distinct from pending-dns: "we could not check" must
 	// never be shown to a customer as "you have not done your part".
 	StateUnknown = "unknown"
+	// StateUnverified — the claim is stored, but whoever attached it has not
+	// yet proved they control the hostname (#215). Nothing serves it and no
+	// certificate is ordered for it until the TXT record in its records is
+	// published and the attach is repeated. It outranks every DNS-derived
+	// state: a box never reports on a pending claim, so any reading for the
+	// host belongs to someone else's route, not to this claim.
+	StateUnverified = "unverified"
 )
 
 // domainStates is the vocabulary this build can actually produce, in
@@ -73,7 +81,7 @@ const (
 // listed now because the issuer writes those records and domainState reads
 // them.
 var domainStates = []string{
-	StateChecking, StatePendingDNS, StateMisdirected, StateIssuingCert, StateFailed, StateLive, StateUnknown,
+	StateUnverified, StateChecking, StatePendingDNS, StateMisdirected, StateIssuingCert, StateFailed, StateLive, StateUnknown,
 }
 
 // domainFailedAttempts is how many consecutive failed warm attempts it takes
@@ -144,6 +152,17 @@ func domainState(reading status.AliasReading, seen bool, warm *certwarm.Record, 
 	// unknown rather than guessing at a verdict we cannot interpret.
 	return StateUnknown, "unrecognised-status",
 		"This hostname reported a status this console does not recognise. It may be running a newer build."
+}
+
+// claimState is domainState for a claim: an unproven claim reads
+// "unverified" whatever the readings say (see StateUnverified), and every
+// other claim reads what its readings derive.
+func claimState(c domains.Claim, reading status.AliasReading, seen bool, warm *certwarm.Record, now time.Time) (state, reason, detail string) {
+	if c.Pending {
+		return StateUnverified, "ownership-unproven",
+			"Prove you control this hostname by adding the TXT record below. Nothing is served for it until then."
+	}
+	return domainState(reading, seen, warm, now)
 }
 
 // dnsRecord is one record a customer must create. Structured so an app does

@@ -22,8 +22,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"time"
 )
 
 // The two identities every row is judged against: fleet "pi" owned by account
@@ -194,10 +196,10 @@ func TestStoreDoorACLMatrix(t *testing.T) {
 		{"fleets/pix/status/boxes/box-a.json", opWrite, false, "fleet prefix must not match a longer fleet name"},
 		{"fleets/pi", opWrite, false, "the fleet prefix itself is not an object"},
 
-		// --- domains/ claims (#151): cross-tenant-readable by design, the
-		// alias pass (ReconcileAliases) reads them on every box; console-only
-		// write ---
-		{"domains/app.example.com.json", opRead, true, "hostname claim, own or any other tenant's"},
+		// --- domains/ claims: never through aclRead (#215) — serveClaim
+		// decides per claim body, own account and verified only (see
+		// TestStoreDoorClaimsAreOwnAccountAndRedacted); console-only write ---
+		{"domains/app.example.com.json", opRead, false, "claims are served by serveClaim, not the prefix ACL"},
 		{"domains/app.example.com.json", opWrite, false, "boxes read claims, only the console writes them"},
 		{"domains/app.example.com.json", opDelete, false, "nor delete them"},
 		{"domains", opRead, false, "an object AT the bare name, not the claims prefix"},
@@ -364,12 +366,9 @@ func TestACLDirIsPerTenant(t *testing.T) {
 		"fleets/other/status/":             false,
 		"fleets/" + testFleet + "x/y/":     false,
 		"control/":                         false,
-		// domains/ (#151): cross-tenant by design, so no tenant scoping to
-		// pin here — every child prefix under it is in scope. ListClaims
-		// lists domains/ flat (List, not ListDirs) today, so this path isn't
-		// exercised in production; the row exists so a future nested claim
-		// layout doesn't silently lose read access.
-		"domains/anything/": true,
+		// domains/ (#215): no longer a shared read scope; claims are flat
+		// and serveClaimListing answers dirs with nothing.
+		"domains/anything/": false,
 	}
 	for dir, want := range cases {
 		if got := aclDir(testSqid, testFleet, dir); got != want {
@@ -915,5 +914,55 @@ func TestStoreDoorOnlyOnReservedHost(t *testing.T) {
 	// a 400 (the hub's wire-contract refusal), never the door's 404.
 	if code, _ := get("tunnel.test", "/register"); code != http.StatusBadRequest {
 		t.Fatalf("/register on the reserved host = %d, want 400 (still the hub's)", code)
+	}
+}
+
+// TestStoreDoorClaimsAreOwnAccountAndRedacted (#215): a fleet box used to be
+// able to read every tenant's hostname claims — who made each one (a
+// person's address), its account and app, its path map, and whether anyone
+// had proved it. It now reads only its own account's verified claims,
+// without created_by; every other claim body answers the door's
+// byte-identical 404. The listing still names every claimed hostname.
+func TestStoreDoorClaimsAreOwnAccountAndRedacted(t *testing.T) {
+	d, store := newTestDoor(t)
+	ctx := context.Background()
+	put := func(c domains.Claim) {
+		t.Helper()
+		if _, _, _, err := domains.AttachClaimProven(ctx, store, c, time.Now(), func() bool { return !c.Pending }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(domains.Claim{Host: "own.example.com", Account: testSqid, App: "web", Route: "web." + testSqid + ".oncarlos.com", CreatedBy: "paul@keymail.dev"})
+	put(domains.Claim{Host: "pending.example.com", Account: testSqid, App: "web", Pending: true})
+	put(domains.Claim{Host: "theirs.example.com", Account: "zz99", App: "shop", CreatedBy: "sam@keymail.dev"})
+
+	w := doorDo(d, "GET", "/store/list?prefix=domains/", "", nil)
+	// Every claimed NAME is listed, whoever holds it: the alias pass decides
+	// "someone else claimed this" from the listing. Bodies are what is
+	// withheld (below).
+	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) !=
+		`["domains/own.example.com.json","domains/pending.example.com.json","domains/theirs.example.com.json"]` {
+		t.Fatalf("listing = %d %s, want every claimed hostname", w.Code, w.Body.String())
+	}
+	w = doorDo(d, "GET", "/store/o/domains/own.example.com.json", "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("own claim = %d", w.Code)
+	}
+	var c domains.Claim
+	if err := json.Unmarshal(w.Body.Bytes(), &c); err != nil {
+		t.Fatal(err)
+	}
+	if c.Host != "own.example.com" || c.Route == "" || c.CreatedBy != "" || strings.Contains(w.Body.String(), "keymail.dev") {
+		t.Fatalf("own claim body = %s, want the claim without created_by", w.Body.String())
+	}
+	want := doorDo(d, "GET", "/store/o/domains/absent.example.com.json", "", nil)
+	for _, key := range []string{"theirs.example.com", "pending.example.com"} {
+		got := doorDo(d, "GET", "/store/o/domains/"+key+".json", "", nil)
+		if got.Code != http.StatusNotFound || got.Body.String() != want.Body.String() || fmt.Sprint(got.Header()) != fmt.Sprint(want.Header()) {
+			t.Errorf("%s = %d %q, want the same 404 an absent claim gets", key, got.Code, got.Body.String())
+		}
+	}
+	if w := doorDo(d, "GET", "/store/dirs?prefix=domains/", "", nil); strings.TrimSpace(w.Body.String()) != "[]" {
+		t.Errorf("dirs under domains/ = %s, want []", w.Body.String())
 	}
 }

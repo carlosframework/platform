@@ -9,6 +9,8 @@ package domains
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -85,6 +88,26 @@ type Claim struct {
 	// a hostname (NormalizeAliasHost), so an older console cannot rewrite or
 	// detach it either. Declared here for the round-trip reason above.
 	Instances bool `json:"instances,omitempty"`
+	// Pending marks a claim whose writer has not yet proved control of the
+	// hostname (#215): no TXT record carrying ChallengeToken was found at
+	// ChallengeName(Host) when it was written. A pending claim is a
+	// reservation and nothing more. ReconcileAliases derives no row from it,
+	// so it is not routed and no certificate is ever ordered for it, and it
+	// does not hold the name against anyone who CAN prove control
+	// (AttachClaimProven supersedes it) or against anyone at all once
+	// PendingUntil has passed.
+	//
+	// The polarity is the additive-wire rule at work: every claim written
+	// before this field existed carries no "pending" key and therefore reads
+	// as verified, which is what those claims have been all along. The
+	// converse matters at roll time: a box running a binary from before this
+	// field would decode a pending claim as live and route it, so boxes roll
+	// before the console that starts writing them.
+	Pending bool `json:"pending,omitempty"`
+	// PendingUntil is when a pending claim stops reserving its hostname
+	// (RFC3339, UTC). Meaningless on a verified claim, and cleared when the
+	// claim is verified.
+	PendingUntil string `json:"pending_until,omitempty"`
 }
 
 // InstanceCatchallHost is the claim host of parent's instance catch-all:
@@ -176,7 +199,8 @@ func AttachInstanceCatchall(ctx context.Context, s release.Store, parent, accoun
 	} else if err != nil {
 		return false, err
 	}
-	if apex.Account != account {
+	if apex.Account != account || apex.Pending {
+		// A pending parent (#215) is a reservation, not a holding.
 		return false, ErrParentNotHeld
 	}
 	host := InstanceCatchallHost(parent)
@@ -254,10 +278,56 @@ func ForeignInstanceCatchall(ctx context.Context, s release.Store, host, account
 	} else if err != nil {
 		return nil, err
 	}
-	if apex.Account != c.Account {
-		return nil, nil
+	if apex.Account != c.Account || apex.Pending {
+		return nil, nil // a pending parent (#215) lends the catch-all nothing
 	}
 	return c, nil
+}
+
+// ClaimPendingTTL is how long an unproven claim reserves its hostname. Long
+// enough for a person to get a TXT record through a slow DNS provider, short
+// enough that a name claimed by someone who never could prove it comes free
+// on its own. It only ever blocks other UNPROVEN attaches: a writer who can
+// prove control supersedes a pending claim at any time.
+const ClaimPendingTTL = 7 * 24 * time.Hour
+
+// pendingLive reports whether c is pending and still reserving its hostname
+// at now. A pending claim with no readable expiry is hand-written or damaged,
+// and is treated as expired: the conservative direction for a reservation
+// nobody proved is to let it go.
+func (c Claim) pendingLive(now time.Time) bool {
+	if !c.Pending {
+		return false
+	}
+	until, err := time.Parse(time.RFC3339, c.PendingUntil)
+	return err == nil && now.Before(until)
+}
+
+// ChallengeLabel is the DNS label a claimant proves control under: a TXT
+// record at ChallengeName(host) carrying ChallengeToken. The name the
+// domain-attach spec reserved for this (2026-08-12 §2).
+const ChallengeLabel = "_carlos-challenge"
+
+// ChallengeName is where host's ownership TXT record lives.
+func ChallengeName(host string) string { return ChallengeLabel + "." + host }
+
+// ChallengeToken is the TXT value that proves account controls host on the
+// deployment named by deployment (the console's own hostname).
+//
+// Derived, not stored, and deliberately not secret. What the record proves
+// is that whoever controls host's DNS chose THIS account on THIS deployment,
+// and that only needs the value to differ per account and per deployment:
+// another account's token for the same host is a different string, so a
+// record published for one account can never be replayed by another, and a
+// record published for an account on one CARLOS deployment proves nothing on
+// another that happens to reuse the sqid. Knowing a token helps nobody who
+// cannot write the zone. Deriving it means there is nothing to look up
+// before a claim exists, which is what lets a claimant who has already
+// published the record attach and verify in one call, and lets a proven
+// claimant supersede someone else's pending reservation.
+func ChallengeToken(deployment, account, host string) string {
+	sum := sha256.Sum256([]byte("carlos-domain-challenge\x00" + deployment + "\x00" + account + "\x00" + host))
+	return "carlos-verify=" + hex.EncodeToString(sum[:16])
 }
 
 // ErrHostUnavailable is returned by AttachClaim when host is already claimed
@@ -296,6 +366,11 @@ func GetClaim(ctx context.Context, s release.Store, host string) (*Claim, error)
 // idempotent (converging Route in place); any other owner gets
 // ErrHostUnavailable — deliberately neutral, never naming the holder.
 //
+// The claim it writes is VERIFIED: AttachClaim is AttachClaimProven with a
+// writer that needs no proof. That is right for callers whose authority over
+// the name was settled before they got here; a member's door asks for proof
+// through AttachClaimProven instead.
+//
 // created reports that this call brought the claim into existence; changed
 // reports that it WROTE — a create or a route converge, and false for the
 // pure no-op where the stored claim already said what the caller asked for.
@@ -306,46 +381,128 @@ func GetClaim(ctx context.Context, s release.Store, host string) (*Claim, error)
 // steady state, and a serial that moved for a call that wrote nothing would
 // send every box in the fleet looking for a change that isn't there.
 func AttachClaim(ctx context.Context, s release.Store, c Claim) (created, changed bool, err error) {
+	created, changed, _, err = AttachClaimProven(ctx, s, c, time.Now(), nil)
+	return created, changed, err
+}
+
+// AttachClaimProven is AttachClaim for a writer that may or may not control
+// host (#215). prove answers "does the caller control this hostname right
+// now?" — in practice a TXT lookup at ChallengeName(host) — and nil means
+// the caller's authority is already settled (a proof of true).
+//
+// prove is asked at most once, and only when the answer can change the
+// outcome: there is no claim yet, the caller's own claim is still pending,
+// or another owner's claim is pending. A re-attach of a verified claim this
+// caller already holds never asks, which is what keeps a router that
+// re-attaches every hostname on every pass from turning into a DNS lookup
+// per hostname per pass.
+//
+// The rules, in the order they apply:
+//
+//   - no claim: written, pending unless proven;
+//   - another owner's VERIFIED claim: ErrHostUnavailable, exactly as before;
+//   - another owner's PENDING claim: superseded by a proven caller at any
+//     time, and by anyone once it has expired; otherwise ErrHostUnavailable,
+//     byte-identical to the verified case;
+//   - the caller's own claim: converged — a pending one becomes verified
+//     once proven (its expiry is never pushed back) — and Route repointed.
+//
+// Verification is one-way and sticky: nothing here ever turns a verified
+// claim back into a pending one. pending reports the state of the claim as
+// stored after the call (false whenever err is non-nil).
+func AttachClaimProven(ctx context.Context, s release.Store, c Claim, now time.Time, prove func() bool) (created, changed, pending bool, err error) {
 	c.Schema = 1
-	body, err := json.Marshal(c)
-	if err != nil {
-		return false, false, err
+	c.Pending, c.PendingUntil = false, ""
+	asked, proven := false, true
+	isProven := func() bool {
+		if prove == nil {
+			return true
+		}
+		if !asked {
+			asked, proven = true, prove()
+		}
+		return proven
+	}
+	// fresh is the caller's claim as a brand-new object: verified when
+	// proven, otherwise a reservation that runs out ClaimPendingTTL from now.
+	fresh := func() Claim {
+		out := c
+		if !isProven() {
+			out.Pending = true
+			out.PendingUntil = now.UTC().Add(ClaimPendingTTL).Format(time.RFC3339)
+		}
+		return out
 	}
 	for attempt := 0; ; attempt++ {
 		cur, etag, err := getClaimETag(ctx, s, c.Host)
 		if errors.Is(err, os.ErrNotExist) {
+			next := fresh()
+			body, err := json.Marshal(next)
+			if err != nil {
+				return false, false, false, err
+			}
 			if _, err := s.Put(ctx, ClaimKey(c.Host), body, ""); err == nil {
-				return true, true, nil
+				return true, true, next.Pending, nil
 			} else if errors.Is(err, release.ErrCASConflict) && attempt == 0 {
 				continue // lost the create race — re-read and judge the winner
 			} else {
-				return false, false, err
+				return false, false, false, err
 			}
 		} else if err != nil {
-			return false, false, err
+			return false, false, false, err
 		}
 		if cur.Account != c.Account || cur.App != c.App {
-			return false, false, ErrHostUnavailable
+			// A verified claim is the holder's, full stop. A pending one is
+			// only a reservation: it yields to a caller who can prove
+			// control, and to anyone once it has run out. Both refusals are
+			// the same ErrHostUnavailable, so the answer still never says
+			// whether the name is held, or how firmly.
+			if !cur.Pending || (cur.pendingLive(now) && !isProven()) {
+				return false, false, false, ErrHostUnavailable
+			}
+			next := fresh()
+			body, err := json.Marshal(next)
+			if err != nil {
+				return false, false, false, err
+			}
+			if _, err := s.Put(ctx, ClaimKey(c.Host), body, etag); err == nil {
+				// From the caller's side this IS a new claim: nothing of the
+				// previous holder's survives it — not its route, its
+				// capabilities, or its prefix map.
+				return true, true, next.Pending, nil
+			} else if errors.Is(err, release.ErrCASConflict) && attempt == 0 {
+				continue
+			} else {
+				return false, false, false, err
+			}
 		}
-		if cur.Route == c.Route {
-			return false, false, nil // nothing to write: this call is a no-op
-		}
-		// Converge repoints Route and nothing else: the stored claim keeps
-		// its CreatedAt (the claim's age) and Wildcard (TLS opt-in state a
-		// route repoint has no business clearing). Writing the caller's
-		// whole claim here would strip both.
+		// Converge repoints Route and settles the pending state, and nothing
+		// else: the stored claim keeps its CreatedAt (the claim's age) and
+		// Wildcard (TLS opt-in state a route repoint has no business
+		// clearing). Writing the caller's whole claim here would strip both.
 		next := *cur
 		next.Route = c.Route
+		// A reservation is never renewed: PendingUntil stays where the first
+		// attach put it, so whoever reserved a name has ClaimPendingTTL from
+		// then to prove it, however often they re-attach (and `carlos
+		// deploy` re-attaches on every run). Proof still verifies an expired
+		// reservation of one's own, as long as nobody has taken it meanwhile.
+		if cur.Pending && isProven() {
+			next.Pending, next.PendingUntil = false, ""
+		}
+		if next.Route == cur.Route && next.Pending == cur.Pending && next.PendingUntil == cur.PendingUntil {
+			return false, false, cur.Pending, nil // nothing to write: this call is a no-op
+		}
 		nbody, err := json.Marshal(next)
 		if err != nil {
-			return false, false, err
+			return false, false, false, err
 		}
 		if _, err := s.Put(ctx, ClaimKey(c.Host), nbody, etag); err == nil {
-			return false, true, nil // not a create, but a real write
+			return false, true, next.Pending, nil // not a create, but a real write
 		} else if errors.Is(err, release.ErrCASConflict) && attempt == 0 {
 			continue // converge race — one retry, then surface
 		} else {
-			return false, false, err
+			return false, false, false, err
 		}
 	}
 }
@@ -425,7 +582,13 @@ func ListClaims(ctx context.Context, s release.Store) ([]Claim, error) {
 func readClaim(ctx context.Context, s release.Store, key string) (c Claim, ok, firm bool) {
 	raw, _, err := s.Get(ctx, key)
 	if err != nil {
-		log.Printf("domains: claim %s: %v", key, err)
+		// Not-found is quiet: a claim detached between the listing and this
+		// read, or, through the fleet store door, another account's claim,
+		// whose NAME the door lists but whose body it withholds (#215). The
+		// listing still counts it as claimed (listWithHosts).
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("domains: claim %s: %v", key, err)
+		}
 		return Claim{}, false, false
 	}
 	if err := json.Unmarshal(raw, &c); err != nil {

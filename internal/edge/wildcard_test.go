@@ -64,6 +64,9 @@ func TestParentsFor(t *testing.T) {
 		"oncarlos.com",                 // apex → skipped
 		"console.example.com",          // foreign domain → skipped
 		"UPPER.CASE.ONCARLOS.COM",      // case-normalized → case.oncarlos.com
+		"x.my-shop.oncarlos.com",       // a label no account could hold → no parent (#215)
+		"x.acct3.oncarlos.com",         // nor one with a digit in it
+		"x.ops.oncarlos.com",           // nor "o": not in the sqid alphabet
 	}
 	got := parentsFor([]string{"go.tito.io"}, "oncarlos.com", hosts)
 	want := []string{"abs.oncarlos.com", "bab.oncarlos.com", "case.oncarlos.com", "go.tito.io"}
@@ -423,20 +426,20 @@ func TestOnReloadHookFires(t *testing.T) {
 func TestCurrentHostsPlatformOnly(t *testing.T) {
 	e := &Edge{}
 	e.upstreams.Store(&map[string]upstream{
-		"app.acct.oncarlos.com":     {route: registry.Route{Host: "app.acct.oncarlos.com", Platform: true}},
-		"review.acct3.oncarlos.com": {route: registry.Route{Host: "review.acct3.oncarlos.com", Provisioned: true}},
-		"story.example.com":         {route: registry.Route{Host: "story.example.com", Provisioned: true}},
-		"custom.example.com":        {route: registry.Route{Host: "custom.example.com", Platform: false}},
-		"evil.acct2.oncarlos.com":   {route: registry.Route{Host: "evil.acct2.oncarlos.com", Platform: false}},
+		"app.acct.oncarlos.com":   {route: registry.Route{Host: "app.acct.oncarlos.com", Platform: true}},
+		"review.bcd.oncarlos.com": {route: registry.Route{Host: "review.bcd.oncarlos.com", Provisioned: true}},
+		"story.example.com":       {route: registry.Route{Host: "story.example.com", Provisioned: true}},
+		"custom.example.com":      {route: registry.Route{Host: "custom.example.com", Platform: false}},
+		"evil.acct2.oncarlos.com": {route: registry.Route{Host: "evil.acct2.oncarlos.com", Platform: false}},
 	})
 	got := e.currentHosts()
 	sort.Strings(got)
-	want := []string{"app.acct.oncarlos.com", "review.acct3.oncarlos.com", "story.example.com"}
+	want := []string{"app.acct.oncarlos.com", "review.bcd.oncarlos.com", "story.example.com"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("currentHosts = %v, want %v", got, want)
 	}
 	parents := parentsFor(nil, "oncarlos.com", got)
-	wantParents := []string{"acct.oncarlos.com", "acct3.oncarlos.com"}
+	wantParents := []string{"acct.oncarlos.com", "bcd.oncarlos.com"}
 	if !reflect.DeepEqual(parents, wantParents) {
 		t.Fatalf("parents = %v, want %v (a provisioned custom domain mints no parent; the unowned evil row never reaches here)", parents, wantParents)
 	}

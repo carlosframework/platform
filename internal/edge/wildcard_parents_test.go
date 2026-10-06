@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/crypto/acme/autocert"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -231,7 +232,9 @@ func TestWildcardRefreshIsSerialized(t *testing.T) {
 		n := gen.Load()
 		// A slow read: the interleaving window the mutex closes.
 		time.Sleep(200 * time.Microsecond)
-		return []string{fmt.Sprintf("app.acct%d.apps.test", n)}
+		// Sqid-shaped labels: parentsFor derives a parent only from a label
+		// that could be an account (#215).
+		return []string{"app." + domains.Sqid(int64(n)) + ".apps.test"}
 	}
 	w := newWildcardManager(nil, "apps.test", hosts, func() []string { return nil }, "", autocert.DirCache(t.TempDir()), nil)
 	var wg sync.WaitGroup
@@ -248,7 +251,7 @@ func TestWildcardRefreshIsSerialized(t *testing.T) {
 	wg.Wait()
 	final := gen.Load()
 	w.refresh()
-	if got := w.currentParents(); !reflect.DeepEqual(got, []string{fmt.Sprintf("acct%d.apps.test", final)}) {
+	if got := w.currentParents(); !reflect.DeepEqual(got, []string{domains.Sqid(int64(final)) + ".apps.test"}) {
 		t.Fatalf("parents = %v after generation %d", got, final)
 	}
 }

@@ -50,6 +50,7 @@ import (
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/provision"
 )
 
@@ -190,6 +191,15 @@ var (
 // appsDomain (<app>.<acct>.<appsDomain>). Canary hosts (three labels), the
 // apex, and foreign domains contribute nothing. Sorted and deduped so the
 // set is deterministic for logs and tests.
+//
+// <acct> must be shaped like an account sqid (domains.ValidSqid): every
+// account parent the platform mints is <sqid>.<appsDomain>, and a label that
+// could never be a sqid names no account. Without that bound a route someone
+// placed at x.<anything>.<appsDomain> would order a wildcard certificate for
+// a parent nobody owns, one per invented label, against the deployment's
+// shared ACME budget (#215). The console refuses such first routes for
+// sqid-shaped labels that are not the attaching account's own; this is the
+// edge's half, for the labels no account could hold.
 func parentsFor(staticAndDelegated []string, appsDomain string, hosts []string) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -209,7 +219,7 @@ func parentsFor(staticAndDelegated []string, appsDomain string, hosts []string) 
 			if !ok {
 				continue
 			}
-			if labels := strings.Split(rest, "."); len(labels) == 2 {
+			if labels := strings.Split(rest, "."); len(labels) == 2 && domains.ValidSqid(labels[1]) {
 				add(labels[1] + suffix)
 			}
 		}

@@ -25,9 +25,11 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -145,6 +147,10 @@ func (d *storeDoor) serveObject(w http.ResponseWriter, r *http.Request, sqid, fl
 	ctx := r.Context()
 	switch r.Method {
 	case http.MethodGet:
+		if strings.HasPrefix(key, domains.ClaimsPrefix) {
+			d.serveClaim(w, r, sqid, key)
+			return
+		}
 		if !aclRead(sqid, fleet, key) {
 			http.NotFound(w, r)
 			return
@@ -239,6 +245,10 @@ func (d *storeDoor) serveListing(w http.ResponseWriter, r *http.Request, sqid, f
 	scope, ok := aclListScope(sqid, fleet, prefix)
 	if !ok {
 		http.NotFound(w, r)
+		return
+	}
+	if scope == domains.ClaimsPrefix {
+		d.serveClaimListing(w, r, dirs)
 		return
 	}
 	out := []string{} // never null on the wire: an empty listing is []
@@ -370,7 +380,11 @@ func canonicalPrefix(raw string) (string, bool) {
 //	                      the box (knownAccounts -> ParseRecordKey)
 //	apps/<sqid>/**        its owning account's whole app estate
 //	fleets/<fleet>/**     its own corner
-//	domains/**            every tenant's hostname claims (see below)
+//
+// domains/ is NOT here, and is served by its own two paths instead
+// (serveClaim, serveClaimListing): a box can list every claimed hostname,
+// but reads only its own account's verified claims, with the person who
+// made each one stripped out (#215).
 //
 // The fleets/<fleet>/** line is not in F3's enumeration and is not a
 // widening of it: the fleet's own prefix is the only place it may WRITE, and
@@ -385,15 +399,18 @@ func canonicalPrefix(raw string) (string, bool) {
 // nothing more than a mode and a box label, never tenant data. Write stays
 // console-only: aclWrite never answers true for it.
 //
-// domains/ is different in kind, not degree (#151): a claim record
-// (domains.Claim) is a hostname→account/app/route binding, and that binding
-// is cross-tenant-readable BY DESIGN — it is exactly the information DNS and
-// the serving edge already make public to anyone who resolves the hostname,
-// so scoping it to sqid or fleet would hide nothing and would only break
-// ReconcileAliases, the alias pass every box runs to reconcile its own
-// routes' extra hostnames against the global claim set. Write stays
-// console-only: aclWrite never answers true for a domains/ key, so this read
-// grant cannot be used to mint or steal a claim.
+// domains/ was once readable here whole (#151), on the reasoning that a
+// claim says no more than DNS does. It says more: who made it (a person's
+// address), the account and app behind it, its path map, and names that do
+// not resolve yet or that nobody has proved they control. Anyone can create
+// an account and a fleet, so that was every tenant's claims for the asking.
+// What a box actually needs is narrower. ReconcileAliases only ever
+// materializes a claim whose route is a local route of the claim's own
+// account, and a fleet box's routes are all its own account's, so those are
+// the only bodies the door serves (serveClaim). It also needs to know which
+// NAMES are claimed at all, whoever by, so the listing stays whole
+// (serveClaimListing). Write stays console-only: aclWrite never answers true
+// for a domains/ key.
 func aclRead(sqid, fleet, key string) bool {
 	if sqid == "" || fleet == "" {
 		return false
@@ -403,9 +420,6 @@ func aclRead(sqid, fleet, key string) bool {
 		return true
 	}
 	if systemReadKey(key) {
-		return true
-	}
-	if strings.HasPrefix(key, "domains/") {
 		return true
 	}
 	return strings.HasPrefix(key, "accounts/"+sqid+"/") ||
@@ -450,15 +464,6 @@ func aclDir(sqid, fleet, dir string) bool {
 	if dir == "accounts/"+sqid+"/" {
 		return true
 	}
-	// domains/ (#151): cross-tenant-readable by the same reasoning as
-	// aclRead, so every child prefix under it is in scope regardless of
-	// tenant. ListClaims lists domains/ flat today (List, not ListDirs), so
-	// this branch is not exercised in production yet — it exists so a future
-	// nested claim layout does not silently lose read access the way
-	// accounts/ almost did.
-	if strings.HasPrefix(dir, "domains/") {
-		return true
-	}
 	return strings.HasPrefix(dir, "apps/"+sqid+"/") ||
 		strings.HasPrefix(dir, "fleets/"+fleet+"/")
 }
@@ -472,10 +477,10 @@ func aclDir(sqid, fleet, dir string) bool {
 // It can never write a release artifact, a channel pointer, or an instance
 // record, which is the tamper surface the whole spec exists to close (F6:
 // retention does not arm on a fleet box either). It can never write a
-// domains/ claim either (#151): aclRead's cross-tenant grant there is
-// read-only by design — a claim is a console-mediated hostname reservation,
-// and a box that could write one could mint or steal any hostname on the
-// platform, not just its own account's.
+// domains/ claim either (#151): the door only ever reads claims to a box
+// (serveClaim, serveClaimListing). A claim is a console-mediated hostname
+// reservation, and a box that could write one could mint or steal any
+// hostname on the platform, not just its own account's.
 //
 // The family scope is SEGMENT-EXACT on purpose, and the exactness is the
 // security property: the grant is apps/<sqid>/<ONE app segment>/<ONE family>/**, where
@@ -565,12 +570,12 @@ func aclListScope(sqid, fleet, prefix string) (string, bool) {
 	case prefix == "accounts" || prefix == "accounts/":
 		return "accounts/", true
 	case prefix == "domains" || prefix == "domains/":
-		// #151: the OTHER shared scope, and shared for the same reason as
-		// accounts/ above but simpler — every claim is cross-tenant-readable
-		// (aclRead), so unlike apps/ and fleets/ there is no per-tenant
-		// subtree to narrow into. ReconcileAliases always lists the whole
-		// prefix; a narrower ask (e.g. "domains/x.example.json") is refused
-		// rather than widened, matching accounts/'s deliberate refusal of
+		// #151: the OTHER shared scope. Claims are keyed by hostname, not
+		// tenant, so there is no subtree to narrow into: serveClaimListing
+		// names every claimed hostname, and serveClaim withholds every body
+		// but this account's verified ones (#215). ReconcileAliases always
+		// lists the whole prefix; a narrower ask (e.g.
+		// "domains/x.example.json") is refused rather than widened, matching accounts/'s deliberate refusal of
 		// "accounts/<sqid>/" — see that case's comment.
 		return "domains/", true
 	case prefix == "fleets" || prefix == "fleets/" || prefix == "fleets/"+fleet:
@@ -580,4 +585,78 @@ func aclListScope(sqid, fleet, prefix string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// serveClaim answers a GET of one hostname claim. A box gets a claim only
+// when it is its own account's and verified — the only claims its
+// ReconcileAliases could ever act on — and never its created_by, which is a
+// person's address the box has no use for. Everything else is the door's
+// byte-identical 404, so a fleet credential cannot probe which hostnames
+// other tenants hold.
+//
+// The body is redacted as a generic JSON object rather than through
+// domains.Claim, so a field a newer console wrote survives the trip to a
+// box that understands it even if this edge does not.
+func (d *storeDoor) serveClaim(w http.ResponseWriter, r *http.Request, sqid, key string) {
+	body, etag, err := d.store.Get(r.Context(), key)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			http.NotFound(w, r)
+			return
+		}
+		d.storeFailed(w, r, "get", key, err)
+		return
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(body, &obj) != nil {
+		http.NotFound(w, r)
+		return
+	}
+	var account string
+	var pending bool
+	_ = json.Unmarshal(obj["account"], &account)
+	_ = json.Unmarshal(obj["pending"], &pending)
+	if account != sqid || pending {
+		http.NotFound(w, r)
+		return
+	}
+	delete(obj, "created_by")
+	out, err := json.Marshal(obj)
+	if err != nil {
+		d.storeFailed(w, r, "get", key, err)
+		return
+	}
+	if etag != "" {
+		w.Header().Set("ETag", etag)
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+	w.Write(out)
+}
+
+// serveClaimListing lists every claim KEY under domains/: hostnames only,
+// whoever holds them. The listing has to be whole, because ReconcileAliases
+// decides "a claim on this name wins, whoever holds it" from it (an instance
+// catch-all derives no <label>.<parent> alias over a name another account
+// claimed), and a listing narrowed to this account would let a box shadow
+// another tenant's claim. A hostname alone is what DNS publishes anyway; the
+// claim behind it (who, which app, its paths, whether it is proven) stays
+// behind serveClaim's 404. Child directories: none, claims are flat.
+func (d *storeDoor) serveClaimListing(w http.ResponseWriter, r *http.Request, dirs bool) {
+	out := []string{}
+	if !dirs {
+		keys, err := d.store.List(r.Context(), domains.ClaimsPrefix)
+		if err != nil {
+			d.storeFailed(w, r, "list", domains.ClaimsPrefix, err)
+			return
+		}
+		for _, key := range keys {
+			if _, ok := canonicalKey(key); ok && strings.HasSuffix(key, ".json") {
+				out = append(out, key)
+			}
+		}
+		sort.Strings(out)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
 }

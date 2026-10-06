@@ -143,7 +143,9 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 			sayInstanceCatchallOnce(c.Host, "refused: reserved sidecar suffix")
 			continue
 		}
-		if apex, held := claimed[parent]; !held || apex.Account != c.Account {
+		// A pending parent (#215) is not held: nobody has proved they
+		// control it, so it cannot lend a catch-all its names either.
+		if apex, held := claimed[parent]; !held || apex.Account != c.Account || apex.Pending {
 			sayInstanceCatchallOnce(c.Host, "inert: its parent "+parent+" is not claimed by account "+c.Account)
 			continue
 		}
@@ -249,6 +251,15 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 	desiredPaths := map[string]registry.RoutePath{} // key: host + "\x00" + prefix
 	wildCount := 0
 	for _, c := range claims {
+		// A pending claim (#215) is a reservation by someone who has not
+		// proved they control the hostname, so it derives nothing at all:
+		// no alias, no prefix rows, no wildcard parent, no catch-all. That
+		// one skip is what keeps an unproven claim from being served and,
+		// because the edge orders certificates only for names it routes,
+		// from getting a certificate.
+		if c.Pending {
+			continue
+		}
 		// Plain alias derivation (#164): a routeless (first-route) claim is
 		// not an alias — that skip is scoped to THIS half only, so a
 		// routeless Wildcard claim still falls through to the wildcard
