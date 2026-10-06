@@ -69,6 +69,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -86,10 +87,12 @@ const SidecarHeader = "X-Carlos-Sidecar"
 // proxy-only behavior byte-identical: instances run under systemd, the edge
 // only proxies.
 type Config struct {
-	Bucket string        // CARLOS_HIBERNATE_BUCKET (required to enable)
-	Region string        // CARLOS_HIBERNATE_REGION (optional; AWS default chain resolves "")
-	Prefix string        // CARLOS_HIBERNATE_PREFIX (optional key prefix inside the bucket)
-	Idle   time.Duration // CARLOS_HIBERNATE_IDLE (default 15m; seconds-granular, e.g. "90s")
+	HostWrites hostwrite.Config
+	Claims     *ClaimRuntime
+	Bucket     string        // CARLOS_HIBERNATE_BUCKET (required to enable)
+	Region     string        // CARLOS_HIBERNATE_REGION (optional; AWS default chain resolves "")
+	Prefix     string        // CARLOS_HIBERNATE_PREFIX (optional key prefix inside the bucket)
+	Idle       time.Duration // CARLOS_HIBERNATE_IDLE (default 15m; seconds-granular, e.g. "90s")
 	// AgentSocket is the unix socket a worker child dials to reach back —
 	// the direction that makes a sidecar possible at all: the agent listens,
 	// children call in; the platform never dials a sidecar. Handed to every
@@ -341,6 +344,7 @@ const (
 )
 
 type actEntry struct {
+	claimResult *wokenInstance
 	// bounceAfterWake is a Bounce that arrived while this INSTANCE was still
 	// waking. The wake had already read its config and execed its build, so
 	// the bounce's reason has not reached the child; wake() spends it the
@@ -1091,6 +1095,9 @@ type wokenInstance struct {
 // fixed at entry construction, before the wake goroutine starts, so reading
 // them here without a.mu is safe by construction.
 func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, error) {
+	if a.cfg.HostWrites.Enabled {
+		return a.doClaimWake(ctx, e)
+	}
 	rt := e.route
 	host := rt.Host
 	w := &wokenInstance{stopOutcome: &stopObservation{}}

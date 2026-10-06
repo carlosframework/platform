@@ -210,7 +210,7 @@ func TestStrictStaleHandleCannotKillReplacement(t *testing.T) {
 	if e != nil || string(raw) != "replacement" {
 		t.Fatal("replacement group touched", e)
 	}
-	if e := p.Start(exec.Command("/not-executed")); !errors.Is(e, ErrStrictRefused) {
+	if e := p.Start(exec.Command("/not-executed")); !errors.Is(e, ErrStrictState) {
 		t.Fatal("stale spawn accepted", e)
 	}
 }

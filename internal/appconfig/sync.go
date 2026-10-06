@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -47,10 +48,31 @@ const DefaultEnvDir = "/etc/carlos/apps"
 // route's config-adoption acknowledgement (spec §5, configack.go) — nil
 // means no acks, the shape every test and the exec-only loops that never
 // touch /etc/carlos/apps use.
-func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, envDir string, restart func(host string) error, ack func(ConfigAck)) error {
+func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, envDir string, restart func(host string) error, ack func(ConfigAck), options ...hostwrite.Config) error {
+	return SyncWithCallbacks(ctx, reg, s, priv, envDir, Callbacks{Restart: restart, Ack: ack}, options...)
+}
+
+func SyncWithCallbacks(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, envDir string, callbacks Callbacks, options ...hostwrite.Config) error {
+	restart, ack := callbacks.Restart, callbacks.Ack
 	routes, err := reg.List()
 	if err != nil {
 		return err
+	}
+	hostWrites, err := hostWriteOption(options)
+	if err != nil {
+		return err
+	}
+	callbacks.enabled = hostWrites.Enabled
+	selected := map[string]hostwrite.Work{}
+	for _, rt := range routes {
+		if !syncable(rt) || rt.Backing != registry.BackingUnit {
+			continue
+		}
+		work, selectErr := hostWrites.Select(ctx, rt.Host, "config")
+		if selectErr != nil {
+			return fmt.Errorf("%s: select config work: %w", rt.Host, selectErr)
+		}
+		selected[rt.Host] = work
 	}
 	type groupKey struct{ acct, app, env string }
 	// A resolution is one of three states, and they are NOT interchangeable:
@@ -257,7 +279,9 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 			fmt.Printf("  %s: exec-backed — config delivered by the agent's in-process loop to /data/<host>.config.env, not this pass\n", rt.Host)
 			continue
 		}
-		syncHost(rt, m, defaultMissing, priv, envDir, restart, instETag, ack)
+		if err := syncHostClaimed(ctx, selected[rt.Host], rt, m, defaultMissing, priv, envDir, restart, instETag, ack, callbacks); err != nil && hostWrites.Enabled {
+			return err
+		}
 	}
 	// An empty route list is never authority to delete anything:
 	// registry.Open silently creates an empty database when handed a wrong
@@ -267,8 +291,34 @@ func Sync(ctx context.Context, reg *registry.Registry, s release.Store, priv *ec
 	if len(routes) == 0 {
 		return nil
 	}
-	reap(routes, envDir)
+	if !hostWrites.Enabled {
+		reap(routes, envDir)
+	} else {
+		reapSelectedEnvTemps(ctx, envDir, selected)
+	}
 	return nil
+}
+
+func reapSelectedEnvTemps(ctx context.Context, envDir string, selected map[string]hostwrite.Work) {
+	ents, err := os.ReadDir(envDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range ents {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".env.tmp") {
+			continue
+		}
+		host := strings.TrimSuffix(entry.Name(), ".env.tmp")
+		work := selected[host]
+		if work == nil {
+			continue
+		}
+		if err := guarded(ctx, work, renderedIdentity(nil, false, false, false), func() error {
+			return os.Remove(filepath.Join(envDir, entry.Name()))
+		}); err != nil {
+			fmt.Printf("  %s: remove stale env temp file: %v\n", entry.Name(), err)
+		}
+	}
 }
 
 // reap deletes <envDir>/<host>.env for any host with no route row at all —
@@ -439,19 +489,24 @@ func routeBinding(rt registry.Route) Binding {
 // since nothing was delivered on that pass and the ack already on file (if
 // any) from a previous pass still describes what the route is running.
 func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string, restart func(host string) error, instETag string, ack func(ConfigAck)) {
+	_ = syncHostClaimed(context.Background(), legacyHostWork{}, rt, m, defaultMissing, priv, envDir, restart, instETag, ack)
+}
+
+func syncHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.PrivateKey, envDir string, restart func(host string) error, instETag string, ack func(ConfigAck), options ...Callbacks) error {
+	callbacks := configCallbacks(work, restart, ack, options)
 	// The host is joined into a root-written path; a registry row carrying
 	// a separator must never place a file outside envDir. Same trust level
 	// as release's live/<host> symlinks, but this one is one line to pin.
 	if rt.Host == "" || rt.Host == "." || rt.Host == ".." || rt.Host != filepath.Base(rt.Host) {
 		fmt.Printf("  %q: not a bare hostname, refusing to derive an env file path from it\n", rt.Host)
-		return
+		return nil
 	}
 	path := filepath.Join(envDir, rt.Host+".env")
 	cur, err := os.ReadFile(path)
 	existed := err == nil
 	if err != nil && !os.IsNotExist(err) {
 		fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
-		return
+		return err
 	}
 	// The same protection an UNBOUND route gets from Sync's "no manifest
 	// object at all ⇒ leave the file alone" skip, applied to the DEFAULT half
@@ -502,19 +557,19 @@ func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.Pr
 				"refusing to replace %s, which this pass cannot parse as KEY=value and so cannot prove is safe to overwrite; "+
 				"import its config (`carlos env set --app %s KEY=value ...`) or remove the file\n",
 				rt.Host, rt.App, alone, path, rt.App)
-			return
+			return nil
 		case len(lost) > 0:
 			fmt.Printf("  %s: %s has no default config bundle, so the merged view is %s ALONE — "+
 				"refusing to drop %d var(s) already in %s (%s); import them (`carlos env set --app %s KEY=value ...`) "+
 				"and this route converges on the next pass, or remove the file if it is dead\n",
 				rt.Host, rt.App, alone, len(lost), path, strings.Join(lost, ", "), rt.App)
-			return
+			return nil
 		}
 	}
 	rendered, err := RenderEnv(m, priv, routeBinding(rt))
 	if err != nil {
 		fmt.Printf("  %s: render config: %v\n", rt.Host, err)
-		return
+		return err
 	}
 	// Spec §7.3: deliver CARLOS_PURGE=header to unit tenants the same way
 	// the exec backend already does for exec-backed ones (withoutVars /
@@ -537,17 +592,18 @@ func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.Pr
 	// feature landing, not a side effect of it.
 	rendered = applyAgentVars(rendered)
 	if existed && bytes.Equal(cur, rendered) {
-		return // up to date — stay quiet on the periodic tick
+		return nil // up to date — stay quiet on the periodic tick
 	}
+	id := renderedIdentity(rendered, !defaultMissing, rt.Environment != "", instETag != "")
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, rendered, 0o600); err != nil {
+	if err := guarded(ctx, work, id, func() error { return os.WriteFile(tmp, rendered, 0o600) }); err != nil {
 		fmt.Printf("  %s: write %s: %v\n", rt.Host, path, err)
-		return
+		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp) // don't leave rendered secrets behind
+	if err := guarded(ctx, work, id, func() error { return os.Rename(tmp, path) }); err != nil {
+		_ = guarded(ctx, work, id, func() error { return os.Remove(tmp) })
 		fmt.Printf("  %s: rename %s: %v\n", rt.Host, path, err)
-		return
+		return err
 	}
 	// The config-adoption ack (spec §5): built from what THIS pass actually
 	// rendered and did, not re-derived later from the file on disk — the
@@ -571,7 +627,14 @@ func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.Pr
 	// unit's try-restart returns success with nothing actually restarted,
 	// and reporting that as an ordinary "restarted" would tell a member
 	// their sleeping route already runs a key it will only pick up on wake.
-	switch err := restart(rt.Host); {
+	if err := guarded(ctx, work, id, func() error { return nil }); err != nil {
+		return err
+	}
+	restartErr := callbacks.restart(ctx, hostwrite.Selection{Host: rt.Host, Work: work, Identity: id})
+	if callbacks.enabled && restartErr != nil {
+		return restartErr
+	}
+	switch err := restartErr; {
 	case err != nil:
 		fmt.Printf("  %s: config updated but restart failed: %v\n", rt.Host, err)
 		a.RestartError = err.Error()
@@ -582,7 +645,11 @@ func syncHost(rt registry.Route, m *Manifest, defaultMissing bool, priv *ecdh.Pr
 		a.Restarted = true
 		fmt.Printf("  %s: config updated, restarted\n", rt.Host)
 	}
-	if ack != nil {
-		ack(a)
+	if ack != nil || callbacks.SelectedAck != nil {
+		if err := guarded(ctx, work, id, func() error { return nil }); err != nil {
+			return err
+		}
+		return callbacks.acknowledge(ctx, hostwrite.Selection{Host: rt.Host, Work: work, Identity: id}, a)
 	}
+	return nil
 }

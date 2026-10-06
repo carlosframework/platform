@@ -40,6 +40,12 @@ func AdmitWriter(in Admission) func(*Claim) error {
 			return fmt.Errorf("%w: op kind %q cannot admit a writer", ErrWrongState, c.Op.Kind)
 		}
 		h := c.Holder
+		if c.Op.Kind == KindServing && h.WakeRetry != nil {
+			r := h.WakeRetry
+			if r.State != "attempting" || r.Attempt == nil || r.Attempt.Session != 0 || r.Attempt.Box != in.Box {
+				return fmt.Errorf("%w: serving writer admission has no matching retry reservation", ErrWrongState)
+			}
+		}
 		if h.Session != in.ObservedSession || h.Generation != in.ObservedGeneration {
 			return fmt.Errorf("%w: writer session or generation moved since it was observed", ErrWrongState)
 		}

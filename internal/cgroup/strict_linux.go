@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -36,6 +37,10 @@ type strictPreparedState struct {
 	limits                   map[string]*os.File
 	expected                 map[string]string
 	identity                 strictIdentity
+	entryParent              *os.File
+	entryName                string
+	parent                   *Prepared
+	draining                 atomic.Bool
 	host                     string
 	attempted, empty, closed bool
 	start                    func(*exec.Cmd) error
@@ -112,7 +117,11 @@ func (p *Prepared) identityOK() error {
 		return ErrStrictRefused
 	}
 	var st unix.Stat_t
-	if e = unix.Fstatat(int(p.root.Fd()), ExecName(p.host), &st, unix.AT_SYMLINK_NOFOLLOW); e != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR || (strictIdentity{uint64(st.Dev), st.Ino}) != p.identity {
+	parent, name := p.root, ExecName(p.host)
+	if p.entryParent != nil {
+		parent, name = p.entryParent, p.entryName
+	}
+	if e = unix.Fstatat(int(parent.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); e != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR || (strictIdentity{uint64(st.Dev), st.Ino}) != p.identity {
 		return ErrStrictRefused
 	}
 	return nil
@@ -130,7 +139,7 @@ func (p *Prepared) closeFiles() {
 	for _, f := range p.limits {
 		f.Close()
 	}
-	for _, f := range []*os.File{p.events, p.kill, p.dir, p.root} {
+	for _, f := range []*os.File{p.events, p.kill, p.dir, p.entryParent, p.root} {
 		if f != nil {
 			f.Close()
 		}
@@ -234,9 +243,22 @@ func (p *Prepared) Start(cmd *exec.Cmd) error {
 	if p == nil || p.strictPreparedState == nil {
 		return ErrStrictState
 	}
+	if p.parent != nil {
+		p.parent.mu.Lock()
+		defer p.parent.mu.Unlock()
+		if p.parent.closed || p.parent.empty || p.parent.draining.Load() {
+			return ErrStrictState
+		}
+		if err := p.parent.identityOK(); err != nil {
+			return err
+		}
+		if err := p.parent.limitsOK(); err != nil {
+			return err
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed || p.attempted || p.empty {
+	if p.closed || p.attempted || p.empty || p.draining.Load() {
 		return ErrStrictState
 	}
 	p.attempted = true
@@ -285,6 +307,7 @@ func (p *Prepared) KillAndEmpty(ctx context.Context) error {
 	if p == nil || p.strictPreparedState == nil {
 		return ErrStrictState
 	}
+	p.draining.Store(true)
 	if ctx == nil {
 		return ErrStrictDeadline
 	}
@@ -351,6 +374,7 @@ func (p *Prepared) Close() error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.draining.Store(true)
 	if p.closed {
 		return ErrStrictState
 	}

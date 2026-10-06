@@ -1,0 +1,106 @@
+package hostbox
+
+import (
+	"context"
+	"crypto/x509"
+
+	"github.com/carlosframework/platform/internal/boxid"
+	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostwrite"
+)
+
+// Actor is the verified projection of the sole control/host-actors.json roster.
+// Roster authenticates that document and its revision before returning a row.
+type Actor struct {
+	Box, Enrollment           string
+	Revision                  uint64
+	Region, Bucket, Namespace string
+	Cloud                     CloudIdentity
+	Eligible                  bool
+	Quarantined               bool
+}
+type CloudIdentity struct{ Provider, Account, Region, InstanceID string }
+type Roster interface {
+	Actor(context.Context, string) (Actor, error)
+}
+type BoxEvidence interface {
+	Load(context.Context, string) (boxid.Record, []byte, *boxid.Bind, error)
+}
+
+type IdentityProvider struct {
+	Roster                                  Roster
+	Evidence                                BoxEvidence
+	Account, Box, Region, Bucket, Namespace string
+	Certs                                   map[string]*x509.Certificate
+}
+
+func (p IdentityProvider) Verify(ctx context.Context) (Actor, error) {
+	if p.Roster == nil || p.Evidence == nil || p.Account == "" || p.Box == "" || p.Region == "" || p.Bucket == "" || p.Namespace == "" || len(p.Certs) == 0 {
+		return Actor{}, ErrUnsupported
+	}
+	a, err := p.Roster.Actor(ctx, p.Box)
+	if err != nil {
+		return Actor{}, err
+	}
+	if a.Box != p.Box || a.Enrollment == "" || a.Revision == 0 || !a.Eligible || a.Quarantined || a.Region != p.Region || a.Bucket != p.Bucket || a.Namespace != p.Namespace || a.Cloud.Provider != "aws" || a.Cloud.Account != p.Account || a.Cloud.Region != p.Region || a.Cloud.InstanceID == "" {
+		return Actor{}, ErrChanged
+	}
+	rec, raw, bind, err := p.Evidence.Load(ctx, p.Box)
+	if err != nil {
+		return Actor{}, err
+	}
+	if rec.Box != p.Box {
+		return Actor{}, ErrChanged
+	}
+	id, err := (boxid.Verifier{Account: p.Account, Certs: p.Certs}).Verify(rec, raw, bind)
+	if err != nil {
+		return Actor{}, err
+	}
+	if id.AccountID != a.Cloud.Account || id.Region != a.Cloud.Region || id.InstanceID != a.Cloud.InstanceID {
+		return Actor{}, ErrChanged
+	}
+	return a, nil
+}
+
+// LocalAuthority is Plan 8's nonblocking local-state reader. It checks its own
+// boot-clock deadline, loss latch, controller identity, quarantine and fences.
+// No second execution lease state machine is introduced here.
+type LocalAuthority interface {
+	Check(context.Context, Actor, *hostclaim.Claim, Selection) error
+}
+
+func (p IdentityProvider) Local(authority LocalAuthority) func(context.Context, *hostclaim.Claim, Selection) error {
+	return func(ctx context.Context, c *hostclaim.Claim, s Selection) error {
+		if authority == nil {
+			return ErrUnsupported
+		}
+		actor, err := p.Verify(ctx)
+		if err != nil {
+			return err
+		}
+		if s.Box != actor.Box || s.Region != actor.Region {
+			return ErrChanged
+		}
+		return authority.Check(ctx, actor, c, s)
+	}
+}
+
+// Startup evaluates the switch before constructing any authority provider.
+func Startup(ctx context.Context, getenv func(string) string, construct func(context.Context) (hostwrite.Selector, error)) (hostwrite.Config, error) {
+	c := hostwrite.Config{Enabled: hostwrite.Enabled(getenv)}
+	if !c.Enabled {
+		return c, nil
+	}
+	if construct == nil {
+		return c, hostwrite.ErrUnavailable
+	}
+	selector, err := construct(ctx)
+	if err != nil {
+		return c, err
+	}
+	if selector == nil {
+		return c, hostwrite.ErrUnavailable
+	}
+	c.Selector = selector
+	return c, nil
+}

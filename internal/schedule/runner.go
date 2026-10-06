@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -50,16 +51,17 @@ type Deliverer interface {
 // parallelism across hosts (spec §6.3). Every seam is a field so a tick is
 // testable with no sockets or clocks.
 type Runner struct {
-	Reg     *registry.Registry
-	Deliver Deliverer
-	Now     func() time.Time
-	Timeout time.Duration
-	Token   func(host string) (string, error)
-	Event   func(rt registry.Route, level, msg string)
-	Report  func(rt registry.Route, st Status)
-	Box     string
-	Build   string
-	Idle    time.Duration // the activator's idle window; zero when no hibernation is armed on this box
+	Reg        *registry.Registry
+	Deliver    Deliverer
+	Now        func() time.Time
+	Timeout    time.Duration
+	Token      func(host string) (string, error)
+	Event      func(rt registry.Route, level, msg string)
+	Report     func(rt registry.Route, st Status)
+	Box        string
+	Build      string
+	Idle       time.Duration // the activator's idle window; zero when no hibernation is armed on this box
+	HostWrites hostwrite.Config
 
 	// Per-host work is DETACHED from the tick: Tick launches one goroutine
 	// per host with due rows and returns without waiting for any of them.
@@ -116,7 +118,7 @@ func (r *Runner) timeout() time.Duration {
 // goroutine is launched — it never waits for a delivery.
 func (r *Runner) Tick(ctx context.Context) {
 	now := r.now()
-	r.prune(now)
+	r.prune(ctx, now)
 	// Busy hosts are excluded IN THE QUERY, not after it. The batch is
 	// capped at dueBatch rows: a host parked in a long handler (or one
 	// holding more due rows than the batch) would otherwise fill the batch
@@ -140,7 +142,18 @@ func (r *Runner) Tick(ctx context.Context) {
 		byHost[t.Host] = append(byHost[t.Host], t)
 	}
 	for _, host := range order {
-		rt, err := r.Reg.Get(host)
+		work, err := r.HostWrites.Select(ctx, host, "timers")
+		if err != nil {
+			log.Printf("schedule: %s: select lifecycle authority: %v", host, err)
+			continue
+		}
+		hctx := context.WithValue(ctx, timerWorkKey{}, timerWork{ctx: ctx, work: work})
+		var rt *registry.Route
+		err = withTimerWork(hctx, func() error {
+			var readErr error
+			rt, readErr = r.Reg.Get(host)
+			return readErr
+		})
 		if err != nil {
 			// A registry error is not "route gone": say so, or a broken
 			// registry reads as a fleet of retired routes.
@@ -165,7 +178,7 @@ func (r *Runner) Tick(ctx context.Context) {
 			return
 		}
 		r.inflight.Add(1)
-		go func(host string, rt registry.Route, timers []registry.Timer) {
+		go func(ctx context.Context, host string, rt registry.Route, timers []registry.Timer) {
 			defer r.inflight.Done()
 			defer func() { <-r.slots() }()
 			defer r.release(host)
@@ -176,13 +189,19 @@ func (r *Runner) Tick(ctx context.Context) {
 				// A report that cannot be built is a silent hole in `carlos
 				// schedule ls` — the member's only view of this box. Say so:
 				// the fires themselves still landed on the rows.
-				if st, err := StatusFor(r.Reg, rt, r.Box, r.now(), r.Idle); err != nil {
+				var st Status
+				err := withTimerWork(ctx, func() error {
+					var statusErr error
+					st, statusErr = StatusFor(r.Reg, rt, r.Box, r.now(), r.Idle)
+					return statusErr
+				})
+				if err != nil {
 					log.Printf("schedule: %s: build status report: %v", rt.Host, err)
 				} else {
 					r.Report(rt, st)
 				}
 			}
-		}(host, *rt, byHost[host])
+		}(hctx, host, *rt, byHost[host])
 	}
 }
 
@@ -213,7 +232,7 @@ func (r *Runner) busyHosts() []string {
 // second goroutine to stop, and the first tick after start prunes once.
 // Cheap either way (one DELETE over an indexed table), and idempotent with
 // the converger's sweep on a box that has both.
-func (r *Runner) prune(now time.Time) {
+func (r *Runner) prune(ctx context.Context, now time.Time) {
 	r.mu.Lock()
 	if !r.lastPruned.IsZero() && now.Sub(r.lastPruned) < pruneEvery {
 		r.mu.Unlock()
@@ -229,8 +248,8 @@ func (r *Runner) prune(now time.Time) {
 		log.Printf("schedule: runner prune: list routes: %v — leaving the rows alone", err)
 		return
 	}
-	alive := map[string]bool{}
 	sockets := map[string]bool{}
+	alive := map[string]bool{}
 	for _, rt := range routes {
 		alive[rt.Host] = true
 		if rt.Socket != "" {
@@ -245,7 +264,7 @@ func (r *Runner) prune(now time.Time) {
 	if sr, ok := r.Deliver.(SocketRetainer); ok {
 		sr.RetainSockets(sockets)
 	}
-	if len(alive) == 0 {
+	if len(routes) == 0 {
 		// PruneTimers reads an empty alive set as "every host is gone" and
 		// deletes the whole table — correct for a genuinely empty registry
 		// (routes and timers live in the same file, so every row really is
@@ -257,11 +276,56 @@ func (r *Runner) prune(now time.Time) {
 		log.Printf("schedule: runner prune: the registry has no routes — declining to sweep (that would delete every timer row)")
 		return
 	}
-	if n, err := r.Reg.PruneTimers(alive, now.Add(-onceRetention).Unix()); err != nil {
-		log.Printf("schedule: runner prune: %v", err)
-	} else if n > 0 {
-		log.Printf("schedule: runner prune: pruned %d timer row(s)", n)
+	if !r.HostWrites.Enabled {
+		if n, err := r.Reg.PruneTimers(alive, now.Add(-onceRetention).Unix()); err != nil {
+			log.Printf("schedule: runner prune: %v", err)
+		} else if n > 0 {
+			log.Printf("schedule: runner prune: pruned %d timer row(s)", n)
+		}
+		return
 	}
+	cutoff := now.Add(-onceRetention).Unix()
+	for _, rt := range routes {
+		work, err := r.HostWrites.Select(ctx, rt.Host, "timers")
+		if err != nil {
+			log.Printf("schedule: runner prune %s: select lifecycle authority: %v", rt.Host, err)
+			continue
+		}
+		hctx := context.WithValue(ctx, timerWorkKey{}, timerWork{ctx: ctx, work: work})
+		var rows []registry.Timer
+		if err := withTimerWork(hctx, func() error {
+			var readErr error
+			rows, readErr = r.Reg.TimersFor(rt.Host)
+			return readErr
+		}); err != nil {
+			log.Printf("schedule: runner prune %s: %v", rt.Host, err)
+			continue
+		}
+		for _, row := range rows {
+			if row.Kind != KindOnce || row.NextAt != 0 || row.LastAt >= cutoff {
+				continue
+			}
+			if err := withTimerWork(hctx, func() error {
+				return r.Reg.DeleteTimerRegistration(row.Host, row.Name, row.Registration)
+			}); err != nil {
+				log.Printf("schedule: runner prune %s/%s: %v", row.Host, row.Name, err)
+			}
+		}
+	}
+}
+
+type timerWorkKey struct{}
+type timerWork struct {
+	ctx  context.Context
+	work hostwrite.Work
+}
+
+func withTimerWork(ctx context.Context, fn func() error) error {
+	selected, ok := ctx.Value(timerWorkKey{}).(timerWork)
+	if !ok || selected.ctx == nil || selected.work == nil {
+		return hostwrite.ErrUnavailable
+	}
+	return selected.work.With(selected.ctx, hostwrite.Identity{}, fn)
 }
 
 // SocketRetainer is the optional half of Deliverer that keeps per-socket
@@ -308,36 +372,43 @@ func (r *Runner) slots() chan struct{} {
 // sleeping. Nothing in the agent calls it.
 func (r *Runner) wait() { r.inflight.Wait() }
 
-func (r *Runner) timerStillDue(t registry.Timer) bool {
-	current, err := r.Reg.GetTimer(t.Host, t.Name)
+func (r *Runner) timerStillDue(ctx context.Context, t registry.Timer) bool {
+	var current *registry.Timer
+	err := withTimerWork(ctx, func() error {
+		var readErr error
+		current, readErr = r.Reg.GetTimer(t.Host, t.Name)
+		return readErr
+	})
 	return err == nil && current.Registration == t.Registration && current.NextAt == t.NextAt && current.NextAt > 0 && current.NextAt <= r.now().Unix()
 }
 
 func (r *Runner) fire(ctx context.Context, rt registry.Route, t registry.Timer) {
-	if !r.timerStillDue(t) {
+	if !r.timerStillDue(ctx, t) {
 		return
 	}
 
 	sp, err := ParseSpec(t.Spec)
 	if err != nil {
 		log.Printf("schedule: %s/%s: bad spec %q: %v — dropping the row", rt.Host, t.Name, t.Spec, err)
-		r.Reg.DeleteTimerRegistration(rt.Host, t.Name, t.Registration)
+		if err := withTimerWork(ctx, func() error { return r.Reg.DeleteTimerRegistration(rt.Host, t.Name, t.Registration) }); err != nil {
+			log.Printf("schedule: %s/%s: drop bad row: %v", rt.Host, t.Name, err)
+		}
 		return
 	}
 	start := r.now()
 	token, err := r.Token(rt.Host)
 	if err != nil {
-		r.record(rt, t, sp, start, Outcome{Status: "no instance token: " + err.Error(), Retry: true}, 0)
+		r.record(ctx, rt, t, sp, start, Outcome{Status: "no instance token: " + err.Error(), Retry: true}, 0)
 		return
 	}
 	req, err := BuildRequest(rt, t, token, r.Build)
 	if err != nil {
 		// Not retried: the path is the row's, and it will be exactly as bad
 		// next time. The row advances (or finishes) with the reason on it.
-		r.record(rt, t, sp, start, Outcome{Status: "bad path: " + err.Error()}, 0)
+		r.record(ctx, rt, t, sp, start, Outcome{Status: "bad path: " + err.Error()}, 0)
 		return
 	}
-	if !r.timerStillDue(t) {
+	if !r.timerStillDue(ctx, t) {
 		return
 	}
 	dctx, cancel := context.WithTimeout(ctx, r.timeout())
@@ -347,12 +418,12 @@ func (r *Runner) fire(ctx context.Context, rt registry.Route, t registry.Timer) 
 	if errors.Is(derr, context.DeadlineExceeded) {
 		derr = ErrTimeout
 	}
-	r.record(rt, t, sp, start, classify(status, derr, r.timeout()), r.now().Sub(start))
+	r.record(ctx, rt, t, sp, start, classify(status, derr, r.timeout()), r.now().Sub(start))
 }
 
 // record applies the policy table to one outcome and writes the row, the
 // member-facing event, and nothing else.
-func (r *Runner) record(rt registry.Route, t registry.Timer, sp Spec, at time.Time, o Outcome, took time.Duration) {
+func (r *Runner) record(ctx context.Context, rt registry.Route, t registry.Timer, sp Spec, at time.Time, o Outcome, took time.Duration) {
 	attempts := 0
 	status := o.Status
 	natural := sp.Next(at) // zero for a finished once
@@ -391,9 +462,19 @@ func (r *Runner) record(rt registry.Route, t registry.Timer, sp Spec, at time.Ti
 	} else if !isSuccess(o.Status) {
 		level = "warn"
 	}
-	applied, err := r.Reg.MarkTimerFired(rt.Host, t.Name, t.Registration, at.Unix(), status, took.Milliseconds(), attempts, next, due)
+	var applied bool
+	err := withTimerWork(ctx, func() error {
+		var writeErr error
+		applied, writeErr = r.Reg.MarkTimerFired(rt.Host, t.Name, t.Registration, at.Unix(), status, took.Milliseconds(), attempts, next, due)
+		return writeErr
+	})
 	if err != nil {
 		log.Printf("schedule: %s/%s: record fire: %v", rt.Host, t.Name, err)
+		// Flag off keeps the old behaviour: the fire event still goes out.
+		// Under the claim, a refused or failed guarded write stops here.
+		if selected, ok := ctx.Value(timerWorkKey{}).(timerWork); !ok || !hostwrite.Legacy(selected.work) {
+			return
+		}
 	}
 	if r.Event != nil {
 		msg := fmt.Sprintf("schedule %s fired POST %s → %s in %s", t.Name, t.Path, status, took.Truncate(time.Millisecond))

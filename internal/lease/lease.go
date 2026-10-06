@@ -100,14 +100,15 @@ func (e *HeldError) Error() string {
 // file exists. Renewal runs from acquisition, so a slow restore can't silently
 // outlive the TTL.
 type Held struct {
-	leaser        *lss3.Leaser
-	region        string // the leaser's client keeps its region private; carry it for Replicate
-	rn            *renewer
-	mu            sync.Mutex
-	busy          bool
-	spent         bool
-	poison        error
-	replicaClient litestream.ReplicaClient // private local-replica test seam
+	leaser           *lss3.Leaser
+	region           string // the leaser's client keeps its region private; carry it for Replicate
+	rn               *renewer
+	mu               sync.Mutex
+	busy             bool
+	spent            bool
+	poison           error
+	replicaClient    litestream.ReplicaClient // private local-replica test seam
+	generationPrefix string
 }
 
 // Acquire claims the single-writer lease at s3://bucket/prefix/lock.json
@@ -295,6 +296,11 @@ func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.
 		db.Replica.SyncInterval = syncInterval
 	}
 	store := litestream.NewStore([]*litestream.DB{db}, compactionLevels)
+	if h.generationPrefix != "" {
+		// NewStore resets the DB flag. Set all three store/DB/compactor flags
+		// afterward, before Open starts any monitor or compaction work.
+		store.SetRetentionEnabled(false)
+	}
 	store.L0RetentionCheckInterval = l0RetentionCheckInterval
 	return store, db
 }

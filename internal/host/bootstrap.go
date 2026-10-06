@@ -58,7 +58,8 @@ const socketsGroup = "carlos-sockets"
 // 0600), tenants never need path access (the fd is passed in) — it stays
 // carlos:carlos, so consumer enrollment deliberately does not reach unit
 // tenants. other=0 on both dirs keeps every unenrolled uid out.
-const tmpfilesConf = "d /run/carlos 2750 " + serviceUser + " " + socketsGroup + " -\n" +
+const tmpfilesConf = "d /data/.parked 2770 " + serviceUser + " " + serviceUser + " -\n" +
+	"d /run/carlos 2750 " + serviceUser + " " + socketsGroup + " -\n" +
 	"d /run/carlos/apps 0750 " + serviceUser + " " + serviceUser + " -\n" +
 	"d /run/carlos/hostguard 2770 " + serviceUser + " " + serviceUser + " -\n" +
 	"d /data/hostguard 2770 " + serviceUser + " " + serviceUser + " -\n" +

@@ -1,0 +1,315 @@
+package host
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+var (
+	ErrClaimStopUnavailable = errors.New("claim stop: required root provider unavailable")
+	ErrClaimStopIdentity    = errors.New("claim stop: authenticated identity mismatch")
+	ErrClaimStopInventory   = errors.New("claim stop: inventory does not match request")
+	ErrClaimStopReceipt     = errors.New("claim stop: immutable receipt conflict")
+)
+
+type StopPeer struct {
+	UID          uint32
+	PID          int
+	ProcessStart string
+	BootID       string
+	ControllerID string
+}
+
+type StopPeerProvider interface {
+	AuthenticatedPeer(context.Context) (StopPeer, error)
+}
+
+type StopInventoryEntry struct {
+	Kind            string
+	ArtifactID      string
+	ManagedRoot     string
+	RelativePath    string
+	RowIdentity     string
+	Ownership       string
+	Materialization string
+}
+
+type StopInventory struct {
+	Host              string
+	Incarnation       string
+	InstallationStamp uint64
+	Box               string
+	Enrollment        string
+	DirectoryRevision string
+	Entries           []StopInventoryEntry
+}
+
+type StopInventoryReader interface {
+	ReadStopInventory(context.Context, string) (StopInventory, error)
+}
+
+type StopRequest struct {
+	Host, Incarnation                string
+	InstallationStamp, WriterSession uint64
+	OperationID, Phase, ObligationID string
+	Box, Enrollment                  string
+	BootID, ControllerID             string
+	ExpectedClaimETag                string
+	ExpectedDirectoryRevision        string
+}
+
+type StopClaimReader interface {
+	Read(context.Context, string) (hostclaim.Observed, error)
+}
+
+type DrainAcknowledgement struct {
+	FenceID      string
+	ControllerID string
+	ProcessStart string
+	Digest       string
+}
+
+type StopDrainer interface {
+	DrainClaim(context.Context, StopRequest, string) (DrainAcknowledgement, error)
+}
+
+type StopKernelEvidence struct {
+	InventorySHA256    string
+	LocalJournalSHA256 string
+	CgroupIdentities   []string
+	UnitInvocationIDs  []string
+}
+
+type StopKernelVerifier interface {
+	VerifyStopped(context.Context, hostguard.FenceTarget, StopInventory, DrainAcknowledgement) (StopKernelEvidence, error)
+}
+
+type StopReceipt struct {
+	V                   int       `json:"v"`
+	ID                  string    `json:"id"`
+	Host                string    `json:"host"`
+	Incarnation         string    `json:"incarnation"`
+	InstallationStamp   uint64    `json:"installation_stamp"`
+	WriterSession       uint64    `json:"writer_session"`
+	OperationID         string    `json:"operation_id"`
+	Phase               string    `json:"phase"`
+	ObligationID        string    `json:"obligation_id"`
+	Box                 string    `json:"box"`
+	Enrollment          string    `json:"enrollment"`
+	BootID              string    `json:"boot_id"`
+	ControllerID        string    `json:"controller_id"`
+	ClaimGen            uint64    `json:"claim_gen"`
+	DirectoryRevision   string    `json:"directory_revision"`
+	Kind                string    `json:"kind"`
+	EvidenceAt          time.Time `json:"evidence_at"`
+	FenceID             string    `json:"fence_id"`
+	InventorySHA256     string    `json:"inventory_sha256"`
+	LocalJournalSHA256  string    `json:"local_journal_sha256"`
+	ProducerDrainDigest string    `json:"producer_drain_digest"`
+	CgroupIdentities    []string  `json:"cgroup_identities"`
+	UnitInvocationIDs   []string  `json:"unit_invocation_ids"`
+}
+
+type StopResult struct {
+	Key        string
+	Digest     string
+	Bytes      []byte
+	EvidenceAt time.Time
+}
+
+type ClaimStopCoordinator struct {
+	Guard     hostguard.Guard
+	Claims    StopClaimReader
+	Peers     StopPeerProvider
+	Inventory StopInventoryReader
+	Drainer   StopDrainer
+	Kernel    StopKernelVerifier
+	Evidence  release.Store
+	CarlosUID uint32
+	NewID     func() string
+	Now       func() time.Time
+}
+
+func stopComponent(s string) bool {
+	return s != "" && s != "." && s != ".." && !strings.ContainsAny(s, "/\\\x00")
+}
+
+func stopDigest(s string) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func (c ClaimStopCoordinator) validateRequest(r StopRequest) error {
+	if c.CarlosUID == 0 || c.Peers == nil || c.Claims == nil || c.Inventory == nil || c.Drainer == nil || c.Kernel == nil || c.Evidence == nil || c.NewID == nil || c.Now == nil ||
+		!stopComponent(r.Host) || !stopComponent(r.OperationID) || !stopComponent(r.Phase) || !stopComponent(r.ObligationID) || !stopComponent(r.Box) ||
+		!stopComponent(r.Enrollment) || r.Incarnation == "" || r.InstallationStamp == 0 || r.WriterSession == 0 ||
+		r.BootID == "" || r.ControllerID == "" || r.ExpectedClaimETag == "" || r.ExpectedDirectoryRevision == "" {
+		return ErrClaimStopUnavailable
+	}
+	return nil
+}
+
+func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest) (StopResult, error) {
+	if ctx == nil || c.validateRequest(req) != nil {
+		return StopResult{}, ErrClaimStopUnavailable
+	}
+	peer, err := c.Peers.AuthenticatedPeer(ctx)
+	if err != nil {
+		return StopResult{}, err
+	}
+	if peer.UID != c.CarlosUID || peer.PID <= 0 || peer.ProcessStart == "" || peer.BootID != req.BootID || peer.ControllerID != req.ControllerID {
+		return StopResult{}, ErrClaimStopIdentity
+	}
+	observed, err := c.Claims.Read(ctx, req.Host)
+	if err != nil {
+		return StopResult{}, err
+	}
+	if observed.Absent || observed.Claim == nil || observed.Claim.Holder == nil || observed.ETag != req.ExpectedClaimETag ||
+		observed.Claim.Host != req.Host || observed.Claim.Holder.Incarnation != req.Incarnation ||
+		observed.Claim.Holder.Stamp != req.InstallationStamp || observed.Claim.Holder.Session != req.WriterSession ||
+		observed.Claim.Op.ID != req.OperationID || observed.Claim.Op.Phase != req.Phase || observed.Claim.Op.Exec != req.Box {
+		return StopResult{}, ErrClaimStopIdentity
+	}
+	inv, err := c.Inventory.ReadStopInventory(ctx, req.Host)
+	if err != nil {
+		return StopResult{}, err
+	}
+	if inv.Host != req.Host || inv.Incarnation != req.Incarnation || inv.InstallationStamp != req.InstallationStamp ||
+		inv.Box != req.Box || inv.Enrollment != req.Enrollment || inv.DirectoryRevision != req.ExpectedDirectoryRevision {
+		return StopResult{}, ErrClaimStopInventory
+	}
+	fenceID, receiptID := c.NewID(), c.NewID()
+	if !stopComponent(fenceID) || !stopComponent(receiptID) {
+		return StopResult{}, ErrClaimStopUnavailable
+	}
+	target := hostguard.FenceTarget{FenceID: fenceID, Host: req.Host, Incarnation: req.Incarnation, Stamp: req.InstallationStamp,
+		Session: req.WriterSession, Op: req.OperationID, Phase: req.Phase, Box: req.Box, Enrollment: req.Enrollment,
+		BootID: req.BootID, ControllerID: req.ControllerID, ClaimETag: req.ExpectedClaimETag, DirectoryRevision: req.ExpectedDirectoryRevision}
+	target, err = c.Guard.BeginFence(ctx, target)
+	if err != nil {
+		return StopResult{}, err
+	}
+	fenceID = target.FenceID
+	if durable, err := c.Guard.FenceReceiptFor(ctx, target); err == nil {
+		result, err := stopResultFromDurable(req, durable)
+		if err != nil {
+			return StopResult{}, err
+		}
+		if err := c.Publish(ctx, result); err != nil {
+			return result, err
+		}
+		return result, nil
+	} else if !errors.Is(err, hostguard.ErrNoFenceReceipt) {
+		return StopResult{}, err
+	}
+	ack, err := c.Drainer.DrainClaim(ctx, req, fenceID)
+	if err != nil {
+		return StopResult{}, err
+	}
+	if ack.FenceID != fenceID || ack.ControllerID != req.ControllerID || ack.ProcessStart != peer.ProcessStart || !stopDigest(ack.Digest) {
+		return StopResult{}, ErrClaimStopIdentity
+	}
+	kernel, err := c.Kernel.VerifyStopped(ctx, target, inv, ack)
+	if err != nil {
+		return StopResult{}, err
+	}
+	evidenceAt := c.Now().UTC()
+	if evidenceAt.IsZero() || !stopDigest(kernel.InventorySHA256) || !stopDigest(kernel.LocalJournalSHA256) || len(kernel.CgroupIdentities) == 0 {
+		return StopResult{}, ErrClaimStopReceipt
+	}
+	receipt := StopReceipt{V: 1, ID: receiptID, Host: req.Host, Incarnation: req.Incarnation,
+		InstallationStamp: req.InstallationStamp, WriterSession: req.WriterSession, OperationID: req.OperationID,
+		Phase: req.Phase, ObligationID: req.ObligationID, Box: req.Box, Enrollment: req.Enrollment,
+		BootID: req.BootID, ControllerID: req.ControllerID, ClaimGen: observed.Claim.Gen,
+		DirectoryRevision: req.ExpectedDirectoryRevision, Kind: "stopped", EvidenceAt: evidenceAt, FenceID: fenceID,
+		InventorySHA256: kernel.InventorySHA256, LocalJournalSHA256: kernel.LocalJournalSHA256,
+		ProducerDrainDigest: ack.Digest, CgroupIdentities: append([]string(nil), kernel.CgroupIdentities...),
+		UnitInvocationIDs: append([]string(nil), kernel.UnitInvocationIDs...)}
+	body, err := json.Marshal(receipt)
+	if err != nil {
+		return StopResult{}, err
+	}
+	verify := func(_ context.Context, got hostguard.FenceTarget, exact []byte, at time.Time) error {
+		if got != target || !at.Equal(evidenceAt) || !bytes.Equal(exact, body) {
+			return ErrClaimStopReceipt
+		}
+		return nil
+	}
+	if err := c.Guard.CompleteFence(ctx, target, body, evidenceAt, verify); err != nil {
+		return StopResult{}, err
+	}
+	key := fmt.Sprintf("control/hosts/%s/evidence/%s/%s/%s.json", req.Host, req.OperationID, req.Box, receiptID)
+	sum := sha256.Sum256(body)
+	result := StopResult{Key: key, Digest: hex.EncodeToString(sum[:]), Bytes: append([]byte(nil), body...), EvidenceAt: evidenceAt}
+	if err := c.Publish(ctx, result); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func stopResultFromDurable(req StopRequest, durable hostguard.FenceReceipt) (StopResult, error) {
+	var receipt StopReceipt
+	if err := json.Unmarshal(durable.Bytes, &receipt); err != nil {
+		return StopResult{}, ErrClaimStopReceipt
+	}
+	if receipt.V != 1 || receipt.ID == "" || receipt.Host != req.Host || receipt.Incarnation != req.Incarnation ||
+		receipt.InstallationStamp != req.InstallationStamp || receipt.WriterSession != req.WriterSession ||
+		receipt.OperationID != req.OperationID || receipt.Phase != req.Phase || receipt.ObligationID != req.ObligationID ||
+		receipt.Box != req.Box || receipt.Enrollment != req.Enrollment || receipt.BootID != req.BootID ||
+		receipt.ControllerID != req.ControllerID || receipt.FenceID != durable.Target.FenceID ||
+		!receipt.EvidenceAt.Equal(durable.EvidenceAt) || !bytes.Equal(durable.Bytes, mustMarshalStopReceipt(receipt)) {
+		return StopResult{}, ErrClaimStopReceipt
+	}
+	key := fmt.Sprintf("control/hosts/%s/evidence/%s/%s/%s.json", req.Host, req.OperationID, req.Box, receipt.ID)
+	sum := sha256.Sum256(durable.Bytes)
+	return StopResult{Key: key, Digest: hex.EncodeToString(sum[:]), Bytes: append([]byte(nil), durable.Bytes...), EvidenceAt: durable.EvidenceAt}, nil
+}
+
+func mustMarshalStopReceipt(receipt StopReceipt) []byte {
+	b, _ := json.Marshal(receipt)
+	return b
+}
+
+// Publish retries only the exact bytes and key returned by FenceAndStop.
+func (c ClaimStopCoordinator) Publish(ctx context.Context, result StopResult) error {
+	if ctx == nil || c.Evidence == nil || result.Key == "" || len(result.Bytes) == 0 || result.EvidenceAt.IsZero() {
+		return ErrClaimStopUnavailable
+	}
+	var receipt StopReceipt
+	if err := json.Unmarshal(result.Bytes, &receipt); err != nil {
+		return ErrClaimStopReceipt
+	}
+	wantKey := fmt.Sprintf("control/hosts/%s/evidence/%s/%s/%s.json", receipt.Host, receipt.OperationID, receipt.Box, receipt.ID)
+	sum := sha256.Sum256(result.Bytes)
+	if result.Key != wantKey || result.Digest != hex.EncodeToString(sum[:]) || !result.EvidenceAt.Equal(receipt.EvidenceAt) ||
+		!bytes.Equal(result.Bytes, mustMarshalStopReceipt(receipt)) {
+		return ErrClaimStopReceipt
+	}
+	if _, err := c.Evidence.Put(ctx, result.Key, result.Bytes, ""); err == nil {
+		return nil
+	} else if !errors.Is(err, release.ErrCASConflict) {
+		return err
+	}
+	body, _, err := c.Evidence.Get(ctx, result.Key)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(body, result.Bytes) {
+		return ErrClaimStopReceipt
+	}
+	return nil
+}

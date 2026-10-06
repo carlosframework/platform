@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -625,5 +626,79 @@ func TestStartupRecoveryIntentReadsWithAHoldMarker(t *testing.T) {
 	}
 	if got := startupRecoveryIntent(context.Background(), dd, open, "kass-1"); got != layout.ModeNested || !opened {
 		t.Fatalf("intent = %q opened=%v, want nested read for a hold marker", got, opened)
+	}
+}
+
+func TestFastTickLayoutPrecedesClaimSerialNotify(t *testing.T) {
+	for _, occupied := range []bool{false, true} {
+		t.Run(map[bool]string{false: "empty", true: "full"}[occupied], func(t *testing.T) {
+			env := newFastFixture(t)
+			notify := make(chan struct{}, 1)
+			if occupied {
+				notify <- struct{}{}
+			}
+			wantBefore := len(notify)
+			d := env.deps(func() {})
+			d.serialNotify = notify
+			layoutCalls := 0
+			d.layoutLeg = func(context.Context) {
+				layoutCalls++
+				if len(notify) != wantBefore {
+					t.Error("claim notification preceded layout leg")
+				}
+			}
+			now := time.Unix(1754640000, 0)
+			if err := release.BumpSerial(t.Context(), env.store, now); err != nil {
+				t.Fatal(err)
+			}
+			fastTick(t.Context(), d, now)
+			fastTick(t.Context(), d, now.Add(10*time.Second))
+			if layoutCalls != 0 || len(notify) != wantBefore {
+				t.Fatal("seed or unchanged serial ran layout/claim notification")
+			}
+			if err := release.BumpSerial(t.Context(), env.store, now); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				fastTick(t.Context(), d, now.Add(20*time.Second))
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("serial notification blocked fast tick")
+			}
+			if layoutCalls != 1 || len(notify) != 1 {
+				t.Fatalf("layout calls=%d notifications=%d", layoutCalls, len(notify))
+			}
+		})
+	}
+}
+
+func TestSyncExecSerializedFencedClaimHost(t *testing.T) {
+	reg := restartTestRegistry(t)
+	store := release.NewDirStore(t.TempDir())
+	dd := t.TempDir()
+	host := "held.example.com"
+	if err := reg.Upsert(registry.Route{Host: host, Kind: "instance", Account: "bab", App: "app", Status: "ready", Socket: "/unused.sock"}); err != nil {
+		t.Fatal(err)
+	}
+	journal := provision.LayoutJournalPath(dd, host)
+	if err := os.MkdirAll(filepath.Dir(journal), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journal, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writes := hostwrite.Config{Enabled: true}
+	if err := syncExecSerialized(t.Context(), reg, store, nil, dd, nil, writes); err != nil {
+		t.Fatalf("fenced host required a claim provider: %v", err)
+	}
+	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncExecSerialized(t.Context(), reg, store, nil, dd, nil, writes); !errors.Is(err, hostwrite.ErrUnavailable) {
+		t.Fatalf("unfenced host lost its host-write option: %v", err)
 	}
 }

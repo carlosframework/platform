@@ -22,6 +22,7 @@ var (
 	ErrNotParticipant    = errors.New("hostguard: box is not authorized to activate")
 	ErrRetiredStamp      = errors.New("hostguard: installation stamp retired")
 	ErrOldStamp          = errors.New("hostguard: installation stamp predates local history")
+	ErrFenced            = errors.New("hostguard: execution denied by durable fence")
 )
 
 type ClaimReader interface {
@@ -73,35 +74,43 @@ func (g Guard) locked(ctx context.Context, host string, fn func(*recordDir) erro
 }
 
 func (g Guard) fresh(ctx context.Context, host string) (*hostclaim.Claim, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if g.Claims == nil {
-		return nil, ErrNoClaims
-	}
-	obs, err := g.Claims.Read(ctx, host)
+	obs, err := g.freshObserved(ctx, host)
 	if err != nil {
 		return nil, err
 	}
+	return obs.Claim, nil
+}
+
+func (g Guard) freshObserved(ctx context.Context, host string) (hostclaim.Observed, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return hostclaim.Observed{}, err
+	}
+	if g.Claims == nil {
+		return hostclaim.Observed{}, ErrNoClaims
+	}
+	obs, err := g.Claims.Read(ctx, host)
+	if err != nil {
+		return hostclaim.Observed{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return hostclaim.Observed{}, err
 	}
 	if obs.Host != host {
-		return nil, ErrMalformedClaim
+		return hostclaim.Observed{}, ErrMalformedClaim
 	}
 	if obs.Absent {
-		return nil, ErrNoClaim
+		return hostclaim.Observed{}, ErrNoClaim
 	}
 	if obs.Claim == nil || obs.Claim.Host != host {
-		return nil, ErrMalformedClaim
+		return hostclaim.Observed{}, ErrMalformedClaim
 	}
 	if obs.Claim.Holder == nil {
-		return nil, ErrNoHolder
+		return hostclaim.Observed{}, ErrNoHolder
 	}
 	if obs.Claim.Holder.Incarnation == "" {
-		return nil, ErrMalformedClaim
+		return hostclaim.Observed{}, ErrMalformedClaim
 	}
-	return obs.Claim, nil
+	return obs, nil
 }
 
 func (g Guard) With(ctx context.Context, host string, captured Captured, check func(*hostclaim.Claim) error, fn func() error) error {
@@ -131,6 +140,14 @@ func (g Guard) With(ctx context.Context, host string, captured Captured, check f
 		}
 		if captured.Stamp != r.ActiveStamp {
 			return ErrStampMismatch
+		}
+		if r.ActiveFence != nil && r.ActiveFence.matchesSession(c, captured) {
+			return ErrFenced
+		}
+		for _, receipt := range r.FenceJournal {
+			if receipt.Target.matchesSession(c, captured) {
+				return ErrFenced
+			}
 		}
 		if fn == nil {
 			return ErrInvalidInput
@@ -170,8 +187,12 @@ func (g Guard) Activate(ctx context.Context, host, box string, participant func(
 		if err != nil && !errors.Is(err, ErrNoRecord) {
 			return err
 		}
-		if errors.Is(err, ErrNoRecord) || r.Incarnation != c.Holder.Incarnation {
+		if errors.Is(err, ErrNoRecord) {
 			r = record{V: 1, Host: host, Incarnation: c.Holder.Incarnation, RetiredStamps: []uint64{}}
+		} else if r.Incarnation != c.Holder.Incarnation {
+			// Fence evidence belongs to the machine, not the successor holder.
+			// Preserve it so delayed cleanup can prove and retire only its target.
+			r = record{V: 1, Host: host, Incarnation: c.Holder.Incarnation, RetiredStamps: []uint64{}, ActiveFence: r.ActiveFence, FenceJournal: r.FenceJournal}
 		} else {
 			for _, s := range r.RetiredStamps {
 				if stamp == s {

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/caps"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -32,6 +33,8 @@ var adoptPlatform = runtime.GOOS + "-" + runtime.GOARCH
 type PassOption func(*passConfig)
 
 type passConfig struct {
+	hostWrites                     hostwrite.Config
+	selectedRestart, selectedStart hostwrite.Callback
 	// nag is where the canary-TTL nag (spec §5) is printed; nil (the
 	// default — every call site that does not pass NagExpiredCanaries)
 	// means the nag never fires at all, not even to a discarded writer.
@@ -311,6 +314,17 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	}
 	adopts := func(rt registry.Route) bool {
 		return Adoptable(rt) && (extra == nil || extra(rt))
+	}
+	selected := make(map[string]hostwrite.Work, len(routes))
+	for _, rt := range routes {
+		if !adopts(rt) {
+			continue
+		}
+		work, selectErr := cfg.hostWrites.Select(ctx, rt.Host, "release")
+		if selectErr != nil {
+			return fmt.Errorf("%s: select release work: %w", rt.Host, selectErr)
+		}
+		selected[rt.Host] = work
 	}
 
 	// Resolve every distinct (Account, App, Channel) once. Verification
@@ -774,7 +788,7 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			continue
 		}
 		ptr := pointers[groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}]
-		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, restart, now, cfg, routeHolds(rt), bakeIgnore(rt))
+		adoptHost(ctx, selected[rt.Host], reg, s, optDir, bake, poisoned, rt, ptr, restart, now, cfg, routeHolds(rt), bakeIgnore(rt))
 	}
 	for _, rt := range hibernating {
 		ptr := pointers[groupKey{RouteAccount(rt), rt.App, routeChannel(rt)}]
@@ -789,7 +803,7 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 		// no-op on a stopped unit). The flag says a route MAY sleep, not that
 		// it is asleep now, and a warm exec child must not keep serving a
 		// binary its symlink no longer names.
-		adoptHost(ctx, reg, s, optDir, bake, poisoned, rt, ptr, cfg.restartHibernating, now, cfg, routeHolds(rt), bakeIgnore(rt))
+		adoptHost(ctx, selected[rt.Host], reg, s, optDir, bake, poisoned, rt, ptr, cfg.restartHibernating, now, cfg, routeHolds(rt), bakeIgnore(rt))
 	}
 	return nil
 }
@@ -898,7 +912,7 @@ func RouteAccount(rt registry.Route) string {
 // means the supply-chain window does not CURRENTLY apply to this app on
 // this box (not declared production, or declared off and past the ratchet);
 // the caller computes it once per route from the flag it read this pass.
-func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir string, bake *FirstSeen, poisoned map[string]bool, rt registry.Route, ptr *ChannelPointer, restart func(host string) error, now time.Time, cfg passConfig, holds map[string]time.Duration, ignore bool) {
+func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry, s Store, optDir string, bake *FirstSeen, poisoned map[string]bool, rt registry.Route, ptr *ChannelPointer, restart func(host string) error, now time.Time, cfg passConfig, holds map[string]time.Duration, ignore bool) {
 	if ptr == nil {
 		return
 	}
@@ -968,8 +982,17 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		// privileged pass would finish; everything else (bucket, signature,
 		// manifest) fails the same way as root. See OnStageBlocked.
 		if cfg.stageBlocked != nil && stageBlocked(err) {
-			cfg.stageBlocked(rt.Host, ver, err)
+			// No manifest identity exists on this refusal path, so there is no
+			// admitted host mutation to relay under lifecycle mode.
+			if !cfg.hostWrites.Enabled {
+				cfg.stageBlocked(rt.Host, ver, err)
+			}
 		}
+		return
+	}
+	id, err := releaseIdentity(m)
+	if err != nil {
+		fmt.Printf("  %s: release identity: %v\n", rt.Host, err)
 		return
 	}
 
@@ -1000,7 +1023,11 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		plan, err = capabilityPlan(rt, m, restart != nil)
 		var res caps.Result
 		if err == nil {
-			res, err = caps.Converge(*cfg.capsOps, plan)
+			err = withReleaseWork(ctx, work, id, func() error {
+				var convergeErr error
+				res, convergeErr = caps.Converge(*cfg.capsOps, plan)
+				return convergeErr
+			})
 			prev = res.Prev
 		}
 		if err != nil {
@@ -1032,7 +1059,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 			// Prev is empty and would be read as "this route had no drop-ins"
 			// — that is a deletion, not a restore.
 			if res.Changed {
-				if err := caps.Restore(*cfg.capsOps, prev); err != nil {
+				if err := withReleaseWork(ctx, work, id, func() error { return caps.Restore(*cfg.capsOps, prev) }); err != nil {
 					fmt.Printf("  %s: restoring the previous version's capability drop-ins: %v\n", rt.Host, err)
 				}
 			}
@@ -1042,7 +1069,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		converged = true
 	}
 
-	if err := PointLive(optDir, rt.Host, RouteAccount(rt), ver, rt.App); err != nil {
+	if err := withReleaseWork(ctx, work, id, func() error { return PointLive(optDir, rt.Host, RouteAccount(rt), ver, rt.App) }); err != nil {
 		// The symlink did not move, so the box is still serving cur — and the
 		// unit shape on disk is the new version's. Put the old one back, or a
 		// port the running binary never asked for stays publicly bound.
@@ -1051,7 +1078,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		// names" means removing what this pass just wrote.
 		rolled := ""
 		if converged {
-			if rerr := caps.Restore(*cfg.capsOps, prev); rerr != nil {
+			if rerr := withReleaseWork(ctx, work, id, func() error { return caps.Restore(*cfg.capsOps, prev) }); rerr != nil {
 				fmt.Printf("  %s: restoring the previous version's capability drop-ins: %v\n", rt.Host, rerr)
 			} else {
 				rolled = " — restored the capability drop-ins the symlink still names"
@@ -1062,7 +1089,11 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		// swap its live symlink. Relay that write refusal too, or the fast
 		// loop never requests another pass once the artifact exists.
 		if cfg.stageBlocked != nil && stageBlocked(err) {
-			cfg.stageBlocked(rt.Host, ver, err)
+			if guardErr := withReleaseWork(ctx, work, id, func() error { return nil }); guardErr != nil {
+				fmt.Printf("  %s: release authority changed before privileged staging relay: %v\n", rt.Host, guardErr)
+			} else {
+				cfg.stageBlocked(rt.Host, ver, err)
+			}
 		}
 		return
 	}
@@ -1084,6 +1115,10 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 	}
 
 	if restart != nil {
+		if err := withReleaseWork(ctx, work, id, func() error { return nil }); err != nil {
+			fmt.Printf("  %s: release authority changed before restart: %v\n", rt.Host, err)
+			return
+		}
 		// A converged DAEMON's restart is caps.Restart, not the caller's
 		// callback: this is the only call site that knows the plan, and it is
 		// the only restart whose error must be real. rootRestartRoute's
@@ -1095,7 +1130,13 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 		// on this path would panic the root adopt pass for the whole box.
 		var rerr error
 		daemonRestart := converged && plan.Set != nil && plan.Set.Daemon
-		if daemonRestart {
+		if cfg.hostWrites.Enabled {
+			if cfg.selectedRestart == nil {
+				rerr = hostwrite.ErrUnavailable
+			} else {
+				rerr = cfg.selectedRestart(ctx, hostwrite.Selection{Host: rt.Host, Work: work, Identity: id})
+			}
+		} else if daemonRestart {
 			rerr = caps.Restart(*cfg.capsOps, plan)
 		} else {
 			rerr = restart(rt.Host)
@@ -1117,7 +1158,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 			poisoned[ver] = true
 			rolledBack := false
 			if cur != "" {
-				if perr := PointLive(optDir, rt.Host, RouteAccount(rt), cur, rt.App); perr != nil {
+				if perr := withReleaseWork(ctx, work, id, func() error { return PointLive(optDir, rt.Host, RouteAccount(rt), cur, rt.App) }); perr != nil {
 					fmt.Printf("  %s: could not roll the symlink back to %s: %v\n", rt.Host, cur, perr)
 				} else {
 					rolledBack = true
@@ -1142,7 +1183,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 				// Bytes are not a binding: Restore re-runs the socket
 				// sequence itself when the socket half moves, or the MX
 				// stays off :25 after a rollback.
-				if err := caps.Restore(*cfg.capsOps, prev); err != nil {
+				if err := withReleaseWork(ctx, work, id, func() error { return caps.Restore(*cfg.capsOps, prev) }); err != nil {
 					fmt.Printf("  %s: restoring the previous version's capability drop-ins: %v\n", rt.Host, err)
 					rolled = " but could not restore the previous version's capability drop-ins"
 				} else {
@@ -1192,7 +1233,21 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 			// same way while the old process still serves — the two errors on
 			// the line tell them apart.
 			if cfg.startUnit != nil && rolledBack && !daemonRestart {
-				if serr := cfg.startUnit(rt.Host); serr != nil {
+				if guardErr := withReleaseWork(ctx, work, id, func() error { return nil }); guardErr != nil {
+					fmt.Printf("  %s: release authority changed before rollback start: %v\n", rt.Host, guardErr)
+					return
+				}
+				var serr error
+				if cfg.hostWrites.Enabled {
+					if cfg.selectedStart == nil {
+						serr = hostwrite.ErrUnavailable
+					} else {
+						serr = cfg.selectedStart(ctx, hostwrite.Selection{Host: rt.Host, Work: work, Identity: id})
+					}
+				} else {
+					serr = cfg.startUnit(rt.Host)
+				}
+				if serr != nil {
 					fmt.Printf("  %s: rolled back to %s but could not start it: %v — this host may be serving nothing\n",
 						rt.Host, cur, serr)
 				}
@@ -1200,7 +1255,7 @@ func adoptHost(ctx context.Context, reg *registry.Registry, s Store, optDir stri
 			return
 		}
 	}
-	if err := reg.SetVersions(rt.Host, ver, cur); err != nil {
+	if err := withReleaseWork(ctx, work, id, func() error { return reg.SetVersions(rt.Host, ver, cur) }); err != nil {
 		fmt.Printf("  %s: repointed but recording the version failed: %v\n", rt.Host, err)
 		return
 	}

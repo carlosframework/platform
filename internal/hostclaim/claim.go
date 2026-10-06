@@ -58,6 +58,7 @@ type Holder struct {
 	Session     uint64            `json:"session,omitempty"`
 	WriterBox   string            `json:"writer_box,omitempty"`
 	Admissions  []AdmissionRecord `json:"admissions,omitempty"`
+	WakeRetry   *WakeRetry        `json:"wake_retry,omitempty"`
 }
 
 type AdmissionRecord struct {
@@ -252,6 +253,13 @@ func (c *Claim) Validate() error {
 			if record.Region == "" {
 				return fmt.Errorf("%w: admission without region", ErrMalformed)
 			}
+		}
+		if err := h.WakeRetry.validate(); err != nil {
+			return err
+		}
+		if h.WakeRetry != nil && h.WakeRetry.State == "attempting" && h.WakeRetry.Attempt.Session != 0 &&
+			(h.WakeRetry.Attempt.Session != h.Session || h.WakeRetry.Attempt.Box != h.WriterBox) {
+			return fmt.Errorf("%w: wake retry attempt is not the live writer session", ErrMalformed)
 		}
 	}
 	if len(c.RetiredIncarnations) > retiredCap {

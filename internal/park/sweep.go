@@ -3,6 +3,7 @@ package park
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -243,13 +244,58 @@ func parkedGenerations(c *hostclaim.Claim, v View, chores []hostclaim.Obligation
 // EvidenceAt is genuine prior stop/fence evidence for the residue. A sweep
 // must not substitute now for evidence, even on a free host.
 func (e Engine) Sweep(ctx context.Context, host, legacyIncarnation string, evidenceAt time.Time, requestLimit time.Duration) (Decision, error) {
+	return e.sweep(ctx, hostclaim.Observed{Host: host}, nil, legacyIncarnation, evidenceAt, requestLimit, false)
+}
+
+// SweepObserved binds retirement evidence to the exact claim observation and
+// complete version census from which it was verified. Any claim or namespace
+// change requires new evidence; it is never folded into the old timestamp.
+func (e Engine) SweepObserved(ctx context.Context, expected hostclaim.Observed, versions []lease.ObjectVersion, legacyIncarnation string, evidenceAt time.Time, requestLimit time.Duration) (Decision, error) {
+	if expected.Host == "" || expected.Absent || expected.Claim == nil || expected.ETag == "" {
+		return Decision{}, ErrUnsafe
+	}
+	return e.sweep(ctx, expected, versions, legacyIncarnation, evidenceAt, requestLimit, true)
+}
+
+func sameCensus(a, b []lease.ObjectVersion) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	indexed := make(map[Ref]lease.ObjectVersion, len(a))
+	for _, version := range a {
+		r := ref(version)
+		if r.Key == "" || r.VersionID == "" {
+			return false
+		}
+		if _, duplicate := indexed[r]; duplicate {
+			return false
+		}
+		indexed[r] = version
+	}
+	seen := make(map[Ref]bool, len(b))
+	for _, version := range b {
+		r := ref(version)
+		want, ok := indexed[r]
+		if !ok || seen[r] || !reflect.DeepEqual(want, version) {
+			return false
+		}
+		seen[r] = true
+	}
+	return true
+}
+
+func (e Engine) sweep(ctx context.Context, expected hostclaim.Observed, expectedVersions []lease.ObjectVersion, legacyIncarnation string, evidenceAt time.Time, requestLimit time.Duration, bound bool) (Decision, error) {
 	var empty Decision
 	if e.View == nil || e.NewID == nil || e.Authorize == nil {
 		return empty, ErrUnsafe
 	}
+	host := expected.Host
 	obs, err := hostclaim.Read(ctx, e.Claims, host)
 	if err != nil {
 		return empty, err
+	}
+	if bound && (obs.ETag != expected.ETag || !reflect.DeepEqual(obs.Claim, expected.Claim)) {
+		return empty, ErrChanged
 	}
 	v, err := e.View(ctx, obs)
 	if err != nil {
@@ -258,6 +304,9 @@ func (e Engine) Sweep(ctx context.Context, host, legacyIncarnation string, evide
 	vs, err := e.Discover(ctx, host)
 	if err != nil {
 		return empty, err
+	}
+	if bound && !sameCensus(vs, expectedVersions) {
+		return empty, ErrChanged
 	}
 	d, err := Decide(obs, v, vs, legacyIncarnation)
 	if err != nil || len(d.Candidates) == 0 {
@@ -291,6 +340,15 @@ func (e Engine) Sweep(ctx context.Context, host, legacyIncarnation string, evide
 	generations, err := parkedGenerations(obs.Claim, v, chores, vs)
 	if err != nil {
 		return d, err
+	}
+	if bound {
+		fresh, discoverErr := e.Discover(ctx, host)
+		if discoverErr != nil {
+			return d, discoverErr
+		}
+		if !sameCensus(fresh, expectedVersions) {
+			return d, ErrChanged
+		}
 	}
 	_, err = hostclaim.Update(ctx, e.Claims, obs, func(c *hostclaim.Claim) error {
 		if c.Holder != nil {

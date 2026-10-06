@@ -177,6 +177,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/fleetapi"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/layout"
@@ -200,7 +201,22 @@ func dataDir() string {
 // edge.Run's (-registry, -dev, -http, -https, ...): the args pass through to
 // edge.RunWithActivator, which owns the serving loop and blocks until
 // SIGTERM/SIGINT.
-func RunAgent(args []string) {
+func RunAgent(args []string) { runAgent(args, productionClaimFactory) }
+
+// productionClaimFactory is the fail-closed production seam until Plan 8
+// supplies verified roster, evidence, lease, and move providers. Startup does
+// not call it while CARLOS_HOST_CLAIM is disabled.
+func productionClaimFactory(context.Context) (ClaimProviders, error) {
+	return ClaimProviders{}, hostwrite.ErrUnavailable
+}
+
+func runAgent(args []string, buildClaims ClaimFactory) {
+	agentCtx, cancelAgent := context.WithCancel(context.Background())
+	defer cancelAgent()
+	claims, err := newClaimWiring(agentCtx, os.Getenv, buildClaims)
+	if err != nil {
+		log.Fatalf("agent: host claims: %v", err)
+	}
 	dd := dataDir()
 	regPath := peekRegistryPath(args, dd)
 	// A second handle on the same registry file the edge opens — the registry
@@ -248,6 +264,9 @@ func RunAgent(args []string) {
 	cfg, err := activator.ConfigFromEnv()
 	if err != nil {
 		log.Fatalf("agent: %v", err)
+	}
+	if err := configureWakeClaims(claims, cfg); err != nil {
+		log.Fatalf("agent: host claims: %v", err)
 	}
 
 	// Fleet box identity (customer-fleets plan, Task 6 fix round — controller
@@ -495,12 +514,27 @@ func RunAgent(args []string) {
 	}
 	schedStore, schedErr := openDeployStore(context.Background())
 	sd := armSchedule(reg, schedStore, schedErr, svc, sink, dd)
+	if err := configureScheduleClaims(claims, sd); err != nil {
+		log.Fatalf("agent: host claims: %v", err)
+	}
 	if sd != nil {
 		sd.runner.Start(context.Background()) // runs until the process ends, like every loop below
 	}
+	serialClaims := make(chan struct{}, 1)
+	if err := claims.startRegional(agentCtx, serialClaims, func(err error) { log.Printf("agent: regional claims: %v", err) }); err != nil {
+		log.Fatalf("agent: regional claims: %v", err)
+	}
+	defer func() {
+		cancelAgent()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := claims.close(ctx); err != nil {
+			log.Printf("agent: regional claims shutdown: %v", err)
+		}
+	}()
 
-	go adoptLoop(reg, svc, sd)
-	go fastConvergeLoop(reg, svc, sd)
+	go adoptLoop(reg, svc, sd, claims.Writes)
+	go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims)
 	if logSink != nil {
 		go logshipLoop(logSink, status.Label(readMachineID()))
 	}
@@ -540,8 +574,8 @@ func RunAgent(args []string) {
 	// The sweep reads the registry only through this closure — the stamped
 	// bespoke units to sample beside the carlos- ones, re-read each tick.
 	go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) })
-	go configSyncLoop(reg, svc, dd)
-	go configGenLoop(reg, svc, dd)
+	go configSyncLoop(reg, svc, dd, claims.Writes)
+	go configGenLoop(reg, svc, dd, claims.Writes)
 	go socketAdvisoryLoop(reg, svc)
 
 	// The same serving loop as `carlos edge`, with the activator injected.
@@ -634,6 +668,34 @@ func RunAgent(args []string) {
 	// and releases the lock, so the next box (or this one, a second later)
 	// takes over immediately.
 	stopHousekeeper()
+}
+
+func configureWakeClaims(w *ClaimWiring, cfg *activator.Config) error {
+	if w == nil {
+		return hostwrite.ErrUnavailable
+	}
+	if !w.Writes.Enabled {
+		return nil
+	}
+	if cfg == nil || w.Providers.Wake == nil || w.Writes.Selector == nil {
+		return hostwrite.ErrUnavailable
+	}
+	cfg.HostWrites, cfg.Claims = w.Writes, w.Providers.Wake
+	return nil
+}
+
+func configureScheduleClaims(w *ClaimWiring, sd *scheduleDeps) error {
+	if w == nil {
+		return hostwrite.ErrUnavailable
+	}
+	if !w.Writes.Enabled {
+		return nil
+	}
+	if sd == nil || sd.runner == nil || sd.conv == nil || w.Writes.Selector == nil {
+		return hostwrite.ErrUnavailable
+	}
+	sd.runner.HostWrites, sd.conv.HostWrites = w.Writes, w.Writes
+	return nil
 }
 
 // --- Task 8: the agent socket's retry/backoff, and the worker boot pass ----
@@ -844,7 +906,7 @@ func materializeHook(reg *registry.Registry, dd string) func(context.Context, st
 // sd carries the scheduled-work converger; this loop is its HOURLY floor (the
 // fast one rides the serial in fastConvergeLoop). sd.converge is a no-op when
 // the box has no deploy store — the agent logged that once at arming.
-func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps) {
+func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps, writes hostwrite.Config) {
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
@@ -908,7 +970,7 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps)
 		if err := release.Pass(ctx, reg, store, pub, optDir, restart,
 			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir())),
 			release.RestartHibernating(restart),
-			release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit))); err != nil {
+			release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit)), release.WithHostWrites(writes)); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
 		}
 		// The schedule converge's hourly floor (schedule spec §6.2), AFTER the
@@ -930,7 +992,7 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps)
 // the readers; the root adopt path keeps the unit-backed half
 // (/etc/carlos/apps needs root). Inert until CARLOS_SECRETS_KEY is set,
 // the same convention as every other optional loop.
-func configSyncLoop(reg *registry.Registry, svc *activator.Service, dd string) {
+func configSyncLoop(reg *registry.Registry, svc *activator.Service, dd string, writes hostwrite.Config) {
 	raw := os.Getenv("CARLOS_SECRETS_KEY")
 	if raw == "" {
 		log.Printf("agent: config sync loop disabled: CARLOS_SECRETS_KEY not set")
@@ -952,7 +1014,7 @@ func configSyncLoop(reg *registry.Registry, svc *activator.Service, dd string) {
 	for {
 		time.Sleep(delay)
 		delay = time.Hour + rand.N(10*time.Minute)
-		if err := syncExecSerialized(ctx, reg, store, priv, dd, svc); err != nil {
+		if err := syncExecSerialized(ctx, reg, store, priv, dd, svc, writes); err != nil {
 			log.Printf("agent: config sync: %v", err)
 		}
 	}
@@ -973,11 +1035,14 @@ var configSyncMu sync.Mutex
 // syncExecSerialized is the one way either config loop runs SyncExec — the
 // mutex lives in a shared wrapper, not at the call sites, so a future third
 // caller cannot forget it.
-func syncExecSerialized(ctx context.Context, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service) error {
+func syncExecSerialized(ctx context.Context, reg *registry.Registry, store release.Store, priv *ecdh.PrivateKey, dd string, svc *activator.Service, writes ...hostwrite.Config) error {
 	configSyncMu.Lock()
 	defer configSyncMu.Unlock()
-	return appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc), os.Getenv("PLATFORM_APPS_DOMAIN"), configAckFunc(ctx, store, "agent"),
-		appconfig.SkipFenced(func(host string) bool { return layout.JournalPresent(dd, host) }))
+	opts := []appconfig.SyncOption{appconfig.SkipFenced(func(host string) bool { return layout.JournalPresent(dd, host) })}
+	for _, cfg := range writes {
+		opts = append(opts, appconfig.WithHostWrite(cfg))
+	}
+	return appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc), os.Getenv("PLATFORM_APPS_DOMAIN"), configAckFunc(ctx, store, "agent"), opts...)
 }
 
 // configAckFunc builds the callback config sync's two passes (the root
@@ -1369,7 +1434,7 @@ func (t *stageThrottle) request(host, ver string) {
 //
 // Thin and untested by convention, like adoptLoop/statusLoop — the tick's
 // whole decision lives in genPollPass, which is tested.
-func configGenLoop(reg *registry.Registry, svc *activator.Service, dd string) {
+func configGenLoop(reg *registry.Registry, svc *activator.Service, dd string, writes hostwrite.Config) {
 	raw := os.Getenv("CARLOS_SECRETS_KEY")
 	if raw == "" {
 		log.Printf("agent: config generation loop disabled: CARLOS_SECRETS_KEY not set")
@@ -1424,7 +1489,7 @@ func configGenLoop(reg *registry.Registry, svc *activator.Service, dd string) {
 		if !execChanged {
 			continue
 		}
-		if err := syncExecSerialized(ctx, reg, store, priv, dd, svc); err != nil {
+		if err := syncExecSerialized(ctx, reg, store, priv, dd, svc, writes); err != nil {
 			log.Printf("agent: config generation sync: %v", err)
 		}
 	}
@@ -1478,6 +1543,7 @@ type fastDeps struct {
 	step         map[string]time.Duration
 	restartHold  map[string]*restartFailure // hosts held out of the sweep after a failed restart; see noteRestartFailed
 	serialBroken bool                       // last ReadSerial failed and was logged; reset on success
+	serialNotify chan<- struct{}
 }
 
 // restartFailure is one host's cross-pass memo of a version its restart
@@ -1894,6 +1960,12 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 			if d.layoutLeg != nil {
 				d.layoutLeg(ctx)
 			}
+			if d.serialNotify != nil {
+				select {
+				case d.serialNotify <- struct{}{}:
+				default:
+				}
+			}
 			// The platform self-update leg rides the move too, last: a
 			// `carlos system update` is a console action like any other, and
 			// this is what makes a promote noticed in seconds instead of at
@@ -1958,7 +2030,7 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 //
 // Thin and untested by convention, like adoptLoop/statusLoop — the tick's
 // whole decision lives in fastTick/fastMembers, which are tested.
-func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps) {
+func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps, writes hostwrite.Config, serialNotify chan<- struct{}) {
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
@@ -1980,11 +2052,11 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// observer (observeRestart): a failed restart holds its host out of the
 	// sweep instead of the sweep re-cycling the service every tick. The
 	// remaining fields are filled in right below.
-	d := &fastDeps{reg: reg, store: store, pub: pub, optDir: optDir}
+	d := &fastDeps{reg: reg, store: store, pub: pub, optDir: optDir, serialNotify: serialNotify}
 	restart := d.observeRestart(makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, adoptBounceFn(svc)))
 	// Built once, used by both pass shapes below — see fastPassOpts for the
 	// DO-NOT list and why the stage requester is per-loop, not per-tick.
-	opts := fastPassOpts(dd, stageRequester(dd), restart, makeStartRoute(reg, systemctlStartUnit))
+	opts := append(fastPassOpts(dd, stageRequester(dd), restart, makeStartRoute(reg, systemctlStartUnit)), release.WithHostWrites(writes))
 	// The restart check's memory (issue #113, narrowed requests added by
 	// discussion #16), seeded ONCE here — two reads per app at arming (the
 	// app-wide generation and the narrowed request log) and never again except
@@ -2060,7 +2132,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		}
 		mark("adopt")
 		if priv != nil {
-			if err := syncExecSerialized(ctx, reg, store, priv, dd, svc); err != nil {
+			if err := syncExecSerialized(ctx, reg, store, priv, dd, svc, writes); err != nil {
 				log.Printf("agent: fast converge config sync: %v", err)
 			}
 			mark("config")
@@ -3521,7 +3593,13 @@ func openStatusStore(ctx context.Context, getenv func(string) string) (release.S
 // capability converge, or nag about canaries. It deliberately needs NO release
 // key and NO secrets key — restarting verifies no signature and renders no
 // config — so a box missing either still honours it.
-func RunAdopt(args []string) {
+func RunAdopt(args []string) { runAdopt(args, productionClaimFactory) }
+
+func runAdopt(args []string, buildClaims ClaimFactory) {
+	claims, err := newClaimWiring(context.Background(), os.Getenv, buildClaims)
+	if err != nil {
+		log.Fatalf("adopt: host claims: %v", err)
+	}
 	fs := flag.NewFlagSet("adopt", flag.ExitOnError)
 	regPath := fs.String("registry", filepath.Join(dataDir(), "registry.db"), "registry database")
 	configOnly := fs.Bool("config-only", false, "sync unit-backed config and restart changed routes only: no release adoption, no canary nag")
@@ -3641,7 +3719,7 @@ func RunAdopt(args []string) {
 		secretsPriv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
 		if err != nil {
 			log.Printf("adopt: config sync disabled: %v", err)
-		} else if err := appconfig.Sync(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restart, configAckFunc(ctx, store, "adopt")); err != nil {
+		} else if err := appconfig.Sync(ctx, reg, store, secretsPriv, appconfig.DefaultEnvDir, restart, configAckFunc(ctx, store, "adopt"), claims.Writes); err != nil {
 			log.Printf("adopt: config sync: %v", err)
 		}
 	}
@@ -3726,7 +3804,7 @@ func RunAdopt(args []string) {
 	// run). -stage-only keeps it for the same reason it keeps the converge:
 	// a relayed stage is exactly the request that performs such a restart.
 	passOpts := []release.PassOption{release.WithCapabilities(caps.Ops{}), release.BakeDir(dataDir()),
-		release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit))}
+		release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit)), release.WithHostWrites(claims.Writes)}
 	if !*stageOnly {
 		passOpts = append(passOpts, release.NagExpiredCanaries(os.Stdout))
 	}

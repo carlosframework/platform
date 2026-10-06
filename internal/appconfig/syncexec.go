@@ -45,6 +45,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -95,13 +96,40 @@ func ConfigEnvPath(dataDir string, rt registry.Route) string {
 //
 // opts adjust one pass; see SkipFenced.
 func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, appsDomain string, ack func(ConfigAck), opts ...SyncOption) error {
+	return SyncExecWithCallbacks(ctx, reg, s, priv, dataDir, appsDomain, Callbacks{Restart: bounce, Ack: ack}, opts...)
+}
+
+func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s release.Store, priv *ecdh.PrivateKey, dataDir, appsDomain string, callbacks Callbacks, opts ...SyncOption) error {
 	var o syncOptions
 	for _, opt := range opts {
 		opt(&o)
 	}
+	if o.hostWriteCount > 1 {
+		return errHostWriteOptions
+	}
+	hostWrites := o.hostWrites
+	bounce, ack := callbacks.Restart, callbacks.Ack
+	if hostWrites.Enabled && bounce == nil && callbacks.SelectedRestart != nil {
+		bounce = func(string) error { return hostwrite.ErrUnavailable }
+	}
 	routes, err := reg.List()
 	if err != nil {
 		return err
+	}
+	callbacks.enabled = hostWrites.Enabled
+	selected := map[string]hostwrite.Work{}
+	for _, rt := range routes {
+		if !execSyncable(rt) && !execSidecarCandidate(rt) && !execAddrCandidate(rt) {
+			continue
+		}
+		if o.fenced != nil && o.fenced(rt.Host) {
+			continue
+		}
+		work, selectErr := hostWrites.Select(ctx, rt.Host, "config")
+		if selectErr != nil {
+			return fmt.Errorf("%s: select config work: %w", rt.Host, selectErr)
+		}
+		selected[rt.Host] = work
 	}
 	// hostSet names every route on this box, in or out of scope, so the
 	// namespace-collision guard below sees a route x.config even though
@@ -419,7 +447,7 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		// wrong one by the time the pass finishes. Nothing is written or
 		// removed for it; the next pass after the move renders it where the
 		// row then says.
-		if o.fenced != nil && o.fenced(rt.Host) {
+		if _, ok := selected[rt.Host]; !ok {
 			fmt.Printf("  %s: layout migration in flight; bundle not written this pass\n", rt.Host)
 			continue
 		}
@@ -584,7 +612,14 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 		if m != nil || inst != nil {
 			m = applyInstanceOverlay(k.app, m, inst)
 		}
-		syncExecHost(rt, m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, instETag, ack)
+		hostCallbacks := callbacks
+		if hostBounce == nil {
+			hostCallbacks.Restart = nil
+			hostCallbacks.SelectedRestart = nil
+		}
+		if err := syncExecHostClaimed(ctx, selected[rt.Host], rt, m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, instETag, ack, hostCallbacks); err != nil && hostWrites.Enabled {
+			return err
+		}
 	}
 	// Stale-secrets notice (issue #18 design ruling, ratified 2026-08-03
 	// review): an addr-shaped route whose app is DEFINITIVELY not opted in
@@ -637,8 +672,34 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 	if len(routes) == 0 {
 		return nil
 	}
-	reapConfigEnv(routes, dataDir)
+	if !hostWrites.Enabled {
+		reapConfigEnv(routes, dataDir)
+	} else {
+		reapSelectedConfigTemps(ctx, dataDir, selected)
+	}
 	return nil
+}
+
+func reapSelectedConfigTemps(ctx context.Context, dataDir string, selected map[string]hostwrite.Work) {
+	ents, err := os.ReadDir(dataDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range ents {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), configEnvSuffix+".tmp") {
+			continue
+		}
+		host := strings.TrimSuffix(entry.Name(), configEnvSuffix+".tmp")
+		work := selected[host]
+		if work == nil {
+			continue
+		}
+		if err := guarded(ctx, work, renderedIdentity(nil, false, false, false), func() error {
+			return os.Remove(filepath.Join(dataDir, entry.Name()))
+		}); err != nil {
+			fmt.Printf("  %s: remove stale config temp file: %v\n", entry.Name(), err)
+		}
+	}
 }
 
 // SyncOption adjusts one SyncExec pass. The options are variadic so the
@@ -646,7 +707,16 @@ func SyncExec(ctx context.Context, reg *registry.Registry, s release.Store, priv
 type SyncOption func(*syncOptions)
 
 type syncOptions struct {
-	fenced func(host string) bool
+	fenced         func(host string) bool
+	hostWrites     hostwrite.Config
+	hostWriteCount int
+}
+
+func WithHostWrite(cfg hostwrite.Config) SyncOption {
+	return func(o *syncOptions) {
+		o.hostWrites = cfg
+		o.hostWriteCount++
+	}
 }
 
 // SkipFenced makes SyncExec leave alone every in-scope route for which
@@ -1123,21 +1193,38 @@ const execAddrConfigHeader = `# Written by carlos (SyncExec, issue #18). Carlos 
 // this platform never restarts at all, so that shape's cutover is a
 // member acknowledgement, `carlos relay adopted`, instead).
 func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, header, instETag string, ack func(ConfigAck)) {
+	_ = syncExecHostClaimed(context.Background(), legacyHostWork{}, rt, m, key, priv, dataDir, bounce, header, instETag, ack)
+}
+
+func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, key string, priv *ecdh.PrivateKey, dataDir string, bounce func(host string) error, header, instETag string, ack func(ConfigAck), options ...Callbacks) error {
+	callbacks := configCallbacks(work, bounce, ack, options)
 	if rt.Host == "" || rt.Host == "." || rt.Host == ".." || rt.Host != filepath.Base(rt.Host) {
 		fmt.Printf("  %q: not a bare hostname, refusing to derive a config file path from it\n", rt.Host)
-		return
+		return nil
 	}
 	path := ConfigEnvPath(dataDir, rt)
 	if m == nil {
-		if err := os.Remove(path); err != nil {
+		id := renderedIdentity(nil, false, rt.Environment != "", instETag != "")
+		if err := guarded(ctx, work, id, func() error { return os.Remove(path) }); err != nil {
 			if !os.IsNotExist(err) {
 				fmt.Printf("  %s: remove config for %s (manifest absent): %v\n", rt.Host, key, err)
 			}
-			return
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
 		}
 		fmt.Printf("  %s: manifest %s absent, removed its config file\n", rt.Host, key)
-		bounceLogged(rt.Host, bounce)
-		return
+		if err := guarded(ctx, work, id, func() error { return nil }); err != nil {
+			return err
+		}
+		if bounce != nil || callbacks.SelectedRestart != nil {
+			if callbacks.enabled {
+				return callbacks.restart(ctx, hostwrite.Selection{Host: rt.Host, Work: work, Identity: id})
+			}
+			bounceLogged(rt.Host, bounce)
+		}
+		return nil
 	}
 	// A nested row's current file lives on tenant-owned ground, so its read
 	// goes through instancefs the same way its write below does: a plain
@@ -1152,14 +1239,14 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 		existed = err == nil
 		if err != nil && !os.IsNotExist(err) {
 			fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
-			return
+			return err
 		}
 	} else {
 		cur, err = os.ReadFile(path)
 		existed = err == nil
 		if err != nil && !os.IsNotExist(err) {
 			fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
-			return
+			return err
 		}
 	}
 	// Where sync.go has its defaultMissing/lostKeys guard, this path has
@@ -1185,14 +1272,15 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 	rendered, err := RenderEnv(m, priv, routeBinding(rt))
 	if err != nil {
 		fmt.Printf("  %s: render config: %v\n", rt.Host, err)
-		return
+		return err
 	}
 	if header != "" {
 		rendered = append([]byte(header), rendered...)
 	}
 	if existed && bytes.Equal(cur, rendered) {
-		return // up to date — stay quiet on the periodic tick
+		return nil // up to date — stay quiet on the periodic tick
 	}
+	id := renderedIdentity(rendered, true, rt.Environment != "", instETag != "")
 	// A nested row's config file lives inside its own instance directory,
 	// tenant-owned ground (isolated-exec design §3.2). So it is written
 	// through instancefs.WriteAtomic's O_EXCL temp name and openat2
@@ -1201,25 +1289,38 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 	// directory is agent-owned throughout, so it keeps the plain
 	// temp-then-rename it always used.
 	if nestedRoute(dataDir, rt) {
-		if err := instancefs.WriteAtomic(filepath.Dir(path), filepath.Base(path), rendered, 0o600); err != nil {
+		if err := guarded(ctx, work, id, func() error { return instancefs.WriteAtomic(filepath.Dir(path), filepath.Base(path), rendered, 0o600) }); err != nil {
 			fmt.Printf("  %s: write %s: %v\n", rt.Host, path, err)
-			return
+			return err
 		}
 	} else {
 		tmp := path + ".tmp"
-		if err := os.WriteFile(tmp, rendered, 0o600); err != nil {
+		if err := guarded(ctx, work, id, func() error { return os.WriteFile(tmp, rendered, 0o600) }); err != nil {
 			fmt.Printf("  %s: write %s: %v\n", rt.Host, path, err)
-			return
+			return err
 		}
-		if err := os.Rename(tmp, path); err != nil {
-			os.Remove(tmp) // don't leave rendered secrets behind
+		if err := guarded(ctx, work, id, func() error { return os.Rename(tmp, path) }); err != nil {
+			_ = guarded(ctx, work, id, func() error { return os.Remove(tmp) })
 			fmt.Printf("  %s: rename %s: %v\n", rt.Host, path, err)
-			return
+			return err
 		}
 	}
 	fmt.Printf("  %s: config updated\n", rt.Host)
-	bounceErr := bounceLogged(rt.Host, bounce)
-	if ack != nil {
+	if err := guarded(ctx, work, id, func() error { return nil }); err != nil {
+		return err
+	}
+	var bounceErr error
+	if bounce != nil || callbacks.SelectedRestart != nil {
+		if callbacks.enabled {
+			bounceErr = callbacks.restart(ctx, hostwrite.Selection{Host: rt.Host, Work: work, Identity: id})
+			if bounceErr != nil {
+				return bounceErr
+			}
+		} else {
+			bounceErr = bounceLogged(rt.Host, bounce)
+		}
+	}
+	if ack != nil || callbacks.SelectedAck != nil {
 		a := ConfigAck{Schema: ConfigAckSchema, Host: rt.Host, Shape: shapeOf(rt), At: time.Now(), InstanceConfigETag: instETag}
 		if suffixes, err := relaySuffixesFromRelayVar(m, priv, routeBinding(rt)); err != nil {
 			fmt.Printf("  %s: config updated, but CARLOS_RELAY could not be read for the config-ack: %v\n", rt.Host, err)
@@ -1240,8 +1341,12 @@ func syncExecHost(rt registry.Route, m *Manifest, key string, priv *ecdh.Private
 				a.Restarted = true
 			}
 		}
-		ack(a)
+		if err := guarded(ctx, work, id, func() error { return nil }); err != nil {
+			return err
+		}
+		return callbacks.acknowledge(ctx, hostwrite.Selection{Host: rt.Host, Work: work, Identity: id}, a)
 	}
+	return nil
 }
 
 // bounceLogged calls bounce — best-effort in the sense that a failure is

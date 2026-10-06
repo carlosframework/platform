@@ -26,11 +26,13 @@ type Captured struct {
 }
 
 type record struct {
-	V             int      `json:"v"`
-	Host          string   `json:"host"`
-	Incarnation   string   `json:"incarnation"`
-	ActiveStamp   uint64   `json:"active_stamp"`
-	RetiredStamps []uint64 `json:"retired_stamps"`
+	V             int            `json:"v"`
+	Host          string         `json:"host"`
+	Incarnation   string         `json:"incarnation"`
+	ActiveStamp   uint64         `json:"active_stamp"`
+	RetiredStamps []uint64       `json:"retired_stamps"`
+	ActiveFence   *FenceTarget   `json:"active_fence,omitempty"`
+	FenceJournal  []FenceReceipt `json:"fence_journal,omitempty"`
 }
 
 func (r record) validate(host string) error {
@@ -43,6 +45,19 @@ func (r record) validate(host string) error {
 			return ErrMalformedRecord
 		}
 		previous = s
+	}
+	if r.ActiveFence != nil {
+		if err := r.ActiveFence.validate(host); err != nil {
+			return err
+		}
+	}
+	for i := range r.FenceJournal {
+		if err := r.FenceJournal[i].validate(host); err != nil {
+			return err
+		}
+		if i > 0 && r.FenceJournal[i-1].Target == r.FenceJournal[i].Target {
+			return ErrMalformedRecord
+		}
 	}
 	return nil
 }
