@@ -131,17 +131,18 @@ systemctl daemon-reload
 
 # ---- 4. first signatures ---------------------------------------------------
 say "4/6 first signatures"
-# NotifyClamd would complain that no clamd is running yet. It is not.
-sed '/^NotifyClamd/d' /etc/clamav/freshclam.conf > /run/freshclam-first.conf
+# The packaged config, unchanged. Debian's AppArmor profile confines freshclam
+# to its config under /etc/clamav, so a copy anywhere else cannot be read. With
+# clamd not running yet, the NotifyClamd step only warns, and freshclam still
+# exits 0.
 # ClamAV's mirror often rate-limits a new address. Three tries, a minute apart.
 tries=1
-until freshclam --config-file=/run/freshclam-first.conf; do
-  [ $tries -lt 3 ] || fail "first freshclam failed 3 times, 60s apart (rate-limited by ClamAV's mirror?)"
+until freshclam; do
+  [ $tries -lt 3 ] || fail "first freshclam failed 3 times, 60s apart (rate-limited by ClamAV's mirror? an AppArmor denial shows in: journalctl -k | grep freshclam)"
   say "freshclam try $tries failed, retrying in 60s"
   tries=$((tries + 1))
   sleep 60
 done
-rm -f /run/freshclam-first.conf
 for db in main daily bytecode; do
   ls /var/lib/clamav/$db.c[vl]d >/dev/null 2>&1 || fail "no $db signature database after freshclam"
 done

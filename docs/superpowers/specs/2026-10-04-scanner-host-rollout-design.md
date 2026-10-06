@@ -339,19 +339,19 @@ before they are wired** (§6.2). A console without it, wired to a clamd with
 
 - The module change, `scanner-host` and the §4.3 client change land on amadan main through a branch and
   `amadan branch merge -squash`, then the GitHub mirror is pushed forward
-  (fast-forward checked first), then **v0.23.0** is cut per the README's
+  (fast-forward checked first), then **v0.24.1** is cut per the README's
   "Releasing the platform" recipe and pushed to the mirror.
 - **Carloku** (`carloku-infrastructure`): move **only `host_ie`'s** `?ref=` to
-  v0.23.0, set `store_scanning = true`, add `module "scanner"` with
+  v0.24.1, set `store_scanning = true`, add `module "scanner"` with
   `client_security_group_id = module.host_ie.security_group_id`. The other three
   regions stay on v0.21.0. Every apply is `-target`ed
   (`module.host_ie.aws_iam_role_policy.host_store_scan`, `module.scanner`), and
   the plan is read for any `user_data` line before it runs, because a
   `user_data` change stops and starts a box. Any other `host_ie` diff the
-  v0.21.0 to v0.23.0 bump shows is listed in the PR and not applied.
+  v0.21.0 to v0.24.1 bump shows is listed in the PR and not applied.
 - **Tito** (`teamtito/carlos-infrastructure`): a branch from the
   `store-boundary-201` line (main cannot plan while the Canada box is only on
-  `region-ca`), `module "scanner"` at `?ref=v0.23.0`, the `StoreScan`
+  `region-ca`), `module "scanner"` at `?ref=v0.24.1`, the `StoreScan`
   statement. Targeted applies. Tito pins `region-host` to a SHA; that pin does
   not move.
 

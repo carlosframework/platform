@@ -1217,14 +1217,16 @@ Expected: the push succeeds. If the ancestor check fails, stop and tell Paul; ne
 
 ---
 
-### Task 6 (GATED): release v0.23.0
+### Task 6 (GATED): release v0.24.1
+
+> **2026-10-06:** v0.23.0 had already been cut (3ca43d3) before the scanner merged, so the scanner first shipped in v0.24.0. v0.24.0's first boot failed on AppArmor: freshclam may only read its config under `/etc/clamav`. The fix ships in v0.24.1, which is the pin used below.
 
 Carloku pins modules to release tags, so the modules reach it through a release. The release carries everything on main since v0.22.2, not only this work, so **whether and when to cut it is Paul's call**. Ask before starting.
 
 - [ ] **Step 1:** List what the release contains: `git log --oneline v0.22.2..origin/main`. Show Paul. Wait for his go.
 - [ ] **Step 2:** Follow `README.md` "Releasing the platform" exactly (steps 1 to 9 and the public-side verification), with memory `platform-release-recipe` for the traps. Release notes go through `copy-review`. The operators' section says: object-storage scanning needs a scanner host (`infra/modules/scanner-host`) and `store_scanning` on the console's `region-host`; a console must run this release before it is pointed at a scanner host, because older consoles record an over-limit archive as infected.
-- [ ] **Step 3:** Push the tag to the GitHub mirror: `git push https://github.com/carlosframework/platform.git v0.23.0`.
-- [ ] **Step 4:** Do **not** roll boxes as part of this plan. The box binary is unaffected; only consoles need the new build (Tasks 8 and 12). If Paul wants the fleet on v0.23.0 too, that is the README's last step and his separate go.
+- [ ] **Step 3:** Push the tag to the GitHub mirror: `git push https://github.com/carlosframework/platform.git v0.24.1`.
+- [ ] **Step 4:** Do **not** roll boxes as part of this plan. The box binary is unaffected; only consoles need the new build (Tasks 8 and 12). If Paul wants the fleet on v0.24.1 too, that is the README's last step and his separate go.
 
 ---
 
@@ -1235,7 +1237,7 @@ Carloku pins modules to release tags, so the modules reach it through a release.
 - `~/github.com/carlosframework/carloku-infrastructure/scanner.tf` (create)
 - `~/github.com/carlosframework/carloku-infrastructure/outputs.tf` (modify)
 
-- [ ] **Step 1: Branch and edit.** In that repo: `git checkout -b scanner-host origin/main`. In `region-ie.tf`, change `host_ie`'s source to `?ref=v0.23.0` (that module block only; the other three regions stay on v0.21.0) and add, after `store_bucket_prefix`:
+- [ ] **Step 1: Branch and edit.** In that repo: `git checkout -b scanner-host origin/main`. In `region-ie.tf`, change `host_ie`'s source to `?ref=v0.24.1` (that module block only; the other three regions stay on v0.21.0) and add, after `store_bucket_prefix`:
 
 ```hcl
   # Object-storage virus scanning (platform spec 2026-10-04): lets THIS box's
@@ -1251,7 +1253,7 @@ Create `scanner.tf`:
 # plane. Reachable from the IE host's security group only. The module's README
 # has the readiness and acceptance checks; run them before wiring the console.
 module "scanner" {
-  source                   = "git::https://github.com/carlosframework/platform.git//infra/modules/scanner-host?ref=v0.23.0"
+  source                   = "git::https://github.com/carlosframework/platform.git//infra/modules/scanner-host?ref=v0.24.1"
   name                     = "carlos-flagship-scanner"
   ami_id                   = module.host_ie.ami_id
   client_security_group_id = module.host_ie.security_group_id
@@ -1354,7 +1356,7 @@ Expected: `active` three times, `1`, `0`, and nothing from `systemd-analyze veri
 
 ### Task 8 (GATED): Carloku, the console on the new build
 
-- [ ] **Step 1:** A clean checkout of the `v0.23.0` tag (scratch clone under `~/.claude/tmp/carlos-build/`, as memory `platform-roll-recipe` describes). `git status --porcelain` must print nothing.
+- [ ] **Step 1:** A clean checkout of the `v0.24.1` tag (scratch clone under `~/.claude/tmp/carlos-build/`, as memory `platform-roll-recipe` describes). `git status --porcelain` must print nothing.
 - [ ] **Step 2:** Show Paul the command. On his go, from `carloku-infrastructure`: `GOFLAGS=-buildvcs=false scripts/roll-console.sh <checkout> flagship`.
 Expected: it builds arm64, ships, promotes, adopts, restarts, and its own check prints the running executable as `.../versions/<sha>/console` for the SHA it built. **If that check fails, stop: nothing gets wired.**
 - [ ] **Step 3:** `carlos system antivirus status --console https://console.carloku.com`
@@ -1364,7 +1366,7 @@ Expected: it answers, and says no engine is wired. (Wiring is Task 9.)
 
 ### Task 9 (GATED): Carloku, key and wiring
 
-- [ ] **Step 1: Preconditions, both.** Task 7's readiness and four acceptance checks are recorded as passed. Task 8's executable check passed for the build with the Task 1 change: `git merge-base --is-ancestor <task-1-commit-on-main> v0.23.0` exits 0.
+- [ ] **Step 1: Preconditions, both.** Task 7's readiness and four acceptance checks are recorded as passed. Task 8's executable check passed for the build with the Task 1 change: `git merge-base --is-ancestor <task-1-commit-on-main> v0.24.1` exits 0.
 
 - [ ] **Step 2: Find the console's environment file.**
 
