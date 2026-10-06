@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/instancectl"
@@ -52,7 +51,8 @@ func RunExec(args []string) {
 	if !ok {
 		log.Fatalf("instance-exec: role %q is not run, seed or sidecar", fs.Arg(0))
 	}
-	if err := execLaunch(dataDir(), role, fs.Arg(1), syscall.Exec); err != nil {
+	// The exec is scoped (#178): see ScopeAbstractUnix.
+	if err := execLaunch(dataDir(), role, fs.Arg(1), scopedExec); err != nil {
 		log.Fatalf("instance-exec: %v", err)
 	}
 }

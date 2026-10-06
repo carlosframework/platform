@@ -137,7 +137,7 @@ func TestStartSetsTheTierThenStartsThenReadsTheInvocation(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.InvocationID != "abc123" {
 		t.Errorf("response = %+v, %v", out, err)
 	}
-	want := "set-property --runtime carlos-instances-bill\\x2d2.example.com.slice MemoryMax=536870912 MemoryHigh=483183819 MemorySwapMax=536870912\n" +
+	want := "set-property --runtime carlos-instances-bill\\x2d2.example.com.slice MemoryMax=536870912 MemoryHigh=483183819 MemorySwapMax=536870912 CPUWeight=100 CPUQuota=100% IOWeight=100\n" +
 		"start carlos-instance@bill\\x2d2.example.com.service\n" +
 		"show -p InvocationID --value carlos-instance@bill\\x2d2.example.com.service"
 	if got := ctl.joined(); got != want {
@@ -172,7 +172,7 @@ func TestStartReportsSystemctlFailureAs502(t *testing.T) {
 	if resp.StatusCode != 502 {
 		t.Errorf("status %d, want 502", resp.StatusCode)
 	}
-	if !strings.Contains(ctl.joined(), "MemoryMax=1073741824 MemoryHigh=966367638 MemorySwapMax=1073741824") {
+	if !strings.Contains(ctl.joined(), "MemoryMax=1073741824 MemoryHigh=966367638 MemorySwapMax=1073741824 CPUWeight=100 CPUQuota=200% IOWeight=100") {
 		t.Errorf("children tier not applied: %s", ctl.joined())
 	}
 }

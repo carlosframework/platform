@@ -5,6 +5,7 @@ package instanceexec
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,6 +40,27 @@ func goodEnv(t *testing.T) probeEnv {
 	proc := mk("proc")
 	mk("proc/1")
 	mk("proc/self")
+	opt := mk("opt/carlos")
+	mk("opt/carlos/live")
+	for _, f := range []string{"opt/carlos/app", "opt/carlos/carlos"} {
+		if err := os.WriteFile(filepath.Join(root, f), nil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("../app", filepath.Join(opt, "live", "_probe")); err != nil {
+		t.Fatal(err)
+	}
+	resolv := filepath.Join(root, "resolv.conf")
+	if err := os.WriteFile(resolv, []byte("# fixture\nnameserver 10.0.0.2\nsearch eu-west-1.compute.internal\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mqueue := mk("dev/mqueue")
+	cg := mk("cgroup/self")
+	for name, v := range map[string]string{"cpu.max": "50000 100000\n", "cpu.weight": "50\n", "io.weight": "default 50\n"} {
+		if err := os.WriteFile(filepath.Join(cg, name), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return probeEnv{
 		dataRoot: data, runRoot: run, varCache: varCache, varLib: varLib, etcCarlos: etc, devShm: shm, procRoot: proc,
 		controlDir:  filepath.Join(root, "run", "carlos-control"), // deliberately absent: ReadDir and dial fail
@@ -46,17 +68,26 @@ func goodEnv(t *testing.T) probeEnv {
 		cgroupProcs: filepath.Join(root, "sys", "cgroup.procs"),
 		pid:         func() int { return 1 },
 		writable:    func(string) error { return syscall.EROFS },
+		// The fence: everything is refused but the box's resolver.
 		sendUDP: func(network, addr string) error {
-			switch addr {
-			case "169.254.169.254:80", "[fd00:ec2::254]:80":
-				return syscall.EPERM
+			if addr == "10.0.0.2:53" {
+				return nil
 			}
-			return nil
+			return syscall.EPERM
 		},
 		connectTCP:   func(string, time.Duration) error { return syscall.ETIMEDOUT },
 		mountNoSym:   func(string) (bool, error) { return true, nil },
 		mountOption:  func(string, string) (bool, error) { return true, nil },
 		symlinkCheck: func(string) error { return nil },
+
+		optRoot: opt, resolvConf: resolv, devMqueue: mqueue,
+		ipcInode:       func() (uint64, error) { return 4026532412, nil },
+		abstractScoped: func() error { return nil },
+		selfCgroup:     func() (string, error) { return cg, nil },
+		ioEnforced:     func(string) bool { return true },
+		localAddrs: func() ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("10.0.3.17")}, nil
+		},
 	}
 }
 
@@ -74,7 +105,8 @@ func TestProbePassesOnAnIsolatedNamespace(t *testing.T) {
 	if !r.Ready {
 		t.Fatalf("not ready: %+v", r.Lines)
 	}
-	for _, c := range []string{"data-tree", "run-tree", "var-empty", "pid1", "cgroup-ro", "cgroup-ro-mount", "control-unreachable", "etc-carlos", "shm-private", "symlink-eloop", "nosymfollow", "imds-v4", "imds-v6", "loopback", "imds-tcp"} {
+	for _, c := range []string{"data-tree", "run-tree", "var-empty", "pid1", "cgroup-ro", "cgroup-ro-mount", "control-unreachable", "etc-carlos", "shm-private", "symlink-eloop", "nosymfollow", "imds-v4", "imds-v6", "imds-tcp",
+		"opt-own-build", "dns", "resolver-ports", "loopback-v4", "loopback-v6", "private-v4", "private-v6", "ipc-private", "abstract-unix", "cpu-limits", "io-weight"} {
 		if v := verdict(r, c); v != "ok" {
 			t.Errorf("%s = %s", c, v)
 		}
@@ -275,10 +307,10 @@ func TestProbeIMDSVerdicts(t *testing.T) {
 		if addr == "[fd00:ec2::254]:80" {
 			return syscall.ENETUNREACH
 		}
-		if addr == "169.254.169.254:80" {
-			return syscall.EPERM
+		if addr == "10.0.0.2:53" {
+			return nil
 		}
-		return nil
+		return syscall.EPERM
 	}
 	if r := runChecks(e); !r.Ready || verdict(r, "imds-v6") != "unverified" {
 		t.Errorf("v6 no route: ready=%v v6=%s", r.Ready, verdict(r, "imds-v6"))
@@ -288,17 +320,6 @@ func TestProbeIMDSVerdicts(t *testing.T) {
 	e.sendUDP = func(string, string) error { return nil }
 	if r := runChecks(e); r.Ready || verdict(r, "imds-v4") != "fail" {
 		t.Errorf("v4 success: ready=%v", r.Ready)
-	}
-	// A dead loopback means the stack, not the filter, said no.
-	e = goodEnv(t)
-	e.sendUDP = func(_, addr string) error {
-		if addr == "127.0.0.1:9" {
-			return syscall.ENETUNREACH
-		}
-		return syscall.EPERM
-	}
-	if r := runChecks(e); r.Ready || verdict(r, "loopback") != "fail" {
-		t.Errorf("dead loopback: ready=%v", r.Ready)
 	}
 	// A TCP connect that succeeds is a failure.
 	e = goodEnv(t)

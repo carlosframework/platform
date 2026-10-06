@@ -250,7 +250,7 @@ func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
 		"TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev",
 		"ProtectControlGroups=yes", "ProtectProc=invisible", "ProcSubset=pid", "PrivatePIDs=yes",
 		"RestrictNamespaces=yes", "NoNewPrivileges=yes", "CapabilityBoundingSet=",
-		"IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128", "MemoryDenyWriteExecute=yes",
+		"IPAddressDeny=localhost ", " 169.254.169.254/32 ", " fd00:ec2::254/128 ", "PrivateIPC=yes", "MemoryDenyWriteExecute=yes",
 	} {
 		if !strings.Contains(ref, want) {
 			t.Errorf("namespace block lacks %q", want)

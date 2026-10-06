@@ -2012,6 +2012,67 @@ Box level, in the plan's verification task and in the rollout:
 - **Discussion #1 (memory pressure)**: no new numbers here (§4.3); the
   slice shape makes a later change a unit-file edit, never a drop-in.
 
+### 11.1 Hardening after the layout (#214 items 1-3, #178), and what it leaves
+
+Added to the templates, the control service and the probe (each property
+has a probe line, so `ready` reflects it):
+
+- **CPU and IO.** The control service writes the tier's `CPUWeight=`,
+  `CPUQuota=` and `IOWeight=` beside its memory caps on the host slice
+  (`cgroup.SharesOf`: 100/100%/100, children tier 100/200%/100). Nothing
+  new on the wire: the shares follow from the memory tier.
+  *Residual:* `IOWeight=` is enforced only by io.cost or BFQ; the probe
+  says `unverified` on a box with neither, which is the default on an
+  EBS `none` scheduler. Enabling io.cost is a box change, not made here.
+- **Disk.** No per-tenant quota: `/data` is a directory on the root ext4
+  filesystem, and project quotas need `tune2fs -O project,quota` on an
+  unmounted filesystem plus a `prjquota` mount; every writer is uid
+  carlos, so reserved blocks cannot tell a tenant from the agent. The
+  guard refuses rather than stops: below max(1 GiB, 10%) free, starts
+  and seeds answer 507, and the control service logs a warning every
+  30s while it lasts. Stopping the "biggest" tenant was tried and
+  dropped in review: space held by unlinked-but-open files appears in
+  no directory, so attribution can be gamed into stopping honest
+  tenants, and a stop from the control service bypasses the activator's
+  fence and holds. *Residual:* tenants already awake can keep writing
+  past the floor until the disk is full. A dedicated `/data` volume
+  with project quotas (or systemd's quota directives on top of them)
+  is the real fix.
+- **The version store.** Each instance sees an empty `/opt/carlos` with
+  `/opt/carlos/carlos` and its own build put back: the control service
+  writes `/run/carlos-control/exe/<iid>/{app -> /opt/carlos/live/<host>,
+  live/<host> -> ../app}` before every start, and the unit binds them at
+  `/opt/carlos/app` and `/opt/carlos/live`. `carlos-app@` gets the same
+  view by binding `/opt/carlos/live/%i` over an empty `/opt/carlos`.
+- **Egress.** `IPAddressDeny=` covers loopback, RFC 1918, CGNAT,
+  link-local, ULA, NAT64, site-local, multicast and reserved ranges.
+  An allow is per address, both ways and on every port, so no loopback
+  resolver is ever opened. That includes resolved's 127.0.0.53/54
+  stubs, because a tenant could bind the stub address and reach every
+  wildcard listener through it. The namespace binds
+  `/run/systemd/resolve/resolv.conf` (resolved's upstreams, when
+  present) over `/etc/resolv.conf`. Before every probe, the control
+  service re-opens the nameservers in that same file with
+  `IPAddressAllow=` on `carlos-instances.slice`. Link-local resolvers
+  are refused except 169.254.169.253: an allow carries no zone, so
+  `fe80::1` would open that address on every link. The probe's `dns`
+  and `resolver-ports` lines check that each allowed resolver is
+  reachable, is not an address of the box, and does not answer on
+  port 22. *Residuals:* an allowed upstream is open on every port (it
+  is a remote resolver, not the box), and a resolver change reaches
+  running instances only at their next start. Loopback inside one instance is
+  closed too, so a family that talks to itself over TCP loopback must
+  use a unix socket in its own directory. Services the box exposes on a
+  public interface address remain reachable, as from the internet.
+- **IPC (#178).** `PrivateIPC=yes` and a private `/dev/mqueue`. Abstract
+  unix sockets are scoped with Landlock (`LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`,
+  ABI 6, Linux 6.12) by the trampoline before it execs; a kernel without
+  it fails the probe and the trampoline refuses to exec. *Residual:* a
+  sibling can still bind an abstract name first, which is a refusal of
+  service to the owner, never a connection to it. A per-unit network
+  namespace would close that too, at the cost of a veth or proxy for
+  egress; not done.
+
 ---
 
 ## 12. Approaches considered

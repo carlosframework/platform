@@ -40,6 +40,12 @@ After=network-online.target
 DynamicUser=yes
 StateDirectory=carlos-app/%i
 ExecStart=/opt/carlos/live/%i serve
+# The version store holds every app's build on the box (#214 item 2). This
+# unit sees an empty /opt/carlos with its own build put back at the path
+# ExecStart= names: PID 1 chases the live link when it binds it, so a
+# repoint takes effect at the next start, as it always has.
+TemporaryFileSystem=/opt/carlos:ro
+BindReadOnlyPaths=/opt/carlos/live/%i
 EnvironmentFile=-/etc/carlos/apps/%i.env
 Restart=always
 NoNewPrivileges=yes

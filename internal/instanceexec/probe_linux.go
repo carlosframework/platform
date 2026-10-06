@@ -32,7 +32,7 @@ func sendOneDatagram(network, addr string) error {
 }
 
 func connectWithTimeout(addr string, timeout time.Duration) error {
-	c, err := net.DialTimeout("tcp4", addr, timeout)
+	c, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {
 		return unwrapErrno(err)
 	}
