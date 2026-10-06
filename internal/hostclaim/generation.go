@@ -1,0 +1,229 @@
+package hostclaim
+
+import "fmt"
+
+const RootGeneration = "@root"
+
+type Admission struct {
+	ObservedOpID, ObservedPhase string // Empty values are compared literally.
+	ObservedSession             uint64
+	ObservedGeneration          string
+	Box                         string
+	Mode                        string
+	NewGeneration               string
+	PredecessorCertified        bool
+	RemoteMaxTXID               uint64
+	KeepStamp                   bool
+	Coverage                    string
+	Region                      string
+	PredecessorRegion           string
+	AdditionalWritesLost        []WritesLost
+}
+
+// AdmitWriter is §6.4a's writer admission CAS within the current operation.
+// Warm admission keeps the installation; cold admission installs a fresh
+// generation and stamp. The caller checks the evidence required for warm mode
+// and supplies PredecessorCertified.
+func AdmitWriter(in Admission) func(*Claim) error {
+	return func(c *Claim) error {
+		if in.Region == "" {
+			return fmt.Errorf("%w: an admission names its region", ErrWrongState)
+		}
+		if c.Holder == nil || c.Op.Exec == "" || c.Op.Exec != in.Box {
+			return fmt.Errorf("%w: only the executor may admit a writer", ErrWrongState)
+		}
+		if c.Op.ID != in.ObservedOpID || c.Op.Phase != in.ObservedPhase {
+			return fmt.Errorf("%w: operation or phase moved since it was observed", ErrWrongState)
+		}
+		switch c.Op.Kind {
+		case KindCreating, KindDeleting, KindParking, KindPurging, KindPlacing:
+			return fmt.Errorf("%w: op kind %q cannot admit a writer", ErrWrongState, c.Op.Kind)
+		}
+		h := c.Holder
+		if h.Session != in.ObservedSession || h.Generation != in.ObservedGeneration {
+			return fmt.Errorf("%w: writer session or generation moved since it was observed", ErrWrongState)
+		}
+		if in.KeepStamp && (in.Mode != "cold" || h.Stamp <= h.Session) {
+			return fmt.Errorf("%w: keeping a stamp requires cold admission before its first writer", ErrWrongState)
+		}
+		switch in.Mode {
+		case "warm":
+			if !in.PredecessorCertified || in.NewGeneration != "" {
+				return fmt.Errorf("%w: a warm admission requires a certificate and keeps the generation", ErrWrongState)
+			}
+		case "cold":
+			if in.NewGeneration == "" || in.NewGeneration == h.Generation {
+				return fmt.Errorf("%w: a cold recovery needs a new generation", ErrWrongState)
+			}
+		default:
+			return fmt.Errorf("%w: unknown writer admission mode %q", ErrWrongState, in.Mode)
+		}
+
+		switch in.Coverage {
+		case "", "sealed", "clean-return":
+		default:
+			return ErrWrongState
+		}
+		predecessor := AdmissionRecord{Session: h.Session, Box: h.WriterBox, Generation: h.Generation, Region: in.PredecessorRegion}
+		if len(h.Admissions) > 0 {
+			predecessor = h.Admissions[len(h.Admissions)-1]
+		}
+		if in.Mode == "warm" && in.Region != predecessor.Region {
+			return fmt.Errorf("%w: a warm admission stays in its predecessor's region", ErrWrongState)
+		}
+		type writerSession struct {
+			box     string
+			session uint64
+		}
+		seen := make(map[writerSession]bool, len(in.AdditionalWritesLost)+1)
+		if in.Mode == "cold" && !in.PredecessorCertified && in.Coverage == "" {
+			seen[writerSession{predecessor.Box, predecessor.Session}] = true
+		}
+		for _, loss := range in.AdditionalWritesLost {
+			writer := writerSession{loss.Box, loss.Session}
+			if loss.Box == "" || loss.Session == 0 || loss.Generation == "" || seen[writer] {
+				return ErrWrongState
+			}
+			seen[writer] = true
+		}
+		entry := AdmissionRecord{
+			Session: c.Gen + 1, Box: in.Box, Generation: h.Generation,
+			Predecessor: predecessor.Generation, Mode: in.Mode, Coverage: in.Coverage,
+			Region: in.Region, PredecessorRegion: predecessor.Region,
+			Covered:              in.Mode == "warm",
+			AdditionalWritesLost: append([]WritesLost(nil), in.AdditionalWritesLost...),
+		}
+		for _, ob := range c.Obligations {
+			if ob.Kind == "park-replica" && ob.Region == entry.PredecessorRegion {
+				entry.Covered = true
+				break
+			}
+		}
+		if in.Mode == "cold" {
+			entry.Generation = in.NewGeneration
+			if !in.KeepStamp {
+				h.Stamp = entry.Session
+			}
+			if !in.PredecessorCertified && in.Coverage == "" {
+				entry.WritesLost = &WritesLost{Box: predecessor.Box, Generation: predecessor.Generation, Session: predecessor.Session, RemoteMaxTXID: in.RemoteMaxTXID}
+			}
+		}
+		h.Admissions = append(h.Admissions, entry)
+		for len(h.Admissions) > 8 && h.Admissions[0].Covered {
+			h.Admissions = h.Admissions[1:]
+		}
+		h.Session, h.Generation, h.WriterBox = entry.Session, entry.Generation, in.Box
+		return nil
+	}
+}
+
+func PublishGeneration(observedOpID, observedPhase string, observedSession uint64, publishedGeneration, region string, newID func() string) func(*Claim) error {
+	return func(c *Claim) error {
+		if c.Holder == nil || c.Op.ID != observedOpID || c.Op.Phase != observedPhase ||
+			c.Holder.Session != observedSession || c.Holder.Generation != publishedGeneration || region == "" {
+			return ErrWrongState
+		}
+		switch c.Op.Kind {
+		case KindCreating, KindDeleting, KindParking, KindPurging, KindPlacing:
+			return ErrWrongState
+		}
+		h := c.Holder
+		admitted := false
+		for _, record := range h.Admissions {
+			if record.Generation == publishedGeneration {
+				admitted = true
+				break
+			}
+		}
+		if !admitted {
+			return ErrWrongState
+		}
+		activeGeneration := publishedGeneration
+		if activeGeneration == "" {
+			activeGeneration = RootGeneration
+		}
+		op := c.Op.ID
+		if op == "" {
+			op = fmt.Sprintf("session:%d", h.Session)
+		}
+		for i := range h.Admissions {
+			record := &h.Admissions[i]
+			if record.Covered {
+				continue
+			}
+			predecessor := record.Predecessor
+			if predecessor == "" {
+				predecessor = RootGeneration
+			}
+			if predecessor == activeGeneration {
+				continue
+			}
+			if record.PredecessorRegion == "" {
+				record.Covered = true
+				continue
+			}
+			if record.PredecessorRegion != region {
+				continue
+			}
+			queued := false
+			for _, ob := range c.Obligations {
+				if ob.Kind == "park-generation" && ob.Region == region && ob.Generation == predecessor {
+					queued = true
+					break
+				}
+			}
+			if !queued {
+				c.Obligations = append(c.Obligations, Obligation{
+					ID: newID(), Op: op, Kind: "park-generation", Region: region,
+					Generation: predecessor, Retirement: newID(), Owner: "region:" + region,
+				})
+			}
+			record.Covered = true
+		}
+		return nil
+	}
+}
+
+// CoverRegionPredecessors covers predecessors retired by a region's park of
+// the whole location. Callers compose it into the CAS that queues that park
+// (a committed move's source cleanup). It queues no chores itself.
+func CoverRegionPredecessors(observedOpID, observedPhase string, region string) func(*Claim) error {
+	return func(c *Claim) error {
+		if c.Holder == nil || c.Op.ID != observedOpID || c.Op.Phase != observedPhase || region == "" {
+			return ErrWrongState
+		}
+		for i := range c.Holder.Admissions {
+			record := &c.Holder.Admissions[i]
+			if !record.Covered && record.PredecessorRegion == region {
+				record.Covered = true
+			}
+		}
+		return nil
+	}
+}
+
+// CoverParkedPredecessors covers only the predecessors retired by a sweep.
+// Callers compose it into the CAS that queues the sweep and the CAS that
+// acknowledges it. It queues no chores itself.
+func CoverParkedPredecessors(observedOpID, observedPhase string, region string, generations []string) func(*Claim) error {
+	parked := make(map[string]bool, len(generations))
+	for _, generation := range generations {
+		parked[generation] = true
+	}
+	return func(c *Claim) error {
+		if c.Holder == nil || c.Op.ID != observedOpID || c.Op.Phase != observedPhase || region == "" {
+			return ErrWrongState
+		}
+		for i := range c.Holder.Admissions {
+			record := &c.Holder.Admissions[i]
+			predecessor := record.Predecessor
+			if predecessor == "" {
+				predecessor = RootGeneration
+			}
+			if !record.Covered && record.PredecessorRegion == region && parked[predecessor] {
+				record.Covered = true
+			}
+		}
+		return nil
+	}
+}
