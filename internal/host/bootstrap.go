@@ -60,6 +60,8 @@ const socketsGroup = "carlos-sockets"
 // tenants. other=0 on both dirs keeps every unenrolled uid out.
 const tmpfilesConf = "d /run/carlos 2750 " + serviceUser + " " + socketsGroup + " -\n" +
 	"d /run/carlos/apps 0750 " + serviceUser + " " + serviceUser + " -\n" +
+	"d /run/carlos/hostguard 2770 " + serviceUser + " " + serviceUser + " -\n" +
+	"d /data/hostguard 2770 " + serviceUser + " " + serviceUser + " -\n" +
 	// The isolated-exec trees (design §3.1, §3.2). Each protected view is
 	// a nosymfollow bind of the dotted raw directory beside it (the mount
 	// units); tmpfiles creates both every boot because /run is tmpfs and

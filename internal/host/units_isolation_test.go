@@ -134,6 +134,8 @@ func TestTmpfilesCreatesTheInstanceTrees(t *testing.T) {
 		"d /run/carlos/.logs 0700 carlos carlos -",
 		"d /run/carlos/logs 0700 carlos carlos -",
 		"d /run/carlos-control 0750 root carlos -",
+		"d /run/carlos/hostguard 2770 carlos carlos -",
+		"d /data/hostguard 2770 carlos carlos -",
 		"f /etc/carlos/probe-secret 0640 root carlos - probe",
 		"f /dev/shm/carlos-probe 0644 root root - probe",
 	} {

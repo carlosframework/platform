@@ -1,0 +1,229 @@
+package hostguard
+
+import (
+	"context"
+	"errors"
+
+	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+var (
+	ErrInvalidInput      = errors.New("hostguard: invalid input")
+	ErrNoClaims          = errors.New("hostguard: no claim reader")
+	ErrNoClaim           = errors.New("hostguard: claim absent")
+	ErrMalformedClaim    = errors.New("hostguard: malformed claim observation")
+	ErrNoHolder          = errors.New("hostguard: claim has no holder")
+	ErrClaimIncarnation  = errors.New("hostguard: captured incarnation differs from claim")
+	ErrRecordIncarnation = errors.New("hostguard: local incarnation differs")
+	ErrInactive          = errors.New("hostguard: installation inactive")
+	ErrStampMismatch     = errors.New("hostguard: captured stamp is not active")
+	ErrCheckRequired     = errors.New("hostguard: identity check required")
+	ErrNotParticipant    = errors.New("hostguard: box is not authorized to activate")
+	ErrRetiredStamp      = errors.New("hostguard: installation stamp retired")
+	ErrOldStamp          = errors.New("hostguard: installation stamp predates local history")
+)
+
+type ClaimReader interface {
+	Read(context.Context, string) (hostclaim.Observed, error)
+}
+
+type StoreReader struct{ Store release.Store }
+
+func (r StoreReader) Read(ctx context.Context, host string) (hostclaim.Observed, error) {
+	if r.Store == nil {
+		return hostclaim.Observed{}, ErrNoClaims
+	}
+	return hostclaim.Read(ctx, r.Store, host)
+}
+
+type Guard struct {
+	DataDir     string
+	LockDir     string
+	Claims      ClaimReader
+	openRecords func(string) (*recordDir, error)
+}
+
+func (g Guard) locked(ctx context.Context, host string, fn func(*recordDir) error) error {
+	if err := validateFileHost(host); err != nil {
+		return err
+	}
+	if g.DataDir == "" || ctx == nil {
+		return ErrInvalidInput
+	}
+	dir := g.LockDir
+	if dir == "" {
+		dir = "/run/carlos/hostguard"
+	}
+	unlock, err := acquire(ctx, dir, host)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	open := g.openRecords
+	if open == nil {
+		open = openRecordDir
+	}
+	d, err := open(g.DataDir)
+	if err != nil {
+		return err
+	}
+	defer d.close()
+	return fn(d)
+}
+
+func (g Guard) fresh(ctx context.Context, host string) (*hostclaim.Claim, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if g.Claims == nil {
+		return nil, ErrNoClaims
+	}
+	obs, err := g.Claims.Read(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if obs.Host != host {
+		return nil, ErrMalformedClaim
+	}
+	if obs.Absent {
+		return nil, ErrNoClaim
+	}
+	if obs.Claim == nil || obs.Claim.Host != host {
+		return nil, ErrMalformedClaim
+	}
+	if obs.Claim.Holder == nil {
+		return nil, ErrNoHolder
+	}
+	if obs.Claim.Holder.Incarnation == "" {
+		return nil, ErrMalformedClaim
+	}
+	return obs.Claim, nil
+}
+
+func (g Guard) With(ctx context.Context, host string, captured Captured, check func(*hostclaim.Claim) error, fn func() error) error {
+	return g.locked(ctx, host, func(d *recordDir) error {
+		c, err := g.fresh(ctx, host)
+		if err != nil {
+			return err
+		}
+		if c.Holder.Incarnation != captured.Incarnation {
+			return ErrClaimIncarnation
+		}
+		if check == nil {
+			return ErrCheckRequired
+		}
+		if err := check(c); err != nil {
+			return err
+		}
+		r, err := d.read(host)
+		if err != nil {
+			return err
+		}
+		if r.Incarnation != captured.Incarnation {
+			return ErrRecordIncarnation
+		}
+		if r.ActiveStamp == 0 {
+			return ErrInactive
+		}
+		if captured.Stamp != r.ActiveStamp {
+			return ErrStampMismatch
+		}
+		if fn == nil {
+			return ErrInvalidInput
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fn()
+	})
+}
+
+func (r *record) retire() {
+	if r.ActiveStamp == 0 {
+		return
+	}
+	r.RetiredStamps = append(r.RetiredStamps, r.ActiveStamp)
+	if len(r.RetiredStamps) > 32 {
+		r.RetiredStamps = r.RetiredStamps[len(r.RetiredStamps)-32:]
+	}
+	r.ActiveStamp = 0
+}
+
+func (g Guard) Activate(ctx context.Context, host, box string, participant func(*hostclaim.Claim) bool) error {
+	return g.locked(ctx, host, func(d *recordDir) error {
+		c, err := g.fresh(ctx, host)
+		if err != nil {
+			return err
+		}
+		if box == "" || (c.Op.Exec != box && (participant == nil || !participant(c))) {
+			return ErrNotParticipant
+		}
+		stamp := c.Holder.Stamp
+		if stamp == 0 {
+			return ErrMalformedClaim
+		}
+		r, err := d.read(host)
+		if err != nil && !errors.Is(err, ErrNoRecord) {
+			return err
+		}
+		if errors.Is(err, ErrNoRecord) || r.Incarnation != c.Holder.Incarnation {
+			r = record{V: 1, Host: host, Incarnation: c.Holder.Incarnation, RetiredStamps: []uint64{}}
+		} else {
+			for _, s := range r.RetiredStamps {
+				if stamp == s {
+					return ErrRetiredStamp
+				}
+			}
+			if stamp < r.ActiveStamp {
+				return ErrOldStamp
+			}
+			// Keep refusing trimmed stamps even after retirement sets active to zero.
+			if n := len(r.RetiredStamps); n != 0 && stamp < r.RetiredStamps[n-1] {
+				return ErrOldStamp
+			}
+			if stamp == r.ActiveStamp {
+				return d.sync(host)
+			}
+			r.retire()
+		}
+		r.ActiveStamp = stamp
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return d.write(r)
+	})
+}
+
+func (g Guard) RetireInstallation(ctx context.Context, host string, check func(*hostclaim.Claim) error) error {
+	return g.locked(ctx, host, func(d *recordDir) error {
+		c, err := g.fresh(ctx, host)
+		if err != nil {
+			return err
+		}
+		if check == nil {
+			return ErrCheckRequired
+		}
+		if err := check(c); err != nil {
+			return err
+		}
+		r, err := d.read(host)
+		if err != nil {
+			return err
+		}
+		if r.Incarnation != c.Holder.Incarnation {
+			return ErrRecordIncarnation
+		}
+		if r.ActiveStamp == 0 {
+			return d.sync(host)
+		}
+		r.retire()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return d.write(r)
+	})
+}
