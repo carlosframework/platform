@@ -82,7 +82,7 @@ var allowedBoxKeys = map[string][]string{
 	"":                       {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries", "metrics"},
 	"routes":                 {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication":            {"healthy", "lag_seconds"},
-	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "config_guard"},
+	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "release_refusals", "proof_waits", "config_guard"},
 	"metrics.route_versions": {wildcardAnyKey},
 	"metrics.upstreams":      {wildcardAnyKey},
 	"metrics.upstreams.*[]":  {"addr", "up", "since", "fails", "last_error"},
@@ -93,6 +93,12 @@ var allowedBoxKeys = map[string][]string{
 	// the private block only. Pinned to the field level so a future field on
 	// the refusal is a publication decision too.
 	"metrics.config_refusals[]": {"host", "reason", "since", "last", "count"},
+	// release_refusals (D1) names the host and build the box rolled back, in
+	// the private block only, pinned to the field level for the same reason.
+	"metrics.release_refusals[]": {"host", "version", "reason", "refused_at", "kind", "recovery_error"},
+	// proof_waits (D3) names the host and build the box is holding for a dev
+	// proof, in the private block only, pinned to the field level too.
+	"metrics.proof_waits[]": {"host", "version", "sha256", "prover", "reason", "since"},
 }
 
 // allowedFleetKeys are THE schema for Fleet's JSON output. Same friction as
@@ -326,18 +332,30 @@ func fixtureProbes() status.Probes {
 			{Host: "contract-refused.internal", Reason: "cannot_open", Since: time.Now().Add(-time.Hour), Last: time.Now(), Count: 2},
 		},
 		ConfigRefusalsTotal: 1,
-		ConfigGuard:         "bypassed (CARLOS_NO_SEALED_CONFIG)",
-		MemFrac:             &memFrac,
-		DiskFrac:            &diskFrac,
-		Listening:           listening,
-		LagSecs:             &lagSecs,
-		AdoptRunning:        &adopting,
-		MemTotalBytes:       &memTotal,
-		MemAvailBytes:       &memAvail,
-		Load1:               &load1,
-		DiskFreeBytes:       &diskFree,
-		Release:             "contract-fixture-sha", // distinct from dryrun.go's "dryrun4242sha"
-		Tunnel:              "connected",            // distinct from dryrun.go's "reconnecting"
+		// One rolled-back build, so metrics.release_refusals is exercised
+		// by the allowlist walk too.
+		ReleaseRefusals: []status.ReleaseRefusal{
+			{Host: "contract-rolled-back.internal", Version: "v2", Reason: "exited: status=2", RefusedAt: time.Now(),
+				Kind: "wrong-program", RecoveryError: "rollback did not come up either"},
+		},
+		// One host held for a dev proof, so metrics.proof_waits is exercised
+		// by the allowlist walk too.
+		ProofWaits: []status.ProofWait{
+			{Host: "contract-proof-wait.internal", Version: "v3", SHA256: "e47fcc1e0123456789abcdef", Prover: "dev",
+				Reason: "no proof from dev", Since: time.Now().Add(-time.Hour)},
+		},
+		ConfigGuard:   "bypassed (CARLOS_NO_SEALED_CONFIG)",
+		MemFrac:       &memFrac,
+		DiskFrac:      &diskFrac,
+		Listening:     listening,
+		LagSecs:       &lagSecs,
+		AdoptRunning:  &adopting,
+		MemTotalBytes: &memTotal,
+		MemAvailBytes: &memAvail,
+		Load1:         &load1,
+		DiskFreeBytes: &diskFree,
+		Release:       "contract-fixture-sha", // distinct from dryrun.go's "dryrun4242sha"
+		Tunnel:        "connected",            // distinct from dryrun.go's "reconnecting"
 	}
 }
 

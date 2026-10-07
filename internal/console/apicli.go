@@ -764,6 +764,10 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		// Hotfix is spec §5's order bypass, and it is read nowhere above the
 		// rules decision below — see this handler's doc comment.
 		Hotfix bool `json:"hotfix"`
+		// Retry renews the channel's current promotion of this version with a
+		// fresh PromotedAt. It goes through the same rules, scope and
+		// Authorize checks as any promote.
+		Retry bool `json:"retry"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -848,7 +852,12 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 			// strictly after the rules decision this switch is making.
 			// pipe is non-nil in this arm by construction, which matters
 			// because VersionStage dereferences the pipeline it is handed.
-			if !hotfix {
+			//
+			// A retry asks no order question (it moves nothing along the
+			// pipeline: PromoteOnLadder's repeat path skips order for the
+			// same reason); its precondition is checked against the head
+			// below instead.
+			if !hotfix && !req.Retry {
 				stage, serr := release.VersionStage(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, version, pipe)
 				if serr != nil {
 					log.Printf("console: api promote %s/%s: stage: %v", acct.Sqid, app, serr)
@@ -870,8 +879,19 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 				jsonError(w, http.StatusBadGateway, "could not read channel "+channel)
 				return
 			}
+			// A retry renews the head's promotion, so one whose channel does
+			// not serve this version could never execute: refused now, in
+			// PromoteOnLadder's own words, before it goes out for signatures.
+			if req.Retry && head != version {
+				names := head
+				if names == "" {
+					names = "nothing"
+				}
+				jsonError(w, http.StatusConflict, fmt.Sprintf("promote --retry renews a promotion: %s names %s, not %s", channel, names, version))
+				return
+			}
 			s.proposeOverAPI(w, acct, app, kindPromote,
-				promotePayload{Version: version, Channel: channel, Hotfix: hotfix, ObservedHead: head},
+				promotePayload{Version: version, Channel: channel, Hotfix: hotfix, ObservedHead: head, Retry: req.Retry},
 				rules.PromoteApprovals, addr)
 			return
 		case rules.Passkey:
@@ -920,7 +940,7 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	res, err := signer.PromoteOnLadder(ctx, s.cfg.Releases, acct.Sqid, app, channel, version,
-		release.PromoteOptions{Actor: addr, Hotfix: hotfix, Authorize: authorize})
+		release.PromoteOptions{Actor: addr, Hotfix: hotfix, Retry: req.Retry, Authorize: authorize})
 	if err != nil {
 		var ae *release.AuthorizationError
 		if errors.As(err, &ae) {
@@ -1795,6 +1815,11 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		// than "malformed meta part" — an unknown capability name is a
 		// specific, actionable thing to be told.
 		Capabilities json.RawMessage `json:"capabilities,omitempty"`
+		// ProgramChange is `carlos ship --program-change`: the operator's
+		// statement that this release's Go main package really differs from
+		// the app's previous release. Absent from every request a CLI shipped
+		// before the flag existed, which then meets the refusal below.
+		ProgramChange bool `json:"program_change,omitempty"`
 	}
 	// The budget is release.MaxNotesLen — the biggest single field the meta
 	// part now carries — plus 8KiB of headroom for everything else in it:
@@ -2106,6 +2131,25 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The wrong-program rule, the same one the direct-bucket `carlos ship`
+	// calls: a release whose Go main package differs from the app's previous
+	// release is refused unless the caller said --program-change. It reads
+	// the artifact bytes that arrived, so it runs after m exists and before
+	// anything is written, but AFTER the identical-reship short-circuit
+	// above: re-shipping a version that is already on record must stay
+	// idempotent (a CI retry of an older version after a program change is
+	// still a 200), so only a NEW version meets the rule. A mismatch is a 409 (the request is well
+	// formed, the app's history disagrees); anything else is a 400, the
+	// artifact or the app's releases being unreadable.
+	if err := release.CheckShipProgram(ctx, s.cfg.Releases, acct.Sqid, &m, files, meta.ProgramChange); err != nil {
+		var pm *release.ProgramMismatchError
+		if errors.As(err, &pm) {
+			jsonError(w, http.StatusConflict, err.Error())
+			return
+		}
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err := release.Ship(ctx, s.cfg.Releases, acct.Sqid, m, files); err != nil {
 		log.Printf("console: api ship %s %s: %v", app, ver, err)
 		if shipImmutableConflict(err) {

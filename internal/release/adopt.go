@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -35,6 +36,12 @@ type PassOption func(*passConfig)
 type passConfig struct {
 	hostWrites                     hostwrite.Config
 	selectedRestart, selectedStart hostwrite.Callback
+	// selected is this pass's release work per adoptable host, captured once
+	// in PassFilter. D1's group rollback reuses a sibling's entry, so the
+	// sibling's rollback writes are checked against the same selection its
+	// forward adoption ran under, never a fresh one that could be a
+	// successor's.
+	selected map[string]hostwrite.Work
 	// nag is where the canary-TTL nag (spec §5) is printed; nil (the
 	// default — every call site that does not pass NagExpiredCanaries)
 	// means the nag never fires at all, not even to a discarded writer.
@@ -68,6 +75,16 @@ type passConfig struct {
 	// keeps today's behaviour byte-identically: the rollback repoints and
 	// stops.
 	startUnit func(host string) error
+
+	// rollbackRestart replaces startUnit on D1's path only — a named unit
+	// whose restart returned *UnitNotUpError. It must REPLACE whatever is
+	// running (reset-failed + restart), because a deadline failure can leave
+	// the rejected build running unready and `start` is a no-op on it.
+	rollbackRestart func(host string) error
+
+	// proof is D3's gate (WithProofGate, proofgate.go). nil, the default for
+	// every existing caller and test, means no proof is read or required.
+	proof *ProofGate
 }
 
 // NagExpiredCanaries opts a Pass/PassFilter call into spec §5's nag: one
@@ -250,6 +267,19 @@ func WithStartUnit(start func(host string) error) PassOption {
 	return func(c *passConfig) { c.startUnit = start }
 }
 
+// WithRollbackRestart sets D1's rollback restart (see passConfig).
+func WithRollbackRestart(fn func(host string) error) PassOption {
+	return func(c *passConfig) { c.rollbackRestart = fn }
+}
+
+// WithProofGate arms D3 (proofgate.go): a build of an app the policy file
+// lists is adopted only with a verified proof for its bytes, or from this
+// box's healthy history. Pass the SAME gate to every pass of a process, so
+// its 30 s miss cache and its waiting list survive between ticks.
+func WithProofGate(g *ProofGate) PassOption {
+	return func(c *passConfig) { c.proof = g }
+}
+
 // stageBlocked reports whether err is the version store refusing a write to
 // THIS uid, rather than any of the many other ways staging fails. errors.Is
 // unwraps the *os.PathError that mkdir/openat return.
@@ -308,6 +338,9 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	// D3: re-read the proof policy at the start of every pass, so an edit
+	// reaches the agent and root alike without a restart (spec §4.5).
+	cfg.proof.BeginPass()
 	routes, err := reg.List()
 	if err != nil {
 		return err
@@ -326,6 +359,7 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 		}
 		selected[rt.Host] = work
 	}
+	cfg.selected = selected
 
 	// Resolve every distinct (Account, App, Channel) once. Verification
 	// failures kill the group (nil entry), not the pass.
@@ -959,6 +993,21 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 		backfillManifest(ctx, s, optDir, RouteAccount(rt), rt.App, cur, rt.Host)
 	}
 	if cur == ver {
+		cfg.proof.clear(rt.Host) // live on its head: nothing left to wait for
+		// A refusal that no longer blocks the pointer is stale even though
+		// nothing moves: v2 was refused and rolled back to v1, then the
+		// channel went back to v1. Without this every later pass returns
+		// here and the watcher reports the v2 refusal forever (final review
+		// F8). Best-effort, like the clear after a successful adoption: the
+		// agent cannot remove root's file, so its failure is ignored and the
+		// next root pass retries. A record that still blocks stays: the link
+		// is on the refused build only when its rollback failed, and that is
+		// worth showing.
+		if cfg.bakeDir != "" {
+			if r, err := ReadRefusal(cfg.bakeDir, rt.Host); err == nil && r != nil && !r.Blocks(ptr) {
+				_ = ClearRefusal(cfg.bakeDir, rt.Host)
+			}
+		}
 		return // up to date — stay quiet on the periodic tick
 	}
 	// Two independent waivers, both root-signed in origin: ignore is the
@@ -967,12 +1016,72 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	// deliberately unratcheted (pipelines spec §3 amendment: ratcheting it
 	// would make it wait out the very window it exists to skip). Either one
 	// alone releases the head.
+	//
+	// Each return from here to admit stops D3's gate being asked about this
+	// head, so each one also takes the host off the proof waiting list
+	// (cfg.proof.clear). A wait left behind for a head the channel has moved
+	// off would stay due for ever, and the fast loop would sweep the host
+	// every tick for the whole hold (plan 3 ruling 5).
 	if hold := Hold(bake, RouteAccount(rt), rt.App, channel, ver, holds, ignore || ptr.FastTrack, now); hold != "" {
 		fmt.Printf("  %s: %s (%s) is %s\n", rt.Host, ver, channel, hold)
+		cfg.proof.clear(rt.Host)
 		return
 	}
 	if poisoned[ver] {
 		fmt.Printf("  %s: skipping %s (failed on another host this pass)\n", rt.Host, ver)
+		cfg.proof.clear(rt.Host)
+		return
+	}
+	// D1's refusal (refusal.go): this box rolled this exact promotion back
+	// because the unit did not come up. Checked before ensureStaged so a
+	// refused build is neither downloaded nor relayed to a root pass.
+	//
+	// A D3 refusal (RefusalNotProven) is the one kind that depends on the
+	// policy: it stands only while this pass's policy still requires a proof
+	// for the app, or failed to load (closed). Once the require entry or the
+	// whole file is gone, the record is ignored and best-effort cleared, so
+	// removing the requirement is a break glass that works after a binding
+	// refusal too (final review H3). The agent cannot remove root's file;
+	// that failure is ignored and the next root pass clears it. D1 and D2
+	// records never depend on the policy.
+	if cfg.bakeDir != "" {
+		r, err := ReadRefusal(cfg.bakeDir, rt.Host)
+		if err == nil && r.Blocks(ptr) && r.Kind == RefusalNotProven {
+			if required, _ := cfg.proof.Requires(rt.App); !required {
+				if ClearRefusal(cfg.bakeDir, rt.Host) == nil {
+					fmt.Printf("  %s: cleared the not-proven refusal of %s: this box no longer requires a proof for %s\n", rt.Host, ver, rt.App)
+				}
+				r = nil
+			}
+		}
+		if err != nil {
+			fmt.Printf("  %s: reading refusal record: %v\n", rt.Host, err)
+		} else if r.Blocks(ptr) {
+			switch r.Kind {
+			case RefusalWrongProgram:
+				// --retry would re-stage the same bytes and be refused again,
+				// and re-shipping this version cannot help: its manifest is
+				// immutable, so the consent has to ride on a new version.
+				fmt.Printf("  %s: refused: %s is the wrong program for this route (%s); still on %s; ship a new version with carlos ship --program-change and promote it, if the change is intended\n",
+					rt.Host, ver, r.Reason, r.RestoredVersion)
+			case RefusalNotProven:
+				// D3's binding check (proofgate.go bind). Nothing was started
+				// or rolled back, and --retry would re-sign the pointer over
+				// the same staged bytes and be refused again.
+				fmt.Printf("  %s: refused: %s's staged bytes do not match dev's proof (%s); still on %s; roll the exact bytes dev proved\n",
+					rt.Host, ver, strings.TrimPrefix(r.Reason, "not proven: "), orNothing(r.RestoredVersion))
+			default:
+				fmt.Printf("  %s: refused: %s did not come up on this box at %s (%s); retry with: carlos promote --retry %s %s\n",
+					rt.Host, ver, r.RefusedAt.Format(time.RFC3339), r.Reason, ver, channel)
+			}
+			cfg.proof.clear(rt.Host)
+			return
+		}
+	}
+	// D3's cheap gate (proofgate.go, spec §4.5 check 1): before ensureStaged,
+	// so an unproven build is neither downloaded nor relayed to root.
+	verdict, admitted := cfg.proof.admit(ctx, s, optDir, rt, ptr, cur)
+	if !admitted {
 		return
 	}
 	m, err := ensureStaged(ctx, s, optDir, RouteAccount(rt), rt.App, ver, rt.Host)
@@ -993,6 +1102,54 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	id, err := releaseIdentity(m)
 	if err != nil {
 		fmt.Printf("  %s: release identity: %v\n", rt.Host, err)
+		return
+	}
+
+	// D2 (programhistory.go): the staged bytes, not the manifest, decide.
+	// Skipped for non-Go binaries and when this pass has no bake dir.
+	newProg := FileProgram(VersionPath(optDir, RouteAccount(rt), ver, rt.App))
+	if cfg.bakeDir != "" && newProg != "" {
+		hist := ReadPrograms(cfg.bakeDir, rt.Host)
+		// The live binary is what the route is running, so its program belongs
+		// in the history whatever the file already says: a history of [A] on a
+		// route that is live on B (a change made before this check existed, or
+		// a record lost) must not refuse the next B build.
+		if cur != "" {
+			if live := FileProgram(VersionPath(optDir, RouteAccount(rt), cur, rt.App)); live != "" && !slices.Contains(hist, live) {
+				_ = RecordProgram(cfg.bakeDir, rt.Host, live)
+				hist = append(slices.Clone(hist), live)
+			}
+		}
+		if len(hist) > 0 && !slices.Contains(hist, newProg) && m == nil {
+			// ensureStaged has the binary but could not obtain its manifest
+			// (no sibling, and the store did not answer), so whether the
+			// release carries --program-change is unknown. Unknown is not a
+			// refusal: a record here would sit at the gate above and stop the
+			// next pass from ever reading the manifest, so an authorised
+			// change would stay blocked after the store recovered. Not pointed
+			// live, and the next pass asks again.
+			fmt.Printf("  %s: %s is %s, not in this route's history, and its manifest could not be read to check for --program-change; not pointed live, will retry\n",
+				rt.Host, ver, newProg)
+			return
+		}
+		if len(hist) > 0 && !slices.Contains(hist, newProg) && !m.ProgramChange {
+			fmt.Printf("  %s: %s is %s, but this route has only run %s — not pointed live (ship a new version with carlos ship --program-change and promote it, if the change is intended)\n",
+				rt.Host, ver, newProg, strings.Join(hist, ", "))
+			sha := m.Artifacts[adoptPlatform].SHA256
+			// Nothing was restarted, so the box is still on its old build.
+			if err := WriteRefusal(cfg.bakeDir, Refusal{Host: rt.Host, App: rt.App, Version: ver, SHA256: sha,
+				Platform: adoptPlatform, PointerPromotedAt: ptr.PromotedAt, RefusedAt: now.UTC(),
+				Reason: "wrong program: " + newProg,
+				Kind:   RefusalWrongProgram, Recovered: true, RestoredVersion: cur}); err != nil {
+				fmt.Printf("  %s: writing refusal record: %v\n", rt.Host, err)
+			}
+			return
+		}
+	}
+
+	// D3's binding check (spec §4.5 check 2): the staged bytes themselves
+	// must be the proven ones, or a build this box has run well.
+	if !cfg.proof.bind(optDir, rt, ptr, verdict, cur, now) {
 		return
 	}
 
@@ -1097,6 +1254,11 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 		}
 		return
 	}
+	if cfg.bakeDir != "" && newProg != "" {
+		if err := RecordProgram(cfg.bakeDir, rt.Host, newProg); err != nil {
+			fmt.Printf("  %s: recording program history: %v\n", rt.Host, err)
+		}
+	}
 
 	// The accepted window, made visible (2026-08-03 ruling). A pass with no
 	// WithCapabilities — the in-process adoptLoop, and above all the 2-3
@@ -1156,10 +1318,14 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 			// whether the rollback actually HAPPENED, not on whether one was
 			// attempted.
 			poisoned[ver] = true
+			var notUp *UnitNotUpError
+			isNotUp := errors.As(rerr, &notUp)
 			rolledBack := false
+			var rollbackErr error
 			if cur != "" {
 				if perr := withReleaseWork(ctx, work, id, func() error { return PointLive(optDir, rt.Host, RouteAccount(rt), cur, rt.App) }); perr != nil {
 					fmt.Printf("  %s: could not roll the symlink back to %s: %v\n", rt.Host, cur, perr)
+					rollbackErr = perr
 				} else {
 					rolledBack = true
 				}
@@ -1232,12 +1398,56 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 			// anything (a permission-denied systemctl) fails its start the
 			// same way while the old process still serves — the two errors on
 			// the line tell them apart.
-			if cfg.startUnit != nil && rolledBack && !daemonRestart {
-				if guardErr := withReleaseWork(ctx, work, id, func() error { return nil }); guardErr != nil {
-					fmt.Printf("  %s: release authority changed before rollback start: %v\n", rt.Host, guardErr)
-					return
+			//
+			// Under lifecycle host writes (hostwrite) the start goes through
+			// the selected receiver, as the forward restart does; D1's checked
+			// replace (rollbackRestart) is the legacy path's start for a
+			// not-up refusal.
+			start := cfg.startUnit
+			if isNotUp && cfg.rollbackRestart != nil {
+				start = cfg.rollbackRestart
+			}
+			// D1's group (rollback.go): siblings follow bound onto the
+			// restored build only when bound's own rollback happened, each
+			// under ONE release work of its own: the pass's original
+			// selection where it has one (the one the sibling's forward
+			// adoption ran under), else a single Select made here. Never a
+			// Select per write: a second one could capture a successor's
+			// installation and stamp it.
+			var group []string
+			if isNotUp {
+				restored := ""
+				if rolledBack {
+					restored = cur
 				}
-				var serr error
+				group = rollbackGroup(reg, optDir, rt, ver, restored, func(h string) (func(func() error) error, error) {
+					w, ok := cfg.selected[h]
+					if !ok || w == nil {
+						var err error
+						if w, err = cfg.hostWrites.Select(ctx, h, "release"); err != nil {
+							return nil, err
+						}
+					}
+					return func(fn func() error) error { return withReleaseWork(ctx, w, id, fn) }, nil
+				})
+				if notUp.Journal != "" {
+					fmt.Printf("  %s: %s's last lines:\n%s\n", rt.Host, notUp.Unit, indent(notUp.Journal, "      "))
+				}
+			}
+			started := false
+			var serr, authErr error
+			if start != nil && rolledBack && !daemonRestart {
+				// Authority lost here skips the start, and every process
+				// mutation after it, but NOT the refusal records below: the
+				// next pass has fresh authority and an empty poisoned map, and
+				// without a record it would adopt the rejected build again.
+				if guardErr := withReleaseWork(ctx, work, id, func() error { return nil }); guardErr != nil {
+					fmt.Printf("  %s: release authority changed before rollback start: %v — not started\n", rt.Host, guardErr)
+					authErr = guardErr
+				}
+			}
+			if start != nil && rolledBack && !daemonRestart && authErr == nil {
+				started = true
 				if cfg.hostWrites.Enabled {
 					if cfg.selectedStart == nil {
 						serr = hostwrite.ErrUnavailable
@@ -1245,12 +1455,38 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 						serr = cfg.selectedStart(ctx, hostwrite.Selection{Host: rt.Host, Work: work, Identity: id})
 					}
 				} else {
-					serr = cfg.startUnit(rt.Host)
+					serr = start(rt.Host)
 				}
 				if serr != nil {
 					fmt.Printf("  %s: rolled back to %s but could not start it: %v — this host may be serving nothing\n",
 						rt.Host, cur, serr)
 				}
+			}
+			if isNotUp {
+				// The refusals go down AFTER the restart, carrying what it
+				// did: a record written before it would tell the watcher
+				// "rolled back" about a box whose restored build never came
+				// up (final review F6).
+				rec := recovery{recovered: true}
+				switch {
+				case cur == "":
+					rec = recovery{err: "there is no previous version to roll back to"}
+				case !rolledBack:
+					rec = recovery{err: fmt.Sprintf("could not roll the symlink back to %s: %v", cur, rollbackErr)}
+				case authErr != nil:
+					rec = recovery{restored: cur, err: "release authority changed before rollback start: " + authErr.Error()}
+				case !started:
+					rec = recovery{restored: cur, err: "nothing on this pass restarts the unit on " + cur}
+				case serr != nil:
+					rec = recovery{restored: cur, err: serr.Error()}
+				default:
+					rec.restored = cur
+				}
+				sha := ""
+				if m != nil {
+					sha = m.Artifacts[adoptPlatform].SHA256
+				}
+				writeGroupRefusals(cfg, group, rt.App, ptr, ver, sha, adoptPlatform, notUp, rec, now)
 			}
 			return
 		}
@@ -1258,6 +1494,11 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	if err := withReleaseWork(ctx, work, id, func() error { return reg.SetVersions(rt.Host, ver, cur) }); err != nil {
 		fmt.Printf("  %s: repointed but recording the version failed: %v\n", rt.Host, err)
 		return
+	}
+	// A record left from an older promotion is stale once a build is live.
+	// Best-effort: the agent cannot remove root's file, the root pass can.
+	if cfg.bakeDir != "" {
+		_ = ClearRefusal(cfg.bakeDir, rt.Host)
 	}
 	if rt.Hibernate {
 		// Two different facts, one grep. With no restart callback this pass

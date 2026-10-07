@@ -81,6 +81,13 @@ type promotePayload struct {
 	// "" (an old row, or a channel with no pointer yet at propose time) pins
 	// nothing and keeps the pre-field behaviour.
 	ObservedHead string `json:"observed_head,omitempty"`
+	// Retry is `carlos promote --retry` (D1 of the console release
+	// defences): renew the channel's current promotion of Version with a
+	// fresh PromotedAt, never change the version. Execution passes it to
+	// PromoteOnLadder, whose retry rules (renew only, version guard at the
+	// write) then apply at the moment the write happens. Additive: an old
+	// row has none and is an ordinary promotion.
+	Retry bool `json:"retry,omitempty"`
 }
 
 // policyPayload pins a pipeline edit: the full proposed channel list, plus
@@ -506,7 +513,13 @@ func (s *Server) executePendingPromote(ctx context.Context, acct *Account, app, 
 	// error return, nothing written, the change still listed until someone
 	// rejects or re-proposes. An empty pin (an old row, or a channel that
 	// had no pointer at propose time) keeps the pre-field behaviour.
-	if p.ObservedHead != "" {
+	//
+	// A retry is pinned harder than this, by PromoteOnLadder itself: its
+	// version guard requires the head to be Version on the very pointer the
+	// write is conditional on (and the propose door only lets a retry out
+	// with head == Version). It is left to that guard so a moved channel
+	// fails with the retry's own refusal, "renews a promotion".
+	if p.ObservedHead != "" && !p.Retry {
 		head, herr := s.channelHead(ctx, acct, app, p.Channel)
 		if herr != nil {
 			log.Printf("console: execute promote %s/%s: read channel %s: %v", acct.Sqid, app, p.Channel, herr)
@@ -517,7 +530,9 @@ func (s *Server) executePendingPromote(ctx context.Context, acct *Account, app, 
 				p.Channel + " no longer serves " + p.ObservedHead + ")")
 		}
 	}
-	if !p.Hotfix {
+	// No order re-check for a retry: it moves nothing along the pipeline,
+	// the same reason PromoteOnLadder's repeat path asks no order question.
+	if !p.Hotfix && !p.Retry {
 		stage, serr := release.VersionStage(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, p.Version, pipe)
 		if serr != nil {
 			log.Printf("console: execute promote %s/%s: stage: %v", acct.Sqid, app, serr)
@@ -528,7 +543,7 @@ func (s *Server) executePendingPromote(ctx context.Context, acct *Account, app, 
 		}
 	}
 	res, err := release.PromoteOnLadder(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, p.Channel, p.Version,
-		release.PromoteOptions{Actor: actor, Hotfix: p.Hotfix})
+		release.PromoteOptions{Actor: actor, Hotfix: p.Hotfix, Retry: p.Retry})
 	if err != nil {
 		log.Printf("console: execute promote %s %s -> %s: %v", app, p.Version, p.Channel, err)
 		return "", err

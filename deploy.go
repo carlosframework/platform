@@ -327,13 +327,13 @@ func runDeploy(args []string) {
 	// printBanner=false: the "using ..." line already printed above, before
 	// the instance list — so a listing failure still names the console —
 	// and runShipAPI would otherwise print it a second time.
-	shipRes, err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, *label, *notes, capsSet, false, message)
+	shipRes, err := runShipAPI(sess, acct, fs, *app, *ver, *kind, *target, *label, *notes, capsSet, false, false, message)
 	if err != nil {
 		log.Fatalf("deploy: ship: %v", err)
 	}
 	// `carlos deploy` carries no --hotfix flag of its own — it always ships in
 	// order, so this is a plain false, never a refusal.
-	res, err := sess.promote(ctx, acct, *app, *ver, channel, false, message)
+	res, err := sess.promote(ctx, acct, *app, *ver, channel, false, false, message)
 	if err != nil {
 		// A guarded channel turns promote into a 202 proposal (release
 		// pipelines v2 §4) rather than a landed write — *apiProposedError,

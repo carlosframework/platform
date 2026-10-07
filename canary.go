@@ -638,13 +638,13 @@ func runCanaryDeploy(args []string) {
 	}
 
 	// printBanner false: printUsing above already said it once.
-	if _, err = runShipAPI(sess, acct, fs, app2, *ver, *kind, *target, *label, "", nil, false); err != nil {
+	if _, err = runShipAPI(sess, acct, fs, app2, *ver, *kind, *target, *label, "", nil, false, false); err != nil {
 		log.Fatalf("canary: ship: %v", err)
 	}
 
 	// Never refused — on any app, from any rung, pipelined or not. hotfix is
 	// false because there is no ladder rule here to bypass.
-	if _, err = sess.promote(ctx, acct, app2, *ver, channel, false); err != nil {
+	if _, err = sess.promote(ctx, acct, app2, *ver, channel, false, false); err != nil {
 		log.Fatalf("canary: promote %s to %s: %v", *ver, channel, err)
 	}
 	fmt.Fprintf(stdout, "%s %s to %s\n", pal.ok("promoted"), *ver, channel)

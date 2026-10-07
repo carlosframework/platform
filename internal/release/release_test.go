@@ -827,3 +827,148 @@ func TestValidateManifestLabelNotesLimits(t *testing.T) {
 		t.Fatal("overlong notes accepted")
 	}
 }
+
+func TestPromoteRetryRenewsPromotedAt(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	shipRelease(t, s, "bab", "console", "v1", adoptPlatform, []byte("b"))
+	if _, err := PromoteOnLadder(ctx, s, priv, "bab", "console", "canary/x", "v1", PromoteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := Channel(ctx, s, pub, "bab", "console", "canary/x")
+	time.Sleep(1100 * time.Millisecond) // PromotedAt is truncated to the second
+	res, err := PromoteOnLadder(ctx, s, priv, "bab", "console", "canary/x", "v1", PromoteOptions{})
+	if err != nil || !res.NoOp {
+		t.Fatalf("plain repeat = %+v, %v; want the existing no-op", res, err)
+	}
+	same, _ := Channel(ctx, s, pub, "bab", "console", "canary/x")
+	if !same.PromotedAt.Equal(before.PromotedAt) {
+		t.Fatal("a plain repeat rewrote the pointer")
+	}
+	if _, err := PromoteOnLadder(ctx, s, priv, "bab", "console", "canary/x", "v1", PromoteOptions{Retry: true}); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	after, _ := Channel(ctx, s, pub, "bab", "console", "canary/x")
+	if after.Version != "v1" || !after.PromotedAt.After(before.PromotedAt) {
+		t.Fatalf("after retry = %+v, want v1 with a later PromotedAt", after)
+	}
+}
+
+// A retry that decided on v1, then finds the channel moved to v2 before its
+// write, must refuse and leave v2 in place. The guarded write is called
+// directly with the version the retry saw, so the window is deterministic.
+func TestPromoteRetryWriteRefusesWhenTheChannelMoved(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	shipRelease(t, s, "bab", "console", "v1", adoptPlatform, []byte("a"))
+	shipRelease(t, s, "bab", "console", "v2", adoptPlatform, []byte("b"))
+	sg := RootSigner(priv)
+	if err := sg.Promote(ctx, s, "bab", "console", "canary/x", "v2"); err != nil {
+		t.Fatal(err)
+	}
+	err := sg.promote(ctx, s, "bab", "console", "canary/x", "v1", nil, "v1", Promotion{Retry: true})
+	if err == nil || !strings.Contains(err.Error(), "v2") || !strings.Contains(err.Error(), "v1") {
+		t.Fatalf("guarded retry write = %v, want a refusal naming both versions", err)
+	}
+	cp, cerr := Channel(ctx, s, pub, "bab", "console", "canary/x")
+	if cerr != nil || cp.Version != "v2" {
+		t.Fatalf("channel after refused retry = %+v, %v; want v2 untouched", cp, cerr)
+	}
+	// And a retry whose expectation holds still writes.
+	if err := sg.promote(ctx, s, "bab", "console", "canary/x", "v2", nil, "v2", Promotion{Retry: true}); err != nil {
+		t.Fatalf("guarded retry write with a matching version: %v", err)
+	}
+}
+
+// Final review F7: the guarded write's own pointer was stamped this very
+// second. The retry must still produce a strictly later PromotedAt.
+func TestPromoteRetryStampsAfterTheGuardedPointer(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	shipRelease(t, s, "bab", "console", "v1", adoptPlatform, []byte("a"))
+	sg := RootSigner(priv)
+	if err := sg.Promote(ctx, s, "bab", "console", "canary/x", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := Channel(ctx, s, pub, "bab", "console", "canary/x")
+	if err := sg.promote(ctx, s, "bab", "console", "canary/x", "v1", nil, "v1", Promotion{Retry: true}); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	after, _ := Channel(ctx, s, pub, "bab", "console", "canary/x")
+	if !after.PromotedAt.After(before.PromotedAt) {
+		t.Fatalf("retry stamped %v over %v, want strictly later", after.PromotedAt, before.PromotedAt)
+	}
+}
+
+// getHook runs onGet before every Get, so a test can land a competing write
+// between a caller's first pointer read and its guarded one.
+type getHook struct {
+	Store
+	onGet func(key string)
+}
+
+func (h *getHook) Get(ctx context.Context, key string) ([]byte, string, error) {
+	h.onGet(key)
+	return h.Store.Get(ctx, key)
+}
+
+// Final review F7, the race itself: PromoteOnLadder's first read sees an old
+// pointer (no wait needed), then a concurrent retry renews it before the
+// guarded read. The stamp is judged against the pointer the write is
+// conditional on, so it is still strictly later than the competitor's.
+func TestConcurrentRetriesNeverShareAStamp(t *testing.T) {
+	inner := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	shipRelease(t, inner, "bab", "console", "v1", adoptPlatform, []byte("a"))
+	sg := RootSigner(priv)
+	if err := sg.Promote(ctx, inner, "bab", "console", "canary/x", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1100 * time.Millisecond) // the first read's pointer is a second old
+	key := ChannelKey("bab", "console", "canary/x")
+	var competitor time.Time
+	gets := 0
+	s := &getHook{Store: inner}
+	s.onGet = func(k string) {
+		if k != key {
+			return
+		}
+		gets++
+		if gets == 2 { // sg.promote's guarded read
+			if err := sg.promote(ctx, inner, "bab", "console", "canary/x", "v1", nil, "v1", Promotion{Retry: true}); err != nil {
+				t.Errorf("competing retry: %v", err)
+			}
+			cp, _ := Channel(ctx, inner, pub, "bab", "console", "canary/x")
+			competitor = cp.PromotedAt
+		}
+	}
+	if _, err := sg.PromoteOnLadder(ctx, s, "bab", "console", "canary/x", "v1", PromoteOptions{Retry: true}); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if gets < 2 || competitor.IsZero() {
+		t.Fatalf("the competing retry never ran (gets=%d)", gets)
+	}
+	after, _ := Channel(ctx, inner, pub, "bab", "console", "canary/x")
+	if !after.PromotedAt.After(competitor) {
+		t.Fatalf("retry stamped %v, the competitor %v: want strictly later", after.PromotedAt, competitor)
+	}
+}
+
+func TestPromoteRetryNeverChangesTheVersion(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, _ := testKeys(t)
+	shipRelease(t, s, "bab", "console", "v1", adoptPlatform, []byte("a"))
+	shipRelease(t, s, "bab", "console", "v2", adoptPlatform, []byte("b"))
+	if _, err := PromoteOnLadder(ctx, s, priv, "bab", "console", "canary/x", "v1", PromoteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := PromoteOnLadder(ctx, s, priv, "bab", "console", "canary/x", "v2", PromoteOptions{Retry: true})
+	if err == nil || !strings.Contains(err.Error(), "renews a promotion") {
+		t.Fatalf("retry onto a different version = %v, want a refusal", err)
+	}
+}

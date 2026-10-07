@@ -144,6 +144,137 @@ func TestPrintLiveBoxesSaysWhetherAlertsAreDelivered(t *testing.T) {
 	}
 }
 
+// TestPrintLiveBoxesShowsReleaseRefusals: a build the box rolled back (D1)
+// reads as its own line under the box, naming the host, the version, since
+// when and why, so the operator does not have to read the journal.
+func TestPrintLiveBoxesShowsReleaseRefusals(t *testing.T) {
+	now := time.Date(2026, 10, 6, 10, 0, 0, 0, time.UTC)
+	var buf bytes.Buffer
+	printLiveBoxes(&buf, []status.Box{
+		{GeneratedAt: now, Label: "ada-stargazing", Metrics: &status.BoxMetrics{
+			Tunnel: "connected",
+			ReleaseRefusals: []status.ReleaseRefusal{{
+				Host: "console.example.com", Version: "v2",
+				RefusedAt: time.Date(2026, 10, 6, 9, 30, 40, 0, time.UTC), Reason: "exited: status=2",
+			}},
+		}},
+	}, now)
+	want := "refused console.example.com v2 since 2026-10-06T09:30:40Z: exited: status=2\n"
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("missing %q in:\n%s", want, buf.String())
+	}
+}
+
+// Final review F6: a rollback that did not come up says so on the same line.
+func TestPrintLiveBoxesShowsAFailedRollback(t *testing.T) {
+	now := time.Date(2026, 10, 6, 10, 0, 0, 0, time.UTC)
+	var buf bytes.Buffer
+	printLiveBoxes(&buf, []status.Box{
+		{GeneratedAt: now, Label: "ada-stargazing", Metrics: &status.BoxMetrics{
+			Tunnel: "connected",
+			ReleaseRefusals: []status.ReleaseRefusal{{
+				Host: "console.example.com", Version: "v2",
+				RefusedAt: time.Date(2026, 10, 6, 9, 30, 40, 0, time.UTC), Reason: "exited: status=2",
+				RecoveryError: "start console.service: exit status 1",
+			}},
+		}},
+	}, now)
+	want := "refused console.example.com v2 since 2026-10-06T09:30:40Z: exited: status=2 (rollback failed: start console.service: exit status 1)"
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("missing %q in:\n%s", want, buf.String())
+	}
+}
+
+// A wrong-program refusal (D2) is not a failed start.
+func TestPrintLiveBoxesShowsAWrongProgramRefusal(t *testing.T) {
+	now := time.Date(2026, 10, 6, 10, 0, 0, 0, time.UTC)
+	var buf bytes.Buffer
+	printLiveBoxes(&buf, []status.Box{
+		{GeneratedAt: now, Label: "ada-stargazing", Metrics: &status.BoxMetrics{
+			Tunnel: "connected",
+			ReleaseRefusals: []status.ReleaseRefusal{{
+				Host: "console.example.com", Version: "v2", Kind: "wrong-program",
+				RefusedAt: time.Date(2026, 10, 6, 9, 30, 40, 0, time.UTC), Reason: "wrong program: example.com/carlos",
+			}},
+		}},
+	}, now)
+	want := "refused console.example.com v2 since 2026-10-06T09:30:40Z: wrong program (example.com/carlos)\n"
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("missing %q in:\n%s", want, buf.String())
+	}
+}
+
+// A not-proven refusal (D3, plan 3 ruling 3) is neither a failed start nor a
+// rollback: the staged bytes did not match dev's proof.
+func TestPrintLiveBoxesShowsANotProvenRefusal(t *testing.T) {
+	now := time.Date(2026, 10, 6, 10, 0, 0, 0, time.UTC)
+	var buf bytes.Buffer
+	printLiveBoxes(&buf, []status.Box{
+		{GeneratedAt: now, Label: "ada-stargazing", Metrics: &status.BoxMetrics{
+			Tunnel: "connected",
+			ReleaseRefusals: []status.ReleaseRefusal{{
+				Host: "console.example.com", Version: "v2", Kind: "not-proven",
+				RefusedAt: time.Date(2026, 10, 6, 9, 30, 40, 0, time.UTC), Reason: "not proven: staged sha256 aaaa, dev proved bbbb",
+			}},
+		}},
+	}, now)
+	want := "refused console.example.com v2 since 2026-10-06T09:30:40Z: staged bytes do not match dev's proof (staged sha256 aaaa, dev proved bbbb)\n"
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("missing %q in:\n%s", want, buf.String())
+	}
+	if strings.Contains(buf.String(), "rollback") {
+		t.Fatalf("a not-proven row mentions a rollback:\n%s", buf.String())
+	}
+}
+
+// D3: a box holding a host on its current build for a dev proof says so, with
+// the short sha and when the wait began.
+func TestPrintLiveBoxesShowsAProofWait(t *testing.T) {
+	now := time.Date(2026, 10, 6, 10, 0, 0, 0, time.UTC)
+	var buf bytes.Buffer
+	printLiveBoxes(&buf, []status.Box{{GeneratedAt: now, Label: "ada-stargazing", Metrics: &status.BoxMetrics{
+		ProofWaits: []status.ProofWait{{Host: "console.example.com", Version: "v2",
+			SHA256: "e47fcc1e0123456789abcdef", Prover: "dev", Since: now.Add(-time.Hour)}},
+	}}}, now)
+	want := "  waiting for a dev proof: console.example.com v2 (sha256 e47fcc1e0123) since 2026-10-06T09:00:00Z"
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("missing %q in:\n%s", want, buf.String())
+	}
+}
+
+// Ruling 7: with no prover named the wait is a policy problem. The line says
+// so and prints the policy's own error exactly as given, never "a  proof".
+func TestPrintLiveBoxesShowsAPolicyProofWait(t *testing.T) {
+	now := time.Date(2026, 10, 6, 10, 0, 0, 0, time.UTC)
+	var buf bytes.Buffer
+	printLiveBoxes(&buf, []status.Box{{GeneratedAt: now, Label: "ada-stargazing", Metrics: &status.BoxMetrics{
+		ProofWaits: []status.ProofWait{{Host: "console.example.com", Version: "v2",
+			Reason: "proof policy: line 3: unknown prover", Since: now.Add(-time.Hour)}},
+	}}}, now)
+	out := buf.String()
+	want := "  waiting for a proof (policy: proof policy: line 3: unknown prover): console.example.com v2 (sha256 -) since 2026-10-06T09:00:00Z"
+	if !strings.Contains(out, want) {
+		t.Fatalf("missing %q in:\n%s", want, out)
+	}
+	if strings.Contains(out, "a  proof") || strings.Contains(out, "a - proof") {
+		t.Fatalf("an empty prover printed as a blank or dash:\n%s", out)
+	}
+}
+
+// A named prover's wait carries the gate's reason through unchanged.
+func TestPrintLiveBoxesShowsAProofWaitReason(t *testing.T) {
+	now := time.Date(2026, 10, 6, 10, 0, 0, 0, time.UTC)
+	var buf bytes.Buffer
+	printLiveBoxes(&buf, []status.Box{{GeneratedAt: now, Label: "ada-stargazing", Metrics: &status.BoxMetrics{
+		ProofWaits: []status.ProofWait{{Host: "console.example.com", Version: "v2", SHA256: "abc",
+			Prover: "dev", Reason: "proof from dev: signature does not verify", Since: now}},
+	}}}, now)
+	want := "since 2026-10-06T10:00:00Z: proof from dev: signature does not verify\n"
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("missing %q in:\n%s", want, buf.String())
+	}
+}
+
 func TestHumanBytesAndFloat(t *testing.T) {
 	for _, c := range []struct {
 		in   *int64

@@ -944,14 +944,15 @@ func proposedFromBody(body []byte) error {
 // console's promote door reads it strictly after its own rules decision
 // (handleAPIPromote's doc comment), so sending it is never itself a bypass
 // of anything this call site doesn't already ask for.
-func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, channel string, hotfix bool, messages ...string) (apiPromoteResult, error) {
+func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, channel string, hotfix, retry bool, messages ...string) (apiPromoteResult, error) {
 	message := firstMutationMessage(messages)
 	in := struct {
 		Version string `json:"version"`
 		Channel string `json:"channel"`
 		Hotfix  bool   `json:"hotfix,omitempty"`
+		Retry   bool   `json:"retry,omitempty"`
 		Message string `json:"message,omitempty"`
-	}{version, channel, hotfix, message}
+	}{version, channel, hotfix, retry, message}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/promote"), in)
 	if err != nil {
 		return apiPromoteResult{}, err
@@ -4146,7 +4147,11 @@ const shipTimeout = 15 * time.Minute
 // unknown-inside-a-known ones the strict decoder already reported and
 // ignored. nil (no --capabilities) omits the key entirely, so the meta part's
 // bytes stay byte-identical to what this verb sent yesterday.
-func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, label, notes string, files map[string]string, capsSet *caps.Set, messages ...string) (apiShipResult, error) {
+//
+// programChange rides in the meta part too (`program_change`, omitted when
+// false so the bytes match what this verb sent before the flag): it is the
+// operator's --program-change, and only `carlos ship` ever passes true.
+func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, label, notes string, files map[string]string, capsSet *caps.Set, programChange bool, messages ...string) (apiShipResult, error) {
 	message := firstMutationMessage(messages)
 	ctx, cancel := context.WithTimeout(ctx, shipTimeout)
 	defer cancel()
@@ -4167,13 +4172,14 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 			capsRaw = b
 		}
 		metaJSON, err := json.Marshal(struct {
-			Version      string          `json:"version"`
-			Kind         string          `json:"kind"`
-			Label        string          `json:"label,omitempty"`
-			Notes        string          `json:"notes,omitempty"`
-			Message      string          `json:"message,omitempty"`
-			Capabilities json.RawMessage `json:"capabilities,omitempty"`
-		}{version, kind, label, notes, message, capsRaw})
+			Version       string          `json:"version"`
+			Kind          string          `json:"kind"`
+			Label         string          `json:"label,omitempty"`
+			Notes         string          `json:"notes,omitempty"`
+			Message       string          `json:"message,omitempty"`
+			Capabilities  json.RawMessage `json:"capabilities,omitempty"`
+			ProgramChange bool            `json:"program_change,omitempty"`
+		}{version, kind, label, notes, message, capsRaw, programChange})
 		if err != nil {
 			return err
 		}

@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 
 	"github.com/carlosframework/platform/internal/metrics"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -123,6 +124,95 @@ func (a *alertSinks) deliver(ctx context.Context, rules metrics.Rules, at time.T
 			log.Printf("host: alert sns publish (rule %s): %v", ev.Rule, err)
 		}
 	}
+}
+
+// deliverRelease sends a D1 refusal to every configured sink. The webhook
+// body is the record with kind "release_refused"; SNS gets a sentence.
+func (a *alertSinks) deliverRelease(ctx context.Context, r release.Refusal) {
+	if a == nil {
+		return
+	}
+	if a.webhookURL != "" && a.post != nil {
+		body, err := json.Marshal(struct {
+			Kind string `json:"kind"`
+			// The record's own Kind is shadowed by the envelope's "kind"
+			// above, so it travels as refusal_kind.
+			RefusalKind string `json:"refusal_kind,omitempty"`
+			release.Refusal
+		}{"release_refused", r.Kind, r})
+		if err == nil {
+			if err := a.post(a.webhookURL, body); err != nil {
+				a.counts.webhook.Add(1)
+				log.Printf("host: alert webhook post (release refusal %s): %v", r.Host, err)
+			}
+		}
+	}
+	if a.topicARN != "" && a.pub != nil {
+		subject, msg := formatReleaseAlert(r)
+		pctx, cancel := context.WithTimeout(ctx, alertPublishTimeout)
+		defer cancel()
+		if _, err := a.pub.Publish(pctx, &sns.PublishInput{TopicArn: &a.topicARN, Subject: &subject, Message: &msg}); err != nil {
+			a.counts.sns.Add(1)
+			log.Printf("host: alert sns publish (release refusal %s): %v", r.Host, err)
+		}
+	}
+}
+
+// formatReleaseAlert is a refusal's SNS subject and message. A recovery that
+// failed reads as one in the subject (spec §2.6): "rolled back" over a box
+// whose restored build never came up would send the operator back to bed.
+func formatReleaseAlert(r release.Refusal) (subject, msg string) {
+	if r.Kind == release.RefusalWrongProgram {
+		// Nothing started and nothing was rolled back: the box never left its
+		// old build, and "--retry" would be refused the same way. A version's
+		// manifest is immutable, so the way out is a NEW version.
+		subject = fmt.Sprintf("%s: %s refused, wrong program (still on %s)", r.Host, r.Version, r.RestoredVersion)
+		if len(subject) > 100 { // SNS subject limit
+			subject = subject[:100]
+		}
+		msg = fmt.Sprintf("%s refused %s at %s: %s\n\nShip a new version with carlos ship --program-change and promote it, if the change is intended, or promote a different build.",
+			r.Host, r.Version, r.RefusedAt.Format(time.RFC3339), r.Reason)
+		return subject, msg
+	}
+	if r.Kind == release.RefusalNotProven {
+		// D3's binding check: the same shape as the wrong program. Nothing
+		// started and nothing was rolled back, and "--retry" would re-sign
+		// the pointer over the same staged bytes.
+		still := r.RestoredVersion
+		if still == "" {
+			still = "nothing"
+		}
+		subject = fmt.Sprintf("%s: %s refused, staged bytes do not match dev's proof (still on %s)", r.Host, r.Version, still)
+		if len(subject) > 100 { // SNS subject limit
+			subject = subject[:100]
+		}
+		msg = fmt.Sprintf("%s refused %s at %s: %s\n\nThe staged bytes do not match dev's proof, so %s was never pointed live. The box is still on %s. Roll the exact bytes dev proved.",
+			r.Host, r.Version, r.RefusedAt.Format(time.RFC3339), strings.TrimPrefix(r.Reason, "not proven: "), r.Version, still)
+		return subject, msg
+	}
+	if r.Recovered {
+		subject = fmt.Sprintf("%s: %s did not start, rolled back to %s", r.Host, r.Version, r.RestoredVersion)
+	} else {
+		subject = fmt.Sprintf("%s: %s did not start and the rollback did not come up either", r.Host, r.Version)
+	}
+	if len(subject) > 100 { // SNS subject limit
+		subject = subject[:100]
+	}
+	msg = fmt.Sprintf("%s refused %s at %s: %s", r.Host, r.Version, r.RefusedAt.Format(time.RFC3339), r.Reason)
+	if !r.Recovered {
+		msg += "\n\nThe rollback did not come up either: " + recoveryError(r)
+	}
+	msg += fmt.Sprintf("\n\nRetry with: carlos promote --retry %s <channel>", r.Version)
+	return subject, msg
+}
+
+// recoveryError is why a refusal's recovery failed, never empty for one that
+// did: a record written before the outcome was recorded has none to give.
+func recoveryError(r release.Refusal) string {
+	if r.RecoveryError != "" {
+		return r.RecoveryError
+	}
+	return "outcome not recorded"
 }
 
 // topicARNPattern is the whole shape of a standard SNS topic ARN: partition,

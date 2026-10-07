@@ -150,6 +150,12 @@ type Probes struct {
 	// how many are refused in all when the guard capped the list.
 	ConfigRefusals      []ConfigRefusal
 	ConfigRefusalsTotal int
+	// ReleaseRefusals is the builds this box rolled back and is now refusing
+	// to re-adopt (D1); nil when there are none. Private Metrics only.
+	ReleaseRefusals []ReleaseRefusal
+	// ProofWaits is the hosts held on their current build waiting for a dev
+	// proof (D3). Private Metrics only: they name hosts.
+	ProofWaits []ProofWait
 	// ConfigGuard is "" in the normal mode and a words-only note when the
 	// config guard's explicit bypass is in effect on this box (amadan #213).
 	ConfigGuard string
@@ -206,6 +212,36 @@ type ConfigRefusal struct {
 	Since  time.Time `json:"since"`
 	Last   time.Time `json:"last"`
 	Count  int       `json:"count"`
+}
+
+// ReleaseRefusal is a build this box rolled back because its unit did not
+// come up (D1, release.Refusal). PRIVATE like the rest of Box.Metrics: Host
+// is a real route name.
+type ReleaseRefusal struct {
+	Host      string    `json:"host"`
+	Version   string    `json:"version"`
+	Reason    string    `json:"reason"`
+	RefusedAt time.Time `json:"refused_at"`
+	// Kind is release.Refusal's: "" for a unit that did not come up,
+	// "wrong-program" for a build refused before it was ever pointed live.
+	Kind string `json:"kind,omitempty"`
+	// RecoveryError is set when the rollback itself did not come up (the
+	// record's Recovered is false): why. "" is a recovered rollback.
+	RecoveryError string `json:"recovery_error,omitempty"`
+}
+
+// ProofWait is a host this box is holding on its current build because its
+// channel head has no dev proof yet (D3, release.ProofGate), or because the
+// box's proof policy file does not load. PRIVATE like the rest of
+// Box.Metrics: Host is a real route name. With no Prover the wait is about
+// the policy, and Reason is the policy's own load error.
+type ProofWait struct {
+	Host    string    `json:"host"`
+	Version string    `json:"version"`
+	SHA256  string    `json:"sha256,omitempty"`
+	Prover  string    `json:"prover,omitempty"`
+	Reason  string    `json:"reason"`
+	Since   time.Time `json:"since"`
 }
 
 // UpstreamState is one upstream's health as the edge's prober currently sees
@@ -348,6 +384,14 @@ type BoxMetrics struct {
 	// ConfigRefusalsTotal is the count of refused hosts when ConfigRefusals
 	// was capped, so a long list reads as long. Omitted when zero.
 	ConfigRefusalsTotal int `json:"config_refusals_total,omitempty"`
+	// ReleaseRefusals is the builds this box rolled back because their unit
+	// did not come up (D1), one per host. Hostname-bearing, so private like
+	// ConfigRefusals. Omitted when empty.
+	ReleaseRefusals []ReleaseRefusal `json:"release_refusals,omitempty"`
+	// ProofWaits is the hosts this box is holding on their current build
+	// until a dev proof for the new head arrives (D3). Hostname-bearing, so
+	// it lives in this private block only. Omitted when empty.
+	ProofWaits []ProofWait `json:"proof_waits,omitempty"`
 	// ConfigGuard says the box's admission guard is bypassed, e.g.
 	// "bypassed (CARLOS_NO_SEALED_CONFIG)": it admits placed exec instances
 	// without checking their sealed config. Omitted in the normal mode, so an
@@ -746,7 +790,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" ||
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
 		len(routeVersions) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 ||
-		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || p.ConfigGuard != "" ||
+		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.ConfigGuard != "" ||
 		p.Alerts != nil {
 		box.Metrics = &BoxMetrics{
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
@@ -768,6 +812,8 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			// A fresh copy: the guard's own slice is its to mutate.
 			ConfigRefusals:      append([]ConfigRefusal(nil), p.ConfigRefusals...),
 			ConfigRefusalsTotal: p.ConfigRefusalsTotal,
+			ReleaseRefusals:     append([]ReleaseRefusal(nil), p.ReleaseRefusals...),
+			ProofWaits:          append([]ProofWait(nil), p.ProofWaits...),
 			ConfigGuard:         p.ConfigGuard,
 		}
 	}

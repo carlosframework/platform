@@ -893,8 +893,10 @@ func materializeHook(reg *registry.Registry, dd string) func(context.Context, st
 	optDir := release.OptDir()
 	stageReq := stageRequester(dd)
 	return func(ctx context.Context, host string) error {
+		// The process's one proof gate (proofask.go), so a cold wake cannot
+		// adopt an unproven build of a listed app.
 		return release.MaterializeHost(ctx, reg, store, pub, optDir, dd, host,
-			release.OnStageBlocked(stageReq))
+			release.OnStageBlocked(stageReq), release.WithProofGate(agentProofGate()))
 	}
 }
 
@@ -923,7 +925,7 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps,
 		return
 	}
 	optDir := release.OptDir()
-	restart := makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, adoptBounceFn(svc))
+	restart := makeRestartRoute(reg, systemctlTryRestart, checkedUnitRestart(systemdUnits{}, optDir, os.Getenv, nil), adoptBounceFn(svc))
 	log.Printf("agent: adopt loop armed (hourly + jitter)")
 	// First pass shortly after boot (Eleven's OnBootSec=5min, compressed —
 	// the edge is already up by the time this fires), then hourly + jitter.
@@ -974,7 +976,9 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps,
 		if err := release.Pass(ctx, reg, store, pub, optDir, restart,
 			release.BakeDir(dataDir()), release.OnStageBlocked(stageRequester(dataDir())),
 			release.RestartHibernating(restart),
-			release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit)), release.WithHostWrites(writes)); err != nil {
+			release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit)),
+			release.WithRollbackRestart(rollbackUnitRestart(reg, systemdUnits{}, optDir, os.Getenv)),
+			release.WithProofGate(agentProofGate()), release.WithHostWrites(writes)); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
 		}
 		// The schedule converge's hourly floor (schedule spec §6.2), AFTER the
@@ -1342,14 +1346,33 @@ const stageRequestEvery = 15 * time.Second
 // cannot be written costs latency, never correctness, because
 // carlos-adopt.timer remains the floor underneath it.
 func stageRequester(dd string) func(host, ver string, err error) {
+	return markerRequester(dd, func(host, ver string, err error) {
+		if err != nil {
+			log.Printf("agent: cannot request root stage for %s %s: %v", host, ver, err)
+			return
+		}
+		log.Printf("agent: %s needs %s staged and this process cannot write the version store — asked for a root pass", host, ver)
+	})
+}
+
+// mintRequester is the mint asker's (proofask.go) request: the same marker
+// and the same throttle shape as stageRequester's, with its own budget and
+// its own words. The asker logs why it asks; this logs only a failed write.
+func mintRequester(dd string) func(host, ver string, err error) {
+	return markerRequester(dd, func(host, ver string, err error) {
+		if err != nil {
+			log.Printf("agent: cannot request a root pass to mint a proof for %s %s: %v", host, ver, err)
+		}
+	})
+}
+
+// markerRequester touches the stage-request marker through a fresh
+// stageThrottle and hands said each write's outcome.
+func markerRequester(dd string, said func(host, ver string, err error)) func(host, ver string, err error) {
 	t := &stageThrottle{every: stageRequestEvery, now: time.Now, after: func(d time.Duration, f func()) { time.AfterFunc(d, f) },
 		write: func(host, ver string) {
-			if err := os.WriteFile(filepath.Join(dd, stageRequestMarker),
-				[]byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644); err != nil {
-				log.Printf("agent: cannot request root stage for %s %s: %v", host, ver, err)
-				return
-			}
-			log.Printf("agent: %s needs %s staged and this process cannot write the version store — asked for a root pass", host, ver)
+			said(host, ver, os.WriteFile(filepath.Join(dd, stageRequestMarker),
+				[]byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644))
 		}}
 	return func(host, ver string, _ error) { t.request(host, ver) }
 }
@@ -1550,6 +1573,8 @@ type fastDeps struct {
 	scheduleLeg  func(ctx context.Context) // the schedule converge (spec §6.2), or a test hook; nil = not armed
 	layoutLeg    func(ctx context.Context) // the layout pass (isolated-exec design §8.2), or a test hook; nil = not armed
 	systemLeg    *systemLeg                // the platform self-update leg (spec §4); nil = not armed
+	proof        *release.ProofGate        // D3's gate (agentProofGate); nil = no proof waits to keep
+	mintLeg      func(ctx context.Context) // D3's mint asker (proofask.go); nil = not armed
 	lastSerial   int64
 	seeded       bool
 	lastFull     time.Time
@@ -1636,6 +1661,9 @@ func fastPassOpts(dd string, stageReq func(host, ver string, err error), restart
 //   - unstaged routes (no live symlink), once their backoff window has
 //     passed: a route was just minted, or its stage failed; the sweep
 //     picks it up as soon as there is something to stage.
+//   - routes waiting for a dev proof (D3), each time the proof gate's
+//     cached miss runs out: they have a live version, but their head is
+//     held until its proof arrives.
 //
 // Computed BEFORE any store work so an empty set costs zero store reads —
 // the idle box pays one serial GET per tick and nothing else. A registry
@@ -1674,6 +1702,20 @@ func (d *fastDeps) fastMembers(now time.Time) []string {
 			members = append(members, rt.Host)
 			continue
 		}
+		// D3 (spec §4.5, codex 14): a listed route waiting for a dev proof
+		// stays in the sweep although it has a live version, whenever its
+		// 30 s miss has run out, so it adopts soon after the proof arrives
+		// rather than at the next serial bump or the hourly floor. A wait the
+		// last sweep left standing (fastTick) is inside a backoff window, and
+		// sits it out like an unstaged route.
+		if d.proof.WaitingDue(rt.Host) {
+			if nb, ok := d.notBefore[rt.Host]; ok && now.Before(nb) {
+				continue
+			}
+			seen[rt.Host] = true
+			members = append(members, rt.Host)
+			continue
+		}
 		// A LiveVersion error reads as unstaged: the pass is the thing that
 		// can repair a broken link, and the backoff bounds the retry cost.
 		if v, err := release.LiveVersion(d.optDir, rt.Host); err == nil && v != "" {
@@ -1706,6 +1748,21 @@ func (d *fastDeps) noteUnstaged(host string, now time.Time) {
 	}
 	d.step[host] = s
 	d.notBefore[host] = now.Add(s)
+}
+
+// proofWaitRenewed reports whether host is on the proof gate's waiting list
+// with a cached miss still running: the sweep just asked the gate about it
+// and the gate held it again.
+func (d *fastDeps) proofWaitRenewed(host string) bool {
+	if d.proof.WaitingDue(host) {
+		return false
+	}
+	for _, w := range d.proof.Waits() {
+		if w.Host == host {
+			return true
+		}
+	}
+	return false
 }
 
 // backoffFor reports host's current backoff step (zero when none recorded).
@@ -1924,8 +1981,9 @@ func logSlow(what string, start time.Time, detail string) {
 //     the background; the system leg's observe comes last.
 //  2. Fast sweep: fastMembers, and only when non-empty one PassFilter over
 //     exactly those hosts — an empty sweep costs zero store reads. After
-//     the sweep, members still unstaged back off; staged members clear
-//     their backoff state.
+//     the sweep, members still unstaged back off, and so do members whose
+//     proof wait the sweep left standing; other staged members clear their
+//     backoff state.
 func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 	doc, _, err := release.ReadSerial(ctx, d.store)
 	switch {
@@ -2002,6 +2060,13 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 		d.systemLeg.tick(ctx, now)
 	}
 
+	// D3's mint asker: on a proving box, ask for a root pass every 2 minutes
+	// while a listed build has baked with no proof. Elsewhere it reads one
+	// absent file and returns.
+	if d.mintLeg != nil {
+		d.mintLeg(ctx)
+	}
+
 	members := d.fastMembers(now)
 	if len(members) == 0 {
 		return // zero store reads: no PassFilter, no bake-clock write
@@ -2016,11 +2081,27 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 		log.Printf("agent: fast converge sweep: %v", err)
 	}
 	for _, h := range members {
-		if v, err := release.LiveVersion(d.optDir, h); err == nil && v != "" {
+		switch v, err := release.LiveVersion(d.optDir, h); {
+		case err != nil || v == "":
+			d.noteUnstaged(h, now)
+			// An unstaged route whose wait this sweep renewed is waiting
+			// for its proof, not failing to stage: spec §4.5 has it rejoin
+			// the sweep each time its 30 s miss runs out, so its backoff
+			// stops doubling there.
+			if d.proofWaitRenewed(h) && d.step[h] > release.ProofMissTTL {
+				d.step[h] = release.ProofMissTTL
+				d.notBefore[h] = now.Add(release.ProofMissTTL)
+			}
+		case d.proof.WaitingDue(h):
+			// The sweep neither renewed this host's proof wait (which would
+			// cache a fresh 30 s miss) nor cleared it: adoptHost returned
+			// before the gate, say on a channel with no pointer. Nothing will
+			// change that by the next tick, so it backs off like an unstaged
+			// route instead of being swept every 2 s (plan 3 ruling 5).
+			d.noteUnstaged(h, now)
+		default:
 			delete(d.notBefore, h)
 			delete(d.step, h)
-		} else {
-			d.noteUnstaged(h, now)
 		}
 	}
 }
@@ -2067,10 +2148,21 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// sweep instead of the sweep re-cycling the service every tick. The
 	// remaining fields are filled in right below.
 	d := &fastDeps{reg: reg, store: store, pub: pub, optDir: optDir, serialNotify: serialNotify}
-	restart := d.observeRestart(makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, adoptBounceFn(svc)))
+	restart := d.observeRestart(makeRestartRoute(reg, systemctlTryRestart, checkedUnitRestart(systemdUnits{}, optDir, os.Getenv, nil), adoptBounceFn(svc)))
 	// Built once, used by both pass shapes below — see fastPassOpts for the
 	// DO-NOT list and why the stage requester is per-loop, not per-tick.
 	opts := append(fastPassOpts(dd, stageRequester(dd), restart, makeStartRoute(reg, systemctlStartUnit)), release.WithHostWrites(writes))
+	// The rollback's restart (D1): checked like the forward one, and a replace
+	// rather than a start, so a rejected build left up is cycled out.
+	opts = append(opts, release.WithRollbackRestart(rollbackUnitRestart(reg, systemdUnits{}, optDir, os.Getenv)))
+	// D3: the process's one proof gate rides every pass this loop runs, and
+	// fastMembers reads its waiting list. The mint asker has its own
+	// requester, so its 2-minute asks never spend the stage budget and its
+	// journal line does not claim a stage.
+	opts = append(opts, release.WithProofGate(agentProofGate()))
+	d.proof = agentProofGate()
+	d.mintLeg = (&mintAsker{reg: reg, store: store, sys: systemdUnits{}, optDir: optDir,
+		policyPath: release.ProofPolicyPath, request: mintRequester(dd), now: time.Now}).tick
 	// The restart check's memory (issue #113, narrowed requests added by
 	// discussion #16), seeded ONCE here — two reads per app at arming (the
 	// app-wide generation and the narrowed request log) and never again except
@@ -3088,6 +3180,11 @@ func statusLoop(reg *registry.Registry) {
 		// config (amadan #213): private Metrics only, nothing public.
 		p.ConfigRefusals, p.ConfigRefusalsTotal = configRefusalProbe()
 		p.ConfigGuard = configGuardProbe()
+		// Builds the root pass rolled back (D1), as the metrics loop's
+		// refusal watch last read them. Private Metrics only: hosts.
+		p.ReleaseRefusals = releaseRefusalProbe()
+		// Hosts held for a dev proof (D3): private Metrics only.
+		p.ProofWaits = proofWaitProbe()
 
 		// A fleet box (CARLOS_FLEET set) never gets here as a contender: it
 		// self-reports only, never attempting the election at all — no
@@ -3248,14 +3345,14 @@ func statusTick(ctx context.Context, s release.Store, reg *registry.Registry, p 
 // merely unattended. Returned, adoptHost rolls the symlink back to the
 // version that IS running, skips SetVersions, prints the failure, and the
 // next pass retries; the header stays honest on the old version throughout.
-func makeRestartRoute(reg *registry.Registry, tryRestart func(host string), tryRestartUnit func(unit string) error, bounce func(host string) bool) func(host string) error {
+func makeRestartRoute(reg *registry.Registry, tryRestart func(host string), tryRestartUnit func(rt registry.Route) error, bounce func(host string) bool) func(host string) error {
 	return func(host string) error {
 		rt, err := reg.Get(host)
 		if err != nil {
 			log.Printf("adopt: registry lookup %s: %v (restarting as a unit)", host, err)
 		}
 		if err == nil && rt != nil && rt.Unit != "" {
-			return tryRestartUnit(rt.Unit)
+			return tryRestartUnit(*rt)
 		}
 		if err == nil && rt != nil && rt.Backing != registry.BackingUnit {
 			if bounce != nil && bounce(host) {
@@ -3351,6 +3448,105 @@ func systemctlTryRestartUnit(unit string) error {
 	return nil
 }
 
+// unitOnly adapts a unit-name restart to makeRestartRoute's route-aware arm.
+func unitOnly(f func(unit string) error) func(rt registry.Route) error {
+	return func(rt registry.Route) error { return f(rt.Unit) }
+}
+
+// checkedUnitRestart is the named-unit arm with D1's settle check (spec
+// §2.2-§2.3). The binding is verified first: the check judges a restart only
+// when the unit's ExecStart runs THIS route's live link. Anything it cannot
+// establish (show denied, wrong binding, unit stopped) falls back to today's
+// plain try-restart and returns that command's own error.
+//
+// settled runs only when the settle check passed (never for a unit stopped
+// during it, a failed settle or an unchecked fallback). The agent loops pass
+// nil: the sandboxed agent cannot hash another unit's executable, and spec
+// §4.5 has root record the healthy history.
+func checkedUnitRestart(sys unitSystem, optDir string, getenv func(string) string, settled func(rt registry.Route)) func(rt registry.Route) error {
+	return func(rt registry.Route) error {
+		before, err := sys.Show(rt.Unit)
+		if err != nil {
+			log.Printf("adopt: %s: cannot read %s (%v); restart not checked", rt.Host, rt.Unit, err)
+			return sys.TryRestart(rt.Unit)
+		}
+		link := filepath.Join(optDir, "live", rt.Host)
+		if before.ExecPath != link {
+			log.Printf("adopt: binding: %s runs %s, but the unit stamp is on %s; restart not checked", rt.Unit, before.ExecPath, rt.Host)
+			return sys.TryRestart(rt.Unit)
+		}
+		if before.ActiveState != "active" {
+			return sys.TryRestart(rt.Unit) // stopped by an operator: stays a no-op
+		}
+		want, err := filepath.EvalSymlinks(link)
+		if err != nil {
+			return sys.TryRestart(rt.Unit)
+		}
+		if err := sys.TryRestart(rt.Unit); err != nil {
+			return err
+		}
+		timeout := unitSettleTimeout(getenv)
+		err = settleUnit(sys, rt.Unit, before.InvocationID, settleOpts{
+			Timeout: timeout, Poll: 500 * time.Millisecond, Hold: 5 * time.Second,
+			WantDir: filepath.Dir(want), Ready: routeReady(rt, 2*time.Second),
+			Now: time.Now, Sleep: time.Sleep})
+		if errors.Is(err, errUnitStopped) {
+			// An operator stopped it between the read above and now. Not a
+			// verdict on the build, and a rollback restart would undo their
+			// stop: same as a unit that was stopped before the restart.
+			log.Printf("adopt: %s: %s was stopped during settle; not judged, not restarted", rt.Host, rt.Unit)
+			return nil
+		}
+		if err == nil {
+			log.Printf("adopt: %s: %s settled on %s", rt.Host, rt.Unit, filepath.Dir(want))
+			// D3 (proofobserve.go): a build that passed the settle check is a
+			// build this box has run well.
+			if settled != nil {
+				settled(rt)
+			}
+		}
+		return err
+	}
+}
+
+// rollbackUnitRestart is D1's rollback restart (release.WithRollbackRestart):
+// the live link already names the restored build; replace whatever is
+// running (a deadline failure can leave the rejected build up) and check
+// the restored build comes up too.
+func rollbackUnitRestart(reg *registry.Registry, sys unitSystem, optDir string, getenv func(string) string) func(host string) error {
+	return func(host string) error {
+		rt, err := reg.Get(host)
+		if err != nil || rt == nil || rt.Unit == "" {
+			return nil
+		}
+		before, _ := sys.Show(rt.Unit)
+		if err := sys.ResetFailed(rt.Unit); err != nil {
+			log.Printf("adopt: %s: reset-failed %s: %v (continuing)", host, rt.Unit, err)
+		}
+		if err := sys.Restart(rt.Unit); err != nil {
+			return err
+		}
+		want, err := filepath.EvalSymlinks(filepath.Join(optDir, "live", host))
+		if err != nil {
+			return err
+		}
+		err = settleUnit(sys, rt.Unit, before.InvocationID, settleOpts{
+			Timeout: unitSettleTimeout(getenv), Poll: 500 * time.Millisecond, Hold: 5 * time.Second,
+			WantDir: filepath.Dir(want), Ready: routeReady(*rt, 2*time.Second),
+			Now: time.Now, Sleep: time.Sleep})
+		if errors.Is(err, errUnitStopped) {
+			// The restored build is what the link names; a stop an operator
+			// made while it settled is theirs to keep, not a failed recovery.
+			log.Printf("adopt: %s: %s was stopped during the rollback's settle; not judged, not restarted", host, rt.Unit)
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("rollback did not come up either: %w", err)
+		}
+		return nil
+	}
+}
+
 // systemctlStartUnit is makeStartRoute's production path: bring the named
 // unit up after a rolled-back restart left it down. START, not try-restart —
 // try-restart is a no-op on a stopped unit, which on this path would leave
@@ -3389,8 +3585,12 @@ func systemctlStartUnit(unit string) error {
 // staging, the repoint, the restart and the version stamp. A restart arm
 // wired only into the agent would therefore be a restart arm the consoles
 // never reach.
-func rootRestartRoute(reg *registry.Registry) func(host string) error {
-	return makeRestartRoute(reg, systemctlTryRestart, systemctlTryRestartUnit, nil)
+//
+// settled is checkedUnitRestart's hook for a named unit whose settle check
+// passed (D3: recordSettled, which adds the build to the healthy history);
+// nil records nothing.
+func rootRestartRoute(reg *registry.Registry, optDir string, settled func(rt registry.Route)) func(host string) error {
+	return makeRestartRoute(reg, systemctlTryRestart, checkedUnitRestart(systemdUnits{}, optDir, os.Getenv, settled), nil)
 }
 
 // bounceFn adapts an activator to makeRestartRoute's bounce parameter,
@@ -3689,7 +3889,12 @@ func runAdopt(args []string, buildClaims ClaimFactory) {
 	// -unit` refuses to stamp — so config sync sees no unit-named route by
 	// construction. It is handed the same callback anyway because there should
 	// be ONE restart dispatch on this pass, not two that could drift.
-	restart := rootRestartRoute(reg)
+	//
+	// settled: D1's settle passing records the build in the healthy history
+	// (D3, proofobserve.go). Root is the process that can hash the unit's
+	// executable.
+	restart := rootRestartRoute(reg, release.OptDir(),
+		recordSettled(systemdUnits{}, procExePath, release.OptDir(), dataDir(), time.Now))
 	// The restart-request half, and the ONE place it dispatches from —
 	// including for exec-backed routes, whose children belong to the agent:
 	// rootRestartRoute's try-restart arm reaches a carlos-app@ unit, and an
@@ -3814,11 +4019,35 @@ func runAdopt(args []string, buildClaims ClaimFactory) {
 	// run). -stage-only keeps it for the same reason it keeps the converge:
 	// a relayed stage is exactly the request that performs such a restart.
 	passOpts := []release.PassOption{release.WithCapabilities(caps.Ops{}), release.BakeDir(dataDir()),
-		release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit)), release.WithHostWrites(claims.Writes)}
+		release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit)), release.WithHostWrites(claims.Writes),
+		release.WithRollbackRestart(rollbackUnitRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv)),
+		// D3's gate: a fresh gate per root pass, so the policy file is read
+		// at the start of this pass (BeginPass) like every other. Its bake
+		// directory is BakeDir's above: the healthy history it reads is the
+		// one this pass and recordSettled write.
+		release.WithProofGate(release.NewProofGate(release.ProofPolicyPath, dataDir()))}
 	if !*stageOnly {
 		passOpts = append(passOpts, release.NagExpiredCanaries(os.Stdout))
 	}
-	if err := release.Pass(ctx, reg, store, pub, release.OptDir(), restart, passOpts...); err != nil {
+	// D3 (proofroot.go) wraps the pass. Before it, record every named-unit
+	// route's live build that has run well as healthy, so the build live when
+	// a requirement is switched on is in the history before this pass can
+	// adopt a proven head over it (final review H4). After it, mint on a
+	// proving box and, on the hourly pass, say when a requirement is off;
+	// a route the pass changed is looked at again first.
+	pr := proofRoot{
+		obs:        productionProofObserver(release.OptDir()),
+		reg:        reg,
+		store:      store,
+		bakeDir:    dataDir(),
+		policyPath: release.ProofPolicyPath,
+		readKey:    readProvingKey,
+		hourly:     !*stageOnly,
+		logf:       log.Printf,
+	}
+	if err := pr.around(ctx, func() error {
+		return release.Pass(ctx, reg, store, pub, release.OptDir(), restart, passOpts...)
+	}); err != nil {
 		log.Fatalf("adopt: %v", err)
 	}
 

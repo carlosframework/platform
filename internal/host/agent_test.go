@@ -551,10 +551,10 @@ func TestMakeRestartRouteDispatchesOnBacking(t *testing.T) {
 	var restarted, bounced []string
 	restart := makeRestartRoute(reg,
 		func(h string) { restarted = append(restarted, h) },
-		func(u string) error {
+		unitOnly(func(u string) error {
 			t.Fatalf("named-unit arm fired for %q on a route that names no unit", u)
 			return nil
-		},
+		}),
 		func(h string) bool { bounced = append(bounced, h); return true })
 	if err := restart("unit.test"); err != nil {
 		t.Fatalf("restart unit.test: %v", err)
@@ -577,10 +577,10 @@ func TestMakeRestartRouteUnknownHostFallsBackToUnit(t *testing.T) {
 	reg := restartTestRegistry(t)
 	var restarted []string
 	restart := makeRestartRoute(reg, func(h string) { restarted = append(restarted, h) },
-		func(u string) error {
+		unitOnly(func(u string) error {
 			t.Fatalf("named-unit arm fired for %q on a host the registry cannot answer for", u)
 			return nil
-		}, nil)
+		}), nil)
 	if err := restart("ghost.test"); err != nil {
 		t.Fatalf("restart ghost.test: %v", err)
 	}
@@ -616,10 +616,10 @@ func TestMakeRestartRouteExecFallsThroughWhenNothingBounced(t *testing.T) {
 			}
 			var restarted []string
 			restart := makeRestartRoute(reg, func(h string) { restarted = append(restarted, h) },
-				func(u string) error {
+				unitOnly(func(u string) error {
 					t.Fatalf("named-unit arm fired for %q on a route that names no unit", u)
 					return nil
-				}, tc.bounce)
+				}), tc.bounce)
 			if err := restart("exec.test"); err != nil {
 				t.Fatalf("restart exec.test: %v", err)
 			}
@@ -647,7 +647,7 @@ func TestMakeRestartRouteRestartsTheUnitARouteNames(t *testing.T) {
 	var units, restarted, bounced []string
 	restart := makeRestartRoute(reg,
 		func(h string) { restarted = append(restarted, h) },
-		func(u string) error { units = append(units, u); return nil },
+		unitOnly(func(u string) error { units = append(units, u); return nil }),
 		func(h string) bool { bounced = append(bounced, h); return true })
 	if err := restart("console.carloku.com"); err != nil {
 		t.Fatalf("restart console.carloku.com: %v", err)
@@ -679,7 +679,7 @@ func TestMakeRestartRouteUnitNameBeatsBacking(t *testing.T) {
 	var units, restarted []string
 	restart := makeRestartRoute(reg,
 		func(h string) { restarted = append(restarted, h) },
-		func(u string) error { units = append(units, u); return nil },
+		unitOnly(func(u string) error { units = append(units, u); return nil }),
 		nil)
 	if err := restart("odd.test"); err != nil {
 		t.Fatalf("restart odd.test: %v", err)
@@ -715,14 +715,17 @@ func TestRootRestartRouteCarriesTheNamedUnitArm(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	if err := rootRestartRoute(reg)("console.carloku.com"); err != nil {
+	if err := rootRestartRoute(reg, t.TempDir(), nil)("console.carloku.com"); err != nil {
 		t.Fatalf("root restart: %v", err)
 	}
 	got, err := os.ReadFile(callLog)
 	if err != nil {
 		t.Fatalf("the root pass ran no systemctl at all: %v", err)
 	}
-	if want := "try-restart console.service\n"; string(got) != want {
+	// The checked arm reads the unit first (show), finds no binding it can
+	// verify from the fake's empty answer, and falls back to the plain
+	// try-restart: the argv this test pins is the last call.
+	if want := "show console.service -p ActiveState -p SubState -p InvocationID -p MainPID -p NRestarts -p ExecStart -p ActiveEnterTimestamp\ntry-restart console.service\n"; string(got) != want {
 		t.Fatalf("systemctl calls = %q, want %q", got, want)
 	}
 }
@@ -762,7 +765,7 @@ func TestAdoptPassRestartsANamedUnitOnAdoption(t *testing.T) {
 	var units []string
 	restart := makeRestartRoute(reg,
 		func(h string) { t.Fatalf("carlos-app@ arm fired for %q — the console has no such unit", h) },
-		func(u string) error { units = append(units, u); return nil },
+		unitOnly(func(u string) error { units = append(units, u); return nil }),
 		func(h string) bool {
 			t.Fatalf("bounce arm fired for %q — the activator owns no console child", h)
 			return false
@@ -833,7 +836,7 @@ func TestAdoptPassRefusesToStampAVersionAWrongUnitDidNotStart(t *testing.T) {
 	log.SetOutput(&journal)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
-	restart := rootRestartRoute(reg)
+	restart := rootRestartRoute(reg, optDir, nil)
 	if err := release.Pass(ctx, reg, s, pub, optDir, restart); err != nil {
 		t.Fatalf("Pass: %v", err)
 	}
@@ -960,7 +963,7 @@ func TestAdoptPassStartsTheNamedUnitAgainAfterAFailedRestart(t *testing.T) {
 	log.SetOutput(&journal)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
-	if err := release.Pass(ctx, reg, s, pub, optDir, rootRestartRoute(reg),
+	if err := release.Pass(ctx, reg, s, pub, optDir, rootRestartRoute(reg, optDir, nil),
 		release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit))); err != nil {
 		t.Fatalf("Pass: %v", err)
 	}
@@ -969,7 +972,9 @@ func TestAdoptPassStartsTheNamedUnitAgainAfterAFailedRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no systemctl calls at all: %v", err)
 	}
-	if want := "try-restart console.service\nstart console.service\n"; string(got) != want {
+	// The checked arm's show comes first (its empty fake answer verifies no
+	// binding, so the restart falls back to the plain try-restart).
+	if want := "show console.service -p ActiveState -p SubState -p InvocationID -p MainPID -p NRestarts -p ExecStart -p ActiveEnterTimestamp\ntry-restart console.service\nstart console.service\n"; string(got) != want {
 		t.Fatalf("systemctl calls = %q, want %q — the rolled-back unit must be STARTED (try-restart would no-op on it)", got, want)
 	}
 	if v, err := release.LiveVersion(optDir, "console.test"); err != nil || v != "old" {
@@ -1032,10 +1037,10 @@ func TestAdoptPassBouncesAWarmHibernatingInstance(t *testing.T) {
 	// it never starts anything.
 	restart := makeRestartRoute(reg,
 		func(h string) { tried = append(tried, h) },
-		func(u string) error {
+		unitOnly(func(u string) error {
 			t.Fatalf("named-unit arm fired for %q on a route that names no unit", u)
 			return nil
-		},
+		}),
 		func(h string) bool {
 			bounced = append(bounced, h)
 			return h == "warm.test"
@@ -1378,10 +1383,10 @@ func TestFastSweepBouncesAWarmHibernatingCanary(t *testing.T) {
 	var bounced []string
 	restart := makeRestartRoute(env.reg,
 		func(string) {},
-		func(u string) error {
+		unitOnly(func(u string) error {
 			t.Fatalf("named-unit arm fired for %q on a route that names no unit", u)
 			return nil
-		},
+		}),
 		func(h string) bool { bounced = append(bounced, h); return true })
 	d := env.deps(nil)
 	d.restart = restart

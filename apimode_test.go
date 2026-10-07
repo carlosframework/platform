@@ -271,7 +271,7 @@ func TestAPISessionShipMultipart(t *testing.T) {
 	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", map[string]string{
 		"zeta-amd64":  fileB,
 		"alpha-amd64": fileA,
-	}, nil)
+	}, nil, false)
 	if err != nil {
 		t.Fatalf("ship: %v", err)
 	}
@@ -331,7 +331,7 @@ func TestAPISessionShipNoOp(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newTestSession(ts.URL)
-	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", map[string]string{"alpha-amd64": file}, nil)
+	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", map[string]string{"alpha-amd64": file}, nil, false)
 	if err != nil {
 		t.Fatalf("ship: %v", err)
 	}
@@ -355,7 +355,7 @@ func TestAPISessionShipErrorSurfacesServerMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := newTestSession(ts.URL)
-	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", map[string]string{"alpha-amd64": file}, nil)
+	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", map[string]string{"alpha-amd64": file}, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "already shipped with different content") {
 		t.Fatalf("ship error = %v, want the server's conflict message", err)
 	}
@@ -397,7 +397,7 @@ func TestAPISessionShipSurvivesSlowServer(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_, err := s.ship(ctx, apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", map[string]string{"alpha-amd64": file}, nil)
+		_, err := s.ship(ctx, apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", map[string]string{"alpha-amd64": file}, nil, false)
 		if err == nil {
 			t.Fatal("ship with a tiny absolute client Timeout against a slow-to-answer server must fail")
 		}
@@ -421,7 +421,7 @@ func TestAPISessionShipSurvivesSlowServer(t *testing.T) {
 		// shipHTTPClientTimeout is back at its zero production default here
 		// (the sibling subtest above restored it) — only the context bounds
 		// this call.
-		res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", map[string]string{"alpha-amd64": file}, nil)
+		res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", map[string]string{"alpha-amd64": file}, nil, false)
 		if err != nil {
 			t.Fatalf("ship against a slow-but-healthy server = %v, want success", err)
 		}
@@ -446,7 +446,7 @@ func TestAPISessionStableRefusal(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary", false)
+	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary", false, false)
 	if err == nil {
 		t.Fatal("promote against a stable refusal must error")
 	}
@@ -493,7 +493,7 @@ func TestAPISessionPromoteSuccess(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a", false)
+	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a", false, false)
 	if err != nil {
 		t.Fatalf("promote: %v", err)
 	}
@@ -514,7 +514,7 @@ func TestAPISessionPromoteNoOp(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a", false)
+	res, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "canary/a", false, false)
 	if err != nil {
 		t.Fatalf("promote: %v", err)
 	}
@@ -538,7 +538,7 @@ func TestAPISessionPromoteUnshippedVersionSurfacesServerText(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "9.9.9", "canary/a", false)
+	_, err := s.promote(context.Background(), apiAcct{Seg: "acct"}, "app", "9.9.9", "canary/a", false, false)
 	if err == nil || !strings.Contains(err.Error(), "not a shipped release") {
 		t.Fatalf("promote 404 with a JSON diagnosis = %v, want the server's own text", err)
 	}
@@ -558,7 +558,7 @@ func TestAPISessionPromoteAccountGateNotFound(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.promote(context.Background(), apiAcct{Seg: "nope"}, "app", "1.2.3", "canary/a", false)
+	_, err := s.promote(context.Background(), apiAcct{Seg: "nope"}, "app", "1.2.3", "canary/a", false, false)
 	if err == nil || !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "-account") {
 		t.Fatalf("promote against the account/app gate 404 = %v, want the membership message", err)
 	}
@@ -1621,7 +1621,7 @@ func TestShipAPIStaticNamesSiteTarGz(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if _, err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", "", "", nil, true); err != nil {
+	if _, err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", "", "", nil, true, false); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1668,7 +1668,7 @@ func TestShipAPIStaticCleansUpTempFileOnServerError(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, siteDir)
-	if _, err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", "", "", nil, true); err == nil {
+	if _, err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titesite", "abc1234", "static", "", "", "", nil, true, false); err == nil {
 		t.Fatal("runShipAPI against a failing server must error")
 	}
 
@@ -1734,7 +1734,7 @@ func TestShipAPIMultiFileGoodBasenames(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, fileArm, fileAmd)
-	if _, err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", "", "", nil, true); err != nil {
+	if _, err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", "", "", nil, true, false); err != nil {
 		t.Fatalf("runShipAPI: %v", err)
 	}
 
@@ -1776,7 +1776,7 @@ func TestShipAPIMultiFileBadBasenameRefused(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, fileGood, fileBad)
-	_, err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", "", "", nil, true)
+	_, err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", "", "", nil, true, false)
 	if err == nil {
 		t.Fatal("runShipAPI with a bad basename must error")
 	}
@@ -1811,7 +1811,7 @@ func TestShipAPIMissingArtifactRefusedBeforeDialing(t *testing.T) {
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, missing)
-	_, err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", "", "", nil, true)
+	_, err := runShipAPI(sess, apiAccount(acctRaw, acctIDRaw), fs, "titogo", "abc1234", "binary", "linux-arm64", "", "", nil, true, false)
 	if err == nil {
 		t.Fatal("runShipAPI with a missing artifact path must error")
 	}
@@ -1872,12 +1872,57 @@ func TestAPISessionShipCarriesCapabilitiesInMeta(t *testing.T) {
 
 	s := newTestSession(ts.URL)
 	if _, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "",
-		map[string]string{"alpha-amd64": file}, set); err != nil {
+		map[string]string{"alpha-amd64": file}, set, false); err != nil {
 		t.Fatalf("ship: %v", err)
 	}
 	want := `{"version":"1.2.3","kind":"binary","capabilities":{"v":1,"daemon":true,"ports":[{"port":25,"name":"mx"}]}}`
 	if metaBody != want {
 		t.Fatalf("meta part = %q, want %q", metaBody, want)
+	}
+}
+
+// TestAPISessionShipCarriesProgramChangeInMeta: --program-change rides in the
+// meta part as "program_change":true, and is omitted when false, so a ship
+// without the flag sends the bytes this verb sent before the flag existed.
+func TestAPISessionShipCarriesProgramChangeInMeta(t *testing.T) {
+	for _, tc := range []struct {
+		change bool
+		want   string
+	}{
+		{true, `{"version":"1.2.3","kind":"binary","program_change":true}`},
+		{false, `{"version":"1.2.3","kind":"binary"}`},
+	} {
+		var metaBody string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mr, err := r.MultipartReader()
+			if err != nil {
+				t.Errorf("request was not multipart: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			for {
+				p, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				b, _ := io.ReadAll(p)
+				if p.FormName() == "meta" {
+					metaBody = string(b)
+				}
+			}
+			w.WriteHeader(http.StatusCreated)
+			w.Write([]byte(`{"result":"shipped"}`))
+		}))
+		s := newTestSession(ts.URL)
+		_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "",
+			shipTestArtifact(t), nil, tc.change)
+		ts.Close()
+		if err != nil {
+			t.Fatalf("ship (program_change %v): %v", tc.change, err)
+		}
+		if metaBody != tc.want {
+			t.Fatalf("meta part (program_change %v) = %q, want %q", tc.change, metaBody, tc.want)
+		}
 	}
 }
 
@@ -1933,7 +1978,7 @@ func TestAPISessionShipAcceptsAMatchingCapabilitiesEcho(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", shipTestArtifact(t), shipTestCaps(t))
+	res, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", shipTestArtifact(t), shipTestCaps(t), false)
 	if err != nil {
 		t.Fatalf("ship with a matching echo: %v", err)
 	}
@@ -1954,7 +1999,7 @@ func TestAPISessionShipRefusesAConsoleThatDropsCapabilities(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", shipTestArtifact(t), shipTestCaps(t))
+	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", shipTestArtifact(t), shipTestCaps(t), false)
 	if err == nil {
 		t.Fatal("a console that echoed no capability block was accepted — that is an old console silently dropping the declaration")
 	}
@@ -1972,7 +2017,7 @@ func TestAPISessionShipRefusesADifferentCapabilitiesEcho(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", shipTestArtifact(t), shipTestCaps(t))
+	_, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", shipTestArtifact(t), shipTestCaps(t), false)
 	if err == nil {
 		t.Fatal("a console that stored a DIFFERENT capability block was accepted")
 	}
@@ -1991,7 +2036,7 @@ func TestAPISessionShipWithoutCapabilitiesNeedsNoEcho(t *testing.T) {
 	defer ts.Close()
 
 	s := newTestSession(ts.URL)
-	if _, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", shipTestArtifact(t), nil); err != nil {
+	if _, err := s.ship(context.Background(), apiAcct{Seg: "acct"}, "app", "1.2.3", "binary", "", "", shipTestArtifact(t), nil, false); err != nil {
 		t.Fatalf("ship without --capabilities must not require an echo: %v", err)
 	}
 }
@@ -4025,10 +4070,10 @@ func TestCarlosDeployRoutinePathUsesOnlyDeployDoors(t *testing.T) {
 		run  func() error
 	}{
 		{"ship", func() error {
-			_, err := s.ship(ctx, a, "app", "1.2.3", "binary", "", "", map[string]string{"alpha-amd64": file}, nil)
+			_, err := s.ship(ctx, a, "app", "1.2.3", "binary", "", "", map[string]string{"alpha-amd64": file}, nil, false)
 			return err
 		}},
-		{"promote", func() error { _, err := s.promote(ctx, a, "app", "1.2.3", "canary", false); return err }},
+		{"promote", func() error { _, err := s.promote(ctx, a, "app", "1.2.3", "canary", false, false); return err }},
 		{"rollback", func() error { return s.rollback(ctx, a, "app", "canary") }},
 		{"channels", func() error { _, err := s.channels(ctx, a, "app"); return err }},
 		{"instanceList", func() error { _, _, _, err := s.instanceList(ctx, a, "app", "", ""); return err }},

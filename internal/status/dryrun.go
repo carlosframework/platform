@@ -116,6 +116,22 @@ const dryRunConfigRefusalHost = "refused-secret.internal"
 
 var dryRunConfigRefusalNeedles = []string{dryRunConfigRefusalHost}
 
+// dryRunReleaseRefusalHost is the release refusal needle (D1):
+// Box.Metrics.ReleaseRefusals names the hosts whose build this box rolled
+// back, so the same scope split applies. REQUIRED in status/boxes/*.json and
+// BANNED in every other published object.
+const dryRunReleaseRefusalHost = "refused-build.internal"
+
+var dryRunReleaseRefusalNeedles = []string{dryRunReleaseRefusalHost}
+
+// dryRunProofWaitHost is the proof wait needle (D3): Box.Metrics.ProofWaits
+// names the hosts this box is holding for a dev proof, so the same scope
+// split applies. REQUIRED in status/boxes/*.json and BANNED in every other
+// published object.
+const dryRunProofWaitHost = "proof-wait.internal"
+
+var dryRunProofWaitNeedles = []string{dryRunProofWaitHost}
+
 // ScanForLeaks reports which of banned's strings appear anywhere in j. It is
 // the single implementation both DryRun's self-check and
 // contract_test.go's scanForLeaks test helper run — the test package can't
@@ -203,6 +219,14 @@ func dryRunFixtures() ([]registry.Route, Probes) {
 			{Host: dryRunConfigRefusalHost, Reason: "no_key", Since: time.Now().Add(-time.Hour), Last: time.Now(), Count: 2},
 		},
 		ConfigRefusalsTotal: 1,
+		// One rolled-back build (D1), for the same scope check.
+		ReleaseRefusals: []ReleaseRefusal{
+			{Host: dryRunReleaseRefusalHost, Version: "v-dryrun", Reason: "exited: status=2", RefusedAt: time.Now(), Kind: "wrong-program"},
+		},
+		// One host held for a dev proof (D3), for the same scope check.
+		ProofWaits: []ProofWait{
+			{Host: dryRunProofWaitHost, Version: "v-dryrun", SHA256: "dryrunproofsha", Prover: "dev", Reason: "no proof from dev", Since: time.Now()},
+		},
 		// The probe table, keyed by a route host and carrying a backend
 		// address — see dryRunUpstreamNeedles. One up and one down upstream,
 		// so the down one's reason string is exercised too.
@@ -358,6 +382,12 @@ func DryRun(dir string, out io.Writer) error {
 	// configRefusalKeySeen is the same positive half for the config guard's
 	// refusal list (dryRunConfigRefusalNeedles), amadan #213.
 	configRefusalKeySeen := false
+	// releaseRefusalKeySeen is the same positive half for D1's release
+	// refusal list (dryRunReleaseRefusalNeedles).
+	releaseRefusalKeySeen := false
+	// proofWaitKeySeen is the same positive half for D3's proof wait list
+	// (dryRunProofWaitNeedles).
+	proofWaitKeySeen := false
 
 	for _, key := range keys {
 		body, _, err := s.Get(ctx, key)
@@ -428,6 +458,28 @@ func DryRun(dir string, out io.Writer) error {
 			return fmt.Errorf("dry run: %s leaked a config_refusals fixture %v — ConfigRefusals must never reach the public feed", key, leaks)
 		}
 
+		// dryRunReleaseRefusalNeedles: the fifth scope split, on the same
+		// pattern. The rolled-back builds name real hosts.
+		if strings.HasPrefix(key, "status/boxes/") {
+			if leaks := ScanForLeaks(body, dryRunReleaseRefusalNeedles); len(leaks) == 0 {
+				return fmt.Errorf("dry run: %s: expected release_refusals fixtures %v, found none — ReleaseRefusals not attached?", key, dryRunReleaseRefusalNeedles)
+			}
+			releaseRefusalKeySeen = true
+		} else if leaks := ScanForLeaks(body, dryRunReleaseRefusalNeedles); len(leaks) > 0 {
+			return fmt.Errorf("dry run: %s leaked a release_refusals fixture %v — ReleaseRefusals must never reach the public feed", key, leaks)
+		}
+
+		// dryRunProofWaitNeedles: the sixth scope split, on the same
+		// pattern. The hosts held for a dev proof are real route names.
+		if strings.HasPrefix(key, "status/boxes/") {
+			if leaks := ScanForLeaks(body, dryRunProofWaitNeedles); len(leaks) == 0 {
+				return fmt.Errorf("dry run: %s: expected proof_waits fixtures %v, found none — ProofWaits not attached?", key, dryRunProofWaitNeedles)
+			}
+			proofWaitKeySeen = true
+		} else if leaks := ScanForLeaks(body, dryRunProofWaitNeedles); len(leaks) > 0 {
+			return fmt.Errorf("dry run: %s leaked a proof_waits fixture %v — ProofWaits must never reach the public feed", key, leaks)
+		}
+
 		// Page assets (index.html, status.css) aren't JSON and simply fail
 		// to decode here — silently skipped, since the band-digit check
 		// only means anything for objects that actually carry Load/Capacity
@@ -454,6 +506,12 @@ func DryRun(dir string, out io.Writer) error {
 	}
 	if !configRefusalKeySeen {
 		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — config_refusals scope check never ran")
+	}
+	if !releaseRefusalKeySeen {
+		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — release_refusals scope check never ran")
+	}
+	if !proofWaitKeySeen {
+		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — proof_waits scope check never ran")
 	}
 
 	fmt.Fprintln(out, "dry-run: no leaks")

@@ -1497,6 +1497,101 @@ func TestCollectBoxCarriesConfigRefusals(t *testing.T) {
 	}
 }
 
+// TestCollectBoxCarriesReleaseRefusals (D1): a box that rolled a build back
+// says so in its private Metrics block, naming the host, version and reason.
+// The hostname never reaches the public fleet.json, and a box with no
+// refusal carries no key at all.
+func TestCollectBoxCarriesReleaseRefusals(t *testing.T) {
+	at := time.Date(2026, 10, 6, 9, 30, 40, 0, time.UTC)
+	refusals := []status.ReleaseRefusal{
+		{Host: "rolled-back.example.com", Version: "v2-secret-build", Reason: "exited: status=2", RefusedAt: at},
+	}
+	routes := []registry.Route{{Host: "rolled-back.example.com", Kind: "instance", Hibernate: true}}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m", ReleaseRefusals: refusals}, time.Now())
+	if b.Metrics == nil {
+		t.Fatal("metrics block missing: a release refusal alone should attach it")
+	}
+	if got := b.Metrics.ReleaseRefusals; len(got) != 1 || got[0] != refusals[0] {
+		t.Fatalf("release_refusals = %+v, want %+v", got, refusals)
+	}
+
+	s := teststore(t)
+	ctx := context.Background()
+	if err := status.WriteBox(ctx, s, b); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(ctx, s, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fj, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, needle := range []string{"rolled-back.example.com", "v2-secret-build", "exited: status=2", "release_refusals"} {
+		if strings.Contains(string(fj), needle) {
+			t.Errorf("fleet.json leaked %q: %s", needle, fj)
+		}
+	}
+
+	quiet := status.CollectBox(routes, status.Probes{MachineID: "m"}, time.Now())
+	if quiet.Metrics != nil {
+		t.Errorf("metrics = %+v with no refusal, want absent", quiet.Metrics)
+	}
+	raw, _ := json.Marshal(status.CollectBox(routes, status.Probes{MachineID: "m", MemTotalBytes: new(int64)}, time.Now()))
+	if strings.Contains(string(raw), "release_refusals") {
+		t.Errorf("a box with no refusal publishes release_refusals: %s", raw)
+	}
+}
+
+// TestCollectBoxCarriesProofWaits (D3): a box holding a host on its current
+// build for a dev proof says so in its private Metrics block. The hostname
+// and build never reach the public fleet.json, and a box with no wait carries
+// no key at all.
+func TestCollectBoxCarriesProofWaits(t *testing.T) {
+	at := time.Date(2026, 10, 6, 9, 30, 40, 0, time.UTC)
+	waits := []status.ProofWait{
+		{Host: "waiting.example.com", Version: "v3-secret-build", SHA256: "e47fcc1e0123456789abcdef", Prover: "dev",
+			Reason: "no proof from dev", Since: at},
+	}
+	routes := []registry.Route{{Host: "waiting.example.com", Kind: "instance", Hibernate: true}}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m", ProofWaits: waits}, time.Now())
+	if b.Metrics == nil {
+		t.Fatal("metrics block missing: a proof wait alone should attach it")
+	}
+	if got := b.Metrics.ProofWaits; len(got) != 1 || got[0] != waits[0] {
+		t.Fatalf("proof_waits = %+v, want %+v", got, waits)
+	}
+
+	s := teststore(t)
+	ctx := context.Background()
+	if err := status.WriteBox(ctx, s, b); err != nil {
+		t.Fatal(err)
+	}
+	f, err := status.BuildFleet(ctx, s, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fj, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, needle := range []string{"waiting.example.com", "v3-secret-build", "e47fcc1e", "no proof from dev", "proof_waits"} {
+		if strings.Contains(string(fj), needle) {
+			t.Errorf("fleet.json leaked %q: %s", needle, fj)
+		}
+	}
+
+	quiet := status.CollectBox(routes, status.Probes{MachineID: "m"}, time.Now())
+	if quiet.Metrics != nil {
+		t.Errorf("metrics = %+v with no wait, want absent", quiet.Metrics)
+	}
+	raw, _ := json.Marshal(status.CollectBox(routes, status.Probes{MachineID: "m", MemTotalBytes: new(int64)}, time.Now()))
+	if strings.Contains(string(raw), "proof_waits") {
+		t.Errorf("a box with no wait publishes proof_waits: %s", raw)
+	}
+}
+
 // The config guard's bypass is visible in the private block, and only there.
 func TestCollectBoxCarriesTheConfigGuardBypass(t *testing.T) {
 	b := status.CollectBox(nil, status.Probes{MachineID: "m", ConfigGuard: "bypassed (CARLOS_NO_SEALED_CONFIG)"}, time.Now())

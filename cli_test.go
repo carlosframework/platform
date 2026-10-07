@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/provision"
@@ -154,6 +155,97 @@ func TestShipDirectModeEmbedsTheCapabilityFile(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "capabilities") {
 		t.Fatalf("a ship with no --capabilities grew a key:\n%s", raw)
+	}
+}
+
+// tinyProgramForCLI is internal/release's tinyProgram, copied because a test
+// helper cannot be imported across packages: a stripped linux/arm64 Go binary
+// whose main package is modPath, built at test time and written to a file
+// `carlos ship` can read. Nothing is checked in.
+func tinyProgramForCLI(t *testing.T, modPath string) string {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("builds a binary")
+	}
+	dir := t.TempDir()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module "+modPath+"\n\ngo 1.22\n"), 0o644))
+	must(os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644))
+	out := filepath.Join(dir, "bin")
+	cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w", "-o", out, ".")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=arm64", "CGO_ENABLED=0", "GOFLAGS=-buildvcs=false")
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build %s: %v\n%s", modPath, err, b)
+	}
+	return out
+}
+
+// pinShipClock fixes direct-mode ship's BuiltAt so a re-ship of the same
+// version can be byte-identical to its first ship.
+func pinShipClock(t *testing.T) {
+	t.Helper()
+	at := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	orig := shipNow
+	shipNow = func() time.Time { return at }
+	t.Cleanup(func() { shipNow = orig })
+}
+
+// TestShipDirectModeRecordsTheProgramAndTheFlag: the direct-bucket door
+// stamps the program from the artifact bytes, and --program-change reaches
+// the manifest.
+func TestShipDirectModeRecordsTheProgramAndTheFlag(t *testing.T) {
+	clearDeploymentEnv(t)
+	dir := t.TempDir()
+	t.Setenv("CARLOS_DEPLOYMENT_DIR", dir)
+	console, cli := tinyProgramForCLI(t, "example.com/console"), tinyProgramForCLI(t, "example.com/carlos")
+
+	captureStdout(t)
+	runShip([]string{"-app", "console", "-version", "va", "-target", "linux-arm64", console})
+	runShip([]string{"-app", "console", "-version", "vb", "-target", "linux-arm64", "-program-change", cli})
+
+	store := release.NewDirStore(dir)
+	for ver, want := range map[string]struct {
+		prog   string
+		change bool
+	}{"va": {"example.com/console", false}, "vb": {"example.com/carlos", true}} {
+		m, err := release.GetManifest(context.Background(), store, release.OpsAccount, "console", ver)
+		if err != nil || m.Program != want.prog || m.ProgramChange != want.change {
+			t.Fatalf("%s manifest = %+v, %v; want program %s, program_change %v", ver, m, err, want.prog, want.change)
+		}
+	}
+}
+
+// TestShipDirectModeReshipIsStampedLikeTheFirstShip (ruling G2): re-shipping
+// a version that is already on record skips the program comparison but still
+// stamps Program and ProgramChange, so release.Ship's byte comparison finds
+// the stored manifest identical. Before G2 the re-ship's manifest had neither
+// field and was refused as different content. vb is re-shipped after va2
+// took the app back to the console program, which the comparison would
+// refuse without the flag; the flag is given again, as it was the first time.
+func TestShipDirectModeReshipIsStampedLikeTheFirstShip(t *testing.T) {
+	clearDeploymentEnv(t)
+	dir := t.TempDir()
+	t.Setenv("CARLOS_DEPLOYMENT_DIR", dir)
+	pinShipClock(t)
+	console, cli := tinyProgramForCLI(t, "example.com/console"), tinyProgramForCLI(t, "example.com/carlos")
+
+	captureStdout(t)
+	runShip([]string{"-app", "console", "-version", "va", "-target", "linux-arm64", console})
+	runShip([]string{"-app", "console", "-version", "vb", "-target", "linux-arm64", "-program-change", cli})
+	runShip([]string{"-app", "console", "-version", "va2", "-target", "linux-arm64", "-program-change", console})
+	// The re-ships: log.Fatal (a conflict) would end the test binary here.
+	runShip([]string{"-app", "console", "-version", "va", "-target", "linux-arm64", console})
+	runShip([]string{"-app", "console", "-version", "vb", "-target", "linux-arm64", "-program-change", cli})
+
+	m, err := release.GetManifest(context.Background(), release.NewDirStore(dir), release.OpsAccount, "console", "vb")
+	if err != nil || m.Program != "example.com/carlos" || !m.ProgramChange {
+		t.Fatalf("vb manifest = %+v, %v; want the first ship's stamp kept", m, err)
 	}
 }
 

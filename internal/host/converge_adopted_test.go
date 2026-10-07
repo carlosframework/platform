@@ -119,7 +119,7 @@ func TestRootAdoptionOfAWarmExecInstanceIsFinishedByTheAgent(t *testing.T) {
 	// rootRestartRoute with systemctl stubbed out: same dispatch, bounce nil.
 	rootPass := func() {
 		t.Helper()
-		restart := makeRestartRoute(env.reg, func(string) {}, func(string) error { return nil }, nil)
+		restart := makeRestartRoute(env.reg, func(string) {}, unitOnly(func(string) error { return nil }), nil)
 		if err := release.Pass(ctx, env.reg, env.store, env.pub, env.optDir, restart, release.BakeDir(env.dataDir)); err != nil {
 			t.Fatalf("root pass: %v", err)
 		}
@@ -147,7 +147,7 @@ func TestRootAdoptionOfAWarmExecInstanceIsFinishedByTheAgent(t *testing.T) {
 	// The agent's tick. Its pass has a bounce to offer and never gets to use
 	// it: the host is already up to date.
 	var bounced, cycled []string
-	restart := makeRestartRoute(env.reg, func(string) {}, func(string) error { return nil },
+	restart := makeRestartRoute(env.reg, func(string) {}, unitOnly(func(string) error { return nil }),
 		func(h string) bool { bounced = append(bounced, h); return true })
 	d := env.deps(nil)
 	d.restart = restart
@@ -301,7 +301,7 @@ func TestConvergeLegCyclesARootAdoptedInstanceOnARealActivator(t *testing.T) {
 			t.Fatalf("Promote %s: %v", ver, err)
 		}
 		// The root pass: rootRestartRoute's dispatch (bounce nil), systemctl stubbed.
-		restart := makeRestartRoute(env.reg, func(string) {}, func(string) error { return nil }, nil)
+		restart := makeRestartRoute(env.reg, func(string) {}, unitOnly(func(string) error { return nil }), nil)
 		if err := release.Pass(ctx, env.reg, env.store, env.pub, env.optDir, restart, release.BakeDir(env.dataDir)); err != nil {
 			t.Fatalf("root pass for %s: %v", ver, err)
 		}
@@ -400,10 +400,10 @@ func TestAdoptRestartDispatchSparesAConvergedChild(t *testing.T) {
 			t.Fatalf("wake request = %d", rec.Code)
 		}
 	}
-	restart := makeRestartRoute(env.reg, func(string) {}, func(u string) error {
+	restart := makeRestartRoute(env.reg, func(string) {}, unitOnly(func(u string) error {
 		t.Fatalf("named-unit arm fired for %q on a route that names no unit", u)
 		return nil
-	}, adoptBounceFn(svc))
+	}), adoptBounceFn(svc))
 
 	// Asked of the spawn count, after a request — see the note in
 	// TestConvergeLegCyclesARootAdoptedInstanceOnARealActivator.

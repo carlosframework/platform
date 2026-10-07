@@ -1227,3 +1227,92 @@ func TestDepartedMemberConfirmDoesNotCount(t *testing.T) {
 		t.Fatalf("confirmations = %v, want all three rows KEPT — they simply do not all count", left[0].Confirms)
 	}
 }
+
+// retryProposal is the D1 approvals world: widget's production needs one
+// approval and already serves v2, and paul proposes `promote --retry v2
+// production` over the API. It returns the pending change with paul's
+// confirmation recorded, ready to execute.
+func retryProposal(t *testing.T, fx *consoleFixture) (*Account, *PendingChange) {
+	t.Helper()
+	pipelinedApp(t, fx, "widget", "v2",
+		release.PipelineChannel{Name: "edge"},
+		release.PipelineChannel{Name: "production", Rules: release.ChannelRules{PromoteApprovals: 1}})
+	seedChannel(t, fx, "widget", "production", "v2")
+	token := cliToken(t, fx, "paul@keymail.dev", "code-retry-proposal")
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/widget/promote",
+		map[string]any{"version": "v2", "channel": "production", "retry": true}, token)
+	if status != http.StatusAccepted {
+		t.Fatalf("retry into an approvals channel = %d %v, want 202 (a proposal)", status, out)
+	}
+	pending, err := fx.st.PendingChangesFor(OpsAccountID, "widget", time.Now())
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending = %v, %v, want one", pending, err)
+	}
+	if !strings.Contains(string(pending[0].Payload), `"retry":true`) {
+		t.Fatalf("payload = %s, want the retry carried", pending[0].Payload)
+	}
+	pc, met, err := fx.st.ConfirmChange(pending[0].ID, "paul@keymail.dev", time.Now())
+	if err != nil || !met {
+		t.Fatalf("confirm = %v, met %v", err, met)
+	}
+	acct, err := fx.st.AccountBySqid(fx.sqid)
+	if err != nil || acct == nil {
+		t.Fatalf("account: %v, %v", acct, err)
+	}
+	return acct, pc
+}
+
+// Final review F3: an approvals-gated retry keeps its retry semantics. Once
+// approved it RENEWS the promotion (a fresh PromotedAt on the same version),
+// rather than landing as an ordinary promote of a version already there,
+// which is a no-op that leaves every box's refusal standing.
+func TestRetryProposalRenewsThePromotionOnceApproved(t *testing.T) {
+	fx := newConsoleFixture(t)
+	acct, pc := retryProposal(t, fx)
+	before := fx.channelVersion(t, "widget", "production")
+	if msg, err := fx.srv.executePending(context.Background(), acct, "widget", "paul@keymail.dev", pc); err != nil {
+		t.Fatalf("executing the approved retry = %v (%q)", err, msg)
+	}
+	after := fx.channelVersion(t, "widget", "production")
+	if after.Version != "v2" || !after.PromotedAt.After(before.PromotedAt) {
+		t.Fatalf("production after the retry = %s at %v, want v2 renewed after %v", after.Version, after.PromotedAt, before.PromotedAt)
+	}
+	if len(after.Audit) == 0 || !after.Audit[0].Retry {
+		t.Fatalf("audit = %+v, want the newest entry marked as a retry", after.Audit)
+	}
+}
+
+// ... and the retry's version guard holds at execution: a channel that moved
+// to another version while the proposal waited is refused with the retry's
+// own words, and the new head is left alone.
+func TestRetryProposalRefusedWhenTheChannelMoved(t *testing.T) {
+	fx := newConsoleFixture(t)
+	acct, pc := retryProposal(t, fx)
+	shipVersion(t, fx, "widget", "v3")
+	seedChannel(t, fx, "widget", "production", "v3")
+	_, err := fx.srv.executePending(context.Background(), acct, "widget", "paul@keymail.dev", pc)
+	if err == nil || !strings.Contains(err.Error(), "renews a promotion") {
+		t.Fatalf("executing a retry over a moved channel = %v, want the renews-a-promotion refusal", err)
+	}
+	if got := fx.channelVersion(t, "widget", "production"); got.Version != "v3" {
+		t.Fatalf("production serves %q, want v3 untouched", got.Version)
+	}
+}
+
+// A retry whose channel does not serve the version could never execute, so
+// the propose door refuses it before it goes out for signatures.
+func TestRetryProposalNeedsTheHeadToBeTheVersion(t *testing.T) {
+	fx := newConsoleFixture(t)
+	pipelinedApp(t, fx, "widget", "v2",
+		release.PipelineChannel{Name: "edge"},
+		release.PipelineChannel{Name: "production", Rules: release.ChannelRules{PromoteApprovals: 1}})
+	token := cliToken(t, fx, "paul@keymail.dev", "code-retry-no-head")
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/widget/promote",
+		map[string]any{"version": "v2", "channel": "production", "retry": true}, token)
+	if status != http.StatusConflict || !strings.Contains(str(t, out, "error"), "renews a promotion: production names nothing, not v2") {
+		t.Fatalf("retry onto a channel without the version = %d %v, want 409 naming what production serves", status, out)
+	}
+	if pending, _ := fx.st.PendingChangesFor(OpsAccountID, "widget", time.Now()); len(pending) != 0 {
+		t.Fatalf("pending = %v, want no proposal", pending)
+	}
+}

@@ -60,6 +60,13 @@ type Manifest struct {
 	// by old binaries. Nothing on the adopt path reads either.
 	Label string `json:"label,omitempty"`
 	Notes string `json:"notes,omitempty"`
+	// Program is the Go main package path of the release's binaries
+	// (debug/buildinfo), and ProgramChange records an intended change of it
+	// (`carlos ship --program-change`). ADDITIVE to schema 1 like Label:
+	// omitted when empty, ignored by old binaries. Console release defences
+	// D2 (program.go).
+	Program       string `json:"program,omitempty"`
+	ProgramChange bool   `json:"program_change,omitempty"`
 	// Artifacts is keyed "linux-arm64" etc for binaries, or "site" for a
 	// static tree tar.
 	Artifacts map[string]Artifact `json:"artifacts"`
@@ -156,8 +163,12 @@ type Promotion struct {
 	Hotfix bool `json:"hotfix,omitempty"`
 	// FastTrack records that this write waived the bake window — same
 	// reasoning as Hotfix: a bypass nobody can see is a broken gate.
-	FastTrack bool      `json:"fast_track,omitempty"`
-	At        time.Time `json:"at"`
+	FastTrack bool `json:"fast_track,omitempty"`
+	// Retry records that this write only renewed an existing promotion of
+	// the same version, so a box's refusal of the earlier one no longer
+	// blocks it.
+	Retry bool      `json:"retry,omitempty"`
+	At    time.Time `json:"at"`
 }
 
 // historyMax bounds a pointer's rollback history; auditMax bounds its
@@ -692,13 +703,19 @@ func Promote(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, c
 // migration verb, the tests, anything moving a pointer mechanically — have no
 // promotion to record; a promotion a person made does.
 func (sg Signer) Promote(ctx context.Context, s Store, acct, app, channel, version string, rec ...Promotion) error {
-	return sg.promote(ctx, s, acct, app, channel, version, nil, rec...)
+	return sg.promote(ctx, s, acct, app, channel, version, nil, "", rec...)
 }
 
 // promote is Promote with an optional authorize hook, called on a pipeline
 // read after the pointer read and before the conditional write. nil means no
 // hook and no extra reads.
-func (sg Signer) promote(ctx context.Context, s Store, acct, app, channel, version string, authorize func(*Pipeline) error, rec ...Promotion) error {
+//
+// expectVersion, when set, is the version the pointer being replaced must
+// still name: the retry path's guarantee that it renews a promotion and never
+// changes the version. It is checked on the very pointer whose etag the write
+// is conditional on, so a promote that lands in between fails the write
+// rather than being overwritten. "" means no check.
+func (sg Signer) promote(ctx context.Context, s Store, acct, app, channel, version string, authorize func(*Pipeline) error, expectVersion string, rec ...Promotion) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("promote: invalid account %q", acct)
 	}
@@ -749,6 +766,20 @@ func (sg Signer) promote(ctx context.Context, s Store, acct, app, channel, versi
 	default:
 		return err
 	}
+	if expectVersion != "" && old.Version != expectVersion {
+		return fmt.Errorf("promote --retry renews a promotion: %s now names %s, not %s", channel, old.Version, expectVersion)
+	}
+	// A retry's whole effect is a new PromotedAt, so freshness is checked
+	// HERE, against the pointer whose etag guards the write, not against an
+	// earlier read: a concurrent retry that renewed the same version in
+	// between would otherwise be re-stamped with its own second-truncated
+	// time, and a box that refused that promotion would stay blocked behind
+	// a "successful" retry (final review F7).
+	if expectVersion != "" {
+		if err := waitPastPromotedAt(ctx, channel, old.PromotedAt); err != nil {
+			return err
+		}
+	}
 	if authorize != nil {
 		// Between the pointer read and the conditional write, so the write
 		// lands only if the pointer is still what was authorized against
@@ -782,6 +813,29 @@ func (sg Signer) promote(ctx context.Context, s Store, acct, app, channel, versi
 	return err
 }
 
+// waitPastPromotedAt returns once the stamp signPointer would produce (now,
+// truncated to the second) is strictly after prev, waiting into the next
+// second if it must. The wait is bounded at 2 s: a prev further ahead than
+// that is clock skew, and it refuses rather than write a stamp that is not
+// newer.
+func waitPastPromotedAt(ctx context.Context, channel string, prev time.Time) error {
+	if time.Now().UTC().Truncate(time.Second).After(prev) {
+		return nil
+	}
+	t := time.NewTimer(min(time.Until(prev.Add(time.Second)), 2*time.Second))
+	select {
+	case <-ctx.Done():
+		t.Stop()
+		return ctx.Err()
+	case <-t.C:
+	}
+	if !time.Now().UTC().Truncate(time.Second).After(prev) {
+		return fmt.Errorf("promote --retry: %s was promoted at %s, ahead of this clock; nothing was written",
+			channel, prev.Format(time.RFC3339))
+	}
+	return nil
+}
+
 // PromoteOptions carries what the ladder needs to know about a promotion
 // beyond "which version, which channel".
 type PromoteOptions struct {
@@ -789,6 +843,10 @@ type PromoteOptions struct {
 	// past a gate, and recorded as such (spec §3: a bypass that is invisible
 	// is indistinguishable from a broken gate).
 	Hotfix bool
+	// Retry re-signs a pointer that already names this version, with a
+	// fresh PromotedAt: the way past a box's D1 refusal (refusal.go), which
+	// blocks one promotion, not a version. Never changes the version.
+	Retry bool
 	// Actor is who is promoting, recorded in the pointer's audit trail: a
 	// console member's address, or the operator's user@host at the CLI.
 	Actor string
@@ -920,6 +978,16 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 					return res, &AuthorizationError{Err: aerr}
 				}
 			}
+			if opt.Retry {
+				res.From = res.To
+				rec := Promotion{From: res.To, To: res.To, Actor: opt.Actor, Retry: true}
+				// The version guard and the fresh-stamp wait both live in
+				// sg.promote, on the pointer its write is conditional on.
+				if err := sg.promote(ctx, s, acct, app, channel, version, opt.Authorize, version, rec); err != nil {
+					return res, err
+				}
+				return res, nil
+			}
 			res.NoOp = true
 			// The same fallback res.To takes above, for the same reason: the
 			// build IS on this channel (that is what makes this a repeat), so
@@ -934,6 +1002,17 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return res, fmt.Errorf("promote: read %s: %w", ChannelKey(acct, app, channel), err)
+	}
+	// Reached only when the pointer is absent or names another version: a
+	// retry renews a promotion, it never makes one.
+	if opt.Retry {
+		cur := "nothing"
+		if c, _, err := s.Get(ctx, ChannelKey(acct, app, channel)); err == nil {
+			if p, verr := verifyPointer(pub, c, acct, app, channel); verr == nil {
+				cur = p.Version
+			}
+		}
+		return res, fmt.Errorf("promote --retry renews a promotion: %s names %s, not %s", channel, cur, version)
 	}
 
 	// An app with NOTHING under its account-qualified prefix cannot be
@@ -996,7 +1075,7 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 		}
 	}
 	rec := Promotion{From: res.From, To: res.To, Actor: opt.Actor, Hotfix: opt.Hotfix}
-	if err := sg.promote(ctx, s, acct, app, channel, version, opt.Authorize, rec); err != nil {
+	if err := sg.promote(ctx, s, acct, app, channel, version, opt.Authorize, "", rec); err != nil {
 		return res, err
 	}
 	stableTag(ctx, s, acct, app, version, opt.Actor, &res)

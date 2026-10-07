@@ -2114,6 +2114,11 @@ func publicKey() ed25519.PublicKey {
 	return k
 }
 
+// shipNow is the clock direct-mode `carlos ship` stamps BuiltAt with. A test
+// seam only: a re-ship of an existing version is byte-compared with the
+// stored manifest, BuiltAt included, so a test of the re-ship path pins it.
+var shipNow = time.Now
+
 func runShip(args []string) {
 	fs := flag.NewFlagSet("ship", flag.ExitOnError)
 	messageFlags := addMutationMessageFlags(fs)
@@ -2127,6 +2132,7 @@ func runShip(args []string) {
 	label := fs.String("label", "", "one-line human label for this release (\"fixing modals\")")
 	notes := fs.String("notes", "", "changelog fragment for this release")
 	notesFile := fs.String("notes-file", "", "file holding the changelog fragment (mutually exclusive with --notes)")
+	programChange := fs.Bool("program-change", false, "accept that this release's Go main package differs from the app's previous release (recorded in the manifest)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	// --version is no longer required: with a version target set, the next
@@ -2134,7 +2140,7 @@ func runShip(args []string) {
 	// the target (release versioning spec, 2026-08-08). Everything else about
 	// this check is unchanged — an app and at least one file are still the
 	// minimum a ship can mean.
-	usage := "usage: carlos ship --app <a> [--version <sha>] [--label <one line>] [--notes <text> | --notes-file <file>] [--kind binary|static] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--capabilities <file.json>] <files-or-site-dir>"
+	usage := "usage: carlos ship --app <a> [--version <sha>] [--label <one line>] [--notes <text> | --notes-file <file>] [--kind binary|static] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--capabilities <file.json>] [--program-change] <files-or-site-dir>"
 	if fs.NArg() == 0 {
 		log.Fatal(usage)
 	}
@@ -2212,7 +2218,7 @@ func runShip(args []string) {
 				log.Fatal(err)
 			}
 		}
-		if _, err := runShipAPI(sess, acct, fs, app2, *ver, *kind, *target, *label, noteText, capsSet, false, message); err != nil {
+		if _, err := runShipAPI(sess, acct, fs, app2, *ver, *kind, *target, *label, noteText, capsSet, false, *programChange, message); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -2287,7 +2293,7 @@ func runShip(args []string) {
 	}
 	m := release.Manifest{
 		Schema: 1, App: *app, Version: shipVersion, Kind: *kind,
-		BuiltBy: "carlos " + version.Build, BuiltAt: time.Now().UTC().Format(time.RFC3339),
+		BuiltBy: "carlos " + version.Build, BuiltAt: shipNow().UTC().Format(time.RFC3339),
 		Artifacts: arts,
 		// Empty when the flags were not given: both are omitempty, so the
 		// manifest bytes stay byte-identical to what this verb wrote before
@@ -2297,6 +2303,21 @@ func runShip(args []string) {
 		// nil when --capabilities was not given: omitempty then keeps the
 		// manifest bytes byte-identical to what this verb wrote yesterday.
 		Capabilities: capsSet,
+	}
+	// The wrong-program rule, shared with the console's API door: refuse a
+	// release whose Go main package differs from the app's previous release
+	// unless --program-change says it is meant. Only a NEW version meets the
+	// comparison: re-shipping a version already on record stays idempotent.
+	// A re-ship is still STAMPED the way its first ship was (Program from the
+	// bytes, ProgramChange from the flag), because release.Ship below decides
+	// between identical and conflict by comparing manifest bytes, and an
+	// unstamped manifest never matches a stamped one.
+	if _, gerr := release.GetManifest(context.Background(), st, acct, *app, shipVersion); gerr != nil {
+		if err := release.CheckShipProgram(context.Background(), st, acct, &m, files, *programChange); err != nil {
+			log.Fatal(err)
+		}
+	} else if err := release.StampProgram(&m, files, *programChange); err != nil {
+		log.Fatal(err)
 	}
 	if err := release.Ship(context.Background(), st, acct, m, files); err != nil {
 		log.Fatal(err)
@@ -2374,7 +2395,7 @@ var shipTargetRe = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 // would otherwise print it twice. The "shipped"/"already shipped" line
 // below is never suppressed; it is the one true account of what ship did,
 // and deploy relies on that rather than printing its own.
-func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target, label, notes string, capsSet *caps.Set, printBanner bool, messages ...string) (apiShipResult, error) {
+func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind, target, label, notes string, capsSet *caps.Set, printBanner, programChange bool, messages ...string) (apiShipResult, error) {
 	message := firstMutationMessage(messages)
 	files := map[string]string{}
 	if kind == "static" {
@@ -2433,7 +2454,7 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 	if printBanner {
 		printUsing(stdout, sess)
 	}
-	res, err := sess.ship(context.Background(), acct, app, ver, kind, label, notes, files, capsSet, message)
+	res, err := sess.ship(context.Background(), acct, app, ver, kind, label, notes, files, capsSet, programChange, message)
 	if err != nil {
 		return apiShipResult{}, err
 	}
@@ -2463,6 +2484,7 @@ func runPromote(args []string) {
 	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "")
 	hotfix := fs.Bool("hotfix", false, "bypass the channel ladder (recorded as a hotfix)")
+	retry := fs.Bool("retry", false, "re-sign the channel's current promotion of this version with a fresh time, so a box that refused it tries again")
 	acctRaw, acctIDRaw, acctOf := accountFlags(fs)
 	consoleFlag := consoleOption(fs, "console origin to promote through (API mode only; default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
@@ -2503,7 +2525,7 @@ func runPromote(args []string) {
 		if merr != nil {
 			log.Fatal(merr)
 		}
-		res, err := sess.promote(context.Background(), acct, app2, version, channel, *hotfix, message)
+		res, err := sess.promote(context.Background(), acct, app2, version, channel, *hotfix, *retry, message)
 		if err != nil {
 			var prop *apiProposedError
 			if errors.As(err, &prop) {
@@ -2525,7 +2547,7 @@ func runPromote(args []string) {
 	}
 	res, err := releaseSigner().PromoteOnLadder(context.Background(), openStore(),
 		acctOf(), *app, channel, version,
-		release.PromoteOptions{Hotfix: *hotfix, Actor: promoteActor()})
+		release.PromoteOptions{Hotfix: *hotfix, Retry: *retry, Actor: promoteActor()})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -3560,6 +3582,38 @@ func printLiveBoxes(w io.Writer, boxes []status.Box, now time.Time) {
 			b.Label, orDash(b.Region), orDash(m.Release), orDash(m.Tunnel),
 			humanBytes(m.MemAvailBytes), humanBytes(m.MemTotalBytes),
 			humanFloat(m.Load1), humanBytes(m.DiskFreeBytes), alertsWord(m.Alerts))
+		for _, r := range m.ReleaseRefusals {
+			if r.Kind == release.RefusalWrongProgram {
+				fmt.Fprintf(w, "  refused %s %s since %s: wrong program (%s)\n", r.Host, r.Version, r.RefusedAt.UTC().Format(time.RFC3339), strings.TrimPrefix(r.Reason, "wrong program: "))
+				continue
+			}
+			if r.Kind == release.RefusalNotProven {
+				fmt.Fprintf(w, "  refused %s %s since %s: staged bytes do not match dev's proof (%s)\n", r.Host, r.Version, r.RefusedAt.UTC().Format(time.RFC3339), strings.TrimPrefix(r.Reason, "not proven: "))
+				continue
+			}
+			failed := ""
+			if r.RecoveryError != "" {
+				failed = " (rollback failed: " + r.RecoveryError + ")"
+			}
+			fmt.Fprintf(w, "  refused %s %s since %s: %s%s\n", r.Host, r.Version, r.RefusedAt.UTC().Format(time.RFC3339), r.Reason, failed)
+		}
+		for _, pw := range m.ProofWaits {
+			sha := pw.SHA256
+			if len(sha) > 12 {
+				sha = sha[:12]
+			}
+			// No prover means the wait is the policy file's, not a missing
+			// proof: say so, with the load error exactly as given.
+			what := "a " + pw.Prover + " proof"
+			if pw.Prover == "" {
+				what = "a proof (policy: " + pw.Reason + ")"
+			}
+			line := fmt.Sprintf("  waiting for %s: %s %s (sha256 %s) since %s", what, pw.Host, pw.Version, orDash(sha), pw.Since.UTC().Format(time.RFC3339))
+			if pw.Prover != "" && pw.Reason != "" {
+				line += ": " + pw.Reason
+			}
+			fmt.Fprintln(w, line)
+		}
 	}
 }
 

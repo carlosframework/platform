@@ -808,9 +808,16 @@ func metricsLoop(execRoot string, stampedUnits func() []string) {
 	sm := &sampler{}
 	probes := realSampleProbes(execRoot, stampedUnits)
 	tick := 0
+	// One watch for the life of the loop: its memory of what it has already
+	// alerted is what keeps a standing refusal from paging every minute.
+	// dataDir() is the bake dir the agent hands release.BakeDir.
+	var refusals refusalWatch
 	for {
 		time.Sleep(60 * time.Second)
 		tick++
+
+		rows := refusals.tick(ctx, dataDir(), sinks, time.Now())
+		releaseRefusals.Store(&rows)
 
 		sm.tick(probes)
 		latest := sm.buf[len(sm.buf)-1]

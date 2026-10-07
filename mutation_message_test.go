@@ -120,7 +120,7 @@ func TestMutationMessagesTravelOnJSONWrites(t *testing.T) {
 	if _, err := s.restart(ctx, a, "titogo", "restart after the config change"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.promote(ctx, a, "titogo", "abc1234", "edge", false, "release the new checkout"); err != nil {
+	if _, err := s.promote(ctx, a, "titogo", "abc1234", "edge", false, false, "release the new checkout"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.rollback(ctx, a, "titogo", "edge", "restore the previous checkout"); err != nil {
@@ -179,7 +179,7 @@ func TestMutationMessageTravelsInShipMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := newTestSession(ts.URL).ship(context.Background(), apiAcct{Seg: "bab"}, "titogo",
-		"abc1234", "binary", "", "", map[string]string{"linux-arm64": artifact}, nil,
+		"abc1234", "binary", "", "", map[string]string{"linux-arm64": artifact}, nil, false,
 		"ship the checkout fix")
 	if err != nil {
 		t.Fatal(err)

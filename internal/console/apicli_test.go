@@ -21,6 +21,9 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -1344,6 +1347,118 @@ func TestAPIShipImmutableConflict(t *testing.T) {
 	}
 	if str(t, out, "result") != "shipped" || str(t, out, "version") != "abc1234" {
 		t.Fatalf("idempotent re-ship body = %v", out)
+	}
+}
+
+// tinyProgramForConsole is internal/release's tinyProgram, copied because a
+// test helper cannot be imported across packages: a stripped linux/arm64 Go
+// binary whose main package is modPath, built as the console is built, at
+// test time. Nothing is checked in.
+func tinyProgramForConsole(t *testing.T, modPath string) []byte {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("builds a binary")
+	}
+	dir := t.TempDir()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module "+modPath+"\n\ngo 1.22\n"), 0o644))
+	must(os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644))
+	out := filepath.Join(dir, "bin")
+	cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w", "-o", out, ".")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=arm64", "CGO_ENABLED=0", "GOFLAGS=-buildvcs=false")
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build %s: %v\n%s", modPath, err, b)
+	}
+	b, err := os.ReadFile(out)
+	must(err)
+	return b
+}
+
+// TestAPIShipRefusesAProgramChange: the wrong-program rule at the API door.
+// A second release whose Go main package differs from the app's previous
+// release is a 409 naming carlos ship --program-change, and the same ship with the
+// meta part's program_change set goes through and is recorded.
+func TestAPIShipRefusesAProgramChange(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-program")
+	liftShipBudget(fx)
+	url := fx.ts.URL + "/api/cli/apps/bab/titogo/releases"
+	console := tinyProgramForConsole(t, "example.com/console")
+	carlos := tinyProgramForConsole(t, "example.com/carlos")
+
+	status, out := postShip(t, url, token,
+		[]shipPart{metaPart(t, "v1", "binary"), {name: "linux-arm64", body: console}})
+	if status != http.StatusCreated {
+		t.Fatalf("first ship = %d %v", status, out)
+	}
+
+	status, out = postShip(t, url, token,
+		[]shipPart{metaPart(t, "v2", "binary"), {name: "linux-arm64", body: carlos}})
+	if status != http.StatusConflict || !strings.Contains(str(t, out, "error"), "carlos ship --program-change") {
+		t.Fatalf("second ship = %d %v, want 409 naming carlos ship --program-change", status, out)
+	}
+
+	raw, err := json.Marshal(map[string]any{"version": "v3", "kind": "binary", "program_change": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, out = postShip(t, url, token,
+		[]shipPart{{name: "meta", body: raw}, {name: "linux-arm64", body: carlos}})
+	if status != http.StatusCreated {
+		t.Fatalf("ship with program_change = %d %v, want 201", status, out)
+	}
+	m, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "titogo", "v3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Program != "example.com/carlos" || !m.ProgramChange {
+		t.Fatalf("manifest program = %q change = %v, want example.com/carlos recorded as a change", m.Program, m.ProgramChange)
+	}
+}
+
+// TestAPIShipReshipAfterAProgramChangeStaysIdempotent: the wrong-program rule
+// judges only a NEW version. Re-shipping v1 with identical bytes after the app
+// moved on to another program (v2, shipped with program_change) is still the
+// idempotent 200, not a 409 against v2's program.
+func TestAPIShipReshipAfterAProgramChangeStaysIdempotent(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-ship-program-reship")
+	liftShipBudget(fx)
+	url := fx.ts.URL + "/api/cli/apps/bab/titogo/releases"
+	console := tinyProgramForConsole(t, "example.com/console")
+	carlos := tinyProgramForConsole(t, "example.com/carlos")
+
+	status, out := postShip(t, url, token,
+		[]shipPart{metaPart(t, "v1", "binary"), {name: "linux-arm64", body: console}})
+	if status != http.StatusCreated {
+		t.Fatalf("v1 = %d %v", status, out)
+	}
+	raw, err := json.Marshal(map[string]any{"version": "v2", "kind": "binary", "program_change": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, out = postShip(t, url, token,
+		[]shipPart{{name: "meta", body: raw}, {name: "linux-arm64", body: carlos}})
+	if status != http.StatusCreated {
+		t.Fatalf("v2 with program_change = %d %v", status, out)
+	}
+	status, out = postShip(t, url, token,
+		[]shipPart{metaPart(t, "v1", "binary"), {name: "linux-arm64", body: console}})
+	if status != http.StatusOK {
+		t.Fatalf("identical re-ship of v1 = %d %v, want 200 (idempotent)", status, out)
 	}
 }
 
@@ -2784,5 +2899,55 @@ func TestAPIShipRefusesAnUnreadableAppRow(t *testing.T) {
 	// the worst of both answers.
 	if _, err := release.GetManifest(context.Background(), fx.rel, release.OpsAccount, "console", "abc1234"); err == nil {
 		t.Fatal("the release was stored despite the 503")
+	}
+}
+
+// TestAPIPromoteRetryResignsThePointer: `carlos promote --retry` over the API
+// door re-signs a channel's current promotion with a fresh PromotedAt, so a
+// box that refused that promotion tries it again. The version never moves.
+func TestAPIPromoteRetryResignsThePointer(t *testing.T) {
+	fx := newConsoleFixture(t)
+	now := time.Now()
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	shipVersion(t, fx, "titogo", "abc1234")
+	token := cliToken(t, fx, "paul@keymail.dev", "code-promote-retry")
+
+	url := fx.ts.URL + "/api/cli/apps/bab/titogo/promote"
+	if status, out := postJSON(t, url, map[string]string{"version": "abc1234", "channel": "canary/x"}, token); status != http.StatusOK {
+		t.Fatalf("first promote = %d %v", status, out)
+	}
+	before := fx.channelVersion(t, "titogo", "canary/x")
+	time.Sleep(1100 * time.Millisecond) // PromotedAt is truncated to the second
+
+	status, out := postJSON(t, url, map[string]any{"version": "abc1234", "channel": "canary/x", "retry": true}, token)
+	if status != http.StatusOK {
+		t.Fatalf("retry = %d %v, want 200", status, out)
+	}
+	after := fx.channelVersion(t, "titogo", "canary/x")
+	if after.Version != "abc1234" || !after.PromotedAt.After(before.PromotedAt) {
+		t.Fatalf("pointer after retry = %+v, want abc1234 with a later PromotedAt than %v", after, before.PromotedAt)
+	}
+}
+
+// Ledger Task 7: --retry buys nothing past a deploy credential's scope. A
+// retry onto a channel the credential cannot promote to gets exactly the
+// plain promote's refusal, and the pointer is not re-signed.
+func TestAPIPromoteRetryMeetsTheDeployScope(t *testing.T) {
+	fx, _, deploy := deployFixture(t)
+	seedChannel(t, fx, "hello", "beta", "v1")
+	before := fx.channelVersion(t, "hello", "beta")
+	url := fx.ts.URL + "/api/cli/apps/bab/hello/promote"
+	plainStatus, plain := postJSON(t, url, map[string]any{"version": "v1", "channel": "beta"}, deploy)
+	retryStatus, retry := postJSON(t, url, map[string]any{"version": "v1", "channel": "beta", "retry": true}, deploy)
+	if plainStatus != http.StatusForbidden || retryStatus != plainStatus {
+		t.Fatalf("plain = %d %v, retry = %d %v; want the same 403", plainStatus, plain, retryStatus, retry)
+	}
+	if plain["error"] != retry["error"] || !strings.Contains(str(t, retry, "error"), "beta is not one of them") {
+		t.Fatalf("retry refusal %q, plain %q: want the identical D22 text", retry["error"], plain["error"])
+	}
+	if after := fx.channelVersion(t, "hello", "beta"); !after.PromotedAt.Equal(before.PromotedAt) {
+		t.Fatalf("beta re-signed at %v (was %v) by an out-of-scope retry", after.PromotedAt, before.PromotedAt)
 	}
 }

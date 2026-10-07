@@ -132,6 +132,8 @@ func main() {
 		RunSecrets(args)
 	case "release-keygen":
 		runKeygen(args)
+	case "proof":
+		runProof(args)
 	case "ops":
 		ops.Run(args)
 	case "system":
@@ -263,6 +265,7 @@ Your deployment — stand up and administer boxes, routes and accounts
                    revoke a capability, hibernate it, change its backing
   instances       with no sub-verb: list THIS box's registry routes
   release-keygen  mint the root signing key, or a scoped signing key
+  proof           dev proofs a box requires before adopting: keygen | get | put
   economics       bill: record the month's AWS bill; backhaul: what region
                    edges cost us this period
   status          --live: what every box last reported; --dry-run: leak check
