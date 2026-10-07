@@ -63,7 +63,7 @@ func TestWakeStateRoundTripsThroughTheManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, found, err := LoadWake(ctx, s, pfx, m)
+	got, found, err := LoadWake(ctx, s, pfx, m, nil)
 	if err != nil || !found {
 		t.Fatalf("LoadWake found=%v err=%v", found, err)
 	}
@@ -102,7 +102,7 @@ func TestStageWakeOfUnchangedStateStagesNothing(t *testing.T) {
 func TestLoadWakeWithNoneReportsNotFound(t *testing.T) {
 	ctx, s := context.Background(), release.NewDirStore(t.TempDir())
 	m, _, _ := Load(ctx, s, pfx)
-	if _, found, err := LoadWake(ctx, s, pfx, m); found || err != nil {
+	if _, found, err := LoadWake(ctx, s, pfx, m, nil); found || err != nil {
 		t.Fatalf("found=%v err=%v", found, err)
 	}
 }
@@ -120,10 +120,10 @@ func TestLoadWakeWithItsObjectMissingIsAnError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Delete(ctx, pfx+m.Platform[WakeItem].Object); err != nil {
+	if err := s.Delete(ctx, m.Platform[WakeItem].Object); err != nil {
 		t.Fatal(err)
 	}
-	if _, found, err := LoadWake(ctx, s, pfx, m); err == nil || found {
+	if _, found, err := LoadWake(ctx, s, pfx, m, nil); err == nil || found {
 		t.Fatalf("found = %v, err = %v; a missing wake object must be an error", found, err)
 	}
 }

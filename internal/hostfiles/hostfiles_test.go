@@ -58,7 +58,7 @@ func TestPublishThenRestoreRoundTrips(t *testing.T) {
 		t.Fatalf("seq = %d, want 2", seq)
 	}
 	dir := t.TempDir()
-	m, st, err := Restore(ctx, s, pfx, dir)
+	m, st, err := Restore(ctx, s, pfx, dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestALaterWriteWinsAndAnUnchangedOneTakesNoSequence(t *testing.T) {
 		t.Fatalf("seq = %d, want 2", seq)
 	}
 	dir := t.TempDir()
-	if _, _, err := Restore(ctx, s, pfx, dir); err != nil {
+	if _, _, err := Restore(ctx, s, pfx, dir, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := read(t, dir, "instance.key"); got != "new" {
@@ -105,7 +105,7 @@ func TestALateUploadCannotResurrectOldContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	if _, _, err := Restore(ctx, s, pfx, dir); err != nil {
+	if _, _, err := Restore(ctx, s, pfx, dir, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := read(t, dir, "instance.key"); got != "new" {
@@ -120,14 +120,14 @@ func TestADeleteIsATombstoneAndRestoreRemovesTheFile(t *testing.T) {
 	stage(t, p, "b.txt", "b")
 	commit(t, p)
 	dir := t.TempDir()
-	if _, _, err := Restore(ctx, s, pfx, dir); err != nil {
+	if _, _, err := Restore(ctx, s, pfx, dir, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.StageDelete("a.txt"); err != nil {
 		t.Fatal(err)
 	}
 	commit(t, p)
-	_, st, err := Restore(ctx, s, pfx, dir)
+	_, st, err := Restore(ctx, s, pfx, dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func TestASecondWriterIsSupersededNotMerged(t *testing.T) {
 		t.Fatalf("err = %v, want ErrSuperseded", err)
 	}
 	dir := t.TempDir()
-	if _, _, err := Restore(context.Background(), s, pfx, dir); err != nil {
+	if _, _, err := Restore(context.Background(), s, pfx, dir, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := read(t, dir, "x"); got != "from a" {
@@ -193,7 +193,7 @@ func TestStageAndRestoreRefuseAnEscapingPath(t *testing.T) {
 		t.Fatal("Stage accepted ../evil")
 	}
 	// A manifest written by something else with a hostile path.
-	body := `{"v":1,"seq":1,"entries":{"../evil":{"object":"objects/0000000000000001-aa","sha256":"aa","seq":1}},"platform":{}}`
+	body := `{"v":2,"seq":1,"entries":{"../evil":{"object":"objects/0000000000000001-aa","sha256":"aa","seq":1}},"platform":{}}`
 	hostile := "instances/h/i/files/g/"
 	if _, err := s.Put(ctx, ManifestKey(hostile), []byte(body), ""); err != nil {
 		t.Fatal(err)
@@ -203,7 +203,7 @@ func TestStageAndRestoreRefuseAnEscapingPath(t *testing.T) {
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := Restore(ctx, s, hostile, dir); err == nil {
+	if _, _, err := Restore(ctx, s, hostile, dir, nil); err == nil {
 		t.Fatal("Restore accepted a manifest with ../evil")
 	}
 	if _, err := os.Stat(filepath.Join(parent, "evil")); !os.IsNotExist(err) {
@@ -220,18 +220,18 @@ func TestRestoreRefusesContentThatDoesNotMatchItsHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := pfx + m.Entries["x"].Object
+	key := m.Entries["x"].Object
 	_, etag, _ := s.Get(ctx, key)
 	if _, err := s.Put(ctx, key, []byte("tampered"), etag); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := Restore(ctx, s, pfx, t.TempDir()); err == nil || !strings.Contains(err.Error(), "sha256") {
+	if _, _, err := Restore(ctx, s, pfx, t.TempDir(), nil); err == nil || !strings.Contains(err.Error(), "sha256") {
 		t.Fatalf("err = %v, want a sha256 mismatch", err)
 	}
 }
 
 func TestAnAbsentManifestRestoresNothing(t *testing.T) {
-	m, st, err := Restore(context.Background(), release.NewDirStore(t.TempDir()), pfx, t.TempDir())
+	m, st, err := Restore(context.Background(), release.NewDirStore(t.TempDir()), pfx, t.TempDir(), nil)
 	if err != nil || m.Seq != 0 || st.Written != 0 {
 		t.Fatalf("m=%+v st=%+v err=%v", m, st, err)
 	}
@@ -245,18 +245,18 @@ func TestPlatformItemsAreNotWrittenIntoTheFilesDirectory(t *testing.T) {
 	}
 	commit(t, p)
 	dir := t.TempDir()
-	m, _, err := Restore(ctx, s, pfx, dir)
+	m, _, err := Restore(ctx, s, pfx, dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Fatalf("files directory has %d entries, want 0", len(entries))
 	}
-	got, err := ReadPlatform(ctx, s, pfx, m, "wake.json")
+	got, err := ReadPlatform(ctx, s, pfx, m, "wake.json", nil)
 	if err != nil || string(got) != `{"v":1}` {
 		t.Fatalf("ReadPlatform = %q, %v", got, err)
 	}
-	if _, err := ReadPlatform(ctx, s, pfx, m, "absent"); !errors.Is(err, os.ErrNotExist) {
+	if _, err := ReadPlatform(ctx, s, pfx, m, "absent", nil); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("absent item: err = %v, want os.ErrNotExist", err)
 	}
 }
@@ -269,7 +269,7 @@ func TestASkippedFileIsRecordedAndReportedOnRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	commit(t, p)
-	_, st, err := Restore(ctx, s, pfx, t.TempDir())
+	_, st, err := Restore(ctx, s, pfx, t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,7 +300,7 @@ func TestRestoreNeverWritesOrDeletesThroughASymlink(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, _, err := Restore(ctx, s, pfx, dir); err != nil {
+	if _, _, err := Restore(ctx, s, pfx, dir, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(outside, "x")); !os.IsNotExist(err) {
@@ -323,7 +323,7 @@ func TestRestoreHandlesADirectoryBecomingAFileAndBack(t *testing.T) {
 	stage(t, p, "a/b", "child")
 	commit(t, p)
 	prior := t.TempDir() // a copy restored while "a" was a directory
-	if _, _, err := Restore(ctx, s, pfx, prior); err != nil {
+	if _, _, err := Restore(ctx, s, pfx, prior, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -334,7 +334,7 @@ func TestRestoreHandlesADirectoryBecomingAFileAndBack(t *testing.T) {
 	stage(t, p, "a", "now a file")
 	commit(t, p)
 	for name, dir := range map[string]string{"an empty destination": t.TempDir(), "a previously restored one": prior} {
-		if _, _, err := Restore(ctx, s, pfx, dir); err != nil {
+		if _, _, err := Restore(ctx, s, pfx, dir, nil); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if got := read(t, dir, "a"); got != "now a file" {
@@ -349,7 +349,7 @@ func TestRestoreHandlesADirectoryBecomingAFileAndBack(t *testing.T) {
 	stage(t, p, "a/c", "child again")
 	commit(t, p)
 	for name, dir := range map[string]string{"an empty destination": t.TempDir(), "a previously restored one": prior} {
-		if _, _, err := Restore(ctx, s, pfx, dir); err != nil {
+		if _, _, err := Restore(ctx, s, pfx, dir, nil); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if got := read(t, dir, "a/c"); got != "child again" {
@@ -363,7 +363,7 @@ func TestRestoreIntoAMissingDirectoryIsAnError(t *testing.T) {
 	p := open(t, s)
 	stage(t, p, "x", "x")
 	commit(t, p)
-	if _, _, err := Restore(ctx, s, pfx, filepath.Join(t.TempDir(), "absent")); err == nil {
+	if _, _, err := Restore(ctx, s, pfx, filepath.Join(t.TempDir(), "absent"), nil); err == nil {
 		t.Fatal("restored into a directory that does not exist")
 	}
 }
@@ -378,7 +378,7 @@ func TestRestoreSyncsEveryDirectoryItChangedBeforeReturning(t *testing.T) {
 	stage(t, p, "gone/old.txt", "o")
 	commit(t, p)
 	dir := t.TempDir()
-	if _, _, err := Restore(ctx, s, pfx, dir); err != nil {
+	if _, _, err := Restore(ctx, s, pfx, dir, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.StageDelete("gone/old.txt"); err != nil {
@@ -399,7 +399,7 @@ func TestRestoreSyncsEveryDirectoryItChangedBeforeReturning(t *testing.T) {
 		synced = append(synced, rel)
 		return orig(root, rel)
 	}
-	if _, _, err := Restore(ctx, s, pfx, dir); err != nil {
+	if _, _, err := Restore(ctx, s, pfx, dir, nil); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"a/b", "a", "gone", "."}
@@ -408,7 +408,7 @@ func TestRestoreSyncsEveryDirectoryItChangedBeforeReturning(t *testing.T) {
 	}
 
 	syncDir = func(*os.Root, string) error { return errors.New("disk says no") }
-	if _, _, err := Restore(ctx, s, pfx, dir); err == nil || !strings.Contains(err.Error(), "disk says no") {
+	if _, _, err := Restore(ctx, s, pfx, dir, nil); err == nil || !strings.Contains(err.Error(), "disk says no") {
 		t.Fatalf("err = %v; a failed directory sync must fail the restore", err)
 	}
 }
@@ -422,7 +422,7 @@ func TestARetriedRestoreStillSyncsADeletionAnEarlierAttemptMade(t *testing.T) {
 	stage(t, p, "gone/old.txt", "o")
 	commit(t, p)
 	dir := t.TempDir()
-	if _, _, err := Restore(ctx, s, pfx, dir); err != nil {
+	if _, _, err := Restore(ctx, s, pfx, dir, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.StageDelete("gone/old.txt"); err != nil {
@@ -433,7 +433,7 @@ func TestARetriedRestoreStillSyncsADeletionAnEarlierAttemptMade(t *testing.T) {
 	orig := syncDir
 	t.Cleanup(func() { syncDir = orig })
 	syncDir = func(*os.Root, string) error { return errors.New("disk says no") }
-	if _, _, err := Restore(ctx, s, pfx, dir); err == nil {
+	if _, _, err := Restore(ctx, s, pfx, dir, nil); err == nil {
 		t.Fatal("the first attempt must fail")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "gone", "old.txt")); !os.IsNotExist(err) {
@@ -441,7 +441,7 @@ func TestARetriedRestoreStillSyncsADeletionAnEarlierAttemptMade(t *testing.T) {
 	}
 	var synced []string
 	syncDir = func(root *os.Root, rel string) error { synced = append(synced, rel); return orig(root, rel) }
-	_, st, err := Restore(ctx, s, pfx, dir)
+	_, st, err := Restore(ctx, s, pfx, dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +462,7 @@ func TestRestoreHandlesADeepDirectoryBecomingAFile(t *testing.T) {
 	stage(t, p, "a/b/c", "leaf")
 	commit(t, p)
 	dir := t.TempDir()
-	if _, _, err := Restore(ctx, s, pfx, dir); err != nil {
+	if _, _, err := Restore(ctx, s, pfx, dir, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.StageDelete("a/b/c"); err != nil {
@@ -477,7 +477,7 @@ func TestRestoreHandlesADeepDirectoryBecomingAFile(t *testing.T) {
 	syncDir = func(root *os.Root, rel string) error { synced = append(synced, rel); return orig(root, rel) }
 	for name, d := range map[string]string{"a previously restored destination": dir, "an empty one": t.TempDir()} {
 		synced = nil
-		if _, _, err := Restore(ctx, s, pfx, d); err != nil {
+		if _, _, err := Restore(ctx, s, pfx, d, nil); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if got := read(t, d, "a"); got != "now a file" {
@@ -554,7 +554,7 @@ func TestRestoreMasksTheModeToPermissionBits(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	if _, _, err := Restore(ctx, s, pfx, dir); err != nil {
+	if _, _, err := Restore(ctx, s, pfx, dir, nil); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Stat(filepath.Join(dir, "x"))
@@ -573,7 +573,7 @@ func TestOverlappingLiveEntriesKeepTheNewerOne(t *testing.T) {
 	stage(t, p, "a", "file") // newer than the child
 	commit(t, p)
 	dir := t.TempDir()
-	_, st, err := Restore(ctx, s, pfx, dir)
+	_, st, err := Restore(ctx, s, pfx, dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -586,7 +586,7 @@ func TestOverlappingLiveEntriesKeepTheNewerOne(t *testing.T) {
 	stage(t, q, "a/b", "child") // newer than the file
 	commit(t, q)
 	dir2 := t.TempDir()
-	_, st, err = Restore(ctx, q.s, pfx, dir2)
+	_, st, err = Restore(ctx, q.s, pfx, dir2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -621,7 +621,7 @@ func TestThreeDeepOverlapKeepsTheNewestEntry(t *testing.T) {
 	stage(t, p, "a/b", "two") // the newest
 	commit(t, p)
 	dir := t.TempDir()
-	_, st, err := Restore(ctx, s, pfx, dir)
+	_, st, err := Restore(ctx, s, pfx, dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -719,22 +719,22 @@ func TestRestoreRefusesAnEntryWhoseObjectOrHashIsMalformedAndTouchesNothing(t *t
 		"uppercase sha": func(m *Manifest) {
 			e := m.Entries["a"]
 			e.SHA256 = strings.ToUpper(e.SHA256)
-			e.Object = objectKey(e.Seq, e.SHA256)
+			e.Object = pfx + objectKey(e.Seq, e.SHA256)
 			m.Entries["a"] = e
 		},
 		"short sha": func(m *Manifest) {
 			e := m.Entries["a"]
-			e.SHA256, e.Object = "aa", objectKey(e.Seq, "aa")
+			e.SHA256, e.Object = "aa", pfx+objectKey(e.Seq, "aa")
 			m.Entries["a"] = e
 		},
 		"object elsewhere": func(m *Manifest) {
 			e := m.Entries["a"]
-			e.Object = "../../other/files/g1/" + e.Object
+			e.Object = "instances/other/files/g1/" + objectKey(e.Seq, e.SHA256)
 			m.Entries["a"] = e
 		},
 		"object with another seq": func(m *Manifest) {
 			e := m.Entries["a"]
-			e.Object = objectKey(e.Seq+1, e.SHA256)
+			e.Object = pfx + objectKey(e.Seq+1, e.SHA256)
 			m.Entries["a"] = e
 		},
 		"platform object elsewhere": func(m *Manifest) {
@@ -745,13 +745,13 @@ func TestRestoreRefusesAnEntryWhoseObjectOrHashIsMalformedAndTouchesNothing(t *t
 		"platform sha not hex": func(m *Manifest) {
 			e := m.Platform["item"]
 			e.SHA256 = strings.Repeat("g", 64)
-			e.Object = objectKey(e.Seq, e.SHA256)
+			e.Object = pfx + objectKey(e.Seq, e.SHA256)
 			m.Platform["item"] = e
 		},
 	}
 	for name, bend := range cases {
 		s, dir := putHostile(t, bend)
-		if _, _, err := Restore(context.Background(), s, pfx, dir); err == nil {
+		if _, _, err := Restore(context.Background(), s, pfx, dir, nil); err == nil {
 			t.Fatalf("%s: Restore accepted the manifest", name)
 		}
 		if got := read(t, dir, "gone"); got != "still here" {
@@ -766,7 +766,7 @@ func TestRestoreRefusesAnEntryWhoseObjectOrHashIsMalformedAndTouchesNothing(t *t
 func TestReadPlatformRefusesAMalformedEntry(t *testing.T) {
 	s, _ := putHostile(t, func(m *Manifest) {
 		e := m.Platform["item"]
-		e.Object = "objects/elsewhere"
+		e.Object = pfx + "objects/elsewhere"
 		m.Platform["item"] = e
 	})
 	ctx := context.Background()
@@ -778,7 +778,7 @@ func TestReadPlatformRefusesAMalformedEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadPlatform(ctx, s, pfx, m, "item"); err == nil {
+	if _, err := ReadPlatform(ctx, s, pfx, m, "item", nil); err == nil {
 		t.Fatal("ReadPlatform accepted an object key that is not its own")
 	}
 }
@@ -790,7 +790,7 @@ func TestRestoreRefusesAnEntryWhoseSizeIsOutOfRangeAndTouchesNothing(t *testing.
 			e.Size = size
 			m.Entries["a"] = e
 		})
-		if _, _, err := Restore(context.Background(), s, pfx, dir); err == nil {
+		if _, _, err := Restore(context.Background(), s, pfx, dir, nil); err == nil {
 			t.Fatalf("size %d: Restore accepted the manifest", size)
 		}
 		if got := read(t, dir, "gone"); got != "still here" {
@@ -809,14 +809,14 @@ func TestFetchRefusesAnObjectWhoseLengthIsNotTheRecordedSize(t *testing.T) {
 		m.Platform["item"] = p
 	})
 	ctx := context.Background()
-	if _, _, err := Restore(ctx, s, pfx, dir); err == nil || !strings.Contains(err.Error(), "size") {
+	if _, _, err := Restore(ctx, s, pfx, dir, nil); err == nil || !strings.Contains(err.Error(), "size") {
 		t.Fatalf("Restore err = %v, want a size mismatch", err)
 	}
 	m, _, err := Load(ctx, s, pfx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadPlatform(ctx, s, pfx, m, "item"); err == nil || !strings.Contains(err.Error(), "size") {
+	if _, err := ReadPlatform(ctx, s, pfx, m, "item", nil); err == nil || !strings.Contains(err.Error(), "size") {
 		t.Fatalf("ReadPlatform err = %v, want a size mismatch", err)
 	}
 }

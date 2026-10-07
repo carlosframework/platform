@@ -23,6 +23,13 @@ import (
 // rather than read. Plan 1b lifts this with a streaming put.
 const MaxFileBytes = 64 << 20
 
+// Entry is one path's state. Object is origin-qualified: the object's full
+// key from the bucket root, "<origin>objects/<seq>-<sha256>", where origin
+// is the files prefix of the generation that wrote it. A manifest copied
+// into a later generation keeps every Object as it was, so the copy names
+// the same immutable objects and nothing is uploaded again (claim L13).
+// Readers resolve Object exactly as written, never against their own
+// prefix, and only within the origins their caller admits.
 type Entry struct {
 	Object  string `json:"object,omitempty"`
 	SHA256  string `json:"sha256,omitempty"`
@@ -34,6 +41,19 @@ type Entry struct {
 	Skipped string `json:"skipped,omitempty"`
 }
 
+// ManifestVersion is the manifest format this binary reads and writes.
+//
+// Version 2 made Entry.Object origin-qualified (a full key) where version
+// 1 held a key relative to the manifest's prefix. That changes what an
+// existing field means; it adds nothing a reader could ignore. A version 1
+// reader would join a qualified key to its own prefix and look in the
+// wrong place, and a version 1 manifest copied to another generation
+// would resolve against the copy's prefix. So the version is bumped and
+// every other version is refused. No version 1 manifest was written in
+// production (nothing called the publisher), so there is nothing to
+// migrate.
+const ManifestVersion = 2
+
 type Manifest struct {
 	V        int              `json:"v"`
 	Seq      int64            `json:"seq"`
@@ -43,7 +63,39 @@ type Manifest struct {
 
 func ManifestKey(prefix string) string { return prefix + "manifest.json" }
 
+// objectKey is an object's key relative to the origin that wrote it.
 func objectKey(seq int64, sha string) string { return fmt.Sprintf("objects/%016d-%s", seq, sha) }
+
+// ErrOrigin marks an entry whose object lies outside the origins its
+// reader admits, or an origin that is not a well-formed prefix.
+var ErrOrigin = errors.New("hostfiles: object origin not admitted")
+
+// checkPrefix accepts a generation prefix: a clean, relative bucket key
+// ending in "/".
+func checkPrefix(prefix string) error {
+	dir, ok := strings.CutSuffix(prefix, "/")
+	if !ok {
+		return fmt.Errorf("hostfiles: prefix %q must end in /", prefix)
+	}
+	if _, err := CleanPath(dir); err != nil {
+		return fmt.Errorf("hostfiles: prefix %q is not a clean bucket key", prefix)
+	}
+	return nil
+}
+
+// admitted resolves a caller's origins: nil or empty means the manifest's
+// own prefix alone. Every origin must be a well-formed prefix.
+func admitted(prefix string, origins []string) ([]string, error) {
+	if len(origins) == 0 {
+		origins = []string{prefix}
+	}
+	for _, o := range origins {
+		if err := checkPrefix(o); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrOrigin, err)
+		}
+	}
+	return origins, nil
+}
 
 // CleanPath accepts only a relative, already-clean, slash-separated path
 // that stays inside its root. It never repairs a path: a manifest is
@@ -66,7 +118,7 @@ func Load(ctx context.Context, s release.Store, prefix string) (Manifest, bool, 
 }
 
 func load(ctx context.Context, s release.Store, prefix string) (Manifest, string, bool, error) {
-	empty := Manifest{V: 1, Entries: map[string]Entry{}, Platform: map[string]Entry{}}
+	empty := Manifest{V: ManifestVersion, Entries: map[string]Entry{}, Platform: map[string]Entry{}}
 	raw, etag, err := s.Get(ctx, ManifestKey(prefix))
 	if errors.Is(err, os.ErrNotExist) {
 		return empty, "", false, nil
@@ -78,8 +130,8 @@ func load(ctx context.Context, s release.Store, prefix string) (Manifest, string
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return Manifest{}, "", false, fmt.Errorf("hostfiles: manifest %s: %w", prefix, err)
 	}
-	if m.V != 1 {
-		return Manifest{}, "", false, fmt.Errorf("hostfiles: manifest %s is version %d; this binary reads 1", prefix, m.V)
+	if m.V != ManifestVersion {
+		return Manifest{}, "", false, fmt.Errorf("hostfiles: manifest %s is version %d; this binary reads %d", prefix, m.V, ManifestVersion)
 	}
 	if m.Entries == nil {
 		m.Entries = map[string]Entry{}

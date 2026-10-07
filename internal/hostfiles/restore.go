@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -48,25 +49,31 @@ type RestoreStats struct {
 // before its rename, and every directory in which a name was created,
 // replaced or removed has been synced since. A caller may record the
 // installation as complete on that basis, and on no weaker one.
-func Restore(ctx context.Context, s release.Store, prefix, dir string) (Manifest, RestoreStats, error) {
+//
+// origins are the generation prefixes whose objects this restore may read:
+// the set the caller's pin admits. nil or empty means prefix alone. Every
+// entry's object must be exactly "<origin>objects/<seq>-<sha256>" for one
+// of them, with the entry's own Seq and SHA256; any other entry refuses the
+// whole manifest before anything is touched (ErrOrigin when the key is
+// well formed but its origin is not admitted).
+func Restore(ctx context.Context, s release.Store, prefix, dir string, origins []string) (Manifest, RestoreStats, error) {
 	var st RestoreStats
+	if err := checkPrefix(prefix); err != nil {
+		return Manifest{}, st, err
+	}
+	origins, err := admitted(prefix, origins)
+	if err != nil {
+		return Manifest{}, st, err
+	}
 	m, _, _, err := load(ctx, s, prefix)
 	if err != nil {
 		return Manifest{}, st, err
 	}
-	var live, dead []string
-	for name, e := range m.Platform {
-		if err := checkEntry(e); err != nil {
-			return Manifest{}, st, fmt.Errorf("hostfiles: platform item %q: %w", name, err)
-		}
+	if err := checkManifest(m, origins); err != nil {
+		return Manifest{}, st, err
 	}
+	var live, dead []string
 	for p, e := range m.Entries {
-		if _, err := CleanPath(p); err != nil {
-			return Manifest{}, st, err
-		}
-		if err := checkEntry(e); err != nil {
-			return Manifest{}, st, fmt.Errorf("hostfiles: %s: %w", p, err)
-		}
 		if e.Deleted {
 			dead = append(dead, p)
 		} else {
@@ -147,7 +154,7 @@ func Restore(ctx context.Context, s release.Store, prefix, dir string) (Manifest
 			continue
 		}
 		mark(p)
-		body, err := fetch(ctx, s, prefix, e)
+		body, err := fetch(ctx, s, e, origins)
 		if err != nil {
 			return Manifest{}, st, fmt.Errorf("hostfiles: %s: %w", p, err)
 		}
@@ -191,27 +198,63 @@ func Restore(ctx context.Context, s release.Store, prefix, dir string) (Manifest
 }
 
 // ReadPlatform returns a platform-managed item's bytes, verified. A name
-// the manifest does not hold is os.ErrNotExist.
-func ReadPlatform(ctx context.Context, s release.Store, prefix string, m Manifest, name string) ([]byte, error) {
+// the manifest does not hold is os.ErrNotExist. prefix is where m was
+// loaded from; origins are as for Restore (nil or empty: prefix alone).
+func ReadPlatform(ctx context.Context, s release.Store, prefix string, m Manifest, name string, origins []string) ([]byte, error) {
+	if err := checkPrefix(prefix); err != nil {
+		return nil, err
+	}
+	origins, err := admitted(prefix, origins)
+	if err != nil {
+		return nil, err
+	}
 	e, ok := m.Platform[name]
 	if !ok {
 		return nil, fmt.Errorf("hostfiles: platform item %q: %w", name, os.ErrNotExist)
 	}
-	return fetch(ctx, s, prefix, e)
+	return fetch(ctx, s, e, origins)
 }
 
-// checkEntry refuses a published entry whose object is not the one this
-// package would have written for it, or whose size it could never have
-// published. Tombstones and skipped entries name no object.
-func checkEntry(e Entry) error {
+// checkManifest validates every path and every entry before a caller acts
+// on any of them.
+func checkManifest(m Manifest, origins []string) error {
+	for name, e := range m.Platform {
+		if err := checkEntry(e, origins); err != nil {
+			return fmt.Errorf("hostfiles: platform item %q: %w", name, err)
+		}
+	}
+	for p, e := range m.Entries {
+		if _, err := CleanPath(p); err != nil {
+			return err
+		}
+		if err := checkEntry(e, origins); err != nil {
+			return fmt.Errorf("hostfiles: %s: %w", p, err)
+		}
+	}
+	return nil
+}
+
+// checkEntry refuses a published entry whose object is not one this
+// package would have written for it in an admitted origin, or whose size
+// it could never have published. Tombstones and skipped entries name no
+// object. origins are already validated prefixes.
+func checkEntry(e Entry, origins []string) error {
 	if e.Deleted || e.Skipped != "" {
 		return nil
 	}
 	if len(e.SHA256) != 64 || strings.Trim(e.SHA256, "0123456789abcdef") != "" {
 		return fmt.Errorf("sha256 %q is not 64 lowercase hex characters", e.SHA256)
 	}
-	if want := objectKey(e.Seq, e.SHA256); e.Object != want {
-		return fmt.Errorf("object %q is not %q", e.Object, want)
+	if _, err := CleanPath(e.Object); err != nil {
+		return fmt.Errorf("object %q is not a clean bucket key", e.Object)
+	}
+	want := objectKey(e.Seq, e.SHA256)
+	origin, ok := strings.CutSuffix(e.Object, want)
+	if !ok {
+		return fmt.Errorf("object %q does not end in %q", e.Object, want)
+	}
+	if !slices.Contains(origins, origin) {
+		return fmt.Errorf("%w: object %q lies under %q, not one of %q", ErrOrigin, e.Object, origin, origins)
 	}
 	if e.Size < 0 || e.Size > MaxFileBytes {
 		return fmt.Errorf("size %d is outside 0 to %d", e.Size, MaxFileBytes)
@@ -219,11 +262,12 @@ func checkEntry(e Entry) error {
 	return nil
 }
 
-func fetch(ctx context.Context, s release.Store, prefix string, e Entry) ([]byte, error) {
-	if err := checkEntry(e); err != nil {
+// fetch reads e's object at exactly the key the entry names.
+func fetch(ctx context.Context, s release.Store, e Entry, origins []string) ([]byte, error) {
+	if err := checkEntry(e, origins); err != nil {
 		return nil, err
 	}
-	body, _, err := s.Get(ctx, prefix+e.Object)
+	body, _, err := s.Get(ctx, e.Object)
 	if err != nil {
 		return nil, err
 	}

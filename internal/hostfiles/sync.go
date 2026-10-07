@@ -27,9 +27,14 @@ var (
 	readAll            = io.ReadAll
 )
 
+// SyncStats reports one pass. Retry lists regular files replaced between
+// the look and the open: nothing was read and nothing staged for them this
+// pass. Torn lists files staged from a read during which the file changed,
+// so their staged bytes may be an inconsistent image.
 type SyncStats struct {
 	Published, Deleted               int
 	TooLarge, NotRegular, Unreadable []string
+	Retry, Torn                      []string
 }
 
 // skipped reports whether rel, or any directory above it, is excluded.
@@ -90,6 +95,7 @@ func syncRoot(ctx context.Context, p *Publisher, root *dirHandle, skip func(rel 
 			return nil
 		case fileRetry:
 			seen[rel] = true // replaced mid-look: the next scan reads it
+			st.Retry = append(st.Retry, rel)
 			return nil
 		case fileTooLarge:
 			seen[rel] = true
@@ -103,6 +109,9 @@ func syncRoot(ctx context.Context, p *Publisher, root *dirHandle, skip func(rel 
 		}
 		if p.pending() != before {
 			st.Published++
+		}
+		if state == fileTorn {
+			st.Torn = append(st.Torn, rel)
 		}
 		return nil
 	})
@@ -121,5 +130,7 @@ func syncRoot(ctx context.Context, p *Publisher, root *dirHandle, skip func(rel 
 	sort.Strings(st.TooLarge)
 	sort.Strings(st.NotRegular)
 	sort.Strings(st.Unreadable)
+	sort.Strings(st.Retry)
+	sort.Strings(st.Torn)
 	return st, nil
 }

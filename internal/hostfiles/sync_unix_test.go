@@ -4,6 +4,7 @@ package hostfiles
 
 import (
 	"context"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -250,5 +251,106 @@ func TestSyncDirKeepsAnEntryWhoseFileWasReplacedMidLook(t *testing.T) {
 	}
 	if _, err := SyncDir(ctx, p, src, nil); err != nil || !p.Dirty() {
 		t.Fatalf("the next scan did not pick the replacement up: dirty = %v err = %v", p.Dirty(), err)
+	}
+}
+
+// Publish is an installation's record of its directory: a file it could
+// not read would be missing from it, so it commits nothing and says so.
+func TestPublishRefusesADirectoryWithAnUnreadableFile(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can read anything")
+	}
+	ctx, s, src := context.Background(), release.NewDirStore(t.TempDir()), t.TempDir()
+	write(t, src, "ok", "v1")
+	write(t, src, "locked", "v1")
+	if err := os.Chmod(filepath.Join(src, "locked"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, st, err := Publish(ctx, s, pfx, src, nil); err == nil || !reflect.DeepEqual(st.Unreadable, []string{"locked"}) {
+		t.Fatalf("err = %v, stats = %+v", err, st)
+	}
+	if _, found, err := Load(ctx, s, pfx); found || err != nil {
+		t.Fatalf("a manifest was committed: found = %v, err = %v", found, err)
+	}
+}
+
+// replaceAt swaps src/f for new content at the n-th look-to-open window.
+func replaceAt(t *testing.T, n int, src string) {
+	t.Helper()
+	swapAt(t, n, func() {
+		tmp := filepath.Join(src, "f.new")
+		if err := os.WriteFile(tmp, []byte("v2"), 0o640); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(tmp, filepath.Join(src, "f")); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// A file replaced mid-look is reported, not silently left out.
+func TestSyncDirReportsAFileReplacedMidLook(t *testing.T) {
+	ctx, s, src := context.Background(), release.NewDirStore(t.TempDir()), t.TempDir()
+	write(t, src, "f", "v1")
+	replaceAt(t, 1, src)
+	st, err := SyncDir(ctx, open(t, s), src, nil)
+	if err != nil || !reflect.DeepEqual(st.Retry, []string{"f"}) {
+		t.Fatalf("stats = %+v err = %v, want Retry [f]", st, err)
+	}
+}
+
+// A first install whose only file was replaced mid-look would commit a
+// manifest without it.
+func TestPublishRefusesADirectoryWithAFileReplacedMidLook(t *testing.T) {
+	ctx, s, src := context.Background(), release.NewDirStore(t.TempDir()), t.TempDir()
+	write(t, src, "ok", "v1")
+	write(t, src, "f", "v1")
+	replaceAt(t, 1, src) // "f" sorts before "ok"
+	if _, st, err := Publish(ctx, s, pfx, src, nil); err == nil || !reflect.DeepEqual(st.Retry, []string{"f"}) {
+		t.Fatalf("err = %v, stats = %+v", err, st)
+	}
+	if _, found, err := Load(ctx, s, pfx); found || err != nil {
+		t.Fatalf("a manifest was committed: found = %v, err = %v", found, err)
+	}
+}
+
+// tearAt makes the read of src/f see the file grow while it is read.
+func tearAt(t *testing.T, src string) {
+	t.Helper()
+	orig := readAll
+	t.Cleanup(func() { readAll = orig })
+	readAll = func(r io.Reader) ([]byte, error) {
+		b, err := orig(r)
+		f, oerr := os.OpenFile(filepath.Join(src, "f"), os.O_APPEND|os.O_WRONLY, 0)
+		if oerr != nil {
+			t.Error(oerr)
+			return b, err
+		}
+		f.Write([]byte("more"))
+		f.Close()
+		return b, err
+	}
+}
+
+func TestSyncDirReportsATornRead(t *testing.T) {
+	ctx, s, src := context.Background(), release.NewDirStore(t.TempDir()), t.TempDir()
+	write(t, src, "f", "v1")
+	tearAt(t, src)
+	st, err := SyncDir(ctx, open(t, s), src, nil)
+	if err != nil || !reflect.DeepEqual(st.Torn, []string{"f"}) {
+		t.Fatalf("stats = %+v err = %v, want Torn [f]", st, err)
+	}
+}
+
+// Publish is an install-time record: a torn image is not committed.
+func TestPublishRefusesATornRead(t *testing.T) {
+	ctx, s, src := context.Background(), release.NewDirStore(t.TempDir()), t.TempDir()
+	write(t, src, "f", "v1")
+	tearAt(t, src)
+	if _, st, err := Publish(ctx, s, pfx, src, nil); err == nil || !reflect.DeepEqual(st.Torn, []string{"f"}) {
+		t.Fatalf("err = %v, stats = %+v", err, st)
+	}
+	if _, found, err := Load(ctx, s, pfx); found || err != nil {
+		t.Fatalf("a manifest was committed: found = %v, err = %v", found, err)
 	}
 }

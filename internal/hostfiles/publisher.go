@@ -39,8 +39,8 @@ type Publisher struct {
 }
 
 func Open(ctx context.Context, s release.Store, prefix string) (*Publisher, error) {
-	if !strings.HasSuffix(prefix, "/") {
-		return nil, fmt.Errorf("hostfiles: prefix %q must end in /", prefix)
+	if err := checkPrefix(prefix); err != nil {
+		return nil, err
 	}
 	m, etag, _, err := load(ctx, s, prefix)
 	if err != nil {
@@ -54,13 +54,14 @@ func sum(body []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
-// put writes body as the next immutable object and returns its entry.
-// Callers hold p.mu.
+// put writes body as the next immutable object under this publisher's own
+// prefix and returns its entry, whose Object is the full key. Callers hold
+// p.mu.
 func (p *Publisher) put(ctx context.Context, body []byte, mode uint32, torn bool) (Entry, error) {
 	sha := sum(body)
 	seq := p.next + 1
-	key := objectKey(seq, sha)
-	if _, err := p.s.Put(ctx, p.prefix+key, body, ""); err != nil && !errors.Is(err, release.ErrCASConflict) {
+	key := p.prefix + objectKey(seq, sha)
+	if _, err := p.s.Put(ctx, key, body, ""); err != nil && !errors.Is(err, release.ErrCASConflict) {
 		// A conflict means this exact key exists: the same sequence number
 		// and the same hash, left by an attempt that crashed before its
 		// commit. The bytes are the ones we were about to write.

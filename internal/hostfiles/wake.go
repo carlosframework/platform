@@ -121,12 +121,12 @@ func StageWake(ctx context.Context, p *Publisher, ws WakeState) error {
 // when the manifest has no wake entry at all. A manifest that names wake
 // state whose object is missing or damaged is an error: that is lost
 // timers, not a host with none, and the caller must not install as if it
-// were.
-func LoadWake(ctx context.Context, s release.Store, prefix string, m Manifest) (WakeState, bool, error) {
+// were. origins are as for ReadPlatform.
+func LoadWake(ctx context.Context, s release.Store, prefix string, m Manifest, origins []string) (WakeState, bool, error) {
 	if _, ok := m.Platform[WakeItem]; !ok {
 		return WakeState{}, false, nil
 	}
-	body, err := ReadPlatform(ctx, s, prefix, m, WakeItem)
+	body, err := ReadPlatform(ctx, s, prefix, m, WakeItem, origins)
 	if err != nil {
 		return WakeState{}, false, fmt.Errorf("hostfiles: the manifest names wake state that cannot be read: %w", err)
 	}

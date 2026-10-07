@@ -47,7 +47,7 @@ func TestSyncDirPublishesNewChangedAndDeleted(t *testing.T) {
 	commit(t, p)
 
 	dst := t.TempDir()
-	if _, _, err := Restore(ctx, s, pfx, dst); err != nil {
+	if _, _, err := Restore(ctx, s, pfx, dst, nil); err != nil {
 		t.Fatal(err)
 	}
 	if read(t, dst, "uploads/a.txt") != "a2" || read(t, dst, "new.txt") != "n" {
@@ -131,7 +131,7 @@ func TestSyncDirRecordsAFileOverTheCapWithoutReadingIt(t *testing.T) {
 		t.Fatalf("the oversized file was read %d times; it must be refused on its size alone", reads)
 	}
 	commit(t, p)
-	_, rs, err := Restore(ctx, s, pfx, t.TempDir())
+	_, rs, err := Restore(ctx, s, pfx, t.TempDir(), nil)
 	if err != nil || !reflect.DeepEqual(rs.Skipped, []string{"huge.bin"}) {
 		t.Fatalf("restore skipped %v, err %v", rs.Skipped, err)
 	}
