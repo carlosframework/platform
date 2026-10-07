@@ -705,11 +705,10 @@ func TestAdmitWriterTrimsCoveredPrefix(t *testing.T) {
 			before := o.Claim.Holder.Admissions
 			o = updateGenerationTest(t, ctx, s, o, AdmitWriter(Admission{Region: "ie", PredecessorRegion: "ie", ObservedSession: o.Claim.Holder.Session, ObservedGeneration: "G10",
 				Box: o.Claim.Op.Exec, Mode: "cold", NewGeneration: "G11", PredecessorCertified: true}))
-			drop := 3
+			// Loss-bearing rows remain until archival, even when covered.
+			drop := 1
 			if name == "uncovered first" {
 				drop = 0
-			} else if name == "uncovered middle" {
-				drop = 1
 			}
 			want := append(append([]AdmissionRecord(nil), before[drop:]...), AdmissionRecord{Region: "ie", PredecessorRegion: "ie", Session: o.Claim.Gen, Box: o.Claim.Op.Exec, Generation: "G11", Predecessor: "G10", Mode: "cold"})
 			assertAdmissions(t, o.Claim, want)

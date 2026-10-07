@@ -221,6 +221,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	if err != nil {
 		log.Fatalf("agent: host claims: %v", err)
 	}
+	go runHostFencePass(agentCtx)
 	dd := dataDir()
 	regPath := peekRegistryPath(args, dd)
 	// A second handle on the same registry file the edge opens — the registry
@@ -3224,6 +3225,7 @@ func statusLoop(reg *registry.Registry) {
 		}
 		// The hosts this box is refusing because it cannot provide their
 		// config (amadan #213): private Metrics only, nothing public.
+		claimReport(&p)
 		p.ConfigRefusals, p.ConfigRefusalsTotal = configRefusalProbe()
 		p.ConfigGuard = configGuardProbe()
 		// Builds the root pass rolled back (D1), as the metrics loop's

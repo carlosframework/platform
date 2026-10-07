@@ -109,6 +109,9 @@ func FreeAfterPark(opID string) func(*Claim) error {
 		if c.Op.Kind != KindParking || len(c.Obligations) > 0 {
 			return fmt.Errorf("%w: kind %q, %d obligations left", ErrWrongState, c.Op.Kind, len(c.Obligations))
 		}
+		if err := RequireLossEvidenceArchived(c); err != nil {
+			return err
+		}
 		c.Holder, c.Op, c.Touched, c.Inventory = nil, Op{}, Touched{}, nil
 		return nil
 	}

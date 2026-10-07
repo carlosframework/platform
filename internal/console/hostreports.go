@@ -1,0 +1,98 @@
+package console
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/carlosframework/platform/internal/hostactors"
+	"github.com/carlosframework/platform/internal/hostfloor"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/version"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+func (s *Server) localHostReport(ctx context.Context) (hostactors.Report, error) {
+	disk := hostfloor.Disk{Dir: filepath.Join(release.OptDir(), "system", "guard"), Bucket: s.cfg.Bucket, PublicKey: s.cfg.ReleasePub}
+	return s.hostReport(ctx, func() (hostfloor.Running, error) {
+		return disk.Running(version.Build, runtime.GOOS+"-"+runtime.GOARCH, "console")
+	})
+}
+
+func (s *Server) hostReport(ctx context.Context, runningImage func() (hostfloor.Running, error)) (hostactors.Report, error) {
+	id := s.cfg.HostConsoleID
+	if id == "" {
+		return hostactors.Report{}, hostactors.ErrRoster
+	}
+	d := hostactors.Directory{Store: s.cfg.Releases, PublicKey: s.cfg.ReleasePub, Bucket: s.cfg.Bucket}
+	roster, err := d.Read(ctx)
+	if err != nil {
+		return hostactors.Report{}, err
+	}
+	c, ok := roster.Roster.Consoles[id]
+	if !ok {
+		c, err = d.InvitedConsole(ctx, roster, id)
+		if err != nil {
+			return hostactors.Report{}, err
+		}
+	}
+	if c.Compute != nil {
+		local, err := hostfloor.ReadEnrollment("/etc/carlos/host-actor.json")
+		box, exists := roster.Roster.Boxes[c.Compute.Box]
+		if err != nil || !exists || local.Box != c.Compute.Box || local.Enrollment != c.Compute.Enrollment || box.Enrollment != local.Enrollment || local.InstanceID != box.Cloud.InstanceID {
+			return hostactors.Report{}, hostactors.ErrRoster
+		}
+	}
+	running, err := runningImage()
+	if err != nil {
+		return hostactors.Report{}, err
+	}
+	return hostactors.Report{Compute: c.Compute, Component: "console", GeneratedAt: time.Now().UTC(), Actor: id, Enrollment: c.Enrollment, InstanceID: id, ProcessID: fmt.Sprintf("%s:%d", running.BootID, os.Getpid()), Release: version.Build, ReleaseTag: running.ReleaseTag, Platform: runtime.GOOS + "-" + runtime.GOARCH, BinarySHA256: running.Hash, MovesProtocol: running.Protocol, BootID: running.BootID, FloorSHA256: running.FloorSHA256, FloorGuardReady: running.GuardReady, HostClaimEnabled: s.cfg.HostClaim}, nil
+}
+func (s *Server) StartHostReports(ctx context.Context) {
+	// Reporting before the flag is enabled is harmless and needed for arming.
+	if s.cfg.HostConsoleID == "" || strings.ContainsAny(s.cfg.HostConsoleID, "/\\") || s.cfg.Releases == nil {
+		return
+	}
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for {
+		report, err := s.localHostReport(ctx)
+		if err == nil {
+			key := "status/consoles/" + s.cfg.HostConsoleID + ".json"
+			raw, _ := json.Marshal(report)
+			err = putHostReport(ctx, s.cfg.Releases, key, raw)
+		}
+		if err == nil && len(s.cfg.Key) != 0 {
+			d := hostactors.Directory{Store: s.cfg.Releases, PublicKey: s.cfg.ReleasePub, Bucket: s.cfg.Bucket}
+			if o, e := d.Read(ctx); e == nil {
+				for id := range o.Roster.Activations {
+					_ = d.ReleaseActivation(ctx, release.RootSigner(s.cfg.Key), id, time.Now())
+				}
+			}
+		}
+		if err != nil {
+			log.Printf("console: host census report: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// putHostReport replaces the console's report, creating it when absent.
+func putHostReport(ctx context.Context, store release.Store, key string, raw []byte) error {
+	_, etag, err := store.Get(ctx, key)
+	if err != nil && !errors.Is(err, os.ErrNotExist) { // S3Store wraps it
+		return err
+	}
+	_, err = store.Put(ctx, key, raw, etag)
+	return err
+}

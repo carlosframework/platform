@@ -466,6 +466,8 @@ const (
 
 // Config is everything the server reads its world through.
 type Config struct {
+	HostConsoleID string
+
 	HostClaim  bool
 	DBVersions lease.VersionedStore
 	Origin     string // the console's public origin — the OAuth client_id

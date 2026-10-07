@@ -223,36 +223,64 @@ var closedDoors = []string{
 // is unreachable by every service principal. Both are failures worth catching
 // at build time rather than in production.
 func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
-	s := newConsoleFixture(t).srv
-
-	var empty []string
-	for pattern, set := range s.cliRoles {
-		if set.Empty() {
-			empty = append(empty, pattern)
-		}
+	hostClaimDoors := []string{
+		"POST /api/cli/ops/hosts/{host}/resolve/inspect",
+		"POST /api/cli/ops/hosts/{host}/resolve",
 	}
-	sort.Strings(empty)
-	wantClosed := append([]string(nil), closedDoors...)
-	sort.Strings(wantClosed)
-	if !reflect.DeepEqual(empty, wantClosed) {
-		t.Errorf("doors registered with an empty role set:\n got %q\nwant %q\n"+
-			"An unexpected empty Set is a door nobody can reach; a missing one is a door that should be shut and is not.",
-			empty, wantClosed)
-	}
-
-	// scanCLISource fails on its own for a door registered outside
-	// cliRoute; this pairs what it DID find against what the running server
-	// recorded. The equality is what makes a walker that silently found
-	// nothing fail too — no magic minimum needed.
 	registered := scanCLISource(t).gated
-	for _, pattern := range registered {
-		if _, ok := s.cliRoles[pattern]; !ok {
-			t.Errorf("%s: the source registers it, the server did not record it", pattern)
-		}
-	}
-	if len(s.cliRoles) != len(registered) {
-		t.Errorf("cliRoles holds %d doors, the source registers %d — the two must be the same set",
-			len(s.cliRoles), len(registered))
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+	}{{"flag-off", false}, {"flag-on", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := openTestStore(t)
+			s, err := NewServer(Config{Origin: "https://console.example", Keymail: "https://keymail.example", HostClaim: tc.enabled}, st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var empty []string
+			for pattern, set := range s.cliRoles {
+				if set.Empty() {
+					empty = append(empty, pattern)
+				}
+			}
+			wantClosed := append([]string(nil), closedDoors...)
+			if tc.enabled {
+				wantClosed = append(wantClosed, hostClaimDoors...)
+			}
+			sort.Strings(empty)
+			sort.Strings(wantClosed)
+			if !reflect.DeepEqual(empty, wantClosed) {
+				t.Errorf("doors registered with an empty role set: got %q, want %q", empty, wantClosed)
+			}
+
+			// Only these named routes may be absent with the flag off. All
+			// source registrations remain subject to the default-deny scan.
+			wantRegistered := make(map[string]bool)
+			for _, pattern := range registered {
+				wantRegistered[pattern] = true
+			}
+			for _, pattern := range hostClaimDoors {
+				if !wantRegistered[pattern] {
+					t.Errorf("host claim route missing from source: %s", pattern)
+				}
+				if !tc.enabled {
+					delete(wantRegistered, pattern)
+				}
+				set, present := s.cliRoles[pattern]
+				if present != tc.enabled || (present && !set.Empty()) {
+					t.Errorf("%s: present=%v empty=%v, want present=%v and no service roles", pattern, present, set.Empty(), tc.enabled)
+				}
+			}
+			for pattern := range wantRegistered {
+				if _, ok := s.cliRoles[pattern]; !ok {
+					t.Errorf("%s: the source registers it, the server did not record it", pattern)
+				}
+			}
+			if len(s.cliRoles) != len(wantRegistered) {
+				t.Errorf("cliRoles holds %d doors, want %d for this flag state", len(s.cliRoles), len(wantRegistered))
+			}
+		})
 	}
 }
 

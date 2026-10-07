@@ -73,6 +73,8 @@ type AdmissionRecord struct {
 	Covered              bool         `json:"covered"`
 	WritesLost           *WritesLost  `json:"writes_lost,omitempty"`
 	AdditionalWritesLost []WritesLost `json:"additional_writes_lost,omitempty"`
+	LossID               string       `json:"loss_id,omitempty"`
+	LossArchivedClaimGen uint64       `json:"loss_archived_claim_gen,omitempty"`
 }
 
 type WritesLost struct {
@@ -157,6 +159,8 @@ type Claim struct {
 	Inventory           map[string]InventoryEntry `json:"inventory,omitempty"`
 	Obligations         []Obligation              `json:"obligations,omitempty"`
 	Lost                []string                  `json:"lost,omitempty"`
+	LostRevisions       map[string]uint64         `json:"lost_revisions,omitempty"`
+	LossRefs            []string                  `json:"loss_refs,omitempty"`
 	RetiredIncarnations []string                  `json:"retired_incarnations,omitempty"`
 	QuietAfter          map[string]time.Time      `json:"quiet_after,omitempty"`
 	CancelledCreates    []CancelledCreate         `json:"cancelled_creates,omitempty"`
@@ -250,8 +254,14 @@ func (c *Claim) Validate() error {
 			return fmt.Errorf("%w: holder without op", ErrMalformed)
 		}
 		for _, record := range h.Admissions {
-			if record.Region == "" {
-				return fmt.Errorf("%w: admission without region", ErrMalformed)
+			if record.Region == "" || !validWriteLosses(record.WritesLost, record.AdditionalWritesLost) {
+				return fmt.Errorf("%w: invalid admission", ErrMalformed)
+			}
+			if record.LossID != "" && !safeLossID(record.LossID) {
+				return fmt.Errorf("%w: invalid loss declaration id", ErrMalformed)
+			}
+			if record.LossArchivedClaimGen != 0 && (!admissionHasLoss(record) || record.LossArchivedClaimGen != record.Session) {
+				return fmt.Errorf("%w: invalid archived admission loss", ErrMalformed)
 			}
 		}
 		if err := h.WakeRetry.validate(); err != nil {
@@ -261,6 +271,19 @@ func (c *Claim) Validate() error {
 			(h.WakeRetry.Attempt.Session != h.Session || h.WakeRetry.Attempt.Box != h.WriterBox) {
 			return fmt.Errorf("%w: wake retry attempt is not the live writer session", ErrMalformed)
 		}
+	}
+	lost := set(c.Lost)
+	for box, revision := range c.LostRevisions {
+		if box == "" || revision == 0 || !lost[box] {
+			return fmt.Errorf("%w: invalid lost revision", ErrMalformed)
+		}
+	}
+	seenLossRefs := map[string]bool{}
+	for _, id := range c.LossRefs {
+		if !safeLossID(id) || seenLossRefs[id] {
+			return fmt.Errorf("%w: invalid loss references", ErrMalformed)
+		}
+		seenLossRefs[id] = true
 	}
 	if len(c.RetiredIncarnations) > retiredCap {
 		return fmt.Errorf("%w: retired_incarnations over cap", ErrMalformed)
@@ -281,11 +304,11 @@ func (c *Claim) Validate() error {
 		seen[o.ID] = true
 		switch o.Kind {
 		case "park-generation":
-			if o.Region == "" || o.Generation == "" || o.Box != "" || o.Owner != "region:"+o.Region {
+			if o.Region == "" || o.Generation == "" || o.Box != "" || !validRegionalOwner(o.Owner, o.Region) {
 				return fmt.Errorf("%w: park-generation %q location/generation/owner", ErrMalformed, o.ID)
 			}
 		case "park-replica":
-			if o.Region == "" || o.Box != "" || o.Generation != "" || o.Owner != "region:"+o.Region {
+			if o.Region == "" || o.Box != "" || o.Generation != "" || !validRegionalOwner(o.Owner, o.Region) {
 				return fmt.Errorf("%w: park-replica %q location/owner", ErrMalformed, o.ID)
 			}
 		case "park-local":

@@ -498,6 +498,13 @@ func (s *Server) registerCLIRoutes() {
 	// handler, since cliRoute's role set can only narrow SERVICE principals
 	// and a person always passes through it.
 	s.cliRoute("GET /api/cli/status/instances", svcrole.Set{}, s.handleAPIStatusInstances)
+	if s.cfg.HostClaim {
+		// Host loss inspection and submission are person-only and repeat the
+		// fleet-operator check in their handlers. Until the follow-on integration supplies the
+		// ActorDirectory both routes stop at the same inert refusal.
+		s.cliRoute("POST /api/cli/ops/hosts/{host}/resolve/inspect", svcrole.Set{}, s.handleAPIHostResolveInspect)
+		s.cliRoute("POST /api/cli/ops/hosts/{host}/resolve", svcrole.Set{}, s.handleAPIHostResolve)
+	}
 	// carlos status --layout (plan 4, task 5): which layout each instance is
 	// on, box by box. Same posture as the door above — an empty role set, the
 	// operator check inside the handler.

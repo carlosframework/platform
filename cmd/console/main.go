@@ -318,6 +318,7 @@ func serve() {
 		// The carlos db door's data bucket and this box's placement
 		// (dbDoorWiring).
 		HostClaim:                 hostClaim,
+		HostConsoleID:             os.Getenv("CARLOS_CONSOLE_ID"),
 		DBVersions:                dbVersions,
 		HibernateBucket:           dbBucket,
 		HibernateRegion:           dbRegion,
@@ -390,6 +391,7 @@ func serve() {
 	// operators on each fire/clear (internal/console/alertwatch.go). Started
 	// here rather than in NewServer so constructing a Server — which every
 	// console test does — never starts a goroutine or sends mail.
+	go srv.StartHostReports(context.Background())
 	go srv.StartAlertWatcher(context.Background())
 	// The geoip orphan sweep and D1 expiry, at startup and daily.
 	srv.StartGeoipJobs(context.Background())

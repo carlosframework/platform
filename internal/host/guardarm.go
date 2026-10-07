@@ -1,0 +1,181 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"github.com/carlosframework/platform/internal/hostactors"
+	"github.com/carlosframework/platform/internal/hostfloor"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/version"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime"
+)
+
+func RunSystemGuardArm(args []string) {
+	fs := flag.NewFlagSet("system guard-arm", flag.ExitOnError)
+	consolePath := fs.String("console", "", "")
+	policyPath := fs.String("policy", "", "")
+	identityPath := fs.String("identity", "", "")
+	enrollmentPath := fs.String("enrollment", "", "")
+	_ = fs.Parse(args)
+	if os.Geteuid() != 0 || *policyPath == "" || *identityPath == "" || *enrollmentPath == "" {
+		log.Fatal(hostfloor.ErrFloor)
+	}
+	lockDir := systemRootDir(release.OptDir())
+	if err := os.MkdirAll(lockDir, 0755); err != nil {
+		log.Fatal(err)
+	}
+	lock, err := os.OpenFile(filepath.Join(lockDir, systemLockFile), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer lock.Close()
+	if err = flockExclusiveNonblock(lock); err != nil {
+		log.Fatal(err)
+	}
+	d, err := floorDisk(release.OptDir())
+	if err != nil {
+		log.Fatal(err)
+	}
+	raw, err := os.ReadFile(*policyPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var p hostfloor.Policy
+	if json.Unmarshal(raw, &p) != nil || p.Mode != "armed" {
+		log.Fatal(hostfloor.ErrFloor)
+	}
+	f, err := p.Verify(d.PublicKey, d.Bucket)
+	if err != nil {
+		log.Fatal(err)
+	}
+	identity, err := os.ReadFile(*identityPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	hash, err := hostfloor.ExecutingHash()
+	if err != nil {
+		log.Fatal(err)
+	}
+	platform := runtime.GOOS + "-" + runtime.GOARCH
+	if err = hostfloor.CheckImage(d.PublicKey, f, identity, version.Build, platform, hash); err != nil {
+		log.Fatal(err)
+	}
+	if _, err = os.Stat(filepath.Join(systemRootDir(release.OptDir()), "journal.json")); !os.IsNotExist(err) {
+		log.Fatal(hostfloor.ErrFloor)
+	}
+	for _, path := range []string{systemBinaryPath(release.OptDir()), systemPrevPath(release.OptDir())} {
+		candidate, err := hostfloor.OpenProtected(path)
+		if err != nil {
+			log.Fatal(err)
+		}
+		b, err := os.ReadFile(candidate.Name())
+		candidate.Close()
+		if err != nil || hostfloor.CheckImage(d.PublicKey, f, identity, version.Build, platform, hostfloor.Digest(b)) != nil {
+			log.Fatal(hostfloor.ErrFloor)
+		}
+	}
+	// Enrollment input is reporting configuration, verified against the signed
+	// directory before root persists it. It cannot grant roster membership.
+	enrollment, err := hostfloor.ReadEnrollment(*enrollmentPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	store, pub, err := openSystemStore(context.Background())
+	if err != nil {
+		log.Fatal(err)
+	}
+	roster, err := readGuardRoster(context.Background(), store, pub, d.Bucket)
+	if err != nil {
+		log.Fatal(err)
+	}
+	b, ok := roster.Boxes[enrollment.Box]
+	if ok {
+		if b.Enrollment != enrollment.Enrollment || b.Cloud.InstanceID != enrollment.InstanceID {
+			log.Fatal(hostfloor.ErrFloor)
+		}
+	} else {
+		// A post-floor join must arm and report before it becomes an actor.
+		// The invitation grants a reporting nonce, never execution authority.
+		wire, _, e := store.Get(context.Background(), "control/host-actor-invitations/"+enrollment.Box+".json")
+		if e != nil {
+			log.Fatal(e)
+		}
+		var invitation hostactors.Invitation
+		if release.VerifyRootEnvelope(pub, wire, &invitation) != nil || invitation.Bucket != d.Bucket || invitation.Reference != enrollment.Box || invitation.Enrollment != enrollment.Enrollment {
+			log.Fatal(hostfloor.ErrFloor)
+		}
+	}
+	for _, dir := range []string{d.Dir, filepath.Join(d.Dir, "identities")} {
+		if err = os.MkdirAll(dir, 0755); err != nil {
+			log.Fatal(err)
+		}
+	}
+	path := filepath.Join(d.Dir, "policy.json")
+	if _, err = os.Stat(path); os.IsNotExist(err) {
+		initial, _ := json.Marshal(hostfloor.Policy{Schema: 1, DeploymentBucket: d.Bucket, Mode: "unpublished"})
+		if err = hostfloor.Durable(path, initial, 0644); err != nil {
+			log.Fatal(err)
+		}
+	}
+	// The checker is outside system/router and outside every restore set.
+	if err = copyFileDurable("/proc/self/exe", filepath.Join(d.Dir, "carlos"), 0755); err != nil {
+		log.Fatal(err)
+	}
+	snapshot, err := release.VerifySystemIdentity(d.PublicKey, identity)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err = hostfloor.Durable(filepath.Join(d.Dir, "identities", snapshot.Current.ReleaseTag+".json"), identity, 0644); err != nil {
+		log.Fatal(err)
+	}
+	enrollmentRaw, _ := json.Marshal(enrollment)
+	if err = hostfloor.Durable("/etc/carlos/host-actor.json", enrollmentRaw, 0644); err != nil {
+		log.Fatal(err)
+	}
+	dropins := map[string]string{
+		"carlos-system-update.service":  "[Service]\nExecStart=\nExecStart=/opt/carlos/system/guard/carlos system guard-exec apply\n",
+		"carlos-system-recover.service": "[Service]\nExecStart=\nExecStart=/opt/carlos/system/guard/carlos system guard-exec recover\n",
+		"carlos-edge.service":           "[Unit]\nRequires=carlos-system-recover.service\nAfter=carlos-system-recover.service\n[Service]\nExecStart=\nExecStart=/opt/carlos/system/guard/carlos system guard-exec edge\n",
+	}
+	if *consolePath != "" {
+		if !filepath.IsAbs(*consolePath) || filepath.Clean(*consolePath) != *consolePath {
+			log.Fatal(hostfloor.ErrFloor)
+		}
+		for _, path := range []string{*consolePath, *consolePath + ".prev"} {
+			file, e := hostfloor.OpenProtected(path)
+			if e != nil {
+				log.Fatal(e)
+			}
+			body, e := os.ReadFile(file.Name())
+			file.Close()
+			if e != nil || hostfloor.CheckComponent(d.PublicKey, f, identity, version.Build, platform, hostfloor.Digest(body), "console") != nil {
+				log.Fatal(hostfloor.ErrFloor)
+			}
+		}
+		dropins["console.service"] = hostfloor.ConsoleGuardDropIn(*consolePath)
+	}
+	for unit, body := range dropins {
+		dir := filepath.Join("/etc/systemd/system", unit+".d")
+		if err = os.MkdirAll(dir, 0755); err != nil {
+			log.Fatal(err)
+		}
+		if err = hostfloor.Durable(filepath.Join(dir, "90-host-floor.conf"), []byte(body), 0644); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if _, err = productionSysOps().systemctl("daemon-reload"); err != nil {
+		log.Fatal(err)
+	}
+	if *consolePath != "" {
+		if err = hostfloor.Durable(filepath.Join(d.Dir, "console-ready.json"), []byte(*consolePath), 0644); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if err = d.Persist(p, map[string][]byte{snapshot.Current.ReleaseTag: identity}); err != nil {
+		log.Fatal(err)
+	}
+}

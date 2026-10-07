@@ -22,6 +22,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/cliflag"
+	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -110,6 +111,7 @@ func RunSystemApply(args []string) {
 		platform: runtime.GOOS + "-" + runtime.GOARCH, gateWait: systemGateWait, soak: systemGateSoak,
 		regionHA: regionHAEnabled(os.Getenv),
 	}
+	a.floorHook = installFloorHook // decided under the apply lock, in Run
 	if err := a.Run(ctx, *recover); err != nil {
 		log.Fatalf("%v", err)
 	}
@@ -201,7 +203,12 @@ func productionSysOps() sysOps {
 }
 
 type systemApplier struct {
-	ops sysOps
+	floor *hostfloor.Disk
+	// floorHook, when set, decides legacy or floor-guarded state once Run
+	// holds the apply lock, so a concurrent run's marker write is never read.
+	floorHook func(*systemApplier) error
+	guardOpen func(string) (*os.File, error)
+	ops       sysOps
 	// openStore is called once, by verifyPointer, and only on a run that
 	// has a request to answer. --recover never calls it: see
 	// openSystemStore for why that matters at boot.
@@ -237,7 +244,7 @@ func (a *systemApplier) file(name string) string { return filepath.Join(a.rootDi
 // inside install: the result and the heartbeat carry the truth, the
 // journal is closed, and re-firing OnFailure= over a finished recovery
 // would only start it again with nothing left to do.
-func (a *systemApplier) Run(ctx context.Context, recover bool) error {
+func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
 	if err := os.MkdirAll(a.rootDir(), 0o755); err != nil {
 		return err
 	}
@@ -263,10 +270,35 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) error {
 		a.ops.logf("system apply: another apply is running; leaving it to finish")
 		return nil
 	}
-	defer os.RemoveAll(a.stagingDir())
-	// Whatever this run does, a finished or recovered update leaves no
-	// update-begun marker behind (spec §5.10).
-	defer a.settleUpdateBegun()
+	if a.floorHook != nil {
+		if err := a.floorHook(a); err != nil {
+			return err
+		}
+	}
+	// Rejected floor recovery must retain staging and the journal.
+	if err := a.checkGuardRecovery(); err != nil {
+		return err
+	}
+	defer func() {
+		active, err := a.activeFloor()
+		if err != nil {
+			retErr = errors.Join(retErr, err)
+			return
+		}
+		if !active {
+			a.settleUpdateBegun()
+			_ = os.RemoveAll(a.stagingDir())
+			return
+		}
+		if j, e := readSystemJournal(a.optDir); e == nil && j == nil {
+			if err := a.checkGuardRecovery(); err != nil {
+				retErr = errors.Join(retErr, err)
+				return
+			}
+			a.settleUpdateBegun()
+			_ = os.RemoveAll(a.stagingDir())
+		}
+	}()
 
 	recovered, err := a.recoverIfNeeded(ctx)
 	if err != nil {
@@ -322,6 +354,9 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) error {
 	if req.NoOp || p.Current.Version == a.onDiskBuild(ctx) {
 		return a.writeResult(req, systemOutcomeNoted, "")
 	}
+	if err := a.beginGuard(ctx, p); err != nil {
+		return err
+	}
 	staged, err := a.stageCandidate(ctx, p, req)
 	if err != nil {
 		return a.record(req, fmt.Errorf("%w: %v", errSystemRefused, err))
@@ -365,6 +400,9 @@ func (a *systemApplier) waitForLock(lock *os.File) (bool, error) {
 // failure from the quiesce on going to the rollback of step 13.
 func (a *systemApplier) install(ctx context.Context, req systemRequest, p *release.SystemPointer, staged string) error {
 	target := p.Current.Version
+	if err := a.guardImage(staged); err != nil {
+		return err
+	}
 	prevOK, err := a.decidePrev(ctx)
 	if err != nil {
 		return a.record(req, fmt.Errorf("%w: %v", errSystemRefused, err))
@@ -482,8 +520,7 @@ func (a *systemApplier) finish(req systemRequest, target string, plan bootstrapP
 	if err := a.writeResult(req, systemOutcomeApplied, reason); err != nil {
 		return err
 	}
-	a.removeJournal()
-	return nil
+	return a.closeGuardJournal()
 }
 
 // removeJournal closes the transaction, durably: an unsynced removal can
@@ -514,6 +551,9 @@ func (a *systemApplier) removeJournal() {
 // the version that did write one outlive the upgrade to this one.)
 func (a *systemApplier) decidePrev(ctx context.Context) (bool, error) {
 	prev := systemPrevPath(a.optDir)
+	if err := a.guardImage(systemBinaryPath(a.optDir)); err != nil {
+		return false, err
+	}
 	_, prevErr := os.Stat(prev)
 	applied, err := readSystemApplied(a.optDir)
 	if err != nil {
@@ -522,6 +562,11 @@ func (a *systemApplier) decidePrev(ctx context.Context) (bool, error) {
 	disk := a.onDiskBuild(ctx)
 	known := (applied != nil && applied.Version == disk && disk != "") || (applied == nil && prevErr != nil)
 	if !known {
+		if prevErr == nil {
+			if err := a.guardImage(prev); err != nil {
+				return false, err
+			}
+		}
 		return prevErr == nil, nil
 	}
 	if err := copyFileDurable(systemBinaryPath(a.optDir), prev, 0o755); err != nil {
@@ -531,7 +576,7 @@ func (a *systemApplier) decidePrev(ctx context.Context) (bool, error) {
 }
 
 func (a *systemApplier) prevBuild(ctx context.Context) string {
-	out, err := a.ops.run(ctx, systemVersionWait, systemPrevPath(a.optDir), "version")
+	out, err := a.guardRun(ctx, systemVersionWait, systemPrevPath(a.optDir), "version")
 	if err != nil {
 		return ""
 	}
@@ -547,7 +592,7 @@ func (a *systemApplier) stagePlan(ctx context.Context, binary, dir string) (boot
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return bootstrapPlan{}, nil, err
 	}
-	out, err := a.ops.run(ctx, systemBootstrapWait, binary, "bootstrap", "-root", dir, "-plan-json")
+	out, err := a.guardRun(ctx, systemBootstrapWait, binary, "bootstrap", "-root", dir, "-plan-json")
 	if err != nil {
 		return bootstrapPlan{}, nil, err
 	}
@@ -916,7 +961,9 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 	a.restartRelay()
 	if err := a.gate(ctx, j.PrevBuild); err != nil {
 		err := failed("previous build failed its gate too", err)
-		a.removeJournal()
+		if closeErr := a.closeGuardJournal(); closeErr != nil {
+			return errors.Join(err, closeErr)
+		}
 		return err
 	}
 	if err := a.arm(plan); err != nil {
@@ -925,7 +972,9 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 	if err := a.writeResult(req, systemOutcomeRolledBack, reason); err != nil {
 		return err
 	}
-	a.removeJournal()
+	if err := a.closeGuardJournal(); err != nil {
+		return err
+	}
 	return fmt.Errorf("system apply: %s rolled back: %s", j.Target, reason)
 }
 
@@ -937,6 +986,9 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 // running edge is the caller's, and at boot the answer is nothing.
 func (a *systemApplier) restoreFiles(ctx context.Context, j *systemJournal) (bootstrapPlan, error) {
 	prev := systemPrevPath(a.optDir)
+	if err := a.guardImage(prev); err != nil {
+		return bootstrapPlan{}, err
+	}
 	if _, err := os.Stat(prev); err != nil {
 		return bootstrapPlan{}, fmt.Errorf("no carlos.prev: %w", err)
 	}
@@ -1052,8 +1104,7 @@ func (a *systemApplier) recoverIfNeeded(ctx context.Context) (bool, error) {
 		// and it is not the file anything reads. The run carries on to the
 		// request it was started for.
 		os.Remove(systemPrevPath(a.optDir) + ".tmp")
-		a.removeJournal()
-		return false, nil
+		return false, a.closeGuardJournal()
 	}
 	// Forward from gated — but only while the build that passed the gate is
 	// still the one on disk. A binary that has moved since means this is a
@@ -1094,8 +1145,7 @@ func (a *systemApplier) recoverIfNeeded(ctx context.Context) (bool, error) {
 	if err := a.writeResult(req, systemOutcomeRolledBack, "interrupted at "+j.Phase); err != nil {
 		return false, err
 	}
-	a.removeJournal()
-	return true, nil
+	return true, a.closeGuardJournal()
 }
 
 // record turns a refusal or deferral into result.json and a nil return.
@@ -1176,7 +1226,7 @@ func (a *systemApplier) verifyPointer(ctx context.Context) (*release.SystemPoint
 // onDiskBuild asks the installed binary what it is, with a deadline. Not
 // version.Build: after an interrupted apply the two can differ.
 func (a *systemApplier) onDiskBuild(ctx context.Context) string {
-	out, err := a.ops.run(ctx, systemVersionWait, systemBinaryPath(a.optDir), "version")
+	out, err := a.guardRun(ctx, systemVersionWait, systemBinaryPath(a.optDir), "version")
 	if err != nil {
 		return ""
 	}
@@ -1241,7 +1291,7 @@ func (a *systemApplier) stageCandidate(ctx context.Context, p *release.SystemPoi
 	if err := os.Chmod(staged, 0o755); err != nil {
 		return "", err
 	}
-	out, err := a.ops.run(ctx, systemVersionWait, staged, "version")
+	out, err := a.guardRun(ctx, systemVersionWait, staged, "version")
 	if err != nil {
 		return "", fmt.Errorf("candidate: running its version: %w", err)
 	}

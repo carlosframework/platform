@@ -1,13 +1,14 @@
 package host
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
-	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/hostfloor"
 )
 
 // Region HA spec 1 §5.10 (H14), root's half. A box that takes part in a
@@ -50,33 +51,7 @@ type updateBegun struct {
 // refusal (spec §5.10, B1-5). Only names are read: root never opens a
 // record here.
 func hostexecParticipation(dataDir string) error {
-	dir := filepath.Join(dataDir, hostexecDir)
-	fi, err := os.Lstat(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("%s cannot be read: %v", dir, err)
-	}
-	if !fi.IsDir() {
-		return fmt.Errorf("%s is not a directory", dir)
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return fmt.Errorf("%s cannot be listed: %v", dir, err)
-	}
-	if len(entries) == 0 {
-		return nil
-	}
-	names := make([]string, 0, len(entries))
-	for _, e := range entries {
-		names = append(names, e.Name())
-	}
-	sort.Strings(names)
-	if len(names) > 3 {
-		names = append(names[:3], fmt.Sprintf("and %d more", len(entries)-3))
-	}
-	return fmt.Errorf("this box takes part in a running claim operation (%s holds %s)", dir, strings.Join(names, ", "))
+	return hostfloor.CheckParticipation(dataDir, false)
 }
 
 // beginExecutableChange is §5.10's root side, run under the apply lock
@@ -89,6 +64,32 @@ func hostexecParticipation(dataDir string) error {
 // deferred apply on its backoff ladder, at most every five minutes.
 func (a *systemApplier) beginExecutableChange(target string, promotedAt time.Time) error {
 	if !a.regionHA {
+		return nil
+	}
+	active, err := a.activeFloor()
+	if err != nil {
+		return err
+	}
+	if active {
+		// beginGuard already persisted the reservation ID. Retain it until
+		// authenticated completion, including when participation appears late.
+		tx, err := a.guardTransaction()
+		if err != nil {
+			return err
+		}
+		raw, err := os.ReadFile(filepath.Join(a.floor.Dir, updateBegunFile))
+		if err != nil {
+			return err
+		}
+		var begun struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(raw, &begun) != nil || begun.ID != tx.ID {
+			return hostfloor.ErrFloor
+		}
+		if err := hostfloor.CheckControllersIdle(a.dataDir); err != nil {
+			return fmt.Errorf("%w: %v", errSystemDeferred, err)
+		}
 		return nil
 	}
 	if err := os.MkdirAll(systemGuardDir(a.optDir), 0o755); err != nil {
@@ -125,6 +126,9 @@ func (a *systemApplier) clearUpdateBegun() error {
 // finish) keeps the marker with it. Run with or without CARLOS_REGION_HA,
 // so a marker left behind after the flag is turned off still goes.
 func (a *systemApplier) settleUpdateBegun() {
+	if active, err := a.activeFloor(); err != nil || active {
+		return
+	}
 	if j, err := readSystemJournal(a.optDir); err != nil || j != nil {
 		return
 	}

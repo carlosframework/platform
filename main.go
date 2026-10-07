@@ -12,7 +12,6 @@ import (
 	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instanceexec"
-	"github.com/carlosframework/platform/internal/ops"
 	"github.com/carlosframework/platform/internal/version"
 	"github.com/carlosframework/platform/internal/vet"
 )
@@ -137,7 +136,7 @@ func main() {
 	case "proof":
 		runProof(args)
 	case "ops":
-		ops.Run(args)
+		runOps(args)
 	case "system":
 		runSystem(args)
 	case "status":

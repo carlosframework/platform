@@ -110,6 +110,9 @@ func CancelCreate(opID string, now time.Time) func(*Claim) error {
 		if err := requireNoCreateAuthority(c); err != nil {
 			return err
 		}
+		if err := RequireLossEvidenceArchived(c); err != nil {
+			return err
+		}
 		inc, key := c.Holder.Incarnation, c.Holder.Key
 		retire(c, inc)
 		c.CancelledCreates = append(c.CancelledCreates, CancelledCreate{Key: key, Incarnation: inc, Until: now.UTC().Add(time.Hour)})

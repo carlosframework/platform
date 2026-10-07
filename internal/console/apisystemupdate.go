@@ -507,7 +507,7 @@ func (s *Server) runSystemUpdate(ctx context.Context, id string, job *systemJob,
 				rel.Artifacts[plat] = release.SystemArtifact{Key: release.SystemArtifactKey(tag, plat), SHA256: sha}
 			}
 		}
-		p, err := release.PromoteSystem(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), in.Component, in.Channel, rel,
+		p, err := s.promoteHostUpdate(ctx, rel, in.Component, in.Channel,
 			release.SystemPromoteOptions{Actor: actor, Spread: spread})
 		if err != nil {
 			return err
@@ -767,7 +767,7 @@ func (s *Server) handleAPISystemRollback(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	p, err := release.RollbackSystem(r.Context(), s.cfg.Releases, release.RootSigner(s.cfg.Key), in.Component, in.Channel, addr)
+	p, err := s.rollbackHostUpdate(r.Context(), in.Component, in.Channel, addr)
 	switch {
 	case errors.Is(err, release.ErrNoSystemHistory):
 		jsonError(w, http.StatusConflict, err.Error())

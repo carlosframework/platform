@@ -108,7 +108,8 @@ func TestPublishGenerationServingCyclesBoundAdmissions(t *testing.T) {
 		generation := fmt.Sprintf("G%d", cycle)
 		o = updateGenerationTest(t, ctx, s, o, AdmitWriter(Admission{
 			Region: "ie", PredecessorRegion: "ie", ObservedSession: o.Claim.Holder.Session, ObservedGeneration: o.Claim.Holder.Generation,
-			Box: o.Claim.Op.Exec, Mode: "cold", NewGeneration: generation,
+			// Exercise trimming without unarchived loss evidence.
+			Box: o.Claim.Op.Exec, Mode: "cold", NewGeneration: generation, PredecessorCertified: true,
 		}))
 		o = updateGenerationTest(t, ctx, s, o, PublishGeneration("", "", o.Claim.Holder.Session, generation, "ie", newID))
 		for _, record := range o.Claim.Holder.Admissions {

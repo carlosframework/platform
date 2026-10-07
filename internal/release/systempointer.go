@@ -19,24 +19,29 @@ import (
 // grant's rungs name app channels, and a key that can roll the platform is a
 // bigger key than any app promoter should hold. Spec §3.
 type SystemPointer struct {
-	Schema     int             `json:"schema"`
-	Component  string          `json:"component"`
-	Channel    string          `json:"channel"`
-	Current    SystemRelease   `json:"current"`
-	History    []SystemRelease `json:"history,omitempty"`
-	Spread     string          `json:"spread"`
-	PromotedAt time.Time       `json:"promoted_at"` // of THIS write; the box's replay guard reads only this
-	Audit      []Promotion     `json:"audit,omitempty"`
+	ActivationID   string          `json:"activation_id,omitempty"`
+	CancellationID string          `json:"cancellation_id,omitempty"`
+	Schema         int             `json:"schema"`
+	Component      string          `json:"component"`
+	Channel        string          `json:"channel"`
+	Current        SystemRelease   `json:"current"`
+	History        []SystemRelease `json:"history,omitempty"`
+	Spread         string          `json:"spread"`
+	PromotedAt     time.Time       `json:"promoted_at"` // of THIS write; the box's replay guard reads only this
+	Audit          []Promotion     `json:"audit,omitempty"`
 }
 
 // SystemRelease is everything a box needs to install one version. It travels
 // whole into History so a rollback re-installs what was there, not a version
 // string with someone else's artifacts.
 type SystemRelease struct {
-	Version    string                    `json:"version"`
-	Artifacts  map[string]SystemArtifact `json:"artifacts"` // keyed by "<goos>-<goarch>"
-	Source     string                    `json:"source,omitempty"`
-	ReleasedAt time.Time                 `json:"released_at"` // audit only; never compared
+	ConsoleArtifacts map[string]SystemArtifact `json:"console_artifacts,omitempty"`
+	ReleaseTag       string                    `json:"release_tag,omitempty"`
+	MovesProtocol    int                       `json:"moves_protocol,omitempty"`
+	Version          string                    `json:"version"`
+	Artifacts        map[string]SystemArtifact `json:"artifacts"` // keyed by "<goos>-<goarch>"
+	Source           string                    `json:"source,omitempty"`
+	ReleasedAt       time.Time                 `json:"released_at"` // audit only; never compared
 }
 
 // SystemArtifact is one mirrored binary. Its sha in the signed pointer IS
@@ -101,6 +106,11 @@ func validateSystemRelease(r SystemRelease) error {
 	if !ValidVersion(r.Version) || r.Version == "dev" {
 		return fmt.Errorf("version %q is not a valid platform version", r.Version)
 	}
+	for platform, artifact := range r.ConsoleArtifacts {
+		if !systemPlatformRe.MatchString(platform) || artifact.Key != "bootstrap/console/"+r.Version+"/carlos-"+platform || !systemSHA256Re.MatchString(artifact.SHA256) {
+			return ErrBadSystemPointer
+		}
+	}
 	if len(r.Artifacts) == 0 {
 		return fmt.Errorf("version %s names no artifacts", r.Version)
 	}
@@ -127,6 +137,9 @@ func validateSystemPointer(p *SystemPointer, wantComponent, wantChannel string) 
 	}
 	if !systemComponentRe.MatchString(p.Component) || !ValidChannel(p.Channel) {
 		return fmt.Errorf("system pointer %s/%s: bad component or channel", p.Component, p.Channel)
+	}
+	if p.CancellationID != "" && p.Current.Version == "" {
+		return nil
 	}
 	if err := validateSystemRelease(p.Current); err != nil {
 		return fmt.Errorf("system pointer %s/%s: %w", p.Component, p.Channel, err)
@@ -226,6 +239,9 @@ func GetSystemPointer(ctx context.Context, s Store, pub ed25519.PublicKey, compo
 	if err != nil {
 		return nil, "", err
 	}
+	if p.CancellationID != "" && p.Current.Version == "" {
+		return nil, etag, os.ErrNotExist
+	}
 	return p, etag, nil
 }
 
@@ -240,20 +256,31 @@ type SystemPromoteOptions struct {
 // (a re-promote of the running version is a no-op for boxes and must not
 // push that version into its own history).
 func PromoteSystem(ctx context.Context, s Store, sg Signer, component, channel string, rel SystemRelease, o SystemPromoteOptions) (*SystemPointer, error) {
+	prepared, err := PrepareSystemPromotion(ctx, s, sg, component, channel, rel, o, "")
+	if err != nil {
+		return nil, err
+	}
+	return PublishSystemPublication(ctx, s, sg.verifyPub(), prepared)
+}
+
+func PrepareSystemPromotion(ctx context.Context, s Store, sg Signer, component, channel string, rel SystemRelease, o SystemPromoteOptions, id string) (SystemPublication, error) {
 	key := SystemPointerKey(component, channel)
 	var old *SystemPointer
 	body, etag, err := s.Get(ctx, key)
 	switch {
 	case err == nil:
 		if old, err = verifySystemPointer(sg.verifyPub(), body, component, channel); err != nil {
-			return nil, err
+			return SystemPublication{}, err
 		}
 	case errors.Is(err, os.ErrNotExist):
 		etag = ""
 	default:
-		return nil, err
+		return SystemPublication{}, err
 	}
-	next := &SystemPointer{Component: component, Channel: channel, Current: rel, Spread: o.Spread.String()}
+	if old != nil && old.CancellationID != "" && old.Current.Version == "" {
+		old = nil
+	}
+	next := &SystemPointer{ActivationID: id, Component: component, Channel: channel, Current: rel, Spread: o.Spread.String()}
 	if rel.ReleasedAt.IsZero() {
 		next.Current.ReleasedAt = time.Now().UTC().Truncate(time.Second)
 	}
@@ -268,12 +295,9 @@ func PromoteSystem(ctx context.Context, s Store, sg Signer, component, channel s
 	next.Audit = prependCapped(Promotion{Version: rel.Version, From: from, To: channel, Actor: o.Actor, At: time.Now().UTC()}, next.Audit, auditMax)
 	wrapper, err := signSystemPointer(sg, next)
 	if err != nil {
-		return nil, err
+		return SystemPublication{}, err
 	}
-	if _, err := s.Put(ctx, key, wrapper, etag); err != nil {
-		return nil, err
-	}
-	return next, nil
+	return SystemPublication{Component: component, Channel: channel, ID: id, ExpectedETag: etag, Before: body, After: wrapper}, nil
 }
 
 // RollbackSystem POPS History[0] rather than swapping with it: History[0]
@@ -284,30 +308,38 @@ func PromoteSystem(ctx context.Context, s Store, sg Signer, component, channel s
 //
 // It writes a NEW pointer — new PromotedAt — so every box's replay guard
 // sees a promote, not a replay.
-func RollbackSystem(ctx context.Context, s Store, sg Signer, component, channel, actor string) (*SystemPointer, error) {
+func RollbackSystem(ctx context.Context, s Store, sg Signer, component, channel, actor string, expectedETag ...string) (*SystemPointer, error) {
+	prepared, err := PrepareSystemRollback(ctx, s, sg, component, channel, actor, "", expectedETag...)
+	if err != nil {
+		return nil, err
+	}
+	return PublishSystemPublication(ctx, s, sg.verifyPub(), prepared)
+}
+
+func PrepareSystemRollback(ctx context.Context, s Store, sg Signer, component, channel, actor, id string, expectedETag ...string) (SystemPublication, error) {
 	key := SystemPointerKey(component, channel)
 	body, etag, err := s.Get(ctx, key)
 	if err != nil {
-		return nil, err
+		return SystemPublication{}, err
+	}
+	if len(expectedETag) > 1 || (len(expectedETag) == 1 && etag != expectedETag[0]) {
+		return SystemPublication{}, ErrCASConflict
 	}
 	old, err := verifySystemPointer(sg.verifyPub(), body, component, channel)
 	if err != nil {
-		return nil, err
+		return SystemPublication{}, err
 	}
 	if len(old.History) == 0 {
-		return nil, ErrNoSystemHistory
+		return SystemPublication{}, ErrNoSystemHistory
 	}
-	next := &SystemPointer{
+	next := &SystemPointer{ActivationID: id,
 		Component: component, Channel: channel,
 		Current: old.History[0], History: old.History[1:], Spread: old.Spread,
 		Audit: prependCapped(Promotion{Version: old.History[0].Version, From: old.Current.Version, To: channel, Actor: actor, At: time.Now().UTC()}, old.Audit, auditMax),
 	}
 	wrapper, err := signSystemPointer(sg, next)
 	if err != nil {
-		return nil, err
+		return SystemPublication{}, err
 	}
-	if _, err := s.Put(ctx, key, wrapper, etag); err != nil {
-		return nil, err
-	}
-	return next, nil
+	return SystemPublication{Component: component, Channel: channel, ID: id, ExpectedETag: etag, Before: body, After: wrapper}, nil
 }

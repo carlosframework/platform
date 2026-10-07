@@ -1,6 +1,9 @@
 package hostclaim
 
-import "fmt"
+import (
+	"fmt"
+	"reflect"
+)
 
 const RootGeneration = "@root"
 
@@ -18,6 +21,8 @@ type Admission struct {
 	Region                      string
 	PredecessorRegion           string
 	AdditionalWritesLost        []WritesLost
+	LossID                      string
+	lossVerified                bool
 }
 
 // AdmitWriter is §6.4a's writer admission CAS within the current operation.
@@ -40,6 +45,21 @@ func AdmitWriter(in Admission) func(*Claim) error {
 			return fmt.Errorf("%w: op kind %q cannot admit a writer", ErrWrongState, c.Op.Kind)
 		}
 		h := c.Holder
+		if in.LossID != "" && !in.lossVerified {
+			return fmt.Errorf("%w: declaration-bound admission requires verified durable declaration", ErrWrongState)
+		}
+		if in.LossID != "" {
+			for _, prior := range h.Admissions {
+				if prior.LossID != in.LossID {
+					continue
+				}
+				if prior.Box == in.Box && prior.Mode == in.Mode && prior.Generation == in.NewGeneration &&
+					reflect.DeepEqual(prior.AdditionalWritesLost, in.AdditionalWritesLost) {
+					return ErrLossAlreadyApplied
+				}
+				return fmt.Errorf("%w: declaration id already used by another admission", ErrWrongState)
+			}
+		}
 		if c.Op.Kind == KindServing && h.WakeRetry != nil {
 			r := h.WakeRetry
 			if r.State != "attempting" || r.Attempt == nil || r.Attempt.Session != 0 || r.Attempt.Box != in.Box {
@@ -94,6 +114,7 @@ func AdmitWriter(in Admission) func(*Claim) error {
 		}
 		entry := AdmissionRecord{
 			Session: c.Gen + 1, Box: in.Box, Generation: h.Generation,
+			LossID:      in.LossID,
 			Predecessor: predecessor.Generation, Mode: in.Mode, Coverage: in.Coverage,
 			Region: in.Region, PredecessorRegion: predecessor.Region,
 			Covered:              in.Mode == "warm",
@@ -122,7 +143,7 @@ func AdmitWriter(in Admission) func(*Claim) error {
 			}
 		}
 		h.Admissions = append(h.Admissions, entry)
-		for len(h.Admissions) > 8 && h.Admissions[0].Covered {
+		for len(h.Admissions) > 8 && h.Admissions[0].Covered && admissionLossArchived(h.Admissions[0]) {
 			h.Admissions = h.Admissions[1:]
 		}
 		h.Session, h.Generation, h.WriterBox = entry.Session, entry.Generation, in.Box

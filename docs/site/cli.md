@@ -1892,6 +1892,18 @@ apply` is the root oneshot behind `carlos-system-update.service`; it is not
 for operators. The console is an app — update it with `carlos deploy --app
 console`.
 
+#### Host lifecycle guard
+
+`carlos system guard-arm` is a root-only deployment command that installs and
+arms the persistent host lifecycle checker. Supply `--policy`, `--identity`
+and `--enrollment`; console hosts also supply `--console` with the root-owned
+console executable and its `.prev` recovery image in place.
+
+`carlos system guard-exec` is the root service entry point for checking an
+image before starting `apply`, `recover`, `edge` or `console`. Once armed,
+the local floor remains enforced independently of `CARLOS_HOST_CLAIM`.
+The member command remains `carlos ops host resolve`.
+
 #### Deployment-wide object scanning
 
 ```sh

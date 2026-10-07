@@ -39,6 +39,19 @@ import (
 // Probes carries everything CollectBox may not read from the registry —
 // each nil means "unknown", and unknown publishes as null, never a guess.
 type Probes struct {
+	ConsoleProcesses        []ConsoleProcess
+	ActivationID            string
+	ActivationComplete      bool
+	Enrollment              string
+	MovesProtocol           int
+	ReleaseTag              string
+	BinarySHA256            string
+	BootID                  string
+	FloorSHA256             string
+	FloorGuardReady         bool
+	HostClaimEnabled        bool
+	RetirementReceiptSHA256 string
+
 	MachineID string // hashed into the label; never serialized
 	// InstanceID is the cloud machine this box runs on (status.InstanceID),
 	// or "" for hardware no cloud owns. It is the console architecture
@@ -292,6 +305,19 @@ type SystemState struct {
 // publicly served fleet.json keeps the banded-words-only commitment. See the
 // package doc comment for why this block is safe to exist at all.
 type BoxMetrics struct {
+	ConsoleProcesses        []ConsoleProcess `json:"console_processes,omitempty"`
+	ActivationID            string           `json:"activation_id,omitempty"`
+	ActivationComplete      bool             `json:"activation_complete,omitempty"`
+	Enrollment              string           `json:"enrollment,omitempty"`
+	MovesProtocol           int              `json:"moves_protocol,omitempty"`
+	ReleaseTag              string           `json:"release_tag,omitempty"`
+	BinarySHA256            string           `json:"binary_sha256,omitempty"`
+	BootID                  string           `json:"boot_id,omitempty"`
+	FloorSHA256             string           `json:"floor_sha256,omitempty"`
+	FloorGuardReady         bool             `json:"floor_guard_ready,omitempty"`
+	HostClaimEnabled        bool             `json:"host_claim_enabled,omitempty"`
+	RetirementReceiptSHA256 string           `json:"retirement_receipt_sha256,omitempty"`
+
 	MemTotalBytes *int64       `json:"mem_total_bytes,omitempty"`
 	MemAvailBytes *int64       `json:"mem_avail_bytes,omitempty"`
 	Load1         *float64     `json:"load1,omitempty"`
@@ -800,6 +826,18 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil {
 		box.Metrics = &BoxMetrics{
+			ConsoleProcesses: p.ConsoleProcesses,
+			ActivationID:     p.ActivationID, ActivationComplete: p.ActivationComplete,
+			Enrollment:              p.Enrollment,
+			MovesProtocol:           p.MovesProtocol,
+			ReleaseTag:              p.ReleaseTag,
+			BinarySHA256:            p.BinarySHA256,
+			BootID:                  p.BootID,
+			FloorSHA256:             p.FloorSHA256,
+			FloorGuardReady:         p.FloorGuardReady,
+			HostClaimEnabled:        p.HostClaimEnabled,
+			RetirementReceiptSHA256: p.RetirementReceiptSHA256,
+
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
 			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes,
 			Release: p.Release, Tunnel: p.Tunnel, GeoIP: p.GeoIP,
