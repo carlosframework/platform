@@ -66,7 +66,10 @@ func ConvertMovingToRelocating(ctx context.Context, s release.Store, observed Ob
 	if opID == "" || before.Op.ID != opID {
 		return Observed{}, ErrStaleOp
 	}
-	if before.Holder == nil || before.Op.Intent["admission_id"] == "" || before.Holder.Family != "instance" || before.Op.Kind != KindMoving || before.Op.Phase == "landing" || before.Op.Phase == "committed" {
+	// The move's own intent, as BeginMove writes it: "source" and "target",
+	// plus the source enrollment the request door records from the roster.
+	source := before.Op.Intent["source"]
+	if before.Holder == nil || !validBoxReference(source) || source == "none" || before.Op.Intent["source_enrollment"] == "" || before.Holder.Family != "instance" || before.Op.Kind != KindMoving || before.Op.Phase == "landing" || before.Op.Phase == "committed" {
 		return Observed{}, ErrWrongState
 	}
 	// Check the instance record even while the claim still says moving: the
@@ -79,7 +82,7 @@ func ConvertMovingToRelocating(ctx context.Context, s release.Store, observed Ob
 	if err != nil {
 		return Observed{}, err
 	}
-	if region == "" || region != fence.binding.Region || before.Op.Intent["source_box"] != fence.record.Box || before.Op.Intent["source_enrollment"] != ref.Enrollment || before.Op.Intent["source_region"] != region || (before.Op.Exec != fence.record.Box && before.Op.Exec != "none" && before.Op.Exec != "") {
+	if region == "" || region != fence.binding.Region || source != fence.record.Box || before.Op.Intent["source_enrollment"] != ref.Enrollment || (before.Op.Exec != fence.record.Box && before.Op.Exec != "none" && before.Op.Exec != "") {
 		return Observed{}, ErrFence
 	}
 	raw, err := json.Marshal(ref)
@@ -112,7 +115,9 @@ func ConvertMovingToRelocating(ctx context.Context, s release.Store, observed Ob
 		c.Op.Journal["source_generation"] = c.Holder.Generation
 		c.Op.Journal["roster_revision"] = strconv.FormatUint(fence.binding.RosterRevision, 10)
 		c.Op.Journal["roster_etag"] = fence.binding.RosterETag
-		c.Op.Journal["admission_id"] = before.Op.Intent["admission_id"]
+		if admission := before.Op.Intent["admission_id"]; admission != "" {
+			c.Op.Journal["admission_id"] = admission
+		}
 		c.Op.Journal["conversion_claim_gen"] = strconv.FormatUint(before.Gen, 10)
 		c.Op.Journal["conversion_claim_etag"] = observed.ETag
 		c.Op.Kind, c.Op.Phase, c.Op.Exec = KindRelocating, "pinning", "none"
@@ -120,16 +125,16 @@ func ConvertMovingToRelocating(ctx context.Context, s release.Store, observed Ob
 			c.Op.Intent = map[string]string{}
 		}
 		c.Op.Intent["region"] = region
+		c.Op.Intent["source_box"] = source
 		// The original move target is in a different region. It is not a selected
 		// same-region replacement. Keep the move history without authorizing it.
-		if target := c.Op.Intent["target_box"]; target != "" {
-			c.Op.Intent["move_target_box"] = target
-			delete(c.Op.Intent, "target_box")
+		for from, to := range map[string]string{"target": "move_target_box", "to": "move_to_region", "target_enrollment": "move_target_enrollment"} {
+			if v := c.Op.Intent[from]; v != "" {
+				c.Op.Intent[to] = v
+			}
+			delete(c.Op.Intent, from)
 		}
-		if enrollment := c.Op.Intent["target_enrollment"]; enrollment != "" {
-			c.Op.Intent["move_target_enrollment"] = enrollment
-			delete(c.Op.Intent, "target_enrollment")
-		}
+		delete(c.Op.Intent, "source")
 		participants := make([]string, 0, len(c.Op.Participants))
 		for _, box := range c.Op.Participants {
 			if box != fence.record.Box {
