@@ -37,7 +37,7 @@ const (
 
 var knownKinds = map[string]bool{KindServing: true, KindCreating: true, KindDeleting: true, KindParking: true,
 	KindPurging: true, KindPlacing: true, KindMoving: true, KindLanding: true, KindReverting: true,
-	KindRestoring: true, KindPushing: true}
+	KindRestoring: true, KindPushing: true, KindRelocating: true}
 
 var (
 	ErrMalformed   = errors.New("hostclaim: malformed claim")
@@ -45,6 +45,7 @@ var (
 )
 
 type Holder struct {
+	Acquisition string            `json:"acq,omitempty"`
 	Family      string            `json:"family"` // "instance" | "sidecar"
 	Key         string            `json:"key"`    // exact record key
 	Account     string            `json:"account"`
@@ -220,6 +221,9 @@ func isHex64(s string) bool {
 func (c *Claim) Validate() error {
 	if c == nil || c.V != schemaVersion || !controlname.ValidHostShape(c.Host) || c.Gen == 0 {
 		return fmt.Errorf("%w: header", ErrMalformed)
+	}
+	if err := validateRelocating(c); err != nil {
+		return err
 	}
 	if c.Op.Kind != "" && !knownKinds[c.Op.Kind] {
 		return fmt.Errorf("%w: unknown op kind %q", ErrMalformed, c.Op.Kind)

@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/lease"
 	"html/template"
 	"log"
@@ -466,7 +467,9 @@ const (
 
 // Config is everything the server reads its world through.
 type Config struct {
-	HostConsoleID string
+	HostClaimOps      *hostops.Controller
+	HostClaimRecovery *hostops.Recovery
+	HostConsoleID     string
 
 	HostClaim  bool
 	DBVersions lease.VersionedStore

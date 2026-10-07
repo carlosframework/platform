@@ -417,6 +417,10 @@ func serve() {
 	// objects and pulls the AWS bill (internal/console/economicspass.go).
 	// Same placement rule as the alert watcher: started here, never in
 	// NewServer, so constructing a Server stays goroutine-free.
+	if err := srv.ConfigureClaimBackfill(); err != nil {
+		log.Printf("console: claim recovery: %v", err)
+	}
+	go srv.StartClaimRecoveryPass(context.Background())
 	go srv.StartEconomicsPass(context.Background())
 	// The infrastructure inventory pass writes infra/inventory.json for
 	// /fleet/architecture (internal/console/infrapass.go). Same placement

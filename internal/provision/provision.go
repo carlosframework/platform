@@ -37,6 +37,7 @@ import (
 // Account vs the key's segments); GetRecord and ListRecords enforce that, a
 // record that lies about identity is never guessed at (design §3.2).
 type Record struct {
+	Acquisition string `json:"acq,omitempty"`
 	// Maintenance is preserved by ordinary writers; only a future guarded
 	// maintenance transition may install, replace, or clear it.
 	Maintenance MaintenanceProjection `json:"maintenance,omitempty"`

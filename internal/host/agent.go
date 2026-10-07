@@ -551,7 +551,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	// by CARLOS_HOST_METRICS — one log line and nothing else where unset.
 	go memwatchLoop()
 	go domainsLoop(reg, peekAcmeCache(args))
-	go instancesLoop(reg)
+	go instancesLoop(reg, claims.Writes)
 	// The deployment-global election, armed BEFORE the loops it gates so a
 	// single-box deployment is holding well before their first tick (a
 	// minute away) — see housekeeper.go. Not a `go` of its own: it publishes
@@ -2772,7 +2772,7 @@ func domainsDuty(pass func(context.Context) error) housekeeperDuty {
 // already had a store+reg in scope) — that coupled binding materialization
 // to PLATFORM_APPS_DOMAIN being set, which has nothing to do with fleets;
 // this loop has no such gate and shares the same store already opened above.
-func instancesLoop(reg *registry.Registry) {
+func instancesLoop(reg *registry.Registry, writes hostwrite.Config) {
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
@@ -2780,6 +2780,7 @@ func instancesLoop(reg *registry.Registry) {
 		return
 	}
 	cfg := provisionTickConfig(os.Getenv)
+	backfill := newClaimBackfill(writes, store, cfg.ReleasePub, os.Getenv("CARLOS_DEPLOYMENT_BUCKET"))
 	log.Printf("agent: instances loop armed (5min + jitter), region %q pools %v", cfg.Region, cfg.Pools)
 	// Platform-only: a fleet box (CARLOS_FLEET set) never reads other
 	// fleets' bindings — it only ever WRITES its own (fleetbind.go's
@@ -2793,6 +2794,9 @@ func instancesLoop(reg *registry.Registry) {
 	for {
 		time.Sleep(delay)
 		delay = 5*time.Minute + rand.N(time.Minute)
+		if err := backfill(ctx); err != nil {
+			log.Printf("agent: claim backfill: %v", err)
+		}
 		if err := reconcileSerialized(ctx, store, reg, cfg); err != nil {
 			log.Printf("agent: instances pass: %v", err)
 		}

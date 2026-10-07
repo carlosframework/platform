@@ -1,0 +1,63 @@
+package console
+
+import (
+	"context"
+	"log"
+	"time"
+
+	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostops"
+	"github.com/carlosframework/platform/internal/provision"
+)
+
+func (s *Server) retireHostRecord(ctx context.Context, ref provision.RetireRef) error {
+	var claims provision.ClaimRetirer
+	if s.cfg.HostClaimOps != nil {
+		claims = s.cfg.HostClaimOps
+	}
+	return provision.RetireRecord(ctx, s.cfg.Releases, ref, provision.RetireOptions{HostClaim: s.cfg.HostClaim, Claims: claims})
+}
+func (s *Server) adoptHostRecord(ctx context.Context, key string) (hostclaim.Observed, error) {
+	if !s.cfg.HostClaim || s.cfg.HostClaimOps == nil {
+		return hostclaim.Observed{}, hostops.ErrContract
+	}
+	rec, err := hostops.ReadRecord(ctx, s.cfg.Releases, key)
+	if err != nil {
+		return hostclaim.Observed{}, err
+	}
+	return s.cfg.HostClaimOps.Adopt(ctx, rec)
+}
+
+const claimRecoveryInterval = 2 * time.Minute
+
+// Called by serve, never NewServer. Tests can invoke the one-pass method.
+func (s *Server) StartClaimRecoveryPass(ctx context.Context) {
+	if !s.cfg.HostClaim {
+		return
+	}
+	if s.cfg.HostClaimOps == nil {
+		log.Printf("console: claim recovery: %v", hostops.ErrContract)
+		return
+	}
+	t := time.NewTicker(claimRecoveryInterval)
+	defer t.Stop()
+	for {
+		if err := s.RunClaimRecoveryPass(ctx); err != nil {
+			log.Printf("console: claim recovery: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+func (s *Server) claimRecoveryPass(ctx context.Context) error {
+	if !s.cfg.HostClaim {
+		return nil
+	}
+	if s.cfg.HostClaimRecovery == nil {
+		return hostops.ErrContract
+	}
+	return s.cfg.HostClaimRecovery.Pass(ctx)
+}

@@ -10,6 +10,7 @@ import (
 var ErrRetiredIncarnation = errors.New("hostclaim: incarnation was retired on this host")
 
 type NewHolder struct {
+	Acquisition                           string
 	Family, Key, Account, App, Name, Host string
 	RecordRegion                          string // Region encoded in the record; empty means home region.
 	Region                                string // Resolved storage region; must be non-empty.
@@ -70,7 +71,7 @@ func BeginCreate(nh NewHolder, recordBody []byte, opID, by string, now time.Time
 				return ErrRetiredIncarnation
 			}
 		}
-		c.Holder = &Holder{Family: nh.Family, Key: nh.Key, Account: nh.Account, App: nh.App, Name: nh.Name,
+		c.Holder = &Holder{Acquisition: nh.Acquisition, Family: nh.Family, Key: nh.Key, Account: nh.Account, App: nh.App, Name: nh.Name,
 			Incarnation: inc, CreatedAt: nh.CreatedAt, Location: "instances/" + nh.Host + "/" + inc}
 		c.Op = Op{Kind: KindCreating, ID: opID, By: by, StartedAt: now.UTC(),
 			Intent: map[string]string{"key": nh.Key, "record": string(recordBody)}}

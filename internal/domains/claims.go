@@ -35,13 +35,16 @@ func ClaimKey(host string) string { return ClaimsPrefix + host + ".json" }
 // CreatedBy is omitempty because a claim minted by a box-side process, not a
 // human door, has no operator to name.
 type Claim struct {
-	Schema    int    `json:"schema"` // 1
-	Host      string `json:"host"`
-	Account   string `json:"account"`
-	App       string `json:"app"`
-	Route     string `json:"route,omitempty"`
-	CreatedAt string `json:"created_at"`
-	CreatedBy string `json:"created_by,omitempty"`
+	Acquisition       string `json:"acq,omitempty"`
+	RecordIncarnation string `json:"incarnation,omitempty"`
+	OwnershipState    string `json:"ownership_state,omitempty"`
+	Schema            int    `json:"schema"` // 1
+	Host              string `json:"host"`
+	Account           string `json:"account"`
+	App               string `json:"app"`
+	Route             string `json:"route,omitempty"`
+	CreatedAt         string `json:"created_at"`
+	CreatedBy         string `json:"created_by,omitempty"`
 	// Wildcard and Catchall are the woodstar-carloku branch's two claim
 	// capabilities (its migration spec §4-5 gives them meaning; nothing in
 	// this package acts on either). They are deliberately orthogonal:

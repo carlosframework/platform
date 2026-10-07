@@ -69,6 +69,7 @@ type SidecarManifest struct {
 // identity is never guessed at, the same discipline GetRecord applies to
 // instances.
 type SidecarRecord struct {
+	Acquisition string    `json:"acq,omitempty"`
 	Schema      int       `json:"schema"` // 1
 	Name        string    `json:"name"`
 	Host        string    `json:"host"`

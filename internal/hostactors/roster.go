@@ -23,17 +23,18 @@ var token = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 type Cloud = boxid.Cloud
 type Box struct {
-	Enrollment         string   `json:"enrollment"`
-	Namespace          string   `json:"namespace"`
-	BoxID              string   `json:"box_id"`
-	Label              string   `json:"label"`
-	Region             string   `json:"region"`
-	Pool               string   `json:"pool"`
-	Cloud              Cloud    `json:"cloud"`
-	EvidenceSHA256     string   `json:"evidence_sha256"`
-	State              string   `json:"state"`
-	QuarantineRevision uint64   `json:"quarantine_revision"`
-	LossIDs            []string `json:"loss_ids"`
+	CensusPublicKey    ed25519.PublicKey `json:"census_public_key,omitempty"`
+	Enrollment         string            `json:"enrollment"`
+	Namespace          string            `json:"namespace"`
+	BoxID              string            `json:"box_id"`
+	Label              string            `json:"label"`
+	Region             string            `json:"region"`
+	Pool               string            `json:"pool"`
+	Cloud              Cloud             `json:"cloud"`
+	EvidenceSHA256     string            `json:"evidence_sha256"`
+	State              string            `json:"state"`
+	QuarantineRevision uint64            `json:"quarantine_revision"`
+	LossIDs            []string          `json:"loss_ids"`
 }
 type Console struct {
 	Compute          *ComputeBinding `json:"compute,omitempty"`
@@ -94,6 +95,9 @@ func (r Roster) Validate(bucket string) error {
 	ids := map[string]bool{}
 	clouds := map[Cloud]bool{}
 	for key, b := range r.Boxes {
+		if len(b.CensusPublicKey) != 0 && len(b.CensusPublicKey) != ed25519.PublicKeySize {
+			return ErrRoster
+		}
 		if !segment(key) || b.BoxID != key || !token.MatchString(b.Enrollment) || ids[b.Enrollment] || b.Namespace == "" || b.Label == "" || b.Region == "" || b.Pool == "" || b.Cloud.Provider != "aws" || b.Cloud.Account == "" || b.Cloud.Region == "" || b.Cloud.InstanceID == "" || len(b.EvidenceSHA256) != 64 || clouds[b.Cloud] {
 			return ErrRoster
 		}
