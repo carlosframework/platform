@@ -309,4 +309,31 @@ func TestFDHoldersMatchesTheInodeNotOnlyThePath(t *testing.T) {
 	if got, err := fdHolders(t.Context(), root, []string{db}, ops); !errors.Is(err, ErrIncomplete) || got != nil {
 		t.Fatalf("unreadable wanted path accepted: %v %v", got, err)
 	}
+	// A live entry whose target cannot be followed is unreadable, not closed;
+	// a vanished entry is closed.
+	for _, gone := range []bool{false, true} {
+		ops = realFDOps()
+		ops.stat = func(p string) (os.FileInfo, error) {
+			if p == filepath.Join(fd, "0") {
+				return nil, os.ErrNotExist
+			}
+			return stat(p)
+		}
+		if gone {
+			lstat := ops.lstat
+			ops.lstat = func(p string) (os.FileInfo, error) {
+				if p == filepath.Join(fd, "0") {
+					return nil, os.ErrNotExist
+				}
+				return lstat(p)
+			}
+		}
+		got, err := fdHolders(t.Context(), root, []string{db}, ops)
+		if gone && (err != nil || len(got) != 0) {
+			t.Fatalf("closed fd: %v %v", got, err)
+		}
+		if !gone && (!errors.Is(err, ErrIncomplete) || got != nil) {
+			t.Fatalf("live entry with an unreachable target counted as closed: %v %v", got, err)
+		}
+	}
 }

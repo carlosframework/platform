@@ -18,9 +18,10 @@ type fdOps struct {
 	readDir  func(string) ([]os.DirEntry, error)
 	readlink func(string) (string, error)
 	stat     func(string) (os.FileInfo, error)
+	lstat    func(string) (os.FileInfo, error)
 }
 
-func realFDOps() fdOps { return fdOps{os.ReadDir, os.Readlink, os.Stat} }
+func realFDOps() fdOps { return fdOps{os.ReadDir, os.Readlink, os.Stat, os.Lstat} }
 
 func FDHolders(procRoot string, paths []string) ([]int, error) {
 	return fdHolders(context.Background(), procRoot, paths, realFDOps())
@@ -110,9 +111,18 @@ func fdHolders(ctx context.Context, procRoot string, paths []string, ops fdOps) 
 				}
 				// Stat through the fd link reaches the open file itself, whatever
 				// name it was opened by. An unreadable entry fails the whole scan.
-				fi, err := ops.stat(filepath.Join(fdDir, fd.Name()))
+				fdPath := filepath.Join(fdDir, fd.Name())
+				fi, err := ops.stat(fdPath)
 				if procGone(err) {
-					continue
+					// Closed only if the entry itself is gone. An entry that still
+					// exists but cannot be followed is unreadable, not closed.
+					if _, lerr := ops.lstat(fdPath); procGone(lerr) {
+						continue
+					} else if lerr == nil {
+						err = fmt.Errorf("fd entry exists but its file cannot be reached: %w", err)
+					} else {
+						err = lerr
+					}
 				}
 				if err != nil {
 					return nil, fmt.Errorf("%w: pid %d tid %d fd %s: %w", ErrIncomplete, pid, tid, fd.Name(), err)
