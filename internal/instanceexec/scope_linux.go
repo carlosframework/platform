@@ -28,7 +28,8 @@ const landlockScopeABI = 6
 // other's.
 //
 // Landlock restricts a thread, not a process, so the caller must hold
-// runtime.LockOSThread and either exec or let the thread die locked.
+// runtime.LockOSThread and then exec, fork (the child inherits the
+// domain), or let the thread die locked.
 // Nothing here needs privilege: no_new_privs (which the unit already sets
 // with NoNewPrivileges=) is the only precondition.
 func ScopeAbstractUnix() error {
@@ -52,17 +53,6 @@ func ScopeAbstractUnix() error {
 		return fmt.Errorf("landlock restrict: %w", e)
 	}
 	return nil
-}
-
-// scopedExec is the trampoline's exec: scope, then exec on the same
-// thread. A scope that cannot be applied refuses the exec; the probe has
-// already failed readiness on such a box, so no nested wake gets here.
-func scopedExec(argv0 string, argv, env []string) error {
-	runtime.LockOSThread() // never unlocked: the thread execs or the process exits
-	if err := ScopeAbstractUnix(); err != nil {
-		return fmt.Errorf("not starting without the abstract socket scope: %w", err)
-	}
-	return syscall.Exec(argv0, argv, env)
 }
 
 var errAbstractReached = errors.New("connected to an abstract socket bound outside the scope")

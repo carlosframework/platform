@@ -38,6 +38,12 @@ Restart=no
 # TimeoutStopSec; the activator's stop budget is 20s.
 KillMode=mixed
 TimeoutStopSec=20
+# The main process is the trampoline, which stays as the namespace's init
+# and runs the app as its child (#126): it forwards the SIGTERM and exits
+# 128+n when the app dies by signal n. These are SIGHUP, SIGINT, SIGPIPE
+# and SIGTERM, the deaths systemd counts as clean for a main process, so a
+# stop still leaves the unit inactive rather than failed.
+SuccessExitStatus=129 130 141 143
 # The log stream: stdout and stderr connect to the agent's per-role
 # listener (§6.4). PID 1 opens this as root, outside the namespace, on the
 # nosymfollow logs mount, at a path no tenant mount contains.

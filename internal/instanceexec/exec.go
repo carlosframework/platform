@@ -51,15 +51,16 @@ func RunExec(args []string) {
 	if !ok {
 		log.Fatalf("instance-exec: role %q is not run, seed or sidecar", fs.Arg(0))
 	}
-	// The exec is scoped (#178): see ScopeAbstractUnix.
-	if err := execLaunch(dataDir(), role, fs.Arg(1), scopedExec); err != nil {
+	// The tenant is scoped (#178, see ScopeAbstractUnix) and runs under
+	// the trampoline as its init (#126, see init_linux.go).
+	if err := execLaunch(dataDir(), role, fs.Arg(1), scopedInit); err != nil {
 		log.Fatalf("instance-exec: %v", err)
 	}
 }
 
 // execLaunch reads launch.<role>.json from the instance directory through
-// instancefs (never through a symlink), validates it, and execs. It returns
-// only on refusal; a successful exec never returns.
+// instancefs (never through a symlink), validates it, and launches. It
+// returns only on refusal; a successful launch exits with the tenant.
 //
 // The validation is defence in depth: the agent wrote the file, but the
 // directory is the instance's own, so the instance can rewrite it. What
