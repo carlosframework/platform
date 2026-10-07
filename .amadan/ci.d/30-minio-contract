@@ -359,4 +359,33 @@ if ! grep -q '^--- PASS: TestDeliveredContractMinio (' "$out"; then
 	exit 1
 fi
 
+# T4's store probe (moves spec §7.3, §14.1): the same server, the same
+# scoped user and bucket, and the same rule that its PASS line must appear,
+# because TestT4StorageProbeMinio skips itself without CARLOS_MINIO_TEST too.
+out2=$rundir/test-t4.log
+set +e
+CARLOS_MINIO_TEST=1 \
+	MINIO_ENDPOINT="http://127.0.0.1:$port" \
+	MINIO_SCOPED_KEY=scopeduser \
+	MINIO_SCOPED_SECRET=scopedsecret1 \
+	MINIO_BUCKET=contract-bucket \
+	MINIO_DENIED_BUCKET=denied-bucket \
+	go test ./internal/host/ -run TestT4StorageProbeMinio -count=1 -v >"$out2" 2>&1
+test_status=$?
+set -e
+
+cat "$out2"
+
+if [ "$test_status" -ne 0 ]; then
+	exit "$test_status"
+fi
+
+if ! grep -q '^--- PASS: TestT4StorageProbeMinio (' "$out2"; then
+	echo >&2
+	echo "the T4 probe test did not PASS: it was skipped, filtered out, or renamed." >&2
+	echo "It skips unless CARLOS_MINIO_TEST=1. Check the env block above and that" >&2
+	echo "TestT4StorageProbeMinio still exists in internal/host." >&2
+	exit 1
+fi
+
 echo "minio contract: PASS"

@@ -1,12 +1,14 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -1575,5 +1578,916 @@ func TestLayoutReversalIncompleteNamesEveryRowInTheWay(t *testing.T) {
 	}
 	if got := layoutReversalIncomplete(reg2, flatOnly); len(got) != 0 {
 		t.Fatalf("a flat box reported %q", got)
+	}
+}
+
+// ---- the moves protocol floor (moves spec §11, Task 13) ----
+
+// floorFixture is applyHappy with release numbers the floor can compare: a
+// box running `running` (applied.json names it, so the install refreshes
+// carlos.prev from it) and a signed candidate at target. The candidate
+// ships the layout's mount unit, so the layout guard never opens the
+// registry and every registry open in these tests is the floor's own.
+func floorFixture(t *testing.T, running, target string) (*applyFixture, systemRequest) {
+	t.Helper()
+	f := newApplyFixture(t, "stable", running)
+	req := f.promote(target, []byte("#!/bin/sh\necho carlos "+target+"\n"), false)
+	bin, staged, prev := systemBinaryPath(f.a.optDir), filepath.Join(f.a.stagingDir(), "carlos"), systemPrevPath(f.a.optDir)
+	f.answer["version:"+staged] = "carlos " + target + "\n"
+	f.answer["plan:"+staged] = f.answer["plan:"+bin]
+	f.answer["units:"+staged] = f.answer["units:"+bin] + " " + layoutMountUnit
+	f.answer["plan:"+prev] = f.answer["plan:"+bin]
+	f.answer["units:"+prev] = f.answer["units:"+bin]
+	// Every binary answers `version` from its own bytes from here on.
+	delete(f.answer, "version:"+bin)
+	if err := writeJSONDurable(f.a.file("applied.json"), systemApplied{Version: running, Channel: "stable", At: f.now}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return f, req
+}
+
+// holdRow seeds a row and holds it under a move, as the agent's SetHold does.
+func (f *applyFixture) holdRow(host string) {
+	f.t.Helper()
+	f.seedRoutes(flatRow(f.a.dataDir, host))
+	reg, err := registry.Open(filepath.Join(f.a.dataDir, "registry.db"))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer reg.Close()
+	if err := reg.SetHold(host, "moving", "op-1"); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// onDisk is what the box's carlos binary says it is.
+func (f *applyFixture) onDisk() string { return f.a.onDiskBuild(context.Background()) }
+
+// brokenBox puts a failed install on disk (running), a carlos.prev at prev
+// with its sidecar (none when sidecar is ""), and the journal an install
+// leaves open after its restart.
+func (f *applyFixture) brokenBox(running, prev, sidecar string) systemJournal {
+	f.t.Helper()
+	os.WriteFile(systemBinaryPath(f.a.optDir), []byte("#!/bin/sh\necho carlos "+running+"\n"), 0o755)
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos "+prev+"\n"), 0o755)
+	if sidecar != "" {
+		if err := writePrevVersion(f.a.optDir, sidecar); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	j := systemJournal{Phase: systemPhaseRestarted, Target: running, PrevBuild: prev, StartedAt: f.now}
+	if err := f.a.journal(j); err != nil {
+		f.t.Fatal(err)
+	}
+	return j
+}
+
+func TestSystemApplyArmsTheFloorBeforeStaging(t *testing.T) {
+	f, _ := floorFixture(t, "v0.28.0", "v0.29.0")
+	putFloor(t, f.store, "v0.30.0")
+	staged := filepath.Join(f.a.stagingDir(), "carlos")
+	run := f.a.ops.run
+	f.a.ops.run = func(ctx context.Context, d time.Duration, name string, args ...string) (string, error) {
+		if name == staged {
+			t.Errorf("a below-floor candidate was staged and run: %s %v", name, args)
+		}
+		return run(ctx, d, name, args...)
+	}
+	before, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if lf, err := readLocalFloor(f.a.dataDir); err != nil || lf == nil || lf.MinRelease != "v0.30.0" {
+		t.Fatalf("local floor = %+v, %v", lf, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(f.a.dataDir, moves.FloorMinReleaseFile)); string(b) != "v0.30.0\n" {
+		t.Fatalf("floor.min-release = %q", b)
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeRefused || !strings.Contains(r.Reason, "moves protocol floor: v0.29.0 is below v0.30.0") {
+		t.Fatalf("result = %+v", r)
+	}
+	if after, _ := os.ReadFile(systemBinaryPath(f.a.optDir)); !bytes.Equal(before, after) {
+		t.Fatal("the binary changed")
+	}
+	if _, err := os.Stat(systemPrevPath(f.a.optDir)); err == nil {
+		t.Fatal("a refused install refreshed carlos.prev")
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Fatal("a refused install opened a journal")
+	}
+}
+
+// Boot recovery runs before the network: the floor it enforces is the one
+// on disk, and the version it judges is carlos.prev's sidecar.
+func TestBootRecoveryUsesTheArmedFloorOffline(t *testing.T) {
+	for _, tc := range []struct {
+		name, sidecar string
+		restored      bool
+	}{
+		{"below the floor", "v0.29.0", false},
+		{"at the floor", "v0.30.0", true},
+		{"no sidecar", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := floorFixture(t, "v0.31.0", "v0.32.0")
+			f.a.openStore = func(context.Context) (release.Store, ed25519.PublicKey, error) {
+				return unreadableStore{f.store}, f.pub, nil
+			}
+			armLocalFloor(t, f.a.dataDir, "v0.30.0")
+			prev := tc.sidecar
+			if prev == "" {
+				prev = "v0.30.0"
+			}
+			f.brokenBox("v0.31.0", prev, tc.sidecar)
+			f.edgeStartedThisBoot = false
+			err := f.a.Run(context.Background(), true)
+			j, _ := readSystemJournal(f.a.optDir)
+			if tc.restored {
+				if err != nil || f.onDisk() != "v0.30.0" || j != nil {
+					t.Fatalf("err %v, on disk %q, journal %+v", err, f.onDisk(), j)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "moves protocol floor") {
+				t.Fatalf("recovery err = %v", err)
+			}
+			if f.onDisk() != "v0.31.0" || j == nil {
+				t.Fatalf("a refused recovery changed the box: on disk %q, journal %+v", f.onDisk(), j)
+			}
+		})
+	}
+}
+
+// decidePrev learns carlos.prev's version and judges it before the journal
+// is written. The proof of "before": region HA defers this install at the
+// step just ahead of the journal, and the two files are already there.
+func TestDecidePrevWritesTheSidecarAndVerdictBeforeTheJournal(t *testing.T) {
+	for _, tc := range []struct {
+		name, running string
+		held, verdict bool
+	}{
+		{"at or above the floor", "v0.31.0", false, true},
+		{"below the floor", "v0.29.0", false, false},
+		{"a held row", "v0.31.0", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := floorFixture(t, tc.running, "v0.32.0")
+			putFloor(t, f.store, "v0.30.0")
+			if tc.held {
+				f.holdRow("app.example.com")
+			}
+			// A verdict from an earlier judgement must not outlive this one.
+			writeFileDurable(filepath.Join(f.a.optDir, moves.PrevAllowedFile), []byte("v0.30.0\n"), 0o644)
+			f.a.regionHA = true
+			os.MkdirAll(filepath.Join(f.a.dataDir, hostexecDir, "op-9"), 0o755)
+			if err := f.a.Run(context.Background(), false); err != nil {
+				t.Fatal(err)
+			}
+			if r := f.result(); r == nil || r.Outcome != systemOutcomeDeferred {
+				t.Fatalf("result = %+v", r)
+			}
+			if j, _ := readSystemJournal(f.a.optDir); j != nil {
+				t.Fatal("journal written")
+			}
+			if b, _ := os.ReadFile(filepath.Join(f.a.optDir, moves.PrevVersionFile)); string(b) != tc.running+"\n" {
+				t.Fatalf("sidecar = %q, want %s", b, tc.running)
+			}
+			b, err := os.ReadFile(filepath.Join(f.a.optDir, moves.PrevAllowedFile))
+			if tc.verdict != (err == nil) || (tc.verdict && string(b) != "v0.30.0\n") {
+				t.Fatalf("verdict = %q, %v; want present %v", b, err, tc.verdict)
+			}
+		})
+	}
+}
+
+// Replacing carlos.prev withdraws its predecessor's sidecar and verdict
+// first, so a copy that dies part way leaves a carlos.prev nothing vouches
+// for, never the new bytes under the old verdict.
+func TestDecidePrevForgetsTheOldVerdictBeforeTheCopy(t *testing.T) {
+	f, _ := floorFixture(t, "v0.31.0", "v0.32.0")
+	putFloor(t, f.store, "v0.30.0")
+	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v0.30.0\n"), 0o755)
+	writePrevVersion(f.a.optDir, "v0.30.0")
+	writeFileDurable(filepath.Join(f.a.optDir, moves.PrevAllowedFile), []byte("v0.30.0\n"), 0o644)
+	// The copy's temp file cannot be created.
+	os.Mkdir(systemPrevPath(f.a.optDir)+".tmp", 0o755)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeRefused {
+		t.Fatalf("result = %+v", r)
+	}
+	for _, name := range []string{moves.PrevAllowedFile, moves.PrevVersionFile} {
+		if _, err := os.Stat(filepath.Join(f.a.optDir, name)); err == nil {
+			t.Errorf("%s survived a failed replacement of carlos.prev", name)
+		}
+	}
+}
+
+// Moves spec §11 (round-6 finding 5): while a row is held, no activating
+// path takes the box below the release it runs, whatever the floor allows.
+func TestHeldParticipantRefusesEveryDowngrade(t *testing.T) {
+	const downgrade = "a participant in a held operation does not downgrade"
+	for _, held := range []bool{true, false} {
+		t.Run(fmt.Sprintf("held=%v", held), func(t *testing.T) {
+			// install
+			f, _ := floorFixture(t, "v0.32.0", "v0.31.0")
+			putFloor(t, f.store, "v0.30.0")
+			if held {
+				f.holdRow("app.example.com")
+			}
+			f.a.Run(context.Background(), false)
+			r := f.result()
+			if held && (r == nil || r.Outcome != systemOutcomeRefused || !strings.Contains(r.Reason, downgrade) || f.onDisk() != "v0.32.0") {
+				t.Fatalf("held install: result %+v, on disk %q", r, f.onDisk())
+			}
+			if !held && (r == nil || r.Outcome != systemOutcomeApplied || f.onDisk() != "v0.31.0") {
+				t.Fatalf("unheld install: result %+v, on disk %q", r, f.onDisk())
+			}
+
+			// rollback
+			f, req := floorFixture(t, "v0.32.0", "v0.33.0")
+			armLocalFloor(t, f.a.dataDir, "v0.30.0")
+			if held {
+				f.holdRow("app.example.com")
+			}
+			j := f.brokenBox("v0.32.0", "v0.31.0", "v0.31.0")
+			f.a.rollback(context.Background(), req, "gate: test", &j)
+			r = f.result()
+			if held && (r == nil || r.Outcome != systemOutcomeRollbackFailed || !strings.Contains(r.Reason, downgrade) || f.onDisk() != "v0.32.0") {
+				t.Fatalf("held rollback: result %+v, on disk %q", r, f.onDisk())
+			}
+			if !held && (r == nil || r.Outcome != systemOutcomeRolledBack || f.onDisk() != "v0.31.0") {
+				t.Fatalf("unheld rollback: result %+v, on disk %q", r, f.onDisk())
+			}
+
+			// restoreFiles, which recovery calls without rollback
+			f, _ = floorFixture(t, "v0.32.0", "v0.33.0")
+			armLocalFloor(t, f.a.dataDir, "v0.30.0")
+			if held {
+				f.holdRow("app.example.com")
+			}
+			j = f.brokenBox("v0.32.0", "v0.31.0", "v0.31.0")
+			_, err := f.a.restoreFiles(context.Background(), &j)
+			if held && (err == nil || !strings.Contains(err.Error(), downgrade) || f.onDisk() != "v0.32.0") {
+				t.Fatalf("held restore: err %v, on disk %q", err, f.onDisk())
+			}
+			if !held && (err != nil || f.onDisk() != "v0.31.0") {
+				t.Fatalf("unheld restore: err %v, on disk %q", err, f.onDisk())
+			}
+		})
+	}
+}
+
+// D13: the floor is armed by publishing its object, not by the switch. A
+// deployment that never published it behaves as main, held rows and all,
+// and never opens the registry for the floor. Once armed, turning the
+// switch off does not disarm it.
+func TestFloorIsDormantWithoutTheObject(t *testing.T) {
+	t.Setenv(moves.SwitchEnv, "")
+	counting := func(f *applyFixture) *int {
+		n := 0
+		open := f.a.openRegistry
+		f.a.openRegistry = func() (*registry.Registry, error) { n++; return open() }
+		return &n
+	}
+
+	f, _ := floorFixture(t, "v0.32.0", "v0.31.0")
+	f.holdRow("app.example.com")
+	opened := counting(f)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied || f.onDisk() != "v0.31.0" {
+		t.Fatalf("install: result %+v, on disk %q", r, f.onDisk())
+	}
+	if *opened != 0 {
+		t.Fatalf("an unarmed install opened the registry %d times", *opened)
+	}
+	// The activation guard creates .moves for its lock on every box (fix
+	// round 2); an unarmed install writes no floor into it.
+	for _, name := range []string{moves.FloorFile, moves.FloorMinReleaseFile} {
+		if _, err := os.Stat(filepath.Join(f.a.dataDir, name)); err == nil {
+			t.Fatalf("an unarmed install wrote %s", name)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(f.a.optDir, moves.PrevAllowedFile)); err == nil {
+		t.Fatal("an unarmed install wrote a verdict")
+	}
+
+	f, req := floorFixture(t, "v0.32.0", "v0.33.0")
+	f.holdRow("app.example.com")
+	opened = counting(f)
+	j := f.brokenBox("v0.32.0", "v0.31.0", "")
+	f.a.rollback(context.Background(), req, "gate: test", &j)
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeRolledBack || f.onDisk() != "v0.31.0" {
+		t.Fatalf("rollback: result %+v, on disk %q", r, f.onDisk())
+	}
+	if *opened != 0 {
+		t.Fatalf("an unarmed rollback opened the registry %d times", *opened)
+	}
+
+	f, _ = floorFixture(t, "v0.32.0", "v0.33.0")
+	f.holdRow("app.example.com")
+	opened = counting(f)
+	j = f.brokenBox("v0.32.0", "v0.31.0", "")
+	if _, err := f.a.restoreFiles(context.Background(), &j); err != nil || f.onDisk() != "v0.31.0" {
+		t.Fatalf("restore: err %v, on disk %q", err, f.onDisk())
+	}
+	if *opened != 0 {
+		t.Fatalf("an unarmed restore opened the registry %d times", *opened)
+	}
+
+	// Armed on disk, the switch still off: a below-floor carlos.prev stays put.
+	f, _ = floorFixture(t, "v0.32.0", "v0.33.0")
+	armLocalFloor(t, f.a.dataDir, "v0.30.0")
+	j = f.brokenBox("v0.32.0", "v0.29.0", "v0.29.0")
+	if _, err := f.a.restoreFiles(context.Background(), &j); err == nil || !strings.Contains(err.Error(), "moves protocol floor: v0.29.0 is below v0.30.0") {
+		t.Fatalf("armed restore with the switch off: err %v", err)
+	}
+	if f.onDisk() != "v0.32.0" {
+		t.Fatalf("on disk %q", f.onDisk())
+	}
+}
+
+// duringStaging runs change when the apply runs the staged candidate's
+// `version`, which is the middle of staging: after the early activation
+// check, before the install puts anything in place.
+func (f *applyFixture) duringStaging(change func()) {
+	staged := filepath.Join(f.a.stagingDir(), "carlos")
+	run := f.a.ops.run
+	once := false
+	f.a.ops.run = func(ctx context.Context, d time.Duration, name string, args ...string) (string, error) {
+		if name == staged && !once {
+			once = true
+			change()
+		}
+		return run(ctx, d, name, args...)
+	}
+}
+
+// Fix round 1, finding 1: the early check can go stale while the candidate
+// is staged. The install checks again at the rename, under the floor lock
+// and with the held rows frozen, and a refusal there leaves the box as it
+// was: the binary untouched, no journal, and the quiesced passes re-armed.
+func TestActivationIsCheckedAgainAtTheRename(t *testing.T) {
+	for _, tc := range []struct {
+		name, running, target, want string
+		change                      func(f *applyFixture)
+	}{
+		{"a floor raised during staging", "v0.31.0", "v0.32.0", "moves protocol floor: v0.32.0 is below v0.33.0",
+			func(f *applyFixture) { armLocalFloor(t, f.a.dataDir, "v0.33.0") }},
+		{"a hold set during staging", "v0.32.0", "v0.31.0", "a participant in a held operation does not downgrade",
+			func(f *applyFixture) { f.holdRow("app.example.com") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := floorFixture(t, tc.running, tc.target)
+			putFloor(t, f.store, "v0.30.0")
+			f.duringStaging(func() { tc.change(f) })
+			if err := f.a.Run(context.Background(), false); err != nil {
+				t.Fatal(err)
+			}
+			r := f.result()
+			if r == nil || r.Outcome != systemOutcomeRefused || !strings.Contains(r.Reason, tc.want) {
+				t.Fatalf("result = %+v", r)
+			}
+			if f.onDisk() != tc.running {
+				t.Fatalf("on disk %q, want %s", f.onDisk(), tc.running)
+			}
+			if j, _ := readSystemJournal(f.a.optDir); j != nil {
+				t.Fatalf("journal left open: %+v", j)
+			}
+			joined := strings.Join(f.calls, "\n")
+			if !strings.Contains(joined, "systemctl start carlos-adopt.timer") {
+				t.Fatalf("the quiesced passes were not re-armed:\n%s", joined)
+			}
+			if strings.Contains(joined, "systemctl restart carlos-edge") {
+				t.Fatalf("a refused install restarted the edge:\n%s", joined)
+			}
+		})
+	}
+}
+
+// Fix round 1, finding 2: a gated journal is finished forward only when its
+// target is at or above the floor armed now. Below it, recovery goes back
+// to carlos.prev, which restoreFiles judges in turn.
+func TestForwardRecoveryChecksTheFloor(t *testing.T) {
+	for _, tc := range []struct {
+		name, prev, want string
+		ok               bool
+	}{
+		{"carlos.prev below the floor too", "v0.30.0", "v0.31.0", false},
+		{"carlos.prev at the floor", "v0.32.0", "v0.32.0", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := floorFixture(t, "v0.30.0", "v0.31.0")
+			f.brokenBox("v0.31.0", tc.prev, tc.prev)
+			f.a.journal(systemJournal{Phase: systemPhaseGated, Target: "v0.31.0", PrevBuild: tc.prev, StartedAt: f.now})
+			armLocalFloor(t, f.a.dataDir, "v0.32.0")
+			f.edgeStartedThisBoot = false
+			err := f.a.Run(context.Background(), true)
+			if ap, _ := readSystemApplied(f.a.optDir); ap != nil && ap.Version == "v0.31.0" {
+				t.Fatalf("a below-floor target was finished forward: %+v", ap)
+			}
+			j, _ := readSystemJournal(f.a.optDir)
+			if f.onDisk() != tc.want {
+				t.Fatalf("on disk %q, want %s", f.onDisk(), tc.want)
+			}
+			if tc.ok && (err != nil || j != nil) {
+				t.Fatalf("err %v, journal %+v", err, j)
+			}
+			if !tc.ok && (err == nil || !strings.Contains(err.Error(), "moves protocol floor") || j == nil) {
+				t.Fatalf("err %v, journal %+v", err, j)
+			}
+		})
+	}
+}
+
+// restoreFiles puts carlos.prev in place under the floor lock: a floor
+// writer holding it holds the restore off.
+func TestRestoreWaitsForTheFloorLock(t *testing.T) {
+	f, _ := floorFixture(t, "v0.32.0", "v0.33.0")
+	armLocalFloor(t, f.a.dataDir, "v0.30.0")
+	j := f.brokenBox("v0.32.0", "v0.31.0", "v0.31.0")
+	held, free := make(chan struct{}), make(chan struct{})
+	go withFloorLock(f.a.dataDir, false, func(*movesDir) error {
+		close(held)
+		<-free
+		return nil
+	})
+	<-held
+	done := make(chan error, 1)
+	go func() { _, err := f.a.restoreFiles(context.Background(), &j); done <- err }()
+	time.Sleep(300 * time.Millisecond)
+	// The bytes, not f.onDisk: the fake ops are the restore's while it runs.
+	if b, _ := os.ReadFile(systemBinaryPath(f.a.optDir)); !strings.Contains(string(b), "v0.32.0") {
+		close(free)
+		t.Fatalf("restored while the floor lock was held: %q", b)
+	}
+	close(free)
+	if err := <-done; err != nil || f.onDisk() != "v0.31.0" {
+		t.Fatalf("after the lock: err %v, on disk %q", err, f.onDisk())
+	}
+}
+
+// The install's rename waits for the floor lock: a floor writer that takes
+// it after the journal (at the quiesce) holds the binary where it is.
+func TestInstallRenameWaitsForTheFloorLock(t *testing.T) {
+	f, _ := floorFixture(t, "v0.31.0", "v0.32.0")
+	putFloor(t, f.store, "v0.30.0")
+	var duringLock []byte
+	held := make(chan struct{})
+	freed := make(chan struct{})
+	systemctl := f.a.ops.systemctl
+	once := false
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "stop" && !once {
+			once = true
+			go func() {
+				defer close(freed)
+				withFloorLock(f.a.dataDir, false, func(*movesDir) error {
+					close(held)
+					time.Sleep(time.Second)
+					duringLock, _ = os.ReadFile(systemBinaryPath(f.a.optDir))
+					return nil
+				})
+			}()
+			<-held
+		}
+		return systemctl(args...)
+	}
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	<-freed
+	if !strings.Contains(string(duringLock), "carlos v0.31.0") {
+		t.Fatalf("the binary was replaced while the floor lock was held: %q", duringLock)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied || f.onDisk() != "v0.32.0" {
+		t.Fatalf("result %+v, on disk %q", r, f.onDisk())
+	}
+}
+
+// ---- fix round 2: one invariant. No executable is renamed into place, and
+// no journal is finished, unless the floor and hold check ran under
+// floor.lock and WithHoldsFrozen immediately before that step. ----
+
+// unitActivity fakes systemctl's view of the root passes' triggers, so a
+// test can see which were active before a step and after it.
+func (f *applyFixture) unitActivity(active map[string]bool) {
+	systemctl := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		switch args[0] {
+		case "is-active":
+			if len(args) > 1 && args[1] != systemEdgeUnit {
+				var out []string
+				for _, u := range args[1:] {
+					if active[u] {
+						out = append(out, "active")
+					} else {
+						out = append(out, "inactive")
+					}
+				}
+				f.calls = append(f.calls, "systemctl "+strings.Join(args, " "))
+				return strings.Join(out, "\n") + "\n", nil
+			}
+		case "stop":
+			for _, u := range args[1:] {
+				active[u] = false
+			}
+		case "start":
+			for _, u := range args[1:] {
+				active[u] = true
+			}
+		}
+		return systemctl(args...)
+	}
+}
+
+func copyActivity(m map[string]bool) map[string]bool {
+	c := map[string]bool{}
+	for k, v := range m {
+		c[k] = v
+	}
+	return c
+}
+
+// First arming, during staging: the agent arms a floor on a box that had
+// none when the apply began. The rename refuses.
+func TestFirstFloorArmedDuringStagingRefusesTheRename(t *testing.T) {
+	f, _ := floorFixture(t, "v0.31.0", "v0.32.0")
+	f.duringStaging(func() {
+		if err := writeLocalFloor(f.a.dataDir, moves.Floor{Min: 1, MinRelease: "v0.33.0"}); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeRefused || !strings.Contains(r.Reason, "moves protocol floor: v0.32.0 is below v0.33.0") {
+		t.Fatalf("result = %+v", r)
+	}
+	if f.onDisk() != "v0.31.0" {
+		t.Fatalf("on disk %q", f.onDisk())
+	}
+}
+
+// First arming, between the rule and the rename: the guard holds floor.lock
+// even on a box with no floor yet (it creates .moves for it), so the agent's
+// first arming waits until the rename is done and cannot slip in between.
+func TestFirstArmingWaitsForTheActivationLock(t *testing.T) {
+	f, _ := floorFixture(t, "v0.31.0", "v0.32.0")
+	armed := make(chan error, 1)
+	f.a.beforeSwap = func() {
+		go func() { armed <- writeLocalFloor(f.a.dataDir, moves.Floor{Min: 1, MinRelease: "v0.40.0"}) }()
+		time.Sleep(300 * time.Millisecond)
+		if _, err := os.Stat(filepath.Join(f.a.dataDir, moves.FloorFile)); err == nil {
+			t.Error("a first floor was armed between the activation check and the rename")
+		}
+	}
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied {
+		t.Fatalf("result = %+v", r)
+	}
+	if err := <-armed; err != nil {
+		t.Fatal(err)
+	}
+	if lf, _ := readLocalFloor(f.a.dataDir); lf == nil || lf.MinRelease != "v0.40.0" {
+		t.Fatalf("the agent's arming after the rename = %+v", lf)
+	}
+}
+
+// Forward recovery re-checks at the step it guards: a floor raised while
+// recovery stages the gated build's plan stops it being finished forward.
+func TestForwardRecoveryRechecksAfterStagePlan(t *testing.T) {
+	f, _ := floorFixture(t, "v0.30.0", "v0.31.0")
+	f.brokenBox("v0.31.0", "v0.30.0", "v0.30.0")
+	f.a.journal(systemJournal{Phase: systemPhaseGated, Target: "v0.31.0", PrevBuild: "v0.30.0", StartedAt: f.now})
+	armLocalFloor(t, f.a.dataDir, "v0.30.0")
+	bin := systemBinaryPath(f.a.optDir)
+	run := f.a.ops.run
+	f.a.ops.run = func(ctx context.Context, d time.Duration, name string, args ...string) (string, error) {
+		if name == bin && len(args) > 0 && args[0] == "bootstrap" {
+			if err := writeLocalFloor(f.a.dataDir, moves.Floor{Min: 1, MinRelease: "v0.32.0"}); err != nil {
+				t.Error(err)
+			}
+		}
+		return run(ctx, d, name, args...)
+	}
+	f.edgeStartedThisBoot = false
+	err := f.a.Run(context.Background(), true)
+	if ap, _ := readSystemApplied(f.a.optDir); ap != nil && ap.Version == "v0.31.0" {
+		t.Fatalf("finished forward below a floor raised during stagePlan: %+v", ap)
+	}
+	if err == nil || !strings.Contains(err.Error(), "moves protocol floor") {
+		t.Fatalf("err = %v", err)
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j == nil {
+		t.Fatal("journal removed")
+	}
+}
+
+// A restore refused after the quiesce (the floor rose during the copy) puts
+// the root passes' triggers back as they were, and keeps the journal.
+func TestRefusedRestoreLeavesTheRootPassesAsTheyWere(t *testing.T) {
+	f, _ := floorFixture(t, "v0.32.0", "v0.33.0")
+	armLocalFloor(t, f.a.dataDir, "v0.30.0")
+	j := f.brokenBox("v0.32.0", "v0.31.0", "v0.31.0")
+	active := map[string]bool{"carlos-adopt.timer": true, "carlos-adopt.path": true, "carlos-stage.path": false, "carlos-restart.path": true}
+	before := copyActivity(active)
+	f.unitActivity(active)
+	systemctl := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		out, err := systemctl(args...)
+		if args[0] == "stop" {
+			armLocalFloor(t, f.a.dataDir, "v0.33.0")
+		}
+		return out, err
+	}
+	_, err := f.a.restoreFiles(context.Background(), &j)
+	if err == nil || !strings.Contains(err.Error(), "moves protocol floor: v0.31.0 is below v0.33.0") {
+		t.Fatalf("err = %v", err)
+	}
+	for u, was := range before {
+		if active[u] != was {
+			t.Errorf("%s active = %v after the refusal, was %v", u, active[u], was)
+		}
+	}
+	if f.onDisk() != "v0.32.0" {
+		t.Fatalf("on disk %q", f.onDisk())
+	}
+	if _, err := os.Stat(systemBinaryPath(f.a.optDir) + ".restore"); err == nil {
+		t.Fatal("the restore copy was left behind")
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j == nil {
+		t.Fatal("the recovery journal was dropped")
+	}
+}
+
+// An install refused at the rename starts the paused triggers again first,
+// and drops the journal only once they are started.
+func TestRefusedInstallRearmsBeforeDroppingTheJournal(t *testing.T) {
+	f, _ := floorFixture(t, "v0.31.0", "v0.32.0")
+	putFloor(t, f.store, "v0.30.0")
+	active := map[string]bool{"carlos-adopt.timer": true, "carlos-adopt.path": true, "carlos-stage.path": true, "carlos-restart.path": false}
+	before := copyActivity(active)
+	f.unitActivity(active)
+	systemctl := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "start" {
+			if j, _ := readSystemJournal(f.a.optDir); j == nil {
+				t.Error("the journal was dropped before the paused passes were started again")
+			}
+		}
+		return systemctl(args...)
+	}
+	f.duringStaging(func() { armLocalFloor(t, f.a.dataDir, "v0.33.0") })
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeRefused {
+		t.Fatalf("result = %+v", r)
+	}
+	for u, was := range before {
+		if active[u] != was {
+			t.Errorf("%s active = %v, was %v", u, active[u], was)
+		}
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Fatalf("journal left: %+v", j)
+	}
+}
+
+// When starting them again fails, the run says so and fails, the retry
+// state stays on disk, and the next run (here the OnFailure recovery)
+// starts them. The journal does not stay: its units would pick carlos.prev,
+// and an older carlos.prev would restore itself over a binary that never
+// changed.
+func TestRefusedInstallWhoseRearmFailsSaysSoAndRetries(t *testing.T) {
+	f, _ := floorFixture(t, "v0.31.0", "v0.32.0")
+	putFloor(t, f.store, "v0.30.0")
+	active := map[string]bool{"carlos-adopt.timer": true, "carlos-adopt.path": true, "carlos-stage.path": true, "carlos-restart.path": true}
+	before := copyActivity(active)
+	f.unitActivity(active)
+	failStart := true
+	systemctl := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "start" && failStart {
+			return "", errors.New("unit masked")
+		}
+		return systemctl(args...)
+	}
+	f.duringStaging(func() { armLocalFloor(t, f.a.dataDir, "v0.33.0") })
+	err := f.a.Run(context.Background(), false)
+	if err == nil || !strings.Contains(err.Error(), "could not be started again") {
+		t.Fatalf("Run err = %v", err)
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeRefused || !strings.Contains(r.Reason, "could not be started again: unit masked") {
+		t.Fatalf("result = %+v", r)
+	}
+	if _, err := os.Stat(f.a.file(rearmPendingFile)); err != nil {
+		t.Fatalf("no retry state: %v", err)
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Fatalf("journal kept: %+v", j)
+	}
+	if f.onDisk() != "v0.31.0" {
+		t.Fatalf("on disk %q", f.onDisk())
+	}
+
+	failStart = false
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(f.a.file(rearmPendingFile)); err == nil {
+		t.Fatal("retry state left after the passes started")
+	}
+	for u, was := range before {
+		if active[u] != was {
+			t.Errorf("%s active = %v, was %v", u, active[u], was)
+		}
+	}
+	if f.onDisk() != "v0.31.0" {
+		t.Fatalf("the retry changed the binary: %q", f.onDisk())
+	}
+}
+
+// F15's dormancy rule for the lock: on a box with no floor, an activation
+// that cannot create .moves for its lock (a read-only data dir here) logs
+// it and goes ahead as main's would.
+func TestUnarmedBoxWithoutALockDirUpdatesAsMain(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the read-only mode")
+	}
+	f, _ := floorFixture(t, "v0.31.0", "v0.32.0")
+	if err := os.Chmod(f.a.dataDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(f.a.dataDir, 0o755) })
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied || f.onDisk() != "v0.32.0" {
+		t.Fatalf("result %+v, on disk %q", r, f.onDisk())
+	}
+}
+
+// ---- fix round 3: one guard, both locks, no unlocked path on contention ----
+
+// shortFloorLockWait makes a contended floor.lock time out quickly.
+func shortFloorLockWait(t *testing.T) {
+	old := floorLockWait
+	floorLockWait = 200 * time.Millisecond
+	t.Cleanup(func() { floorLockWait = old })
+}
+
+// holdFloorLock takes floor.lock as a writer would, without publishing
+// anything, until the returned func is called.
+func holdFloorLock(t *testing.T, dataDir string) func() {
+	t.Helper()
+	held, free, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := withFloorLock(dataDir, true, func(*movesDir) error {
+			close(held)
+			<-free
+			return nil
+		}); err != nil {
+			t.Error(err)
+		}
+	}()
+	<-held
+	return func() { close(free); <-done }
+}
+
+// A writer holding floor.lock has not necessarily published yet: a reader
+// that times out on it must not go ahead unlocked. The apply is deferred,
+// and nothing is activated.
+func TestContendedFloorLockDefersTheInstall(t *testing.T) {
+	shortFloorLockWait(t)
+	f, _ := floorFixture(t, "v0.31.0", "v0.32.0")
+	unlock := holdFloorLock(t, f.a.dataDir)
+	defer unlock()
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeDeferred || !strings.Contains(r.Reason, "another writer holds the floor lock") {
+		t.Fatalf("result = %+v", r)
+	}
+	if f.onDisk() != "v0.31.0" {
+		t.Fatalf("activated under a contended lock: on disk %q", f.onDisk())
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j != nil {
+		t.Fatalf("journal left: %+v", j)
+	}
+}
+
+// With a floor armed, the guard freezes the holds even where the version
+// being made current is the one already on disk (a journal finish).
+func TestForwardFinishFreezesTheHolds(t *testing.T) {
+	f, _ := floorFixture(t, "v0.30.0", "v0.31.0")
+	f.brokenBox("v0.31.0", "v0.30.0", "v0.30.0")
+	f.a.journal(systemJournal{Phase: systemPhaseGated, Target: "v0.31.0", PrevBuild: "v0.30.0", StartedAt: f.now})
+	armLocalFloor(t, f.a.dataDir, "v0.30.0")
+	frozen := 0
+	open := f.a.openRegistry
+	f.a.openRegistry = func() (*registry.Registry, error) { frozen++; return open() }
+	f.edgeStartedThisBoot = false
+	if err := f.a.Run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if ap, _ := readSystemApplied(f.a.optDir); ap == nil || ap.Version != "v0.31.0" {
+		t.Fatalf("not finished forward: %+v", ap)
+	}
+	if frozen == 0 {
+		t.Fatal("the forward finish did not freeze the holds")
+	}
+}
+
+// The backward recovery's own finish (result and journal removal) is
+// guarded too: a floor raised after the restore's rename, before the
+// finish, keeps the journal.
+func TestBackwardRecoveryFinishRechecksTheFloor(t *testing.T) {
+	f, _ := floorFixture(t, "v0.31.0", "v0.32.0")
+	armLocalFloor(t, f.a.dataDir, "v0.30.0")
+	f.brokenBox("v0.31.0", "v0.30.0", "v0.30.0")
+	systemctl := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "restart" {
+			armLocalFloor(t, f.a.dataDir, "v0.31.0")
+		}
+		return systemctl(args...)
+	}
+	f.edgeStartedThisBoot = true
+	err := f.a.Run(context.Background(), true)
+	if err == nil || !strings.Contains(err.Error(), "moves protocol floor: v0.30.0 is below v0.31.0") {
+		t.Fatalf("err = %v", err)
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j == nil {
+		t.Fatal("the journal was finished below a floor raised before the finish")
+	}
+}
+
+// A restore refused before its rename whose rearm then fails records the
+// units it paused (as they were before the quiesce) in rearm-pending.json.
+// The next recovery starts them first, and only then refuses again.
+func TestRefusedRestoreWhoseRearmFailsIsRetriedFirst(t *testing.T) {
+	f, _ := floorFixture(t, "v0.32.0", "v0.33.0")
+	armLocalFloor(t, f.a.dataDir, "v0.30.0")
+	j := f.brokenBox("v0.32.0", "v0.31.0", "v0.31.0")
+	active := map[string]bool{"carlos-adopt.timer": true, "carlos-adopt.path": true, "carlos-stage.path": false, "carlos-restart.path": true}
+	before := copyActivity(active)
+	f.unitActivity(active)
+	failStart := true
+	systemctl := f.a.ops.systemctl
+	var order []string
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "start" {
+			order = append(order, "start")
+			if failStart {
+				return "", errors.New("unit masked")
+			}
+		}
+		out, err := systemctl(args...)
+		if args[0] == "stop" && failStart {
+			armLocalFloor(t, f.a.dataDir, "v0.33.0")
+		}
+		return out, err
+	}
+	if _, err := f.a.restoreFiles(context.Background(), &j); err == nil || !strings.Contains(err.Error(), "could not be started again") {
+		t.Fatalf("err = %v", err)
+	}
+	var p rearmPending
+	if err := readJSONFile(f.a.file(rearmPendingFile), &p); err != nil {
+		t.Fatalf("no retry state: %v", err)
+	}
+	if want := []string{"carlos-adopt.timer", "carlos-adopt.path", "carlos-restart.path"}; !slices.Equal(p.Units, want) {
+		t.Fatalf("pending units = %v, want %v (as they were before the quiesce)", p.Units, want)
+	}
+
+	failStart = false
+	f.edgeStartedThisBoot = false
+	err := f.a.Run(context.Background(), true)
+	if err == nil || !strings.Contains(err.Error(), "moves protocol floor") {
+		t.Fatalf("recovery err = %v", err)
+	}
+	if len(order) < 2 || order[len(order)-1] != "start" {
+		t.Fatalf("the recovery did not start the pending passes: %v", order)
+	}
+	if _, err := os.Stat(f.a.file(rearmPendingFile)); err == nil {
+		t.Fatal("retry state left after the passes started")
+	}
+	for u, was := range before {
+		if active[u] != was {
+			t.Errorf("%s active = %v, was %v", u, active[u], was)
+		}
+	}
+	if j, _ := readSystemJournal(f.a.optDir); j == nil {
+		t.Fatal("journal dropped")
 	}
 }

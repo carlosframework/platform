@@ -95,6 +95,7 @@ import (
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/mail"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -291,7 +292,7 @@ func serve() {
 	// Before the server exists: every door that seals reads this switch.
 	appconfig.SetBoundSealing(secretsEnvelopeV2())
 	geoReader := consoleGeoReader(strings.TrimSpace(os.Getenv("CONSOLE_GEOIP_DB")))
-	srv, err := console.NewServer(console.Config{
+	cfg := console.Config{
 		Origin:   origin,
 		Keymail:  envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
 		Registry: envOr("CARLOS_REGISTRY", "/data/registry.db"),
@@ -302,6 +303,9 @@ func serve() {
 		// correctly draws no bucket node.
 		Bucket:     os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
 		HomeRegion: strings.TrimSpace(os.Getenv("CONSOLE_HOME_REGION")),
+		// The deployment's AWS account id, the trust anchor of the Phase 1
+		// move door's box identity check (unset: no box verifies).
+		AWSAccount: strings.TrimSpace(os.Getenv("CARLOS_AWS_ACCOUNT")),
 		AppRegions: appRegionsSwitch(os.Getenv("CONSOLE_APP_REGIONS")),
 		// GeoIP (geoip spec §11.3): the CONSOLE_GEOIP_DB override when set,
 		// otherwise the follower of this box's own edge mirror.
@@ -383,7 +387,12 @@ func serve() {
 		// owners (discussion #176). Unset is the owner-only console.
 		SystemOperators: systemOperators(),
 		PlatformDomain:  platformDomain(),
-	}, st)
+	}
+	// The Phase 1 moves switch (CARLOS_MOVES_PHASE1, off by default, index
+	// D13): applied after the literal so a test can prove it reaches the
+	// config (applyMovesSwitch).
+	applyMovesSwitch(&cfg, os.Getenv)
+	srv, err := console.NewServer(cfg, st)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -395,6 +404,9 @@ func serve() {
 	go srv.StartAlertWatcher(context.Background())
 	// The geoip orphan sweep and D1 expiry, at startup and daily.
 	srv.StartGeoipJobs(context.Background())
+	// The moves console record (moves Task 13): only with the switch on,
+	// best-effort, logged by the method itself.
+	go srv.PublishMovesConsole(context.Background())
 	// The senders migration's tail (tenant-email senders design §5): once a
 	// release has passed with every console writing senders/app.json, an
 	// operator sets CARLOS_MAIL_LEGACY_SWEEP=1 and the next start deletes the
@@ -1297,6 +1309,13 @@ func dbDoorWiring() (bucket, region, prefix, placement string) {
 		return "", "", "", placement
 	}
 	return cfg.Bucket, cfg.Region, cfg.Prefix, placement
+}
+
+// applyMovesSwitch sets console.Config.MovesEnabled from the Phase 1 moves
+// switch, moves.SwitchEnv. Off (the default) leaves the console answering
+// exactly as main does today.
+func applyMovesSwitch(cfg *console.Config, getenv func(string) string) {
+	cfg.MovesEnabled = moves.Enabled(getenv)
 }
 
 func hostClaimEnabled(getenv func(string) string) bool {

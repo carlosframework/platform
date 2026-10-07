@@ -223,18 +223,32 @@ var closedDoors = []string{
 // is unreachable by every service principal. Both are failures worth catching
 // at build time rather than in production.
 func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
+	// Doors registered only behind a switch. Each is in the source (the
+	// default-deny scan sees it) and may be absent from cliRoles only while
+	// its switch is off. The host claim's are closed doors (the zero Set);
+	// CARLOS_MOVES_PHASE1's resolve keeps the Instance role so a service
+	// token meets the family's 404 rather than the role gate's 403.
 	hostClaimDoors := []string{
 		"POST /api/cli/ops/hosts/{host}/resolve/inspect",
 		"POST /api/cli/ops/hosts/{host}/resolve",
 	}
+	movesDoors := []string{
+		"POST /api/cli/apps/{account}/{app}/instances/{host}/move/resolve",
+	}
 	registered := scanCLISource(t).gated
 	for _, tc := range []struct {
-		name    string
-		enabled bool
-	}{{"flag-off", false}, {"flag-on", true}} {
+		name      string
+		hostClaim bool
+		moves     bool
+	}{
+		{"flag-off", false, false},
+		{"flag-on", true, false},
+		{"moves-on", false, true},
+		{"flag-on-moves-on", true, true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := openTestStore(t)
-			s, err := NewServer(Config{Origin: "https://console.example", Keymail: "https://keymail.example", HostClaim: tc.enabled}, st)
+			s, err := NewServer(Config{Origin: "https://console.example", Keymail: "https://keymail.example", HostClaim: tc.hostClaim, MovesEnabled: tc.moves}, st)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -245,7 +259,7 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 				}
 			}
 			wantClosed := append([]string(nil), closedDoors...)
-			if tc.enabled {
+			if tc.hostClaim {
 				wantClosed = append(wantClosed, hostClaimDoors...)
 			}
 			sort.Strings(empty)
@@ -254,8 +268,9 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 				t.Errorf("doors registered with an empty role set: got %q, want %q", empty, wantClosed)
 			}
 
-			// Only these named routes may be absent with the flag off. All
-			// source registrations remain subject to the default-deny scan.
+			// Only these named routes may be absent with their switch off.
+			// All source registrations remain subject to the default-deny
+			// scan.
 			wantRegistered := make(map[string]bool)
 			for _, pattern := range registered {
 				wantRegistered[pattern] = true
@@ -264,12 +279,24 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 				if !wantRegistered[pattern] {
 					t.Errorf("host claim route missing from source: %s", pattern)
 				}
-				if !tc.enabled {
+				if !tc.hostClaim {
 					delete(wantRegistered, pattern)
 				}
 				set, present := s.cliRoles[pattern]
-				if present != tc.enabled || (present && !set.Empty()) {
-					t.Errorf("%s: present=%v empty=%v, want present=%v and no service roles", pattern, present, set.Empty(), tc.enabled)
+				if present != tc.hostClaim || (present && !set.Empty()) {
+					t.Errorf("%s: present=%v empty=%v, want present=%v and no service roles", pattern, present, set.Empty(), tc.hostClaim)
+				}
+			}
+			for _, pattern := range movesDoors {
+				if !wantRegistered[pattern] {
+					t.Errorf("moves route missing from source: %s", pattern)
+				}
+				if !tc.moves {
+					delete(wantRegistered, pattern)
+				}
+				set, present := s.cliRoles[pattern]
+				if present != tc.moves || (present && set.Empty()) {
+					t.Errorf("%s: present=%v empty=%v, want present=%v and a role set", pattern, present, set.Empty(), tc.moves)
 				}
 			}
 			for pattern := range wantRegistered {

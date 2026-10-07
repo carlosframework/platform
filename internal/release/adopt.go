@@ -289,6 +289,12 @@ func stageBlocked(err error) bool {
 		errors.Is(err, syscall.EACCES)
 }
 
+// StageBlocked is stageBlocked for callers outside this package: the
+// relay-or-fail decision a move's held stage makes (MaterializeHeld). EROFS
+// is what ProtectSystem=strict answers a write with, and it is not
+// fs.ErrPermission, so a caller must not substitute that test for this one.
+func StageBlocked(err error) bool { return stageBlocked(err) }
+
 // Pass is one full adoption sweep: group instance routes by (App, Channel),
 // resolve each channel pointer once, verify signatures and artifact sha256s,
 // download/stage missing versions, and repoint live/<host> symlinks.

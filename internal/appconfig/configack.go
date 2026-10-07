@@ -104,6 +104,15 @@ type ConfigAck struct {
 	// too old to read the layer and a new agent rendering an overlay whose
 	// vars the reader does not recognise produce the same map.
 	InstanceConfigETag string `json:"instance_config_etag,omitempty"`
+	// MoveOp, FileSHA256 and BundleETags are written only by a move's held
+	// render (RenderHeld, moves design §9.1), never by a sync pass. MoveOp is
+	// the operation the render was made for, FileSHA256 the hex sha256 of the
+	// file as it stands after the render, and BundleETags the etags of the
+	// "default" and "environment" objects merged into it ("" for one that was
+	// absent or not bound). T3 compares them with what it read itself.
+	MoveOp      string            `json:"move_op,omitempty"`
+	FileSHA256  string            `json:"file_sha256,omitempty"`
+	BundleETags map[string]string `json:"bundle_etags,omitempty"`
 }
 
 // ConfigAckPrefix is where every route's config-adoption ack lives, one

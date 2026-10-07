@@ -25,6 +25,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/schedule"
@@ -160,7 +161,108 @@ type ExecBackend struct {
 	// nested run dir and log socket beneath it, so a test can exercise the
 	// nested layout without writing to /run/carlos.
 	RunDirOverride string
+	// Strict, when non-nil and true for a host, makes every spawn of that
+	// host strict (moves design §5.3): the child starts only inside a group
+	// prepareStrict prepared, which is drained (KillAndEmpty) and closed
+	// when the child exits, and a spawn that cannot be made strict is
+	// refused with ErrStrictRequired. The host package sets it from the hold
+	// view: a host whose record has a move in flight, with the switch on
+	// (Task 14). Nil, or false for a host, is today's spawn exactly.
+	Strict func(host string) bool
+	// prepareStrict is the strict path's seam. Nil: Cgroups.PrepareStrict,
+	// and a nil Cgroups under Strict is ErrStrictRequired. Tests replace
+	// this seam, never the Cgroups field.
+	prepareStrict func(host string, limit cgroup.Limit) (strictProc, error)
+	// strictPreflight is NextSpawnStrict's seam for PrepareStrict's runtime
+	// preflight. Nil: Cgroups.StrictPreflight, the very function
+	// PrepareStrict runs, so S2 and the spawn cannot disagree.
+	strictPreflight func() error
+	// strictGates holds one hostGate per host that has spawned with Strict
+	// set. strictMu guards only the map's lookup and insert, never a start
+	// or any filesystem work, so a stalled start blocks only its own host.
+	strictMu    sync.Mutex
+	strictGates map[string]*hostGate
+	// strictHook, when set, is called at named points of the strict
+	// cleanup path. Test-only: it makes interleavings deterministic.
+	strictHook func(point string)
 }
+
+// hostGate serialises everything that touches one host's group once Strict
+// is wired (moves design §5.3): the ownership check and an ordinary start,
+// a strict spawn taking ownership, the exit path's directory removal, a
+// retry's removal, and S2's read. owner, and owner.pending, are read and
+// written only with mu held. While owner is set, from a strict spawn until
+// its cleanup succeeds (retries included), no other spawn of the host may
+// use the group and nothing but the owner may remove it.
+type hostGate struct {
+	mu    sync.Mutex
+	owner *strictOwner
+}
+
+// gate returns host's gate, creating it.
+func (b *ExecBackend) gate(host string) *hostGate {
+	b.strictMu.Lock()
+	defer b.strictMu.Unlock()
+	if b.strictGates == nil {
+		b.strictGates = map[string]*hostGate{}
+	}
+	g := b.strictGates[host]
+	if g == nil {
+		g = &hostGate{}
+		b.strictGates[host] = g
+	}
+	return g
+}
+
+// lookupGate returns host's gate, or nil if it never had one.
+func (b *ExecBackend) lookupGate(host string) *hostGate {
+	b.strictMu.Lock()
+	defer b.strictMu.Unlock()
+	return b.strictGates[host]
+}
+
+func (b *ExecBackend) hook(point string) {
+	if b.strictHook != nil {
+		b.strictHook(point)
+	}
+}
+
+// ErrStrictGroupInUse is a spawn refused because a strict child of the same
+// host is alive in the host's group: an ordinary child placed beside it
+// would be killed by its exit drain.
+var ErrStrictGroupInUse = errors.New("activator: a strict child of this host is still running in its group")
+
+// ErrStrictCleanupPending is a spawn refused because the host's last strict
+// group has not been cleaned up: its retained handle still owns the group,
+// and a retry's drain would kill anything placed in it.
+var ErrStrictCleanupPending = errors.New("activator: this host's last strict group is still being cleaned up")
+
+// ErrStrictRequired is a spawn refused because its host is in a move and
+// the child could not be started under strict containment (moves design
+// §5.3): no delegated cgroup subtree, a populated or unverifiable group, or
+// a strict start that failed. Nothing was spawned.
+var ErrStrictRequired = errors.New("activator: a host in a move spawns only under strict containment")
+
+// strictProc is what a strict spawn holds for the life of its child.
+// *cgroup.Prepared satisfies it on every build (strict_linux.go,
+// strict_other.go).
+type strictProc interface {
+	Start(*exec.Cmd) error
+	KillAndEmpty(context.Context) error
+	Close() error
+}
+
+var _ strictProc = (*cgroup.Prepared)(nil)
+
+// strictDrainTimeout bounds each KillAndEmpty a strict group's cleanup runs.
+var strictDrainTimeout = 30 * time.Second
+
+// strictCleanupBackoff is the bounded retry schedule for a strict group
+// whose cleanup failed on exit: one more attempt after each wait. When it
+// runs out the handle is still kept, and the host's strict spawns stay
+// refused until the agent restarts: a group that never drained may still
+// hold a process nothing accounts for.
+var strictCleanupBackoff = []time.Duration{time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute}
 
 // execLogLineMax caps one teed log line (spec §5): longer is truncated with
 // a marker, never split into phantom lines.
@@ -206,8 +308,217 @@ func (b *ExecBackend) tier(rt registry.Route) cgroup.Limit {
 // site that bypassed it would compile and silently ship uncapped children;
 // keeping the tier plumbing here makes that a diff a reviewer can see and
 // TestSpawnInCgroupAppliesTheTier can pin.
-func (b *ExecBackend) spawnInCgroup(rt registry.Route, build func() *exec.Cmd) (*exec.Cmd, error) {
-	return b.Cgroups.Start(rt.Host, b.tier(rt), build)
+//
+// Under a move (Strict) it is also the one place a spawn is made strict, so
+// no child shape can start a host's process outside the strict group. The
+// returned settle runs after the child has been reaped: for a strict spawn
+// it drains and closes the group, for a plain one it does nothing.
+//
+// A strict handle owns the host's group from the spawn until its cleanup
+// succeeds (hostGate.owner). While it does, every other spawn of the host
+// is refused, an ordinary one included: the check and an ordinary spawn's
+// start happen under the host's gate, so no strict group can be prepared
+// for the host in between. With Strict nil (a box with no moves wiring)
+// none of this runs and no lock is taken: the spawn is main's exactly.
+func (b *ExecBackend) spawnInCgroup(rt registry.Route, build func() *exec.Cmd) (*exec.Cmd, func(), error) {
+	if b.Strict == nil {
+		cmd, err := b.Cgroups.Start(rt.Host, b.tier(rt), build)
+		return cmd, func() {}, err
+	}
+	strict := b.Strict(rt.Host)
+	g := b.gate(rt.Host)
+	g.mu.Lock()
+	if o := g.owner; o != nil {
+		pending := o.pending
+		g.mu.Unlock()
+		cause := ErrStrictGroupInUse
+		if pending {
+			cause = ErrStrictCleanupPending
+		}
+		if strict {
+			return nil, nil, fmt.Errorf("%s: %w: %w", rt.Host, ErrStrictRequired, cause)
+		}
+		return nil, nil, fmt.Errorf("%s: %w", rt.Host, cause)
+	}
+	if !strict {
+		cmd, err := b.Cgroups.Start(rt.Host, b.tier(rt), build)
+		g.mu.Unlock()
+		return cmd, func() {}, err
+	}
+	o := &strictOwner{}
+	g.owner = o
+	g.mu.Unlock()
+	sp, err := b.prepareStrictProc(rt.Host, b.tier(rt))
+	if err != nil {
+		b.disown(rt.Host, o, false)
+		return nil, nil, fmt.Errorf("%s: %w: %v", rt.Host, ErrStrictRequired, err)
+	}
+	o.sp = sp
+	cmd := build()
+	if err := sp.Start(cmd); err != nil {
+		b.settleStrict(rt.Host, o)
+		return nil, nil, fmt.Errorf("%s: %w: %v", rt.Host, ErrStrictRequired, err)
+	}
+	return cmd, func() { b.settleStrict(rt.Host, o) }, nil
+}
+
+// prepareStrictProc is prepareStrict with its default applied.
+func (b *ExecBackend) prepareStrictProc(host string, limit cgroup.Limit) (strictProc, error) {
+	if b.prepareStrict != nil {
+		return b.prepareStrict(host, limit)
+	}
+	if b.Cgroups == nil {
+		return nil, errors.New("no delegated cgroup subtree")
+	}
+	p, err := b.Cgroups.PrepareStrict(host, limit)
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// strictOwner is the strict handle that owns a host's group. pending
+// (guarded by the host gate's mu) is set once its first cleanup attempt
+// failed and retries own the group. drained records a KillAndEmpty that
+// already succeeded: the handle refuses a second one, so a retry after a
+// failed Close only closes. sp and drained are touched only by the one
+// goroutine running the owner's cleanup at a time.
+type strictOwner struct {
+	sp      strictProc
+	pending bool
+	drained bool
+}
+
+// attempt is one cleanup attempt: drain (unless already drained), then
+// close. It runs outside the host gate (a drain may take strictDrainTimeout);
+// the owner it belongs to keeps every other user of the group out meanwhile.
+func (o *strictOwner) attempt(host string) error {
+	if !o.drained {
+		ctx, cancel := context.WithTimeout(context.Background(), strictDrainTimeout)
+		err := o.sp.KillAndEmpty(ctx)
+		cancel()
+		if err != nil {
+			log.Printf("activator: %s: strict group did not drain: %v", host, err)
+			return err
+		}
+		o.drained = true
+	}
+	if err := o.sp.Close(); err != nil {
+		log.Printf("activator: %s: strict group not closed: %v", host, err)
+		return err
+	}
+	return nil
+}
+
+// settleStrict drains a strict child's group and closes the handle. On
+// success the owner lets go and the exit path's cleanupHost removes the
+// group as before. On a failure the owner stays, marked pending, retried on
+// strictCleanupBackoff: until a retry succeeds every spawn of the host is
+// refused and only the owner may remove the group directory, because the
+// handle's identity is that directory and removing it would strand the
+// handle for ever.
+func (b *ExecBackend) settleStrict(host string, o *strictOwner) {
+	if o.attempt(host) == nil {
+		b.disown(host, o, false)
+		return
+	}
+	b.hook("cleanup-failed")
+	g := b.gate(host)
+	g.mu.Lock()
+	o.pending = true
+	g.mu.Unlock()
+	go b.retryStrictCleanup(host, o, append([]time.Duration(nil), strictCleanupBackoff...))
+}
+
+// disown ends o's ownership of host's group. removeGroup removes the group
+// directory first, under the host gate, so no spawn can recreate it in
+// between: the retry owner's last act.
+func (b *ExecBackend) disown(host string, o *strictOwner, removeGroup bool) {
+	g := b.gate(host)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.owner != o {
+		return
+	}
+	if removeGroup {
+		b.Cgroups.CleanupHost(host)
+	}
+	g.owner = nil
+}
+
+// cleanupHost is the exit path's CleanupHost. With Strict nil it is main's
+// call, with no lock. Otherwise it runs under the host gate and removes
+// nothing while any strict owner, live or pending, holds the group: the
+// owner removes it once its handle is closed.
+func (b *ExecBackend) cleanupHost(host string) {
+	if b.Strict == nil {
+		b.Cgroups.CleanupHost(host)
+		return
+	}
+	g := b.gate(host)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.owner != nil {
+		return
+	}
+	b.hook("exit-cleanup-checked")
+	b.Cgroups.CleanupHost(host)
+}
+
+// retryStrictCleanup retries o's cleanup once after each wait in schedule,
+// a copy taken when the cleanup was queued, and removes the group directory
+// when one succeeds.
+func (b *ExecBackend) retryStrictCleanup(host string, o *strictOwner, schedule []time.Duration) {
+	for i, wait := range schedule {
+		time.Sleep(wait)
+		if o.attempt(host) == nil {
+			b.disown(host, o, true)
+			log.Printf("activator: %s: strict group cleaned up on retry %d", host, i+1)
+			return
+		}
+	}
+	log.Printf("activator: %s: strict group still not cleaned up after %d retries; spawns of this host stay refused until the agent restarts", host, len(schedule))
+}
+
+// strictCleanupPending reports, under the host gate, whether host's group
+// is owned by a strict handle whose cleanup is being retried.
+func (b *ExecBackend) strictCleanupPending(host string) bool {
+	g := b.lookupGate(host)
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.owner != nil && g.owner.pending
+}
+
+// NextSpawnStrict is the source's S2 input (moves design §7.3, §5.3): will
+// host's next spawn be strict? OK only when Strict names the host, the box
+// has a delegated cgroup subtree, PrepareStrict's own runtime preflight
+// passes (the agent placed in that subtree or its supervise child, on a
+// real cgroup2 mount, on a build that supports it), and no earlier strict
+// group of the host awaits cleanup. The per-host group state PrepareStrict
+// also judges (a populated group) is the idle stop's to clear.
+func (b *ExecBackend) NextSpawnStrict(host string) moves.Check {
+	switch {
+	case b.Strict == nil || !b.Strict(host):
+		return moves.Check{Reason: "S2: the next spawn of this host is not strict"}
+	case b.Cgroups.Root() == "":
+		return moves.Check{Reason: "S2: this box has no delegated cgroup subtree, so it cannot spawn strictly"}
+	case b.strictCleanupPending(host):
+		return moves.Check{Reason: "S2: this host's last strict group has not been cleaned up yet"}
+	}
+	preflight := b.strictPreflight
+	if preflight == nil {
+		preflight = b.Cgroups.StrictPreflight
+	}
+	if err := preflight(); err != nil {
+		if errors.Is(err, cgroup.ErrStrictRefused) {
+			return moves.Check{Reason: "S2: the agent is not placed in its delegated cgroup subtree, so it cannot spawn strictly"}
+		}
+		return moves.Check{Reason: "S2: this box cannot spawn strictly"}
+	}
+	return moves.Check{OK: true}
 }
 
 func (b *ExecBackend) liveDir() string             { return filepath.Join(b.OptDir, "live") }
@@ -481,7 +792,7 @@ func (b *ExecBackend) seedChild(ctx context.Context, rt registry.Route) error {
 	// cost is that instance's work. No CleanupHost here — the instance spawn
 	// reuses the dir moments later, and its exit path (or the next agent
 	// start's sweep) removes it.
-	cmd, err := b.spawnInCgroup(rt, func() *exec.Cmd {
+	cmd, settle, err := b.spawnInCgroup(rt, func() *exec.Cmd {
 		cmd := exec.CommandContext(ctx, b.liveLink(host), argv...)
 		// The control-channel vars are agent-owned in BOTH directions here too
 		// (Start's discipline, see withoutVars), and here they are always
@@ -517,6 +828,7 @@ func (b *ExecBackend) seedChild(ctx context.Context, rt registry.Route) error {
 	})
 	if err == nil {
 		err = cmd.Wait()
+		settle()
 	}
 	if err != nil {
 		// WaitDelay reports on the SUCCESS path too: a seed that exits 0 after
@@ -938,7 +1250,7 @@ func (b *ExecBackend) startChild(ctx context.Context, rt registry.Route) (Proc, 
 	// carlos-exec@<host> and the sampler can account it. build may run
 	// twice — the manager's clone3-refusal fallback — so everything about
 	// the Cmd is configured inside it.
-	cmd, err := b.spawnInCgroup(rt, func() *exec.Cmd {
+	cmd, settle, err := b.spawnInCgroup(rt, func() *exec.Cmd {
 		cmd := exec.Command(bin, "--socket", rt.Socket, "--db", dbPath)
 		cmd.Env = childEnv(childVars)
 		// The child logs through the agent's own stderr/stdout (journald
@@ -980,9 +1292,12 @@ func (b *ExecBackend) startChild(ctx context.Context, rt registry.Route) (Proc, 
 		} else {
 			emitEvent(b.Logs, rt, "info", "instance exited (exit 0)")
 		}
+		// A strict child's group is drained and closed before anything
+		// reads this exit as a stop (p.done closes below).
+		settle()
 		// Last exiter wins: rmdir refuses while the sidecar (same host
 		// cgroup) is still alive, and that failure is tolerated.
-		b.Cgroups.CleanupHost(host)
+		b.cleanupHost(host)
 		close(p.done)
 	}()
 
@@ -1162,6 +1477,18 @@ func (b *ExecBackend) nestedGate(rt registry.Route) error {
 // instance's CARLOS_ADMIN_TOKEN into <host>.env first, so "the same
 // environment" includes the same secret.)
 func (b *ExecBackend) instanceEnv(rt registry.Route) (map[string]string, error) {
+	cfgEnv, ownEnv, err := b.instanceEnvParts(rt)
+	if err != nil {
+		return nil, err
+	}
+	return mergeEnv(cfgEnv, ownEnv), nil
+}
+
+// instanceEnvParts is instanceEnv's two reads, before they are merged:
+// the sync-owned config layer and the instance's own file. Extracted so
+// LaunchEnvironment can see which names the own file shadows; instanceEnv
+// is exactly mergeEnv over these two, as it was.
+func (b *ExecBackend) instanceEnvParts(rt registry.Route) (cfgEnv, ownEnv map[string]string, err error) {
 	paths := b.pathsFor(rt)
 	// A nested host's files live under a tenant-writable directory (design
 	// §3.2): read them without following a symlink. A flat host's files sit
@@ -1172,15 +1499,58 @@ func (b *ExecBackend) instanceEnv(rt registry.Route) (map[string]string, error) 
 			return readEnvFileBeneath(filepath.Dir(path), filepath.Base(path))
 		}
 	}
-	cfgEnv, err := read(paths.configEnv)
+	cfgEnv, err = read(paths.configEnv)
 	if err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("read config env file: %w", err)
+		return nil, nil, fmt.Errorf("read config env file: %w", err)
 	}
-	ownEnv, err := read(paths.envFile)
+	ownEnv, err = read(paths.envFile)
 	if err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("read env file: %w", err)
+		return nil, nil, fmt.Errorf("read env file: %w", err)
 	}
-	return mergeEnv(cfgEnv, ownEnv), nil
+	return cfgEnv, ownEnv, nil
+}
+
+// LaunchEnvironment is the composed environment the next Start of rt
+// would spawn with: childEnv over agentOwnedVars over instanceEnv, the
+// exact composition Start uses (agentOwnedVars(rt, fileEnv, haveControl)),
+// decoded back to a map. agentOwnedVars REMOVES tenant-provided
+// CARLOS_CONTROL_SOCKET, CARLOS_PURGE and CARLOS_REGION when the agent
+// does not provide them, so a report over mergeEnv alone would misstate
+// the environment. haveControl is true: startChild calls
+// edge.ListenControl for EVERY exec child, and b.Control is the nested
+// root-control client, which says nothing about the flat channel, so
+// before the spawn the honest composition is "the agent will bind it"; a
+// bind that fails at spawn is logged there and the probe's spawn-time
+// check compares the actual outcome. CARLOS_PURGE follows b.Cache != nil
+// exactly as agentOwnedVars does.
+//
+// shadowed is the sorted names present in both the rendered configuration
+// file and the instance's own <host>.env: the override mergeEnv applies
+// (moves spec §7.3 T3 reports it), collected here because this is the only
+// layer that sees both files. The move's launch report (§7.3, codex R2-8)
+// is computed over exactly this env, so a target compares what would run,
+// not a reconstruction of it. The values are raw: the caller HMACs them
+// and must never log or return them.
+func (b *ExecBackend) LaunchEnvironment(rt registry.Route) (map[string]string, []string, error) {
+	cfgEnv, ownEnv, err := b.instanceEnvParts(rt)
+	if err != nil {
+		return nil, nil, err
+	}
+	var shadowed []string
+	for k := range ownEnv {
+		if _, rendered := cfgEnv[k]; rendered {
+			shadowed = append(shadowed, k)
+		}
+	}
+	sort.Strings(shadowed)
+	fileEnv := mergeEnv(cfgEnv, ownEnv)
+	out := map[string]string{}
+	for _, kv := range childEnv(b.agentOwnedVars(rt, fileEnv, true)) {
+		if i := strings.IndexByte(kv, '='); i > 0 {
+			out[kv[:i]] = kv[i+1:]
+		}
+	}
+	return out, shadowed, nil
 }
 
 // childEnv is the child's complete environment: the agent's own, minus
@@ -1320,7 +1690,7 @@ func (b *ExecBackend) startSidecarChild(_ context.Context, rt registry.Route) (P
 	// Same host cgroup as the instance: a sidecar's load is that instance's
 	// work, and attributing it elsewhere would be a lie in the other
 	// direction.
-	cmd, err := b.spawnInCgroup(rt, func() *exec.Cmd {
+	cmd, settle, err := b.spawnInCgroup(rt, func() *exec.Cmd {
 		cmd := exec.Command(b.liveLink(rt.Host), "sidecar", "run")
 		cmd.Env = childEnv(fileEnv)
 		// Like the instance child: logs through the agent's own streams
@@ -1335,7 +1705,8 @@ func (b *ExecBackend) startSidecarChild(_ context.Context, rt registry.Route) (P
 	p := &childProc{cmd: cmd, done: make(chan struct{})}
 	go func() {
 		p.err = cmd.Wait()
-		b.Cgroups.CleanupHost(rt.Host)
+		settle()
+		b.cleanupHost(rt.Host)
 		close(p.done)
 	}()
 	return p, nil
@@ -1375,7 +1746,7 @@ func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra 
 	// of a tenant's app like any other. Bypassing it compiles and silently
 	// ships an uncapped process — the exact failure spawnInCgroup's own
 	// comment names.
-	cmd, err := b.spawnInCgroup(rt, func() *exec.Cmd {
+	cmd, settle, err := b.spawnInCgroup(rt, func() *exec.Cmd {
 		cmd := exec.Command(b.liveLink(rt.Host), argv...)
 		cmd.Env = childEnv(fileEnv)
 		b.teeStd(cmd, rt)
@@ -1400,7 +1771,8 @@ func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra 
 		} else {
 			emitEvent(b.Logs, rt, "info", "worker exited (exit 0)")
 		}
-		b.Cgroups.CleanupHost(rt.Host)
+		settle()
+		b.cleanupHost(rt.Host)
 		close(p.done)
 	}()
 	return p, spawnVer, nil

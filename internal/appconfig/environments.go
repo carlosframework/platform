@@ -167,31 +167,40 @@ func ListEnvironments(ctx context.Context, s release.Store, acct, app string) ([
 // is rare in practice (it means the bundle was deleted after binding, not
 // that the bind was unchecked).
 func LoadMerged(ctx context.Context, s release.Store, acct, app, envName string) (*Manifest, error) {
+	m, _, _, err := loadMergedETags(ctx, s, acct, app, envName)
+	return m, err
+}
+
+// loadMergedETags is LoadMerged plus the etag of each object it actually
+// merged ("" for one it did not read or found absent), taken from the same
+// read that returned the bytes. LoadMergedHostVersions needs them: a later,
+// independent read could not say which versions were rendered.
+func loadMergedETags(ctx context.Context, s release.Store, acct, app, envName string) (*Manifest, string, string, error) {
 	if !release.ValidAccount(acct) {
-		return nil, fmt.Errorf("config: invalid account %q", acct)
+		return nil, "", "", fmt.Errorf("config: invalid account %q", acct)
 	}
 	if !release.ValidApp(app) {
-		return nil, fmt.Errorf("config: invalid app %q", app)
+		return nil, "", "", fmt.Errorf("config: invalid app %q", app)
 	}
-	def, defFound, err := getIfExistsAt(ctx, s, Key(acct, app))
+	def, defETag, defFound, err := getIfExistsAtETag(ctx, s, Key(acct, app))
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	if envName == "" {
 		if !defFound {
-			return &Manifest{Schema: 1, App: app, Vars: map[string]Var{}}, nil
+			return &Manifest{Schema: 1, App: app, Vars: map[string]Var{}}, "", "", nil
 		}
-		return def, nil
+		return def, defETag, "", nil
 	}
 	if !ValidEnvironmentName(envName) {
-		return nil, fmt.Errorf("config: invalid environment name %q", envName)
+		return nil, "", "", fmt.Errorf("config: invalid environment name %q", envName)
 	}
-	env, envFound, err := getIfExistsAt(ctx, s, EnvironmentKey(acct, app, envName))
+	env, envETag, envFound, err := getIfExistsAtETag(ctx, s, EnvironmentKey(acct, app, envName))
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	if !envFound {
-		return nil, fmt.Errorf("config: environment %q not found for %s/%s — bound but never created (`carlos env set --app %s --environment %s ...`)", envName, acct, app, app, envName)
+		return nil, "", "", fmt.Errorf("config: environment %q not found for %s/%s — bound but never created (`carlos env set --app %s --environment %s ...`)", envName, acct, app, app, envName)
 	}
 	merged := &Manifest{Schema: 1, App: app, Vars: map[string]Var{}}
 	if defFound {
@@ -202,5 +211,5 @@ func LoadMerged(ctx context.Context, s release.Store, acct, app, envName string)
 	for k, v := range env.Vars {
 		merged.Vars[k] = v
 	}
-	return merged, nil
+	return merged, defETag, envETag, nil
 }

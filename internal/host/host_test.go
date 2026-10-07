@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/metrics"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -1311,7 +1313,8 @@ func TestSystemUnitsAreShapedLikeTheStageRelay(t *testing.T) {
 	}
 	u := read("carlos-system-update.service")
 	for _, want := range []string{"Type=oneshot", "StartLimitIntervalSec=0", "TimeoutStartSec=15min", "OnFailure=carlos-system-recover.service",
-		"EnvironmentFile=-/etc/carlos/host.env", "system apply", "carlos.prev", "MemoryMax=256M"} {
+		"EnvironmentFile=-/etc/carlos/host.env", "system apply", "carlos.prev", "MemoryMax=256M",
+		"floor.min-release", "carlos.prev.allowed", "cmp -s"} {
 		if !strings.Contains(u, want) {
 			t.Errorf("update unit lacks %q", want)
 		}
@@ -1322,7 +1325,8 @@ func TestSystemUnitsAreShapedLikeTheStageRelay(t *testing.T) {
 		}
 	}
 	r := read("carlos-system-recover.service")
-	for _, want := range []string{"Type=oneshot", "Before=carlos-edge.service", "WantedBy=multi-user.target", "TimeoutStartSec=10min", "system apply --recover", "carlos.prev"} {
+	for _, want := range []string{"Type=oneshot", "Before=carlos-edge.service", "WantedBy=multi-user.target", "TimeoutStartSec=10min", "system apply --recover", "carlos.prev",
+		"floor.min-release", "carlos.prev.allowed", "cmp -s"} {
 		if !strings.Contains(r, want) {
 			t.Errorf("recover unit lacks %q", want)
 		}
@@ -1754,5 +1758,91 @@ func TestPlanCarriesArmedList(t *testing.T) {
 	// diverge only across builds, which is the point of carrying it.
 	if got, want := plan.Armed, armedUnits(enabledUnits); !slices.Equal(got, want) {
 		t.Errorf("plan.Armed = %v, systemctlPlan would start %v", got, want)
+	}
+}
+
+// TestSystemUnitsSelectPrevByTheFloor runs each system unit's ExecStart
+// shell (moves spec §11, round-6 finding 4) against a fake /opt/carlos and
+// /data, with stub binaries that record which one ran. Without a floor file
+// the selection is main's exactly; with one, carlos.prev runs only when its
+// verdict names the floor on disk, byte for byte.
+func TestSystemUnitsSelectPrevByTheFloor(t *testing.T) {
+	for _, unit := range []string{"carlos-system-recover.service", "carlos-system-update.service"} {
+		t.Run(unit, func(t *testing.T) {
+			b, err := unitsFS.ReadFile("units/" + unit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var line string
+			for _, l := range strings.Split(string(b), "\n") {
+				if strings.HasPrefix(l, "ExecStart=") {
+					line = l
+				}
+			}
+			// systemd expands %-specifiers and $VARIABLES in ExecStart before
+			// the shell ever sees the line (systemd.service(5)).
+			if strings.ContainsAny(line, "%$") {
+				t.Fatalf("ExecStart carries a %% or a $, which systemd expands: %s", line)
+			}
+			for _, path := range []string{"/data/" + moves.FloorMinReleaseFile, "/opt/carlos/" + moves.PrevAllowedFile} {
+				if !strings.Contains(line, path) {
+					t.Fatalf("ExecStart does not read %s: %s", path, line)
+				}
+			}
+			body, ok := strings.CutPrefix(line, "ExecStart=/bin/sh -c '")
+			body, ok2 := strings.CutSuffix(body, "'")
+			if !ok || !ok2 || strings.Contains(body, "'") {
+				t.Fatalf("ExecStart is not one quoted sh -c body: %s", line)
+			}
+
+			for _, tc := range []struct {
+				name           string
+				journal        bool
+				floor, verdict string // "" means no file
+				noPrev         bool
+				want           string
+			}{
+				{"no journal", false, "", "", false, "carlos"},
+				{"no floor", true, "", "", false, "carlos.prev"},
+				{"no floor, no prev", true, "", "", true, "carlos"},
+				{"floor and a verdict naming it", true, "v0.30.0\n", "v0.30.0\n", false, "carlos.prev"},
+				{"a verdict for an older floor", true, "v0.30.0\n", "v0.29.0\n", false, "carlos"},
+				{"floor and no verdict", true, "v0.30.0\n", "", false, "carlos"},
+				{"no journal, armed and allowed", false, "v0.30.0\n", "v0.30.0\n", false, "carlos"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					root := t.TempDir()
+					opt, data := filepath.Join(root, "opt"), filepath.Join(root, "data")
+					ran := filepath.Join(root, "ran")
+					os.MkdirAll(filepath.Join(opt, "system", "router"), 0o755)
+					os.MkdirAll(filepath.Join(data, ".moves"), 0o755)
+					stub := func(name string) {
+						os.WriteFile(filepath.Join(opt, name), []byte("#!/bin/sh\necho "+name+" > "+ran+"\n"), 0o755)
+					}
+					stub("carlos")
+					if !tc.noPrev {
+						stub("carlos.prev")
+					}
+					if tc.journal {
+						os.WriteFile(filepath.Join(opt, "system", "router", "journal.json"), []byte("{}"), 0o600)
+					}
+					if tc.floor != "" {
+						os.WriteFile(filepath.Join(data, moves.FloorMinReleaseFile), []byte(tc.floor), 0o644)
+					}
+					if tc.verdict != "" {
+						os.WriteFile(filepath.Join(opt, moves.PrevAllowedFile), []byte(tc.verdict), 0o644)
+					}
+					script := strings.ReplaceAll(body, "/data/", data+"/")
+					script = strings.ReplaceAll(script, "/opt/carlos/", opt+"/")
+					if out, err := exec.Command("/bin/sh", "-c", script).CombinedOutput(); err != nil {
+						t.Fatalf("%v: %s", err, out)
+					}
+					got, _ := os.ReadFile(ran)
+					if strings.TrimSpace(string(got)) != tc.want {
+						t.Fatalf("ran %q, want %s", strings.TrimSpace(string(got)), tc.want)
+					}
+				})
+			}
+		})
 	}
 }

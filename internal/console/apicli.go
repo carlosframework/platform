@@ -57,7 +57,12 @@ func (s *Server) apiTrashedApp(w http.ResponseWriter, r *http.Request) (string, 
 // half resolves first, then `has` — the last gate and the only variable —
 // says whether THIS door's subject exists.
 func (s *Server) apiAccountAppBy(w http.ResponseWriter, r *http.Request, has func(int64, string) (bool, error)) (string, *Account, string, bool) {
-	p, acct, ok := s.apiPrincipalAccount(w, r)
+	return s.apiAccountAppSaying(w, r, has, mainGateCopy())
+}
+
+// apiAccountAppSaying is apiAccountAppBy with the sentences of c.
+func (s *Server) apiAccountAppSaying(w http.ResponseWriter, r *http.Request, has func(int64, string) (bool, error), c gateCopy) (string, *Account, string, bool) {
+	p, acct, ok := s.apiPrincipalAccountSaying(w, r, c)
 	if !ok {
 		return "", nil, "", false
 	}
@@ -175,6 +180,33 @@ func (s *Server) serviceBinding(p Principal) (*Account, bool) {
 // settle an ambiguity can never itself be ambiguous. It never widens access
 // — a non-member's probe meets the same 404 either way.
 func (s *Server) apiPrincipalAccount(w http.ResponseWriter, r *http.Request) (Principal, *Account, bool) {
+	return s.apiPrincipalAccountSaying(w, r, mainGateCopy())
+}
+
+// gateCopy is what the shared CLI gates say when they refuse in a sentence
+// of their own. Every door speaks mainGateCopy(), main's bytes; a door with
+// its own reviewed copy passes its own table (the Phase 1 move door,
+// phase1MoveCopy()) and the gates' logic is unchanged.
+type gateCopy struct {
+	ambiguous func(seg, alts string) string // the account segment matches several of the caller's accounts
+	tooMany   func(noun string) string      // the instance verbs' rate limit
+	noBucket  string                        // the console runs without a deployment bucket
+}
+
+// mainGateCopy returns main's sentences, byte for byte (the dashes are escaped
+// only in the source).
+func mainGateCopy() gateCopy {
+	return gateCopy{
+		ambiguous: func(seg, alts string) string {
+			return fmt.Sprintf("account %q is ambiguous \u2014 pass --account-id with one of: %s", seg, alts)
+		},
+		tooMany:  func(noun string) string { return "too many " + noun + " requests \u2014 wait a minute and try again" },
+		noBucket: "no deployment bucket on this host \u2014 the console is running without one",
+	}
+}
+
+// apiPrincipalAccountSaying is apiPrincipalAccount with the sentences of c.
+func (s *Server) apiPrincipalAccountSaying(w http.ResponseWriter, r *http.Request, c gateCopy) (Principal, *Account, bool) {
 	p, ok := principalFrom(r.Context())
 	if !ok {
 		// Only reachable from a door that skipped cliRoute, which
@@ -236,8 +268,7 @@ func (s *Server) apiPrincipalAccount(w http.ResponseWriter, r *http.Request) (Pr
 		for i, m := range matches {
 			alts[i] = fmt.Sprintf("%s (%q)", m.Sqid, m.Name)
 		}
-		jsonError(w, http.StatusConflict,
-			fmt.Sprintf("account %q is ambiguous — pass --account-id with one of: %s", seg, strings.Join(alts, ", ")))
+		jsonError(w, http.StatusConflict, c.ambiguous(seg, strings.Join(alts, ", ")))
 		return Principal{}, nil, false
 	}
 	if acct == nil {

@@ -44,6 +44,25 @@ type MirrorStore interface {
 	Put(ctx context.Context, bucket, key string, body []byte) error
 }
 
+// VersionedCopier is the optional half of MirrorStore a versioned bucket
+// supports: the copy's response carries the destination's version id,
+// which a move's seal records (moves spec §7.3, "seal by version"). The
+// source never lists the target's staging, so the response is the only
+// place the id can come from. Only the staging mirror (Task 6,
+// lease.NewStagingMirror, through Task 14's guardedMirror) implements it;
+// the ordinary s3Mirror and every plain MirrorStore record no versions and
+// MirrorRound.Versions stays empty, so production mirroring (NewS3Mirror,
+// the legacy worker) is unchanged (round-4 finding 7).
+type VersionedCopier interface {
+	CopyVersioned(ctx context.Context, srcBucket, srcKey, srcETag, dstBucket, dstKey string) (etag, versionID string, err error)
+}
+
+// VersionedPutter is the same for Put: the archive, the timers snapshot
+// and move.json are sealed by the version their PUT returned.
+type VersionedPutter interface {
+	PutVersioned(ctx context.Context, bucket, key string, body []byte) (versionID string, err error)
+}
+
 // ErrCopySourceChanged is a conditional Copy whose source was overwritten
 // after the round listed it. The round defers that object to the next
 // round rather than failing: a source that keeps changing is a busy
@@ -74,6 +93,12 @@ type MirrorRound struct {
 	// Deferred > 0.
 	Deferred      int
 	BytesDeferred int64
+	// Versions maps a relative key to the destination version id of the
+	// copy that produced its current destination object, for every current
+	// source key whose version is known (a copy this round, or a receipt
+	// that still vouches for the destination). Non-nil only when the store
+	// is a VersionedCopier; a plain MirrorStore records none.
+	Versions map[string]string
 }
 
 // DeltaBytes is how much the round found to move: copied plus deferred.
@@ -118,12 +143,17 @@ type receiptBook struct {
 }
 
 // copyReceipt is one completed copy whose destination ETag differs from
-// its source's. Only such copies get one: where the ETags already match,
-// the plain equality test needs no help.
+// its source's, or (on a versioned store) one whose version id is known.
+// Otherwise, where the ETags already match, the plain equality test needs
+// no help.
 type copyReceipt struct {
 	SrcETag string `json:"src_etag"`
 	SrcSize int64  `json:"src_size"`
 	DstETag string `json:"dst_etag"`
+	// DstVersionID is the destination version the copy returned. Written
+	// only by a VersionedCopier; a versioned round skips an object only
+	// when a receipt carrying one still vouches for it.
+	DstVersionID string `json:"dst_version_id,omitempty"`
 }
 
 // MirrorPrefix makes dstBucket/dstPrefix an exact mirror of
@@ -143,6 +173,16 @@ type copyReceipt struct {
 // those objects once more. It can never produce a wrong skip, because a
 // skip needs the destination to still list the ETag the copy produced.
 func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstBucket, dstPrefix string, rc Receipts) (MirrorRound, error) {
+	return MirrorPrefixKeep(ctx, m, srcBucket, srcPrefix, dstBucket, dstPrefix, rc, nil)
+}
+
+// MirrorPrefixKeep is MirrorPrefix over the source keys keep admits: keep
+// is asked each source key relative to srcPrefix, and a key it refuses is
+// treated as absent, so it is never copied and a destination copy of it is
+// deleted. A move's lane (moves.ReplicaSource) mirrors one generation's
+// LTX files and nothing else this way. A nil keep admits every key, which
+// is MirrorPrefix.
+func MirrorPrefixKeep(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstBucket, dstPrefix string, rc Receipts, keep func(rel string) bool) (MirrorRound, error) {
 	// Both prefixes are DIRECTORY boundaries, normalized here to end in
 	// "/": activator.HibernatePrefix carries none (path.Join), MovesPrefix
 	// carries one, and relative-key math over a slashless prefix would both
@@ -158,6 +198,13 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 	if err != nil {
 		return MirrorRound{}, fmt.Errorf("mirror: list source %s/%s: %w", srcBucket, srcPrefix, err)
 	}
+	if keep != nil {
+		for k := range src {
+			if !keep(k[len(srcPrefix):]) {
+				delete(src, k)
+			}
+		}
+	}
 	dst, err := m.List(ctx, dstBucket, dstPrefix)
 	if err != nil {
 		return MirrorRound{}, fmt.Errorf("mirror: list staging %s/%s: %w", dstBucket, dstPrefix, err)
@@ -170,6 +217,12 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 	}
 	sort.Strings(rel)
 	var round MirrorRound
+	// Version collection is decided once, by the store: a VersionedCopier
+	// is in receipt-required mode, any other store keeps the plain rules.
+	vc, versioned := m.(VersionedCopier)
+	if versioned {
+		round.Versions = map[string]string{}
+	}
 	for _, r := range rel {
 		// The lease's lock.json is COORDINATION state, not data (live
 		// rehearsal catch, 2026-08-29): the renewer rewrites it on every
@@ -183,7 +236,7 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 		sk, dk := srcPrefix+r, dstPrefix+r
 		s := src[sk]
 		d, staged := dst[dk]
-		if staged && d.ETag == s.ETag {
+		if staged && d.ETag == s.ETag && !versioned {
 			continue
 		}
 		if staged {
@@ -191,11 +244,26 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 			if err != nil {
 				return round, err
 			}
-			if ok && rcpt.SrcETag == s.ETag && rcpt.SrcSize == s.Size && rcpt.DstETag == d.ETag && d.Size == s.Size {
+			// A versioned round must be able to name the version it would
+			// seal, so a matching receipt has to carry one; without it the
+			// object is recopied (a fresh version id; the stale version
+			// stays unreferenced).
+			// A receipt naming "null" (UsableVersionID) is no better than
+			// none: a later write overwrote that version.
+			if ok && rcpt.SrcETag == s.ETag && rcpt.SrcSize == s.Size && rcpt.DstETag == d.ETag && d.Size == s.Size && (!versioned || UsableVersionID(rcpt.DstVersionID)) {
+				if versioned {
+					round.Versions[r] = rcpt.DstVersionID
+				}
 				continue
 			}
 		}
-		etag, err := m.Copy(ctx, srcBucket, sk, s.ETag, dstBucket, dk)
+		var etag, ver string
+		var err error
+		if versioned {
+			etag, ver, err = vc.CopyVersioned(ctx, srcBucket, sk, s.ETag, dstBucket, dk)
+		} else {
+			etag, err = m.Copy(ctx, srcBucket, sk, s.ETag, dstBucket, dk)
+		}
 		if errors.Is(err, ErrCopySourceChanged) {
 			book.drop(r)
 			round.Changed++
@@ -207,12 +275,22 @@ func MirrorPrefix(ctx context.Context, m MirrorStore, srcBucket, srcPrefix, dstB
 			book.save(ctx) // best effort: what already landed keeps its receipts
 			return round, fmt.Errorf("mirror: copy %s: %w", sk, err)
 		}
+		if !UsableVersionID(ver) {
+			ver = "" // never recorded or sealed by
+		}
 		round.Changed++
 		round.BytesCopied += s.Size
-		if etag != "" && etag != s.ETag {
+		if ver != "" {
+			round.Versions[r] = ver
+		}
+		if ver != "" || (etag != "" && etag != s.ETag) {
+			dstETag := etag
+			if dstETag == "" {
+				dstETag = s.ETag
+			}
 			// A failed read here loses this receipt (one recopy next
 			// round), never a wrong skip.
-			if err := book.set(ctx, r, copyReceipt{SrcETag: s.ETag, SrcSize: s.Size, DstETag: etag}); err != nil {
+			if err := book.set(ctx, r, copyReceipt{SrcETag: s.ETag, SrcSize: s.Size, DstETag: dstETag, DstVersionID: ver}); err != nil {
 				return round, err
 			}
 		} else {

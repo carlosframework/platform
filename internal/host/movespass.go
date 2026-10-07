@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/ecdh"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,8 +16,10 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -70,6 +73,69 @@ type movesWorker struct {
 	nudged  sync.Map                     // host → true: status→quiesce hop nudged
 	trouble sync.Map                     // host → time.Time of last logged error
 	fenced  sync.Map                     // host → uint64: the cut's wake-fence generation
+
+	// Phase 1 (CARLOS_MOVES_PHASE1). stagers memoizes the staging writer per
+	// target bucket region; archives keeps T5's verdict per move and exact
+	// archive version; measured is this box's last T11 measurements;
+	// notices rate-limits the worker's standing log lines; strict is the
+	// set of hosts with a Phase 1 move in flight here (ExecBackend.Strict).
+	stagers  map[string]lease.StagingWriter
+	archives map[string]verifiedArchive
+	measured moves.Measurements
+	notices  sync.Map // key → time.Time of the last line
+	strict   atomic.Pointer[map[string]bool]
+}
+
+// staging is the memoized staging writer for a target bucket region.
+func (w *movesWorker) staging(ctx context.Context, dstRegion string) (lease.StagingWriter, error) {
+	if w.cfg.Staging == nil {
+		return nil, errors.New("no staging writer on this box")
+	}
+	w.mu.Lock()
+	m := w.stagers[dstRegion]
+	w.mu.Unlock()
+	if m != nil {
+		return m, nil
+	}
+	m, err := w.cfg.Staging(ctx, dstRegion)
+	if err != nil {
+		return nil, err
+	}
+	w.mu.Lock()
+	if w.stagers == nil {
+		w.stagers = map[string]lease.StagingWriter{}
+	}
+	w.stagers[dstRegion] = m
+	w.mu.Unlock()
+	return m, nil
+}
+
+// notice logs a standing condition at most once a minute per key.
+func (w *movesWorker) notice(key, format string, args ...any) {
+	now := time.Now()
+	if last, ok := w.notices.Load(key); ok && now.Sub(last.(time.Time)) < time.Minute {
+		return
+	}
+	w.notices.Store(key, now)
+	log.Printf(format, args...)
+}
+
+// strictHost is ExecBackend.Strict with the switch on (ruling F9): a host
+// is strict while its record has a Phase 1 move in flight that names this
+// box's region, as the last pass read it.
+func (w *movesWorker) strictHost(host string) bool {
+	m := w.strict.Load()
+	return m != nil && (*m)[host]
+}
+
+func (w *movesWorker) setStrict(recs []provision.Record) {
+	m := map[string]bool{}
+	for _, rec := range recs {
+		if rec.Move != nil && !rec.Move.Legacy() && (rec.Region == w.cfg.Region || rec.Move.To == w.cfg.Region) {
+			m[rec.Host] = true
+		}
+	}
+	w.strict.Store(&m)
 }
 
 var armedMovesWorker atomic.Pointer[movesWorker]
@@ -93,10 +159,12 @@ func (w *movesWorker) mirror(ctx context.Context, dstRegion string) (lease.Mirro
 
 // armMovesPass wires the worker with what only RunAgent has in hand: the
 // activator's hibernate coordinates (the own-bucket side of every mirror),
-// the data dir the cut purges, the registry the cut quiesces through, and
-// the service that answers whether a child is down. Called once, before
-// svc.Start.
-func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service) {
+// the data dir the cut purges, the registry the cut quiesces through, the
+// service that answers whether a child is down, and the exec backend (the
+// Phase 1 launch environment and S2). Called once, before svc.Start: with
+// the Phase 1 switch on it sets eb.Strict, which the spawn path reads; with
+// it off eb.Strict stays nil, so every spawn is main's.
+func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend) {
 	readyDelta, ok := moveReadyDeltaFromEnv(os.Getenv)
 	if !ok {
 		log.Printf("agent: %s=%q ignored: want a whole number of bytes, 0 or more — keeping the built-in default of %d", moveReadyDeltaEnv, os.Getenv(moveReadyDeltaEnv), defaultMoveReadyDelta)
@@ -141,8 +209,88 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 		},
 		Now:        time.Now,
 		ReadyDelta: readyDelta,
+		Enabled:    moves.Enabled(os.Getenv),
 	}
-	armedMovesWorker.Store(&movesWorker{cfg: cfg, mirrors: map[string]lease.MirrorStore{}})
+	w := &movesWorker{mirrors: map[string]lease.MirrorStore{}}
+	if cfg.Enabled {
+		armPhase1(&cfg, w, hib, dataDir, reg, svc, eb, os.Getenv)
+	}
+	w.cfg = cfg
+	armedMovesWorker.Store(w)
+}
+
+// armPhase1 wires the Phase 1 hooks (moves design §7.3). Only with the
+// switch on: off, none is set and eb.Strict stays nil.
+func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, getenv func(string) string) {
+	cfg.Box = metricsBoxLabel(getenv, readMachineID())
+	cfg.OptDir = release.OptDir()
+	cfg.DeployBucket = strings.TrimSpace(getenv("CARLOS_DEPLOYMENT_BUCKET"))
+	if cfg.DeployBucket != "" {
+		cfg.DeployBucketRegion = edgesFileRegion(getenv, readPlacementRegion())
+		bucket, region := cfg.DeployBucket, cfg.DeployBucketRegion
+		cfg.StagingLease = func(ctx context.Context, targetRegion, host string) (moves.SafeUntilGuard, func(context.Context) error, error) {
+			h, err := lease.AcquireTTL(ctx, bucket, moves.StagingLeasePrefix(targetRegion, host), region, moves.StagingLeaseTTL)
+			if err != nil {
+				return nil, nil, err
+			}
+			return h, h.Release, nil
+		}
+	}
+	cfg.Staging = func(ctx context.Context, dstRegion string) (lease.StagingWriter, error) {
+		return lease.NewStagingMirror(ctx, hib.Region, dstRegion)
+	}
+	cfg.Versioned = func(ctx context.Context, bucket, region string) (lease.VersionedStore, error) {
+		return lease.NewVersionedS3(ctx, map[string]string{bucket: region})
+	}
+	if raw := strings.TrimSpace(getenv("CARLOS_SECRETS_KEY")); raw != "" {
+		if priv, err := appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY"); err != nil {
+			log.Printf("agent: moves: CARLOS_SECRETS_KEY does not parse; Phase 1 rounds refuse: %v", err)
+		} else {
+			cfg.SecretsKey, cfg.SecretsPriv, cfg.SecretsPub = raw, priv, priv.PublicKey()
+		}
+	}
+	cfg.FilesDir = func(host string) (string, string) {
+		return filepath.Join(dataDir, host), filepath.Join(dataDir, host+".env")
+	}
+	cfg.DiskFree = diskBytes
+	cfg.ProbeStore = probeStores
+	cfg.LaneProbe = laneProbe(cfg.Versioned)
+	cfg.MeasureDisk = measureDiskIn(dataDir, time.Now)
+	cfg.MeasureS3 = measureS3(func(ctx context.Context) (lease.MirrorStore, error) { return w.mirror(ctx, hib.Region) }, hib.Bucket, time.Now)
+	if reg != nil {
+		// D3-held: the held path's own gate, for the life of the worker, so
+		// its miss cache holds between passes; its bake directory is the
+		// healthy history adoption reads.
+		cfg.ReleaseReady = heldReleaseReady(reg, cfg.OptDir, dataDir, cfg.Box,
+			release.NewProofGate(release.ProofPolicyPath, dataDir), stageRequester(dataDir))
+		if svc != nil {
+			// S1 asks the instance itself, woken through the activator.
+			cfg.ReadyProbe = func(ctx context.Context, host, path string) moves.Check {
+				rt, err := reg.Get(host)
+				if err != nil || rt == nil {
+					return moves.Check{Reason: s1NoAnswer(host)}
+				}
+				return probeInstance(ctx, svc.ServeScheduled, *rt, path)
+			}
+		}
+	}
+	if eb != nil {
+		cfg.StrictNext = eb.NextSpawnStrict
+		cfg.ComposeHeldEnv = composeHeldEnv(cfg.SecretsPriv, cfg.Region, eb.Cache != nil)
+		if reg != nil {
+			cfg.LaunchEnv = func(host string) (map[string]string, []string, error) {
+				rt, err := reg.Get(host)
+				if err != nil {
+					return nil, nil, err
+				}
+				if rt == nil {
+					return nil, nil, fmt.Errorf("%s has no registry row on this box", host)
+				}
+				return eb.LaunchEnvironment(*rt)
+			}
+		}
+		eb.Strict = w.strictHost
+	}
 }
 
 // runMovesPass is the loops' call: inert until armed (no activator = no
@@ -202,6 +350,58 @@ type moveCfg struct {
 	// round that only deleted still qualifies. armMovesPass sets it from
 	// moveReadyDeltaFromEnv.
 	ReadyDelta int64
+	// Enabled is the Phase 1 moves switch (moves.Enabled, set in
+	// armMovesPass). Off, the worker runs the legacy protocol only.
+	Enabled bool
+
+	// Phase 1 (moves design §7.3), wired by armMovesPass only with the
+	// switch on. A nil hook refuses its step, never falls back.
+	//
+	// Box is this box's label (metricsBoxLabel), the name the claim's
+	// participants and op.intent.target use. OptDir is the version store
+	// (the source report's Release is LiveVersion there).
+	Box    string
+	OptDir string
+	// DeployBucket and DeployBucketRegion are where the staging-work lease
+	// lives (CARLOS_DEPLOYMENT_BUCKET, CARLOS_AWS_REGION or the IMDS
+	// region). StagingLease is nil without a deployment bucket, and then a
+	// Phase 1 round refuses (round-5 finding 11).
+	DeployBucket, DeployBucketRegion string
+	StagingLease                     func(ctx context.Context, targetRegion, host string) (moves.SafeUntilGuard, func(context.Context) error, error)
+	// Staging is the staging writer for a target bucket region (Task 6,
+	// F17): every staging write goes through it behind the guard.
+	Staging func(ctx context.Context, dstRegion string) (lease.StagingWriter, error)
+	// Versioned reads a bucket by exact version: the target's T5 in its own
+	// bucket and T10's lane in the source's. Never the source against the
+	// target's lane.
+	Versioned func(ctx context.Context, bucket, region string) (lease.VersionedStore, error)
+	// SecretsKey is CARLOS_SECRETS_KEY (the launch report's HMAC key is
+	// derived from it); SecretsPub seals the archive and SecretsPriv opens
+	// it on the target.
+	SecretsKey  string
+	SecretsPub  *ecdh.PublicKey
+	SecretsPriv *ecdh.PrivateKey
+	// LaunchEnv is the source's composed launch environment
+	// (ExecBackend.LaunchEnvironment over the host's row).
+	LaunchEnv func(host string) (env map[string]string, shadowed []string, err error)
+	// FilesDir is the files directory and <host>.env the archive carries
+	// (flat: <DataDir>/<host>/ and <DataDir>/<host>.env).
+	FilesDir func(host string) (dir, envPath string)
+	// ReadyProbe is S1: GET path from the instance itself, woken through
+	// the activator (probeInstance). StrictNext is S2
+	// (ExecBackend.NextSpawnStrict).
+	ReadyProbe func(ctx context.Context, host, path string) moves.Check
+	StrictNext func(host string) moves.Check
+	// The target's hooks: T3's composition of the held row, T4's store
+	// probe, T6's disk reading, T7's release, T10's lane probe and T11's
+	// regional S3 and disk measurements.
+	ComposeHeldEnv func(ctx context.Context, s release.Store, rec provision.Record, carriedEnv []byte) (env map[string]string, shadowed []string, in provision.MoveInputs, err error)
+	ProbeStore     func(ctx context.Context, env map[string]string, moveID string) (prefix string, err error)
+	DiskFree       func(dir string) (total, avail uint64, err error)
+	ReleaseReady   func(ctx context.Context, s release.Store, rec provision.Record, version string) moves.Check
+	LaneProbe      func(ctx context.Context, bucket, region, moveID string) error
+	MeasureS3      func(ctx context.Context, key string) (moves.MeasuredRate, error)
+	MeasureDisk    func(ctx context.Context) (moves.MeasuredRate, moves.FilesRate, error)
 }
 
 // defaultMoveReadyDelta is the readiness bar when
@@ -244,7 +444,52 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 		return fmt.Errorf("moves: list records: %w", err)
 	}
 	var targets map[string]edgesFile // lazy: most passes carry no move
+	var fleet *moveFleet             // lazy, Phase 1 only
+	loadFleet := func() bool {
+		if fleet == nil {
+			f, err := loadMoveFleet(ctx, s)
+			if err != nil {
+				log.Printf("moves: %v. every Phase 1 move waits for the next pass", err)
+				return false
+			}
+			fleet = &f
+		}
+		return true
+	}
+	if cfg.Enabled {
+		w.setStrict(recs)
+	}
 	for _, rec := range recs {
+		if rec.Move != nil && !rec.Move.Legacy() {
+			// A Phase 1 record. With the switch off it is never touched
+			// (none exists unless the switch was on somewhere).
+			if !cfg.Enabled {
+				if rec.Region == cfg.Region {
+					w.notice(rec.Host+"#switch", "moves: %s: move %s waits: %s is off on this box", rec.Host, rec.Move.ID, moves.SwitchEnv)
+				}
+				continue
+			}
+			if rec.Region != cfg.Region || (cfg.OwnsRoute != nil && !cfg.OwnsRoute(rec.Host)) {
+				continue
+			}
+			if !loadFleet() {
+				return nil
+			}
+			if err := phase1MoveRound(ctx, s, w, rec, *fleet); err != nil {
+				w.logTrouble(rec.Host, err)
+				continue
+			}
+			w.trouble.Delete(rec.Host)
+			continue
+		}
+		// A legacy record with the switch on: only its abort completes, by
+		// the legacy path (F7(a)); anything else is refused (MV-N7).
+		if cfg.Enabled && rec.Move != nil && rec.Move.State != provision.MoveAborting {
+			if rec.Region == cfg.Region {
+				w.notice(rec.Host+"#legacy", "moves: %s: %s", rec.Host, legacyMoveSentence)
+			}
+			continue
+		}
 		if rec.Move == nil || rec.Region != cfg.Region {
 			continue
 		}
@@ -266,7 +511,7 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 				return nil
 			}
 		}
-		if err := runMoveRound(ctx, s, w, rec, targets); err != nil {
+		if err := legacyMoveRound(ctx, s, w, rec, targets); err != nil {
 			// One move's trouble must not starve its neighbours — and a
 			// PERSISTENT one (an unapplied staging grant's AccessDenied,
 			// review round 1) must not flood the journal at the fast
@@ -276,8 +521,32 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 		}
 		w.trouble.Delete(rec.Host)
 	}
+	switch {
+	case !cfg.Enabled:
+	case hasPhase1Into(recs, cfg.Region):
+		if loadFleet() {
+			w.targetReportPass(ctx, s, recs, *fleet)
+		}
+	default:
+		w.evictArchives(nil) // no move into this box: no verdict to keep
+		w.retireHeldRefusals(nil)
+	}
 	w.liftFences(recs)
 	return nil
+}
+
+// legacyMoveSentence is MV-N7, logged (never shown to a user) when the
+// switch is on and a record carries a move with no id.
+const legacyMoveSentence = "this move was started by an older console and has no id. abort it and request it again"
+
+// hasPhase1Into reports whether any Phase 1 move targets region.
+func hasPhase1Into(recs []provision.Record, region string) bool {
+	for _, rec := range recs {
+		if rec.Move != nil && !rec.Move.Legacy() && rec.Move.To == region {
+			return true
+		}
+	}
+	return false
 }
 
 // moveFenceGeneration is the cut fence's generation: the move's request
@@ -331,7 +600,7 @@ func (w *movesWorker) liftFences(recs []provision.Record) {
 // moveTargets folds the fleet's edges files into placement → coordinates.
 // A duplicate placement code keeps the lexically-first box (deterministic
 // everywhere, same rule as foldHomes) — and a target with no data bucket is
-// simply absent, which runMoveRound reports per-move.
+// simply absent, which legacyMoveRound reports per-move.
 func moveTargets(ctx context.Context, s release.Store) (map[string]edgesFile, error) {
 	bodies, err := loadEdgesFileBodies(ctx, s)
 	if err != nil {
@@ -351,7 +620,11 @@ func moveTargets(ctx context.Context, s release.Store) (map[string]edgesFile, er
 	return out, nil
 }
 
-func runMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec provision.Record, targets map[string]edgesFile) error {
+// legacyMoveRound is the worker's round for a legacy record (no move id),
+// main's runMoveRound unchanged. It is the only round with the Phase 1
+// switch off; with it on, it completes a legacy aborting record and nothing
+// else (F7(a)).
+func legacyMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec provision.Record, targets map[string]edgesFile) error {
 	cfg := w.cfg
 	tgt, ok := targets[rec.Move.To]
 	if !ok {

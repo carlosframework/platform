@@ -27,17 +27,28 @@ func (w *refusalWatch) tick(ctx context.Context, bakeDir string, sinks *alertSin
 		log.Printf("agent: refusals: %v", err)
 		return nil
 	}
+	// A move's held-stage refusals (D3-held) live in their own namespace
+	// (final review finding 3) and are surfaced as they were when they
+	// shared adoption's: a row and an alert each, seen under their own key.
+	held, err := release.ListHeldRefusals(bakeDir)
+	if err != nil {
+		log.Printf("agent: held refusals: %v", err)
+	}
 	var rows []status.ReleaseRefusal
-	for _, r := range recs {
+	for i, r := range append(recs, held...) {
 		row := status.ReleaseRefusal{Host: r.Host, Version: r.Version, Reason: r.Reason, RefusedAt: r.RefusedAt, Kind: r.Kind}
 		if !r.Recovered {
 			row.RecoveryError = recoveryError(r)
 		}
 		rows = append(rows, row)
-		if last, ok := w.seen[r.Host]; ok && !r.RefusedAt.After(last) {
+		key := r.Host
+		if i >= len(recs) {
+			key = "held/" + r.Host
+		}
+		if last, ok := w.seen[key]; ok && !r.RefusedAt.After(last) {
 			continue
 		}
-		w.seen[r.Host] = r.RefusedAt
+		w.seen[key] = r.RefusedAt
 		if now.Sub(r.RefusedAt) <= refusalAlertWindow {
 			sinks.deliverRelease(ctx, r)
 		}

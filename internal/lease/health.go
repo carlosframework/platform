@@ -18,8 +18,13 @@ var (
 
 const terminationMargin = 5 * time.Second
 
-// Production uses the fixed margin. Short TTLs exist only through acquireTTL,
-// the package's private test seam.
+// RenewMargin is the margin Held.SafeUntil subtracts from the lease's
+// expiry at production TTLs: SafeUntil is at most TTL-RenewMargin ahead of
+// a fresh acquire. The moves staging guard reasons from it.
+const RenewMargin = terminationMargin
+
+// Production uses the fixed margin. Short TTLs exist only through AcquireTTL
+// (tests; production callers pass LeaseTTL or the moves staging term).
 func marginForTTL(ttl time.Duration) time.Duration {
 	if ttl < 3*terminationMargin {
 		return ttl / 10

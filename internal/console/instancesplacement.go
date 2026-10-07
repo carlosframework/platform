@@ -73,6 +73,17 @@ type edgesFilePlacementView struct {
 		Awake       int   `json:"awake"`
 	} `json:"headroom"`
 	Hosts map[string]json.RawMessage `json:"hosts"`
+	// The moves protocol (moves spec §11), read only by the Phase 1 move
+	// door's floor check (selectMoveBoxes); Task 13 adds the writer's side.
+	// MovesProtocol is the protocol the box speaks (absent: 0).
+	// MovesFloorMinRelease is the published floor's min_release the box
+	// has armed locally. PrevRelease is its carlos.prev's release, "none"
+	// when it keeps none, and PrevAllowedFor the floor's min_release that
+	// carlos.prev was judged at or above.
+	MovesProtocol        int    `json:"moves_protocol"`
+	MovesFloorMinRelease string `json:"moves_floor_min_release"`
+	PrevRelease          string `json:"prev_release"`
+	PrevAllowedFor       string `json:"prev_allowed_for"`
 	// Fresh is not on the wire: readLiveEdgesSnapshot sets it when the
 	// box's own status snapshot is still fresh (status.BoxStale). An edges
 	// file is not liveness, see readLiveEdgesSnapshot.

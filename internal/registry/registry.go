@@ -10,6 +10,7 @@
 package registry
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
@@ -56,6 +57,14 @@ type Route struct {
 	// failing probe.
 	Health string
 	Status string // pending|creating|starting|issuing|ready|failed
+	// HoldOp is the operation holding Status (moves spec §5.2); "" when not
+	// held. A held row (Status in HoldStatuses) belongs to that operation: the
+	// edge never serves it, ticks refuse it and no ordinary wake reaches it.
+	// Only SetHold, ReleaseHold and DeleteIfHold change a hold; Upsert's
+	// conflict path never touches it. IN Fingerprint() and SnapshotFingerprint,
+	// folded in only when non-empty so an unheld registry hashes exactly as it
+	// did before the column existed.
+	HoldOp string
 
 	LastError   string
 	DBPath      string
@@ -508,6 +517,7 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN max_run_seconds INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE routes ADD COLUMN replicas TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN replica INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE routes ADD COLUMN hold_op TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -751,7 +761,7 @@ func (r *Registry) Accounts() ([]Account, error) {
 }
 
 // routeCols is the column list every route read and the one route write
-// share — 42 names, in this exact order. scanRoute's destinations, Upsert's
+// share — 43 names, in this exact order. scanRoute's destinations, Upsert's
 // placeholder row and Upsert's argument list all count from here: adding a
 // column means adding it in FOUR places, and a miscount is a silent column
 // shift rather than an error (TestUpsertRoundTripsAllColumns is what catches
@@ -761,7 +771,7 @@ version, prev_version, app, pool, region, channel, hibernate, canary,
 replication, next_due, backing, status_named, platform, dns_status,
 dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
 provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
-args, idle_seconds, max_run_seconds, replicas, replica`
+args, idle_seconds, max_run_seconds, replicas, replica, hold_op`
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
@@ -772,7 +782,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&sn, &plat, &t.DNSStatus, &t.DNSCheckedAt, &t.CertExpiresAt, &t.Account,
 		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.Unit, &t.FleetBox,
 		&t.Addrs, &t.Health, &t.Steering, &t.Gate, &t.CreatedAt,
-		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep)
+		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.HoldOp)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -834,7 +844,13 @@ func (r *Registry) Delete(host string) error {
 	return err
 }
 
-// Upsert inserts or updates a route by host. Twelve columns are deliberately
+// Upsert inserts or updates a route by host. On conflict it NEVER changes
+// hold_op, and a row that is held keeps its status too, whatever the incoming
+// Route carries: only SetHold, ReleaseHold and DeleteIfHold change a hold
+// (moves spec §5.2; a stale Upsert carrying a finished operation's HoldOp must
+// not hand the row back to it). A fresh INSERT does write the incoming HoldOp,
+// so a held row can be materialised.
+// Twelve columns are deliberately
 // not plain overwrites — `environment`, `caps`, `tunnel`, `provisioned`,
 // `seed`, `unit`, `fleet_box`, `replication`, `gate`, `args`, `idle_seconds`
 // and `max_run_seconds` all keep the existing row's value when the incoming
@@ -987,10 +1003,12 @@ func (r *Registry) Upsert(t Route) error {
 	}
 	_, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
-  addr=excluded.addr, status=excluded.status, last_error=excluded.last_error,
+  addr=excluded.addr,
+  status=CASE WHEN routes.hold_op != '' THEN routes.status ELSE excluded.status END,
+  last_error=excluded.last_error,
   db_path=excluded.db_path, version=excluded.version,
   prev_version=excluded.prev_version, app=excluded.app, pool=excluded.pool,
   region=excluded.region, channel=excluded.channel,
@@ -1021,8 +1039,139 @@ ON CONFLICT(host) DO UPDATE SET
 		t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel,
 		b2i(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health,
 		t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds,
-		t.Replicas, b2i(t.Replica))
+		t.Replicas, b2i(t.Replica), t.HoldOp)
 	return err
+}
+
+// HoldStatuses are the row statuses the edge never serves, ticks refuse and
+// no ordinary wake reaches (moves spec §5.2).
+var HoldStatuses = map[string]bool{"moving": true, "landing": true, "restoring": true, "releasing": true}
+
+// IsHold reports whether status is one of HoldStatuses.
+func IsHold(status string) bool { return HoldStatuses[status] }
+
+// SetHold writes a hold status with the operation holding it. It refuses a
+// status that is not in HoldStatuses and an empty op, and errors when no row
+// matched.
+//
+// Every SetHold caller also touches the stage-requested marker (moves Task
+// 13's rollback hold rule relies on it); SetHold itself does not, because the
+// marker lives outside this table.
+func (r *Registry) SetHold(host, status, op string) error {
+	if !IsHold(status) || op == "" {
+		return fmt.Errorf("registry: %q with op %q is not a hold", status, op)
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET status = ?, hold_op = ? WHERE host = ?`, status, op, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// ReleaseHold is §5.2's one conditional statement: a row leaves a hold only
+// under the op that holds it. false means nothing matched (a late write from a
+// finished operation, an unheld row, or an empty op).
+func (r *Registry) ReleaseHold(host, op string) (bool, error) {
+	if op == "" {
+		return false, nil
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET status = 'ready', hold_op = '' WHERE host = ? AND hold_op = ?`, host, op)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// DeleteIfHold deletes host's row only while op holds it: the source's row
+// deletion at finalization (moves spec §7.9 step 3). A row held by another
+// op, or not held, is not deleted and the answer is false.
+func (r *Registry) DeleteIfHold(host, op string) (bool, error) {
+	if op == "" {
+		return false, nil
+	}
+	res, err := r.sql.Exec(`DELETE FROM routes WHERE host = ? AND hold_op = ?`, host, op)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// HoldRows returns every row held by an operation (a non-empty hold_op), ordered by
+// host. Over a fresh connection, like List, so a reader in another process
+// sees the latest commit.
+func (r *Registry) HoldRows() ([]Route, error) {
+	db, err := sql.Open("sqlite", r.path)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
+		return nil, err
+	}
+	rows, err := db.Query(`SELECT ` + routeCols + ` FROM routes WHERE hold_op != '' ORDER BY host`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Route
+	for rows.Next() {
+		t, err := scanRoute(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// WithHoldsFrozen runs fn with the rows an operation holds, while no other
+// connection can write the registry: it takes SQLite's write lock first
+// (BEGIN IMMEDIATE), so a SetHold or ReleaseHold elsewhere waits on its
+// busy_timeout until fn returns, and the rows fn was given are still the
+// held rows when it does. It is root's activation guard (moves Task 13): the
+// check that no row is held and the step that puts an older executable in
+// place happen with the answer held still. fn must be quick (a rename);
+// writers give up after busy_timeout. Nothing is written: the transaction is
+// rolled back. fn's error is returned.
+func (r *Registry) WithHoldsFrozen(fn func(held []Route) error) error {
+	ctx := context.Background()
+	conn, err := r.sql.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	defer conn.ExecContext(ctx, "ROLLBACK")
+	rows, err := conn.QueryContext(ctx, `SELECT `+routeCols+` FROM routes WHERE hold_op != '' ORDER BY host`)
+	if err != nil {
+		return err
+	}
+	var held []Route
+	for rows.Next() {
+		t, err := scanRoute(rows.Scan)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		held = append(held, t)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	return fn(held)
 }
 
 // SetAccount stamps a route's app→account linkage as a narrow UPDATE — the
@@ -2213,7 +2362,7 @@ func (r *Registry) Fingerprint() (string, error) {
 	}
 	rows, err := db.Query(`
 SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
-       db_path, region, fleet_box, addrs, health, gate
+       db_path, region, fleet_box, addrs, health, gate, hold_op
 FROM routes ORDER BY rowid`)
 	if err != nil {
 		return "", err
@@ -2223,14 +2372,22 @@ FROM routes ORDER BY rowid`)
 	n := 0
 	for rows.Next() {
 		var rowid, hibernate int64
-		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate string
+		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate, holdOp string
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
-			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate); err != nil {
+			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp); err != nil {
 			return "", err
 		}
-		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e",
+		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s",
 			rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
 			dbPath, region, fleetBox, addrs, health, gate)
+		// Only a held row carries the extra field: an unheld registry's digest
+		// is byte-identical to the pre-hold_op encoding (switch-off contract),
+		// while a hold handed to another op with the status unchanged still
+		// moves it.
+		if holdOp != "" {
+			fmt.Fprintf(h, "\x1fhold_op=%s", holdOp)
+		}
+		fmt.Fprint(h, "\x1e")
 		n++
 	}
 	if err := rows.Err(); err != nil {
@@ -2430,6 +2587,14 @@ func (r *Registry) SnapshotFingerprint() (string, error) {
 		}
 		for i, v := range vals {
 			if snapshotChurnCols[cols[i]] {
+				continue
+			}
+			// hold_op is hashed only when set, tagged, so a registry with no
+			// held rows digests exactly as it did before the column existed.
+			if cols[i] == "hold_op" {
+				if v.Valid && v.String != "" {
+					fmt.Fprintf(h, "hold_op=%s\x1f", v.String)
+				}
 				continue
 			}
 			// NULL and "" must not hash alike: a column that has never been

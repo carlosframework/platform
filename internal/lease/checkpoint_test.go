@@ -123,7 +123,7 @@ func localHeld(t *testing.T, backend *lockStore, ttl time.Duration) *Held {
 	t.Cleanup(srv.Close)
 	fakeCreds(t)
 	t.Setenv("CARLOS_S3_ENDPOINT", srv.URL)
-	h, e := acquireTTL(context.Background(), "test-bucket", "one.example", "test-region", ttl)
+	h, e := AcquireTTL(context.Background(), "test-bucket", "one.example", "test-region", ttl)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -207,7 +207,7 @@ func TestHeldCheckpointVacuumRestoreAndTransfer(t *testing.T) {
 		t.Fatal("checkpoint released lock")
 	}
 	// The actual leaser sees the same still-owned lock after both checkpoints.
-	if peer, e := acquireTTL(context.Background(), "test-bucket", "one.example", "test-region", 10*time.Second); e == nil {
+	if peer, e := AcquireTTL(context.Background(), "test-bucket", "one.example", "test-region", 10*time.Second); e == nil {
 		peer.Release(context.Background())
 		t.Fatal("acquisition gap")
 	}
@@ -362,7 +362,7 @@ func TestBlockedRenewalDeadlinePrecedesTakeover(t *testing.T) {
 	if !time.Now().Before(original.ExpiresAt) {
 		t.Fatal("termination did not precede lease expiry")
 	}
-	if peer, e := acquireTTL(context.Background(), "test-bucket", "one.example", "test-region", ttl); e == nil {
+	if peer, e := AcquireTTL(context.Background(), "test-bucket", "one.example", "test-region", ttl); e == nil {
 		peer.Release(context.Background())
 		t.Fatal("peer took live lock")
 	}
@@ -370,7 +370,7 @@ func TestBlockedRenewalDeadlinePrecedesTakeover(t *testing.T) {
 	// A separate real leaser can take over the expired CAS object. Its acquisition
 	// uses If-Match, so disable the synthetic blocked-renewal hook first.
 	backend.beforePut = nil
-	peer, e := acquireTTL(context.Background(), "test-bucket", "one.example", "test-region", ttl)
+	peer, e := AcquireTTL(context.Background(), "test-bucket", "one.example", "test-region", ttl)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -454,7 +454,7 @@ func TestAcquireLateSuccessGrantsNoHandle(t *testing.T) {
 	defer srv.Close()
 	fakeCreds(t)
 	t.Setenv("CARLOS_S3_ENDPOINT", srv.URL)
-	h, e := acquireTTL(context.Background(), "test-bucket", "one.example", "test-region", 300*time.Millisecond)
+	h, e := AcquireTTL(context.Background(), "test-bucket", "one.example", "test-region", 300*time.Millisecond)
 	if e == nil || h != nil {
 		if h != nil {
 			h.Release(context.Background())

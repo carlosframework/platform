@@ -66,6 +66,13 @@ type Refusal struct {
 	RestoredVersion string `json:"restored_version,omitempty"`
 	Recovered       bool   `json:"recovered"`
 	RecoveryError   string `json:"recovery_error,omitempty"`
+	// MoveOp is set only on a move's held-stage refusal (materializeheld.go,
+	// ruling D3-held): the op of the move whose held stage was refused. It
+	// scopes the record to that move, which retires it (a later held stage
+	// of the move that succeeds, or the move ending), and it is never set on
+	// an adoption refusal, so adoption's records are byte-identical. Held
+	// records live under HeldRefusalBase, never in RefusalDir(bakeDir).
+	MoveOp string `json:"move_op,omitempty"`
 }
 
 func RefusalDir(bakeDir string) string { return filepath.Join(bakeDir, "refusals") }

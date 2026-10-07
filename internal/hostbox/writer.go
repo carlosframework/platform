@@ -55,6 +55,9 @@ func (w Writer) Published(ctx context.Context, observed hostclaim.Observed) (hos
 	return hostclaim.Update(ctx, w.Claims, observed, hostclaim.PublishGeneration(c.Op.ID, c.Op.Phase, c.Holder.Session, c.Holder.Generation, w.Region, w.NewID))
 }
 
+// GenerationPrefix is a holder's generation prefix. Twins of its rule:
+// genselect's prefix and coordinates, and moves.ReplicaSource (which also
+// covers the root generation); the three change together.
 func GenerationPrefix(holder hostclaim.Holder) (string, error) {
 	generation := holder.Generation
 	if holder.Session == 0 || generation == "" || generation == hostclaim.RootGeneration || generation == "." || generation == ".." || strings.ContainsAny(generation, "/\\\x00") || holder.Location == "" {

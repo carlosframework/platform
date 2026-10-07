@@ -5,6 +5,18 @@
 # from inside a unit the edge is ordered after: at boot the edge's own
 # start IS the restart. At runtime (edge already started this boot) it
 # issues a non-blocking restart and exits.
+#
+# When a journal is open and carlos.prev exists, the recovery runs from
+# carlos.prev.
+# The moves protocol floor (moves spec §11) narrows that choice: once a
+# floor is armed (/data/.moves/floor.min-release is there and not empty),
+# carlos.prev runs only when its verdict file (/opt/carlos/carlos.prev.allowed,
+# written by root after comparing versions in Go) names that same floor,
+# byte for byte.
+# Otherwise the current binary runs, and its own check refuses to restore a
+# carlos.prev below the floor. No floor file: the choice is exactly as
+# before. The line carries no percent sign and no dollar sign, both of which
+# systemd expands before the shell sees them.
 [Unit]
 Description=carlos platform self-update recovery
 Before=carlos-edge.service
@@ -14,7 +26,7 @@ DefaultDependencies=yes
 Type=oneshot
 TimeoutStartSec=10min
 EnvironmentFile=-/etc/carlos/host.env
-ExecStart=/bin/sh -c 'if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ]; then exec /opt/carlos/carlos.prev system apply --recover; fi; exec /opt/carlos/carlos system apply --recover'
+ExecStart=/bin/sh -c 'if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ] && { ! [ -s /data/.moves/floor.min-release ] || cmp -s /data/.moves/floor.min-release /opt/carlos/carlos.prev.allowed; }; then exec /opt/carlos/carlos.prev system apply --recover; fi; exec /opt/carlos/carlos system apply --recover'
 
 ProtectHome=yes
 PrivateTmp=yes

@@ -1,0 +1,23 @@
+# rule outcome reason. Read by mutate.sh: a rule listed `missed` is not
+# expected to be caught alone, by the random sweep or by its witness
+# (witness_test.go), and is reported EXPECTED-MISS; the sweep fails if it
+# is caught (the expectation is stale). Spec §14.2.5 gives the
+# combination that catches each, or why none does. A rule listed `rare N`
+# has no witness and the random sweep reaches it only at N seeds or more
+# (rev 7.11); below N its miss is expected.
+claim-cas-opid missed caught with revalidate-before-effect
+config-before-probe missed liveness only: a target that cannot render config fails its probe and rolls back
+readiness-key missed liveness only: T2 avoids a pointless cut
+readiness-quiet missed unreachable under claim rev 4: acknowledgements wait out their own horizon and CC11 holds
+watchdog-independent missed caught with declare-lost-compute (witness; sweep 3 / 100,000 on rev 7.2); alone, compute fencing makes it redundant
+exec-admission missed one of four admission fences (claim rev 6.8.1 adds exec-writer); caught with hold-op-open, start-check-claim-gen and exec-writer
+hold-op-open missed one of four admission fences; caught with exec-admission, start-check-claim-gen and exec-writer
+touched-incomplete missed caught with legacy-discovery
+door-reread missed subsumed by C3a and, since rev 7.8, by writer epochs (claim rev 6.6): a recreated incarnation writes into a fresh generation the listing never selects; its witness is retired
+door-by-version missed subsumed by C3a and, since rev 7.8, by writer epochs (claim rev 6.6): a recreated incarnation writes into a fresh generation the listing never selects; its witness is retired
+registration-check missed a cheap extra: subsumed by purge-claim-fence and fence-etag together
+exec-writer missed one of four admission fences (claim rev 6.8.1): the AdmitWriter CAS refuses a box that is not op.exec; caught with exec-admission, hold-op-open and start-check-claim-gen (witness)
+admit-bind-op missed caught with claim-cas-opid: the model's general CAS condition on op.id (C2) already refuses a closure whose operation changed; the binding adds the phase and the kinds in which no writer opens, and its witness needs both gone
+hostguard rare 30000 the guard's race is reached by the sweep at 30,000 (2 / 30,000 on rev 7.11; 5 / 3,000 on rev 7.10, before the admitting CAS moved ahead of the start)
+stale-hold-release rare 30000 reached at 30,000 (15 / 30,000 on rev 7.11; 2 / 3,000 on rev 7.10)
+strict-spawn rare 30000 its witness holds alone (the combination with evidence-whole-tree is the witness's); the sweep reaches it at 30,000 (1 / 30,000 on rev 7.11; 3 / 3,000 on rev 7.10)

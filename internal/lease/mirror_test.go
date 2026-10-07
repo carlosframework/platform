@@ -287,7 +287,9 @@ func TestMirrorPrefixReceiptsSkipAnUnchangedMultipartObject(t *testing.T) {
 	}
 	puts := f.puts
 	for i := 0; i < 3; i++ {
-		if r := mirrorRound(t, f, testReceipts); r != (MirrorRound{}) {
+		// MirrorRound gained a map (Versions), so it is no longer comparable
+		// with ==; this is the same "nothing happened" assertion, field by field.
+		if r := mirrorRound(t, f, testReceipts); r.Changed != 0 || r.BytesCopied != 0 || r.Deferred != 0 || r.BytesDeferred != 0 || r.Versions != nil {
 			t.Fatalf("unchanged round %d = %+v, want nothing copied", i, r)
 		}
 	}
@@ -478,5 +480,232 @@ func TestMirrorPrefixReceiptReadFailureFailsTheRound(t *testing.T) {
 	f.failGet = false
 	if got := readReceipts(t, f); len(got) != len(before) || got["ltx/1/a.ltx"] != before["ltx/1/a.ltx"] {
 		t.Fatalf("receipts after a failed read = %+v, want them untouched (%+v)", got, before)
+	}
+}
+
+// fakeVersionedMirror is fakeMirror plus version ids on copies and puts,
+// the S3 behaviour MirrorPrefix records for the seal (moves spec §7.3).
+type fakeVersionedMirror struct {
+	*fakeMirror
+	n int
+}
+
+func (f *fakeVersionedMirror) CopyVersioned(ctx context.Context, sb, sk, se, db, dk string) (string, string, error) {
+	etag, err := f.fakeMirror.Copy(ctx, sb, sk, se, db, dk)
+	if err != nil {
+		return "", "", err
+	}
+	f.n++
+	return etag, fmt.Sprintf("v%d", f.n), nil
+}
+
+func (f *fakeVersionedMirror) PutVersioned(ctx context.Context, b, k string, body []byte) (string, error) {
+	if err := f.fakeMirror.Put(ctx, b, k, body); err != nil {
+		return "", err
+	}
+	f.n++
+	return fmt.Sprintf("v%d", f.n), nil
+}
+
+func TestMirrorPrefixRecordsDestinationVersions(t *testing.T) {
+	f := &fakeVersionedMirror{fakeMirror: newFakeMirror()}
+	f.put("src", "instances/h/0000/a.ltx", "e1")
+	f.put("src", "instances/h/0009/s.ltx", "e2")
+	rc := Receipts{Bucket: "src", Key: "move-receipts/h/mv.json"}
+	r1, err := MirrorPrefix(context.Background(), f, "src", "instances/h/", "dst", "moves/h/mv/replica/", rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1.Versions["0000/a.ltx"] == "" || r1.Versions["0009/s.ltx"] == "" {
+		t.Fatalf("versions after round 1: %v", r1.Versions)
+	}
+	// Round 2 copies nothing; the versions come from the receipts.
+	r2, err := MirrorPrefix(context.Background(), f, "src", "instances/h/", "dst", "moves/h/mv/replica/", rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.BytesCopied != 0 || r2.Versions["0000/a.ltx"] != r1.Versions["0000/a.ltx"] || len(r2.Versions) != 2 {
+		t.Fatalf("round 2: %+v", r2)
+	}
+	// A crash between the copy and the receipt write: the next round sees
+	// the destination's ETag equal to the source's but no receipt (or a
+	// receipt for an older version of the key). It recopies rather than
+	// sealing a version it cannot vouch for.
+	f.putSized("src", "instances/h/0000/a.ltx", "e1-new", 64)
+	f.n++ // a copy whose receipt was never persisted
+	f.store("dst", "moves/h/mv/replica/0000/a.ltx", fakeObject{MirrorObject{ETag: "e1-new", Size: 64}, "e1-new"})
+	r4, err := MirrorPrefix(context.Background(), f, "src", "instances/h/", "dst", "moves/h/mv/replica/", rc)
+	if err != nil || r4.Versions["0000/a.ltx"] == r1.Versions["0000/a.ltx"] || r4.Changed == 0 || r4.BytesCopied != 64 {
+		t.Fatalf("stale receipt sealed: %+v %v", r4, err)
+	}
+	// The plain store's second identical round copies nothing (the
+	// existing TestMirrorPrefix contract, kept): see the next block.
+	// A plain MirrorStore records no versions and keeps today's rule: an
+	// equal ETag skips the copy with no receipt needed.
+	g := newFakeMirror()
+	g.putSized("src", "instances/h/0000/a.ltx", "e1", 64)
+	r3, err := MirrorPrefix(context.Background(), g, "src", "instances/h/", "dst", "moves/h/mv/replica/", rc)
+	if err != nil || r3.Versions != nil || r3.BytesCopied != 64 {
+		t.Fatalf("plain store round 1: %+v %v", r3, err)
+	}
+	r3b, err := MirrorPrefix(context.Background(), g, "src", "instances/h/", "dst", "moves/h/mv/replica/", rc)
+	if err != nil || r3b.Changed != 0 || r3b.BytesCopied != 0 {
+		t.Fatalf("plain store recopied an unchanged object: %+v %v", r3b, err)
+	}
+}
+
+// A multipart source's copy lands with a destination ETag that differs from
+// the source's, so the receipt-match branch (not the equal-ETag one) must
+// also vouch for the version.
+func TestVersionedMirrorRecordsMultipartVersions(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeVersionedMirror{fakeMirror: newFakeMirror()}
+	f.putMultipart("src", "instances/h/ltx/1/a.ltx", "v1", 100<<20)
+	f.putMultipart("src", "instances/h/ltx/1/b.ltx", "w1", 50<<20)
+	rc := testReceipts
+	round := func() MirrorRound {
+		t.Helper()
+		r, err := MirrorPrefix(ctx, f, "src", "instances/h/", "dst", "moves/h/", rc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	r1 := round()
+	if r1.Changed != 2 || r1.Versions["ltx/1/a.ltx"] == "" || r1.Versions["ltx/1/b.ltx"] == "" || len(r1.Versions) != 2 {
+		t.Fatalf("round 1: %+v", r1)
+	}
+	if d := f.buckets["dst"]["moves/h/ltx/1/a.ltx"]; d.ETag == "v1-27" {
+		t.Fatalf("fake did not model the multipart ETag change: %v", d.ETag)
+	}
+	r2 := round()
+	if r2.Changed != 0 || r2.BytesCopied != 0 || len(r2.Versions) != 2 ||
+		r2.Versions["ltx/1/a.ltx"] != r1.Versions["ltx/1/a.ltx"] || r2.Versions["ltx/1/b.ltx"] != r1.Versions["ltx/1/b.ltx"] {
+		t.Fatalf("round 2: %+v (round 1 versions %v)", r2, r1.Versions)
+	}
+	// A receipt hand-written without dst_version_id (the plain path, or
+	// before this change) is recopied exactly once, then carries one.
+	book := readReceipts(t, f.fakeMirror)
+	rcpt := book["ltx/1/a.ltx"]
+	if rcpt.DstVersionID == "" {
+		t.Fatalf("receipt carries no version: %+v", rcpt)
+	}
+	rcpt.DstVersionID = ""
+	book["ltx/1/a.ltx"] = rcpt
+	body, err := json.Marshal(receiptBook{V: 1, SrcBucket: "src", SrcPrefix: "instances/h/", DstBucket: "dst", DstPrefix: "moves/h/", Objects: book})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.fakeMirror.Put(ctx, rc.Bucket, rc.Key, body); err != nil {
+		t.Fatal(err)
+	}
+	r3 := round()
+	if r3.Changed != 1 || r3.BytesCopied != 100<<20 || r3.Versions["ltx/1/a.ltx"] == "" || r3.Versions["ltx/1/a.ltx"] == r1.Versions["ltx/1/a.ltx"] {
+		t.Fatalf("round 3 (versionless receipt): %+v", r3)
+	}
+	r4 := round()
+	if r4.Changed != 0 || r4.Versions["ltx/1/a.ltx"] != r3.Versions["ltx/1/a.ltx"] || len(r4.Versions) != 2 {
+		t.Fatalf("round 4: %+v", r4)
+	}
+}
+
+// Final review finding 4: a receipt that names the version "null" (a copy
+// into a versioning-suspended bucket, recorded before the staging mirror
+// refused it) vouches for nothing, since a later write overwrites that
+// version. The round recopies the object rather than skip it or report the
+// null version, and a copier that answers "null" has no version recorded.
+func TestVersionedMirrorRecopiesANullVersionReceipt(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeVersionedMirror{fakeMirror: newFakeMirror()}
+	f.putMultipart("src", "instances/h/ltx/1/a.ltx", "v1", 100<<20)
+	rc := testReceipts
+	round := func() MirrorRound {
+		t.Helper()
+		r, err := MirrorPrefix(ctx, f, "src", "instances/h/", "dst", "moves/h/", rc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	r1 := round()
+	book := readReceipts(t, f.fakeMirror)
+	rcpt := book["ltx/1/a.ltx"]
+	rcpt.DstVersionID = "null"
+	book["ltx/1/a.ltx"] = rcpt
+	body, err := json.Marshal(receiptBook{V: 1, SrcBucket: "src", SrcPrefix: "instances/h/", DstBucket: "dst", DstPrefix: "moves/h/", Objects: book})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.fakeMirror.Put(ctx, rc.Bucket, rc.Key, body); err != nil {
+		t.Fatal(err)
+	}
+	r2 := round()
+	if r2.Changed != 1 || r2.BytesCopied != 100<<20 || r2.Versions["ltx/1/a.ltx"] == "null" || r2.Versions["ltx/1/a.ltx"] == r1.Versions["ltx/1/a.ltx"] {
+		t.Fatalf("round after a null-version receipt: %+v (round 1 %v)", r2, r1.Versions)
+	}
+	n := &nullVersionMirror{fakeMirror: newFakeMirror()}
+	n.putMultipart("src", "instances/h/ltx/1/a.ltx", "v1", 100<<20)
+	r, err := MirrorPrefix(ctx, n, "src", "instances/h/", "dst", "moves/h/", rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := r.Versions["ltx/1/a.ltx"]; ok {
+		t.Fatalf("a null version was recorded: %q", v)
+	}
+	if got := readReceipts(t, n.fakeMirror)["ltx/1/a.ltx"]; got.DstVersionID != "" {
+		t.Fatalf("a receipt carries the null version: %+v", got)
+	}
+}
+
+// nullVersionMirror is a copier into a versioning-suspended bucket.
+type nullVersionMirror struct{ *fakeMirror }
+
+func (f *nullVersionMirror) CopyVersioned(ctx context.Context, sb, sk, se, db, dk string) (string, string, error) {
+	etag, err := f.fakeMirror.Copy(ctx, sb, sk, se, db, dk)
+	return etag, "null", err
+}
+
+// Version collection is opt-in: the production s3Mirror must never enter
+// the receipt-required mode, since an unversioned destination can never
+// supply a version receipt and every unchanged object would recopy forever
+// (round-4 finding 7).
+func TestPlainS3MirrorRecordsNoVersions(t *testing.T) {
+	if _, ok := interface{}(&s3Mirror{}).(VersionedCopier); ok {
+		t.Fatal("s3Mirror implements VersionedCopier")
+	}
+	if _, ok := interface{}(&s3Mirror{}).(VersionedPutter); ok {
+		t.Fatal("s3Mirror implements VersionedPutter")
+	}
+}
+
+// MirrorPrefixKeep mirrors only the source keys keep admits: a refused key
+// is never copied, and a destination copy of it is deleted as if the source
+// no longer had it. A nil keep is MirrorPrefix.
+func TestMirrorPrefixKeepMirrorsOnlyKeptKeys(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeMirror()
+	f.put("src", "loc/0000/a.ltx", "a")
+	f.put("src", "loc/0001/b.ltx", "b")
+	f.put("src", "loc/g-old/0000/c.ltx", "c")
+	f.put("src", "loc/generation.json", "g")
+	f.put("dst", "lane/g-old/0000/c.ltx", "c") // a stale copy of a refused key
+	keep := func(rel string) bool { return strings.Count(rel, "/") == 1 && !strings.HasPrefix(rel, "g-") }
+	round, err := MirrorPrefixKeep(ctx, f, "src", "loc", "dst", "lane", Receipts{}, keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := f.List(ctx, "dst", "lane/")
+	if len(got) != 2 || got["lane/0000/a.ltx"].ETag != "a" || got["lane/0001/b.ltx"].ETag != "b" {
+		t.Fatalf("staged %v, want only the two kept level files", got)
+	}
+	if round.Changed != 3 {
+		t.Fatalf("round %+v: want two copies and one delete", round)
+	}
+	// nil keep: MirrorPrefix exactly, every key.
+	if _, err := MirrorPrefixKeep(ctx, f, "src", "loc", "dst", "all", Receipts{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if all, _ := f.List(ctx, "dst", "all/"); len(all) != 4 {
+		t.Fatalf("nil keep staged %d keys, want 4", len(all))
 	}
 }

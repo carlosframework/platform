@@ -356,6 +356,31 @@ func (f *VersionedBucket) putIfAbsentLocked(bucket, key string, body []byte) (st
 	return f.push(bucket, key, version{body: append([]byte(nil), body...), etag: md5hex(body)}), nil
 }
 
+// putLocked is a plain PUT: it stores a new version beside the existing
+// ones, as S3 with versioning on does. putIfAbsentLocked is the create-only
+// variant (If-None-Match: *).
+func (f *VersionedBucket) putLocked(bucket, key string, body []byte) (string, error) {
+	if err := f.known(bucket); err != nil {
+		return "", err
+	}
+	if err := f.fail("put", key); err != nil {
+		return "", err
+	}
+	return f.push(bucket, key, version{body: append([]byte(nil), body...), etag: md5hex(body)}), nil
+}
+
+// bareDeleteLocked is a DELETE naming no version: S3 with versioning on
+// adds a delete marker and removes nothing.
+func (f *VersionedBucket) bareDeleteLocked(bucket, key string) (string, error) {
+	if err := f.known(bucket); err != nil {
+		return "", err
+	}
+	if err := f.fail("delete", key); err != nil {
+		return "", err
+	}
+	return f.push(bucket, key, version{deleteMarker: true}), nil
+}
+
 func (f *VersionedBucket) PutIfAbsent(ctx context.Context, bucket, key string, body []byte) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

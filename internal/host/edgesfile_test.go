@@ -16,6 +16,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -316,7 +317,7 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 		t.Fatalf("generation %q is not RFC3339: %v", probe.Generation, err)
 	}
 
-	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"generation":"` +
+	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"moves_protocol":0,"generation":"` +
 		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body =\n%s\nwant\n%s", got, want)
@@ -358,7 +359,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 			t.Fatal(err)
 		}
 		gen := genOf(t, got)
-		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"generation":"` +
+		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"moves_protocol":0,"generation":"` +
 			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region unset) =\n%s\nwant\n%s", got, want)
@@ -377,7 +378,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 			t.Fatal(err)
 		}
 		gen := genOf(t, got)
-		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"generation":"` +
+		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"moves_protocol":0,"generation":"` +
 			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region set) =\n%s\nwant\n%s", got, want)
@@ -930,7 +931,7 @@ func TestEdgesFileRawWireBodyPlacementField(t *testing.T) {
 	if err := json.Unmarshal(got, &probe); err != nil {
 		t.Fatal(err)
 	}
-	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-2","placement":"uk","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"generation":"` +
+	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-2","placement":"uk","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"moves_protocol":0,"generation":"` +
 		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body (placement set) =\n%s\nwant\n%s", got, want)
@@ -1478,5 +1479,71 @@ func TestEdgesFileStampIsOmittedWhenZero(t *testing.T) {
 	b, _ = json.Marshal(edgeHost{Role: "home", Stamp: 41})
 	if !bytes.Contains(b, []byte(`"stamp":41`)) {
 		t.Fatalf("stamp missing: %s", b)
+	}
+}
+
+// The move door (Task 4) admits a move only when every edges file of both
+// regions shows the box's armed floor and its verdict on carlos.prev, so
+// the writer publishes them from the box's own files at every write.
+func TestEdgesFilePublishesMovesProtocolFloorAndPrev(t *testing.T) {
+	type published struct {
+		MovesProtocol *int    `json:"moves_protocol"`
+		Floor         *string `json:"moves_floor_min_release"`
+		Prev          *string `json:"prev_release"`
+		Allowed       *string `json:"prev_allowed_for"`
+	}
+	publish := func(t *testing.T, dd, opt string) (published, string) {
+		t.Helper()
+		s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+		seedRoute(t, reg, "app.example.com")
+		var last []byte
+		ident := withMovesFields(edgesFile{Box: "quiet-harbour"}, dd, opt)
+		if err := edgesFilePass(context.Background(), s, reg, ident, "203.0.113.10", &last); err != nil {
+			t.Fatal(err)
+		}
+		body, _, err := s.Get(context.Background(), "control/edges/quiet-harbour.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p published
+		if err := json.Unmarshal(body, &p); err != nil {
+			t.Fatal(err)
+		}
+		return p, string(body)
+	}
+
+	// Nothing armed, no carlos.prev.
+	dd, opt := t.TempDir(), t.TempDir()
+	p, body := publish(t, dd, opt)
+	if p.MovesProtocol == nil || *p.MovesProtocol != moves.ProtocolVersion || !strings.Contains(body, `"moves_protocol":1`) {
+		t.Fatalf("moves_protocol missing: %s", body)
+	}
+	if p.Floor != nil || p.Allowed != nil || p.Prev == nil || *p.Prev != "none" {
+		t.Fatalf("unarmed box with no carlos.prev published %s", body)
+	}
+
+	// A carlos.prev with no sidecar: its release is unknown, so absent.
+	os.WriteFile(systemPrevPath(opt), []byte("#!/bin/sh\n"), 0o755)
+	if p, body = publish(t, dd, opt); p.Prev != nil {
+		t.Fatalf("carlos.prev without a sidecar published %s", body)
+	}
+
+	// Armed, judged: every value as the box's files hold it, one line each.
+	if err := writeLocalFloor(dd, moves.Floor{Min: 1, MinRelease: "v0.30.0"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrevVersion(opt, "v0.31.0"); err != nil {
+		t.Fatal(err)
+	}
+	writeFileDurable(filepath.Join(opt, moves.PrevAllowedFile), []byte("v0.30.0\n"), 0o644)
+	p, body = publish(t, dd, opt)
+	if p.Floor == nil || *p.Floor != "v0.30.0" || p.Prev == nil || *p.Prev != "v0.31.0" || p.Allowed == nil || *p.Allowed != "v0.30.0" {
+		t.Fatalf("armed box published %s", body)
+	}
+
+	// No verdict: absent, which the door reads as below the floor.
+	os.Remove(filepath.Join(opt, moves.PrevAllowedFile))
+	if p, body = publish(t, dd, opt); p.Allowed != nil {
+		t.Fatalf("no verdict, yet published %s", body)
 	}
 }

@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Filesystem fixtures test handle state only. PrepareStrict must reject them;
@@ -267,5 +269,60 @@ func TestStrictConcurrentAndInvalidStartsConsumeAttempt(t *testing.T) {
 		if zero.Start(nil) != ErrStrictState || zero.Close() != ErrStrictState || zero.KillAndEmpty(context.Background()) != ErrStrictState {
 			t.Fatal("zero handle accepted")
 		}
+	}
+}
+
+// fakeSelfCgroup points the strict preflight's /proc/self/cgroup read at a
+// file holding line, so a test can place the agent wherever it needs.
+func fakeSelfCgroup(t *testing.T, line string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "cgroup")
+	if e := os.WriteFile(path, []byte(line+"\n"), 0o644); e != nil {
+		t.Fatal(e)
+	}
+	orig := selfCgroupFile
+	selfCgroupFile = path
+	t.Cleanup(func() { selfCgroupFile = orig })
+}
+
+// TestStrictPreflightIsPrepareStrictsRuntimeCheck: StrictPreflight answers
+// what PrepareStrict's host-independent runtime checks answer, because it
+// is the same function. Delegation present but the agent placed outside
+// the delegated root or its supervise child is refused by both; placed in
+// either, the preflight passes on a real cgroup2 mount.
+func TestStrictPreflightIsPrepareStrictsRuntimeCheck(t *testing.T) {
+	var nilManager *Manager
+	if e := nilManager.StrictPreflight(); !errors.Is(e, ErrStrictUnsupported) {
+		t.Fatalf("nil manager: %v", e)
+	}
+	var fs unix.Statfs_t
+	if e := unix.Statfs("/sys/fs/cgroup", &fs); e != nil || uint64(fs.Type) != uint64(unix.CGROUP2_SUPER_MAGIC) {
+		t.Skip("no cgroup2 mount at /sys/fs/cgroup")
+	}
+	m := &Manager{root: "/sys/fs/cgroup/carlos.slice/carlos-edge.service"}
+	fakeSelfCgroup(t, "0::/user.slice/elsewhere.service")
+	if e := m.StrictPreflight(); !errors.Is(e, ErrStrictRefused) {
+		t.Fatalf("misplaced agent: preflight %v, want ErrStrictRefused", e)
+	}
+	if p, e := m.PrepareStrict("x.example", TierDefault); p != nil || !errors.Is(e, ErrStrictRefused) {
+		t.Fatalf("misplaced agent: PrepareStrict %v, want the preflight's ErrStrictRefused", e)
+	}
+	// The test's own cgroup stands in for the delegated root: a real
+	// cgroup2 directory the agent is placed in, or in its supervise child.
+	raw, e := os.ReadFile("/proc/self/cgroup")
+	rel, ok := ParseSelfCgroup(string(raw))
+	if e != nil || !ok {
+		t.Skip("no cgroup v2 placement for this test process")
+	}
+	own := &Manager{root: filepath.Join("/sys/fs/cgroup", rel)}
+	for _, line := range []string{"0::/" + rel, "0::/" + rel + "/supervise"} {
+		fakeSelfCgroup(t, line)
+		if e := own.StrictPreflight(); e != nil {
+			t.Fatalf("agent at %q: preflight %v, want nil", line, e)
+		}
+	}
+	fakeSelfCgroup(t, "0::/"+rel)
+	if e := (&Manager{root: t.TempDir()}).StrictPreflight(); !errors.Is(e, ErrStrictRefused) {
+		t.Fatalf("root outside the agent's placement: %v", e)
 	}
 }

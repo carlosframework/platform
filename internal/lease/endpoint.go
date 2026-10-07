@@ -93,7 +93,7 @@ func regionFor(explicit, chainResolved string) string {
 // Ceph RGW. Passing that client to lss3.Leaser.SetClient is the ONLY way the
 // fix reaches litestream, which has no provider handling in its leaser at all.
 //
-// It returns the region it resolved alongside the client, so acquireTTL can
+// It returns the region it resolved alongside the client, so AcquireTTL can
 // carry that exact value onto the Held for Replicate's replica client rather
 // than letting litestream substitute a different default of its own.
 func newLeaserClient(ctx context.Context, region string) (*awss3.Client, string, error) {

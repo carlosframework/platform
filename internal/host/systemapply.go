@@ -24,6 +24,7 @@ import (
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/layout"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -228,6 +229,13 @@ type systemApplier struct {
 	// refuses an update while this box takes part in a claim operation
 	// (region HA spec 1 §5.10; systemparticipation.go).
 	regionHA bool
+	// store is the deploy store verifyPointer opened, kept for armFloor.
+	// Nil on --recover, which reads no store.
+	store release.Store
+	// beforeSwap, when set, runs inside activationGuard after the rule has
+	// allowed and just before the step it guards: a test's schedule hook.
+	// Nil in production.
+	beforeSwap func()
 }
 
 func (a *systemApplier) rootDir() string         { return systemRootDir(a.optDir) }
@@ -299,6 +307,12 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
 			_ = os.RemoveAll(a.stagingDir())
 		}
 	}()
+	// Root passes an earlier run paused and could not start again come
+	// first: they are the box's convergence, whatever this run is for.
+	// After main's floor hook and guard recovery check (merge of claim
+	// Plan 8): a release-floor recovery it rejects keeps the box exactly as
+	// main leaves it, and the triggers wait for the run that gets past it.
+	a.rearmPending()
 
 	recovered, err := a.recoverIfNeeded(ctx)
 	if err != nil {
@@ -335,6 +349,12 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
 	if err != nil {
 		return a.record(req, err)
 	}
+	// The moves protocol floor (moves spec §11), written to disk from the
+	// store before anything is staged, so every check below and every later
+	// recovery enforces what is published.
+	if err := a.armFloor(ctx); err != nil {
+		return a.record(req, err)
+	}
 	if req.Version != p.Current.Version || !req.PromotedAt.Equal(p.PromotedAt) {
 		return a.record(req, fmt.Errorf("%w: request names %s@%s, pointer is %s@%s", errSystemRefused,
 			req.Version, req.PromotedAt.Format(time.RFC3339), p.Current.Version, p.PromotedAt.Format(time.RFC3339)))
@@ -354,8 +374,19 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
 	if req.NoOp || p.Current.Version == a.onDiskBuild(ctx) {
 		return a.writeResult(req, systemOutcomeNoted, "")
 	}
+	// The claim release floor's transaction (Plan 8) first, as on main;
+	// then the moves activation check. Either one refusing refuses; a
+	// moves refusal after beginGuard leaves no journal, so Run's deferred
+	// checkGuardRecovery closes the guard transaction as it does for any
+	// refusal before the journal.
 	if err := a.beginGuard(ctx, p); err != nil {
 		return err
+	}
+	// The install's activation check, before the candidate is copied in or
+	// run at all: a build below the floor, or a downgrade while a row is
+	// held, is refused with the box exactly as it was.
+	if err := a.activationAllowed(ctx, p.Current.Version); err != nil {
+		return a.record(req, fmt.Errorf("%w: %v", errSystemRefused, err))
 	}
 	staged, err := a.stageCandidate(ctx, p, req)
 	if err != nil {
@@ -451,6 +482,9 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 		}
 		return a.record(req, err)
 	}
+	// The release on disk, for the activation guard at the rename: read now,
+	// because reading it runs the binary and the guard holds locks.
+	running := a.onDiskBuild(ctx)
 	// PromotedAt rides along for the whole transaction: it is half of the
 	// tuple a recovery has to answer for.
 	j := systemJournal{Phase: systemPhaseInstalling, Target: target, PromotedAt: req.PromotedAt, PrevBuild: a.prevBuild(ctx),
@@ -463,11 +497,21 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 	}
 	// Stop the root passes that exec the old binary against the old edge
 	// before the rename; one that is already running is killed, and those
-	// passes are idempotent.
-	if _, err := a.ops.systemctl(append([]string{"stop"}, systemQuiesceUnits...)...); err != nil {
-		a.ops.logf("system apply: quiesce: %v (continuing)", err)
-	}
-	if err := os.Rename(staged, systemBinaryPath(a.optDir)); err != nil {
+	// passes are idempotent. Which of their triggers were active is kept, so
+	// a refused rename can put them back.
+	prior := a.quiesce()
+	// The activation rule again, at the step it guards (moves spec §11): the
+	// check before staging can have gone stale, since the agent may have
+	// raised the floor or held a row since. activationGuard holds the floor
+	// and the holds still across the rename.
+	renamed := false
+	if err := a.activationGuard(target, running, func() error {
+		renamed = true
+		return os.Rename(staged, systemBinaryPath(a.optDir))
+	}); err != nil {
+		if !renamed {
+			return a.abandonInstall(req, err, prior)
+		}
 		return fail("install", err)
 	}
 	if err := os.Chown(systemBinaryPath(a.optDir), 0, 0); err != nil && !errors.Is(err, os.ErrPermission) {
@@ -499,7 +543,132 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 	if err := a.journal(j); err != nil {
 		return fail("journal", err)
 	}
+	// Outside activationGuard, deliberately: the floor protects activation,
+	// and the guarded rename above was this install's activation. A floor
+	// raised since applies to the next one. (Recovery's forward finish is
+	// different: it has no rename of its own, so the finish is its
+	// activation, and it is guarded.)
 	return a.finish(req, target, newPlan)
+}
+
+// abandonInstall undoes an install that the activation guard refused at the
+// rename, when nothing but the quiesce has happened: the binary, the units
+// and carlos.prev are all as they were.
+//
+// The paused triggers are started again FIRST, with the journal still
+// open, and the journal is removed only once they are (fix round 2). When
+// starting them fails, what is owed goes to rearm-pending.json, durably,
+// before the journal goes, and the run fails with a reason that says so;
+// every later run starts with rearmPending, and this failure fires the
+// recover unit at once. The journal itself is not what is kept: while it
+// exists the system units pick carlos.prev for that recovery, and a
+// carlos.prev older than this build reads an install journal as an
+// interrupted install and restores itself over a binary that never changed.
+// Only when even the retry state cannot be written does the journal stay.
+func (a *systemApplier) abandonInstall(req systemRequest, refusal error, prior []string) error {
+	// A guard that could not get the floor lock is deferred (retried at the
+	// next run); every other stop is a refusal.
+	kind := errSystemRefused
+	var deferred activationDeferred
+	if errors.As(refusal, &deferred) {
+		kind = errSystemDeferred
+	}
+	rerr := a.rearm(prior)
+	if rerr == nil {
+		a.removeJournal()
+		return a.record(req, fmt.Errorf("%w: %v", kind, refusal))
+	}
+	reason := fmt.Errorf("%w: %v; the root passes paused for the install could not be started again: %v. the next apply or recovery starts them",
+		kind, refusal, rerr)
+	if err := a.notePendingRearm(prior); err != nil {
+		reason = fmt.Errorf("%w: %v; the root passes paused for the install could not be started again: %v, and the retry could not be recorded: %v. the journal stays for the next recovery",
+			kind, refusal, rerr, err)
+	} else {
+		a.removeJournal()
+	}
+	_ = a.record(req, reason)
+	return fmt.Errorf("system apply: %s: %v", req.Version, reason)
+}
+
+// rearmPendingFile records root-pass triggers a refused step paused and
+// could not start again (abandonInstall), for the next run to start.
+const rearmPendingFile = "rearm-pending.json"
+
+type rearmPending struct {
+	Units []string  `json:"units"`
+	At    time.Time `json:"at"`
+}
+
+// notePendingRearm adds units to rearm-pending.json, durably.
+func (a *systemApplier) notePendingRearm(units []string) error {
+	var p rearmPending
+	if err := readJSONFile(a.file(rearmPendingFile), &p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		p = rearmPending{}
+	}
+	for _, u := range units {
+		if !slices.Contains(p.Units, u) {
+			p.Units = append(p.Units, u)
+		}
+	}
+	p.At = a.ops.now().UTC()
+	return writeJSONDurable(a.file(rearmPendingFile), p, 0o600)
+}
+
+// rearmPending starts what rearm-pending.json records and removes it once
+// they are started. A failure is logged and the file stays for the next run.
+func (a *systemApplier) rearmPending() {
+	var p rearmPending
+	if err := readJSONFile(a.file(rearmPendingFile), &p); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			a.ops.logf("system apply: %s: %v", rearmPendingFile, err)
+		}
+		return
+	}
+	if err := a.rearm(p.Units); err != nil {
+		a.ops.logf("system apply: the root passes paused by a refused install could not be started again: %v; the next run tries again", err)
+		return
+	}
+	if err := removeDurable(a.file(rearmPendingFile)); err != nil {
+		a.ops.logf("system apply: remove %s: %v", rearmPendingFile, err)
+	}
+}
+
+// quiesce stops the root passes (systemQuiesceUnits) and returns the
+// timers and paths among them that were active, for rearm to start again
+// if the step they were paused for is refused. When their state cannot be
+// read, all of them are returned: active is what an armed box has.
+func (a *systemApplier) quiesce() []string {
+	var triggers []string
+	for _, u := range systemQuiesceUnits {
+		if strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path") {
+			triggers = append(triggers, u)
+		}
+	}
+	prior := triggers
+	// is-active exits non-zero when any unit is not active; the output still
+	// has one state per unit, in order.
+	out, _ := a.ops.systemctl(append([]string{"is-active"}, triggers...)...)
+	if states := strings.Fields(out); len(states) == len(triggers) {
+		prior = nil
+		for i, u := range triggers {
+			if states[i] == "active" || states[i] == "activating" || states[i] == "reloading" {
+				prior = append(prior, u)
+			}
+		}
+	}
+	if _, err := a.ops.systemctl(append([]string{"stop"}, systemQuiesceUnits...)...); err != nil {
+		a.ops.logf("system apply: quiesce: %v (continuing)", err)
+	}
+	return prior
+}
+
+// rearm starts units again (nothing to do for none).
+func (a *systemApplier) rearm(units []string) error {
+	if len(units) == 0 {
+		return nil
+	}
+	_, err := a.ops.systemctl(append([]string{"start"}, units...)...)
+	return err
 }
 
 // finish is steps 11–12, and what recovery runs forward from phase gated.
@@ -567,12 +736,325 @@ func (a *systemApplier) decidePrev(ctx context.Context) (bool, error) {
 				return false, err
 			}
 		}
-		return prevErr == nil, nil
+		return prevErr == nil, a.notePrev(ctx, false, "")
 	}
-	if err := copyFileDurable(systemBinaryPath(a.optDir), prev, 0o755); err != nil {
+	if err := a.notePrev(ctx, true, disk); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// notePrev is decidePrev's half of the moves floor (moves spec §11), under
+// the lock the adopt pass's judge takes too. With replace, carlos.prev is
+// refreshed from the on-disk binary (version is what that binary reported):
+// the sidecar and the verdict of the carlos.prev being replaced are removed
+// first, so a crash mid-copy leaves a carlos.prev that nothing vouches for
+// (refused while a floor is armed), never one vouched for by its
+// predecessor's files. Then the sidecar is written and judgePrev runs, all
+// before the journal.
+//
+// The copy's own failure is decidePrev's error as it always was. The floor
+// steps are best-effort while no floor is armed (logged, never fatal: an
+// unarmed deployment must update exactly as main does), and hard once one
+// is (floorStep).
+func (a *systemApplier) notePrev(ctx context.Context, replace bool, version string) error {
+	var copyErr error
+	ran := false
+	steps := func() error {
+		ran = true
+		if replace {
+			if err := a.floorStep(errors.Join(removeDurable(prevAllowedPath(a.optDir)), removeDurable(prevVersionPath(a.optDir)))); err != nil {
+				return err
+			}
+			if copyErr = copyFileDurable(systemBinaryPath(a.optDir), systemPrevPath(a.optDir), 0o755); copyErr != nil {
+				return nil
+			}
+			if version != "" {
+				if err := a.floorStep(writePrevVersion(a.optDir, version)); err != nil {
+					return err
+				}
+			}
+		}
+		return a.floorStep(judgePrevWith(a.optDir, a.dataDir, a.freezeHolds, func() string { return a.prevBuild(ctx) }))
+	}
+	err := withPrevLock(a.optDir, steps)
+	if !ran {
+		// The lock itself failed. Armed, that is the apply's error; with no
+		// floor the steps run anyway, because the backup is main's step.
+		if err = a.floorStep(err); err != nil {
+			return err
+		}
+		err = steps()
+	}
+	if copyErr != nil {
+		return copyErr
+	}
+	return err
+}
+
+// floorArmed reports whether a moves protocol floor is armed on this box:
+// a local floor file that reads, or one that is there and cannot be read
+// (armed, value unknown).
+func (a *systemApplier) floorArmed() bool {
+	f, err := readLocalFloor(a.dataDir)
+	return err != nil || f != nil
+}
+
+// floorStep is the dormancy rule for the floor's own steps (moves Task 13,
+// ruling F15): while no floor is armed a failure is a log line and the
+// apply goes on as main's would; once one is, it is the apply's error.
+func (a *systemApplier) floorStep(err error) error {
+	if err == nil {
+		return nil
+	}
+	if a.floorArmed() {
+		return err
+	}
+	a.ops.logf("system apply: %v (no moves protocol floor is armed; continuing)", err)
+	return nil
+}
+
+// armFloor writes the published floor to this box's local floor files
+// (syncLocalFloor), first thing once the store is open. What is published
+// and could not be written down defers the apply: the box would otherwise
+// enforce less than the floor. Anything else (the store not answering, no
+// object, an unusable one) keeps what is on disk and is one log line, so a
+// deployment that never published a floor updates exactly as main does.
+func (a *systemApplier) armFloor(ctx context.Context) error {
+	f, err := syncLocalFloor(ctx, a.store, a.dataDir)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, errFloorWrite) {
+		return fmt.Errorf("%w: moves protocol floor: %v", errSystemDeferred, err)
+	}
+	onDisk := "none"
+	if f != nil {
+		onDisk = f.MinRelease
+	}
+	a.ops.logf("system apply: moves protocol floor: %v (the floor on this box stays %s)", err, onDisk)
+	return nil
+}
+
+// activationAllowed is the applier's own rule for every path that puts an
+// executable in place (moves spec §11): the install (for the candidate),
+// and restoreFiles (for carlos.prev, by its sidecar), which both rollback
+// and recovery go through. Two halves, both only once a floor is armed:
+//
+//   - the floor: version below the armed min_release is refused. The floor
+//     is read from the local file alone, never the store: boot recovery
+//     runs before the network.
+//   - the hold: while any registry row is held by an operation, a version
+//     below the release running now is refused (§11: a participant in a
+//     held operation does not downgrade).
+//
+// With no floor armed it reads neither the registry nor any version and
+// allows, with one log line: main's behaviour.
+//
+// This is the EARLY check, made before anything is staged so a refused
+// build is never copied in or run. It can go stale by the time the build is
+// put in place, so the step that puts it there runs under activationGuard,
+// which applies the same rule again with its inputs held still.
+//
+// How the hold half relates to systemparticipation.go (region HA H14): that
+// guard defers any executable change, up or down, while this box takes
+// part in a claim operation (.hostexec), and only under CARLOS_REGION_HA,
+// and only on the install path. This one refuses only a downgrade, while a
+// moves hold_op row exists, once a floor is armed, and on every activating
+// path, rollback and recovery included. They overlap on a downgrade
+// install during a move that also runs a claim operation; there both run
+// (this check before staging, H14's marker just before the journal) and
+// either refusal stands. Neither reads or relaxes the other.
+func (a *systemApplier) activationAllowed(ctx context.Context, version string) error {
+	return a.activationRule(version, func() string { return a.onDiskBuild(ctx) })
+}
+
+// activationRefused is a refusal by the activation rule, told apart from a
+// failure of the step it guards.
+type activationRefused struct{ error }
+
+func (e activationRefused) Unwrap() error { return e.error }
+
+func refuse(format string, args ...any) error {
+	return activationRefused{fmt.Errorf(format, args...)}
+}
+
+// activationDeferred is the guard unable to get floor.lock because another
+// process holds it: a writer is active and may be about to publish a floor.
+// The step is put off to the next run, never taken unlocked (fix round 3).
+type activationDeferred struct{ error }
+
+func (e activationDeferred) Unwrap() error { return e.error }
+
+// activationGuard is the ONE guard for every step that makes an executable
+// this box's (moves spec §11; fix round 3): the install's rename, the
+// restore's rename, and each finish of a journal that has no rename of its
+// own (recovery forward and backward, and rollback's). Nothing else renames
+// an executable into place or finishes a journal; the scan in
+// activationguard_test.go fails if something does.
+//
+// It always takes floor.lock first, creating .moves for it on a box with
+// no floor yet, so no writer can arm or raise a floor until fn has run.
+// Then, with a floor armed, it always freezes the held rows
+// (registry.WithHoldsFrozen), whether or not target is the running release,
+// and checks the floor and the hold rule inside, immediately before fn.
+// With no floor armed, under the lock none can appear, the hold rule does
+// not apply, and the registry is not consulted (index D13: an unarmed
+// deployment behaves as main).
+//
+// Lock failures:
+//   - contention (the wait ran out): activationDeferred. Never unlocked: a
+//     writer holding the lock may not have published yet.
+//   - the lock cannot exist (.moves or floor.lock cannot be created:
+//     read-only, full or unwritable data dir) and no floor is armed: one
+//     log line and fn runs as main's step would (F15). No writer can arm a
+//     floor on such a box either.
+//   - anything else, or a floor armed: a refusal.
+//
+// Lock order (merge of claim Plan 8): Run already holds the apply flock
+// when this runs, so it is apply flock, then floor.lock, then the
+// registry's write lock (freezeHolds). fn may close the claim release
+// floor's journal (closeGuardJournal), which takes no lock; nothing here
+// may take the apply flock (see withFloorLock).
+//
+// running is the release on disk, read by the caller before any lock,
+// since reading it runs a binary. A refusal or deferral comes back typed;
+// fn's own error comes back as it is.
+func (a *systemApplier) activationGuard(target, running string, fn func() error) error {
+	step := func() error {
+		if a.beforeSwap != nil {
+			a.beforeSwap()
+		}
+		return fn()
+	}
+	locked := false
+	err := withFloorLock(a.dataDir, true, func(*movesDir) error {
+		locked = true
+		floor, err := readLocalFloor(a.dataDir)
+		if err != nil {
+			return refuse("moves protocol floor: the floor on this box cannot be read: %v", err)
+		}
+		if floor == nil {
+			return step()
+		}
+		if err := floorRefusal(target, floor); err != nil {
+			return err
+		}
+		frozen := false
+		err = a.freezeHolds(func(held []registry.Route) error {
+			frozen = true
+			if err := holdRefusal(target, running, held); err != nil {
+				return err
+			}
+			return step()
+		})
+		if !frozen {
+			return refuse("a participant in a held operation does not downgrade, and the registry cannot say whether this box is one: %v", err)
+		}
+		return err
+	})
+	if locked {
+		return err
+	}
+	if errors.Is(err, errFloorLockBusy) {
+		return activationDeferred{fmt.Errorf("moves protocol floor: %v; this waits for the next run", errFloorLockBusy)}
+	}
+	if floorLockCannotExist(err) && !a.floorArmed() {
+		a.ops.logf("system apply: moves protocol floor lock: %v (no floor is armed, and none can be on this box; continuing)", err)
+		return step()
+	}
+	return refuse("moves protocol floor: the floor on this box cannot be read: %v", err)
+}
+
+// floorRefusal is the floor half of the rule.
+func floorRefusal(version string, floor *moves.Floor) error {
+	if version == "" {
+		return refuse("moves protocol floor: carlos.prev records no version, so it is below %s", floor.MinRelease)
+	}
+	if ok, _ := moves.ReleaseAtOrAbove(version, floor.MinRelease); !ok {
+		return refuse("moves protocol floor: %s is below %s", version, floor.MinRelease)
+	}
+	return nil
+}
+
+// holdRefusal is the hold half: while any row is held, nothing below the
+// running release. The same release, or a later one, is not a downgrade.
+func holdRefusal(version, running string, held []registry.Route) error {
+	if len(held) == 0 || version == running {
+		return nil
+	}
+	if ok, _ := moves.ReleaseAtOrAbove(version, running); ok {
+		return nil
+	}
+	if running == "" {
+		return refuse("a participant in a held operation does not downgrade, and the running release is unknown")
+	}
+	return refuse("a participant in a held operation does not downgrade: %s is below the running %s", version, running)
+}
+
+// activationRule is the early, unlocked check (activationAllowed, and
+// restoreFiles before its quiesce): the same two halves, read once, so a
+// refused build is never staged and a refused restore never quiesces. It
+// guards nothing by itself; the step it precedes runs under
+// activationGuard.
+func (a *systemApplier) activationRule(version string, running func() string) error {
+	floor, err := readLocalFloor(a.dataDir)
+	if err != nil {
+		return refuse("moves protocol floor: the floor on this box cannot be read: %v", err)
+	}
+	if floor == nil {
+		a.ops.logf("system apply: no moves protocol floor is armed on this box; %q is not checked against one", version)
+		return nil
+	}
+	if err := floorRefusal(version, floor); err != nil {
+		return err
+	}
+	run := running()
+	if version == run {
+		return nil
+	}
+	if ok, _ := moves.ReleaseAtOrAbove(version, run); ok {
+		return nil
+	}
+	var held []registry.Route
+	called := false
+	err = a.freezeHolds(func(h []registry.Route) error { called = true; held = h; return nil })
+	if !called {
+		return refuse("a participant in a held operation does not downgrade, and the registry cannot say whether this box is one: %v", err)
+	}
+	return holdRefusal(version, run, held)
+}
+
+// floorAllowsForward is the floor half alone, for recovery's forward path:
+// the gated build is already the one on disk, so only the floor can refuse
+// it. Unarmed: allowed.
+func (a *systemApplier) floorAllowsForward(version string) error {
+	floor, err := readLocalFloor(a.dataDir)
+	if err != nil {
+		return fmt.Errorf("moves protocol floor: the floor on this box cannot be read: %v", err)
+	}
+	if floor == nil {
+		return nil
+	}
+	if ok, _ := moves.ReleaseAtOrAbove(version, floor.MinRelease); !ok {
+		return fmt.Errorf("moves protocol floor: %s is below %s", version, floor.MinRelease)
+	}
+	return nil
+}
+
+// freezeHolds opens the registry (openRegistry, as the layout guard does)
+// and runs fn with the held rows frozen (registry.WithHoldsFrozen).
+func (a *systemApplier) freezeHolds(fn func(held []registry.Route) error) error {
+	open := a.openRegistry
+	if open == nil {
+		open = func() (*registry.Registry, error) { return openSystemRegistry(a.dataDir) }
+	}
+	reg, err := open()
+	if err != nil {
+		return err
+	}
+	defer reg.Close()
+	return reg.WithHoldsFrozen(fn)
 }
 
 func (a *systemApplier) prevBuild(ctx context.Context) string {
@@ -955,13 +1437,26 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 	if err != nil {
 		return failed("restore", err) // journal kept: the restore is half done
 	}
+	// carlos.prev, now on disk: what this rollback's journal finish makes
+	// current, checked again under activationGuard at that finish.
+	restored, _ := readLine(prevVersionPath(a.optDir))
 	if err := a.restartEdge(); err != nil {
 		return failed("restart", err) // journal kept: the edge is still to come back
 	}
 	a.restartRelay()
 	if err := a.gate(ctx, j.PrevBuild); err != nil {
 		err := failed("previous build failed its gate too", err)
-		if closeErr := a.closeGuardJournal(); closeErr != nil {
+		// The journal finish, under activationGuard (moves floor and hold
+		// rule first), closed through closeGuardJournal (the claim release
+		// floor's completion) inside it.
+		var closeErr error
+		if gerr := a.activationGuard(restored, restored, func() error {
+			closeErr = a.closeGuardJournal()
+			return nil
+		}); gerr != nil {
+			return fmt.Errorf("%v; the journal stays: %v", err, gerr)
+		}
+		if closeErr != nil {
 			return errors.Join(err, closeErr)
 		}
 		return err
@@ -969,11 +1464,20 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 	if err := a.arm(plan); err != nil {
 		a.ops.logf("system apply: arm previous plan: %v", err)
 	}
-	if err := a.writeResult(req, systemOutcomeRolledBack, reason); err != nil {
-		return err
+	// closeGuardJournal's own error is main's: returned as it is, not as a
+	// rollback failure (the journal is already gone by then).
+	var closeErr error
+	if err := a.activationGuard(restored, restored, func() error {
+		if err := a.writeResult(req, systemOutcomeRolledBack, reason); err != nil {
+			return err
+		}
+		closeErr = a.closeGuardJournal()
+		return nil
+	}); err != nil {
+		return failed("finish", err) // journal kept
 	}
-	if err := a.closeGuardJournal(); err != nil {
-		return err
+	if closeErr != nil {
+		return closeErr
 	}
 	return fmt.Errorf("system apply: %s rolled back: %s", j.Target, reason)
 }
@@ -992,12 +1496,48 @@ func (a *systemApplier) restoreFiles(ctx context.Context, j *systemJournal) (boo
 	if _, err := os.Stat(prev); err != nil {
 		return bootstrapPlan{}, fmt.Errorf("no carlos.prev: %w", err)
 	}
+	// The moves floor and the hold rule (moves spec §11), before anything
+	// on the box changes, for the version carlos.prev's sidecar records (no
+	// sidecar is below any armed floor). A refusal keeps the journal: the
+	// box stays on the build it is on, and the caller reports it.
+	prevVersion, _ := readLine(prevVersionPath(a.optDir))
+	running := a.onDiskBuild(ctx)
+	if err := a.activationRule(prevVersion, func() string { return running }); err != nil {
+		return bootstrapPlan{}, err
+	}
 	// The same quiesce the install did: a root pass that is mid-flight
 	// against the failed build must not run on across the swap back.
-	if _, err := a.ops.systemctl(append([]string{"stop"}, systemQuiesceUnits...)...); err != nil {
-		a.ops.logf("system apply: quiesce: %v (continuing)", err)
+	prior := a.quiesce()
+	// carlos.prev is copied beside the binary first, outside any lock, and
+	// renamed over it under the activation guard, so the rule's inputs are
+	// held still for a rename rather than a whole binary copy.
+	restore := systemBinaryPath(a.optDir) + ".restore"
+	if err := copyFileDurable(prev, restore, 0o755); err != nil {
+		return bootstrapPlan{}, err
 	}
-	if err := copyFileDurable(prev, systemBinaryPath(a.optDir), 0o755); err != nil {
+	renamed := false
+	if err := a.activationGuard(prevVersion, running, func() error {
+		renamed = true
+		if err := os.Rename(restore, systemBinaryPath(a.optDir)); err != nil {
+			return err
+		}
+		return syncDir(a.optDir)
+	}); err != nil {
+		os.Remove(restore)
+		// Stopped before the rename (refused or deferred: the floor or a hold
+		// changed during the copy, or a writer holds the floor lock): nothing
+		// was restored, so the paused triggers go back to how they were. If
+		// they cannot be started, they go to rearm-pending.json, captured as
+		// they were before the quiesce, and every run starts them first,
+		// before any early refusal. The caller keeps the journal.
+		if !renamed {
+			if rerr := a.rearm(prior); rerr != nil {
+				err = fmt.Errorf("%w; the root passes paused for the restore could not be started again: %v", err, rerr)
+				if nerr := a.notePendingRearm(prior); nerr != nil {
+					err = fmt.Errorf("%w, and the retry could not be recorded: %v", err, nerr)
+				}
+			}
+		}
 		return bootstrapPlan{}, err
 	}
 	// The unit set to put back is whatever the binary being restored ships,
@@ -1112,18 +1652,41 @@ func (a *systemApplier) recoverIfNeeded(ctx context.Context) (bool, error) {
 	if j.Phase == systemPhaseGated {
 		if got := a.onDiskBuild(ctx); got != j.Target {
 			a.ops.logf("system apply: recovery: %s passed its gate but the binary on disk reports %q; rolling back instead", j.Target, got)
+		} else if err := a.floorAllowsForward(j.Target); err != nil {
+			// A floor raised since the gate (moves spec §11; fix round 1): the
+			// build is not finished forward. Back to carlos.prev, which
+			// restoreFiles judges in turn; if that is refused too, the
+			// journal stays and the box stays as it is.
+			a.ops.logf("system apply: recovery: %s passed its gate but %v; rolling back instead", j.Target, err)
 		} else {
 			plan, _, err := a.stagePlan(ctx, systemBinaryPath(a.optDir), filepath.Join(a.stagingDir(), "new"))
 			if err != nil {
 				return false, fmt.Errorf("system apply: recovery: %w", err)
 			}
-			return true, a.finish(req, j.Target, plan)
+			// Finishing the journal is the forward path's activation: the
+			// rule again, under the guard, at the step itself, since the
+			// floor can rise while the plan is staged (fix round 2).
+			finished := false
+			err = a.activationGuard(j.Target, j.Target, func() error {
+				finished = true
+				return a.finish(req, j.Target, plan)
+			})
+			if finished {
+				return true, err
+			}
+			var deferred activationDeferred
+			if errors.As(err, &deferred) {
+				return false, fmt.Errorf("system apply: recovery: %w", err) // journal kept
+			}
+			a.ops.logf("system apply: recovery: %s passed its gate but %v; rolling back instead", j.Target, err)
 		}
 	}
 	plan, err := a.restoreFiles(ctx, j)
 	if err != nil {
 		return false, fmt.Errorf("system apply: recovery: %w", err) // journal kept: the next run recovers again
 	}
+	// carlos.prev, now on disk: what the finish below makes current.
+	restored, _ := readLine(prevVersionPath(a.optDir))
 	if a.ops.edgeStartedThisBoot() {
 		a.ops.systemctl("reset-failed", systemEdgeUnit)
 		// --no-block: this can be running as the edge's own OnFailure=
@@ -1142,10 +1705,20 @@ func (a *systemApplier) recoverIfNeeded(ctx context.Context) (bool, error) {
 			a.ops.systemctl(append([]string{"start"}, armed...)...)
 		}
 	}
-	if err := a.writeResult(req, systemOutcomeRolledBack, "interrupted at "+j.Phase); err != nil {
-		return false, err
+	// The backward finish is guarded like every other: a floor raised since
+	// the restore's rename keeps the journal, and the next run judges again.
+	// closeGuardJournal's own error is main's, returned as main returns it.
+	var closeErr error
+	if err := a.activationGuard(restored, restored, func() error {
+		if err := a.writeResult(req, systemOutcomeRolledBack, "interrupted at "+j.Phase); err != nil {
+			return err
+		}
+		closeErr = a.closeGuardJournal()
+		return nil
+	}); err != nil {
+		return false, fmt.Errorf("system apply: recovery: %w", err) // journal kept
 	}
-	return true, a.closeGuardJournal()
+	return true, closeErr
 }
 
 // record turns a refusal or deferral into result.json and a nil return.
@@ -1210,6 +1783,7 @@ func (a *systemApplier) verifyPointer(ctx context.Context) (*release.SystemPoint
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errSystemDeferred, err)
 	}
+	a.store = store
 	p, _, err := release.GetSystemPointer(ctx, store, pub, release.SystemComponentRouter, a.channel)
 	switch {
 	case err == nil:

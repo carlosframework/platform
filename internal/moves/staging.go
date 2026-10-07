@@ -1,0 +1,55 @@
+package moves
+
+import "fmt"
+
+// The staging layout (§7.3): one prefix per operation in the target
+// bucket, one subprefix per artifact class, so MirrorPrefix on replica/
+// can never delete an archive, a snapshot or move.json.
+func StagingPrefix(host, opID string) string { return "moves/" + host + "/" + opID + "/" }
+func ReplicaPrefix(host, opID string) string { return StagingPrefix(host, opID) + "replica/" }
+func FilesPrefix(host, opID string) string   { return StagingPrefix(host, opID) + "files/" }
+func TimersPrefix(host, opID string) string  { return StagingPrefix(host, opID) + "timers/" }
+func MoveJSONKey(host, opID string) string   { return StagingPrefix(host, opID) + "move.json" }
+
+// ScopeLocation is the lane as a park scope location: no trailing slash
+// (claim rev 6.23 §2 grammar, INV-23).
+func ScopeLocation(host, opID string) string { return "moves/" + host + "/" + opID }
+
+// MoveJSON is written create-only before the first round (§7.3). The
+// landing requires its incarnation.
+type MoveJSON struct {
+	MoveID      string `json:"move_id"`
+	Incarnation string `json:"incarnation"`
+	Host        string `json:"host"`
+	From        string `json:"from"`
+	To          string `json:"to"`
+}
+
+// LaneKey is T10's probe object in the source bucket (§7.3).
+func LaneKey(opID string) string { return "moves/_lane/" + opID }
+
+// Source-bucket keys: receipts and sealed snapshots, per operation (§6.3).
+func ReceiptsKey(host, opID string) string     { return "move-receipts/" + host + "/" + opID + ".json" }
+func SnapshotsPrefix(host, opID string) string { return "move-snapshots/" + host + "/" + opID + "/" }
+
+// LedgerKey is the per-operation ledger (the move_json_version and archive
+// seal facts the rounds record), beside the copy receipts and a different
+// object from them.
+func LedgerKey(host, opID string) string { return "move-receipts/" + host + "/" + opID + "-moves.json" }
+
+// Deployment-bucket keys (§5.3, §7.3, §13): reports, evidence and the log.
+func ReportPrefix(acct, app, host, opID string) string {
+	return "moves/" + acct + "/" + app + "/" + host + "/" + opID + "/"
+}
+func SourceReportKey(prefix string) string  { return prefix + "source.json" }
+func TargetReportKey(prefix string) string  { return prefix + "target.json" }
+func StoppedKey(prefix, role string) string { return prefix + "stopped-" + role + ".json" }
+func LogKey(prefix string, seq int, event string) string {
+	return fmt.Sprintf("%slog/%07d-%s.json", prefix, seq, event)
+}
+
+// ProbeKey is where a target box measures regional S3 by putting and
+// getting a probe object (§7.3 T11). It is outside moves/ on purpose: the
+// target writes it with its own credentials and deletes it itself, and no
+// staging prefix, guarded list or mirror ever reaches it.
+func ProbeKey(host, opID string) string { return "move-probes/" + host + "/" + opID + "/probe" }

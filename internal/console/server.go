@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/subtle"
+	"crypto/x509"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -33,7 +34,9 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/applog"
+	"github.com/carlosframework/platform/internal/boxid"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/economics"
@@ -41,6 +44,7 @@ import (
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/infraview"
 	"github.com/carlosframework/platform/internal/mail"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/publicrelease"
@@ -603,6 +607,16 @@ type Config struct {
 	// zone that one person owns, and the reserved rules refused ordinary
 	// names there. See deniedDomains.
 	ReservePlatformDomains bool
+	// MovesEnabled is the Phase 1 moves switch (moves.Enabled, from
+	// CARLOS_MOVES_PHASE1). Off, the console behaves exactly as it did
+	// before Phase 1: the legacy move door answers and nothing new is
+	// reachable.
+	MovesEnabled bool
+	// AWSAccount (CARLOS_AWS_ACCOUNT) is the deployment's AWS account id,
+	// the trust anchor the move door checks every box's signed identity
+	// record against (boxid.Verifier.Account). Unset, no box verifies and
+	// no region can take a move. Only the Phase 1 move door reads it.
+	AWSAccount string
 	// DomainProof (CONSOLE_DOMAIN_PROOF) is the opt-in for proof of control
 	// on custom hostnames (#215). With it set, a member's attach is stored
 	// pending until a TXT record at _carlos-challenge.<host> carries the
@@ -821,6 +835,11 @@ type Server struct {
 	instances *instanceFetcher
 	secure    bool       // Secure cookies iff the origin is https
 	cli       *cliLimits // rate limits on the CLI-identity endpoints (authcli.go)
+	// boxCerts are AWS's instance-identity signing certificates by AWS
+	// region (boxid.EmbeddedCerts), loaded once at construction. The Phase
+	// 1 move door verifies each box's identity record with them; nil (a
+	// load failure, logged) verifies nothing.
+	boxCerts map[string]*x509.Certificate
 	// dbReplica opens the read side of one instance's replica for the
 	// `carlos db` door (apidb.go). NewServer points it at a small cache of
 	// lease.ReadReplicaClient values; tests point it at a file replica.
@@ -1226,6 +1245,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	if s.lookupTXT == nil {
 		s.lookupTXT = net.DefaultResolver.LookupTXT
 	}
+	if certs, err := boxid.EmbeddedCerts(); err != nil {
+		log.Printf("console: AWS identity certificates did not load (%v), so no box verifies for a move", err)
+	} else {
+		s.boxCerts = certs
+	}
 	if s.km != nil {
 		s.sendApp = s.km.SendApp
 	}
@@ -1455,6 +1479,30 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		s.geoip = newGeoipPublisher(cfg.Releases, cfg.GeoipStagingDir)
 	}
 	return s, nil
+}
+
+// PublishMovesConsole writes control/moves-console.json: the moves
+// protocol this console speaks and the fingerprint of its
+// CARLOS_SECRETS_PUBKEY (empty when unset), so a box can check the console
+// it is moving for (moves Task 13). Only with the moves switch on (index
+// D13: off publishes nothing). Called once per start, by the console's
+// main, never by NewServer, so constructing a Server in a test writes
+// nothing. A later start replaces the record. Best-effort: a failure is
+// logged and returned, and the console serves regardless.
+func (s *Server) PublishMovesConsole(ctx context.Context) error {
+	if !s.cfg.MovesEnabled || s.cfg.Releases == nil {
+		return nil
+	}
+	fp, _ := appconfig.PublicFingerprint(s.cfg.SecretsPub)
+	body, err := json.Marshal(moves.ConsoleRecord{V: 1, Protocol: moves.ProtocolVersion, SecretsKeyFP: fp, At: time.Now().UTC()})
+	if err == nil {
+		err = moves.PutReplace(ctx, s.cfg.Releases, moves.ConsoleKey, body)
+	}
+	if err != nil {
+		log.Printf("console: could not publish %s: %v", moves.ConsoleKey, err)
+		return err
+	}
+	return nil
 }
 
 // StartGeoipJobs runs the orphan sweep and D1 expiry at startup and then

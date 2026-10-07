@@ -285,6 +285,24 @@ type edgesFile struct {
 	// headroom change alone never forces a write (see edgesFileWrite).
 	Headroom *edgeHeadroom `json:"headroom,omitempty"`
 
+	// The moves protocol floor (moves spec §11; withMovesFields). The move
+	// door admits a move only when every file of both regions shows the
+	// published floor armed here and carlos.prev judged against it.
+	//
+	// MovesProtocol is the protocol this build speaks. NOT omitempty: absent
+	// is a writer that predates moves, which the door reads as below any
+	// floor.
+	MovesProtocol int `json:"moves_protocol"`
+	// MovesFloorMinRelease is the min_release of the floor armed on this box
+	// (<DataDir>/.moves/floor.min-release); absent: none armed.
+	MovesFloorMinRelease string `json:"moves_floor_min_release,omitempty"`
+	// PrevRelease is carlos.prev's release (carlos.prev.version); "none"
+	// when there is no carlos.prev; absent when it is unknown.
+	PrevRelease string `json:"prev_release,omitempty"`
+	// PrevAllowedFor is the verdict (carlos.prev.allowed): the min_release
+	// carlos.prev was judged at or above. Absent: no verdict.
+	PrevAllowedFor string `json:"prev_allowed_for,omitempty"`
+
 	Generation string              `json:"generation"`
 	Hosts      map[string]edgeHost `json:"hosts"`
 }
@@ -752,6 +770,10 @@ func edgesFileLoop(reg *registry.Registry) {
 		Capabilities:          edgesFileCapabilities(os.Getenv),
 	}
 	dataDir := provisionTickConfig(os.Getenv).DataDir
+	optDir := release.OptDir()
+	// The local floor files this file publishes are refreshed hourly by
+	// their own loop, on this loop's store handle (moves spec §11).
+	go movesFloorLoop(ctx, store, dataDir)
 	// Region HA reads each relocatable host's claim (spec 1 §5.4); off, the
 	// file is exactly what it always was.
 	var claims *edgesClaims
@@ -792,6 +814,7 @@ func edgesFileLoop(reg *registry.Registry) {
 			eip = readPublicIP()
 		}
 		ident.Headroom = headroomFor(ident.Capabilities, dataDir, reg)
+		ident = withMovesFields(ident, dataDir, optDir)
 		err = edgesFileWriteClaims(ctx, store, reg, ident, eip, &last, state.timed(), claims)
 		if err != nil {
 			// Throttled: a bucket that refuses every write (an IAM Deny, an

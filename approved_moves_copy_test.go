@@ -1,0 +1,1533 @@
+// approved_moves_copy_test.go
+package main
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/carlosframework/platform/internal/moves"
+)
+
+// The copy gate of the moves series (Phase 1 plan 1, Task 15), beside the
+// nearest-region gate in approved_copy_test.go. The record is a markdown
+// table with a status column, not JSON, so it has its own parser; the checks
+// are the same in spirit:
+//
+//   - TestMovesCopyRecordIsComplete: the record names exactly the ids the
+//     pinned inventory names, so a deleted row is caught;
+//   - TestMovesApprovedCopyIsApplied: an approved row's text is in the file
+//     the row names;
+//   - TestPendingCopyKeepsTheSwitchOff: while a row is pending,
+//     moves.DefaultEnabled is false;
+//   - TestMovesStringsAreRecorded: every operator-visible sentence the moves
+//     code emits has a row (the mechanical half of review finding F13).
+
+const movesCopyRecordPath = "docs/superpowers/plans/2026-10-06-moves-phase1-copy.md"
+
+// movesCopyIDs is the record's inventory, pinned as a literal: the spec's
+// M-C1 to M-C22 (rev 7.21) and every MV-N<n> the plans introduce. Each plan's
+// "Gate and copy" task appends its ids here as it appends its rows to the
+// record. The record and this literal must agree both ways.
+var movesCopyIDs = []string{
+	"M-C1", "M-C2", "M-C3", "M-C4", "M-C5", "M-C6", "M-C7", "M-C8", "M-C9",
+	"M-C10", "M-C11", "M-C12", "M-C13", "M-C14", "M-C15", "M-C16", "M-C17",
+	"M-C18", "M-C19", "M-C20", "M-C21", "M-C22", "MV-N1", "MV-N2", "MV-N3",
+	"MV-N4", "MV-N5", "MV-N6", "MV-N7", "MV-N8", "MV-N9", "MV-N10", "MV-N11",
+	"MV-N12", "MV-N13", "MV-N14", "MV-N15", "MV-N16", "MV-N17", "MV-N18",
+	"MV-N19", "MV-N20", "MV-N21", "MV-N22", "MV-N23", "MV-N24", "MV-N25",
+	"MV-N26", "MV-N27", "MV-N28", "MV-N29", "MV-N30", "MV-N31", "MV-N32",
+	"MV-N33", "MV-N34", "MV-N35", "MV-N36", "MV-N37", "MV-N38", "MV-N39",
+	"MV-N40", "MV-N41", "MV-N42", "MV-N43", "MV-N44", "MV-N45", "MV-N46",
+	"MV-N47", "MV-N48", "MV-N49", "MV-N50", "MV-N51", "MV-N52", "MV-N53",
+	"MV-N54", "MV-N55", "MV-N56", "MV-N57", "MV-N58", "MV-N59", "MV-N60",
+	"MV-N61", "MV-N62", "MV-N63", "MV-N64", "MV-N65", "MV-N66", "MV-N67",
+	"MV-N68", "MV-N69", "MV-N70", "MV-N71", "MV-N72", "MV-N73", "MV-N74",
+	"MV-N75", "MV-N76", "MV-N77", "MV-N78", "MV-N79", "MV-N80", "MV-N81",
+	"MV-N82", "MV-N83", "MV-N84", "MV-N85", "MV-N86", "MV-N87", "MV-N88",
+	"MV-N89", "MV-N90", "MV-N91", "MV-N92", "MV-N93", "MV-N94", "MV-N95",
+	"MV-N96", "MV-N97", "MV-N98", "MV-N99", "MV-N100", "MV-N101", "MV-N102",
+	"MV-N103", "MV-N104", "MV-N105", "MV-N106", "MV-N107", "MV-N108",
+	"MV-N109", "MV-N110", "MV-N111", "MV-N112", "MV-N113", "MV-N114",
+	"MV-N115", "MV-N116", "MV-N117", "MV-N118", "MV-N119", "MV-N120",
+	"MV-N121", "MV-N122", "MV-N123", "MV-N124", "MV-N125", "MV-N126",
+	"MV-N127", "MV-N128", "MV-N129", "MV-N130", "MV-N131", "MV-N132",
+	"MV-N133", "MV-N134", "MV-N135", "MV-N136", "MV-N137", "MV-N138",
+	"MV-N139", "MV-N140", "MV-N141", "MV-N142", "MV-N143", "MV-N144",
+	"MV-N145", "MV-N146", "MV-N147", "MV-N148", "MV-N149", "MV-N150",
+	"MV-N151", "MV-N152", "MV-N153", "MV-N154", "MV-N155",
+}
+
+// copyRow is one row of the record. The File cell is the file the sentence is
+// emitted from, and may carry a note after the path in parentheses ("path (a
+// T3 note, not a failure)"); the Text cell is the sentence and nothing else.
+type copyRow struct {
+	ID, File, Text, Status string
+}
+
+// Path is the File cell without its note.
+func (r copyRow) Path() string {
+	if i := strings.Index(r.File, " ("); i > 0 && strings.HasSuffix(r.File, ")") {
+		return r.File[:i]
+	}
+	return r.File
+}
+
+var movesCopyIDPattern = regexp.MustCompile(`^(M-C|MV-N)[0-9]+$`)
+
+// parseMovesCopyRecord reads the record's tables. A data row is a line that
+// follows a `| id | file | text | status |` header; the separator line is
+// skipped, and prose and headings are not rows. The text cell may hold a
+// pipe: the id and file are the first two cells and the status is the last.
+func parseMovesCopyRecord(path string) ([]copyRow, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parseMovesCopyTable(string(raw), path)
+}
+
+func parseMovesCopyTable(src, name string) ([]copyRow, error) {
+	var rows []copyRow
+	seen := map[string]int{}
+	inTable := false
+	for n, line := range strings.Split(src, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "|") {
+			inTable = false
+			continue
+		}
+		at := fmt.Sprintf("%s:%d", name, n+1)
+		if !strings.HasSuffix(line, "|") || len(line) < 2 {
+			return nil, fmt.Errorf("%s: a table row must end with a pipe: %q", at, line)
+		}
+		raw := strings.Split(line[1:len(line)-1], "|")
+		cells := make([]string, len(raw))
+		for i := range raw {
+			cells[i] = strings.TrimSpace(raw[i])
+		}
+		if len(cells) >= 4 && cells[0] == "id" {
+			if cells[1] != "file" || cells[2] != "text" || cells[len(cells)-1] != "status" {
+				return nil, fmt.Errorf("%s: the header must be | id | file | text | status |: %q", at, line)
+			}
+			inTable = true
+			continue
+		}
+		if strings.Trim(strings.Join(cells, ""), "-: ") == "" {
+			continue // the separator line
+		}
+		if !inTable {
+			return nil, fmt.Errorf("%s: a row outside a table that starts with an id/file/text/status header: %q", at, line)
+		}
+		if len(cells) < 4 {
+			return nil, fmt.Errorf("%s: a row needs id, file, text and status cells, got %d: %q", at, len(cells), line)
+		}
+		last := len(cells) - 1
+		r := copyRow{
+			ID:     cells[0],
+			File:   cells[1],
+			Text:   strings.TrimSpace(strings.Join(raw[2:last], "|")),
+			Status: cells[last],
+		}
+		if !movesCopyIDPattern.MatchString(r.ID) {
+			return nil, fmt.Errorf("%s: %q is not an M-C<n> or MV-N<n> id", at, r.ID)
+		}
+		if r.File == "" || r.Text == "" {
+			return nil, fmt.Errorf("%s: %s has an empty file or text cell", at, r.ID)
+		}
+		if r.Status != "pending" && r.Status != "approved" {
+			return nil, fmt.Errorf("%s: %s has status %q, which is neither pending nor approved", at, r.ID, r.Status)
+		}
+		if first, dup := seen[r.ID]; dup {
+			return nil, fmt.Errorf("%s: %s is already a row at line %d", at, r.ID, first)
+		}
+		seen[r.ID] = n + 1
+		rows = append(rows, r)
+	}
+	return rows, nil
+}
+
+// checkMovesInventory compares the record's ids with the pinned inventory,
+// both ways, and returns what differs.
+func checkMovesInventory(rows []copyRow, want []string) []string {
+	have := map[string]bool{}
+	for _, r := range rows {
+		have[r.ID] = true
+	}
+	pinned := map[string]bool{}
+	var out []string
+	for _, id := range want {
+		if pinned[id] {
+			out = append(out, fmt.Sprintf("the pinned inventory names %s twice", id))
+		}
+		pinned[id] = true
+		if !have[id] {
+			out = append(out, fmt.Sprintf("the record has no row %s, which the pinned inventory names", id))
+		}
+	}
+	var extra []string
+	for id := range have {
+		if !pinned[id] {
+			extra = append(extra, id)
+		}
+	}
+	sort.Strings(extra)
+	for _, id := range extra {
+		out = append(out, fmt.Sprintf("the record has row %s, which the pinned inventory does not name (add it to movesCopyIDs)", id))
+	}
+	return out
+}
+
+var copyPlaceholder = regexp.MustCompile(`<[^<>]*>`)
+
+// checkMovesApplied checks every approved row against the file it names under
+// root. A row's text may carry <placeholders>; the fixed text between them
+// must be present, in order, inside the string literals of a Go file (a
+// short fixed text must be a whole literal, as in copyApplied) or raw in any
+// other file.
+func checkMovesApplied(rows []copyRow, root string) []string {
+	var out []string
+	for _, r := range rows {
+		if r.Status != "approved" {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(root, r.Path()))
+		if err != nil {
+			out = append(out, fmt.Sprintf("%s: %v", r.ID, err))
+			continue
+		}
+		if !movesTextApplied(r.Path(), r.Text, body) {
+			out = append(out, fmt.Sprintf("%s: %s does not contain the approved text %q", r.ID, r.Path(), r.Text))
+		}
+	}
+	return out
+}
+
+// movesTextApplied reports whether file's body speaks the row's text. In a Go
+// file the text must be one expression: a string literal, a concatenation of
+// literals, or one Sprintf or errors.New format. The row's <placeholders>
+// and the code's %s match each other, but fragments in unrelated literals are
+// never joined, and a comment never counts. Any other file is matched raw,
+// the fixed text between placeholders in order.
+func movesTextApplied(file, text string, body []byte) bool {
+	if !strings.HasSuffix(file, ".go") {
+		rest := string(body)
+		for _, s := range copyPlaceholder.Split(text, -1) {
+			i := strings.Index(rest, s)
+			if i < 0 {
+				return false
+			}
+			rest = rest[i+len(s):]
+		}
+		return true
+	}
+	f, err := parser.ParseFile(token.NewFileSet(), file, body, 0)
+	if err != nil {
+		return false
+	}
+	vars := map[string]ast.Expr{}
+	for _, d := range f.Decls {
+		if g, ok := d.(*ast.GenDecl); ok {
+			for _, sp := range g.Specs {
+				if vs, ok := sp.(*ast.ValueSpec); ok && len(vs.Names) == len(vs.Values) {
+					for i, nm := range vs.Names {
+						vars[nm.Name] = vs.Values[i]
+					}
+				}
+			}
+		}
+	}
+	found := false
+	ast.Inspect(f, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		var e ast.Expr
+		switch n := n.(type) {
+		case *ast.BasicLit:
+			if n.Kind == token.STRING {
+				e = n
+			}
+		case *ast.BinaryExpr:
+			if n.Op == token.ADD {
+				e = n
+			}
+		case *ast.CallExpr:
+			if isFormatCall(n) {
+				e = n
+			}
+		}
+		if e == nil {
+			return true
+		}
+		for _, p := range literalPatterns(e, vars, 0) {
+			if informative(p) && movesRowSpoken(text, p) {
+				found = true
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+// checkPendingKeepsSwitchOff is D13: a pending row means the compiled default
+// must be off. When the default is on, every row must be approved.
+func checkPendingKeepsSwitchOff(rows []copyRow, defaultEnabled bool) []string {
+	if !defaultEnabled {
+		return nil
+	}
+	var out []string
+	for _, r := range rows {
+		if r.Status != "approved" {
+			out = append(out, fmt.Sprintf("%s is %s, but moves.DefaultEnabled is true: a pending sentence can reach an operator", r.ID, r.Status))
+		}
+	}
+	return out
+}
+
+// checkMovesNoEmDash fails on an em dash in any row's text. The house voice
+// is a full stop and a new sentence.
+func checkMovesNoEmDash(rows []copyRow) []string {
+	var out []string
+	for _, r := range rows {
+		if strings.ContainsRune(r.Text, '\u2014') {
+			out = append(out, fmt.Sprintf("%s: the text holds an em dash", r.ID))
+		}
+	}
+	return out
+}
+
+func mustParseMovesRecord(t *testing.T) []copyRow {
+	t.Helper()
+	rows, err := parseMovesCopyRecord(movesCopyRecordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) == 0 {
+		t.Fatal("the record has no rows")
+	}
+	return rows
+}
+
+func reportAll(t *testing.T, problems []string) {
+	t.Helper()
+	for _, p := range problems {
+		t.Error(p)
+	}
+}
+
+// The record names every id the pinned inventory names, once, and nothing
+// else. A record missing from the tree fails here at parse.
+func TestMovesCopyRecordIsComplete(t *testing.T) {
+	reportAll(t, checkMovesInventory(mustParseMovesRecord(t), movesCopyIDs))
+}
+
+// Every approved row's text is applied in the file the row names. While every
+// row is pending this passes vacuously; the fixture test proves it bites.
+func TestMovesApprovedCopyIsApplied(t *testing.T) {
+	reportAll(t, checkMovesApplied(mustParseMovesRecord(t), "."))
+}
+
+// While any row is pending, a default deployment must not speak. The day the
+// record is approved, one commit flips moves.DefaultEnabled and this check's
+// condition inverts: every row must be approved.
+func TestPendingCopyKeepsTheSwitchOff(t *testing.T) {
+	reportAll(t, checkPendingKeepsSwitchOff(mustParseMovesRecord(t), moves.DefaultEnabled))
+}
+
+func TestMovesCopyHasNoEmDash(t *testing.T) {
+	reportAll(t, checkMovesNoEmDash(mustParseMovesRecord(t)))
+}
+
+// ---- the parser ----
+
+func TestParseMovesCopyTable(t *testing.T) {
+	const header = "| id | file | text | status |\n|---|---|---|---|\n"
+	good := header +
+		"| M-C1 | move.go | Moving <host>. | pending |\n" +
+		"| MV-N2 | a/b.go | a | b is kept | approved |\n"
+	rows, err := parseMovesCopyTable("# prose\n\n"+good+"\nprose again\n", "x.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []copyRow{
+		{"M-C1", "move.go", "Moving <host>.", "pending"},
+		{"MV-N2", "a/b.go", "a | b is kept", "approved"},
+	}
+	if len(rows) != len(want) {
+		t.Fatalf("rows = %+v", rows)
+	}
+	for i := range want {
+		if rows[i] != want[i] {
+			t.Errorf("row %d = %+v, want %+v", i, rows[i], want[i])
+		}
+	}
+
+	bad := []struct{ name, src, wantErr string }{
+		{"too few cells", header + "| M-C1 | move.go | pending |\n", "needs id, file, text and status"},
+		{"no closing pipe", header + "| M-C1 | move.go | text | pending\n", "must end with a pipe"},
+		{"duplicate id", header + "| M-C1 | a.go | one | pending |\n| M-C1 | a.go | two | pending |\n", "already a row"},
+		{"unknown status", header + "| M-C1 | a.go | one | maybe |\n", "neither pending nor approved"},
+		{"empty status", header + "| M-C1 | a.go | one | |\n", "neither pending nor approved"},
+		{"empty text", header + "| M-C1 | a.go | | pending |\n", "empty file or text"},
+		{"empty file", header + "| M-C1 | | one | pending |\n", "empty file or text"},
+		{"bad id", header + "| X1 | a.go | one | pending |\n", "is not an M-C"},
+		{"row with no header", "| M-C1 | a.go | one | pending |\n", "outside a table"},
+		{"row after the table ended", good + "\nprose\n| M-C3 | a.go | one | pending |\n", "outside a table"},
+		{"a header that is not ours", "| id | place | text | status |\n|---|---|---|---|\n", "the header must be"},
+	}
+	for _, c := range bad {
+		_, err := parseMovesCopyTable(c.src, "x.md")
+		if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+			t.Errorf("%s: err = %v, want one containing %q", c.name, err, c.wantErr)
+		}
+	}
+}
+
+// A note after the path stays out of the sentence and out of the file name.
+func TestCopyRowPath(t *testing.T) {
+	rows, err := parseMovesCopyTable("| id | file | text | status |\n|---|---|---|---|\n"+
+		"| MV-N1 | a/b.go (a T3 note, not a failure) | <NAME> (<kind>) | pending |\n"+
+		"| MV-N2 | a/b.go | a sentence | pending |\n", "x.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows[0].Path() != "a/b.go" || rows[1].Path() != "a/b.go" || rows[0].Text != "<NAME> (<kind>)" {
+		t.Errorf("rows = %+v", rows)
+	}
+}
+
+func TestParseMovesCopyRecordMissingFile(t *testing.T) {
+	if _, err := parseMovesCopyRecord("testdata/moves-copy/no-such-record.md"); err == nil {
+		t.Error("a record missing from the tree must fail to parse")
+	}
+}
+
+// ---- the negative fixtures ----
+
+// Each fixture is a record the gate must refuse, and for the right reason.
+func TestMovesCopyGateRefusesTheNegativeFixtures(t *testing.T) {
+	dir := filepath.Join("testdata", "moves-copy")
+
+	t.Run("a record missing an id", func(t *testing.T) {
+		rows, err := parseMovesCopyRecord(filepath.Join(dir, "missing-id.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := checkMovesInventory(rows, []string{"M-C1", "M-C2", "MV-N1"})
+		if len(got) != 1 || !strings.Contains(got[0], "no row MV-N1") {
+			t.Errorf("problems = %q, want exactly the missing MV-N1", got)
+		}
+	})
+
+	t.Run("a record with a row the inventory does not name", func(t *testing.T) {
+		rows, err := parseMovesCopyRecord(filepath.Join(dir, "missing-id.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := checkMovesInventory(rows, []string{"M-C1"})
+		if len(got) != 1 || !strings.Contains(got[0], "does not name") {
+			t.Errorf("problems = %q, want exactly the extra M-C2", got)
+		}
+	})
+
+	t.Run("a row whose text changed after approval", func(t *testing.T) {
+		root := filepath.Join(dir, "changed-text")
+		rows, err := parseMovesCopyRecord(filepath.Join(root, "record.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := checkMovesApplied(rows, root)
+		if len(got) != 1 || !strings.Contains(got[0], "MV-N2") {
+			t.Errorf("problems = %q, want exactly MV-N2 (MV-N1 is applied, MV-N3 is pending)", got)
+		}
+	})
+
+	t.Run("a pending row beside a default that is on", func(t *testing.T) {
+		rows, err := parseMovesCopyRecord(filepath.Join(dir, "pending-default-on.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := checkPendingKeepsSwitchOff(rows, true)
+		if len(got) != 1 || !strings.Contains(got[0], "MV-N2 is pending") {
+			t.Errorf("problems = %q, want exactly MV-N2", got)
+		}
+		if got := checkPendingKeepsSwitchOff(rows, false); len(got) != 0 {
+			t.Errorf("a pending row with the default off is the intended state: %q", got)
+		}
+	})
+
+	t.Run("an approved record may have the default on", func(t *testing.T) {
+		rows, err := parseMovesCopyRecord(filepath.Join(dir, "changed-text", "record.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range rows {
+			rows[i].Status = "approved"
+		}
+		if got := checkPendingKeepsSwitchOff(rows, true); len(got) != 0 {
+			t.Errorf("every row approved: %q", got)
+		}
+	})
+
+	t.Run("an em dash in a row", func(t *testing.T) {
+		rows, err := parseMovesCopyRecord(filepath.Join(dir, "em-dash.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := checkMovesNoEmDash(rows)
+		if len(got) != 1 || !strings.Contains(got[0], "MV-N2") {
+			t.Errorf("problems = %q, want exactly MV-N2", got)
+		}
+	})
+}
+
+func TestMovesTextAppliedPlaceholders(t *testing.T) {
+	const src = "package p\n\nvar a = \"region \" + to + \" is not one of this app's regions: \"\n"
+	cases := []struct {
+		name, file, text string
+		body             string
+		want             bool
+	}{
+		{"placeholders between literals", "x.go", "region <to> is not one of this app's regions: <list>", src, true},
+		{"fixed text altered", "x.go", "region <to> is not one of this app's zones: <list>", src, false},
+		{"fixed text in the wrong order", "x.go", "regions: <list> region <to>", src, false},
+		{"in a comment only", "x.go", "region <to> is gone", "package p\n\n// region x is gone\nvar a = \"\"\n", false},
+		{"a doc matches raw", "x.md", "region <to> is here", "region x is here", true},
+		{"a doc, altered", "x.md", "region <to> is here", "region x is there", false},
+	}
+	for _, c := range cases {
+		if got := movesTextApplied(c.file, c.text, []byte(c.body)); got != c.want {
+			t.Errorf("%s: = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// ---- the mechanical scan (F13) ----
+
+// movesScanFiles are the non-test Go files the moves plans touched, from
+// `git diff --name-only <base>..HEAD -- '*.go'`, where base is the main commit
+// moves-phase1 last merged (movesScanBaseRef). Each later plan's "Gate and
+// copy" task appends the files it touched; TestMovesScanFilesCoverTheDiff
+// fails when the list falls behind.
+var movesScanFiles = []string{
+	"cmd/console/main.go",
+	"internal/activator/backend_exec.go",
+	"internal/appconfig/configack.go",
+	"internal/appconfig/environments.go",
+	"internal/appconfig/instances.go",
+	"internal/appconfig/renderheld.go",
+	"internal/appconfig/syncexec.go",
+	"internal/boxid/boxidtest/boxidtest.go",
+	"internal/boxid/internal/signtest/signtest.go",
+	"internal/cgroup/strict_linux.go",
+	"internal/cgroup/strict_other.go",
+	"internal/console/apicli.go",
+	"internal/console/apiinstancemove.go",
+	"internal/console/apiinstances.go",
+	"internal/console/authcli.go",
+	"internal/console/boxselect.go",
+	"internal/console/instancesplacement.go",
+	"internal/console/server.go",
+	"internal/edge/door.go",
+	"internal/edge/edge.go",
+	"internal/genselect/select.go",
+	"internal/host/agent.go",
+	"internal/host/edgesfile.go",
+	"internal/host/heldstage.go",
+	"internal/host/movesfloor.go",
+	"internal/host/movesfloor_linux.go",
+	"internal/host/movesfloor_other.go",
+	"internal/host/movesguard.go",
+	"internal/host/movesheldenv.go",
+	"internal/host/movesheldlock.go",
+	"internal/host/movesmeasure.go",
+	"internal/host/movesmeasure_linux.go",
+	"internal/host/movesmeasure_other.go",
+	"internal/host/movespass.go",
+	"internal/host/movesphase1.go",
+	"internal/host/movesprobe.go",
+	"internal/host/movesreport.go",
+	"internal/host/movesstage.go",
+	"internal/host/movesstore.go",
+	"internal/host/refusalwatch.go",
+	"internal/host/systemapply.go",
+	"internal/hostbox/writer.go",
+	"internal/hostclaim/move.go",
+	"internal/lease/endpoint.go",
+	"internal/lease/health.go",
+	"internal/lease/lease.go",
+	"internal/lease/leasetest/bucket.go",
+	"internal/lease/leasetest/s3server.go",
+	"internal/lease/mirror.go",
+	"internal/lease/staging.go",
+	"internal/moves/archive/archive.go",
+	"internal/moves/archive/extract.go",
+	"internal/moves/archive/limits.go",
+	"internal/moves/archive/open_other.go",
+	"internal/moves/archive/open_unix.go",
+	"internal/moves/archive/seal.go",
+	"internal/moves/archive/sync_linux.go",
+	"internal/moves/archive/sync_other.go",
+	"internal/moves/archive/verify.go",
+	"internal/moves/budget.go",
+	"internal/moves/check.go",
+	"internal/moves/envreport.go",
+	"internal/moves/floor.go",
+	"internal/moves/ids.go",
+	"internal/moves/lease.go",
+	"internal/moves/readiness.go",
+	"internal/moves/source.go",
+	"internal/moves/staging.go",
+	"internal/moves/switch.go",
+	"internal/moves/timers.go",
+	"internal/provision/provision.go",
+	"internal/registry/registry.go",
+	"internal/release/adopt.go",
+	"internal/release/materializeheld.go",
+	"internal/release/proofgate.go",
+	"internal/release/refusal.go",
+}
+
+// The scan's base is the main commit moves-phase1 last merged: the diff from
+// it to HEAD is the series' own, and a string literal it holds is main's own
+// sentence. Ruling merge-scanbase: the tests ask git for it
+// (`git merge-base HEAD origin/main`), so a merge of main needs no edit here.
+// movesScanBase is only the fallback where git or origin/main is not
+// available: the merge base when this was last written (c17f39d5, the branch
+// point, then cbc0922e, then 3407d114, claim C5/C7).
+const movesScanBase = "3407d114"
+
+// movesMergeBase asks git for the commit HEAD and origin/main last shared. A
+// variable, so the fallback can be tested.
+var movesMergeBase = func() (string, error) {
+	out, err := exec.Command("git", "merge-base", "HEAD", "origin/main").Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// resolveMovesScanBase is the base the scan's git checks diff from: what
+// lookup says, or pinned when it fails or says nothing. from names which.
+func resolveMovesScanBase(lookup func() (string, error), pinned string) (base, from string) {
+	if b, err := lookup(); err == nil && b != "" {
+		return b, "git merge-base HEAD origin/main"
+	}
+	return pinned, "the pinned movesScanBase"
+}
+
+// movesScanBaseRef is the base for this run, logged so a failure says which.
+func movesScanBaseRef(t *testing.T) string {
+	t.Helper()
+	base, from := resolveMovesScanBase(movesMergeBase, movesScanBase)
+	t.Logf("scan base %s, from %s", base, from)
+	return base
+}
+
+// What the scan treats as an emission. A call to jsonError emits its message
+// (the third argument). A Check literal's Reason emits. A function in
+// movesCopyTables is a table of sentences, and every value in it emits. In a
+// file in movesLocalSinks, a call to the named local helper emits its
+// string argument (readiness.go's fail and reasonOr). A function listed in
+// movesReturnedSentences returns sentences in its string results (Ready and
+// Passing return (bool, string), sourceRefusal (string, error)); its error
+// results are not.
+var movesLocalSinks = map[string]map[string]int{
+	"internal/moves/readiness.go":         {"fail": 0, "reasonOr": 1},
+	"internal/host/movesreport.go":        {"fail": 0},
+	"internal/console/apiinstancemove.go": {"moveTransitionSaying": 8},
+}
+
+var movesCopyTables = map[string][]string{
+	// phase1MoveCopy is the Phase 1 move door's table (MV-N47 to MV-N54).
+	// mainMoveCopy and mainGateCopy are main's bytes and are exempt.
+	"internal/console/apiinstancemove.go": {"phase1MoveCopy"},
+}
+
+var movesReturnedSentences = map[string]map[string]bool{
+	"internal/moves/readiness.go": {"Passing": true, "Ready": true, "budgetEvidence": true, "reasonOr": true, "NoFreshRate": true},
+	"internal/host/movesphase1.go": {"sourceRefusal": true, "routeRefusal": true, "publishArchive": true, "archiveFailure": true,
+		"s1NotExec": true, "s1Sidecar": true, "s1Column": true, "s1PrivateStorage": true, "s1SpecialFile": true,
+		"s1OverCap": true, "s1LongPath": true, "s1NoAnswer": true},
+	"internal/host/movesreport.go": {"t1Below": true, "t3Differs": true, "t3Shadowed": true, "t4Failed": true,
+		"t6NoRoom": true, "t8Count": true, "t12NotQuiet": true, "replicaReason": true},
+}
+
+// movesLiteralFuncs are functions whose every string literal is a sentence
+// or a piece of one: phase1Conflict passes provision's refusals through to
+// the operator, and the literals it compares are exactly the ones allowed
+// through (anything else answers one fixed sentence).
+var movesLiteralFuncs = map[string][]string{
+	"internal/console/apiinstancemove.go": {"phase1Conflict"},
+}
+
+// movesLegacyFiles are files the series touched only for plumbing (a copy
+// table threaded through a shared gate), whose sentences are main's own,
+// reviewed before this series and spoken by main's doors with the switch off.
+// Every jsonError in them is exempt. TestMovesLegacyExemptionsAreLegacy
+// proves, where git can, that the series added none of them.
+var movesLegacyFiles = map[string]string{
+	"internal/console/apicli.go":       "the shared CLI gates; the series added only the gateCopy table (mainGateCopy is main's bytes)",
+	"internal/console/apiinstances.go": "main's instance doors; the series only routed their gates through a table",
+	"internal/console/authcli.go":      "main's auth doors; the series added one helper",
+	"internal/console/server.go":       "main's console; the series wired the switch and the routes, and added no sentence",
+}
+
+// movesLegacyFuncs are main's functions inside files the series also wrote
+// into. Their sentences are main's own.
+var movesLegacyFuncs = map[string]map[string]string{
+	"internal/console/apiinstancemove.go": {
+		"legacyHandleAPIInstanceMoveRequest": "main's move door, kept for the switch off",
+		"moveTransition":                     "main's transition wrapper, which passes main's bytes to the shared body",
+		"moveGate":                           "main's shared gate; its own sentence is main's, and the class rails come from the copy table",
+	},
+}
+
+// wild stands for the part of a sentence the code fills in.
+const wild = "\x00"
+
+var formatVerb = regexp.MustCompile(`%[-+# 0-9.*]*[a-zA-Z%]`)
+
+// splitVerbs turns a format string into a pattern.
+func formatPattern(f string) string {
+	return formatVerb.ReplaceAllStringFunc(f, func(v string) string {
+		if v == "%%" {
+			return "%"
+		}
+		return wild
+	})
+}
+
+// ---- sinks must take sentences the gate can read ----
+
+// movesFuncSinks are calls that take a sentence-producing function as an
+// argument (the index is where): the argument must be a recognised sentence
+// helper, and the parameter that receives it may be called inside the callee.
+var movesFuncSinks = map[string]map[string]int{
+	"internal/console/apiinstancemove.go": {"moveTransitionSaying": 7},
+}
+
+// movesSinkAllow exempts a function's sinks from the readable-sentence rule.
+// An entry is only for a value that never reaches an operator, and says why.
+// A value that does reach an operator is mapped to a recorded sentence in the
+// code instead. TestMovesSinkAllowListIsHonest holds the list to this.
+var movesSinkAllow = map[string]map[string]string{}
+
+// movesMappingHelpers are functions that map a refusal from another package
+// onto the sentence an operator sees, echoing the refusal's own text only in a
+// case whose guard tests that text against recorded literals (equality,
+// HasPrefix, HasSuffix or Contains with a literal). A `return x` in such a case
+// is taken; any other return is checked as usual. Anything else answers a fixed
+// sentence.
+var movesMappingHelpers = map[string]map[string]bool{
+	"internal/console/apiinstancemove.go": {"phase1Conflict": true},
+}
+
+// diagnosticPrefixes are the ids the readiness code puts before a reason
+// ("T11: ", "S2: ") and the record leaves on its row or off it.
+var diagnosticPrefixes = []string{"T11: ", "S1: ", "S2: "}
+
+// movesRowMatches reports whether a row carries an emitted sentence, whole:
+// the sentence equals the row's text, where the parts the code fills in
+// match anything, or the row's own <placeholders> are filled by the sentence
+// (the row says "a <role> does not move" and the code says "a replica does
+// not move"). A diagnostic prefix ("S2: ") may sit on either side. A
+// sentence that only appears inside a row does not match: "valid region" is
+// not "invalid region".
+func movesRowMatches(text, pattern string) bool {
+	return rowMatches(text, pattern, false)
+}
+
+// movesRowSpoken is the stricter match for an approved row: the code must say
+// all of the row's fixed text. The code's own fill-ins may only stand where
+// the row has a <placeholder>, never where the row has words.
+func movesRowSpoken(text, pattern string) bool {
+	return rowMatches(text, pattern, true)
+}
+
+func rowMatches(text, pattern string, strict bool) bool {
+	forms := []string{text}
+	for _, p := range diagnosticPrefixes {
+		if strings.HasPrefix(text, p) {
+			forms = append(forms, strings.TrimPrefix(text, p))
+		}
+	}
+	parts := strings.Split(pattern, wild)
+	for i := range parts {
+		parts[i] = regexp.QuoteMeta(parts[i])
+	}
+	code := regexp.MustCompile(`(?s)^` + strings.Join(parts, `.*`) + `$`)
+	rendered := strings.ReplaceAll(pattern, wild, "%")
+	for _, f := range forms {
+		if !strict && code.MatchString(f) {
+			return true
+		}
+		rowParts := copyPlaceholder.Split(f, -1)
+		for i := range rowParts {
+			rowParts[i] = regexp.QuoteMeta(rowParts[i])
+		}
+		if regexp.MustCompile(`(?s)^` + strings.Join(rowParts, `.*`) + `$`).MatchString(rendered) {
+			return true
+		}
+	}
+	return false
+}
+
+// movesFragmentMatches is the match for a piece of a sentence: a literal
+// phase1Conflict tests with HasPrefix or Contains. Some row must contain it.
+func movesFragmentMatches(text, pattern string) bool {
+	return strings.Contains(text, strings.ReplaceAll(pattern, wild, ""))
+}
+
+// movesLegacy reports whether an emission is main's own.
+func movesLegacy(e movesEmission) bool {
+	if _, ok := movesLegacyFiles[e.file]; ok {
+		return true
+	}
+	_, ok := movesLegacyFuncs[e.file][e.fn]
+	return ok
+}
+
+// findUnrecorded returns the emissions no row covers.
+func findUnrecorded(ems []movesEmission, rows []copyRow) []movesEmission {
+	var out []movesEmission
+	for _, e := range ems {
+		if movesLegacy(e) {
+			continue
+		}
+		found := false
+		for _, r := range rows {
+			match := movesRowMatches
+			if e.fragment {
+				match = movesFragmentMatches
+			}
+			if match(r.Text, e.pattern) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// Every sentence the moves code emits to an operator (an HTTP error body, a
+// check's Reason, a phase 1 copy table's text) has a row in the record. A
+// sentence with no row is a finding: add it as a pending row. It is not a
+// reason to loosen this test.
+func TestMovesStringsAreRecorded(t *testing.T) {
+	rows := mustParseMovesRecord(t)
+	var all []movesEmission
+	for _, f := range movesScanFiles {
+		all = append(all, scanMovesFile(t, f)...)
+	}
+	if len(all) < 100 {
+		t.Fatalf("the scan found only %d emissions; it has stopped reading the code", len(all))
+	}
+	for _, e := range findUnrecorded(all, rows) {
+		t.Errorf("no row of the record carries %s", e)
+	}
+}
+
+func TestMovesScanFindsWhatItShould(t *testing.T) {
+	const src = `package p
+
+import "fmt"
+
+const noKey = "this box has no key"
+
+func why(n int) string { return fmt.Sprintf("%d boxes publish it", n) }
+
+func f(w int, c Check) {
+	jsonError(w, 400, "bad region "+c.Region+" given")
+	_ = Check{Reason: noKey}
+	_ = moves.Check{Reason: why(3)}
+	c.Check.Reason = fmt.Sprintf("took %d of %d", 1, 2)
+}
+`
+	dir := t.TempDir()
+	file := filepath.Join(dir, "p.go")
+	if err := os.WriteFile(file, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range scanMovesFile(t, file) {
+		got = append(got, strings.ReplaceAll(e.pattern, wild, "%"))
+	}
+	sort.Strings(got)
+	want := []string{"% boxes publish it", "bad region % given", "this box has no key", "took % of %"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("found %q, want %q", got, want)
+	}
+
+	rows := []copyRow{
+		{ID: "MV-N1", Text: `bad region <to> given`},
+		{ID: "MV-N2", Text: `<n> boxes publish <region>`},
+		{ID: "MV-N3", Text: `this box has no key`},
+	}
+	ems := scanMovesFile(t, file)
+	un := findUnrecorded(ems, rows)
+	if len(un) != 1 || !strings.Contains(un[0].pattern, "took") {
+		t.Errorf("unrecorded = %v, want only the 'took' sentence", un)
+	}
+	// A reworded row no longer covers its sentence.
+	rows[2].Text = "this box has no secrets key"
+	if un := findUnrecorded(ems, rows); len(un) != 2 {
+		t.Errorf("unrecorded after a reword = %v, want 2", un)
+	}
+}
+
+// movesProductionGoFile reports whether a path from the diff is a production
+// Go file: not a test, and not under a testdata directory (the go tool
+// ignores those, and the negative fixtures live there).
+func movesProductionGoFile(path string) bool {
+	if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		return false
+	}
+	for _, el := range strings.Split(path, "/") {
+		if el == "testdata" {
+			return false
+		}
+	}
+	return true
+}
+
+// movesUncovered returns the production files in changed that listed lacks.
+// exists says whether a path is still in the tree (a deleted file needs no
+// entry).
+func movesUncovered(changed, listed []string, exists func(string) bool) []string {
+	have := map[string]bool{}
+	for _, f := range listed {
+		have[f] = true
+	}
+	var out []string
+	for _, f := range changed {
+		if movesProductionGoFile(f) && exists(f) && !have[f] {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func TestMovesScanFilesInventoryRules(t *testing.T) {
+	exists := func(p string) bool { return p != "internal/gone.go" }
+	changed := []string{
+		"internal/moves/new.go",                       // production: needs an entry
+		"internal/moves/new_test.go",                  // a test
+		"testdata/moves-copy/changed-text/applied.go", // a fixture
+		"internal/host/testdata/fixture/emit.go",      // a fixture below a package
+		"internal/gone.go",                            // deleted
+		"docs/superpowers/plans/2026-10-06-copy.md",   // not Go
+		"internal/moves/listed.go",                    // listed
+	}
+	got := movesUncovered(changed, []string{"internal/moves/listed.go"}, exists)
+	if len(got) != 1 || got[0] != "internal/moves/new.go" {
+		t.Errorf("uncovered = %q, want only internal/moves/new.go", got)
+	}
+}
+
+// Ruling merge-scanbase: git's merge base wins, and the pinned constant is
+// only the fallback. Both paths, with the lookup faked.
+func TestMovesScanBaseResolution(t *testing.T) {
+	cases := []struct {
+		name       string
+		lookup     func() (string, error)
+		base, from string
+	}{
+		{"git answers", func() (string, error) { return "0123abcd", nil }, "0123abcd", "git merge-base HEAD origin/main"},
+		{"git fails (no git, no origin/main)", func() (string, error) { return "", fmt.Errorf("exit status 128") }, "pinnedsha", "the pinned movesScanBase"},
+		{"git says nothing", func() (string, error) { return "", nil }, "pinnedsha", "the pinned movesScanBase"},
+	}
+	for _, c := range cases {
+		base, from := resolveMovesScanBase(c.lookup, "pinnedsha")
+		if base != c.base || from != c.from {
+			t.Errorf("%s: = %q from %q, want %q from %q", c.name, base, from, c.base, c.from)
+		}
+	}
+	// The real lookup, where git and origin/main are there, names a commit
+	// HEAD contains.
+	b, err := movesMergeBase()
+	if err != nil || b == "" {
+		t.Skipf("git merge-base HEAD origin/main: %v", err)
+	}
+	if err := exec.Command("git", "merge-base", "--is-ancestor", b, "HEAD").Run(); err != nil {
+		t.Errorf("the merge base %s is not an ancestor of HEAD: %v", b, err)
+	}
+}
+
+// The scan reads the files listed in movesScanFiles. When moves-phase1's diff
+// names a production Go file the list does not, the scan has a blind spot:
+// add it. The check is skipped where git or the base commit is not available.
+func TestMovesScanFilesCoverTheDiff(t *testing.T) {
+	base := movesScanBaseRef(t)
+	out, err := exec.Command("git", "diff", "--name-only", base+"..HEAD", "--", "*.go").Output()
+	if err != nil {
+		t.Skipf("git diff %s..HEAD: %v", base, err)
+	}
+	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
+	for _, f := range movesUncovered(strings.Fields(string(out)), movesScanFiles, exists) {
+		t.Errorf("%s changed since %s and is not in movesScanFiles", f, base)
+	}
+	for _, f := range movesScanFiles {
+		if _, err := os.Stat(f); err != nil {
+			t.Errorf("movesScanFiles names %s, which does not exist", f)
+		}
+	}
+}
+
+// The exemptions in movesLegacyFiles and movesLegacyFuncs are only for
+// sentences main already had. Where git can say, every exempt emission's text
+// is already a string literal of the file at the base commit; a sentence the
+// series writes into one of these files must get a row, so this fails and
+// the sentence moves out of the exemption.
+func TestMovesLegacyExemptionsAreLegacy(t *testing.T) {
+	base := movesScanBaseRef(t)
+	files := map[string]bool{}
+	for f := range movesLegacyFiles {
+		files[f] = true
+	}
+	for f := range movesLegacyFuncs {
+		files[f] = true
+	}
+	var names []string
+	for f := range files {
+		names = append(names, f)
+	}
+	sort.Strings(names)
+	for _, f := range names {
+		// The base commit's package, written out so the same scan reads it.
+		root := t.TempDir()
+		dir := filepath.Dir(f)
+		list, err := exec.Command("git", "ls-tree", "--name-only", base, dir+"/").Output()
+		if err != nil {
+			t.Skipf("git ls-tree %s: %v", base, err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range strings.Fields(string(list)) {
+			if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			body, err := exec.Command("git", "show", base+":"+name).Output()
+			if err != nil {
+				t.Skipf("git show %s:%s: %v", base, name, err)
+			}
+			if err := os.WriteFile(filepath.Join(root, name), body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		inBase := map[string]bool{}
+		for _, e := range scanMovesFileWith(t, root, f, true) {
+			inBase[e.pattern] = true
+		}
+		exempt := 0
+		for _, e := range scanMovesFileWith(t, ".", f, true) {
+			if !movesLegacy(e) {
+				continue
+			}
+			exempt++
+			if !inBase[e.pattern] {
+				t.Errorf("%s is exempt as main's own sentence, but %s at %s did not say it", e, f, base)
+			}
+		}
+		if exempt == 0 {
+			t.Errorf("%s has an exemption but emits nothing under it: drop it", f)
+		}
+	}
+	for f, fns := range movesLegacyFuncs {
+		have := map[string]bool{}
+		for _, e := range scanMovesFile(t, f) {
+			have[e.fn] = true
+		}
+		for fn := range fns {
+			if !have[fn] {
+				t.Errorf("movesLegacyFuncs names %s in %s, which emits nothing: drop the entry", fn, f)
+			}
+		}
+	}
+}
+
+// The checks bite on the real record too: each of these edits to it, made in
+// memory, is a failure the gate must report.
+func TestMovesGateBitesOnTheRealRecord(t *testing.T) {
+	rows := mustParseMovesRecord(t)
+
+	if got := checkMovesInventory(rows[1:], movesCopyIDs); len(got) != 1 || !strings.Contains(got[0], "no row "+rows[0].ID) {
+		t.Errorf("a deleted first row: problems = %q", got)
+	}
+	if got := checkMovesInventory(rows[:len(rows)-1], movesCopyIDs); len(got) != 1 {
+		t.Errorf("a deleted last row: problems = %q", got)
+	}
+	extra := append(append([]copyRow{}, rows...), copyRow{ID: "MV-N9999", File: "x.go", Text: "x", Status: "pending"})
+	if got := checkMovesInventory(extra, movesCopyIDs); len(got) != 1 || !strings.Contains(got[0], "MV-N9999") {
+		t.Errorf("an added row: problems = %q", got)
+	}
+
+	// A row approved with text the file does not carry.
+	changed := append([]copyRow{}, rows...)
+	for i := range changed {
+		if changed[i].ID == "MV-N6" {
+			changed[i].Status = "approved"
+			changed[i].Text = `cut must be "automatic" or "manual"`
+		}
+	}
+	if got := checkMovesApplied(changed, "."); len(got) != 1 || !strings.Contains(got[0], "MV-N6") {
+		t.Errorf("an approved row whose text is not in its file: problems = %q", got)
+	}
+	// The same row with the text the code speaks is applied.
+	for i := range changed {
+		if changed[i].ID == "MV-N6" {
+			changed[i].Text = `cut must be "auto" or "manual"`
+		}
+	}
+	if got := checkMovesApplied(changed, "."); len(got) != 0 {
+		t.Errorf("an approved row whose text is in its file: problems = %q", got)
+	}
+
+	if got := checkPendingKeepsSwitchOff(rows, true); len(got) == 0 {
+		t.Error("a default that is on beside pending rows must fail")
+	}
+}
+
+// movesViolationExempt reports whether a violation is main's own (legacy) or
+// is allow-listed with a reason.
+func movesViolationExempt(v movesViolation) bool {
+	if _, ok := movesLegacyFiles[v.file]; ok {
+		return true
+	}
+	if _, ok := movesLegacyFuncs[v.file][v.fn]; ok {
+		return true
+	}
+	_, ok := movesSinkAllow[v.file][v.fn]
+	return ok
+}
+
+// Every value that reaches an operator sink in the scanned files is a
+// sentence the gate can read: a literal, a const, a concatenation or Sprintf
+// with a literal format, or a call to a sentence helper. A forwarded
+// err.Error(), a variable holding text, or an expression the gate cannot read
+// fails here, naming file:line, because the record cannot vouch for text the
+// gate never sees.
+func TestMovesSinksAreSentences(t *testing.T) {
+	for _, f := range movesScanFiles {
+		_, vios := scanMovesFileFull(t, ".", f, false)
+		for _, v := range vios {
+			if !movesViolationExempt(v) {
+				t.Errorf("%s", v)
+			}
+		}
+	}
+}
+
+// ---- negative fixtures for the sink rule, the matcher and the placeholder check ----
+
+// fixtureScan scans a sink fixture in its own universe, and returns the
+// universe too, for the function-value check.
+func fixtureScan(t *testing.T, dir string) ([]movesEmission, []movesViolation, *movesUniverse) {
+	t.Helper()
+	file := filepath.Join("testdata", "moves-copy", "sinks", dir, "emit.go")
+	u := newUniverse(t, ".", []string{file})
+	ems, vios := scanMovesFileIn(t, u, ".", file, false)
+	return ems, vios, u
+}
+
+// fixtureRows is the fixture's record.md, or a record with one unrelated row.
+func fixtureRows(t *testing.T, dir string) []copyRow {
+	t.Helper()
+	path := filepath.Join("testdata", "moves-copy", "sinks", dir, "record.md")
+	if _, err := os.Stat(path); err == nil {
+		rows, err := parseMovesCopyRecord(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	return []copyRow{{ID: "MV-N1", File: "x.go", Text: "an unrelated sentence", Status: "pending"}}
+}
+
+func wantViolations(t *testing.T, name string, got []movesViolation, wants ...string) {
+	t.Helper()
+	if len(got) != len(wants) {
+		t.Errorf("%s: %d violations %v, want %d", name, len(got), got, len(wants))
+		return
+	}
+	for i, w := range wants {
+		if !strings.Contains(got[i].String(), w) {
+			t.Errorf("%s: violation %d = %q, want one containing %q", name, i, got[i], w)
+		}
+	}
+}
+
+// Each counterexample fails the sink gate, and, where the value is one the
+// record should have seen, fails the record gate too: an underived value matches
+// no row, and a substituted or named-result sentence is read as it is spoken.
+func TestMovesSinkFixtures(t *testing.T) {
+	cases := []struct {
+		dir        string
+		vios       []string // substrings, in order
+		unrecorded int      // emissions no row of the fixture's record covers
+	}{
+		{"forwarded-error", []string{
+			"emit.go:7 (jsonError in refuse): err.Error(...) forwards an error's text",
+			"emit.go:18 (Check.Reason in report): helper why, at ",
+		}, 2},
+		{"sprintf-v", []string{
+			"emit.go:9 (jsonError in viaSprintf): err puts an error's text in a sentence",
+			"emit.go:9 (jsonError in viaSprintf): a value with no text of its own",
+			"emit.go:13 (jsonError in viaConcat): err.Error(...) puts an error's text in a sentence",
+			"emit.go:13 (jsonError in viaConcat): a value with no text of its own",
+			"emit.go:17 (jsonError in viaVerbs): err puts an error's text in a sentence",
+			"emit.go:17 (jsonError in viaVerbs): a value with no text of its own",
+		}, 3},
+		{"field-reason", []string{
+			"emit.go:12 (jsonError in positional): a write to field Reason at ",
+			"emit.go:12 (jsonError in positional): a write to field Reason at ",
+			"emit.go:12 (jsonError in positional): a write to field Reason at ",
+			"emit.go:17 (jsonError in keyed): a write to field Reason at ",
+			"emit.go:17 (jsonError in keyed): a write to field Reason at ",
+			"emit.go:17 (jsonError in keyed): a write to field Reason at ",
+			"emit.go:22 (jsonError in assigned): a write to field Reason at ",
+		}, 4},
+		{"local-variable", []string{
+			"emit.go:10 (jsonError in mixed): err.Error(...) forwards an error's text",
+			"emit.go:15 (jsonError in fromMultiValue): helper reasonOf, at ",
+			"emit.go:24 (jsonError in rangeVar): n is assigned a value the gate cannot read",
+		}, 4},
+		{"helper-bad-return", []string{
+			"emit.go:7 (jsonError in refuse): helper say, at testdata/moves-copy/sinks/helper-bad-return/emit.go:14:2: err.Error(...) forwards an error's text",
+		}, 2},
+		{"param", []string{
+			"emit.go:7 (jsonError in refuse): err.Error(...) forwards an error's text",
+			"emit.go:7 (jsonError in refuse): helper wrap, at testdata/moves-copy/sinks/param/emit.go:11:2: m is an error's text (it is bound to err.Error(...)",
+		}, 2},
+		{"substitution", nil, 1},
+		{"named-result", nil, 1},
+		{"shadow", []string{
+			"emit.go:12 (jsonError in refuse): say at ",
+		}, 1},
+		{"interface", []string{
+			"emit.go:17 (jsonError in viaInterface): m.Message(...) at ",
+			"emit.go:21 (jsonError in viaUnknown): x.Message(...)",
+		}, 2},
+		{"funcvalue", []string{
+			"emit.go:8 (jsonError in send): parameter msg is not bound to an argument",
+			"emit.go:23 (jsonError in report): parameter msg is not bound to an argument",
+		}, 2},
+		{"limit", []string{
+			"emit.go:19 (jsonError in chainLiteral): analysis limit reached at ",
+			"emit.go:35 (jsonError in chainError): analysis limit reached at ",
+		}, 2},
+		{"unresolved", []string{
+			"emit.go:6 (jsonError in methodResult): s.render(...): no method render on server in this package",
+			"emit.go:10 (jsonError in indexed): names is not a sentence the gate can read",
+			"emit.go:14 (Check.Reason in bare): a value with no text of its own",
+			"emit.go:18 (jsonError in dynamicFormat): fmt.Sprintf(...) has a format that is not a literal",
+			"emit.go:18 (jsonError in dynamicFormat): parameter format is not bound to an argument",
+			"emit.go:22 (jsonError in field): r.Message: no struct in the scanned files declares a field Message",
+		}, 5},
+		// Fix round 4. Every format in error-text matches a row of its record,
+		// so the only unrecorded emissions are the underived ones: a row never
+		// vouches for an error's text.
+		{"error-text", []string{
+			"emit.go:16 (jsonError in formatArg): err puts an error's text in a sentence",
+			"emit.go:20 (jsonError in concatError): err.Error(...) puts an error's text in a sentence",
+			"emit.go:25 (jsonError in wrapVerb): why is the argument of a %w verb",
+			"emit.go:30 (jsonError in implementsError): r puts an error's text in a sentence",
+			"emit.go:35 (jsonError in unknownErr): lastErr puts an error's text in a sentence",
+			"emit.go:40 (jsonError in errorField): res.Err puts an error's text in a sentence",
+			"emit.go:46 (jsonError in localText): detail puts an error's text in a sentence",
+			"emit.go:51 (jsonError in viaHelper): helper explain, at testdata/moves-copy/sinks/error-text/emit.go:55:2: m puts an error's text in a sentence",
+		}, 8},
+		// Fix round 5. MV-N2 matches every format here; the helper's body and
+		// the field's writes are what the gate refuses.
+		{"error-helper", []string{
+			"emit.go:14 (jsonError in viaHelper): detail(...) puts an error's text in a sentence (helper detail returns ",
+			"emit.go:18 (jsonError in viaHelperConcat): detail(...) puts an error's text in a sentence (helper detail returns ",
+			"emit.go:35 (jsonError in viaOpaque): opaque(...) puts text the gate cannot derive in a sentence (helper opaque returns ",
+			"emit.go:44 (jsonError in viaEcho): echo(...) puts an error's text in a sentence (helper echo returns ",
+			"emit.go:55 (jsonError in viaField): f.Detail puts an error's text in a sentence (a write to field Detail at testdata/moves-copy/sinks/error-helper/emit.go:51:25: it calls Error",
+			"emit.go:59 (jsonError in viaFieldConcat): f.Detail puts an error's text in a sentence (a write to field Detail at testdata/moves-copy/sinks/error-helper/emit.go:51:25: it calls Error",
+		}, 6},
+		{"field-limit", []string{
+			"emit.go:26 (jsonError in placeholder): n.Reason puts text the gate cannot derive in a sentence (a write to field Reason at testdata/moves-copy/sinks/field-limit/emit.go:22:22: it is assigned a1 at testdata/moves-copy/sinks/field-limit/emit.go:11:8, and analysis limit reached at ",
+		}, 2},
+		// Both reads are of refusal.Reason, so each sees both writes.
+		{"field-multi", []string{
+			"emit.go:16 (jsonError in multi): a write to field Reason at testdata/moves-copy/sinks/field-multi/emit.go:15:2 takes one result of a multi-value expression",
+			"emit.go:16 (jsonError in multi): a write to field Reason at testdata/moves-copy/sinks/field-multi/emit.go:22:2 takes one result of a multi-value expression",
+			"emit.go:24 (jsonError in commaOK): a write to field Reason at testdata/moves-copy/sinks/field-multi/emit.go:15:2 takes one result of a multi-value expression",
+			"emit.go:24 (jsonError in commaOK): a write to field Reason at testdata/moves-copy/sinks/field-multi/emit.go:22:2 takes one result of a multi-value expression",
+		}, 2},
+		{"shadow-receiver", []string{
+			"emit.go:15 (jsonError in viaShadow): m.Message(...) at testdata/moves-copy/sinks/shadow-receiver/emit.go:15:21: the receiver m is declared more than once in viaShadow",
+		}, 1},
+		{"ok", nil, 0},
+	}
+	for _, c := range cases {
+		ems, vios, _ := fixtureScan(t, c.dir)
+		wantViolations(t, c.dir, vios, c.vios...)
+		if un := findUnrecorded(ems, fixtureRows(t, c.dir)); len(un) != c.unrecorded {
+			t.Errorf("%s: %d unrecorded %v, want %d", c.dir, len(un), un, c.unrecorded)
+		}
+	}
+	// The sentences that are read as spoken.
+	for dir, want := range map[string]string{"substitution": "an unrecorded sentence", "named-result": "an unrecorded sentence"} {
+		ems, _, _ := fixtureScan(t, dir)
+		if len(ems) != 1 || ems[0].pattern != want {
+			t.Errorf("%s: emissions = %v, want exactly %q", dir, ems, want)
+		}
+	}
+}
+
+// A sentence-flow function referenced other than as a direct call lets a call
+// through the value escape the argument checks.
+func TestMovesFunctionValueFixture(t *testing.T) {
+	_, _, u := fixtureScan(t, "funcvalue")
+	var got []string
+	for _, r := range funcValueRefs(t, u) {
+		got = append(got, r.msg)
+	}
+	want := []string{"emit.go:16:7: send is used as a value", "emit.go:27:7: s.report is used as a value"}
+	if len(got) != len(want) {
+		t.Fatalf("refs = %q, want %d", got, len(want))
+	}
+	for i, w := range want {
+		if !strings.Contains(got[i], w) {
+			t.Errorf("ref %d = %q, want one containing %q", i, got[i], w)
+		}
+	}
+	_, _, ok := fixtureScan(t, "ok")
+	if refs := funcValueRefs(t, ok); len(refs) != 0 {
+		t.Errorf("the ok fixture: refs = %v", refs)
+	}
+}
+
+// A local closure configured as a sink (verifyArchive's fail) is a
+// sentence-flow function too: an alias of it (send := fail) escapes the
+// checks at fail's call sites, so the alias is refused.
+func TestMovesLocalClosureAliasFixture(t *testing.T) {
+	file := filepath.Join("testdata", "moves-copy", "sinks", "closure-alias", "emit.go")
+	movesLocalSinks[file] = map[string]int{"fail": 0}
+	defer delete(movesLocalSinks, file)
+	_, vios, u := fixtureScan(t, "closure-alias")
+	if len(vios) != 0 {
+		t.Errorf("violations = %v, want none: the alias is the function-value check's", vios)
+	}
+	var got []string
+	for _, r := range funcValueRefs(t, u) {
+		got = append(got, r.msg)
+	}
+	if len(got) != 1 || !strings.Contains(got[0], "emit.go:18:10: fail is used as a value") {
+		t.Errorf("refs = %q, want exactly fail at emit.go:18:10", got)
+	}
+	// Without the configuration fail is an ordinary closure, and its own
+	// parameter is unbound at its sink.
+	delete(movesLocalSinks, file)
+	if _, vios, _ := fixtureScan(t, "closure-alias"); len(vios) == 0 {
+		t.Error("an unconfigured closure sink must still be a violation")
+	}
+}
+
+// A mapping helper may echo a refusal's text only in a case whose guard tests
+// it against literals.
+func TestMovesMappingHelperFixture(t *testing.T) {
+	file := filepath.Join("testdata", "moves-copy", "sinks", "mapping", "emit.go")
+	movesMappingHelpers[file] = map[string]bool{"mapRefusal": true, "unguarded": true, "badGuard": true}
+	defer delete(movesMappingHelpers, file)
+	_, vios := scanMovesFileFull(t, ".", file, false)
+	wantViolations(t, "a mapping helper", vios,
+		"emit.go:8 (jsonError in refuse): helper unguarded, at ",
+		"emit.go:9 (jsonError in refuse): helper badGuard, at ",
+	)
+	// Without the configuration the same echo is refused.
+	delete(movesMappingHelpers, file)
+	_, vios = scanMovesFileFull(t, ".", file, false)
+	if len(vios) != 3 {
+		t.Errorf("an unconfigured mapping helper: %d violations, want 3: %v", len(vios), vios)
+	}
+}
+
+// An allow-list entry exempts a sink, but it needs a reason and must still
+// exempt something.
+func checkSinkAllow(allow map[string]map[string]string, vios []movesViolation) []string {
+	used := map[string]bool{}
+	for _, v := range vios {
+		used[v.file+" "+v.fn] = true
+	}
+	var out []string
+	for file, fns := range allow {
+		for fn, why := range fns {
+			if len(strings.Fields(why)) < 5 {
+				out = append(out, fmt.Sprintf("%s %s: the allow-list entry needs a comment saying why the value never reaches an operator", file, fn))
+			}
+			if !used[file+" "+fn] {
+				out = append(out, fmt.Sprintf("%s %s: the allow-list entry exempts nothing; drop it", file, fn))
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestMovesSinkAllowListIsHonest(t *testing.T) {
+	var all []movesViolation
+	for _, f := range movesScanFiles {
+		_, v := scanMovesFileFull(t, ".", f, false)
+		all = append(all, v...)
+	}
+	reportAll(t, checkSinkAllow(movesSinkAllow, all))
+
+	vios := []movesViolation{{file: "a.go", fn: "f"}}
+	if got := checkSinkAllow(map[string]map[string]string{"a.go": {"f": "because"}}, vios); len(got) != 1 || !strings.Contains(got[0], "needs a comment") {
+		t.Errorf("an entry with no reason: %q", got)
+	}
+	if got := checkSinkAllow(map[string]map[string]string{"a.go": {"g": "this value is only ever logged"}}, vios); len(got) != 1 || !strings.Contains(got[0], "exempts nothing") {
+		t.Errorf("an entry that exempts nothing: %q", got)
+	}
+	if got := checkSinkAllow(map[string]map[string]string{"a.go": {"f": "this value is only ever logged"}}, vios); len(got) != 0 {
+		t.Errorf("a good entry: %q", got)
+	}
+}
+
+// "valid region" is not "invalid region", though the record's text contains it.
+func TestMovesWholeSentencesOnly(t *testing.T) {
+	dir := filepath.Join("testdata", "moves-copy", "substring")
+	rows, err := parseMovesCopyRecord(filepath.Join(dir, "record.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ems := scanMovesFile(t, filepath.Join(dir, "emit.go"))
+	un := findUnrecorded(ems, rows)
+	if len(un) != 1 || un[0].pattern != "valid region" {
+		t.Errorf("unrecorded = %v, want only \"valid region\"", un)
+	}
+
+	cases := []struct {
+		row, pattern string
+		want         bool
+	}{
+		{"invalid region", "invalid region", true},
+		{"invalid region", "valid region", false},
+		{"invalid region", "invalid", false},
+		{"region <to> is gone", "region " + wild + " is gone", true},
+		{"a <role> does not move", "a replica does not move", true},
+		{"S2: the next spawn of this host is not strict", "the next spawn of this host is not strict", true},
+		{"T11: the cut budget admits no probe attempt", "T11: " + wild, true},
+		{"S2: the next spawn is not strict", "the next spawn is not strict now", false},
+		{"the source did not answer", "S1: the source did not answer", false},
+	}
+	for _, c := range cases {
+		if got := movesRowMatches(c.row, c.pattern); got != c.want {
+			t.Errorf("movesRowMatches(%q, %q) = %v, want %v", c.row, c.pattern, got, c.want)
+		}
+	}
+}
+
+// Approved placeholder text is matched inside one expression. Fragments in
+// unrelated literals are never joined.
+func TestMovesApprovedPlaceholderTextIsOneExpression(t *testing.T) {
+	root := filepath.Join("testdata", "moves-copy", "assembled")
+	rows, err := parseMovesCopyRecord(filepath.Join(root, "record.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := checkMovesApplied(rows, root)
+	if len(got) != 2 {
+		t.Fatalf("problems = %q, want exactly MV-N1 (unrelated fragments) and MV-N4 (only the start of the sentence)", got)
+	}
+	sort.Strings(got)
+	if !strings.HasPrefix(got[0], "MV-N1:") || !strings.HasPrefix(got[1], "MV-N4:") {
+		t.Errorf("problems = %q", got)
+	}
+}
+
+// literalPatterns reads the texts of an expression written in place: literals,
+// concatenations, Sprintf and errors.New formats, and consts of the same file.
+// What it cannot read is a wildcard.
+func literalPatterns(e ast.Expr, vars map[string]ast.Expr, depth int) []string {
+	if depth > 6 {
+		return []string{wild}
+	}
+	switch e := e.(type) {
+	case *ast.BasicLit:
+		if v, err := strconv.Unquote(e.Value); err == nil && e.Kind == token.STRING {
+			return []string{v}
+		}
+	case *ast.ParenExpr:
+		return literalPatterns(e.X, vars, depth)
+	case *ast.Ident:
+		if x, ok := vars[e.Name]; ok {
+			return literalPatterns(x, vars, depth+1)
+		}
+	case *ast.BinaryExpr:
+		if e.Op == token.ADD {
+			var out []string
+			for _, l := range literalPatterns(e.X, vars, depth) {
+				for _, r := range literalPatterns(e.Y, vars, depth) {
+					out = append(out, l+r)
+				}
+			}
+			return out
+		}
+	case *ast.CallExpr:
+		if isFormatCall(e) {
+			var out []string
+			for _, f := range literalPatterns(e.Args[0], vars, depth+1) {
+				out = append(out, formatPattern(f))
+			}
+			return out
+		}
+	}
+	return []string{wild}
+}
+
+// A function that takes a sentence and is referenced other than as a direct
+// call (`f := send`, a method value, an argument) lets a call through the
+// value escape the argument checks. The real tree has none, bar the allow-list.
+func TestMovesFunctionValuesAreNotSinks(t *testing.T) {
+	u := universeFor(t, ".", movesScanFiles[0])
+	for _, f := range movesScanFiles {
+		scanMovesFileIn(t, u, ".", f, false)
+	}
+	refs := funcValueRefs(t, u)
+	reportAll(t, checkFuncValueAllow(movesFuncValueAllow, refs))
+	for _, r := range refs {
+		if _, ok := movesFuncValueAllow[r.file][r.name]; !ok {
+			t.Error(r.msg)
+		}
+	}
+}
+
+// An allow-list entry needs a real reason and must still exempt a reference.
+func checkFuncValueAllow(allow map[string]map[string]string, refs []funcRef) []string {
+	used := map[string]bool{}
+	for _, r := range refs {
+		used[r.file+" "+r.name] = true
+	}
+	var out []string
+	for file, names := range allow {
+		for name, why := range names {
+			if len(strings.Fields(why)) < 8 {
+				out = append(out, fmt.Sprintf("%s %s: the allow-list entry needs a real reason", file, name))
+			}
+			if !used[file+" "+name] {
+				out = append(out, fmt.Sprintf("%s %s: the allow-list entry exempts nothing; drop it", file, name))
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}

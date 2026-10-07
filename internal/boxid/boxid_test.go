@@ -3,25 +3,22 @@ package boxid
 import (
 	"bytes"
 	"context"
-	"crypto"
-	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"math/big"
 	"os"
 	"testing"
-	"time"
 
+	"github.com/carlosframework/platform/internal/boxid/internal/signtest"
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// signer stands in for AWS: one key and certificate per test.
+// signer stands in for AWS (signtest, shared with boxidtest): one key and
+// certificate per test.
 type signer struct {
 	key  *rsa.PrivateKey
 	cert *x509.Certificate
@@ -29,31 +26,13 @@ type signer struct {
 
 func newSigner(t *testing.T) signer {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return signer{key, cert}
+	s := signtest.New(t)
+	return signer{s.Key, s.Cert}
 }
 
 func (s signer) record(t *testing.T, box, account, region, instance string) (Record, []byte) {
 	t.Helper()
-	doc, _ := json.Marshal(map[string]string{"accountId": account, "region": region, "instanceId": instance})
-	sum := sha256.Sum256(doc)
-	sig, err := rsa.SignPKCS1v15(rand.Reader, s.key, crypto.SHA256, sum[:])
-	if err != nil {
-		t.Fatal(err)
-	}
+	doc, sig := (&signtest.Signer{Key: s.key, Cert: s.cert}).Sign(t, account, region, instance)
 	rec := Record{V: 1, Box: box, IdentityDocument: base64.StdEncoding.EncodeToString(doc),
 		IdentitySignature: base64.StdEncoding.EncodeToString(sig), WrittenAt: "2026-10-06T00:00:00Z"}
 	raw, _ := json.Marshal(rec)

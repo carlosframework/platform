@@ -323,6 +323,13 @@ func (g *ProofGate) manifestSHA(ctx context.Context, s Store, optDir, acct, app 
 // nothing was restarted, so it is Recovered and still on cur, the same shape
 // as D2's wrong-program record.
 func (g *ProofGate) bind(optDir string, rt registry.Route, ptr *ChannelPointer, v proofVerdict, cur string, now time.Time) bool {
+	return g.bindRecording(optDir, rt, ptr, v, cur, now, func(r Refusal) error { return WriteRefusal(g.bakeDir, r) })
+}
+
+// bindRecording is bind with the refusal record's writer as a parameter:
+// adoption's bind writes it with WriteRefusal, and a move's held stage
+// (materializeheld.go) scopes it to the move first.
+func (g *ProofGate) bindRecording(optDir string, rt registry.Route, ptr *ChannelPointer, v proofVerdict, cur string, now time.Time, record func(Refusal) error) bool {
 	if g == nil || !v.required {
 		return true
 	}
@@ -344,7 +351,7 @@ func (g *ProofGate) bind(optDir string, rt registry.Route, ptr *ChannelPointer, 
 	}
 	fmt.Printf("  %s: %s: the staged bytes do not match the proof (%s); not pointed live\n", rt.Host, ptr.Version, reason)
 	if g.bakeDir != "" {
-		if err := WriteRefusal(g.bakeDir, Refusal{Host: rt.Host, App: rt.App, Version: ptr.Version, SHA256: got,
+		if err := record(Refusal{Host: rt.Host, App: rt.App, Version: ptr.Version, SHA256: got,
 			Platform: adoptPlatform, PointerPromotedAt: ptr.PromotedAt, RefusedAt: now.UTC(),
 			Reason: "not proven: " + reason,
 			Kind:   RefusalNotProven, Recovered: true, RestoredVersion: cur}); err != nil {

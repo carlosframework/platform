@@ -134,6 +134,22 @@ func TestProofRootDoesNotMintARefusedBuild(t *testing.T) {
 	}
 }
 
+// D3-held fix round 1: a move's held refusal (MoveOp set) is scoped to
+// that move's held stage and never stops this box minting a proof for a
+// build it runs. Since final review finding 3 it lives in the held
+// namespace, which minting never reads.
+func TestProofRootMintsPastAMovesHeldRefusal(t *testing.T) {
+	e := newProofRootEnv(t, provePolicy)
+	if err := release.WriteRefusal(release.HeldRefusalBase(e.bake), release.Refusal{Host: "held.example.com", App: "console", Version: "v1", SHA256: e.sha,
+		Kind: release.RefusalNotProven, MoveOp: "mv_abcdefghijklmnopqrstuvwxyz"}); err != nil {
+		t.Fatal(err)
+	}
+	e.root.run(context.Background())
+	if e.proof(t) == nil {
+		t.Fatalf("a move's held refusal stopped the mint; logs: %v", e.logs)
+	}
+}
+
 func TestProofRootNeverOverwritesAProof(t *testing.T) {
 	e := newProofRootEnv(t, provePolicy)
 	first := e.signed(t, e.now.Add(-time.Minute))

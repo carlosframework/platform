@@ -200,21 +200,43 @@ func DeleteInstanceConfig(ctx context.Context, s release.Store, acct, app, host 
 // must not substitute this function for that reason: the two disagree here,
 // on purpose, and only one of them is what a box will actually deliver.
 func LoadMergedHost(ctx context.Context, s release.Store, acct, app, envName, host string) (*Manifest, string, error) {
+	m, v, err := LoadMergedHostVersions(ctx, s, acct, app, envName, host)
+	return m, v.Overlay, err
+}
+
+// MergedVersions names the version (etag) of each object a three-layer
+// merge actually read: the app's default bundle, the route's named
+// environment, and the host's instance overlay. "" means that layer was
+// absent or not part of the merge (an unbound route reads no environment).
+type MergedVersions struct {
+	Default, Environment, Overlay string
+}
+
+// LoadMergedHostVersions is LoadMergedHost returning the etag of every
+// object it merged, each taken from the very read that returned its bytes
+// (getIfExistsAtETag). It is the one loader a move's held render and T3
+// use (moves design §9.1): a later, independent read could not establish
+// which versions were rendered, because a bundle written in between would
+// answer with the new etag over the old bytes. LoadMergedHost is this
+// function with everything but the overlay's etag discarded.
+func LoadMergedHostVersions(ctx context.Context, s release.Store, acct, app, envName, host string) (*Manifest, MergedVersions, error) {
 	if !ValidInstanceHost(host) {
-		return nil, "", fmt.Errorf("config: invalid instance host %q", host)
+		return nil, MergedVersions{}, fmt.Errorf("config: invalid instance host %q", host)
 	}
-	base, err := LoadMerged(ctx, s, acct, app, envName)
+	base, defETag, envETag, err := loadMergedETags(ctx, s, acct, app, envName)
 	if err != nil {
-		return nil, "", err
+		return nil, MergedVersions{}, err
 	}
+	v := MergedVersions{Default: defETag, Environment: envETag}
 	inst, etag, found, err := LoadInstanceConfig(ctx, s, acct, app, host)
 	if err != nil {
-		return nil, "", err
+		return nil, MergedVersions{}, err
 	}
 	if !found {
-		return base, "", nil
+		return base, v, nil
 	}
-	return applyInstanceOverlay(app, base, inst), etag, nil
+	v.Overlay = etag
+	return applyInstanceOverlay(app, base, inst), v, nil
 }
 
 // applyInstanceOverlay lays inst over base, per key. base may be nil (the

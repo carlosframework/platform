@@ -79,7 +79,12 @@ func (s *Server) instanceGate(w http.ResponseWriter, r *http.Request) (string, *
 // requests" when they hit it. Only the sentence varies; nothing about the
 // order, the key or the limiter does.
 func (s *Server) instanceGateFor(w http.ResponseWriter, r *http.Request, noun string) (string, *Account, string, bool) {
-	principal, acct, app, ok := s.apiAccountApp(w, r)
+	return s.instanceGateSaying(w, r, noun, mainGateCopy())
+}
+
+// instanceGateSaying is instanceGateFor with the sentences of c.
+func (s *Server) instanceGateSaying(w http.ResponseWriter, r *http.Request, noun string, c gateCopy) (string, *Account, string, bool) {
+	principal, acct, app, ok := s.apiAccountAppSaying(w, r, s.store.HasAppIn, c)
 	if !ok {
 		return "", nil, "", false
 	}
@@ -87,15 +92,14 @@ func (s *Server) instanceGateFor(w http.ResponseWriter, r *http.Request, noun st
 	// principal here is frequently an app, which has no address of its own,
 	// and a signup burst is the workload rather than the abuse.
 	if !s.cli.instances.allow(hashToken(bearer(r)), time.Now()) {
-		jsonError(w, http.StatusTooManyRequests, "too many "+noun+" requests — wait a minute and try again")
+		jsonError(w, http.StatusTooManyRequests, c.tooMany(noun))
 		return "", nil, "", false
 	}
 	// A console with no deployment bucket configured can answer none of
 	// these. Same shape as promote's signing-key check, and in the same
 	// place: after the gate, before anything reaches for the store.
 	if s.cfg.Releases == nil {
-		jsonError(w, http.StatusServiceUnavailable,
-			"no deployment bucket on this host — the console is running without one")
+		jsonError(w, http.StatusServiceUnavailable, c.noBucket)
 		return "", nil, "", false
 	}
 	return principal, acct, app, true

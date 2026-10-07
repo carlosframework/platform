@@ -403,7 +403,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		} else {
 			eb.Mirror = m
 		}
-		armMovesPass(*cfg, dd, reg, svc)
+		armMovesPass(*cfg, dd, reg, svc, eb)
 		// The startup sweep (design §6.7): a leftover instance unit from a
 		// previous agent process, one this box's registry no longer holds
 		// a live wake for, is stopped before this process starts spawning
@@ -3903,6 +3903,15 @@ func runAdopt(args []string, buildClaims ClaimFactory) {
 		}
 		log.Fatalf("adopt: open registry %s: %v", *regPath, err)
 	}
+	// The moves protocol floor (moves spec §11): re-judge carlos.prev
+	// against the armed floor and the held rows on every root pass, in every
+	// mode, so a raised floor or a new hold reaches the units' choice within
+	// the hour, or within seconds of a SetHold (its caller touches
+	// stage-requested). Here, before the fatal gates below, so a pass that
+	// dies later still judged. Never fatal; one stat on a box with no floor.
+	if err := rootJudgePrev(reg); err != nil {
+		log.Printf("adopt: moves protocol floor: %v", err)
+	}
 
 	// Step 0 (discussion #111): evict the staged versions nothing on this box
 	// still names, BEFORE anything that can fail because the disk is full.
@@ -4102,6 +4111,14 @@ func runAdopt(args []string, buildClaims ClaimFactory) {
 	}); err != nil {
 		log.Fatalf("adopt: %v", err)
 	}
+
+	// A move's held stage (moves design §7.3, T7): the sandboxed agent
+	// cannot write /opt, so a move's target leaves a request under
+	// /data/moves/held-stage and touches stage-requested. Served here, after
+	// release adoption, on -stage-only and on the hourly pass (its floor).
+	// Reads nothing and writes nothing unless a request exists, and none
+	// exist while CARLOS_MOVES_PHASE1 is off.
+	heldStagePass(ctx, dataDir(), release.OptDir(), reg, store, BoxLabel())
 
 	// Step 4: the advisories. The two capability advisories that fall out of
 	// READING manifests (declared-but-ungranted, and capabilities on an

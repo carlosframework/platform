@@ -114,6 +114,9 @@ func generation(s string) bool { return component(s) && s != hostclaim.RootGener
 
 func versionID(s string) bool { return strings.TrimSpace(s) != "" && s != "null" }
 
+// prefix is a generation's prefix under location. Twins of the rule:
+// hostbox.GenerationPrefix and moves.ReplicaSource (whose keep is
+// coordinates' level-file test); the three change together.
 func prefix(location, gen string) string {
 	if gen == hostclaim.RootGeneration {
 		return location

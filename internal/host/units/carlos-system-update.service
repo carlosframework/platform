@@ -6,6 +6,16 @@
 # (a previous apply was cut off) and carlos.prev exists, the RECOVERY runs
 # from carlos.prev rather than from the candidate that did not work.
 #
+# The moves protocol floor (moves spec §11) narrows that choice: once a
+# floor is armed (/data/.moves/floor.min-release is there and not empty),
+# carlos.prev runs only when its verdict file (/opt/carlos/carlos.prev.allowed,
+# written by root after comparing versions in Go) names that same floor,
+# byte for byte.
+# Otherwise the current binary runs, and its own check refuses to restore a
+# carlos.prev below the floor. No floor file: the choice is exactly as
+# before. The line carries no percent sign and no dollar sign, both of which
+# systemd expands before the shell sees them.
+#
 # Deliberately no filesystem-sandboxing directive and no dedicated run
 # account: it must write /opt/carlos and /etc/systemd/system, which only
 # root can do. StartLimitIntervalSec=0 because the path unit can fire in
@@ -22,7 +32,7 @@ OnFailure=carlos-system-recover.service
 Type=oneshot
 TimeoutStartSec=15min
 EnvironmentFile=-/etc/carlos/host.env
-ExecStart=/bin/sh -c 'if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ]; then exec /opt/carlos/carlos.prev system apply; fi; exec /opt/carlos/carlos system apply'
+ExecStart=/bin/sh -c 'if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ] && { ! [ -s /data/.moves/floor.min-release ] || cmp -s /data/.moves/floor.min-release /opt/carlos/carlos.prev.allowed; }; then exec /opt/carlos/carlos.prev system apply; fi; exec /opt/carlos/carlos system apply'
 
 # --- hardening (the carlos-stage.service set) ---
 ProtectHome=yes

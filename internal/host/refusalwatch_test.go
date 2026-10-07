@@ -159,3 +159,37 @@ func TestRefusalWatchReportsANotProven(t *testing.T) {
 		t.Fatalf("rows = %+v", rows)
 	}
 }
+
+// Final review finding 3: held refusals moved to their own namespace, and
+// status and alerts still surface them as they did when they shared
+// adoption's directory: one row each, beside an adoption refusal for the
+// same host, and one alert each, keyed apart from adoption's.
+func TestRefusalWatchReadsHeldRefusals(t *testing.T) {
+	bake := t.TempDir()
+	now := time.Date(2026, 10, 7, 9, 0, 0, 0, time.UTC)
+	host := "held.example.com"
+	if err := release.WriteRefusal(bake, release.Refusal{Host: host, App: "console", Version: "v1",
+		RefusedAt: now.Add(-time.Minute), Reason: "exited: status=2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := release.WriteRefusal(release.HeldRefusalBase(bake), release.Refusal{Host: host, App: "console", Version: "v2",
+		RefusedAt: now.Add(-2 * time.Minute), Reason: "not proven: staged sha256 bb", Kind: release.RefusalNotProven,
+		Recovered: true, MoveOp: "mv_abcdefghijklmnopqrstuvwxyz"}); err != nil {
+		t.Fatal(err)
+	}
+	var posts []string
+	sinks := newAlertSinks("https://hook.example", func(_ string, b []byte) error { posts = append(posts, string(b)); return nil }, "", nil, &alertCounters{})
+	w := &refusalWatch{}
+	rows := w.tick(context.Background(), bake, sinks, now)
+	w.tick(context.Background(), bake, sinks, now.Add(time.Minute))
+	var versions []string
+	for _, r := range rows {
+		versions = append(versions, r.Host+"@"+r.Version)
+	}
+	if strings.Join(versions, ",") != host+"@v1,"+host+"@v2" {
+		t.Fatalf("status rows %v, want the adoption refusal and the held one", versions)
+	}
+	if len(posts) != 2 {
+		t.Fatalf("%d alerts, want one per record: %v", len(posts), posts)
+	}
+}

@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -10,7 +11,12 @@ import (
 
 	"time"
 
+	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/svcrole"
 )
 
 // The residence-move doors (issue #331): the console writes guarded
@@ -317,5 +323,863 @@ func TestAPIInstanceCreateNormalizesHomeRegion(t *testing.T) {
 	// A move targeting the home name is refused plainly (no staging lane).
 	if code, _, out := rawReq(t, http.MethodPost, u+"/home.go.tito.io/move", token, `{"region":"ie"}`); code != http.StatusBadRequest || !strings.Contains(out, "home region") {
 		t.Fatalf("move to home = %d %s, want the plain refusal", code, out)
+	}
+}
+
+// ---- Phase 1 (CARLOS_MOVES_PHASE1): the operator door and the claim CAS ----
+
+// operatorInstanceFixture is instanceFixture with the token's address an
+// operator and the Phase 1 switch on.
+func operatorInstanceFixture(t *testing.T, code string) (*consoleFixture, string) {
+	t.Helper()
+	fx, token := instanceFixture(t, code)
+	if err := fx.st.SetOperator("alice@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	enableMovesPhase1(fx)
+	return fx, token
+}
+
+// enableMovesPhase1 turns the switch on for a fixture built with it off:
+// the config field, and the routes NewServer registers only when it is on.
+func enableMovesPhase1(fx *consoleFixture) {
+	fx.srv.cfg.MovesEnabled = true
+	fx.srv.registerMovesPhase1Routes()
+}
+
+// errorText is a JSON error body's sentence, "" when the body is not one.
+func errorText(body string) string {
+	var e struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal([]byte(body), &e) != nil {
+		return ""
+	}
+	return e.Error
+}
+
+// writeServingClaim writes the host's first claim: serving under box, held
+// by the titogo instance of incarnation inc. Update validates what it
+// writes, so an invalid fixture dies here and not in the door.
+func writeServingClaim(t *testing.T, rel release.Store, host, inc string, created time.Time, box, region string) {
+	t.Helper()
+	_, err := hostclaim.Update(context.Background(), rel, hostclaim.Observed{Host: host, Absent: true}, func(c *hostclaim.Claim) error {
+		c.Holder = &hostclaim.Holder{Family: "instance", Key: provision.RecordKey("bab", "titogo", host), Account: "bab", App: "titogo",
+			Incarnation: inc, CreatedAt: created, Location: "instances/" + host + "/" + inc, Stamp: 1}
+		c.Op = hostclaim.Op{Kind: hostclaim.KindServing, Exec: box}
+		c.Touched = hostclaim.Touched{Complete: true, Regions: []string{region}, Boxes: []string{box}}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// claimFor writes acme's serving claim for the record's own incarnation.
+func claimFor(t *testing.T, fx *consoleFixture, host, box, region string) (inc string) {
+	t.Helper()
+	rec, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inc, err = hostclaim.Incarnation("bab", "titogo", host, rec.CreatedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeServingClaim(t, fx.rel, host, inc, rec.CreatedAt, box, region)
+	return inc
+}
+
+func claimBytes(t *testing.T, fx *consoleFixture, host string) string {
+	t.Helper()
+	b, _, err := fx.rel.Get(context.Background(), "control/hosts/"+host+".json")
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// The switch-off contract (index D13): with CARLOS_MOVES_PHASE1 off the
+// door is main's, byte for byte. A member's token still moves, the legacy
+// sentences keep their wording, no claim is written, and the resolve route
+// answers the family's 404.
+func TestMoveDoorSwitchOffIsLegacy(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-move-off")
+	m := titoManifest()
+	m.Regions = nil
+	m.Pool = ""
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, out)
+	}
+	if _, err := fx.rel.Put(context.Background(), "control/edges/uk-box.json",
+		[]byte(`{"v":1,"box":"uk-box","eip":"1.2.3.4","placement":"uk","data_bucket":"data-uk","hosts":{}}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	moveURL := u + "/acme.go.tito.io/move"
+	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"se"}`); code != http.StatusBadRequest ||
+		!strings.Contains(out, "cannot take a move in this deployment \u2014 it publishes no staging bucket") {
+		t.Fatalf("legacy refusal = %d %s, want main's sentence", code, out)
+	}
+	code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk","cut":"manual"}`)
+	if code != http.StatusAccepted || !strings.Contains(out, provision.MovePreparing) {
+		t.Fatalf("member request with the switch off = %d %s, want 202", code, out)
+	}
+	rec, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rec.Move.Legacy() || rec.Move.Cut != "" {
+		t.Fatalf("switch-off move = %+v, want main's id-less journal", rec.Move)
+	}
+	if claimBytes(t, fx, "acme.go.tito.io") != "" {
+		t.Fatal("the legacy door wrote a host claim")
+	}
+	// The transition refusals keep main's bytes, prefix and all.
+	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/cut", token, ""); code != http.StatusConflict || errorText(out) != "provision: move state conflict: cut is only legal from ready" {
+		t.Fatalf("legacy cut from preparing = %d %s, want main's sentence", code, out)
+	}
+	// The resolve route does not exist with the switch off: every way in
+	// answers exactly what an unrouted sibling path answers on main.
+	unrouted := moveURL + "/no-such-door"
+	same := func(what, method, bearer, body string) {
+		t.Helper()
+		wc, wh, wb := rawReq(t, method, unrouted, bearer, body)
+		gc, gh, gb := rawReq(t, method, moveURL+"/resolve", bearer, body)
+		if gc != wc || gb != wb || gh.Get("Content-Type") != wh.Get("Content-Type") || gh.Get("Allow") != wh.Get("Allow") {
+			t.Errorf("%s: resolve = %d %q %q, an unrouted path = %d %q %q", what, gc, gh.Get("Content-Type"), gb, wc, wh.Get("Content-Type"), wb)
+		}
+	}
+	same("unauthenticated POST", http.MethodPost, "", `{"retry":true}`)
+	same("member POST", http.MethodPost, token, `{"retry":true}`)
+	same("member GET", http.MethodGet, token, "")
+	if err := fx.st.SetOperator("alice@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	same("operator POST", http.MethodPost, token, `{"retry":true}`)
+	same("unauthenticated GET", http.MethodGet, "", "")
+}
+
+// The fleet's refusals (§7.1, §11, D15), each before the claim CAS.
+func TestMoveDoorRefusesTheFleet(t *testing.T) {
+	floor := `{"min":1,"min_release":"v0.23.0"}`
+	unarmed := ukBox("uk-box")
+	unarmed.FloorUnarmed = true
+	unverified := ukBox("uk-box")
+	unverified.Unverified = true
+	for _, c := range []struct {
+		name, floor string
+		boxes       []fleetBox
+		broken      string // a key whose read fails
+		code        int
+		want        string
+	}{
+		{"two boxes in the target", "", []fleetBox{ieBox("ie-box"), ukBox("uk-a"), ukBox("uk-b")}, "",
+			http.StatusBadRequest, "uk has more than one box. Moves between regions with several boxes are not supported yet."},
+		{"a box that has not armed the floor", floor, []fleetBox{ieBox("ie-box"), unarmed}, "",
+			http.StatusConflict, "a box in ie or uk is below the moves protocol floor. roll the platform first"},
+		{"no verified box in the target", "", []fleetBox{ieBox("ie-box"), unverified}, "",
+			http.StatusBadRequest, "no box in uk publishes an edges file yet"},
+		{"no eligible box in the source", "", []fleetBox{ukBox("uk-box"), {Box: "se-box", Placement: "se", AWS: "eu-north-1", EIP: "1.2.3.5", Bucket: "data-se"}}, "",
+			http.StatusBadRequest, "no eligible box in ie publishes an edges file"},
+		{"an unreadable edges file", "", []fleetBox{ieBox("ie-box"), ukBox("uk-box"), {Box: "se-box", Placement: "se", AWS: "eu-north-1", EIP: "1.2.3.5", Bucket: "data-se"}}, edgesFilePrefix + "se-box.json",
+			http.StatusConflict, "the fleet's edges files could not all be read. try again"},
+		{"a floor above this console", `{"min":2,"min_release":"v0.23.0"}`, []fleetBox{ieBox2("ie-box"), ukBox2("uk-box")}, "",
+			http.StatusConflict, "this console is below the moves protocol floor. roll the console first"},
+		{"an unreadable floor", floor, []fleetBox{ieBox("ie-box"), ukBox("uk-box")}, moves.FloorKey,
+			http.StatusServiceUnavailable, "could not read the moves protocol floor. try again"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fx, token := operatorInstanceFixture(t, "code-inst-move-fleet")
+			m := titoManifest()
+			m.Regions = nil
+			m.Pool = ""
+			enableInstances(t, fx, "titogo", m)
+			u := instancesURL(fx, "bab", "titogo")
+			if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
+				t.Fatalf("create = %d %s", code, out)
+			}
+			if c.floor != "" {
+				if _, err := fx.rel.Put(context.Background(), moves.FloorKey, []byte(c.floor), ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			armMoveFleet(t, fx, c.boxes...)
+			claimFor(t, fx, "acme.go.tito.io", "ie-box", "ie")
+			before := claimBytes(t, fx, "acme.go.tito.io")
+			if c.broken != "" {
+				fx.srv.cfg.Releases = failingGet{Store: fx.rel, key: c.broken}
+			}
+			code, _, out := rawReq(t, http.MethodPost, u+"/acme.go.tito.io/move", token, `{"region":"uk"}`)
+			fx.srv.cfg.Releases = fx.rel
+			if code != c.code || !strings.Contains(out, c.want) {
+				t.Fatalf("request = %d %s, want %d %q", code, out, c.code, c.want)
+			}
+			if claimBytes(t, fx, "acme.go.tito.io") != before {
+				t.Fatal("a refused request wrote the claim")
+			}
+		})
+	}
+}
+
+// Mutations are operator-only (§12, codex 11); a member's token and the
+// Instance-role token keep the status GET only (M18).
+func TestMoveMutationsAreOperatorOnly(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-move-op")
+	enableMovesPhase1(fx)
+	m := titoManifest()
+	m.Regions = nil
+	m.Pool = ""
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, out)
+	}
+	router := serviceToken(t, fx.st, OpsAccountID, "router", "titogo", svcrole.Instance)
+	moveURL := u + "/acme.go.tito.io/move"
+	want := canonicalNotFound(t)
+	for _, who := range []struct{ name, token string }{{"a member", token}, {"an instance token", router}} {
+		for _, c := range []struct{ method, path, body string }{
+			{http.MethodPost, moveURL, `{"region":"uk"}`},
+			{http.MethodPost, moveURL + "/cut", ""},
+			{http.MethodDelete, moveURL, ""},
+			{http.MethodPost, moveURL + "/resolve", `{"retry":true}`},
+		} {
+			code, h, body := rawReq(t, c.method, c.path, who.token, c.body)
+			assertNotFound(t, c.method+" "+c.path+" as "+who.name, want, code, h, body)
+		}
+		if code, _, out := rawReq(t, http.MethodGet, moveURL, who.token, ""); code != http.StatusOK || !strings.Contains(out, `"state":"none"`) {
+			t.Fatalf("status as %s = %d %s", who.name, code, out)
+		}
+	}
+	if claimBytes(t, fx, "acme.go.tito.io") != "" {
+		t.Fatal("a refused mutation wrote a claim")
+	}
+	// An operator reaches the resolve door, which has nothing to do yet.
+	if err := fx.st.SetOperator("alice@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/resolve", token, `{"retry":true}`); code != http.StatusConflict || !strings.Contains(out, "nothing to resolve yet") {
+		t.Fatalf("resolve as an operator = %d %s", code, out)
+	}
+}
+
+// Review Focus 4: a refused request writes no claim.
+func TestMoveDoorRefusesWithoutClaimWrite(t *testing.T) {
+	fx, token := operatorInstanceFixture(t, "code-inst-move-ref")
+	m := titoManifest()
+	m.Regions = []string{"ie", "uk"}
+	m.Pool = ""
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, out)
+	}
+	if _, err := fx.rel.Put(context.Background(), moves.FloorKey, []byte(`{"min":1,"min_release":"v0.23.0"}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	armMoveFleet(t, fx, ieBox("ie-box"), ukBox("uk-box"),
+		fleetBox{Box: "se-box", Placement: "se", AWS: "eu-north-1", EIP: "1.2.3.5", Bucket: "data-se"})
+	moveURL := u + "/acme.go.tito.io/move"
+	// No claim yet: 409, no claim written.
+	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusConflict || !strings.Contains(out, "no host claim") {
+		t.Fatalf("claimless = %d %s", code, out)
+	}
+	if claimBytes(t, fx, "acme.go.tito.io") != "" {
+		t.Fatal("a refused request wrote a claim")
+	}
+	inc := claimFor(t, fx, "acme.go.tito.io", "ie-box", "ie")
+	before := claimBytes(t, fx, "acme.go.tito.io")
+	// Current region, a region outside the app's, a bad cut: refused, and
+	// none writes.
+	for _, c := range []struct {
+		body, want string
+		code       int
+	}{
+		{`{"region":"ie"}`, "already in ie", http.StatusConflict},
+		{`{"region":"se"}`, "region se is not one of this app's regions: ie, uk", http.StatusBadRequest},
+		{`{"region":"uk","cut":"later"}`, `cut must be \"auto\" or \"manual\"`, http.StatusBadRequest},
+	} {
+		code, _, out := rawReq(t, http.MethodPost, moveURL, token, c.body)
+		if code != c.code || !strings.Contains(out, c.want) {
+			t.Fatalf("%s = %d %s, want %d %q", c.body, code, out, c.code, c.want)
+		}
+		if claimBytes(t, fx, "acme.go.tito.io") != before {
+			t.Fatalf("%s wrote the claim", c.body)
+		}
+	}
+	// The real thing: the claim goes moving with the id the record carries.
+	code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk","cut":"manual"}`)
+	if code != http.StatusAccepted {
+		t.Fatalf("request = %d %s", code, out)
+	}
+	rec, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs, err := hostclaim.Read(context.Background(), fx.rel, "acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := obs.Claim.Op
+	if op.Kind != hostclaim.KindMoving || op.ID != rec.Move.ID || !moves.ValidOpID(op.ID) || op.Exec != "ie-box" || op.Intent["target"] != "uk-box" || op.By != "alice@keymail.dev" {
+		t.Fatalf("claim op %+v", op)
+	}
+	if rec.Move.Cut != "manual" || rec.Move.Incarnation != inc || rec.Move.From != "ie" || rec.Move.To != "uk" || rec.Move.RequestedBy != "alice@keymail.dev" {
+		t.Fatalf("record move %+v", rec.Move)
+	}
+	// A second request: the claim is not serving, 409 naming the kind.
+	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusConflict || !strings.Contains(out, "under a moving operation") {
+		t.Fatalf("second request = %d %s", code, out)
+	}
+}
+
+// §7.1 binds the source to the claim's executor (round-5 finding 7), and
+// the claim's holder must be this incarnation.
+func TestMoveDoorBindsTheClaimToTheSourceAndTheIncarnation(t *testing.T) {
+	for _, c := range []struct {
+		name, exec, want string
+		otherInc, free   bool
+	}{
+		{name: "an executor that is not the source's eligible box", exec: "old-box", want: "the source box old-box is not the eligible box of ie"},
+		{name: "another incarnation", exec: "ie-box", otherInc: true, want: "another incarnation"},
+		{name: "a free claim with no holder", free: true, want: "the instance has no host claim yet. it is adopted on its next reconcile pass"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fx, token := operatorInstanceFixture(t, "code-inst-move-bind")
+			m := titoManifest()
+			m.Regions = nil
+			m.Pool = ""
+			enableInstances(t, fx, "titogo", m)
+			u := instancesURL(fx, "bab", "titogo")
+			if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
+				t.Fatalf("create = %d %s", code, out)
+			}
+			armMoveFleet(t, fx, ieBox("ie-box"), ukBox("uk-box"))
+			rec, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io")
+			if err != nil {
+				t.Fatal(err)
+			}
+			created := rec.CreatedAt
+			if c.otherInc {
+				created = created.Add(-time.Hour)
+			}
+			inc, err := hostclaim.Incarnation("bab", "titogo", "acme.go.tito.io", created)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.free {
+				if _, err := hostclaim.Update(context.Background(), fx.rel, hostclaim.Observed{Host: "acme.go.tito.io", Absent: true}, func(*hostclaim.Claim) error { return nil }); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeServingClaim(t, fx.rel, "acme.go.tito.io", inc, created, c.exec, "ie")
+			}
+			before := claimBytes(t, fx, "acme.go.tito.io")
+			code, _, out := rawReq(t, http.MethodPost, u+"/acme.go.tito.io/move", token, `{"region":"uk"}`)
+			if code != http.StatusConflict || !strings.Contains(out, c.want) {
+				t.Fatalf("request = %d %s, want 409 %q", code, out, c.want)
+			}
+			if claimBytes(t, fx, "acme.go.tito.io") != before {
+				t.Fatal("a refused request wrote the claim")
+			}
+			if rec, _ := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io"); rec.Move != nil {
+				t.Fatalf("a refused request wrote the record: %+v", rec.Move)
+			}
+		})
+	}
+}
+
+// Private storage is the instance's BINDING (round-4 finding 13), not the
+// app's create-time policy, and both policy reads fail closed.
+func TestMoveDoorRefusesABoundStoreNotAPolicy(t *testing.T) {
+	fx, token := operatorInstanceFixture(t, "code-inst-move-store")
+	m := titoManifest()
+	m.Regions = nil
+	m.Pool = ""
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, out)
+	}
+	armMoveFleet(t, fx, ieBox("ie-box"), ukBox("uk-box"))
+	claimFor(t, fx, "acme.go.tito.io", "ie-box", "ie")
+	before := claimBytes(t, fx, "acme.go.tito.io")
+	moveURL := u + "/acme.go.tito.io/move"
+	ctx := context.Background()
+	if _, err := objstore.PutIn(ctx, fx.rel, "bab", "titogo", "acme", &objstore.Record{}, ""); err != nil {
+		t.Fatal(err)
+	}
+	rel := fx.srv.cfg.Releases
+	for _, c := range []struct{ name, key string }{
+		{"the storage binding", objstore.KeyIn("bab", "titogo", "acme")},
+		{"the manifest", provision.ManifestKey("bab", "titogo")},
+	} {
+		fx.srv.cfg.Releases = failingGet{Store: rel, key: c.key}
+		code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`)
+		fx.srv.cfg.Releases = rel
+		if code != http.StatusServiceUnavailable {
+			t.Fatalf("%s unreadable = %d %s, want 503", c.name, code, out)
+		}
+		if claimBytes(t, fx, "acme.go.tito.io") != before {
+			t.Fatalf("%s unreadable: the claim was written", c.name)
+		}
+	}
+	// A store under the slug with the policy off: M-C17, no claim written.
+	code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`)
+	if code != http.StatusBadRequest || !strings.Contains(out, "acme.go.tito.io uses private storage. Instances with private storage cannot move yet.") {
+		t.Fatalf("bound store = %d %s, want M-C17", code, out)
+	}
+	if claimBytes(t, fx, "acme.go.tito.io") != before {
+		t.Fatal("a refused request wrote the claim")
+	}
+	// The policy on and no store: admitted.
+	if err := fx.rel.Delete(ctx, objstore.KeyIn("bab", "titogo", "acme")); err != nil {
+		t.Fatal(err)
+	}
+	m.PrivateStorage = true
+	enableInstances(t, fx, "titogo", m)
+	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusAccepted {
+		t.Fatalf("policy on, no store = %d %s, want 202", code, out)
+	}
+}
+
+// The legacy matrix with the Phase 1 rules: an operator's token, a serving
+// claim, a production-shaped fleet, guarded cut and abort.
+func TestAPIInstanceMoveVerbsPhase1(t *testing.T) {
+	fx, token := operatorInstanceFixture(t, "code-inst-move-p1")
+	m := titoManifest()
+	m.Regions = nil
+	m.Pool = ""
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+	ctx := context.Background()
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, out)
+	}
+	armMoveFleet(t, fx, ieBox("ie-box"), ukBox("uk-box"))
+	inc := claimFor(t, fx, "acme.go.tito.io", "ie-box", "ie")
+	moveURL := u + "/acme.go.tito.io/move"
+	guard := func() provision.MoveGuard {
+		t.Helper()
+		rec, err := provision.GetRecord(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io")
+		if err != nil || rec.Move == nil {
+			t.Fatalf("record move: %v %+v", err, rec)
+		}
+		return provision.MoveGuard{ID: rec.Move.ID, Incarnation: rec.Move.Incarnation}
+	}
+
+	// A target with no staging bucket: 400 naming the set that can take one.
+	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"se"}`); code != http.StatusBadRequest || !strings.Contains(out, "it publishes no staging bucket. Regions that can: ie, uk") {
+		t.Fatalf("move to a region with no staging bucket = %d %s", code, out)
+	}
+	// Cut and abort before any move: the guarded transitions' own 409.
+	for _, c := range []struct{ method, path string }{{http.MethodPost, moveURL + "/cut"}, {http.MethodDelete, moveURL}} {
+		if code, _, out := rawReq(t, c.method, c.path, token, ""); code != http.StatusConflict || errorText(out) != "no journaled move in flight" {
+			t.Fatalf("%s %s with no move = %d %s", c.method, c.path, code, out)
+		}
+	}
+	if code, _, out := rawReq(t, http.MethodGet, moveURL, token, ""); code != http.StatusOK || !strings.Contains(out, `"state":"none"`) {
+		t.Fatalf("status with no move = %d %s", code, out)
+	}
+	// Request: the flat view.
+	code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`)
+	if code != http.StatusAccepted || !strings.Contains(out, `"state":"preparing"`) || !strings.Contains(out, `"target":"uk"`) {
+		t.Fatalf("request = %d %s", code, out)
+	}
+	g := guard()
+	if g.Incarnation != inc {
+		t.Fatalf("guard %+v, want incarnation %s", g, inc)
+	}
+	// Second request while in flight, cut from preparing: 409.
+	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusConflict {
+		t.Fatalf("second request = %d %s", code, out)
+	}
+	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/cut", token, ""); code != http.StatusConflict || errorText(out) != "cut is only legal from ready" {
+		t.Fatalf("cut from preparing = %d %s", code, out)
+	}
+	// Abort from preparing: 202 aborting; again: 409; a request: 409.
+	if code, _, out := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusAccepted || !strings.Contains(out, provision.MoveAborting) {
+		t.Fatalf("abort = %d %s", code, out)
+	}
+	if code, _, out := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusConflict || errorText(out) != "already aborting" {
+		t.Fatalf("double abort = %d %s", code, out)
+	}
+	if code, _, _ := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusConflict {
+		t.Fatalf("request while aborting = %d", code)
+	}
+	// The source's half (Task 14): the record clears, the claim is released.
+	releaseMove := func(g provision.MoveGuard) {
+		t.Helper()
+		if _, err := provision.SetRecordMove(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MoveGuardedAbortComplete(g, time.Now())); err != nil {
+			t.Fatal(err)
+		}
+		obs, err := hostclaim.Read(ctx, fx.rel, "acme.go.tito.io")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hostclaim.Update(ctx, fx.rel, obs, hostclaim.ReleaseMove(g.ID, "ie-box")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	releaseMove(g)
+	// A fresh request proceeds with a new id; ready; cut; abort from
+	// cutting/requested is legal under the guard.
+	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusAccepted {
+		t.Fatalf("re-request = %d %s", code, out)
+	}
+	g2 := guard()
+	if g2.ID == g.ID {
+		t.Fatal("a second move reused the first move's id")
+	}
+	if _, err := provision.SetRecordMove(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MoveGuardedPromoteReady(g2, time.Now(), provision.MoveInputs{})); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/cut", token, ""); code != http.StatusAccepted || !strings.Contains(out, provision.MoveCutting) {
+		t.Fatalf("cut from ready = %d %s", code, out)
+	}
+	if rec, _ := provision.GetRecord(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io"); rec.Move.CutPhase != provision.CutRequested {
+		t.Fatalf("cut phase %q, want requested", rec.Move.CutPhase)
+	}
+	if code, _, out := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusAccepted || !strings.Contains(out, provision.MoveAborting) {
+		t.Fatalf("abort from cutting/requested = %d %s, want 202", code, out)
+	}
+	releaseMove(g2)
+	// Past the admission: abort is refused, the cut completes forward.
+	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusAccepted {
+		t.Fatalf("third request = %d %s", code, out)
+	}
+	g3 := guard()
+	if _, err := provision.SetRecordMove(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io", func(rec *provision.Record) error {
+		rec.Move.State, rec.Move.CutPhase = provision.MoveCutting, provision.CutAdmitted
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, out := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusConflict || errorText(out) != "past the point of no return. the cut completes forward or moves back on its own" {
+		t.Fatalf("abort after admission = %d %s, want 409", code, out)
+	}
+	_ = g3
+	if _, _, err := fx.rel.Get(ctx, "control/serial"); err != nil {
+		t.Fatalf("control/serial not written: %v", err)
+	}
+	if code, _, _ := rawReq(t, http.MethodPost, u+"/ghost.go.tito.io/move", token, `{"region":"uk"}`); code != http.StatusNotFound {
+		t.Fatalf("move on unknown host = %d, want 404", code)
+	}
+}
+
+// A move journaled by an older console has no id: with the switch on, the
+// cut names it (MV-N7) and abort takes the legacy transition (F7(a)).
+func TestMoveDoorLegacyRecordUnderTheSwitch(t *testing.T) {
+	fx, token := operatorInstanceFixture(t, "code-inst-move-leg")
+	m := titoManifest()
+	m.Regions = nil
+	m.Pool = ""
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+	ctx := context.Background()
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, out)
+	}
+	if _, err := provision.SetRecordMove(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MoveRequest("uk", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provision.SetRecordMove(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MovePromoteReady(time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	moveURL := u + "/acme.go.tito.io/move"
+	// A request while the legacy move is in flight is refused by the
+	// record's own transition, tried before the claim CAS: no claim write.
+	armMoveFleet(t, fx, ieBox("ie-box"), ukBox("uk-box"))
+	claimFor(t, fx, "acme.go.tito.io", "ie-box", "ie")
+	before := claimBytes(t, fx, "acme.go.tito.io")
+	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusConflict || errorText(out) != "a move to uk is already ready" {
+		t.Fatalf("request over a legacy move = %d %s, want 409", code, out)
+	}
+	if claimBytes(t, fx, "acme.go.tito.io") != before {
+		t.Fatal("a request refused by the record wrote the claim")
+	}
+	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/cut", token, ""); code != http.StatusConflict || !strings.Contains(out, "this move was started by an older console and has no id. abort it and request it again") {
+		t.Fatalf("cut of a legacy move = %d %s, want MV-N7", code, out)
+	}
+	if code, _, out := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusAccepted || !strings.Contains(out, provision.MoveAborting) {
+		t.Fatalf("abort of a legacy move = %d %s, want 202", code, out)
+	}
+	// A legacy move past its cut: the legacy refusal, reworded under the
+	// switch (no prefix, no em dash).
+	if _, err := provision.SetRecordMove(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MoveAbortComplete()); err != nil {
+		t.Fatal(err)
+	}
+	for _, mut := range []func(*provision.Record) error{provision.MoveRequest("uk", time.Now()), provision.MovePromoteReady(time.Now()), provision.MoveMarkCutting()} {
+		if _, err := provision.SetRecordMove(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io", mut); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code, _, out := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusConflict || errorText(out) != "past the point of no return. the cut completes forward" {
+		t.Fatalf("abort of a cutting legacy move = %d %s", code, out)
+	}
+}
+
+// interleaveOnGet runs fn once, just before the at'th read of key: a
+// deterministic stand-in for another writer landing between two reads.
+type interleaveOnGet struct {
+	release.Store
+	key   string
+	at, n int
+	fn    func()
+}
+
+func (f *interleaveOnGet) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == f.key {
+		f.n++
+		if f.n == f.at {
+			f.fn()
+		}
+	}
+	return f.Store.Get(ctx, key)
+}
+
+// F7(a)'s fallback is bound to the legacy move the door read: if that move
+// finished and another began before the write, the abort is refused and
+// the replacement is left alone.
+func TestMoveDoorLegacyAbortRefusesAReplacement(t *testing.T) {
+	fx, token := operatorInstanceFixture(t, "code-inst-move-legrep")
+	m := titoManifest()
+	m.Regions = nil
+	m.Pool = ""
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+	ctx := context.Background()
+	const host = "acme.go.tito.io"
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, out)
+	}
+	first := time.Now().Add(-time.Hour).UTC()
+	second := first.Add(time.Minute)
+	if _, err := provision.SetRecordMove(ctx, fx.rel, "bab", "titogo", host, provision.MoveRequest("uk", first)); err != nil {
+		t.Fatal(err)
+	}
+	rel := fx.rel
+	// The door's first read sees the first move; before its write reads the
+	// record again, that move is aborted and cleared and a second begins.
+	fx.srv.cfg.Releases = &interleaveOnGet{Store: rel, key: provision.RecordKey("bab", "titogo", host), at: 2, fn: func() {
+		for _, mut := range []func(*provision.Record) error{provision.MoveAbort(), provision.MoveAbortComplete(), provision.MoveRequest("uk", second)} {
+			if _, err := provision.SetRecordMove(ctx, rel, "bab", "titogo", host, mut); err != nil {
+				t.Error(err)
+			}
+		}
+	}}
+	code, _, out := rawReq(t, http.MethodDelete, u+"/"+host+"/move", token, "")
+	fx.srv.cfg.Releases = rel
+	if code != http.StatusConflict || errorText(out) != "the move changed since this request read it. read its state and try again" {
+		t.Fatalf("delayed legacy abort = %d %s, want 409", code, out)
+	}
+	rec, err := provision.GetRecord(ctx, rel, "bab", "titogo", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Move == nil || rec.Move.State != provision.MovePreparing || !rec.Move.RequestedAt.Equal(second) {
+		t.Fatalf("the replacement move = %+v, want it preparing and untouched", rec.Move)
+	}
+}
+
+// recordWriteFault fails the first write of key. With land, the write
+// reaches the store first, so only the answer is lost. With blind, every
+// later read of key fails too, so the door cannot tell which happened.
+type recordWriteFault struct {
+	release.Store
+	key         string
+	land, blind bool
+	failed      bool
+}
+
+func (f *recordWriteFault) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	if key == f.key && !f.failed {
+		f.failed = true
+		if f.land {
+			if _, err := f.Store.Put(ctx, key, body, ifMatch); err != nil {
+				return "", err
+			}
+		}
+		return "", errors.New("write timeout")
+	}
+	return f.Store.Put(ctx, key, body, ifMatch)
+}
+
+func (f *recordWriteFault) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == f.key && f.failed && f.blind {
+		return nil, "", errors.New("read timeout")
+	}
+	return f.Store.Get(ctx, key)
+}
+
+// The claim CAS succeeded and the record write did not: the door rereads
+// the record and either releases the claim (the move is definitely not
+// journaled), answers success (it is), or, when it cannot tell, leaves the
+// claim and promises nothing.
+func TestMoveDoorCompensatesAFailedRecordWrite(t *testing.T) {
+	const host = "acme.go.tito.io"
+	for _, c := range []struct {
+		name        string
+		land, blind bool
+		code        int
+		want        string // the error sentence; "" for success
+		claimKind   string
+	}{
+		{name: "not written: the claim is released", code: http.StatusBadGateway, want: "could not record the move. try again", claimKind: hostclaim.KindServing},
+		{name: "written, answer lost: success", land: true, code: http.StatusAccepted, claimKind: hostclaim.KindMoving},
+		{name: "unknown: the claim is left", blind: true, code: http.StatusBadGateway,
+			want: "could not confirm whether the move was recorded. read its state before trying again", claimKind: hostclaim.KindMoving},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fx, token := operatorInstanceFixture(t, "code-inst-move-comp")
+			m := titoManifest()
+			m.Regions = nil
+			m.Pool = ""
+			enableInstances(t, fx, "titogo", m)
+			u := instancesURL(fx, "bab", "titogo")
+			ctx := context.Background()
+			if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
+				t.Fatalf("create = %d %s", code, out)
+			}
+			armMoveFleet(t, fx, ieBox("ie-box"), ukBox("uk-box"))
+			claimFor(t, fx, host, "ie-box", "ie")
+			rel := fx.rel
+			fault := &recordWriteFault{Store: rel, key: provision.RecordKey("bab", "titogo", host), land: c.land, blind: c.blind}
+			fx.srv.cfg.Releases = fault
+			code, _, out := rawReq(t, http.MethodPost, u+"/"+host+"/move", token, `{"region":"uk"}`)
+			fx.srv.cfg.Releases = rel
+			if !fault.failed {
+				t.Fatal("the fault never fired")
+			}
+			if code != c.code || (c.want != "" && errorText(out) != c.want) {
+				t.Fatalf("request = %d %s, want %d %q", code, out, c.code, c.want)
+			}
+			obs, err := hostclaim.Read(ctx, rel, host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if obs.Claim.Op.Kind != c.claimKind || obs.Claim.Op.Exec != "ie-box" {
+				t.Fatalf("claim op = %+v, want %s under ie-box", obs.Claim.Op, c.claimKind)
+			}
+			rec, err := provision.GetRecord(ctx, rel, "bab", "titogo", host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch c.claimKind {
+			case hostclaim.KindServing:
+				// Released with evidence, and the host can be asked again.
+				if rec.Move != nil || obs.Claim.Op.Journal["released_move"] == "" {
+					t.Fatalf("record move %+v, claim op %+v", rec.Move, obs.Claim.Op)
+				}
+				if code, _, out := rawReq(t, http.MethodPost, u+"/"+host+"/move", token, `{"region":"uk"}`); code != http.StatusAccepted {
+					t.Fatalf("retry after a release = %d %s", code, out)
+				}
+			default:
+				if c.land && (rec.Move == nil || rec.Move.ID != obs.Claim.Op.ID) {
+					t.Fatalf("record move %+v, claim op %+v: want one id", rec.Move, obs.Claim.Op)
+				}
+			}
+		})
+	}
+}
+
+// The move door's own refusals and the shared gates' sentences it surfaces
+// (F13): with the switch off, main's bytes; with it on, the Phase 1
+// sentences at the move door and main's bytes at every other door.
+func TestMoveDoorGateSentences(t *testing.T) {
+	const dash = "\u2014"
+	hib := false
+	records := []provision.Record{
+		{Host: "st.go.tito.io", Slug: "st", Kind: "static"},
+		{Host: "ad.go.tito.io", Slug: "ad", Addrs: []string{"10.0.0.1:80"}},
+		{Host: "fl.go.tito.io", Slug: "fl", Region: "fleet/pi"},
+		{Host: "po.go.tito.io", Slug: "po", Pool: "dedicated-x"},
+		{Host: "nh.go.tito.io", Slug: "nh", Hibernate: &hib},
+	}
+	type sentence struct{ host, legacy, phase1 string }
+	rails := []sentence{
+		{"st.go.tito.io", "only exec-backed instances move " + dash + " this route is kind static",
+			"only exec-backed instances move. this route is kind static"},
+		{"ad.go.tito.io", "an addr-backed route's process is not platform-managed " + dash + " nothing to move",
+			"an addr-backed route's process is not platform-managed. there is nothing to move"},
+		{"fl.go.tito.io", "fleet-placed instances keep state-does-not-follow semantics " + dash + " move is for platform regions",
+			"fleet-placed instances keep state-does-not-follow semantics. moves are for platform regions"},
+		{"po.go.tito.io", "pooled instances do not move in v1 " + dash + " their data lives on the pool's own box",
+			"pooled instances do not move yet. their data lives on the pool's own box"},
+		{"nh.go.tito.io", "a non-hibernating instance runs outside the activator " + dash + " nothing manages its data, nothing can move it",
+			"a non-hibernating instance runs outside the activator. nothing manages its data, so nothing can move it"},
+	}
+	const (
+		limitLegacy  = "too many instance requests " + dash + " wait a minute and try again"
+		limitPhase1  = "too many instance requests. wait a minute and try again"
+		bucketLegacy = "no deployment bucket on this host " + dash + " the console is running without one"
+		bucketPhase1 = "this console has no deployment bucket, so it cannot answer this"
+	)
+	ambiguousLegacy := `account "bab" is ambiguous ` + dash + ` pass --account-id with one of: bab ("ops"), bac ("bab")`
+	ambiguousPhase1 := `account "bab" is ambiguous. pass --account-id with one of: bab ("ops"), bac ("bab")`
+
+	for _, on := range []bool{false, true} {
+		t.Run(fmt.Sprintf("switch %v", on), func(t *testing.T) {
+			fx, token := operatorInstanceFixture(t, fmt.Sprintf("code-inst-move-copy-%v", on))
+			if !on {
+				fx.srv.cfg.MovesEnabled = false
+			}
+			ctx := context.Background()
+			for _, rec := range records {
+				rec.Schema, rec.App, rec.Account, rec.Channel, rec.CreatedAt = 1, "titogo", "bab", "stable", time.Now().UTC()
+				if err := provision.CreateRecord(ctx, fx.rel, rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			u := instancesURL(fx, "bab", "titogo")
+			pick := func(s sentence) string {
+				if on {
+					return s.phase1
+				}
+				return s.legacy
+			}
+			check := func(what, method, url, body string, wantCode int, want string) {
+				t.Helper()
+				code, _, out := rawReq(t, method, url, token, body)
+				if code != wantCode || errorText(out) != want {
+					t.Errorf("%s = %d %s, want %d %q", what, code, out, wantCode, want)
+				}
+			}
+			// The class rails, on every move verb that runs them.
+			for _, rail := range rails {
+				for _, v := range []struct{ method, suffix, body string }{
+					{http.MethodPost, "/move", `{"region":"uk"}`},
+					{http.MethodGet, "/move", ""},
+					{http.MethodPost, "/move/cut", ""},
+					{http.MethodDelete, "/move", ""},
+				} {
+					check(rail.host+" "+v.method+v.suffix, v.method, u+"/"+rail.host+v.suffix, v.body, http.StatusBadRequest, pick(rail))
+				}
+			}
+			// The shared instance gate: no deployment bucket.
+			rel := fx.srv.cfg.Releases
+			fx.srv.cfg.Releases = nil
+			check("move, no bucket", http.MethodPost, u+"/st.go.tito.io/move", `{"region":"uk"}`, http.StatusServiceUnavailable, pick(sentence{"", bucketLegacy, bucketPhase1}))
+			check("instance GET, no bucket", http.MethodGet, u+"/st.go.tito.io", "", http.StatusServiceUnavailable, bucketLegacy)
+			fx.srv.cfg.Releases = rel
+			// The account resolver: an ambiguous account segment.
+			if err := fx.st.CreateAccount(2, "bac", "bab", "alice@keymail.dev", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			check("move, ambiguous account", http.MethodPost, u+"/st.go.tito.io/move", `{"region":"uk"}`, http.StatusConflict, pick(sentence{"", ambiguousLegacy, ambiguousPhase1}))
+			check("instance GET, ambiguous account", http.MethodGet, u+"/st.go.tito.io", "", http.StatusConflict, ambiguousLegacy)
+			check("channels GET, ambiguous account", http.MethodGet, fx.ts.URL+"/api/cli/apps/bab/titogo/channels", "", http.StatusConflict, ambiguousLegacy)
+			check("app create, ambiguous account", http.MethodPost, fx.ts.URL+"/api/cli/apps/bab/new", `{"name":"other"}`, http.StatusConflict, ambiguousLegacy)
+			u = u + "?exact=sqid"
+			// The shared instance gate: the rate limit, spent last.
+			for i := 0; i < cliInstanceBurst; i++ {
+				fx.srv.cli.instances.allow(hashToken(token), time.Now())
+			}
+			base := instancesURL(fx, "bab", "titogo")
+			check("move, rate limited", http.MethodPost, base+"/st.go.tito.io/move?exact=sqid", `{"region":"uk"}`, http.StatusTooManyRequests, pick(sentence{"", limitLegacy, limitPhase1}))
+			check("instance GET, rate limited", http.MethodGet, base+"/st.go.tito.io?exact=sqid", "", http.StatusTooManyRequests, limitLegacy)
+		})
 	}
 }

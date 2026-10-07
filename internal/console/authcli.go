@@ -673,6 +673,13 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/move", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceMoveRequest)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceMoveCut)
 	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/instances/{host}/move", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceMoveAbort)
+	// With CARLOS_MOVES_PHASE1 on, the three mutations above are
+	// operator-only (moveOperatorGate) and a resolve door joins them. Off,
+	// that route is never registered, so every request to it answers
+	// exactly as it did before Phase 1 (index D13).
+	if s.cfg.MovesEnabled {
+		s.registerMovesPhase1Routes()
+	}
 	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceDelete)
 	// The `carlos db` replica door (apidb.go; spec 2026-09-02 §6): an
 	// instance's replicated LTX files, by coordinate, for a member to

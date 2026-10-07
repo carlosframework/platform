@@ -1226,86 +1226,14 @@ func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.R
 		}
 		return nil
 	}
-	// A nested row's current file lives on tenant-owned ground, so its read
-	// goes through instancefs the same way its write below does: a plain
-	// os.ReadFile would block forever on a FIFO a tenant planted at this
-	// name (isolated-exec design §3.3). The flat directory is agent-owned
-	// throughout and keeps the plain read it always used.
-	var cur []byte
-	var existed bool
-	var err error
-	if nestedRoute(dataDir, rt) {
-		cur, err = instancefs.ReadBeneathLimit(filepath.Dir(path), filepath.Base(path), 1<<20)
-		existed = err == nil
-		if err != nil && !os.IsNotExist(err) {
-			fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
-			return err
-		}
-	} else {
-		cur, err = os.ReadFile(path)
-		existed = err == nil
-		if err != nil && !os.IsNotExist(err) {
-			fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
-			return err
-		}
-	}
-	// Where sync.go has its defaultMissing/lostKeys guard, this path has
-	// nothing — deliberately. That guard exists because /etc/carlos/apps
-	// files may be HAND-STAGED, so a bound-environment-only merged view
-	// dropping keys could delete config no one put in the bucket. This
-	// file is sync-owned by construction: every byte in it was rendered by
-	// a previous pass of this function from a manifest. A merged view that
-	// drops keys is therefore correct convergence, not truncation — and
-	// the instance's own <host>.env, the one file here that IS
-	// hand-staged, is a separate file layered on top at spawn and never
-	// read or written by this sweep.
-	// Deliberately NOT run through applyAgentVars (sync.go, spec §7.3):
-	// this is <host>.config.env, one layer under the socket-exec
-	// instance's own <host>.env, and the activator applies withVar/
-	// withoutVars to CARLOS_PURGE at spawn time (backend_exec.go's
-	// Start) — cache-CONDITIONAL, set only when b.Cache != nil. Baking
-	// CARLOS_PURGE=header into this file unconditionally would make the
-	// var dishonest on disk on a cacheless box, the exact failure mode
-	// agent-ownership exists to prevent. The asymmetry with sync.go's
-	// unit path (which does apply it, unconditionally, because cache
-	// construction is unconditional there) is correct; do not "fix" it.
-	rendered, err := RenderEnv(m, priv, routeBinding(rt))
+	r, err := renderExecConfig(ctx, work, rt, m, priv, dataDir, header, instETag)
 	if err != nil {
-		fmt.Printf("  %s: render config: %v\n", rt.Host, err)
 		return err
 	}
-	if header != "" {
-		rendered = append([]byte(header), rendered...)
-	}
-	if existed && bytes.Equal(cur, rendered) {
+	if !r.changed {
 		return nil // up to date — stay quiet on the periodic tick
 	}
-	id := renderedIdentity(rendered, true, rt.Environment != "", instETag != "")
-	// A nested row's config file lives inside its own instance directory,
-	// tenant-owned ground (isolated-exec design §3.2). So it is written
-	// through instancefs.WriteAtomic's O_EXCL temp name and openat2
-	// resolution rather than a predictable path.tmp: the same reasoning
-	// backend_exec.go's own writes into that directory follow. The flat
-	// directory is agent-owned throughout, so it keeps the plain
-	// temp-then-rename it always used.
-	if nestedRoute(dataDir, rt) {
-		if err := guarded(ctx, work, id, func() error { return instancefs.WriteAtomic(filepath.Dir(path), filepath.Base(path), rendered, 0o600) }); err != nil {
-			fmt.Printf("  %s: write %s: %v\n", rt.Host, path, err)
-			return err
-		}
-	} else {
-		tmp := path + ".tmp"
-		if err := guarded(ctx, work, id, func() error { return os.WriteFile(tmp, rendered, 0o600) }); err != nil {
-			fmt.Printf("  %s: write %s: %v\n", rt.Host, path, err)
-			return err
-		}
-		if err := guarded(ctx, work, id, func() error { return os.Rename(tmp, path) }); err != nil {
-			_ = guarded(ctx, work, id, func() error { return os.Remove(tmp) })
-			fmt.Printf("  %s: rename %s: %v\n", rt.Host, path, err)
-			return err
-		}
-	}
-	fmt.Printf("  %s: config updated\n", rt.Host)
+	id := r.id
 	if err := guarded(ctx, work, id, func() error { return nil }); err != nil {
 		return err
 	}
@@ -1347,6 +1275,111 @@ func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.R
 		return callbacks.acknowledge(ctx, hostwrite.Selection{Host: rt.Host, Work: work, Identity: id}, a)
 	}
 	return nil
+}
+
+// execRender is what renderExecConfig did: the file's path, the bytes it
+// holds now, whether this call wrote them, and the identity the writes were
+// guarded under (zero when nothing was written).
+type execRender struct {
+	path     string
+	rendered []byte
+	changed  bool
+	id       hostwrite.Identity
+}
+
+// renderExecConfig is the file-writing half of syncExecHostClaimed for a
+// present manifest: render m for rt, compare with what is on disk, and
+// write through work only when the bytes differ. Extracted so the held-row
+// render (RenderHeld, moves design §9.1) writes through the very same
+// reader, renderer and writer SyncExec does, rather than a second copy of
+// them. The bare-hostname check stays with each caller, before any path is
+// derived.
+func renderExecConfig(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, dataDir, header, instETag string) (execRender, error) {
+	path := ConfigEnvPath(dataDir, rt)
+	// A nested row's current file lives on tenant-owned ground, so its read
+	// goes through instancefs the same way its write below does: a plain
+	// os.ReadFile would block forever on a FIFO a tenant planted at this
+	// name (isolated-exec design §3.3). The flat directory is agent-owned
+	// throughout and keeps the plain read it always used.
+	var cur []byte
+	var existed bool
+	var err error
+	if nestedRoute(dataDir, rt) {
+		cur, err = instancefs.ReadBeneathLimit(filepath.Dir(path), filepath.Base(path), 1<<20)
+		existed = err == nil
+		if err != nil && !os.IsNotExist(err) {
+			fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
+			return execRender{}, err
+		}
+	} else {
+		cur, err = os.ReadFile(path)
+		existed = err == nil
+		if err != nil && !os.IsNotExist(err) {
+			fmt.Printf("  %s: read %s: %v\n", rt.Host, path, err)
+			return execRender{}, err
+		}
+	}
+	// Where sync.go has its defaultMissing/lostKeys guard, this path has
+	// nothing — deliberately. That guard exists because /etc/carlos/apps
+	// files may be HAND-STAGED, so a bound-environment-only merged view
+	// dropping keys could delete config no one put in the bucket. This
+	// file is sync-owned by construction: every byte in it was rendered by
+	// a previous pass of this function from a manifest. A merged view that
+	// drops keys is therefore correct convergence, not truncation — and
+	// the instance's own <host>.env, the one file here that IS
+	// hand-staged, is a separate file layered on top at spawn and never
+	// read or written by this sweep.
+	// Deliberately NOT run through applyAgentVars (sync.go, spec §7.3):
+	// this is <host>.config.env, one layer under the socket-exec
+	// instance's own <host>.env, and the activator applies withVar/
+	// withoutVars to CARLOS_PURGE at spawn time (backend_exec.go's
+	// Start) — cache-CONDITIONAL, set only when b.Cache != nil. Baking
+	// CARLOS_PURGE=header into this file unconditionally would make the
+	// var dishonest on disk on a cacheless box, the exact failure mode
+	// agent-ownership exists to prevent. The asymmetry with sync.go's
+	// unit path (which does apply it, unconditionally, because cache
+	// construction is unconditional there) is correct; do not "fix" it.
+	rendered, err := RenderEnv(m, priv, routeBinding(rt))
+	if err != nil {
+		fmt.Printf("  %s: render config: %v\n", rt.Host, err)
+		return execRender{}, err
+	}
+	if header != "" {
+		rendered = append([]byte(header), rendered...)
+	}
+	out := execRender{path: path, rendered: rendered}
+	if existed && bytes.Equal(cur, rendered) {
+		return out, nil // up to date — stay quiet on the periodic tick
+	}
+	id := renderedIdentity(rendered, true, rt.Environment != "", instETag != "")
+	out.id = id
+	// A nested row's config file lives inside its own instance directory,
+	// tenant-owned ground (isolated-exec design §3.2). So it is written
+	// through instancefs.WriteAtomic's O_EXCL temp name and openat2
+	// resolution rather than a predictable path.tmp: the same reasoning
+	// backend_exec.go's own writes into that directory follow. The flat
+	// directory is agent-owned throughout, so it keeps the plain
+	// temp-then-rename it always used.
+	if nestedRoute(dataDir, rt) {
+		if err := guarded(ctx, work, id, func() error { return instancefs.WriteAtomic(filepath.Dir(path), filepath.Base(path), rendered, 0o600) }); err != nil {
+			fmt.Printf("  %s: write %s: %v\n", rt.Host, path, err)
+			return execRender{}, err
+		}
+	} else {
+		tmp := path + ".tmp"
+		if err := guarded(ctx, work, id, func() error { return os.WriteFile(tmp, rendered, 0o600) }); err != nil {
+			fmt.Printf("  %s: write %s: %v\n", rt.Host, path, err)
+			return execRender{}, err
+		}
+		if err := guarded(ctx, work, id, func() error { return os.Rename(tmp, path) }); err != nil {
+			_ = guarded(ctx, work, id, func() error { return os.Remove(tmp) })
+			fmt.Printf("  %s: rename %s: %v\n", rt.Host, path, err)
+			return execRender{}, err
+		}
+	}
+	fmt.Printf("  %s: config updated\n", rt.Host)
+	out.changed = true
+	return out, nil
 }
 
 // bounceLogged calls bounce — best-effort in the sense that a failure is

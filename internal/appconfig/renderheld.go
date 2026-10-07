@@ -1,0 +1,106 @@
+package appconfig
+
+import (
+	"context"
+	"crypto/ecdh"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// ErrNotHeld is RenderHeld refusing a route it does not own: a row SyncExec
+// converges (status "" or "ready"), a row held by another operation, a row
+// of a shape no move takes, or a call without the op and box the ack is
+// bound to.
+var ErrNotHeld = errors.New("config: not a held row of this move")
+
+// ErrHeldClaimWired is RenderHeld refusing to write while CARLOS_HOST_CLAIM
+// is on (ruling F10): a held row's write has no claim selection until Plan
+// 2 adds one under the landing op, and an unguarded write is not added.
+var ErrHeldClaimWired = errors.New("config: held rows are not rendered while CARLOS_HOST_CLAIM is on")
+
+// HeldRender is what RenderHeld rendered: the file, the sha256 of its
+// bytes, and the versions of the objects merged into it. BundleETags has
+// the keys "default" and "environment".
+type HeldRender struct {
+	Path        string
+	SHA256      string
+	BundleETags map[string]string
+	OverlayETag string
+}
+
+// RenderHeld renders the config file of a held row: one that a move holds
+// on this box (status not "" or "ready", hold_op empty or op), which
+// SyncExec therefore skips (execRouteBase), so the two never write one file.
+// It merges through LoadMergedHostVersions, writes through the same writer
+// SyncExec uses (renderExecConfig) when the bytes differ, and writes a
+// move-bound ack through WriteConfigAck on every call, changed or not: the
+// ack names op, the file's sha256 and the merged objects' etags, which T3
+// compares (moves design §9.1).
+//
+// It writes through legacyHostWork, so it refuses outright while
+// CARLOS_HOST_CLAIM is on (ErrHeldClaimWired) and writes nothing.
+func RenderHeld(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dataDir string, rt registry.Route, op string, box string) (HeldRender, error) {
+	if hostwrite.Enabled(os.Getenv) {
+		return HeldRender{}, ErrHeldClaimWired
+	}
+	if err := heldRenderable(rt, op, box); err != nil {
+		return HeldRender{}, err
+	}
+	acct := release.RouteAccount(rt)
+	m, v, err := LoadMergedHostVersions(ctx, s, acct, rt.App, rt.Environment, rt.Host)
+	if err != nil {
+		return HeldRender{}, err
+	}
+	r, err := renderExecConfig(ctx, legacyHostWork{}, rt, m, priv, dataDir, "", v.Overlay)
+	if err != nil {
+		return HeldRender{}, err
+	}
+	sum := sha256.Sum256(r.rendered)
+	out := HeldRender{
+		Path:        r.path,
+		SHA256:      hex.EncodeToString(sum[:]),
+		BundleETags: map[string]string{"default": v.Default, "environment": v.Environment},
+		OverlayETag: v.Overlay,
+	}
+	a := ConfigAck{Schema: ConfigAckSchema, Box: box, Host: rt.Host, Shape: shapeOf(rt), At: time.Now(),
+		InstanceConfigETag: v.Overlay, MoveOp: op, FileSHA256: out.SHA256,
+		BundleETags: map[string]string{"default": v.Default, "environment": v.Environment}}
+	if suffixes, err := relaySuffixesFromRelayVar(m, priv, routeBinding(rt)); err != nil {
+		fmt.Printf("  %s: held config rendered, but CARLOS_RELAY could not be read for the config-ack: %v\n", rt.Host, err)
+	} else {
+		a.RelaySuffixes = suffixes
+	}
+	if err := WriteConfigAck(ctx, s, a); err != nil {
+		return out, fmt.Errorf("%s: held config ack: %w", rt.Host, err)
+	}
+	return out, nil
+}
+
+// heldRenderable is RenderHeld's admission: the exec-instance shape a move
+// takes (execSyncable without its status clause), a status SyncExec skips,
+// no hold by another operation, a bare host name, and an op and box to bind
+// the ack to.
+func heldRenderable(rt registry.Route, op, box string) error {
+	switch {
+	case op == "" || box == "":
+		return fmt.Errorf("%w: a held render needs a move op and a box", ErrNotHeld)
+	case rt.Host == "" || rt.Host == "." || rt.Host == ".." || rt.Host != filepath.Base(rt.Host):
+		return fmt.Errorf("%w: %q is not a bare host name", ErrNotHeld, rt.Host)
+	case rt.Status == "" || rt.Status == "ready":
+		return fmt.Errorf("%w: %s is %q, which config sync owns", ErrNotHeld, rt.Host, rt.Status)
+	case rt.HoldOp != "" && rt.HoldOp != op:
+		return fmt.Errorf("%w: %s is held by %s", ErrNotHeld, rt.Host, rt.HoldOp)
+	case rt.Kind != "instance" || rt.App == "" || rt.Platform || rt.Backing == registry.BackingUnit || rt.Socket == "":
+		return fmt.Errorf("%w: %s is not an exec-backed instance", ErrNotHeld, rt.Host)
+	}
+	return nil
+}

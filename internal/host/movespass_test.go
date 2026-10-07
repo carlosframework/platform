@@ -7,11 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -25,6 +27,14 @@ type fakeMoveMirror struct {
 	buckets    map[string]map[string]fakeMoveObject
 	ops        []string
 	beforeCopy func(srcKey string)
+
+	// The Phase 1 staging writer's state (movesphase1_harness_test.go):
+	// the guarded call log, a failure hook, and object versions.
+	mu       sync.Mutex
+	at       []stagingCall
+	failAt   func(op, key string) error
+	versions int
+	vers     map[string]string
 }
 
 type fakeMoveObject struct {
@@ -909,9 +919,28 @@ func TestArmMovesPassReadsTheReadyDelta(t *testing.T) {
 		{"lots", defaultMoveReadyDelta},
 	} {
 		t.Setenv("CARLOS_MOVE_READY_DELTA_BYTES", tc.raw)
-		armMovesPass(activator.Config{}, t.TempDir(), nil, nil)
+		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil)
 		if got := armedMovesWorker.Load().cfg.ReadyDelta; got != tc.want {
 			t.Errorf("CARLOS_MOVE_READY_DELTA_BYTES=%q armed a bar of %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+}
+
+// armMovesPass reads the Phase 1 switch into the worker's config: off when
+// the variable is unset or not an on-value, on for "on".
+func TestArmMovesPassReadsTheSwitch(t *testing.T) {
+	prev := armedMovesWorker.Load()
+	t.Cleanup(func() { armedMovesWorker.Store(prev) })
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"", false}, {"on", true}, {"1", true}, {"true", true}, {"off", false}, {"yes", false},
+	} {
+		t.Setenv(moves.SwitchEnv, tc.raw)
+		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil)
+		if got := armedMovesWorker.Load().cfg.Enabled; got != tc.want {
+			t.Errorf("%s=%q armed Enabled=%v, want %v", moves.SwitchEnv, tc.raw, got, tc.want)
 		}
 	}
 }

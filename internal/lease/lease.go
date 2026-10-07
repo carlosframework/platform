@@ -118,16 +118,19 @@ type Held struct {
 // (env/profile) resolves it, or — under a CARLOS_S3_ENDPOINT override, where
 // there is no chain to resolve from — endpoint.go's non-AWS default.
 func Acquire(ctx context.Context, bucket, prefix, region string) (*Held, error) {
-	return acquireTTL(ctx, bucket, prefix, region, LeaseTTL)
+	return AcquireTTL(ctx, bucket, prefix, region, LeaseTTL)
 }
 
-// acquireTTL is Acquire with the lease TTL as a seam. Production always
-// passes LeaseTTL; tests pass a short TTL so an expiry-and-takeover sequence
-// (the failover race) fits inside a test run instead of 15 minutes. The TTL
-// governs renewal spacing too — startRenewer ticks at leaser.TTL/3 — so a
-// short-TTL lease is renewed proportionally often and lapses proportionally
-// fast, which is what makes "the holder went dark" observable.
-func acquireTTL(ctx context.Context, bucket, prefix, region string, ttl time.Duration) (*Held, error) {
+// AcquireTTL is Acquire with the lease TTL as a parameter. Production
+// Acquire passes LeaseTTL; the moves staging-work lease passes its longer
+// term (moves.StagingLeaseTTL, whose renewals have to leave a SigV4
+// signature's whole life in front of SafeUntil); tests pass a short TTL so
+// an expiry-and-takeover sequence (the failover race) fits inside a test
+// run instead of 15 minutes. The TTL governs renewal spacing too:
+// startRenewer ticks at leaser.TTL/3, so a short-TTL lease is renewed
+// proportionally often and lapses proportionally fast, which is what
+// makes "the holder went dark" observable.
+func AcquireTTL(ctx context.Context, bucket, prefix, region string, ttl time.Duration) (*Held, error) {
 	// The leaser wants a ready-made S3 client (unlike the replica client,
 	// which builds its own). Default AWS credential chain, and the
 	// CARLOS_S3_ENDPOINT override applied — see endpoint.go for why the lock

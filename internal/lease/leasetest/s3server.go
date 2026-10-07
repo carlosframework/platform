@@ -1,6 +1,8 @@
 package leasetest
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -54,6 +56,36 @@ func s3errMsg(w http.ResponseWriter, status int, code, msg string) {
 	io.WriteString(w, "<Error><Code>"+code+"</Code><Message>"+msg+"</Message></Error>")
 }
 
+// readValidatedBody reads a PUT's body and checks it as real S3 does: its
+// length must equal the declared Content-Length (when one is declared), and,
+// when x-amz-content-sha256 is a hex digest, its sha256 must equal it. Any
+// other value of that header (UNSIGNED-PAYLOAD, a streaming marker) or none
+// is not checked. On a mismatch it answers 400 with S3's code and reports
+// false, and the caller stores nothing.
+func readValidatedBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil || (r.ContentLength >= 0 && int64(len(body)) != r.ContentLength) {
+		s3errMsg(w, http.StatusBadRequest, "IncompleteBody", "You did not provide the number of bytes specified by the Content-Length HTTP header.")
+		return nil, false
+	}
+	if want := r.Header.Get("x-amz-content-sha256"); isSHA256Hex(want) {
+		sum := sha256.Sum256(body)
+		if !strings.EqualFold(want, hex.EncodeToString(sum[:])) {
+			s3errMsg(w, http.StatusBadRequest, "XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.")
+			return nil, false
+		}
+	}
+	return body, true
+}
+
+func isSHA256Hex(s string) bool {
+	if len(s) != 2*sha256.Size {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
 // copyMarkerMsg is S3's answer to a COPY naming a delete marker's version.
 const copyMarkerMsg = "The source of a copy request may not specifically refer to a delete marker by version id."
 
@@ -97,6 +129,13 @@ func NewS3Server(f *VersionedBucket, serves ...string) (http.Handler, func() int
 			s3err(w, http.StatusMovedPermanently, "PermanentRedirect")
 			return
 		}
+		var body []byte
+		if r.Method == http.MethodPut { // every PUT, a copy included, is validated before it is applied
+			var ok bool
+			if body, ok = readValidatedBody(w, r); !ok {
+				return
+			}
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if err := f.known(bucket); err != nil {
@@ -107,7 +146,16 @@ func NewS3Server(f *VersionedBucket, serves ...string) (http.Handler, func() int
 		case r.Method == http.MethodGet && key == "" && q.Has("versions"):
 			f.serveList(w, bucket, q)
 		case r.Method == http.MethodGet && key != "":
-			body, err := f.read(bucket, key, q.Get("versionId"))
+			versionID := q.Get("versionId")
+			if versionID == "" { // no version named: the current one
+				cur := f.buckets[bucket][key]
+				if len(cur) == 0 || cur[0].deleteMarker {
+					s3err(w, http.StatusNotFound, "NoSuchKey")
+					return
+				}
+				versionID = cur[0].id
+			}
+			body, err := f.read(bucket, key, versionID)
 			if err != nil {
 				writeErr(w, err)
 				return
@@ -139,16 +187,13 @@ func NewS3Server(f *VersionedBucket, serves ...string) (http.Handler, func() int
 		case r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "":
 			f.serveCopy(w, r, bucket, key)
 		case r.Method == http.MethodPut:
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				s3err(w, http.StatusBadRequest, "IncompleteBody") // a failed upload stores nothing
-				return
+			var id string
+			var err error
+			if r.Header.Get("If-None-Match") == "*" {
+				id, err = f.putIfAbsentLocked(bucket, key, body)
+			} else {
+				id, err = f.putLocked(bucket, key, body) // a new version, as S3 with versioning on
 			}
-			if r.Header.Get("If-None-Match") != "*" {
-				s3err(w, http.StatusNotImplemented, "NotImplemented") // VersionedStore only puts create-only
-				return
-			}
-			id, err := f.putIfAbsentLocked(bucket, key, body)
 			if err != nil {
 				writeErr(w, err)
 				return
@@ -160,6 +205,15 @@ func NewS3Server(f *VersionedBucket, serves ...string) (http.Handler, func() int
 				writeErr(w, err)
 				return
 			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && key != "":
+			id, err := f.bareDeleteLocked(bucket, key) // versioning on: a delete marker
+			if err != nil {
+				writeErr(w, err)
+				return
+			}
+			w.Header().Set("x-amz-delete-marker", "true")
+			w.Header().Set("x-amz-version-id", id)
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			s3err(w, http.StatusMethodNotAllowed, "MethodNotAllowed")
@@ -232,7 +286,22 @@ func (f *VersionedBucket) serveCopy(w http.ResponseWriter, r *http.Request, buck
 		return
 	}
 	sb, sk, _ := strings.Cut(unesc, "/")
-	id, etag, err := f.copyLocked(sb, sk, sq.Get("versionId"), bucket, key, r.Header.Get("If-None-Match") == "*")
+	srcVersion := sq.Get("versionId")
+	if srcVersion == "" { // no version named: the source's current one
+		cur := f.buckets[sb][sk]
+		if len(cur) == 0 || cur[0].deleteMarker {
+			s3err(w, http.StatusNotFound, "NoSuchKey")
+			return
+		}
+		srcVersion = cur[0].id
+	}
+	if im := r.Header.Get("x-amz-copy-source-if-match"); im != "" {
+		if v, ok := f.find(sb, sk, srcVersion); ok && strings.Trim(im, `"`) != v.etag {
+			s3err(w, http.StatusPreconditionFailed, "PreconditionFailed")
+			return
+		}
+	}
+	id, etag, err := f.copyLocked(sb, sk, srcVersion, bucket, key, r.Header.Get("If-None-Match") == "*")
 	if errors.Is(err, lease.ErrIsDeleteMarker) {
 		s3errMsg(w, http.StatusBadRequest, "InvalidRequest", copyMarkerMsg) // a COPY is 400, not GET's 405
 		return

@@ -254,14 +254,14 @@ func TestReplicateWithLease_MutualExclusion(t *testing.T) {
 // instance from the regional bucket — is the existing activator wake path and
 // is covered by the activator's own tests; nothing about it is new here.
 //
-// Runs on a 15s TTL through the acquireTTL seam; at the production LeaseTTL
+// Runs on a 15s TTL through the AcquireTTL seam; at the production LeaseTTL
 // the same sequence would take 15 minutes.
 func TestDarkHostCannotReclaimAfterFailover(t *testing.T) {
 	bucket, prefix, region := liveConfig(t)
 	ctx := context.Background()
 	const shortTTL = 15 * time.Second
 
-	a, err := acquireTTL(ctx, bucket, prefix, region, shortTTL)
+	a, err := AcquireTTL(ctx, bucket, prefix, region, shortTTL)
 	if err != nil {
 		t.Fatalf("A initial acquire: %v", err)
 	}
@@ -281,7 +281,7 @@ func TestDarkHostCannotReclaimAfterFailover(t *testing.T) {
 	// (Both "hosts" run in this one process and therefore share the leaser's
 	// owner string, so the expiry — not the name — is what identifies the
 	// holder here.)
-	peer, err := acquireTTL(ctx, bucket, prefix, region, shortTTL)
+	peer, err := AcquireTTL(ctx, bucket, prefix, region, shortTTL)
 	if err == nil {
 		elapsed := time.Since(acquiredAt)
 		_ = peer.Release(ctx)
@@ -301,7 +301,7 @@ func TestDarkHostCannotReclaimAfterFailover(t *testing.T) {
 
 	time.Sleep(shortTTL + 5*time.Second) // let A's abandoned lease lapse
 
-	b, err := acquireTTL(ctx, bucket, prefix, region, shortTTL)
+	b, err := AcquireTTL(ctx, bucket, prefix, region, shortTTL)
 	if err != nil {
 		t.Fatalf("B acquire after A's lease expired (the failover wake): %v", err)
 	}
@@ -309,7 +309,7 @@ func TestDarkHostCannotReclaimAfterFailover(t *testing.T) {
 	defer b.Release(ctx)
 
 	// A returns from the dead and tries to resume.
-	if revenant, err := acquireTTL(ctx, bucket, prefix, region, shortTTL); err == nil {
+	if revenant, err := AcquireTTL(ctx, bucket, prefix, region, shortTTL); err == nil {
 		elapsed := time.Since(bHeldFrom)
 		_ = revenant.Release(ctx)
 		if elapsed >= shortTTL {

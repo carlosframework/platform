@@ -146,16 +146,19 @@ func (p *Prepared) closeFiles() {
 	}
 }
 
-// PrepareStrict never uses accounting's fallback. Only the two existing tiers
-// are accepted; a zero or missing limit cannot create an uncapped command.
-func (m *Manager) PrepareStrict(host string, limit Limit) (out *Prepared, err error) {
+// selfCgroupFile is where the strict preflight reads this process's own
+// cgroup. A variable so a test can place the agent where it needs.
+var selfCgroupFile = "/proc/self/cgroup"
+
+// strictRoot is the host-independent half of PrepareStrict's runtime
+// checks, and the whole of StrictPreflight: a delegated root, this process
+// placed in it or in its supervise child, and the root a real cgroup2
+// directory. It returns the root opened without following a symlink.
+func (m *Manager) strictRoot() (*os.File, error) {
 	if m == nil || m.root == "" {
 		return nil, ErrStrictUnsupported
 	}
-	if !controlname.ValidHostShape(host) || (limit != TierDefault && limit != TierChildren) {
-		return nil, ErrStrictRefused
-	}
-	own, e := os.ReadFile("/proc/self/cgroup")
+	own, e := os.ReadFile(selfCgroupFile)
 	rel, ok := ParseSelfCgroup(string(own))
 	if e != nil || !ok {
 		return nil, ErrStrictUnsupported
@@ -165,9 +168,44 @@ func (m *Manager) PrepareStrict(host string, limit Limit) (out *Prepared, err er
 	if current != rootPath && current != filepath.Join(rootPath, "supervise") {
 		return nil, ErrStrictRefused
 	}
-	root, e := os.OpenFile(filepath.Clean(m.root), os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	root, e := os.OpenFile(rootPath, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if e != nil {
 		return nil, ErrStrictUnsupported
+	}
+	var fs unix.Statfs_t
+	if e = unix.Fstatfs(int(root.Fd()), &fs); e != nil || uint64(fs.Type) != uint64(unix.CGROUP2_SUPER_MAGIC) {
+		root.Close()
+		return nil, ErrStrictUnsupported
+	}
+	return root, nil
+}
+
+// StrictPreflight reports whether PrepareStrict's runtime checks that do
+// not depend on the host pass now: the same function, not a copy, so a
+// readiness check (moves S2) cannot approve a box PrepareStrict refuses
+// for its placement or its mount. Nil means a strict spawn can be
+// attempted; the per-host state (a populated group, a held reservation)
+// is still PrepareStrict's to judge.
+func (m *Manager) StrictPreflight() error {
+	root, e := m.strictRoot()
+	if e != nil {
+		return e
+	}
+	return root.Close()
+}
+
+// PrepareStrict never uses accounting's fallback. Only the two existing tiers
+// are accepted; a zero or missing limit cannot create an uncapped command.
+func (m *Manager) PrepareStrict(host string, limit Limit) (out *Prepared, err error) {
+	if m == nil || m.root == "" {
+		return nil, ErrStrictUnsupported
+	}
+	if !controlname.ValidHostShape(host) || (limit != TierDefault && limit != TierChildren) {
+		return nil, ErrStrictRefused
+	}
+	root, e := m.strictRoot()
+	if e != nil {
+		return nil, e
 	}
 	p := &Prepared{strictPreparedState: &strictPreparedState{root: root, host: host, limits: map[string]*os.File{}, start: func(cmd *exec.Cmd) error { return cmd.Start() }}}
 	reserved := false
@@ -181,10 +219,6 @@ func (m *Manager) PrepareStrict(host string, limit Limit) (out *Prepared, err er
 			}
 		}
 	}()
-	var fs unix.Statfs_t
-	if e = unix.Fstatfs(int(root.Fd()), &fs); e != nil || uint64(fs.Type) != uint64(unix.CGROUP2_SUPER_MAGIC) {
-		return nil, ErrStrictUnsupported
-	}
 	if e = unix.Mkdirat(int(root.Fd()), ExecName(host), 0755); e != nil && !errors.Is(e, unix.EEXIST) {
 		return nil, ErrStrictRefused
 	}
