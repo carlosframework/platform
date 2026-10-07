@@ -405,18 +405,28 @@ func (d *DirStore) Put(_ context.Context, key string, body []byte, ifMatch strin
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	cur, err := os.ReadFile(p)
+	// The CAS gate, mirroring S3's semantics exactly: "" = create-only,
+	// non-empty = the object must still carry that etag. Stat and a
+	// streamed hash, as in PutFrom, so an oversized object at the key is
+	// never read into memory.
+	_, err = os.Stat(p)
 	exists := err == nil
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return "", err
 	}
-	// The CAS gate, mirroring S3's semantics exactly: "" = create-only,
-	// non-empty = the object must still carry that etag.
 	if ifMatch == "" && exists {
 		return "", fmt.Errorf("dirstore: %s exists: %w", key, ErrCASConflict)
 	}
-	if ifMatch != "" && (!exists || etagOf(cur) != ifMatch) {
-		return "", fmt.Errorf("dirstore: %s moved on: %w", key, ErrCASConflict)
+	if ifMatch != "" {
+		cur := ""
+		if exists {
+			if cur, err = hashFile(p); err != nil {
+				return "", err
+			}
+		}
+		if !exists || cur != ifMatch {
+			return "", fmt.Errorf("dirstore: %s moved on: %w", key, ErrCASConflict)
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return "", err

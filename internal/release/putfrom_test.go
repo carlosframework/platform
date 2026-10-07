@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -69,4 +71,47 @@ func (zeroReaderAt) ReadAt(p []byte, _ int64) (int, error) {
 		p[i] = 0
 	}
 	return len(p), nil
+}
+
+// Put's CAS gate must not read the existing object into memory: the feed
+// status write runs Put over whatever sits at the key, and an oversized
+// object there would otherwise be loaded whole (R2-1). A sparse 256 MiB
+// file stands in for it; ReadFile would allocate all of it.
+func TestDirStorePutGateDoesNotLoadExistingObject(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	d := NewDirStore(root)
+	if _, err := d.Put(ctx, "big.json", []byte("x"), ""); err != nil {
+		t.Fatal(err)
+	}
+	p, err := d.path("big.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 256 << 20
+	if err := os.Truncate(p, size); err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if _, err := d.Put(ctx, "big.json", []byte("y"), ""); !errors.Is(err, ErrCASConflict) {
+		t.Fatalf("create-only over an existing key = %v, want ErrCASConflict", err)
+	}
+	if _, err := d.Put(ctx, "big.json", []byte("y"), "not-the-etag"); !errors.Is(err, ErrCASConflict) {
+		t.Fatalf("replace with a stale etag = %v, want ErrCASConflict", err)
+	}
+	runtime.ReadMemStats(&after)
+	if grew := after.TotalAlloc - before.TotalAlloc; grew > 4<<20 {
+		t.Fatalf("Put's gate allocated %d bytes over a %d-byte object; it must stream", grew, size)
+	}
+	cur, err := hashFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Put(ctx, "big.json", []byte("small"), cur); err != nil {
+		t.Fatalf("replace with the right etag: %v", err)
+	}
+	if got, _, err := d.Get(ctx, "big.json"); err != nil || string(got) != "small" {
+		t.Fatalf("Get = (%q, %v), want small", got, err)
+	}
 }
