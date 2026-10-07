@@ -1,0 +1,86 @@
+{
+  "//": "For the changelog: each release-note bullet's bold lead, mapped to the branches behind it. Kept by hand, one release at a time, as step 10 of the release recipe in the README. go run ./cmd/changelog fails on a lead no bullet has, or a branch that did not land in that release.",
+  "v0.24.2": {
+    "CI can deploy through the console.": ["design-deploy-credential"],
+    "A failed rollback says so.": ["fix-deploy-rollback-copy"],
+    "`carlos db` no longer panics.": ["feat/hostclaim-door"],
+    "The boxes come back onto the release train.": ["fix-stage-request-deferred"],
+    "Leave `CARLOS_HOST_CLAIM` unset on the console.": ["feat/hostclaim-door"],
+    "Do not set `CARLOS_REGION_HA` on a box yet.": ["design-region-ha"],
+    "Deploy credentials need the console's signing key.": ["design-deploy-credential"],
+    "Region HA foundations ship dormant.": ["design-region-ha", "feat/hostclaim-library", "feat/hostclaim-genselect", "feat/hostclaim-boxguard", "feat/hostclaim-park"],
+    "Read the plan before applying the infrastructure modules.": ["design-region-ha", "feat/hostclaim-door"],
+    "The scanner host fix is in this release too.": ["fix/scanner-freshclam-apparmor"]
+  },
+  "v0.24.0": {
+    "Canaries have a one-label address, and can be created again.": ["fix/canary-one-label"],
+    "Deploys reach running instances sooner on busy boxes.": ["fix-converge-own-loop", "fix-reconcile-listing", "fix-reconcile-parallel-reads"],
+    "An instance never starts without its secrets.": ["fix/keyless-box-refuses"],
+    "One address, one app.": ["fix/canary-one-label"],
+    "Check every box's secrets key before rolling the boxes.": ["fix/keyless-box-refuses"],
+    "A box with no deployment store refuses exec instances.": ["fix/keyless-box-refuses"],
+    "Roll the console to this release before pointing it at a scanner host.": ["worktree-scanner-host"],
+    "Object-storage scanning has its own box.": ["worktree-scanner-host"],
+    "The app regions rollback floor is v0.23.0.": ["docs-regions-floor-v0.23.0"],
+    "Boxes can send alerts to SNS.": ["feat/alerts-sns"],
+    "Boxes list the bucket by app.": ["fix-reconcile-listing", "fix-reconcile-parallel-reads"]
+  },
+  "v0.23.0": {
+    "A deploy reaches a running instance in seconds.": ["fix-adopted-exec-restart"],
+    "Static sites show a deploy on the next page load.": ["static-cache-control"],
+    "Read a copy of an instance's database.": ["feat/carlos-db-read"],
+    "Region flags.": ["design-nearest-region"],
+    "Invite links ask before you join.": ["tenant-iso-leftovers"],
+    "Sending domains you did not set up.": ["tenant-iso-mail"],
+    "Stores no longer share a bucket by accident.": ["tenant-iso-objstore"],
+    "Platform domains.": ["platform-domain-claims-209"],
+    "Leave `CONSOLE_SECRETS_ENVELOPE_V2` off until every box runs v0.23.0.": ["tenant-iso-binding"],
+    "v0.23.0 is the first release that understands app regions.": ["design-nearest-region"],
+    "Boxes restart awake instances when they adopt a release.": ["fix-adopted-exec-restart"],
+    "Static responses change their headers.": ["static-cache-control"],
+    "Pin infrastructure modules to v0.23.0.": ["feat/hostclaim-storage"],
+    "Run `carlos accounts migrate` with a v0.23.0 CLI.": ["tenant-iso-binding"],
+    "Existing data is left in place.": ["tenant-iso-leftovers", "tenant-iso-mail"]
+  },
+  "v0.22.2": {
+    "Database size on the app Overview.": ["feature/instance-db-stats-card"],
+    "Busy and large instances can finish a move.": ["move-ready-delta-threshold"],
+    "A move becomes ready when little is left to copy.": ["move-ready-delta-threshold"],
+    "Copy receipts in the source box's data bucket.": ["move-ready-delta-threshold"],
+    "The cut is still exact.": ["move-ready-delta-threshold"],
+    "The Database tile is console only.": ["feature/instance-db-stats-card"]
+  },
+  "v0.22.0": {
+    "Availability, apart from errors.": ["availability-tab"],
+    "Errors is shorter.": ["availability-tab"],
+    "Replica instances.": ["edge-replica-placements"],
+    "Door keys.": ["instance-moves-p7"],
+    "Faster log reads.": ["parallel-chunk-read"],
+    "A restored app keeps its pipeline.": ["fix/preserve-adopted-app-pipeline"],
+    "Roll the console first, then the boxes, close together.": ["availability-tab"],
+    "A new CLI against an old console.": ["availability-tab", "edge-replica-placements"],
+    "No replicas until every box has rolled.": ["edge-replica-placements"],
+    "Long polls show up in Availability.": ["availability-tab"],
+    "Tunnelled failures are filed once.": ["availability-tab"],
+    "Instance moves.": ["instance-moves-p0"],
+    "The edge-local door is off by default.": ["instance-moves-p7"],
+    "Each instance gets its own `/dev/shm`.": ["isolated-exec-probe-fixes"]
+  },
+  "v0.21.0": {
+    "A new address is never a dead end.": ["edge-unknown-host-174"],
+    "The release recipe is in the README.": ["docs-release-recipe"]
+  },
+  "v0.20.0": {
+    "Named deploy destinations.": ["config-destinations-cli", "carlos-deploy-targets"],
+    "Sidecars.": ["sidecar-members", "sidecar-engine-capability"],
+    "Email you can follow.": ["mail-events-log", "mail-events-push"],
+    "A store per environment.": ["per-instance-store", "412-storage-isolation-config"],
+    "Purge every host of an account at once.": ["edge-purge-hosts-173"],
+    "Faster edge start on distant boxes.": ["fix-edge-boot-refresh"]
+  },
+  "v0.19.0": {
+    "Self-serve object storage.": ["worktree-store-self-serve"],
+    "Edge reads `s-maxage`": ["edge-s-maxage"],
+    "Maintenance worker.": ["feat-maintenance-worker", "feat-launchctx-module"]
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "//": "Who did the work, for the changelog: every git author email, and every keymail an agent account names after its ~, mapped to the name the page shows. go run ./cmd/changelog fails on an address missing here rather than publish it.",
+  "paul@tito.io": "Paul Campbell",
+  "paul@rslw.com": "Paul Campbell",
+  "paul@keymail.dev": "Paul Campbell",
+  "bill@tito.io": "Bill Horsman",
+  "bill@logicalcobwebs.com": "Bill Horsman",
+  "bill@keymail.dev": "Bill Horsman",
+  "james@lazyatom.com": "James Adam",
+  "james@keymail.dev": "James Adam",
+  "tony@tctl.co.uk": "Tony Wood",
+  "tonywood@keymail.dev": "Tony Wood"
+}

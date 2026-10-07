@@ -33,6 +33,7 @@ type Heading struct {
 	Level  int
 	Text   string
 	Anchor string
+	Line   int // 1-based line in the page source
 }
 
 // Link is one internal /docs link found in a page's source, with the
@@ -160,6 +161,15 @@ func loadPage(root, slug, label, blurb string) (*Page, error) {
 	return p, nil
 }
 
+// Parse parses a page's source that is not on disk, such as an older
+// revision of one. The changelog uses it to find which section a past
+// commit changed.
+func Parse(slug, body string) *Page {
+	p := &Page{Slug: slug, Body: body}
+	parsePage(p)
+	return p
+}
+
 // parsePage fills in everything derived from a page's source.
 func parsePage(p *Page) {
 	lines := strings.Split(p.Body, "\n")
@@ -193,7 +203,7 @@ func parsePage(p *Page) {
 		}
 
 		if level, text, ok := heading(trimmed); ok {
-			h := Heading{Level: level, Text: text, Anchor: Anchor(text)}
+			h := Heading{Level: level, Text: text, Anchor: Anchor(text), Line: lineNo}
 			p.Headings = append(p.Headings, h)
 			if level == 1 && p.Title == "" {
 				p.Title = text
