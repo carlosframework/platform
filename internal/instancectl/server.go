@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,6 +61,10 @@ type Server struct {
 	// (#214 item 3).
 	ResolvConf   string
 	ResolvedConf string
+	// LocalAddrs lists what routes to this box itself; a nameserver
+	// inside it is never opened (#126). Production reads procfs
+	// (localPrefixes); nil closes every resolver.
+	LocalAddrs func() ([]netip.Prefix, error)
 	// DataRoot is the instance data tree, and Statfs reports its free and
 	// total bytes; a nil Statfs skips the disk floors (#214 item 1).
 	DataRoot  string
@@ -117,6 +122,7 @@ func Run(args []string) {
 		ExeRoot:      filepath.Join(controlsock.Dir, "exe"),
 		ResolvConf:   "/etc/resolv.conf",
 		ResolvedConf: ResolvedConf,
+		LocalAddrs:   func() ([]netip.Prefix, error) { return localPrefixes(fibTriePath, ifInet6Path) },
 		DataRoot:     "/data/instances",
 		Statfs:       statfsBytes,
 		DiskEvery:    30 * time.Second,
@@ -654,11 +660,14 @@ func (s *Server) RunProbe(ctx context.Context) {
 			return
 		}
 	}
+	var resolverLines []VerdictLine
 	if s.ResolvConf != "" {
-		if err := s.allowResolvers(ctx); err != nil {
+		refused, err := s.allowResolvers(ctx)
+		if err != nil {
 			set(ProbeReport{Lines: []VerdictLine{{Check: "resolver-allow", Verdict: "fail", Detail: err.Error()}}})
 			return
 		}
+		resolverLines = append(resolverLines, resolverLocalLine(refused))
 	}
 	if out, err := s.Systemctl(ctx, "start", probeUnit); err != nil {
 		set(ProbeReport{Lines: []VerdictLine{{Check: "probe-unit", Verdict: "fail", Detail: strings.TrimSpace(out + " " + err.Error())}}})
@@ -673,6 +682,12 @@ func (s *Server) RunProbe(ctx context.Context) {
 	if err := json.Unmarshal(b, &r); err != nil {
 		set(ProbeReport{Lines: []VerdictLine{{Check: "probe-output", Verdict: "fail", Detail: err.Error()}}})
 		return
+	}
+	for _, l := range resolverLines {
+		r.Lines = append(r.Lines, l)
+		if l.Verdict == "fail" {
+			r.Ready = false
+		}
 	}
 	for _, l := range r.Lines {
 		if l.Verdict != "ok" {

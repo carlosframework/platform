@@ -74,20 +74,14 @@ func hardeningChecks(e probeEnv, add func(check, verdict, detail string), pass f
 	pass("dns", strings.Join(dnsFail, "; "), len(dnsFail) == 0)
 
 	// Item 3: an allowed resolver opens only a resolver. The allow is per
-	// address, both ways and every port, so it must not be an address of
-	// this box, where a tenant could reach a listener bound to all
-	// addresses, and a non-DNS port on it must not answer.
+	// address, both ways and every port, so a non-DNS port on it must not
+	// answer. That it is not an address of this box is the control
+	// service's check (resolver-local), made where the allow is written:
+	// listing the box's addresses takes netlink, which this unit's
+	// RestrictAddressFamilies= refuses, as it does every instance's
+	// (#126, the v0.25.0 roll).
 	var portFail []string
-	local, lerr := e.localAddrs()
-	if lerr != nil {
-		portFail = append(portFail, "interface addresses: "+lerr.Error())
-	}
 	for _, a := range allowed {
-		for _, l := range local {
-			if l == a {
-				portFail = append(portFail, a.String()+" is an address of this box")
-			}
-		}
 		if err := e.connectTCP(netip.AddrPortFrom(a, resolverProbePort).String(), 2*time.Second); err == nil {
 			portFail = append(portFail, fmt.Sprintf("%s: port %d answered", a, resolverProbePort))
 		}
