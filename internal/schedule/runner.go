@@ -51,17 +51,18 @@ type Deliverer interface {
 // parallelism across hosts (spec §6.3). Every seam is a field so a tick is
 // testable with no sockets or clocks.
 type Runner struct {
-	Reg        *registry.Registry
-	Deliver    Deliverer
-	Now        func() time.Time
-	Timeout    time.Duration
-	Token      func(host string) (string, error)
-	Event      func(rt registry.Route, level, msg string)
-	Report     func(rt registry.Route, st Status)
-	Box        string
-	Build      string
-	Idle       time.Duration // the activator's idle window; zero when no hibernation is armed on this box
-	HostWrites hostwrite.Config
+	StartDelivery DeliveryAdmission
+	Reg           *registry.Registry
+	Deliver       Deliverer
+	Now           func() time.Time
+	Timeout       time.Duration
+	Token         func(host string) (string, error)
+	Event         func(rt registry.Route, level, msg string)
+	Report        func(rt registry.Route, st Status)
+	Box           string
+	Build         string
+	Idle          time.Duration // the activator's idle window; zero when no hibernation is armed on this box
+	HostWrites    hostwrite.Config
 
 	// Per-host work is DETACHED from the tick: Tick launches one goroutine
 	// per host with due rows and returns without waiting for any of them.
@@ -413,8 +414,17 @@ func (r *Runner) fire(ctx context.Context, rt registry.Route, t registry.Timer) 
 	}
 	dctx, cancel := context.WithTimeout(ctx, r.timeout())
 	req = req.WithContext(dctx)
-	status, derr := r.Deliver.Deliver(dctx, rt, req)
+	var status int
+	var derr error
+	if r.HostWrites.Enabled {
+		status, derr = r.deliverClaim(dctx, rt, t, req)
+	} else {
+		status, derr = r.Deliver.Deliver(dctx, rt, req)
+	}
 	cancel()
+	if errors.Is(derr, hostwrite.ErrUnavailable) {
+		return
+	}
 	if errors.Is(derr, context.DeadlineExceeded) {
 		derr = ErrTimeout
 	}

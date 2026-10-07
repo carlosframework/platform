@@ -30,6 +30,7 @@ type BoxEvidence interface {
 }
 
 type IdentityProvider struct {
+	AWSRegion                               string
 	Roster                                  Roster
 	Evidence                                BoxEvidence
 	Account, Box, Region, Bucket, Namespace string
@@ -37,14 +38,14 @@ type IdentityProvider struct {
 }
 
 func (p IdentityProvider) Verify(ctx context.Context) (Actor, error) {
-	if p.Roster == nil || p.Evidence == nil || p.Account == "" || p.Box == "" || p.Region == "" || p.Bucket == "" || p.Namespace == "" || len(p.Certs) == 0 {
+	if p.Roster == nil || p.Evidence == nil || p.Account == "" || p.Box == "" || p.Region == "" || p.AWSRegion == "" || p.Bucket == "" || p.Namespace == "" || len(p.Certs) == 0 {
 		return Actor{}, ErrUnsupported
 	}
 	a, err := p.Roster.Actor(ctx, p.Box)
 	if err != nil {
 		return Actor{}, err
 	}
-	if a.Box != p.Box || a.Enrollment == "" || a.Revision == 0 || !a.Eligible || a.Quarantined || a.Region != p.Region || a.Bucket != p.Bucket || a.Namespace != p.Namespace || a.Cloud.Provider != "aws" || a.Cloud.Account != p.Account || a.Cloud.Region != p.Region || a.Cloud.InstanceID == "" {
+	if !p.actorMatches(a) {
 		return Actor{}, ErrChanged
 	}
 	raw, err := p.Evidence.Load(ctx, p.Box)
@@ -66,6 +67,10 @@ func (p IdentityProvider) Verify(ctx context.Context) (Actor, error) {
 		return Actor{}, ErrChanged
 	}
 	return a, nil
+}
+
+func (p IdentityProvider) actorMatches(a Actor) bool {
+	return p.AWSRegion != "" && a.Box == p.Box && a.Enrollment != "" && a.Revision > 0 && a.Eligible && !a.Quarantined && a.Region == p.Region && a.Bucket == p.Bucket && a.Namespace == p.Namespace && a.Cloud.Provider == "aws" && a.Cloud.Account == p.Account && a.Cloud.Region == p.AWSRegion && a.Cloud.InstanceID != ""
 }
 
 // LocalAuthority is Plan 8's nonblocking local-state reader. It checks its own

@@ -55,11 +55,14 @@ type RetirementStep struct {
 	Done     bool     `json:"done"`
 }
 type RetirementJournal struct {
-	V         int                 `json:"v"`
-	ID        string              `json:"id"`
-	Inventory RetirementInventory `json:"inventory"`
-	Steps     []RetirementStep    `json:"steps"`
-	Complete  bool                `json:"complete"`
+	Target      *hostguard.FenceTarget `json:"target,omitempty"`
+	StopReceipt []byte                 `json:"stop_receipt,omitempty"`
+	Archives    json.RawMessage        `json:"archives,omitempty"`
+	V           int                    `json:"v"`
+	ID          string                 `json:"id"`
+	Inventory   RetirementInventory    `json:"inventory"`
+	Steps       []RetirementStep       `json:"steps"`
+	Complete    bool                   `json:"complete"`
 }
 
 type FilesystemParker interface {
@@ -157,6 +160,15 @@ func (r TypedRetirement) Run(ctx context.Context, target hostguard.FenceTarget, 
 			return ErrTypedJournal
 		}
 	}
+
+	if intent.Target != nil {
+		if *intent.Target != target || len(intent.StopReceipt) == 0 {
+			return ErrTypedJournal
+		}
+		copied := *intent.Target
+		canonical.Target = &copied
+		canonical.StopReceipt = append([]byte(nil), intent.StopReceipt...)
+	}
 	intent = canonical
 	path := filepath.Join(r.JournalDir, intent.ID+".json")
 	j, err := r.loadOrCreate(path, intent)
@@ -185,7 +197,21 @@ func (r TypedRetirement) Run(ctx context.Context, target hostguard.FenceTarget, 
 				}
 			}
 			if len(rows) > 0 {
-				if err := r.Rows.RetireRows(ctx, j.Inventory.Ownership, rows); err != nil {
+				var rowErr error
+				if durable, ok := r.Rows.(interface {
+					RetireRowsJournal(context.Context, string, string, []Artifact, func(json.RawMessage) error) error
+				}); ok {
+					rowErr = durable.RetireRowsJournal(ctx, j.ID, j.Inventory.Ownership, rows, func(b json.RawMessage) error {
+						if len(j.Archives) > 0 && !bytes.Equal(j.Archives, b) {
+							return ErrTypedJournal
+						}
+						j.Archives = append(json.RawMessage(nil), b...)
+						return writeJournal(path, j)
+					})
+				} else {
+					rowErr = r.Rows.RetireRows(ctx, j.Inventory.Ownership, rows)
+				}
+				if err := rowErr; err != nil {
 					return err
 				}
 				for i := range j.Steps {
@@ -230,6 +256,10 @@ func (r TypedRetirement) loadOrCreate(path string, want RetirementJournal) (Reti
 	}
 	var got RetirementJournal
 	if err := decodeStrict(b, &got); err != nil {
+		return RetirementJournal{}, ErrTypedJournal
+	}
+
+	if (want.Target == nil) != (got.Target == nil) || (want.Target != nil && *want.Target != *got.Target) || !bytes.Equal(want.StopReceipt, got.StopReceipt) {
 		return RetirementJournal{}, ErrTypedJournal
 	}
 	a, _ := json.Marshal(want.Inventory)

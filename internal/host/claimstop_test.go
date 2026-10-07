@@ -164,7 +164,7 @@ func TestClaimStopPublicationRetryKeepsBytesAndEvidenceTime(t *testing.T) {
 
 func TestClaimStopCrashAfterBeginReusesDurableFenceID(t *testing.T) {
 	c, req, _ := claimStopFixture(t)
-	original := hostguard.FenceTarget{FenceID: "fence-before-crash", Host: req.Host, Incarnation: req.Incarnation,
+	original := hostguard.FenceTarget{ObligationID: req.ObligationID, ClaimGen: 19, FenceID: "fence-before-crash", Host: req.Host, Incarnation: req.Incarnation,
 		Stamp: req.InstallationStamp, Session: req.WriterSession, Op: req.OperationID, Phase: req.Phase,
 		Box: req.Box, Enrollment: req.Enrollment, BootID: req.BootID, ControllerID: req.ControllerID,
 		ClaimETag: req.ExpectedClaimETag, DirectoryRevision: req.ExpectedDirectoryRevision}

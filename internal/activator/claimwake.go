@@ -44,6 +44,10 @@ type ClaimRuntime struct {
 // ClaimStart is one admitted session. Its closures retain the admission tuple.
 // Only Restore may purge data. Process retries reuse it and the live replication.
 type ClaimStart struct {
+	Live           context.Context
+	PrepareLaunch  func(context.Context) (*RoleLaunch, error)
+	CurrentAttempt func() hostclaim.WakeRetryAttempt
+	RoleLauncher   *RoleLaunch
 	// OpenProbe journals the first app-start time before execution and returns
 	// that same time on retries, including after controller restart. Its
 	// provider binds the moves attempt and admission, never resets Opened.
@@ -71,7 +75,7 @@ type ClaimStart struct {
 func (s ClaimStart) valid() bool {
 	return s.Work != nil && s.Identity.Config != "" && s.Identity.Release != "" && s.Host != "" &&
 		s.Restore != nil && s.Materialize != nil && s.Build != nil && s.Ready != nil && s.Reserve != nil &&
-		s.Failed != nil && s.Healthy != nil && s.Replicate != nil && s.Publish != nil && s.Retain != nil
+		(s.RoleLauncher != nil || s.PrepareLaunch != nil) && s.CurrentAttempt != nil && s.Failed != nil && s.Healthy != nil && s.Replicate != nil && s.Publish != nil && s.Retain != nil
 }
 
 func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance, error) {
@@ -84,7 +88,14 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 		return nil, err
 	}
 	// K6 precedes registry reads, lease acquisition, materialization and policy checks.
-	if observed.Claim == nil || observed.Claim.Op.Exec != r.Box {
+	executor := ""
+	if observed.Claim != nil {
+		executor = observed.Claim.Op.Exec
+		if observed.Claim.Op.Kind == hostclaim.KindServing && observed.Claim.Holder != nil {
+			executor = observed.Claim.Holder.WriterBox
+		}
+	}
+	if observed.Claim == nil || executor != r.Box {
 		stopErr := r.StopForeign(ctx, e.host)
 		return nil, errors.Join(hostbox.ErrChanged, stopErr)
 	}
@@ -157,6 +168,16 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 	if !s.valid() || s.Host != e.host || (policy.Probe && s.OpenProbe == nil) {
 		return hostwrite.ErrUnavailable
 	}
+	if s.Live != nil {
+		if err := s.Live.Err(); err != nil {
+			return err
+		}
+		joined, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(s.Live, cancel)
+		defer stop()
+		ctx = joined
+	}
 	prefix, err := hostbox.GenerationPrefix(*admitted.Claim.Holder)
 	if err != nil {
 		return err
@@ -188,12 +209,23 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 		if err := s.Materialize(ctx); err != nil {
 			return errors.Join(err, s.Failed(ctx, attempt))
 		}
+		if s.RoleLauncher == nil {
+			s.RoleLauncher, err = s.PrepareLaunch(ctx)
+			if err != nil {
+				return errors.Join(err, s.Failed(ctx, attempt))
+			}
+			if s.RoleLauncher == nil {
+				return errors.Join(hostwrite.ErrUnavailable, s.Failed(ctx, attempt))
+			}
+		}
 		// This hook runs after strict preparation and immediately before Start.
 		// Restore and materialization consume only the separate cut deadline.
 		beforeStart := func() error { return budget.start(ctx, s.OpenProbe) }
-		cmd, prepared, startErr := spawnClaimedBefore(ctx, true, s.Manager, s.Host, s.Limit, s.Work, s.Identity, s.Build, beforeStart)
+		cmd, prepared, settled, producer, startErr := s.RoleLauncher.Start(ctx, "main", s.CurrentAttempt(), s.Build, beforeStart)
 
 		p := newClaimProcess(cmd, prepared)
+		p.settle = settled
+		p.bindProducer(producer)
 		if startErr == nil {
 			deadline := time.Now().Add(policy.Window)
 			if policy.Probe {
@@ -269,16 +301,26 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 	return last
 }
 
+type claimContainment interface {
+	KillAndEmpty(context.Context) error
+	Close() error
+}
+
 type claimProcess struct {
 	cmd             *exec.Cmd
-	prepared        *cgroup.Prepared
+	prepared        claimContainment
 	done            chan struct{}
 	mu              sync.Mutex
 	drained, closed bool
+	settle          func(context.Context) error
+	producerFinish  func(error)
 }
 
 func newClaimProcess(cmd *exec.Cmd, p *cgroup.Prepared) *claimProcess {
-	c := &claimProcess{cmd: cmd, prepared: p, done: make(chan struct{})}
+	c := &claimProcess{cmd: cmd, done: make(chan struct{})}
+	if p != nil {
+		c.prepared = p
+	}
 	if cmd == nil || cmd.Process == nil {
 		close(c.done)
 	} else {
@@ -305,6 +347,9 @@ func (p *claimProcess) Stop(ctx context.Context) error {
 			return hostwrite.ErrUnavailable
 		}
 		p.closed = true
+		if p.producerFinish != nil {
+			p.producerFinish(nil)
+		}
 		return nil
 	}
 	if !p.drained {
@@ -318,10 +363,18 @@ func (p *claimProcess) Stop(ctx context.Context) error {
 		return ctx.Err()
 	case <-p.done:
 	}
+	if p.settle != nil {
+		if err := p.settle(ctx); err != nil {
+			return err
+		}
+	}
 	if err := p.prepared.Close(); err != nil {
 		return err
 	}
 	p.closed = true
+	if p.producerFinish != nil {
+		p.producerFinish(nil)
+	}
 	return nil
 }
 
@@ -331,4 +384,20 @@ func sameAdmission(a, b hostclaim.Observed) bool {
 	}
 	x, y := a.Claim, b.Claim
 	return x.Holder.Incarnation == y.Holder.Incarnation && x.Holder.Stamp == y.Holder.Stamp && x.Holder.Session == y.Holder.Session && x.Holder.Generation == y.Holder.Generation && x.Op.ID == y.Op.ID && x.Op.Kind == y.Op.Kind && x.Op.Phase == y.Op.Phase && x.Op.Exec == y.Op.Exec
+}
+
+func (p *claimProcess) bindProducer(producer RoleProducer) {
+	if producer.Context == nil || producer.Finish == nil {
+		return
+	}
+	p.producerFinish = producer.Finish
+	go func() {
+		select {
+		case <-producer.Context.Done():
+		case <-p.done:
+		}
+		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = p.Stop(cleanup)
+	}()
 }

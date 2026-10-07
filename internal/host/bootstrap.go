@@ -14,6 +14,7 @@ import (
 
 	"embed"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -367,6 +368,20 @@ func bootstrap(root string, consumers []string) error {
 // plan currentBootstrapPlan() prints is alone on stdout.
 func bootstrapWith(root string, consumers []string, planJSON bool) error {
 	live := filepath.Clean(root) == "/"
+	hostEnv := filepath.Join(root, "etc", "carlos", "host.env")
+	if live {
+		hostEnv = claimBootstrapHostEnv
+	}
+	claimSettings, err := readClaimUnitSettings(hostEnv)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bootstrap: instance-control unit settings: %v\n", err)
+		claimSettings = claimUnitSettings{}
+	}
+	beforeControl, err := os.ReadFile(filepath.Join(root, "etc", "systemd", "system", claimControlUnit))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	var afterControl []byte
 	out := io.Writer(os.Stdout)
 	if planJSON {
 		out = os.Stderr
@@ -503,8 +518,11 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 		if err != nil {
 			return fmt.Errorf("read embedded unit %s: %v", name, err)
 		}
+		if name == claimControlUnit {
+			afterControl = claimUnitContent(name, content, claimSettings)
+		}
 		path := filepath.Join(unitDir, name)
-		if err := os.WriteFile(path, content, 0o644); err != nil {
+		if err := os.WriteFile(path, claimUnitContent(name, content, claimSettings), 0o644); err != nil {
 			return fmt.Errorf("write %s: %v", path, err)
 		}
 		fmt.Fprintf(out, "  wrote %s\n", path)
@@ -583,6 +601,9 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 		if err := systemctl(args...); err != nil {
 			return err
 		}
+	}
+	if err := restartClaimControl(filepath.Join(unitDir, claimControlUnit), beforeControl, afterControl, func(args ...string) (string, error) { return "", systemctl(args...) }); err != nil {
+		return err
 	}
 	// A journald drop-in is inert until journald re-reads its configuration,
 	// and journald re-reads it only on restart — so a bootstrap that writes

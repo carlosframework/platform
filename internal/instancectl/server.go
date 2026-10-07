@@ -32,6 +32,7 @@ import (
 // is built from a validated host by UnitName/SliceName; nothing from a
 // request reaches systemctl as a string.
 type Server struct {
+	ClaimStop http.Handler
 	// Systemctl runs one systemctl invocation and returns its combined
 	// output; production is exec.Command, tests record.
 	Systemctl func(ctx context.Context, args ...string) (string, error)
@@ -97,7 +98,9 @@ const (
 )
 
 // Run is `carlos instance-control`.
-func Run(args []string) {
+func Run(args []string) { runWithClaim(args, nil) }
+
+func runWithClaim(args []string, claim http.Handler) {
 	fs := flag.NewFlagSet("instance-control", flag.ExitOnError)
 	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-control (socket-activated by carlos-instance-control.socket)")
 	_ = fs.Parse(args)
@@ -105,6 +108,7 @@ func Run(args []string) {
 		log.Fatal("instance-control: this is the root service behind carlos-instance-control.socket; it is not for operators")
 	}
 	s := &Server{
+		ClaimStop: claim,
 		Systemctl: func(ctx context.Context, args ...string) (string, error) {
 			out, err := exec.CommandContext(ctx, "systemctl", args...).CombinedOutput()
 			return string(out), err
@@ -154,7 +158,7 @@ func Run(args []string) {
 // yields vetted connections.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	vetted := &vettedListener{Listener: ln, ok: s.peerOK, logf: s.logf}
-	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ConnContext: requestConnContext}
 	go func() {
 		<-ctx.Done()
 		srv.Close()
@@ -228,11 +232,16 @@ func (s *Server) peerOK(c net.Conn) error { return s.PeerOK(c) }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /start", s.handleStart)
-	mux.HandleFunc("POST /seed", s.handleSeed)
-	mux.HandleFunc("POST /stop", s.handleStop)
-	mux.HandleFunc("POST /reset", s.handleReset)
-	mux.HandleFunc("POST /sweep", s.handleSweep)
+	if s.ClaimStop != nil {
+		mux.Handle("POST /claim/stop", s.ClaimStop)
+		mux.Handle("POST /claim/retire", s.ClaimStop)
+		mux.Handle("POST /claim/handover", s.ClaimStop)
+	}
+	mux.HandleFunc("POST /start", s.claimAwareLegacy(s.handleStart))
+	mux.HandleFunc("POST /seed", s.claimAwareLegacy(s.handleSeed))
+	mux.HandleFunc("POST /stop", s.claimAwareLegacy(s.handleStop))
+	mux.HandleFunc("POST /reset", s.claimAwareLegacy(s.handleReset))
+	mux.HandleFunc("POST /sweep", s.claimAwareLegacy(s.handleSweep))
 	mux.HandleFunc("GET /ready", s.handleReady)
 	return mux
 }
@@ -775,4 +784,14 @@ func (s *Server) withStartLines(r ProbeReport) ProbeReport {
 		}
 	}
 	return out
+}
+
+func (s *Server) claimAwareLegacy(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.ClaimStop != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		next(w, r)
+	}
 }

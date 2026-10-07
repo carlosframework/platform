@@ -386,3 +386,17 @@ func TestTiers(t *testing.T) {
 		t.Errorf("TierChildren = %d, want 1G — caps/render.go's children tier", TierChildren.MemoryMax)
 	}
 }
+
+func TestSetupAtRetainingPreservesClaimEvidence(t *testing.T) {
+	root := newDelegatedRoot(t)
+	retained := filepath.Join(root, "carlos-exec@claim-old.local")
+	if err := os.Mkdir(retained, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SetupAtRetaining(root, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(retained); err != nil {
+		t.Fatalf("retained claim tree removed: %v", err)
+	}
+}

@@ -15,8 +15,9 @@ func fenceFixture(t *testing.T) (*guardFixture, FenceTarget, Captured) {
 	t.Helper()
 	f := newGuardFixture(t)
 	f.obs.Claim.Holder.Session = 7
+	f.obs.Claim.Op.Kind = hostclaim.KindLanding
 	f.obs.Claim.Op.ID = "operation-1"
-	f.obs.Claim.Op.Phase = "serving"
+	f.obs.Claim.Op.Phase = "probing"
 	if err := f.g.Activate(t.Context(), f.obs.Host, "uk", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -25,7 +26,7 @@ func fenceFixture(t *testing.T) (*guardFixture, FenceTarget, Captured) {
 		t.Fatal(err)
 	}
 	target := FenceTarget{FenceID: "fence-1", Host: f.obs.Host, Incarnation: "inc", Stamp: 1, Session: 7,
-		Op: "operation-1", Phase: "serving", Box: "uk", Enrollment: "enrollment-1",
+		Op: "operation-1", Phase: "probing", Box: "uk", Enrollment: "enrollment-1",
 		BootID: "boot-1", ControllerID: "controller-1", ClaimETag: "one", DirectoryRevision: "directory-9"}
 	return f, target, captured
 }

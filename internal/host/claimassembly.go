@@ -1,0 +1,289 @@
+package host
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/carlosframework/platform/internal/controlsock"
+	"github.com/carlosframework/platform/internal/genselect"
+	"github.com/carlosframework/platform/internal/hostbox"
+	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/park"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+type ClaimDependencyError struct{ Contracts []string }
+
+func (e *ClaimDependencyError) Error() string {
+	return "host claims: missing provider: " + strings.Join(e.Contracts, ", ")
+}
+func (e *ClaimDependencyError) Unwrap() error { return hostwrite.ErrUnavailable }
+
+type claimEntryKey struct{}
+type claimEntry struct {
+	Resources         ClaimRuntimeResources
+	Enabled, FlagRead bool
+	Store             release.Store
+	Assembly          *ClaimAssembly
+}
+
+func claimStore(ctx context.Context) release.Store {
+	v, _ := ctx.Value(claimEntryKey{}).(claimEntry)
+	return v.Store
+}
+func claimEntryContext(ctx context.Context, getenv func(string) string, open func(context.Context) (release.Store, error)) (context.Context, error) {
+	entry, _ := ctx.Value(claimEntryKey{}).(claimEntry)
+	if !entry.FlagRead {
+		entry.Enabled = hostwrite.Enabled(getenv)
+		entry.FlagRead = true
+	}
+	ctx = context.WithValue(ctx, claimEntryKey{}, entry)
+	if !entry.Enabled || entry.Store != nil {
+		return ctx, nil
+	}
+	if open == nil {
+		return ctx, hostwrite.ErrUnavailable
+	}
+	startup, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	store, err := open(startup)
+	if err != nil {
+		return ctx, err
+	}
+	if store == nil {
+		return ctx, hostwrite.ErrUnavailable
+	}
+	entry.Store = store
+	return context.WithValue(ctx, claimEntryKey{}, entry), nil
+}
+func claimEntryEnv(ctx context.Context) func(string) string {
+	entry, _ := ctx.Value(claimEntryKey{}).(claimEntry)
+	return func(key string) string {
+		if key == "CARLOS_HOST_CLAIM" {
+			if entry.FlagRead && entry.Enabled {
+				return "1"
+			}
+			return ""
+		}
+		return os.Getenv(key)
+	}
+}
+
+// WithClaimAssembly is used by the deployment composition after it constructs
+// the Plan 8/8b and moves adapters. It does not activate any host itself.
+func WithClaimAssembly(ctx context.Context, a *ClaimAssembly) context.Context {
+	v, _ := ctx.Value(claimEntryKey{}).(claimEntry)
+	v.Assembly = a
+	return context.WithValue(ctx, claimEntryKey{}, v)
+}
+
+// ClaimAssembly owns the concrete wiring. Dependencies retain their contract
+// names so a missing implementation cannot silently become permissive policy.
+type ClaimAssembly struct {
+	Mode                string
+	Producers           *ClaimProducerSet
+	Launches            *hostbox.LaunchJournal
+	SharedPaths         map[string][]string
+	ManagedRoots        map[string]string
+	Reconcile           *hostbox.ReconcileAdapter
+	RootJournal         hostbox.StopKernelJournalReader
+	Controllers         StopControllerReader
+	Claims              release.Store
+	Guard               hostguard.Guard
+	Identity            hostbox.IdentityProvider
+	Local               hostbox.LocalAuthority
+	Policy              hostbox.Policy
+	Data                lease.VersionedStore
+	Wake                *ClaimWakeAssembly
+	Stop                *ClaimStopCoordinator
+	Evidence            hostbox.RegionalEvidence
+	LeaseSet            hostbox.LeaseSet
+	View                func(context.Context, hostclaim.Observed) (park.View, error)
+	Authorize           func(context.Context, hostclaim.Observed, hostclaim.Obligation) error
+	AdmissionEvidence   func(context.Context, hostclaim.Observed, hostclaim.Admission, *genselect.Plan) error
+	PublicationEvidence func(context.Context, hostclaim.Observed) error
+	NewID               func() string
+	Provision           func(*provision.ReconcileConfig)
+	Close               func(context.Context) error
+	// Test seams for the local stop identity and the root transport. Nil uses
+	// the verified identity and the instance-control socket.
+	stopLocal   func(context.Context) (claimStopLocal, error)
+	collectStop func(context.Context, StopRequest, StopDrainer) (StopResult, error)
+}
+
+func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
+	if a.Reconcile != nil && a.Reconcile.Registry != nil {
+		a.Policy.Held = hostbox.RegistryHoldPolicy(a.Reconcile.Registry)
+	}
+	if ctx == nil || a.Claims == nil || a.Guard.DataDir == "" || a.Data == nil || a.Local == nil || a.Policy.Held == nil || a.Wake == nil || a.Stop == nil || a.Evidence == nil || a.LeaseSet == nil || a.View == nil || a.Authorize == nil || a.NewID == nil || a.AdmissionEvidence == nil || a.PublicationEvidence == nil || a.Reconcile == nil || a.Close == nil {
+		return ClaimProviders{}, hostwrite.ErrUnavailable
+	}
+	if a.Controllers == nil || a.Launches == nil || a.Reconcile.Registry == nil || a.Reconcile.Inventory == nil || !filepath.IsAbs(a.Reconcile.Retirement.JournalDir) {
+		return ClaimProviders{}, hostwrite.ErrUnavailable
+	}
+	for _, name := range []string{"data", "opt", "units"} {
+		if !filepath.IsAbs(a.ManagedRoots[name]) {
+			return ClaimProviders{}, hostwrite.ErrUnavailable
+		}
+	}
+	if filepath.Clean(a.ManagedRoots["data"]) != filepath.Clean(a.Guard.DataDir) {
+		return ClaimProviders{}, hostbox.ErrChanged
+	}
+	// Build owns these values. Do not mutate a caller's shared adapter or accept
+	// zero-value write configuration that would reopen the legacy path.
+	reconcile := *a.Reconcile
+	a.Reconcile = &reconcile
+	actor, err := a.Identity.Verify(ctx)
+	if err != nil {
+		return ClaimProviders{}, err
+	}
+	a.Guard.Claims = hostguard.StoreReader{Store: a.Claims}
+	source := hostbox.WorkSource{Guard: a.Guard, Box: actor.Box, Region: actor.Region, Now: time.Now, Policy: a.Policy.Check, Local: a.Identity.Local(a.Local)}
+	a.Reconcile.Reconciler.Claims = a.Claims
+	a.Reconcile.Reconciler.Guard = a.Guard
+	a.Reconcile.Reconciler.Writes = hostwrite.Config{Enabled: true, Selector: source}
+	a.Reconcile.Reconciler.Box = actor.Box
+	a.Reconcile.Reconciler.Region = actor.Region
+	a.Reconcile.Reconciler.Now = time.Now
+	a.Reconcile.Reconciler.Local = park.Local{Guard: a.Guard, Claims: a.Claims, DataDir: a.Guard.DataDir, Box: actor.Box}
+	a.Reconcile.Box = actor.Box
+	a.Reconcile.Enrollment = actor.Enrollment
+	a.Reconcile.DirectoryRevision = fmt.Sprint(actor.Revision)
+	census := &hostbox.EmptyInstallationCensus{Inventory: a.Reconcile.Inventory, Registry: a.Reconcile.Registry, Launches: a.Launches, Box: actor.Box, Enrollment: actor.Enrollment, DirectoryRevision: fmt.Sprint(actor.Revision), Roots: a.ManagedRoots, SharedPaths: a.SharedPaths}
+	a.Reconcile.Census = census
+	a.Reconcile.Reconciler.CheckLocal = census.CheckLocal
+	a.Reconcile.Stop = a.collectRetirementStop
+	a.Reconcile.RemoteRetire = func(ctx context.Context, target hostguard.FenceTarget) error {
+		return RetireClaimOverSocket(ctx, controlsock.Path, target)
+	}
+	a.Provision = a.Reconcile.Configure
+	check := func(ctx context.Context) error { _, err := a.Identity.Verify(ctx); return err }
+	data := hostbox.RequestStore{Store: a.Data, Check: check}
+	writer := hostbox.Writer{Claims: a.Claims, Data: data, Bucket: actor.Bucket, Region: actor.Region, Box: actor.Box, AdmissionEvidence: a.AdmissionEvidence, PublicationEvidence: a.PublicationEvidence, NewID: a.NewID}
+	a.bindClaimWakeStop()
+	a.Wake.LeaseRegion = actor.Cloud.Region
+	wake := refusingRootWake(actor.Box, a.Claims)
+	if a.Mode == "agent" || a.Mode == "" {
+		wake, err = a.Wake.Build(ctx, source, writer)
+	}
+	if err != nil {
+		return ClaimProviders{}, err
+	}
+	if wake == nil || wake.Read == nil || wake.Prerequisites == nil || wake.Admit == nil || wake.Prepare == nil || wake.StopForeign == nil || wake.FailedAdmission == nil {
+		return ClaimProviders{}, hostwrite.ErrUnavailable
+	}
+	enrollment := claimRegionalEnrollment{identity: a.Identity}
+	authorize := func(ctx context.Context, o hostclaim.Observed, ob hostclaim.Obligation) error {
+		if err := enrollment.VerifyRegional(ctx, actor.Region, actor.Bucket, hostbox.RequestLimit); err != nil {
+			return err
+		}
+		return a.Authorize(ctx, o, ob)
+	}
+	engine := park.Engine{Store: data, Claims: a.Claims, Bucket: actor.Bucket, Region: actor.Region, Leases: hostbox.AggregateLeases{Leases: hostbox.RenewingLeases{Region: actor.Cloud.Region}, Resolve: a.LeaseSet}, Now: time.Now, NewID: a.NewID, View: a.View, Authorize: authorize}
+	regional := hostbox.RegionalWorker{Regional: hostbox.Regional{Engine: engine, Owner: func(ctx context.Context, _ hostclaim.Observed) error {
+		return enrollment.VerifyRegional(ctx, actor.Region, actor.Bucket, hostbox.RequestLimit)
+	}}, Enrollment: enrollment, Evidence: a.Evidence}
+	return ClaimProviders{Delivery: ClaimTimerDelivery(a.Producers, a.NewID), Selector: source, Wake: wake, Regional: regional, Stop: a.Stop, Provision: a.Provision, Close: a.Close}, nil
+}
+
+type claimRegionalEnrollment struct{ identity hostbox.IdentityProvider }
+
+func (e claimRegionalEnrollment) VerifyRegional(ctx context.Context, region, bucket string, limit time.Duration) error {
+	if limit != hostbox.RequestLimit {
+		return hostbox.ErrUnsupported
+	}
+	a, err := e.identity.Verify(ctx)
+	if err != nil {
+		return err
+	}
+	if a.Region != region || a.Bucket != bucket {
+		return hostbox.ErrChanged
+	}
+	return nil
+}
+
+func productionClaimFactory(ctx context.Context) (ClaimProviders, error) {
+	entry, _ := ctx.Value(claimEntryKey{}).(claimEntry)
+	if entry.Store == nil {
+		return ClaimProviders{}, fmt.Errorf("deployment client must precede claim assembly: %w", hostwrite.ErrUnavailable)
+	}
+	if entry.Assembly == nil {
+		var err error
+		ctx, err = ensureProductionClaimAssembly(ctx)
+		if err != nil {
+			return ClaimProviders{}, err
+		}
+		entry, _ = ctx.Value(claimEntryKey{}).(claimEntry)
+	}
+	if entry.Assembly.Claims != entry.Store {
+		return ClaimProviders{}, errors.New("host claims: deployment store mismatch")
+	}
+	return entry.Assembly.Build(ctx)
+}
+
+func configuredClaimProvision(cfg provision.ReconcileConfig, configure []func(*provision.ReconcileConfig)) provision.ReconcileConfig {
+	for _, f := range configure {
+		if f != nil {
+			f(&cfg)
+		}
+	}
+	return cfg
+}
+
+func NewProductionRootClaimStop(ctx context.Context) (http.Handler, error) {
+	entry, _ := ctx.Value(claimEntryKey{}).(claimEntry)
+	if entry.Store == nil {
+		var err error
+		ctx, err = claimEntryContext(ctx, os.Getenv, openDeployStore)
+		if err != nil {
+			return nil, err
+		}
+		entry, _ = ctx.Value(claimEntryKey{}).(claimEntry)
+	}
+	if entry.Assembly == nil || entry.Assembly.Stop == nil || entry.Assembly.RootJournal == nil || entry.Assembly.Controllers == nil {
+		return nil, &ClaimDependencyError{Contracts: []string{"Plan 8/8b verified controller, roster, floor and quarantine root bindings"}}
+	}
+	assembly := entry.Assembly
+	if assembly.Claims != entry.Store || assembly.Guard.DataDir == "" || assembly.Reconcile == nil || assembly.Reconcile.Inventory == nil {
+		return nil, hostwrite.ErrUnavailable
+	}
+	for _, name := range []string{"data", "opt", "units"} {
+		if !filepath.IsAbs(assembly.ManagedRoots[name]) {
+			return nil, hostwrite.ErrUnavailable
+		}
+	}
+	actor, err := assembly.Identity.Verify(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if actor.Box == "" || actor.Enrollment == "" {
+		return nil, hostbox.ErrChanged
+	}
+	coordinator := *assembly.Stop
+	coordinator.Guard = assembly.Guard
+	coordinator.Guard.Claims = hostguard.StoreReader{Store: entry.Store}
+	coordinator.Claims = hostguard.StoreReader{Store: entry.Store}
+	coordinator.Inventory = assembly.Reconcile.Inventory
+	coordinator.Evidence = entry.Store
+	handler, err := NewProductionClaimStopHandler(coordinator, assembly.RootJournal, assembly.Controllers, assembly.ManagedRoots)
+	if err != nil {
+		return nil, err
+	}
+	stop, ok := handler.(ClaimStopHTTP)
+	if !ok {
+		return nil, ErrClaimStopUnavailable
+	}
+	reconcile := *assembly.Reconcile
+	reconcile.Box, reconcile.Enrollment = actor.Box, actor.Enrollment
+	return ClaimRootHTTP{Launches: assembly.Launches, Stop: stop, Reconcile: reconcile, Roots: assembly.ManagedRoots}, nil
+}

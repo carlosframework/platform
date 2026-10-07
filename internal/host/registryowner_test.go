@@ -299,27 +299,45 @@ func TestOpenServiceRegistryConvergesOwnership(t *testing.T) {
 // fence, and the reason it reads source rather than asserting an order: an
 // ordering assertion rots the moment the function is rearranged, while "the
 // root pass never calls registry.Open itself" stays true for as long as the
-// invariant does.
+// invariant does. It follows the chain RunAdopt -> runAdopt ->
+// runAdoptWithEnsureSystemUnits, so a wrapper that stops delegating, or a
+// direct open in any of the three, fails here.
 func TestRunAdoptOpensTheRegistryThroughTheHelper(t *testing.T) {
-	src, err := os.ReadFile("agent.go")
+	raw, err := os.ReadFile("agent.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	i := strings.Index(string(src), "\nfunc RunAdopt(")
-	if i < 0 {
-		t.Fatal("RunAdopt is no longer in agent.go — move this test with it")
+	src := string(raw)
+	body := func(name string) string {
+		i := strings.Index(src, "\nfunc "+name+"(")
+		if i < 0 {
+			t.Fatalf("%s is no longer in agent.go, move this test with it", name)
+		}
+		rest := src[i+1:]
+		end := len(rest)
+		// A one-line wrapper has no closing "\n}\n" of its own, so the next
+		// top-level func also ends the body.
+		for _, m := range []string{"\n}\n", "\nfunc "} {
+			if j := strings.Index(rest[1:], m); j >= 0 && j+1 < end {
+				end = j + 1
+			}
+		}
+		return rest[:end]
 	}
-	rest := string(src)[i+1:]
-	j := strings.Index(rest, "\n}\n")
-	if j < 0 {
-		t.Fatal("could not find the end of RunAdopt")
+
+	chain := []struct{ name, calls string }{
+		{"RunAdopt", "runAdopt("},
+		{"runAdopt", "runAdoptWithEnsureSystemUnits("},
+		{"runAdoptWithEnsureSystemUnits", "openServiceRegistry("},
 	}
-	body := rest[:j]
-	if !strings.Contains(body, "openServiceRegistry(") {
-		t.Error("RunAdopt no longer opens the registry through openServiceRegistry — the root pass has stopped converging ownership")
-	}
-	if strings.Contains(body, "registry.Open(") {
-		t.Error("RunAdopt opens the registry directly; use openServiceRegistry so the chown cannot be lost ahead of the -restart-only early return")
+	for _, c := range chain {
+		b := body(c.name)
+		if !strings.Contains(b, c.calls) {
+			t.Errorf("%s no longer calls %s the root pass has stopped converging ownership", c.name, c.calls)
+		}
+		if strings.Contains(b, "registry.Open(") {
+			t.Errorf("%s opens the registry directly; use openServiceRegistry so the chown cannot be lost ahead of the -restart-only early return", c.name)
+		}
 	}
 }
 

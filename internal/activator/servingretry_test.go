@@ -1,0 +1,169 @@
+package activator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/hostbox"
+	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+func servingRetryFixture(t *testing.T) (release.Store, hostclaim.Observed, *ClaimRuntime, ServingRetries, *time.Time, *int) {
+	t.Helper()
+	ctx := context.Background()
+	st := release.NewDirStore(t.TempDir())
+	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
+	host := "shop.bab.oncarlos.com"
+	in := hostclaim.NewHolder{Family: "instance", Key: "apps/bab/jam/instances/" + host + ".json", Account: "bab", App: "jam", Host: host, Region: "ie", RecordRegion: "ie", CreatedAt: now}
+	body := []byte(`{"schema":1,"host":"shop.bab.oncarlos.com","account":"bab","app":"jam","region":"ie","created_at":"2026-10-06T12:00:00Z"}`)
+	absent, _ := hostclaim.Read(ctx, st, host)
+	o, err := hostclaim.Update(ctx, st, absent, hostclaim.BeginCreate(in, body, "create", "console", now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err = hostclaim.Update(ctx, st, o, hostclaim.CompleteCreate("create", "box"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq, stops := 0, 0
+	d := ServingRetries{Claims: st, Box: "box", Enrollment: "enrollment", BootID: "boot", ControllerID: "controller", Now: func() time.Time { return now }, NewID: func() string { seq++; return fmt.Sprint("id", seq) }, Inputs: func(context.Context, registry.Route) (string, error) { return "inputs", nil }, StopAttempt: func(context.Context, hostclaim.Observed, hostclaim.WakeRetryAttempt) error { stops++; return nil }, ExactHealth: func(context.Context, *exec.Cmd, hostclaim.WakeRetryAttempt) error { return nil }}
+	base := &ClaimRuntime{Box: "box", Read: func(ctx context.Context, host string) (hostclaim.Observed, error) {
+		return hostclaim.Read(ctx, st, host)
+	}, StopForeign: func(context.Context, string) error { return nil }, Prerequisites: func(context.Context, registry.Route, hostclaim.Observed, StartPolicy) error { return nil }, Admit: func(ctx context.Context, _ registry.Route, o hostclaim.Observed, _ StartPolicy) (hostclaim.Observed, error) {
+		r := retryOf(o)
+		if r == nil || r.Attempt == nil || r.Attempt.Session != 0 {
+			t.Fatal("admission preceded first reservation")
+		}
+		seq++
+		return hostclaim.Update(ctx, st, o, hostclaim.AdmitWriter(hostclaim.Admission{ObservedSession: o.Claim.Holder.Session, ObservedGeneration: o.Claim.Holder.Generation, Region: "ie", PredecessorRegion: "ie", Box: "box", Mode: "cold", NewGeneration: fmt.Sprint("gen", seq), PredecessorCertified: true}))
+	}, Prepare: func(context.Context, registry.Route, hostclaim.Observed, StartPolicy) (ClaimStart, error) {
+		return ClaimStart{}, nil
+	}, FailedAdmission: func(context.Context, hostclaim.Observed, error) error { return nil }}
+	return st, o, base, d, &now, &stops
+}
+func TestServingRetriesSurviveRestartAndFifthFailure(t *testing.T) {
+	st, o, base, d, now, stops := servingRetryFixture(t)
+	ctx := context.Background()
+	p := StartPolicy{}
+	rt := registry.Route{Host: o.Host}
+	for n := 1; n <= 5; n++ {
+		runtime, err := d.Wrap(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = runtime.Prerequisites(ctx, rt, o, p); err != nil {
+			t.Fatal(err)
+		}
+		admitted, err := runtime.Admit(ctx, rt, o, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if retryOf(admitted).Attempt.Session != admitted.Claim.Holder.Session {
+			t.Fatal("unbound start")
+		}
+		s, err := runtime.Prepare(ctx, rt, admitted, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = s.Reserve(ctx, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err = s.Failed(ctx, 0); err != nil {
+			t.Fatal(err)
+		}
+		o, err = hostclaim.Read(ctx, st, o.Host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if retryOf(o).AttemptsReserved != n {
+			t.Fatal("budget reset")
+		}
+		if err = runtime.Prerequisites(ctx, rt, o, p); err == nil {
+			t.Fatal("early retry admitted")
+		}
+		*now = now.Add(time.Second << uint(n-1))
+	}
+	if retryOf(o).State != "failed" || *stops != 5 {
+		t.Fatalf("retry=%+v stops=%d", retryOf(o), *stops)
+	}
+	runtime, _ := d.Wrap(base)
+	if err := runtime.Prerequisites(ctx, rt, o, p); err == nil {
+		t.Fatal("new controller reset failed latch")
+	}
+}
+func TestServingRetriesReadOnlyRefusalSpendsNothing(t *testing.T) {
+	st, o, base, d, _, _ := servingRetryFixture(t)
+	ctx := context.Background()
+	base.Prerequisites = func(context.Context, registry.Route, hostclaim.Observed, StartPolicy) error {
+		return hostbox.ErrUnsupported
+	}
+	runtime, _ := d.Wrap(base)
+	if err := runtime.Prerequisites(ctx, registry.Route{Host: o.Host}, o, StartPolicy{}); err == nil {
+		t.Fatal("missing prerequisite passed")
+	}
+	fresh, _ := hostclaim.Read(ctx, st, o.Host)
+	if fresh.ETag != o.ETag || retryOf(fresh) != nil {
+		t.Fatal("prerequisite spent authority")
+	}
+}
+func TestServingRetriesCrashMustStopBeforeNextReservation(t *testing.T) {
+	st, o, base, d, _, stops := servingRetryFixture(t)
+	ctx := context.Background()
+	rt := registry.Route{Host: o.Host}
+	runtime, _ := d.Wrap(base)
+	admitted, err := runtime.Admit(ctx, rt, o, StartPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted, _ := d.Wrap(base)
+	if err = restarted.Prerequisites(ctx, rt, admitted, StartPolicy{}); !errors.Is(err, hostbox.ErrChanged) {
+		t.Fatal(err)
+	}
+	fresh, _ := hostclaim.Read(ctx, st, o.Host)
+	if *stops != 1 || retryOf(fresh).AttemptsReserved != 1 || retryOf(fresh).State != "open" {
+		t.Fatalf("not settled: %+v", retryOf(fresh))
+	}
+}
+func TestServingRetriesHealthBindsExactLaunch(t *testing.T) {
+	st, o, base, d, _, _ := servingRetryFixture(t)
+	ctx := context.Background()
+	rt := registry.Route{Host: o.Host}
+	d.ExactHealth = func(context.Context, *exec.Cmd, hostclaim.WakeRetryAttempt) error { return hostbox.ErrChanged }
+	runtime, _ := d.Wrap(base)
+	admitted, err := runtime.Admit(ctx, rt, o, StartPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := runtime.Prepare(ctx, rt, admitted, StartPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	process, _ := os.FindProcess(os.Getpid())
+	if err = s.Healthy(ctx, 0, &exec.Cmd{Process: process}); err == nil {
+		t.Fatal("wrong invocation cleared episode")
+	}
+	fresh, _ := hostclaim.Read(ctx, st, o.Host)
+	if retryOf(fresh) == nil {
+		t.Fatal("health cleared episode")
+	}
+	d.ExactHealth = func(context.Context, *exec.Cmd, hostclaim.WakeRetryAttempt) error { return nil }
+	runtime, _ = d.Wrap(base)
+	s, err = runtime.Prepare(ctx, rt, fresh, StartPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Healthy(ctx, 0, &exec.Cmd{Process: process}); err != nil {
+		t.Fatal(err)
+	}
+	fresh, _ = hostclaim.Read(ctx, st, o.Host)
+	if retryOf(fresh) != nil {
+		t.Fatal("exact health did not clear")
+	}
+}

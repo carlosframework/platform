@@ -1,0 +1,70 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/carlosframework/platform/internal/hostguard"
+)
+
+var ErrClaimStopControllerAlive = errors.New("claim stop controller is still alive")
+
+type stopRecoveryKernel interface {
+	RecoverStopped(context.Context, hostguard.FenceTarget, StopInventory) (StopKernelEvidence, DrainAcknowledgement, error)
+}
+type exactStopInventory interface {
+	ReadExactStopInventory(context.Context, hostguard.FenceTarget) (StopInventory, error)
+}
+
+func (c ClaimStopCoordinator) RecoverStopped(ctx context.Context, target hostguard.FenceTarget) (StopResult, error) {
+	kernel, ok := c.Kernel.(stopRecoveryKernel)
+	if !ok || c.Now == nil || c.NewID == nil || !stopOperationTuple(target.Op, target.Phase, target.ObligationID) {
+		return StopResult{}, ErrClaimStopUnavailable
+	}
+	inventory, ok := c.Inventory.(exactStopInventory)
+	if !ok {
+		return StopResult{}, ErrClaimStopInventory
+	}
+	if err := c.Guard.ResumeFence(ctx, target); err != nil {
+		return StopResult{}, err
+	}
+	in, err := inventory.ReadExactStopInventory(ctx, target)
+	if err != nil {
+		return StopResult{}, err
+	}
+	if in.Host != target.Host || in.Incarnation != target.Incarnation || in.InstallationStamp != target.Stamp || in.Box != target.Box || in.Enrollment != target.Enrollment || in.DirectoryRevision != target.DirectoryRevision {
+		return StopResult{}, ErrClaimStopInventory
+	}
+	evidence, ack, err := kernel.RecoverStopped(ctx, target, in)
+	if err != nil {
+		return StopResult{}, err
+	}
+	id := c.NewID()
+	if !stopComponent(id) {
+		return StopResult{}, ErrClaimStopUnavailable
+	}
+	at := c.Now().UTC()
+	receipt := StopReceipt{Region: target.Region, ClaimETag: target.ClaimETag, ObservedBootID: evidence.ObservedBootID, V: 1, ID: id, ClaimGen: target.ClaimGen, Host: target.Host, Incarnation: target.Incarnation, InstallationStamp: target.Stamp, WriterSession: target.Session, OperationID: target.Op, Phase: target.Phase, ObligationID: target.ObligationID, Box: target.Box, Enrollment: target.Enrollment, BootID: target.BootID, ControllerID: target.ControllerID, DirectoryRevision: target.DirectoryRevision, Kind: "stopped", EvidenceAt: at, FenceID: target.FenceID, InventorySHA256: evidence.InventorySHA256, LocalJournalSHA256: evidence.LocalJournalSHA256, ProducerDrainDigest: ack.Digest, CgroupIdentities: evidence.CgroupIdentities, UnitInvocationIDs: evidence.UnitInvocationIDs}
+	body, err := json.Marshal(receipt)
+	if err != nil {
+		return StopResult{}, err
+	}
+	if err := c.Guard.CompleteFence(ctx, target, body, at, func(context.Context, hostguard.FenceTarget, []byte, time.Time) error { return nil }); err != nil {
+		return StopResult{}, err
+	}
+	return StopResult{Target: target, Key: stopEvidenceKey(target.Host, target.Op, target.Box, id), Digest: digestRawStop(body), Bytes: body, EvidenceAt: at}, nil
+}
+func (h ClaimStopHTTP) RecoverPending(ctx context.Context) error {
+	targets, err := h.Coordinator.Guard.PendingFences(ctx)
+	if err != nil {
+		return err
+	}
+	for _, target := range targets {
+		if _, err := h.Coordinator.RecoverStopped(ctx, target); err != nil && !errors.Is(err, ErrClaimStopControllerAlive) {
+			return err
+		}
+	}
+	return nil
+}

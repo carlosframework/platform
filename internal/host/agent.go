@@ -181,6 +181,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/fleetapi"
+	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
@@ -207,17 +208,10 @@ func dataDir() string {
 // SIGTERM/SIGINT.
 func RunAgent(args []string) { runAgent(args, productionClaimFactory) }
 
-// productionClaimFactory is the fail-closed production seam until Plan 8
-// supplies verified roster, evidence, lease, and move providers. Startup does
-// not call it while CARLOS_HOST_CLAIM is disabled.
-func productionClaimFactory(context.Context) (ClaimProviders, error) {
-	return ClaimProviders{}, hostwrite.ErrUnavailable
-}
-
 func runAgent(args []string, buildClaims ClaimFactory) {
 	agentCtx, cancelAgent := context.WithCancel(context.Background())
 	defer cancelAgent()
-	claims, err := newClaimWiring(agentCtx, os.Getenv, buildClaims)
+	claimCtx, err := claimEntryContext(agentCtx, os.Getenv, openDeployStore)
 	if err != nil {
 		log.Fatalf("agent: host claims: %v", err)
 	}
@@ -246,7 +240,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	// no delegation — an old unit file, a dev run outside systemd, darwin —
 	// in which case children spawn exactly as before and simply have no
 	// per-instance readings.
-	cgm := cgroup.Setup(log.Printf)
+	var cgm *cgroup.Manager
+	if hostwrite.Enabled(claimEntryEnv(claimCtx)) {
+		cgm = cgroup.SetupRetaining(log.Printf)
+	} else {
+		cgm = cgroup.Setup(log.Printf)
+	}
 
 	// Log shipping (`carlos logs`): one sink for every producer in this
 	// process, armed only when there is somewhere to ship to — a nil sink
@@ -269,6 +268,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	cfg, err := activator.ConfigFromEnv()
 	if err != nil {
 		log.Fatalf("agent: %v", err)
+	}
+	claimCtx = withClaimRuntimeResources(claimCtx, ClaimRuntimeResources{Mode: "agent", Registry: reg, Manager: cgm, DataDir: dd, OptDir: release.OptDir(), UnitsDir: "/etc/systemd/system"})
+	claims, err := newClaimWiring(claimCtx, claimEntryEnv(claimCtx), buildClaims)
+	if err != nil {
+		log.Fatalf("agent: host claims: %v", err)
 	}
 	if err := configureWakeClaims(claims, cfg); err != nil {
 		log.Fatalf("agent: host claims: %v", err)
@@ -411,29 +415,33 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// channel that never answers logs and moves on, and the box is no
 		// worse off than before this existed (a leftover unit that keeps
 		// running is exactly what an agent restart left before this pass).
-		//
-		// Then layout recovery (design §8.2, "Recovery is the journal"):
-		// every journal a previous agent left is completed, and the host
-		// converged to the fleet's intent, before Start can wake anything.
-		// The pass is published only after that, so the serial leg never
-		// runs beside recovery.
-		startActivator(context.Background(),
-			func(ctx context.Context) error {
-				sw, err := eb.Control.Sweep(ctx)
-				if err != nil {
-					log.Printf("agent: instance sweep: %v (nested wakes refuse until the channel answers)", err)
-				} else if len(sw.Units) > 0 {
-					log.Printf("agent: swept %d instance unit(s) left from a previous agent: %v", len(sw.Units), sw.Units)
-				}
-				return err
-			},
-			func(ctx context.Context, swept bool) {
-				pass := newLayoutPass(reg, svc, dd, eb.NestedOK, swept)
-				intent := startupRecoveryIntent(ctx, dd, openDeployStore, metricsBoxLabel(os.Getenv, readMachineID()))
-				recoverLayoutAtStart(ctx, pass, intent)
-				armedLayoutPass.Store(pass)
-			},
-			svc.Start)
+		if claims.Writes.Enabled {
+			svc.Start()
+		} else {
+			//
+			// Then layout recovery (design §8.2, "Recovery is the journal"):
+			// every journal a previous agent left is completed, and the host
+			// converged to the fleet's intent, before Start can wake anything.
+			// The pass is published only after that, so the serial leg never
+			// runs beside recovery.
+			startActivator(context.Background(),
+				func(ctx context.Context) error {
+					sw, err := eb.Control.Sweep(ctx)
+					if err != nil {
+						log.Printf("agent: instance sweep: %v (nested wakes refuse until the channel answers)", err)
+					} else if len(sw.Units) > 0 {
+						log.Printf("agent: swept %d instance unit(s) left from a previous agent: %v", len(sw.Units), sw.Units)
+					}
+					return err
+				},
+				func(ctx context.Context, swept bool) {
+					pass := newLayoutPass(reg, svc, dd, eb.NestedOK, swept)
+					intent := startupRecoveryIntent(ctx, dd, openDeployStore, metricsBoxLabel(os.Getenv, readMachineID()))
+					recoverLayoutAtStart(ctx, pass, intent)
+					armedLayoutPass.Store(pass)
+				},
+				svc.Start)
+		}
 		act = svc
 		log.Printf("agent: hibernation activator armed (bucket %s, idle %s)", cfg.Bucket, cfg.Idle)
 
@@ -539,7 +547,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	}()
 
 	go adoptLoop(reg, svc, sd, claims.Writes)
-	go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims)
+	go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, claims.Providers.Provision)
 	if logSink != nil {
 		go logshipLoop(logSink, status.Label(readMachineID()))
 	}
@@ -551,7 +559,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	// by CARLOS_HOST_METRICS — one log line and nothing else where unset.
 	go memwatchLoop()
 	go domainsLoop(reg, peekAcmeCache(args))
-	go instancesLoop(reg, claims.Writes)
+	go instancesLoop(reg, claims.Writes, claims.Providers.Provision)
 	// The deployment-global election, armed BEFORE the loops it gates so a
 	// single-box deployment is holding well before their first tick (a
 	// minute away) — see housekeeper.go. Not a `go` of its own: it publishes
@@ -708,6 +716,7 @@ func configureScheduleClaims(w *ClaimWiring, sd *scheduleDeps) error {
 		return hostwrite.ErrUnavailable
 	}
 	sd.runner.HostWrites, sd.conv.HostWrites = w.Writes, w.Writes
+	sd.runner.StartDelivery = w.Providers.Delivery
 	return nil
 }
 
@@ -2134,7 +2143,7 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 //
 // Thin and untested by convention, like adoptLoop/statusLoop — the tick's
 // whole decision lives in fastTick/fastMembers, which are tested.
-func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps, writes hostwrite.Config, serialNotify chan<- struct{}) {
+func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps, writes hostwrite.Config, serialNotify chan<- struct{}, configure ...func(*provision.ReconcileConfig)) {
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
@@ -2222,7 +2231,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		}
 		defer func(start time.Time) { logSlow("serial pass stages", start, strings.Join(took, ", ")) }(time.Now())
 
-		if err := reconcileSerialized(ctx, store, reg, provisionTickConfig(os.Getenv)); err != nil {
+		if err := reconcileSerialized(ctx, store, reg, configuredClaimProvision(provisionTickConfig(os.Getenv), configure)); err != nil {
 			log.Printf("agent: fast converge reconcile: %v", err)
 		}
 		mark("reconcile")
@@ -2772,14 +2781,14 @@ func domainsDuty(pass func(context.Context) error) housekeeperDuty {
 // already had a store+reg in scope) — that coupled binding materialization
 // to PLATFORM_APPS_DOMAIN being set, which has nothing to do with fleets;
 // this loop has no such gate and shares the same store already opened above.
-func instancesLoop(reg *registry.Registry, writes hostwrite.Config) {
+func instancesLoop(reg *registry.Registry, writes hostwrite.Config, configure ...func(*provision.ReconcileConfig)) {
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
 		log.Printf("agent: instances loop disabled: %v", err)
 		return
 	}
-	cfg := provisionTickConfig(os.Getenv)
+	cfg := configuredClaimProvision(provisionTickConfig(os.Getenv), configure)
 	backfill := newClaimBackfill(writes, store, cfg.ReleasePub, os.Getenv("CARLOS_DEPLOYMENT_BUCKET"))
 	log.Printf("agent: instances loop armed (5min + jitter), region %q pools %v", cfg.Region, cfg.Pools)
 	// Platform-only: a fleet box (CARLOS_FLEET set) never reads other
@@ -3858,9 +3867,27 @@ func openStatusStore(ctx context.Context, getenv func(string) string) (release.S
 func RunAdopt(args []string) { runAdopt(args, productionClaimFactory) }
 
 func runAdopt(args []string, buildClaims ClaimFactory) {
-	claims, err := newClaimWiring(context.Background(), os.Getenv, buildClaims)
+	runAdoptWithEnsureSystemUnits(args, buildClaims, func() {
+		ensureSystemUnits("/etc", filepath.Join(systemRootDir(release.OptDir()), systemLockFile), productionSysOps().systemctl, systemctlProbe, log.Printf)
+	})
+}
+
+// runAdoptWithEnsureSystemUnits keeps the root-only unit effect injectable;
+// the rest of adopt startup, including its fatal registry diagnostics, is real.
+func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensureUnits func()) {
+	claimCtx, err := claimEntryContext(context.Background(), os.Getenv, openDeployStore)
 	if err != nil {
 		log.Fatalf("adopt: host claims: %v", err)
+	}
+	claimsEnabled := hostwrite.Enabled(claimEntryEnv(claimCtx))
+	var claims *ClaimWiring
+	if !claimsEnabled {
+		// Keep the flag-off startup effects in their old order:
+		// disabled wiring, flags, pass lock, unit repair, registry open.
+		claims, err = newClaimWiring(claimCtx, claimEntryEnv(claimCtx), buildClaims)
+		if err != nil {
+			log.Fatalf("adopt: host claims: %v", err)
+		}
 	}
 	fs := flag.NewFlagSet("adopt", flag.ExitOnError)
 	regPath := fs.String("registry", filepath.Join(dataDir(), "registry.db"), "registry database")
@@ -3869,6 +3896,30 @@ func runAdopt(args []string, buildClaims ClaimFactory) {
 	restartOnly := fs.Bool("restart-only", false, "cycle the routes of apps whose restart generation moved, and nothing else: the agent-requested pass (carlos-restart.service)")
 	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
+	var reg *registry.Registry
+	if claimsEnabled {
+		reg, err = openServiceRegistry(*regPath)
+		if err != nil {
+			if hint := registryOpenHint(*regPath, err); hint != "" {
+				log.Fatalf("adopt: open registry %s: %v\nadopt: %s", *regPath, err, hint)
+			}
+			log.Fatalf("adopt: open registry %s: %v", *regPath, err)
+		}
+		defer reg.Close()
+		claimCtx = withClaimRuntimeResources(claimCtx, ClaimRuntimeResources{Mode: "adopt", Registry: reg, DataDir: dataDir(), OptDir: release.OptDir(), UnitsDir: "/etc/systemd/system"})
+		claims, err = newClaimWiring(claimCtx, claimEntryEnv(claimCtx), buildClaims)
+		if err != nil {
+			log.Fatalf("adopt: host claims: %v", err)
+		}
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), hostbox.RequestLimit)
+		defer cancel()
+		if err := claims.close(ctx); err != nil {
+			log.Printf("adopt: host claims shutdown: %v", err)
+		}
+	}()
+
 	// One exclusive lock for the whole pass, in every mode, because the four
 	// units that exec this verb can start in the same second and the sweep
 	// below is the first thing a pass does that a concurrent pass cannot
@@ -3888,7 +3939,7 @@ func runAdopt(args []string, buildClaims ClaimFactory) {
 	// Spec §7 belt 2: arm the self-update relay if the last hand roll did
 	// not. Before the fatal gates below, and never fatal itself.
 	if !*restartOnly {
-		ensureSystemUnits("/etc", filepath.Join(systemRootDir(release.OptDir()), systemLockFile), productionSysOps().systemctl, systemctlProbe, log.Printf)
+		ensureUnits()
 	}
 	// openServiceRegistry, not registry.Open: this pass runs as root
 	// (carlos-adopt/-stage/-restart/-config-sync have no User=), opening the
@@ -3896,12 +3947,15 @@ func runAdopt(args []string, buildClaims ClaimFactory) {
 	// to the user the edge runs as as part of the open. That matters most for
 	// -restart-only, which returns a dozen lines below — see registryowner.go
 	// for why a converge on every pass is what it takes.
-	reg, err := openServiceRegistry(*regPath)
-	if err != nil {
-		if hint := registryOpenHint(*regPath, err); hint != "" {
-			log.Fatalf("adopt: open registry %s: %v\nadopt: %s", *regPath, err, hint)
+	if !claimsEnabled {
+		reg, err = openServiceRegistry(*regPath)
+		if err != nil {
+			if hint := registryOpenHint(*regPath, err); hint != "" {
+				log.Fatalf("adopt: open registry %s: %v\nadopt: %s", *regPath, err, hint)
+			}
+			log.Fatalf("adopt: open registry %s: %v", *regPath, err)
 		}
-		log.Fatalf("adopt: open registry %s: %v", *regPath, err)
+		defer reg.Close()
 	}
 	// The moves protocol floor (moves spec §11): re-judge carlos.prev
 	// against the armed floor and the held rows on every root pass, in every

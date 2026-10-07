@@ -10,7 +10,6 @@ import (
 
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/host"
-	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instanceexec"
 	"github.com/carlosframework/platform/internal/version"
 	"github.com/carlosframework/platform/internal/vet"
@@ -148,7 +147,7 @@ func main() {
 	case "adopt":
 		host.RunAdopt(args)
 	case "instance-control":
-		instancectl.Run(args)
+		host.RunInstanceControl(args)
 	case "instance-exec":
 		instanceexec.RunExec(args)
 	case "instance-exit":

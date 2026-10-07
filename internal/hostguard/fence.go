@@ -19,6 +19,9 @@ var (
 // FenceTarget contains authority identities only. Filesystem paths, PIDs and
 // unit names are discovered and authenticated by the trusted root verifier.
 type FenceTarget struct {
+	Region            string `json:"region,omitempty"`
+	ClaimGen          uint64 `json:"claim_gen,omitempty"`
+	ObligationID      string `json:"obligation_id,omitempty"`
 	FenceID           string `json:"fence_id"`
 	Host              string `json:"host"`
 	Incarnation       string `json:"incarnation"`
@@ -47,6 +50,7 @@ func (t FenceTarget) sameAuthority(other FenceTarget) bool {
 	// The fresh request has already revalidated this session and operation.
 	// A bookkeeping CAS must not replace the persisted fence or its evidence.
 	t.ClaimETag, other.ClaimETag = "", ""
+	t.ClaimGen, other.ClaimGen = 0, 0
 	return t == other
 }
 
@@ -86,7 +90,7 @@ func (g Guard) BeginFence(ctx context.Context, target FenceTarget) (FenceTarget,
 			return err
 		}
 		c := obs.Claim
-		if obs.ETag != target.ClaimETag || !target.matchesAuthority(c, Captured{Incarnation: target.Incarnation, Stamp: target.Stamp}) || c.Op.Exec != target.Box {
+		if obs.ETag != target.ClaimETag || !StopAuthorityMatches(c, target) {
 			return ErrFenceTarget
 		}
 		r, err := d.read(target.Host)
@@ -242,4 +246,26 @@ func (g Guard) cleanupWith(ctx context.Context, target FenceTarget, verify Clean
 		}
 		return d.sync(target.Host)
 	})
+}
+
+func StopAuthorityMatches(c *hostclaim.Claim, t FenceTarget) bool {
+	if !t.matchesAuthority(c, Captured{Incarnation: t.Incarnation, Stamp: t.Stamp}) {
+		return false
+	}
+	if c.Op.Kind != hostclaim.KindServing {
+		return c.Op.Exec == t.Box && t.Op != "" && t.Phase != ""
+	}
+	if t.Op != "" || t.Phase != "" || t.ObligationID != "" || t.Region == "" || c.Holder.WriterBox != t.Box || (c.Op.Exec != "" && c.Op.Exec != t.Box) {
+		return false
+	}
+	matched := false
+	for _, a := range c.Holder.Admissions {
+		if a.Session == t.Session {
+			if matched || a.Box != t.Box || a.Region != t.Region || a.Generation != c.Holder.Generation {
+				return false
+			}
+			matched = true
+		}
+	}
+	return matched
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/release"
@@ -35,31 +36,19 @@ type StopPeerProvider interface {
 	AuthenticatedPeer(context.Context) (StopPeer, error)
 }
 
-type StopInventoryEntry struct {
-	Kind            string
-	ArtifactID      string
-	ManagedRoot     string
-	RelativePath    string
-	RowIdentity     string
-	Ownership       string
-	Materialization string
-}
-
-type StopInventory struct {
-	Host              string
-	Incarnation       string
-	InstallationStamp uint64
-	Box               string
-	Enrollment        string
-	DirectoryRevision string
-	Entries           []StopInventoryEntry
-}
+type StopInventoryEntry = hostbox.StopInventoryEntry
+type StopInventory = hostbox.StopInventory
 
 type StopInventoryReader interface {
 	ReadStopInventory(context.Context, string) (StopInventory, error)
 }
 
 type StopRequest struct {
+	Region  string
+	Cleanup bool
+	// Recover names a launch tuple journaled by an earlier controller process
+	// or boot. The live controller asks; root proves that controller dead.
+	Recover                          bool
 	Host, Incarnation                string
 	InstallationStamp, WriterSession uint64
 	OperationID, Phase, ObligationID string
@@ -74,6 +63,8 @@ type StopClaimReader interface {
 }
 
 type DrainAcknowledgement struct {
+	Completed    hostbox.ProducerCompletion `json:",omitzero"`
+	ProducerIDs  []string
 	FenceID      string
 	ControllerID string
 	ProcessStart string
@@ -85,6 +76,7 @@ type StopDrainer interface {
 }
 
 type StopKernelEvidence struct {
+	ObservedBootID     string
 	InventorySHA256    string
 	LocalJournalSHA256 string
 	CgroupIdentities   []string
@@ -96,6 +88,9 @@ type StopKernelVerifier interface {
 }
 
 type StopReceipt struct {
+	Region              string    `json:"region,omitempty"`
+	ClaimETag           string    `json:"claim_etag,omitempty"`
+	ObservedBootID      string    `json:"observed_boot_id,omitempty"`
 	V                   int       `json:"v"`
 	ID                  string    `json:"id"`
 	Host                string    `json:"host"`
@@ -122,6 +117,7 @@ type StopReceipt struct {
 }
 
 type StopResult struct {
+	Target     hostguard.FenceTarget
 	Key        string
 	Digest     string
 	Bytes      []byte
@@ -155,7 +151,7 @@ func stopDigest(s string) bool {
 
 func (c ClaimStopCoordinator) validateRequest(r StopRequest) error {
 	if c.CarlosUID == 0 || c.Peers == nil || c.Claims == nil || c.Inventory == nil || c.Drainer == nil || c.Kernel == nil || c.Evidence == nil || c.NewID == nil || c.Now == nil ||
-		!stopComponent(r.Host) || !stopComponent(r.OperationID) || !stopComponent(r.Phase) || !stopComponent(r.ObligationID) || !stopComponent(r.Box) ||
+		!stopComponent(r.Host) || !stopOperationTuple(r.OperationID, r.Phase, r.ObligationID) || !stopComponent(r.Box) ||
 		!stopComponent(r.Enrollment) || r.Incarnation == "" || r.InstallationStamp == 0 || r.WriterSession == 0 ||
 		r.BootID == "" || r.ControllerID == "" || r.ExpectedClaimETag == "" || r.ExpectedDirectoryRevision == "" {
 		return ErrClaimStopUnavailable
@@ -164,27 +160,62 @@ func (c ClaimStopCoordinator) validateRequest(r StopRequest) error {
 }
 
 func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest) (StopResult, error) {
-	if ctx == nil || c.validateRequest(req) != nil {
+	if req.WriterSession == 0 {
+		return StopResult{}, &ClaimDependencyError{Contracts: []string{"Plan 5 positive complete no-process witness for an installation with writer_session=0"}}
+	}
+	if ctx == nil || c.validateRequest(req) != nil || (req.Cleanup && req.Recover) {
 		return StopResult{}, ErrClaimStopUnavailable
+	}
+	var recovery stopRecoveryKernel
+	if req.Recover {
+		var ok bool
+		if recovery, ok = c.Kernel.(stopRecoveryKernel); !ok {
+			return StopResult{}, ErrClaimStopUnavailable
+		}
 	}
 	peer, err := c.Peers.AuthenticatedPeer(ctx)
 	if err != nil {
 		return StopResult{}, err
 	}
-	if peer.UID != c.CarlosUID || peer.PID <= 0 || peer.ProcessStart == "" || peer.BootID != req.BootID || peer.ControllerID != req.ControllerID {
+	if peer.UID != c.CarlosUID || peer.PID <= 0 || peer.ProcessStart == "" || peer.BootID == "" || peer.ControllerID == "" {
 		return StopResult{}, ErrClaimStopIdentity
 	}
-	observed, err := c.Claims.Read(ctx, req.Host)
-	if err != nil {
-		return StopResult{}, err
-	}
-	if observed.Absent || observed.Claim == nil || observed.Claim.Holder == nil || observed.ETag != req.ExpectedClaimETag ||
-		observed.Claim.Host != req.Host || observed.Claim.Holder.Incarnation != req.Incarnation ||
-		observed.Claim.Holder.Stamp != req.InstallationStamp || observed.Claim.Holder.Session != req.WriterSession ||
-		observed.Claim.Op.ID != req.OperationID || observed.Claim.Op.Phase != req.Phase || observed.Claim.Op.Exec != req.Box {
+	// Only recovery may name another tuple, and only for this box's session.
+	if !req.Recover && (peer.BootID != req.BootID || peer.ControllerID != req.ControllerID) {
 		return StopResult{}, ErrClaimStopIdentity
 	}
-	inv, err := c.Inventory.ReadStopInventory(ctx, req.Host)
+	var observed hostclaim.Observed
+	var cleanupTarget *hostguard.FenceTarget
+	if req.Cleanup {
+		want := hostguard.FenceTarget{Region: req.Region, Host: req.Host, Incarnation: req.Incarnation, Stamp: req.InstallationStamp, Session: req.WriterSession, Op: req.OperationID, Phase: req.Phase, ObligationID: req.ObligationID, Box: req.Box, Enrollment: req.Enrollment, BootID: req.BootID, ControllerID: req.ControllerID, ClaimETag: req.ExpectedClaimETag, DirectoryRevision: req.ExpectedDirectoryRevision}
+		durable, err := c.Guard.ExistingFence(ctx, want)
+		if err != nil {
+			return StopResult{}, err
+		}
+		cleanupTarget = &durable
+	} else {
+		observed, err = c.Claims.Read(ctx, req.Host)
+		if err != nil {
+			return StopResult{}, err
+		}
+		if observed.Absent || observed.Claim == nil || observed.Claim.Holder == nil || observed.ETag != req.ExpectedClaimETag ||
+			observed.Claim.Host != req.Host || observed.Claim.Holder.Incarnation != req.Incarnation ||
+			observed.Claim.Holder.Stamp != req.InstallationStamp || observed.Claim.Holder.Session != req.WriterSession ||
+			!hostguard.StopAuthorityMatches(observed.Claim, hostguard.FenceTarget{Region: req.Region, Host: req.Host, Incarnation: req.Incarnation, Stamp: req.InstallationStamp, Session: req.WriterSession, Op: req.OperationID, Phase: req.Phase, ObligationID: req.ObligationID, Box: req.Box}) {
+			return StopResult{}, ErrClaimStopIdentity
+		}
+
+	}
+	var inv StopInventory
+	if cleanupTarget != nil {
+		reader, ok := c.Inventory.(exactStopInventory)
+		if !ok {
+			return StopResult{}, ErrClaimStopInventory
+		}
+		inv, err = reader.ReadExactStopInventory(ctx, *cleanupTarget)
+	} else {
+		inv, err = c.Inventory.ReadStopInventory(ctx, req.Host)
+	}
 	if err != nil {
 		return StopResult{}, err
 	}
@@ -196,10 +227,19 @@ func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest)
 	if !stopComponent(fenceID) || !stopComponent(receiptID) {
 		return StopResult{}, ErrClaimStopUnavailable
 	}
-	target := hostguard.FenceTarget{FenceID: fenceID, Host: req.Host, Incarnation: req.Incarnation, Stamp: req.InstallationStamp,
+	gen := uint64(0)
+	if observed.Claim != nil {
+		gen = observed.Claim.Gen
+	}
+	target := hostguard.FenceTarget{Region: req.Region, ClaimGen: gen, ObligationID: req.ObligationID, FenceID: fenceID, Host: req.Host, Incarnation: req.Incarnation, Stamp: req.InstallationStamp,
 		Session: req.WriterSession, Op: req.OperationID, Phase: req.Phase, Box: req.Box, Enrollment: req.Enrollment,
 		BootID: req.BootID, ControllerID: req.ControllerID, ClaimETag: req.ExpectedClaimETag, DirectoryRevision: req.ExpectedDirectoryRevision}
-	target, err = c.Guard.BeginFence(ctx, target)
+	if cleanupTarget != nil {
+		target = *cleanupTarget
+		err = c.Guard.ResumeFence(ctx, target)
+	} else {
+		target, err = c.Guard.BeginFence(ctx, target)
+	}
 	if err != nil {
 		return StopResult{}, err
 	}
@@ -209,32 +249,50 @@ func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest)
 		if err != nil {
 			return StopResult{}, err
 		}
-		if err := c.Publish(ctx, result); err != nil {
-			return result, err
+		if !req.Cleanup {
+			if err := c.Publish(ctx, result); err != nil {
+				return result, err
+			}
 		}
 		return result, nil
 	} else if !errors.Is(err, hostguard.ErrNoFenceReceipt) {
 		return StopResult{}, err
 	}
-	ack, err := c.Drainer.DrainClaim(ctx, req, fenceID)
-	if err != nil {
-		return StopResult{}, err
-	}
-	if ack.FenceID != fenceID || ack.ControllerID != req.ControllerID || ack.ProcessStart != peer.ProcessStart || !stopDigest(ack.Digest) {
-		return StopResult{}, ErrClaimStopIdentity
-	}
-	kernel, err := c.Kernel.VerifyStopped(ctx, target, inv, ack)
-	if err != nil {
-		return StopResult{}, err
+	var ack DrainAcknowledgement
+	var kernel StopKernelEvidence
+	if req.Recover {
+		// Root reads the tuple's own launch record and proves its controller
+		// dead, or the boot gone, before it kills, verifies and settles. A
+		// missing record or a live controller refuses; the fence stays pending.
+		kernel, ack, err = recovery.RecoverStopped(ctx, target, inv)
+		if err != nil {
+			return StopResult{}, err
+		}
+		if ack.FenceID != fenceID || ack.ControllerID != req.ControllerID || ack.ProcessStart == "" || !stopDigest(ack.Digest) ||
+			(req.BootID == peer.BootID && req.ControllerID == peer.ControllerID && ack.ProcessStart == peer.ProcessStart) {
+			return StopResult{}, ErrClaimStopIdentity
+		}
+	} else {
+		ack, err = c.Drainer.DrainClaim(ctx, req, fenceID)
+		if err != nil {
+			return StopResult{}, err
+		}
+		if ack.FenceID != fenceID || ack.ControllerID != req.ControllerID || ack.ProcessStart != peer.ProcessStart || !stopDigest(ack.Digest) {
+			return StopResult{}, ErrClaimStopIdentity
+		}
+		kernel, err = c.Kernel.VerifyStopped(ctx, target, inv, ack)
+		if err != nil {
+			return StopResult{}, err
+		}
 	}
 	evidenceAt := c.Now().UTC()
 	if evidenceAt.IsZero() || !stopDigest(kernel.InventorySHA256) || !stopDigest(kernel.LocalJournalSHA256) || len(kernel.CgroupIdentities) == 0 {
 		return StopResult{}, ErrClaimStopReceipt
 	}
-	receipt := StopReceipt{V: 1, ID: receiptID, Host: req.Host, Incarnation: req.Incarnation,
+	receipt := StopReceipt{Region: req.Region, ClaimETag: target.ClaimETag, ObservedBootID: kernel.ObservedBootID, V: 1, ID: receiptID, Host: req.Host, Incarnation: req.Incarnation,
 		InstallationStamp: req.InstallationStamp, WriterSession: req.WriterSession, OperationID: req.OperationID,
 		Phase: req.Phase, ObligationID: req.ObligationID, Box: req.Box, Enrollment: req.Enrollment,
-		BootID: req.BootID, ControllerID: req.ControllerID, ClaimGen: observed.Claim.Gen,
+		BootID: req.BootID, ControllerID: req.ControllerID, ClaimGen: target.ClaimGen,
 		DirectoryRevision: req.ExpectedDirectoryRevision, Kind: "stopped", EvidenceAt: evidenceAt, FenceID: fenceID,
 		InventorySHA256: kernel.InventorySHA256, LocalJournalSHA256: kernel.LocalJournalSHA256,
 		ProducerDrainDigest: ack.Digest, CgroupIdentities: append([]string(nil), kernel.CgroupIdentities...),
@@ -252,11 +310,13 @@ func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest)
 	if err := c.Guard.CompleteFence(ctx, target, body, evidenceAt, verify); err != nil {
 		return StopResult{}, err
 	}
-	key := fmt.Sprintf("control/hosts/%s/evidence/%s/%s/%s.json", req.Host, req.OperationID, req.Box, receiptID)
+	key := stopEvidenceKey(req.Host, req.OperationID, req.Box, receiptID)
 	sum := sha256.Sum256(body)
-	result := StopResult{Key: key, Digest: hex.EncodeToString(sum[:]), Bytes: append([]byte(nil), body...), EvidenceAt: evidenceAt}
-	if err := c.Publish(ctx, result); err != nil {
-		return result, err
+	result := StopResult{Target: target, Key: key, Digest: hex.EncodeToString(sum[:]), Bytes: append([]byte(nil), body...), EvidenceAt: evidenceAt}
+	if !req.Cleanup {
+		if err := c.Publish(ctx, result); err != nil {
+			return result, err
+		}
 	}
 	return result, nil
 }
@@ -266,7 +326,7 @@ func stopResultFromDurable(req StopRequest, durable hostguard.FenceReceipt) (Sto
 	if err := json.Unmarshal(durable.Bytes, &receipt); err != nil {
 		return StopResult{}, ErrClaimStopReceipt
 	}
-	if receipt.V != 1 || receipt.ID == "" || receipt.Host != req.Host || receipt.Incarnation != req.Incarnation ||
+	if receipt.Region != req.Region || receipt.V != 1 || receipt.ID == "" || receipt.Host != req.Host || receipt.Incarnation != req.Incarnation ||
 		receipt.InstallationStamp != req.InstallationStamp || receipt.WriterSession != req.WriterSession ||
 		receipt.OperationID != req.OperationID || receipt.Phase != req.Phase || receipt.ObligationID != req.ObligationID ||
 		receipt.Box != req.Box || receipt.Enrollment != req.Enrollment || receipt.BootID != req.BootID ||
@@ -274,9 +334,9 @@ func stopResultFromDurable(req StopRequest, durable hostguard.FenceReceipt) (Sto
 		!receipt.EvidenceAt.Equal(durable.EvidenceAt) || !bytes.Equal(durable.Bytes, mustMarshalStopReceipt(receipt)) {
 		return StopResult{}, ErrClaimStopReceipt
 	}
-	key := fmt.Sprintf("control/hosts/%s/evidence/%s/%s/%s.json", req.Host, req.OperationID, req.Box, receipt.ID)
+	key := stopEvidenceKey(req.Host, req.OperationID, req.Box, receipt.ID)
 	sum := sha256.Sum256(durable.Bytes)
-	return StopResult{Key: key, Digest: hex.EncodeToString(sum[:]), Bytes: append([]byte(nil), durable.Bytes...), EvidenceAt: durable.EvidenceAt}, nil
+	return StopResult{Target: durable.Target, Key: key, Digest: hex.EncodeToString(sum[:]), Bytes: append([]byte(nil), durable.Bytes...), EvidenceAt: durable.EvidenceAt}, nil
 }
 
 func mustMarshalStopReceipt(receipt StopReceipt) []byte {
@@ -293,7 +353,7 @@ func (c ClaimStopCoordinator) Publish(ctx context.Context, result StopResult) er
 	if err := json.Unmarshal(result.Bytes, &receipt); err != nil {
 		return ErrClaimStopReceipt
 	}
-	wantKey := fmt.Sprintf("control/hosts/%s/evidence/%s/%s/%s.json", receipt.Host, receipt.OperationID, receipt.Box, receipt.ID)
+	wantKey := stopEvidenceKey(receipt.Host, receipt.OperationID, receipt.Box, receipt.ID)
 	sum := sha256.Sum256(result.Bytes)
 	if result.Key != wantKey || result.Digest != hex.EncodeToString(sum[:]) || !result.EvidenceAt.Equal(receipt.EvidenceAt) ||
 		!bytes.Equal(result.Bytes, mustMarshalStopReceipt(receipt)) {
@@ -312,4 +372,17 @@ func (c ClaimStopCoordinator) Publish(ctx context.Context, result StopResult) er
 		return ErrClaimStopReceipt
 	}
 	return nil
+}
+
+func stopOperationTuple(op, phase, obligation string) bool {
+	if op == "" || phase == "" || obligation == "" {
+		return op == "" && phase == "" && obligation == ""
+	}
+	return stopComponent(op) && stopComponent(phase) && stopComponent(obligation)
+}
+func stopEvidenceKey(host, op, box, id string) string {
+	if op == "" {
+		return fmt.Sprintf("control/hosts/%s/serving-evidence/%s/%s.json", host, box, id)
+	}
+	return fmt.Sprintf("control/hosts/%s/evidence/%s/%s/%s.json", host, op, box, id)
 }

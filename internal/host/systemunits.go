@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -59,6 +60,10 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 		return
 	}
 
+	claimSettings, settingsErr := readClaimUnitSettings(filepath.Join(etcDir, "carlos", "host.env"))
+	if settingsErr != nil {
+		logf("adopt: instance-control unit settings: %v", settingsErr)
+	}
 	unitDir := filepath.Join(etcDir, "systemd", "system")
 	// systemctl answers these two in stdout and spends its EXIT STATUS on
 	// the answer's polarity: is-active exits 3 for "inactive", is-enabled
@@ -93,7 +98,18 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 			missing = true
 		}
 	}
-	if !missing && *isActive && isEnabled != nil && *isEnabled && *ctlActive {
+	control, err := unitsFS.ReadFile("units/" + claimControlUnit)
+	if err != nil {
+		logf("adopt: system units: %v", err)
+		return
+	}
+	installed, err := os.ReadFile(filepath.Join(unitDir, claimControlUnit))
+	if err != nil && !os.IsNotExist(err) {
+		logf("adopt: instance-control unit: %v", err)
+		return
+	}
+	controlChanged := settingsErr == nil && (claimSettings.enabled || bytes.Contains(installed, []byte(claimControlEnvironment))) && (err != nil || !bytes.Equal(installed, claimUnitContent(claimControlUnit, control, claimSettings)))
+	if !missing && !controlChanged && *isActive && isEnabled != nil && *isEnabled && *ctlActive {
 		return
 	}
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {
@@ -106,7 +122,7 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 			logf("adopt: system units: %v", err)
 			return
 		}
-		if err := writeFileDurable(filepath.Join(unitDir, u), b, 0o644); err != nil {
+		if err := writeFileDurable(filepath.Join(unitDir, u), claimUnitContent(u, b, claimSettings), 0o644); err != nil {
 			logf("adopt: system units: %v", err)
 			return
 		}
@@ -114,6 +130,12 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 	for _, args := range systemctlPlan([]string{systemUpdatePathUnit, systemRecoverUnit, instanceControlSocket}) {
 		if _, err := systemctl(args...); err != nil {
 			logf("adopt: system units: systemctl %s: %v", strings.Join(args, " "), err)
+			return
+		}
+	}
+	if settingsErr == nil {
+		if err := restartClaimControl(filepath.Join(unitDir, claimControlUnit), installed, claimUnitContent(claimControlUnit, control, claimSettings), systemctl); err != nil {
+			logf("adopt: system units: %v", err)
 			return
 		}
 	}

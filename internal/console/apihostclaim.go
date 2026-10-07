@@ -7,6 +7,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/hostresolve"
 	"github.com/carlosframework/platform/internal/release"
+	"io"
 	"net/http"
 	"time"
 )
@@ -84,8 +85,18 @@ func (s *Server) handleAPIHostResolve(w http.ResponseWriter, r *http.Request) {
 		Revision   uint64               `json:"revision"`
 		LossIDs    []string             `json:"loss_ids"`
 	}
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in) != nil {
+	var raw json.RawMessage
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if decoder.Decode(&raw) != nil || json.Unmarshal(raw, &in) != nil {
 		jsonError(w, 400, "invalid resolution request")
+		return
+	}
+	if in.Action == "reset-wake-retry" {
+		if decoder.Decode(new(any)) != io.EOF {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		s.handleHostWakeRetryReset(w, r, actor, raw)
 		return
 	}
 	svc := s.hostResolver()

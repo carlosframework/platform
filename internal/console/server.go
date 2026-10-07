@@ -475,10 +475,11 @@ type Config struct {
 	HostClaimRecovery *hostops.Recovery
 	HostConsoleID     string
 
-	HostClaim  bool
-	DBVersions lease.VersionedStore
-	Origin     string // the console's public origin — the OAuth client_id
-	Keymail    string // keymail base URL
+	HostClaim      bool
+	WakeRetryReset *WakeRetryResetDoor
+	DBVersions     lease.VersionedStore
+	Origin         string // the console's public origin — the OAuth client_id
+	Keymail        string // keymail base URL
 	// Registry is the path to the platform registry DB. Read-mostly (routes,
 	// domains, alerts), but fleets.go's fleet/box/placement doors (customer
 	// fleets plan, Task 7) genuinely write through it via openRegistry

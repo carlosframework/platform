@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostwrite"
 )
 
@@ -30,11 +31,11 @@ func TestClaimSpawnNeverFallsBack(t *testing.T) {
 		if err == nil || cmd != nil || prepared != nil {
 			t.Fatal(cmd, prepared, err)
 		}
-		if deny && !errors.Is(err, hostwrite.ErrUnavailable) {
+		if !errors.Is(err, hostbox.ErrUnsupported) {
 			t.Fatal(err)
 		}
 	}
-	if builds != 0 || calls != 2 {
+	if builds != 0 || calls != 0 {
 		t.Fatal(builds, calls)
 	}
 }

@@ -1,7 +1,9 @@
 package registry
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 )
 
@@ -30,20 +32,28 @@ func (r *Registry) UpsertTimerRegistration(t Timer, expected string) (*Timer, er
 			return nil, ErrTimerChanged
 		}
 	}
-	const rearm = `(timers.spec != excluded.spec OR timers.path != excluded.path OR excluded.next_at != 0)`
-	row, err := scanTimer(tx.QueryRow(`INSERT INTO timers (`+timerCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,lower(hex(randomblob(16))))
-ON CONFLICT(host, name) DO UPDATE SET
- spec=excluded.spec, path=excluded.path,
- next_at=CASE WHEN `+rearm+` THEN excluded.next_at ELSE timers.next_at END,
- due_at=CASE WHEN `+rearm+` THEN excluded.due_at ELSE timers.due_at END,
- attempts=CASE WHEN `+rearm+` THEN 0 ELSE timers.attempts END,
- registration=CASE WHEN `+rearm+` THEN excluded.registration ELSE timers.registration END
-WHERE timers.kind=excluded.kind AND timers.registration=?
-RETURNING `+timerCols,
-		t.Host, t.Name, t.Kind, t.Spec, t.Path, t.NextAt, t.LastAt, t.LastStatus, t.LastMs, t.Attempts, t.CreatedAt, t.DueAt, expected))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrTimerChanged
+	rt, err := scanRoute(tx.QueryRow(`SELECT `+routeCols+` FROM routes WHERE host=?`, t.Host).Scan)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
 	}
+	if err == nil && rt.ClaimOwnership.Valid() {
+		if t.ClaimOwner != "" && (t.ClaimIncarnation != rt.ClaimIncarnation || t.ClaimStamp != rt.ClaimStamp || t.ClaimOwner != rt.ClaimOwner) {
+			return nil, ErrClaimOwnership
+		}
+		t.ClaimOwnership = rt.ClaimOwnership
+	}
+	var id [16]byte
+	if _, err = rand.Read(id[:]); err != nil {
+		return nil, err
+	}
+	t.Registration = hex.EncodeToString(id[:])
+	if t.ClaimOwnership.Valid() {
+		t.ClaimRowID = t.Registration
+	}
+	if err = upsertTimer(tx, t); err != nil {
+		return nil, err
+	}
+	row, err := scanTimer(tx.QueryRow(`SELECT `+timerCols+` FROM timers WHERE host=? AND name=?`, t.Host, t.Name))
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +75,12 @@ func (r *Registry) FireTimerNowRegistration(host, name, registration string, now
 	if registration == "" {
 		return ErrTimerChanged
 	}
-	res, err := r.sql.Exec(`UPDATE timers SET next_at=?, due_at=?, attempts=0, registration=lower(hex(randomblob(16))) WHERE host=? AND name=? AND registration=?`, now, now, host, name, registration)
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return err
+	}
+	next := hex.EncodeToString(id[:])
+	res, err := r.sql.Exec(`UPDATE timers SET next_at=?, due_at=?, attempts=0, registration=?, claim_row_id=CASE WHEN claim_owner='' THEN claim_row_id ELSE ? END WHERE host=? AND name=? AND registration=?`, now, now, next, next, host, name, registration)
 	return timerRegistrationResult(res, err)
 }
 

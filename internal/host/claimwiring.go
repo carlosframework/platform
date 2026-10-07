@@ -8,6 +8,7 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/schedule"
 )
 
@@ -18,10 +19,13 @@ type RegionalLoop interface {
 }
 
 type ClaimProviders struct {
-	Selector hostwrite.Selector
-	Wake     *activator.ClaimRuntime
-	Regional RegionalLoop
-	Stop     *ClaimStopCoordinator
+	Delivery  schedule.DeliveryAdmission
+	Selector  hostwrite.Selector
+	Wake      *activator.ClaimRuntime
+	Regional  RegionalLoop
+	Stop      *ClaimStopCoordinator
+	Provision func(*provision.ReconcileConfig)
+	Close     func(context.Context) error
 }
 type ClaimFactory func(context.Context) (ClaimProviders, error)
 
@@ -66,6 +70,7 @@ func (w *ClaimWiring) configure(cfg *activator.Config, runner *schedule.Runner, 
 	cfg.HostWrites = w.Writes
 	cfg.Claims = w.Providers.Wake
 	runner.HostWrites = w.Writes
+	runner.StartDelivery = w.Providers.Delivery
 	converger.HostWrites = w.Writes
 	return nil
 }
@@ -95,10 +100,16 @@ func (w *ClaimWiring) close(ctx context.Context) error {
 		}
 	})
 	if w.joined == nil {
+		if w.Providers.Close != nil {
+			return w.Providers.Close(ctx)
+		}
 		return nil
 	}
 	select {
 	case <-w.joined:
+		if w.Providers.Close != nil {
+			return w.Providers.Close(ctx)
+		}
 		return nil
 	case <-ctx.Done():
 		return errors.Join(ctx.Err(), hostwrite.ErrUnavailable)

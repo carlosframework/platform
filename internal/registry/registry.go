@@ -34,6 +34,8 @@ type Registry struct {
 // serves no requests and that nothing can dial (kind "sidecar" — its
 // next_due wake, via DueInstances, is its only timer wake source).
 type Route struct {
+	ClaimOwnership
+
 	Host string
 	// Slug is the app-account short name usable on a root domain. Empty =
 	// subdomain-only.
@@ -603,6 +605,9 @@ CREATE INDEX IF NOT EXISTS timers_due ON timers (next_at) WHERE next_at > 0;`); 
 	if err := r.migrateAccounts(); err != nil {
 		return err
 	}
+	if err := r.migrateClaimOwnership(); err != nil {
+		return err
+	}
 	return r.migrateFleets()
 }
 
@@ -761,7 +766,7 @@ func (r *Registry) Accounts() ([]Account, error) {
 }
 
 // routeCols is the column list every route read and the one route write
-// share — 43 names, in this exact order. scanRoute's destinations, Upsert's
+// share — 47 names, in this exact order. scanRoute's destinations, Upsert's
 // placeholder row and Upsert's argument list all count from here: adding a
 // column means adding it in FOUR places, and a miscount is a silent column
 // shift rather than an error (TestUpsertRoundTripsAllColumns is what catches
@@ -771,7 +776,7 @@ version, prev_version, app, pool, region, channel, hibernate, canary,
 replication, next_due, backing, status_named, platform, dns_status,
 dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
 provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
-args, idle_seconds, max_run_seconds, replicas, replica, hold_op`
+args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op`
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
@@ -782,7 +787,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&sn, &plat, &t.DNSStatus, &t.DNSCheckedAt, &t.CertExpiresAt, &t.Account,
 		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.Unit, &t.FleetBox,
 		&t.Addrs, &t.Health, &t.Steering, &t.Gate, &t.CreatedAt,
-		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.HoldOp)
+		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -1001,9 +1006,9 @@ func (r *Registry) Upsert(t Route) error {
 		}
 		return 0
 	}
-	_, err := r.sql.Exec(`
+	res, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr,
@@ -1031,7 +1036,9 @@ ON CONFLICT(host) DO UPDATE SET
   gate=CASE WHEN excluded.gate = '' THEN routes.gate ELSE excluded.gate END,
   args=CASE WHEN excluded.args = '' THEN routes.args ELSE excluded.args END,
   idle_seconds=CASE WHEN excluded.idle_seconds = 0 THEN routes.idle_seconds ELSE excluded.idle_seconds END,
-  max_run_seconds=CASE WHEN excluded.max_run_seconds = 0 THEN routes.max_run_seconds ELSE excluded.max_run_seconds END`,
+  max_run_seconds=CASE WHEN excluded.max_run_seconds = 0 THEN routes.max_run_seconds ELSE excluded.max_run_seconds END
+WHERE routes.claim_incarnation=excluded.claim_incarnation AND routes.claim_stamp=excluded.claim_stamp
+AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.claim_row_id`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
 		t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel,
 		b2i(t.Hibernate), b2i(t.Canary), t.Replication, t.NextDue, t.Backing,
@@ -1039,7 +1046,14 @@ ON CONFLICT(host) DO UPDATE SET
 		t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel,
 		b2i(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health,
 		t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds,
-		t.Replicas, b2i(t.Replica), t.HoldOp)
+		t.Replicas, b2i(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n != 1 {
+		return ErrClaimOwnership
+	}
 	return err
 }
 
@@ -2362,7 +2376,8 @@ func (r *Registry) Fingerprint() (string, error) {
 	}
 	rows, err := db.Query(`
 SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
-       db_path, region, fleet_box, addrs, health, gate, hold_op
+       db_path, region, fleet_box, addrs, health, gate, hold_op,
+       claim_incarnation, claim_stamp, claim_owner, claim_row_id
 FROM routes ORDER BY rowid`)
 	if err != nil {
 		return "", err
@@ -2372,9 +2387,11 @@ FROM routes ORDER BY rowid`)
 	n := 0
 	for rows.Next() {
 		var rowid, hibernate int64
+		var claim ClaimOwnership
 		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate, holdOp string
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
-			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp); err != nil {
+			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp,
+			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID); err != nil {
 			return "", err
 		}
 		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s",
@@ -2386,6 +2403,21 @@ FROM routes ORDER BY rowid`)
 		// moves it.
 		if holdOp != "" {
 			fmt.Fprintf(h, "\x1fhold_op=%s", holdOp)
+		}
+		// Ownership follows the same rule: the all-default value is omitted,
+		// and each non-default field is tagged and quoted so a partial value
+		// cannot alias another field's.
+		if claim.ClaimIncarnation != "" {
+			fmt.Fprintf(h, "\x1fclaim_incarnation=%q", claim.ClaimIncarnation)
+		}
+		if claim.ClaimStamp != 0 {
+			fmt.Fprintf(h, "\x1fclaim_stamp=%d", claim.ClaimStamp)
+		}
+		if claim.ClaimOwner != "" {
+			fmt.Fprintf(h, "\x1fclaim_owner=%q", claim.ClaimOwner)
+		}
+		if claim.ClaimRowID != "" {
+			fmt.Fprintf(h, "\x1fclaim_row_id=%q", claim.ClaimRowID)
 		}
 		fmt.Fprint(h, "\x1e")
 		n++
@@ -2555,6 +2587,14 @@ var snapshotChurnCols = map[string]bool{
 	"dns_checked_at": true, // DNS sweep stamp (SetDNSStatus, every sweep)
 }
 
+// snapshotClaimCols are the ownership columns, hashed only when non-default.
+var snapshotClaimCols = map[string]bool{
+	"claim_incarnation": true,
+	"claim_stamp":       true,
+	"claim_owner":       true,
+	"claim_row_id":      true,
+}
+
 func (r *Registry) SnapshotFingerprint() (string, error) {
 	db, err := sql.Open("sqlite", r.path)
 	if err != nil {
@@ -2594,6 +2634,14 @@ func (r *Registry) SnapshotFingerprint() (string, error) {
 			if cols[i] == "hold_op" {
 				if v.Valid && v.String != "" {
 					fmt.Fprintf(h, "hold_op=%s\x1f", v.String)
+				}
+				continue
+			}
+			// Claim ownership columns follow the hold_op rule: default
+			// values are omitted, anything else is tagged and quoted.
+			if snapshotClaimCols[cols[i]] {
+				if v.Valid && v.String != "" && (cols[i] != "claim_stamp" || v.String != "0") {
+					fmt.Fprintf(h, "%s=%q\x1f", cols[i], v.String)
 				}
 				continue
 			}

@@ -372,8 +372,16 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 			continue
 		}
 		existing, ok := byHost[rec.Host]
-		switch {
-		case !ok:
+
+		// Refusals that need no claim are decided BEFORE cfg.claimInstall: the
+		// hook activates the host guard and writes inventory, effects that a
+		// record this pass will not act on must never cause. Only work that
+		// is going to touch the registry reaches it.
+		var prior *registry.Route
+		nr := sidecarRouteFor(rec, m, cfg.DataDir)
+		if ok {
+			prior = &existing
+		} else {
 			// One host, one mechanism: a host already carrying the legacy
 			// file-staged co-spawn must not ALSO get a native sidecar row, or
 			// the same workload runs twice under two owners that know nothing
@@ -395,7 +403,6 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 					rec.Host, rec.Host, sidecarCoSpawnSuffix)
 				continue
 			}
-			nr := sidecarRouteFor(rec, m, cfg.DataDir)
 			// Same admission rule as the instance pass (amadan #213): a
 			// sidecar that would start without its sealed config is not
 			// minted here. See ReconcileConfig.ConfigGate.
@@ -404,29 +411,49 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 					continue
 				}
 			}
-			if cfg.DryRun {
-				log.Printf("provision: dry-run: would mint sidecar route %s (app %q acct %q channel %q args %s)",
-					rec.Host, rec.App, rec.Account, nr.Channel, nr.Args)
-				continue
-			}
-			if err := reg.Upsert(nr); err != nil {
-				log.Printf("provision: mint sidecar %s: %v", rec.Host, err)
-				continue
-			}
-			log.Printf("provision: minted sidecar route %s (app %q acct %q args %s)", rec.Host, rec.App, rec.Account, nr.Args)
-		case existing.Kind == SidecarKind && existing.Provisioned &&
-			existing.App == rec.App && existing.Account == rec.Account:
-			convergeSidecar(reg, existing, rec, m, cfg)
-		default:
-			// A row exists at this host that this pass does not own. There is
-			// deliberately NO adoption path here, unlike the instance pass:
-			// the .sidecar.internal suffix is reserved and refused at every
-			// door a name could enter through, so no hand-added row to
-			// backfill can legitimately exist — and adoption is an authority
-			// TRANSFER (it is what grants the removal phase power over a row),
-			// never a shape coincidence.
+		}
+		// A row at this host that this pass does not own is left alone before
+		// any claim work, so the hook never activates the guard or writes
+		// inventory for it. (Flag off, the same decision is made inside the
+		// write below.)
+		if ok && cfg.ClaimEnabled && !(existing.Kind == SidecarKind && existing.Provisioned &&
+			existing.App == rec.App && existing.Account == rec.Account) {
 			log.Printf("provision: %s exists but is not a sidecar row this pass owns (kind %q provisioned %v app %q acct %q) — leaving it alone",
 				rec.Host, existing.Kind, existing.Provisioned, existing.App, existing.Account)
+			continue
+		}
+		selected := ClaimRecord{Host: rec.Host, Key: SidecarRecordKey(rec.Account, rec.App, rec.Name), Family: "sidecar", Account: rec.Account, App: rec.App, CreatedAt: rec.CreatedAt, Value: rec, Route: nr, DryRun: cfg.DryRun}
+		if err := cfg.claimInstall(ctx, selected, prior, func(owner registry.ClaimOwnership) error {
+			switch {
+			case !ok:
+				nr.ClaimOwnership = owner
+				if cfg.DryRun {
+					log.Printf("provision: dry-run: would mint sidecar route %s (app %q acct %q channel %q args %s)",
+						rec.Host, rec.App, rec.Account, nr.Channel, nr.Args)
+					return nil
+				}
+				if err := reg.Upsert(nr); err != nil {
+					log.Printf("provision: mint sidecar %s: %v", rec.Host, err)
+					return nil
+				}
+				log.Printf("provision: minted sidecar route %s (app %q acct %q args %s)", rec.Host, rec.App, rec.Account, nr.Args)
+			case existing.Kind == SidecarKind && existing.Provisioned &&
+				existing.App == rec.App && existing.Account == rec.Account:
+				convergeSidecar(reg, existing, rec, m, cfg)
+			default:
+				// A row exists at this host that this pass does not own. There is
+				// deliberately NO adoption path here, unlike the instance pass:
+				// the .sidecar.internal suffix is reserved and refused at every
+				// door a name could enter through, so no hand-added row to
+				// backfill can legitimately exist — and adoption is an authority
+				// TRANSFER (it is what grants the removal phase power over a row),
+				// never a shape coincidence.
+				log.Printf("provision: %s exists but is not a sidecar row this pass owns (kind %q provisioned %v app %q acct %q) — leaving it alone",
+					rec.Host, existing.Kind, existing.Provisioned, existing.App, existing.Account)
+			}
+			return nil
+		}); err != nil {
+			log.Printf("provision: claim install %s: %v", rec.Host, err)
 		}
 	}
 
@@ -456,7 +483,7 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 				log.Printf("provision: dry-run: would remove retired sidecar route %s (record gone)", rt.Host)
 				continue
 			}
-			if err := reg.Delete(rt.Host); err != nil {
+			if err := cfg.claimRetire(ctx, reg, rt); err != nil {
 				log.Printf("provision: remove retired sidecar route %s: %v", rt.Host, err)
 				continue
 			}

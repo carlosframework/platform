@@ -8,14 +8,20 @@
 package registry
 
 import (
+	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"os"
 	"strings"
 )
 
 type Timer struct {
+	ClaimOwnership
+
 	Host, Name, Kind, Spec, Path string
 	NextAt, LastAt               int64
 	LastStatus                   string
@@ -35,26 +41,62 @@ type Timer struct {
 
 var ErrTimerKind = errors.New("registry: timer exists with a different kind")
 
-const timerCols = `host, name, kind, spec, path, next_at, last_at, last_status, last_ms, attempts, created_at, due_at, registration`
+const timerCols = `host, name, kind, spec, path, next_at, last_at, last_status, last_ms, attempts, created_at, due_at, registration, claim_incarnation, claim_stamp, claim_owner, claim_row_id`
 
 func scanTimer(row interface{ Scan(...any) error }) (Timer, error) {
 	var t Timer
-	err := row.Scan(&t.Host, &t.Name, &t.Kind, &t.Spec, &t.Path, &t.NextAt, &t.LastAt, &t.LastStatus, &t.LastMs, &t.Attempts, &t.CreatedAt, &t.DueAt, &t.Registration)
+	err := row.Scan(&t.Host, &t.Name, &t.Kind, &t.Spec, &t.Path, &t.NextAt, &t.LastAt, &t.LastStatus, &t.LastMs, &t.Attempts, &t.CreatedAt, &t.DueAt, &t.Registration, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID)
 	return t, err
 }
 
 // UpsertTimer inserts t, or updates an existing row's spec/path. A changed spec/path or non-zero NextAt starts a new registration and resets attempts; unchanged declarations preserve delivery state.
 func (r *Registry) UpsertTimer(t Timer) error {
+	if !hostwrite.Enabled(os.Getenv) {
+		return r.upsertLegacyTimer(t)
+	}
+	tx, err := r.beginClaimTransaction(context.Background(), false)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rt, err := scanRoute(tx.QueryRow(`SELECT `+routeCols+` FROM routes WHERE host=?`, t.Host).Scan)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil && rt.ClaimOwnership.Valid() {
+		if t.ClaimOwner != "" && (t.ClaimIncarnation != rt.ClaimIncarnation || t.ClaimStamp != rt.ClaimStamp || t.ClaimOwner != rt.ClaimOwner) {
+			return ErrClaimOwnership
+		}
+		t.ClaimOwnership = rt.ClaimOwnership
+	}
+	var id [16]byte
+	if _, err = rand.Read(id[:]); err != nil {
+		return err
+	}
+	t.Registration = hex.EncodeToString(id[:])
+	if t.ClaimOwnership.Valid() {
+		t.ClaimRowID = t.Registration
+	}
+	if err = upsertTimer(tx, t); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+func upsertTimer(tx interface {
+	Exec(string, ...any) (sql.Result, error)
+}, t Timer) error {
 	const rearm = `(timers.spec != excluded.spec OR timers.path != excluded.path OR excluded.next_at != 0)`
-	res, err := r.sql.Exec(`INSERT INTO timers (`+timerCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,lower(hex(randomblob(16))))
+	res, err := tx.Exec(`INSERT INTO timers (`+timerCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host, name) DO UPDATE SET
  spec=excluded.spec, path=excluded.path,
  next_at=CASE WHEN `+rearm+` THEN excluded.next_at ELSE timers.next_at END,
  due_at=CASE WHEN `+rearm+` THEN excluded.due_at ELSE timers.due_at END,
  attempts=CASE WHEN `+rearm+` THEN 0 ELSE timers.attempts END,
- registration=CASE WHEN `+rearm+` THEN excluded.registration ELSE timers.registration END
-WHERE timers.kind=excluded.kind`,
-		t.Host, t.Name, t.Kind, t.Spec, t.Path, t.NextAt, t.LastAt, t.LastStatus, t.LastMs, t.Attempts, t.CreatedAt, t.DueAt)
+ registration=CASE WHEN `+rearm+` THEN excluded.registration ELSE timers.registration END,
+ claim_row_id=CASE WHEN `+rearm+` THEN excluded.claim_row_id ELSE timers.claim_row_id END
+WHERE timers.kind=excluded.kind AND timers.claim_incarnation=excluded.claim_incarnation
+AND timers.claim_stamp=excluded.claim_stamp AND timers.claim_owner=excluded.claim_owner`,
+		t.Host, t.Name, t.Kind, t.Spec, t.Path, t.NextAt, t.LastAt, t.LastStatus, t.LastMs, t.Attempts, t.CreatedAt, t.DueAt, t.Registration, t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID)
 	if err != nil {
 		return err
 	}
@@ -76,22 +118,38 @@ WHERE timers.kind=excluded.kind`,
 // UpsertTimer is the wrong tool for that: it mints a fresh registration
 // and resets the runner's bookkeeping on a rearm.
 func (r *Registry) ReplaceTimers(host string, rows []Timer) error {
+	if !hostwrite.Enabled(os.Getenv) {
+		return r.replaceLegacyTimers(host, rows)
+	}
 	for _, t := range rows {
 		if t.Host != host {
 			return fmt.Errorf("registry: timer %q is for host %q, not %q", t.Name, t.Host, host)
 		}
 	}
-	tx, err := r.sql.Begin()
+	tx, err := r.beginClaimTransaction(context.Background(), false)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	rt, err := scanRoute(tx.QueryRow(`SELECT `+routeCols+` FROM routes WHERE host=?`, host).Scan)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil && rt.ClaimOwnership.Valid() {
+		for i := range rows {
+			if rows[i].Registration == "" {
+				return ErrClaimOwnership
+			}
+			rows[i].ClaimOwnership = rt.ClaimOwnership
+			rows[i].ClaimRowID = rows[i].Registration
+		}
+	}
 	if _, err := tx.Exec(`DELETE FROM timers WHERE host = ?`, host); err != nil {
 		return err
 	}
 	for _, t := range rows {
-		if _, err := tx.Exec(`INSERT INTO timers (`+timerCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			t.Host, t.Name, t.Kind, t.Spec, t.Path, t.NextAt, t.LastAt, t.LastStatus, t.LastMs, t.Attempts, t.CreatedAt, t.DueAt, t.Registration); err != nil {
+		if _, err := tx.Exec(`INSERT INTO timers (`+timerCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			t.Host, t.Name, t.Kind, t.Spec, t.Path, t.NextAt, t.LastAt, t.LastStatus, t.LastMs, t.Attempts, t.CreatedAt, t.DueAt, t.Registration, t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID); err != nil {
 			return fmt.Errorf("registry: insert timer %q: %w", t.Name, err)
 		}
 	}
@@ -168,7 +226,12 @@ func (r *Registry) DueTimers(now int64, limit int, excludeHosts []string) ([]Tim
 // delivered (a `carlos schedule run` is its own occurrence, not an early
 // delivery of the next natural one).
 func (r *Registry) FireTimerNow(host, name string, now int64) error {
-	_, err := r.sql.Exec(`UPDATE timers SET next_at=?, due_at=?, attempts=0, registration=lower(hex(randomblob(16))) WHERE host=? AND name=?`, now, now, host, name)
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return err
+	}
+	registration := hex.EncodeToString(id[:])
+	_, err := r.sql.Exec(`UPDATE timers SET next_at=?, due_at=?, attempts=0, registration=? , claim_row_id=CASE WHEN claim_owner='' THEN claim_row_id ELSE ? END WHERE host=? AND name=?`, now, now, registration, registration, host, name)
 	return err
 }
 
@@ -282,4 +345,53 @@ func (r *Registry) EarliestTimers() (map[string]int64, error) {
 		out[host] = next
 	}
 	return out, rows.Err()
+}
+
+const legacyTimerCols = `host, name, kind, spec, path, next_at, last_at, last_status, last_ms, attempts, created_at, due_at, registration`
+
+func (r *Registry) upsertLegacyTimer(t Timer) error {
+	const rearm = `(timers.spec != excluded.spec OR timers.path != excluded.path OR excluded.next_at != 0)`
+	res, err := r.sql.Exec(`INSERT INTO timers (`+legacyTimerCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,lower(hex(randomblob(16))))
+ON CONFLICT(host, name) DO UPDATE SET
+ spec=excluded.spec, path=excluded.path,
+ next_at=CASE WHEN `+rearm+` THEN excluded.next_at ELSE timers.next_at END,
+ due_at=CASE WHEN `+rearm+` THEN excluded.due_at ELSE timers.due_at END,
+ attempts=CASE WHEN `+rearm+` THEN 0 ELSE timers.attempts END,
+ registration=CASE WHEN `+rearm+` THEN excluded.registration ELSE timers.registration END
+WHERE timers.kind=excluded.kind`,
+		t.Host, t.Name, t.Kind, t.Spec, t.Path, t.NextAt, t.LastAt, t.LastStatus, t.LastMs, t.Attempts, t.CreatedAt, t.DueAt)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrTimerKind
+	}
+	return nil
+}
+
+func (r *Registry) replaceLegacyTimers(host string, rows []Timer) error {
+	for _, t := range rows {
+		if t.Host != host {
+			return fmt.Errorf("registry: timer %q is for host %q, not %q", t.Name, t.Host, host)
+		}
+	}
+	tx, err := r.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM timers WHERE host = ?`, host); err != nil {
+		return err
+	}
+	for _, t := range rows {
+		if _, err := tx.Exec(`INSERT INTO timers (`+legacyTimerCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			t.Host, t.Name, t.Kind, t.Spec, t.Path, t.NextAt, t.LastAt, t.LastStatus, t.LastMs, t.Attempts, t.CreatedAt, t.DueAt, t.Registration); err != nil {
+			return fmt.Errorf("registry: insert timer %q: %w", t.Name, err)
+		}
+	}
+	return tx.Commit()
 }

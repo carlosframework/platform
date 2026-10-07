@@ -406,6 +406,11 @@ func (e Engine) Run(ctx context.Context, w Work) error {
 		return err
 	}
 	defer held.Close()
+	if bound, ok := held.(interface {
+		Context(context.Context) context.Context
+	}); ok {
+		ctx = bound.Context(ctx)
+	}
 	if _, _, err = e.observe(ctx, w, held, o); err != nil {
 		return err
 	}

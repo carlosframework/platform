@@ -27,7 +27,21 @@ func (p *Prepared) Identity() (ContainmentIdentity, error) {
 
 // PrepareRoleChild pins a newly empty role group below the host parent. It
 // never reuses the parent's populated group and inherits its aggregate limits.
-func (p *Prepared) PrepareRoleChild(role string) (out *Prepared, err error) {
+func (p *Prepared) PrepareRoleChild(role string) (*Prepared, error) {
+	return p.prepareRoleChild(role, nil)
+}
+
+// PrepareRoleChildWithIntent requires a new name and persists the caller's
+// intention under the pinned parent before mkdir. A failed preparation retains
+// that intention for stop recovery; it never authorizes execution by itself.
+func (p *Prepared) PrepareRoleChildWithIntent(role string, intent func(ContainmentIdentity) error) (*Prepared, error) {
+	if intent == nil {
+		return nil, ErrStrictRefused
+	}
+	return p.prepareRoleChild(role, intent)
+}
+
+func (p *Prepared) prepareRoleChild(role string, intent func(ContainmentIdentity) error) (out *Prepared, err error) {
 	if p == nil || p.strictPreparedState == nil || !controlname.ValidLabel(role) {
 		return nil, ErrStrictRefused
 	}
@@ -40,7 +54,16 @@ func (p *Prepared) PrepareRoleChild(role string) (out *Prepared, err error) {
 		return nil, err
 	}
 	name := "role-" + role
-	if err = unix.Mkdirat(int(p.dir.Fd()), name, 0755); err != nil && !errors.Is(err, unix.EEXIST) {
+	if intent != nil {
+		var st unix.Stat_t
+		if e := unix.Fstatat(int(p.dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(e, unix.ENOENT) {
+			return nil, ErrStrictRefused
+		}
+		if err = intent(ContainmentIdentity{Device: p.identity.device, Inode: p.identity.inode}); err != nil {
+			return nil, err
+		}
+	}
+	if err = unix.Mkdirat(int(p.dir.Fd()), name, 0755); err != nil && (intent != nil || !errors.Is(err, unix.EEXIST)) {
 		return nil, ErrStrictRefused
 	}
 	child := &Prepared{strictPreparedState: &strictPreparedState{parent: p, host: p.host, limits: map[string]*os.File{}, expected: map[string]string{}, entryName: name, start: func(cmd *exec.Cmd) error { return cmd.Start() }}}

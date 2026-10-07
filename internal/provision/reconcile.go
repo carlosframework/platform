@@ -33,6 +33,10 @@ import (
 // injection-seam shape domains.Config uses (tests supply fixtures, the host
 // agent supplies production values).
 type ReconcileConfig struct {
+	ClaimEnabled bool
+	ClaimInstall func(context.Context, ClaimRecord, func(registry.ClaimOwnership) error) error
+	ClaimRetire  func(context.Context, registry.Route) error
+
 	// Region is this agent's region code. "" is the unconstrained region —
 	// a box that hasn't been told its place serves only region-less
 	// records, never someone else's residency promise.
@@ -1048,8 +1052,17 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// clobber, and a later pass converges it once the manifest reads.
 		seed, seedIsKnown := seedFor(rec.Account, rec.App)
 		existing, ok := byHost[rec.Host]
-		switch {
-		case !ok:
+
+		// Refusals that need no claim are decided BEFORE cfg.claimInstall: the
+		// hook activates the host guard and writes inventory, effects that a
+		// record this pass will not act on must never cause. Only work that
+		// is going to touch the registry reaches it.
+		var prior *registry.Route
+		nested := false
+		if ok {
+			prior = &existing
+			nested = NestedPaths(cfg.DataDir, existing)
+		} else {
 			// A box that declared CARLOS_INBOUND=none (design §8) has told
 			// this pass what work it will ACCEPT, not made a claim about its
 			// network — fleet boxes are already outbound-only dial in this
@@ -1065,183 +1078,204 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 					"CARLOS_INBOUND=none (no-inbound) and cannot serve routed instance traffic", rec.Host, rec.App, rec.Account)
 				continue
 			}
-			// The route's whole shape now comes from the record (routeFor):
-			// Kind, Addr, Unit, Environment, StatusNamed, Hibernate and the
-			// path derivation. A record carrying none of them still mints the
-			// exact route this branch hardcoded before they existed — that is
-			// the additivity rule, pinned by TestRecordWireShapeIsAdditive and
-			// TestReconcileMints.
 			// The box's layout decides the paths a fresh row is minted at.
 			// Read once per pass, lazily, so a pass with nothing to mint
 			// never reads it; a read that fails defers every mint on this
 			// pass (ReconcileConfig.Layout).
-			nested, lerr := mintLayout()
-			if lerr != nil {
+			var lerr error
+			if nested, lerr = mintLayout(); lerr != nil {
 				log.Printf("provision: %s: not minting this pass: the box's layout intent could not be read: %v", rec.Host, lerr)
 				continue
 			}
-			nr := routeFor(rec, cfg.DataDir, seed, nested)
-			// A box that cannot provide this instance's config must not
-			// admit it: it would start without its secrets, and a keyed
-			// sibling would be left with a route that lost the race to one
-			// that was never going to work. Refused before the write, and
-			// before the dry-run line, so a dry run reports what a real pass
-			// would do.
-			if cfg.ConfigGate != nil {
-				if err := cfg.ConfigGate(ctx, nr); err != nil {
-					continue
-				}
-			}
-			if cfg.DryRun {
-				log.Printf("provision: dry-run: would mint %s route %s (app %q acct %q channel %q)",
-					nr.Kind, rec.Host, rec.App, rec.Account, rec.Channel)
+		}
+		// The route's whole shape now comes from the record (routeFor):
+		// Kind, Addr, Unit, Environment, StatusNamed, Hibernate and the
+		// path derivation. A record carrying none of them still mints the
+		// exact route this branch hardcoded before they existed — that is
+		// the additivity rule, pinned by TestRecordWireShapeIsAdditive and
+		// TestReconcileMints.
+		nr := routeFor(rec, cfg.DataDir, seed, nested)
+		// A box that cannot provide this instance's config must not
+		// admit it: it would start without its secrets, and a keyed
+		// sibling would be left with a route that lost the race to one
+		// that was never going to work. Refused before the claim hook, the
+		// write and the dry-run line, so a dry run reports what a real pass
+		// would do.
+		if !ok && cfg.ConfigGate != nil {
+			if err := cfg.ConfigGate(ctx, nr); err != nil {
 				continue
 			}
-			if err := reg.Upsert(nr); err != nil {
-				log.Printf("provision: mint %s: %v", rec.Host, err)
-				continue
-			}
-			log.Printf("provision: minted %s route %s (app %q acct %q)", nr.Kind, rec.Host, rec.App, rec.Account)
-		case existing.Provisioned && existing.App == rec.App && existing.Account == rec.Account:
-			// The columns this record owns (design §4.1, issue #130). Narrow
-			// UPDATEs, never a re-Upsert: a read-modify-write racing a
-			// deploy's SetVersions or the activator's SetNextDue would
-			// clobber those, and Upsert cannot express "clear Environment"
-			// at all (it preserves a non-empty value by design).
-			convergeOwned(reg, existing, rec, cfg.DryRun)
-			// Absent means "this record does not speak to hibernation" —
-			// never a derivation stamped over an operator's own setting.
-			//
-			// Converging hibernation OFF also drops the route's replication
-			// rung, inside registry.SetHibernate — a rung is read only on
-			// the activator's wake path, so on a route the record has just
-			// stopped hibernating it would describe nothing that happens
-			// while `carlos routes` went on printing it. A record cannot
-			// express the rung (it is box-scoped, like caps and tunnel), so
-			// this pass cannot restore one either; the drop is LOGGED with
-			// the flip rather than left for an operator to notice, because
-			// it is the one operator-typed value a converge tick can
-			// silently spend.
-			//
-			// A nested row keeps its flag whatever the record says: only a
-			// row the activator manages is one the layout revert can stop
-			// and move back, so clearing the flag would strand its files
-			// under the instance tree (design §8.2, downgrade rules). A row
-			// with a layout journal is mid-move whatever its paths say, and
-			// recovery needs it managed just the same.
-			if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate && !*rec.Hibernate &&
-				(NestedPaths(cfg.DataDir, existing) || LayoutJournalExists(cfg.DataDir, rec.Host)) {
-				log.Printf("provision: %s: record asks to clear hibernate but the row's paths are nested; revert the layout first", rec.Host)
-			} else if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate {
-				dropped := ""
-				if !*rec.Hibernate && existing.Replication != "" {
-					dropped = fmt.Sprintf(" (replication %q cleared: only a hibernating route's rung is read)", existing.Replication)
-				}
-				if cfg.DryRun {
-					log.Printf("provision: dry-run: would converge %s hibernate %v -> %v%s", rec.Host, existing.Hibernate, *rec.Hibernate, dropped)
-				} else if err := reg.SetHibernate(rec.Host, *rec.Hibernate); err != nil {
-					log.Printf("provision: converge hibernate on %s: %v", rec.Host, err)
-				} else {
-					log.Printf("provision: converged %s hibernate %v -> %v%s", rec.Host, existing.Hibernate, *rec.Hibernate, dropped)
-				}
-			}
-			if existing.Gate != rec.Gate {
-				if cfg.DryRun {
-					log.Printf("provision: dry-run: would converge %s gate %s -> %s", rec.Host, gateWord(existing.Gate), gateWord(rec.Gate))
-				} else if err := reg.SetGate(rec.Host, rec.Gate); err != nil {
-					log.Printf("provision: converge gate on %s: %v", rec.Host, err)
-				} else {
-					log.Printf("provision: converged %s gate %s -> %s", rec.Host, gateWord(existing.Gate), gateWord(rec.Gate))
-				}
-			}
-			// seedIsKnown guards against stamping a transient manifest-read
-			// failure's "" fallback over a working seed — see seedFor.
-			if seedIsKnown && existing.Seed != seed {
-				if cfg.DryRun {
-					log.Printf("provision: dry-run: would converge %s seed", rec.Host)
-				} else if err := reg.SetSeed(rec.Host, seed); err != nil {
-					log.Printf("provision: converge seed on %s: %v", rec.Host, err)
-				}
-			}
-			// Unit is compared only when the RECORD states one: `carlos
-			// route -unit` (issue #110) is the supported way to stamp the
-			// unit owning a route's process out of band, and a record that
-			// never spoke to Unit must not treat that stamp as drift — or
-			// this would fire on a healthy, correctly-stamped route every
-			// pass, forever.
-			// Addr is deliberately NOT compared here any more: it is a
-			// CONVERGED column now (convergeOwned writes it beside Addrs and
-			// Health through SetUpstreams), and a drift log that kept naming a
-			// column the same pass had just fixed would fire forever on a
-			// healthy row — the exact "undiagnosable refusal" this message was
-			// widened to prevent. What remains are the columns nothing
-			// converges in place: the route CLASS and the two filesystem paths
-			// derived from it.
-			//
-			// A nested row's paths differ from the record's flat derivation
-			// by design (the layout pass moved them), so when that is the
-			// only difference the line says so, rather than pointing an
-			// operator at `carlos remove`.
-			want := routeFor(rec, cfg.DataDir, seed, false)
-			unitDrift := rec.Unit != "" && want.Unit != existing.Unit
-			if want.Kind != existing.Kind || unitDrift ||
-				want.Socket != existing.Socket || want.DBPath != existing.DBPath {
-				if want.Kind == existing.Kind && !unitDrift && NestedPaths(cfg.DataDir, existing) {
-					log.Printf("provision: %s: row is on the nested layout (db %q socket %q); the record's shared paths are not drift",
-						rec.Host, existing.DBPath, existing.Socket)
-				} else {
-					log.Printf("provision: %s: record describes a different route SHAPE than the row "+
-						"(kind %q/%q unit %q/%q socket %q/%q db %q/%q) — not converged in place; "+
-						"`carlos remove %s` purges this route's capability grants (registry.Delete's contract, "+
-						"not a bug) before the next pass re-mints it, so treat that as a last resort, not a routine fix",
-						rec.Host, want.Kind, existing.Kind, want.Unit, existing.Unit,
-						want.Socket, existing.Socket, want.DBPath, existing.DBPath, rec.Host)
-				}
-			}
-		default:
-			// A route exists that this pass did not mint. If it is the same
-			// route the record describes, adopt it — that is what makes
-			// backfilling the fleet a bucket-side write rather than a box
-			// session (design §4.2). If it is not, leave it exactly as alone
-			// as before: adoption grants this pass's removal phase authority
-			// over the row, so the match test is the only thing standing
-			// between a backfill and a retired production route.
-			// A hand-added row on a nested box (`carlos add` there mints
-			// nested too) matches the record at the nested paths; the row's
-			// own shape says which derivation to compare against.
-			want := routeFor(rec, cfg.DataDir, seed, NestedPaths(cfg.DataDir, existing))
-			if reason := shapeMismatch(existing, want); reason != "" {
+		}
+		// An existing row this record neither owns nor may adopt is known to be
+		// left alone before any claim work: with claims on, the hook would
+		// activate the guard and write inventory only to be refused after.
+		// (Flag off, the same decision is made inside the write below.)
+		if ok && cfg.ClaimEnabled && !(existing.Provisioned && existing.App == rec.App && existing.Account == rec.Account) {
+			if reason := shapeMismatch(existing, nr); reason != "" {
 				log.Printf("provision: %s exists but is not the route this record describes (%s) — leaving it alone",
 					rec.Host, reason)
 				continue
 			}
-			if cfg.DryRun {
-				log.Printf("provision: dry-run: would adopt existing route %s (app %q acct %q) — this record would own its channel and environment",
+		}
+		selected := ClaimRecord{Host: rec.Host, Key: RecordKey(rec.Account, rec.App, rec.Host), Family: "instance", Account: rec.Account, App: rec.App, CreatedAt: rec.CreatedAt, Value: rec, Route: nr, DryRun: cfg.DryRun}
+		if err := cfg.claimInstall(ctx, selected, prior, func(owner registry.ClaimOwnership) error {
+			switch {
+			case !ok:
+				nr.ClaimOwnership = owner
+				if cfg.DryRun {
+					log.Printf("provision: dry-run: would mint %s route %s (app %q acct %q channel %q)",
+						nr.Kind, rec.Host, rec.App, rec.Account, rec.Channel)
+					return nil
+				}
+				if err := reg.Upsert(nr); err != nil {
+					log.Printf("provision: mint %s: %v", rec.Host, err)
+					return nil
+				}
+				log.Printf("provision: minted %s route %s (app %q acct %q)", nr.Kind, rec.Host, rec.App, rec.Account)
+			case existing.Provisioned && existing.App == rec.App && existing.Account == rec.Account:
+				// The columns this record owns (design §4.1, issue #130). Narrow
+				// UPDATEs, never a re-Upsert: a read-modify-write racing a
+				// deploy's SetVersions or the activator's SetNextDue would
+				// clobber those, and Upsert cannot express "clear Environment"
+				// at all (it preserves a non-empty value by design).
+				convergeOwned(reg, existing, rec, cfg.DryRun)
+				// Absent means "this record does not speak to hibernation" —
+				// never a derivation stamped over an operator's own setting.
+				//
+				// Converging hibernation OFF also drops the route's replication
+				// rung, inside registry.SetHibernate — a rung is read only on
+				// the activator's wake path, so on a route the record has just
+				// stopped hibernating it would describe nothing that happens
+				// while `carlos routes` went on printing it. A record cannot
+				// express the rung (it is box-scoped, like caps and tunnel), so
+				// this pass cannot restore one either; the drop is LOGGED with
+				// the flip rather than left for an operator to notice, because
+				// it is the one operator-typed value a converge tick can
+				// silently spend.
+				//
+				// A nested row keeps its flag whatever the record says: only a
+				// row the activator manages is one the layout revert can stop
+				// and move back, so clearing the flag would strand its files
+				// under the instance tree (design §8.2, downgrade rules). A row
+				// with a layout journal is mid-move whatever its paths say, and
+				// recovery needs it managed just the same.
+				if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate && !*rec.Hibernate &&
+					(NestedPaths(cfg.DataDir, existing) || LayoutJournalExists(cfg.DataDir, rec.Host)) {
+					log.Printf("provision: %s: record asks to clear hibernate but the row's paths are nested; revert the layout first", rec.Host)
+				} else if rec.Hibernate != nil && existing.Hibernate != *rec.Hibernate {
+					dropped := ""
+					if !*rec.Hibernate && existing.Replication != "" {
+						dropped = fmt.Sprintf(" (replication %q cleared: only a hibernating route's rung is read)", existing.Replication)
+					}
+					if cfg.DryRun {
+						log.Printf("provision: dry-run: would converge %s hibernate %v -> %v%s", rec.Host, existing.Hibernate, *rec.Hibernate, dropped)
+					} else if err := reg.SetHibernate(rec.Host, *rec.Hibernate); err != nil {
+						log.Printf("provision: converge hibernate on %s: %v", rec.Host, err)
+					} else {
+						log.Printf("provision: converged %s hibernate %v -> %v%s", rec.Host, existing.Hibernate, *rec.Hibernate, dropped)
+					}
+				}
+				if existing.Gate != rec.Gate {
+					if cfg.DryRun {
+						log.Printf("provision: dry-run: would converge %s gate %s -> %s", rec.Host, gateWord(existing.Gate), gateWord(rec.Gate))
+					} else if err := reg.SetGate(rec.Host, rec.Gate); err != nil {
+						log.Printf("provision: converge gate on %s: %v", rec.Host, err)
+					} else {
+						log.Printf("provision: converged %s gate %s -> %s", rec.Host, gateWord(existing.Gate), gateWord(rec.Gate))
+					}
+				}
+				// seedIsKnown guards against stamping a transient manifest-read
+				// failure's "" fallback over a working seed — see seedFor.
+				if seedIsKnown && existing.Seed != seed {
+					if cfg.DryRun {
+						log.Printf("provision: dry-run: would converge %s seed", rec.Host)
+					} else if err := reg.SetSeed(rec.Host, seed); err != nil {
+						log.Printf("provision: converge seed on %s: %v", rec.Host, err)
+					}
+				}
+				// Unit is compared only when the RECORD states one: `carlos
+				// route -unit` (issue #110) is the supported way to stamp the
+				// unit owning a route's process out of band, and a record that
+				// never spoke to Unit must not treat that stamp as drift — or
+				// this would fire on a healthy, correctly-stamped route every
+				// pass, forever.
+				// Addr is deliberately NOT compared here any more: it is a
+				// CONVERGED column now (convergeOwned writes it beside Addrs and
+				// Health through SetUpstreams), and a drift log that kept naming a
+				// column the same pass had just fixed would fire forever on a
+				// healthy row — the exact "undiagnosable refusal" this message was
+				// widened to prevent. What remains are the columns nothing
+				// converges in place: the route CLASS and the two filesystem paths
+				// derived from it.
+				//
+				// A nested row's paths differ from the record's flat derivation
+				// by design (the layout pass moved them), so when that is the
+				// only difference the line says so, rather than pointing an
+				// operator at `carlos remove`.
+				want := routeFor(rec, cfg.DataDir, seed, false)
+				unitDrift := rec.Unit != "" && want.Unit != existing.Unit
+				if want.Kind != existing.Kind || unitDrift ||
+					want.Socket != existing.Socket || want.DBPath != existing.DBPath {
+					if want.Kind == existing.Kind && !unitDrift && NestedPaths(cfg.DataDir, existing) {
+						log.Printf("provision: %s: row is on the nested layout (db %q socket %q); the record's shared paths are not drift",
+							rec.Host, existing.DBPath, existing.Socket)
+					} else {
+						log.Printf("provision: %s: record describes a different route SHAPE than the row "+
+							"(kind %q/%q unit %q/%q socket %q/%q db %q/%q) — not converged in place; "+
+							"`carlos remove %s` purges this route's capability grants (registry.Delete's contract, "+
+							"not a bug) before the next pass re-mints it, so treat that as a last resort, not a routine fix",
+							rec.Host, want.Kind, existing.Kind, want.Unit, existing.Unit,
+							want.Socket, existing.Socket, want.DBPath, existing.DBPath, rec.Host)
+					}
+				}
+			default:
+				// A route exists that this pass did not mint. If it is the same
+				// route the record describes, adopt it — that is what makes
+				// backfilling the fleet a bucket-side write rather than a box
+				// session (design §4.2). If it is not, leave it exactly as alone
+				// as before: adoption grants this pass's removal phase authority
+				// over the row, so the match test is the only thing standing
+				// between a backfill and a retired production route.
+				// A hand-added row on a nested box (`carlos add` there mints
+				// nested too) matches the record at the nested paths; the row's
+				// own shape says which derivation to compare against.
+				want := routeFor(rec, cfg.DataDir, seed, NestedPaths(cfg.DataDir, existing))
+				if reason := shapeMismatch(existing, want); reason != "" {
+					log.Printf("provision: %s exists but is not the route this record describes (%s) — leaving it alone",
+						rec.Host, reason)
+					return nil
+				}
+				if cfg.DryRun {
+					log.Printf("provision: dry-run: would adopt existing route %s (app %q acct %q) — this record would own its channel and environment",
+						rec.Host, rec.App, rec.Account)
+					// convergeOwned reports channel and environment together,
+					// and only the columns that actually differ (design §4.1) —
+					// a fixed "converging channel X -> Y" line here would both
+					// omit environment (the defect this fixes) and claim a
+					// convergence that would not happen when the route is
+					// already on the record's channel. Every write inside
+					// convergeOwned is dry-run guarded there, so this call
+					// writes nothing.
+					convergeOwned(reg, existing, rec, true)
+					return nil
+				}
+				if err := reg.SetProvisioned(rec.Host, true); err != nil {
+					log.Printf("provision: adopt %s: %v", rec.Host, err)
+					return nil
+				}
+				log.Printf("provision: adopted existing route %s (app %q acct %q) — this record now owns its channel and environment",
 					rec.Host, rec.App, rec.Account)
-				// convergeOwned reports channel and environment together,
-				// and only the columns that actually differ (design §4.1) —
-				// a fixed "converging channel X -> Y" line here would both
-				// omit environment (the defect this fixes) and claim a
-				// convergence that would not happen when the route is
-				// already on the record's channel. Every write inside
-				// convergeOwned is dry-run guarded there, so this call
-				// writes nothing.
-				convergeOwned(reg, existing, rec, true)
-				continue
+				// Hibernate is deliberately NOT converged here even when
+				// explicit: this first pass over a hand-added route should
+				// change what it serves and who owns the column, not whether a
+				// live process is allowed to sleep. It converges on the next
+				// pass through the owned branch above, by which point the
+				// adoption is already visible in the log.
+				convergeOwned(reg, existing, rec, cfg.DryRun)
 			}
-			if err := reg.SetProvisioned(rec.Host, true); err != nil {
-				log.Printf("provision: adopt %s: %v", rec.Host, err)
-				continue
-			}
-			log.Printf("provision: adopted existing route %s (app %q acct %q) — this record now owns its channel and environment",
-				rec.Host, rec.App, rec.Account)
-			// Hibernate is deliberately NOT converged here even when
-			// explicit: this first pass over a hand-added route should
-			// change what it serves and who owns the column, not whether a
-			// live process is allowed to sleep. It converges on the next
-			// pass through the owned branch above, by which point the
-			// adoption is already visible in the log.
-			convergeOwned(reg, existing, rec, cfg.DryRun)
+			return nil
+		}); err != nil {
+			log.Printf("provision: claim install %s: %v", rec.Host, err)
 		}
 	}
 
@@ -1334,7 +1368,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				log.Printf("provision: dry-run: would remove retired %s route %s (%s)", rt.Kind, rt.Host, why)
 				continue
 			}
-			if err := reg.Delete(rt.Host); err != nil {
+			if err := cfg.claimRetire(ctx, reg, rt); err != nil {
 				log.Printf("provision: remove retired %s route %s: %v", rt.Kind, rt.Host, err)
 				continue
 			}

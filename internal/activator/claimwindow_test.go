@@ -25,7 +25,7 @@ func TestStartAdmittedPreparedInputsAndRestoreOutsideProbeWindow(t *testing.T) {
 		if p.Prepared != manifest || p.Inputs != inputs {
 			t.Fatal("C1 inputs lost before preparation")
 		}
-		return ClaimStart{Host: obs.Host, Work: work, Identity: hostwrite.Identity{Config: "c", Release: "r"},
+		return ClaimStart{RoleLauncher: &RoleLaunch{}, CurrentAttempt: func() hostclaim.WakeRetryAttempt { return hostclaim.WakeRetryAttempt{} }, Host: obs.Host, Work: work, Identity: hostwrite.Identity{Config: "c", Release: "r"},
 			OpenProbe: func(context.Context, time.Time) (time.Time, error) { journaled = true; return time.Now(), nil },
 			Restore: func(ctx context.Context) error {
 				restored = true

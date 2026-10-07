@@ -1,0 +1,364 @@
+//go:build linux
+
+package host
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/hostbox"
+	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostwrite"
+	"golang.org/x/sys/unix"
+)
+
+// Prelaunch prepares the session's empty parent group and journals it with
+// this controller's PID and process start before restore or materialization.
+// A failure or crash after it returns leaves the exact record root needs.
+func (a *ClaimRoleAssembly) Prelaunch(ctx context.Context, o hostclaim.Observed, work hostwrite.Work, in ClaimLaunchInputs) (*activator.RoleLaunch, error) {
+	if a == nil || a.Manager == nil || a.Journal == nil || a.Inventory == nil || work == nil || o.Claim == nil || o.Claim.Holder == nil {
+		return nil, hostwrite.ErrUnavailable
+	}
+	target, err := a.launchTarget(ctx, o)
+	if err != nil {
+		return nil, err
+	}
+	// The installation inventory is what root verifies a stop against. Without
+	// it the record could never be settled, so refuse before any effect.
+	inventory, err := a.Inventory.ReadExactStopInventory(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	if !inventory.Complete || inventory.Host != target.Host || inventory.Incarnation != target.Incarnation || inventory.InstallationStamp != target.Stamp || inventory.Box != target.Box || inventory.Enrollment != target.Enrollment || inventory.DirectoryRevision != target.DirectoryRevision {
+		return nil, hostbox.ErrTypedInventory
+	}
+	start, err := claimConstructionProcessStart()
+	if err != nil {
+		return nil, err
+	}
+	parentName := claimContainmentName(target)
+	parentPath, err := filepath.Rel("/sys/fs/cgroup", filepath.Join(a.Manager.Root(), cgroup.ExecName(parentName)))
+	if err != nil || !filepath.IsLocal(parentPath) {
+		return nil, hostwrite.ErrUnavailable
+	}
+	var parent *cgroup.Prepared
+	err = work.With(ctx, in.Identity, func() error {
+		var e error
+		if parent, e = a.Manager.PrepareStrict(parentName, in.Limit); e != nil {
+			return e
+		}
+		id, e := parent.Identity()
+		if e != nil {
+			return e
+		}
+		return a.Journal.Prelaunch(ctx, hostbox.LaunchInventory{ControllerPID: os.Getpid(), ProcessStart: start, Target: target, Groups: []hostbox.LaunchGroup{{RelativePath: parentPath, Device: id.Device, Inode: id.Inode}}, NoState: true})
+	})
+	if err != nil {
+		if parent != nil {
+			err = errors.Join(err, parent.Close())
+		}
+		return nil, err
+	}
+	return &activator.RoleLaunch{Parent: parent, ParentPath: parentPath, CgroupRoot: "/sys/fs/cgroup", Target: target, Work: work, Identity: in.Identity, Journal: a.Journal}, nil
+}
+
+// Launch completes the pre-launch record after restore and materialization.
+// It reuses that exact parent group; it never creates a second record.
+func (a *ClaimRoleAssembly) Launch(ctx context.Context, o hostclaim.Observed, work hostwrite.Work, in ClaimLaunchInputs, pre *activator.RoleLaunch) (*activator.RoleLaunch, error) {
+	if a == nil || a.Manager == nil || a.Journal == nil || a.Inventory == nil || work == nil || pre == nil || pre.Parent == nil || pre.Journal != a.Journal || o.Claim == nil || o.Claim.Holder == nil || !filepath.IsAbs(in.DBPath) {
+		return nil, hostwrite.ErrUnavailable
+	}
+	target, err := a.launchTarget(ctx, o)
+	if err != nil {
+		return nil, err
+	}
+	if !hostbox.SameLaunchOwner(pre.Target, target) {
+		return nil, hostbox.ErrChanged
+	}
+	parentID, err := pre.Parent.Identity()
+	if err != nil {
+		return nil, err
+	}
+	recorded, err := a.Journal.Read(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	if recorded.ControllerPID != os.Getpid() || len(recorded.Groups) == 0 || recorded.Groups[0] != (hostbox.LaunchGroup{RelativePath: pre.ParentPath, Device: parentID.Device, Inode: parentID.Inode}) {
+		return nil, hostbox.ErrChanged
+	}
+	inventory, err := a.Inventory.ReadExactStopInventory(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	if !inventory.Complete || inventory.Host != target.Host || inventory.Incarnation != target.Incarnation || inventory.InstallationStamp != target.Stamp || inventory.Box != target.Box || inventory.Enrollment != target.Enrollment || inventory.DirectoryRevision != target.DirectoryRevision {
+		return nil, hostbox.ErrTypedInventory
+	}
+	expectedOwner := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%s", target.Host, target.Incarnation, target.Stamp, target.Box)))
+	owner := hex.EncodeToString(expectedOwner[:])
+	stateDir := filepath.Clean(filepath.Dir(in.DBPath))
+	owned := false
+	for _, entry := range inventory.Entries {
+		root, ok := a.ManagedRoots[entry.ManagedRoot]
+		if !ok || !filepath.IsAbs(root) || entry.Kind != "path" || entry.Materialization != "materialized" || entry.Type != unix.S_IFDIR || entry.Ownership != owner {
+			continue
+		}
+		relative := filepath.Clean(entry.RelativePath)
+		if filepath.IsAbs(relative) || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			return nil, hostbox.ErrChanged
+		}
+		if filepath.Join(root, relative) != stateDir {
+			continue
+		}
+		var stat unix.Stat_t
+		if err = unix.Lstat(stateDir, &stat); err != nil {
+			return nil, err
+		}
+		if stat.Mode&unix.S_IFMT != unix.S_IFDIR || uint64(stat.Dev) != entry.Device || stat.Ino != entry.Inode {
+			return nil, hostbox.ErrChanged
+		}
+		owned = true
+	}
+	if !owned {
+		return nil, hostwrite.ErrUnavailable
+	}
+	launch := *pre
+	launch.Target, launch.Work, launch.Identity = target, work, in.Identity
+	var mu sync.Mutex
+	launch.Initialize = func(ctx context.Context) error {
+		mu.Lock()
+		defer mu.Unlock()
+		files := []hostbox.LaunchFile{}
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			path := in.DBPath + suffix
+			fd, e := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+			if errors.Is(e, os.ErrNotExist) && suffix != "" {
+				continue
+			}
+			if errors.Is(e, os.ErrNotExist) && suffix == "" && in.Empty {
+				fd, e = unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+				if e == nil {
+					e = unix.Fsync(fd)
+					if e != nil {
+						unix.Close(fd)
+					}
+				}
+			}
+			if e != nil {
+				return e
+			}
+			var stat unix.Stat_t
+			e = unix.Fstat(fd, &stat)
+			closeErr := unix.Close(fd)
+			if e != nil || closeErr != nil {
+				return errors.Join(e, closeErr)
+			}
+			if stat.Mode&unix.S_IFMT != unix.S_IFREG {
+				return hostbox.ErrChanged
+			}
+			files = append(files, hostbox.LaunchFile{Device: uint64(stat.Dev), Inode: stat.Ino})
+		}
+		if len(files) == 0 {
+			return hostwrite.ErrUnavailable
+		}
+		// The pre-launch record already exists; files join it before Start.
+		for _, f := range files {
+			if err := a.Journal.RecordFile(ctx, target, f); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	launch.Executable = func(ctx context.Context, cmd *exec.Cmd) (*os.File, error) {
+		return verifiedClaimExecutable(ctx, cmd, in.Executable, in.ExecutableSHA256)
+	}
+	return &launch, nil
+}
+
+func verifiedClaimExecutable(ctx context.Context, cmd *exec.Cmd, path, digest string) (*os.File, error) {
+	if cmd == nil || cmd.Path != path || !filepath.IsAbs(path) || len(digest) != 64 {
+		return nil, hostwrite.ErrUnavailable
+	}
+	expected, err := hex.DecodeString(digest)
+	if err != nil || len(expected) != sha256.Size {
+		return nil, hostwrite.ErrUnavailable
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	refuse := func(e error) (*os.File, error) { f.Close(); return nil, e }
+	var before unix.Stat_t
+	if err = unix.Fstat(fd, &before); err != nil {
+		return refuse(err)
+	}
+	if before.Mode&unix.S_IFMT != unix.S_IFREG || before.Mode&0111 == 0 || before.Mode&0022 != 0 {
+		return refuse(hostbox.ErrChanged)
+	}
+	hash := sha256.New()
+	buffer := make([]byte, 128<<10)
+	for {
+		if err = ctx.Err(); err != nil {
+			return refuse(err)
+		}
+		n, e := f.Read(buffer)
+		if n > 0 {
+			_, _ = hash.Write(buffer[:n])
+		}
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			return refuse(e)
+		}
+	}
+	var after unix.Stat_t
+	if err = unix.Fstat(fd, &after); err != nil {
+		return refuse(err)
+	}
+	if before.Dev != after.Dev || before.Ino != after.Ino || before.Size != after.Size || before.Mtim != after.Mtim || before.Ctim != after.Ctim || hex.EncodeToString(hash.Sum(nil)) != strings.ToLower(digest) {
+		return refuse(hostbox.ErrChanged)
+	}
+	if _, err = f.Seek(0, 0); err != nil {
+		return refuse(err)
+	}
+	return f, nil
+}
+
+func claimReadyPeer(conn net.Conn, pid int) error {
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok || pid <= 0 {
+		return hostwrite.ErrUnavailable
+	}
+	raw, err := unixConn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var peer *unix.Ucred
+	var socketErr error
+	if err = raw.Control(func(fd uintptr) { peer, socketErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) }); err != nil {
+		return err
+	}
+	if socketErr != nil {
+		return socketErr
+	}
+	if peer == nil || peer.Pid <= 0 {
+		return hostwrite.ErrUnavailable
+	}
+	if int(peer.Pid) != pid {
+		return hostbox.ErrChanged
+	}
+	return nil
+}
+
+// Preflight refuses before retry reservation, admission or state preparation.
+// Nested exec uses main's systemd-backed isolated launcher. Neither that door
+// nor flat exec can carry a claim reservation yet.
+func (a *ClaimRoleAssembly) Preflight(context.Context, ClaimLaunchInputs) error {
+	return activator.ErrClaimIsolationUnavailable
+}
+
+func (a *ClaimRoleAssembly) PrepareState(ctx context.Context, o hostclaim.Observed, work hostwrite.Work, in ClaimLaunchInputs) error {
+	if a == nil || a.Inventory == nil || work == nil || o.Claim == nil || o.Claim.Holder == nil || !filepath.IsAbs(in.DBPath) {
+		return hostwrite.ErrUnavailable
+	}
+	actor, err := a.Identity.Verify(ctx)
+	if err != nil {
+		return err
+	}
+	return work.With(ctx, in.Identity, func() error {
+		h := o.Claim.Holder
+		inventory, err := a.Inventory.ReadInstallation(ctx, o.Host, h.Incarnation, h.Stamp)
+		if err != nil {
+			return err
+		}
+		if !inventory.Complete || inventory.Host != o.Host || inventory.Incarnation != h.Incarnation || inventory.InstallationStamp != h.Stamp || inventory.Box != actor.Box || inventory.Enrollment != actor.Enrollment || inventory.DirectoryRevision != strconv.FormatUint(actor.Revision, 10) {
+			return hostbox.ErrTypedInventory
+		}
+		root := a.ManagedRoots["data"]
+		relative, err := filepath.Rel(root, filepath.Dir(in.DBPath))
+		if err != nil || !filepath.IsLocal(relative) || relative == "." {
+			return hostbox.ErrChanged
+		}
+		ownerDigest := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%s", o.Host, h.Incarnation, h.Stamp, actor.Box)))
+		owner := hex.EncodeToString(ownerDigest[:])
+		index := -1
+		for i, e := range inventory.Entries {
+			if e.Kind == "path" && e.ManagedRoot == "data" && e.RelativePath == relative {
+				if index != -1 || e.Ownership != owner {
+					return hostbox.ErrTypedInventory
+				}
+				index = i
+			}
+		}
+		fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		defer func() { unix.Close(fd) }()
+		components := strings.Split(filepath.ToSlash(relative), "/")
+		for _, part := range components[:len(components)-1] {
+			next, e := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			if e != nil {
+				return e
+			}
+			unix.Close(fd)
+			fd = next
+		}
+		leaf := components[len(components)-1]
+		var stat unix.Stat_t
+		err = unix.Fstatat(fd, leaf, &stat, unix.AT_SYMLINK_NOFOLLOW)
+		if err == nil {
+			if index < 0 {
+				return hostbox.ErrTypedInventory
+			}
+			e := inventory.Entries[index]
+			if e.Materialization != "materialized" || stat.Mode&unix.S_IFMT != unix.S_IFDIR || uint64(stat.Dev) != e.Device || stat.Ino != e.Inode {
+				return hostbox.ErrTypedInventory
+			}
+			return nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if index >= 0 && inventory.Entries[index].Materialization == "materialized" {
+			return hostbox.ErrChanged
+		}
+		if index < 0 {
+			sum := sha256.Sum256([]byte(owner + "\x00state-dir\x00" + relative))
+			inventory.Entries = append(inventory.Entries, hostbox.StopInventoryEntry{Kind: "path", ArtifactID: hex.EncodeToString(sum[:]), ManagedRoot: "data", RelativePath: relative, Ownership: owner, Type: unix.S_IFDIR, Materialization: "intended"})
+			index = len(inventory.Entries) - 1
+			if err = a.Inventory.WriteStopInventory(ctx, inventory); err != nil {
+				return err
+			}
+		}
+		if err = unix.Mkdirat(fd, leaf, 0700); err != nil {
+			return err
+		}
+		if err = unix.Fstatat(fd, leaf, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return err
+		}
+		if err = unix.Fsync(fd); err != nil {
+			return err
+		}
+		entry := &inventory.Entries[index]
+		entry.Device = uint64(stat.Dev)
+		entry.Inode = stat.Ino
+		entry.Type = unix.S_IFDIR
+		entry.Materialization = "materialized"
+		return a.Inventory.WriteStopInventory(ctx, inventory)
+	})
+}

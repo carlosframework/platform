@@ -163,7 +163,9 @@ func (m *Manager) Root() string {
 // failure — v1-only box, old unit file without Delegate=, a test, darwin —
 // returns nil with one logged line, and every spawn behaves exactly as
 // today. Fail toward absent readings, never toward a broken spawn path.
-func Setup(logf func(string, ...any)) *Manager {
+func Setup(logf func(string, ...any)) *Manager          { return setup(logf, false) }
+func SetupRetaining(logf func(string, ...any)) *Manager { return setup(logf, true) }
+func setup(logf func(string, ...any), retain bool) *Manager {
 	b, err := os.ReadFile("/proc/self/cgroup")
 	if err != nil {
 		logf("agent: exec-child accounting disabled: %v", err)
@@ -174,7 +176,7 @@ func Setup(logf func(string, ...any)) *Manager {
 		logf("agent: exec-child accounting disabled: no cgroup v2 path in /proc/self/cgroup")
 		return nil
 	}
-	m, err := SetupAt(filepath.Join("/sys/fs/cgroup", rel), logf)
+	m, err := setupAt(filepath.Join("/sys/fs/cgroup", rel), logf, retain)
 	if err != nil {
 		logf("agent: exec-child accounting disabled (no delegated subtree — unit file without Delegate=?): %v", err)
 		return nil
@@ -188,6 +190,12 @@ func Setup(logf func(string, ...any)) *Manager {
 // enable controllers — cgroup v2 refuses subtree_control writes while the
 // cgroup itself still has member processes ("no internal processes").
 func SetupAt(root string, logf func(string, ...any)) (*Manager, error) {
+	return setupAt(root, logf, false)
+}
+func SetupAtRetaining(root string, logf func(string, ...any)) (*Manager, error) {
+	return setupAt(root, logf, true)
+}
+func setupAt(root string, logf func(string, ...any), retain bool) (*Manager, error) {
 	// 1. Probe live delegation: both control files must be writable by us.
 	// systemd chowns exactly these to User= when Delegate= is set; without
 	// it this open is the cheap, side-effect-free "no" that keeps an
@@ -218,7 +226,9 @@ func SetupAt(root string, logf func(string, ...any)) (*Manager, error) {
 	// 4. Sweep per-host dirs a previous agent left behind — empty after a
 	// restart killed their members. rmdir refuses a non-empty dir, which is
 	// exactly the tolerance we want.
-	m.sweepStale()
+	if !retain {
+		m.sweepStale()
+	}
 	return m, nil
 }
 

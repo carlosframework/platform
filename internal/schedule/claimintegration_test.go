@@ -61,6 +61,10 @@ func TestRunnerChangedSelectionAfterDeliveryWritesNoBookkeeping(t *testing.T) {
 	delivery := pausedDelivery{started: make(chan struct{}), resume: make(chan struct{})}
 	events := atomic.Int64{}
 	r := &Runner{
+		StartDelivery: func(ctx context.Context, w hostwrite.Work, _ registry.Route, _ registry.Timer) (context.Context, func(), error) {
+			err := w.With(ctx, hostwrite.Identity{}, func() error { return nil })
+			return ctx, func() {}, err
+		},
 		Reg: reg, Deliver: delivery, Now: func() time.Time { return now }, Timeout: time.Minute,
 		Token:      func(string) (string, error) { return "token", nil },
 		Event:      func(registry.Route, string, string) { events.Add(1) },
@@ -221,4 +225,13 @@ func TestConvergerRegistrationMutationsPreserveReplacement(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (d pausedDelivery) DeliverClaim(ctx context.Context, rt registry.Route, req *http.Request, admit func(context.Context) (context.Context, func(), error)) (int, error) {
+	child, finish, err := admit(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer finish()
+	return d.Deliver(child, rt, req)
 }

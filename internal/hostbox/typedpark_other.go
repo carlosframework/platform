@@ -16,3 +16,5 @@ func (TypedParker) CaptureArtifact(string, string, string, ArtifactKind) (Artifa
 	return Artifact{}, ErrTypedParkUnsupported
 }
 func (TypedParker) Park(context.Context, string, Artifact) error { return ErrTypedParkUnsupported }
+
+func (TypedParker) VerifyEmptyDirectory(Artifact) error { return ErrTypedParkUnsupported }

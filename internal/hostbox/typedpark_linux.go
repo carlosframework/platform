@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -195,6 +197,40 @@ func syncFDs(a, b int) error {
 	}
 	if err := unix.Fsync(b); err != nil {
 		return fmt.Errorf("sync destination: %w", err)
+	}
+	return nil
+}
+
+// VerifyEmptyDirectory reads the captured directory itself, with no symlink
+// traversal. The caller still parks by the same recorded inode under cleanup.
+func (p TypedParker) VerifyEmptyDirectory(a Artifact) error {
+	if err := p.validate(); err != nil {
+		return err
+	}
+	root, ok := p.Roots[a.Root]
+	if !ok || !managedName(a.Name) || a.Type != unix.S_IFDIR {
+		return ErrTypedInventory
+	}
+	parent, err := openParent(root, a.Name, false)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(parent.dir)
+	fd, err := unix.Openat(parent.dir, parent.base, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), a.Name)
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if !sameArtifact(a, &st) {
+		return ErrChanged
+	}
+	if names, err := f.Readdirnames(1); len(names) != 0 || !errors.Is(err, io.EOF) {
+		return ErrChanged
 	}
 	return nil
 }

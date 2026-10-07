@@ -17,27 +17,7 @@ func spawnClaimedBefore(ctx context.Context, enabled bool, manager *cgroup.Manag
 		cmd, err := manager.Start(host, limit, build)
 		return cmd, nil, err
 	}
-	if selected == nil || build == nil {
-		return nil, nil, hostwrite.ErrUnavailable
-	}
-	var cmd *exec.Cmd
-	var prepared *cgroup.Prepared
-	err := selected.With(ctx, identity, func() error {
-		var err error
-		prepared, err = manager.PrepareStrict(host, limit)
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if before != nil {
-			if err := before(); err != nil {
-				return err
-			}
-		}
-		cmd = build()
-		return prepared.Start(cmd)
-	})
-	return cmd, prepared, err
+	// Main's isolated root launcher does not yet consume claim reservations.
+	// Keep this old helper closed even if a future caller reintroduces it.
+	return nil, nil, ErrClaimIsolationUnavailable
 }

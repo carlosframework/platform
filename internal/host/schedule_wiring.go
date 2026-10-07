@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"log"
 	"net/http"
 	"net/http/httputil"
@@ -367,6 +368,12 @@ func closeIdle(h http.Handler) {
 }
 
 func (d *activatorDeliverer) Deliver(ctx context.Context, rt registry.Route, req *http.Request) (int, error) {
+	return d.deliverSelected(ctx, rt, req, nil)
+}
+func (d *activatorDeliverer) DeliverClaim(ctx context.Context, rt registry.Route, req *http.Request, admit func(context.Context) (context.Context, func(), error)) (int, error) {
+	return d.deliverSelected(ctx, rt, req, admit)
+}
+func (d *activatorDeliverer) deliverSelected(ctx context.Context, rt registry.Route, req *http.Request, admit func(context.Context) (context.Context, func(), error)) (int, error) {
 	if rt.Socket == "" {
 		// An addr-backed (or tunnel-backed) route has no socket to dial from
 		// here. Converge only ever writes rows for exec-backed instances, so
@@ -375,6 +382,20 @@ func (d *activatorDeliverer) Deliver(ctx context.Context, rt registry.Route, req
 		return 0, errors.New("no socket for route " + rt.Host)
 	}
 	proxy := d.proxyFor(rt.Socket)
+	var admissionErr error
+	if admit != nil {
+		next := proxy
+		proxy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			call, finish, err := admit(r.Context())
+			if err != nil {
+				admissionErr = errors.Join(hostwrite.ErrUnavailable, err)
+				http.Error(w, "instance timer authority changed", http.StatusServiceUnavailable)
+				return
+			}
+			defer finish()
+			next.ServeHTTP(w, r.WithContext(call))
+		})
+	}
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// ServeScheduled, not ServeHTTP: a tick wakes the instance and is
 		// held in flight for its duration, but must not reset the idle
@@ -386,6 +407,9 @@ func (d *activatorDeliverer) Deliver(ctx context.Context, rt registry.Route, req
 		}
 	})
 	status, err := deliverVia(ctx, h, rt, req)
+	if admissionErr != nil {
+		return 0, admissionErr
+	}
 	if err != nil {
 		// Anything that did not come back as an HTTP status — a wake the
 		// activator refused, a delivery that ran past its deadline — retires

@@ -1173,6 +1173,10 @@ func (a *systemApplier) journal(j systemJournal) error {
 // next boot — then daemon-reload. Never the staging root's data/: it holds
 // a 0-byte registry.db.
 func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, remove []string) error {
+	claimSettings, settingsErr := readClaimUnitSettings(filepath.Join(a.etcDir, "carlos", "host.env"))
+	if settingsErr != nil {
+		a.ops.logf("system apply: instance-control unit settings: %v", settingsErr)
+	}
 	unitDir := filepath.Join(a.etcDir, "systemd", "system")
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {
 		return err
@@ -1183,12 +1187,26 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 		}
 		os.Remove(filepath.Join(unitDir, u))
 	}
+	beforeControl, err := os.ReadFile(filepath.Join(unitDir, claimControlUnit))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	entries, err := os.ReadDir(filepath.Join(stagedRoot, "etc", "systemd", "system"))
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
 		if e.IsDir() {
+			continue
+		}
+		if e.Name() == claimControlUnit {
+			b, err := os.ReadFile(filepath.Join(stagedRoot, "etc", "systemd", "system", e.Name()))
+			if err != nil {
+				return err
+			}
+			if err := writeFileDurable(filepath.Join(unitDir, e.Name()), claimUnitContent(e.Name(), b, claimSettings), 0644); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := copyFileDurable(filepath.Join(stagedRoot, "etc", "systemd", "system", e.Name()), filepath.Join(unitDir, e.Name()), 0o644); err != nil {
@@ -1244,8 +1262,14 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 	if _, err := a.ops.run(ctx, systemVersionWait, "systemd-tmpfiles", "--create", dst); err != nil {
 		a.ops.logf("system apply: systemd-tmpfiles: %v (continuing, as the script does)", err)
 	}
-	_, err = a.ops.systemctl("daemon-reload")
-	return err
+	if _, err = a.ops.systemctl("daemon-reload"); err != nil {
+		return err
+	}
+	afterControl, err := os.ReadFile(filepath.Join(unitDir, claimControlUnit))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return restartClaimControl(filepath.Join(unitDir, claimControlUnit), beforeControl, afterControl, a.ops.systemctl)
 }
 
 // restartEdge resets the failure counter FIRST — a unit that hit its start

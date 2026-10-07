@@ -1,0 +1,90 @@
+package host
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"path/filepath"
+	"time"
+
+	"github.com/carlosframework/platform/internal/hostbox"
+	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostguard"
+)
+
+type coldHandoverRequest struct {
+	Prior hostguard.FenceTarget
+	Next  hostbox.ColdSuccessor
+}
+
+func (h ClaimRootHTTP) serveColdHandover(w http.ResponseWriter, r *http.Request, peer StopPeer) {
+	var request coldHandoverRequest
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 32<<10))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF || request.Prior.Box != h.Reconcile.Box || request.Prior.Enrollment != h.Reconcile.Enrollment {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if request.Prior.BootID != peer.BootID || request.Prior.ControllerID != peer.ControllerID {
+		// ServeHTTP authenticates the live requester independently. Recovery
+		// preserves the predecessor's recorded tuple; only its exact completed
+		// root receipt grants cleanup authority, never the requester's tuple.
+		receipt, err := h.Stop.Coordinator.Guard.FenceReceiptFor(r.Context(), request.Prior)
+		if err != nil || verifyRetirementReceipt(r.Context(), receipt) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+	}
+	if h.Launches == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	handover := hostbox.ColdHandover{Guard: h.Stop.Coordinator.Guard, Claims: h.Stop.Coordinator.Evidence, Registry: h.Reconcile.Registry, Inventory: h.Reconcile.Inventory, Launches: h.Launches, Roots: h.Roots, JournalDir: filepath.Join(h.Reconcile.Retirement.JournalDir, "cold"), VerifyReceipt: verifyRetirementReceipt}
+	if err := handover.Run(r.Context(), request.Prior, request.Next); err != nil {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+func coldAdmissionHook(guard hostguard.Guard, identity hostbox.IdentityProvider, socket string) func(context.Context, hostclaim.Observed, hostclaim.Observed) error {
+	return func(ctx context.Context, prior, admitted hostclaim.Observed) error {
+		if prior.Claim == nil || prior.Claim.Holder == nil || admitted.Claim == nil || admitted.Claim.Holder == nil || prior.Host != admitted.Host {
+			return hostbox.ErrChanged
+		}
+		old, next := prior.Claim.Holder, admitted.Claim.Holder
+		receipt, err := guard.CompletedColdPredecessor(ctx, prior.Host, hostguard.Captured{Incarnation: old.Incarnation, Stamp: old.Stamp}, old.Session, prior.Claim.Op.ID, prior.Claim.Op.Phase)
+		if err != nil {
+			return err
+		}
+		actor, err := identity.Verify(ctx)
+		if err != nil {
+			return err
+		}
+		request := coldHandoverRequest{Prior: receipt.Target, Next: hostbox.ColdSuccessor{Host: admitted.Host, Incarnation: next.Incarnation, Stamp: next.Stamp, Session: next.Session, Generation: next.Generation, Box: actor.Box, Enrollment: actor.Enrollment, DirectoryRevision: fmt.Sprint(actor.Revision), ETag: admitted.ETag, Op: admitted.Claim.Op.ID, Phase: admitted.Claim.Op.Phase}}
+		body, err := json.Marshal(request)
+		if err != nil {
+			return err
+		}
+		transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		}}
+		defer transport.CloseIdleConnections()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://instance-control/claim/handover", bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		response, err := (&http.Client{Transport: transport, Timeout: 2 * time.Minute}).Do(req)
+		if err != nil {
+			return err
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusNoContent {
+			return hostbox.ErrChanged
+		}
+		return nil
+	}
+}

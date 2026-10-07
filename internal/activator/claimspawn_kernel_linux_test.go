@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/cgroup"
-	"github.com/carlosframework/platform/internal/hostwrite"
 )
 
 func TestClaimSpawnKernelChild(t *testing.T) {
@@ -21,7 +20,7 @@ func TestClaimSpawnKernelChild(t *testing.T) {
 	time.Sleep(time.Minute)
 }
 
-func TestClaimSpawnCleanupRespawn(t *testing.T) {
+func TestClaimContainmentCleanupRespawn(t *testing.T) {
 	if os.Getenv("CARLOS_CLAIM_SPAWN_KERNEL") != "1" {
 		t.Skip("requires a disposable delegated user service")
 	}
@@ -30,7 +29,6 @@ func TestClaimSpawnCleanupRespawn(t *testing.T) {
 		t.Fatal("missing delegated cgroup")
 	}
 	const host = "claimspawn.example"
-	calls := 0
 	dir := t.TempDir()
 	build := func() *exec.Cmd {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestClaimSpawnKernelChild$", "-test.count=1")
@@ -39,7 +37,14 @@ func TestClaimSpawnCleanupRespawn(t *testing.T) {
 		return cmd
 	}
 	for attempt := range 2 {
-		cmd, prepared, err := spawnClaimed(t.Context(), true, manager, host, cgroup.TierDefault, claimSpawnWork{false, &calls}, hostwrite.Identity{}, build)
+		// This tests the cgroup primitive with a synthetic test child. It
+		// grants no claim launch authority and is not a tenant-isolation test.
+		prepared, err := manager.PrepareStrict(host, cgroup.TierDefault)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := build()
+		err = prepared.Start(cmd)
 		if err != nil || cmd == nil || prepared == nil {
 			t.Fatalf("spawn %d: cmd=%v prepared=%v err=%v", attempt, cmd, prepared, err)
 		}
@@ -77,8 +82,5 @@ func TestClaimSpawnCleanupRespawn(t *testing.T) {
 		if err := prepared.Close(); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if calls != 2 {
-		t.Fatal(calls)
 	}
 }
