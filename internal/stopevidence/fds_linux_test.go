@@ -265,3 +265,48 @@ func TestFDHoldersUnsharedThread(t *testing.T) {
 		t.Fatalf("unshared thread holder: %v %v", got, err)
 	}
 }
+
+// A writer holding the database through another name (a hard link, another
+// mount of the same file system) holds the same inode; the scan must see it.
+func TestFDHoldersMatchesTheInodeNotOnlyThePath(t *testing.T) {
+	root, dir := t.TempDir(), t.TempDir()
+	db, alias := filepath.Join(dir, "data.db"), filepath.Join(dir, "alias.db")
+	if err := os.WriteFile(db, []byte("db"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(db, alias); err != nil {
+		t.Fatal(err)
+	}
+	fd := filepath.Join(root, "40", "task", "40", "fd")
+	if err := os.MkdirAll(fd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(alias, filepath.Join(fd, "0")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := FDHolders(root, []string{db, db + "-wal"})
+	if err != nil || !reflect.DeepEqual(got, []int{40}) {
+		t.Fatalf("hard-linked holder missed: %v %v", got, err)
+	}
+	ops := realFDOps()
+	stat := ops.stat
+	ops.stat = func(p string) (os.FileInfo, error) {
+		if p == filepath.Join(fd, "0") {
+			return nil, syscall.EACCES
+		}
+		return stat(p)
+	}
+	if got, err := fdHolders(t.Context(), root, []string{db}, ops); !errors.Is(err, ErrIncomplete) || got != nil {
+		t.Fatalf("unreadable fd counted as not holding: %v %v", got, err)
+	}
+	ops = realFDOps()
+	ops.stat = func(p string) (os.FileInfo, error) {
+		if p == db {
+			return nil, syscall.EACCES
+		}
+		return stat(p)
+	}
+	if got, err := fdHolders(t.Context(), root, []string{db}, ops); !errors.Is(err, ErrIncomplete) || got != nil {
+		t.Fatalf("unreadable wanted path accepted: %v %v", got, err)
+	}
+}

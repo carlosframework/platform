@@ -37,6 +37,23 @@ func fdHolders(ctx context.Context, procRoot string, paths []string, ops fdOps) 
 		}
 		wanted[filepath.Clean(path)] = true
 	}
+	// The same file reached by another name (a hard link, another mount of
+	// the file system) is the same inode: match on device and inode too.
+	inodes := map[fileID]bool{}
+	for path := range wanted {
+		fi, err := ops.stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %w", ErrIncomplete, path, err)
+		}
+		if id, ok := idOf(fi); ok {
+			inodes[id] = true
+		} else {
+			return nil, fmt.Errorf("%w: %s: no inode", ErrIncomplete, path)
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -84,10 +101,25 @@ func fdHolders(ctx context.Context, procRoot string, paths []string, ops fdOps) 
 				if err != nil {
 					return nil, fmt.Errorf("%w: pid %d tid %d fd %s: %w", ErrIncomplete, pid, tid, fd.Name(), err)
 				}
-				if !filepath.IsAbs(target) {
+				if filepath.IsAbs(target) && (wanted[filepath.Clean(target)] || wanted[filepath.Clean(strings.TrimSuffix(target, " (deleted)"))]) {
+					found = true
 					continue
 				}
-				if wanted[filepath.Clean(target)] || wanted[filepath.Clean(strings.TrimSuffix(target, " (deleted)"))] {
+				if len(inodes) == 0 || !filepath.IsAbs(target) {
+					continue // sockets, pipes and anon inodes name no file
+				}
+				// Stat through the fd link reaches the open file itself, whatever
+				// name it was opened by. An unreadable entry fails the whole scan.
+				fi, err := ops.stat(filepath.Join(fdDir, fd.Name()))
+				if procGone(err) {
+					continue
+				}
+				if err != nil {
+					return nil, fmt.Errorf("%w: pid %d tid %d fd %s: %w", ErrIncomplete, pid, tid, fd.Name(), err)
+				}
+				if id, ok := idOf(fi); !ok {
+					return nil, fmt.Errorf("%w: pid %d tid %d fd %s: no inode", ErrIncomplete, pid, tid, fd.Name())
+				} else if inodes[id] {
 					found = true
 				}
 			}
@@ -121,4 +153,14 @@ func readProcDir(path, owner string, ops fdOps) ([]os.DirEntry, error) {
 		}
 	}
 	return entries, err
+}
+
+type fileID struct{ dev, ino uint64 }
+
+func idOf(fi os.FileInfo) (fileID, bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fileID{}, false
+	}
+	return fileID{dev: uint64(st.Dev), ino: st.Ino}, true
 }
