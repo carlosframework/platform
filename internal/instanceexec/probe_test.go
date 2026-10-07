@@ -5,7 +5,6 @@ package instanceexec
 import (
 	"errors"
 	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -85,9 +84,6 @@ func goodEnv(t *testing.T) probeEnv {
 		abstractScoped: func() error { return nil },
 		selfCgroup:     func() (string, error) { return cg, nil },
 		ioEnforced:     func(string) bool { return true },
-		localAddrs: func() ([]netip.Addr, error) {
-			return []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("10.0.3.17")}, nil
-		},
 	}
 }
 

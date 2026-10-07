@@ -5,7 +5,6 @@ package instanceexec
 import (
 	"errors"
 	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -183,18 +182,13 @@ func TestScopeAbstractUnixRefusesAnOutsideName(t *testing.T) {
 }
 
 // An allowed resolver must open only a resolver (#214 item 3, review F1):
-// one that is an address of this box, or that answers on a non-DNS port,
-// fails resolver-ports.
+// one that answers on a non-DNS port fails resolver-ports. One that is an
+// address of this box is the control service's refusal (resolver-local).
 func TestProbeResolverPortsLine(t *testing.T) {
 	e := goodEnv(t)
 	if r := runChecks(e); verdict(r, "resolver-ports") != "ok" {
 		t.Fatalf("good fixture: resolver-ports = %s", verdict(r, "resolver-ports"))
 	}
-	e.localAddrs = func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("10.0.0.2")}, nil }
-	if r := runChecks(e); r.Ready || verdict(r, "resolver-ports") != "fail" {
-		t.Errorf("resolver on a box address yet ready=%v", r.Ready)
-	}
-	e = goodEnv(t)
 	e.connectTCP = func(addr string, _ time.Duration) error {
 		if addr == "10.0.0.2:22" {
 			return nil

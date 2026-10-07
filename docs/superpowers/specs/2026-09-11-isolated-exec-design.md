@@ -2101,10 +2101,17 @@ has a probe line, so `ready` reflects it):
   service re-opens the nameservers in that same file with
   `IPAddressAllow=` on `carlos-instances.slice`. Link-local resolvers
   are refused except 169.254.169.253: an allow carries no zone, so
-  `fe80::1` would open that address on every link. The probe's `dns`
-  and `resolver-ports` lines check that each allowed resolver is
-  reachable, is not an address of the box, and does not answer on
-  port 22. *Residuals:* an allowed upstream is open on every port (it
+  `fe80::1` would open that address on every link. A nameserver that
+  is one of the box's own addresses is never opened either: the
+  control service reads them from procfs (`/proc/net/fib_trie` LOCAL
+  routes, `/proc/net/if_inet6`) as it writes the allow, closes every
+  resolver if it cannot, and reports a refusal as a failing
+  `resolver-local` line. The probe's `dns` and `resolver-ports` lines
+  check from inside that each allowed resolver is reachable and does
+  not answer on port 22. (The probe made the local-address check
+  itself until v0.25.0, with `net.InterfaceAddrs`; that is netlink,
+  which the unit's `RestrictAddressFamilies=` refuses, so no box was
+  ever ready; #126.) *Residuals:* an allowed upstream is open on every port (it
   is a remote resolver, not the box), and a resolver change reaches
   running instances only at their next start. Loopback inside one instance is
   closed too, so a family that talks to itself over TCP loopback must

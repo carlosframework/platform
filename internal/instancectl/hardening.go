@@ -156,9 +156,10 @@ func ParseResolvers(b []byte) []netip.Addr {
 //     refused and the probe's dns line says so.
 //
 // Everything else is opened as a single address: the VPC resolver (VPC
-// base + 2, inside RFC 1918), fd00:ec2::253, or a public one. That the
-// address is not one of the box's own is checked by the probe, which can
-// see the interfaces; this service cannot (AF_UNIX only).
+// base + 2, inside RFC 1918), fd00:ec2::253, or a public one, unless it
+// is one of the box's own addresses, which only the box can say:
+// resolverAllow refuses those against localPrefixes, here, where the
+// allow is written (#126).
 func ResolverAllowed(a netip.Addr) (bool, string) {
 	switch {
 	case !a.IsValid():
@@ -181,22 +182,27 @@ func ResolverAllowed(a netip.Addr) (bool, string) {
 
 // resolverAllow is the IPAddressAllow= value for a resolv.conf: each
 // allowed nameserver as a single-address prefix, sorted and deduplicated
-// so the drop-in systemd writes does not churn.
-func resolverAllow(b []byte) []string {
+// so the drop-in systemd writes does not churn. A nameserver inside one
+// of the box's local prefixes is left out, and named in refused.
+func resolverAllow(b []byte, local []netip.Prefix) (allow, refused []string) {
 	seen := map[string]bool{}
-	var out []string
 	for _, a := range ParseResolvers(b) {
 		if ok, _ := ResolverAllowed(a); !ok {
 			continue
 		}
 		p := netip.PrefixFrom(a, a.BitLen()).String()
-		if !seen[p] {
-			seen[p] = true
-			out = append(out, p)
+		if seen[p] {
+			continue
 		}
+		seen[p] = true
+		if lp, ok := isLocal(a, local); ok {
+			refused = append(refused, fmt.Sprintf("%s is an address of this box (%s)", a, lp))
+			continue
+		}
+		allow = append(allow, p)
 	}
-	sort.Strings(out)
-	return out
+	sort.Strings(allow)
+	return allow, refused
 }
 
 // ResolvedConf is systemd-resolved's list of its upstreams. When it
@@ -221,21 +227,50 @@ func (s *Server) resolverFile() string {
 // a resolver that left the file is closed again. It runs before every
 // probe, so the allow is in place before the first start and follows a
 // resolver change within one probe period; the probe then checks the
-// result from inside.
-func (s *Server) allowResolvers(ctx context.Context) error {
+// result from inside. It returns the nameservers it refused for being
+// the box's own. When the box's addresses cannot be read, every resolver
+// is closed and the error returned: an allow that might name the box
+// itself is never written.
+func (s *Server) allowResolvers(ctx context.Context) (refused []string, err error) {
 	b, err := os.ReadFile(s.resolverFile())
 	if err != nil {
-		return err
+		return nil, err
+	}
+	var allow []string
+	local, lerr := s.localPrefixes()
+	if lerr == nil {
+		allow, refused = resolverAllow(b, local)
 	}
 	args := []string{"set-property", "--runtime", InstancesSlice, "IPAddressAllow="}
-	if allow := resolverAllow(b); len(allow) > 0 {
+	if len(allow) > 0 {
 		args = append(args, "IPAddressAllow="+strings.Join(allow, " "))
 	}
 	out, err := s.Systemctl(ctx, args...)
 	if err != nil {
-		return fmt.Errorf("%s: %s", strings.TrimSpace(out), err)
+		return nil, fmt.Errorf("%s: %s", strings.TrimSpace(out), err)
 	}
-	return nil
+	if lerr != nil {
+		return nil, fmt.Errorf("this box's addresses: %v; every resolver is closed", lerr)
+	}
+	return refused, nil
+}
+
+// localPrefixes is LocalAddrs, refusing when there is none.
+func (s *Server) localPrefixes() ([]netip.Prefix, error) {
+	if s.LocalAddrs == nil {
+		return nil, errors.New("no way to list them")
+	}
+	return s.LocalAddrs()
+}
+
+// resolverLocalLine is the verdict on allowResolvers' refusals, folded
+// into the probe's report: the probe cannot make this check from inside
+// its unit, which cannot list the box's addresses (#126).
+func resolverLocalLine(refused []string) VerdictLine {
+	if len(refused) > 0 {
+		return VerdictLine{Check: "resolver-local", Verdict: "fail", Detail: strings.Join(refused, "; ")}
+	}
+	return VerdictLine{Check: "resolver-local", Verdict: "ok"}
 }
 
 // The data disk (#214 item 1). Every instance's directory, the registry,

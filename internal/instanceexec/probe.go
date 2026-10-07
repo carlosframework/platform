@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -70,9 +69,6 @@ type probeEnv struct {
 	selfCgroup func() (string, error)
 	// ioEnforced says whether io.weight has a controller behind it.
 	ioEnforced func(selfCgroup string) bool
-	// localAddrs are this box's interface addresses (the network
-	// namespace is the box's).
-	localAddrs func() ([]netip.Addr, error)
 }
 
 // cgroupMountpoint is the fixed system path the cgroup-ro-mount check
@@ -124,23 +120,7 @@ func productionProbeEnv() probeEnv {
 		abstractScoped: realAbstractCheck,
 		selfCgroup:     ownCgroupDir,
 		ioEnforced:     ioWeightEnforced,
-		localAddrs:     interfaceAddrs,
 	}
-}
-
-// interfaceAddrs lists the box's addresses, zones and prefixes dropped.
-func interfaceAddrs() ([]netip.Addr, error) {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]netip.Addr, 0, len(addrs))
-	for _, a := range addrs {
-		if p, err := netip.ParsePrefix(a.String()); err == nil {
-			out = append(out, p.Addr().WithZone("").Unmap())
-		}
-	}
-	return out, nil
 }
 
 // ownCgroupDir is /sys/fs/cgroup plus this process's unified-hierarchy
