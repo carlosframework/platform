@@ -17,6 +17,9 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	if s.refuseTemporary(w, acct, app, "give it object storage") {
+		return
+	}
 	if s.cfg.Releases == nil {
 		storeNoBucket(w)
 		return

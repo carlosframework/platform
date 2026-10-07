@@ -136,10 +136,13 @@ first, or pick another name.
 
 `carlos apps delete` moves an app to the Trash. Every route drops, custom
 domains included, the name stays reserved, and you have thirty days to
-`carlos apps restore` it. Restoring brings back releases, channels and the
-production flag exactly as they were, but no routes at all — not even the
-platform apex — so plan on adding those again. Delete is refused while the
-app is flagged production; clear the flag first.
+`carlos apps restore` it, or three for a temporary app. Restoring brings back
+releases, channels and the production flag exactly as they were, but no
+routes at all, not even the platform apex, so plan on adding those again.
+A temporary app is different: its instance records are kept in the Trash, so
+its hosts put its routes back on their next pass after a restore, with nothing
+to add by hand. Delete is refused while the app is flagged production. Clear
+the flag first.
 
 `--place fleet/<name>` at create, or `carlos apps place --target fleet/<name>`
 later, puts the app's routes and instances on a fleet your account owns.
@@ -169,6 +172,17 @@ Pass `-` instead of a path to clear it and go back to watching the header. It
 is worth setting on anything you deploy often. Without it, a green deploy tells
 you the release was adopted, not that the process running the old one ever
 restarted — and those look identical from outside.
+
+A temporary app is one `carlos deploy --temporary` created. When its time is
+up it moves to the Trash, and it is purged 3 days later instead of 30.
+`carlos apps ttl` moves its expiry, anywhere from an hour to 30 days from now.
+`carlos apps keep` makes it permanent, and it keeps its `tmp-` name.
+
+```sh
+carlos apps list
+carlos apps ttl --app tmp-docs 5d
+carlos apps keep --app tmp-docs
+```
 
 ### carlos ship
 
@@ -256,6 +270,17 @@ When `carlos deploy` creates your first app, it sends your timezone so the
 console can pick the region nearest you, and prints the choice. `--region
 <code>` chooses instead. On an app that already exists, `--region` must
 match the app's region, or deploy stops before shipping anything.
+
+`--temporary` creates a new app for a static site that cleans up after
+itself. It is named `tmp-` plus six random letters and digits, or
+`tmp-<name>` with `--app <name>`, and lives 7 days unless `--ttl` says
+otherwise (1h to 30d). `--ttl` on its own implies `--temporary`. A temporary
+app is served only at its own platform address, so `--host` and
+`--kind binary` are refused with it, and an account holds at most 20 of them.
+
+```sh
+carlos deploy --temporary --ttl 3d ./dist
+```
 
 #### Deploying one checkout to several places
 

@@ -48,6 +48,9 @@
 // member's own verb and destroy is the account owner's browser ceremony;
 // it is read whether or not a backend is configured.
 //
+// CARLOS_TEMPORARY_APPS=1 turns on temporary apps (carlos deploy
+// --temporary); off by default, see the temporary static sites rollout.
+//
 // Tenant email (task 17) reads CARLOS_MAIL_OPERATORS (comma-separated
 // addresses; narrows the fleet-operator bit further for the pause/cap
 // door only — see mailOperators' doc comment), CARLOS_MAIL_REGION,
@@ -322,6 +325,7 @@ func serve() {
 		StoreDeployment:           storeDeployment,
 		StoreMaxPerApp:            envCount("CARLOS_STORE_MAX_PER_APP", 0),
 		StoreOperators:            storeOperators(),
+		TemporaryApps:             os.Getenv("CARLOS_TEMPORARY_APPS") == "1",
 		// CARLOS_ACME_DELEGATION_ZONE — the same variable the edge reads
 		// (internal/edge/wildcard.go's newWildcardFromEnv) for the same
 		// delegated-ACME story; NewServer normalizes it (lowercase, trim).
@@ -400,6 +404,9 @@ func serve() {
 	// here, never in NewServer. It returns immediately when no engine is
 	// configured, which is every deployment that has not opted in.
 	go srv.StartScanPass(context.Background())
+	// The temporary-app expiry pass (internal/console/expirypass.go). Same
+	// placement rule as every pass above: started here, never in NewServer.
+	go srv.StartExpiryPass(context.Background())
 	// The relay's writer lease and its converging reconcile
 	// (internal/console/relayops.go). Same placement rule as every pass
 	// above, and it returns immediately when CARLOS_RELAY_REGIONS is empty —

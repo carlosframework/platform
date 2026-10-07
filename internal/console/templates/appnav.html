@@ -2,6 +2,13 @@
 <div class="pagehead">
   <p class="eyebrow">App · {{.Account.Name}}</p>
   <h1>{{.AppName}}</h1>
+  {{if not .ExpiresAt.IsZero}}
+  <p class="small">Temporary. It moves to the Trash on {{fmtTime .ExpiresAt}}, and is deleted 3 days after that.</p>
+  <form method="post" action="{{.Base}}/apps/{{.AppName}}/keep">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <button type="submit">Keep this app</button>
+  </form>
+  {{end}}
 </div>
 <nav class="tabs" aria-label="App sections">
   <a href="{{.Nav}}/apps/{{.AppName}}"{{if eq .ActiveTab "overview"}} aria-current="page"{{end}}>Overview</a>

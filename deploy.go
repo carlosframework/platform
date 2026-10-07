@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/caps"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // deployRegionPreflight is spec §11: --region on an EXISTING app is
@@ -83,13 +84,22 @@ func runDeploy(args []string) {
 	// both.
 	label := fs.String("label", "", "one line describing this release, for carlos releases and the console")
 	notes := fs.String("notes", "", "longer release notes")
+	temporary := fs.Bool("temporary", false, "create a new temporary app for this static site: named tmp-..., it moves to the Trash after --ttl and is purged 3 days later") // C11.21
+	ttlFlag := fs.String("ttl", "", "how long a temporary app lives, 1h to 30d (default 7d); implies --temporary")                                                           // C11.22
 	regionFlag := fs.String("region", "", flagRegionDeploy)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos deploy --app <a> [--version <sha>] [--kind binary|static] [--target linux-arm64] " +
 		"[--account <sqid-or-name>] [--account-id <sqid>] [--console <origin> | -d <destination>] [--capabilities <file.json>] " +
-		"[--channel <ch>] [--host <host>] [--region <code>] [--label <text>] [--notes <text>] [--timeout 120s] <files-or-site-dir>\n" +
+		"[--channel <ch>] [--host <host>] [--region <code>] [--label <text>] [--notes <text>] [--temporary] [--ttl 7d] [--timeout 120s] <files-or-site-dir>\n" + // C11.23
 		"or, in a project with saved defaults (or at a terminal, to create them): carlos deploy [-d <destination>]"
+	temp, ttl, terr := temporaryDeployFlags(*temporary, flagWasSet(fs, "ttl"), *ttlFlag, *hostFlag, flagWasSet(fs, "kind"), *kind, fs.NArg())
+	if terr != nil {
+		log.Fatalf("deploy: %v", terr)
+	}
+	if temp {
+		*kind = "static"
+	}
 	if *ver == "" {
 		*ver = gitShortHead()
 	}
@@ -117,12 +127,29 @@ func runDeploy(args []string) {
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	ctx := context.Background()
 
+	// A temporary app is created here, through /new-temporary, before
+	// anything ships (spec §3, §7). An older console answers 404 and nothing
+	// is created; a console that does not echo an expiry stops the deploy.
+	if temp {
+		res, err := createTemporary(ctx, sess, acct, *app, ttl, strings.TrimSpace(*regionFlag), detectTimezone(), randomTemporaryLabel)
+		if err != nil {
+			log.Fatalf("deploy: %v", err)
+		}
+		*app = res.App
+		fmt.Fprintf(stdout, "%s %s, a temporary app. It moves to the Trash %s, at %s\n", // C11.24
+			colorFor(stdout).ok("created"), res.App, inDuration(time.Until(res.ExpiresAt)), res.ExpiresAt.UTC().Format("2006-01-02 15:04 UTC"))
+		printAppRegion(stdout, res.Region, strings.TrimSpace(*regionFlag), false)
+		mutedf(stdout, "carlos apps keep --app %s makes it permanent", res.App) // C11.25
+	}
+
 	// What was resolved interactively THIS run — the one combined save
 	// offer at the end covers exactly these, never values that came from
 	// flags or from config (project-defaults spec, 2026-08-13).
 	newly := map[string]any{}
 
-	createdNow := false
+	// A temporary app was created just above, with --region in its create:
+	// there is no stored region to check --region against.
+	createdNow := temp
 	if *app == "" {
 		r, aerr := sess.defaultApp(ctx, acct, false)
 		var na *noAppsError
@@ -160,6 +187,9 @@ func runDeploy(args []string) {
 		if capsSet, err = readCapabilities(*capsFile, *app); err != nil {
 			log.Fatal(err)
 		}
+	}
+	if !temp && release.IsTemporaryName(*app) {
+		printTemporaryExpiry(ctx, sess, acct, *app)
 	}
 
 	if fs.NArg() == 0 {

@@ -210,6 +210,9 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	if s.refuseTemporary(w, acct, app, "serve anything but a static site at "+app+"'s own platform address") {
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
 	m, ok := s.sidecarManifest(ctx, w, acct, app)
@@ -471,6 +474,9 @@ func (s *Server) handleAPISidecarWake(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAPISidecarEnable(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
+		return
+	}
+	if s.refuseTemporary(w, acct, app, "serve anything but a static site at "+app+"'s own platform address") {
 		return
 	}
 	if !s.cli.write.allow(addr, time.Now()) {

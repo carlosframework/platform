@@ -440,6 +440,13 @@ func (s *Server) allowCreate(p Principal, now time.Time) bool {
 	return s.cli.svcCreate.allow(principalKey(p), now)
 }
 
+// allowTemporaryCreate is /new-temporary's budget: one limiter for both
+// principal kinds, keyed like allowCreate (principalKey), separate from it
+// so neither kind of create spends the other's day.
+func (s *Server) allowTemporaryCreate(p Principal, now time.Time) bool {
+	return s.cli.tempCreate.allow(principalKey(p), now)
+}
+
 func (s *Server) allowWrite(p Principal, now time.Time) bool {
 	if p.Kind == PrincipalUser {
 		return s.cli.write.allow(principalKey(p), now)

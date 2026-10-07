@@ -494,8 +494,9 @@ this same card.</p>
 <p class="small">Deleting puts {{.Detail.App}} in the account's
 <a href="{{.Nav}}/trash">trash</a>: hosts stop serving it on their next pass
 (custom domains included), and it is restorable for
-{{trashCooloffDays}} days before the platform destroys its releases for
-good.{{if .Detail.Production.On}} It is marked as production right now, which
+<strong class="restore-days">{{if .ExpiresAt.IsZero}}{{trashCooloffDays}}{{else}}{{temporaryCooloffDays}}{{end}} days</strong>
+before the platform destroys its releases for good.{{if not .ExpiresAt.IsZero}} It is a temporary app, so its
+window is shorter than usual.{{end}}{{if .Detail.Production.On}} It is marked as production right now, which
 blocks deletion — turn the safety delay off on the <a href="{{.Nav}}/apps/{{.AppName}}/releases">{{.DeploymentsCopy.History}}</a> tab first.{{end}}</p>
 <form method="post" action="{{.Base}}/apps/{{.Detail.App}}/delete" class="settings-row">
   <input type="hidden" name="csrf" value="{{.CSRF}}">

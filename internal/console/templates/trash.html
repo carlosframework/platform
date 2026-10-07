@@ -7,8 +7,10 @@
   its releases, its channels, its history — is still here. Restoring one brings all of that
   back with <strong>no routes</strong>: run <code>carlos add &lt;host&gt;</code> afterwards to
   serve it again.</p>
-<p class="small">Left alone, the platform destroys a trashed app on its own 30 days after it
-  was deleted, on the date in the last column. That is permanent — the objects go, and the
+<p class="small">A temporary app (named tmp-...) needs no carlos add: its instance records are kept
+  in the Trash, so hosts serve it again on their own once it is restored.</p>
+<p class="small">Left alone, the platform destroys a trashed app on its own on the date in the last column:
+  30 days after it was deleted, or 3 days for a temporary app. That is permanent. The objects go, and the
   name is free for anyone in this account to claim again.</p>
 <div class="tablewrap">
 <table>
@@ -32,11 +34,11 @@
 </div>
 {{if .IsOwner}}
 <h2>Delete now</h2>
-<p class="small">Deleting now does what the 30-day wait would eventually do, immediately and
+<p class="small">Deleting now does what the wait would do on its own, immediately and
   permanently: every object the app owns is destroyed and its name is freed. There is no undo
-  and no copy anywhere. Type the app's name to confirm, then confirm with your passkey — a
-  signed-in browser on its own isn't enough. An app still marked as production can't be
-  permanently deleted, whatever you type — turn its safety delay off first.</p>
+  and no copy anywhere. Type the app's name to confirm, then confirm with your passkey. A
+  signed-in browser on its own is not enough. An app still marked as production cannot be
+  permanently deleted, whatever you type. Turn its safety delay off first.</p>
 {{range .Trashed}}
 <form class="signin" method="post" action="{{$.Base}}/trash/delete">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">
@@ -48,7 +50,8 @@
 {{end}}
 {{end}}
 {{else}}
-<p>Nothing here. An app deleted with <code>carlos apps delete</code> waits in this Trash for
-  30 days — restorable the whole time — before the platform destroys it.</p>
+<p>Nothing here. An app deleted with <code>carlos apps delete</code> waits in this Trash,
+  restorable the whole time, until the platform destroys it: 30 days for most apps, 3 days for a
+  temporary one.</p>
 {{end}}
 {{template "bottom" .}}{{end}}

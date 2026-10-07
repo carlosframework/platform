@@ -876,3 +876,56 @@ func TestPurgeReleasesTheDomainClaim(t *testing.T) {
 		t.Fatalf("EnsureDomain after the purge = %v, want the claim released for anyone to take", err)
 	}
 }
+
+// Spec §9 "Deadline display": a temporary and a permanent app trashed
+// together show 3 and 30 days, on the Trash page and in the trash API.
+func TestTrashShowsEachAppsOwnDeadline(t *testing.T) {
+	fx := newConsoleFixture(t)
+	tempApp(t, fx, "tmp-a", time.Now().Add(24*time.Hour))
+	token := cliToken(t, fx, "paul@keymail.dev", "code-deadlines")
+	until := map[string]time.Time{}
+	for _, app := range []string{"tmp-a", "kass"} {
+		status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/"+app+"/delete", map[string]string{}, token)
+		if status != http.StatusOK {
+			t.Fatalf("delete %s = %d %v", app, status, out)
+		}
+		u, err := time.Parse(time.RFC3339, str(t, out, "restorable_until"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		until[app] = u
+	}
+	tmp, kass := lifeOf(t, fx, "tmp-a"), lifeOf(t, fx, "kass")
+	if want := time.Unix(tmp.DeletedAt, 0).Add(72 * time.Hour); !until["tmp-a"].Equal(want) {
+		t.Errorf("tmp-a restorable_until = %v, want %v", until["tmp-a"], want)
+	}
+	if want := time.Unix(kass.DeletedAt, 0).Add(30 * 24 * time.Hour); !until["kass"].Equal(want) {
+		t.Errorf("kass restorable_until = %v, want %v", until["kass"], want)
+	}
+	c, _ := signInAs(t, fx, "paul@keymail.dev", "code-deadlines-web")
+	_, _, page := get(t, c, fx.u("/trash"))
+	for app, u := range until {
+		if !strings.Contains(page, u.UTC().Format("2006-01-02 15:04 UTC")) {
+			t.Errorf("the Trash page does not show %s's deadline %v", app, u)
+		}
+	}
+}
+
+// Astra plan round 3: the delete confirmation on Settings promises the window
+// the app will actually get, before anything is deleted: 3 days for a
+// temporary app, 30 for a permanent one. The number sits in its own element
+// so the assertion survives any rewording of the sentence around it.
+func TestDeleteConfirmationNamesEachAppsWindow(t *testing.T) {
+	fx := newConsoleFixture(t)
+	tempApp(t, fx, "tmp-a", time.Now().Add(24*time.Hour))
+	c, _ := signInAs(t, fx, "paul@keymail.dev", "code-delete-window")
+	for app, days := range map[string]string{"tmp-a": "3", "kass": "30"} {
+		status, _, page := get(t, c, fx.u("/apps/"+app+"/settings/delete"))
+		if status != http.StatusOK {
+			t.Fatalf("%s delete settings = %d", app, status)
+		}
+		if want := `class="restore-days">` + days + ` days<`; !strings.Contains(page, want) {
+			t.Errorf("%s: the delete confirmation does not promise %s days (want %q in the page)", app, days, want)
+		}
+	}
+}

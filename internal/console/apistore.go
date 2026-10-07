@@ -365,6 +365,9 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if s.refuseTemporary(w, acct, app, "give it object storage") {
+		return
+	}
 	p, _ := principalFrom(r.Context())
 	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
@@ -770,6 +773,9 @@ func (s *Server) storeWalkReply(ctx context.Context, w http.ResponseWriter, acct
 func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
+		return
+	}
+	if s.refuseTemporary(w, acct, app, "give it object storage") {
 		return
 	}
 	if !s.storeOperator(addr) {

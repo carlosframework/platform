@@ -174,6 +174,9 @@ func (s *Server) instanceStoreNames(acct *Account, app, env string, derived bool
 // create door's own deadline, and a walk that inherited a fifteen-second
 // budget would abandon a bucket it had already paid for.
 func (s *Server) instanceStoreProvision(ctx context.Context, w http.ResponseWriter, acct *Account, app, env, actor string) (*objstore.Record, bool) {
+	if s.refuseTemporary(w, acct, app, "give it object storage") {
+		return nil, false
+	}
 	if s.cfg.StoreProvisioner == nil {
 		// The manifest carries a policy this deployment cannot honour. The
 		// enable door refuses to write one in this state (§5), so reaching

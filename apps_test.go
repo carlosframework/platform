@@ -417,33 +417,88 @@ func TestHeadlessTrashProductionUnreadableRefusesNoWrite(t *testing.T) {
 	}
 }
 
-// TestHeadlessTrashHappyPathWritesMarkerAndReturnsItsWindow pins the success
-// path end to end: no production flag at all (absent is fine, per
-// GetProduction's (nil,nil) contract), TrashApp writes the marker, and the
-// returned window is the MARKER's own DeletedAt + TrashCooloff — not just
-// `now` + TrashCooloff, so a re-trash of an already-trashed app (create-only)
-// would still report the original clock.
-func TestHeadlessTrashHappyPathWritesMarkerAndReturnsItsWindow(t *testing.T) {
+func TestHeadlessTrashReturnsTheMarkersClock(t *testing.T) {
 	store, _, pub := newHeadlessTestStore(t)
 	ctx := context.Background()
 	now := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
-
-	restorableUntil, err := headlessTrash(ctx, store, pub, "bab", "myapp", now)
+	deletedAt, err := headlessTrash(ctx, store, pub, "bab", "myapp", now)
 	if err != nil {
 		t.Fatalf("headlessTrash: %v", err)
 	}
-	tomb, terr := release.ReadAppTombstone(ctx, store, "bab", "myapp")
-	if terr != nil {
-		t.Fatalf("ReadAppTombstone: %v", terr)
+	if !deletedAt.Equal(now) {
+		t.Fatalf("deletedAt = %v, want the marker's %v", deletedAt, now)
 	}
-	if tomb == nil {
-		t.Fatal("headlessTrash succeeded but wrote no marker")
+	// A retry two days in re-reads the marker: the clock never restarts.
+	again, err := headlessTrash(ctx, store, pub, "bab", "myapp", now.Add(48*time.Hour))
+	if err != nil || !again.Equal(now) {
+		t.Fatalf("retry = %v %v, want the first trash's clock %v", again, err, now)
 	}
-	want := tomb.DeletedAt.Add(release.TrashCooloff)
-	if !restorableUntil.Equal(want) {
-		t.Fatalf("restorableUntil = %v, want the marker's own DeletedAt+TrashCooloff = %v", restorableUntil, want)
+}
+
+// Spec §5 "Direct mode" and §9: both dates from the marker, and a date
+// already passed is said as such.
+func TestHeadlessTrashLinesNameBothWindows(t *testing.T) {
+	at := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
+	tmp, perm := "2026-08-07 12:00 UTC", "2026-09-03 12:00 UTC"
+	for _, now := range []time.Time{at, at.Add(48 * time.Hour)} {
+		out := strings.Join(headlessTrashLines("myapp", at, now), "\n")
+		if !strings.Contains(out, tmp) || !strings.Contains(out, perm) || !strings.Contains(out, "carlos apps list") {
+			t.Fatalf("at %v:\n%s\nwant both %s and %s, and carlos apps list", now, out, tmp, perm)
+		}
 	}
-	if !tomb.DeletedAt.Equal(now) {
-		t.Fatalf("marker DeletedAt = %v, want %v", tomb.DeletedAt, now)
+	out := strings.Join(headlessTrashLines("myapp", at, at.Add(4*24*time.Hour)), "\n")
+	if strings.Contains(out, tmp) || !strings.Contains(out, perm) {
+		t.Fatalf("after 3 days:\n%s\nwant the temporary date replaced by 'may be purged at any time'", out)
+	}
+}
+
+func TestPrintTrashedSaysHowLong(t *testing.T) {
+	buf := captureStdout(t)
+	now := time.Date(2026, 9, 26, 12, 0, 0, 0, time.UTC)
+	printTrashed("tmp-a", now.Add(72*time.Hour).Format(time.RFC3339), now)
+	if out := buf.String(); !strings.Contains(out, "in 3d") || !strings.Contains(out, "2026-09-29 12:00 UTC") || !strings.Contains(out, "carlos apps restore tmp-a") {
+		t.Fatalf("printTrashed:\n%s", out)
+	}
+}
+
+func TestRestoreHintNeverSendsATmpAppToCarlosAdd(t *testing.T) {
+	if h := restoreHint("tmp-a"); strings.Contains(h, "carlos add") {
+		t.Errorf("restoreHint(tmp-a) = %q: carlos add refuses every tmp- name", h)
+	}
+	if h := restoreHint("docs"); !strings.Contains(h, "carlos add") {
+		t.Errorf("restoreHint(docs) = %q, want the carlos add advice kept for ordinary apps", h)
+	}
+	buf := captureStdout(t)
+	printTrashed("tmp-a", "2026-09-29T12:00:00Z", time.Date(2026, 9, 26, 12, 0, 0, 0, time.UTC))
+	if strings.Contains(buf.String(), "carlos add") {
+		t.Errorf("delete of a temporary app points at carlos add:\n%s", buf.String())
+	}
+}
+
+func TestInDuration(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		72 * time.Hour: "in 3d", 71 * time.Hour: "in 2d", 5 * time.Hour: "in 5h",
+		12 * time.Minute: "in 12m", 10 * time.Second: "in 1m", 0: "soon", -time.Hour: "soon",
+	} {
+		if got := inDuration(d); got != want {
+			t.Errorf("inDuration(%v) = %q, want %q", d, got, want)
+		}
+	}
+}
+
+// appsUsage's restore paragraph must never tell a tmp- app to run
+// carlos add — carlos add refuses every tmp- name, kept ones included
+// (release.IsTemporaryName).
+func TestAppsUsageNeverSendsATmpAppToCarlosAdd(t *testing.T) {
+	i := strings.Index(appsUsage, "restore [flags] <app>")
+	if i < 0 {
+		t.Fatal("appsUsage has no restore paragraph")
+	}
+	para := appsUsage[i:]
+	if j := strings.Index(para, "\n\n"); j >= 0 {
+		para = para[:j]
+	}
+	if !strings.Contains(para, "tmp- app needs none of that") {
+		t.Errorf("restore usage does not tell a tmp- app its routes come back on their own:\n%s", para)
 	}
 }

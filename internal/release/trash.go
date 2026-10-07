@@ -135,12 +135,25 @@ var ErrStoreProvisioned = errors.New("release: app has a provisioned object stor
 // between the two calls — the design's stated tolerance, and the same shape
 // objstore.Teardown's final re-read settles for.
 func PurgeReady(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string) error {
+	return purgeReady(ctx, s, pub, acct, app, nil)
+}
+
+// purgeReady is PurgeReady with an optional extra precondition on the marker
+// it has just read. check sees the SAME tombstone the rest of this block
+// trusts, so a caller binding a purge to one particular trash
+// (PurgeAppIfTrashedAt) adds no second read.
+func purgeReady(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string, check func(*AppTombstone) error) error {
 	tomb, err := ReadAppTombstone(ctx, s, acct, app)
 	if err != nil {
 		return err
 	}
 	if tomb == nil {
 		return ErrNotTrashed
+	}
+	if check != nil {
+		if err := check(tomb); err != nil {
+			return err
+		}
 	}
 	if len(pub) != ed25519.PublicKeySize {
 		return fmt.Errorf("release: no release public key — cannot prove %s/%s is not in production, refusing to purge", acct, app)
@@ -180,11 +193,17 @@ func PurgeReady(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app s
 // and no future guard added inside this function has to reach for
 // time.Now() behind the tests' backs.
 func PurgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string, now time.Time) error {
-	// The preconditions live in PurgeReady so that the console's purge door,
+	return purgeApp(ctx, s, pub, acct, app, nil)
+}
+
+// purgeApp is PurgeApp's body with purgeReady's optional check threaded
+// through. Everything below the precondition call is PurgeApp as it was.
+func purgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string, check func(*AppTombstone) error) error {
+	// The preconditions live in purgeReady so that the console's purge door,
 	// which must satisfy them BEFORE it tears an object store down, checks the
 	// same list this function does. One list, one place: a guard added there is
 	// a guard both callers get, and neither can drift from the other.
-	if err := PurgeReady(ctx, s, pub, acct, app); err != nil {
+	if err := purgeReady(ctx, s, pub, acct, app, check); err != nil {
 		return err
 	}
 	prefix := appPrefix(acct, app)

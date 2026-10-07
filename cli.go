@@ -141,6 +141,9 @@ func runAdd(args []string) {
 	if err := addRail(host, *kind); err != nil {
 		log.Fatalf("add %s: %v", host, err)
 	}
+	if err := appRail(*app); err != nil {
+		log.Fatalf("add %s: %v", host, err)
+	}
 	if reservedSlugs()[*slug] {
 		log.Fatalf("slug %q is reserved", *slug)
 	}
@@ -1367,6 +1370,18 @@ func addRail(host, kind string) error {
 	}
 	if kind == "sidecar" {
 		return errors.New("carlos add does not mint sidecars — use `carlos sidecars create -app <app> <name>`")
+	}
+	return nil
+}
+
+// appRail is `carlos add`'s side of the tmp- reservation (temporary static
+// sites spec §3): a temporary app's routes come only from its instance
+// records, minted through the console, so a hand-added route may never wear
+// a tmp- name. Upgrading a box's binary upgrades this writer; there is no
+// other copy of it.
+func appRail(app string) error {
+	if release.IsTemporaryName(app) {
+		return fmt.Errorf("--app %s: names starting with tmp- belong to temporary apps, which get their routes from the console. carlos add cannot route one", app)
 	}
 	return nil
 }

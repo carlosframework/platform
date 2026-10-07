@@ -118,6 +118,15 @@ const (
 	// magnitude beyond this fleet; recorded, not defended.
 	cliCreateBurst = 10
 
+	// cliTemporaryCreateBurst bounds temporary-app claim ATTEMPTS per
+	// principal per day (spec ruling 8, Paul 2026-09-26). Its own budget,
+	// not cliCreateBurst's: the scratchpad use is an agent in a loop, and
+	// ten a day would refuse it by lunchtime. The live cap (20) bounds
+	// storage while apps live; this bounds churn, since a trashed
+	// temporary app still holds storage for its 3-day window, so the
+	// worst case is about 150 trashed-but-unpurged apps per principal.
+	cliTemporaryCreateBurst = 50
+
 	// Service-principal budgets (Task 5, issue #220 consequence 1). A hub is
 	// not a person, and each number below is its own judgement calibrated
 	// for what a legitimate AUTOMATED caller does — not a derivation from
@@ -333,6 +342,11 @@ type cliLimits struct {
 	// allowCreate/allowWrite/allowShip (svcprincipal.go) pick between the
 	// person and the service limiter so no call site has to.
 	svcCreate, svcWrite, svcShip *rateLimiter
+	// tempCreate is /new-temporary's own budget (cliTemporaryCreateBurst),
+	// one limiter for both principal kinds, keyed like create by
+	// principalKey, separate from create and svcCreate so neither kind of
+	// create spends the other's day.
+	tempCreate *rateLimiter
 	// wildFail bounds only FAILED wildcard-enable attempts — see
 	// wildFailBurst. The domains doors are otherwise exempt from write/
 	// instances entirely (spec §4a).
@@ -369,6 +383,9 @@ func newCLILimits() *cliLimits {
 		// Create gets its own budget on its own (day-long) window, keyed by
 		// address — the stolen-token ceiling handleAPICreateApp explains.
 		create: newRateLimiter(cliCreateBurst, cliCreateWindow),
+		// Temporary creates get their own budget on create's window (spec
+		// ruling 8) — see cliTemporaryCreateBurst.
+		tempCreate: newRateLimiter(cliTemporaryCreateBurst, cliCreateWindow),
 
 		svcCreate: newRateLimiter(svcCreateBurst, cliCreateWindow),
 		svcWrite:  newRateLimiter(svcWriteBurst, cliRateWindow),
@@ -489,6 +506,14 @@ func (s *Server) registerCLIRoutes() {
 	// bare POST .../{app} route exists to collide with, and the mux prefers
 	// the literal if one ever does.
 	s.cliRoute("POST /api/cli/apps/{account}/new", svcrole.Allow(svcrole.Publish), s.handleAPICreateApp)
+	// Temporary apps (temporary static sites spec §3). A separate route, not a
+	// field on /new: /new's decoder accepts unknown fields, so an older
+	// console would take "temporary" silently and create a permanent app. An
+	// older console answers this route 404 and the CLI stops there.
+	s.cliRoute("POST /api/cli/apps/{account}/new-temporary", svcrole.Allow(svcrole.Publish), s.handleAPICreateTemporaryApp)
+	s.cliRoute("GET /api/cli/apps/{account}/list", svcrole.Allow(svcrole.Publish), s.handleAPIAppList)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/ttl", svcrole.Allow(svcrole.Publish), s.handleAPIAppTTL)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/keep", svcrole.Allow(svcrole.Publish), s.handleAPIAppKeep)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/channels", svcrole.Allow(svcrole.Publish, svcrole.Deploy), s.handleAPIChannels)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/promote", svcrole.Allow(svcrole.Publish, svcrole.Deploy), s.handleAPIPromote)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/rollback", svcrole.Allow(svcrole.Publish, svcrole.Deploy), s.handleAPIRollback)

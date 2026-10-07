@@ -31,6 +31,7 @@ import (
 	"crypto/subtle"
 	"debug/buildinfo"
 	"debug/elf"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -275,6 +276,11 @@ func (s *Server) handleAppControlPlaneSet(w http.ResponseWriter, r *http.Request
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "advanced"), http.StatusSeeOther)
 	}
+	defer s.lockApp(acct.Sqid, app)()
+	if msg, _ := s.temporaryRefusal(acct, app, "mark it as the control plane"); msg != "" {
+		back("err", msg)
+		return
+	}
 	cp, _, err := s.store.AppFlags(acct.ID, app)
 	if err != nil {
 		log.Printf("console: control-plane set read %s/%s: %v", acct.Sqid, app, err)
@@ -286,6 +292,14 @@ func (s *Server) handleAppControlPlaneSet(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err := s.store.SetAppControlPlane(acct.ID, app, true); err != nil {
+		if errors.Is(err, ErrTemporaryApp) {
+			// A keep cannot race it: under the lock above, nothing can turn a
+			// permanent app temporary, so a fresh ErrTemporaryApp here means
+			// the lock did its job and this is the message to show.
+			msg, _ := s.temporaryRefusal(acct, app, "mark it as the control plane")
+			back("err", msg)
+			return
+		}
 		log.Printf("console: control-plane set %s/%s: %v", acct.Sqid, app, err)
 		back("err", "Could not mark this app as the control plane — nothing was changed. Try again.")
 		return
