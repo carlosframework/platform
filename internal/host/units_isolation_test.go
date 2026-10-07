@@ -267,12 +267,15 @@ func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
 		"carlos-instance@.service": {"ExecStart=/opt/carlos/carlos instance-exec run %I", "ExecStopPost=/opt/carlos/carlos instance-exit run %I",
 			"BindPaths=/data/instances/%I /run/carlos/instances/%I", "StandardOutput=file:/run/carlos/logs/%I.run.sock",
 			"Slice=carlos-instances-%i.slice", "Restart=no", "KillMode=mixed", "TimeoutStopSec=20", "BindsTo=carlos-edge.service",
-			"Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount", "OOMScoreAdjust=500", "OOMPolicy=kill", "TasksMax=256", "Type=simple"},
+			"Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount", "OOMScoreAdjust=500", "OOMPolicy=kill", "TasksMax=256", "Type=simple",
+			// The trampoline's init exits 128+n for a death by signal n (#126).
+			"SuccessExitStatus=129 130 141 143"},
 		"carlos-instance-seed@.service": {"Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=120", "ExecStart=/opt/carlos/carlos instance-exec seed %I",
 			"ExecStopPost=/opt/carlos/carlos instance-exit seed %I", "StandardOutput=file:/run/carlos/logs/%I.seed.sock",
 			"KillMode=mixed", "TimeoutStopSec=20"},
 		"carlos-instance-sidecar@.service": {"Type=simple", "ExecStart=/opt/carlos/carlos instance-exec sidecar %I",
-			"ExecStopPost=/opt/carlos/carlos instance-exit sidecar %I", "StandardOutput=file:/run/carlos/logs/%I.sidecar.sock"},
+			"ExecStopPost=/opt/carlos/carlos instance-exit sidecar %I", "StandardOutput=file:/run/carlos/logs/%I.sidecar.sock",
+			"SuccessExitStatus=129 130 141 143"},
 		"carlos-instance-probe.service": {"Type=oneshot", "ExecStart=/opt/carlos/carlos instance-probe",
 			"BindPaths=/data/instances/_probe /run/carlos/instances/_probe", "StandardOutput=truncate:/run/carlos-control/probe.out"},
 	} {
@@ -284,6 +287,10 @@ func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
 		}
 		if strings.Contains(u, "ExecStopPost=+") {
 			t.Errorf("%s uses ExecStopPost=+: the plus prefix keeps the unit's tmpfs (codex R3-2)", name)
+		}
+		// A seed a signal ended has not seeded (#126).
+		if name == "carlos-instance-seed@.service" && strings.Contains(u, "\nSuccessExitStatus=") {
+			t.Errorf("%s counts a signal's exit status as success", name)
 		}
 		if name != "carlos-instance-probe.service" && !strings.Contains(u, "User=carlos") {
 			t.Errorf("%s does not run as carlos", name)

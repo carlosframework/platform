@@ -42,6 +42,9 @@ Slice=carlos-instances-%i.slice
 # TimeoutStopSec; the activator's stop budget is 20s.
 KillMode=mixed
 TimeoutStopSec=20
+# No SuccessExitStatus= here, unlike the run and sidecar templates (#126):
+# the trampoline's init reports a seed a signal ended as 128+n, and a seed
+# a signal ended has not seeded.
 # The log stream: stdout and stderr connect to the agent's per-role
 # listener (§6.4). PID 1 opens this as root, outside the namespace, on the
 # nosymfollow logs mount, at a path no tenant mount contains.

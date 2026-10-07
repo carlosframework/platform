@@ -1881,10 +1881,13 @@ process. Not for operators: there is nothing to type.
 ### carlos instance-exec
 
 The first thing an isolated instance unit runs. It reads the launch file
-the agent wrote into the instance's directory and execs the host's live
+the agent wrote into the instance's directory and starts the host's live
 link with exactly the arguments and environment in it, refusing anything
-that is not the platform's own live link. `ExecStart=` of the three
-instance templates.
+that is not the platform's own live link. It then stays on as the
+instance's first process: it passes stop signals on to the app, cleans up
+exited processes, and exits with the app's status, so an app with no
+signal handling still stops cleanly. `ExecStart=` of the three instance
+templates.
 
 ### carlos instance-exit
 

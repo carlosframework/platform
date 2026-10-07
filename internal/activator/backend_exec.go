@@ -1186,8 +1186,8 @@ func (b *ExecBackend) instanceEnv(rt registry.Route) (map[string]string, error) 
 // childEnv is the child's complete environment: the agent's own, minus
 // every CARLOS_* variable, with the instance's file values layered on top.
 // One entry per key, last value wins: os/exec deduplicates cmd.Env that
-// way, but the unit path hands this list to syscall.Exec, which passes
-// duplicates through, and a Go child then keeps the FIRST occurrence
+// way, but on the unit path the trampoline hands this list to execve as
+// is, duplicates and all, and a Go child then keeps the FIRST occurrence
 // (design §6.2, codex R1-16). Composing it deduplicated here keeps the
 // two spawn paths identical.
 func childEnv(fileEnv map[string]string) []string {
