@@ -73,6 +73,10 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// trashCooloffDays is the deletion policy's restore window, in the unit
 	// the Settings page speaks. One source: release.TrashCooloff.
 	"trashCooloffDays": func() int { return int(release.TrashCooloff.Hours() / 24) },
+	// temporaryCooloffDays is a temporary app's restore window, in days: the
+	// delete confirmation shows it for an app with an expiry (temporary static
+	// sites spec §5, "the delete confirmation in the browser").
+	"temporaryCooloffDays": func() int { return int(release.TemporaryCooloff.Hours() / 24) },
 	// The fleet template's em-dash helpers: fleet.json's null-propagation
 	// rule (internal/status/fleet.go) means these *string/*int/*bool fields
 	// are unknown, not zero, and unknown must render as a titled em-dash —
@@ -649,6 +653,12 @@ type Config struct {
 	// (handleAPIStoreCreate) — a ceiling only the automatic path respected
 	// would be a ceiling anyone could step over by hand.
 	StoreMaxPerApp int
+	// TemporaryApps turns on POST /api/cli/apps/{account}/new-temporary
+	// (temporary static sites spec §3). Off by default, and only switched on
+	// after every box runs a binary that carries the tmp- reservation and
+	// every registry has been scanned clean (the rollout steps). The expiry
+	// pass runs either way, so apps created while it was on still expire.
+	TemporaryApps bool
 	// StoreOperators are the addresses allowed to drive the GRANT door, and
 	// only that one (CARLOS_STORE_OPERATORS). Its own list rather than
 	// console ownership on purpose: granting CREATES backend estate and
@@ -973,6 +983,10 @@ type Server struct {
 	relayHolder   string
 	relayHeld     atomic.Bool
 	relayAppLocks sync.Map
+	// appLocks and acctLocks are the temporary-app lifecycle locks
+	// (applocks.go). Zero values are ready.
+	appLocks  keyedLocks
+	acctLocks keyedLocks
 	// relayNow is the relay paths' clock seam: nil means time.Now. Tests
 	// drive lease expiry with it; nothing in production sets it.
 	relayNow func() time.Time
@@ -1310,6 +1324,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// unlike the owner-only writes above it.
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/gate", s.handleAppGate)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
+	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/keep", s.handleAppKeep)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
 	// The control-plane flag's two directions, both browser-only and both
@@ -1562,6 +1577,10 @@ type page struct {
 	// the link entirely — an empty trash is not a place worth sending anyone.
 	Trashed []TrashedAppView
 	TrashN  int
+
+	// ExpiresAt is when a temporary app moves to the Trash; zero for a
+	// permanent one. appnav shows it with the Keep button.
+	ExpiresAt time.Time
 
 	// The picker: /a/{seg}/ where seg matches more than one of the viewer's
 	// accounts, as a name, a sqid, or one of each.
@@ -2859,6 +2878,11 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	p.ActiveTab = tab
 	p.ActiveNav = "apps"
 	p.Detail = &views[0]
+	if life, err := s.store.AppLife(acct.ID, app); err != nil {
+		log.Printf("console: app lifecycle %s/%s: %v", acct.Sqid, app, err)
+	} else if life != nil && life.Temporary() {
+		p.ExpiresAt = time.Unix(life.ExpiresAt, 0).UTC()
+	}
 	if review, all, err := s.appAccountReview(addr, acct, app); err != nil {
 		log.Printf("console: account review %s/%s: %v", acct.Sqid, app, err)
 	} else {
@@ -3550,14 +3574,15 @@ func (s *Server) ensureAccountManifest(ctx context.Context, acct *Account) {
 type claimOutcome int
 
 const (
-	claimOK           claimOutcome = iota
-	claimInvalid                   // not a ValidApp name
-	claimReserved                  // the literal name the console's own routes shadow (e.g. "new")
-	claimTaken                     // any flavour of "not free" — table row, grant, bucket objects, lost race
-	claimCheckFailed               // a database lookup failed
-	claimStoreFailed               // the release-store listing failed
-	claimCreateFailed              // the insert itself failed
-	claimApexHeld                  // another app already holds the name's platform apex (apex.go)
+	claimOK                claimOutcome = iota
+	claimInvalid                        // not a ValidApp name
+	claimReserved                       // the literal name the console's own routes shadow (e.g. "new")
+	claimTaken                          // any flavour of "not free" — table row, grant, bucket objects, lost race
+	claimCheckFailed                    // a database lookup failed
+	claimStoreFailed                    // the release-store listing failed
+	claimCreateFailed                   // the insert itself failed
+	claimApexHeld                       // another app already holds the name's platform apex (apex.go)
+	claimTemporaryReserved              // a tmp- name at a permanent door (temporary static sites spec ruling 7)
 )
 
 // normalizeAppName is the one normalization both claim doors apply before
@@ -3609,7 +3634,13 @@ func validBuildProbe(p string) bool {
 // it here. See the call site for why that default matters.
 func ownerExempt(prefix, ownPrefix string) bool { return prefix == ownPrefix }
 
-// claimApp claims an app name for acct — once, ever. A name is refused when
+// claimApp is the permanent claim every existing door makes: claimAppWith
+// with a zero expiresAt.
+func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool, rq regionReq) (outcome claimOutcome, placed string, held *apexHold) {
+	return s.claimAppWith(ctx, acct, name, addr, placement, ownerClaim, rq, time.Time{})
+}
+
+// claimAppWith claims an app name for acct — once, ever. A name is refused when
 // the apps table has it, when ANY owner exists for it (CLI-granted apps stay
 // claim-proof), or when the release store already holds anything under
 // apps/<name>/. This is the ONLY place the claim checks live: both doors
@@ -3656,7 +3687,14 @@ func ownerExempt(prefix, ownPrefix string) bool { return prefix == ownPrefix }
 //
 // held is set only with claimApexHeld: who holds the name's platform apex, so
 // a door can say so without asking again.
-func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool, rq regionReq) (outcome claimOutcome, placed string, held *apexHold) {
+//
+// A zero expiresAt is the permanent claim every existing door makes, and it
+// refuses a tmp- name: nothing permanent may be created in that namespace
+// (spec ruling 7). A non-zero one is /new-temporary's claim: it refuses any
+// other name, runs with ownerClaim false whatever the caller's role (spec
+// §3, so any object under the prefix refuses), and inserts the row with its
+// expiry in the same statement that claims the name.
+func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool, rq regionReq, expiresAt time.Time) (outcome claimOutcome, placed string, held *apexHold) {
 	if !release.ValidApp(name) {
 		return claimInvalid, "", nil
 	}
@@ -3665,6 +3703,16 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 	// never be viewed. Reserved before any store write, same as an invalid name.
 	if name == "new" {
 		return claimReserved, "", nil
+	}
+	temporary := !expiresAt.IsZero()
+	if release.IsTemporaryName(name) != temporary {
+		if temporary {
+			return claimInvalid, "", nil
+		}
+		return claimTemporaryReserved, "", nil
+	}
+	if temporary {
+		ownerClaim = false
 	}
 	// Taken means taken IN THIS ACCOUNT — app names are unique per account,
 	// never globally, so another account's "blog" is not a conflict.
@@ -3747,7 +3795,13 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 	if s.beforeClaimInsert != nil {
 		s.beforeClaimInsert()
 	}
-	created, err := s.store.CreateAppInRegion(acct.ID, name, addr, region, source, time.Now())
+	var created bool
+	var err error
+	if temporary {
+		created, err = s.store.CreateTemporaryAppInRegion(acct.ID, name, addr, region, source, time.Now(), expiresAt)
+	} else {
+		created, err = s.store.CreateAppInRegion(acct.ID, name, addr, region, source, time.Now())
+	}
 	if err != nil {
 		return claimCreateFailed, "", nil
 	}
@@ -3840,6 +3894,8 @@ func (s *Server) handleNewApp(w http.ResponseWriter, r *http.Request) {
 		fail("Invalid app name — lowercase letters, digits, and dashes, starting with a letter.")
 	case claimReserved:
 		fail("That name is reserved.")
+	case claimTemporaryReserved:
+		fail("Names starting with tmp- are kept for temporary sites. Choose another name.")
 	case claimTaken:
 		fail("That name is taken.")
 	case claimApexHeld:
@@ -4051,6 +4107,10 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		case baking:
 			// Already on: a stray checkbox on a repeat is a no-op, as before.
 		default:
+			if tmsg, _ := s.temporaryRefusal(acct, app, "turn its safety delay on"); tmsg != "" {
+				msg += " " + tmsg
+				break
+			}
 			if err := release.SetProduction(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, true, addr); err != nil {
 				log.Printf("console: enable_bake %s: %v", app, err)
 				msg += " Turning the safety delay on failed — use the toggle on the app's Versions tab."
@@ -4288,6 +4348,13 @@ func (s *Server) handleProduction(w http.ResponseWriter, r *http.Request) {
 	default:
 		back("err", "Invalid production value.")
 		return
+	}
+	if on {
+		defer s.lockApp(acct.Sqid, app)()
+		if msg, _ := s.temporaryRefusal(acct, app, "mark it as production"); msg != "" {
+			back("err", msg)
+			return
+		}
 	}
 	if !on {
 		if role != RoleOwner {

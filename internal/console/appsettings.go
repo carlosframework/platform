@@ -770,6 +770,11 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 		back("err", msg)
 		return
 	}
+	defer s.lockApp(acct.Sqid, app)()
+	if msg, _ := s.temporaryRefusal(acct, app, "rename it"); msg != "" {
+		back("err", msg)
+		return
+	}
 	// Normalized exactly as the create doors normalize (normalizeAppName),
 	// and refused exactly where claimApp refuses: "new" is the create form's
 	// own literal route, and an app renamed onto it would be unreachable —
@@ -783,6 +788,12 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 	if to == "new" {
 		s.renderAppSettingsForm(w, r, http.StatusUnprocessableEntity, "general",
 			"That name is reserved.", map[string]string{"rename": r.FormValue("to")})
+		return
+	}
+	if release.IsTemporaryName(to) {
+		s.renderAppSettingsForm(w, r, http.StatusUnprocessableEntity, "general",
+			"Names starting with tmp- are kept for temporary sites. Choose another name.",
+			map[string]string{"rename": r.FormValue("to")})
 		return
 	}
 	if to == app {
@@ -866,7 +877,7 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 		stale = true
 	}
 	if stale {
-		if err := s.store.RenameAppIn(acct.ID, to, app); err != nil {
+		if err := s.store.UndoRenameAppIn(acct.ID, to, app); err != nil {
 			log.Printf("console: rename %s/%s -> %s: mid-rename ship detected and UNDO FAILED: %v — console record and platform state now disagree", acct.Sqid, app, to, err)
 			back("err", "Something landed under "+app+" or at "+to+"'s address while renaming, and undoing hit an error — the record may disagree with the platform. Re-check this page.")
 			return
@@ -884,6 +895,10 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 func renameAdvice(err error, to string) string {
 	msg := err.Error()
 	switch {
+	case errors.Is(err, ErrTemporaryApp):
+		return "This app is temporary, so it cannot be renamed. Make it permanent first with carlos apps keep."
+	case errors.Is(err, ErrTemporaryNameReserved):
+		return "Names starting with tmp- are kept for temporary sites. Choose another name."
 	case strings.Contains(msg, "already has an app"):
 		return "This account already has an app (or a trashed app) named " + to + "."
 	case strings.Contains(msg, "legacy owner grant"):
@@ -1024,6 +1039,21 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	// Every transition takes the app's lock and settles first (spec §2, §5).
+	// The checks above ran before the lock: ask again. An app already in the
+	// Trash with its marker falls through to the idempotent path below.
+	defer s.lockApp(acct.Sqid, app)()
+	if _, ref := s.recheckUnderLock(ctx, acct, app, "trashed", false, time.Now()); ref != nil {
+		switch ref.Kind {
+		case lockedGone:
+			back("err", app+" no longer exists.")
+		case lockedControlPlane:
+			back("err", ref.Msg)
+		default:
+			back("err", "Could not confirm the trash marker. Nothing was changed. Try again.")
+		}
+		return
+	}
 	// Production outranks deletion, and an unreadable flag IS production —
 	// the deletion-policy reconciler will refuse the marker anyway, so
 	// writing one would only manufacture disagreement.
@@ -1071,8 +1101,15 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 	// invisible to the fleet until the hourly floor comes round, while
 	// restore already announces in seconds.
 	s.bumpSerial(ctx)
-	s.setFlash(w, "ok", "Moved "+app+" to the trash — restorable there until "+
-		deletedAt.Add(release.TrashCooloff).UTC().Format("2006-01-02")+"; hosts stop serving it on their next pass.")
+	// One deadline, everywhere (spec §5): same computation as the API door.
+	until := deletedAt.Add(release.TemporaryCooloff)
+	if life, lerr := s.store.AppLife(acct.ID, app); lerr == nil && life != nil {
+		until = effectivePurgeAt(life.DeletedAt, life.PurgeAfter)
+	} else if lerr != nil {
+		log.Printf("console: trash %s/%s: read back the deadline: %v", acct.Sqid, app, lerr)
+	}
+	s.setFlash(w, "ok", "Moved "+app+" to the trash. You can restore it there until "+
+		until.UTC().Format("2006-01-02 15:04 UTC")+". Hosts stop serving it on their next pass.")
 	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/", http.StatusSeeOther)
 }
 
@@ -1286,6 +1323,11 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 		back("err", msg)
 		return
 	}
+	defer s.lockApp(acct.Sqid, app)()
+	if msg, _ := s.temporaryRefusal(acct, app, "move it to another account"); msg != "" {
+		back("err", msg)
+		return
+	}
 	target, agreed, err := s.routeAccountFor(addr, acct, app)
 	if errors.Is(err, errMoveTargetUnavailable) {
 		http.NotFound(w, r)
@@ -1382,6 +1424,9 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 
 // moveAdvice maps MoveApp's refusals to actionable text.
 func moveAdvice(err error, destName string) string {
+	if errors.Is(err, ErrTemporaryApp) {
+		return "This app is temporary, so it cannot move. Make it permanent first with carlos apps keep."
+	}
 	if strings.Contains(err.Error(), "already claims") {
 		return destName + " already has a different app with this name."
 	}

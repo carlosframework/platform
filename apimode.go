@@ -1723,6 +1723,166 @@ func (s *apiSession) restoreApp(ctx context.Context, a apiAcct, app string) (api
 	return apiRestoreResult{Note: res.Note}, nil
 }
 
+// ---- temporary apps (temporary static sites spec §3, §7) --------------------
+
+// apiCreateTemporaryResult is handleAPICreateTemporaryApp's success shape,
+// with expires_at parsed. It is only returned once the expiry is confirmed.
+type apiCreateTemporaryResult struct {
+	Account   string
+	App       string
+	URL       string
+	ExpiresAt time.Time
+
+	// Region is the region echo /new-temporary shares with /new, in /new's
+	// own shape so printAppRegion reads it unchanged.
+	Region apiCreateAppResult
+}
+
+// apiAppLife is one row of GET /api/cli/apps/{account}/list.
+type apiAppLife struct {
+	App        string     `json:"app"`
+	DeletedAt  *time.Time `json:"deleted_at"`
+	ExpiresAt  *time.Time `json:"expires_at"`
+	PurgeAfter *time.Time `json:"purge_after"`
+}
+
+var (
+	errTemporaryUnavailable  = errors.New("this console does not offer temporary apps, or the account was not found (it answered 404). Nothing was created") // C11.16
+	errTemporaryNameTaken    = errors.New("that name is taken")                                                                                              // C11.17 (sentinel only — see sentinelError)
+	errTemporaryNotConfirmed = errors.New("the console did not confirm an expiry")                                                                           // sentinel only — see sentinelError
+	errListUnavailable       = errors.New("this console does not offer carlos apps list yet (it answered 404). The console needs upgrading first")           // C11.18
+)
+
+// sentinelError pairs a message meant for a person with a sentinel meant for
+// errors.Is: Error() returns ONLY msg, so a sentinel's own generic text
+// (errTemporaryNameTaken's "that name is taken", errTemporaryNotConfirmed's
+// "the console did not confirm an expiry") never leaks into what actually
+// gets printed by being appended after an approved string or the console's
+// own 409 reason (review round 1, finding 3). errors.Is still works: it
+// unwraps to the sentinel and compares that.
+type sentinelError struct {
+	msg      string
+	sentinel error
+}
+
+func (e *sentinelError) Error() string { return e.msg }
+func (e *sentinelError) Unwrap() error { return e.sentinel }
+
+// createTemporaryApp is POST /new-temporary. A 404 is an older console (or a
+// switched-off one, or a wrong account) and nothing was created: the caller
+// stops there (spec §3, astra 2.7). A 409 with code name_taken is
+// errTemporaryNameTaken, which a generated name retries; what gets PRINTED
+// for it is the console's own reason (apiErrorFromBody), existing console
+// copy already reviewed in Task 5 — "that name is reserved", "a route in
+// this account already serves …", and so on all say more than a flat "that
+// name is taken" would (review round 1, finding 4). A 200 without a usable
+// expires_at is a console that did not make the app temporary, and the
+// caller must not ship.
+//
+// region and timezone are /new's optional fields, sent the same way.
+func (s *apiSession) createTemporaryApp(ctx context.Context, a apiAcct, app string, ttl time.Duration, region, timezone string) (apiCreateTemporaryResult, error) {
+	in := struct {
+		Name       string `json:"name"`
+		TTLSeconds int64  `json:"ttl_seconds"`
+		Region     string `json:"region,omitempty"`
+		Timezone   string `json:"timezone,omitempty"`
+	}{app, int64(ttl / time.Second), region, timezone}
+	status, body, err := s.postJSON(ctx, apiPath(a, "new-temporary", ""), in)
+	if err != nil {
+		return apiCreateTemporaryResult{}, err
+	}
+	switch status {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return apiCreateTemporaryResult{}, errTemporaryUnavailable
+	case http.StatusConflict:
+		var e struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(body, &e) == nil && e.Code == "name_taken" {
+			return apiCreateTemporaryResult{}, &sentinelError{msg: apiErrorFromBody(status, body).Error(), sentinel: errTemporaryNameTaken}
+		}
+		return apiCreateTemporaryResult{}, apiErrorFromBody(status, body)
+	default:
+		return apiCreateTemporaryResult{}, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Account   string `json:"account"`
+		App       string `json:"app"`
+		URL       string `json:"url"`
+		ExpiresAt string `json:"expires_at"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return apiCreateTemporaryResult{}, fmt.Errorf("deploy: unreadable response from the console: %w", err)
+	}
+	var reg apiCreateAppResult
+	_ = json.Unmarshal(body, &reg) // the same body; it just parsed
+	if res.App == "" {
+		res.App = app
+	}
+	exp, perr := time.Parse(time.RFC3339, res.ExpiresAt)
+	if perr != nil || exp.Unix() <= 0 {
+		return apiCreateTemporaryResult{App: res.App}, &sentinelError{
+			msg: fmt.Sprintf("the console created %s but did not confirm it is temporary, so nothing was shipped. "+
+				"If you do not want it, delete it with: carlos apps delete %s", res.App, res.App), // C11.19
+			sentinel: errTemporaryNotConfirmed,
+		}
+	}
+	return apiCreateTemporaryResult{Account: res.Account, App: res.App, URL: res.URL, ExpiresAt: exp, Region: reg}, nil
+}
+
+// appTTL is POST {app}/ttl: the new expiry, as the console set it.
+func (s *apiSession) appTTL(ctx context.Context, a apiAcct, app string, ttl time.Duration) (time.Time, error) {
+	in := struct {
+		TTLSeconds int64 `json:"ttl_seconds"`
+	}{int64(ttl / time.Second)}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/ttl"), in)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if status != http.StatusOK {
+		return time.Time{}, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		ExpiresAt string `json:"expires_at"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return time.Time{}, fmt.Errorf("apps ttl: unreadable response: %w", err)
+	}
+	return time.Parse(time.RFC3339, res.ExpiresAt)
+}
+
+// appKeep is POST {app}/keep.
+func (s *apiSession) appKeep(ctx context.Context, a apiAcct, app string) error {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/keep"), struct{}{})
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
+}
+
+// appList is GET /api/cli/apps/{account}/list.
+func (s *apiSession) appList(ctx context.Context, a apiAcct) ([]apiAppLife, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, "list", ""))
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusNotFound {
+		return nil, errListUnavailable
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var out []apiAppLife
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("apps list: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
 // ---- object storage (issue #55) ---------------------------------------------
 //
 // apiStoreReply mirrors (*console.Server).storeReply's JSON exactly

@@ -410,19 +410,10 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// The region is resolved inside claimApp, once it knows the claim is not
-	// an adoption. The timezone and the address only ever feed that guess.
-	rq := regionReq{tz: req.Timezone, ip: s.personIP(r)}
-	// With the switch off an explicit region is neither validated nor
-	// refused (spec §9.6): resolveNewAppRegion stores the home as "default",
-	// and a refusal there would offer choices that would not be honoured.
-	if strings.TrimSpace(req.Region) != "" && s.appRegionsOn() {
-		code, ref := s.validateExplicitRegion(r.Context(), req.Region)
-		if ref != nil {
-			jsonError(w, ref.Status, ref.Msg)
-			return
-		}
-		rq.explicit, rq.hasExplicit = code, true
+	rq, ref := s.newAppRegionReq(r, req.Region, req.Timezone)
+	if ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
 	}
 	// ownerClaim: a PERSON who owns this account may adopt objects already
 	// under its own prefix (#79). A service principal never may — it holds no
@@ -436,6 +427,9 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 			"invalid app name — lowercase letters, digits, and dashes, starting with a letter")
 	case claimReserved:
 		jsonError(w, http.StatusConflict, "that name is reserved")
+	case claimTemporaryReserved:
+		jsonError(w, http.StatusConflict,
+			"names starting with tmp- are kept for temporary sites. Use carlos deploy --temporary, or choose another name")
 	case claimTaken:
 		jsonError(w, http.StatusConflict, "that name is taken")
 	case claimApexHeld:
@@ -475,41 +469,70 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			log.Printf("console: claim %s/%s: read back flags: %v", acct.Sqid, name, err)
 		}
-		gotRegion, gotSource, err := s.store.AppRegion(acct.ID, name)
-		if err != nil {
-			log.Printf("console: claim %s/%s: read back region: %v", acct.Sqid, name, err)
-		}
-		files, ferr := s.liveEdges(r.Context())
-		cands := homeOnlyCandidates()
-		if ferr == nil {
-			cands = s.regionCands(files)
-		}
-		// regions_available is what THIS create could use, not what the
-		// fleet has. With the switch off (or no named home) every create
-		// lands on the home and --region is ignored (C13b), so there is
-		// one; a CLI that prints C11 at two or more then never invites a
-		// flag this console ignores. Fixed here rather than in the CLI so
-		// older CLIs benefit (final review, C11 on a switch-off console).
-		available := eligibleCount(cands)
-		if !s.appRegionsOn() {
-			available = 1
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		out := map[string]any{
 			"account": acct.Sqid, "app": name,
-			"url":               s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(name),
-			"placement":         placed,
-			"control_plane":     gotCP,
-			"build_probe":       gotProbe,
-			"region":            s.homeRegionOut(gotRegion),
-			"region_name":       s.placeOf(gotRegion, cands),
-			"region_source":     gotSource,
-			"regions_available": available,
-		})
+			"url":           s.cfg.Origin + "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(name),
+			"placement":     placed,
+			"control_plane": gotCP,
+			"build_probe":   gotProbe,
+		}
+		s.echoCreatedRegion(r.Context(), acct, name, out)
+		writeJSON(w, http.StatusOK, out)
 	default:
 		// Any future claimOutcome lands here rather than silently 200ing
 		// with an empty body — see the reserved-name finding this guards.
 		jsonError(w, http.StatusInternalServerError, "could not create the app — try again")
 	}
+}
+
+// echoCreatedRegion adds the region a create door just stored to its
+// response: region, region_name, region_source and regions_available. Both
+// create doors (/new and /new-temporary) echo it, so the CLI can say what
+// region the app landed in with the same lines either way.
+func (s *Server) echoCreatedRegion(ctx context.Context, acct *Account, name string, out map[string]any) {
+	gotRegion, gotSource, err := s.store.AppRegion(acct.ID, name)
+	if err != nil {
+		log.Printf("console: claim %s/%s: read back region: %v", acct.Sqid, name, err)
+	}
+	files, ferr := s.liveEdges(ctx)
+	cands := homeOnlyCandidates()
+	if ferr == nil {
+		cands = s.regionCands(files)
+	}
+	// regions_available is what THIS create could use, not what the
+	// fleet has. With the switch off (or no named home) every create
+	// lands on the home and --region is ignored (C13b), so there is
+	// one; a CLI that prints C11 at two or more then never invites a
+	// flag this console ignores. Fixed here rather than in the CLI so
+	// older CLIs benefit (final review, C11 on a switch-off console).
+	available := eligibleCount(cands)
+	if !s.appRegionsOn() {
+		available = 1
+	}
+	out["region"] = s.homeRegionOut(gotRegion)
+	out["region_name"] = s.placeOf(gotRegion, cands)
+	out["region_source"] = gotSource
+	out["regions_available"] = available
+}
+
+// newAppRegionReq builds a create door's regionReq from its optional region
+// and timezone fields, validating an explicit region exactly as /new always
+// has. A non-nil refusal is the response; nothing was claimed.
+func (s *Server) newAppRegionReq(r *http.Request, region, timezone string) (regionReq, *doorRefusal) {
+	// The region is resolved inside claimApp, once it knows the claim is not
+	// an adoption. The timezone and the address only ever feed that guess.
+	rq := regionReq{tz: timezone, ip: s.personIP(r)}
+	// With the switch off an explicit region is neither validated nor
+	// refused (spec §9.6): resolveNewAppRegion stores the home as "default",
+	// and a refusal there would offer choices that would not be honoured.
+	if strings.TrimSpace(region) != "" && s.appRegionsOn() {
+		code, ref := s.validateExplicitRegion(r.Context(), region)
+		if ref != nil {
+			return regionReq{}, ref
+		}
+		rq.explicit, rq.hasExplicit = code, true
+	}
+	return rq, nil
 }
 
 // handleAPIApps answers `carlos apps`: every account the caller can see, and
@@ -1313,6 +1336,23 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	// Every transition takes the app's lock and settles first (spec §2, §5).
+	// The checks above ran before the lock: ask again. An app already in the
+	// Trash with its marker falls through to the idempotent path below.
+	defer s.lockApp(acct.Sqid, app)()
+	if _, ref := s.recheckUnderLock(ctx, acct, app, "trashed", false, time.Now()); ref != nil {
+		switch ref.Kind {
+		case lockedGone:
+			http.NotFound(w, r) // what apiAccountApp's gate answers for this app now
+		case lockedControlPlane:
+			jsonError(w, ref.Status, ref.Msg)
+		default:
+			// Existing copy (below): the same answer an unreadable marker
+			// already gets from this door, and the retry is safe.
+			jsonError(w, http.StatusBadGateway, "could not confirm the trash window — try again")
+		}
+		return
+	}
 	// (nil, nil) is the flag genuinely ABSENT, which is the default and not
 	// production — most apps never had one. Every other outcome is an error
 	// and refuses.
@@ -1387,9 +1427,18 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 	// a trash through this door sits invisible to the fleet until the hourly
 	// floor comes round, while restore already announces in seconds.
 	s.bumpSerial(ctx)
+	// One deadline, everywhere (spec §5). If the row cannot be read back,
+	// promise the SHORTER window: under-promising a restore deadline is
+	// harmless, over-promising is the one outcome a deletion must not produce.
+	until := deletedAt.Add(release.TemporaryCooloff)
+	if life, lerr := s.store.AppLife(acct.ID, app); lerr == nil && life != nil {
+		until = effectivePurgeAt(life.DeletedAt, life.PurgeAfter)
+	} else if lerr != nil {
+		log.Printf("console: api trash %s/%s: read back the deadline: %v", acct.Sqid, app, lerr)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"result":           "trashed",
-		"restorable_until": deletedAt.Add(release.TrashCooloff).UTC().Format(time.RFC3339),
+		"restorable_until": until.UTC().Format(time.RFC3339),
 	})
 }
 
@@ -1427,13 +1476,28 @@ func (s *Server) handleAPIRestoreApp(w http.ResponseWriter, r *http.Request) {
 	// The bucket first, for trash's reason mirrored: the row is materialized
 	// from the marker, so a row restored while the marker survives is an app
 	// that comes back and then vanishes again on the next pass.
-	if err := release.RestoreApp(ctx, s.cfg.Releases, acct.Sqid, app); err != nil {
+	// restoreApp (restore.go) is the one restore every door runs: it locks,
+	// settles, checks the temporary cap and orders the row and marker writes.
+	var capErr *temporaryCapError
+	var rf *restoreFailure
+	switch err := s.restoreApp(ctx, acct, app, time.Now()); {
+	case err == nil:
+	case errors.Is(err, errNotInTrash):
+		http.NotFound(w, r)
+		return
+	case errors.As(err, &capErr):
+		writeJSON(w, http.StatusConflict, map[string]any{"error": capErr.Error(), "code": "cap"})
+		return
+	case errors.As(err, &rf) && rf.Marker:
 		log.Printf("console: api restore %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not remove the trash marker — nothing was restored; try again")
 		return
-	}
-	if err := s.store.RestoreAppRow(acct.ID, app); err != nil {
+	default:
 		log.Printf("console: api restore row %s/%s: %v", acct.Sqid, app, err)
+		// The marker is gone, so the bucket already says restored: tell the
+		// fleet now rather than at the hourly floor. The row catches up on
+		// the next settle.
+		s.bumpSerial(ctx)
 		jsonError(w, http.StatusInternalServerError,
 			"the trash marker was removed, but this console's own record did not update —"+
 				" it will catch up on the next materialize pass")
@@ -1446,11 +1510,12 @@ func (s *Server) handleAPIRestoreApp(w http.ResponseWriter, r *http.Request) {
 	// Without the bump a restore through this door is invisible to the fleet
 	// until the hourly floor comes round.
 	s.bumpSerial(ctx)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"result": "restored",
-		"note": app + " is restored with its releases and channels intact, and with NO routes:" +
-			" run `carlos add <host>` to serve it again.",
-	})
+	note := app + " is restored with its releases and channels intact, and with NO routes:" +
+		" run `carlos add <host>` to serve it again."
+	if release.IsTemporaryName(app) {
+		note = restoredTemporaryNote(app)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": "restored", "note": note})
 }
 
 // ---- ship (multipart upload) ------------------------------------------------
@@ -1749,6 +1814,9 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	}
 	if meta.Kind != "binary" && meta.Kind != "static" {
 		jsonError(w, http.StatusBadRequest, `invalid kind (want "binary" or "static")`)
+		return
+	}
+	if meta.Kind != "static" && s.refuseTemporary(w, acct, app, "ship a binary release to it") {
 		return
 	}
 	// Checked before the version is minted or validated: NextIteration below

@@ -17,12 +17,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/release"
 	_ "modernc.org/sqlite"
 )
 
@@ -391,6 +393,17 @@ func (s *Store) migrate() error {
 		// moment adoption swaps the symlink until something restarts the
 		// process. "" keeps today's header behaviour byte for byte.
 		`ALTER TABLE apps ADD COLUMN build_probe TEXT NOT NULL DEFAULT '';`,
+		// Temporary apps (temporary static sites spec §2). The lifecycle lives
+		// HERE, never in the bucket, so bucket write access cannot make an app
+		// temporary. expires_at 0 = permanent. restoring 1 = between a
+		// restore's "about to delete the marker" and "row is live" (§6), and
+		// counts against the cap. purge_after/purge_for are fixed at trash
+		// time from whether the row was temporary then; nothing re-derives
+		// them.
+		`ALTER TABLE apps ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE apps ADD COLUMN restoring INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE apps ADD COLUMN purge_after INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE apps ADD COLUMN purge_for INTEGER NOT NULL DEFAULT 0;`,
 		// App region (nearest-region spec §5.1): the placement code new
 		// instances default to, in the RECORD vocabulary — "" is the
 		// deployment's home, which is also what every existing row reads, so
@@ -510,17 +523,22 @@ func (s *Store) migrateAppsKey() error {
   build_probe   TEXT NOT NULL DEFAULT '',
   region        TEXT NOT NULL DEFAULT '',
   region_source TEXT NOT NULL DEFAULT '',
+  expires_at    INTEGER NOT NULL DEFAULT 0,
+  restoring     INTEGER NOT NULL DEFAULT 0,
+  purge_after   INTEGER NOT NULL DEFAULT 0,
+  purge_for     INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account_id, app)
 );`,
 		// The ALTERs above run before migrateAppsKey in migrate(), so
-		// deleted_at, placement, control_plane, build_probe, region and
-		// region_source already exist on the old table by the time this
-		// rebuild copies them — a row already trashed, already placed,
-		// already the control plane, already carrying a build probe, or
-		// already carrying an app region, when the rebuild runs must not
-		// have that state silently dropped (nearest-region spec §5.2).
-		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source)
-   SELECT app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source FROM apps;`,
+		// deleted_at, placement, control_plane, build_probe, region,
+		// region_source and the temporary columns already exist on the old
+		// table by the time this rebuild copies them — a row already
+		// trashed, already placed, already the control plane, already
+		// carrying a build probe or an app region, or already temporary,
+		// when the rebuild runs must not have that state silently dropped
+		// (nearest-region spec §5.2, temporary static sites spec §2).
+		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, expires_at, restoring, purge_after, purge_for)
+   SELECT app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, expires_at, restoring, purge_after, purge_for FROM apps;`,
 		`DROP TABLE apps;`,
 		`ALTER TABLE apps_new RENAME TO apps;`,
 	} {
@@ -542,6 +560,9 @@ func (s *Store) Grant(address, app string) error {
 // EARLIEST grant holder when there is no operator, so that ordering has to be
 // settable by a test rather than by sleeping.
 func (s *Store) GrantAt(address, app string, at time.Time) error {
+	if release.IsTemporaryName(app) {
+		return ErrTemporaryNameReserved
+	}
 	_, err := s.db.Exec(`INSERT OR IGNORE INTO owners (address, app, created_at) VALUES (?, ?, ?)`,
 		address, app, at.Unix())
 	return err
@@ -682,8 +703,27 @@ SELECT ?, address, ?, ? FROM users WHERE operator != 0`,
 	// the row that placed it is the authority — never this sweep.
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO apps (app, account_id, created_by, created_at)
 SELECT o.app, ?, MIN(o.address), ? FROM owners o
-WHERE o.app NOT IN (SELECT app FROM apps)
+WHERE o.app NOT IN (SELECT app FROM apps) AND o.app NOT LIKE 'tmp-%'
 GROUP BY o.app`, OpsAccountID, now.Unix()); err != nil {
+		return nil, err
+	}
+	// A tmp- grant never becomes a row: the namespace is reserved for
+	// temporary apps, and only /new-temporary may create one (spec §3,
+	// astra 7.2). Said at every start, because only an operator can revoke it.
+	skipped, err := tx.Query(`SELECT DISTINCT app FROM owners WHERE app LIKE 'tmp-%' AND app NOT IN (SELECT app FROM apps) ORDER BY app`)
+	if err != nil {
+		return nil, err
+	}
+	for skipped.Next() {
+		var app string
+		if err := skipped.Scan(&app); err != nil {
+			skipped.Close()
+			return nil, err
+		}
+		log.Printf("console: not claiming %s for ops: names starting with tmp- belong to temporary apps. Revoke the grant with: console revoke <address> %s", app, app)
+	}
+	skipped.Close()
+	if err := skipped.Err(); err != nil {
 		return nil, err
 	}
 	// Who is left over: grant holders who are not operators and hold no ops
@@ -1373,6 +1413,11 @@ func (s *Store) ReapAccount(accountID int64, now time.Time) error {
 
 // ---- apps (claim-once names) ------------------------------------------------
 
+// ErrTemporaryNameReserved refuses a permanent name in the tmp- namespace
+// (temporary static sites spec ruling 7). `console grant` prints it to an
+// operator, so it is written as a sentence.
+var ErrTemporaryNameReserved = errors.New("names starting with tmp- belong to temporary apps. A grant, a rename or a permanent claim cannot create one")
+
 // OpsAccountID is the built-in operator account's id, pinned by registry
 // migration on every deployment (its sqid is release.OpsAccount).
 const OpsAccountID = 1
@@ -1508,13 +1553,26 @@ func (s *Store) AppFlags(accountID int64, app string) (controlPlane bool, buildP
 	return controlPlane, buildProbe, err
 }
 
-// SetAppControlPlane marks (or unmarks) an app as the control plane. The row
-// is guaranteed to exist: both callers reach this straight after a successful
-// CreateAppIn or behind apiAccountApp's gate.
+// SetAppControlPlane marks (or unmarks) an app as the control plane. Marking
+// refuses a temporary row (ErrTemporaryApp): the flag refuses destruction,
+// and a temporary app exists to be destroyed (temporary static sites §4).
+// The row is guaranteed to exist: both callers reach this straight after a
+// successful CreateAppIn or behind apiAccountApp's gate.
 func (s *Store) SetAppControlPlane(accountID int64, app string, on bool) error {
-	_, err := s.db.Exec(`UPDATE apps SET control_plane = ? WHERE account_id = ? AND app = ?`,
-		on, accountID, app)
-	return err
+	if !on {
+		_, err := s.db.Exec(`UPDATE apps SET control_plane = 0 WHERE account_id = ? AND app = ?`, accountID, app)
+		return err
+	}
+	res, err := s.db.Exec(`UPDATE apps SET control_plane = 1 WHERE account_id = ? AND app = ? AND expires_at = 0`, accountID, app)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if l, err := s.AppLife(accountID, app); err == nil && l != nil && l.Temporary() {
+			return ErrTemporaryApp
+		}
+	}
+	return nil
 }
 
 // SetAppBuildProbe stamps the deploy watch's probe path. "" clears it back to
@@ -1547,17 +1605,28 @@ func (s *Store) AppPlacement(accountID int64, app string) (string, error) {
 // (guarded by `deleted_at = 0`) — the cooloff clock starts once, and a second
 // trash call (racing UI, a retried request) must not push the purge deadline
 // out again.
+//
+// now is the MARKER's clock at every caller. A temporary row (expires_at > 0)
+// also gets its early-purge window in the same statement: purge_for is the
+// marker's deleted_at and purge_after is 3 days later (temporary static sites
+// spec §5). The window is bound to the marker's clock and to whether the row
+// was temporary when the marker was found; a permanent row gets 0 for both.
 func (s *Store) TrashAppRow(accountID int64, app string, now time.Time) error {
-	_, err := s.db.Exec(`UPDATE apps SET deleted_at = ? WHERE account_id = ? AND app = ? AND deleted_at = 0`,
-		now.Unix(), accountID, app)
+	at := now.Unix()
+	_, err := s.db.Exec(`UPDATE apps SET deleted_at = ?,
+  purge_for   = CASE WHEN expires_at > 0 THEN ? ELSE 0 END,
+  purge_after = CASE WHEN expires_at > 0 THEN ? ELSE 0 END
+WHERE account_id = ? AND app = ? AND deleted_at = 0`,
+		at, at, at+temporaryCooloffSeconds, accountID, app)
 	return err
 }
 
-// RestoreAppRow un-trashes an app. Restoring something that was never trashed
-// is harmless — deleted_at was already 0 — so there is no guard to fight a
-// race with.
+// RestoreAppRow un-trashes an app and clears everything that only means
+// something while trashed (restoring, the early-purge window). Restoring
+// something that was never trashed is harmless.
 func (s *Store) RestoreAppRow(accountID int64, app string) error {
-	_, err := s.db.Exec(`UPDATE apps SET deleted_at = 0 WHERE account_id = ? AND app = ?`, accountID, app)
+	_, err := s.db.Exec(`UPDATE apps SET deleted_at = 0, restoring = 0, purge_after = 0, purge_for = 0
+WHERE account_id = ? AND app = ?`, accountID, app)
 	return err
 }
 
@@ -1617,12 +1686,16 @@ func (s *Store) PurgeAppRow(accountID int64, app string) error {
 type TrashedApp struct {
 	App       string
 	DeletedAt time.Time
+	// PurgeAfter is the row's early-purge deadline (Unix seconds); 0 means
+	// the app was not temporary when trashed, so effectivePurgeAt falls
+	// back to the ordinary 30-day cooloff.
+	PurgeAfter int64
 }
 
 // TrashedAppsIn lists an account's trashed apps, sorted by name — the Trash
 // page's listing, and the mirror image of AppsIn's "live only" filter.
 func (s *Store) TrashedAppsIn(accountID int64) ([]TrashedApp, error) {
-	rows, err := s.db.Query(`SELECT app, deleted_at FROM apps WHERE account_id = ? AND deleted_at != 0 ORDER BY app`,
+	rows, err := s.db.Query(`SELECT app, deleted_at, purge_after FROM apps WHERE account_id = ? AND deleted_at != 0 ORDER BY app`,
 		accountID)
 	if err != nil {
 		return nil, err
@@ -1632,7 +1705,7 @@ func (s *Store) TrashedAppsIn(accountID int64) ([]TrashedApp, error) {
 	for rows.Next() {
 		var t TrashedApp
 		var deletedAt int64
-		if err := rows.Scan(&t.App, &deletedAt); err != nil {
+		if err := rows.Scan(&t.App, &deletedAt, &t.PurgeAfter); err != nil {
 			return nil, err
 		}
 		t.DeletedAt = time.Unix(deletedAt, 0).UTC()
@@ -1675,6 +1748,30 @@ type AppRow struct {
 	Sqid      string
 	App       string
 	Deleted   bool // trashed here (deleted_at != 0), not purged
+	// The lifecycle columns (temporary static sites spec §2), Unix seconds.
+	DeletedAt  int64
+	ExpiresAt  int64 // 0 = permanent
+	Restoring  bool
+	PurgeAfter int64 // 0 = no early purge
+	PurgeFor   int64
+}
+
+// appRowCols is the SELECT list every AppRow query uses, in scanAppRows'
+// order: p is apps, a is accounts.
+const appRowCols = `p.account_id, a.sqid, p.app, p.deleted_at, p.expires_at, p.restoring, p.purge_after, p.purge_for`
+
+func scanAppRows(rows *sql.Rows) ([]AppRow, error) {
+	defer rows.Close()
+	var out []AppRow
+	for rows.Next() {
+		var r AppRow
+		if err := rows.Scan(&r.AccountID, &r.Sqid, &r.App, &r.DeletedAt, &r.ExpiresAt, &r.Restoring, &r.PurgeAfter, &r.PurgeFor); err != nil {
+			return nil, err
+		}
+		r.Deleted = r.DeletedAt != 0
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // AppRows lists every app row of every LIVE account, trashed ones included —
@@ -1687,24 +1784,13 @@ type AppRow struct {
 // account's prefix, and freeing its name is that account's business, not this
 // pass's.
 func (s *Store) AppRows() ([]AppRow, error) {
-	rows, err := s.db.Query(`SELECT p.account_id, a.sqid, p.app, p.deleted_at
+	rows, err := s.db.Query(`SELECT ` + appRowCols + `
 FROM apps p JOIN accounts a ON a.id = p.account_id
 WHERE a.deleted_at = 0 ORDER BY a.sqid, p.app`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []AppRow
-	for rows.Next() {
-		var r AppRow
-		var deletedAt int64
-		if err := rows.Scan(&r.AccountID, &r.Sqid, &r.App, &deletedAt); err != nil {
-			return nil, err
-		}
-		r.Deleted = deletedAt != 0
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return scanAppRows(rows)
 }
 
 // AppAccounts lists the accounts that claim an app NAME, ascending. Usually
@@ -1756,6 +1842,13 @@ func (s *Store) MoveApp(app string, from, to int64) error {
 	}
 	if atSrc == 0 {
 		return fmt.Errorf("console: account %d does not claim %q", from, app)
+	}
+	var srcExpires int64
+	if err := tx.QueryRow(`SELECT expires_at FROM apps WHERE app = ? AND account_id = ?`, app, from).Scan(&srcExpires); err != nil {
+		return err
+	}
+	if srcExpires > 0 {
+		return ErrTemporaryApp
 	}
 	// App-scoped CLI tokens — legacy kind='app' AND kind='service' — are
 	// bound (account, name), so they must follow the app or the running
@@ -1868,18 +1961,37 @@ LIMIT 1`, cliKindService, to, cliKindService, from, app).Scan(&collidingName)
 // 404 the running app while retaining authority over the freed name. The
 // rename itself is the caller's audit line.
 func (s *Store) RenameAppIn(accountID int64, from, to string) error {
+	return s.renameAppIn(accountID, from, to, false)
+}
+
+// UndoRenameAppIn reverses a rename that just landed (handleAppRename's
+// post-commit re-check). It is the one path that may rename INTO the tmp-
+// namespace, because it only ever puts back the name the app already had: a
+// kept temporary app keeps its tmp- name, and renaming it away and then
+// undoing must be able to land.
+func (s *Store) UndoRenameAppIn(accountID int64, renamed, original string) error {
+	return s.renameAppIn(accountID, renamed, original, true)
+}
+
+func (s *Store) renameAppIn(accountID int64, from, to string, undo bool) error {
+	if !undo && release.IsTemporaryName(to) {
+		return ErrTemporaryNameReserved
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var createdAt int64
-	err = tx.QueryRow(`SELECT created_at FROM apps WHERE account_id = ? AND app = ? AND deleted_at = 0`,
-		accountID, from).Scan(&createdAt)
+	var createdAt, expiresAt int64
+	err = tx.QueryRow(`SELECT created_at, expires_at FROM apps WHERE account_id = ? AND app = ? AND deleted_at = 0`,
+		accountID, from).Scan(&createdAt, &expiresAt)
 	if err == sql.ErrNoRows {
 		return fmt.Errorf("console: this account does not claim %q", from)
 	} else if err != nil {
 		return err
+	}
+	if expiresAt > 0 {
+		return ErrTemporaryApp
 	}
 	var legacy int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM owners WHERE app IN (?, ?)`, from, to).Scan(&legacy); err != nil {

@@ -74,9 +74,15 @@ func (s *Server) catchallParentRefused(parent, account string) bool {
 
 // attachInstanceCatchall claims "*.<parent>" for acct's app. The caller has
 // established that principal is a person in this account.
+//
+// A temporary app is refused here, as attachDomainAs refuses one: the
+// browser door reaches this without passing through attachDomain.
 func (s *Server) attachInstanceCatchall(ctx context.Context, acct *Account, app, parent, principal, message string) (created bool, ref *doorRefusal) {
 	if ref := s.bucketRefusal(); ref != nil {
 		return false, ref
+	}
+	if msg, status := s.temporaryRefusal(acct, app, "attach a domain to it"); msg != "" {
+		return false, &doorRefusal{Status: status, Msg: msg}
 	}
 	if s.catchallParentRefused(parent, acct.Sqid) {
 		return false, &doorRefusal{http.StatusBadRequest, "that hostname is platform-managed"}
@@ -218,9 +224,15 @@ func (s *Server) catchallProven(ctx context.Context, parent, account string) boo
 // manifest. Such an app has no instances to serve, and it is the one shape a
 // rename can still move (handleAppRename renames only apps that never
 // shipped), which would leave the claim naming an app that no longer exists.
+//
+// A temporary app is refused first, so the answer names carlos apps keep
+// rather than an instances step the app cannot take.
 func (s *Server) catchallAppReady(ctx context.Context, acct *Account, app string) *doorRefusal {
 	if ref := s.bucketRefusal(); ref != nil {
 		return ref
+	}
+	if msg, status := s.temporaryRefusal(acct, app, "attach a domain to it"); msg != "" {
+		return &doorRefusal{Status: status, Msg: msg}
 	}
 	_, err := provision.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app)
 	switch {

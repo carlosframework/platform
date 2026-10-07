@@ -531,6 +531,9 @@ func (s *Server) handleAPIRelayEnable(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if s.refuseTemporary(w, acct, app, "serve anything but a static site at "+app+"'s own platform address") {
+		return
+	}
 	if s.cfg.Releases == nil {
 		relayNoBucket(w)
 		return

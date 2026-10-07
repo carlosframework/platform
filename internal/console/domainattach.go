@@ -118,6 +118,9 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	if ref := s.bucketRefusal(); ref != nil {
 		return attachResult{}, ref
 	}
+	if msg, status := s.temporaryRefusal(acct, app, "attach a domain to it"); msg != "" {
+		return attachResult{}, &doorRefusal{Status: status, Msg: msg}
+	}
 	// Policy first: shape and platform space are decided before any write,
 	// so a refused host never reaches a bucket key. Both checks are #151's
 	// exported validation surface (internal/domains + domainHostDenied), the

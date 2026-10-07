@@ -308,7 +308,10 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store) error {
 	// keeps its trashed names reserved until anything ships again. A
 	// reservation outliving its need is a small annoyance; names released
 	// because the console was pointed at the wrong bucket are gone.
-	purgesHeld := len(keys) == 0
+	//
+	// Trash markers do not count as evidence (bucketEvidence, settle.go):
+	// they are the one thing the temporary-app pass writes into a bucket.
+	purgesHeld := !bucketEvidence(keys)
 	if purgesHeld {
 		trashed := 0
 		for _, r := range rows {
@@ -359,11 +362,21 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store) error {
 				log.Printf("console: leaving %s/%s alone: %v", r.Sqid, r.App, err)
 				continue
 			}
-			if tomb == nil || r.Deleted {
-				continue // restored between the listing and the read, or already agreed
+			if tomb == nil {
+				continue // restored between the listing and the read
 			}
-			// The clock comes from the MARKER. A console catching up a week
-			// later must not restart the 30-day cooloff.
+			if r.Deleted {
+				// A restore that crashed before deleting the marker: release
+				// its cap slot; the app stays in the Trash (spec §6).
+				if r.Restoring {
+					if _, err := st.SetRestoring(r.AccountID, r.App, false); err != nil {
+						log.Printf("console: clear restoring on %s/%s: %v", r.Sqid, r.App, err)
+					}
+				}
+				continue
+			}
+			// The clock comes from the MARKER. TrashAppRow also sets the
+			// 3-day window when the row is temporary (spec §5 "Materialize").
 			if err := st.TrashAppRow(r.AccountID, r.App, tomb.DeletedAt); err != nil {
 				log.Printf("console: mark %s/%s trashed: %v", r.Sqid, r.App, err)
 				continue
@@ -374,7 +387,10 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store) error {
 			continue // (d), and the ordinary live app: no marker, nothing to do
 
 		case bs.anyKeys:
-			if err := st.RestoreAppRow(r.AccountID, r.App); err != nil {
+			// Restored elsewhere (a headless restore), or a console restore
+			// that failed its last step. A temporary row gets restore step 2
+			// here too (spec §6).
+			if err := st.FinishRestoreRow(r.AccountID, r.App, time.Now()); err != nil {
 				log.Printf("console: restore %s/%s: %v", r.Sqid, r.App, err)
 				continue
 			}

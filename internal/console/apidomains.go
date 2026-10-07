@@ -293,6 +293,9 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if s.refuseTemporary(w, acct, app, "attach a domain to it") {
+		return
+	}
 	// The CREATE half of the provision-record lifecycle, reached through
 	// this door rather than the instance one: the first-route branch below
 	// writes a declared provision.Record (attachDomain, domainattach.go),

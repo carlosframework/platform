@@ -248,13 +248,28 @@ func (s *Server) handleRestoreApp(w http.ResponseWriter, r *http.Request) {
 		fail("There is no deployment bucket on this host, so nothing can be restored here.")
 		return
 	}
-	if err := release.RestoreApp(r.Context(), s.cfg.Releases, acct.Sqid, app); err != nil {
+	// restoreApp (restore.go) is the one restore every door runs: it locks,
+	// settles, checks the temporary cap and orders the row and marker writes.
+	var capErr *temporaryCapError
+	var rf *restoreFailure
+	switch err := s.restoreApp(r.Context(), acct, app, time.Now()); {
+	case err == nil:
+	case errors.Is(err, errNotInTrash):
+		fail("There is nothing called “" + app + "” in this account's trash.")
+		return
+	case errors.As(err, &capErr):
+		fail(capErr.Error())
+		return
+	case errors.As(err, &rf) && rf.Marker:
 		log.Printf("console: restore %s/%s: %v", acct.Sqid, app, err)
 		fail("Could not remove the trash marker, so nothing was restored. Try again once the bucket is reachable.")
 		return
-	}
-	if err := s.store.RestoreAppRow(acct.ID, app); err != nil {
+	default:
 		log.Printf("console: restore row %s/%s: %v", acct.Sqid, app, err)
+		// The marker is gone, so the bucket already says restored: tell the
+		// fleet now rather than at the hourly floor. The row catches up on
+		// the next settle.
+		s.bumpSerial(r.Context())
 		fail("The trash marker was removed, but this console's own record did not update — " +
 			"it will catch up on the next restart.")
 		return
@@ -271,8 +286,12 @@ func (s *Server) handleRestoreApp(w http.ResponseWriter, r *http.Request) {
 	// The anti-ghost rule, said where the person can read it: restoring brings
 	// back releases and channels and no routes at all (spec §3), so an app
 	// restored and left alone serves nothing and nobody can tell why.
-	s.setFlash(w, "ok", "Restored “"+app+"”, with its releases and channels intact and with NO routes: "+
-		"run `carlos add <host>` to serve it again.")
+	if release.IsTemporaryName(app) {
+		s.setFlash(w, "ok", restoredTemporaryNote(app))
+	} else {
+		s.setFlash(w, "ok", "Restored “"+app+"”, with its releases and channels intact and with NO routes: "+
+			"run `carlos add <host>` to serve it again.")
+	}
 	// Home, not back to the Trash: the app is not in the trash any more, and
 	// the list it rejoined is the thing worth looking at.
 	http.Redirect(w, r, "/a/"+url.PathEscape(acct.Sqid)+"/", http.StatusSeeOther)
@@ -345,6 +364,26 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.cfg.Releases == nil {
 		fail("There is no deployment bucket on this host, so nothing can be deleted here.")
+		return
+	}
+	// Every check above ran before the lock and is only a hint (spec §2).
+	// From here the settle, the re-check, PurgeReady, the email and store
+	// checks, every teardown and the sweep all run under the app's one lock.
+	defer s.lockApp(acct.Sqid, app)()
+	if _, ref := s.recheckUnderLock(r.Context(), acct, app, "deleted", true, time.Now()); ref != nil {
+		switch ref.Kind {
+		case lockedControlPlane:
+			fail(ref.Msg)
+		case lockedGone:
+			// Existing copy: purgeAdvice's "not in the trash ... may have been
+			// restored, or already deleted".
+			fail(purgeAdvice(release.ErrNotTrashed, app))
+		default:
+			// lockedWrongState carries ErrNotTrashed; lockedUnreadable carries
+			// the read error, which purgeAdvice answers with its existing
+			// "still in the trash, try again" sentence.
+			fail(purgeAdvice(ref.Err, app))
+		}
 		return
 	}
 	// PurgeApp's OWN preconditions, asked BEFORE anything is destroyed. The

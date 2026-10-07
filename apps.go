@@ -34,7 +34,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-const appsUsage = `usage: carlos apps <create|place|build-probe|delete|restore> [flags] <app>
+const appsUsage = `usage: carlos apps <create|place|build-probe|delete|restore|ttl|keep|list> [flags] <app>
 
   create --app <name> [flags]   claim a new app name in an account, through
                   the console API — the same claim the console's New app
@@ -85,16 +85,30 @@ const appsUsage = `usage: carlos apps <create|place|build-probe|delete|restore> 
 
   delete [flags] <app>    move an app to the Trash: every route drops
                   (custom domains included), its name stays reserved, and it
-                  is restorable for 30 days. Refused while the app is
-                  flagged production — turn production off first, then
-                  delete — or when that flag cannot be read at all: an
-                  unreadable flag is treated as production, same direction
-                  "bake" fails.
+                  is restorable for 30 days, or 3 for a temporary app. Refused
+                  while the app is flagged production — turn production off
+                  first, then delete — or when that flag cannot be read at
+                  all: an unreadable flag is treated as production, same
+                  direction "bake" fails.
 
-  restore [flags] <app>   undo a delete within the 30-day window. Releases,
-                  channels and the production flag are exactly as they were
-                  — but NO routes come back, not even the platform apex:
-                  run "carlos add <host>" afterwards to serve it again.
+  restore [flags] <app>   undo a delete restorable for 30 days, or 3 for a
+                  temporary app. Releases, channels and the production flag
+                  are exactly as they were — but NO routes come back, not
+                  even the platform apex: run "carlos add <host>" afterwards
+                  to serve it again.
+                  A tmp- app needs none of that: its instance records
+                  are kept in the Trash, so hosts bring its routes back
+                  on their next pass.
+
+  ttl --app <name> <1h to 30d>   move a temporary app's expiry to that long
+                  from now, e.g. 5d or 36h. Temporary apps only.
+
+  keep --app <name>   make a temporary app permanent. It keeps its tmp- name,
+                  and everything a temporary app cannot do (custom domains,
+                  binaries, storage, email) opens up.
+
+  list            every app in the account, the Trash included: live or
+                  trashed, and when it expires or is purged.
 
   --account <sqid|name>  account the app belongs to (default: your only
                         account, or the configured/chosen one) — resolved
@@ -117,7 +131,8 @@ required — there is no console here to resolve a name against. delete also
 needs CARLOS_RELEASE_PUBKEY, to prove the app is not flagged production.
 
 There is no purge verb here: "Delete now" is console-only, behind its own
-passkey step-up. Headless deployments wait out the 30 days.
+passkey step-up. Headless deployments wait out the window: 30 days, or 3 for a
+temporary app.
 `
 
 // RunApps dispatches the apps sub-verbs.
@@ -137,6 +152,12 @@ func RunApps(args []string) {
 		runAppsDelete(args[1:])
 	case "restore":
 		runAppsRestore(args[1:])
+	case "ttl":
+		runAppsTTL(args[1:])
+	case "keep":
+		runAppsKeep(args[1:])
+	case "list":
+		runAppsList(args[1:])
 	default:
 		fmt.Fprint(os.Stderr, appsUsage)
 		os.Exit(1)
@@ -230,7 +251,7 @@ func runAppsDelete(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		printTrashed(app, res.RestorableUntil)
+		printTrashed(app, res.RestorableUntil, time.Now())
 		return
 	}
 
@@ -247,11 +268,15 @@ func runAppsDelete(args []string) {
 		}
 		pub = p
 	}
-	restorableUntil, err := headlessTrash(context.Background(), store, pub, acctID, app, time.Now())
+	deletedAt, err := headlessTrash(context.Background(), store, pub, acctID, app, time.Now())
 	if err != nil {
 		log.Fatalf("apps delete: %v", err)
 	}
-	printTrashed(app, restorableUntil.UTC().Format(time.RFC3339))
+	fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("trashed"), app)
+	for _, line := range headlessTrashLines(app, deletedAt, time.Now()) {
+		fmt.Fprintln(stdout, line)
+	}
+	mutedf(stdout, "%s", restoreHint(app))
 }
 
 // headlessTrash is the destructive headless-mode gate: no console in the
@@ -274,7 +299,10 @@ func runAppsDelete(args []string) {
 //     does: TrashApp is create-only, so an app already in the trash (a
 //     racing headless caller, or a previous run) keeps its ORIGINAL clock,
 //     and printing this call's own `now` would over-promise a deadline
-//     nothing will honour.
+//     nothing will honour. The function returns the marker's own DeletedAt
+//     (not DeletedAt + TrashCooloff): there is no console row here to say
+//     whether the app was temporary, so the caller (headlessTrashLines)
+//     works out both possible windows from that one clock.
 func headlessTrash(ctx context.Context, store release.Store, pub ed25519.PublicKey, acct, app string, now time.Time) (time.Time, error) {
 	if err := validAppName(app); err != nil {
 		return time.Time{}, err
@@ -304,20 +332,39 @@ func headlessTrash(ctx context.Context, store release.Store, pub ed25519.PublicK
 		return time.Time{}, fmt.Errorf("%s/%s is trashed, but its marker vanished before the window could be "+
 			"confirmed (a restore may have raced this) — retry is safe", acct, app)
 	}
-	return tomb.DeletedAt.Add(release.TrashCooloff), nil
+	return tomb.DeletedAt, nil
 }
 
-// printTrashed is the one shape both delete paths print in, so signed-in and
-// headless never drift apart on wording: the server's confirmed
-// restorable_until (or, headless, this box's own re-read of it), the restore
-// command, and the anti-ghost reminder from spec §3 that restoring brings
-// back releases and channels but no routes — repeated at delete time as well
-// as restore time because nothing else in the terminal will say it twice.
-func printTrashed(app, restorableUntil string) {
-	fmt.Fprintf(stdout, "%s %s — restorable until %s (carlos apps restore %s)\n",
-		colorFor(stdout).ok("trashed"), app, restorableUntil, app)
-	mutedf(stdout, "restoring brings back its releases and channels, but NO routes — "+
-		"carlos add <host> to serve it again")
+// printTrashed is the signed-in delete's output: the console's own deadline
+// (effectivePurgeAt), how far off it is, and the restore command.
+func printTrashed(app, restorableUntil string, now time.Time) {
+	when, rel := restorableUntil, ""
+	if t, err := time.Parse(time.RFC3339, restorableUntil); err == nil {
+		when, rel = t.UTC().Format("2006-01-02 15:04 UTC"), inDuration(t.Sub(now))
+	}
+	fmt.Fprintf(stdout, "%s %s. It is purged %s, at %s. Until then, carlos apps restore %s brings it back.\n",
+		colorFor(stdout).ok("trashed"), app, rel, when, app)
+	mutedf(stdout, "%s", restoreHint(app))
+}
+
+// headlessTrashLines is direct mode's delete output (spec §5, astra 7.4 and
+// 8.2). There is no console row here, so it cannot know whether the app is
+// temporary, and the tmp- prefix does not say (a kept app keeps it). It names
+// both windows from the marker's own clock, and a date already passed as
+// "may be purged at any time".
+func headlessTrashLines(app string, deletedAt, now time.Time) []string {
+	when := func(t time.Time) string {
+		if !t.After(now) {
+			return "may be purged at any time"
+		}
+		return "is purged at " + t.UTC().Format("2006-01-02 15:04 UTC")
+	}
+	return []string{
+		fmt.Sprintf("%s has been in the Trash since %s.", app, deletedAt.UTC().Format("2006-01-02 15:04 UTC")),
+		fmt.Sprintf("If it is a temporary app it %s. If not, it %s.",
+			when(deletedAt.Add(release.TemporaryCooloff)), when(deletedAt.Add(release.TrashCooloff))),
+		"carlos apps list against the console shows which.",
+	}
 }
 
 func runAppsRestore(args []string) {
@@ -374,6 +421,11 @@ func runAppsRestore(args []string) {
 		log.Fatalf("apps restore: %v", err)
 	}
 	fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("restored"), app)
+	if release.IsTemporaryName(app) {
+		mutedf(stdout, "%s is restored with its releases and channels intact. Its instance records were kept, "+
+			"so hosts bring its routes back on their next pass", app)
+		return
+	}
 	mutedf(stdout, "%s is restored with its releases and channels intact, and with NO routes — "+
 		"carlos add <host> to serve it again", app)
 }
@@ -469,6 +521,9 @@ func runAppsCreate(args []string) {
 	// certain to refuse should cost a typo nothing.
 	if err := validAppName(strings.TrimSpace(*app)); err != nil {
 		log.Fatalf("apps create: %v", err)
+	}
+	if release.IsTemporaryName(strings.TrimSpace(*app)) {
+		log.Fatal("apps create: names starting with tmp- are kept for temporary sites. Use carlos deploy --temporary, or choose another name")
 	}
 	place2 := strings.TrimSpace(*place)
 	if err := validPlaceTarget(place2); err != nil {

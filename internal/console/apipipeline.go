@@ -249,6 +249,14 @@ func (s *Server) ensureProductionForBakes(ctx context.Context, acct *Account, ap
 	if !bakes {
 		return
 	}
+	// A temporary app is never flagged production (spec §4): the flag would
+	// take it out of automatic destruction's reach. Its pipeline bakes on
+	// boxes new enough to read the pipeline; the old-binary fallback is
+	// skipped, and said so in the log.
+	if life, err := s.store.AppLife(acct.ID, app); err != nil || (life != nil && life.Temporary()) {
+		log.Printf("console: pipeline %s/%s: not setting production for the bake fallback (temporary app, or unreadable row: %v)", acct.Sqid, app, err)
+		return
+	}
 	flag, err := release.GetProduction(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
 	if err != nil {
 		log.Printf("console: pipeline %s/%s: read production flag for bake fallback: %v", acct.Sqid, app, err)

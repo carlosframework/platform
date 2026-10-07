@@ -21,8 +21,8 @@
 <h1>Welcome to the CARLOS platform</h1>
 <p>The account <strong>{{.Account.Name}}</strong> is ready. No apps live here yet — claim a name below and it's yours.</p>
 {{end}}
-{{if .TrashN}}<p class="small"><a href="{{.Nav}}/trash">Trash ({{.TrashN}})</a> — deleted apps,
-  restorable for {{trashCooloffDays}} days.</p>{{end}}
+{{if .TrashN}}<p class="small"><a href="{{.Nav}}/trash">Trash ({{.TrashN}})</a>: deleted apps you can still
+  restore, each until the date shown there.</p>{{end}}
 <p><a class="btn" href="{{.Nav}}/apps/new">Create app</a></p>
 
 {{template "bottom" .}}{{end}}

@@ -1160,6 +1160,42 @@ func TestAddRefusesSidecarSuffixAndKind(t *testing.T) {
 	}
 }
 
+func TestAddRefusesTheTmpNamespace(t *testing.T) {
+	if err := appRail("tmp-docs"); err == nil {
+		t.Fatal("carlos add must not route a tmp- app")
+	}
+	for _, app := range []string{"", "docs", "tmpdocs"} {
+		if err := appRail(app); err != nil {
+			t.Fatalf("appRail(%q) = %v, want nil", app, err)
+		}
+	}
+}
+
+// TestAddRefusesTheTmpNamespaceWiredIntoRunAdd proves runAdd calls appRail
+// before any registry write.
+func TestAddRefusesTheTmpNamespaceWiredIntoRunAdd(t *testing.T) {
+	bin := buildCarlos(t)
+	regPath := filepath.Join(t.TempDir(), "registry.db")
+	cmd := exec.Command(bin, "add", "-registry", regPath, "-app", "tmp-docs", "-kind", "service", "-addr", "127.0.0.1:9", "svc.example.com")
+	cmd.Env = carlosTestEnv(t)
+	cmd.Dir = t.TempDir()
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("carlos add --app tmp-docs: want non-zero exit, got 0\n%s", out)
+	}
+	if !strings.Contains(string(out), "tmp-") {
+		t.Fatalf("refusal does not name the tmp- reservation:\n%s", out)
+	}
+	reg, rerr := registry.Open(regPath)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	defer reg.Close()
+	if rt, gerr := reg.Get("svc.example.com"); gerr != nil || rt != nil {
+		t.Fatalf("a refused add still wrote a row: %+v, %v", rt, gerr)
+	}
+}
+
 // TestAddRefusesSidecarSuffixWiredIntoRunAdd drives `carlos add` as a
 // subprocess: addRail's own test proves the predicate, this proves runAdd
 // actually calls it, before any registry write.

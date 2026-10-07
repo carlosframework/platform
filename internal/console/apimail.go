@@ -598,6 +598,9 @@ func (s *Server) handleAPIEmailDeclare(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if s.refuseTemporary(w, acct, app, "give it email") {
+		return
+	}
 	if !s.mailWriteGates(w, addr) {
 		return
 	}
@@ -996,6 +999,9 @@ func (s *Server) handleAPIEmailDomainEnsure(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
+	if s.refuseTemporary(w, acct, app, "give it email") {
+		return
+	}
 	if !s.mailWriteGates(w, addr) {
 		return
 	}
@@ -1263,6 +1269,9 @@ func (s *Server) handleAPIEmailEnable(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if s.refuseTemporary(w, acct, app, "give it email") {
+		return
+	}
 	if !s.mailWriteGates(w, addr) {
 		return
 	}
@@ -1396,6 +1405,9 @@ func (s *Server) handleAPIEmailRotate(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAPIEmailCredentialsCreate(w http.ResponseWriter, r *http.Request) {
 	addr, acct, app, ok := s.apiAccountApp(w, r)
 	if !ok {
+		return
+	}
+	if s.refuseTemporary(w, acct, app, "give it email") {
 		return
 	}
 	if !s.mailWriteGates(w, addr) {

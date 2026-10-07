@@ -497,7 +497,10 @@ func TrashedApps(ctx context.Context, s release.Store, acct string, rows []Trash
 				v.Actor, v.DeletedAt = tomb.Actor, tomb.DeletedAt
 			}
 		}
-		v.PurgesAt = v.DeletedAt.Add(release.TrashCooloff)
+		// One deadline, everywhere (temporary static sites spec §5): the
+		// row's purge_after when the app was temporary at trash time, else
+		// the marker's clock plus the 30-day cooloff.
+		v.PurgesAt = effectivePurgeAt(v.DeletedAt.Unix(), row.PurgeAfter)
 		out = append(out, v)
 	}
 	return out

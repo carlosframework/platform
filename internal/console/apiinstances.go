@@ -700,6 +700,14 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			"invalid host — an instance host is one DNS label followed by ."+m.Domain)
 		return
 	}
+	// A temporary app serves one static site at its own platform address
+	// (spec §4, ruling 5): anything else is estate an automatic purge would
+	// have to tear down, or a host outside what its expiry drops.
+	if apex := s.apexHost(acct.Sqid, app); strings.TrimSpace(req.Kind) != "static" || apex == "" || host != apex {
+		if s.refuseTemporary(w, acct, app, "serve anything but a static site at "+app+"'s own platform address") {
+			return
+		}
+	}
 	// The account's platform subdomain is a SHARED namespace: every app's
 	// apex lives at <app>.<sqid>.<AppsDomain>, and a manifest pinned there
 	// (the member-facing enable door) makes every sibling's apex a valid
@@ -1957,6 +1965,10 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 	// declaring it is told now — but an account whose entitlement was later
 	// declined must be able to get its create door working again without
 	// waiting on an operator.
+	if req.PrivateStorage != nil && *req.PrivateStorage &&
+		s.refuseTemporary(w, acct, app, "give its instances private storage") {
+		return
+	}
 	if req.PrivateStorage != nil && *req.PrivateStorage && !m.PrivateStorage {
 		if !s.instancePrivateStorageAllowed(ctx, w, acct) {
 			return

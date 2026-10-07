@@ -561,6 +561,14 @@ func (s *Server) appPlacement(reg consoleRegistry, acct *Account, app string) (s
 // refuses the whole request rather than silently doing the routes-only
 // half.
 func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target string) (status int, errMsg string) {
+	// A temporary app stays on the shared fleet at its own platform address
+	// (spec §4, ruling 5, Task 6 review fix): placement would move its
+	// already-provisioned estate onto a fleet an automatic purge never
+	// looks at. Checked first, before the registry or bucket are even
+	// opened — every caller has already proved membership/ownership.
+	if msg, st := s.temporaryRefusal(acct, app, "serve anything but a static site at "+app+"'s own platform address"); msg != "" {
+		return st, msg
+	}
 	if s.cfg.Releases == nil {
 		return http.StatusServiceUnavailable,
 			"no deployment bucket on this host — placement needs it to stamp this app's instances"
