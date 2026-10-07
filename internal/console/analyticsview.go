@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/analytics"
+	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/telemetry"
 )
 
@@ -406,4 +407,47 @@ func (s *Server) handleAppAnalytics(w http.ResponseWriter, r *http.Request) {
 	}
 	p.AnalyticsWin = win
 	s.render(w, http.StatusOK, "app_analytics", p)
+}
+
+// geoCountries is the Countries table (geoip spec §9): the top 10 plus
+// other, with the two reserved buckets given words. nil when nothing was
+// counted, so the template can say so.
+func geoCountries(m map[string]int64) map[string]int64 {
+	if len(m) == 0 {
+		return nil
+	}
+	// The reserved keys stay as they are so sortedKV can put _other last;
+	// geoLabel gives them words at render time (code review R1-6).
+	return topWithOther(m, 10)
+}
+
+// geoLabel is a Countries row's label: the reserved buckets get words.
+func geoLabel(k string) string {
+	switch k {
+	case "_unknown":
+		return "unknown"
+	case "_other":
+		return "other"
+	}
+	return k
+}
+
+// geoAttributions is one credit line per source in the range that requires
+// one (geoip spec §13), in a stable order, without repeats: two GeoLite2
+// types share one line.
+func geoAttributions(sources map[string]int64) []geoip.Attribution {
+	var keys []string
+	for k := range sources {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	seen := map[string]bool{}
+	var out []geoip.Attribution
+	for _, k := range keys {
+		if a, ok := geoip.AttributionFor(k); ok && !seen[a.Text] {
+			seen[a.Text] = true
+			out = append(out, a)
+		}
+	}
+	return out
 }

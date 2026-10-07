@@ -38,6 +38,8 @@ type Summary struct {
 	Pages          map[string]int64
 	Referers       map[string]int64
 	Events         map[string]int64
+	Countries      map[string]int64
+	GeoSources     map[string]int64
 	PagesApprox    bool
 	ReferersApprox bool
 	EventsApprox   bool
@@ -69,6 +71,7 @@ func ReadRange(ctx context.Context, s release.Store, sqid, app string, from, to 
 	}
 	sort.Strings(sum.Boxes)
 	pages, refs, events := NewTopK(), NewTopK(), NewTopK()
+	countries, sources := map[string]int64{}, map[string]int64{}
 	for _, date := range Dates(from, to) {
 		ds := DaySummary{Date: date}
 		vis := &HLL{}
@@ -98,6 +101,8 @@ func ReadRange(ctx context.Context, s release.Store, sqid, app string, from, to 
 			pages.Merge(TopKFrom(day.Pages))
 			refs.Merge(TopKFrom(day.Referers))
 			events.Merge(TopKFrom(day.Events))
+			mergeCounts(countries, day.Countries, maxCountryKeys, nil)
+			mergeCounts(sources, day.GeoSources, maxGeoSourceKeys, attributed)
 			sum.Dropped.E = addDrops(sum.Dropped.E, day.Dropped.E)
 			sum.Dropped.A = addDrops(sum.Dropped.A, day.Dropped.A)
 			sum.Dropped.Flush += day.Dropped.Flush
@@ -115,6 +120,7 @@ func ReadRange(ctx context.Context, s release.Store, sqid, app string, from, to 
 	sum.Pages, sum.PagesApprox = pages.Fold(), pages.Approximate()
 	sum.Referers, sum.ReferersApprox = refs.Fold(), refs.Approximate()
 	sum.Events, sum.EventsApprox = events.Fold(), events.Approximate()
+	sum.Countries, sum.GeoSources = countries, sources
 	return sum, nil
 }
 

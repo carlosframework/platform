@@ -16,6 +16,9 @@ type Rules struct {
 	CPUSustain time.Duration // default 15 * time.Minute
 	LagSecs    int64         // default 900, immediate; inert while readings are nil
 	ClearBy    float64       // hysteresis, default 0.05 (fractions); lag clears at LagSecs-300
+	// GeoIPSustain is how long a geoip reason must hold before the rule
+	// fires (geoip spec §10.4); it clears on the first reading of 0.
+	GeoIPSustain time.Duration // default 30 * time.Minute
 }
 
 // DefaultRules are the thresholds shipped with the platform.
@@ -28,6 +31,8 @@ func DefaultRules() Rules {
 		CPUSustain: 15 * time.Minute,
 		LagSecs:    900,
 		ClearBy:    0.05,
+		// GeoIPSustain: geoip spec §10.4.
+		GeoIPSustain: 30 * time.Minute,
 	}
 }
 
@@ -77,6 +82,10 @@ type Observation struct {
 	MemFrac  *float64
 	DiskFrac *float64
 	LagSecs  *int64
+	// GeoIP is the box's geoip reason code (geoip spec §10.4): 0 none,
+	// 1 stale, 2 expiring, 3 expired, 4 not loaded, 5 feed failing. nil on
+	// a box whose edge has not published one.
+	GeoIP *float64
 }
 
 // RuleState is one rule's sustain/hysteresis bookkeeping. Since and FiredAt
@@ -250,6 +259,20 @@ func Evaluate(r Rules, st AlertState, obs Observation) (AlertState, []Event) {
 	evalFrac("mem", obs.MemFrac, r.MemFrac, r.MemSustain)
 	evalFrac("cpu", obs.CPUFrac, r.CPUFrac, r.CPUSustain)
 	evalLagSecs("lag", obs.LagSecs, r.LagSecs, 300, 0)
+	// geoip: a reason code against 0.5, so any reason fires after the
+	// sustain and a reading of 0 clears (geoip spec §10.4).
+	evalFrac("geoip", obs.GeoIP, 0.5, r.GeoIPSustain)
+	// A reason that changes WHILE firing (expiring becomes expired) is a
+	// new firing event with the new code: the alert stays up, its sustain
+	// is not restarted, and the operator is told what it now means (code
+	// review R2-5).
+	if obs.GeoIP != nil {
+		if cur := out.Rules["geoip"]; cur.Firing && *obs.GeoIP > 0.5 && cur.Value != *obs.GeoIP {
+			cur.Value = *obs.GeoIP
+			out.Rules["geoip"] = cur
+			emit("geoip", true, *obs.GeoIP)
+		}
+	}
 
 	return out, events
 }

@@ -17,6 +17,7 @@ import (
 	"html/template"
 	"log"
 	"math"
+	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -143,6 +144,11 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// popular one. This puts the biggest first and leaves the overflow
 	// bucket last, wherever its count happens to land.
 	"sortedKV": sortedKV,
+	// geoCountries and geoAttributions: the Analytics tab's Countries table
+	// and the credit its sources require (geoip spec §9, §13).
+	"geoCountries":    geoCountries,
+	"geoLabel":        geoLabel,
+	"geoAttributions": geoAttributions,
 	// bytesOrDash renders a byte count in the smallest unit that keeps it
 	// readable; nil (no reading, from a unit that reported CPU but not
 	// memory/IO that tick) is "—", never a fabricated 0 B.
@@ -495,6 +501,24 @@ type Config struct {
 	AppRegions bool
 	// GeoIP is the optional CONSOLE_GEOIP_DB locator; nil = IP step off.
 	GeoIP geo.Locator
+	// GeoIPReader is the same reader as GeoIP when it is a Swappable (the
+	// CONSOLE_GEOIP_DB override, or the follower of this box's edge, geoip
+	// spec §11.3): the /geo endpoint and attribution need its snapshots,
+	// which a bare Locator cannot give. nil = no GeoIP on this console.
+	GeoIPReader *geo.Swappable
+	// GeoipStagingDir is where `carlos system geoip publish` uploads are
+	// staged (geoip spec §4.2): cleared when the server is constructed, so a
+	// crash never leaves an upload behind for good. "" = the OS temp dir,
+	// not cleared (tests).
+	GeoipStagingDir string
+	// The GeoIP feed (geoip spec §10.1): CONSOLE_GEOIP_FEED and, for
+	// GeoLite2, the MaxMind account and key. BoxLabel is this console's
+	// box, named in feed.json so only that box's mirror alerts on feed
+	// failure.
+	GeoipFeed           string
+	GeoipMaxMindAccount string
+	GeoipMaxMindKey     string
+	BoxLabel            string
 	// HibernateBucket/Region/Prefix name the region data bucket the
 	// `carlos db` door reads (apidb.go; spec 2026-09-02 §6, Option A): the
 	// same CARLOS_HIBERNATE_* triple the activator on this box writes
@@ -967,8 +991,11 @@ type Server struct {
 	// process-lifetime and deliberately NOT durable: a console restart loses
 	// a job's step list, and re-running the promote is the recovery, because
 	// every step of it is idempotent.
-	systemMu      sync.Mutex
-	systemJobs    map[string]*systemJob
+	systemMu   sync.Mutex
+	systemJobs map[string]*systemJob
+	// geoip is the single writer of control/geoip/ (geoip spec §3); nil
+	// when this console has no deployment bucket.
+	geoip         *geoipPublisher
 	systemRunning map[string]string
 	systemUploads map[string]systemUpload
 
@@ -1419,7 +1446,48 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		log.Print(advice)
 	}
 	logRegionConfig(cfg)
+	if cfg.Releases != nil {
+		s.geoip = newGeoipPublisher(cfg.Releases, cfg.GeoipStagingDir)
+	}
 	return s, nil
+}
+
+// StartGeoipJobs runs the orphan sweep and D1 expiry at startup and then
+// daily (geoip spec §3, D1). Started from cmd/console, like the alert
+// watcher, so constructing a Server in a test never starts a goroutine.
+func (s *Server) StartGeoipJobs(ctx context.Context) {
+	if s.geoip == nil {
+		return
+	}
+	if f, ok := newGeoipFeeder(s.cfg, s.geoip); ok {
+		log.Printf("console: geoip feed %s armed (first check in 5 minutes, then daily)", f.spec.Name)
+		go f.run(ctx)
+	} else {
+		// Off the startup path, and bounded: a stalled bucket must not
+		// hold the console's start (code review R4-1).
+		go retryClearFeedStatus(ctx, s.cfg.Releases, 30*time.Second, 10*time.Minute)
+	}
+	go func() {
+		for {
+			// Each bounded: these hold the publish slot, and a stalled
+			// bucket must not leave publish and off answering 409 forever.
+			sctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			if err := s.geoip.Sweep(sctx); err != nil {
+				log.Printf("console: geoip sweep: %v", err)
+			}
+			cancel()
+			ectx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			if _, err := s.geoip.ExpireIfDue(ectx, time.Now()); err != nil {
+				log.Printf("console: geoip expiry check: %v", err)
+			}
+			cancel()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(24*time.Hour + mrand.N(time.Hour)):
+			}
+		}
+	}()
 }
 
 // ServeHTTP checks the host-based redirect BEFORE the mux on purpose: it's

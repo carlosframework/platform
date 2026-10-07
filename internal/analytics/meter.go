@@ -29,6 +29,12 @@ type Obs struct {
 	Prefetch        bool   // Sec-Purpose/Purpose: prefetch
 	FetchDest       string // Sec-Fetch-Dest, "" when absent
 	When            time.Time
+	// GeoIP (geoip spec §9): the request's one answer, as the ingress edge
+	// computed it or as this edge adopted it. GeoState is hit | miss | off,
+	// "" from an edge that predates GeoIP (counted like off).
+	Country   string
+	GeoSource string
+	GeoState  string
 }
 
 // AppKey is the (account, app) the meter buckets by.
@@ -149,7 +155,8 @@ func (m *Meter) delta(k AppKey, date string) *Delta {
 	if d == nil {
 		restarted := date == m.started && !m.restartedFlagged[k]
 		d = &Delta{Date: date, Box: m.box, Hours: map[string]HourRow{}, Visitors: &HLL{},
-			Pages: NewTopK(), Referers: NewTopK(), Events: NewTopK(), Restarted: restarted}
+			Pages: NewTopK(), Referers: NewTopK(), Events: NewTopK(), Restarted: restarted,
+			Countries: map[string]int64{}, GeoSources: map[string]int64{}}
 		days[date] = d
 		if restarted {
 			m.restartedFlagged[k] = true // this app's start-day note is spent; a later drain's fresh delta for the same day must not repeat it
@@ -183,6 +190,7 @@ func (m *Meter) Observe(o Obs) {
 			ref = "direct"
 		}
 		d.Referers.Add(strings.ToLower(ref), 1)
+		countGeo(d, o)
 	}
 	d.Hours[hour] = row
 }

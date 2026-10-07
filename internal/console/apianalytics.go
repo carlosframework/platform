@@ -9,6 +9,7 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"sort"
 	"time"
 
 	"github.com/carlosframework/platform/internal/analytics"
@@ -33,6 +34,8 @@ type analyticsResponse struct {
 	Pages          map[string]int64       `json:"pages"`
 	Referers       map[string]int64       `json:"referers"`
 	Events         map[string]int64       `json:"events"`
+	Countries      map[string]int64       `json:"countries"`
+	GeoSources     map[string]int64       `json:"geo_sources"`
 	PagesApprox    bool                   `json:"pages_approx"`
 	ReferersApprox bool                   `json:"referers_approx"`
 	EventsApprox   bool                   `json:"events_approx"`
@@ -73,7 +76,8 @@ func (s *Server) handleAPIAnalytics(w http.ResponseWriter, r *http.Request) {
 		PV: sum.PV, Visitors: sum.Visitors, Bytes: sum.Bytes, Bots: sum.Bots,
 		Days: sum.Days, Pages: sum.Pages, Referers: sum.Referers, Events: sum.Events,
 		PagesApprox: sum.PagesApprox, ReferersApprox: sum.ReferersApprox, EventsApprox: sum.EventsApprox,
-		Dropped: sum.Dropped,
+		Dropped:   sum.Dropped,
+		Countries: topWithOther(sum.Countries, 10), GeoSources: sum.GeoSources,
 	}
 	// "Nothing counted" is an empty object, not null — the same shape
 	// errorsResponse gives its groups, so a caller may index the answer
@@ -90,5 +94,43 @@ func (s *Server) handleAPIAnalytics(w http.ResponseWriter, r *http.Request) {
 	if resp.Events == nil {
 		resp.Events = map[string]int64{}
 	}
+	if resp.GeoSources == nil {
+		resp.GeoSources = map[string]int64{}
+	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// topWithOther keeps the n largest keys (ties by key) and sums the rest,
+// plus any existing _other, into "_other" (geoip spec §9: top 10 plus
+// other). Never nil.
+func topWithOther(m map[string]int64, n int) map[string]int64 {
+	type kv struct {
+		k string
+		v int64
+	}
+	var all []kv
+	for k, v := range m {
+		if k != "_other" {
+			all = append(all, kv{k, v})
+		}
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].v != all[j].v {
+			return all[i].v > all[j].v
+		}
+		return all[i].k < all[j].k
+	})
+	out := map[string]int64{}
+	other := m["_other"]
+	for i, e := range all {
+		if i < n {
+			out[e.k] = e.v
+		} else {
+			other += e.v
+		}
+	}
+	if other > 0 {
+		out["_other"] = other
+	}
+	return out
 }

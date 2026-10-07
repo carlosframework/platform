@@ -111,6 +111,13 @@ func (e *Edge) observeAnalytics(rt registry.Route, r *http.Request, ob *counting
 	if ref == nil || !e.analyticsEnabled(rt) {
 		return
 	}
+	// One observation per served response (geoip spec §9, codex R4-1): the
+	// hub that forwarded this over the tunnel already observed it, from its
+	// own cache hit or from this response.
+	if fromTunnel(r.Context()) {
+		return
+	}
+	geoAns, _ := geoAnswerFrom(r.Context())
 	refHost := ""
 	if u, err := url.Parse(r.Header.Get("Referer")); err == nil {
 		refHost = u.Hostname()
@@ -122,6 +129,7 @@ func (e *Edge) observeAnalytics(rt registry.Route, r *http.Request, ob *counting
 		Path: r.URL.Path, RefererHost: refHost, UA: r.Header.Get("User-Agent"),
 		ClientIP: clientIP(r), Bytes: bytes,
 		Prefetch: prefetch, FetchDest: strings.ToLower(r.Header.Get("Sec-Fetch-Dest")),
-		When: time.Now(),
+		When:    time.Now(),
+		Country: geoAns.Country, GeoSource: geoAns.Source, GeoState: string(geoAns.State),
 	})
 }

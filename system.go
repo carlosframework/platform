@@ -49,7 +49,7 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 	// untouched in rest for runSystemAntivirusVerb to read.
 	// layout is a family too: migrate|revert|status stay in rest for
 	// runSystemLayout.
-	case "update", "status", "rollback", "apply", "antivirus", "layout", "help", "-h", "--help":
+	case "update", "status", "rollback", "apply", "antivirus", "layout", "geoip", "help", "-h", "--help":
 		return args[0], args[1:], component
 	}
 	return "", args, component
@@ -70,6 +70,8 @@ func runSystem(args []string) {
 		runSystemAntivirusVerb(rest)
 	case "layout":
 		runSystemLayout(rest)
+	case "geoip":
+		runSystemGeoipVerb(rest)
 	case "help", "-h", "--help":
 		systemUsage()
 	default:
@@ -101,6 +103,7 @@ func systemUsage() {
 	fmt.Fprint(os.Stderr, `usage: carlos system <verb> [flags]
        carlos system router <verb> [flags]
        carlos system antivirus <status|enable|disable> [flags]
+       carlos system geoip <publish|status|off> [flags]
 
 The platform's own binary (ops account owners and CARLOS_SYSTEM_OPERATORS):
 
@@ -123,6 +126,14 @@ Deployment-wide settings (CARLOS_STORE_OPERATORS):
   antivirus disable   turn it off. Takes effect on the next tick — no restart,
                       which is the point of the switch living in a record
                       rather than in the unit file.
+
+Platform GeoIP (ops account owners and CARLOS_SYSTEM_OPERATORS):
+
+  geoip publish <file.mmdb>  publish a MaxMind-format database (DB-IP Lite or
+                             GeoLite2) to every edge. -force skips the shrink check
+  geoip status               the published database, and whether every box
+                             strips forged headers and has it
+  geoip off                  stop: edges drop the database and send no geo headers
 
 Enabling antivirus scans nothing by itself: a member still requests scanning
 for their app, and an operator still grants it per store.

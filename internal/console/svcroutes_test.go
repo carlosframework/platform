@@ -95,6 +95,11 @@ var closedDoors = []string{
 	// credential's.
 	"GET /api/cli/system/antivirus",
 	"POST /api/cli/system/antivirus",
+	// Platform GeoIP (geoip spec §4.2): deployment-wide, operator-only, a
+	// person's decision. Publishing replaces what every edge serves.
+	"PUT /api/cli/system/geoip",
+	"GET /api/cli/system/geoip",
+	"DELETE /api/cli/system/geoip",
 	// A credential may never mint a credential, including itself. This is
 	// the escalation cut of spec §3.
 	"POST /api/cli/apps/{account}/{app}/instance-token",
@@ -386,6 +391,13 @@ var exemptFromLegacyPin = map[string]bool{
 	"GET /api/cli/apps/{account}/{app}/sidecars/{name}":            true,
 	"DELETE /api/cli/apps/{account}/{app}/sidecars/{name}":         true,
 	"POST /api/cli/apps/{account}/{app}/sidecars/{name}/wake":      true,
+	// The platform's GeoIP lookup (geoip spec §11.1) is new access on the
+	// analytics read's footing: it did not exist before service principals,
+	// and the app itself is the consumer (a batch job or a webhook handler
+	// placing an address with its CARLOS_INSTANCE_TOKEN). It discloses
+	// nothing about the account; only what the deployment's database says
+	// about an address the caller chose.
+	"GET /api/cli/apps/{account}/{app}/geo": true,
 }
 
 // TestInstanceRoleMatchesTodaysAppTokenReach is the compatibility pin of spec
@@ -823,8 +835,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 39 {
-		t.Errorf("walked %d closed doors, want all %d (and 39 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, the layout read, seven system doors, two deployment-wide antivirus, and four store-entitlement doors)",
+	if seen != len(closedDoors) || seen != 42 {
+		t.Errorf("walked %d closed doors, want all %d (and 42 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, the layout read, seven system doors, two deployment-wide antivirus, three platform geoip doors, and four store-entitlement doors)",
 			seen, len(closedDoors))
 	}
 }

@@ -3621,6 +3621,8 @@ type apiAnalyticsResponse struct {
 	Pages          map[string]int64       `json:"pages"`
 	Referers       map[string]int64       `json:"referers"`
 	Events         map[string]int64       `json:"events"`
+	Countries      map[string]int64       `json:"countries"`
+	GeoSources     map[string]int64       `json:"geo_sources"`
 	PagesApprox    bool                   `json:"pages_approx"`
 	ReferersApprox bool                   `json:"referers_approx"`
 	EventsApprox   bool                   `json:"events_approx"`

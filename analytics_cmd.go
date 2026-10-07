@@ -150,6 +150,9 @@ func printAnalytics(w io.Writer, res apiAnalyticsResponse) {
 
 	// Events table
 	printAnalyticsTable(w, "Events", res.Events)
+
+	// Countries table (geoip spec §9)
+	printAnalyticsTable(w, "Countries", res.Countries)
 }
 
 // printAnalyticsTable renders one analytics table (pages, referers, or events)

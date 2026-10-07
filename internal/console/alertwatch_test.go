@@ -317,3 +317,36 @@ func TestNewServerDefaultsSendApp(t *testing.T) {
 	}
 	var _ release.Store = fx.rel
 }
+
+func geoipAlert(code float64, firing bool) metrics.AlertState {
+	rs := metrics.RuleState{Firing: firing, Value: code, FiredAt: time.Date(2026, 10, 6, 10, 0, 0, 0, time.UTC)}
+	return metrics.AlertState{V: 1, Box: "box-a", UpdatedAt: time.Date(2026, 10, 6, 10, 5, 0, 0, time.UTC),
+		Rules: map[string]metrics.RuleState{"geoip": rs}}
+}
+
+// Code review R4-3: a geoip reason that changes while firing is mailed.
+func TestAlertPassMailsAGeoIPReasonChange(t *testing.T) {
+	af := newAlertFixture(t)
+	step := func(st metrics.AlertState, wantMails int, wantBody string) {
+		t.Helper()
+		af.writeAlert(t, st)
+		af.pass(t) // resets af.sent
+		got := af.sent
+		if len(got) != wantMails {
+			t.Fatalf("mails = %d, want %d: %+v", len(got), wantMails, got)
+		}
+		if wantBody != "" && !strings.Contains(got[0].body, wantBody) {
+			t.Fatalf("body lacks %q: %s", wantBody, got[0].body)
+		}
+	}
+	step(geoipAlert(2, true), 1, "expires within 9 days")
+	step(geoipAlert(2, true), 0, "")
+	step(geoipAlert(3, true), 1, "expired and removed")
+	step(geoipAlert(0, false), 1, "")
+	// A later episode, and a return to an earlier reason within one: each
+	// is news (code review R5 on R4-3).
+	step(geoipAlert(2, true), 1, "expires within 9 days")
+	step(geoipAlert(3, true), 1, "expired and removed")
+	step(geoipAlert(2, true), 1, "expires within 9 days")
+	step(geoipAlert(2, true), 0, "")
+}

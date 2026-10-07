@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/release"
@@ -46,7 +47,10 @@ type Day struct {
 	Seq       map[string]int64   `json:"seq"`
 	Dropped   Dropped            `json:"dropped"`
 	Countries map[string]int64   `json:"countries"`
-	Restarted bool               `json:"restarted,omitempty"`
+	// GeoSources counts pageviews per database type that answered (geoip
+	// spec §9): the provenance the attribution on the analytics page needs.
+	GeoSources map[string]int64 `json:"geo_sources,omitempty"`
+	Restarted  bool             `json:"restarted,omitempty"`
 }
 
 // Delta is one flush batch from one box for one app-day.
@@ -61,6 +65,10 @@ type Delta struct {
 	Events    *TopK
 	Dropped   Dropped
 	Restarted bool
+	// Countries and GeoSources are pageview counts by GeoIP answer (geoip
+	// spec §9), bounded by boundedAdd.
+	Countries  map[string]int64
+	GeoSources map[string]int64
 
 	// requeued marks a delta that has already been through one failed
 	// flush (internal/analytics.Meter.Requeue). Not serialised: it never
@@ -116,9 +124,8 @@ func (d *Day) Merge(x Delta) (bool, error) {
 	d.Dropped.A = addDrops(d.Dropped.A, x.Dropped.A)
 	d.Dropped.Flush += x.Dropped.Flush
 	d.Restarted = d.Restarted || x.Restarted
-	if d.Countries == nil {
-		d.Countries = map[string]int64{}
-	}
+	d.Countries = mergeCounts(d.Countries, x.Countries, maxCountryKeys, nil)
+	d.GeoSources = mergeCounts(d.GeoSources, x.GeoSources, maxGeoSourceKeys, attributed)
 	d.Seq[x.Box] = x.Seq
 	return true, nil
 }
@@ -171,4 +178,56 @@ func UpsertDay(ctx context.Context, s release.Store, sqid, app string, x Delta) 
 		}
 	}
 	return fmt.Errorf("analytics: %s: lost CAS race three times", key)
+}
+
+const (
+	maxCountryKeys   = 300
+	maxGeoSourceKeys = 8
+)
+
+// attributed reports whether a database type carries an attribution the
+// analytics page must keep showing (geoip spec §9, §13: the DB-IP and
+// GeoLite2 prefixes). Such a source is never folded into _other, so its
+// credit survives any number of other types (codex R7-3). Kept here as two
+// prefixes rather than importing internal/geoip, which this package's
+// dependants should not need.
+func attributed(source string) bool {
+	return strings.HasPrefix(source, "DBIP-") || strings.HasPrefix(source, "GeoLite2-")
+}
+
+// boundedAdd adds n to m[k], folding a new key past max into OtherKey
+// unless keep says it must never fold.
+func boundedAdd(m map[string]int64, k string, n int64, max int, keep func(string) bool) {
+	if _, ok := m[k]; ok || k == OtherKey || len(m) < max || (keep != nil && keep(k)) {
+		m[k] += n
+		return
+	}
+	m[OtherKey] += n
+}
+
+func mergeCounts(dst, src map[string]int64, max int, keep func(string) bool) map[string]int64 {
+	if dst == nil {
+		dst = map[string]int64{}
+	}
+	for k, n := range src {
+		boundedAdd(dst, k, n, max, keep)
+	}
+	return dst
+}
+
+// countGeo applies spec §9 to one pageview: hit counts its country (or
+// _unknown for a coordinate-only answer), miss counts _unknown, off and ""
+// count nothing; a hit or miss also counts its source.
+func countGeo(d *Delta, o Obs) {
+	if o.GeoState != "hit" && o.GeoState != "miss" {
+		return
+	}
+	c := o.Country
+	if o.GeoState == "miss" || c == "" {
+		c = "_unknown"
+	}
+	boundedAdd(d.Countries, c, 1, maxCountryKeys, nil)
+	if o.GeoSource != "" {
+		boundedAdd(d.GeoSources, o.GeoSource, 1, maxGeoSourceKeys, attributed)
+	}
 }

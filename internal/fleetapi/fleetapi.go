@@ -180,6 +180,11 @@ func (s *store) Open(ctx context.Context, key string) (io.ReadCloser, string, er
 
 var _ release.Opener = (*store)(nil)
 
+// No release.PutStreamer here, deliberately: the console never writes
+// through a fleet's store door, and streaming would need a server side in
+// internal/edge/storedoor.go. release.PutObjectFrom falls back to Put for
+// bodies up to PutFromFallbackMax (geoip spec §4.1).
+
 // Put mirrors the door's CAS mapping exactly (storedoor.go's
 // putPrecondition / F4): ifMatch == "" sends If-None-Match: * (create-only,
 // the contract's only form of an unconditional-looking write), a non-empty

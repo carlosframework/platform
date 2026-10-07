@@ -199,3 +199,51 @@ func TestRulesFromEnv(t *testing.T) {
 		t.Fatalf("want CPUFrac 0.80, got %v", r.CPUFrac)
 	}
 }
+
+func TestGeoIPRuleFiresAfterItsSustainAndClearsOnZero(t *testing.T) {
+	r := DefaultRules()
+	t0 := time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC)
+	one, zero := 1.0, 0.0
+	st := AlertState{V: 1, Box: "b"}
+	st, ev := Evaluate(r, st, Observation{At: t0, GeoIP: &one})
+	if len(ev) != 0 {
+		t.Fatalf("fired at once: %v", ev)
+	}
+	st, ev = Evaluate(r, st, Observation{At: t0.Add(29 * time.Minute), GeoIP: &one})
+	if len(ev) != 0 {
+		t.Fatalf("fired before 30 minutes: %v", ev)
+	}
+	st, ev = Evaluate(r, st, Observation{At: t0.Add(30 * time.Minute), GeoIP: &one})
+	if len(ev) != 1 || !ev[0].Firing || ev[0].Rule != "geoip" || ev[0].Value != 1 {
+		t.Fatalf("at 30 minutes: %v", ev)
+	}
+	st, ev = Evaluate(r, st, Observation{At: t0.Add(31 * time.Minute)}) // nil: no change
+	if len(ev) != 0 || !st.Rules["geoip"].Firing {
+		t.Fatalf("a nil reading changed the rule: %v %v", ev, st.Rules["geoip"])
+	}
+	_, ev = Evaluate(r, st, Observation{At: t0.Add(32 * time.Minute), GeoIP: &zero})
+	if len(ev) != 1 || ev[0].Firing {
+		t.Fatalf("a zero reading must clear at once: %v", ev)
+	}
+}
+
+// Code review R2-5: a reason that changes while firing re-fires with the
+// new code, without clearing or restarting the sustain.
+func TestGeoIPReasonChangeWhileFiring(t *testing.T) {
+	r := DefaultRules()
+	t0 := time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC)
+	two, three := 2.0, 3.0
+	st := AlertState{V: 1, Box: "b"}
+	st, _ = Evaluate(r, st, Observation{At: t0, GeoIP: &two})
+	st, ev := Evaluate(r, st, Observation{At: t0.Add(30 * time.Minute), GeoIP: &two})
+	if len(ev) != 1 || ev[0].Value != 2 {
+		t.Fatalf("fire = %v", ev)
+	}
+	st, ev = Evaluate(r, st, Observation{At: t0.Add(31 * time.Minute), GeoIP: &three})
+	if len(ev) != 1 || !ev[0].Firing || ev[0].Value != 3 || !st.Rules["geoip"].Firing || st.Rules["geoip"].Value != 3 {
+		t.Fatalf("escalation = %v %+v", ev, st.Rules["geoip"])
+	}
+	if _, ev = Evaluate(r, st, Observation{At: t0.Add(32 * time.Minute), GeoIP: &three}); len(ev) != 0 {
+		t.Fatalf("an unchanged reason re-fired: %v", ev)
+	}
+}

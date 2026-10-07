@@ -62,6 +62,7 @@ import (
 
 	"golang.org/x/crypto/acme/autocert"
 
+	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -101,10 +102,11 @@ const (
 func e2eApp(t *testing.T, marker string) *httptest.Server {
 	t.Helper()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "%s|xff=%s|xfh=%s|hop=%s|auth=%s", marker,
+		fmt.Fprintf(w, "%s|xff=%s|xfh=%s|hop=%s|auth=%s|geo=%s|hopgeo=%s", marker,
 			strings.Join(r.Header.Values("X-Forwarded-For"), " + "),
 			r.Header.Get("X-Forwarded-Host"),
-			r.Header.Get(hopHeader), r.Header.Get(hopAuthHeader))
+			r.Header.Get(hopHeader), r.Header.Get(hopAuthHeader),
+			r.Header.Get(geoip.HeaderCountry), r.Header.Get(geoip.HeaderHop))
 	}))
 	t.Cleanup(ts.Close)
 	return ts
@@ -113,12 +115,13 @@ func e2eApp(t *testing.T, marker string) *httptest.Server {
 // e2eSeen is one parsed e2eApp response.
 type e2eSeen struct {
 	marker, xff, xfh, hop, auth string
+	geoCountry, hopGeo          string
 }
 
 func e2eParseApp(t *testing.T, body string) e2eSeen {
 	t.Helper()
 	parts := strings.Split(body, "|")
-	if len(parts) != 5 {
+	if len(parts) != 7 {
 		t.Fatalf("body %q did not come from the tenant app at all", body)
 	}
 	seen := e2eSeen{marker: parts[0]}
@@ -133,6 +136,10 @@ func e2eParseApp(t *testing.T, body string) e2eSeen {
 			seen.hop = v
 		case "auth":
 			seen.auth = v
+		case "geo":
+			seen.geoCountry = v
+		case "hopgeo":
+			seen.hopGeo = v
 		}
 	}
 	return seen

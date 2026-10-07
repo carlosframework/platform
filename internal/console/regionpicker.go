@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/subtle"
 	"fmt"
+	"github.com/carlosframework/platform/internal/geo"
+	"github.com/carlosframework/platform/internal/geoip"
 	"net"
 	"net/http"
 	"strings"
@@ -20,6 +22,10 @@ type regionPickerView struct {
 	Auto        string // the @auto option's label (C3)
 	Options     []regionOption
 	Attribution bool // C24, when the IP step is configured
+	// AttributionText and AttributionURL are the credit the loaded
+	// database requires (geoip spec §13): DB-IP's is C24, GeoLite2's is
+	// MaxMind's.
+	AttributionText, AttributionURL string
 }
 
 // newAppPicker builds the picker, or nil: switch off, an edges read
@@ -38,10 +44,25 @@ func (s *Server) newAppPicker(ctx context.Context, ip net.IP) *regionPickerView 
 	if eligibleCount(cands) < 2 {
 		return nil
 	}
-	g, _ := guessRegion(cands, func(string) bool { return true }, guessInput{IP: ip}, s.cfg.GeoIP)
-	v := &regionPickerView{
-		Auto:        fmt.Sprintf(regionCopy.AutoOption, s.placeOf(g.Code, cands)),
-		Attribution: s.cfg.GeoIP != nil,
+	var loc geo.Locator = s.cfg.GeoIP
+	var rec *recordingLocator
+	if s.cfg.GeoIPReader != nil {
+		rec = &recordingLocator{sw: s.cfg.GeoIPReader}
+		loc = rec
+	}
+	g, _ := guessRegion(cands, func(string) bool { return true }, guessInput{IP: ip}, loc)
+	v := &regionPickerView{Auto: fmt.Sprintf(regionCopy.AutoOption, s.placeOf(g.Code, cands))}
+	switch {
+	case rec != nil:
+		// The credit names the database that made THIS guess, read under
+		// the same lock as the lookup (code review R4-4); a guess that used
+		// no GeoIP data owes no credit.
+		if a, ok := geoip.AttributionFor(rec.source); ok && rec.used {
+			v.Attribution, v.AttributionText, v.AttributionURL = true, a.Text, a.URL
+		}
+	case s.cfg.GeoIP != nil:
+		// A bare Locator (tests, older wiring): the IP step is DB-IP's.
+		v.Attribution, v.AttributionText, v.AttributionURL = true, regionCopy.Attribution, regionCopy.AttributionURL
 	}
 	for _, c := range cands {
 		if c.Eligible {
@@ -94,4 +115,19 @@ func (s *Server) handleNewAppRegion(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{
 		"code": s.homeRegionOut(g.Code), "name": s.placeOf(g.Code, cands), "source": g.Source,
 	})
+}
+
+// recordingLocator remembers which database answered the guess's lookup.
+type recordingLocator struct {
+	sw     *geo.Swappable
+	source string
+	used   bool
+}
+
+func (r *recordingLocator) Locate(ip net.IP) (geo.Point, bool) {
+	p, ok, src := r.sw.LocateFrom(ip)
+	if ok {
+		r.source, r.used = src, true
+	}
+	return p, ok
 }

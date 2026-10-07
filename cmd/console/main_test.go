@@ -64,6 +64,12 @@ func runner(t *testing.T, bin string, env ...string) func(args ...string) (strin
 }
 
 func TestMain(m *testing.M) {
+	// The GeoIP verifier verb: openGeoIP re-runs its own binary to verify
+	// the override in a child process, and under `go test` that binary is
+	// this one.
+	if len(os.Args) > 1 && os.Args[1] == console.GeoipVerifyVerb {
+		os.Exit(console.RunGeoipVerify(os.Args[2:], os.Stdout))
+	}
 	code := m.Run()
 	if buildDir != "" {
 		os.RemoveAll(buildDir)

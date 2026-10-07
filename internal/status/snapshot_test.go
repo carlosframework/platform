@@ -140,3 +140,20 @@ func TestBoxMetricsCarryAlertDelivery(t *testing.T) {
 		t.Fatalf("fleet.json leaked the alert-sink state: %s", fb)
 	}
 }
+
+func TestCollectBoxCarriesGeoIP(t *testing.T) {
+	box := CollectBox(nil, Probes{GeoIP: &GeoIPState{Mode: "mirror", SHA256: "abc", Type: "DBIP-City-Lite"}}, time.Now())
+	if box.Metrics == nil || box.Metrics.GeoIP == nil || box.Metrics.GeoIP.SHA256 != "abc" {
+		t.Fatalf("metrics = %+v", box.Metrics)
+	}
+	raw, err := json.Marshal(box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"geoip":{"mode":"mirror"`) {
+		t.Fatalf("json = %s", raw)
+	}
+	if b := CollectBox(nil, Probes{}, time.Now()); b.Metrics != nil {
+		t.Fatal("no GeoIP and nothing else known must still mean no metrics block")
+	}
+}

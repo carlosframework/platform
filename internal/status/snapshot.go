@@ -100,6 +100,9 @@ type Probes struct {
 	// unknown/not-applicable for both, never a guess.
 	Release string
 	Tunnel  string
+	// GeoIP is the edge's GeoIP mirror state (geoip spec §5.5); nil when
+	// the edge has not published one (no edge yet, or an older binary).
+	GeoIP *GeoIPState
 	// Platform is runtime.GOOS-runtime.GOARCH, so the console knows which
 	// artifacts a platform promote must mirror. SystemChannel is the box's
 	// CARLOS_SYSTEM_CHANNEL, so the console knows which boxes a promote
@@ -322,6 +325,10 @@ type BoxMetrics struct {
 	// naming convention, because it is not using one.
 	InstanceID string `json:"instance_id,omitempty"`
 	Tunnel     string `json:"tunnel,omitempty"` // ""|"connected"|"reconnecting"
+	// GeoIP is present on every box running a GeoIP-aware binary (geoip
+	// spec §5.5); its absence is how the rollout verdict tells an older
+	// binary, which does not strip forged geo headers.
+	GeoIP *GeoIPState `json:"geoip,omitempty"`
 	// RouteVersions is host -> registry.Route.Version for every non-platform
 	// route this box carries with a Version the adopt pass has stamped
 	// (issue #78's staged_version chip) — a hostname-keyed map, which is
@@ -791,11 +798,11 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
 		len(routeVersions) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 ||
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.ConfigGuard != "" ||
-		p.Alerts != nil {
+		p.Alerts != nil || p.GeoIP != nil {
 		box.Metrics = &BoxMetrics{
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
 			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes,
-			Release: p.Release, Tunnel: p.Tunnel,
+			Release: p.Release, Tunnel: p.Tunnel, GeoIP: p.GeoIP,
 			Platform: p.Platform, SystemChannel: p.SystemChannel, System: p.System,
 			InstanceID:    p.InstanceID,
 			Alerts:        p.Alerts,
@@ -873,4 +880,12 @@ func currentEtag(ctx context.Context, s release.Store, key string) (string, erro
 		return "", err
 	}
 	return etag, nil
+}
+
+// GeoIPState is one box's GeoIP mirror (geoip spec §5.5).
+type GeoIPState struct {
+	Mode   string `json:"mode"` // mirror | tunnel | none
+	SHA256 string `json:"sha256,omitempty"`
+	Type   string `json:"type,omitempty"`
+	Error  string `json:"error,omitempty"`
 }

@@ -642,6 +642,9 @@ func (s *Server) registerCLIRoutes() {
 	// own page views. The SETTING that decides whether those counts exist is
 	// the telemetry PUT below, and that stays Operate-only.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/analytics", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPIAnalytics)
+	// The platform's GeoIP answer for an arbitrary address (geoip spec
+	// §11.1): the same holders as the analytics read.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/geo", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPIGeo)
 	// The telemetry SETTINGS write, Operate only and deliberately narrower
 	// than the read beside it: this decides what counts as an error for the
 	// app's owner, and a credential the app itself holds must not be able to
@@ -908,6 +911,11 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/system/layout", svcrole.Set{}, s.handleAPISystemLayoutSet)
 	s.cliRoute("GET /api/cli/system/antivirus", svcrole.Set{}, s.handleAPISystemAntivirusGet)
 	s.cliRoute("POST /api/cli/system/antivirus", svcrole.Set{}, s.handleAPISystemAntivirusSet)
+	// Platform GeoIP (geoip spec §4.2): apiSystemRoller, like the update
+	// doors, never CARLOS_STORE_OPERATORS.
+	s.cliRoute("PUT /api/cli/system/geoip", svcrole.Set{}, s.handleAPISystemGeoipPut)
+	s.cliRoute("GET /api/cli/system/geoip", svcrole.Set{}, s.handleAPISystemGeoipGet)
+	s.cliRoute("DELETE /api/cli/system/geoip", svcrole.Set{}, s.handleAPISystemGeoipDelete)
 }
 
 // clientIP is who the rate limiter counts against.

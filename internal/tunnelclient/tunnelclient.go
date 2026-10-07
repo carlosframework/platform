@@ -117,7 +117,7 @@ func Loop(ctx context.Context, cfg Config) {
 		setState(StateConnected)
 		logf("tunnel connected as %q", cfg.Name)
 		connectedAt := time.Now()
-		serveUntilDead(ctx, conn, cfg.Handler) // blocks until the conn dies
+		serveUntilDead(ctx, conn, Mark(cfg.Handler)) // blocks until the conn dies
 		setState(StateReconnecting)
 		logf("tunnel lost — re-dialing")
 		// A connection that stayed up a while earns a fast retry (the
@@ -260,6 +260,32 @@ func Dial(ctx context.Context, rawURL, name, token string) (net.Conn, error) {
 	}
 	return conn, nil
 }
+
+type tunnelKey struct{}
+
+// FromTunnel reports whether a request was served over a tunnel this client
+// dialled: the hub computed its GeoIP answer, so the edge adopts the hub's
+// headers and does not observe the request for analytics (the hub already
+// did). Set on every tunnelled request whatever the URL's scheme (geoip spec
+// D2: on a plaintext tunnel an on-path attacker can already inject any
+// request, so withholding geo would protect nothing and would make the hub's
+// cache disagree with what the app saw). Nothing outside this package can
+// set it.
+func FromTunnel(ctx context.Context) bool {
+	v, _ := ctx.Value(tunnelKey{}).(bool)
+	return v
+}
+
+type markedHandler struct{ h http.Handler }
+
+func (m markedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	m.h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), tunnelKey{}, true)))
+}
+
+// Mark wraps h so every request it serves carries the tunnel mark. Loop
+// applies it; a caller using Serve directly applies it itself if it wants
+// the mark.
+func Mark(h http.Handler) http.Handler { return markedHandler{h} }
 
 // Serve serves handler over the inverted conn until it dies.
 func Serve(conn net.Conn, handler http.Handler) {

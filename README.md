@@ -581,6 +581,10 @@ publish an inflated instance count.
   DB-IP Lite is recommended, and it requires the attribution the new-app page
   shows. Unset or unusable turns the IP step of the region guess off, and the
   console starts either way. Replace the file by atomic rename, then restart.
+  For the platform-wide GeoIP that every edge serves to apps, use
+  `carlos system geoip publish` instead (docs/site/cli.md, "Platform GeoIP").
+  Uploads are staged in `geoip-staging/` next to `CONSOLE_DB`, which the
+  console clears at startup.
 
 **Canonical-host caveat**, stated honestly: an app that pins its own host
 (e.g. keymail's `--host keymail.dev`) will redirect or 404 on its platform

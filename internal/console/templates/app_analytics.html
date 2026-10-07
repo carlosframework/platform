@@ -40,6 +40,9 @@ account on the <a href="{{.Base}}/apps/{{.AppName}}/settings">Settings</a> tab.<
 {{template "kvtable" .Sum.Referers}}
 <h3>Named events{{if .Sum.EventsApprox}} <span class="small">approximate</span>{{end}}</h3>
 {{template "kvtable" .Sum.Events}}
+<h3>Countries</h3>
+{{with geoCountries .Sum.Countries}}<div class="tablewrap"><table>{{range sortedKV .}}<tr><td>{{geoLabel .Key}}</td><td>{{.Value}}</td></tr>{{end}}</table></div>{{else}}<p class="small">No country data for this period.</p>{{end}}
+{{range geoAttributions .Sum.GeoSources}}<p class="small"><a href="{{.URL}}">{{.Text}}</a></p>{{end}}
 {{end}}
 <p class="small">Times are UTC. The same view from a terminal: <code>carlos analytics --app {{.AppName}} --range {{.AnalyticsRange}}</code>.</p>
 {{template "bottom" .}}{{end}}

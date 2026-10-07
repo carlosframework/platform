@@ -189,16 +189,16 @@ func (s *Server) alertRule(ctx context.Context, run *alertRun, box, rule string,
 		// Nobody the console can write as. Record the transition against the
 		// synthetic recipient so it stops replaying, and say so out loud —
 		// this is the one path where an alert is genuinely dropped.
-		if s.alertDue(box, rule, noMailboxAddress, rs.Firing) {
+		if s.alertDueFor(box, rule, noMailboxAddress, rs) {
 			run.noteMissing()
 			log.Printf("console: alert watch: %s/%s transition dropped — no operator holds a keymail grant", box, rule)
-			s.recordAlertSeen(box, rule, noMailboxAddress, rs.Firing)
+			s.recordAlertSeenFor(box, rule, noMailboxAddress, rs)
 		}
 		return
 	}
 	var due []operatorGrant
 	for _, op := range run.to {
-		if s.alertDue(box, rule, op.address, rs.Firing) {
+		if s.alertDueFor(box, rule, op.address, rs) {
 			due = append(due, op)
 		}
 	}
@@ -215,7 +215,38 @@ func (s *Server) alertRule(ctx context.Context, run *alertRun, box, rule string,
 			log.Printf("console: alert watch: keymail %s/%s to %s: %v", box, rule, op.address, err)
 			continue
 		}
-		s.recordAlertSeen(box, rule, op.address, rs.Firing)
+		s.recordAlertSeenFor(box, rule, op.address, rs)
+	}
+}
+
+// geoipReasonRule is the dedup key for one geoip reason (geoip spec
+// §10.4). The geoip rule's VALUE is a reason code, and a reason that
+// changes while firing (expiring becomes expired) is news the operator
+// must get, though firing never went false (code review R4-3). The plain
+// "geoip" row still carries firing/cleared; one extra row per reason marks
+// which reasons this address has been told about.
+func geoipReasonRule(code float64) string { return fmt.Sprintf("geoip@%d", int(code)) }
+
+// alertDueFor is alertDue plus the geoip reason rule.
+func (s *Server) alertDueFor(box, rule, address string, rs metrics.RuleState) bool {
+	due := s.alertDue(box, rule, address, rs.Firing)
+	if rule == "geoip" && rs.Firing && !due {
+		due = s.alertDue(box, geoipReasonRule(rs.Value), address, true)
+	}
+	return due
+}
+
+// recordAlertSeenFor records the transition and, for geoip, which reason
+// this address was LAST told about: exactly one reason row is true while
+// firing and none after a clear, so a reason seen before (2, 3, back to 2,
+// or a later episode) is news again (code review R5 on R4-3).
+func (s *Server) recordAlertSeenFor(box, rule, address string, rs metrics.RuleState) {
+	s.recordAlertSeen(box, rule, address, rs.Firing)
+	if rule != "geoip" {
+		return
+	}
+	for code := 1; code <= 5; code++ {
+		s.recordAlertSeen(box, geoipReasonRule(float64(code)), address, rs.Firing && int(rs.Value) == code)
 	}
 }
 
@@ -274,6 +305,9 @@ func alertValueText(rule string, value float64) string {
 		return fmt.Sprintf("%.0f%%", value*100)
 	case "lag":
 		return fmt.Sprintf("%.0fs", value)
+	case "geoip":
+		// A reason code, not a measurement (geoip spec §10.4).
+		return geoipReasonText(int(value))
 	default:
 		return strconv.FormatFloat(value, 'g', -1, 64)
 	}
@@ -298,4 +332,21 @@ func alertMessage(box, rule string, rs metrics.RuleState, updated time.Time) (su
 	body = fmt.Sprintf("The %s alert has cleared on %s.\n\nValue at the transition: %s\nTime (UTC): %s\n\n"+
 		"You are getting this because you hold the CARLOS fleet-operator role.\n", rule, box, alertValueText(rule, rs.Value), stamp)
 	return subject, body
+}
+
+// geoipReasonText names a geoip rule reason code (geoip spec §10.4).
+func geoipReasonText(code int) string {
+	switch code {
+	case 1:
+		return "database over 45 days old"
+	case 2:
+		return "GeoLite2 database expires within 9 days"
+	case 3:
+		return "database expired and removed"
+	case 4:
+		return "published database not loaded for over an hour"
+	case 5:
+		return "feed failing"
+	}
+	return "geoip reason " + strconv.Itoa(code)
 }

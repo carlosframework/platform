@@ -50,7 +50,17 @@ type systemJob struct {
 	Steps []string
 	Done  bool
 	Err   string
-	at    time.Time
+	// Result is a job's own answer when it has one (a geoip publish's
+	// pointer, geoip spec §4.2): kept with the job so the poller sees what
+	// THIS job published, not whatever the current pointer later says.
+	Result any
+	at     time.Time
+}
+
+func (j *systemJob) setResult(v any) {
+	j.mu.Lock()
+	j.Result = v
+	j.mu.Unlock()
 }
 
 func (j *systemJob) step(format string, args ...any) {
@@ -80,6 +90,33 @@ func (j *systemJob) snapshot() (steps []string, done bool, errMsg string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return append([]string(nil), j.Steps...), j.Done, j.Err
+}
+
+func (j *systemJob) result() any {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.Result
+}
+
+// newSystemJob mints and records a job with no channel slot: for work whose
+// own lock does the serialising (the geoip publish slot).
+func (s *Server) newSystemJob() (string, *systemJob) {
+	s.systemMu.Lock()
+	defer s.systemMu.Unlock()
+	b := make([]byte, 8)
+	rand.Read(b)
+	id := hex.EncodeToString(b)
+	job := &systemJob{at: time.Now()}
+	if s.systemJobs == nil {
+		s.systemJobs = map[string]*systemJob{}
+	}
+	for k, j := range s.systemJobs {
+		if j.done() && time.Since(j.at) > systemJobTTL {
+			delete(s.systemJobs, k)
+		}
+	}
+	s.systemJobs[id] = job
+	return id, job
 }
 
 // systemUpload is the one parked local build: `carlos system update --file`
@@ -595,7 +632,11 @@ func (s *Server) handleAPISystemJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	steps, done, errMsg := job.snapshot()
-	writeJSON(w, http.StatusOK, map[string]any{"steps": steps, "done": done, "error": errMsg})
+	out := map[string]any{"steps": steps, "done": done, "error": errMsg}
+	if res := job.result(); res != nil {
+		out["result"] = res
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // handleAPISystemUpload parks one local build in memory for the job that

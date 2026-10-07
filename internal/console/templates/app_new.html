@@ -18,7 +18,7 @@
   </select>
   <input type="hidden" name="tz" value="">
   <p class="small">{{$.RegionCopy.PickerHelp}}</p>
-  {{if .Attribution}}<p class="small"><a href="{{$.RegionCopy.AttributionURL}}">{{$.RegionCopy.Attribution}}</a></p>{{end}}
+  {{if .Attribution}}<p class="small"><a href="{{.AttributionURL}}">{{.AttributionText}}</a></p>{{end}}
   <script>
   // Enhancement only: with JS off the server's IP-or-home guess stands.
   // Fills the tz hint and relabels ONLY the @auto option; its value stays

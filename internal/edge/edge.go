@@ -54,6 +54,8 @@ import (
 	"github.com/carlosframework/platform/internal/edgeproof"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/gate"
+	"github.com/carlosframework/platform/internal/geo"
+	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -165,6 +167,17 @@ type Edge struct {
 	// every app nobody has switched on.
 	analyticsMeter atomic.Pointer[analyticsMeterRef]
 	analyticsOn    atomic.Pointer[map[string]bool]
+	// geo is the GeoIP reader every request's lookup goes through (geoip
+	// spec §5.4); never nil after New, empty until a database is installed.
+	// geoLookup is what decideGeo calls: geo.Lookup in production, a spy in
+	// tests (loopback test traffic is never Locatable). geoMirror fills geo
+	// when this edge has a deployment store and is not a tunnel client;
+	// geoMode is what the heartbeat reports (mirror | tunnel | none).
+	geo             *geo.Swappable
+	geoLookup       func(net.IP) geo.Snapshot
+	geoMirror       *geoMirror
+	geoMode         string
+	geoTunnelClient bool
 	// tunnels, when non-nil, is the reverse-channel hub (tunnel.go): remote
 	// hosts register on its reserved hostname and routes with Tunnel set are
 	// proxied over the channel they name. nil = tunnel serving not configured
@@ -342,6 +355,8 @@ type upstream struct {
 // (no hibernation).
 func New(reg *registry.Registry, act Activator) (*Edge, error) {
 	e := &Edge{reg: reg, act: act, gate: gate.New(), probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv()}
+	e.geo = geo.NewSwappable()
+	e.geoLookup = e.geo.Lookup
 	if err := e.Reload(); err != nil {
 		return nil, err
 	}
@@ -1353,6 +1368,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
+	// GeoIP step 1 (geoip spec §8.1): capture and strip every geo header
+	// before ANY branch. Nothing trusts the captured values until step 3,
+	// after acceptHop and the tunnel mark have said whether the transport is
+	// one we believe. hopPresent is read here because acceptHop deletes the
+	// hop header: a request that ARRIVED claiming to be a hop and was not
+	// verified must get no geo at all (its RemoteAddr is the sending edge).
+	capturedGeo := geoip.Capture(r.Header)
+	hopPresent := r.Header.Get(hopHeader) != ""
 	// The edge-local door's mark (door.go), read before anything answers. A
 	// door caller never reaches the steering probe, the tunnel hub or the
 	// store door: those names are unknown hosts to it in any spelling, and
@@ -1408,6 +1431,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// On a request carrying no X-Carlos-Hop this is one Header.Get and
 	// nothing else.
 	r, hopped := e.acceptHop(r, host)
+	// GeoIP steps 3-4 (geoip spec §8.1, §8.2): decide once, keep it on the
+	// context for setGeo and analytics, and expose the app-visible headers on
+	// r.Header so the cache's Vary matching sees exactly what the app will
+	// get. Before every branch below: backhaul, door scope, gate, upgrade,
+	// cache.
+	geoAns := e.decideGeo(r, capturedGeo, hopPresent, hopped, isDoor)
+	r = r.WithContext(context.WithValue(r.Context(), geoResultKey{}, geoAns))
+	geoAns.WriteApp(r.Header)
 	// The forwarded-for proof's key (forwardproof.go), after the hop has
 	// settled which X-Forwarded-For this edge will send on.
 	r = e.withForwardKey(r)
@@ -2259,6 +2290,7 @@ func unixProxy(socketPath string) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			setForwarded(pr)
+			setGeo(pr, false) // geoip spec §8.3: after hop-header removal, from the request's one answer
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = "carlos" // placeholder; the unix dialer ignores it
 			pr.Out.Host = pr.In.Host   // backend sees the real hostname
@@ -2285,6 +2317,7 @@ func tcpProxy(addr string) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			setForwarded(pr)
+			setGeo(pr, false) // geoip spec §8.3: after hop-header removal, from the request's one answer
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = addr
 			pr.Out.Host = pr.In.Host // backend sees the real hostname
@@ -2373,6 +2406,7 @@ func multiProxy(host string, p *proberSet) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			setForwarded(pr)
+			setGeo(pr, false) // geoip spec §8.3: after hop-header removal, from the request's one answer
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = multiDialHost // placeholder; the dialer below ignores it
 			pr.Out.Host = pr.In.Host        // backend sees the real hostname
@@ -2460,6 +2494,7 @@ func tunnelProxy(name string, hub *TunnelHub) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			setForwarded(pr)
+			setGeo(pr, true) // geoip spec §8.3: after hop-header removal, from the request's one answer
 			pr.Out.URL.Scheme = "https"
 			pr.Out.URL.Host = pr.In.Host // h2 :authority = the real hostname
 			pr.Out.Host = pr.In.Host
@@ -2515,6 +2550,7 @@ func fleetProxy(fleet, boxLabel string, hub *TunnelHub) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			setForwarded(pr)
+			setGeo(pr, true) // geoip spec §8.3: after hop-header removal, from the request's one answer
 			pr.Out.URL.Scheme = "https"
 			pr.Out.URL.Host = pr.In.Host // h2 :authority = the real hostname
 			pr.Out.Host = pr.In.Host
@@ -2889,6 +2925,7 @@ func backhaulProxy(host, eip, box, auth string, tr http.RoundTripper, logThrottl
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			setForwarded(pr)
+			setGeo(pr, true) // geoip spec §8.3: after hop-header removal, from the request's one answer
 			// No forwarded-for proof across a hop. The proof is for the
 			// upstream the home edge dials, and the home edge signs that
 			// itself. An older home edge would pass this one through
@@ -3025,6 +3062,26 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// than per request (backhaulMaxInflight). Inert on a single-box
 	// deployment, where nothing is ever backhauled at all.
 	backhaulMaxInflight.Store(int64(backhaulInflightFromEnv()))
+
+	// GeoIP (geoip spec §5.1): a tunnel client takes the hub's answer and
+	// mirrors nothing; an edge with the deployment store mirrors; anything
+	// else has no database and only strips forged headers.
+	switch {
+	case e.geoTunnelClient:
+		e.geoMode = "tunnel"
+	case e.staticStore != nil:
+		e.geoMode = "mirror"
+		e.geoMirror = newGeoMirror(e.staticStore, filepath.Join(dataDir, "carlos", "geoip"), e.geo)
+		e.geoMirror.Boot()
+	default:
+		e.geoMode = "none"
+	}
+	if e.geoMirror != nil {
+		// Booted and started here, before ready(e) publishes the edge and
+		// before the dev-mode return, so the heartbeat never reads a
+		// half-set geoMode and a dev edge mirrors too (plan review R1-5).
+		go e.geoMirror.run(make(chan struct{})) // process-lifetime, like the cert mirror
+	}
 
 	go e.Watch(make(chan struct{})) // process-lifetime; never stopped
 

@@ -492,6 +492,7 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 		MemFrac:  latest.Host.MemFrac,
 		DiskFrac: latest.Host.DiskFrac,
 		LagSecs:  nil, // v1: no lag reading feeds the agent loop yet
+		GeoIP:    geoIPAlertReading(latest.At),
 	}
 	newState, events := metrics.Evaluate(rules, *st, obs)
 

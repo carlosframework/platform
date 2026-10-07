@@ -378,6 +378,8 @@ func alertSentence(ev metrics.Event) string {
 		return fmt.Sprintf("cpu use is %s on %s", pct(ev.Value), ev.Box)
 	case "lag":
 		return fmt.Sprintf("mail relay lag is %d seconds on %s", int64(ev.Value), ev.Box)
+	case "geoip":
+		return geoipAlertSentence(ev)
 	default:
 		return fmt.Sprintf("%s is firing on %s", ev.Rule, ev.Box)
 	}
@@ -393,6 +395,8 @@ func alertClearSentence(ev metrics.Event) string {
 		return fmt.Sprintf("cpu use is back to %s on %s", pct(ev.Value), ev.Box)
 	case "lag":
 		return fmt.Sprintf("mail relay lag is back to %d seconds on %s", int64(ev.Value), ev.Box)
+	case "geoip":
+		return fmt.Sprintf("geoip on %s is back to normal", ev.Box)
 	default:
 		return fmt.Sprintf("%s has cleared on %s", ev.Rule, ev.Box)
 	}
@@ -420,6 +424,23 @@ func alertSustain(r metrics.Rules, rule string) time.Duration {
 		return r.CPUSustain
 	}
 	return 0
+}
+
+// geoipAlertSentence reads the geoip rule's reason code (geoip spec §10.4).
+func geoipAlertSentence(ev metrics.Event) string {
+	switch int(ev.Value) {
+	case 1:
+		return fmt.Sprintf("the geoip database on %s is more than 45 days old", ev.Box)
+	case 2:
+		return fmt.Sprintf("the GeoLite2 database on %s expires within 9 days", ev.Box)
+	case 3:
+		return fmt.Sprintf("the geoip database on %s has expired and was removed", ev.Box)
+	case 4:
+		return fmt.Sprintf("%s has not loaded the published geoip database for over an hour", ev.Box)
+	case 5:
+		return fmt.Sprintf("the geoip feed has failed 7 times in a row (seen from %s)", ev.Box)
+	}
+	return fmt.Sprintf("geoip needs attention on %s", ev.Box)
 }
 
 // pct renders a 0..1 fraction as a whole percent.

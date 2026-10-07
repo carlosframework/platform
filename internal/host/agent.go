@@ -614,6 +614,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// socket. It presents this box's public address, the one the edges
 		// file publishes; with none, the edge keeps the door shut and says so.
 		edgeDoorOptions(os.Getenv, readPublicIP)...)
+	// A tunnel client takes the hub's GeoIP answer and mirrors nothing (geoip
+	// spec §5.1); the same rule tunnelLoop arms on.
+	if tunnelEnvComplete(os.Getenv) {
+		edgeOpts = append(edgeOpts, edge.WithGeoTunnelClient())
+	}
 	edge.RunWithActivatorReady(args, act, cache, func(e *edge.Edge) {
 		go tunnelLoop(e)
 		// The edge owns the health probers, so its state table is only
@@ -622,6 +627,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// the loop always sees the CURRENT probe set: Reload replaces probers
 		// behind this handle without the heartbeat needing to be re-wired.
 		setUpstreamSource(e.UpstreamStates)
+		// The GeoIP block for the heartbeat (geoip spec §5.5), the same way.
+		geoIPSource.Store(e.GeoIPState)
+		geoIPAlertSource.Store(e.GeoIPAlertCode)
 		// The layout pass reloads routing through this as soon as a move
 		// commits, instead of waiting for the 2s registry poll.
 		reload := func() { _ = e.Reload() }
@@ -2956,6 +2964,43 @@ func shouldSkipPublisherElection(getenv func(string) string) bool {
 // goroutine a test would have no way to stop.
 var upstreamSource atomic.Value // func() map[string][]status.UpstreamState
 
+// geoIPSource is the edge's GeoIP state for the heartbeat, published from
+// the edge-ready callback like upstreamSource (geoip spec §5.5).
+var geoIPSource atomic.Value // func() edge.GeoIPState
+
+// geoIPAlertSource is the edge's geoip reason code for the box alert rule
+// (geoip spec §10.4), published from the same ready callback.
+var geoIPAlertSource atomic.Value // func(time.Time) (float64, bool)
+
+// geoIPAlertReading is the rule's reading, or nil before the edge is ready
+// (no data never fires and never clears).
+func geoIPAlertReading(now time.Time) *float64 {
+	fn, _ := geoIPAlertSource.Load().(func(time.Time) (float64, bool))
+	if fn == nil {
+		return nil
+	}
+	v, known := fn(now)
+	if !known {
+		return nil // no data never fires and never clears
+	}
+	return &v
+}
+
+// geoIPState reads it, or nil before the edge is ready.
+func geoIPState() *status.GeoIPState {
+	fn, _ := geoIPSource.Load().(func() edge.GeoIPState)
+	if fn == nil {
+		return nil
+	}
+	s := fn()
+	return &status.GeoIPState{Mode: s.Mode, SHA256: s.SHA256, Type: s.Type, Error: s.Error}
+}
+
+// tunnelEnvComplete is tunnelLoop's own arming rule: all three set.
+func tunnelEnvComplete(getenv func(string) string) bool {
+	return getenv("CARLOS_TUNNEL_URL") != "" && getenv("CARLOS_TUNNEL_TOKEN") != "" && getenv("CARLOS_TUNNEL_NAME") != ""
+}
+
 // setUpstreamSource publishes (or, with nil, withdraws) the probe-state
 // source. Called once, from the edge-ready callback.
 func setUpstreamSource(fn func() map[string][]status.UpstreamState) {
@@ -3160,6 +3205,7 @@ func statusLoop(reg *registry.Registry) {
 			SystemChannel: boxSystemChannel(os.Getenv),
 			System:        systemStateProbe(release.OptDir()),
 			Tunnel:        tunnelState(),
+			GeoIP:         geoIPState(),
 			// The edge's probe table, read WHOLE every tick (never merged
 			// with the last one), so a route this box has stopped probing
 			// leaves no ghost behind in the next snapshot. nil until the

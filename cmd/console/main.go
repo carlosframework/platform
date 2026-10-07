@@ -81,6 +81,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -92,10 +93,12 @@ import (
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/geo"
+	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/steering"
 )
 
@@ -105,6 +108,10 @@ func main() {
 		usage()
 	}
 	switch os.Args[1] {
+	case console.GeoipVerifyVerb:
+		// The GeoIP verifier child (internal/console/geoipverify.go): parses
+		// an untrusted .mmdb so the serving process never has to.
+		os.Exit(console.RunGeoipVerify(os.Args[2:], os.Stdout))
 	case "serve":
 		serve()
 	case "grant", "revoke":
@@ -283,6 +290,7 @@ func serve() {
 	}
 	// Before the server exists: every door that seals reads this switch.
 	appconfig.SetBoundSealing(secretsEnvelopeV2())
+	geoReader := consoleGeoReader(strings.TrimSpace(os.Getenv("CONSOLE_GEOIP_DB")))
 	srv, err := console.NewServer(console.Config{
 		Origin:   origin,
 		Keymail:  envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
@@ -295,7 +303,18 @@ func serve() {
 		Bucket:     os.Getenv("CARLOS_DEPLOYMENT_BUCKET"),
 		HomeRegion: strings.TrimSpace(os.Getenv("CONSOLE_HOME_REGION")),
 		AppRegions: appRegionsSwitch(os.Getenv("CONSOLE_APP_REGIONS")),
-		GeoIP:      openGeoIP(strings.TrimSpace(os.Getenv("CONSOLE_GEOIP_DB"))),
+		// GeoIP (geoip spec §11.3): the CONSOLE_GEOIP_DB override when set,
+		// otherwise the follower of this box's own edge mirror.
+		GeoIP:       geoLocator(geoReader),
+		GeoIPReader: geoReader,
+		// Next to CONSOLE_DB, on disk (an upload can be 1 GiB), and used
+		// for nothing else: NewServer clears it (geoip spec §4.2).
+		GeoipStagingDir: filepath.Join(filepath.Dir(envOr("CONSOLE_DB", "/data/console/console.db")), "geoip-staging"),
+		// The feed (geoip spec §10.1). The key goes nowhere but MaxMind.
+		GeoipFeed:           os.Getenv("CONSOLE_GEOIP_FEED"),
+		GeoipMaxMindAccount: strings.TrimSpace(os.Getenv("CONSOLE_GEOIP_MAXMIND_ACCOUNT")),
+		GeoipMaxMindKey:     strings.TrimSpace(os.Getenv("CONSOLE_GEOIP_MAXMIND_KEY")),
+		BoxLabel:            consoleBoxLabel(),
 		// The carlos db door's data bucket and this box's placement
 		// (dbDoorWiring).
 		HostClaim:                 hostClaim,
@@ -372,6 +391,8 @@ func serve() {
 	// here rather than in NewServer so constructing a Server — which every
 	// console test does — never starts a goroutine or sends mail.
 	go srv.StartAlertWatcher(context.Background())
+	// The geoip orphan sweep and D1 expiry, at startup and daily.
+	srv.StartGeoipJobs(context.Background())
 	// The senders migration's tail (tenant-email senders design §5): once a
 	// release has passed with every console writing senders/app.json, an
 	// operator sets CARLOS_MAIL_LEGACY_SWEEP=1 and the next start deletes the
@@ -1147,17 +1168,77 @@ func appRegionsSwitch(v string) bool { return strings.EqualFold(strings.TrimSpac
 // openGeoIP opens the optional CONSOLE_GEOIP_DB. Unset, unopenable or not
 // an mmdb means the IP step is off, logged once and never fatal. Returns an
 // untyped nil on every failure, never a nil *geo.MMDB in the interface.
+//
+// The mapping sits behind a geo.Swappable so D1 can close it (geoip spec §0
+// D1, §11.3, codex R10-1): a GeoLite2 override already past its 30 days is
+// refused here, and one that expires while the console runs is closed by
+// watchGeoIPExpiry. The file is the operator's; the platform never deletes
+// it, and the log says to replace it.
 func openGeoIP(path string) geo.Locator {
+	sw := openGeoIPAt(path, time.Now())
+	if sw == nil {
+		return nil
+	}
+	go watchGeoIPExpiry(sw, path, time.Minute, time.Now)
+	return sw
+}
+
+func openGeoIPAt(path string, now time.Time) *geo.Swappable {
 	if path == "" {
 		return nil
 	}
-	m, err := geo.OpenMMDB(path)
+	// Parsed first in the verifier child: a malformed file must not crash
+	// the console (code review R9), only turn the IP step off.
+	vctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	err := console.VerifyGeoIPFile(vctx, path)
+	cancel()
+	var m *geo.MMDB
+	if err == nil {
+		m, err = geo.OpenMMDBTrusted(path)
+	}
 	if err != nil {
 		log.Printf("console: CONSOLE_GEOIP_DB %s is unusable, so the IP step of region guesses is off: %v", path, firstLineCapped(err))
 		return nil
 	}
+	if geoipExpired(m.Source(), m.BuildEpoch(), now) {
+		m.Close()
+		log.Printf("console: CONSOLE_GEOIP_DB %s is a GeoLite2 database more than 30 days old; it was not opened. replace it with a current edition and destroy the old file", path)
+		return nil
+	}
 	log.Printf("console: GeoIP database loaded from %s", path)
-	return m
+	sw := geo.NewSwappable()
+	sw.Swap(m)
+	return sw
+}
+
+// watchGeoIPExpiry closes the override once D1 says so. It returns when it
+// has closed it (nothing left to watch).
+func watchGeoIPExpiry(sw *geo.Swappable, path string, every time.Duration, now func() time.Time) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for range t.C {
+		if geoIPExpiryTick(sw, path, now()) {
+			return
+		}
+	}
+}
+
+// geoipExpired is D1's rule; a var so a test can apply it to the GeoIP2
+// fixtures, which never expire.
+var geoipExpired = geoip.Expired
+
+// geoIPExpiryTick is one check; true once the reader has been closed.
+func geoIPExpiryTick(sw *geo.Swappable, path string, now time.Time) bool {
+	src, build, ok := sw.Loaded()
+	if !ok {
+		return true
+	}
+	if !geoipExpired(src, build, now) {
+		return false
+	}
+	sw.Swap(nil)
+	log.Printf("console: CONSOLE_GEOIP_DB %s expired (GeoLite2, 30 days after build) and was closed. replace it with a current edition, destroy the old file, and restart", path)
+	return true
 }
 
 // maxLoggedErrBytes caps what firstLineCapped returns.
@@ -1214,4 +1295,43 @@ func dbDoorWiring() (bucket, region, prefix, placement string) {
 
 func hostClaimEnabled(getenv func(string) string) bool {
 	return strings.TrimSpace(getenv("CARLOS_HOST_CLAIM")) != ""
+}
+
+// consoleBoxLabel is the label this box's agent publishes its heartbeat
+// and alerts under (status.Label of /etc/machine-id, as internal/host does
+// for a platform box): the console names it in the geoip feed's status so
+// exactly one box, this one, alerts on feed failure.
+func consoleBoxLabel() string {
+	b, err := os.ReadFile("/etc/machine-id")
+	if err != nil {
+		return ""
+	}
+	return status.Label(strings.TrimSpace(string(b)))
+}
+
+// consoleGeoReader is the console's one GeoIP reader. With CONSOLE_GEOIP_DB
+// set it is that override (opened once, D1-checked, closed at expiry);
+// otherwise it follows the generation this box's edge mirrors, under
+// CARLOS_DATA_DIR (default /data) as carlos/geoip, once a minute.
+func consoleGeoReader(override string) *geo.Swappable {
+	if override != "" {
+		if loc, ok := openGeoIP(override).(*geo.Swappable); ok {
+			return loc
+		}
+		return nil
+	}
+	sw := geo.NewSwappable()
+	f := console.NewGeoipFollower(filepath.Join(envOr("CARLOS_DATA_DIR", "/data"), "carlos", "geoip"), sw)
+	go f.Run()
+	return sw
+}
+
+// geoLocator is sw as a geo.Locator, or an untyped nil: a nil *Swappable in
+// the interface would be non-nil to every `GeoIP != nil` check and panic on
+// the first Locate.
+func geoLocator(sw *geo.Swappable) geo.Locator {
+	if sw == nil {
+		return nil
+	}
+	return sw
 }

@@ -182,3 +182,46 @@ func TestAppAnalyticsPage(t *testing.T) {
 		t.Fatal("on + 7d page")
 	}
 }
+
+func TestAppAnalyticsPageCountriesAndAttribution(t *testing.T) {
+	fx, _ := instanceFixture(t, "code-analytics-geo")
+	seedAnalytics(t, fx, seedTime()) // no geo state: an edge from before GeoIP
+	fx.setUser("paul@keymail.dev")
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-analytics-geo-signin")
+	_, _, body := get(t, c, fx.u("/apps/titogo/analytics"))
+	if !strings.Contains(body, "No country data for this period.") {
+		t.Fatal("a range with no country data must say so")
+	}
+	when := seedTime()
+	m := analytics.NewMeter(t.TempDir(), "box2", func() time.Time { return when })
+	obs := func(country, src, state string) analytics.Obs {
+		return analytics.Obs{Acct: release.OpsAccount, App: "titogo", Host: "titogo.example.com", Method: "GET", Status: 200,
+			ContentType: "text/html", Path: "/", UA: "Mozilla/5.0 Safari", ClientIP: "203.0.113.9", When: when,
+			Country: country, GeoSource: src, GeoState: state}
+	}
+	m.Observe(obs("GB", "DBIP-City-Lite", "hit"))
+	m.Observe(obs("GB", "DBIP-City-Lite", "hit"))
+	m.Observe(obs("", "GeoLite2-City", "miss"))
+	for k, ds := range m.Drain() {
+		for _, d := range ds {
+			if err := analytics.UpsertDay(context.Background(), fx.rel, k.Acct, k.App, d); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	_, _, body = get(t, c, fx.u("/apps/titogo/analytics"))
+	for _, want := range []string{"<h3>Countries</h3>", "<td>GB</td><td>2</td>", "<td>unknown</td><td>1</td>",
+		`href="https://db-ip.com">IP Geolocation by DB-IP</a>`, "GeoLite2 data created by MaxMind"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page lacks %q", want)
+		}
+	}
+}
+
+func TestGeoAttributionsDeduplicates(t *testing.T) {
+	got := geoAttributions(map[string]int64{"GeoLite2-City": 1, "GeoLite2-Country": 1, "Custom": 1, "DBIP-City-Lite": 1})
+	if len(got) != 2 {
+		t.Fatalf("attributions = %+v, want one DB-IP and one MaxMind line", got)
+	}
+}
