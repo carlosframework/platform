@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,6 +28,8 @@ func resetLayoutGlobals(t *testing.T) {
 		armedLayoutPass.Store(nil)
 		layoutReload.Store(nil)
 		layoutIntentSeen.Store(nil)
+		layoutDefaultGate.Store(nil)
+		layoutDefaultSeen.Store(nil)
 	}
 	clear()
 	t.Cleanup(clear)
@@ -275,6 +278,10 @@ func TestStartActivatorRecoversAfterTheSweepAndBeforeStart(t *testing.T) {
 func TestStartupLayoutIntent(t *testing.T) {
 	ctx := context.Background()
 	resetLayoutGlobals(t)
+	// Recorded intents are what this test is about; opt out of the nested
+	// default so "no object" reads as none (TestStartupAndMintReadTheDefault
+	// covers the default).
+	t.Setenv(layoutDefaultEnv, "flat")
 	if got := startupLayoutIntent(ctx, nil, errors.New("no bucket"), "kass-1"); got != layout.IntentUnreadable {
 		t.Fatalf("no store: %q", got)
 	}
@@ -773,5 +780,265 @@ func TestSyncExecSerializedFencedClaimHost(t *testing.T) {
 	}
 	if err := syncExecSerialized(t.Context(), reg, store, nil, dd, nil, writes); !errors.Is(err, hostwrite.ErrUnavailable) {
 		t.Fatalf("unfenced host lost its host-write option: %v", err)
+	}
+}
+
+// armDefaultGate makes the default's readiness answer what the test says.
+func armDefaultGate(t *testing.T, err error) {
+	t.Helper()
+	gate := func() error { return err }
+	layoutDefaultGate.Store(&gate)
+}
+
+// defaultLayoutIntent (design §8.6, "Nested by default") is nested only
+// when every readiness rule holds; each rule that fails names itself.
+func TestDefaultLayoutIntentRules(t *testing.T) {
+	resetLayoutGlobals(t)
+	prev := layoutBuild
+	t.Cleanup(func() { layoutBuild = prev })
+	layoutBuild = func() string { return "v0.25.0" }
+
+	// No activator armed: not ready, says so.
+	t.Setenv(layoutDefaultEnv, "")
+	if mode, reason := defaultLayoutIntent(); mode != "" || !strings.Contains(reason, "no activator") {
+		t.Fatalf("no gate = %q %q", mode, reason)
+	}
+	// Gate refusing: not ready, with the gate's reason.
+	armDefaultGate(t, errors.New("instance control socket not listening"))
+	if mode, reason := defaultLayoutIntent(); mode != "" || !strings.Contains(reason, "isolation not ready: instance control socket not listening") {
+		t.Fatalf("gate refusing = %q %q", mode, reason)
+	}
+	// Ready: nested by default.
+	armDefaultGate(t, nil)
+	if mode, reason := defaultLayoutIntent(); mode != release.LayoutModeNested || reason != "" {
+		t.Fatalf("ready = %q %q, want nested", mode, reason)
+	}
+	// The deployment opt-out wins over readiness.
+	t.Setenv(layoutDefaultEnv, "flat")
+	if mode, reason := defaultLayoutIntent(); mode != "" || reason != "" {
+		t.Fatalf("CARLOS_LAYOUT_DEFAULT=flat = %q %q, want none with no reason", mode, reason)
+	}
+	t.Setenv(layoutDefaultEnv, " Nested ")
+	if mode, _ := defaultLayoutIntent(); mode != release.LayoutModeNested {
+		t.Fatalf("CARLOS_LAYOUT_DEFAULT=' Nested ' = %q, want nested (folded)", mode)
+	}
+	// A typo stays flat and says so.
+	t.Setenv(layoutDefaultEnv, "nestd")
+	if mode, reason := defaultLayoutIntent(); mode != "" || !strings.Contains(reason, "CARLOS_LAYOUT_DEFAULT=nestd is not nested or flat") {
+		t.Fatalf("typo = %q %q", mode, reason)
+	}
+	// A release below the floor is not ready, however the gate answers;
+	// an unplaceable build (this code, running) passes the floor.
+	t.Setenv(layoutDefaultEnv, "nested")
+	layoutBuild = func() string { return "v0.24.2" }
+	if mode, reason := defaultLayoutIntent(); mode != "" || !strings.Contains(reason, "runs v0.24.2, below v0.25.0") {
+		t.Fatalf("below floor = %q %q", mode, reason)
+	}
+	layoutBuild = func() string { return "abc1234" }
+	if mode, _ := defaultLayoutIntent(); mode != release.LayoutModeNested {
+		t.Fatalf("dev build = %q, want nested", mode)
+	}
+}
+
+// The serial leg under no recorded intent: a ready box converges nested,
+// never forced, and status says nested by default; a box that is not ready
+// converges nothing and status says why; a recorded flat intent is the
+// opt-out and wins; a recorded nested intent is not "by default".
+func TestLayoutLegUsesTheDefaultWhenNoIntentIsRecorded(t *testing.T) {
+	resetLayoutGlobals(t)
+	armedLayoutPass.Store(&layout.Pass{DataDir: t.TempDir(), SocketDir: t.TempDir()})
+	t.Setenv(layoutDefaultEnv, "")
+	prev := layoutBuild
+	t.Cleanup(func() { layoutBuild = prev })
+	layoutBuild = func() string { return "v0.25.0" }
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	type call struct {
+		mode  layout.Mode
+		force bool
+	}
+	var calls []call
+	converge := func(_ context.Context, mode layout.Mode, force bool) []layout.Result {
+		calls = append(calls, call{mode, force})
+		return nil
+	}
+
+	armDefaultGate(t, errors.New("probe: pid1 fail"))
+	layoutLegWith(ctx, s, "kass-1", converge)
+	if len(calls) != 0 {
+		t.Fatalf("converged while not ready: %v", calls)
+	}
+	if got := layoutStatusReport(nil); got.Mode != "none" || got.Default || !strings.Contains(got.DefaultBlocked, "isolation not ready: probe: pid1 fail") {
+		t.Fatalf("report while not ready = %+v", got)
+	}
+
+	armDefaultGate(t, nil)
+	layoutLegWith(ctx, s, "kass-1", converge)
+	if !reflect.DeepEqual(calls, []call{{layout.ModeNested, false}}) {
+		t.Fatalf("calls = %v, want one unforced nested converge", calls)
+	}
+	if got := layoutStatusReport(nil); got.Mode != "nested" || !got.Default || got.DefaultBlocked != "" {
+		t.Fatalf("report when nested by default = %+v", got)
+	}
+
+	// The opt-out: a recorded flat intent wins over a ready box.
+	appendIntent(t, s, release.LayoutModeFlat, "")
+	layoutLegWith(ctx, s, "kass-1", converge)
+	if len(calls) != 2 || calls[1].mode != layout.ModeFlat {
+		t.Fatalf("calls after a flat intent = %v, want a flat converge", calls)
+	}
+	if got := layoutStatusReport(nil); got.Mode != "flat" || got.Default || got.DefaultBlocked != "" {
+		t.Fatalf("report under a recorded flat intent = %+v", got)
+	}
+
+	// A recorded nested intent is nested on purpose, not by default.
+	appendIntent(t, s, release.LayoutModeNested, "kass-1")
+	layoutLegWith(ctx, s, "kass-1", converge)
+	if got := layoutStatusReport(nil); got.Mode != "nested" || got.Default {
+		t.Fatalf("report under a recorded nested intent = %+v, want nested and not default", got)
+	}
+}
+
+// Startup recovery and the reconciler's mint read the same default: with
+// no intent and a ready box both answer nested; with no intent and a box
+// that is not ready both answer none; CARLOS_LAYOUT_DEFAULT=flat answers
+// none on a ready box.
+func TestStartupAndMintReadTheDefault(t *testing.T) {
+	resetLayoutGlobals(t)
+	t.Setenv(layoutDefaultEnv, "")
+	prev := layoutBuild
+	t.Cleanup(func() { layoutBuild = prev })
+	layoutBuild = func() string { return "v0.25.0" }
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+
+	// Startup never asks the gate: under the nested default it runs
+	// recovery fail-closed (IntentUnreadable keeps holds and journals),
+	// whatever the gate would say, and status says why.
+	armDefaultGate(t, errors.New("not yet run"))
+	if got := startupLayoutIntent(ctx, s, nil, "kass-1"); got != layout.IntentUnreadable {
+		t.Fatalf("startup, gate not ready = %q, want unreadable (holds kept)", got)
+	}
+	if d := lastLayoutDefault(); d.Applied || !strings.Contains(d.Blocked, "agent starting: holds and journals kept") {
+		t.Fatalf("default state at start = %+v", d)
+	}
+	armDefaultGate(t, nil)
+	if got := startupLayoutIntent(ctx, s, nil, "kass-1"); got != layout.IntentUnreadable {
+		t.Fatalf("startup, gate ready = %q, want unreadable: startup does not trust the gate", got)
+	}
+	// The mint asks the gate; not ready is flat...
+	armDefaultGate(t, errors.New("not yet run"))
+	if mode, err := mintLayoutIntent(ctx, s); err != nil || mode != "" {
+		t.Fatalf("mint, not ready = %q %v, want none", mode, err)
+	}
+	// ...unless the box already holds an activator-managed nested row,
+	// which is proof it has moved: a fresh row beside it is minted nested
+	// before the gate's first answer. A nested row that is not managed,
+	// or flat rows, are not that proof.
+	t.Setenv("CARLOS_DATA_DIR", "/data")
+	nestedManaged := registry.Route{Host: "a.example.com", Kind: "instance", Hibernate: true, DBPath: provision.NestedDBPath("/data", "a.example.com"), Socket: provision.NestedSocket("a.example.com")}
+	nestedUnflagged := registry.Route{Host: "u.example.com", Kind: "instance", DBPath: provision.NestedDBPath("/data", "u.example.com"), Socket: provision.NestedSocket("u.example.com")}
+	flat := registry.Route{Host: "f.example.com", Kind: "instance", Hibernate: true, DBPath: provision.DefaultDBPath("/data", "f.example.com"), Socket: provision.DefaultSocket("f.example.com")}
+	rows := func(rs ...registry.Route) func() ([]registry.Route, error) {
+		return func() ([]registry.Route, error) { return rs, nil }
+	}
+	if mode, err := mintLayoutIntentWith(ctx, s, rows(flat, nestedUnflagged)); err != nil || mode != "" {
+		t.Fatalf("mint, not ready, no managed nested row = %q %v, want none", mode, err)
+	}
+	if mode, err := mintLayoutIntentWith(ctx, s, rows(flat, nestedManaged)); err != nil || mode != release.LayoutModeNested {
+		t.Fatalf("mint, not ready, a managed nested row = %q %v, want nested", mode, err)
+	}
+	if _, err := mintLayoutIntentWith(ctx, s, func() ([]registry.Route, error) { return nil, errors.New("registry locked") }); err == nil {
+		t.Fatal("a registry that cannot be listed must defer the mint, not guess")
+	}
+	armDefaultGate(t, nil)
+	if mode, err := mintLayoutIntent(ctx, s); err != nil || mode != release.LayoutModeNested {
+		t.Fatalf("mint, ready = %q %v, want nested", mode, err)
+	}
+	// The opt-out: startup drops holds as a recorded flat would, and the
+	// mint is flat even beside a nested row.
+	t.Setenv(layoutDefaultEnv, "flat")
+	if got := startupLayoutIntent(ctx, s, nil, "kass-1"); got != "" {
+		t.Fatalf("startup, opt-out = %q, want none", got)
+	}
+	if mode, err := mintLayoutIntentWith(ctx, s, rows(nestedManaged)); err != nil || mode != "" {
+		t.Fatalf("mint, opt-out = %q %v, want none", mode, err)
+	}
+	// A recorded intent still wins over the opt-out.
+	appendIntent(t, s, release.LayoutModeNested, "")
+	if mode, err := mintLayoutIntent(ctx, s); err != nil || mode != release.LayoutModeNested {
+		t.Fatalf("mint under a recorded nested intent with the opt-out set = %q %v, want nested", mode, err)
+	}
+}
+
+// newLayoutPass arms the default's gate with the same nestedOK the pass
+// refuses nested work with.
+func TestNewLayoutPassArmsTheDefaultGate(t *testing.T) {
+	resetLayoutGlobals(t)
+	want := errors.New("the pass's gate")
+	newLayoutPass(nil, nil, t.TempDir(), func() error { return want }, true)
+	gate := layoutDefaultGate.Load()
+	if gate == nil || !errors.Is((*gate)(), want) {
+		t.Fatal("the default's gate is not the pass's nestedOK")
+	}
+}
+
+// newLayoutLeg kicks the leg once at build when a pass is armed, so the
+// first evaluation with the gate's real answer never waits on a console
+// bump; with no pass armed there is nothing to evaluate and no kick.
+func TestNewLayoutLegKicksOnceWhenAPassIsArmed(t *testing.T) {
+	resetLayoutGlobals(t)
+	var runs atomic.Int32
+	run := func(context.Context) bool { runs.Add(1); return false }
+
+	leg := newLayoutLeg(context.Background(), run)
+	leg.wait()
+	if runs.Load() != 0 {
+		t.Fatalf("runs with no pass armed = %d, want 0", runs.Load())
+	}
+
+	armedLayoutPass.Store(&layout.Pass{DataDir: t.TempDir(), SocketDir: t.TempDir()})
+	leg = newLayoutLeg(context.Background(), run)
+	leg.wait()
+	if runs.Load() != 1 {
+		t.Fatalf("runs with a pass armed = %d, want exactly one startup kick", runs.Load())
+	}
+	// Later kicks are the serial loop's, as before.
+	leg.kick(context.Background())
+	leg.wait()
+	if runs.Load() != 2 {
+		t.Fatalf("runs after a serial kick = %d, want 2", runs.Load())
+	}
+}
+
+// A run under the nested default that the gate refuses asks for the leg's
+// retry, so a quiet fleet re-asks the gate on its own; the opt-out and a
+// typo do not, because nothing they wait on will change.
+func TestLayoutLegRetriesWhileTheDefaultIsBlocked(t *testing.T) {
+	resetLayoutGlobals(t)
+	armedLayoutPass.Store(&layout.Pass{DataDir: t.TempDir(), SocketDir: t.TempDir()})
+	prev := layoutBuild
+	t.Cleanup(func() { layoutBuild = prev })
+	layoutBuild = func() string { return "v0.25.0" }
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	converge := func(context.Context, layout.Mode, bool) []layout.Result { return nil }
+
+	t.Setenv(layoutDefaultEnv, "")
+	armDefaultGate(t, errors.New("not yet run"))
+	if !layoutLegWith(ctx, s, "kass-1", converge) {
+		t.Fatal("a gate that is not ready must ask for a retry")
+	}
+	armDefaultGate(t, nil)
+	if layoutLegWith(ctx, s, "kass-1", converge) {
+		t.Fatal("a ready box with nothing deferred must not ask for a retry")
+	}
+	t.Setenv(layoutDefaultEnv, "flat")
+	if layoutLegWith(ctx, s, "kass-1", converge) {
+		t.Fatal("the opt-out waits on nothing")
+	}
+	t.Setenv(layoutDefaultEnv, "nestd")
+	if layoutLegWith(ctx, s, "kass-1", converge) {
+		t.Fatal("a typo waits on nothing")
 	}
 }

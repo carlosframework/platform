@@ -180,6 +180,12 @@ type RowLayout struct {
 type LayoutReport struct {
 	Mode string               `json:"mode"`
 	Rows map[string]RowLayout `json:"rows"`
+	// Default is set when Mode is nested by the deployment's default
+	// rather than by a recorded intent (design §8.6, "Nested by
+	// default"); DefaultBlocked is why the default is not in force on a
+	// box whose Mode is none. Both additive; an old reader ignores them.
+	Default        bool   `json:"default,omitempty"`
+	DefaultBlocked string `json:"default_blocked,omitempty"`
 }
 
 // ConfigRefusal is one host this box is refusing to take because it cannot

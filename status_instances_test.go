@@ -179,3 +179,25 @@ func TestPrintStatusLayoutWarnsWhenBoxesDisagreeAboutTheMode(t *testing.T) {
 		t.Errorf("an agreeing fleet warned:\n%s", buf.String())
 	}
 }
+
+// A box nested by default is marked on its name; a box the default has not
+// reached says why under the table; a stale box's reason is not repeated.
+func TestPrintStatusLayoutSaysNestedByDefaultAndWhyNot(t *testing.T) {
+	boxes := []statusLayoutBox{
+		{Box: "kass-1", Mode: "nested", Default: true, Rows: []statusLayoutRow{{Host: "a.example.com", Layout: "nested"}}},
+		{Box: "kass-2", Mode: "none", DefaultBlocked: "isolation not ready: probe: pid1 fail", Rows: []statusLayoutRow{{Host: "b.example.com", Layout: "flat"}}},
+		{Box: "kass-3", Mode: "none", Stale: true, DefaultBlocked: "no activator is armed on this box, so nothing could wake nested", Rows: []statusLayoutRow{{Host: "c.example.com", Layout: "flat"}}},
+	}
+	var buf bytes.Buffer
+	printStatusLayout(&buf, boxes)
+	out := buf.String()
+	if !strings.Contains(out, "kass-1 (nested by default)  a.example.com  nested") {
+		t.Errorf("nested by default not marked on the box:\n%s", out)
+	}
+	if !strings.Contains(out, "kass-2 is not nested by default: isolation not ready: probe: pid1 fail") {
+		t.Errorf("blocked reason missing:\n%s", out)
+	}
+	if strings.Contains(out, "kass-3 is not nested by default") {
+		t.Errorf("a stale box's reason was repeated:\n%s", out)
+	}
+}

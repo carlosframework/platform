@@ -25,6 +25,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
+	"github.com/carlosframework/platform/internal/version"
 )
 
 // armedLayoutPass is the box's one layout pass. RunAgent stores it once,
@@ -53,7 +54,110 @@ func lastLayoutIntent() string {
 	return ""
 }
 
-func noteLayoutIntent(mode string) { layoutIntentSeen.Store(&mode) }
+func noteLayoutIntent(mode string) {
+	layoutIntentSeen.Store(&mode)
+	layoutDefaultSeen.Store(&layoutDefaultState{})
+}
+
+// layoutDefaultEnv is the deployment's answer when no layout intent is
+// recorded (isolated-exec design §8.6, "Nested by default"): nested, or
+// flat for a deployment that is not ready to isolate its tenants. Read
+// from host.env like CARLOS_SYSTEM_CHANNEL, because it is a fact about the
+// box's deployment that an operator sets once at bootstrap, and the agent
+// reads every such fact the same way.
+const layoutDefaultEnv = "CARLOS_LAYOUT_DEFAULT"
+
+// layoutDefault reads CARLOS_LAYOUT_DEFAULT: "" and "nested" are nested,
+// "flat" is flat. Anything else is flat with the raw value returned as
+// invalid, so the caller can log it: an operator who typed the variable
+// meant to choose, and leaving the box as it was (flat) while saying so is
+// the reading that cannot surprise them.
+func layoutDefault(getenv func(string) string) (mode string, invalid string) {
+	v := strings.ToLower(strings.TrimSpace(getenv(layoutDefaultEnv)))
+	switch v {
+	case "", release.LayoutModeNested:
+		return release.LayoutModeNested, ""
+	case release.LayoutModeFlat:
+		return release.LayoutModeFlat, ""
+	}
+	return release.LayoutModeFlat, v
+}
+
+// layoutDefaultGate is the readiness the default consults before it stands
+// in for a nested intent: the same nestedGate the exec backend and the
+// layout pass refuse nested work with (instancefs.SelfCheck, the three
+// nosymfollow mounts, the control service's probe verdict). Stored when the
+// pass is built; nil means no activator is armed, so nothing could wake
+// nested and the default does not apply.
+var layoutDefaultGate atomic.Pointer[func() error]
+
+// layoutDefaultState is what status says about the default: Applied when
+// the box is nested by default rather than by a recorded intent, Blocked
+// with the reason when the deployment's default is nested but this box is
+// not ready for it.
+type layoutDefaultState struct {
+	Applied bool
+	Blocked string
+}
+
+var layoutDefaultSeen atomic.Pointer[layoutDefaultState]
+
+func lastLayoutDefault() layoutDefaultState {
+	if d := layoutDefaultSeen.Load(); d != nil {
+		return *d
+	}
+	return layoutDefaultState{}
+}
+
+// layoutBuild is the running build the default's floor check places;
+// a var so a test can name a release.
+var layoutBuild = func() string { return version.Build }
+
+// defaultLayoutIntent is the effective intent when none is recorded
+// (design §8.6, "Nested by default"). It is nested only on a box that is
+// READY: the deployment's default is nested (CARLOS_LAYOUT_DEFAULT), the
+// running build is at or above release.LayoutFloor when it can be placed
+// (a build that evaluates this rule carries the pass by construction, so
+// an unplaceable dev build passes; a mis-tagged release below the floor
+// does not), and the nested gate answers: SelfCheck, the mounts and the
+// probe verdict. Anything else is "" (flat, as before the default), with
+// the reason recorded for status so an operator can see why a box has
+// not moved on its own. The default never forces: an awake host gets its
+// grace exactly as under a recorded intent.
+func defaultLayoutIntent() (mode string, reason string) {
+	def, invalid := layoutDefault(os.Getenv)
+	if invalid != "" {
+		return "", layoutDefaultEnv + "=" + invalid + " is not nested or flat; staying flat"
+	}
+	if def != release.LayoutModeNested {
+		return "", ""
+	}
+	if b := layoutBuild(); release.BelowFloor(b, release.LayoutFloor) {
+		return "", "this box runs " + b + ", below v" + release.LayoutFloor.String() + ", the first release on which nested instances wake"
+	}
+	gate := layoutDefaultGate.Load()
+	if gate == nil {
+		return "", "no activator is armed on this box, so nothing could wake nested"
+	}
+	if err := (*gate)(); err != nil {
+		return "", "isolation not ready: " + err.Error()
+	}
+	return release.LayoutModeNested, ""
+}
+
+// noteLayoutDefault records the default's outcome for status: nested by
+// default when mode is nested, otherwise none with the reason it did not
+// apply.
+func noteLayoutDefault(mode, reason string) {
+	if mode == release.LayoutModeNested {
+		layoutIntentSeen.Store(&mode)
+		layoutDefaultSeen.Store(&layoutDefaultState{Applied: true})
+		return
+	}
+	none := release.LayoutModeNone
+	layoutIntentSeen.Store(&none)
+	layoutDefaultSeen.Store(&layoutDefaultState{Blocked: reason})
+}
 
 // layoutStatusReport builds the box's layout report for the status
 // snapshot (design §8.4, amendment R15): the mode this box last converged
@@ -84,6 +188,7 @@ func layoutStatusReport(routes []registry.Route) *status.LayoutReport {
 	if mode == "" {
 		mode = "none"
 	}
+	def := lastLayoutDefault()
 	rows := map[string]status.RowLayout{}
 	for _, rt := range routes {
 		// Only instance-kind rows: a sidecar (Kind "sidecar") is outside
@@ -108,7 +213,7 @@ func layoutStatusReport(routes []registry.Route) *status.LayoutReport {
 			rows[rt.Host] = status.RowLayout{Layout: "external"}
 		}
 	}
-	return &status.LayoutReport{Mode: mode, Rows: rows}
+	return &status.LayoutReport{Mode: mode, Rows: rows, Default: def.Applied, DefaultBlocked: def.Blocked}
 }
 
 // LayoutModeUnmanaged is the report Mode of a box with no activator armed:
@@ -182,6 +287,18 @@ func socketsGID() int {
 	return n
 }
 
+// nestedRowsPresent reports whether any activator-managed row on the box is
+// already at the nested paths.
+func nestedRowsPresent(rows []registry.Route) bool {
+	dd := provisionTickConfig(os.Getenv).DataDir
+	for _, rt := range rows {
+		if activator.ActivatorManaged(rt) && provision.NestedPaths(dd, rt) {
+			return true
+		}
+	}
+	return false
+}
+
 // newLayoutPass builds the pass from what only RunAgent has in hand.
 // nestedOK must be the same gate the exec backend refuses nested wakes
 // with, so the pass never makes a nested tenant the box would refuse to
@@ -207,6 +324,10 @@ func newLayoutPass(reg *registry.Registry, svc *activator.Service, dd string, ne
 	// not be a nil Fence, and the pass would call through it.
 	if svc != nil {
 		p.Fence = svc
+	}
+	// The default's readiness is this same gate (defaultLayoutIntent).
+	if nestedOK != nil {
+		layoutDefaultGate.Store(&nestedOK)
 	}
 	return p
 }
@@ -248,8 +369,26 @@ func startupLayoutIntent(ctx context.Context, store release.Store, storeErr erro
 		noteLayoutIntent(string(layout.IntentUnreadable))
 		return layout.IntentUnreadable
 	case !found:
-		noteLayoutIntent(release.LayoutModeNone)
-		return ""
+		// No recorded intent. The default is not asked its gate here: at
+		// agent start the control service's probe has not run yet (its
+		// /ready answers "not yet run" until the first async probe lands),
+		// so the gate would say "not ready" on every start, and recovery
+		// under "" drops every hold marker (RestoreHolds) and releases a
+		// completed revert, handing a tenant that kept its move refused a
+		// fresh grace to run flat. So when the deployment's default is
+		// nested, startup recovery runs under IntentUnreadable, the
+		// fail-closed intent: holds and journals are kept, nothing is
+		// released flat, and the first serial move reads the intent with
+		// the gate's real answer. The opt-out (CARLOS_LAYOUT_DEFAULT=flat)
+		// keeps today's behaviour, dropping holds as a recorded flat does.
+		if def, invalid := layoutDefault(os.Getenv); def == release.LayoutModeNested && invalid == "" {
+			log.Printf("layout: no intent recorded at start -> holds and journals kept until the first serial move asks the isolation gate (nested by default)")
+			noteLayoutDefault("", "agent starting: holds and journals kept until the first serial move asks the isolation gate")
+			return layout.IntentUnreadable
+		}
+		mode, reason := defaultLayoutIntent()
+		noteLayoutDefault(mode, reason)
+		return layout.Mode(mode)
 	case !release.ValidLayoutMode(in.Mode):
 		log.Printf("layout: intent %s -> unreadable: mode %q is not flat or nested", in.ID, in.Mode)
 		noteLayoutIntent(string(layout.IntentUnreadable))
@@ -304,6 +443,29 @@ type layoutLeg struct {
 
 	retryMu      sync.Mutex
 	retryPending bool
+}
+
+// newLayoutLeg builds the leg around one run and, when a pass is already
+// armed, kicks it once. The leg otherwise runs only on a serial move or
+// its own retry timer, and startup recovery runs fail-closed without
+// asking the isolation gate (startupLayoutIntent), so a box that restarts
+// and then sees no console bump would keep what startup fenced for as
+// long as the fleet stayed quiet. The kick is the first evaluation with
+// the gate's real answer, and it depends on nothing but this process.
+// fastConvergeLoop builds the leg after startActivator has returned, so
+// the pass is armed by then on every box that has an activator; with none
+// armed the kick reads nothing (runLayoutLeg).
+func newLayoutLeg(ctx context.Context, run func(context.Context) bool) *layoutLeg {
+	l := &layoutLeg{}
+	l.run = func(ctx context.Context) {
+		if run(ctx) {
+			l.retryLater(ctx, awakeRetry)
+		}
+	}
+	if armedLayoutPass.Load() != nil {
+		l.kick(ctx)
+	}
+	return l
 }
 
 // kick asks for a pass and returns at once.
@@ -397,8 +559,31 @@ func layoutLegWith(ctx context.Context, store release.Store, boxLabel string, co
 		noteLayoutIntent(string(layout.IntentUnreadable))
 		return false
 	case !found:
-		noteLayoutIntent(release.LayoutModeNone)
-		return false
+		// No recorded intent: the deployment's default stands in, on a
+		// box that is ready for it (design §8.6, "Nested by default"). It
+		// never forces, so an awake host keeps its grace; a box that is
+		// not ready converges nothing and status says why. Logged once
+		// per change of answer, not per serial move.
+		mode, reason := defaultLayoutIntent()
+		if prev := lastLayoutDefault(); prev.Blocked != reason || prev.Applied != (mode == release.LayoutModeNested) {
+			if mode == release.LayoutModeNested {
+				log.Printf("layout: no intent recorded -> nested by default (%s unset or nested; record `carlos system layout revert` to opt out)", layoutDefaultEnv)
+			} else if reason != "" {
+				log.Printf("layout: no intent recorded; nested by default is not in force -> %s", reason)
+			}
+		}
+		noteLayoutDefault(mode, reason)
+		if mode != release.LayoutModeNested {
+			// A box the default has not reached yet is retried on the
+			// leg's own timer (awakeRetry), for the same reason an awake
+			// host is: the probe that gates it answers in wall time (its
+			// first run lands seconds after the control service starts),
+			// and a quiet fleet would otherwise never come back to ask.
+			// The opt-out and a typo are not waiting on anything.
+			def, invalid := layoutDefault(os.Getenv)
+			return def == release.LayoutModeNested && invalid == ""
+		}
+		return logLayoutResults(converge(ctx, layout.ModeNested, false))
 	case !release.ValidLayoutMode(in.Mode):
 		log.Printf("layout: intent %s -> unreadable: mode %q is not flat or nested; not converging this move", in.ID, in.Mode)
 		noteLayoutIntent(string(layout.IntentUnreadable))
@@ -447,11 +632,37 @@ func logLayoutResults(rs []layout.Result) (retry bool) {
 // rather than minting flat on a box the fleet may want nested. The same
 // read the layout leg makes, so a mint and a pass agree.
 func mintLayoutIntent(ctx context.Context, store release.Store) (string, error) {
+	return mintLayoutIntentWith(ctx, store, nil)
+}
+
+// mintLayoutIntentWith is mintLayoutIntent with the box's own rows in hand
+// (nil: no registry to ask). With no intent recorded and the deployment's
+// default nested, the default's gate is asked; and when the gate has not
+// yet answered (the first reconcile after an agent restart runs before the
+// control service's first probe) a box whose registry already holds an
+// activator-managed row at the nested paths counts as nested for mints
+// all the same: the box has evidently moved, and a flat row minted beside
+// nested siblings is the exposure the default exists to end. The gate
+// still guards every wake, so a nested row minted this way waits for it.
+func mintLayoutIntentWith(ctx context.Context, store release.Store, routes func() ([]registry.Route, error)) (string, error) {
 	in, found, err := release.LoadLayoutIntent(ctx, store, BoxLabel())
 	switch {
 	case err != nil:
 		return "", err
 	case !found:
+		mode, _ := defaultLayoutIntent()
+		if mode == release.LayoutModeNested {
+			return mode, nil
+		}
+		if def, invalid := layoutDefault(os.Getenv); def == release.LayoutModeNested && invalid == "" && routes != nil {
+			rows, err := routes()
+			if err != nil {
+				return "", fmt.Errorf("layout default: list routes: %w", err)
+			}
+			if nestedRowsPresent(rows) {
+				return release.LayoutModeNested, nil
+			}
+		}
 		return release.LayoutModeNone, nil
 	case !release.ValidLayoutMode(in.Mode):
 		return "", fmt.Errorf("layout intent %s names mode %q, which this binary does not know", in.ID, in.Mode)

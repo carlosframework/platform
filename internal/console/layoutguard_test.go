@@ -213,3 +213,24 @@ func TestTodaysFleetWithNoLayoutFieldKeepsRollbackAndUpdate(t *testing.T) {
 		t.Fatalf("a sha box with no layout field: %q", got)
 	}
 }
+
+// A box that is nested by default (no recorded intent) is judged exactly
+// like one under an explicit intent: its nested rows block a pre-floor
+// pointer move, and a box the default has not reached (flat rows, a
+// blocked reason) does not. The guards never read the intent, so the
+// default needs no rule of its own; this pins that.
+func TestLayoutGuardsTreatNestedByDefaultLikeAnIntent(t *testing.T) {
+	fx := newConsoleFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	seedLayoutBox(t, fx.rel, "ie", now, &status.LayoutReport{Mode: "nested", Default: true,
+		Rows: map[string]status.RowLayout{"a.example.com": {Layout: "nested"}}})
+	if got := fx.srv.layoutDowngradeBlocked(ctx, "v0.19.0"); !strings.Contains(got, "ie: a.example.com is nested") {
+		t.Fatalf("nested by default did not block: %q", got)
+	}
+	seedLayoutBox(t, fx.rel, "ie", now, &status.LayoutReport{Mode: "none", DefaultBlocked: "isolation not ready: probe fixture absent",
+		Rows: map[string]status.RowLayout{"a.example.com": {Layout: "flat"}}})
+	if got := fx.srv.layoutDowngradeBlocked(ctx, "v0.19.0"); got != "" {
+		t.Fatalf("a box the default has not reached blocked: %q", got)
+	}
+}

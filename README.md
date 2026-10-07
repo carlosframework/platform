@@ -277,6 +277,26 @@ A release-specific note goes here when a release changes something an
 operator needs to check or act on before rolling it. Read the note for
 the release you are about to roll.
 
+**v0.25.0: instances move to the nested layout on their own.** This is
+the first release on which an isolated (nested) instance wakes, and nested
+is the default. On each box, migration starts unattended on the first
+serial move after the release lands and the box's isolation probe passes:
+every activator-managed instance that is asleep is moved into its own
+directory and namespace at once; one that is awake gets an hour and is
+then stopped for its move. An instance whose move is refused for a reason
+a tenant could have planted (a file in its new directory, a second name
+for its database) is held down automatically, and stays down across agent
+restarts until the reason is cleared or the layout is reverted. An
+operator who wants control over any of that acts BEFORE rolling: set
+`CARLOS_LAYOUT_DEFAULT=flat` in each box's host.env to keep the fleet flat,
+or record `carlos system layout migrate --box <label>` to move one box at
+a time, or `carlos system layout revert` to opt the fleet out; a recorded
+intent always wins over the default. Watch with `carlos status --layout`,
+which marks a box `(nested by default)` and says why a box the default
+has not reached is still flat. Cut v0.25.0 from a main that contains
+7b7d3026 (plan 4's edge openat2 fix); without it nested instances cannot
+wake.
+
 **App regions rollback floor.** Once any app holds a region other than the
 home, do not roll the console binary below the first release that
 understands app regions: an older console places a no-region create at the

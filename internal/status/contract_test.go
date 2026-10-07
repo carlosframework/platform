@@ -86,7 +86,7 @@ var allowedBoxKeys = map[string][]string{
 	"metrics.route_versions": {wildcardAnyKey},
 	"metrics.upstreams":      {wildcardAnyKey},
 	"metrics.upstreams.*[]":  {"addr", "up", "since", "fails", "last_error"},
-	"metrics.layout":         {"mode", "rows"},
+	"metrics.layout":         {"mode", "rows", "default", "default_blocked"},
 	"metrics.layout.rows":    {wildcardAnyKey},
 	"metrics.layout.rows.*":  {"layout", "reason", "note"},
 	// config_refusals (amadan #213) names hosts and a closed reason word, in
