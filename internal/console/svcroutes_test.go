@@ -216,6 +216,14 @@ var closedDoors = []string{
 	// substrate every tenant sits inside, the same cut as the five above.
 	"GET /api/cli/system/layout",
 	"POST /api/cli/system/layout",
+	// Pointer digests (#253, spec §4.6): every account's emission marker,
+	// and the report of channels still without digests. Deployment-wide and
+	// root-signed, the same cut as the update doors.
+	"GET /api/cli/system/pointer-digests",
+	"POST /api/cli/system/pointer-digests",
+	// `carlos channels resign`: the console signs digests a person has
+	// confirmed. A credential never confirms on a person's behalf.
+	"POST /api/cli/apps/{account}/{app}/channels/resign",
 }
 
 // TestEveryCLIDoorNamesItsRoles is the default-deny guarantee for the
@@ -899,8 +907,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 42 {
-		t.Errorf("walked %d closed doors, want all %d (and 42 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, the layout read, seven system doors, two deployment-wide antivirus, three platform geoip doors, and four store-entitlement doors)",
+	if seen != len(closedDoors) || seen != 45 {
+		t.Errorf("walked %d closed doors, want all %d (and 45 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, the layout read, seven system doors, two deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, and four store-entitlement doors)",
 			seen, len(closedDoors))
 	}
 }

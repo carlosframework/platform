@@ -355,6 +355,11 @@ type apiChannel struct {
 	PromotedAt string
 	Rung       string
 	Err        string
+	// Digests is whether the pointer carries signed manifest digests;
+	// Straggler is a pointer without them written after digests went on
+	// (#253). An older console omits both, which reads as false.
+	Digests   bool
+	Straggler bool
 }
 
 // apiChannelsResult is what `channels` returns: the channel rows plus the
@@ -1515,6 +1520,8 @@ func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) (apiCh
 			PromotedAt string `json:"promoted_at"`
 			Rung       string `json:"rung"`
 			Error      string `json:"error"`
+			Digests    bool   `json:"digests"`
+			Straggler  bool   `json:"straggler"`
 		} `json:"channels"`
 		// PipelineEntry/PipelineChannels are two flat, top-level keys — NOT
 		// nested under a "pipeline" object — deliberately distinct from the
@@ -1541,9 +1548,96 @@ func (s *apiSession) channels(ctx context.Context, a apiAcct, app string) (apiCh
 		out.Channels[i] = apiChannel{
 			Channel: ch.Channel, Version: ch.Version,
 			PromotedAt: ch.PromotedAt, Rung: ch.Rung, Err: ch.Error,
+			Digests: ch.Digests, Straggler: ch.Straggler,
 		}
 	}
 	return out, nil
+}
+
+type apiResignPlan struct {
+	Channel        string   `json:"channel"`
+	Version        string   `json:"version"`
+	Digest         string   `json:"digest"`
+	History        []string `json:"history"`
+	HistoryDigests []string `json:"history_digests"`
+	Computed       []bool   `json:"computed"`
+}
+
+// resignPlan asks the console what `channels resign` would sign. Nothing is
+// written.
+func (s *apiSession) resignPlan(ctx context.Context, a apiAcct, app, channel string) (apiResignPlan, error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/channels/resign"), map[string]string{"channel": channel})
+	if err != nil {
+		return apiResignPlan{}, err
+	}
+	if status != http.StatusOK {
+		return apiResignPlan{}, apiErrorFromBody(status, body)
+	}
+	var p apiResignPlan
+	if err := json.Unmarshal(body, &p); err != nil {
+		return apiResignPlan{}, fmt.Errorf("resign: unreadable response: %w", err)
+	}
+	if len(p.Computed) != len(p.History)+1 || len(p.HistoryDigests) != len(p.History) {
+		return apiResignPlan{}, fmt.Errorf("resign: the console's plan is malformed")
+	}
+	return p, nil
+}
+
+// resignSign sends back the digests the operator confirmed; the console
+// signs them only if a plan made now is exactly that plan.
+func (s *apiSession) resignSign(ctx context.Context, a apiAcct, app, channel, digest string, hd []string) error {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/channels/resign"),
+		map[string]any{"channel": channel, "digest": digest, "history_digests": hd})
+	if err != nil {
+		return err
+	}
+	if status == http.StatusOK {
+		return nil
+	}
+	return apiErrorFromBody(status, body)
+}
+
+type apiDigestAccount struct {
+	Account string `json:"account"`
+	On      bool   `json:"on"`
+	Since   string `json:"since"`
+	Error   string `json:"error"`
+}
+type apiDigestChannel struct {
+	Account   string `json:"account"`
+	App       string `json:"app"`
+	Channel   string `json:"channel"`
+	Version   string `json:"version"`
+	Straggler bool   `json:"straggler"`
+}
+type apiPointerDigests struct {
+	Accounts []apiDigestAccount `json:"accounts"`
+	Channels []apiDigestChannel `json:"channels"`
+}
+
+// pointerDigests reads the pointer-digest report (verb ""), or turns the
+// marker on or off for the named accounts (every account when none) and
+// reads the report back.
+func (s *apiSession) pointerDigests(ctx context.Context, verb string, accounts []string) (apiPointerDigests, error) {
+	var status int
+	var body []byte
+	var err error
+	if verb == "" {
+		status, body, err = s.getJSON(ctx, "/api/cli/system/pointer-digests")
+	} else {
+		status, body, err = s.postJSON(ctx, "/api/cli/system/pointer-digests", map[string]any{"on": verb == "on", "accounts": accounts})
+	}
+	if err != nil {
+		return apiPointerDigests{}, err
+	}
+	if status != http.StatusOK {
+		return apiPointerDigests{}, apiErrorFromBody(status, body)
+	}
+	var rep apiPointerDigests
+	if err := json.Unmarshal(body, &rep); err != nil {
+		return apiPointerDigests{}, fmt.Errorf("pointer digests: unreadable response: %w", err)
+	}
+	return rep, nil
 }
 
 // --- version target, tags, releases (release versioning spec, 2026-08-08)

@@ -1,6 +1,9 @@
 package release
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // The signed-pointer and ship entry points below run as one app mutation:
 // on an enabled console store the whole read, authorize and conditional
@@ -39,5 +42,21 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 func (sg Signer) RollbackAuthorized(ctx context.Context, s Store, acct, app, channel string, authorize func(*Pipeline) error) error {
 	return WithAppMutation(ctx, s, acct, app, "release.Rollback", func(ctx context.Context) error {
 		return sg.claimRawRollbackAuthorized(ctx, s, acct, app, channel, authorize)
+	})
+}
+
+// Resign is ResignAuthorized with no authority hook.
+func (sg Signer) Resign(ctx context.Context, s Store, plan *ResignPlan, actor string) error {
+	return sg.ResignAuthorized(ctx, s, plan, actor, nil)
+}
+
+// ResignAuthorized is claimRawResign under one app mutation, with authorize
+// (nil = no hook) asked of the pipeline inside it, as RollbackAuthorized does.
+func (sg Signer) ResignAuthorized(ctx context.Context, s Store, plan *ResignPlan, actor string, authorize func(*Pipeline) error) error {
+	if plan == nil {
+		return errors.New("resign: no plan to sign")
+	}
+	return WithAppMutation(ctx, s, plan.Account, plan.App, "release.Resign", func(ctx context.Context) error {
+		return sg.claimRawResign(ctx, s, plan, actor, authorize)
 	})
 }

@@ -1328,8 +1328,9 @@ func TestChannelsVerbAPIMode(t *testing.T) {
 			canaryRow = strings.TrimRight(line, " ")
 		}
 	}
-	if !strings.HasSuffix(stableRow, "0.5.0") {
-		t.Fatalf("stable row = %q, want it to end in the tag 0.5.0", stableRow)
+	// The DIGESTS cell closes every row now; the tag is the cell before it.
+	if !strings.HasSuffix(stableRow, "0.5.0  "+textStateNo) {
+		t.Fatalf("stable row = %q, want the tag 0.5.0 then the DIGESTS cell", stableRow)
 	}
 	if strings.Contains(canaryRow, "0.5.0") {
 		t.Fatalf("canary row = %q, want no tag on an untagged version", canaryRow)

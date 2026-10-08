@@ -278,6 +278,8 @@ A release-specific note goes here when a release changes something an
 operator needs to check or act on before rolling it. Read the note for
 the release you are about to roll.
 
+**Pointer digests (#253): writers before readers.** Once a box has verified a channel pointer that carries manifest digests, it refuses pointers for that channel without them. So digests are turned on in order. First upgrade every writer: every console, and every CLI or deploy script that promotes, rolls back or fast-tracks. Then run `carlos channels digests on`. Then watch `carlos channels digests`: a channel marked as written by an old writer means one is still in use. Rolling a writer back below this release stops it writing pointers boxes accept; `carlos channels digests off` suspends digests while it is fixed, but does not clear the boxes that have already seen them. When `carlos channels digests` lists nothing, set `CARLOS_REQUIRE_POINTER_DIGEST=on` in every box's host.env, so a new box refuses old pointers too.
+
 **v0.25.0: instances move to the nested layout on their own.** This is
 the first release on which an isolated (nested) instance wakes, and nested
 is the default. On each box, migration starts unattended on the first

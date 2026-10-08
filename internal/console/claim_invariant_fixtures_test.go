@@ -217,6 +217,27 @@ func (cx *claimCase) expand(s string) string {
 
 // ---- staging (setup only; every one of these runs with apps open) -----------
 
+// resignPlan turns the account's pointer digest marker on and keeps the
+// resign plan for kass's channel in vars, as `carlos channels resign` shows
+// it before the person confirms.
+func (cx *claimCase) resignPlan(t *testing.T, channel string) {
+	t.Helper()
+	ctx := context.Background()
+	sg := release.RootSigner(cx.priv)
+	if err := release.WriteDigestMarker(ctx, cx.rel, sg, "bab", claimFxOwner); err != nil {
+		t.Fatalf("stage the digest marker: %v", err)
+	}
+	plan, err := sg.PlanResign(ctx, cx.rel, "bab", "kass", channel)
+	if err != nil {
+		t.Fatalf("stage a resign plan: %v", err)
+	}
+	hd, err := json.Marshal(plan.HistoryDigests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cx.vars["digest"], cx.vars["history_digests"] = plan.Digest, string(hd)
+}
+
 func (cx *claimCase) trash(t *testing.T, app string) {
 	t.Helper()
 	cx.mustAPI(t, http.MethodPost, "/api/cli/apps/bab/"+app+"/delete", "", http.StatusOK)
@@ -680,6 +701,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/system/geoip":                               claimRead("operator view of the GeoIP pointer, box heartbeats and feed status (control/geoip/, status/, edge files); writes nothing"),
 	"route GET /api/cli/system/jobs/{id}":                           claimRead("reads a system update job"),
 	"route GET /api/cli/system/layout":                              claimRead("reads the deployment layout intent"),
+	"route GET /api/cli/system/pointer-digests":                     claimRead("operator report of each account's pointer digest marker and the channels whose head has no digest; writes nothing"),
 	"route GET /api/cli/system/status":                              claimRead("reads platform release status"),
 	"route GET /apps":                                               claimRead("legacy redirect into the account"),
 	"route GET /apps/{app}":                                         claimRead("legacy redirect into the account"),
@@ -992,6 +1014,7 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /api/cli/ops/hosts/{host}/resolve/inspect": claimRead("operator host-loss inspection: reads the claim, the record and the roster and signs a challenge; writes nothing"),
 	"route POST /api/cli/system/antivirus":                 claimNonApp("the deployment scanning switch (system/antivirus.json)"),
 	"route POST /api/cli/system/layout":                    claimNonApp("the deployment layout intent (control/layout.json)"),
+	"route POST /api/cli/system/pointer-digests":           claimNonApp("operator switch: writes or removes each account's root-signed pointer digest marker (releases/<acct>/pointer-digests), classified exactly by the mutation boundary"),
 	"route POST /api/cli/system/rollback":                  claimNonApp("rolls the platform system pointer back"),
 	"route POST /api/cli/system/update":                    claimNonApp("moves the platform system pointer to a signed release"),
 	"route PUT /api/cli/system/upload":                     claimNonApp("uploads and signs a platform system release"),
@@ -1252,6 +1275,24 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /api/cli/apps/{account}/{app}/retention": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/retention", `{"keep": 50}`),
+	}},
+	"route POST /api/cli/apps/{account}/{app}/channels/resign": {door: &claimDoor{
+		apps:  claimRefs("bab/kass"),
+		setup: func(t *testing.T, cx *claimCase) { cx.resignPlan(t, "canary/x") },
+		do: claimAPIVar(http.MethodPost, "/api/cli/apps/bab/kass/channels/resign",
+			`{"channel":"canary/x","digest":"<digest>","history_digests":<history_digests>}`),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			p, err := release.Channel(context.Background(), cx.rel, cx.pub, "bab", "kass", "canary/x")
+			switch {
+			case err != nil:
+				return err.Error()
+			case open && p.Digest != cx.vars["digest"]:
+				return "canary/x was not re-signed with the confirmed digest"
+			case !open && p.Digest != "":
+				return "canary/x was re-signed while kass was foreign-owned"
+			}
+			return ""
+		},
 	}},
 	"route POST /api/cli/apps/{account}/{app}/rollback": {door: &claimDoor{
 		apps: claimRefs("bab/kass"),

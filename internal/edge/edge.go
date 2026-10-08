@@ -147,6 +147,9 @@ type Edge struct {
 	staticPub      ed25519.PublicKey
 	staticCacheDir string
 	staticRecheck  time.Duration
+	// staticRatchet is #253's ratchet for static pointer reads: marks under
+	// <dataDir>/pointer-digests, root's under /opt read too.
+	staticRatchet *release.DigestRatchet
 	// usageMeter, when non-nil, is where ServeHTTP records the request/byte
 	// count of every route it serves (see EnableUsage). Atomic because it is
 	// armed by the agent role after Edge construction, mirroring how
@@ -582,6 +585,7 @@ func (e *Edge) staticHandlerFor(rt registry.Route) http.Handler {
 	h := newStaticHandler(rt, e.staticStore, e.staticPub, e.staticCacheDir)
 	if ss, ok := h.(*staticSite); ok {
 		ss.recheck = e.staticRecheck
+		ss.ratchet = e.staticRatchet
 	}
 	return h
 }
@@ -3378,6 +3382,10 @@ func enableStaticFromEnv(e *Edge, dataDir string) error {
 		store = release.NewDirStore(dir)
 	}
 	e.EnableStatic(store, pub, filepath.Join(dataDir, "static"))
+	// The process's one ratchet for this directory (Task 8): the agent's
+	// adoption passes and this reader share it.
+	e.staticRatchet = release.SharedDigestRatchet(release.EdgeRatchetDir(dataDir),
+		[]string{release.RootRatchetDir(release.OptDir())}, release.RequirePointerDigest(os.Getenv))
 	// Rebuild the route table so static routes that loaded as 404 stubs in
 	// New's startup reload get real handlers.
 	return e.Reload()

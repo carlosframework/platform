@@ -148,6 +148,8 @@ func ClassifyMutation(ctx context.Context, raw release.Store, w *ControlWriter, 
 		return classifyGeoip(t)
 	case strings.HasPrefix(t.Key, "store/entitlements/") && len(p) == 3:
 		return Classification{Family: "store-entitlement", NonApp: "operator-set account entitlement; no app state"}, nil
+	case p[0] == "releases":
+		return classifyPointerDigestMarker(t, p)
 	}
 	if c, ok, err := classifyDeploymentFamily(w, t); ok {
 		return c, err
@@ -161,6 +163,20 @@ func ClassifyMutation(ctx context.Context, raw release.Store, w *ControlWriter, 
 		}
 	}
 	return Classification{}, fmt.Errorf("%w: %s", ErrUnclassified, t.Key)
+}
+
+// classifyPointerDigestMarker admits exactly one key under releases/: the
+// account's pointer digest marker, releases/<acct>/pointer-digests (#253,
+// spec §4.6), written by `carlos channels digests on` and deleted by `off`.
+// It is a root-signed switch that holds no app state. Anything else under
+// releases/ stays unreviewed.
+func classifyPointerDigestMarker(t MutationTarget, p []string) (Classification, error) {
+	if len(p) != 3 || !controlname.ValidAccount(p[1]) || t.Key != release.PointerDigestsKey(p[1]) ||
+		(t.Method != "Put" && t.Method != "Delete") {
+		return Classification{}, fmt.Errorf("%w: %s", ErrUnclassified, t.Key)
+	}
+	return Classification{Family: "pointer-digest-marker",
+		NonApp: "root-signed account switch for pointer digest emission; no app state"}, nil
 }
 
 func appScoped(family, account, app string) (Classification, error) {

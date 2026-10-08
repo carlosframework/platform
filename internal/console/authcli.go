@@ -524,6 +524,10 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/channels", svcrole.Allow(svcrole.Publish, svcrole.Deploy), s.handleAPIChannels)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/promote", svcrole.Allow(svcrole.Publish, svcrole.Deploy), s.handleAPIPromote)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/rollback", svcrole.Allow(svcrole.Publish, svcrole.Deploy), s.handleAPIRollback)
+	// `carlos channels resign` (#253, spec §4.6): a person confirms the
+	// manifest digests the console then signs into the channel's pointer, so
+	// no credential reaches it.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/channels/resign", svcrole.Set{}, s.handleAPIChannelResign)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/releases", svcrole.Allow(svcrole.Publish, svcrole.Deploy), s.handleAPIShip)
 	// `carlos restart` (issue #113): a member's "cycle this app's processes"
 	// with no version and no config to push — the same write-door class as
@@ -930,6 +934,11 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("PUT /api/cli/system/geoip", svcrole.Set{}, s.handleAPISystemGeoipPut)
 	s.cliRoute("GET /api/cli/system/geoip", svcrole.Set{}, s.handleAPISystemGeoipGet)
 	s.cliRoute("DELETE /api/cli/system/geoip", svcrole.Set{}, s.handleAPISystemGeoipDelete)
+	// Pointer digests (#253, spec §4.6): each account's emission marker and
+	// the channels still without digests. apiSystemRoller, like the update
+	// doors.
+	s.cliRoute("GET /api/cli/system/pointer-digests", svcrole.Set{}, s.handleAPISystemPointerDigests)
+	s.cliRoute("POST /api/cli/system/pointer-digests", svcrole.Set{}, s.handleAPISystemPointerDigests)
 }
 
 // clientIP is who the rate limiter counts against.

@@ -74,7 +74,7 @@ func siteServerTree(t *testing.T, app, version string, files map[string]string) 
 		h.ServeHTTP(w, r)
 	}))
 	t.Cleanup(srv.Close)
-	return srv, h.(*staticSite).dir(version)
+	return srv, h.(*staticSite).dir(siteDirOf(t, store, app, version))
 }
 
 // A static response used to carry Last-Modified and nothing else, and a

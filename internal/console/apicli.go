@@ -669,6 +669,13 @@ func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not list channels")
 		return
 	}
+	// The account's pointer digest marker (#253, spec §4.6), read once: a
+	// row's straggler flag is measured against it. An unreadable marker is
+	// logged and read as off; the rows still answer.
+	marker, merr := release.ReadDigestMarker(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid)
+	if merr != nil {
+		log.Printf("console: api channels %s/%s: digest marker: %v", acct.Sqid, app, merr)
+	}
 	out := make([]map[string]any, 0, len(keys))
 	for _, k := range keys {
 		name := strings.TrimSuffix(strings.TrimPrefix(k, prefix), ".json")
@@ -681,14 +688,21 @@ func (s *Server) handleAPIChannels(w http.ResponseWriter, r *http.Request) {
 		// ladder's rungs — a typed client (later tasks) can rely on the key
 		// existing rather than testing for its absence.
 		rung, _ := release.Rung(name)
+		st := release.DigestStateOf(cp, marker)
 		out = append(out, map[string]any{
-			"channel":     name,
-			"version":     cp.Version,
-			"promoted_at": cp.PromotedAt.UTC().Format(time.RFC3339),
-			"rung":        rung,
+			"channel":         name,
+			"version":         cp.Version,
+			"promoted_at":     cp.PromotedAt.UTC().Format(time.RFC3339),
+			"rung":            rung,
+			"digests":         st.HeadDigest,
+			"history_missing": st.HistoryMissing,
+			"straggler":       st.Straggler,
 		})
 	}
 	resp := map[string]any{"channels": out}
+	if marker != nil {
+		resp["pointer_digests"] = map[string]any{"on": true, "since": marker.At.UTC().Format(time.RFC3339)}
+	}
 	// pipeline_entry/pipeline_channels: two ADDITIVE top-level keys (release
 	// pipelines v2, Task 11 — review fix round 1) — old CLIs decode
 	// "channels" and ignore the rest. They are a REDUCED view of the
@@ -1079,7 +1093,7 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	// than it should, not more. A service is keyed on its NAME, its own
 	// budget separate from the operator who minted it (issue #220).
 	if !s.allowWrite(p, time.Now()) {
-		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
+		jsonError(w, http.StatusTooManyRequests, textTooManyRequests)
 		return
 	}
 	if s.cfg.Key == nil {
@@ -1108,17 +1122,7 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	// This early call only ever produces a refusal; for stable
 	// deployScopeAllows refuses whatever the pipeline says, and the full check
 	// after the pipeline read stays as it is. Every other principal gets nil.
-	if rung, _ := release.Rung(channel); rung == release.RungStable {
-		if err := deployScopeAllows(p, false, channel, false); err != nil {
-			s.writeDeployRefusal(w, err)
-			return
-		}
-	}
-	if rung, _ := release.Rung(channel); rung == release.RungStable {
-		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error":       "stable needs a passkey — finish in the console",
-			"console_url": s.appConsoleURL(acct, app),
-		})
+	if s.refuseStableOverAPI(w, p, acct, app, channel) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
@@ -1179,10 +1183,7 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 			rules.PromoteApprovals, addr)
 		return
 	case rules.Passkey:
-		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error":       channel + " needs a passkey — finish in the console",
-			"console_url": s.appConsoleURL(acct, app),
-		})
+		s.writePasskeyRefusal(w, acct, app, channel)
 		return
 	}
 	signer := release.RootSigner(s.cfg.Key)
@@ -1195,9 +1196,7 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		signer = sg
-		authorize = func(pp *release.Pipeline) error {
-			return deployScopeAllows(p, pp != nil, channel, false)
-		}
+		authorize = deployScopeAuthorize(p, channel)
 	}
 	if err := signer.RollbackAuthorized(ctx, s.cfg.Releases, acct.Sqid, app, channel, authorize); err != nil {
 		var ae *release.AuthorizationError
@@ -1215,6 +1214,45 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	})
 	s.bumpSerial(ctx)
 	writeJSON(w, http.StatusOK, map[string]string{"result": "rolled back"})
+}
+
+// textTooManyRequests is the write budget's refusal over the API, shared by
+// the rollback door and the pointer digest doors so the text is defined once
+// (Astra r1 #8). The wording is the shipped one, unchanged.
+const textTooManyRequests = "too many requests — wait a minute and try again"
+
+// refuseStableOverAPI is the API's refusal of a pointer write onto stable
+// that is not a promotion (rollback, resign; Paul's ruling 2026-08-03): a
+// deploy credential gets its scope refusal, as it never holds the stable rung,
+// and everyone else the passkey 403. It reads nothing, so the refusal cannot
+// vary with the bucket. It returns true when it has written the response.
+func (s *Server) refuseStableOverAPI(w http.ResponseWriter, p Principal, acct *Account, app, channel string) bool {
+	if rung, _ := release.Rung(channel); rung != release.RungStable {
+		return false
+	}
+	if err := deployScopeAllows(p, false, channel, false); err != nil {
+		s.writeDeployRefusal(w, err)
+		return true
+	}
+	s.writePasskeyRefusal(w, acct, app, release.RungStable)
+	return true
+}
+
+// writePasskeyRefusal is the 403 for a pointer write the channel reserves to
+// a passkey in the browser, with the console page to finish it on.
+func (s *Server) writePasskeyRefusal(w http.ResponseWriter, acct *Account, app, channel string) {
+	writeJSON(w, http.StatusForbidden, map[string]string{
+		"error":       channel + " needs a passkey — finish in the console",
+		"console_url": s.appConsoleURL(acct, app),
+	})
+}
+
+// deployScopeAuthorize is the deploy-scope check a pointer write asks again
+// inside its admitted mutation, of the pipeline read there.
+func deployScopeAuthorize(p Principal, channel string) func(*release.Pipeline) error {
+	return func(pp *release.Pipeline) error {
+		return deployScopeAllows(p, pp != nil, channel, false)
+	}
 }
 
 // handleAPIRestart answers `carlos restart`: touch the app's restart

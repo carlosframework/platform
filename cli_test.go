@@ -1142,7 +1142,7 @@ func TestPromoteStableTagOutputDirect(t *testing.T) {
 	if stableRow == "" {
 		t.Fatalf("channels has no stable row:\n%s", chans)
 	}
-	if !strings.Contains(stableRow, "0.5.0-1") || !strings.HasSuffix(stableRow, "0.5.0") {
+	if !strings.Contains(stableRow, "0.5.0-1") || !strings.HasSuffix(stableRow, "0.5.0  "+textStateNo) {
 		t.Fatalf("the stable row does not carry the tag of the version it serves: %q\n%s", stableRow, chans)
 	}
 }

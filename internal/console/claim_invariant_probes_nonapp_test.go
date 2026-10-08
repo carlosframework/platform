@@ -660,6 +660,17 @@ var claimNonAppProbes = map[string]claimProbe{
 			return ""
 		},
 	},
+	"route POST /api/cli/system/pointer-digests": {
+		do:   claimAPIReply(http.MethodPost, "/api/cli/system/pointer-digests", `{"on":true,"accounts":["bab"]}`),
+		body: []string{`"account":"bab","on":true`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			m, err := release.ReadDigestMarker(context.Background(), cx.rel, cx.pub, "bab")
+			if err != nil || m == nil || m.By != claimFxOwner {
+				return "bab's pointer digest marker is not on, written by the owner"
+			}
+			return ""
+		},
+	},
 	"route PUT /api/cli/system/upload": {
 		do:   func(t *testing.T, cx *claimCase) claimReply { return cx.systemUploadReply(t, "66587fa") },
 		body: []string{`"upload"`, `"size"`},

@@ -84,6 +84,7 @@ route GET /api/cli/system/antivirus
 route GET /api/cli/system/geoip
 route GET /api/cli/system/jobs/{id}
 route GET /api/cli/system/layout
+route GET /api/cli/system/pointer-digests
 route GET /api/cli/system/status
 route GET /apps
 route GET /apps/{app}
@@ -154,6 +155,7 @@ route POST /api/cli/accounts/{account}/store/decline
 route POST /api/cli/apps/{account}/new
 route POST /api/cli/apps/{account}/new-temporary
 route POST /api/cli/apps/{account}/{app}/build-probe
+route POST /api/cli/apps/{account}/{app}/channels/resign
 route POST /api/cli/apps/{account}/{app}/config/sync
 route POST /api/cli/apps/{account}/{app}/delete
 route POST /api/cli/apps/{account}/{app}/domains
@@ -217,6 +219,7 @@ route POST /api/cli/services/{account}/{name}/revoke
 route POST /api/cli/services/{account}/{name}/rotate
 route POST /api/cli/system/antivirus
 route POST /api/cli/system/layout
+route POST /api/cli/system/pointer-digests
 route POST /api/cli/system/rollback
 route POST /api/cli/system/update
 route POST /api/ses/events

@@ -125,6 +125,12 @@ type staticSite struct {
 	mu        sync.Mutex
 	version   string    // currently served version; "" until first resolve
 	checkedAt time.Time // when the pointer was last read
+	digest    string    // the served tree's manifest digest
+	name      string    // the served tree's directory: siteDirName(version, digest)
+
+	// ratchet is #253's per-box ratchet for this process's pointer reads
+	// (Edge.staticRatchet); nil admits every verified pointer.
+	ratchet *release.DigestRatchet
 }
 
 // newStaticHandler builds the serving handler for one static route. The
@@ -182,10 +188,16 @@ func (s *staticSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.serveTree(dir, w, r)
 }
 
-// dir is where version's tree lives once extracted.
-func (s *staticSite) dir(version string) string {
-	return filepath.Join(s.appDir(), version)
+// dir is where the tree named name lives once extracted.
+func (s *staticSite) dir(name string) string {
+	return filepath.Join(s.appDir(), name)
 }
+
+// siteDirName keys the extracted-site cache by the verified manifest digest
+// as well as the version (#253, spec section 4.6), so a tree extracted from
+// other bytes under a reused name is never reused. A bare version name, the
+// key before this change, never matches.
+func siteDirName(version, digest string) string { return version + "@" + digest }
 
 // appDir is this app's cache root, under its account: app names are unique
 // per ACCOUNT, so two accounts' "docs" sites must never share a tree.
@@ -212,23 +224,27 @@ func (s *staticSite) currentDir(ctx context.Context) (dir, version string, err e
 		// version, and stamping that version is honest by construction — the
 		// header names what the bytes are, not what the pointer may have
 		// advanced to since the last check.
-		return s.dir(s.version), s.version, nil
+		return s.dir(s.name), s.version, nil
 	}
 	cp, err := release.Channel(ctx, s.store, s.pub, s.acct, s.app, s.channel)
 	if err != nil {
 		return s.stale(fmt.Errorf("resolve channel: %w", err))
 	}
-	if cp.Version != s.version {
-		if err := s.ensureExtracted(ctx, cp.Version); err != nil {
+	if err := s.ratchet.Admit(s.acct, cp); err != nil {
+		return s.stale(err)
+	}
+	if want := cp.Digest; cp.Version != s.version || (want != "" && want != s.digest) {
+		name, digest, err := s.ensureExtracted(ctx, cp.Version, want)
+		if err != nil {
 			return s.stale(fmt.Errorf("stage %s: %w", cp.Version, err))
 		}
-		if err := s.pointCurrent(cp.Version); err != nil {
-			return s.stale(fmt.Errorf("swap current -> %s: %w", cp.Version, err))
+		if err := s.pointCurrent(name); err != nil {
+			return s.stale(fmt.Errorf("swap current -> %s: %w", name, err))
 		}
-		s.version = cp.Version
+		s.version, s.digest, s.name = cp.Version, digest, name
 	}
 	s.checkedAt = time.Now()
-	return s.dir(s.version), s.version, nil
+	return s.dir(s.name), s.version, nil
 }
 
 // stale is the degraded path: keep serving the version we already verified
@@ -241,27 +257,31 @@ func (s *staticSite) stale(err error) (string, string, error) {
 	}
 	log.Printf("edge: static %s/%s: %v — still serving cached %s", s.app, s.channel, err, s.version)
 	s.checkedAt = time.Now() // back off: retry next recheck window, not next request
-	return s.dir(s.version), s.version, nil
+	return s.dir(s.name), s.version, nil
 }
 
-// ensureExtracted makes <cacheDir>/<app>/<version>/ exist and hold the
-// release's verified site tree. The tar's sha256 is checked against the
-// manifest BEFORE extraction — tampered artifact bytes never touch the
-// serving path — and extraction goes to a temp dir renamed into place, so
-// the version dir's existence means "complete and verified". app and version
-// are path-safe by construction: both came out of a signature-verified
-// pointer whose fields passed ValidApp/ValidVersion.
-func (s *staticSite) ensureExtracted(ctx context.Context, version string) error {
-	dst := s.dir(version)
-	if _, err := os.Stat(dst); err == nil {
-		return nil // already staged by an earlier check (or a sibling handler)
-	}
-	m, err := release.GetManifest(ctx, s.store, s.acct, s.app, version)
+// ensureExtracted makes the version's verified tree exist and returns its
+// directory name and manifest digest. want is the pointer entry's signed
+// digest: when set, the manifest must hash to it before anything is
+// downloaded (#253, spec section 4.6), and either way the tree is keyed by the
+// digest of the manifest actually used. The tar's sha256 is checked against
+// that manifest before extraction, and extraction goes to a temp dir renamed
+// into place, so a directory's existence means "complete and verified". app
+// and version are path-safe by construction: both came out of a
+// signature-verified pointer whose fields passed ValidApp/ValidVersion.
+func (s *staticSite) ensureExtracted(ctx context.Context, version, want string) (string, string, error) {
+	m, raw, err := release.CheckManifestDigest(ctx, s.store, s.acct, s.app, version, want)
 	if err != nil {
-		return err
+		return "", "", err
+	}
+	digest := release.ManifestDigest(raw)
+	name := siteDirName(version, digest)
+	dst := s.dir(name)
+	if _, err := os.Stat(dst); err == nil {
+		return name, digest, nil // extracted by an earlier check or a sibling handler
 	}
 	if m.Kind != "static" {
-		return fmt.Errorf("release %s/%s is kind %q, not static", s.app, version, m.Kind)
+		return "", "", fmt.Errorf("release %s/%s is kind %q, not static", s.app, version, m.Kind)
 	}
 	var art *release.Artifact
 	for _, a := range m.Artifacts {
@@ -271,50 +291,50 @@ func (s *staticSite) ensureExtracted(ctx context.Context, version string) error 
 		}
 	}
 	if art == nil {
-		return fmt.Errorf("release %s/%s has no %s artifact", s.app, version, siteArtifactFile)
+		return "", "", fmt.Errorf("release %s/%s has no %s artifact", s.app, version, siteArtifactFile)
 	}
 	data, _, err := release.GetQualified(ctx, s.store, release.ArtifactKey(s.acct, s.app, version, art.File))
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	sum := sha256.Sum256(data)
 	if hex.EncodeToString(sum[:]) != art.SHA256 {
-		return fmt.Errorf("%s sha256 mismatch (manifest %s, stored %s) — refusing to extract",
+		return "", "", fmt.Errorf("%s sha256 mismatch (manifest %s, stored %s): refusing to extract",
 			siteArtifactFile, art.SHA256, hex.EncodeToString(sum[:]))
 	}
 	if int64(len(data)) != art.Size {
-		return fmt.Errorf("%s size mismatch (manifest %d, stored %d)", siteArtifactFile, art.Size, len(data))
+		return "", "", fmt.Errorf("%s size mismatch (manifest %d, stored %d)", siteArtifactFile, art.Size, len(data))
 	}
 	appDir := s.appDir()
 	if err := os.MkdirAll(appDir, 0o755); err != nil {
-		return err
+		return "", "", err
 	}
 	tmp, err := os.MkdirTemp(appDir, ".extract-")
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	if err := extractSiteTar(data, tmp); err != nil {
 		os.RemoveAll(tmp)
-		return err
+		return "", "", err
 	}
 	if err := os.Rename(tmp, dst); err != nil {
 		os.RemoveAll(tmp)
 		if _, serr := os.Stat(dst); serr == nil {
-			return nil // lost the staging race; the winner's tree is identical
+			return name, digest, nil // lost the staging race; the winner's tree is identical
 		}
-		return err
+		return "", "", err
 	}
-	return nil
+	return name, digest, nil
 }
 
-// pointCurrent atomically swaps the app's `current` symlink to version's dir
+// pointCurrent atomically swaps the app's `current` symlink to the tree named name
 // (temp symlink + rename — the same swap versions.go's PointLive uses), so
 // anything looking at the cache dir sees the version flip as one atomic step.
-func (s *staticSite) pointCurrent(version string) error {
+func (s *staticSite) pointCurrent(name string) error {
 	link := filepath.Join(s.appDir(), "current")
 	tmp := link + ".tmp"
 	_ = os.Remove(tmp) // a leftover from a crashed swap
-	if err := os.Symlink(version, tmp); err != nil {
+	if err := os.Symlink(name, tmp); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, link); err != nil {

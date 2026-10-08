@@ -5,6 +5,7 @@
 package release
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -41,6 +42,9 @@ type passConfig struct {
 	// forward adoption ran under, never a fresh one that could be a
 	// successor's.
 	selected map[string]hostwrite.Work
+	// ratchet is #253's per-box ratchet (WithDigestRatchet); nil admits
+	// every verified pointer, as before.
+	ratchet *DigestRatchet
 	// nag is where the canary-TTL nag (spec §5) is printed; nil (the
 	// default — every call site that does not pass NagExpiredCanaries)
 	// means the nag never fires at all, not even to a discarded writer.
@@ -288,6 +292,14 @@ func WithProofGate(g *ProofGate) PassOption {
 	return func(c *passConfig) { c.proof = g }
 }
 
+// WithDigestRatchet arms #253's per-box ratchet for this pass (spec §4.6):
+// a pointer without digests is refused on a channel this box has seen with
+// them, or everywhere under CARLOS_REQUIRE_POINTER_DIGEST. Root and the
+// agent each pass their own (internal/host pointerRatchet).
+func WithDigestRatchet(r *DigestRatchet) PassOption {
+	return func(c *passConfig) { c.ratchet = r }
+}
+
 // WithPinSource adds src's references to the pin set a reused staged copy is
 // checked against (spec §4.2), on top of the live links, the registry rows
 // and the generations file, which every pass with a data dir reads itself.
@@ -387,7 +399,7 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	// release, so a healthy pass never pays for it, and it reads fresh then,
 	// so a host this pass has already repointed counts.
 	cfg.stage = stageCheck{
-		verified: map[string]bool{},
+		verified: map[string]string{},
 		refs: func() (StagedPaths, error) {
 			rows, err := reg.List()
 			if err != nil {
@@ -496,6 +508,13 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			} else {
 				fmt.Printf("  %s/%s/%s: channel pointer rejected: %v\n", k.acct, k.app, k.channel, err)
 			}
+			continue
+		}
+		// Any error from Admit refuses the pointer, ErrRatchetUnpersisted
+		// included, not only ErrPointerWithoutDigests.
+		if rerr := cfg.ratchet.Admit(k.acct, ptr); rerr != nil {
+			pointers[k] = nil // refused: the group keeps what it has
+			fmt.Printf("  %s/%s/%s: channel pointer refused: %v\n", k.acct, k.app, k.channel, rerr)
 			continue
 		}
 		pointers[k] = ptr
@@ -1084,7 +1103,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	// This call never fails the pass: an absent or unreadable sibling is the
 	// safe leave-alone state, so a repeated failure here is only a log line.
 	if cur != "" {
-		backfillManifest(ctx, s, optDir, RouteAccount(rt), rt.App, cur, rt.Host)
+		backfillManifestDigest(ctx, s, optDir, RouteAccount(rt), rt.App, cur, rt.Host, ptr.DigestOf(cur))
 	}
 	if cur == ver {
 		cfg.proof.clear(rt.Host) // live on its head: nothing left to wait for
@@ -1178,7 +1197,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	if !admitted {
 		return
 	}
-	m, err := ensureStagedChecked(ctx, s, optDir, RouteAccount(rt), rt.App, ver, rt.Host, cfg.stage)
+	m, err := ensureStagedDigest(ctx, s, optDir, RouteAccount(rt), rt.App, ver, rt.Host, ptr.DigestOf(ver), cfg.stage)
 	if err != nil {
 		fmt.Printf("  %s: %v\n", rt.Host, err)
 		// A version this uid cannot write is the one staging failure a
@@ -1679,9 +1698,11 @@ type stageCheck struct {
 	// nil, or an error, means unknown, and unknown never permits a restage.
 	refs func() (StagedPaths, error)
 	// verified holds staged paths whose bytes already matched their canonical
-	// release this pass, so N hosts moving onto one build hash it once. nil
+	// release this pass, so N hosts moving onto one build hash it once, each
+	// with the artifact sha it matched: a digest-bound reuse trusts the memory
+	// only for the sha its own checked manifest names (stageFrom). nil
 	// remembers nothing.
-	verified map[string]bool
+	verified map[string]string
 }
 
 // ensureStaged makes ver's build of app available in the version store,
@@ -1772,10 +1793,27 @@ func ensureStagedChecked(ctx context.Context, s Store, optDir, acct, app, ver, h
 		fmt.Printf("  %s: back-fill manifest for %s: %v\n", host, ver, err)
 		return nil, nil
 	}
+	return stageFrom(ctx, s, optDir, acct, app, ver, host, chk, staged, m, raw, false)
+}
+
+// stageFrom is ensureStagedChecked from the point it holds the canonical
+// manifest: m and raw, its exact bytes, read once by the caller. staged says
+// whether a copy was on disk under the name. bound says m passed the
+// authorizing pointer's digest (ensureStagedDigest), and changes two things
+// only: a copy this pass already verified is reused only if it was verified
+// against THIS artifact sha, never another manifest's under the same name;
+// and the sibling is made exactly raw (syncSibling) rather than repaired only
+// when it does not read. Unbound, it is ensureStagedChecked as zdd-4 wrote it.
+func stageFrom(ctx context.Context, s Store, optDir, acct, app, ver, host string, chk stageCheck, staged bool, m *Manifest, raw []byte, bound bool) (*Manifest, error) {
+	path := VersionPath(optDir, acct, ver, app)
+	sibling := repairSibling
+	if bound {
+		sibling = syncSibling
+	}
 	art, hasBuild := m.Artifacts[adoptPlatform]
 	if staged {
-		if chk.verified[path] {
-			repairSibling(optDir, acct, app, ver, host, raw)
+		if v := chk.verified[path]; v != "" && (!bound || hasBuild && strings.EqualFold(v, art.SHA256)) {
+			sibling(optDir, acct, app, ver, host, raw)
 			return m, nil
 		}
 		sum, herr := FileSHA256(path)
@@ -1784,9 +1822,9 @@ func ensureStagedChecked(ctx context.Context, s Store, optDir, acct, app, ver, h
 		}
 		if hasBuild && strings.EqualFold(sum, art.SHA256) {
 			if chk.verified != nil {
-				chk.verified[path] = true
+				chk.verified[path] = art.SHA256
 			}
-			repairSibling(optDir, acct, app, ver, host, raw)
+			sibling(optDir, acct, app, ver, host, raw)
 			return m, nil
 		}
 		// Different bytes under the same name. Overwrite only a copy nothing
@@ -1827,7 +1865,7 @@ func ensureStagedChecked(ctx context.Context, s Store, optDir, acct, app, ver, h
 		return nil, err
 	}
 	if chk.verified != nil {
-		chk.verified[path] = true
+		chk.verified[path] = art.SHA256
 	}
 	// The sibling is the CANONICAL bytes (spec §4.2), and a restage replaces
 	// whatever sibling the stale copy had. Best-effort: a failure here is not
@@ -1837,6 +1875,47 @@ func ensureStagedChecked(ctx context.Context, s Store, optDir, acct, app, ver, h
 		fmt.Printf("  %s: stage manifest sibling for %s: %v\n", host, ver, err)
 	}
 	return m, nil
+}
+
+// ensureStagedDigest is adoptHost's staging entry: ensureStagedChecked bound
+// to the digest the authorizing pointer entry signs for ver (#253, spec
+// §4.6). want "" is ensureStagedChecked exactly: a pointer from before
+// digests, or one written with the marker off.
+//
+// With a digest, the canonical manifest must hash to want BEFORE anything is
+// downloaded or restaged, and the manifest that passed is the one staging
+// uses (stageFrom): it is never read a second time, so a swap between the
+// check and the download cannot slip through. Everything after the check is
+// zdd-4's reuse rule (spec §4.2), judged against that checked manifest: a
+// staged copy whose bytes match it is reused, one that differs is restaged
+// only when nothing on the box refers to it and refused otherwise. Unlike the
+// no-digest path, a manifest that cannot be read or does not hash to want is
+// a refusal even when a copy is staged: that copy cannot be shown to be the
+// build the pointer signed.
+func ensureStagedDigest(ctx context.Context, s Store, optDir, acct, app, ver, host, want string, chk stageCheck) (*Manifest, error) {
+	if want == "" {
+		return ensureStagedChecked(ctx, s, optDir, acct, app, ver, host, chk)
+	}
+	m, raw, err := CheckManifestDigest(ctx, s, acct, app, ver, want)
+	if err != nil {
+		return nil, fmt.Errorf("manifest for %s/%s: %w", app, ver, err)
+	}
+	_, statErr := os.Stat(VersionPath(optDir, acct, ver, app))
+	return stageFrom(ctx, s, optDir, acct, app, ver, host, chk, statErr == nil, m, raw, true)
+}
+
+// syncSibling makes the sibling beside a digest-bound copy exactly raw, the
+// manifest bytes that passed the pointer's digest (spec §4.2, §4.6): left
+// alone when it already is, written otherwise, including over a sibling that
+// reads but is some other manifest's bytes (an older binary's re-marshal, or
+// a release since replaced under the name). Best-effort, like repairSibling.
+func syncSibling(optDir, acct, app, ver, host string, raw []byte) {
+	if cur, err := os.ReadFile(StagedManifestPath(optDir, acct, ver, app)); err == nil && bytes.Equal(cur, raw) {
+		return
+	}
+	if err := StageManifest(optDir, acct, ver, app, raw); err != nil {
+		fmt.Printf("  %s: stage manifest sibling for %s: %v\n", host, ver, err)
+	}
 }
 
 // repairSibling writes the canonical bytes beside a reused binary whose
@@ -1870,6 +1949,30 @@ func backfillManifest(ctx context.Context, s Store, optDir, acct, app, ver, host
 		return
 	}
 	_, raw, err := GetManifestRaw(ctx, s, acct, app, ver)
+	if err != nil {
+		fmt.Printf("  %s: back-fill manifest for %s: %v\n", host, ver, err)
+		return
+	}
+	if err := StageManifest(optDir, acct, ver, app, raw); err != nil {
+		fmt.Printf("  %s: stage manifest sibling for %s: %v\n", host, ver, err)
+	}
+}
+
+// backfillManifestDigest is backfillManifest bound to the digest the
+// authorizing pointer signs for ver (#253, spec §4.6). want "" is
+// backfillManifest exactly. With one, the bucket manifest must hash to it
+// (CheckManifestDigest) and the checked canonical bytes are what is written;
+// a mismatch is a log line and no sibling, the same leave-alone state as any
+// other failure here.
+func backfillManifestDigest(ctx context.Context, s Store, optDir, acct, app, ver, host, want string) {
+	if want == "" {
+		backfillManifest(ctx, s, optDir, acct, app, ver, host)
+		return
+	}
+	if _, err := os.Stat(StagedManifestPath(optDir, acct, ver, app)); err == nil {
+		return
+	}
+	_, raw, err := CheckManifestDigest(ctx, s, acct, app, ver, want)
 	if err != nil {
 		fmt.Printf("  %s: back-fill manifest for %s: %v\n", host, ver, err)
 		return

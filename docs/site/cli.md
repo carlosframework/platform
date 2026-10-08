@@ -519,6 +519,22 @@ release earned one at stable.
 carlos channels --app hello
 ```
 
+### carlos channels resign
+
+Re-signs a channel's current pointer with the sha256 of each build's manifest, so boxes that insist on digests accept it. It shows every digest first and signs only when you type yes. Use it on a channel nobody has promoted to since digests were turned on. It refuses until `carlos channels digests on` has been run for the account.
+
+```sh
+carlos channels resign --app hello stable
+```
+
+### carlos channels digests
+
+Shows whether channel pointers carry manifest digests, and lists the channels that still do not. on and off are for platform operators: on tells upgraded writers to sign digests, and off stops them while a writer is being fixed. Turn it on only after every console, CLI and deploy script that promotes has been upgraded.
+
+```sh
+carlos channels digests
+```
+
 ### carlos pipeline
 
 Shows an app's release channels and the rules for moving a version through

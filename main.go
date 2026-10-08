@@ -96,6 +96,16 @@ func main() {
 	case "analytics":
 		runAnalytics(args)
 	case "channels":
+		// Two sub-verbs, resign and digests (#253); bare `carlos channels`
+		// still lists, the `carlos releases retention` precedent.
+		if len(args) > 0 && args[0] == "resign" {
+			runChannelsResign(args[1:])
+			return
+		}
+		if len(args) > 0 && args[0] == "digests" {
+			runChannelsDigests(args[1:])
+			return
+		}
 		runChannels(args)
 	case "pipeline":
 		runPipeline(args)

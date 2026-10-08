@@ -2693,13 +2693,13 @@ func runChannels(args []string) {
 			byRelease[t.Release] = t.Version
 		}
 		w := newTable(stdout)
-		fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED\tTAG")
+		fmt.Fprintln(w, textChannelsHeader)
 		for _, ch := range chans {
 			if ch.Err != "" {
-				fmt.Fprintf(w, "%s\tERROR: %s\t\t\n", ch.Channel, ch.Err)
+				fmt.Fprintf(w, "%s\tERROR: %s\t\t\t\n", ch.Channel, ch.Err)
 				continue
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", ch.Channel, ch.Version, ch.PromotedAt, byRelease[ch.Version])
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", ch.Channel, ch.Version, ch.PromotedAt, byRelease[ch.Version], digestCell(ch.Digests, ch.Straggler))
 		}
 		w.Flush()
 		return
@@ -2726,16 +2726,18 @@ func runChannels(args []string) {
 		byRelease[t.Release] = t.Version
 	}
 	pub := publicKey()
+	marker, _ := release.ReadDigestMarker(context.Background(), s, pub, acct)
 	w := newTable(stdout)
-	fmt.Fprintln(w, "CHANNEL\tVERSION\tPROMOTED\tTAG")
+	fmt.Fprintln(w, textChannelsHeader)
 	for _, k := range keys {
 		name := strings.TrimSuffix(strings.TrimPrefix(k, prefix), ".json")
 		cp, err := release.Channel(context.Background(), s, pub, acct, *app, name)
 		if err != nil {
-			fmt.Fprintf(w, "%s\tERROR: %v\t\t\n", name, err)
+			fmt.Fprintf(w, "%s\tERROR: %v\t\t\t\n", name, err)
 			continue
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", name, cp.Version, cp.PromotedAt.Format(time.RFC3339), byRelease[cp.Version])
+		st := release.DigestStateOf(cp, marker)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", name, cp.Version, cp.PromotedAt.Format(time.RFC3339), byRelease[cp.Version], digestCell(st.HeadDigest, st.Straggler))
 	}
 	w.Flush()
 }

@@ -936,7 +936,8 @@ func materializeHook(reg *registry.Registry, dd string) func(context.Context, st
 		// The process's one proof gate (proofask.go), so a cold wake cannot
 		// adopt an unproven build of a listed app.
 		return release.MaterializeHost(ctx, reg, store, pub, optDir, dd, host,
-			release.OnStageBlocked(stageReq), release.WithProofGate(agentProofGate()))
+			release.OnStageBlocked(stageReq), release.WithProofGate(agentProofGate()),
+			release.WithDigestRatchet(pointerRatchet(false, optDir, dd, os.Getenv)))
 	}
 }
 
@@ -1018,7 +1019,8 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps,
 			release.RestartHibernating(restart),
 			release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit)),
 			release.WithRollbackRestart(rollbackUnitRestart(reg, systemdUnits{}, optDir, os.Getenv)),
-			release.WithProofGate(agentProofGate()), release.WithHostWrites(writes)); err != nil {
+			release.WithProofGate(agentProofGate()), release.WithHostWrites(writes),
+			release.WithDigestRatchet(pointerRatchet(false, optDir, dataDir(), os.Getenv))); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
 		}
 		// The schedule converge's hourly floor (schedule spec §6.2), AFTER the
@@ -1691,6 +1693,7 @@ func fastPassOpts(dd string, stageReq func(host, ver string, err error), restart
 		release.OnStageBlocked(stageReq),
 		release.RestartHibernating(restart),
 		release.WithStartUnit(start),
+		release.WithDigestRatchet(pointerRatchet(false, release.OptDir(), dd, os.Getenv)),
 	}
 }
 
@@ -4165,6 +4168,7 @@ func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensu
 	// a relayed stage is exactly the request that performs such a restart.
 	passOpts := []release.PassOption{release.WithCapabilities(caps.Ops{}), release.BakeDir(dataDir()),
 		release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit)), release.WithHostWrites(claims.Writes),
+		release.WithDigestRatchet(pointerRatchet(true, release.OptDir(), dataDir(), os.Getenv)),
 		release.WithRollbackRestart(rollbackUnitRestart(reg, systemdUnits{}, release.OptDir(), os.Getenv)),
 		// D3's gate: a fresh gate per root pass, so the policy file is read
 		// at the start of this pass (BeginPass) like every other. Its bake

@@ -229,6 +229,8 @@ var claimReadProbes = map[string]claimProbe{
 		body:  []string{`"steps"`, `"done":true`},
 	},
 	"route GET /api/cli/system/layout": claimAPIRead(nil, "/api/cli/system/layout", `"mode":"none"`),
+	"route GET /api/cli/system/pointer-digests": claimAPIRead(nil, "/api/cli/system/pointer-digests",
+		`"account":"bab"`, `"app":"kass","channel":"stable"`),
 	"route GET /api/cli/system/status": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.systemRelease(t, "canary", "66587fa") },
 		"/api/cli/system/status", `"pointers"`, `"version":"66587fa"`),
 	"route GET /auth/cli/whoami": claimAPIRead(nil, "/auth/cli/whoami", `"address":"`+claimFxOwner+`"`),

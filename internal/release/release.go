@@ -140,6 +140,18 @@ type ChannelPointer struct {
 	// rollback returns to where you were (Eleven versions.go's
 	// current<->previous swap, generalised).
 	History []string `json:"history,omitempty"`
+	// Digest is the sha256 of Version's canonical manifest bytes
+	// (ManifestDigest), and HistoryDigests holds one per History entry in the
+	// same order, "" where the writer had none to copy (#253, spec §4.6).
+	// ADDITIVE and inside the signed payload: absent from every pointer
+	// written before them and from every pointer written while the digest
+	// marker is off, so those marshal byte-identically to before; old
+	// binaries ignore both keys and verify as they always have. A digest is
+	// either computed at promotion from the bytes the publisher shipped, or
+	// copied verbatim from the verified predecessor: never computed for an
+	// entry a writer inherits (inheritedDigests).
+	Digest         string   `json:"digest,omitempty"`
+	HistoryDigests []string `json:"history_digests,omitempty"`
 	// Audit is the promotion trail, newest first, max auditMax: how this
 	// channel came to point where it does, and who said so. ADDITIVE — a
 	// pointer written before the trail existed has no "audit" key, parses
@@ -534,6 +546,20 @@ func validatePointer(p *ChannelPointer, wantAcct, wantApp, wantChannel string) e
 			return fmt.Errorf("pointer history has invalid version %q", v)
 		}
 	}
+	// Digests (#253): absent, or well-formed and aligned with History. A
+	// short list is malformed, never "the rest have none": a writer that
+	// meant "none" writes "" at the position.
+	if p.Digest != "" && !validDigest(p.Digest) {
+		return fmt.Errorf("pointer has an invalid digest")
+	}
+	if len(p.HistoryDigests) != 0 && len(p.HistoryDigests) != len(p.History) {
+		return fmt.Errorf("pointer history_digests has %d entries for %d history entries", len(p.HistoryDigests), len(p.History))
+	}
+	for _, d := range p.HistoryDigests {
+		if d != "" && !validDigest(d) {
+			return fmt.Errorf("pointer history has an invalid digest")
+		}
+	}
 	// The audit trail is checked loosely and only for shape: an old pointer
 	// carries none, and a trail is a record of what happened, not an
 	// instruction — refusing a pointer the fleet needs over a malformed
@@ -761,8 +787,11 @@ func (sg Signer) claimRawPromote(ctx context.Context, s Store, acct, app, channe
 	if err := sg.allows(channel, time.Now().UTC()); err != nil {
 		return fmt.Errorf("promote: %w", err)
 	}
-	// A channel only ever points at a version that was actually shipped.
-	if _, err := GetManifest(ctx, s, acct, app, version); err != nil {
+	// A channel only ever points at a version that was actually shipped. The
+	// raw bytes are kept: they are what the publisher shipped, and the only
+	// bytes a head digest may be computed from (spec §4.6).
+	_, shippedRaw, err := GetManifestRaw(ctx, s, acct, app, version)
+	if err != nil {
 		return fmt.Errorf("promote: version %s is not shipped: %w", version, err)
 	}
 	pub := sg.verifyPub()
@@ -790,6 +819,36 @@ func (sg Signer) claimRawPromote(ctx context.Context, s Store, acct, app, channe
 		old, etag = &ChannelPointer{}, "" // first promote: create-only Put
 	default:
 		return err
+	}
+	marker, merr := ReadDigestMarker(ctx, s, pub, acct)
+	if merr != nil {
+		return fmt.Errorf(TextMarkerUnreadable, "promote", acct, merr)
+	}
+	if version != old.Version {
+		// A promote onto a build the predecessor already lists is bound to
+		// that entry's signed digest (#253): without this it would sign
+		// whatever bytes the bucket holds under the name now, which is the
+		// replay the digests exist to stop. An approval-gated rollback runs
+		// as exactly this promote. The binding holds with the marker off
+		// too (Astra r1 #3): suspending emission stops digests being
+		// written, not the refusal of a history entry the spec says is
+		// "never a rollback target once its channel has any digest".
+		for i, v := range old.History {
+			if v != version {
+				continue
+			}
+			want := alignedHistoryDigests(old)[i]
+			switch {
+			case want != "":
+				if got := ManifestDigest(shippedRaw); got != want {
+					return fmt.Errorf("promote: %w: %s/%s hashes to %s, the pointer signed %s",
+						ErrManifestDigest, app, version, digestShort(got), digestShort(want))
+				}
+			case old.ChannelHasDigests():
+				return &ResignNeededError{App: app, Channel: channel, Version: version}
+			}
+			break
+		}
 	}
 	if expectVersion != "" && old.Version != expectVersion {
 		return fmt.Errorf("promote --retry renews a promotion: %s now names %s, not %s", channel, old.Version, expectVersion)
@@ -821,6 +880,16 @@ func (sg Signer) claimRawPromote(ctx context.Context, s Store, acct, app, channe
 		History: old.History, Audit: old.Audit}
 	if old.Version != "" && old.Version != version {
 		next.History = prependCapped(old.Version, old.History, historyMax)
+	}
+	if marker != nil {
+		// The head is newly promoted, so its digest is the shipped bytes'.
+		// A renewal of the same head (--retry) promotes nothing new and
+		// copies it, like every inherited entry.
+		next.Digest = ManifestDigest(shippedRaw)
+		if old.Version == version {
+			next.Digest = old.Digest
+		}
+		next.HistoryDigests = inheritedDigests(old, version)
 	}
 	if len(rec) > 0 {
 		e := rec[0]
@@ -1210,6 +1279,17 @@ func (sg Signer) claimRawRollbackAuthorized(ctx context.Context, s Store, acct, 
 			return &AuthorizationError{Err: aerr}
 		}
 	}
+	marker, merr := ReadDigestMarker(ctx, s, pub, acct)
+	if merr != nil {
+		return fmt.Errorf(TextMarkerUnreadable, "rollback", acct, merr)
+	}
+	hd := alignedHistoryDigests(old)
+	// Marker or not (Astra r1 #3, spec §4.6): a history entry without a
+	// digest is never a rollback target once its channel has any digest.
+	// Only emission depends on the marker.
+	if old.ChannelHasDigests() && hd[0] == "" {
+		return &ResignNeededError{App: app, Channel: channel, Version: old.History[0]}
+	}
 	next := &ChannelPointer{
 		Account: acct,
 		App:     app,
@@ -1219,6 +1299,11 @@ func (sg Signer) claimRawRollbackAuthorized(ctx context.Context, s Store, acct, 
 		// A rollback is not a promotion and appends nothing, but it must not
 		// erase how the channel got here either.
 		Audit: old.Audit,
+	}
+	if marker != nil {
+		// Versions and digests swap together (spec §4.6).
+		next.Digest = hd[0]
+		next.HistoryDigests = prependCapped(old.Digest, hd[1:], historyMax)
 	}
 	wrapper, err := signPointer(sg, next)
 	if err != nil {
@@ -1260,6 +1345,10 @@ func claimRawFastTrack(ctx context.Context, s Store, priv ed25519.PrivateKey, ac
 	if old.FastTrack {
 		return old.Version, nil
 	}
+	marker, merr := ReadDigestMarker(ctx, s, sg.verifyPub(), acct)
+	if merr != nil {
+		return "", fmt.Errorf(TextMarkerUnreadable, "fast-track", acct, merr)
+	}
 	rung, _ := Rung(channel)
 	next := &ChannelPointer{
 		Account: acct, App: app, Channel: channel, Version: old.Version,
@@ -1268,6 +1357,14 @@ func claimRawFastTrack(ctx context.Context, s Store, priv ed25519.PrivateKey, ac
 			Version: old.Version, From: rung, To: rung, Actor: actor,
 			FastTrack: true, At: time.Now().UTC().Truncate(time.Second),
 		}, old.Audit, auditMax),
+	}
+	if marker != nil {
+		// Verbatim, never fetched (spec §4.6): the same head, the same history.
+		next.Digest = old.Digest
+		next.HistoryDigests = alignedHistoryDigests(old)
+		if len(next.HistoryDigests) == 0 {
+			next.HistoryDigests = nil
+		}
 	}
 	wrapper, err := signPointer(sg, next)
 	if err != nil {
