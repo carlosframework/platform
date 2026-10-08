@@ -315,6 +315,10 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 		cfg.ReplaceTimers = heldTimersReplacer(writes, reg)
 		cfg.SetReplication = reg.SetReplication
 		cfg.SetNextDue = reg.SetNextDue
+		// The source's finalization (movesfinal.go): a plain registry call
+		// under the host's hold lock, not a claim-selected write (ruling
+		// H5(d)). Unarmed with ParkLeases, as the landing is.
+		cfg.DeleteHeld = reg.DeleteIfHoldWithTimers
 	}
 	if eb != nil {
 		// A box with no delegated cgroup has no manager, and Reconstruct
@@ -546,6 +550,16 @@ type moveCfg struct {
 	// and the park engine's (park.Engine.After). Nil in production.
 	landFault func(point string) error
 	parkFault func(step string) error
+
+	// The source's finalization (§7.9 step 3, movesfinal.go). DeleteHeld
+	// deletes this box's row and its timers rows in one transaction, only
+	// while op holds the row (registry.DeleteIfHoldWithTimers, ruling
+	// H5(d)). The finalization also uses Guard, Local, ParkLeases,
+	// ParkView, ParkAuthorize, Versioned and Route above; ParkLeases nil
+	// leaves it unarmed in production (sourceFinalArmed). finalFault is
+	// its test seam, nil in production.
+	DeleteHeld func(host, op string) (bool, error)
+	finalFault func(point string) error
 }
 
 // defaultMoveReadyDelta is the readiness bar when
@@ -617,6 +631,18 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 				continue
 			}
 			if rec.Region != cfg.Region || (cfg.OwnsRoute != nil && !cfg.OwnsRoute(rec.Host)) {
+				// After the flip the record's region is the target's, and
+				// after the source's finalization deletes its row OwnsRoute
+				// no longer holds: a participant that still has the row or
+				// the op's journal is visited by the post-flip rule (ruling
+				// H5(a), movesfinal.go), never by phase1MoveRound.
+				if role := movesParticipantRecord(cfg, rec); role != roleNone {
+					if err := w.participantRound(ctx, s, rec, role); err != nil {
+						w.logTrouble(rec.Host, err)
+						continue
+					}
+					w.trouble.Delete(rec.Host)
+				}
 				continue
 			}
 			if !loadFleet() {
@@ -677,6 +703,11 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 	default:
 		w.evictArchives(nil) // no move into this box: no verdict to keep
 		w.retireHeldRefusals(nil)
+	}
+	if cfg.Enabled {
+		// The source's op journals that reached the stamp, whoever's record
+		// no longer routes here (movesfinal.go, fix round 1).
+		w.sweepFinalJournals(recs)
 	}
 	w.liftFences(recs)
 	return nil

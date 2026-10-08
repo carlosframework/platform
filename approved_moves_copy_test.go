@@ -70,7 +70,7 @@ var movesCopyIDs = []string{
 	"MV-N163", "MV-N164", "MV-N165", "MV-N166", "MV-N167", "MV-N168",
 	"MV-N169", "MV-N170", "MV-N171", "MV-N172", "MV-N173", "MV-N174",
 	"MV-N175", "MV-N176", "MV-N177", "MV-N178", "MV-N179", "MV-N180", "MV-N181",
-	"MV-N182", "MV-N183",
+	"MV-N182", "MV-N183", "MV-N184", "MV-N185", "MV-N186",
 }
 
 // copyRow is one row of the record. The File cell is the file the sentence is
@@ -570,6 +570,7 @@ var movesScanFiles = []string{
 	"internal/host/movesfloor_other.go",
 	"internal/host/movesarchive.go",
 	"internal/host/movescut.go",
+	"internal/host/movesfinal.go",
 	"internal/host/movesguard.go",
 	"internal/host/movesheldenv.go",
 	"internal/host/movesheldlock.go",
@@ -585,6 +586,7 @@ var movesScanFiles = []string{
 	"internal/host/movespolicy.go",
 	"internal/host/movesprobe.go",
 	"internal/host/movesreport.go",
+	"internal/host/movesretire.go",
 	"internal/host/movesstage.go",
 	"internal/host/movesstore.go",
 	"internal/host/refusalwatch.go",
@@ -627,6 +629,7 @@ var movesScanFiles = []string{
 	"internal/moves/sealedclient.go",
 	"internal/moves/source.go",
 	"internal/moves/staging.go",
+	"internal/moves/startcheck.go",
 	"internal/moves/switch.go",
 	"internal/moves/timers.go",
 	"internal/provision/provision.go",

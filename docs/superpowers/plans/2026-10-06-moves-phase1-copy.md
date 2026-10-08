@@ -237,6 +237,9 @@ Columns: id, file, text, status.
 |---|---|---|---|
 | MV-N182 | internal/provision/provision.go | the probe ran out of attempts | pending |
 | MV-N183 | internal/provision/provision.go | the commit came after the deadline | pending |
+| MV-N184 | internal/moves/startcheck.go | this box holds another generation of the instance | pending |
+| MV-N185 | internal/moves/startcheck.go | the instance's files belong to another generation | pending |
+| MV-N186 | internal/moves/startcheck.go | the instance's database belongs to another generation | pending |
 
 ## Plan 4
 

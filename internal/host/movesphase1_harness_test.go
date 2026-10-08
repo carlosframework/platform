@@ -231,7 +231,9 @@ func (v *fakeVersioned) DeleteVersion(_ context.Context, bucket, key, versionID 
 	if v.skipDelete != nil && v.skipDelete(key) {
 		return nil
 	}
-	if _, ok := v.f.buckets[bucket][key]; ok && v.f.versionOf(bucket, key) == versionID {
+	// "null" is how S3 names an object written while the bucket was not
+	// versioning (versionID), and deleting that version removes it.
+	if _, ok := v.f.buckets[bucket][key]; ok && v.versionID(bucket, key) == versionID {
 		delete(v.f.buckets[bucket], key)
 	}
 	return nil

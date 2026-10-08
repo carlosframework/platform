@@ -1838,7 +1838,7 @@ field.
 | marker | where | written | content |
 |---|---|---|---|
 | `generation.json` | `<location>generation.json`, beside `lock.json` | **last**, after the install manifest is complete and verified (§7.6); **conditionally**: If-Match the marker it supersedes, or If-None-Match when there is none (model 29) | `{"op","incarnation","host","box","installed_at","manifest_sha256","snapshot_key","snapshot_version","snapshot_txid","snapshot_crc64"}`: the pinned root, the install's snapshot identity and the floor a successor snapshot must clear (R3-1, R4-1, R5-3) |
-| `<dbPath>.gen` | beside the local database | after a restore completes | `{"op","incarnation","location"}` |
+| `<dbPath>.gen` | beside the local database | after a restore completes | the generation's name as plain text, one line: the format main already writes (`hostbox.WriteGenerationMarker`). It carries no incarnation and no location; the claim's holder vouches for both (Paul's ruling, moves Phase 1 Plan 3) |
 | `.files-gen` | inside the files directory | **last**, after files, `<host>.env`, timers and the carried registry columns are all durable (§7.6) | `{"op","incarnation"}` |
 
 `generation.json` is the one reused key a generation writes: everything
@@ -1888,10 +1888,14 @@ is the region of the holder's current installation:
    generation for every probe, R10-3); a lagging marker is read through
    `holder.admissions` (§5.1 step 9); and its incarnation to be the
    holder's;
-2. `.files-gen`, when the files directory exists, to name the same
-   generation and incarnation;
-3. `<dbPath>.gen` to name the same generation and location. A warm
-   database that does not is from an earlier stay on this box: the
+2. `.files-gen`, when the files directory exists, to name the holder's
+   incarnation and either `holder.generation` or its cold predecessor
+   (the newest cold admission into `holder.generation`, warm self-links
+   skipped), which is the prepared generation a restarted probe was restored
+   from; no older generation counts;
+3. `<dbPath>.gen` to name the same generation, exactly: the plain name
+   carries no location, which the claim's `holder.location` vouches for.
+   A warm database that does not is from an earlier stay on this box: the
    activator parks it (§6.3) and restores cold.
 
 Rev 5's check compared the three markers with each other only. Astra
