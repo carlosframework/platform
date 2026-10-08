@@ -266,16 +266,21 @@ func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
 	for name, wants := range map[string][]string{
 		"carlos-instance@.service": {"ExecStart=/opt/carlos/carlos instance-exec run %I", "ExecStopPost=/opt/carlos/carlos instance-exit run %I",
 			"BindPaths=/data/instances/%I /run/carlos/instances/%I", "StandardOutput=file:/run/carlos/logs/%I.run.sock",
+			// The instance's own data directory, where a flat child's
+			// relative paths now resolve (#256 D); the IE box's emergency
+			// drop-in 50-workdir-incident-256.conf carries this exact line,
+			// so removing it changes nothing.
+			"WorkingDirectory=/data/instances/%I",
 			"Slice=carlos-instances-%i.slice", "Restart=no", "KillMode=mixed", "TimeoutStopSec=20", "BindsTo=carlos-edge.service",
 			"Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount", "OOMScoreAdjust=500", "OOMPolicy=kill", "TasksMax=256", "Type=simple",
 			// The trampoline's init exits 128+n for a death by signal n (#126).
 			"SuccessExitStatus=129 130 141 143"},
 		"carlos-instance-seed@.service": {"Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=120", "ExecStart=/opt/carlos/carlos instance-exec seed %I",
 			"ExecStopPost=/opt/carlos/carlos instance-exit seed %I", "StandardOutput=file:/run/carlos/logs/%I.seed.sock",
-			"KillMode=mixed", "TimeoutStopSec=20"},
+			"KillMode=mixed", "TimeoutStopSec=20", "WorkingDirectory=/data/instances/%I"},
 		"carlos-instance-sidecar@.service": {"Type=simple", "ExecStart=/opt/carlos/carlos instance-exec sidecar %I",
 			"ExecStopPost=/opt/carlos/carlos instance-exit sidecar %I", "StandardOutput=file:/run/carlos/logs/%I.sidecar.sock",
-			"SuccessExitStatus=129 130 141 143"},
+			"SuccessExitStatus=129 130 141 143", "WorkingDirectory=/data/instances/%I"},
 		"carlos-instance-probe.service": {"Type=oneshot", "ExecStart=/opt/carlos/carlos instance-probe",
 			"BindPaths=/data/instances/_probe /run/carlos/instances/_probe", "StandardOutput=truncate:/run/carlos-control/probe.out"},
 	} {
@@ -284,6 +289,12 @@ func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
 			if !strings.Contains(u, w) {
 				t.Errorf("%s lacks %q", name, w)
 			}
+		}
+		// Exactly one WorkingDirectory= per tenant template, and none in
+		// the probe, whose directory is _probe and whose cwd does not
+		// matter: a second line would silently win (#256 D).
+		if n := strings.Count(u, "\nWorkingDirectory="); (name != "carlos-instance-probe.service" && n != 1) || (name == "carlos-instance-probe.service" && n != 0) {
+			t.Errorf("%s has %d WorkingDirectory= lines", name, n)
 		}
 		if strings.Contains(u, "ExecStopPost=+") {
 			t.Errorf("%s uses ExecStopPost=+: the plus prefix keeps the unit's tmpfs (codex R3-2)", name)

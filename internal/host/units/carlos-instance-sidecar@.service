@@ -52,6 +52,15 @@ StandardError=inherit
 # The instance's own two directories, the only writable data paths.
 BindPaths=/data/instances/%I /run/carlos/instances/%I
 ReadWritePaths=/data/instances/%I /run/carlos/instances/%I
+# The working directory is the instance's own data directory, the one its
+# database is in (discussion #256 item D). A flat child ran with cwd /,
+# and an app writing relative paths (./data/blobs) wrote under /data;
+# without this line a unit's cwd is / on a read-only tmpfs and that app
+# exits at start with "read-only file system". systemd applies it after
+# the namespace is set up, so the bind above is what it chdirs into. Same
+# value in all three templates: the seed and the sidecar see the files
+# the instance made from the same place.
+WorkingDirectory=/data/instances/%I
 # Its own build, and no other app's (#214 item 2). The namespace block
 # empties /opt/carlos; these put back /opt/carlos/live/<host>, a link to
 # ../app, and /opt/carlos/app, which PID 1 binds by chasing the source

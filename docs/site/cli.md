@@ -678,9 +678,15 @@ explicit decision on the home's record, never a default.
 
 A hibernating instance is started by the box when a request arrives for it,
 as `<your binary> --socket <path> --db <path>`: the unix socket to serve on,
-and the SQLite database that is yours. Its environment is your app's config
-bundle, with the instance's own `<host>.env` layered on top, plus a few
-variables the platform sets and that no bundle can override:
+and the SQLite database that is yours. On a box with the nested layout its
+working directory is its own data directory, the one the database is in, so
+a relative path such as `./data/blobs` lands beside the database and inside
+the instance's namespace. (Under the flat layout it was `/`, so the same path
+landed in the shared `/data`; `layout migrate` leaves such shared directories
+where they are and names them in the agent log for an operator to place.)
+Its environment is your app's config bundle, with the instance's own
+`<host>.env` layered on top, plus a few variables the platform sets and that
+no bundle can override:
 
 | Variable | Value |
 |---|---|
