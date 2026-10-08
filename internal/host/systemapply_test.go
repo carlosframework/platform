@@ -131,7 +131,7 @@ func newApplyFixture(t *testing.T, channel, build string) *applyFixture {
 	os.WriteFile(systemBinaryPath(f.a.optDir), []byte("#!/bin/sh\necho carlos "+build+"\n"), 0o755)
 	f.answer["version:"+systemBinaryPath(f.a.optDir)] = "carlos " + build + "\n"
 	f.answer["plan:"+systemBinaryPath(f.a.optDir)] = `{"enabled":["carlos-edge.service","carlos-adopt.timer","carlos-adopt.path","carlos-stage.path","carlos-restart.path","carlos-system-update.path","carlos-system-recover.service"],"inert":["carlos-restore-verify.timer"]}`
-	f.answer["units:"+systemBinaryPath(f.a.optDir)] = "carlos-edge.service carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-system-update.path carlos-system-update.service carlos-system-recover.service carlos-old-only.timer"
+	f.answer["units:"+systemBinaryPath(f.a.optDir)] = "carlos-edge.service carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-system-update.path carlos-system-update.service carlos-system-recover.service carlos-instance-control.service carlos-old-only.timer"
 	return f
 }
 
@@ -416,7 +416,7 @@ func applyHappyVersion(t *testing.T, version string) (*applyFixture, systemReque
 	staged := filepath.Join(f.a.stagingDir(), "carlos")
 	f.answer["version:"+staged] = "carlos " + version + "\n"
 	f.answer["plan:"+staged] = `{"enabled":["carlos-edge.service","carlos-adopt.timer","carlos-adopt.path","carlos-stage.path","carlos-restart.path","carlos-system-update.path","carlos-system-recover.service","carlos-new-only.path"],"inert":["carlos-restore-verify.timer"]}`
-	f.answer["units:"+staged] = "carlos-edge.service carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-system-update.path carlos-system-update.service carlos-system-recover.service carlos-new-only.path"
+	f.answer["units:"+staged] = "carlos-edge.service carlos-adopt.timer carlos-adopt.path carlos-stage.path carlos-restart.path carlos-system-update.path carlos-system-update.service carlos-system-recover.service carlos-instance-control.service carlos-new-only.path"
 	// The unit v1 owns and v2 drops is on the box, so removing it is a
 	// thing that can be seen to happen — or not to.
 	os.WriteFile(filepath.Join(f.a.etcDir, "systemd", "system", "carlos-old-only.timer"), []byte("[Unit]\n# v1\n"), 0o644)
@@ -740,6 +740,113 @@ func TestApplyRestartsTheRelayAfterTheEdge(t *testing.T) {
 	}
 }
 
+// Discussion #256: the root instance-control service execs the platform
+// binary and stays up for weeks, so an install that leaves it running the
+// previous build leaves every nested wake failing at namespace setup. It
+// is restarted after the new units are in place (daemon-reload) and before
+// the edge, so the new agent never meets an old control service.
+func TestApplyRestartsTheInstanceControlServiceBeforeTheEdge(t *testing.T) {
+	f, _ := applyHappy(t)
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(f.calls, "\n")
+	reload := strings.Index(joined, "systemctl daemon-reload")
+	reset := strings.Index(joined, "systemctl reset-failed carlos-instance-control.service")
+	restart := strings.Index(joined, "systemctl restart carlos-instance-control.service")
+	edge := strings.Index(joined, "systemctl restart carlos-edge")
+	switch {
+	case reset < 0 || restart < 0:
+		t.Fatalf("instance-control never restarted:\n%s", joined)
+	case !(reload < reset && reset < restart && restart < edge):
+		t.Fatalf("want daemon-reload, then reset-failed and restart carlos-instance-control.service, then restart carlos-edge:\n%s", joined)
+	}
+	if strings.Contains(joined, "systemctl try-restart carlos-instance-control.service") {
+		t.Errorf("try-restart cannot start an inactive (socket-activated, never connected) service:\n%s", joined)
+	}
+}
+
+// A control service that will not restart fails the install, and the
+// rollback restarts it again onto the previous binary (so the restart is
+// attempted twice over the run), rather than leaving a new edge beside a
+// control service of unknown vintage.
+func TestApplyInstanceControlRestartFailureRollsBack(t *testing.T) {
+	f, req := applyHappy(t)
+	orig := f.a.ops.systemctl
+	failed := false
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		out, err := orig(args...)
+		if args[0] == "restart" && args[1] == systemControlUnit && !failed {
+			failed = true
+			return "", errors.New("Job for carlos-instance-control.service failed")
+		}
+		return out, err
+	}
+	if err := f.a.Run(context.Background(), false); err == nil {
+		t.Fatal("a control service that would not restart passed the install")
+	}
+	r := f.result()
+	if r == nil || r.Outcome != systemOutcomeRolledBack || !r.matches("stable", "v2", req.PromotedAt) || !strings.Contains(r.Reason, "instance-control restart") {
+		t.Fatalf("result = %+v", r)
+	}
+	if n := strings.Count(strings.Join(f.calls, "\n"), "systemctl restart carlos-instance-control.service"); n != 2 {
+		t.Errorf("control service restarted %d times, want 2 (install then rollback):\n%s", n, strings.Join(f.calls, "\n"))
+	}
+	if bin, _ := os.ReadFile(systemBinaryPath(f.a.optDir)); !strings.Contains(string(bin), "carlos v1") {
+		t.Fatal("binary not rolled back")
+	}
+}
+
+// The rollback of a failed gate restarts the control service onto the
+// previous binary too, before the edge, for the same reason the relay is.
+func TestApplyRollbackRestartsTheInstanceControlService(t *testing.T) {
+	f, _ := applyHappy(t)
+	f.edgeUp = false
+	orig := f.a.ops.systemctl
+	f.a.ops.systemctl = func(args ...string) (string, error) {
+		if args[0] == "restart" && args[1] == systemEdgeUnit {
+			if b, _ := os.ReadFile(systemBinaryPath(f.a.optDir)); strings.Contains(string(b), "carlos v1") {
+				f.edgeUp = true
+			}
+		}
+		return orig(args...)
+	}
+	if err := f.a.Run(context.Background(), false); err == nil {
+		t.Fatal("a failed gate must exit non-zero")
+	}
+	joined := strings.Join(f.calls, "\n")
+	edge := strings.LastIndex(joined, "systemctl restart carlos-edge")
+	ctl := strings.LastIndex(joined, "systemctl restart carlos-instance-control.service")
+	if ctl < 0 || ctl > edge {
+		t.Fatalf("the rollback left the control service on the withdrawn build, or restarted it after the edge:\n%s", joined)
+	}
+	if n := strings.Count(joined, "systemctl restart carlos-instance-control.service"); n != 2 {
+		t.Errorf("control service restarted %d times, want 2 (apply then rollback):\n%s", n, joined)
+	}
+}
+
+// A candidate that ships no control service (a downgrade below the
+// isolated-exec releases) has nothing to restart: installUnits has just
+// disabled and removed the unit, and a restart would fail the install.
+func TestApplyDoesNotRestartAControlServiceTheCandidateLacks(t *testing.T) {
+	f, req := applyHappy(t)
+	staged := filepath.Join(f.a.stagingDir(), "carlos")
+	f.answer["units:"+staged] = strings.ReplaceAll(f.answer["units:"+staged], " carlos-instance-control.service", "")
+	if err := f.a.Run(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied || !r.matches("stable", "v2", req.PromotedAt) {
+		t.Fatalf("result = %+v", r)
+	}
+	joined := strings.Join(f.calls, "\n")
+	if !strings.Contains(joined, "systemctl disable --now carlos-instance-control.service") {
+		t.Fatalf("the unit the candidate lacks was not disabled:\n%s", joined)
+	}
+	if strings.Contains(joined, "systemctl restart carlos-instance-control.service") {
+		t.Fatalf("restarted a unit the candidate removed:\n%s", joined)
+	}
+}
+
 // A relay that cannot be restarted is not a failed update. The commonest
 // case is the ordinary one — a box with no masters file, whose unit systemd
 // skips on its condition and may well answer about — and the edge, the
@@ -860,7 +967,7 @@ func TestRecoveryRollsBackFilesOnlyAtBootAndRestartsAtRuntime(t *testing.T) {
 				t.Error("removed unit not restored")
 			}
 			joined := strings.Join(f.calls, "\n")
-			if strings.Contains(joined, "systemctl restart carlos-edge") || strings.Contains(joined, "systemctl start ") {
+			if strings.Contains(joined, "systemctl restart carlos-edge") || strings.Contains(joined, "systemctl start ") || strings.Contains(joined, "systemctl restart carlos-instance-control") {
 				t.Fatalf("boot recovery restarted or started something:\n%s", joined)
 			}
 			if !strings.Contains(joined, "systemctl enable carlos-edge.service") {
@@ -889,6 +996,13 @@ func TestRecoveryRollsBackFilesOnlyAtBootAndRestartsAtRuntime(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Errorf("runtime recovery lacks %q:\n%s", want, joined)
 		}
+	}
+	// The control service goes back to the previous binary with the edge
+	// (#256), and before it; at boot (above) neither is touched.
+	ctl := strings.Index(joined, "systemctl restart carlos-instance-control.service")
+	edge := strings.Index(joined, "systemctl restart --no-block carlos-edge")
+	if ctl < 0 || ctl > edge {
+		t.Errorf("runtime recovery does not restart the control service before the edge:\n%s", joined)
 	}
 }
 

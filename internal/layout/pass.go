@@ -259,6 +259,7 @@ func (p *Pass) Converge(ctx context.Context, mode Mode) []Result {
 		return append(out, Result{Outcome: "refused", Reason: "list routes: " + err.Error()})
 	}
 	sort.Slice(routes, func(i, j int) bool { return routes[i].Host < routes[j].Host })
+	migrated := false
 	for _, rt := range routes {
 		if !activator.ActivatorManaged(rt) || seen[rt.Host] {
 			continue
@@ -266,7 +267,18 @@ func (p *Pass) Converge(ctx context.Context, mode Mode) []Result {
 		if ctx.Err() != nil {
 			break
 		}
-		out = append(out, p.convergeHost(ctx, rt, routes, mode))
+		r := p.convergeHost(ctx, rt, routes, mode)
+		migrated = migrated || r.Outcome == "migrated"
+		out = append(out, r)
+	}
+	if migrated {
+		// What no host's move could take (extras.go): a flat app with cwd
+		// / wrote relative paths straight into the data directory, and a
+		// name no row owns cannot be given to one host. Said once per pass
+		// that moved something, for the operator who has to place them.
+		if left := UnattributedEntries(p.DataDir, hostsOf(routes)); len(left) > 0 {
+			p.logf("layout: left in %s, owned by no host on this box: %s. a nested instance cannot see them; move what an app wrote into that app's instance directory by hand", p.DataDir, strings.Join(left, ", "))
+		}
 	}
 	return out
 }
@@ -284,6 +296,17 @@ func (p *Pass) convergeHost(ctx context.Context, rt registry.Route, routes []reg
 	case activator.LayoutNested:
 		if mode == ModeNested {
 			p.forgetAwake(rt.Host)
+			// A host moved before the pass took the app's own entries
+			// with it (#256) has them still in the data directory,
+			// where its namespace cannot see them. Nothing moves here:
+			// the host is running, and what the app has minted since
+			// may be the copy it wants. Said on every pass, so an
+			// operator reading status or the log sees it while it lasts.
+			if left := FlatLeftovers(p.DataDir, rt.Host, hostsOf(routes)); len(left) > 0 {
+				text := fmt.Sprintf("still in %s from before its move, where the instance cannot see them: %s. move what the app needs into %s by hand", p.DataDir, strings.Join(left, ", "), rawInstanceDir(p.DataDir, rt.Host))
+				p.logf("layout: %s: %s", rt.Host, text)
+				p.note(rt.Host, text)
+			}
 			return Result{rt.Host, "unchanged", ""}
 		}
 	case activator.LayoutFlat:
@@ -318,6 +341,7 @@ func (p *Pass) migrateHost(ctx context.Context, host string, routes []registry.R
 	if err != nil {
 		return Result{host, "refused", err.Error()}
 	}
+	plan.Logf = p.logf
 	if err := Preflight(plan, routes); err != nil {
 		return Result{host, "refused", err.Error()}
 	}
@@ -537,16 +561,28 @@ func (p *Pass) recheck(host string, routes []registry.Route) (reason string, pla
 	if err != nil {
 		return err.Error(), false
 	}
+	plan.Logf = p.logf
+
 	if err := Preflight(plan, routes); err != nil {
 		return err.Error(), false
 	}
 	if err := EnsureDirs(p.DataDir, p.socketDir(), host, p.SocketsGID); err != nil {
 		return err.Error(), true
 	}
-	if _, err := presence(plan); err != nil {
+	if _, err := presence(plan, hostsOf(routes)); err != nil {
 		return err.Error(), true
 	}
 	return "", false
+}
+
+// hostsOf is every host with a row on the box, whatever its kind: the set
+// an entry's owner is chosen from (extras.go).
+func hostsOf(routes []registry.Route) []string {
+	hosts := make([]string, 0, len(routes))
+	for _, rt := range routes {
+		hosts = append(hosts, rt.Host)
+	}
+	return hosts
 }
 
 // Held reports whether the pass keeps host fenced and down after a
@@ -734,6 +770,8 @@ func (p *Pass) shift(host string, mode Mode, prior *Journal) (res Result, h hand
 	if err != nil {
 		return Result{host, "refused", err.Error()}, handoverNone, false
 	}
+	plan.Logf = p.logf
+
 	if err := Preflight(plan, routes); err != nil {
 		return Result{host, "refused", err.Error()}, handoverNone, false
 	}
@@ -751,7 +789,7 @@ func (p *Pass) shift(host string, mode Mode, prior *Journal) (res Result, h hand
 	// of, with the journal write: a bundle rendered between a scan outside
 	// it and the journal would be recorded absent and left at the old path.
 	p.serialize(func() {
-		present, err := presence(plan)
+		present, err := presence(plan, hostsOf(routes))
 		if err != nil {
 			res, h, hold = Result{host, "refused", err.Error()}, handoverNone, true
 			return
@@ -765,8 +803,11 @@ func (p *Pass) shift(host string, mode Mode, prior *Journal) (res Result, h hand
 }
 
 // presence records which artifacts are at their sources, in artifactNames
-// order, and refuses a plan whose database is not.
-func presence(plan *Plan) ([]bool, error) {
+// order, and refuses a plan whose database is not. It then adds to the
+// plan every entry the app made for the host (ScanExtras; hosts is the
+// box's rows, which decide ownership), so the journal written from the
+// plan names them and the move carries them.
+func presence(plan *Plan, hosts []string) ([]bool, error) {
 	present := make([]bool, len(plan.Artifacts))
 	for i, a := range plan.Artifacts {
 		// Nothing is ever renamed for the socket: the listener is gone
@@ -784,6 +825,13 @@ func presence(plan *Plan) ([]bool, error) {
 		present[i] = ok
 		plan.Artifacts[i].Present = ok
 	}
+	extras, err := ScanExtras(plan, hosts)
+	if err != nil {
+		return nil, err
+	}
+	if err := plan.AddExtras(extras); err != nil {
+		return nil, err
+	}
 	// With presence known, every file about to move must have one name.
 	// This runs under the same lock as the journal write, so nothing the
 	// agent itself does can add a name between the check and the journal.
@@ -791,6 +839,28 @@ func presence(plan *Plan) ([]bool, error) {
 		return nil, err
 	}
 	return present, nil
+}
+
+// applyJournal gives a plan rebuilt from the host name what the journal
+// recorded about the move: which fixed artifacts were present, and the
+// extra entries by name. Validate has already checked the names' shape;
+// this checks their ownership against the box's rows as they stand now,
+// because a journal is not an instruction (design §3.3): a forged journal
+// for H naming H-x, where H-x is a host on the box, would otherwise move
+// that host's own directory into H's tree on recovery.
+func applyJournal(plan *Plan, j *Journal, hosts []string) error {
+	for i := range plan.Artifacts {
+		if i < len(j.Artifacts) {
+			plan.Artifacts[i].Present = j.Artifacts[i].Present
+		}
+	}
+	all := append([]string{plan.Host}, hosts...)
+	for _, name := range j.extraNames() {
+		if owner := ownerOf(name, all); owner != plan.Host {
+			return fmt.Errorf("layout: %s: journal names extra %q, which belongs to %s", plan.Host, name, owner)
+		}
+	}
+	return plan.AddExtras(j.extraNames())
 }
 
 // commit is steps 6 to 9 up to the journal's removal. The caller reloads
@@ -835,7 +905,7 @@ func (p *Pass) commitWritten(plan *Plan, j *Journal, aside []string) Result {
 	if p.abortAt == "after-journal" {
 		return Result{host, "refused", "aborted"}
 	}
-	if err := p.moveFiles(plan, j); err != nil {
+	if err := p.moveFiles(plan); err != nil {
 		return Result{host, "refused", err.Error()}
 	}
 	moved, err := VerifyMoved(plan)
@@ -868,9 +938,16 @@ func (p *Pass) commitWritten(plan *Plan, j *Journal, aside []string) Result {
 	if plan.Mode == ModeFlat {
 		outcome = "reverted"
 	}
+	var events []string
+	if extras := plan.ExtraNames(); len(extras) > 0 {
+		events = append(events, "moved with it: "+strings.Join(extras, ", "))
+	}
 	if len(aside) > 0 {
-		p.logf("layout: %s: %s -> %s (kept aside: %s)", host, plan.From.DB, plan.To.DB, strings.Join(aside, ", "))
-		p.note(host, fmt.Sprintf("%s at %s: kept aside %s", outcome, p.now().UTC().Format(time.RFC3339), strings.Join(aside, ", ")))
+		events = append(events, "kept aside: "+strings.Join(aside, ", "))
+	}
+	if len(events) > 0 {
+		p.logf("layout: %s: %s -> %s (%s)", host, plan.From.DB, plan.To.DB, strings.Join(events, "; "))
+		p.note(host, fmt.Sprintf("%s at %s: %s", outcome, p.now().UTC().Format(time.RFC3339), strings.Join(events, "; ")))
 	} else {
 		p.logf("layout: %s: %s -> %s", host, plan.From.DB, plan.To.DB)
 	}
@@ -879,16 +956,17 @@ func (p *Pass) commitWritten(plan *Plan, j *Journal, aside []string) Result {
 
 var errAborted = errors.New("layout: aborted by test seam")
 
-// moveFiles renames every artifact the journal records present. One
-// already at its destination is done; one still at its source is renamed;
-// one at neither is lost, and one at both was not left that way by a
-// crash (the destination check cleared every destination before the
-// journal was written, and a rename leaves a file in exactly one place).
-// Either of the last two is an error that keeps the journal and so the
-// fence.
-func (p *Pass) moveFiles(plan *Plan, j *Journal) error {
-	for i, a := range plan.Artifacts {
-		if a.Name == "socket" || !j.Artifacts[i].Present {
+// moveFiles renames every artifact the plan records present (from the
+// scan on a first attempt, from the journal on recovery), the app's own
+// entries included. One already at its destination is done; one still at
+// its source is renamed; one at neither is lost, and one at both was not
+// left that way by a crash (the destination check cleared every
+// destination before the journal was written, and a rename leaves a file
+// in exactly one place). Either of the last two is an error that keeps
+// the journal and so the fence.
+func (p *Pass) moveFiles(plan *Plan) error {
+	for _, a := range plan.Artifacts {
+		if a.Name == "socket" || !a.Present {
 			continue
 		}
 		atDst, err := lstatPresent(a.Dst)
@@ -1032,6 +1110,15 @@ func (p *Pass) recoverHost(ctx context.Context, host string, byHost map[string]r
 	if err != nil {
 		return Result{host, "refused", notActing(err)}
 	}
+	plan.Logf = p.logf
+
+	hosts := make([]string, 0, len(byHost))
+	for h := range byHost {
+		hosts = append(hosts, h)
+	}
+	if err := applyJournal(plan, j, hosts); err != nil {
+		return Result{host, "refused", notActing(err)}
+	}
 	keepFence := false
 	r, fence, gen := p.quiesce(ctx, host, p.generation())
 	switch fence {
@@ -1141,8 +1228,8 @@ func (p *Pass) recoverHost(ctx context.Context, host string, byHost map[string]r
 // it records present being at its destination before the row is swapped.
 func (p *Pass) complete(plan *Plan, j *Journal, atFrom, remove bool) Result {
 	host, phase := plan.Host, j.Phase
-	for i, a := range plan.Artifacts {
-		if a.Name == "socket" || j.Artifacts[i].Present {
+	for _, a := range plan.Artifacts {
+		if a.Name == "socket" || a.Present {
 			continue
 		}
 		for _, path := range []string{a.Src, a.Dst} {
@@ -1157,17 +1244,12 @@ func (p *Pass) complete(plan *Plan, j *Journal, atFrom, remove bool) Result {
 	}
 	switch j.Phase {
 	case PhaseFiles:
-		if err := p.moveFiles(plan, j); err != nil {
+		if err := p.moveFiles(plan); err != nil {
 			return Result{host, "refused", notActing(err)}
 		}
-		// The same check a first attempt makes before its row flips: the
-		// plan was rebuilt from the host name, so it carries the journal's
-		// presence for the check to know which files it moved.
-		for i := range plan.Artifacts {
-			if i < len(j.Artifacts) {
-				plan.Artifacts[i].Present = j.Artifacts[i].Present
-			}
-		}
+		// The same check a first attempt makes before its row flips; the
+		// plan carries the journal's presence (applyJournal) so the check
+		// knows which files it moved.
 		moved, err := VerifyMoved(plan)
 		if len(moved) > 0 {
 			p.logf("layout: %s: quarantined on recovery -> %s", host, strings.Join(moved, ", "))
@@ -1184,8 +1266,8 @@ func (p *Pass) complete(plan *Plan, j *Journal, atFrom, remove bool) Result {
 		// The row is about to name the destinations, so every file the
 		// journal records present must be there: a row pointed at a
 		// missing database has the next wake restore a second one.
-		for i, a := range plan.Artifacts {
-			if a.Name == "socket" || !j.Artifacts[i].Present {
+		for _, a := range plan.Artifacts {
+			if a.Name == "socket" || !a.Present {
 				continue
 			}
 			present, err := lstatPresent(a.Dst)

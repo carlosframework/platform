@@ -37,8 +37,23 @@ type Journal struct {
 	From      Endpoint          `json:"from"`
 	To        Endpoint          `json:"to"`
 	Artifacts []JournalArtifact `json:"artifacts"`
+	// Extra is the app-made entries moved with the host (extras.go), by
+	// base name. Absent in journals written before #256, which moved
+	// none. Each is re-derived from the host and the name on recovery
+	// and must pass extraNameOK, so the journal cannot direct a move
+	// PlanFor and ScanExtras would not have chosen.
+	Extra     []JournalArtifact `json:"extra,omitempty"`
 	Phase     Phase             `json:"phase"`
 	WrittenAt string            `json:"written_at"`
+}
+
+// extraNames is the recorded extra entries' names, in journal order.
+func (j *Journal) extraNames() []string {
+	var names []string
+	for _, e := range j.Extra {
+		names = append(names, e.Name)
+	}
+	return names
 }
 
 // JournalArtifact records one artifact's presence at the time the journal
@@ -328,6 +343,16 @@ func Validate(j *Journal, dataDir, socketDir string, row registry.Route) (atFrom
 	// describes a move that cannot have happened.
 	if !j.Artifacts[0].Present {
 		return false, fmt.Errorf("layout: %s: journal's db artifact is not marked present; not acting", j.Host)
+	}
+	// The extra names pass the same rule a scan applies, and an extra is
+	// never absent: the plan carries one because it was seen.
+	if err := p.AddExtras(j.extraNames()); err != nil {
+		return false, fmt.Errorf("%w; not acting", err)
+	}
+	for _, e := range j.Extra {
+		if !e.Present {
+			return false, fmt.Errorf("layout: %s: journal records extra %q absent; not acting", j.Host, e.Name)
+		}
 	}
 	switch (Endpoint{DB: row.DBPath, Socket: row.Socket}) {
 	case j.From:

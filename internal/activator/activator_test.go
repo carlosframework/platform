@@ -5649,6 +5649,9 @@ func TestExecBackendSeedRunsDeclaredArgvWithDBPath(t *testing.T) {
 	if got := child["CARLOS_ADMIN_TOKEN"]; got != "real" {
 		t.Fatalf("seed CARLOS_ADMIN_TOKEN = %q, want %q — the seed gets the instance's own env file", got, "real")
 	}
+	if got := child["CARLOS_HOST"]; got != host {
+		t.Fatalf("seed CARLOS_HOST = %q, want %q (#256: the seed is told its host like the instance is)", got, host)
+	}
 	if _, ok := child["CARLOS_HIBERNATE_BUCKET"]; ok {
 		t.Fatal("the agent's own CARLOS_* config leaked into the seed process")
 	}

@@ -674,6 +674,31 @@ holds the account's authoritative data, and until a batch of orders drains
 home it holds order data in its own region — so the placement set is an
 explicit decision on the home's record, never a default.
 
+#### What an instance is started with
+
+A hibernating instance is started by the box when a request arrives for it,
+as `<your binary> --socket <path> --db <path>`: the unix socket to serve on,
+and the SQLite database that is yours. On a box with the nested layout its
+working directory is its own data directory, the one the database is in, so
+a relative path such as `./data/blobs` lands beside the database and inside
+the instance's namespace. (Under the flat layout it was `/`, so the same path
+landed in the shared `/data`; `layout migrate` leaves such shared directories
+where they are and names them in the agent log for an operator to place.)
+Its environment is your app's config bundle, with the instance's own
+`<host>.env` layered on top, plus a few variables the platform sets and that
+no bundle can override:
+
+| Variable | Value |
+|---|---|
+| `CARLOS_HOST` | the instance's hostname, exactly as in `carlos instances list`. Read this, never the socket's file name, which says nothing about the host on an isolated box |
+| `CARLOS_REGION` | the box's region code, such as `ie` |
+| `CARLOS_CONTROL_SOCKET` | the socket the platform listens on for your app's purge and scheduling calls |
+| `CARLOS_PURGE` | `header` when the edge honours a `Carlos-Purge` response header |
+| `CARLOS_ADMIN_TOKEN` | a secret shared with this one instance: the platform presents it when it calls your app, and your app presents it on `CARLOS_CONTROL_SOCKET` |
+
+A seed (the `--seed` command of `carlos instances enable`) runs with the same
+environment, `CARLOS_HOST` included, and no control socket.
+
 #### Storage of its own, for every instance
 
 `--private-storage` on `enable` is one declaration that changes what every
@@ -1845,9 +1870,9 @@ owns.
 
 `update` promotes a public release (or, with `--file`, a binary you built) to
 `canary` or `stable`; every box on that channel fetches it through its normal
-store, verifies it against the signed pointer, installs it, restarts its edge,
-and rolls back to the previous binary if the new one does not come up and stay
-up. `status` shows each box's platform, channel, running build, the channel's
+store, verifies it against the signed pointer, installs it, restarts its
+instance-control service and then its edge, and rolls back to the previous
+binary if the new one does not come up and stay up. `status` shows each box's platform, channel, running build, the channel's
 target, and the last apply outcome with its reason. `rollback` points a channel
 back at the release before this one, and every box on it rolls back the same
 way it rolled forward. All three talk to your console. You need to be an owner
@@ -1871,6 +1896,8 @@ carlos system rollback --channel stable
 Every instance the activator runs used to live in one shared directory as one user, where it could read its neighbours' files. `layout migrate` moves them out: each instance gets its own directory and, from its next wake, its own mount and pid namespace, where it sees its own files and nothing else. An instance that is asleep is moved at once; one that is awake is left for up to an hour to go to sleep, then stopped briefly and moved. `--force` skips the hour. `--box` scopes the request to one box, so a fleet moves one box at a time with `carlos status --layout` showing each box's rows turn `nested`. Once a box's layout is `nested`, a newly provisioned instance on it starts out `nested`; it is never created in the shared directory first.
 
 `layout migrate` is refused while any box in scope runs a platform release from before the layout, so a fleet is rolled forward first and migrated second.
+
+What moves with an instance is everything in the box's data directory that carries its hostname: its database and the platform's files beside it, and anything the app made for itself under that name, such as a `<host>/` directory holding its keys or a `<host>-blobs` store. They land in the instance's directory under the same names, which is where an app that derives paths from its database path now looks. An entry that cannot be moved safely, such as a file hard-linked from outside the instance's own files, or a symlink, stops the move with its name in the reason, and the instance is held until it is cleared. A directory that carries no hostname, such as a `blobs` directory that several apps wrote into with the working directory `/`, is not moved: the box cannot tell whose it is. The agent log names those once a move has happened; an operator moves what an app owns into that app's instance directory by hand, and it comes along on any later revert or migration. A file named like another instance's platform files (`other.example.com.env`, `other.example.com.db`), including one left by an instance that has since been deleted or moved away, is never taken; the log names it. `revert` brings the same names back. What an app wrote relative to its working directory while nested (a `data/blobs` under its instance directory) is not among them: it stays in the instance's directory, where the flat app does not look, but nothing is lost. An instance that was moved before the platform carried entries along still has them in the shared directory; `carlos status --layout` and the agent log say so on every pass until an operator moves them.
 
 You rarely need `migrate` at all. With no intent recorded, a box uses the nested layout by default as soon as its isolation is ready (the probe passes), and moves its instances on its own, with the same hour of grace for an awake one. `carlos status --layout` marks such a box `(nested by default)`, and says why a box the default has not reached is still flat. To keep box-by-box control, record `migrate --box` or `revert` first; a recorded intent always wins. A deployment that is not ready for this at all puts `CARLOS_LAYOUT_DEFAULT=flat` in each box's host.env.
 
@@ -2029,6 +2056,14 @@ it when the agent connects; it starts, stops and sweeps the
 its slice before a start, and runs the isolation probe at start and every
 five minutes. It accepts a connection only from the edge unit's own main
 process. Not for operators: there is nothing to type.
+
+It stays up once the first wake has started it, so it has to be restarted
+whenever the platform binary changes; `carlos system update` does that, and
+a hand roll must too. A box checks both ends: the service refuses to be
+ready while the binary it runs is no longer `/opt/carlos/carlos`, and the
+agent refuses to wake isolated instances while the service reports another
+build than its own, or none. Either way the reason in `carlos logs` ends
+with `restart carlos-instance-control.service`.
 
 ### carlos instance-exec
 

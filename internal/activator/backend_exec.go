@@ -810,7 +810,7 @@ func (b *ExecBackend) seedChild(ctx context.Context, rt registry.Route) error {
 		// serving cache to purge, nor any business setting timers, in any case.
 		// This is what makes the contract above true rather than merely
 		// intended.
-		cmd.Env = childEnv(withoutVars(fileEnv, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE"))
+		cmd.Env = childEnv(seedVars(fileEnv, host))
 		// Like the instance child, the seed logs through the agent's own streams
 		// (journald under systemd) — and its stderr is ALSO teed into a bounded
 		// buffer, because the wake error this returns is the whole diagnosis an
@@ -949,7 +949,7 @@ func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route) error {
 		return nil // defensive: doWake only calls us for a non-empty seed
 	}
 	argv := append([]string{b.liveLink(host)}, seedArgs...)
-	env := childEnv(withoutVars(fileEnv, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE"))
+	env := childEnv(seedVars(fileEnv, host))
 	if err := b.writeLaunch(p, instancectl.RoleSeed, host, argv, env); err != nil {
 		return err
 	}
@@ -1342,7 +1342,22 @@ func (b *ExecBackend) agentOwnedVars(rt registry.Route, fileEnv map[string]strin
 	} else {
 		childVars = withoutVars(childVars, "CARLOS_REGION")
 	}
-	return childVars
+	// The hostname, always, from the row (discussion #256 item 2). An app
+	// used to learn it from its socket's file name, /run/carlos/<host>.sock,
+	// and the nested layout's app.sock names nothing; three instances
+	// crashed at start over that on the first roll. Agent-owned like the
+	// three above: a tenant's env file does not get to tell an app it is
+	// some other host.
+	return withVar(childVars, "CARLOS_HOST", rt.Host)
+}
+
+// seedVars is the seed's environment over fileEnv: the control-channel
+// variables stripped (a seed has no listener for either; see seedChild's
+// comment), and CARLOS_HOST set, since a seed initialising a host's
+// database is as entitled to know which host as the instance is. One
+// composer for both seed paths, as agentOwnedVars is for both run paths.
+func seedVars(fileEnv map[string]string, host string) map[string]string {
+	return withVar(withoutVars(fileEnv, "CARLOS_CONTROL_SOCKET", "CARLOS_PURGE"), "CARLOS_HOST", host)
 }
 
 // normalizeSocketMode is the PLATFORM's 0660 on a spawned instance's socket
@@ -1522,8 +1537,8 @@ func (b *ExecBackend) instanceEnvParts(rt registry.Route) (cfgEnv, ownEnv map[st
 // exact composition Start uses (agentOwnedVars(rt, fileEnv, haveControl)),
 // decoded back to a map. agentOwnedVars REMOVES tenant-provided
 // CARLOS_CONTROL_SOCKET, CARLOS_PURGE and CARLOS_REGION when the agent
-// does not provide them, so a report over mergeEnv alone would misstate
-// the environment. haveControl is true: startChild calls
+// does not provide them, and always sets CARLOS_HOST, so a report over
+// mergeEnv alone would misstate the environment. haveControl is true: startChild calls
 // edge.ListenControl for EVERY exec child, and b.Control is the nested
 // root-control client, which says nothing about the flat channel, so
 // before the spawn the honest composition is "the agent will bind it"; a

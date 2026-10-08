@@ -286,10 +286,15 @@ func TestSeedUnitCleansUpOnlyItsOwnDBOnFailure(t *testing.T) {
 	if len(l.Argv) != 5 || l.Argv[1] != "seed" || l.Argv[2] != "--fast" || l.Argv[3] != "--db" || l.Argv[4] != rt.DBPath {
 		t.Errorf("seed argv = %v", l.Argv)
 	}
+	gotHost := false
 	for _, kv := range l.Env {
 		if strings.HasPrefix(kv, "CARLOS_CONTROL_SOCKET=") || strings.HasPrefix(kv, "CARLOS_PURGE=") {
 			t.Errorf("seed env carries %s", kv)
 		}
+		gotHost = gotHost || kv == "CARLOS_HOST="+rt.Host
+	}
+	if !gotHost {
+		t.Errorf("seed env lacks CARLOS_HOST=%s (#256): %v", rt.Host, l.Env)
 	}
 	if _, err := os.Stat(rt.DBPath); !os.IsNotExist(err) {
 		t.Errorf("failed seed left its database: %v", err)
