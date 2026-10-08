@@ -47,24 +47,13 @@ const litestreamVersion = "0.5.15"
 var retryDelay = 10 * time.Second
 
 // SnapshotInterval and SnapshotRetention pin the fleet's point-in-time
-// recovery window instead of inheriting it.
-//
-// This is the one setting whose DEFAULT was a real hole: litestream 0.5's
-// DefaultSnapshotRetention is 24h, so a database this replicator owns could
-// only ever be restored to roughly the last day. That covers a dead box; it
-// does not cover the failure mode replication is otherwise useless against —
-// LOGICAL corruption, where integrity_check says "ok" and the data is simply
-// wrong. A bad migration or an errant DELETE is typically noticed days later,
-// and by then the only copy is the faithfully-replicated bad one.
-//
-// A week is the deliberate choice: seven daily snapshots per database, of
-// files measured in megabytes, against S3 storage at ~$0.023/GB-mo — noise
-// next to the request bill this fleet actually watches (see internal/lease's
-// LeaseTTL for that story). Lengthen it if a restore is ever wanted from
-// further back than "we noticed within the week".
+// recovery window instead of inheriting litestream's 24h default. They are
+// lease's constants, which hibernating instances' replicas use too, so the
+// box-wide window and the per-instance one are one decision; lease.go
+// records why a week.
 const (
-	SnapshotInterval  = 24 * time.Hour
-	SnapshotRetention = 7 * 24 * time.Hour
+	SnapshotInterval  = lease.SnapshotInterval
+	SnapshotRetention = lease.SnapshotRetention
 )
 
 // SnapshotPolicySupported reports whether `litestream version` output names a

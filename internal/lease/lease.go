@@ -59,6 +59,39 @@ var compactionLevels = litestream.CompactionLevels{
 	{Level: 3, Interval: 24 * time.Hour},
 }
 
+// SnapshotInterval and SnapshotRetention are the fleet's point-in-time
+// recovery window, for every replica the platform writes: this store (a
+// hibernating instance's) and the box-wide /etc/litestream.yml, which
+// internal/ops writes from these same two constants so they cannot drift.
+//
+// litestream 0.5's DefaultSnapshotRetention is 24h. That covers a dead box;
+// it does not cover LOGICAL corruption, where integrity_check says "ok" and
+// the data is simply wrong. A bad migration or an errant DELETE is
+// typically noticed days later, and by then the only copy is the
+// faithfully-replicated bad one. Here the default was worse than a stated
+// day: retention runs in the snapshot monitor, which runs only while the
+// instance is awake, so each wake pruned every snapshot older than a day
+// (#263), and `carlos db pull --at` reached back about a day.
+//
+// A week is the deliberate choice. It adds no requests: the snapshot
+// monitor's cadence is SnapshotInterval either way, and only how far back
+// its deletes reach changes. It does add storage, and more than the seven
+// snapshots: retention keeps every L1-L3 file (compactionLevels: hourly,
+// 6-hourly, daily) back to the oldest kept snapshot too. Each holds only
+// the pages that changed in its window, so a typical small, lightly
+// written database adds little. The worst case is a database rewriting
+// most of its pages every hour: about 168 L1 + 28 L2 + 7 L3 files plus 7
+// snapshots, some 200 database sizes (100 MiB -> ~20 GiB, ~$0.50/mo at
+// ~$0.023/GB-mo), against about 30 under the old 24h. Lengthen it if a
+// restore is ever wanted from further back than "we noticed within the
+// week"; shorten it if the bucket's size says the worst case is common.
+// (Astra's review of #263 corrected an estimate that counted only the
+// snapshots.)
+const (
+	SnapshotInterval  = 24 * time.Hour
+	SnapshotRetention = 7 * 24 * time.Hour
+)
+
 // dbMonitorInterval slows litestream's DB monitor (default 1s) — the local
 // WAL poll that shovels new frames into shadow LTX. It makes no S3 calls,
 // but 1s polling per awake instance is pointless churn when the sleep-time
@@ -299,6 +332,8 @@ func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.
 		db.Replica.SyncInterval = syncInterval
 	}
 	store := litestream.NewStore([]*litestream.DB{db}, compactionLevels)
+	store.SnapshotInterval = SnapshotInterval
+	store.SnapshotRetention = SnapshotRetention
 	if h.generationPrefix != "" {
 		// NewStore resets the DB flag. Set all three store/DB/compactor flags
 		// afterward, before Open starts any monitor or compaction work.
