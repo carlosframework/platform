@@ -77,7 +77,7 @@ func TestClaimControlUnitInstallers(t *testing.T) {
 				}
 				for key, want := range map[string][]string{
 					"EnvironmentFile":         {"-/etc/carlos/host.env"},
-					"ReadWritePaths":          {"/run/carlos-control /run/carlos /data /opt/carlos /etc/systemd/system /sys/fs/cgroup"},
+					"ReadWritePaths":          {"/run/carlos-control /run/carlos /data /opt/carlos /etc/systemd/system /sys/fs/cgroup /run/systemd/system"},
 					"RestrictAddressFamilies": {"AF_UNIX AF_INET AF_INET6"},
 					"ProtectSystem":           {"strict"},
 					"ProtectHome":             {"yes"},

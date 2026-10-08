@@ -169,3 +169,36 @@ func TestRoleChildRefusesAfterCleanupAcquisitionCancellation(t *testing.T) {
 		t.Fatalf("new role after cancelled cleanup: %v", err)
 	}
 }
+
+// TestPrepareRoleChildWithIntentRefusesExistingDirectory verifies that the intent
+// path refuses with ErrStrictRefused when the child directory appears between the
+// intent callback and mkdir (i.e., the intent callback creates the directory).
+func TestPrepareRoleChildWithIntentRefusesExistingDirectory(t *testing.T) {
+	p := strictFixture(t)
+	intentCalled := false
+	intent := func(id ContainmentIdentity) error {
+		intentCalled = true
+		// Simulate another actor creating the directory after our intent checks for it
+		// but before mkdir is called
+		if err := os.Mkdir(filepath.Join(p.dir.Name(), "role-newchild"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		// Also create the required cgroup files
+		for n, v := range map[string]string{"cgroup.events": "populated 0\n", "cgroup.kill": ""} {
+			if err := os.WriteFile(filepath.Join(p.dir.Name(), "role-newchild", n), []byte(v), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return nil
+	}
+	child, err := p.PrepareRoleChildWithIntent("newchild", intent)
+	if err != nil && !intentCalled {
+		t.Fatalf("intent was not called before error: %v", err)
+	}
+	if !intentCalled {
+		t.Fatal("intent callback was not called")
+	}
+	if !errors.Is(err, ErrStrictRefused) || child != nil {
+		t.Fatalf("intent path did not refuse pre-existing directory: err=%v child=%v", err, child)
+	}
+}

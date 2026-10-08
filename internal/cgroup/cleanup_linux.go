@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,14 +36,26 @@ func cleanupFilesystem(root *os.File) error {
 }
 
 func (m *Manager) OpenCleanup(host string) (*Cleanup, error) {
-	return m.openCleanup(host, cleanupFilesystem)
+	return m.openCleanupAt(host, "", cleanupFilesystem)
 }
 
-func (m *Manager) openCleanup(host string, checkFS func(*os.File) error) (out *Cleanup, err error) {
+// OpenCleanupChild pins one child of host's generation parent (zero-
+// downtime spec §7.3): its KillAndEmpty writes that child's cgroup.kill
+// and proves that child empty, and never touches a sibling. ErrNoCgroup
+// when the child is not there.
+func (m *Manager) OpenCleanupChild(host, child string) (*Cleanup, error) {
+	return m.openCleanupAt(host, child, cleanupFilesystem)
+}
+
+func (m *Manager) openCleanup(host string, checkFS func(*os.File) error) (*Cleanup, error) {
+	return m.openCleanupAt(host, "", checkFS)
+}
+
+func (m *Manager) openCleanupAt(host, child string, checkFS func(*os.File) error) (out *Cleanup, err error) {
 	if m == nil || m.root == "" {
 		return nil, ErrNoDelegation
 	}
-	if !controlname.ValidHostShape(host) {
+	if !controlname.ValidHostShape(host) || (child != "" && !isChildName(child)) {
 		return nil, ErrStrictRefused
 	}
 	root, err := os.OpenFile(m.root, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
@@ -67,6 +81,18 @@ func (m *Manager) openCleanup(host string, checkFS func(*os.File) error) (out *C
 	}
 	if err != nil {
 		return nil, err
+	}
+	if child != "" {
+		// The child is pinned beneath the parent's own descriptor, and its
+		// identity is checked against that descriptor from now on.
+		p.entryParent, p.entryName = p.dir, child
+		p.dir, err = strictOpen(p.entryParent, child, unix.O_RDONLY|unix.O_DIRECTORY)
+		if errors.Is(err, unix.ENOENT) {
+			return nil, ErrNoCgroup
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	p.identity, err = strictID(p.dir)
 	if err != nil {
@@ -125,32 +151,132 @@ func (c *Cleanup) Members() ([]int, error) {
 	return c.membersLocked()
 }
 
+// Cleanup's walk is bounded: a tree deeper or wider than this is refused
+// rather than vouched for unread.
+const (
+	maxCleanupDepth  = 8
+	maxCleanupGroups = 1024
+)
+
+// membersLocked lists every process in the pinned cgroup AND in every
+// cgroup below it. A generation parent holds no process itself (zero-
+// downtime spec §7.3), so stop evidence taken on it must read its
+// generations'. A flat tenant runs as the agent's uid and can make cgroups
+// of its own under its generation, so the walk goes to any depth, bounded.
 func (c *Cleanup) membersLocked() ([]int, error) {
 	p := c.state.pin
 	if err := p.identityOK(); err != nil {
 		return nil, err
 	}
-	if _, err := c.state.procs.Seek(0, 0); err != nil {
+	members, err := readProcs(c.state.procs)
+	if err != nil {
 		return nil, err
 	}
-	// cgroup.procs may exceed strictRead's 4096-byte bound. Scan every line.
-	scan := bufio.NewScanner(c.state.procs)
-	var members []int
+	groups := 0
+	if err := walkMembers(p.dir, 1, &groups, &members); err != nil {
+		return nil, err
+	}
+	slices.Sort(members)
+	if err := p.identityOK(); err != nil {
+		return nil, err
+	}
+	return members, nil
+}
+
+// readProcs reads every PID in one cgroup.procs. It may exceed
+// strictRead's 4096-byte bound, so every line is scanned.
+func readProcs(f *os.File) ([]int, error) {
+	if _, err := f.Seek(0, 0); err != nil {
+		return nil, err
+	}
+	scan := bufio.NewScanner(f)
+	var pids []int
 	for scan.Scan() {
 		raw := strings.TrimSpace(scan.Text())
 		pid, err := strconv.Atoi(raw)
 		if err != nil || pid <= 0 {
 			return nil, fmt.Errorf("%w: invalid cgroup member", ErrStrictRefused)
 		}
-		members = append(members, pid)
+		pids = append(pids, pid)
 	}
-	if err := scan.Err(); err != nil {
+	return pids, scan.Err()
+}
+
+// cleanupReadBatch is how many directory entries one read takes, so the
+// group budget is checked as the listing is read, not after all of it.
+const cleanupReadBatch = 64
+
+// walkMembers appends the members of every cgroup below dir. A child that
+// vanishes between the listing and its open was removed, so it is empty.
+func walkMembers(dir *os.File, depth int, groups *int, members *[]int) error {
+	names, err := childGroups(dir, depth, groups)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		child, err := strictOpen(dir, name, unix.O_RDONLY|unix.O_DIRECTORY)
+		if errors.Is(err, unix.ENOENT) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		procs, err := strictOpen(child, "cgroup.procs", unix.O_RDONLY)
+		if errors.Is(err, unix.ENOENT) {
+			child.Close()
+			continue
+		}
+		if err != nil {
+			child.Close()
+			return err
+		}
+		pids, err := readProcs(procs)
+		procs.Close()
+		if err == nil {
+			*members = append(*members, pids...)
+			err = walkMembers(child, depth+1, groups, members)
+		}
+		child.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// childGroups lists the child cgroups of dir in bounded batches, counting
+// each against the walk's budget as it is read. A tree past the depth or
+// group bound is refused before any more of it is read, so a tenant's many
+// empty cgroups cost at most the budget.
+func childGroups(dir *os.File, depth int, groups *int) ([]string, error) {
+	fd, err := unix.Openat(int(dir.Fd()), ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
 		return nil, err
 	}
-	if err := p.identityOK(); err != nil {
-		return nil, err
+	list := os.NewFile(uintptr(fd), dir.Name())
+	defer list.Close()
+	var names []string
+	for {
+		entries, err := list.ReadDir(cleanupReadBatch)
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			if depth > maxCleanupDepth {
+				return nil, fmt.Errorf("%w: cgroup tree deeper than %d", ErrStrictRefused, maxCleanupDepth)
+			}
+			if *groups++; *groups > maxCleanupGroups {
+				return nil, fmt.Errorf("%w: more than %d cgroups below one host", ErrStrictRefused, maxCleanupGroups)
+			}
+			names = append(names, e.Name())
+		}
+		if errors.Is(err, io.EOF) {
+			return names, nil
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
-	return members, nil
 }
 
 func (c *Cleanup) KillAndEmpty(ctx context.Context) error {
@@ -227,7 +353,7 @@ func (c *Cleanup) Close() error {
 	}
 	p.closed = true
 	var errs []error
-	for _, f := range []*os.File{c.state.procs, p.events, p.kill, p.dir, p.root} {
+	for _, f := range []*os.File{c.state.procs, p.events, p.kill, p.dir, p.entryParent, p.root} {
 		if f != nil {
 			errs = append(errs, f.Close())
 		}

@@ -39,10 +39,10 @@ const instanceDeny = "IPAddressDeny=localhost multicast " +
 
 // Every directive the hardening adds to the shared namespace block (#214
 // items 2 and 3, #178), pinned exactly: the block is byte-identical across
-// the three templates and the probe (TestInstanceTemplatesShareOneNamespace),
-// so pinning it on carlos-instance@ pins it on all four.
+// the four templates and the probe (TestInstanceTemplatesShareOneNamespace),
+// so pinning it on carlos-instance@ pins it on all five.
 func TestNamespaceBlockCarriesTheHardening(t *testing.T) {
-	for _, name := range []string{"carlos-instance@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-probe.service"} {
+	for _, name := range []string{"carlos-instance@.service", "carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-probe.service"} {
 		u := readUnit(t, name)
 		for _, want := range []string{
 			// #214 item 2: no other app's build is visible.

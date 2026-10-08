@@ -57,6 +57,10 @@ type Server struct {
 	// ExeRoot is where ensureExe lays out each instance's view of its own
 	// build (#214 item 2); empty skips it, for tests of other verbs.
 	ExeRoot string
+	// DropInDir is where generation units' runtime drop-ins go
+	// (/run/systemd/system). Empty refuses every generation start: the
+	// template alone runs nothing (zero-downtime plan 2 D1).
+	DropInDir string
 	// ResolvConf is the box's resolv.conf and ResolvedConf resolved's
 	// upstream list; whichever an instance sees (resolverFile) has its
 	// nameservers re-opened through the egress fence before every probe
@@ -94,6 +98,11 @@ type Server struct {
 
 	// cgroupWaitBudget bounds a wait for an empty cgroup; tests shorten it.
 	cgroupWaitBudget time.Duration
+
+	// genMu guards genStarting, the generation units a start is preparing
+	// now. The sweep never removes the files of one of them.
+	genMu       sync.Mutex
+	genStarting map[string]bool
 
 	mu     sync.Mutex
 	report ProbeReport
@@ -138,6 +147,7 @@ func runWithClaim(args []string, claim http.Handler) {
 		ProbeEvery:   5 * time.Minute,
 		Logf:         log.Printf,
 		ExeRoot:      filepath.Join(controlsock.Dir, "exe"),
+		DropInDir:    "/run/systemd/system",
 		ResolvConf:   "/etc/resolv.conf",
 		ResolvedConf: ResolvedConf,
 		LocalAddrs:   func() ([]netip.Prefix, error) { return localPrefixes(fibTriePath, ifInet6Path) },
@@ -258,6 +268,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /stop", s.claimAwareLegacy(s.handleStop))
 	mux.HandleFunc("POST /reset", s.claimAwareLegacy(s.handleReset))
 	mux.HandleFunc("POST /sweep", s.claimAwareLegacy(s.handleSweep))
+	mux.HandleFunc("POST /parent", s.claimAwareLegacy(s.handleParent))
 	mux.HandleFunc("GET /ready", s.handleReady)
 	return mux
 }
@@ -268,22 +279,32 @@ type request struct {
 	host string
 	role Role
 	tier cgroup.Limit
+	gen  uint64 // a generation of the run role (zero-downtime spec §7.6); 0 is none
+	kill bool
 }
 
-func parseRequest(r *http.Request, roles []Role, wantTier bool) (request, error) {
+// verbShape is what a verb's query may carry.
+type verbShape struct {
+	roles []Role
+	tier  bool
+	gen   bool
+	kill  bool
+}
+
+func parseRequest(r *http.Request, v verbShape) (request, error) {
 	q := r.URL.Query()
 	host := q.Get("host")
 	if !provision.ValidHostShape(host) {
 		return request{}, fmt.Errorf("host %q is not a host", host)
 	}
 	req := request{host: host}
-	if len(roles) > 0 {
+	if len(v.roles) > 0 {
 		role, ok := ParseRole(q.Get("role"))
 		if !ok {
 			return request{}, fmt.Errorf("role %q is not run, seed or sidecar", q.Get("role"))
 		}
 		allowed := false
-		for _, r := range roles {
+		for _, r := range v.roles {
 			allowed = allowed || r == role
 		}
 		if !allowed {
@@ -291,7 +312,7 @@ func parseRequest(r *http.Request, roles []Role, wantTier bool) (request, error)
 		}
 		req.role = role
 	}
-	if wantTier {
+	if v.tier {
 		n, err := strconv.ParseInt(q.Get("memory_max"), 10, 64)
 		if err != nil {
 			return request{}, fmt.Errorf("memory_max %q is not a number", q.Get("memory_max"))
@@ -302,6 +323,26 @@ func parseRequest(r *http.Request, roles []Role, wantTier bool) (request, error)
 		default:
 			return request{}, fmt.Errorf("memory_max %d is not a platform tier", n)
 		}
+	}
+	if q.Has("gen") {
+		raw := q.Get("gen")
+		if !v.gen {
+			return request{}, errors.New("this verb takes no generation")
+		}
+		n, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil || n == 0 || strconv.FormatUint(n, 10) != raw {
+			return request{}, fmt.Errorf("gen %q is not a generation", raw)
+		}
+		if req.role != RoleRun {
+			return request{}, fmt.Errorf("role %s has no generations", req.role)
+		}
+		req.gen = n
+	}
+	if q.Has("kill") {
+		if !v.kill || req.gen == 0 || q.Get("kill") != "1" {
+			return request{}, errors.New("kill=1 belongs to a generation stop only")
+		}
+		req.kill = true
 	}
 	return req, nil
 }
@@ -327,14 +368,18 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
-	req, err := parseRequest(r, []Role{RoleRun, RoleSidecar}, true)
+	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSidecar}, tier: true, gen: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if req.gen != 0 {
+		s.startGen(w, r, req)
+		return
+	}
 	ctx := r.Context()
 	unit := UnitName(req.role, req.host)
-	if s.refuseStart(w, req.host, unit) {
+	if s.refuseStart(w, req.host, unit, func() error { return s.ensureHostExe(req.host) }) {
 		return
 	}
 	if err := s.setTier(ctx, req.host, req.tier); err != nil {
@@ -388,14 +433,14 @@ func parseShow(out string) map[string]string {
 // to empty: a populated cgroup after the wait is still reported as a 502
 // naming the unit.
 func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
-	req, err := parseRequest(r, nil, true)
+	req, err := parseRequest(r, verbShape{tier: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	ctx := r.Context()
 	unit := UnitName(RoleSeed, req.host)
-	if s.refuseStart(w, req.host, unit) {
+	if s.refuseStart(w, req.host, unit, func() error { return s.ensureHostExe(req.host) }) {
 		return
 	}
 	if err := s.setTier(ctx, req.host, req.tier); err != nil {
@@ -471,9 +516,13 @@ func (s *Server) stopUnit(ctx context.Context, unit string) {
 }
 
 func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
-	req, err := parseRequest(r, []Role{RoleRun, RoleSeed, RoleSidecar}, false)
+	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSeed, RoleSidecar}, gen: true, kill: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.gen != 0 {
+		s.stopGen(w, r, req)
 		return
 	}
 	if out, err := s.Systemctl(r.Context(), "stop", UnitName(req.role, req.host)); err != nil {
@@ -484,12 +533,16 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
-	req, err := parseRequest(r, []Role{RoleRun, RoleSeed, RoleSidecar}, false)
+	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSeed, RoleSidecar}, gen: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if out, err := s.Systemctl(r.Context(), "reset-failed", UnitName(req.role, req.host)); err != nil && !strings.Contains(out+err.Error(), "not loaded") {
+	unit := UnitName(req.role, req.host)
+	if req.gen != 0 {
+		unit = GenUnitName(req.host, req.gen)
+	}
+	if out, err := s.Systemctl(r.Context(), "reset-failed", unit); err != nil && !strings.Contains(out+err.Error(), "not loaded") {
 		http.Error(w, "reset-failed: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
 		return
 	}
@@ -504,7 +557,7 @@ func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	targets := map[string]bool{}
 	out, err := s.Systemctl(ctx, "list-units", "--all", "--plain", "--no-legend", "--no-pager",
-		UnitPrefixRun+"*.service", UnitPrefixSeed+"*.service", UnitPrefixSidecar+"*.service")
+		UnitPrefixRun+"*.service", UnitPrefixSeed+"*.service", UnitPrefixSidecar+"*.service", UnitPrefixGen+"*.service")
 	if err != nil {
 		http.Error(w, "list-units: "+err.Error(), http.StatusBadGateway)
 		return
@@ -565,7 +618,9 @@ func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		stopped = append(stopped, unit)
+		s.removeGenFiles(unit)
 	}
+	s.sweepGenLeftovers(ctx, failed)
 	if len(failed) > 0 {
 		writeJSON(w, http.StatusBadGateway, SweepResponse{Units: stopped, Failed: failed})
 		return

@@ -25,6 +25,21 @@ type Control interface {
 
 var _ Control = (*instancectl.Client)(nil)
 
+// GenControl is the generation half of the instance-control channel
+// (zero-downtime spec §7.6): the carlos-instance-gen@<id>:<n> template's
+// start, stop and reset, and the host slice's parent limit (§7.3). It is a
+// separate interface so a Control without it (a fake, an older client)
+// still satisfies Control. The backend asks for it only while
+// GenContainment is on.
+type GenControl interface {
+	StartGen(ctx context.Context, host string, n uint64, memoryMax int64) (string, error)
+	StopGen(ctx context.Context, host string, n uint64, kill bool) error
+	ResetGen(ctx context.Context, host string, n uint64) error
+	Parent(ctx context.Context, host string, memoryMax int64) error
+}
+
+var _ GenControl = (*instancectl.Client)(nil)
+
 // UnitState answers `systemctl show -p ActiveState,InvocationID <unit>`,
 // which needs no privilege. An unloaded unit answers inactive with an
 // empty invocation.

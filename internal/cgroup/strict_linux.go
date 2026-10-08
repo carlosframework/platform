@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +43,12 @@ type strictPreparedState struct {
 	host                     string
 	attempted, empty, closed bool
 	start                    func(*exec.Cmd) error
+	// genParent marks a generation parent (PrepareStrictParent): it holds
+	// no process, pins PrepareGen children, and moves its limit only
+	// through SetParentLimit. tier is the tier it was prepared with, or a
+	// generation child's own.
+	genParent bool
+	tier      Limit
 }
 
 func strictOpen(dir *os.File, name string, flags int) (*os.File, error) {
@@ -196,7 +201,14 @@ func (m *Manager) StrictPreflight() error {
 
 // PrepareStrict never uses accounting's fallback. Only the two existing tiers
 // are accepted; a zero or missing limit cannot create an uncapped command.
-func (m *Manager) PrepareStrict(host string, limit Limit) (out *Prepared, err error) {
+func (m *Manager) PrepareStrict(host string, limit Limit) (*Prepared, error) {
+	return m.prepareStrict(host, limit, false)
+}
+
+// prepareStrict is PrepareStrict and PrepareStrictParent: with genParent the
+// group is pinned as a generation parent (memory.oom.group=0, controllers
+// delegated to its children, Start refused) instead of a leaf.
+func (m *Manager) prepareStrict(host string, limit Limit, genParent bool) (out *Prepared, err error) {
 	if m == nil || m.root == "" {
 		return nil, ErrStrictUnsupported
 	}
@@ -249,8 +261,11 @@ func (m *Manager) PrepareStrict(host string, limit Limit) (out *Prepared, err er
 	if populated, e := strictPopulation(p.events); e != nil || populated {
 		return nil, ErrStrictRefused
 	}
-	high := HighOf(limit.MemoryMax) / int64(os.Getpagesize()) * int64(os.Getpagesize())
-	p.expected = map[string]string{"memory.max": strconv.FormatInt(limit.MemoryMax, 10), "memory.high": strconv.FormatInt(high, 10), "memory.swap.max": strconv.FormatInt(limit.MemoryMax, 10), "memory.oom.group": "1"}
+	oomGroup := "1"
+	if genParent {
+		oomGroup = "0"
+	}
+	p.expected = tierExpected(limit, oomGroup)
 	for name := range p.expected {
 		p.limits[name], e = strictOpen(p.dir, name, unix.O_RDWR)
 		if e != nil {
@@ -264,6 +279,12 @@ func (m *Manager) PrepareStrict(host string, limit Limit) (out *Prepared, err er
 	}
 	if e = p.limitsOK(); e != nil {
 		return nil, e
+	}
+	if genParent {
+		if e = delegateStrict(p.dir); e != nil {
+			return nil, e
+		}
+		p.genParent, p.tier = true, limit
 	}
 	if e = p.identityOK(); e != nil {
 		return nil, e
@@ -292,6 +313,10 @@ func (p *Prepared) Start(cmd *exec.Cmd) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.genParent {
+		// A generation parent holds no process (zero-downtime spec §7.3).
+		return ErrStrictState
+	}
 	if p.closed || p.attempted || p.empty || p.draining.Load() {
 		return ErrStrictState
 	}

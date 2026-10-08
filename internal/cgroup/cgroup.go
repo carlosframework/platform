@@ -244,7 +244,20 @@ func (m *Manager) sweepStale() {
 		if !e.IsDir() || !IsExecName(e.Name()) {
 			continue
 		}
-		if err := os.Remove(filepath.Join(m.root, e.Name())); err != nil {
+		dir := filepath.Join(m.root, e.Name())
+		// A generation parent's children go first: rmdir refuses a cgroup
+		// that has child cgroups, empty or not (zero-downtime spec §7.3).
+		if kids, err := os.ReadDir(dir); err == nil {
+			for _, k := range kids {
+				if !k.IsDir() || !isChildName(k.Name()) {
+					continue
+				}
+				if err := os.Remove(filepath.Join(dir, k.Name())); err != nil {
+					m.logf("cgroup: stale %s/%s not removed: %v", e.Name(), k.Name(), err)
+				}
+			}
+		}
+		if err := os.Remove(dir); err != nil {
 			m.logf("cgroup: stale %s not removed: %v", e.Name(), err)
 		}
 	}
@@ -284,7 +297,13 @@ func (m *Manager) Start(host string, limit Limit, build func() *exec.Cmd) (*exec
 		cmd := build()
 		return cmd, startCmd(cmd)
 	}
-	dir := m.hostDir(host)
+	return m.startIn(host, m.hostDir(host), limit, build)
+}
+
+// startIn is Start against an explicit cgroup directory: the host's own
+// (Start) or one of its children (StartChild). The clone3 attempt, the
+// fallback and its latch are Start's, unchanged.
+func (m *Manager) startIn(host, dir string, limit Limit, build func() *exec.Cmd) (*exec.Cmd, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		m.logf("cgroup: %s: create cgroup: %v — spawning unaccounted", host, err)
 		cmd := build()
@@ -295,7 +314,7 @@ func (m *Manager) Start(host string, limit Limit, build func() *exec.Cmd) (*exec
 		f, err := os.Open(dir)
 		if err != nil {
 			m.logf("cgroup: %s: open cgroup dir: %v — using PID-move fallback for this spawn", host, err)
-			return m.startAndMove(host, build)
+			return m.startAndMoveIn(host, dir, build)
 		}
 		cmd := build()
 		setInto(cmd, int(f.Fd()))
@@ -306,9 +325,9 @@ func (m *Manager) Start(host string, limit Limit, build func() *exec.Cmd) (*exec
 			return cmd, nil
 		}
 		firstErr := err
-		retried, retryErr := m.startAndMove(host, build)
+		retried, retryErr := m.startAndMoveIn(host, dir, build)
 		if retryErr != nil {
-			// startAndMove already dropped the ghost host dir on its own
+			// startAndMoveIn already dropped the ghost dir on its own
 			// failure; join both errors so the operator can see a clone3
 			// attempt happened at all, not just that the retry failed.
 			return nil, errors.Join(firstErr, retryErr)
@@ -321,7 +340,7 @@ func (m *Manager) Start(host string, limit Limit, build func() *exec.Cmd) (*exec
 		}
 		return retried, nil
 	}
-	return m.startAndMove(host, build)
+	return m.startAndMoveIn(host, dir, build)
 }
 
 // applyLimit writes limit into dir. Best-effort in the package's usual
@@ -365,27 +384,29 @@ func (m *Manager) applyLimit(host, dir string, limit Limit) {
 	m.logf("cgroup: %s: memory.max=%dM memory.high=%dM", host, limit.MemoryMax>>20, HighOf(limit.MemoryMax)>>20)
 }
 
-// startAndMove is the fallback spawn: plain start, then write the child's
-// PID into the host cgroup. A failed move is logged and tolerated — the
-// child runs (unaccounted), which beats not running.
 func (m *Manager) startAndMove(host string, build func() *exec.Cmd) (*exec.Cmd, error) {
+	return m.startAndMoveIn(host, m.hostDir(host), build)
+}
+
+// startAndMoveIn is startAndMove into an explicit cgroup directory.
+func (m *Manager) startAndMoveIn(host, dir string, build func() *exec.Cmd) (*exec.Cmd, error) {
 	cmd := build()
 	if err := startCmd(cmd); err != nil {
-		// The spawn never happened: drop the now-ownerless host dir so a
-		// failed wake doesn't leave the sampler reporting permanent zeros
-		// for a host with nothing running. rmdir-safe — os.Remove refuses a
+		// The spawn never happened: drop the now-ownerless dir so a failed
+		// wake doesn't leave the sampler reporting permanent zeros for a
+		// host with nothing running. rmdir-safe: os.Remove refuses a
 		// non-empty dir, so this can never take a live sibling's dir.
-		_ = os.Remove(m.hostDir(host))
+		_ = os.Remove(dir)
 		return nil, err
 	}
 	if cmd.Process == nil {
 		// A broken startCmd seam reporting success with no process: this
 		// package must never panic the agent over it. Log and skip the
-		// move — the child, if any, simply stays unaccounted.
+		// move; the child, if any, simply stays unaccounted.
 		m.logf("cgroup: %s: start reported success with no process — skipping pid move", host)
 		return cmd, nil
 	}
-	procs := filepath.Join(m.hostDir(host), "cgroup.procs")
+	procs := filepath.Join(dir, "cgroup.procs")
 	if err := os.WriteFile(procs, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644); err != nil {
 		m.logf("cgroup: %s: move pid %d: %v — child stays unaccounted", host, cmd.Process.Pid, err)
 	}

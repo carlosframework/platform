@@ -1,0 +1,325 @@
+package instancectl
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/provision"
+)
+
+// Generation units (zero-downtime deploys spec §7.6, plan 2 D1). The
+// template carlos-instance-gen@<iid>:<n>.service cannot key its slice and
+// data mounts by itself: systemd has no specifier for part of an instance
+// string. So before each start this service writes a runtime drop-in with
+// everything the template leaves out, reloads, checks that systemd took
+// it, and only then starts the unit.
+
+// ErrGenUnproven is StartGen's answer when the start failed after systemd
+// may have started the unit and the stop that followed did not prove the
+// unit's cgroup empty. The generation may still be running: its files are
+// kept, and the caller must not release anything it owns for it.
+var ErrGenUnproven = errors.New("instance control: generation termination unproven")
+
+// statusGenUnproven is the status that carries ErrGenUnproven. No other
+// verb answers it, so the client can tell it from an ordinary 502.
+const statusGenUnproven = http.StatusInternalServerError
+
+// DropInName is the drop-in's file name inside <unit>.d.
+const DropInName = "50-carlos-generation.conf"
+
+// GenDropIn is the drop-in's text. The paths are the templates' literal
+// ones (/data/instances, /run/carlos/instances, /run/carlos-control/exe).
+// The memory lines are the generation's own tier (spec §7.3). The
+// template's OOMPolicy=kill gives the unit's cgroup memory.oom.group=1.
+func GenDropIn(host string, n uint64, tier cgroup.Limit) string {
+	iid := provision.InstanceID(host)
+	key := GenKey(host, n)
+	max := strconv.FormatInt(tier.MemoryMax, 10)
+	return "# Written by carlos instance-control for one generation; removed when it stops (zero-downtime plan 2).\n" +
+		"[Service]\n" +
+		"Slice=" + SliceName(host) + "\n" +
+		"BindPaths=/data/instances/" + iid + " /run/carlos/instances/" + iid + "\n" +
+		"ReadWritePaths=/data/instances/" + iid + " /run/carlos/instances/" + iid + "\n" +
+		"WorkingDirectory=/data/instances/" + iid + "\n" +
+		"BindReadOnlyPaths=/run/carlos-control/exe/" + key + "/app:/opt/carlos/app /run/carlos-control/exe/" + key + "/live:/opt/carlos/live\n" +
+		"StandardOutput=file:" + GenLogSocket(host, n) + "\n" +
+		"MemoryMax=" + max + "\n" +
+		"MemoryHigh=" + strconv.FormatInt(cgroup.HighOf(tier.MemoryMax), 10) + "\n" +
+		"MemorySwapMax=" + max + "\n"
+}
+
+// writeGenDropIn writes the drop-in atomically: a temp file systemd never
+// reads (only *.conf is read), renamed into place.
+func (s *Server) writeGenDropIn(host string, n uint64, tier cgroup.Limit) error {
+	dir := filepath.Join(s.DropInDir, GenUnitName(host, n)+".d")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, "."+DropInName+".tmp")
+	if err := os.WriteFile(tmp, []byte(GenDropIn(host, n, tier)), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dir, DropInName))
+}
+
+// ensureGenExe lays out generation n's view of its build under ExeRoot,
+// keyed by GenKey, as ensureHostExe does for the original template. Its
+// target is the host's live link, as today. Plan 3 binds the attempt's
+// staged path instead (spec §7.5 step 3).
+func (s *Server) ensureGenExe(host string, n uint64) error {
+	return ensureExe(s.ExeRoot, GenKey(host, n), filepath.Join(LiveDir, host), host)
+}
+
+// removeGenFiles removes a generation unit's drop-in and executable layout,
+// by the unit's name as systemd reports it. Best-effort: a leftover is a
+// few bytes in /run, never a running unit.
+func (s *Server) removeGenFiles(unit string) {
+	esc, n, ok := ParseGenUnitName(unit)
+	if !ok {
+		return
+	}
+	if s.DropInDir != "" {
+		_ = os.RemoveAll(filepath.Join(s.DropInDir, unit+".d"))
+	}
+	iid, ok := Unescape(esc)
+	if !ok || iid == "" || strings.ContainsAny(iid, "/\x00") || iid == "." || iid == ".." {
+		return
+	}
+	if s.ExeRoot != "" {
+		_ = os.RemoveAll(filepath.Join(s.ExeRoot, GenKeyOf(iid, n)))
+	}
+}
+
+// slicePopulated reports whether anything runs in host's slice. Absent is
+// no. Unreadable is yes, so a raised limit is never lowered on a guess.
+func (s *Server) slicePopulated(host string) bool {
+	b, err := os.ReadFile(filepath.Join(s.CgroupRoot, parentSlices, SliceName(host), "cgroup.events"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if err != nil {
+		return true
+	}
+	return !strings.Contains(string(b), "populated 0")
+}
+
+// startGen is /start with a generation. The host slice is the parent (spec
+// §7.3): a cold start sets it to the tier. A start that finds the slice
+// populated leaves it alone, because a swap raised it with /parent before
+// the successor's start.
+func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
+	ctx := r.Context()
+	unit := GenUnitName(req.host, req.gen)
+	if s.DropInDir == "" {
+		http.Error(w, "not starting "+unit+": generation units are not configured on this service", http.StatusNotImplemented)
+		return
+	}
+	s.markGenStarting(unit, true)
+	defer s.markGenStarting(unit, false)
+	// A refusal for the disk writes nothing. An exe layout that fails
+	// half-way may have made its directory, so that failure cleans up too.
+	if s.refuseStart(w, req.host, unit, func() error {
+		err := s.ensureGenExe(req.host, req.gen)
+		if err != nil {
+			s.removeGenFiles(unit)
+		}
+		return err
+	}) {
+		return
+	}
+	fail := func(status int, msg string) {
+		s.removeGenFiles(unit)
+		http.Error(w, msg, status)
+	}
+	if err := s.writeGenDropIn(req.host, req.gen, req.tier); err != nil {
+		fail(http.StatusBadGateway, "drop-in: "+err.Error())
+		return
+	}
+	if out, err := s.Systemctl(ctx, "daemon-reload"); err != nil {
+		fail(http.StatusBadGateway, "daemon-reload: "+strings.TrimSpace(out+" "+err.Error()))
+		return
+	}
+	if got := s.showValue(ctx, "Slice", unit); got != SliceName(req.host) {
+		fail(http.StatusBadGateway, "not starting "+unit+": its drop-in did not apply (slice "+strconv.Quote(got)+")")
+		return
+	}
+	if !s.slicePopulated(req.host) {
+		if err := s.setTier(ctx, req.host, req.tier); err != nil {
+			fail(http.StatusBadGateway, "set-property: "+err.Error())
+			return
+		}
+	}
+	// From the start on, systemd may have started the unit, whatever the
+	// answer says. A failure past this point kills it and proves it empty
+	// before its files go; one that cannot prove that keeps the files and
+	// says so (statusGenUnproven).
+	if out, err := s.Systemctl(ctx, "start", unit); err != nil {
+		s.abandonGen(ctx, w, req.host, unit, "start: "+strings.TrimSpace(out+" "+err.Error()))
+		return
+	}
+	inv, err := s.Systemctl(ctx, "show", "-p", "InvocationID", "--value", unit)
+	if err != nil {
+		s.abandonGen(ctx, w, req.host, unit, "show: "+err.Error())
+		return
+	}
+	s.logf("instance-control: %s: started %s memory.max=%d", req.host, unit, req.tier.MemoryMax)
+	writeJSON(w, http.StatusOK, StartResponse{InvocationID: strings.TrimSpace(inv)})
+}
+
+// abandonGen answers a generation start that failed after systemctl start
+// was issued. The unit may be running, so it is killed and waited on, on a
+// context the client's hang-up cannot cancel. Only a stop that proved the
+// unit's cgroup empty removes its files; otherwise they stay, and the
+// answer is statusGenUnproven so the client knows the generation may live.
+func (s *Server) abandonGen(ctx context.Context, w http.ResponseWriter, host, unit, msg string) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DeadlineControl+s.waitBudget())
+	defer cancel()
+	if err := s.killGen(dctx, host, unit); err != nil {
+		s.logf("instance-control: %s: abandon %s: termination unproven, files kept: %v", host, unit, err)
+		http.Error(w, msg+"; termination unproven: "+err.Error(), statusGenUnproven)
+		return
+	}
+	s.removeGenFiles(unit)
+	http.Error(w, msg, http.StatusBadGateway)
+}
+
+// killGen kills a generation unit outright, stops it, and waits until its
+// cgroup is empty (spec §8.2 step 1). nil is the proof that nothing of it
+// runs. A kill that finds nothing to kill is not a failure: the stop and
+// the wait are the proof.
+func (s *Server) killGen(ctx context.Context, host, unit string) error {
+	if out, err := s.Systemctl(ctx, "kill", "--signal=SIGKILL", unit); err != nil && !strings.Contains(out+err.Error(), "not loaded") {
+		s.logf("instance-control: %s: kill %s: %v", host, unit, err)
+	}
+	if out, err := s.Systemctl(ctx, "stop", unit); err != nil {
+		return errors.New("stop: " + strings.TrimSpace(out+" "+err.Error()))
+	}
+	wctx, cancel := context.WithTimeout(ctx, s.waitBudget())
+	defer cancel()
+	if err := WaitCgroupEmpty(wctx, s.CgroupRoot, SliceName(host), unit, 50*time.Millisecond); err != nil {
+		return errors.New("stop: " + err.Error())
+	}
+	return nil
+}
+
+// stopGen is /stop with a generation. With kill=1 the generation is killed
+// outright (spec §8.2 step 1) and waited on until its cgroup is empty.
+// Either way the stop acts on that generation's unit only, and its files
+// go once it has stopped.
+func (s *Server) stopGen(w http.ResponseWriter, r *http.Request, req request) {
+	ctx := r.Context()
+	unit := GenUnitName(req.host, req.gen)
+	if req.kill {
+		if err := s.killGen(ctx, req.host, unit); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+	} else if out, err := s.Systemctl(ctx, "stop", unit); err != nil {
+		http.Error(w, "stop: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
+		return
+	}
+	s.removeGenFiles(unit)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) markGenStarting(unit string, on bool) {
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	if !on {
+		delete(s.genStarting, unit)
+		return
+	}
+	if s.genStarting == nil {
+		s.genStarting = map[string]bool{}
+	}
+	s.genStarting[unit] = true
+}
+
+// sweepGenLeftovers is the sweep's recovery for generation units that are
+// gone but kept their files: their stop's answer was lost, or the agent
+// that would have finalised them restarted. Such a unit is inactive, so
+// the sweep had nothing to stop. Each drop-in directory under DropInDir is
+// checked: a unit the sweep could not stop is skipped, as is one a start
+// is preparing. The rest lose their files only when systemd reports them
+// inactive or failed AND their cgroup is empty. No daemon-reload follows:
+// stopGen removes files the same way, and a generation's name is never
+// started again.
+func (s *Server) sweepGenLeftovers(ctx context.Context, failed map[string]string) {
+	if s.DropInDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(s.DropInDir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			s.logf("instance-control: sweep: %s: %v", s.DropInDir, err)
+		}
+		return
+	}
+	for _, e := range entries {
+		unit, ok := strings.CutSuffix(e.Name(), ".d")
+		if !ok || !e.IsDir() {
+			continue
+		}
+		if _, _, ok := ParseGenUnitName(unit); !ok {
+			continue
+		}
+		if _, stuck := failed[unit]; stuck {
+			continue
+		}
+		s.sweepGenLeftover(ctx, unit)
+	}
+}
+
+func (s *Server) sweepGenLeftover(ctx context.Context, unit string) {
+	// Held across the check and the removal, so a start of the same unit
+	// cannot write fresh files in between.
+	s.genMu.Lock()
+	defer s.genMu.Unlock()
+	if s.genStarting[unit] {
+		return
+	}
+	if state := s.showValue(ctx, "ActiveState", unit); state != "inactive" && state != "failed" {
+		return
+	}
+	_, esc, _ := ParseUnitName(unit)
+	// One look at the cgroup, no wait: a populated one is not swept.
+	wctx, cancel := context.WithTimeout(ctx, time.Millisecond)
+	defer cancel()
+	if err := WaitCgroupEmpty(wctx, s.CgroupRoot, "carlos-instances-"+esc+".slice", unit, time.Millisecond); err != nil {
+		return
+	}
+	s.removeGenFiles(unit)
+	s.logf("instance-control: sweep: removed the files of %s", unit)
+}
+
+// handleParent sets the host slice's memory: the generation parent's
+// backstop (spec §7.3). The swap raises it before the successor starts and
+// restores it once the retiring generation has stopped. CPU and IO shares
+// stay at one tier (plan 2 D6).
+func (s *Server) handleParent(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	host := q.Get("host")
+	if !provision.ValidHostShape(host) {
+		http.Error(w, "host "+strconv.Quote(host)+" is not a host", http.StatusBadRequest)
+		return
+	}
+	n, err := strconv.ParseInt(q.Get("memory_max"), 10, 64)
+	if err != nil || !cgroup.ValidParentLimit(cgroup.Limit{MemoryMax: n}) {
+		http.Error(w, "memory_max "+strconv.Quote(q.Get("memory_max"))+" is not one tier or two", http.StatusBadRequest)
+		return
+	}
+	max := strconv.FormatInt(n, 10)
+	if out, err := s.Systemctl(r.Context(), "set-property", "--runtime", SliceName(host),
+		"MemoryMax="+max, "MemoryHigh="+strconv.FormatInt(cgroup.HighOf(n), 10), "MemorySwapMax="+max); err != nil {
+		http.Error(w, "set-property: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

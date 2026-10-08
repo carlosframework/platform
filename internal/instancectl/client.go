@@ -170,6 +170,53 @@ func (c *Client) Reset(ctx context.Context, host string, role Role) error {
 	return err
 }
 
+// genValues is the query of a generation verb: the run role and gen=<n>.
+func genValues(host string, n uint64) url.Values {
+	q := hostRole(host, RoleRun)
+	q.Set("gen", strconv.FormatUint(n, 10))
+	return q
+}
+
+// StartGen starts generation n's unit (zero-downtime spec §7.6) with its
+// tier and returns the invocation id the server read after the start. A
+// failure whose cleanup could not prove the unit gone wraps ErrGenUnproven.
+func (c *Client) StartGen(ctx context.Context, host string, n uint64, memoryMax int64) (string, error) {
+	q := genValues(host, n)
+	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
+	var out StartResponse
+	if status, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/start", q, &out); err != nil {
+		if status == statusGenUnproven {
+			return "", fmt.Errorf("%w: %w", ErrGenUnproven, err)
+		}
+		return "", err
+	}
+	return out.InvocationID, nil
+}
+
+// StopGen stops generation n's unit only. kill kills it outright and
+// returns once its cgroup is empty.
+func (c *Client) StopGen(ctx context.Context, host string, n uint64, kill bool) error {
+	q := genValues(host, n)
+	if kill {
+		q.Set("kill", "1")
+	}
+	_, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/stop", q, nil)
+	return err
+}
+
+func (c *Client) ResetGen(ctx context.Context, host string, n uint64) error {
+	_, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/reset", genValues(host, n), nil)
+	return err
+}
+
+// Parent sets host's slice memory, the generation parent's backstop (spec
+// §7.3): one tier, or two summed during an overlap.
+func (c *Client) Parent(ctx context.Context, host string, memoryMax int64) error {
+	q := url.Values{"host": {host}, "memory_max": {strconv.FormatInt(memoryMax, 10)}}
+	_, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/parent", q, nil)
+	return err
+}
+
 // Sweep stops every instance unit on the box (design §6.7). A 502 carries
 // the units that were stopped and the ones that would not; both are
 // returned with the error.

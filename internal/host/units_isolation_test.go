@@ -239,7 +239,7 @@ func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
 		return u[start:end]
 	}
 	ref := block("carlos-instance@.service")
-	for _, name := range []string{"carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-probe.service"} {
+	for _, name := range []string{"carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-probe.service"} {
 		if block(name) != ref {
 			t.Errorf("%s namespace block differs from carlos-instance@.service", name)
 		}
@@ -274,6 +274,10 @@ func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
 			"Slice=carlos-instances-%i.slice", "Restart=no", "KillMode=mixed", "TimeoutStopSec=20", "BindsTo=carlos-edge.service",
 			"Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount", "OOMScoreAdjust=500", "OOMPolicy=kill", "TasksMax=256", "Type=simple",
 			// The trampoline's init exits 128+n for a death by signal n (#126).
+			"SuccessExitStatus=129 130 141 143"},
+		"carlos-instance-gen@.service": {"ExecStart=/opt/carlos/carlos instance-exec run %I", "ExecStopPost=/opt/carlos/carlos instance-exit run %I",
+			"Restart=no", "KillMode=mixed", "TimeoutStopSec=20", "BindsTo=carlos-edge.service",
+			"Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount", "OOMScoreAdjust=500", "OOMPolicy=kill", "TasksMax=256", "Type=simple",
 			"SuccessExitStatus=129 130 141 143"},
 		"carlos-instance-seed@.service": {"Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=120", "ExecStart=/opt/carlos/carlos instance-exec seed %I",
 			"ExecStopPost=/opt/carlos/carlos instance-exit seed %I", "StandardOutput=file:/run/carlos/logs/%I.seed.sock",
@@ -318,7 +322,7 @@ func TestControlUnitsShape(t *testing.T) {
 	}
 	u := readUnit(t, "carlos-instance-control.service")
 	for _, want := range []string{"ExecStart=/opt/carlos/carlos instance-control", "Requires=carlos-instance-control.socket",
-		"data-instances.mount", "ProtectSystem=strict", "ReadWritePaths=/run/carlos-control", "RestrictAddressFamilies=AF_UNIX", "MemoryMax=64M"} {
+		"data-instances.mount", "ProtectSystem=strict", "ReadWritePaths=/run/carlos-control /run/systemd/system", "RestrictAddressFamilies=AF_UNIX", "MemoryMax=64M"} {
 		if !strings.Contains(u, want) {
 			t.Errorf("control service lacks %q", want)
 		}
@@ -335,7 +339,7 @@ func TestControlUnitsShape(t *testing.T) {
 	if !have["carlos-instance-control.socket"] {
 		t.Error("enabledUnits lacks the control socket")
 	}
-	if have["carlos-instance-control.service"] || have["carlos-instance-probe.service"] || have["carlos-instance@.service"] {
+	if have["carlos-instance-control.service"] || have["carlos-instance-probe.service"] || have["carlos-instance@.service"] || have["carlos-instance-gen@.service"] {
 		t.Error("a template, the probe or the socket-activated service must not be enabled")
 	}
 	for _, want := range []string{"d /data/.instances/_probe 0700 carlos carlos -", "d /run/carlos/.instances/_probe 2750 carlos carlos-sockets -"} {
@@ -402,6 +406,31 @@ func TestSameUIDAuditIsCoveredByTheTemplates(t *testing.T) {
 	for _, cred := range []string{"/etc/carlos/relay-masters"} {
 		if !hidden(cred) {
 			t.Errorf("credential input %s is not hidden from tenants", cred)
+		}
+	}
+}
+
+// The generation template's instance string is "<iid>:<n>" (zero-downtime
+// spec §7.6, plan 2 D1). No specifier can take the instance ID out of it,
+// so the template keys NOTHING by %i or %I but the trampoline's argument.
+// The slice, the data and executable mounts and the log socket come from
+// the control service's per-generation drop-in (instancectl.GenDropIn).
+func TestGenerationTemplateKeysNothingByItsInstanceString(t *testing.T) {
+	u := readUnit(t, "carlos-instance-gen@.service")
+	for _, d := range directives(u) {
+		for _, key := range []string{"Slice=", "BindPaths=", "ReadWritePaths=", "StandardOutput="} {
+			if strings.HasPrefix(d, key) {
+				t.Errorf("generation template carries %q; it belongs in the drop-in", d)
+			}
+		}
+		if strings.HasPrefix(d, "BindReadOnlyPaths=") && strings.Contains(d, "/run/carlos-control/exe") {
+			t.Errorf("generation template binds an executable itself: %q", d)
+		}
+		if strings.Contains(d, "/opt/carlos/versions") {
+			t.Errorf("generation template names the version store: %q", d)
+		}
+		if strings.Contains(d, "%i") || (strings.Contains(d, "%I") && !strings.HasPrefix(d, "ExecStart=") && !strings.HasPrefix(d, "ExecStopPost=") && !strings.HasPrefix(d, "Description=")) {
+			t.Errorf("generation template keys %q by its instance string", d)
 		}
 	}
 }

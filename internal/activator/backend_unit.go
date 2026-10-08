@@ -345,6 +345,24 @@ func (b *SplitBackend) NextDueVia(ctx context.Context, rt registry.Route, socket
 	return b.pick(rt).NextDue(ctx, rt)
 }
 
+// KillGen dispatches like Start, for an exec row only (zero-downtime spec
+// §8.2 step 1). A unit-backed row has no generation child to kill: systemd
+// owns the unit tenant's one process tree. An exec half without KillGen (a
+// test double) cannot prove a kill either. Both refuse, wrapping
+// errNoGenContainment, so a caller never believes a kill it could not make.
+func (b *SplitBackend) KillGen(ctx context.Context, rt registry.Route, n uint64) error {
+	if rt.Backing == registry.BackingUnit {
+		return fmt.Errorf("%s: a unit-backed row has no generation %d to kill: %w", rt.Host, n, errNoGenContainment)
+	}
+	k, ok := b.Exec.(interface {
+		KillGen(ctx context.Context, rt registry.Route, n uint64) error
+	})
+	if !ok {
+		return fmt.Errorf("%s: this backend cannot kill generation %d: %w", rt.Host, n, errNoGenContainment)
+	}
+	return k.KillGen(ctx, rt, n)
+}
+
 // Layout implements Classifier for the composed backend: a unit-backed row
 // is always today's flat unit shape (the exec-only layouts do not apply to
 // it), and an exec row defers to the exec side's own classification.

@@ -27,8 +27,10 @@ type fakeControl struct {
 	inv      string
 	seed     instancectl.SeedResponse
 	startErr error
-	stopHook func(host string, role instancectl.Role)
-	readyErr error
+	// stopGenErr is what fakeGenControl.StopGen answers.
+	stopGenErr error
+	stopHook   func(host string, role instancectl.Role)
+	readyErr   error
 	// onStart runs inside Start, in the fake control's own goroutine, the
 	// same place the real control service's trampoline would exec the app
 	// and the app would bind its socket: prepare's stale-socket removal

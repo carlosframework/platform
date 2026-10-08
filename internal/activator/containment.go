@@ -1,0 +1,208 @@
+package activator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+
+	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+var (
+	errNoGenContainment = errors.New("activator: generation containment is off")
+	errNoGenControl     = errors.New("activator: the instance control channel cannot run generation units")
+	// errGenUnproven is a generation start that failed and whose kill did
+	// not prove the generation gone. It may still be running: its listeners
+	// and launch file are kept, and a caller must keep whatever it owns for
+	// the host (a later plan's swap keeps the instance's ownership).
+	errGenUnproven = errors.New("activator: generation start failed and its termination is unproven")
+)
+
+// spawnKind is which child shape a spawn is, for placeFor.
+type spawnKind int
+
+const (
+	spawnInstance spawnKind = iota
+	spawnSidecar            // the legacy co-spawned sidecar (<host>-sidecar.env)
+	spawnSeed
+	spawnWorker // workers and native sidecar members (StartWorker)
+)
+
+// placeFor names the child cgroup a spawn lands in under the generation
+// layout (zero-downtime spec §7.3, plan 2 D4): g<n> with the tier's full
+// limits for an instance generation; role-sidecar and role-seed, with no
+// limit of their own, for the legacy co-spawned sidecar and the seed, which
+// share the instance's host cgroup and so cannot sit in a parent that holds
+// no processes. Workers keep one cgroup per host because they never overlap
+// (§7.9). "" (today's single-level cgroup) for every kind while
+// GenContainment is off.
+func (b *ExecBackend) placeFor(kind spawnKind, n uint64) (child string, ownTier bool, err error) {
+	if !b.GenContainment {
+		return "", false, nil
+	}
+	switch kind {
+	case spawnInstance:
+		if n == 0 {
+			return "", false, errors.New("activator: generation 0 is not a generation")
+		}
+		return cgroup.GenChild(n), true, nil
+	case spawnSidecar:
+		return cgroup.RoleChild("sidecar"), false, nil
+	case spawnSeed:
+		return cgroup.RoleChild("seed"), false, nil
+	}
+	return "", false, nil
+}
+
+// spawnInCgroupAt is spawnInCgroup for a placed child. With no child it IS
+// spawnInCgroup, so a flag-off spawn is byte for byte today's.
+//
+// A placed spawn is never strict: strict containment of a generation layout
+// is the claim path's (PrepareStrictParent, plan 5). It still honours the
+// host gate, though, so a placed spawn can never start beside a strict
+// owner's group, and a host that is strict is refused rather than started
+// outside its strict group. The returned settle is spawnInCgroup's: a no-op
+// here. A spawn that fails removes the child it may have created.
+func (b *ExecBackend) spawnInCgroupAt(rt registry.Route, child string, ownTier bool, build func() *exec.Cmd) (*exec.Cmd, func(), error) {
+	if child == "" {
+		return b.spawnInCgroup(rt, build)
+	}
+	start := func() (*exec.Cmd, func(), error) {
+		tier := b.tier(rt)
+		own := cgroup.Limit{}
+		if ownTier {
+			own = tier
+		}
+		cmd, err := b.Cgroups.StartChild(rt.Host, child, tier, own, build)
+		if err != nil {
+			b.Cgroups.RemoveChild(rt.Host, child)
+			return nil, nil, err
+		}
+		return cmd, func() {}, nil
+	}
+	if b.Strict == nil {
+		return start()
+	}
+	g := b.gate(rt.Host)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if b.Strict(rt.Host) {
+		return nil, nil, fmt.Errorf("%s: %w: a generation layout is not started strict here", rt.Host, ErrStrictRequired)
+	}
+	if o := g.owner; o != nil {
+		cause := ErrStrictGroupInUse
+		if o.pending {
+			cause = ErrStrictCleanupPending
+		}
+		return nil, nil, fmt.Errorf("%s: %w", rt.Host, cause)
+	}
+	return start()
+}
+
+// genControl is Control's generation half, or errNoGenControl.
+func (b *ExecBackend) genControl() (GenControl, error) {
+	if b.Control == nil {
+		return nil, errNoGenControl
+	}
+	gc, ok := b.Control.(GenControl)
+	if !ok {
+		return nil, errNoGenControl
+	}
+	return gc, nil
+}
+
+// unitGen is the generation a nested run unit is started as: 0 (the
+// original template) while GenContainment is off, n otherwise. n of 0
+// with containment on is refused.
+func (b *ExecBackend) unitGen(n uint64) (uint64, error) {
+	if !b.GenContainment {
+		return 0, nil
+	}
+	if n == 0 {
+		return 0, errors.New("activator: generation 0 is not a generation")
+	}
+	return n, nil
+}
+
+// startRole starts one role's unit and returns its invocation: the
+// original template through Control, a generation through GenControl.
+func (b *ExecBackend) startRole(ctx context.Context, rt registry.Route, role instancectl.Role, gen uint64) (string, error) {
+	if gen == 0 {
+		return b.Control.Start(ctx, rt.Host, role, b.tier(rt).MemoryMax)
+	}
+	gc, err := b.genControl()
+	if err != nil {
+		return "", err
+	}
+	return gc.StartGen(ctx, rt.Host, gen, b.tier(rt).MemoryMax)
+}
+
+// ParentLimit sets rt's generation parent to l: carlos-exec@<host> for a
+// flat or foreign host, the host slice for a nested one (spec §7.3). The
+// swap raises it to cgroup.OverlapLimit before the successor spawns and
+// restores the tier once the retiring generation's child is empty. With
+// GenContainment off there is no parent, and it refuses, so a caller can
+// never believe it raised a limit that does not exist.
+func (b *ExecBackend) ParentLimit(ctx context.Context, rt registry.Route, l cgroup.Limit) error {
+	if !b.GenContainment {
+		return errNoGenContainment
+	}
+	switch p := b.pathsFor(rt); p.layout {
+	case LayoutNested:
+		gc, err := b.genControl()
+		if err != nil {
+			return err
+		}
+		return gc.Parent(ctx, rt.Host, l.MemoryMax)
+	case LayoutFenced, LayoutConflict:
+		return fmt.Errorf("%s: refusing to set a parent limit: %s", rt.Host, p.reason)
+	}
+	// The manager's SetParentLimit answers nil with no manager; here that
+	// would admit an overlap with no parent raised and no generation child
+	// to kill, so it refuses.
+	if b.Cgroups == nil {
+		return cgroup.ErrNoDelegation
+	}
+	return b.Cgroups.SetParentLimit(rt.Host, l)
+}
+
+// KillGen kills generation n outright and returns once its child is empty
+// (spec §7.3, §8.2 step 1). It acts on that generation's child only.
+func (b *ExecBackend) KillGen(ctx context.Context, rt registry.Route, n uint64) error {
+	if !b.GenContainment || n == 0 {
+		return errNoGenContainment
+	}
+	switch p := b.pathsFor(rt); p.layout {
+	case LayoutNested:
+		gc, err := b.genControl()
+		if err != nil {
+			return err
+		}
+		return gc.StopGen(ctx, rt.Host, n, true)
+	case LayoutFenced, LayoutConflict:
+		return fmt.Errorf("%s: refusing to kill generation %d: %s", rt.Host, n, p.reason)
+	}
+	if b.Cgroups == nil {
+		return cgroup.ErrNoDelegation
+	}
+	child := cgroup.GenChild(n)
+	c, err := b.Cgroups.OpenCleanupChild(rt.Host, child)
+	if errors.Is(err, cgroup.ErrNoCgroup) {
+		return nil // already removed, so already empty
+	}
+	if err != nil {
+		return err
+	}
+	if err := c.KillAndEmpty(ctx); err != nil {
+		_ = c.Close()
+		return err
+	}
+	if err := c.Close(); err != nil {
+		return err
+	}
+	b.Cgroups.RemoveChild(rt.Host, child)
+	return nil
+}

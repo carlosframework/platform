@@ -4,8 +4,6 @@ package cgroup
 
 import (
 	"errors"
-	"os"
-	"os/exec"
 
 	"github.com/carlosframework/platform/internal/controlname"
 	"golang.org/x/sys/unix"
@@ -54,61 +52,22 @@ func (p *Prepared) prepareRoleChild(role string, intent func(ContainmentIdentity
 		return nil, err
 	}
 	name := "role-" + role
-	if intent != nil {
-		var st unix.Stat_t
-		if e := unix.Fstatat(int(p.dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(e, unix.ENOENT) {
-			return nil, ErrStrictRefused
+	beforeMkdir := func() error {
+		if intent != nil {
+			var st unix.Stat_t
+			if e := unix.Fstatat(int(p.dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(e, unix.ENOENT) {
+				return ErrStrictRefused
+			}
+			if e := intent(ContainmentIdentity{Device: p.identity.device, Inode: p.identity.inode}); e != nil {
+				return e
+			}
 		}
-		if err = intent(ContainmentIdentity{Device: p.identity.device, Inode: p.identity.inode}); err != nil {
-			return nil, err
-		}
+		return nil
 	}
-	if err = unix.Mkdirat(int(p.dir.Fd()), name, 0755); err != nil && (intent != nil || !errors.Is(err, unix.EEXIST)) {
-		return nil, ErrStrictRefused
-	}
-	child := &Prepared{strictPreparedState: &strictPreparedState{parent: p, host: p.host, limits: map[string]*os.File{}, expected: map[string]string{}, entryName: name, start: func(cmd *exec.Cmd) error { return cmd.Start() }}}
-	defer func() {
-		if err != nil {
-			child.closeFiles()
-		}
-	}()
-	fd, e := unix.FcntlInt(p.dir.Fd(), unix.F_DUPFD_CLOEXEC, 0)
-	if e != nil {
-		return nil, ErrStrictUnsupported
-	}
-	child.entryParent = os.NewFile(uintptr(fd), name+"-parent")
-	child.dir, e = strictOpen(p.dir, name, unix.O_RDONLY|unix.O_DIRECTORY)
-	if e != nil {
-		return nil, ErrStrictRefused
-	}
-	child.identity, e = strictID(child.dir)
-	if e != nil {
-		return nil, ErrStrictRefused
-	}
-	strictReservations.Lock()
-	if strictReservations.held[child.identity] {
-		strictReservations.Unlock()
-		return nil, ErrStrictState
-	}
-	strictReservations.held[child.identity] = true
-	strictReservations.Unlock()
-	defer func() {
-		if err != nil {
-			strictReservations.Lock()
-			delete(strictReservations.held, child.identity)
-			strictReservations.Unlock()
-		}
-	}()
-	child.events, e = strictOpen(child.dir, "cgroup.events", unix.O_RDONLY)
-	if e != nil {
-		return nil, ErrStrictUnsupported
-	}
-	child.kill, e = strictOpen(child.dir, "cgroup.kill", unix.O_WRONLY)
-	if e != nil {
-		return nil, ErrStrictUnsupported
-	}
-	if populated, e := strictPopulation(child.events); e != nil || populated {
-		return nil, ErrStrictRefused
+	allowExisting := intent == nil
+	child, err := pinChild(p, name, beforeMkdir, allowExisting)
+	if err != nil {
+		return nil, err
 	}
 	return child, nil
 }

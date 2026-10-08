@@ -112,6 +112,13 @@ type ExecBackend struct {
 	// tier. Instance, seed and sidecar share the cgroup, so they share the
 	// tier — a seed's first-boot cost is that instance's work.
 	Tier func(registry.Route) cgroup.Limit
+	// GenContainment selects the generation layout (zero-downtime spec
+	// §7.3, §7.6): each instance spawn gets its own child cgroup g<n> (or
+	// the carlos-instance-gen@<id>:<n> unit for a nested host) under a
+	// parent that holds no processes. False, the zero value, is today's
+	// layout byte for byte: one cgroup per host and carlos-instance@. Set
+	// only by plan 5's CARLOS_SWAP wiring.
+	GenContainment bool
 	// Logs, when non-nil, gets each instance and seed child's stdout/stderr
 	// teed in line-wise for `carlos logs` (spec §5) — journald keeps every
 	// byte it got before. Nil (tests, a box without the shipping loop)
@@ -799,7 +806,11 @@ func (b *ExecBackend) seedChild(ctx context.Context, rt registry.Route) error {
 	// cost is that instance's work. No CleanupHost here — the instance spawn
 	// reuses the dir moments later, and its exit path (or the next agent
 	// start's sweep) removes it.
-	cmd, settle, err := b.spawnInCgroup(rt, func() *exec.Cmd {
+	child, _, perr := b.placeFor(spawnSeed, 0)
+	if perr != nil {
+		return perr
+	}
+	cmd, settle, err := b.spawnInCgroupAt(rt, child, false, func() *exec.Cmd {
 		cmd := exec.CommandContext(ctx, b.liveLink(host), argv...)
 		// The control-channel vars are agent-owned in BOTH directions here too
 		// (Start's discipline, see withoutVars), and here they are always
@@ -836,6 +847,7 @@ func (b *ExecBackend) seedChild(ctx context.Context, rt registry.Route) error {
 	if err == nil {
 		err = cmd.Wait()
 		settle()
+		b.Cgroups.RemoveChild(host, child) // the seed's own child only; no-op for "" (flag off)
 	}
 	if err != nil {
 		// WaitDelay reports on the SUCCESS path too: a seed that exits 0 after
@@ -1139,11 +1151,11 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	p := b.pathsFor(rt)
 	switch p.layout {
 	case LayoutNested:
-		return b.startUnitAt(ctx, rt, rt.Socket)
+		return b.startUnitAt(ctx, rt, rt.Socket, 0)
 	case LayoutFenced, LayoutConflict:
 		return nil, "", fmt.Errorf("%s: refusing to wake: %s", rt.Host, p.reason)
 	}
-	return b.startChildAt(ctx, rt, rt.Socket)
+	return b.startChildAt(ctx, rt, rt.Socket, 0)
 }
 
 // StartGen is Start for generation n (zero-downtime spec §7.1). perGen false
@@ -1177,7 +1189,7 @@ func (b *ExecBackend) StartGen(ctx context.Context, rt registry.Route, n uint64,
 	switch p.layout {
 	case LayoutNested:
 		// prepareAt removes the stale file at sock for the nested layout.
-		proc, ver, err = b.startUnitAt(ctx, rt, sock)
+		proc, ver, err = b.startUnitAt(ctx, rt, sock, n)
 	case LayoutFenced, LayoutConflict:
 		return nil, Gen{}, fmt.Errorf("%s: refusing to wake: %s", rt.Host, p.reason)
 	default:
@@ -1193,7 +1205,7 @@ func (b *ExecBackend) StartGen(ctx context.Context, rt registry.Route, n uint64,
 				return nil, Gen{}, fmt.Errorf("%s: generation socket: %w", rt.Host, err)
 			}
 		}
-		proc, ver, err = b.startChildAt(ctx, rt, sock)
+		proc, ver, err = b.startChildAt(ctx, rt, sock, n)
 	}
 	if err != nil {
 		return proc, Gen{}, err
@@ -1225,11 +1237,17 @@ func clearOwnGenSocket(sock string) error {
 // startChildAt is Start's exec-child body (flat and foreign layouts):
 // exec of the versioned binary directly, exactly as before nested layouts
 // existed. sock is the app socket this spawn binds: rt.Socket, or a
-// generation socket (StartGen).
-func (b *ExecBackend) startChildAt(ctx context.Context, rt registry.Route, sock string) (Proc, string, error) {
+// generation socket (StartGen). n is the generation this spawn is (StartGen's
+// n; 0 from Start). It only places the spawn's cgroup, and only under
+// GenContainment (placeFor).
+func (b *ExecBackend) startChildAt(ctx context.Context, rt registry.Route, sock string, n uint64) (Proc, string, error) {
 	host := rt.Host
 	paths := b.pathsFor(rt)
 	dbPath := paths.dbPath
+	child, ownTier, err := b.placeFor(spawnInstance, n)
+	if err != nil {
+		return nil, "", err
+	}
 
 	// Exec exactly what a systemd unit would: the per-instance live symlink
 	// (<OptDir>/live/<host> → a staged version), same --socket/--db flags,
@@ -1342,7 +1360,7 @@ func (b *ExecBackend) startChildAt(ctx context.Context, rt registry.Route, sock 
 	// carlos-exec@<host> and the sampler can account it. build may run
 	// twice — the manager's clone3-refusal fallback — so everything about
 	// the Cmd is configured inside it.
-	cmd, settle, err := b.spawnInCgroup(rt, func() *exec.Cmd {
+	cmd, settle, err := b.spawnInCgroupAt(rt, child, ownTier, func() *exec.Cmd {
 		cmd := exec.Command(bin, "--socket", sock, "--db", dbPath)
 		cmd.Env = childEnv(childVars)
 		// The child logs through the agent's own stderr/stdout (journald
@@ -1387,6 +1405,7 @@ func (b *ExecBackend) startChildAt(ctx context.Context, rt registry.Route, sock 
 		// A strict child's group is drained and closed before anything
 		// reads this exit as a stop (p.done closes below).
 		settle()
+		b.Cgroups.RemoveChild(host, child) // no-op for "" (flag off)
 		// Last exiter wins: rmdir refuses while the sidecar (same host
 		// cgroup) is still alive, and that failure is tolerated.
 		b.cleanupHost(host)
@@ -1485,14 +1504,22 @@ func (b *ExecBackend) normalizeSocketMode(rt registry.Route, sock string, proc P
 // started by the root instance-control channel from a launch file rather
 // than exec'd directly. The agent has no privilege to enter the tenant's
 // namespace, only the control service does.
-func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock string) (Proc, string, error) {
+//
+// n is the generation this spawn is (StartGen's n; 0 from Start). Under
+// GenContainment it selects the carlos-instance-gen@<id>:<n> unit and its
+// generation-keyed files (unitGen); otherwise it is ignored.
+func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock string, n uint64) (Proc, string, error) {
 	if err := b.nestedGate(rt); err != nil {
+		return nil, "", err
+	}
+	gen, err := b.unitGen(n)
+	if err != nil {
 		return nil, "", err
 	}
 	if err := b.ensureLiveLink(ctx, rt.Host); err != nil {
 		return nil, "", err
 	}
-	p, ctl, logs, fileEnv, err := b.prepareAt(rt, instancectl.RoleRun, sock)
+	p, ctl, logs, fileEnv, err := b.prepareAt(rt, instancectl.RoleRun, sock, gen)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1505,14 +1532,25 @@ func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock s
 	}
 	childVars := b.agentOwnedVars(rt, sock+".control", fileEnv, ctl != nil)
 	argv := []string{b.liveLink(rt.Host), "--socket", sock, "--db", p.dbPath}
-	if err := b.writeLaunch(p, instancectl.RoleRun, rt.Host, argv, childEnv(childVars)); err != nil {
+	if err := b.writeLaunchFor(p, instancectl.RoleRun, gen, rt.Host, argv, childEnv(childVars)); err != nil {
 		return fail(err)
 	}
 	// Read the symlink immediately before the start, same fail-safe
 	// direction as startChild: a concurrent repoint at worst records the
 	// older version (one extra convergence cycle), never the newer.
 	spawnVer, _ := b.LiveVersion(rt.Host)
-	inv, err := b.Control.Start(ctx, rt.Host, instancectl.RoleRun, b.tier(rt).MemoryMax)
+	inv, err := b.startRole(ctx, rt, instancectl.RoleRun, gen)
+	if gen != 0 && (err != nil || inv == "") {
+		if err == nil {
+			err = fmt.Errorf("%s exited before it was observed", unitName(instancectl.RoleRun, rt.Host, gen))
+		}
+		if kerr := b.killFailedGen(ctx, rt, gen); kerr != nil {
+			// Nothing is released: the generation may still be running.
+			return nil, "", fmt.Errorf("%s: start unit: %w; %w: %v", rt.Host, err, errGenUnproven, kerr)
+		}
+		_ = os.Remove(filepath.Join(p.dataDir, instancectl.GenLaunchFileName(gen)))
+		return fail(fmt.Errorf("%s: start unit: %w", rt.Host, err))
+	}
 	if err != nil {
 		return fail(fmt.Errorf("%s: start unit: %w", rt.Host, err))
 	}
@@ -1520,10 +1558,10 @@ func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock s
 		// The server read the invocation after the start and found none:
 		// the unit already exited (plan 2 final review). Nothing is
 		// running, so there is nothing to stop; the wake failed.
-		return fail(fmt.Errorf("%s: %s exited before it was observed", rt.Host, instancectl.UnitName(instancectl.RoleRun, rt.Host)))
+		return fail(fmt.Errorf("%s: %s exited before it was observed", rt.Host, unitName(instancectl.RoleRun, rt.Host, gen)))
 	}
-	log.Printf("activator: %s: started %s memory.max=%d", rt.Host, instancectl.UnitName(instancectl.RoleRun, rt.Host), b.tier(rt).MemoryMax)
-	up := b.newUnitProc(rt, instancectl.RoleRun, p, inv, ctl, logs)
+	log.Printf("activator: %s: started %s memory.max=%d", rt.Host, unitName(instancectl.RoleRun, rt.Host, gen), b.tier(rt).MemoryMax)
+	up := b.newUnitProcFor(rt, instancectl.RoleRun, gen, p, inv, ctl, logs)
 	if b.Cache != nil {
 		// A fresh process for this host is exactly the moment its cached
 		// content becomes suspect, same rule as startChild.
@@ -1554,6 +1592,25 @@ func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock s
 	}
 	b.normalizeSocketMode(rt, sock, up)
 	return up, spawnVer, nil
+}
+
+// killFailedGen ends a generation whose start failed or answered no
+// invocation. The start may have succeeded with its answer lost, so the
+// generation is killed and proven empty (StopGen with kill) on a budget the
+// caller's context cannot cancel. nil is that proof. With no generation
+// channel StartGen was never sent, so nothing was started.
+func (b *ExecBackend) killFailedGen(ctx context.Context, rt registry.Route, gen uint64) error {
+	gc, err := b.genControl()
+	if err != nil {
+		return nil
+	}
+	kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), instancectl.DeadlineControl)
+	defer cancel()
+	if err := gc.StopGen(kctx, rt.Host, gen, true); err != nil {
+		log.Printf("activator: %s: kill %s after a failed start: %v", rt.Host, unitName(instancectl.RoleRun, rt.Host, gen), err)
+		return err
+	}
+	return nil
 }
 
 // nestedGate is the pre-flight check every nested spawn path runs first: no
@@ -1794,10 +1851,14 @@ func (b *ExecBackend) startSidecarChild(_ context.Context, rt registry.Route) (P
 	if err != nil {
 		return nil, fmt.Errorf("read sidecar env: %w", err)
 	}
+	child, _, err := b.placeFor(spawnSidecar, 0)
+	if err != nil {
+		return nil, err
+	}
 	// Same host cgroup as the instance: a sidecar's load is that instance's
 	// work, and attributing it elsewhere would be a lie in the other
 	// direction.
-	cmd, settle, err := b.spawnInCgroup(rt, func() *exec.Cmd {
+	cmd, settle, err := b.spawnInCgroupAt(rt, child, false, func() *exec.Cmd {
 		cmd := exec.Command(b.liveLink(rt.Host), "sidecar", "run")
 		cmd.Env = childEnv(fileEnv)
 		// Like the instance child: logs through the agent's own streams
@@ -1813,6 +1874,7 @@ func (b *ExecBackend) startSidecarChild(_ context.Context, rt registry.Route) (P
 	go func() {
 		p.err = cmd.Wait()
 		settle()
+		b.Cgroups.RemoveChild(rt.Host, child) // no-op for "" (flag off)
 		b.cleanupHost(rt.Host)
 		close(p.done)
 	}()

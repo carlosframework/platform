@@ -314,9 +314,10 @@ func (s *Server) diskRoom() error {
 	return nil
 }
 
-// refuseStart answers a start the disk or the exe layout cannot take. It
-// reports whether it answered.
-func (s *Server) refuseStart(w http.ResponseWriter, host, unit string) bool {
+// refuseStart answers a start the disk or the exe layout cannot take. exe
+// lays out the unit's view of its build (ensureHostExe, or ensureGenExe
+// for a generation). It reports whether it answered.
+func (s *Server) refuseStart(w http.ResponseWriter, host, unit string, exe func() error) bool {
 	if err := s.diskRoom(); err != nil {
 		s.logf("instance-control: %s: not starting %s: %v", host, unit, err)
 		status := http.StatusBadGateway
@@ -326,8 +327,8 @@ func (s *Server) refuseStart(w http.ResponseWriter, host, unit string) bool {
 		http.Error(w, "not starting "+unit+": "+err.Error(), status)
 		return true
 	}
-	if s.ExeRoot != "" {
-		if err := s.ensureHostExe(host); err != nil {
+	if s.ExeRoot != "" && exe != nil {
+		if err := exe(); err != nil {
 			http.Error(w, "exe: "+err.Error(), http.StatusBadGateway)
 			return true
 		}

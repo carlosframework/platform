@@ -35,11 +35,15 @@ type unitProc struct {
 	unit, slice string
 	invocation  string
 	runDir      string
-	ctl         *edge.ControlListener
-	logs        *logListener
-	exited      atomic.Bool
-	done        chan struct{}
-	closeOnce   atomic.Bool
+	// gen is the generation of a carlos-instance-gen@ unit, 0 for the
+	// original templates; dataDir holds its launch file.
+	gen       uint64
+	dataDir   string
+	ctl       *edge.ControlListener
+	logs      *logListener
+	exited    atomic.Bool
+	done      chan struct{}
+	closeOnce atomic.Bool
 	// listenersArmed guards the done-watcher goroutine Stop's ctx.Done
 	// branch starts: several callers bound their wait on Stop shorter than
 	// the unit may actually take to die (a sidecar co-stop, a discarded
@@ -53,13 +57,44 @@ type unitProc struct {
 	// stop on its own. It is instead the proof that our own invocation is
 	// already over (see observe).
 	stopRequested atomic.Bool
+	// genFilesGone is set once a stop of this generation succeeded: the
+	// control service removed the unit's drop-in and exe layout with it,
+	// so finaliseGen need not ask again.
+	genFilesGone atomic.Bool
 }
 
 func (b *ExecBackend) newUnitProc(rt registry.Route, role instancectl.Role, p instancePaths, inv string, ctl *edge.ControlListener, logs *logListener) *unitProc {
-	up := &unitProc{b: b, rt: rt, role: role, unit: instancectl.UnitName(role, rt.Host), slice: instancectl.SliceName(rt.Host),
-		invocation: inv, runDir: p.runDir, ctl: ctl, logs: logs, done: make(chan struct{})}
+	return b.newUnitProcFor(rt, role, 0, p, inv, ctl, logs)
+}
+
+func (b *ExecBackend) newUnitProcFor(rt registry.Route, role instancectl.Role, gen uint64, p instancePaths, inv string, ctl *edge.ControlListener, logs *logListener) *unitProc {
+	up := &unitProc{b: b, rt: rt, role: role, gen: gen, unit: unitName(role, rt.Host, gen), slice: instancectl.SliceName(rt.Host),
+		invocation: inv, runDir: p.runDir, dataDir: p.dataDir, ctl: ctl, logs: logs, done: make(chan struct{})}
 	go b.observe(up)
 	return up
+}
+
+// unitName is the unit a role of host runs as: the original template's, or
+// generation gen's (zero-downtime spec §7.6).
+func unitName(role instancectl.Role, host string, gen uint64) string {
+	if gen == 0 {
+		return instancectl.UnitName(role, host)
+	}
+	return instancectl.GenUnitName(host, gen)
+}
+
+// stopRole stops one role's unit: the original template's through Control,
+// a generation's through GenControl. A generation stop never touches a
+// sibling generation.
+func (b *ExecBackend) stopRole(ctx context.Context, host string, role instancectl.Role, gen uint64) error {
+	if gen == 0 {
+		return b.Control.Stop(ctx, host, role)
+	}
+	gc, err := b.genControl()
+	if err != nil {
+		return err
+	}
+	return gc.StopGen(ctx, host, gen, false)
 }
 
 func (p *unitProc) Exited() bool { return p.exited.Load() }
@@ -75,7 +110,7 @@ func (p *unitProc) Stop(ctx context.Context) error {
 		// still fire its own foreign-invocation stop for the same unit.
 		p.stopRequested.Store(true)
 		sctx, cancel := context.WithTimeout(ctx, instancectl.DeadlineControl)
-		err := p.b.Control.Stop(sctx, p.rt.Host, p.role)
+		err := p.stopUnit(sctx)
 		cancel()
 		if err != nil {
 			log.Printf("activator: stop %s %s: %v", p.rt.Host, p.role, err)
@@ -100,6 +135,36 @@ func (p *unitProc) Stop(ctx context.Context) error {
 			}()
 		}
 		return ErrStillRunning
+	}
+}
+
+// stopUnit asks the control service to stop this proc's unit. For a
+// generation, a stop that succeeded also removed the unit's files there.
+func (p *unitProc) stopUnit(ctx context.Context) error {
+	err := p.b.stopRole(ctx, p.rt.Host, p.role, p.gen)
+	if err == nil && p.gen != 0 {
+		p.genFilesGone.Store(true)
+	}
+	return err
+}
+
+// finaliseGen removes a generation's files once observe has proven it
+// gone (generation numbers are never reused, so nothing else would): its
+// launch file here, and the control service's drop-in and exe layout
+// through a stop of the inactive unit, unless a stop of ours already
+// removed them. Never called while termination is unproven.
+func (p *unitProc) finaliseGen() {
+	if p.gen == 0 {
+		return
+	}
+	p.removeLaunch()
+	if p.genFilesGone.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), instancectl.DeadlineControl)
+	defer cancel()
+	if err := p.stopUnit(ctx); err != nil {
+		log.Printf("activator: %s: remove the files of %s: %v", p.rt.Host, p.unit, err)
 	}
 }
 
@@ -171,7 +236,7 @@ func (b *ExecBackend) observe(p *unitProc) {
 		if foreign && !foreignStopped && !p.stopRequested.Load() {
 			log.Printf("activator: %s: unit restarted outside the activator (invocation %s, ours %s); stopping it", p.rt.Host, inv, p.invocation)
 			sctx, scancel := context.WithTimeout(context.Background(), instancectl.DeadlineControl)
-			if err := b.Control.Stop(sctx, p.rt.Host, p.role); err != nil {
+			if err := p.stopUnit(sctx); err != nil {
 				log.Printf("activator: %s: stop foreign invocation: %v", p.rt.Host, err)
 			}
 			scancel()
@@ -208,6 +273,7 @@ func (b *ExecBackend) observe(p *unitProc) {
 				} else {
 					emitEvent(b.Logs, p.rt, "warn", "instance exited (status unknown: restarted outside the activator)")
 				}
+				p.finaliseGen()
 				p.exited.Store(true)
 				// Stop closes the listeners when it observes done; a crash
 				// nobody is stopping yet leaves them for the sweeper's
@@ -268,8 +334,15 @@ func exitLevel(rec instancectl.ExitRecord, ok bool) string {
 	return "warn"
 }
 
+func (p *unitProc) recordName() string {
+	if p.gen == 0 {
+		return instancectl.ExitRecordName(p.role, p.invocation)
+	}
+	return instancectl.GenExitRecordName(p.gen, p.invocation)
+}
+
 func (p *unitProc) readRecord() (instancectl.ExitRecord, bool) {
-	raw, err := instancefs.ReadBeneathLimit(p.runDir, instancectl.ExitRecordName(p.role, p.invocation), 4096)
+	raw, err := instancefs.ReadBeneathLimit(p.runDir, p.recordName(), 4096)
 	if err != nil {
 		return instancectl.ExitRecord{}, false
 	}
@@ -286,7 +359,17 @@ func (p *unitProc) readRecord() (instancectl.ExitRecord, bool) {
 // the remove, leaves nothing worse than what prepare's own stale-record
 // sweep would have cleared on the NEXT invocation anyway.
 func (p *unitProc) removeRecord() {
-	_ = os.Remove(filepath.Join(p.runDir, instancectl.ExitRecordName(p.role, p.invocation)))
+	_ = os.Remove(filepath.Join(p.runDir, p.recordName()))
+}
+
+// removeLaunch deletes a generation's launch file once the generation is
+// proven gone. Generation numbers are never reused, so nothing else would.
+// The original templates' launch file is rewritten by every start and is
+// left alone. os.Remove never follows the final component.
+func (p *unitProc) removeLaunch() {
+	if p.gen != 0 && p.dataDir != "" {
+		_ = os.Remove(filepath.Join(p.dataDir, instancectl.GenLaunchFileName(p.gen)))
+	}
 }
 
 // cgroupRoot is CgroupRoot with the nil default applied.

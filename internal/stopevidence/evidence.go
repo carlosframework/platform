@@ -25,7 +25,11 @@ type Inputs struct {
 	Host       string
 	Generation uint64
 	Fence      *activator.StopEvidence
-	Cgroup     interface {
+	// Cgroup is the host's PARENT handle (cgroup.Manager.OpenCleanup), never
+	// one generation's child: under the generation layout the parent is
+	// empty only when every generation is (zero-downtime spec §7.3), and its
+	// Members walks every cgroup below it.
+	Cgroup interface {
 		Populated() (bool, error)
 		Members() ([]int, error)
 	}

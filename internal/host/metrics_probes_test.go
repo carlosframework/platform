@@ -263,3 +263,38 @@ func TestDBFileBytes(t *testing.T) {
 		t.Fatalf("a directory = %d, want nil", *got)
 	}
 }
+
+// A generation parent (zero-downtime spec §7.3) holds no process of its
+// own, so its cgroup.procs is empty while its generations run. It must
+// still be sampled, under its own name: its memory, cpu, io and pids
+// files already count the whole subtree.
+func TestListExecCgroupsCountsAGenerationParent(t *testing.T) {
+	root := t.TempDir()
+	mk := func(rel, file, body string) {
+		t.Helper()
+		dir := filepath.Join(root, rel)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if file != "" {
+			if err := os.WriteFile(filepath.Join(dir, file), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	mk("carlos-exec@flat.example.com", "cgroup.procs", "1234\n")
+	mk("carlos-exec@gens.example.com", "cgroup.procs", "")
+	mk("carlos-exec@gens.example.com", "cgroup.events", "populated 1\nfrozen 0\n")
+	mk("carlos-exec@gens.example.com/g7", "cgroup.procs", "5678\n")
+	mk("carlos-exec@empty.example.com", "cgroup.procs", "")
+	mk("carlos-exec@empty.example.com", "cgroup.events", "populated 0\nfrozen 0\n")
+
+	got := listExecCgroups(root)
+	names := map[string]bool{}
+	for _, u := range got {
+		names[u.name] = true
+	}
+	if len(got) != 2 || !names["carlos-exec@flat.example.com"] || !names["carlos-exec@gens.example.com"] {
+		t.Fatalf("sampled %+v, want the flat host and the populated generation parent", got)
+	}
+}

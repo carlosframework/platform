@@ -265,10 +265,23 @@ func listExecCgroups(root string) []unitCgroup {
 		}
 		dir := filepath.Join(root, entry.Name())
 		procs, err := os.ReadFile(filepath.Join(dir, "cgroup.procs"))
-		if err != nil || len(strings.TrimSpace(string(procs))) == 0 {
+		if err != nil {
+			continue
+		}
+		// A generation parent (zero-downtime spec §7.3) holds no process of
+		// its own; its generations do. cgroup.events "populated 1" is the
+		// kernel's word that something under it is alive.
+		if len(strings.TrimSpace(string(procs))) == 0 && !subtreePopulated(dir) {
 			continue
 		}
 		units = append(units, unitCgroup{name: entry.Name(), dir: dir})
 	}
 	return units
+}
+
+// subtreePopulated reports whether dir's cgroup.events says a process is
+// alive anywhere under it. Unreadable is no: absence is the data.
+func subtreePopulated(dir string) bool {
+	b, err := os.ReadFile(filepath.Join(dir, "cgroup.events"))
+	return err == nil && strings.Contains(string(b), "populated 1")
 }

@@ -31,14 +31,17 @@ import (
 // and stale records cleared. It returns the listeners so the caller can
 // hand them to the proc or close them on a failed start.
 func (b *ExecBackend) prepare(rt registry.Route, role instancectl.Role) (instancePaths, *edge.ControlListener, *logListener, map[string]string, error) {
-	return b.prepareAt(rt, role, rt.Socket)
+	return b.prepareAt(rt, role, rt.Socket, 0)
 }
 
 // prepareAt is prepare for a run role whose app socket is sock: rt.Socket,
 // or a generation socket (StartGen, zero-downtime spec §7.1). Only the
 // file at sock is removed, never a sibling generation's, and the control
 // listener binds sock + ".control". The seed and sidecar roles ignore sock.
-func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock string) (instancePaths, *edge.ControlListener, *logListener, map[string]string, error) {
+// gen is the generation unit being prepared (0 for the original templates):
+// it keys the log socket and the exit records cleared (zero-downtime spec
+// §7.6).
+func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock string, gen uint64) (instancePaths, *edge.ControlListener, *logListener, map[string]string, error) {
 	p := b.pathsFor(rt)
 	if err := os.MkdirAll(p.dataDir, 0o700); err != nil {
 		return p, nil, nil, nil, err
@@ -46,7 +49,7 @@ func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock s
 	if err := os.MkdirAll(p.runDir, 0o750|os.ModeSetgid); err != nil {
 		return p, nil, nil, nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(b.logSocket(rt.Host, role)), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(b.logSocketFor(rt.Host, role, gen)), 0o700); err != nil {
 		return p, nil, nil, nil, err
 	}
 	var env map[string]string
@@ -75,7 +78,7 @@ func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock s
 	// this one.
 	if entries, err := os.ReadDir(p.runDir); err == nil {
 		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), "exit."+string(role)+".") {
+			if strings.HasPrefix(e.Name(), exitPrefix(role, gen)) {
 				_ = os.Remove(filepath.Join(p.runDir, e.Name()))
 			}
 		}
@@ -99,7 +102,7 @@ func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock s
 		_ = os.Remove(sock)
 		ctl = b.listenControl(rt, sock+".control", p.envFile)
 	}
-	logs, err := listenLogs(b.logSocket(rt.Host, role), b.logEmitter(rt))
+	logs, err := listenLogs(b.logSocketFor(rt.Host, role, gen), b.logEmitter(rt))
 	if err != nil {
 		if ctl != nil {
 			ctl.Close()
@@ -107,6 +110,17 @@ func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock s
 		return p, nil, nil, nil, fmt.Errorf("log listener for %s %s: %w", rt.Host, role, err)
 	}
 	return p, ctl, logs, env, nil
+}
+
+// exitPrefix is the exit records prepare clears before a start: this
+// role's for the original templates, this generation's alone otherwise.
+// A sibling generation's record is never touched (zero-downtime spec
+// §7.6).
+func exitPrefix(role instancectl.Role, gen uint64) string {
+	if gen == 0 {
+		return "exit." + string(role) + "."
+	}
+	return instancectl.GenExitPrefix(gen)
 }
 
 // listenControl binds the control socket exactly as startChild does for an
@@ -134,9 +148,21 @@ func (b *ExecBackend) listenControl(rt registry.Route, control, envPath string) 
 	return ctl
 }
 
-// logSocket is the role's log socket path, honouring the test override of
-// the run directory (RunDirOverride).
+// logSocket is logSocketFor for the original templates.
 func (b *ExecBackend) logSocket(host string, role instancectl.Role) string {
+	return b.logSocketFor(host, role, 0)
+}
+
+// logSocketFor is the role's log socket path, keyed by generation for a
+// generation unit, honouring the test override of the run directory
+// (RunDirOverride).
+func (b *ExecBackend) logSocketFor(host string, role instancectl.Role, gen uint64) string {
+	if gen != 0 {
+		if b.RunDirOverride != "" {
+			return filepath.Join(b.RunDirOverride, "logs", instancectl.GenKey(host, gen)+".run.sock")
+		}
+		return instancectl.GenLogSocket(host, gen)
+	}
 	if b.RunDirOverride != "" {
 		return filepath.Join(b.RunDirOverride, "logs", provision.InstanceID(host)+"."+string(role)+".sock")
 	}
@@ -151,15 +177,25 @@ func (b *ExecBackend) logEmitter(rt registry.Route) func(string) {
 	return func(line string) { b.Logs.App(release.RouteAccount(rt), rt.App, rt.Host, line) }
 }
 
-// writeLaunch writes launch.<role>.json atomically into the instance
-// directory (design §6.2). The env is childEnv's deduplicated list; the
-// trampoline execs it as is.
+// writeLaunch is writeLaunchFor for the original templates.
 func (b *ExecBackend) writeLaunch(p instancePaths, role instancectl.Role, host string, argv, env []string) error {
+	return b.writeLaunchFor(p, role, 0, host, argv, env)
+}
+
+// writeLaunchFor writes the launch file atomically into the instance
+// directory (design §6.2): launch.<role>.json, or launch.gen.<n>.json for a
+// generation (zero-downtime spec §7.6). The env is childEnv's deduplicated
+// list; the trampoline execs it as is.
+func (b *ExecBackend) writeLaunchFor(p instancePaths, role instancectl.Role, gen uint64, host string, argv, env []string) error {
 	raw, err := json.MarshalIndent(instancectl.Launch{Schema: instancectl.LaunchSchema, Host: host, Argv: argv, Env: env}, "", "  ")
 	if err != nil {
 		return err
 	}
-	return instancefs.WriteAtomic(p.dataDir, instancectl.LaunchFileName(role), append(raw, '\n'), 0o600)
+	name := instancectl.LaunchFileName(role)
+	if gen != 0 {
+		name = instancectl.GenLaunchFileName(gen)
+	}
+	return instancefs.WriteAtomic(p.dataDir, name, append(raw, '\n'), 0o600)
 }
 
 // readEnvFileBeneath is readEnvFile through instancefs: a nested host's env

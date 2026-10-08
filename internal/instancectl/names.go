@@ -14,6 +14,8 @@ package instancectl
 
 import (
 	"fmt"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -93,12 +95,105 @@ func SliceName(host string) string {
 	return "carlos-instances-" + Escape(provision.InstanceID(host)) + ".slice"
 }
 
+// UnitPrefixGen is the generation template (zero-downtime deploys spec
+// §7.6): one instance per spawn of a host's run role. The three templates
+// above stay for every box and binary still running them.
+const UnitPrefixGen = "carlos-instance-gen@"
+
+// GenInstance is the generation template's unescaped instance string,
+// "<iid>:<n>" (%I inside the unit). No instance ID holds ':'.
+func GenInstance(host string, n uint64) string {
+	return provision.InstanceID(host) + ":" + strconv.FormatUint(n, 10)
+}
+
+// ParseGenInstance splits "<iid>:<n>", the trampoline's and the exit
+// writer's half of §7.6. n is canonical decimal and never 0. iid is
+// non-empty and holds no ':', '/' or NUL, and is neither "." nor "..".
+func ParseGenInstance(s string) (iid string, n uint64, ok bool) {
+	i := strings.LastIndexByte(s, ':')
+	if i <= 0 {
+		return "", 0, false
+	}
+	iid, num := s[:i], s[i+1:]
+	n, err := strconv.ParseUint(num, 10, 64)
+	if err != nil || n == 0 || strconv.FormatUint(n, 10) != num {
+		return "", 0, false
+	}
+	if strings.ContainsAny(iid, ":/\x00") || iid == "." || iid == ".." {
+		return "", 0, false
+	}
+	return iid, n, true
+}
+
+// GenUnitName is carlos-instance-gen@<Escape(GenInstance(host, n))>.service.
+func GenUnitName(host string, n uint64) string {
+	return UnitPrefixGen + Escape(GenInstance(host, n)) + ".service"
+}
+
+// ParseGenUnitName recognises a generation unit and returns its ESCAPED
+// instance ID (systemd reports names escaped) and its generation.
+func ParseGenUnitName(unit string) (esc string, n uint64, ok bool) {
+	body, found := strings.CutSuffix(unit, ".service")
+	if !found {
+		return "", 0, false
+	}
+	inst, found := strings.CutPrefix(body, UnitPrefixGen)
+	if !found {
+		return "", 0, false
+	}
+	return ParseGenInstance(inst)
+}
+
+// GenKeyOf and GenKey key a generation's files: its executable mount
+// directory and its log socket (spec §7.6). It is "<iid>@<n>", not the
+// unit's "<iid>:<n>", because ':' is BindPaths='s field separator. No host
+// and no instance ID holds '@', so a key never meets a legacy name.
+func GenKeyOf(iid string, n uint64) string { return iid + "@" + strconv.FormatUint(n, 10) }
+
+func GenKey(host string, n uint64) string { return GenKeyOf(provision.InstanceID(host), n) }
+
+// GenLogSocket is the generation's run log socket:
+// /run/carlos/logs/<GenKey>.run.sock.
+func GenLogSocket(host string, n uint64) string {
+	return filepath.Join(provision.SocketDir, "logs", GenKey(host, n)+".run.sock")
+}
+
+// Unescape is Escape's inverse for the names this platform produces:
+// "\xHH" becomes the byte and "-" becomes "/". It reports false on a
+// malformed escape.
+func Unescape(s string) (string, bool) {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '-':
+			b.WriteByte('/')
+		case c == '\\':
+			if i+3 >= len(s) || s[i+1] != 'x' {
+				return "", false
+			}
+			v, err := strconv.ParseUint(s[i+2:i+4], 16, 8)
+			if err != nil {
+				return "", false
+			}
+			b.WriteByte(byte(v))
+			i += 3
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String(), true
+}
+
 // ParseUnitName recognises the three templates' instances and returns the
 // role and the ESCAPED identifier (systemd reports names escaped). Anything
 // else, including a template with no instance, is not ours.
 func ParseUnitName(unit string) (Role, string, bool) {
 	if !strings.HasSuffix(unit, ".service") {
 		return "", "", false
+	}
+	if esc, _, ok := ParseGenUnitName(unit); ok {
+		// A generation unit runs in its host's slice, as the run role.
+		return RoleRun, esc, true
 	}
 	body := strings.TrimSuffix(unit, ".service")
 	for _, p := range []struct {
@@ -133,6 +228,10 @@ type Launch struct {
 // LaunchFileName is "launch.<role>.json" inside the instance directory.
 func LaunchFileName(role Role) string { return "launch." + string(role) + ".json" }
 
+// GenLaunchFileName is generation n's launch file in the instance
+// directory: "launch.gen.<n>.json".
+func GenLaunchFileName(n uint64) string { return "launch.gen." + strconv.FormatUint(n, 10) + ".json" }
+
 // ExitRecord is the advisory record the unit's ExecStopPost leaves in the
 // instance's run directory (design §6.5). It decides the wording of the
 // member-facing event line and nothing else.
@@ -148,6 +247,15 @@ type ExitRecord struct {
 func ExitRecordName(role Role, invocation string) string {
 	return "exit." + string(role) + "." + invocation + ".json"
 }
+
+// GenExitRecordName is generation n's exit record: "exit.gen.<n>.<inv>.json".
+// It is never under "exit.run.", which prepare sweeps for the run role.
+func GenExitRecordName(n uint64, invocation string) string {
+	return GenExitPrefix(n) + invocation + ".json"
+}
+
+// GenExitPrefix is every exit record of generation n.
+func GenExitPrefix(n uint64) string { return "exit.gen." + strconv.FormatUint(n, 10) + "." }
 
 // ProbeDirName is the instance directory the readiness probe runs in. It
 // starts with an underscore, which no valid host does, so it can never

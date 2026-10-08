@@ -82,3 +82,25 @@ func TestWriteExitRecordRefusesAnInvocationThatIsNotAName(t *testing.T) {
 		t.Error("an invocation id with a path separator was accepted")
 	}
 }
+
+func TestWriteExitRecordKeysAGenerationRecordByGeneration(t *testing.T) {
+	run := t.TempDir()
+	iid := "h.example.com"
+	if err := os.MkdirAll(filepath.Join(run, "instances", iid), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)
+	env := envOf(map[string]string{"INVOCATION_ID": "deadbeefdeadbeefdeadbeefdeadbeef", "SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0"})
+	if err := writeExitRecord(run, instancectl.RoleRun, instancectl.GenInstance(iid, 7), env, now); err != nil {
+		t.Fatalf("writeExitRecord: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(run, "instances", iid, "exit.gen.7.deadbeefdeadbeefdeadbeefdeadbeef.json")); err != nil {
+		t.Errorf("generation record missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(run, "instances", iid, "exit.run.deadbeefdeadbeefdeadbeefdeadbeef.json")); !os.IsNotExist(err) {
+		t.Errorf("a generation wrote a legacy record: %v", err)
+	}
+	if err := writeExitRecord(run, instancectl.RoleSidecar, iid+":7", env, now); err == nil {
+		t.Error("a sidecar generation was accepted")
+	}
+}

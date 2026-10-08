@@ -69,9 +69,13 @@ func RunExec(args []string) {
 // in the file. The file's host must also match the instance the unit was
 // started for, so a rewritten file can execute only what the tenant could
 // execute anyway: its own binary with an argv and env it chose.
-func execLaunch(dataDir string, role instancectl.Role, iid string, execFn func(argv0 string, argv, env []string) error) error {
+func execLaunch(dataDir string, role instancectl.Role, inst string, execFn func(argv0 string, argv, env []string) error) error {
+	iid, launchName, err := launchTarget(role, inst)
+	if err != nil {
+		return err
+	}
 	dir := filepath.Join(dataDir, "instances", iid)
-	raw, err := instancefs.ReadBeneath(dir, instancectl.LaunchFileName(role))
+	raw, err := instancefs.ReadBeneath(dir, launchName)
 	if err != nil {
 		if errors.Is(err, instancefs.ErrSymlink) || errors.Is(err, instancefs.ErrEscapes) {
 			return fmt.Errorf("%w: %w", errSymlinkOrEscape, err)
@@ -107,4 +111,42 @@ func execLaunch(dataDir string, role instancectl.Role, iid string, execFn func(a
 		}
 	}
 	return execFn(argv0, l.Argv, l.Env)
+}
+
+// launchTarget is the trampoline's split of the unit's instance string
+// (zero-downtime spec §7.6): "<iid>" for the three original templates,
+// "<iid>:<n>" for the generation template, whose launch file is keyed by
+// generation. Only a run unit has generations.
+func launchTarget(role instancectl.Role, inst string) (iid, name string, err error) {
+	if !strings.Contains(inst, ":") {
+		return inst, instancectl.LaunchFileName(role), nil
+	}
+	iid, n, err := splitGeneration(role, inst)
+	if err != nil {
+		return "", "", err
+	}
+	return iid, instancectl.GenLaunchFileName(n), nil
+}
+
+// recordTarget is launchTarget for the exit record.
+func recordTarget(role instancectl.Role, inst, invocation string) (iid, name string, err error) {
+	if !strings.Contains(inst, ":") {
+		return inst, instancectl.ExitRecordName(role, invocation), nil
+	}
+	iid, n, err := splitGeneration(role, inst)
+	if err != nil {
+		return "", "", err
+	}
+	return iid, instancectl.GenExitRecordName(n, invocation), nil
+}
+
+func splitGeneration(role instancectl.Role, inst string) (string, uint64, error) {
+	if role != instancectl.RoleRun {
+		return "", 0, fmt.Errorf("instance %q: only a run unit has generations", inst)
+	}
+	iid, n, ok := instancectl.ParseGenInstance(inst)
+	if !ok {
+		return "", 0, fmt.Errorf("instance %q is not <instance-id>:<generation>", inst)
+	}
+	return iid, n, nil
 }

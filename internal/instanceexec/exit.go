@@ -51,13 +51,17 @@ func RunExit(args []string) {
 // writeExitRecord writes exit.<role>.<invocation>.json with O_EXCL into
 // <runDir>/instances/<iid>. A missing invocation id is a no-op (the
 // variables are systemd's to provide); a malformed one is an error.
-func writeExitRecord(runDir string, role instancectl.Role, iid string, env func(string) string, now time.Time) error {
+func writeExitRecord(runDir string, role instancectl.Role, inst string, env func(string) string, now time.Time) error {
 	inv := env("INVOCATION_ID")
 	if inv == "" {
 		return nil
 	}
 	if !invocationShape.MatchString(inv) {
 		return fmt.Errorf("INVOCATION_ID %q is not 32 hex digits", inv)
+	}
+	iid, name, err := recordTarget(role, inst, inv)
+	if err != nil {
+		return err
 	}
 	rec := instancectl.ExitRecord{
 		Invocation: inv,
@@ -76,7 +80,7 @@ func writeExitRecord(runDir string, role instancectl.Role, iid string, env func(
 	// systemd, which is diagnostic detail about the instance's own process,
 	// not something every reader of the instance directory needs (final
 	// review, plan 2, item 6).
-	f, err := instancefs.OpenBeneath(dir, instancectl.ExitRecordName(role, inv), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := instancefs.OpenBeneath(dir, name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return fmt.Errorf("record for invocation %s already exists", inv)

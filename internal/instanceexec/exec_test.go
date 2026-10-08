@@ -156,3 +156,90 @@ func TestExecLaunchRefusesAHostThatIsNotThisInstance(t *testing.T) {
 		t.Errorf("host match (long): calls = %d; want 1", c2.calls)
 	}
 }
+
+func TestExecLaunchSplitsAGenerationInstance(t *testing.T) {
+	data := t.TempDir()
+	host := "bill.example.com"
+	dir := filepath.Join(data, "instances", host)
+	// The legacy launch file is a decoy: a generation must never read it.
+	writeLaunch(t, dir, instancectl.RoleRun, instancectl.Launch{Schema: 1, Host: host, Argv: []string{"/opt/carlos/live/" + host, "legacy"}})
+	raw, err := json.Marshal(instancectl.Launch{Schema: 1, Host: host, Argv: []string{"/opt/carlos/live/" + host, "--socket", "/run/carlos/instances/" + host + "/app.7.sock"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, instancectl.GenLaunchFileName(7)), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var c captured
+	if err := execLaunch(data, instancectl.RoleRun, instancectl.GenInstance(host, 7), c.exec); err != nil {
+		t.Fatalf("execLaunch: %v", err)
+	}
+	if c.calls != 1 || len(c.argv) != 3 || c.argv[2] != "/run/carlos/instances/"+host+"/app.7.sock" {
+		t.Errorf("exec = %+v", c)
+	}
+}
+
+// Each malformed instance string has an otherwise valid, host-matching
+// launch file planted wherever a lenient parser could look, so only the
+// parser can refuse it: the refusal must be launchTarget's own.
+func TestExecLaunchRefusesMalformedOrMisplacedGenerations(t *testing.T) {
+	data := t.TempDir()
+	host := "bill.example.com"
+	dir := filepath.Join(data, "instances", host)
+	plant := func(dir string, n uint64, l instancectl.Launch) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, instancectl.GenLaunchFileName(n)), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	valid := instancectl.Launch{Schema: 1, Host: host, Argv: []string{"/opt/carlos/live/" + host}}
+	for _, n := range []uint64{0, 1, 7} {
+		plant(dir, n, valid)
+	}
+	// Where a parser that let "", ".." or "a:b" through would look.
+	plant(filepath.Join(data, "instances"), 7, valid)
+	plant(filepath.Join(data, "x"), 1, valid)
+	plant(filepath.Join(data, "instances", "a:b"), 1, valid)
+	plant(filepath.Join(data, "instances", "a"), 1, valid)
+
+	// The planted file is otherwise valid: the well-formed instance runs it.
+	var ok captured
+	if err := execLaunch(data, instancectl.RoleRun, host+":7", ok.exec); err != nil || ok.calls != 1 {
+		t.Fatalf("the planted file was refused for a valid instance: %v, %d execs", err, ok.calls)
+	}
+
+	for _, tc := range []struct {
+		role instancectl.Role
+		inst string
+	}{
+		{instancectl.RoleRun, host + ":0"}, {instancectl.RoleRun, host + ":07"},
+		{instancectl.RoleRun, ":7"}, {instancectl.RoleRun, host + ":"},
+		{instancectl.RoleRun, "../x:1"}, {instancectl.RoleRun, "a:b:1"},
+		{instancectl.RoleSidecar, host + ":7"}, {instancectl.RoleSeed, host + ":7"},
+	} {
+		_, _, perr := launchTarget(tc.role, tc.inst)
+		if perr == nil {
+			t.Errorf("launchTarget(%s, %q) accepted it", tc.role, tc.inst)
+			continue
+		}
+		var c captured
+		err := execLaunch(data, tc.role, tc.inst, c.exec)
+		if err == nil || c.calls != 0 || err.Error() != perr.Error() {
+			t.Errorf("execLaunch(%s, %q) = %v after %d execs; want the parser's refusal %q and no exec", tc.role, tc.inst, err, c.calls, perr)
+		}
+	}
+
+	// Misplaced: a well-formed generation whose file names another host.
+	plant(dir, 9, instancectl.Launch{Schema: 1, Host: "other.example.com", Argv: []string{"/opt/carlos/live/other.example.com"}})
+	var c captured
+	if err := execLaunch(data, instancectl.RoleRun, host+":9", c.exec); err == nil || c.calls != 0 {
+		t.Errorf("a generation file naming another host: %v after %d execs; want a refusal", err, c.calls)
+	}
+}

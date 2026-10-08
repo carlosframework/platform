@@ -1,0 +1,453 @@
+package instancectl
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/cgroup"
+)
+
+const genHost = "bill-2.example.com"
+
+var genUnit = GenUnitName(genHost, 7)
+
+func genServer(t *testing.T, ctl *fakeCtl) (*Server, string, string) {
+	t.Helper()
+	dropins, exe := t.TempDir(), t.TempDir()
+	s, sock := serveOnSocket(t, ctl, func(s *Server) { s.DropInDir = dropins; s.ExeRoot = exe })
+	return s, sock, dropins
+}
+
+func genCtl() *fakeCtl {
+	return &fakeCtl{answers: map[string]string{
+		"show -p Slice --value":        SliceName(genHost) + "\n",
+		"show -p InvocationID --value": "abc123\n",
+		"list-units":                   "",
+		"list-jobs":                    "",
+		"show -p ActiveState --value":  "inactive\n",
+	}}
+}
+
+func TestGenDropInText(t *testing.T) {
+	want := `# Written by carlos instance-control for one generation; removed when it stops (zero-downtime plan 2).
+[Service]
+Slice=carlos-instances-bill\x2d2.example.com.slice
+BindPaths=/data/instances/bill-2.example.com /run/carlos/instances/bill-2.example.com
+ReadWritePaths=/data/instances/bill-2.example.com /run/carlos/instances/bill-2.example.com
+WorkingDirectory=/data/instances/bill-2.example.com
+BindReadOnlyPaths=/run/carlos-control/exe/bill-2.example.com@7/app:/opt/carlos/app /run/carlos-control/exe/bill-2.example.com@7/live:/opt/carlos/live
+StandardOutput=file:/run/carlos/logs/bill-2.example.com@7.run.sock
+MemoryMax=536870912
+MemoryHigh=483183819
+MemorySwapMax=536870912
+`
+	if got := GenDropIn(genHost, 7, cgroup.TierDefault); got != want {
+		t.Errorf("GenDropIn =\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestGenStartWritesTheDropInReloadsChecksTheSliceThenStarts(t *testing.T) {
+	ctl := genCtl()
+	s, sock, dropins := genServer(t, ctl)
+	inv, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax)
+	if err != nil || inv != "abc123" {
+		t.Fatalf("StartGen = %q, %v", inv, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dropins, genUnit+".d", DropInName))
+	if err != nil || string(raw) != GenDropIn(genHost, 7, cgroup.TierDefault) {
+		t.Fatalf("drop-in = %q, %v", raw, err)
+	}
+	if target, err := os.Readlink(filepath.Join(s.ExeRoot, GenKey(genHost, 7), "app")); err != nil || target != "/opt/carlos/live/"+genHost {
+		t.Fatalf("exe app link = %q, %v", target, err)
+	}
+	want := strings.Join([]string{
+		"daemon-reload",
+		"show -p Slice --value " + genUnit,
+		`set-property --runtime carlos-instances-bill\x2d2.example.com.slice MemoryMax=536870912 MemoryHigh=483183819 MemorySwapMax=536870912 CPUWeight=100 CPUQuota=100% IOWeight=100`,
+		"start " + genUnit,
+		"show -p InvocationID --value " + genUnit,
+	}, "\n")
+	if got := ctl.joined(); got != want {
+		t.Errorf("calls =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// A successor's start during an overlap: the slice holds the incumbent,
+// and its raised limit is the swap's. The start leaves it alone.
+func TestGenStartLeavesAPopulatedSliceAlone(t *testing.T) {
+	ctl := genCtl()
+	s, sock, _ := genServer(t, ctl)
+	events := filepath.Join(s.CgroupRoot, parentSlices, SliceName(genHost), "cgroup.events")
+	if err := os.MkdirAll(filepath.Dir(events), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(events, []byte("populated 1\nfrozen 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(ctl.joined(), "set-property") {
+		t.Errorf("a successor's start touched the live slice:\n%s", ctl.joined())
+	}
+}
+
+// Review focus 1, nested: an empty slice is reset to the tier.
+func TestGenStartResetsAnEmptySlice(t *testing.T) {
+	ctl := genCtl()
+	s, sock, _ := genServer(t, ctl)
+	events := filepath.Join(s.CgroupRoot, parentSlices, SliceName(genHost), "cgroup.events")
+	if err := os.MkdirAll(filepath.Dir(events), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(events, []byte("populated 0\nfrozen 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ctl.joined(), "set-property --runtime "+SliceName(genHost)+" MemoryMax=536870912") {
+		t.Errorf("a cold start left the slice as it was:\n%s", ctl.joined())
+	}
+}
+
+// Review focus 5: a drop-in systemd did not apply means the default slice
+// and an empty /data. Refuse, and leave nothing behind.
+func TestGenStartRefusesWhenTheDropInDidNotApply(t *testing.T) {
+	ctl := genCtl()
+	ctl.answers["show -p Slice --value"] = `system-carlos\x2dinstance\x2dgen.slice` + "\n"
+	s, sock, dropins := genServer(t, ctl)
+	if _, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax); err == nil {
+		t.Fatal("started a generation whose drop-in did not apply")
+	}
+	if strings.Contains(ctl.joined(), "start "+genUnit) {
+		t.Errorf("the unit was started:\n%s", ctl.joined())
+	}
+	if _, err := os.Stat(filepath.Join(dropins, genUnit+".d")); !os.IsNotExist(err) {
+		t.Errorf("drop-in left behind: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.ExeRoot, GenKey(genHost, 7))); !os.IsNotExist(err) {
+		t.Errorf("exe dir left behind: %v", err)
+	}
+}
+
+func TestGenStartRefusedWithoutADropInDir(t *testing.T) {
+	ctl := genCtl()
+	_, sock := serveOnSocket(t, ctl)
+	if _, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax); err == nil || !strings.Contains(err.Error(), "501") {
+		t.Fatalf("StartGen without DropInDir: %v, want a 501", err)
+	}
+	if ctl.joined() != "" {
+		t.Errorf("systemctl was called:\n%s", ctl.joined())
+	}
+}
+
+func TestGenParametersRefusedWhereTheyDoNotBelong(t *testing.T) {
+	ctl := genCtl()
+	_, c := newServer(t, ctl, func(s *Server) { s.DropInDir = t.TempDir() })
+	for _, path := range []string{
+		"/start?host=" + genHost + "&role=sidecar&memory_max=536870912&gen=7",
+		"/start?host=" + genHost + "&role=run&memory_max=536870912&gen=0",
+		"/start?host=" + genHost + "&role=run&memory_max=536870912&gen=07",
+		"/seed?host=" + genHost + "&memory_max=536870912&gen=7",
+		"/stop?host=" + genHost + "&role=run&kill=1",
+		"/start?host=" + genHost + "&role=run&memory_max=536870912&gen=7&kill=1",
+	} {
+		if resp := post(t, c, path); resp.StatusCode != 400 {
+			t.Errorf("%s: status %d, want 400", path, resp.StatusCode)
+		}
+	}
+	if ctl.joined() != "" {
+		t.Errorf("systemctl was called:\n%s", ctl.joined())
+	}
+}
+
+func TestGenStopWithKillKillsStopsWaitsAndRemovesFiles(t *testing.T) {
+	ctl := genCtl()
+	s, sock, dropins := genServer(t, ctl)
+	if err := s.writeGenDropIn(genHost, 7, cgroup.TierDefault); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ensureGenExe(genHost, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewClient(sock).StopGen(context.Background(), genHost, 7, true); err != nil {
+		t.Fatal(err)
+	}
+	if want := "kill --signal=SIGKILL " + genUnit + "\nstop " + genUnit; ctl.joined() != want {
+		t.Errorf("calls =\n%s\nwant\n%s", ctl.joined(), want)
+	}
+	if _, err := os.Stat(filepath.Join(dropins, genUnit+".d")); !os.IsNotExist(err) {
+		t.Errorf("drop-in survived the stop: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.ExeRoot, GenKey(genHost, 7))); !os.IsNotExist(err) {
+		t.Errorf("exe dir survived the stop: %v", err)
+	}
+}
+
+func TestParentSetsOnlyTheSliceMemory(t *testing.T) {
+	ctl := genCtl()
+	_, sock := serveOnSocket(t, ctl)
+	c := NewClient(sock)
+	if err := c.Parent(context.Background(), genHost, cgroup.OverlapLimit(cgroup.TierDefault, cgroup.TierDefault).MemoryMax); err != nil {
+		t.Fatal(err)
+	}
+	want := `set-property --runtime carlos-instances-bill\x2d2.example.com.slice MemoryMax=1073741824 MemoryHigh=966367638 MemorySwapMax=1073741824`
+	if ctl.joined() != want {
+		t.Errorf("calls =\n%s\nwant\n%s", ctl.joined(), want)
+	}
+	if err := c.Parent(context.Background(), genHost, 64<<20); err == nil {
+		t.Error("a parent limit that is no tier sum was accepted")
+	}
+}
+
+func TestSweepStopsGenerationUnitsAndRemovesTheirFiles(t *testing.T) {
+	ctl := genCtl()
+	ctl.answers["list-units"] = genUnit + " loaded active running carlos exec-backed instance generation\n"
+	s, sock, dropins := genServer(t, ctl)
+	if err := s.writeGenDropIn(genHost, 7, cgroup.TierDefault); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ensureGenExe(genHost, 7); err != nil {
+		t.Fatal(err)
+	}
+	out, err := NewClient(sock).Sweep(context.Background())
+	if err != nil || len(out.Units) != 1 || out.Units[0] != genUnit {
+		raw, _ := json.Marshal(out)
+		t.Fatalf("sweep = %s, %v", raw, err)
+	}
+	if !strings.Contains(ctl.joined(), UnitPrefixGen+"*.service") {
+		t.Errorf("list-units did not ask for generation units:\n%s", ctl.joined())
+	}
+	if _, err := os.Stat(filepath.Join(dropins, genUnit+".d")); !os.IsNotExist(err) {
+		t.Errorf("drop-in survived the sweep: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.ExeRoot, GenKey(genHost, 7))); !os.IsNotExist(err) {
+		t.Errorf("exe dir survived the sweep: %v", err)
+	}
+}
+
+// A start that failed leaves nothing behind: the unit is stopped and the
+// drop-in and exe layout are removed.
+func TestGenStartFailureStopsTheUnitAndRemovesTheFiles(t *testing.T) {
+	ctl := genCtl()
+	ctl.fail = map[string]error{"start ": errors.New("boom")}
+	s, sock, dropins := genServer(t, ctl)
+	if _, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax); err == nil {
+		t.Fatal("a failed start was reported as started")
+	}
+	if !strings.Contains(ctl.joined(), "stop "+genUnit) {
+		t.Errorf("the failed unit was not stopped:\n%s", ctl.joined())
+	}
+	if _, err := os.Stat(filepath.Join(dropins, genUnit+".d")); !os.IsNotExist(err) {
+		t.Errorf("drop-in left behind: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.ExeRoot, GenKey(genHost, 7))); !os.IsNotExist(err) {
+		t.Errorf("exe dir left behind: %v", err)
+	}
+}
+
+func TestGenResetResetsTheGenerationUnitOnly(t *testing.T) {
+	ctl := genCtl()
+	_, sock := serveOnSocket(t, ctl)
+	if err := NewClient(sock).ResetGen(context.Background(), genHost, 7); err != nil {
+		t.Fatal(err)
+	}
+	if want := "reset-failed " + genUnit; ctl.joined() != want {
+		t.Errorf("calls =\n%s\nwant\n%s", ctl.joined(), want)
+	}
+}
+
+func TestGenAndParentInputsAreValidated(t *testing.T) {
+	ctl := genCtl()
+	_, c := newServer(t, ctl, func(s *Server) { s.DropInDir = t.TempDir() })
+	for _, path := range []string{
+		"/start?host=" + genHost + "&role=run&memory_max=12345&gen=7",
+		"/start?host=" + genHost + "&role=run&memory_max=536870912&gen=",
+		"/start?host=" + genHost + "&role=run&memory_max=536870912&gen=-1",
+		"/start?host=" + genHost + "&role=run&memory_max=536870912&gen=18446744073709551616",
+		"/stop?host=" + genHost + "&role=run&gen=7&kill=true",
+		"/stop?host=" + genHost + "&role=seed&gen=7",
+		"/reset?host=" + genHost + "&role=run&gen=0",
+		"/reset?host=" + genHost + "&role=sidecar&gen=7",
+		"/parent?host=not_a_host&memory_max=536870912",
+		"/parent?host=" + genHost,
+		"/parent?host=" + genHost + "&memory_max=-536870912",
+		"/parent?host=" + genHost + "&memory_max=0",
+	} {
+		if resp := post(t, c, path); resp.StatusCode != 400 {
+			t.Errorf("%s: status %d, want 400", path, resp.StatusCode)
+		}
+	}
+	if ctl.joined() != "" {
+		t.Errorf("systemctl was called:\n%s", ctl.joined())
+	}
+}
+
+// genFilesPresent reports whether the generation's drop-in directory and
+// its executable layout are on disk.
+func genFilesPresent(t *testing.T, s *Server, dropins string) (dropIn, exe bool) {
+	t.Helper()
+	_, err1 := os.Stat(filepath.Join(dropins, genUnit+".d"))
+	_, err2 := os.Stat(filepath.Join(s.ExeRoot, GenKey(genHost, 7)))
+	return err1 == nil, err2 == nil
+}
+
+// populateGenCgroup makes the generation unit's cgroup report processes,
+// so no stop can prove it empty.
+func populateGenCgroup(t *testing.T, s *Server) {
+	t.Helper()
+	events := filepath.Join(s.CgroupRoot, parentSlices, SliceName(genHost), genUnit, "cgroup.events")
+	if err := os.MkdirAll(filepath.Dir(events), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(events, []byte("populated 1\nfrozen 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// systemctl start succeeded, then the invocation lookup failed: the unit
+// may be running. It is killed and proven empty before its files go, and
+// the answer is an ordinary start failure.
+func TestGenStartWhoseInvocationLookupFailsIsKilledBeforeItsFilesGo(t *testing.T) {
+	ctl := genCtl()
+	ctl.fail = map[string]error{"show -p InvocationID": errors.New("bus timeout")}
+	s, sock, dropins := genServer(t, ctl)
+	_, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax)
+	if err == nil || errors.Is(err, ErrGenUnproven) {
+		t.Fatalf("StartGen = %v, want an ordinary start failure", err)
+	}
+	if want := "start " + genUnit + "\nshow -p InvocationID --value " + genUnit + "\nkill --signal=SIGKILL " + genUnit + "\nstop " + genUnit; !strings.HasSuffix(ctl.joined(), want) {
+		t.Errorf("calls =\n%s\nwant them to end\n%s", ctl.joined(), want)
+	}
+	if dropIn, exe := genFilesPresent(t, s, dropins); dropIn || exe {
+		t.Errorf("files left after a proven stop: drop-in %v exe %v", dropIn, exe)
+	}
+}
+
+// The same, but the generation's cgroup never empties: termination is
+// unproven, so the files stay and the answer says so.
+func TestGenStartWhoseCleanupIsUnprovenKeepsTheFiles(t *testing.T) {
+	ctl := genCtl()
+	ctl.fail = map[string]error{"show -p InvocationID": errors.New("bus timeout")}
+	s, sock, dropins := genServer(t, ctl)
+	s.cgroupWaitBudget = 100 * time.Millisecond
+	populateGenCgroup(t, s)
+	_, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax)
+	if !errors.Is(err, ErrGenUnproven) {
+		t.Fatalf("StartGen = %v, want ErrGenUnproven", err)
+	}
+	if dropIn, exe := genFilesPresent(t, s, dropins); !dropIn || !exe {
+		t.Errorf("files removed while termination is unproven: drop-in %v exe %v", dropIn, exe)
+	}
+}
+
+// A failed systemctl start whose cleanup stop also fails: nothing proves
+// the unit gone, so the files stay.
+func TestGenStartFailureWhoseStopFailsKeepsTheFiles(t *testing.T) {
+	ctl := genCtl()
+	ctl.fail = map[string]error{"start ": errors.New("boom"), "stop ": errors.New("stop timed out")}
+	s, sock, dropins := genServer(t, ctl)
+	_, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax)
+	if !errors.Is(err, ErrGenUnproven) {
+		t.Fatalf("StartGen = %v, want ErrGenUnproven", err)
+	}
+	if dropIn, exe := genFilesPresent(t, s, dropins); !dropIn || !exe {
+		t.Errorf("files removed after a failed stop: drop-in %v exe %v", dropIn, exe)
+	}
+}
+
+// Nothing was started when the drop-in cannot be written: the exe layout
+// already made goes, and systemctl is never asked to start.
+func TestGenStartDropInWriteFailureRemovesTheFiles(t *testing.T) {
+	ctl := genCtl()
+	s, sock, dropins := genServer(t, ctl)
+	// A file where the unit's drop-in directory goes: MkdirAll fails.
+	if err := os.WriteFile(filepath.Join(dropins, genUnit+".d"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax)
+	if err == nil || errors.Is(err, ErrGenUnproven) {
+		t.Fatalf("StartGen = %v, want an ordinary failure", err)
+	}
+	if ctl.joined() != "" {
+		t.Errorf("systemctl was called:\n%s", ctl.joined())
+	}
+	if _, err := os.Stat(filepath.Join(s.ExeRoot, GenKey(genHost, 7))); !os.IsNotExist(err) {
+		t.Errorf("exe dir left behind: %v", err)
+	}
+}
+
+func TestGenStartDaemonReloadFailureRemovesTheFiles(t *testing.T) {
+	ctl := genCtl()
+	ctl.fail = map[string]error{"daemon-reload": errors.New("bus gone")}
+	s, sock, dropins := genServer(t, ctl)
+	_, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax)
+	if err == nil || errors.Is(err, ErrGenUnproven) {
+		t.Fatalf("StartGen = %v, want an ordinary failure", err)
+	}
+	if strings.Contains(ctl.joined(), "start "+genUnit) {
+		t.Errorf("the unit was started:\n%s", ctl.joined())
+	}
+	if dropIn, exe := genFilesPresent(t, s, dropins); dropIn || exe {
+		t.Errorf("files left behind: drop-in %v exe %v", dropIn, exe)
+	}
+}
+
+// A generation that stopped while nobody removed its files (its stop's
+// answer was lost, the agent restarted) is inactive, so the sweep has no
+// unit to stop. Its leftovers still go once systemd reports it inactive
+// and its cgroup is empty.
+func TestSweepRemovesTheFilesOfAnInactiveGeneration(t *testing.T) {
+	ctl := genCtl()
+	s, sock, dropins := genServer(t, ctl)
+	if err := s.writeGenDropIn(genHost, 7, cgroup.TierDefault); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ensureGenExe(genHost, 7); err != nil {
+		t.Fatal(err)
+	}
+	out, err := NewClient(sock).Sweep(context.Background())
+	if err != nil || len(out.Units) != 0 {
+		t.Fatalf("sweep = %+v, %v", out, err)
+	}
+	if !strings.Contains(ctl.joined(), "show -p ActiveState --value "+genUnit) {
+		t.Errorf("the leftover unit's state was not checked:\n%s", ctl.joined())
+	}
+	if dropIn, exe := genFilesPresent(t, s, dropins); dropIn || exe {
+		t.Errorf("leftovers of an inactive generation survived the sweep: drop-in %v exe %v", dropIn, exe)
+	}
+}
+
+// Leftovers whose unit is not proven gone stay: one systemd reports
+// active, and one whose cgroup still holds processes.
+func TestSweepKeepsTheFilesOfAGenerationNotProvenGone(t *testing.T) {
+	for name, setup := range map[string]func(*fakeCtl, *Server){
+		"active":    func(c *fakeCtl, _ *Server) { c.answers["show -p ActiveState --value"] = "active\n" },
+		"populated": func(_ *fakeCtl, s *Server) { populateGenCgroup(t, s) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctl := genCtl()
+			s, sock, dropins := genServer(t, ctl)
+			setup(ctl, s)
+			if err := s.writeGenDropIn(genHost, 7, cgroup.TierDefault); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ensureGenExe(genHost, 7); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := NewClient(sock).Sweep(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if dropIn, exe := genFilesPresent(t, s, dropins); !dropIn || !exe {
+				t.Errorf("files of a generation not proven gone were removed: drop-in %v exe %v", dropIn, exe)
+			}
+		})
+	}
+}

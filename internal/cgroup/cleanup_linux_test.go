@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -184,5 +185,131 @@ func TestCleanupRejectsMissingControlsAndSymlinks(t *testing.T) {
 				t.Fatalf("symlink control: %v %v", c, err)
 			}
 		})
+	}
+}
+
+func mkCgroupFixture(t *testing.T, dir, procs, events string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"cgroup.events": events, "cgroup.procs": procs, "cgroup.kill": ""} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func fixtureCleanupAt(t *testing.T, root, host, child string) *Cleanup {
+	t.Helper()
+	c, err := (&Manager{root: root}).openCleanupAt(host, child, func(*os.File) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+// Stop evidence is taken on the parent (spec §7.3). A generation parent's
+// own cgroup.procs is always empty; its generations' are not.
+func TestCleanupMembersReachEveryGeneration(t *testing.T) {
+	host, root := "gens.example", t.TempDir()
+	parent := filepath.Join(root, ExecName(host))
+	mkCgroupFixture(t, parent, "", "populated 1\n")
+	mkCgroupFixture(t, filepath.Join(parent, "g1"), "11\n", "populated 1\n")
+	mkCgroupFixture(t, filepath.Join(parent, "g2"), "22\n", "populated 1\n")
+	// Review focus 3: a flat tenant runs as the agent's uid and can make
+	// cgroups of its own under its generation.
+	mkCgroupFixture(t, filepath.Join(parent, "g2", "tenant"), "33\n", "populated 1\n")
+	c := fixtureCleanupAt(t, root, host, "")
+	members, err := c.Members()
+	if err != nil || !reflect.DeepEqual(members, []int{11, 22, 33}) {
+		t.Fatalf("members = %v, %v; want every generation's", members, err)
+	}
+}
+
+func TestCleanupMembersRefuseATreeTooDeep(t *testing.T) {
+	host, root := "deep.example", t.TempDir()
+	dir := filepath.Join(root, ExecName(host))
+	mkCgroupFixture(t, dir, "", "populated 1\n")
+	for i := range maxCleanupDepth + 1 {
+		dir = filepath.Join(dir, "d"+strconv.Itoa(i))
+		mkCgroupFixture(t, dir, "", "populated 0\n")
+	}
+	c := fixtureCleanupAt(t, root, host, "")
+	if _, err := c.Members(); !errors.Is(err, ErrStrictRefused) {
+		t.Fatalf("a tree deeper than %d: %v, want ErrStrictRefused", maxCleanupDepth, err)
+	}
+}
+
+// The group budget is a width bound too, and it is enforced while the
+// directory is read: a tree one group too wide is refused before any child
+// is opened. Every child here is unreadable (mode 0), so a walk that
+// opened one before counting them all would fail with EACCES instead.
+func TestCleanupMembersRefuseATreeTooWide(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a mode-0 directory; the probe needs an ordinary user")
+	}
+	host, root := "wide.example", t.TempDir()
+	dir := filepath.Join(root, ExecName(host))
+	mkCgroupFixture(t, dir, "", "populated 1\n")
+	for i := range maxCleanupGroups + 1 {
+		if err := os.Mkdir(filepath.Join(dir, "w"+strconv.Itoa(i)), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := fixtureCleanupAt(t, root, host, "")
+	if _, err := c.Members(); !errors.Is(err, ErrStrictRefused) {
+		t.Fatalf("%d groups at one level: %v, want ErrStrictRefused before any child is opened", maxCleanupGroups+1, err)
+	}
+}
+
+func TestCleanupMembersAcceptATreeExactlyAtTheBound(t *testing.T) {
+	host, root := "bound.example", t.TempDir()
+	dir := filepath.Join(root, ExecName(host))
+	mkCgroupFixture(t, dir, "", "populated 1\n")
+	for i := range maxCleanupGroups {
+		if err := os.Mkdir(filepath.Join(dir, "w"+strconv.Itoa(i)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkCgroupFixture(t, filepath.Join(dir, "w7"), "77\n", "populated 1\n")
+	c := fixtureCleanupAt(t, root, host, "")
+	if members, err := c.Members(); err != nil || !reflect.DeepEqual(members, []int{77}) {
+		t.Fatalf("%d groups: %v, %v; want [77]", maxCleanupGroups, members, err)
+	}
+}
+
+// KillAndEmpty on a generation acts only on that generation's child.
+func TestCleanupChildKillsOnlyItsGeneration(t *testing.T) {
+	host, root := "kill.example", t.TempDir()
+	parent := filepath.Join(root, ExecName(host))
+	mkCgroupFixture(t, parent, "", "populated 1\n")
+	mkCgroupFixture(t, filepath.Join(parent, "g1"), "11\n", "populated 1\n")
+	mkCgroupFixture(t, filepath.Join(parent, "g2"), "", "populated 0\n")
+	c := fixtureCleanupAt(t, root, host, "g2")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := c.KillAndEmpty(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for dir, want := range map[string]string{filepath.Join(parent, "g2"): "1", filepath.Join(parent, "g1"): "", parent: ""} {
+		if got := readFixture(t, filepath.Join(dir, "cgroup.kill")); got != want {
+			t.Errorf("%s/cgroup.kill = %q, want %q", dir, got, want)
+		}
+	}
+}
+
+func TestOpenCleanupChildRefusesForeignNamesAndMissingChildren(t *testing.T) {
+	host, root := "names.example", t.TempDir()
+	mkCgroupFixture(t, filepath.Join(root, ExecName(host)), "", "populated 0\n")
+	m := &Manager{root: root}
+	for _, child := range []string{"child", "../x", "g0"} {
+		if _, err := m.openCleanupAt(host, child, func(*os.File) error { return nil }); !errors.Is(err, ErrStrictRefused) {
+			t.Errorf("child %q: %v, want ErrStrictRefused", child, err)
+		}
+	}
+	if _, err := m.openCleanupAt(host, "g9", func(*os.File) error { return nil }); !errors.Is(err, ErrNoCgroup) {
+		t.Errorf("missing g9: %v, want ErrNoCgroup", err)
 	}
 }

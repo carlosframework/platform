@@ -41,6 +41,7 @@ var expectedUnits = []string{
 	"carlos-hibernate-verify.timer",
 	"carlos-instance-control.service",
 	"carlos-instance-control.socket",
+	"carlos-instance-gen@.service",
 	"carlos-instance-probe.service",
 	"carlos-instance-seed@.service",
 	"carlos-instance-sidecar@.service",
