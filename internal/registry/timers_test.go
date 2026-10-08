@@ -531,3 +531,62 @@ func TestReplaceTimersWithNoRowsClearsTheHost(t *testing.T) {
 		t.Fatalf("rows left: %+v", got)
 	}
 }
+
+// Moves Task 6 fix round 1: DueUnheldTimers leaves out every row whose
+// route is held (moves spec §5.2) BEFORE the limit, so a held host's rows
+// cannot fill the batch and hide another host's due timer. DueTimers itself
+// is unchanged: with the hold wiring off the runner still asks it.
+func TestDueUnheldTimersExcludesHeldHostsBeforeTheLimit(t *testing.T) {
+	r := openTimersReg(t)
+	for _, h := range []string{"held.test", "free.test"} {
+		if err := r.Upsert(Route{Host: h, Kind: "instance", Socket: "/s"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.SetHold("held.test", "moving", holdOpA); err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range []string{"t0", "t1", "t2"} {
+		if err := r.UpsertTimer(Timer{Host: "held.test", Name: name, Kind: "schedule", Spec: "every 1h0m0s", Path: "/j", NextAt: int64(10 + i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Due after every held row; and a row whose host has no route at all,
+	// which neither query drops (the converger prunes those).
+	if err := r.UpsertTimer(Timer{Host: "free.test", Name: "t", Kind: "schedule", Spec: "every 1h0m0s", Path: "/j", NextAt: 50}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.UpsertTimer(Timer{Host: "gone.test", Name: "t", Kind: "schedule", Spec: "every 1h0m0s", Path: "/j", NextAt: 60}); err != nil {
+		t.Fatal(err)
+	}
+	due, err := r.DueTimers(100, 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 2 || due[0].Host != "held.test" || due[1].Host != "held.test" {
+		t.Fatalf("DueTimers = %+v, want the two earliest held rows (main's answer)", due)
+	}
+	un, err := r.DueUnheldTimers(100, 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(un) != 2 || un[0].Host != "free.test" || un[1].Host != "gone.test" {
+		t.Fatalf("DueUnheldTimers = %+v, want free.test then gone.test", un)
+	}
+	// The busy-host exclusion still applies on top.
+	un, err = r.DueUnheldTimers(100, 2, []string{"free.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(un) != 1 || un[0].Host != "gone.test" {
+		t.Fatalf("DueUnheldTimers excluding free.test = %+v", un)
+	}
+	// Once the hold lifts the rows are due again, in order.
+	if ok, _ := r.ReleaseHold("held.test", holdOpA); !ok {
+		t.Fatal("release")
+	}
+	un, _ = r.DueUnheldTimers(100, 2, nil)
+	if len(un) != 2 || un[0].Host != "held.test" {
+		t.Fatalf("after the release DueUnheldTimers = %+v", un)
+	}
+}

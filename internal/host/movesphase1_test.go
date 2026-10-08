@@ -14,6 +14,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/moves/archive"
@@ -102,7 +103,8 @@ func TestPhase1StaleReportAfterReadyDemotesNothing(t *testing.T) {
 
 // With the switch off, an id'd record is inert: no lease, no staging write,
 // no claim write, no CAS, and one log line however many passes run. The
-// exec backend's Strict stays nil, so every spawn is main's.
+// exec backend's Strict stays nil and Phase1 false, so every spawn and
+// restore is main's.
 func TestPhase1IsInertWithTheSwitchOff(t *testing.T) {
 	h := newPhase1Harness(t)
 	before := h.start(t, "auto")
@@ -142,9 +144,12 @@ func TestPhase1IsInertWithTheSwitchOff(t *testing.T) {
 		}
 		t.Setenv(moves.SwitchEnv, v)
 		eb := &activator.ExecBackend{}
-		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, eb)
+		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, eb, hostwrite.Config{})
 		if (eb.Strict != nil) != on {
 			t.Fatalf("switch %v: eb.Strict set = %v", on, eb.Strict != nil)
+		}
+		if eb.Phase1 != on {
+			t.Fatalf("switch %v: eb.Phase1 = %v", on, eb.Phase1)
 		}
 	}
 }
@@ -630,10 +635,13 @@ func TestArchiveIsRebuiltOnlyWhenPlainChanges(t *testing.T) {
 	}
 }
 
-// cut == "auto": from ready the source itself marks the cut requested.
+// cut == "auto": from ready the source itself marks the cut requested, for
+// a holder at the root location (the only one the cut accepts, ruling
+// T5-lease; TestScopedAutomaticMoveDoesNotLoop covers the other).
 func TestAutoCutMarksCuttingFromReady(t *testing.T) {
 	h := newPhase1Harness(t)
 	h.start(t, "auto")
+	rootHolder(t, h)
 	h.pass(t)
 	h.targetPass(t, h.targetCfg())
 	h.pass(t)
@@ -790,6 +798,7 @@ func readyAuto(t *testing.T) *phase1Harness {
 	t.Helper()
 	h := newPhase1Harness(t)
 	h.start(t, "manual")
+	rootHolder(t, h) // an automatic cut is requested only for a root holder (ruling T5-lease)
 	h.pass(t)
 	h.targetPass(t, h.targetCfg())
 	h.pass(t)
@@ -889,6 +898,46 @@ func TestOnlyAPassingRoundRequestsTheCut(t *testing.T) {
 			}
 			if inject != nil && got != provision.MoveReady {
 				t.Fatalf("a failing round requested the cut: %s", got)
+			}
+		})
+	}
+}
+
+// One strict setter (ruling F34/G9): a host is strict on every box that is a
+// participant of its Phase 1 move. The source stays strict after the flip
+// (spec §5.3): its record's region is the target by then, but Move.From
+// still names it until the close CAS clears the move.
+func TestSetStrictCoversEveryParticipant(t *testing.T) {
+	const host = "a.go.example.com"
+	move := func(id, from, to string) *provision.MoveState {
+		return &provision.MoveState{ID: id, From: from, To: to, State: provision.MoveCutting}
+	}
+	cases := []struct {
+		name   string
+		box    string
+		region string // the record's region
+		move   *provision.MoveState
+		want   bool
+	}{
+		{"source before the flip", "ie", "ie", move(p1ID, "ie", "ca"), true},
+		{"source after the flip", "ie", "ca", move(p1ID, "ie", "ca"), true},
+		{"target before the flip", "ca", "ie", move(p1ID, "ie", "ca"), true},
+		{"target after the flip", "ca", "ca", move(p1ID, "ie", "ca"), true},
+		{"a box that is neither", "us", "ca", move(p1ID, "ie", "ca"), false},
+		{"the source once the move closed", "ie", "ca", nil, false},
+		{"a legacy move names no one", "ie", "ca", move("", "ie", "ca"), false},
+		{"a legacy move on the target", "ca", "ie", move("", "ie", "ca"), false},
+		{"a record with no move", "ie", "ie", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &movesWorker{cfg: moveCfg{Region: tc.box}}
+			w.setStrict([]provision.Record{{Host: host, Region: tc.region, Move: tc.move}})
+			if got := w.strictHost(host); got != tc.want {
+				t.Fatalf("strictHost = %v, want %v", got, tc.want)
+			}
+			if w.strictHost("other.example.com") {
+				t.Fatal("an unrelated host is strict")
 			}
 		})
 	}

@@ -312,3 +312,30 @@ func mustRead(t *testing.T, path string) []byte {
 	}
 	return b
 }
+
+// The landing writes <dbPath>.gen through the one marker writer this
+// package's cold restore reads (moves Plan 2 ruling G2): the prepared
+// generation's name as plain text, so a later admission's readGeneration
+// accepts it. A name the restore would refuse is refused on the way in.
+func TestGenerationMarkerIsSharedWithTheColdRestore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "h.db.gen")
+	if err := WriteGenerationMarker(path, "mv_abc"); err != nil {
+		t.Fatal(err)
+	}
+	for _, read := range []func(string) (string, error){ReadGenerationMarker, readGeneration} {
+		if got, err := read(path); err != nil || got != "mv_abc" {
+			t.Fatalf("read back %q, %v", got, err)
+		}
+	}
+	if got, err := ReadGenerationMarker(filepath.Join(t.TempDir(), "absent.gen")); err != nil || got != "" {
+		t.Fatalf("absent: %q, %v", got, err)
+	}
+	for _, bad := range []string{"", ".", "..", "instances/h", "a\nb"} {
+		if err := WriteGenerationMarker(path, bad); err == nil {
+			t.Fatalf("%q was written", bad)
+		}
+	}
+	if got, _ := ReadGenerationMarker(path); got != "mv_abc" {
+		t.Fatalf("a refused write changed the marker: %q", got)
+	}
+}

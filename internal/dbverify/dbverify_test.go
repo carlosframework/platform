@@ -122,3 +122,66 @@ func TestLoadPublishRoundTrip(t *testing.T) {
 		t.Fatalf("replace did not land: %+v", got)
 	}
 }
+
+// A moved host's restore-verification entry is removed by the landing
+// (moves spec §6.3, §7.6 local): the load, the delete and the put happen
+// inside each CAS attempt (Plan 2 ruling G31), so a record that changed
+// between the read and the write is re-read rather than overwritten with
+// a stale body. No record, or no entry for the host, is nothing to do.
+func TestRemoveHostDeletesInsideTheCAS(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	if err := RemoveHost(ctx, s, "a.example"); err != nil {
+		t.Fatalf("no record: %v", err)
+	}
+	rec := &Record{V: 1, Box: "b", CheckedAt: at("2026-10-07T09:00:00Z"), Hosts: map[string]Verdict{
+		"a.example": {OK: true, VerifiedAt: at("2026-10-07T08:00:00Z")},
+		"b.example": {OK: true, VerifiedAt: at("2026-10-07T08:00:00Z")},
+	}}
+	if err := Publish(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveHost(ctx, s, "c.example"); err != nil {
+		t.Fatalf("no entry: %v", err)
+	}
+	// Another writer adds a host between this remove's read and its put: the
+	// race is lost once, then won on a fresh read that keeps the newcomer.
+	raced := false
+	racing := releaseStoreFunc{Store: s, beforePut: func() {
+		if raced {
+			return
+		}
+		raced = true
+		cur, _ := Load(ctx, s)
+		cur.Hosts["d.example"] = Verdict{Unverified: true, VerifiedAt: at("2026-10-07T09:30:00Z")}
+		if err := Publish(ctx, s, cur); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	if err := RemoveHost(ctx, racing, "a.example"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.Hosts["a.example"]; ok || len(got.Hosts) != 2 || !got.Hosts["d.example"].Unverified || !got.Hosts["b.example"].OK {
+		t.Fatalf("after the remove: %+v", got.Hosts)
+	}
+	if !raced {
+		t.Fatal("the race was never run")
+	}
+}
+
+// releaseStoreFunc is a release.Store whose Put first runs beforePut.
+type releaseStoreFunc struct {
+	release.Store
+	beforePut func()
+}
+
+func (r releaseStoreFunc) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	if r.beforePut != nil {
+		r.beforePut()
+	}
+	return r.Store.Put(ctx, key, body, ifMatch)
+}

@@ -46,6 +46,39 @@ func (h *Held) BindGeneration(prefix string, check func(context.Context) error) 
 	return nil
 }
 
+// BindRoot is BindGeneration for the root layout (hostclaim.RootGeneration):
+// the replica data sits directly below the held lease's location, so no
+// prefix changes, but every replica request still first passes check, the
+// authority read before each one (moves §5.3 step 5, ruling G3; Task 5 fix
+// round 1, ruling 2). Without it a root-generation checkpoint would check
+// its authority once and then run every request unchecked. As immutable as
+// BindGeneration, and exclusive with it. Retention stays off under it, as
+// under a bound generation: the checking client refuses DeleteLTXFiles.
+func (h *Held) BindRoot(check func(context.Context) error) error {
+	if h == nil || h.leaser == nil || check == nil {
+		return ErrGenerationBinding
+	}
+	base := strings.TrimSuffix(path.Clean(h.leaser.Path), "/")
+	if base == "." || base == "" {
+		return ErrGenerationBinding
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.busy || h.spent || h.generationPrefix != "" {
+		return ErrGenerationBinding
+	}
+	client := h.replicaClient
+	if client == nil {
+		client = newReplicaClient(h.leaser.Bucket, base, h.region)
+	}
+	h.replicaClient = &generationClient{client: client, check: check}
+	// The lease's own path marks the binding, so neither BindGeneration nor
+	// a second BindRoot can change the client under a running checkpoint,
+	// and newStore keeps retention off.
+	h.generationPrefix = base
+	return nil
+}
+
 type generationClient struct {
 	client litestream.ReplicaClient
 	check  func(context.Context) error

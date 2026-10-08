@@ -127,10 +127,17 @@ func (w *movesWorker) targetReportPass(ctx context.Context, s release.Store, rec
 	defer w.retireHeldRefusals(live)
 	for _, rec := range recs {
 		m := rec.Move
-		if m == nil || m.Legacy() || m.To != w.cfg.Region || (m.State != provision.MovePreparing && m.State != provision.MoveReady) {
+		if m == nil || m.Legacy() || m.To != w.cfg.Region {
 			continue
 		}
+		// A move into this box is live from preparing through the cut and
+		// the landing (ruling G26): the held refusal a landing's configured
+		// phase writes, and T5's verdict, stay until the move is over. The
+		// report itself is written only while preparing or ready.
 		live[m.ID] = true
+		if m.State != provision.MovePreparing && m.State != provision.MoveReady {
+			continue
+		}
 		if err := w.targetReport(ctx, s, rec, fleet); err != nil {
 			w.logTrouble(rec.Host+" (target)", err)
 			continue

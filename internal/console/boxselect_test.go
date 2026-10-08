@@ -2,16 +2,65 @@ package console
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/boxid"
 	"github.com/carlosframework/platform/internal/boxid/boxidtest"
+	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
+
+// moveTestBucket is the deployment bucket the roster armMoveFleet publishes
+// names, and the console is configured with.
+const moveTestBucket = "move-test-bucket"
+
+// moveTestEnrollment is the enrollment the test roster gives a box: 32 hex
+// characters, distinct per box.
+func moveTestEnrollment(box string) string {
+	sum := sha256.Sum256([]byte(box))
+	return hex.EncodeToString(sum[:16])
+}
+
+// putMoveRoster signs r with the fixture's root key and stores it as the
+// host roster, replacing any earlier one, and points the console at its
+// bucket.
+func putMoveRoster(t *testing.T, fx *consoleFixture, r hostactors.Roster) {
+	t.Helper()
+	ctx := context.Background()
+	fx.srv.cfg.Bucket = moveTestBucket
+	r.V, r.DeploymentBucket, r.Revision = 1, moveTestBucket, 1
+	if r.Boxes == nil {
+		r.Boxes = map[string]hostactors.Box{}
+	}
+	r.Consoles, r.Holds, r.Activations = map[string]hostactors.Console{}, map[string]hostactors.Reservation{}, map[string]hostactors.Reservation{}
+	raw, err := release.SignRootEnvelope(release.RootSigner(fx.priv), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, etag, err := fx.rel.Get(ctx, hostactors.Key)
+	if err != nil {
+		etag = ""
+	}
+	if _, err := fx.rel.Put(ctx, hostactors.Key, raw, etag); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// moveRosterBox is the roster entry of a fleet box: active, with the
+// enrollment moveTestEnrollment gives it.
+func moveRosterBox(b fleetBox) hostactors.Box {
+	return hostactors.Box{BoxID: b.Box, Namespace: "platform", Label: b.Box + "-label", Region: b.Placement, Pool: "default",
+		Cloud:      hostactors.Cloud{Provider: "aws", Account: moveTestAccount, Region: b.AWS, InstanceID: "i-" + b.Box},
+		Enrollment: moveTestEnrollment(b.Box), EvidenceSHA256: strings.Repeat("f", 64), State: "active", LossIDs: []string{}}
+}
 
 // moveTestAccount is the AWS account armMoveFleet's boxes are signed in and
 // the console is configured to trust.
@@ -97,6 +146,12 @@ func armMoveFleet(t *testing.T, fx *consoleFixture, boxes ...fleetBox) *boxidtes
 			t.Fatal(err)
 		}
 	}
+	// Every box is enrolled in the roster the door reads.
+	roster := hostactors.Roster{Boxes: map[string]hostactors.Box{}}
+	for _, b := range boxes {
+		roster.Boxes[b.Box] = moveRosterBox(b)
+	}
+	putMoveRoster(t, fx, roster)
 	return signer
 }
 

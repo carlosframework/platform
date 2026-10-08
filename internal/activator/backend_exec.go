@@ -80,6 +80,13 @@ type ExecBackend struct {
 	// vouches for what it restored. Nil = the fallback does not exist,
 	// byte-identical to the pre-move behaviour.
 	Mirror lease.MirrorStore
+	// Phase1, set by the agent from moves.Enabled, retires the staging
+	// fallback above: Restore never promotes a moves/<host>/ tree, because
+	// under Phase 1 the staged copy is the target's to read through the
+	// landing, and a restore that promoted it would be a second, older
+	// source of truth (moves design §5.3, M15). Off, the legacy promotion
+	// is exactly as it was until Plan 6 Task 8 removes it.
+	Phase1 bool
 	// Region is the box's CARLOS placement code (CARLOS_REGION), handed to
 	// every exec child as its own CARLOS_REGION (issue #329, titogo's
 	// residence design: the app reads where it lives — e.g. to clear a move
@@ -625,7 +632,7 @@ func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, err
 	// staged copy (the source's cut deleted the own prefix it left behind,
 	// so a non-empty own prefix is by construction the newer story).
 	var promoted map[string]lease.MirrorObject
-	if b.Mirror != nil {
+	if b.Mirror != nil && !b.Phase1 {
 		var err error
 		if promoted, err = b.promoteStagedReplica(ctx, host); err != nil {
 			// HARD failure, same rule as restoreReplica's own error paths

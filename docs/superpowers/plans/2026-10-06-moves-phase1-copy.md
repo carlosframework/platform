@@ -195,10 +195,39 @@ Columns: id, file, text, status.
 | MV-N153 | internal/host/movesreport.go | this box requires a proof for the source's release and has not accepted one | pending |
 | MV-N154 | internal/host/movesreport.go | the source staged its archive without a fixed version id | pending |
 | MV-N155 | internal/moves/readiness.go | T11: the database has grown to <MiB> MiB since the target priced <MiB> MiB. waiting for the target's next report | pending |
+| MV-N156 | internal/console/apiinstancemove.go | the source box is not eligible to move from | pending |
+| MV-N157 | internal/console/apiinstancemove.go | could not read the host roster. try again | pending |
+| MV-N158 | internal/provision/provision.go | stop evidence budget | pending |
+| MV-N159 | internal/stopevidence/reconstruct_linux.go | the instance's processes could not be stopped | pending |
+| MV-N160 | internal/stopevidence/reconstruct_linux.go | pid <pid> in the agent's cgroup is not the agent | pending |
+| MV-N161 | internal/stopevidence/reconstruct_linux.go | <count> process(es) hold the database open | pending |
+| MV-N162 | internal/stopevidence/reconstruct_linux.go | lock.json still held | pending |
+| MV-N163 | internal/provision/provision.go | the cut ran past its deadline | pending |
+| MV-N164 | internal/provision/provision.go | the final copy kept finding changes at the source | pending |
+| MV-N165 | internal/provision/provision.go | the stopped files could not be archived | pending |
+| MV-N166 | internal/host/movesphase1.go | <region> has more than one box. Moves between regions with several boxes are not supported yet. | pending |
+| MV-N167 | internal/provision/provision.go | the instance keeps its data under a per-incarnation path, which moves cannot cut yet | pending |
 
 ## Plan 2
 
-(appended by Plan 2 Task 11)
+(Task 10 rows, then task E-switch's MV-N173 to MV-N179, then the final-review fix's MV-N180; the rest appended by Plan 2 Task 11)
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N168 | internal/provision/provision.go | configuration changed during the move | pending |
+| MV-N169 | internal/provision/provision.go | the landing ran past its deadline | pending |
+| MV-N170 | internal/provision/provision.go | this box cannot land a move while host claims are on | pending |
+| MV-N171 | internal/provision/provision.go | the landing row is not at the flat path | pending |
+| MV-N172 | internal/provision/provision.go | the installed database does not match the build | pending |
+| MV-N173 | internal/console/apiinstancemove.go | this app has no host-claim admission yet. try again shortly | pending |
+| MV-N174 | internal/console/apiinstancemove.go | could not read this app's admission. try again | pending |
+| MV-N175 | internal/console/apiinstancemove.go | another operation holds this app. try again when it finishes | pending |
+| MV-N176 | internal/console/apiinstancemove.go | could not register the move. try again | pending |
+| MV-N177 | internal/console/apiinstancemove.go | the host roster does not allow this move. the source and target must be active boxes in <from> and <to> | pending |
+| MV-N178 | internal/console/apiinstancemove.go | the instance or its boxes changed under this request. read its state and try again | pending |
+| MV-N179 | internal/console/apiinstancemove.go | the move could not be recorded and is held until an operator checks the record | pending |
+| MV-N180 | internal/provision/provision.go | the files directory already holds files this move did not write | pending |
+| MV-N181 | internal/stopevidence/reconstruct_linux.go | <count> process(es) in the agent's cgroup cannot be identified | pending |
 
 ## Plan 3
 

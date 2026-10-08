@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 type fakeDeliverer struct {
@@ -974,5 +975,286 @@ func TestNonpositiveOccurrenceDeliveredAndRetriedWithOriginalTimestamp(t *testin
 				t.Fatalf("completed: %+v", row)
 			}
 		})
+	}
+}
+
+// ---- move holds (moves spec §9.4) ----
+
+// holdHost is the runner fixture's host, held by a move in these tests.
+const holdHost = "a.bab.oncarlos.com"
+
+// timersOf is the host's whole timers table, for before/after comparisons.
+func timersOf(t *testing.T, reg *registry.Registry, host string) []registry.Timer {
+	t.Helper()
+	rows, err := reg.TimersFor(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+func sameTimers(a, b []registry.Timer) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Witness wTimerFreeze: a held row's due timers are not delivered and their
+// bookkeeping does not move (before this, a refused delivery advanced
+// attempts); a frozen host's declared schedule is neither upserted nor
+// pruned by Converger.Pass; once the hold lifts, both resume.
+func TestHeldRowsFreezeTimers(t *testing.T) {
+	d := &fakeDeliverer{status: 503} // a delivery would retry and advance attempts
+	reg, r := runnerFixture(t, d)
+	now := at("2026-08-23T13:07:00Z")
+	r.Now = func() time.Time { return now }
+	r.Gate = &HostGate{}
+	reg.UpsertTimer(registry.Timer{Host: holdHost, Name: "remind", Kind: KindOnce, Spec: "at 1", Path: "/r", NextAt: 1, DueAt: 1})
+	reg.UpsertTimer(registry.Timer{Host: holdHost, Name: "stale", Kind: KindSchedule, Spec: "every 1h0m0s", Path: "/s", NextAt: now.Unix() - 5})
+	if err := reg.SetHold(holdHost, "moving", "mv_a"); err != nil {
+		t.Fatal(err)
+	}
+	before := timersOf(t, reg, holdHost)
+	r.tick()
+	if len(d.calls) != 0 {
+		t.Fatalf("a held row's timers were delivered %d time(s)", len(d.calls))
+	}
+	if got := timersOf(t, reg, holdHost); !sameTimers(got, before) {
+		t.Fatalf("a held row's bookkeeping moved:\n got %+v\nwant %+v", got, before)
+	}
+	if r.Busy(holdHost) {
+		t.Fatal("the runner kept a claim on a held host")
+	}
+
+	// The converger, with the host frozen: the declaration is not upserted
+	// and the undeclared "stale" schedule is not pruned.
+	st := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	UpsertSchedule(ctx, st, "bab", "app", Schedule{Name: "sync", Every: "6h", Path: "/jobs/sync"}, now)
+	frozen := true
+	c := NewConverger(reg, st, "box1", nil)
+	c.Now = func() time.Time { return now }
+	c.Gate = r.Gate
+	c.Frozen = func(host string) bool { return host == holdHost && frozen }
+	if err := c.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := timersOf(t, reg, holdHost); !sameTimers(got, before) {
+		t.Fatalf("Converger.Pass wrote a frozen host's timers:\n got %+v\nwant %+v", got, before)
+	}
+
+	// The hold lifts: the runner delivers and the converger converges.
+	if ok, err := reg.ReleaseHold(holdHost, "mv_a"); err != nil || !ok {
+		t.Fatalf("release hold = %v %v", ok, err)
+	}
+	frozen = false
+	r.tick()
+	if len(d.calls) == 0 {
+		t.Fatal("nothing was delivered after the hold lifted")
+	}
+	if err := c.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.GetTimer(holdHost, "sync"); err != nil {
+		t.Fatalf("the declaration did not converge after the freeze: %v", err)
+	}
+	if tm, _ := reg.GetTimer(holdHost, "stale"); tm != nil {
+		t.Fatalf("the undeclared schedule survived the converge after the freeze: %+v", tm)
+	}
+}
+
+// A hold written while a host's goroutine is delivering stops the rest of
+// that host's due timers: the next timer re-reads the row first.
+func TestHoldMidDeliveryStopsTheRest(t *testing.T) {
+	reg, r := runnerFixture(t, nil)
+	now := at("2026-08-23T13:07:00Z")
+	r.Now = func() time.Time { return now }
+	r.Gate = &HostGate{} // the hold wiring armed; off, both would be delivered (TestRunnerWithoutTheGateIsMain)
+	var delivered []string
+	r.Deliver = deliverFunc(func(rt registry.Route, req *http.Request) (int, error) {
+		delivered = append(delivered, req.Header.Get("X-Carlos-Schedule"))
+		if err := reg.SetHold(rt.Host, "moving", "mv_a"); err != nil {
+			t.Error(err)
+		}
+		return 204, nil
+	})
+	reg.UpsertTimer(registry.Timer{Host: holdHost, Name: "first", Kind: KindOnce, Spec: "at 1", Path: "/1", NextAt: 1})
+	reg.UpsertTimer(registry.Timer{Host: holdHost, Name: "second", Kind: KindOnce, Spec: "at 2", Path: "/2", NextAt: 2})
+	r.tick()
+	if len(delivered) != 1 || delivered[0] != "first" {
+		t.Fatalf("delivered %v, want only the first", delivered)
+	}
+	second, _ := reg.GetTimer(holdHost, "second")
+	if second.NextAt != 2 || second.Attempts != 0 || second.LastAt != 0 {
+		t.Fatalf("the second timer's bookkeeping moved under the hold: %+v", second)
+	}
+}
+
+type deliverFunc func(rt registry.Route, req *http.Request) (int, error)
+
+func (f deliverFunc) Deliver(_ context.Context, rt registry.Route, req *http.Request) (int, error) {
+	return f(rt, req)
+}
+
+// The cut's drain race: a tick reads the route while it is ready and pauses
+// before its claim; the cut sets the hold and finds the host not busy, and
+// its drain returns; the tick resumes, claims, re-reads the row inside the
+// claim, sees the hold and lets go. Nothing is delivered and attempts does
+// not move.
+func TestDrainRaceCannotAdvanceBookkeeping(t *testing.T) {
+	d := &fakeDeliverer{status: 503}
+	reg, r := runnerFixture(t, d)
+	now := at("2026-08-23T13:07:00Z")
+	r.Now = func() time.Time { return now }
+	r.Gate = &HostGate{}
+	reg.UpsertTimer(registry.Timer{Host: holdHost, Name: "remind", Kind: KindOnce, Spec: "at 1", Path: "/r", NextAt: 1})
+	before := timersOf(t, reg, holdHost)
+	reached, resume := make(chan struct{}), make(chan struct{})
+	r.beforeClaim = func(host string) {
+		if host == holdHost {
+			close(reached)
+			<-resume
+		}
+	}
+	ticked := make(chan struct{})
+	go func() { r.Tick(context.Background()); close(ticked) }()
+	<-reached
+	// The cut: hold, then drain.
+	if err := reg.SetHold(holdHost, "moving", "mv_a"); err != nil {
+		t.Fatal(err)
+	}
+	if r.Busy(holdHost) {
+		t.Fatal("the paused tick already held the claim")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := r.Gate.Drain(ctx, holdHost); err != nil {
+		t.Fatalf("drain = %v", err)
+	}
+	close(resume)
+	<-ticked
+	r.wait()
+	if len(d.calls) != 0 {
+		t.Fatalf("the paused tick delivered %d time(s) after the drain", len(d.calls))
+	}
+	if got := timersOf(t, reg, holdHost); !sameTimers(got, before) {
+		t.Fatalf("the paused tick moved bookkeeping after the drain:\n got %+v\nwant %+v", got, before)
+	}
+	if r.Busy(holdHost) {
+		t.Fatal("the tick kept its claim after seeing the hold")
+	}
+}
+
+// A delivery in flight when the hold is written holds up the drain until it
+// has recorded its outcome: the snapshot after the drain sees the
+// delivery's bookkeeping, never a write that lands after it.
+func TestDrainWaitsForTheDeliveryInFlight(t *testing.T) {
+	d := &blockingDeliverer{fakeDeliverer: fakeDeliverer{status: 204}, slow: holdHost, gate: make(chan struct{})}
+	reg, r := runnerFixture(t, d)
+	now := at("2026-08-23T13:07:00Z")
+	r.Now = func() time.Time { return now }
+	r.Gate = &HostGate{}
+	reg.UpsertTimer(registry.Timer{Host: holdHost, Name: "remind", Kind: KindOnce, Spec: "at 1", Path: "/r", NextAt: 1})
+	r.Tick(context.Background())
+	if !r.Busy(holdHost) {
+		t.Fatal("the delivery is not in flight")
+	}
+	if err := reg.SetHold(holdHost, "moving", "mv_a"); err != nil {
+		t.Fatal(err)
+	}
+	drained := make(chan error, 1)
+	go func() { drained <- r.Gate.Drain(context.Background(), holdHost) }()
+	select {
+	case err := <-drained:
+		t.Fatalf("the drain returned (%v) with a delivery in flight", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(d.gate)
+	if err := <-drained; err != nil {
+		t.Fatal(err)
+	}
+	snap := timersOf(t, reg, holdHost)
+	r.wait()
+	if snap[0].LastStatus != "204" || snap[0].NextAt != 0 {
+		t.Fatalf("the drain returned before the delivery recorded: %+v", snap[0])
+	}
+	if got := timersOf(t, reg, holdHost); !sameTimers(got, snap) {
+		t.Fatalf("the table changed after the drain:\n got %+v\nwant %+v", got, snap)
+	}
+}
+
+// Fix round 1 (task-6-review, Important 1): a held host's rows must not
+// consume the due batch. DueTimers applies its LIMIT before the runner's
+// hold filter, so a full batch of held rows due before an unrelated host's
+// row would be selected on every tick and that row never seen. With the
+// hold wiring armed the query itself leaves held hosts out, and the
+// unrelated timer runs this tick.
+func TestHeldHostsDoNotStarveAnotherHostsTimer(t *testing.T) {
+	d := &fakeDeliverer{status: 204}
+	reg, r := runnerFixture(t, d)
+	now := at("2026-08-23T13:07:00Z")
+	r.Now = func() time.Time { return now }
+	r.Gate = &HostGate{}
+	const quiet = "quiet.bab.oncarlos.com"
+	if err := reg.Upsert(registry.Route{Host: quiet, Kind: "instance", Account: "bab", App: "app", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	// A full batch of rows on the held host, every one due BEFORE the quiet
+	// host's single row.
+	for i := 0; i < dueBatch; i++ {
+		reg.UpsertTimer(registry.Timer{Host: holdHost, Name: fmt.Sprintf("j%02d", i), Kind: KindSchedule, Spec: "every 1h0m0s", Path: "/j", NextAt: now.Unix() - 1000 + int64(i)})
+	}
+	reg.UpsertTimer(registry.Timer{Host: quiet, Name: "j", Kind: KindSchedule, Spec: "every 1h0m0s", Path: "/j", NextAt: now.Unix() - 1})
+	if err := reg.SetHold(holdHost, "moving", "mv_a"); err != nil {
+		t.Fatal(err)
+	}
+	before := timersOf(t, reg, holdHost)
+	r.tick()
+	if tm, _ := reg.GetTimer(quiet, "j"); tm == nil || tm.LastStatus != "204" {
+		t.Fatalf("the quiet host's timer did not fire this tick behind a full batch of a held host's rows: %+v", tm)
+	}
+	for _, h := range d.hosts {
+		if h != quiet {
+			t.Fatalf("delivered to %s, a held host", h)
+		}
+	}
+	if got := timersOf(t, reg, holdHost); !sameTimers(got, before) {
+		t.Fatalf("the held host's bookkeeping moved:\n got %+v\nwant %+v", got, before)
+	}
+}
+
+// Fix round 1 (task-6-review, Important 3): with no gate (the Phase 1
+// switch off, or no hold wiring on this box) the runner is main's code
+// path. A row whose status is a hold is delivered like any other and its
+// bookkeeping moves: the batch includes it, the pre-filter and the decision
+// read do not look at the hold, and the between-timer check does not run.
+func TestRunnerWithoutTheGateIsMain(t *testing.T) {
+	d := &fakeDeliverer{status: 503}
+	reg, r := runnerFixture(t, d)
+	now := at("2026-08-23T13:07:00Z")
+	r.Now = func() time.Time { return now }
+	reg.UpsertTimer(registry.Timer{Host: holdHost, Name: "first", Kind: KindOnce, Spec: "at 1", Path: "/1", NextAt: 1, DueAt: 1})
+	reg.UpsertTimer(registry.Timer{Host: holdHost, Name: "second", Kind: KindOnce, Spec: "at 2", Path: "/2", NextAt: 2, DueAt: 2})
+	if err := reg.SetHold(holdHost, "moving", "mv_a"); err != nil {
+		t.Fatal(err)
+	}
+	r.tick()
+	if len(d.calls) != 2 {
+		t.Fatalf("with the hold wiring off a held row's due timers were delivered %d time(s), want both", len(d.calls))
+	}
+	for _, name := range []string{"first", "second"} {
+		tm, err := reg.GetTimer(holdHost, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tm.Attempts != 1 || tm.LastStatus != "503" || tm.NextAt != now.Add(backoffBase).Unix() {
+			t.Fatalf("%s: bookkeeping did not advance as main's does: %+v", name, tm)
+		}
 	}
 }

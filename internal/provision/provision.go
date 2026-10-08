@@ -1228,14 +1228,7 @@ func MoveGuardedPromoteReady(g MoveGuard, now time.Time, in MoveInputs) func(*Re
 		if err := MovePromoteReady(now)(rec); err != nil {
 			return err
 		}
-		pinned := in
-		if in.BundleETags != nil {
-			pinned.BundleETags = make(map[string]string, len(in.BundleETags))
-			for k, v := range in.BundleETags {
-				pinned.BundleETags[k] = v
-			}
-		}
-		rec.Move.Inputs = &pinned
+		rec.Move.Inputs = pinInputs(in)
 		return nil
 	}
 }
@@ -1250,7 +1243,43 @@ func MoveGuardedCut(g MoveGuard) func(*Record) error {
 		if rec.Move.State != MoveReady {
 			return fmt.Errorf("%w: cut is only legal from ready", ErrMoveConflict)
 		}
+		// Spec §7.4 pins at readiness: a ready move with no pinned inputs
+		// (after a back-to-ready, until the repin) has nothing for the
+		// admission to compare with, so it is not cut.
+		if rec.Move.Inputs == nil {
+			return fmt.Errorf("%w: the move has no pinned inputs to cut against", ErrMoveConflict)
+		}
 		rec.Move.State, rec.Move.CutPhase = MoveCutting, CutRequested
+		return nil
+	}
+}
+
+// pinInputs copies in, BundleETags map included, so the journal never
+// aliases a caller's map.
+func pinInputs(in MoveInputs) *MoveInputs {
+	pinned := in
+	if in.BundleETags != nil {
+		pinned.BundleETags = make(map[string]string, len(in.BundleETags))
+		for k, v := range in.BundleETags {
+			pinned.BundleETags[k] = v
+		}
+	}
+	return &pinned
+}
+
+// MoveGuardedRepin pins fresh inputs on a ready move that has none: the
+// state MoveBackToReady leaves after the admission found the pin stale.
+// Legal in ready with Inputs == nil only; a pin already there is never
+// overwritten (the pin is what the admission compares with).
+func MoveGuardedRepin(g MoveGuard, in MoveInputs) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		if rec.Move.State != MoveReady || rec.Move.Inputs != nil {
+			return fmt.Errorf("%w: inputs are re-pinned only on a ready move that has none", ErrMoveConflict)
+		}
+		rec.Move.Inputs = pinInputs(in)
 		return nil
 	}
 }
@@ -1288,6 +1317,292 @@ func MoveGuardedAbortComplete(g MoveGuard, now time.Time) func(*Record) error {
 		}
 		rec.LastMove = &MoveOutcome{ID: g.ID, Outcome: "aborted", At: now.UTC()}
 		rec.Move = nil
+		return nil
+	}
+}
+
+// cutOrder is the cut's phase order up to archived. flipped is not a step
+// of it: the flip is MoveFlip's, one record write that also moves the
+// region, so MoveCutPhase never writes it.
+var cutOrder = []string{CutRequested, CutAdmitted, CutStopping, CutStopped, CutStaged, CutArchived}
+
+var landingOrder = []string{LandChecking, LandParking, LandBuilding, LandPublished, LandLocal, LandConfigured, LandRestored, LandProbing, LandProbed}
+
+// LandingOrder is the landing's phase order (§7.6), a copy: the claim's
+// op.phase mirrors landing_phase one step at a time, and a worker that
+// finds the claim behind the record walks it forward along this order
+// (§7.5, the landing's syncClaimPhase).
+func LandingOrder() []string { return append([]string(nil), landingOrder...) }
+
+func nextIn(order []string, from, to string) bool {
+	for i := 0; i+1 < len(order); i++ {
+		if order[i] == from && order[i+1] == to {
+			return true
+		}
+	}
+	return false
+}
+
+// MoveCutPhase advances cut_phase one step, in order, under the guard
+// (§7.4). stamp may fill the fields the phase records; it runs after the
+// checks, on the journal the step has just advanced.
+func MoveCutPhase(g MoveGuard, from, to string, stamp func(*MoveState)) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		if rec.Move.State != MoveCutting || rec.Move.CutPhase != from || !nextIn(cutOrder, from, to) {
+			return fmt.Errorf("%w: cut is %s/%s, step expects %s to %s", ErrMoveConflict, rec.Move.State, rec.Move.CutPhase, from, to)
+		}
+		rec.Move.CutPhase = to
+		if stamp != nil {
+			stamp(rec.Move)
+		}
+		return nil
+	}
+}
+
+// MoveAdmit is §7.4 requested to admitted: the budget and the absolute
+// deadline, in one write. It pins nothing: the inputs were pinned at
+// readiness (MoveGuardedPromoteReady, or MoveGuardedRepin after a back to
+// ready), and the source compares the current inputs with that pin before
+// this CAS. A cut with no pin is refused.
+func MoveAdmit(g MoveGuard, now time.Time, budgetS int, deadline time.Time) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		if rec.Move.Inputs == nil {
+			return fmt.Errorf("%w: the move has no pinned inputs to admit against", ErrMoveConflict)
+		}
+		return MoveCutPhase(g, CutRequested, CutAdmitted, func(m *MoveState) {
+			t, d := now.UTC(), deadline.UTC()
+			m.CutAt, m.CutBudgetS, m.CutDeadline = &t, budgetS, &d
+			// A refusal an earlier cut recorded (MoveBackToReadyRefused) is
+			// over once a cut admits.
+			m.Reason = ""
+		})(rec)
+	}
+}
+
+// RefusedReplicaLayout is the reason MoveBackToReadyRefused records when
+// the claim holder's location is not the activator's own lease prefix
+// (moves Task 5 fix round 1, ruling T5-lease): a scoped location,
+// instances/<host>/<incarnation>, whose replica the cut cannot stop under
+// the writer's lease. Moving such a host waits for a later plan. A
+// recorded sentence (copy record MV-N167), like the Revert reasons.
+const RefusedReplicaLayout = "the instance keeps its data under a per-incarnation path, which moves cannot cut yet"
+
+// MoveBackToReadyRefused is MoveBackToReady with the reason recorded on the
+// move, for a refusal that stands until something outside the move
+// changes (the operator reads it in `carlos move status`). reason must be
+// a recorded constant; any other text is refused and nothing is written.
+func MoveBackToReadyRefused(g MoveGuard, reason string) func(*Record) error {
+	return func(rec *Record) error {
+		switch reason {
+		case RefusedReplicaLayout:
+		default:
+			return fmt.Errorf("provision: refusal reason %q has no recorded sentence", reason)
+		}
+		if err := MoveBackToReady(g)(rec); err != nil {
+			return err
+		}
+		rec.Move.Reason = RefusedReplicaLayout
+		return nil
+	}
+}
+
+// MoveBackToReady undoes an admission whose checks are no longer fresh or
+// whose inputs moved (§7.4 admitted). Legal from requested or admitted
+// only: nothing has stopped yet. It clears the cut fields and the pinned
+// inputs; the next readiness round pins fresh ones (MoveGuardedRepin).
+func MoveBackToReady(g MoveGuard) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		if rec.Move.State != MoveCutting || (rec.Move.CutPhase != CutRequested && rec.Move.CutPhase != CutAdmitted) {
+			return fmt.Errorf("%w: back to ready is legal from requested or admitted only", ErrMoveConflict)
+		}
+		m := rec.Move
+		m.State, m.CutPhase, m.CutAt, m.CutBudgetS, m.CutDeadline, m.Inputs = MoveReady, "", nil, 0, nil, nil
+		return nil
+	}
+}
+
+// MoveRecordSource writes the stopped source's baselines (§7.4 stopped).
+func MoveRecordSource(g MoveGuard, src MoveSource) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		if rec.Move.State != MoveCutting || rec.Move.CutPhase != CutStopped {
+			return fmt.Errorf("%w: source digests are recorded at stopped", ErrMoveConflict)
+		}
+		s := src
+		if src.Files != nil {
+			f := *src.Files
+			s.Files = &f
+		}
+		rec.Move.Source = &s
+		return nil
+	}
+}
+
+// MoveFlip is the flip (§7.4, §7.5): region = to, state = landing, the
+// landing deadline and landing_phase = checking, in one record write. The
+// claim follows (hostclaim.Flip).
+//
+// It refuses any state but cutting/archived, whoever holds the guard. So a
+// record decision written first, such as the C7 conversion's pre-flip guard
+// or a revert, wins over a flip already in flight: the late flip finds the
+// state changed and is refused, and the region is untouched.
+func MoveFlip(g MoveGuard, now, landingDeadline time.Time) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		if rec.Move.State != MoveCutting || rec.Move.CutPhase != CutArchived {
+			return fmt.Errorf("%w: the flip follows archived", ErrMoveConflict)
+		}
+		t, d := now.UTC(), landingDeadline.UTC()
+		rec.Region = rec.Move.To
+		m := rec.Move
+		m.State, m.CutPhase, m.FlippedAt, m.LandingDeadline, m.LandingPhase = MoveLanding, CutFlipped, &t, &d, LandChecking
+		return nil
+	}
+}
+
+// MoveLandingPhase advances landing_phase one step, in order, under the
+// guard (§7.6). stamp runs after the checks.
+func MoveLandingPhase(g MoveGuard, from, to string, stamp func(*MoveState)) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		if rec.Move.State != MoveLanding || rec.Move.LandingPhase != from || !nextIn(landingOrder, from, to) {
+			return fmt.Errorf("%w: landing is %s/%s, step expects %s to %s", ErrMoveConflict, rec.Move.State, rec.Move.LandingPhase, from, to)
+		}
+		rec.Move.LandingPhase = to
+		if stamp != nil {
+			stamp(rec.Move)
+		}
+		return nil
+	}
+}
+
+// The reasons a revert may record. MoveState.Reason reaches an operator
+// (`carlos move status`), so it is a recorded sentence (copy record MV-N158
+// onward), never error text; the copy gate reads every write to a field
+// named Reason and cannot read a parameter. A later task that needs another
+// reason adds a constant, a case below and a row in the copy record.
+const (
+	RevertStopEvidenceBudget = "stop evidence budget"
+	// RevertCutDeadline: a phase after stopping found cut_deadline passed.
+	RevertCutDeadline = "the cut ran past its deadline"
+	// RevertDeferredRounds: three final mirror rounds found the source
+	// changing under them, or moved more than the priced bar.
+	RevertDeferredRounds = "the final copy kept finding changes at the source"
+	// RevertArchiveRefused: the stopped files directory cannot be archived
+	// (a special file, over the cap, too many entries, a path too long).
+	RevertArchiveRefused = "the stopped files could not be archived"
+)
+
+// MoveRevert starts the pre-flip recovery (§7.4 reverting): from a cut
+// phase that has begun stopping the source. Before that, back to ready is
+// the exit; after the flip, a rollback is. reason must be one of the
+// Revert constants above: any other text is refused, and nothing is written.
+func MoveRevert(g MoveGuard, reason string) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		if rec.Move.State != MoveCutting {
+			return fmt.Errorf("%w: revert is a cut's recovery", ErrMoveConflict)
+		}
+		switch rec.Move.CutPhase {
+		case CutStopping, CutStopped, CutStaged, CutArchived:
+		default:
+			return fmt.Errorf("%w: revert is legal from stopping to archived only", ErrMoveConflict)
+		}
+		switch reason {
+		case RevertStopEvidenceBudget:
+			rec.Move.Reason = RevertStopEvidenceBudget
+		case RevertCutDeadline:
+			rec.Move.Reason = RevertCutDeadline
+		case RevertDeferredRounds:
+			rec.Move.Reason = RevertDeferredRounds
+		case RevertArchiveRefused:
+			rec.Move.Reason = RevertArchiveRefused
+		default:
+			return fmt.Errorf("provision: revert reason %q has no recorded sentence", reason)
+		}
+		rec.Move.State = MoveReverting
+		return nil
+	}
+}
+
+// The reasons a landing may record for the rollback it cannot yet start
+// (Plan 2 Task 10). As with the revert's, each reaches an operator through
+// `carlos move status`, so it is a recorded sentence with a copy row, and
+// anything else is refused with nothing written.
+const (
+	// RollbackConfigChanged: the held render's bundle or overlay etags are
+	// not the ones pinned at readiness (§7.6 configured).
+	RollbackConfigChanged = "configuration changed during the move"
+	// RollbackLandingDeadline: landing_deadline passed before restored.
+	RollbackLandingDeadline = "the landing ran past its deadline"
+	// RollbackClaimWired: the target runs with CARLOS_HOST_CLAIM on, and
+	// the held writes a landing makes have no claim selection yet (G16).
+	RollbackClaimWired = "this box cannot land a move while host claims are on"
+	// RollbackLandingLayout: the held row is not at the flat database path
+	// Phase 1 lands at (G11, D10).
+	RollbackLandingLayout = "the landing row is not at the flat path"
+	// RollbackInstallMismatch: the built database does not hash to the
+	// install manifest's sha256, or does not pass its integrity check.
+	RollbackInstallMismatch = "the installed database does not match the build"
+	// RollbackFilesOccupied: the files directory holds files, or <host>.env
+	// exists, and this landing did not write them (no earlier stay of this
+	// installation registered them, so nothing retired them). They are not
+	// the landing's to clear (final review, finding 1).
+	RollbackFilesOccupied = "the files directory already holds files this move did not write"
+)
+
+// MoveMarkRollback records on a landing record why the landing stopped
+// (§7.6: "any failure from checking to probing, or landing_deadline,
+// triggers a rollback"), leaving state and landing_phase as they are:
+// Plan 4's rollback transition (§7.8) is what replaces this one call site,
+// and until it exists the record carries the reason and the landing pass
+// leaves the record alone. The same sentence written again is a no-op; a
+// different one over a marked record is a conflict, so the first reason
+// stands. reason must be one of the Rollback constants above.
+func MoveMarkRollback(g MoveGuard, reason string) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		if rec.Move.State != MoveLanding {
+			return fmt.Errorf("%w: a rollback marker is a landing's", ErrMoveConflict)
+		}
+		if rec.Move.Reason != "" && rec.Move.Reason != reason {
+			return fmt.Errorf("%w: the landing already records a reason", ErrMoveConflict)
+		}
+		switch reason {
+		case RollbackConfigChanged:
+			rec.Move.Reason = RollbackConfigChanged
+		case RollbackLandingDeadline:
+			rec.Move.Reason = RollbackLandingDeadline
+		case RollbackClaimWired:
+			rec.Move.Reason = RollbackClaimWired
+		case RollbackLandingLayout:
+			rec.Move.Reason = RollbackLandingLayout
+		case RollbackInstallMismatch:
+			rec.Move.Reason = RollbackInstallMismatch
+		case RollbackFilesOccupied:
+			rec.Move.Reason = RollbackFilesOccupied
+		default:
+			return fmt.Errorf("provision: rollback reason %q has no recorded sentence", reason)
+		}
 		return nil
 	}
 }

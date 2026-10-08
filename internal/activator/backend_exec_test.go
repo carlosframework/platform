@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -1228,5 +1229,64 @@ func TestSwitchedOffSpawnsTakeNoNewLock(t *testing.T) {
 	}
 	if b.strictGates != nil {
 		t.Fatalf("a switched-off spawn created host gates: %v", b.strictGates)
+	}
+}
+
+// Under Phase 1 the staging-wins promotion is gone (spec §5.3, M15): a
+// staging tree beside an empty own prefix is not promoted, the restore is a
+// fresh boot, and the tree is left exactly as found. Off, the legacy
+// promotion runs as TestRestoreStagingFallback pins.
+func TestRestoreDoesNotPromoteStagingUnderPhase1(t *testing.T) {
+	ctx := context.Background()
+	b := testExecBackend(t)
+	f := newFakeMirrorStore()
+	b.Mirror = f
+	b.Phase1 = true
+	host := "moved.example.com"
+	rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(t.TempDir(), "i.sock")}
+
+	oldRestore := restoreReplica
+	restoreReplica = func(_ context.Context, dbPath, bucket, prefix, region string) (bool, error) {
+		objs, _ := f.List(context.Background(), bucket, prefix)
+		if len(objs) == 0 {
+			return false, nil
+		}
+		return true, writeMinimalSQLite(dbPath)
+	}
+	defer func() { restoreReplica = oldRestore }()
+
+	// The legacy shape and the Phase 1 shape (moves/<host>/<op>/...).
+	f.put(b.Cfg.Bucket, "moves/"+host+"/generations/a/snapshot", "e1")
+	f.put(b.Cfg.Bucket, "moves/"+host+"/mv_abcdefghijklmnopqrstuvwxyz/g-cur/0000/0000000000000001-0000000000000002.ltx", "e2")
+	before, _ := f.List(ctx, b.Cfg.Bucket, "moves/"+host+"/")
+	wantStaging := map[string]lease.MirrorObject{
+		"moves/" + host + "/generations/a/snapshot":                                                         {ETag: "e1"},
+		"moves/" + host + "/mv_abcdefghijklmnopqrstuvwxyz/g-cur/0000/0000000000000001-0000000000000002.ltx": {ETag: "e2"},
+	}
+	if !reflect.DeepEqual(before, wantStaging) {
+		t.Fatalf("staging fixture: %v, want %v", before, wantStaging)
+	}
+
+	fresh, err := b.Restore(ctx, rt)
+	if err != nil || !fresh {
+		t.Fatalf("Phase 1 restore with only staging: fresh=%v err=%v, want a fresh boot", fresh, err)
+	}
+	if own, _ := f.List(ctx, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host)); len(own) != 0 {
+		t.Fatalf("staging was promoted into the own prefix: %v", own)
+	}
+	after, _ := f.List(ctx, b.Cfg.Bucket, "moves/"+host+"/")
+	if !reflect.DeepEqual(after, before) {
+		t.Fatalf("staging changed: before %v after %v", before, after)
+	}
+
+	// An own lineage restores as ever, and still leaves staging alone.
+	f.put(b.Cfg.Bucket, b.Cfg.hibernatePrefix(host)+"/snapshot", "own")
+	_ = os.Remove(filepath.Join(b.DataDir, host+".db"))
+	fresh, err = b.Restore(ctx, rt)
+	if err != nil || fresh {
+		t.Fatalf("own lineage: fresh=%v err=%v, want a restore", fresh, err)
+	}
+	if after, _ = f.List(ctx, b.Cfg.Bucket, "moves/"+host+"/"); !reflect.DeepEqual(after, before) {
+		t.Fatalf("staging touched by an own-lineage restore: %v", after)
 	}
 }

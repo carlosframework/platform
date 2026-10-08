@@ -37,6 +37,18 @@ type Converger struct {
 	Report     func(rt registry.Route, st Status) // called for every host whose rows changed or that is unsupported; nil = no reports
 	Idle       time.Duration                      // the activator's idle window; zero when no hibernation is armed on this box
 	HostWrites hostwrite.Config
+	// Frozen answers whether a move holds host's claim (moves spec §9.4,
+	// §19 K9): its timers are neither upserted nor pruned. Nil: none is.
+	Frozen func(host string) bool
+	// Gate is the per-host gate shared with the runner and a move's drain;
+	// convergeHost holds it across its Frozen check and its writes. Nil:
+	// no gate, main's converger.
+	Gate *HostGate
+
+	// afterFrozenCheck is the tests' pause inside the gate, after the
+	// Frozen check (TestConvergerCannotWriteAfterTheBarrier). Nil in the
+	// agent.
+	afterFrozenCheck func(host string)
 
 	declEtag map[[2]string]string // (acct, app) → last etag seen
 	declDoc  map[[2]string]Declaration
@@ -94,10 +106,20 @@ func (c *Converger) Pass(ctx context.Context) error {
 		return err
 	}
 	now := c.Now()
+	// alive is every row, held ones included, so PruneTimers never treats a
+	// frozen host's rows as orphans. frozenAny holds back the table-wide
+	// prune itself while a move has frozen any host here: its retention leg
+	// would otherwise delete a frozen host's finished once-rows. The
+	// runner's daily sweep still runs (it cannot be frozen; the timers
+	// digest leaves that history out, joint N14), so nothing accumulates.
 	alive := map[string]bool{}
+	frozenAny := false
 	byApp := map[[2]string][]registry.Route{}
 	for _, rt := range routes {
 		alive[rt.Host] = true
+		if c.Frozen != nil && !frozenAny && c.Frozen(rt.Host) {
+			frozenAny = true
+		}
 		if rt.Kind != "instance" {
 			continue
 		}
@@ -113,7 +135,7 @@ func (c *Converger) Pass(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("%s/%s: %w", k[0], k[1], err))
 		}
 	}
-	if !c.HostWrites.Enabled {
+	if !c.HostWrites.Enabled && !frozenAny {
 		if n, err := c.Reg.PruneTimers(alive, now.Add(-onceRetention).Unix()); err != nil {
 			errs = append(errs, err)
 		} else if n > 0 {
@@ -209,7 +231,24 @@ func (c *Converger) convergeApp(ctx context.Context, acct, app string, rts []reg
 
 // convergeHost returns whether anything about the host's rows changed (or
 // the host is unsupported and should be reported so).
+//
+// A host a move has frozen (Frozen, moves spec §9.4 and §19 K9) is left
+// exactly as it is: nothing upserted, nothing pruned, a run signal not
+// fired. The check and every write below happen inside the host's gate, so
+// the cut's drain (HostGate.Drain after the hold) waits for a convergence
+// that checked before the freeze, and one that starts after the drain sees
+// it. A host the gate refuses is being drained: skipped the same way.
 func (c *Converger) convergeHost(ctx context.Context, rt registry.Route, decl Declaration, fireName string, now time.Time) (bool, error) {
+	if !c.Gate.tryEnter(rt.Host) {
+		return false, nil
+	}
+	defer c.Gate.leave(rt.Host)
+	if c.Frozen != nil && c.Frozen(rt.Host) {
+		return false, nil
+	}
+	if c.afterFrozenCheck != nil {
+		c.afterFrozenCheck(rt.Host)
+	}
 	var before []registry.Timer
 	if c.HostWrites.Enabled {
 		err := withTimerWork(ctx, func() error {

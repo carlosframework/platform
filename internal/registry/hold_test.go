@@ -412,3 +412,59 @@ func TestWithHoldsFrozenHoldsOffASetHold(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// Moves Task 6 fix round 1: SetHoldIf writes a hold only while the row's
+// hold_op is what the caller expects, in one statement, so a hold decided
+// from an earlier read cannot land on a row another op has taken since.
+// expectOp is "" (the row was unheld) or op (the op changes its own hold's
+// status); taking over another op's hold is never one statement.
+func TestSetHoldIfIsConditionalOnTheCurrentOp(t *testing.T) {
+	r := holdFixture(t, "h")
+	if ok, err := r.SetHoldIf("h", "moving", holdOpA, ""); err != nil || !ok {
+		t.Fatalf("unheld row, expecting unheld: %v %v", ok, err)
+	}
+	if rt, _ := r.Get("h"); rt.Status != "moving" || rt.HoldOp != holdOpA {
+		t.Fatalf("after the first hold: %+v", rt)
+	}
+	// Held by A now; a writer that still thinks the row is unheld is refused
+	// and changes nothing.
+	if ok, err := r.SetHoldIf("h", "landing", holdOpB, ""); err != nil || ok {
+		t.Fatalf("stale write over A's hold: %v %v", ok, err)
+	}
+	if rt, _ := r.Get("h"); rt.Status != "moving" || rt.HoldOp != holdOpA {
+		t.Fatalf("the refused write changed the row: %+v", rt)
+	}
+	// A may change its own hold's status.
+	if ok, err := r.SetHoldIf("h", "landing", holdOpA, holdOpA); err != nil || !ok {
+		t.Fatalf("A changing its own hold: %v %v", ok, err)
+	}
+	if rt, _ := r.Get("h"); rt.Status != "landing" || rt.HoldOp != holdOpA {
+		t.Fatalf("after A's status change: %+v", rt)
+	}
+	// B expecting A's hold: not a takeover this statement allows.
+	if _, err := r.SetHoldIf("h", "moving", holdOpB, holdOpA); err == nil {
+		t.Fatal("SetHoldIf accepted expectOp of another op")
+	}
+	if rt, _ := r.Get("h"); rt.HoldOp != holdOpA {
+		t.Fatalf("the refused takeover changed the row: %+v", rt)
+	}
+	// SetHold's own refusals hold.
+	if _, err := r.SetHoldIf("h", "ready", holdOpA, holdOpA); err == nil {
+		t.Fatal("ready accepted as a hold")
+	}
+	if _, err := r.SetHoldIf("h", "moving", "", ""); err == nil {
+		t.Fatal("a hold with no op was accepted")
+	}
+	// No such row: nothing matched, not an error (the caller re-judges
+	// next pass either way).
+	if ok, err := r.SetHoldIf("nope", "moving", holdOpA, ""); err != nil || ok {
+		t.Fatalf("unknown host: %v %v", ok, err)
+	}
+	// After a release the row is unheld again and "" matches once more.
+	if ok, _ := r.ReleaseHold("h", holdOpA); !ok {
+		t.Fatal("release")
+	}
+	if ok, err := r.SetHoldIf("h", "restoring", holdOpB, ""); err != nil || !ok {
+		t.Fatalf("hold after release: %v %v", ok, err)
+	}
+}

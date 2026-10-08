@@ -2,9 +2,12 @@ package lease_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -144,5 +147,37 @@ func TestVersionedS3RangeWire(t *testing.T) {
 				t.Fatalf("read = %q, %v", body, err)
 			}
 		})
+	}
+}
+
+// PutFileIfAbsent streams a file from disk create-only: the object lands
+// with the file's bytes and a version id, and a second put is ErrExists
+// with the first object untouched.
+func TestVersionedS3PutFileIfAbsent(t *testing.T) {
+	ctx := context.Background()
+	st, m, _ := wireStore(t)
+	fp, ok := st.(lease.FilePutIfAbsent)
+	if !ok {
+		t.Fatal("the S3 store cannot put a file create-only")
+	}
+	path := filepath.Join(t.TempDir(), "sealed")
+	if err := os.WriteFile(path, []byte("sealed bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v, err := fp.PutFileIfAbsent(ctx, "data", "move-snapshots/h/op/files-ab.sealed", path)
+	if err != nil || v == "" {
+		t.Fatalf("first put = %q, %v", v, err)
+	}
+	if cur, ok := m.Current("data", "move-snapshots/h/op/files-ab.sealed"); !ok || string(cur) != "sealed bytes" {
+		t.Fatalf("stored %q", cur)
+	}
+	if err := os.WriteFile(path, []byte("other bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fp.PutFileIfAbsent(ctx, "data", "move-snapshots/h/op/files-ab.sealed", path); !errors.Is(err, lease.ErrExists) {
+		t.Fatalf("second put = %v, want ErrExists", err)
+	}
+	if cur, _ := m.Current("data", "move-snapshots/h/op/files-ab.sealed"); string(cur) != "sealed bytes" {
+		t.Fatalf("the second put overwrote: %q", cur)
 	}
 }

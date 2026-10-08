@@ -63,6 +63,17 @@ type Runner struct {
 	Build         string
 	Idle          time.Duration // the activator's idle window; zero when no hibernation is armed on this box
 	HostWrites    hostwrite.Config
+	// Gate is the per-host gate shared with the converger and a move's
+	// drain (HostGate): claim enters it for the whole delivery. Nil: no
+	// gate, main's runner. Independent of StartDelivery: a held row is
+	// skipped before claim and fire, and the delivery admission is asked
+	// inside fire for the rows that get that far, so a tick delivers only
+	// when the hold and the admission both allow it.
+	Gate *HostGate
+
+	// beforeClaim is the tests' pause between a tick's route read and its
+	// claim (TestDrainRaceCannotAdvanceBookkeeping). Nil in the agent.
+	beforeClaim func(host string)
 
 	// Per-host work is DETACHED from the tick: Tick launches one goroutine
 	// per host with due rows and returns without waiting for any of them.
@@ -126,7 +137,18 @@ func (r *Runner) Tick(ctx context.Context) {
 	// with rows this tick is about to skip, and another host's due timer
 	// would never be seen. The skip below stays as belt-and-braces — a host
 	// can go busy between the query and the claim.
-	due, err := r.Reg.DueTimers(now.Unix(), dueBatch, r.busyHosts())
+	//
+	// With the hold wiring armed, held hosts are excluded in the query for
+	// the same reason: a held row is skipped below with no bookkeeping, so
+	// a held host's rows would sit at the front of every tick's batch and
+	// starve the rest. Off, the query is main's.
+	var due []registry.Timer
+	var err error
+	if r.holdsArmed() {
+		due, err = r.Reg.DueUnheldTimers(now.Unix(), dueBatch, r.busyHosts())
+	} else {
+		due, err = r.Reg.DueTimers(now.Unix(), dueBatch, r.busyHosts())
+	}
 	if err != nil {
 		log.Printf("schedule: due query: %v", err)
 		return
@@ -165,8 +187,40 @@ func (r *Runner) Tick(ctx context.Context) {
 			// Converge prunes these; until it does, they are not ours to fire.
 			continue
 		}
+		// A held row (moves spec §5.2, §9.4 "frozen") is skipped with no
+		// bookkeeping at all: before this, its delivery was refused by the
+		// activator and recorded as a retry, so a held row's attempts
+		// advanced while its instance was moving. This read is only the
+		// cheap pre-filter; the decision is the read inside the claim below.
+		// Only with the hold wiring armed: off, the row is main's.
+		if r.holdsArmed() && registry.IsHold(rt.Status) {
+			continue
+		}
+		if r.beforeClaim != nil {
+			r.beforeClaim(host)
+		}
 		if !r.claim(host) {
-			continue // a previous tick's delivery to this host is still running
+			continue // a previous tick's delivery to this host is still running, or a move is draining it
+		}
+		if r.holdsArmed() {
+			// The decision read, inside the claim. A move holds the row and
+			// then drains the host (HostGate.Drain), and the drain is sound
+			// only if every tick that looks at the row after the hold does
+			// so while it holds the claim: a tick that read the row ready
+			// above and was descheduled before claim must not slip past the
+			// drain and record an attempt.
+			err = withTimerWork(hctx, func() error {
+				var readErr error
+				rt, readErr = r.Reg.Get(host)
+				return readErr
+			})
+			if err != nil || rt == nil || registry.IsHold(rt.Status) {
+				if err != nil {
+					log.Printf("schedule: %s: registry read inside the claim: %v. skipping this tick", host, err)
+				}
+				r.release(host)
+				continue
+			}
 		}
 		// The slot is taken HERE, before the goroutine exists, so the bound
 		// is on hosts in flight and never on goroutines waiting to be. Hosts
@@ -183,7 +237,14 @@ func (r *Runner) Tick(ctx context.Context) {
 			defer r.inflight.Done()
 			defer func() { <-r.slots() }()
 			defer r.release(host)
-			for _, t := range timers {
+			for i, t := range timers {
+				// A hold written while this host's earlier timers were
+				// delivering stops the rest: each later timer re-reads the
+				// row first. The drain waits for this goroutine either way.
+				// Only with the hold wiring armed.
+				if i > 0 && r.holdsArmed() && r.held(ctx, host) {
+					break
+				}
 				r.fire(ctx, rt, t)
 			}
 			if r.Report != nil {
@@ -337,11 +398,24 @@ type SocketRetainer interface {
 	RetainSockets(live map[string]bool)
 }
 
-// claim marks host in flight; false if it already was.
+// holdsArmed reports whether the move-hold wiring is on. The host package
+// sets Gate (armScheduleHolds) only with the Phase 1 switch on and
+// scheduled work armed; Gate nil is the switch off, and then every hold
+// check in Tick is skipped and the runner is main's code path exactly: the
+// due query is DueTimers, there is no decision read inside the claim, no
+// check between a host's timers, and a row whose status is a hold is
+// delivered and recorded like any other.
+func (r *Runner) holdsArmed() bool { return r.Gate != nil }
+
+// claim marks host in flight and enters its gate; false if it already was in
+// flight, or a move's drain holds or waits for the host (HostGate).
 func (r *Runner) claim(host string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.busy[host] {
+		return false
+	}
+	if !r.Gate.tryEnter(host) {
 		return false
 	}
 	if r.busy == nil {
@@ -351,10 +425,32 @@ func (r *Runner) claim(host string) bool {
 	return true
 }
 
+// Busy reports whether a delivery to host is in flight: the per-host claim
+// (moves spec §9.4 "drained"). A snapshot: the cut's drain is
+// Gate.Drain, which also waits for a claim taken after this answer.
+func (r *Runner) Busy(host string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.busy[host]
+}
+
 func (r *Runner) release(host string) {
 	r.mu.Lock()
 	delete(r.busy, host)
+	r.Gate.leave(host)
 	r.mu.Unlock()
+}
+
+// held reports whether host's row is held by an operation now, or cannot be
+// read: either way the rest of the host's timers wait for the next tick.
+func (r *Runner) held(ctx context.Context, host string) bool {
+	var rt *registry.Route
+	err := withTimerWork(ctx, func() error {
+		var readErr error
+		rt, readErr = r.Reg.Get(host)
+		return readErr
+	})
+	return err != nil || rt == nil || registry.IsHold(rt.Status)
 }
 
 // slots is the cross-tick semaphore, made on first use so a zero Runner

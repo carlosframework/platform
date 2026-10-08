@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
 	"time"
 
+	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/objstore"
@@ -359,13 +361,14 @@ func errorText(body string) string {
 }
 
 // writeServingClaim writes the host's first claim: serving under box, held
-// by the titogo instance of incarnation inc. Update validates what it
+// by the titogo instance of incarnation inc, at the root location the
+// activator's lease lives at (the only one Phase 1 moves, ruling T5-lease). Update validates what it
 // writes, so an invalid fixture dies here and not in the door.
 func writeServingClaim(t *testing.T, rel release.Store, host, inc string, created time.Time, box, region string) {
 	t.Helper()
 	_, err := hostclaim.Update(context.Background(), rel, hostclaim.Observed{Host: host, Absent: true}, func(c *hostclaim.Claim) error {
 		c.Holder = &hostclaim.Holder{Family: "instance", Key: provision.RecordKey("bab", "titogo", host), Account: "bab", App: "titogo",
-			Incarnation: inc, CreatedAt: created, Location: "instances/" + host + "/" + inc, Stamp: 1}
+			Incarnation: inc, CreatedAt: created, Location: "instances/" + host, Stamp: 1}
 		c.Op = hostclaim.Op{Kind: hostclaim.KindServing, Exec: box}
 		c.Touched = hostclaim.Touched{Complete: true, Regions: []string{region}, Boxes: []string{box}}
 		return nil
@@ -689,6 +692,187 @@ func TestMoveDoorBindsTheClaimToTheSourceAndTheIncarnation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// moveDoorWithClaim is a Phase 1 door fixture that has everything but the
+// request: the instance in ie, the fleet armed (and enrolled in the roster),
+// and a serving claim under ie-box. It returns the move URL.
+func moveDoorWithClaim(t *testing.T, code string) (fx *consoleFixture, token, moveURL string) {
+	t.Helper()
+	fx, token = operatorInstanceFixture(t, code)
+	m := titoManifest()
+	m.Regions = nil
+	m.Pool = ""
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+	if c, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); c != http.StatusCreated {
+		t.Fatalf("create = %d %s", c, out)
+	}
+	armMoveFleet(t, fx, ieBox("ie-box"), ukBox("uk-box"))
+	claimFor(t, fx, "acme.go.tito.io", "ie-box", "ie")
+	return fx, token, u + "/acme.go.tito.io/move"
+}
+
+// Without the host claim the door's start is main's plain BeginMove: the op
+// carries the move's own three keys and nothing else. The admission and
+// both enrollments are the host-claim door's (TestMoveDoorAdmitsTheMoveUnderTheHostClaim);
+// a console with no claim runtime has no admission to record, and no C7
+// conversion to pin.
+func TestMoveDoorPlainStartCarriesTheMoveKeys(t *testing.T) {
+	fx, token, moveURL := moveDoorWithClaim(t, "code-inst-move-enr")
+	if c, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk","cut":"manual"}`); c != http.StatusAccepted {
+		t.Fatalf("request = %d %s", c, out)
+	}
+	obs, err := hostclaim.Read(context.Background(), fx.rel, "acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"to": "uk", "source": "ie-box", "target": "uk-box"}
+	if !reflect.DeepEqual(obs.Claim.Op.Intent, want) {
+		t.Fatalf("claim intent = %v, want %v", obs.Claim.Op.Intent, want)
+	}
+}
+
+// brokenFenceStore fails every read of a termination fence and nothing else.
+type brokenFenceStore struct{ release.Store }
+
+func (b brokenFenceStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if strings.HasPrefix(key, "control/box-fences/") {
+		return nil, "", errors.New("secret-detail: fence store down")
+	}
+	return b.Store.Get(ctx, key)
+}
+
+// writeMoveFence stores a termination fence for box, as its own regional
+// worker would have: observed terminated, for the roster's cloud identity.
+func writeMoveFence(t *testing.T, fx *consoleFixture, b hostactors.Box, body map[string]any) {
+	t.Helper()
+	f := map[string]any{"v": 1, "box": b.BoxID, "enrollment": b.Enrollment, "cloud": b.Cloud, "state": "terminated",
+		"observed_at": time.Now().UTC(), "via": "describe", "request_id": "request",
+		"written_by": map[string]string{"box": b.BoxID, "enrollment": b.Enrollment}}
+	for k, v := range body {
+		f[k] = v
+	}
+	raw, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := release.CreateExact(context.Background(), fx.rel, "control/box-fences/"+b.Enrollment+".json", raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Ruling E2: from ONE roster observation, a source must be active, carry an
+// enrollment, and have no termination fence, or the door refuses 409. A
+// roster or fence that cannot be read is a 503 with a fixed sentence, never
+// the error's own text. Every refusal writes neither the claim nor the
+// record.
+func TestMoveDoorRefusesAnIneligibleSource(t *testing.T) {
+	const ineligible = "the source box is not eligible to move from"
+	const unreadable = "could not read the host roster. try again"
+	ie, uk := ieBox("ie-box"), ukBox("uk-box")
+	rosterWith := func(mut func(b *hostactors.Box)) hostactors.Roster {
+		b := moveRosterBox(ie)
+		mut(&b)
+		return hostactors.Roster{Boxes: map[string]hostactors.Box{"ie-box": b, "uk-box": moveRosterBox(uk)}}
+	}
+	for _, c := range []struct {
+		name  string
+		setup func(t *testing.T, fx *consoleFixture)
+		code  int
+		want  string
+	}{
+		{"no roster entry for the source", func(t *testing.T, fx *consoleFixture) {
+			putMoveRoster(t, fx, hostactors.Roster{Boxes: map[string]hostactors.Box{"uk-box": moveRosterBox(uk)}})
+		}, http.StatusConflict, ineligible},
+		{"an entry for another box only", func(t *testing.T, fx *consoleFixture) {
+			putMoveRoster(t, fx, hostactors.Roster{Boxes: map[string]hostactors.Box{"old-box": moveRosterBox(fleetBox{Box: "old-box", Placement: "ie", AWS: "eu-west-1"})}})
+		}, http.StatusConflict, ineligible},
+		{"a retired source", func(t *testing.T, fx *consoleFixture) {
+			putMoveRoster(t, fx, rosterWith(func(b *hostactors.Box) { b.State = "retired" }))
+		}, http.StatusConflict, ineligible},
+		{"a quarantined source", func(t *testing.T, fx *consoleFixture) {
+			putMoveRoster(t, fx, rosterWith(func(b *hostactors.Box) {
+				b.State, b.QuarantineRevision, b.LossIDs = "quarantined", 1, []string{"loss-1"}
+			}))
+		}, http.StatusConflict, ineligible},
+		{"a fenced source", func(t *testing.T, fx *consoleFixture) {
+			writeMoveFence(t, fx, moveRosterBox(ie), nil)
+		}, http.StatusConflict, ineligible},
+		{"a fence that cannot be read", func(t *testing.T, fx *consoleFixture) {
+			fx.srv.cfg.Releases = brokenFenceStore{fx.srv.cfg.Releases}
+		}, http.StatusServiceUnavailable, unreadable},
+		{"a fence record that does not validate", func(t *testing.T, fx *consoleFixture) {
+			writeMoveFence(t, fx, moveRosterBox(ie), map[string]any{"state": "stopped"})
+		}, http.StatusServiceUnavailable, unreadable},
+		{"no roster object", func(t *testing.T, fx *consoleFixture) {
+			if err := fx.rel.Delete(context.Background(), hostactors.Key); err != nil {
+				t.Fatal(err)
+			}
+		}, http.StatusServiceUnavailable, unreadable},
+		{"a roster that does not verify", func(t *testing.T, fx *consoleFixture) {
+			putMoveRoster(t, fx, hostactors.Roster{Boxes: map[string]hostactors.Box{"ie-box": moveRosterBox(ie)}})
+			if _, err := fx.rel.Put(context.Background(), hostactors.Key, []byte(`{"secret-detail":"ed25519: bad"}`), mustETag(t, fx, hostactors.Key)); err != nil {
+				t.Fatal(err)
+			}
+		}, http.StatusServiceUnavailable, unreadable},
+		{"a roster whose source has an empty enrollment", func(t *testing.T, fx *consoleFixture) {
+			putMoveRoster(t, fx, rosterWith(func(b *hostactors.Box) { b.Enrollment = "" }))
+		}, http.StatusServiceUnavailable, unreadable},
+		{"a roster for another bucket", func(t *testing.T, fx *consoleFixture) {
+			putMoveRoster(t, fx, hostactors.Roster{Boxes: map[string]hostactors.Box{"ie-box": moveRosterBox(ie)}})
+			fx.srv.cfg.Bucket = "another-bucket"
+		}, http.StatusServiceUnavailable, unreadable},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fx, token, moveURL := moveDoorWithClaim(t, "code-inst-move-enr-closed")
+			c.setup(t, fx)
+			before := claimBytes(t, fx, "acme.go.tito.io")
+			code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`)
+			if code != c.code || errorText(out) != c.want {
+				t.Fatalf("request = %d %s, want %d %q", code, out, c.code, c.want)
+			}
+			if strings.Contains(out, "secret-detail") || strings.Contains(out, "roster authority") {
+				t.Fatalf("the body leaks an error's text: %s", out)
+			}
+			if claimBytes(t, fx, "acme.go.tito.io") != before {
+				t.Fatal("a refused request wrote the claim")
+			}
+			if rec, _ := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io"); rec.Move != nil {
+				t.Fatalf("a refused request wrote the record: %+v", rec.Move)
+			}
+		})
+	}
+}
+
+// The lookup the door uses: by box reference (never by label), active only,
+// with a non-empty enrollment. A verified roster cannot carry an empty
+// enrollment, so that case is proved here and answers 503 at the door.
+func TestSourceEnrollmentOfTheRoster(t *testing.T) {
+	r := hostactors.Roster{Boxes: map[string]hostactors.Box{
+		"ie-box":  {BoxID: "ie-box", Label: "dublin", Enrollment: "e1", State: "active"},
+		"blank":   {BoxID: "blank", State: "active"},
+		"retired": {BoxID: "retired", Enrollment: "e2", State: "retired"},
+		"quar":    {BoxID: "quar", Enrollment: "e3", State: "quarantined"},
+		"nostate": {BoxID: "nostate", Enrollment: "e4"},
+	}}
+	if got, ok := sourceEnrollment(r, "ie-box"); !ok || got != "e1" {
+		t.Fatalf("enrolled source = %q, %v", got, ok)
+	}
+	for _, box := range []string{"blank", "retired", "quar", "nostate", "dublin", "absent", ""} {
+		if got, ok := sourceEnrollment(r, box); ok || got != "" {
+			t.Fatalf("source %q = %q, %v, want none", box, got, ok)
+		}
+	}
+}
+
+func mustETag(t *testing.T, fx *consoleFixture, key string) string {
+	t.Helper()
+	_, etag, err := fx.rel.Get(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return etag
 }
 
 // Private storage is the instance's BINDING (round-4 finding 13), not the
@@ -1181,5 +1365,54 @@ func TestMoveDoorGateSentences(t *testing.T) {
 			check("move, rate limited", http.MethodPost, base+"/st.go.tito.io/move?exact=sqid", `{"region":"uk"}`, http.StatusTooManyRequests, pick(sentence{"", limitLegacy, limitPhase1}))
 			check("instance GET, rate limited", http.MethodGet, base+"/st.go.tito.io?exact=sqid", "", http.StatusTooManyRequests, limitLegacy)
 		})
+	}
+}
+
+// Fix round 2 of Task 5 (ruling T5-lease): Phase 1 cuts only a holder whose
+// location is the activator's own lease prefix, so the door refuses a
+// scoped holder (instances/<host>/<incarnation>) at request time with the
+// recorded sentence (MV-N167), before any claim write. It does so whether
+// or not this console knows the activator's prefix; a root holder passes.
+func TestMoveDoorRefusesAScopedHolder(t *testing.T) {
+	for _, prefix := range []string{"", "instances"} {
+		t.Run("prefix "+prefix, func(t *testing.T) {
+			fx, token := operatorInstanceFixture(t, "code-inst-move-scoped")
+			fx.srv.cfg.HibernatePrefix = prefix
+			m := titoManifest()
+			m.Regions = nil
+			m.Pool = ""
+			enableInstances(t, fx, "titogo", m)
+			u := instancesURL(fx, "bab", "titogo")
+			if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
+				t.Fatalf("create = %d %s", code, out)
+			}
+			armMoveFleet(t, fx, ieBox("ie-box"), ukBox("uk-box"))
+			inc := claimFor(t, fx, "acme.go.tito.io", "ie-box", "ie")
+			rewriteClaim(t, fx, "acme.go.tito.io", func(c *hostclaim.Claim) { c.Holder.Location = "instances/acme.go.tito.io/" + inc })
+			before := claimBytes(t, fx, "acme.go.tito.io")
+			code, _, out := rawReq(t, http.MethodPost, u+"/acme.go.tito.io/move", token, `{"region":"uk"}`)
+			if code != http.StatusConflict || errorText(out) != provision.RefusedReplicaLayout {
+				t.Fatalf("a scoped holder = %d %s, want 409 %q", code, out, provision.RefusedReplicaLayout)
+			}
+			if claimBytes(t, fx, "acme.go.tito.io") != before {
+				t.Fatal("a refused request wrote the claim")
+			}
+			rewriteClaim(t, fx, "acme.go.tito.io", func(c *hostclaim.Claim) { c.Holder.Location = "instances/acme.go.tito.io" })
+			if code, _, out := rawReq(t, http.MethodPost, u+"/acme.go.tito.io/move", token, `{"region":"uk"}`); code != http.StatusAccepted {
+				t.Fatalf("a root holder = %d %s, want 202", code, out)
+			}
+		})
+	}
+}
+
+// rewriteClaim edits the host's claim in place, as a test fixture.
+func rewriteClaim(t *testing.T, fx *consoleFixture, host string, edit func(*hostclaim.Claim)) {
+	t.Helper()
+	obs, err := hostclaim.Read(context.Background(), fx.rel, host)
+	if err != nil || obs.Absent {
+		t.Fatalf("claim: %v absent=%v", err, obs.Absent)
+	}
+	if _, err := hostclaim.Update(context.Background(), fx.rel, obs, func(c *hostclaim.Claim) error { edit(c); return nil }); err != nil {
+		t.Fatal(err)
 	}
 }

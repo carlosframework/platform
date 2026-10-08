@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -290,6 +291,43 @@ func (s *versionedS3) PutIfAbsent(ctx context.Context, bucket, key string, body 
 	return aws.ToString(out.VersionId), nil
 }
 
+// FilePutIfAbsent is PutIfAbsent streaming a file from disk, for objects
+// too large to hold in memory: a move's sealed archive, written create-only
+// into the source's own move-snapshots/ (moves spec §8.3). The S3 store
+// implements it; an existing current object is ErrExists.
+type FilePutIfAbsent interface {
+	PutFileIfAbsent(ctx context.Context, bucket, key, path string) (versionID string, err error)
+}
+
+func (s *versionedS3) PutFileIfAbsent(ctx context.Context, bucket, key, path string) (string, error) {
+	c, err := s.client(bucket)
+	if err != nil {
+		return "", err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	// An *os.File is seekable, so the SDK hashes the payload by reading it
+	// and seeking back, never by buffering it.
+	out, err := c.PutObject(ctx, &awss3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key),
+		Body: f, ContentLength: aws.Int64(st.Size()), IfNoneMatch: aws.String("*")})
+	if err != nil {
+		if code, status := apiCode(err); code == "PreconditionFailed" || status == http.StatusPreconditionFailed {
+			return "", ErrExists
+		}
+		return "", fmt.Errorf("lease: put-if-absent %s/%s: %w", bucket, key, err)
+	}
+	return aws.ToString(out.VersionId), nil
+}
+
 var _ VersionedStore = (*versionedS3)(nil)
+
+var _ FilePutIfAbsent = (*versionedS3)(nil)
 
 var _ VersionRangeOpener = (*versionedS3)(nil)

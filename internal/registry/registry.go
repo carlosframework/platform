@@ -1091,6 +1091,33 @@ func (r *Registry) SetHold(host, status, op string) error {
 	return nil
 }
 
+// SetHoldIf is SetHold conditioned on the row's current hold_op, in one
+// statement: the row is held status under op only while its hold_op is
+// still expectOp, which is "" (the caller saw the row unheld) or op itself
+// (an op changing the status of its own hold). Any other expectOp is
+// refused: a row held by another op leaves that hold only through
+// ReleaseHold, under the op that holds it (§5.2), never by takeover. false
+// with no error means nothing matched (the row's hold changed since the
+// caller read it, or there is no row), so a hold decided from an earlier
+// read never lands over what is there now (moves Task 6 fix round 1).
+//
+// As with SetHold, every caller touches the stage-requested marker after a
+// write that landed.
+func (r *Registry) SetHoldIf(host, status, op, expectOp string) (bool, error) {
+	if !IsHold(status) || op == "" {
+		return false, fmt.Errorf("registry: %q with op %q is not a hold", status, op)
+	}
+	if expectOp != "" && expectOp != op {
+		return false, fmt.Errorf("registry: hold %s by %q expecting %q: another op's hold is released by that op, not taken over", host, op, expectOp)
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET status = ?, hold_op = ? WHERE host = ? AND hold_op = ?`, status, op, host, expectOp)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // ReleaseHold is §5.2's one conditional statement: a row leaves a hold only
 // under the op that holds it. false means nothing matched (a late write from a
 // finished operation, an unheld row, or an empty op).

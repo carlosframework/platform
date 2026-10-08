@@ -194,3 +194,52 @@ func TestGenerationClientRealRetentionMonitorsDoNotDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// BindRoot gives the root layout the same per-request authority a bound
+// generation has (moves Task 5 fix round 1, ruling 2): every replica request
+// below the lease's own path first passes check, so an authority withdrawn
+// between two requests refuses the second before it reaches storage. It is
+// as immutable as BindGeneration, and the two exclude each other.
+func TestBindRootChecksEveryRequest(t *testing.T) {
+	leaser := lss3.NewLeaser()
+	leaser.Path = "instances/shop.example"
+	f := &generationFake{}
+	h := &Held{leaser: leaser, replicaClient: f}
+	withdrawn := errors.New("the claim moved")
+	calls := 0
+	check := func(context.Context) error {
+		calls++
+		if calls > 1 {
+			return withdrawn
+		}
+		return nil
+	}
+	if err := h.BindRoot(check); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.replicaClient.Init(t.Context()); err != nil {
+		t.Fatalf("first request: %v", err)
+	}
+	if _, err := h.replicaClient.LTXFiles(t.Context(), 0, 0, false); !errors.Is(err, withdrawn) {
+		t.Fatalf("second request after the authority was withdrawn: %v", err)
+	}
+	if f.calls != 1 {
+		t.Fatalf("storage saw %d requests, want the first only", f.calls)
+	}
+	if err := h.BindRoot(check); err != ErrGenerationBinding {
+		t.Fatalf("rebind=%v", err)
+	}
+	if err := h.BindGeneration("instances/shop.example/g-a", check); err != ErrGenerationBinding {
+		t.Fatalf("a generation over the root binding=%v", err)
+	}
+	h2 := &Held{leaser: leaser, replicaClient: &generationFake{}}
+	if err := h2.BindGeneration("instances/shop.example/g-a", check); err != nil {
+		t.Fatal(err)
+	}
+	if err := h2.BindRoot(check); err != ErrGenerationBinding {
+		t.Fatalf("the root over a generation binding=%v", err)
+	}
+	if err := (&Held{leaser: leaser}).BindRoot(nil); err != ErrGenerationBinding {
+		t.Fatalf("nil check=%v", err)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
@@ -33,6 +34,7 @@ type fakeMoveMirror struct {
 	mu       sync.Mutex
 	at       []stagingCall
 	failAt   func(op, key string) error
+	failGet  func(bucket, key string) error // a plain read that fails (the ledger, movescut_test.go)
 	versions int
 	vers     map[string]string
 }
@@ -85,6 +87,11 @@ func (f *fakeMoveMirror) Delete(_ context.Context, bucket, key string) error {
 	return nil
 }
 func (f *fakeMoveMirror) Get(_ context.Context, bucket, key string) ([]byte, error) {
+	if f.failGet != nil {
+		if err := f.failGet(bucket, key); err != nil {
+			return nil, err
+		}
+	}
 	o, ok := f.buckets[bucket][key]
 	if !ok {
 		return nil, lease.ErrMirrorNotFound
@@ -919,7 +926,7 @@ func TestArmMovesPassReadsTheReadyDelta(t *testing.T) {
 		{"lots", defaultMoveReadyDelta},
 	} {
 		t.Setenv("CARLOS_MOVE_READY_DELTA_BYTES", tc.raw)
-		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil)
+		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil, hostwrite.Config{})
 		if got := armedMovesWorker.Load().cfg.ReadyDelta; got != tc.want {
 			t.Errorf("CARLOS_MOVE_READY_DELTA_BYTES=%q armed a bar of %d, want %d", tc.raw, got, tc.want)
 		}
@@ -938,7 +945,7 @@ func TestArmMovesPassReadsTheSwitch(t *testing.T) {
 		{"", false}, {"on", true}, {"1", true}, {"true", true}, {"off", false}, {"yes", false},
 	} {
 		t.Setenv(moves.SwitchEnv, tc.raw)
-		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil)
+		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil, hostwrite.Config{})
 		if got := armedMovesWorker.Load().cfg.Enabled; got != tc.want {
 			t.Errorf("%s=%q armed Enabled=%v, want %v", moves.SwitchEnv, tc.raw, got, tc.want)
 		}

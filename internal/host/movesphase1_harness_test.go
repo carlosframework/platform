@@ -145,6 +145,11 @@ type fakeVersioned struct {
 	mu    sync.Mutex
 	calls []string
 	deny  func(op, bucket, key string) error
+	// skipDelete, when it answers true for a key, makes DeleteVersion
+	// return success without removing the version: a delete the store
+	// accepted but whose listing still shows the version (Plan 2 Task 10,
+	// the landing's Parked gate).
+	skipDelete func(key string) bool
 }
 
 func (v *fakeVersioned) call(op, bucket, key string) error {
@@ -199,13 +204,32 @@ func (v *fakeVersioned) OpenVersion(ctx context.Context, bucket, key, versionID 
 	return io.NopCloser(bytes.NewReader(b)), nil
 }
 
-func (v *fakeVersioned) CopyVersion(context.Context, string, string, string, string, string, bool) (string, string, error) {
-	return "", "", errors.New("fakeVersioned: CopyVersion is not used by Phase 1 Plan 1")
+// CopyVersion copies one exact version within the fake's buckets, as the
+// park engine archives a landing's residue (Plan 2 Task 10). createOnly
+// refuses an existing destination with lease.ErrDestinationExists.
+func (v *fakeVersioned) CopyVersion(_ context.Context, srcBucket, srcKey, srcVersionID, dstBucket, dstKey string, createOnly bool) (string, string, error) {
+	if err := v.call("copy-version", dstBucket, dstKey); err != nil {
+		return "", "", err
+	}
+	o, ok := v.f.buckets[srcBucket][srcKey]
+	if !ok || srcVersionID == "" || v.versionID(srcBucket, srcKey) != srcVersionID {
+		return "", "", lease.ErrMirrorNotFound
+	}
+	if _, exists := v.f.buckets[dstBucket][dstKey]; exists && createOnly {
+		return "", "", lease.ErrDestinationExists
+	}
+	ver := v.f.nextVersion()
+	v.f.store(dstBucket, dstKey, fakeMoveObject{lease.MirrorObject{ETag: "etag-" + ver, Size: o.Size}, o.body})
+	v.f.setVersion(dstBucket, dstKey, ver)
+	return ver, "etag-" + ver, nil
 }
 
 func (v *fakeVersioned) DeleteVersion(_ context.Context, bucket, key, versionID string) error {
 	if err := v.call("delete-version", bucket, key); err != nil {
 		return err
+	}
+	if v.skipDelete != nil && v.skipDelete(key) {
+		return nil
 	}
 	if _, ok := v.f.buckets[bucket][key]; ok && v.f.versionOf(bucket, key) == versionID {
 		delete(v.f.buckets[bucket], key)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -571,4 +572,213 @@ func TestMalformedManifestNeverDeletes(t *testing.T) {
 	if before != f.b.Snapshot() {
 		t.Fatal("deleted from bad manifest")
 	}
+}
+
+// Parked is what the landing's parking phase waits for: the manifest is
+// there and every version it lists is gone. It is not the acknowledgement,
+// which still waits for the horizon in Run.
+func TestParkedReportsManifestAndDeletions(t *testing.T) {
+	f := newFixture(t)
+	f.seed()
+	parked := func() bool {
+		t.Helper()
+		ok, err := f.e.Parked(t.Context(), f.w)
+		if err != nil {
+			t.Fatalf("Parked: %v", err)
+		}
+		return ok
+	}
+	if parked() {
+		t.Fatal("parked before any work")
+	}
+	stop := errors.New("crash")
+	crashAt := func(step string, n int) {
+		t.Helper()
+		seen := 0
+		f.e.After = func(s string) error {
+			if s == step {
+				seen++
+				if seen == n {
+					return stop
+				}
+			}
+			return nil
+		}
+		if err := f.e.Run(t.Context(), f.w); !errors.Is(err, stop) {
+			t.Fatalf("crash at %s: %v", step, err)
+		}
+		f.e.After = nil
+	}
+	crashAt("manifest", 1)
+	if parked() {
+		t.Fatal("parked with a manifest and nothing deleted")
+	}
+	crashAt("delete", 1)
+	if parked() {
+		t.Fatal("parked with versions left to delete")
+	}
+	// Resume through every delete, stopping at the verification: the
+	// manifest is there and everything in it is gone, but the obligation
+	// is not acknowledged.
+	crashAt("verify", 1)
+	if !parked() {
+		t.Fatal("not parked after every listed version is gone")
+	}
+	obs, err := hostclaim.Read(t.Context(), f.e.Claims, f.w.Host)
+	if err != nil || len(obs.Claim.Obligations) != 1 {
+		t.Fatalf("Parked must not acknowledge: %v %v", obs.Claim.Obligations, err)
+	}
+	// A version the manifest does not list is not in the deletion set: the
+	// retirement's own verification pass handles it, Parked only reports on
+	// what the manifest promised.
+	f.b.Put("data", f.ob.Park.Location+"/0000/late", []byte("late"))
+	if !parked() {
+		t.Fatal("an unlisted late version changed the manifest's answer")
+	}
+}
+
+// A key with many versions is listed once, however many of its versions are
+// in the deletion set.
+func TestParkedListsEachKeyOnce(t *testing.T) {
+	f := newFixture(t)
+	f.seed()
+	stop := errors.New("crash")
+	f.e.After = func(s string) error {
+		if s == "verify" {
+			return stop
+		}
+		return nil
+	}
+	if err := f.e.Run(t.Context(), f.w); !errors.Is(err, stop) {
+		t.Fatal(err)
+	}
+	f.e.After = nil
+	m, err := f.e.manifest(t.Context(), f.w, f.ob)
+	if err != nil || m == nil {
+		t.Fatal(m, err)
+	}
+	perKey := map[string]int{}
+	for _, d := range m.Delete {
+		perKey[d.Key]++
+	}
+	if len(m.Delete) < 3 || len(perKey) != 1 {
+		t.Fatalf("the fixture must put several versions under one key: %v", perKey)
+	}
+	// The manifest and chore reads list too; count only the deletion keys.
+	lists := 0
+	f.b.FailOn = func(op, key string) error {
+		if op == "list" && perKey[key] > 0 {
+			lists++
+		}
+		return nil
+	}
+	if ok, err := f.e.Parked(t.Context(), f.w); !ok || err != nil {
+		t.Fatalf("parked: %v %v", ok, err)
+	}
+	f.b.FailOn = nil
+	if lists != 1 {
+		t.Fatalf("a key with %d deleted versions was listed %d times", len(m.Delete), lists)
+	}
+}
+
+func TestParkedNeverGuesses(t *testing.T) {
+	f := newFixture(t)
+	f.seed()
+	stop := errors.New("crash")
+	f.e.After = func(s string) error {
+		if s == "verify" {
+			return stop
+		}
+		return nil
+	}
+	if err := f.e.Run(t.Context(), f.w); !errors.Is(err, stop) {
+		t.Fatal(err)
+	}
+	f.e.After = nil
+	boom := errors.New("offline")
+	for _, fail := range []string{"list", "get"} {
+		f.b.FailOn = func(op, key string) error {
+			if op == fail {
+				return boom
+			}
+			return nil
+		}
+		ok, err := f.e.Parked(t.Context(), f.w)
+		if ok || err == nil {
+			t.Fatalf("%s failure answered %v, %v", fail, ok, err)
+		}
+	}
+	f.b.FailOn = nil
+	if ok, err := f.e.Parked(t.Context(), f.w); !ok || err != nil {
+		t.Fatalf("recovered read: %v %v", ok, err)
+	}
+	// A chore that is not in the claim cannot be verified from its manifest.
+	if ok, err := f.e.Parked(t.Context(), Work{f.w.Host, "nope", f.w.Op}); ok || !errors.Is(err, ErrChanged) {
+		t.Fatalf("unknown chore: %v %v", ok, err)
+	}
+	// A rotated retirement has no manifest yet: not parked, and not an error.
+	obs, err := hostclaim.Read(t.Context(), f.e.Claims, f.w.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = hostclaim.Update(t.Context(), f.e.Claims, obs, func(c *hostclaim.Claim) error {
+		c.Obligations[0].Retirement = "rt-other"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := f.e.Parked(t.Context(), f.w); ok || err != nil {
+		t.Fatalf("a retirement with no manifest answered %v, %v", ok, err)
+	}
+	if ok, err := (Engine{}).Parked(t.Context(), f.w); ok || !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("unconfigured engine: %v %v", ok, err)
+	}
+}
+
+// A move's retirement goes through the same engine as any other: queued by
+// hostclaim.QueueLocationPark on the existing park-replica kind, archived
+// under parked/<incarnation>/<host>/<retirement>/, and the manifest's Op is
+// the move id (F3 reads it).
+func TestEngineArchivesAMoveRetirementUnderParked(t *testing.T) {
+	f := newFixture(t)
+	const move = "mv_abcdefghijklmnopqrstuvwxyz"
+	scope := *f.ob.Park
+	n := 0
+	newID := func() string { n++; return fmt.Sprintf("q%d", n) }
+	obs, err := hostclaim.Read(t.Context(), f.e.Claims, f.w.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = hostclaim.Update(t.Context(), f.e.Claims, obs, func(c *hostclaim.Claim) error {
+		// The source's region after the commit: the claim's landing/committed.
+		c.Op = hostclaim.Op{Kind: hostclaim.KindLanding, ID: move, Phase: "committed", Intent: map[string]string{"to": "uk"}}
+		c.Obligations = nil
+		return hostclaim.QueueLocationPark(move, "ie", "", scope, newID)(c)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs, err = hostclaim.Read(t.Context(), f.e.Claims, f.w.Host)
+	if err != nil || len(obs.Claim.Obligations) != 1 {
+		t.Fatal(obs.Claim.Obligations, err)
+	}
+	ob := obs.Claim.Obligations[0]
+	f.ob, f.w = ob, Work{f.w.Host, ob.ID, move}
+	id := f.b.Put("data", scope.Location+"/0000/x.ltx", []byte("ltx"))
+	if err := f.e.Run(t.Context(), f.w); err != nil {
+		t.Fatal(err)
+	}
+	m, err := f.e.manifest(t.Context(), f.w, ob)
+	if err != nil || m == nil {
+		t.Fatalf("manifest: %v %v", m, err)
+	}
+	if m.Op != move || m.Retirement != ob.Retirement || m.Location != scope.Location {
+		t.Fatalf("manifest: %+v", m)
+	}
+	want := "parked/" + scope.Incarnation + "/" + f.w.Host + "/" + ob.Retirement + "/instances/0000/x.ltx@" + url.QueryEscape(id)
+	if len(m.Archive) != 1 || m.Archive[0].Destination.Key != want {
+		t.Fatalf("archive %+v, want %s", m.Archive, want)
+	}
+	f.done(t)
 }

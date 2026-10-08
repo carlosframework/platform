@@ -606,3 +606,144 @@ func scheduleTimerRegistration(t *testing.T, reg *registry.Registry, host, name 
 	}
 	return row.Registration
 }
+
+// The converger and the cut's barrier: a convergeHost paused after its
+// Frozen check, inside the gate, holds the drain until it has finished
+// writing; a converger that starts after the drain sees Frozen and writes
+// nothing, so the timers snapshot taken after the drain equals the table.
+func TestConvergerCannotWriteAfterTheBarrier(t *testing.T) {
+	reg, st := convergeFixture(t)
+	ctx := context.Background()
+	now := at("2026-08-23T13:07:00Z")
+	const host = "a.bab.oncarlos.com"
+	UpsertSchedule(ctx, st, "bab", "app", Schedule{Name: "sync", Every: "6h", Path: "/jobs/sync"}, now)
+	gate := &HostGate{}
+	var frozen sync.Map
+	c := NewConverger(reg, st, "box1", nil)
+	c.Now = func() time.Time { return now }
+	c.Gate = gate
+	c.Frozen = func(h string) bool { _, ok := frozen.Load(h); return ok }
+	reached, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	c.afterFrozenCheck = func(h string) {
+		if h == host {
+			once.Do(func() { close(reached); <-resume })
+		}
+	}
+	passed := make(chan error, 1)
+	go func() { passed <- c.Pass(ctx) }()
+	<-reached
+
+	// The cut: hold, freeze, drain. The paused convergence holds the drain.
+	if err := reg.SetHold(host, "moving", "mv_a"); err != nil {
+		t.Fatal(err)
+	}
+	frozen.Store(host, true)
+	drained := make(chan error, 1)
+	go func() { drained <- gate.Drain(ctx, host) }()
+	select {
+	case err := <-drained:
+		t.Fatalf("the drain returned (%v) while a convergence was inside the gate", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(resume)
+	if err := <-drained; err != nil {
+		t.Fatal(err)
+	}
+	snap, err := reg.TimersFor(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-passed; err != nil {
+		t.Fatal(err)
+	}
+	if len(snap) != 1 || snap[0].Name != "sync" {
+		t.Fatalf("the paused convergence's write is not in the snapshot: %+v", snap)
+	}
+
+	// A later pass, with the declaration changed: frozen, it writes nothing.
+	UpsertSchedule(ctx, st, "bab", "app", Schedule{Name: "nightly", Every: "24h", Path: "/jobs/nightly"}, now)
+	if _, _, err := RemoveSchedule(ctx, st, "bab", "app", "sync", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.TimersFor(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(snap) || got[0] != snap[0] {
+		t.Fatalf("the table moved after the barrier:\n got %+v\nwant %+v", got, snap)
+	}
+	// The other host of the app, not frozen, converged as usual.
+	if _, err := reg.GetTimer("b.bab.oncarlos.com", "nightly"); err != nil {
+		t.Fatalf("an unfrozen host stopped converging: %v", err)
+	}
+}
+
+// While any routed host is frozen, Pass leaves the table-wide prune alone,
+// so a frozen host's finished once-rows stay as the snapshot saw them; the
+// runner's own daily sweep is the one prune that is not frozen (joint N14).
+func TestConvergerSkipsTheTableWidePruneWhileAHostIsFrozen(t *testing.T) {
+	reg, st := convergeFixture(t)
+	ctx := context.Background()
+	now := at("2026-08-23T13:07:00Z")
+	const host = "a.bab.oncarlos.com"
+	old := now.Add(-8 * 24 * time.Hour).Unix()
+	reg.UpsertTimer(registry.Timer{Host: host, Name: "done", Kind: KindOnce, Spec: "at 1", Path: "/d", NextAt: 0, LastAt: old})
+	if _, err := reg.MarkTimerFired(host, "done", scheduleTimerRegistration(t, reg, host, "done"), old, "204", 1, 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	c := NewConverger(reg, st, "box1", nil)
+	c.Now = func() time.Time { return now }
+	c.Frozen = func(h string) bool { return h == host }
+	if err := c.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if tm, _ := reg.GetTimer(host, "done"); tm == nil {
+		t.Fatal("the frozen host's finished once-row was pruned")
+	}
+	c.Frozen = func(string) bool { return false }
+	if err := c.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if tm, _ := reg.GetTimer(host, "done"); tm != nil {
+		t.Fatalf("the prune did not resume after the freeze: %+v", tm)
+	}
+}
+
+// Fix round 1 (task-6-review, Important 3): with neither Frozen nor Gate
+// set (the Phase 1 switch off) the converger is main's. A host whose row
+// status is a hold has its declaration converged and its undeclared
+// schedule pruned, and the table-wide prune runs.
+func TestConvergerWithoutTheHooksIsMain(t *testing.T) {
+	reg, st := convergeFixture(t)
+	ctx := context.Background()
+	now := at("2026-08-23T13:07:00Z")
+	const host = "a.bab.oncarlos.com"
+	if err := reg.SetHold(host, "moving", "mv_a"); err != nil {
+		t.Fatal(err)
+	}
+	reg.UpsertTimer(registry.Timer{Host: host, Name: "stale", Kind: KindSchedule, Spec: "every 1h0m0s", Path: "/s", NextAt: now.Unix() - 5})
+	old := now.Add(-8 * 24 * time.Hour).Unix()
+	reg.UpsertTimer(registry.Timer{Host: host, Name: "done", Kind: KindOnce, Spec: "at 1", Path: "/d", NextAt: 0, LastAt: old})
+	if _, err := reg.MarkTimerFired(host, "done", scheduleTimerRegistration(t, reg, host, "done"), old, "204", 1, 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	UpsertSchedule(ctx, st, "bab", "app", Schedule{Name: "sync", Every: "6h", Path: "/jobs/sync"}, now)
+	c := NewConverger(reg, st, "box1", nil)
+	c.Now = func() time.Time { return now }
+	if err := c.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.GetTimer(host, "sync"); err != nil {
+		t.Fatalf("with the hold wiring off the held host's declaration did not converge: %v", err)
+	}
+	if tm, _ := reg.GetTimer(host, "stale"); tm != nil {
+		t.Fatalf("with the hold wiring off the undeclared schedule survived: %+v", tm)
+	}
+	if tm, _ := reg.GetTimer(host, "done"); tm != nil {
+		t.Fatalf("with the hold wiring off the finished once-row survived the table-wide prune: %+v", tm)
+	}
+}

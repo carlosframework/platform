@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"os"
+	"sort"
 	"strings"
 )
 
@@ -210,8 +211,34 @@ func (r *Registry) TimersFor(host string) ([]Timer, error) {
 // where the LIMIT is applied, instead of after it. An empty (or nil) slice
 // is no filter, which is the ordinary case: nothing in flight.
 func (r *Registry) DueTimers(now int64, limit int, excludeHosts []string) ([]Timer, error) {
+	return r.dueTimers(now, limit, excludeHosts, false)
+}
+
+// DueUnheldTimers is DueTimers without the rows of held routes (moves spec
+// §5.2, HoldStatuses). The exclusion is in the query, before the LIMIT, so
+// a held host's rows cannot fill the batch with rows the runner would only
+// skip and hide another host's due timer behind them (moves Task 6 fix
+// round 1). A row whose host has no route is still returned, as DueTimers
+// returns it. The runner asks this only with its hold wiring armed;
+// DueTimers stays main's query.
+func (r *Registry) DueUnheldTimers(now int64, limit int, excludeHosts []string) ([]Timer, error) {
+	return r.dueTimers(now, limit, excludeHosts, true)
+}
+
+func (r *Registry) dueTimers(now int64, limit int, excludeHosts []string, skipHeld bool) ([]Timer, error) {
 	q := `SELECT ` + timerCols + ` FROM timers WHERE next_at > 0 AND next_at <= ?`
 	args := []any{now}
+	if skipHeld {
+		statuses := make([]string, 0, len(HoldStatuses))
+		for s := range HoldStatuses {
+			statuses = append(statuses, s)
+		}
+		sort.Strings(statuses)
+		q += ` AND host NOT IN (SELECT host FROM routes WHERE status IN (?` + strings.Repeat(",?", len(statuses)-1) + `))`
+		for _, s := range statuses {
+			args = append(args, s)
+		}
+	}
 	if len(excludeHosts) > 0 {
 		q += ` AND host NOT IN (?` + strings.Repeat(",?", len(excludeHosts)-1) + `)`
 		for _, h := range excludeHosts {

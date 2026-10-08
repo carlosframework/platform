@@ -17,12 +17,19 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/dbverify"
+	"github.com/carlosframework/platform/internal/hostbox"
+	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/stopevidence"
 )
 
 // The residence-move worker (issue #331, instance-move spec): everything a
@@ -84,6 +91,13 @@ type movesWorker struct {
 	measured moves.Measurements
 	notices  sync.Map // key → time.Time of the last line
 	strict   atomic.Pointer[map[string]bool]
+	// holds is what reconcile and the schedule halves ask about this
+	// box's running moves (moveshold.go), rebuilt every pass. Nil with the
+	// switch off.
+	holds *movesHoldView
+	// landLeases is the landing's own-location lease per host, held from
+	// building through published (movesland.go); guarded by mu.
+	landLeases map[string]park.HeldLease
 }
 
 // staging is the memoized staging writer for a target bucket region.
@@ -122,16 +136,23 @@ func (w *movesWorker) notice(key, format string, args ...any) {
 
 // strictHost is ExecBackend.Strict with the switch on (ruling F9): a host
 // is strict while its record has a Phase 1 move in flight that names this
-// box's region, as the last pass read it.
+// box's region, as the last pass read it. It is the one strict setter.
 func (w *movesWorker) strictHost(host string) bool {
 	m := w.strict.Load()
 	return m != nil && (*m)[host]
 }
 
+// setStrict names the hosts whose spawns on this box must be strict: every
+// host with a Phase 1 move in flight of which this box is a participant.
+// The record's region is the source until the flip and the target after
+// it, so the source is also matched by Move.From: it stays strict after
+// the flip for as long as it is a participant (spec §5.3), and the close
+// CAS that clears the move ends it.
 func (w *movesWorker) setStrict(recs []provision.Record) {
 	m := map[string]bool{}
 	for _, rec := range recs {
-		if rec.Move != nil && !rec.Move.Legacy() && (rec.Region == w.cfg.Region || rec.Move.To == w.cfg.Region) {
+		if rec.Move != nil && !rec.Move.Legacy() &&
+			(rec.Region == w.cfg.Region || rec.Move.To == w.cfg.Region || rec.Move.From == w.cfg.Region) {
 			m[rec.Host] = true
 		}
 	}
@@ -164,7 +185,7 @@ func (w *movesWorker) mirror(ctx context.Context, dstRegion string) (lease.Mirro
 // Phase 1 launch environment and S2). Called once, before svc.Start: with
 // the Phase 1 switch on it sets eb.Strict, which the spawn path reads; with
 // it off eb.Strict stays nil, so every spawn is main's.
-func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend) {
+func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config) {
 	readyDelta, ok := moveReadyDeltaFromEnv(os.Getenv)
 	if !ok {
 		log.Printf("agent: %s=%q ignored: want a whole number of bytes, 0 or more — keeping the built-in default of %d", moveReadyDeltaEnv, os.Getenv(moveReadyDeltaEnv), defaultMoveReadyDelta)
@@ -213,15 +234,19 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 	}
 	w := &movesWorker{mirrors: map[string]lease.MirrorStore{}}
 	if cfg.Enabled {
-		armPhase1(&cfg, w, hib, dataDir, reg, svc, eb, os.Getenv)
+		armPhase1(&cfg, w, hib, dataDir, reg, svc, eb, writes, os.Getenv)
+		w.holds = newMovesHoldView(cfg.Box, cfg.Region, hostclaim.Read, holdStageRequester(dataDir))
+		cfg.TimersDrained = w.holds.drainTimers
 	}
 	w.cfg = cfg
 	armedMovesWorker.Store(w)
 }
 
 // armPhase1 wires the Phase 1 hooks (moves design §7.3). Only with the
-// switch on: off, none is set and eb.Strict stays nil.
-func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, getenv func(string) string) {
+// switch on: off, none is set and eb.Strict stays nil. writes is the
+// agent's host-write configuration (the claim wiring's): the landing's
+// held timers import selects its Work through it.
+func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config, getenv func(string) string) {
 	cfg.Box = metricsBoxLabel(getenv, readMachineID())
 	cfg.OptDir = release.OptDir()
 	cfg.DeployBucket = strings.TrimSpace(getenv("CARLOS_DEPLOYMENT_BUCKET"))
@@ -251,6 +276,65 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 	}
 	cfg.FilesDir = func(host string) (string, string) {
 		return filepath.Join(dataDir, host), filepath.Join(dataDir, host+".env")
+	}
+	// The cut (movescut.go).
+	cfg.FinalCheckpoint = finalCheckpoint(hib.Bucket, hib.Prefix, hib.Region)
+	cfg.LocalPosition = localLTXPosition
+	cfg.InputVersions = func(ctx context.Context, s release.Store, rec provision.Record) (map[string]string, string, error) {
+		_, v, err := appconfig.LoadMergedHostVersions(ctx, s, rec.Account, rec.App, rec.Environment, rec.Host)
+		if err != nil {
+			return nil, "", err
+		}
+		return map[string]string{"default": v.Default, "environment": v.Environment}, v.Overlay, nil
+	}
+	if reg != nil {
+		cfg.HoldMoving = holdMoving(reg, holdStageRequester(dataDir))
+		cfg.Timers = reg.TimersFor
+	}
+	// The landing (movesland.go). Everything that exists on main is wired;
+	// ParkLeases, ParkView and ParkAuthorize are not (ruling G17: the
+	// residue parks need claim Plan 6b's regional runner for their
+	// acknowledgement and Plan 5's view and authorizer), so landingArmed is
+	// false in production and the landing pass only logs. The held timers
+	// write goes through schedule.SelectedTimers with a held-timers Work
+	// selected from writes (ruling G16, heldTimersReplacer): with
+	// CARLOS_HOST_CLAIM off that is the registry's own ReplaceTimers, as
+	// before; with it on, the claim's selection and hostbox.Policy.Moves
+	// (MovesClaimPolicy) decide, once the production registration carries
+	// the Plan 3 and Plan 5 owners. Until then the landing refuses at
+	// checking under the flag (movesland.go).
+	cfg.Guard = hostguard.Guard{DataDir: dataDir}
+	cfg.Local = park.Local{DataDir: dataDir, Box: cfg.Box}
+	cfg.OwnLease = hostbox.RenewingLeases{Region: hib.Region}.Acquire
+	cfg.RenderHeld = func(ctx context.Context, s release.Store, rt registry.Route, op string) (appconfig.HeldRender, error) {
+		return appconfig.RenderHeld(ctx, s, cfg.SecretsPriv, dataDir, rt, op, cfg.Box)
+	}
+	cfg.RemoveVerifyEntry = dbverify.RemoveHost
+	cfg.WriteGen = hostbox.WriteGenerationMarker
+	if reg != nil {
+		cfg.ReplaceTimers = heldTimersReplacer(writes, reg)
+		cfg.SetReplication = reg.SetReplication
+		cfg.SetNextDue = reg.SetNextDue
+	}
+	if eb != nil {
+		// A box with no delegated cgroup has no manager, and Reconstruct
+		// refuses it: such a box cannot produce stop evidence, so it never
+		// cuts (Task 3). The lease step reads the activator's own lock, the
+		// one its writer holds (ExecBackend.Acquire); the cut has refused
+		// any holder whose location is not that prefix before it gets
+		// here (ruling T5-lease), and a location that still differs is an
+		// error, never evidence.
+		cfg.Evidence = func(ctx context.Context, host, location string, dbPaths []string) (moves.StoppedReport, error) {
+			writerPrefix := activator.HibernatePrefix(hib.Prefix, host)
+			if strings.TrimSuffix(location, "/") != writerPrefix {
+				return moves.StoppedReport{}, fmt.Errorf("%w: %s is at %q, not the writer's lease %q", errHolderLocation, host, location, writerPrefix)
+			}
+			return stopevidence.Reconstruct(ctx, stopevidence.ReconstructInputs{Host: host, Cgroups: eb.Cgroups, DBPaths: dbPaths,
+				LeaseFree: func(ctx context.Context) (bool, error) {
+					held, _, _, err := lease.LockState(ctx, hib.Bucket, writerPrefix, hib.Region)
+					return !held, err
+				}})
+		}
 	}
 	cfg.DiskFree = diskBytes
 	cfg.ProbeStore = probeStores
@@ -290,6 +374,7 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 			}
 		}
 		eb.Strict = w.strictHost
+		eb.Phase1 = true
 	}
 }
 
@@ -402,6 +487,65 @@ type moveCfg struct {
 	LaneProbe      func(ctx context.Context, bucket, region, moveID string) error
 	MeasureS3      func(ctx context.Context, key string) (moves.MeasuredRate, error)
 	MeasureDisk    func(ctx context.Context) (moves.MeasuredRate, moves.FilesRate, error)
+
+	// The cut's hooks (§5.3, §7.4, movescut.go). HoldMoving holds the row
+	// "moving" under the move id (holdMoving). TimersDrained waits until
+	// no timer delivery or convergence that could have missed the hold is
+	// still running (the hold view's drainTimers, Task 6). Evidence is
+	// §5.3 steps 1 to 4 (stopevidence.Reconstruct, its lease step read on
+	// the activator's own lease, which ruling T5-lease requires to be the
+	// claim holder's location). FinalCheckpoint is step 5's checkpoint on
+	// that same lease, bound to the claim's lineage, check being the
+	// authority read before each replica request (G3). LocalPosition is
+	// the stopped database's TXID (the brief's OwnReplicaPosition, G22).
+	// Timers reads the host's timer rows. InputVersions reads the current
+	// bundle etags (default, environment) and overlay etag, as T3 pinned
+	// them.
+	HoldMoving      func(host, op string) error
+	TimersDrained   func(ctx context.Context, host string) error
+	Evidence        func(ctx context.Context, host, location string, dbPaths []string) (moves.StoppedReport, error)
+	FinalCheckpoint func(ctx context.Context, host, dbPath string, holder hostclaim.Holder, check func(context.Context) error) error
+	LocalPosition   func(dbPath string) (uint64, error)
+	Timers          func(host string) ([]registry.Timer, error)
+	InputVersions   func(ctx context.Context, s release.Store, rec provision.Record) (bundle map[string]string, overlay string, err error)
+	// cutFault is a test seam: called after each side effect of the cut
+	// with the point's name, an error being a crash there. Nil in
+	// production.
+	cutFault func(point string) error
+
+	// The landing's hooks (§7.6, movesland.go). Guard is the host guard
+	// over this box's data directory (its Claims are set per pass from the
+	// pass's store when nil); Local is park.Local over the same directory
+	// (its Guard, Claims and, when nil, Authorize are set per pass).
+	// ParkLeases, ParkView and ParkAuthorize are the park engine's over the
+	// own bucket for the residue parks: nil in production until claim Plan
+	// 6b's regional runner and Plan 5's providers (ruling G17), which is
+	// what leaves the landing unarmed there (landingArmed); a nil View or
+	// Authorize with ParkLeases set gets the landing's stand-ins. OwnLease
+	// takes the location's lease in the own bucket for the build
+	// (hostbox.RenewingLeases over lease.Acquire). RenderHeld is
+	// appconfig.RenderHeld for the held row; ReplaceTimers is the
+	// registry's through schedule.SelectedTimers with a held-timers Work
+	// (heldTimersReplacer); SetReplication and SetNextDue are the
+	// registry's; RemoveVerifyEntry is
+	// dbverify.RemoveHost; WriteGen is hostbox.WriteGenerationMarker, the
+	// one <dbPath>.gen writer (ruling G2).
+	Guard             hostguard.Guard
+	Local             park.Local
+	ParkLeases        park.Leases
+	ParkView          func(context.Context, hostclaim.Observed) (park.View, error)
+	ParkAuthorize     func(context.Context, hostclaim.Observed, hostclaim.Obligation) error
+	OwnLease          func(ctx context.Context, bucket, location string) (park.HeldLease, error)
+	RenderHeld        func(ctx context.Context, s release.Store, rt registry.Route, op string) (appconfig.HeldRender, error)
+	ReplaceTimers     func(ctx context.Context, host string, rows []registry.Timer) error
+	SetReplication    func(host, class string) error
+	SetNextDue        func(host string, due int64) error
+	RemoveVerifyEntry func(ctx context.Context, s release.Store, host string) error
+	WriteGen          func(path, generation string) error
+	// landFault and parkFault are test seams: the landing's crash points
+	// and the park engine's (park.Engine.After). Nil in production.
+	landFault func(point string) error
+	parkFault func(step string) error
 }
 
 // defaultMoveReadyDelta is the readiness bar when
@@ -458,6 +602,9 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 	}
 	if cfg.Enabled {
 		w.setStrict(recs)
+		if w.holds != nil {
+			w.holds.refresh(ctx, s, recs)
+		}
 	}
 	for _, rec := range recs {
 		if rec.Move != nil && !rec.Move.Legacy() {

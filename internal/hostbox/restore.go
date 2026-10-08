@@ -204,6 +204,25 @@ func purgeDB(path string) error {
 	return nil
 }
 
+// WriteGenerationMarker writes the <dbPath>.gen marker beside a database:
+// the prepared generation's name as plain text, the one format the cold
+// restore's readGeneration accepts. It is the shared writer the moves
+// landing uses for the database it installs (moves Plan 2 ruling G2; the
+// marker the moves spec §5.1 draws as JSON is written in this form instead,
+// and the incarnation and location it would have carried are vouched for by
+// the host guard record and the claim). A name readGeneration would refuse
+// is refused here, with nothing written.
+func WriteGenerationMarker(path, generation string) error {
+	if !safeGeneration(generation) {
+		return fmt.Errorf("hostbox: %q is not a generation marker: %w", generation, ErrUnsupported)
+	}
+	return writeGeneration(path, generation)
+}
+
+// ReadGenerationMarker reads a marker WriteGenerationMarker wrote. An
+// absent marker is "" with no error (the origin).
+func ReadGenerationMarker(path string) (string, error) { return readGeneration(path) }
+
 func readGeneration(path string) (string, error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {

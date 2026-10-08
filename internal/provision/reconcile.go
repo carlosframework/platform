@@ -103,6 +103,33 @@ type ReconcileConfig struct {
 	// wake-time gate (activator.ExecBackend.ConfigGate) is what stops one
 	// starting. Nil: no gate, every record mints as before.
 	ConfigGate func(ctx context.Context, rt registry.Route) error
+	// Hold answers whether a record's row on this box belongs to a running
+	// move (moves spec §5.2, §9.6, §19 K9) and, if so, the hold status and
+	// the op holding it. When ok, a row minted for rec is minted held
+	// (status, HoldOp op) at flat paths, never ready and never nested
+	// (Phase 1 lands flat, G11); an unheld row of this pass's own is held
+	// with SetHoldIf (Upsert never changes a hold on conflict, G10) once a
+	// fresh read of the record, under the host's hold lock
+	// (WithHostHoldLock), still asks for it, except under a recovery hold
+	// (restoring, releasing), which only mints (holdExisting); a row
+	// already held, by this op or another, is left as it is. Nil: no move
+	// holds anything, main's pass exactly.
+	Hold func(rec Record) (status, op string, ok bool)
+	// KeepParticipant answers whether a host's claim names this box as a
+	// participant of a running operation (claim spec §8, moves §9.6): the
+	// removal phase never removes such a row, whatever the record's region
+	// says. The operation removes it at its own finalization. Nil: none is.
+	KeepParticipant func(host string) bool
+	// HoldWritten is called after every hold this pass writes (a held mint
+	// or a SetHoldIf that landed), so the caller can touch the
+	// stage-requested marker: root re-judges what it staged under the new
+	// hold (registry.SetHold's contract, G10). Nil: nobody is told.
+	HoldWritten func(host string)
+
+	// beforeHoldWrite is the tests' pause under the host's hold lock, just
+	// before holdExisting's conditional write (TestReconcileHoldWrite...).
+	// Nil in the agent.
+	beforeHoldWrite func(host string)
 }
 
 // InboundAny and InboundNone are the closed vocabulary ReconcileConfig.Inbound
@@ -1052,6 +1079,22 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// clobber, and a later pass converges it once the manifest reads.
 		seed, seedIsKnown := seedFor(rec.Account, rec.App)
 		existing, ok := byHost[rec.Host]
+		// A move's hold is judged first (moves spec §9.6). A missing row is
+		// minted held by mintHeld, which has a ready mint's refusals and
+		// the same claim hook (below) around its write, so the hold and the
+		// claim both have to allow the mint. An existing row is held in
+		// place with a narrow status write, outside the claim hook as the
+		// other status writers are, and then converged as usual: the owned
+		// branch's narrow setters never touch status or hold_op.
+		if cfg.Hold != nil {
+			if status, op, held := cfg.Hold(rec); held {
+				if !ok {
+					mintHeld(ctx, reg, cfg, rec, seed, status, op)
+					continue
+				}
+				holdExisting(ctx, s, reg, cfg, rec, existing, status, op)
+			}
+		}
 
 		// Refusals that need no claim are decided BEFORE cfg.claimInstall: the
 		// hook activates the host guard and writes inventory, effects that a
@@ -1364,6 +1407,14 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				log.Printf("provision: not removing %s: its record exists but could not be read cleanly this pass", rt.Host)
 				continue
 			}
+			// A participant of a running operation keeps its row whatever
+			// the record's region says (moves spec §9.6, claim spec §8): a
+			// move's source after the flip, its target during a rollback.
+			// The operation deletes the row at its own finalization.
+			if cfg.KeepParticipant != nil && cfg.KeepParticipant(rt.Host) {
+				log.Printf("provision: not removing %s (%s): participant of a running operation", rt.Host, why)
+				continue
+			}
 			if cfg.DryRun {
 				log.Printf("provision: dry-run: would remove retired %s route %s (%s)", rt.Kind, rt.Host, why)
 				continue
@@ -1376,6 +1427,170 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		}
 	}
 	return nil
+}
+
+// mintHeld mints a move participant's row held (moves spec §9.6 "mint"): the
+// record's own route at flat paths whatever the box's layout intent (Phase 1
+// lands flat, G11), with status and hold_op set by the INSERT, so it is never
+// ready for even one pass. The refusals a ready mint has (no-inbound box,
+// the config gate, a dry run) apply unchanged, and so does its claim hook
+// (claim Plan 6b, cfg.claimInstall): the write runs inside it, after every
+// refusal that needs no claim, so with claims on the row carries the owner
+// the hook grants and the hook's guard and inventory effects happen only for
+// a mint that is going to land. With claims off the hook is a pass-through.
+// A status that is not a hold, or an empty op, mints nothing: a
+// participant's row is never minted ready.
+func mintHeld(ctx context.Context, reg *registry.Registry, cfg ReconcileConfig, rec Record, seed, status, op string) {
+	if !registry.IsHold(status) || op == "" {
+		log.Printf("provision: %s: not minting: the move's hold %q by %q is not a hold", rec.Host, status, op)
+		return
+	}
+	if cfg.Inbound == InboundNone {
+		log.Printf("provision: refusing to mint held route %s (app %q acct %q): this box declares "+
+			"CARLOS_INBOUND=none (no-inbound) and cannot serve routed instance traffic", rec.Host, rec.App, rec.Account)
+		return
+	}
+	nr := routeFor(rec, cfg.DataDir, seed, false)
+	nr.Status, nr.HoldOp = status, op
+	if cfg.ConfigGate != nil {
+		if err := cfg.ConfigGate(ctx, nr); err != nil {
+			return
+		}
+	}
+	written := false
+	selected := ClaimRecord{Host: rec.Host, Key: RecordKey(rec.Account, rec.App, rec.Host), Family: "instance", Account: rec.Account, App: rec.App, CreatedAt: rec.CreatedAt, Value: rec, Route: nr, DryRun: cfg.DryRun}
+	if err := cfg.claimInstall(ctx, selected, nil, func(owner registry.ClaimOwnership) error {
+		nr.ClaimOwnership = owner
+		if cfg.DryRun {
+			log.Printf("provision: dry-run: would mint %s route %s held %s by %s (app %q acct %q channel %q)",
+				nr.Kind, rec.Host, status, op, rec.App, rec.Account, rec.Channel)
+			return nil
+		}
+		if err := reg.Upsert(nr); err != nil {
+			log.Printf("provision: mint held %s: %v", rec.Host, err)
+			return nil
+		}
+		log.Printf("provision: minted %s route %s held %s by %s (app %q acct %q)", nr.Kind, rec.Host, status, op, rec.App, rec.Account)
+		written = true
+		return nil
+	}); err != nil {
+		log.Printf("provision: claim install held %s: %v", rec.Host, err)
+	}
+	if written && cfg.HoldWritten != nil {
+		cfg.HoldWritten(rec.Host)
+	}
+}
+
+// hostHoldLocks is one in-process mutex per host for the hold decision on
+// an existing row: see WithHostHoldLock.
+var hostHoldLocks struct {
+	mu    sync.Mutex
+	hosts map[string]*sync.Mutex
+}
+
+// WithHostHoldLock runs fn holding host's hold lock, exclusively within this
+// process. Reconcile's hold decision for an existing row (holdExisting: the
+// record re-read, the hold asked again of it, the conditional write) runs
+// under it, so nothing that ends the hold can run between that read and
+// that write. The landing's open and its finalisation (moves Task 10,
+// movesland.go) MUST take this same lock around their record read and their
+// ReleaseHold or DeleteIfHold, and so must any later writer that ends a hold
+// reconcile could re-assert from the record: without it, an open that lands
+// in the window is re-held on the next line. Writers in other processes
+// (root) are met by SetHoldIf's own condition, not by this lock.
+//
+// A leaf: its holder reads one record, writes one row and takes no other
+// lock. Nothing takes it while holding the held-stage lock (G30), and
+// nothing holds it across a wait on another host.
+func WithHostHoldLock(host string, fn func()) {
+	hostHoldLocks.mu.Lock()
+	if hostHoldLocks.hosts == nil {
+		hostHoldLocks.hosts = map[string]*sync.Mutex{}
+	}
+	l := hostHoldLocks.hosts[host]
+	if l == nil {
+		l = &sync.Mutex{}
+		hostHoldLocks.hosts[host] = l
+	}
+	hostHoldLocks.mu.Unlock()
+	l.Lock()
+	defer l.Unlock()
+	fn()
+}
+
+// holdExisting holds an existing row for a move (G10): Upsert never changes
+// a hold on conflict, so an unheld row of this pass's own is held with
+// SetHoldIf. A row already held by op is left as is; a row held by another
+// op is that op's, and is left alone; a row this pass did not mint (not
+// Provisioned, or another app's) is not taken into a move.
+//
+// Three rules keep a hold write from closing a row an operation has opened,
+// or from landing over a hold written since the pass's listing (fix round 1):
+//
+//   - a recovery hold (restoring, releasing) is never written over an
+//     unheld row. The recovering operation holds its own row as it enters
+//     the recovery, and opens it while the record still names the
+//     recovery (moves spec §7.4 reverting `probed`, §7.8 `opened`), so an
+//     unheld row there is one it opened. Only a missing row is minted.
+//   - the record is read again just before the write, and the hold is
+//     asked again of the fresh record, all under the host's hold lock
+//     (WithHostHoldLock), which the open and the finalisation take too:
+//     this pass listed the records before the routes, and a target opens
+//     its row only after its commit, so a fresh record still at landing
+//     means the row has not been opened, and under the lock it cannot be
+//     opened before the write lands.
+//   - the write is SetHoldIf expecting the row unheld: a hold another op
+//     wrote since the listing (or since this pass's own route read) is
+//     never overwritten; the row is left to it and the next pass judges
+//     it afresh.
+//
+// SetHoldIf can wait out root's activation guard and fail (G30): logged,
+// and the next pass tries again.
+func holdExisting(ctx context.Context, s release.Store, reg *registry.Registry, cfg ReconcileConfig, rec Record, existing registry.Route, status, op string) {
+	switch {
+	case !registry.IsHold(status) || op == "":
+		log.Printf("provision: %s: not holding: the move's hold %q by %q is not a hold", rec.Host, status, op)
+		return
+	case existing.HoldOp == op:
+		return
+	case existing.HoldOp != "":
+		log.Printf("provision: %s: held %s by %s, not by %s; leaving it", rec.Host, existing.Status, existing.HoldOp, op)
+		return
+	case status == "restoring" || status == "releasing":
+		return
+	case !existing.Provisioned || existing.App != rec.App || existing.Account != rec.Account:
+		log.Printf("provision: %s: the row is not this pass's (app %q acct %q); not holding it for %s", rec.Host, existing.App, existing.Account, op)
+		return
+	case cfg.DryRun:
+		log.Printf("provision: dry-run: would hold %s %s by %s", rec.Host, status, op)
+		return
+	}
+	WithHostHoldLock(rec.Host, func() {
+		fresh, err := GetRecord(ctx, s, rec.Account, rec.App, rec.Host)
+		if err != nil {
+			log.Printf("provision: %s: not holding this pass: re-read the record: %v", rec.Host, err)
+			return
+		}
+		if st, o, ok := cfg.Hold(*fresh); !ok || st != status || o != op {
+			return // the move moved on since the listing; the next pass judges it afresh
+		}
+		if cfg.beforeHoldWrite != nil {
+			cfg.beforeHoldWrite(rec.Host)
+		}
+		held, err := reg.SetHoldIf(rec.Host, status, op, "")
+		if err != nil {
+			log.Printf("provision: hold %s %s by %s: %v", rec.Host, status, op, err)
+			return
+		}
+		if !held {
+			log.Printf("provision: %s: not held %s by %s: the row's hold changed under this pass; the next pass judges it afresh", rec.Host, status, op)
+			return
+		}
+		log.Printf("provision: held %s %s by %s (was %s)", rec.Host, status, op, existing.Status)
+		if cfg.HoldWritten != nil {
+			cfg.HoldWritten(rec.Host)
+		}
+	})
 }
 
 // gateWord renders a gate column for a log line: "open" or "set", never the

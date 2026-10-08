@@ -579,3 +579,69 @@ func (e Engine) Run(ctx context.Context, w Work) error {
 	}
 	return held.Release(ctx)
 }
+
+// Parked reports whether a retirement's archive is complete: its manifest
+// exists and every version in the manifest's deletion set is gone. This is
+// what the landing's parking phase waits for (moves spec §7.6); it is not the
+// acknowledgement, which still waits for the horizon and a clean listing in
+// Run. It takes no lease and writes nothing.
+//
+// Anything it cannot read, or a manifest that does not match the chore, is an
+// error and never true. A chore that is no longer in the claim returns
+// ErrChanged: it has been acknowledged (or never existed), and the caller
+// decides which from the claim it already holds.
+func (e Engine) Parked(ctx context.Context, w Work) (bool, error) {
+	if e.Store == nil || e.Claims == nil || e.Bucket == "" {
+		return false, ErrUnsafe
+	}
+	obs, err := hostclaim.Read(ctx, e.Claims, w.Host)
+	if err != nil {
+		return false, err
+	}
+	if obs.Absent {
+		return false, ErrChanged
+	}
+	o, ok := find(obs.Claim, w)
+	if !ok {
+		return false, ErrChanged
+	}
+	if o.Park == nil {
+		return false, ErrUnsafe
+	}
+	if err := validateScope(w.Host, o); err != nil {
+		return false, err
+	}
+	m, err := e.manifest(ctx, w, o)
+	if err != nil || m == nil {
+		return false, err
+	}
+	// Each distinct listed key is listed once: a version that is still there
+	// shows up under its key, and a listing that fails is an error.
+	listed := map[string]map[string]bool{}
+	var keys []string
+	for _, d := range m.Delete {
+		if listed[d.Key] == nil {
+			listed[d.Key] = map[string]bool{}
+			keys = append(keys, d.Key)
+		}
+		listed[d.Key][d.VersionID] = true
+	}
+	for _, key := range keys {
+		vs, err := e.Store.ListVersions(ctx, e.Bucket, key)
+		if err != nil {
+			return false, err
+		}
+		for _, v := range vs {
+			if v.Key != key {
+				continue
+			}
+			if v.VersionID == "" {
+				return false, ErrUnsafe
+			}
+			if listed[key][v.VersionID] {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}

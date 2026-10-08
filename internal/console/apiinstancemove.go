@@ -1,7 +1,9 @@
 package console
 
 import (
+	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -11,8 +13,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
@@ -123,6 +128,13 @@ func phase1MoveCopy() moveCopy {
 		hibernate: "a non-hibernating instance runs outside the activator. nothing manages its data, so nothing can move it",
 	}
 }
+
+// moveScopedHolder is MV-N167's sentence, the one the cut's admission
+// records (provision.RefusedReplicaLayout); the door speaks it for a holder
+// it will not move (ruling T5-lease). A literal, because the copy gate
+// reads this file's sentences; TestMoveDoorRefusesAScopedHolder pins it
+// equal to the recorded constant.
+const moveScopedHolder = "the instance keeps its data under a per-incarnation path, which moves cannot cut yet"
 
 // moveView is the flat answer every move door speaks — titogo's consumer
 // contract (teamtito/titogo#1848, region-doors design): state, target, one
@@ -393,12 +405,13 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	// Host-claim consoles: the start below has no app admission. Its claim
-	// mode form is hostops.BeginClaimMove under a RegisterMove handle, then
-	// hostops.StartClaimMoveRecord; neither is wired until the Moves
-	// coordinator owns the effects. Refused before any write, like cut and
-	// abort (moveTransitionSaying).
-	if s.cfg.HostClaim {
+	// Host-claim consoles start the move under the app's admission: the
+	// claim runtime's authority registers it (RegisterMove), and the start
+	// is hostops.BeginClaimMove then hostops.StartClaimMoveRecord, never a
+	// plain BeginMove (whose claim C7 cannot convert). A console with the
+	// flag on but no runtime cannot admit anything, so it refuses before any
+	// write, like cut and abort (moveTransitionSaying).
+	if s.cfg.HostClaim && s.cfg.ClaimAuthority == nil {
 		jsonError(w, http.StatusConflict, claimMoveUnsupportedMsg)
 		return
 	}
@@ -535,9 +548,50 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 		jsonError(w, http.StatusConflict, "the instance is under a "+obs.Claim.Op.Kind+" operation. wait for it to finish")
 		return
 	}
+	// Ruling T5-lease (Task 5 fix round 2): Phase 1 cuts only a holder
+	// whose location is the activator's own lease prefix. A scoped holder
+	// (instances/<host>/<incarnation>) is refused here, before any claim
+	// write, with the sentence the cut's admission would record (MV-N167);
+	// when this console knows the activator's prefix, so is any other
+	// location than the activator's. Moving such a host waits for a later
+	// plan.
+	if loc := strings.TrimSuffix(obs.Claim.Holder.Location, "/"); loc == "instances/"+host+"/"+inc ||
+		(s.cfg.HibernatePrefix != "" && loc != activator.HibernatePrefix(s.cfg.HibernatePrefix, host)) {
+		jsonError(w, http.StatusConflict, moveScopedHolder)
+		return
+	}
 	// §7.1 binds the source to the claim's executor (round-5 finding 7).
 	if obs.Claim.Op.Exec != sel.Source {
 		jsonError(w, http.StatusConflict, "the source box "+obs.Claim.Op.Exec+" is not the eligible box of "+from)
+		return
+	}
+	// Ruling E2, kept as the early refusal: from ONE roster observation,
+	// the source must be an active roster entry with an enrollment and must
+	// carry no termination fence. Anything else is not a box to move from
+	// (fail closed). A roster or fence that cannot be read or trusted is a
+	// 503, with the error logged and never sent. On a host-claim console
+	// BeginClaimMove checks both boxes again from the roster and records
+	// both enrollments on the op, which is what the claim's conversion (C7)
+	// is pinned to.
+	dir := hostactors.Directory{Store: s.cfg.Releases, PublicKey: s.cfg.ReleasePub, Bucket: s.cfg.Bucket}
+	roster, err := dir.Read(ctx)
+	if err != nil {
+		log.Printf("console: api instance move %s/%s/%s: host roster: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusServiceUnavailable, "could not read the host roster. try again")
+		return
+	}
+	if _, eligible := sourceEnrollment(roster.Roster, obs.Claim.Op.Exec); !eligible {
+		jsonError(w, http.StatusConflict, "the source box is not eligible to move from")
+		return
+	}
+	fenced, err := dir.TerminationFence(ctx, roster, obs.Claim.Op.Exec, time.Now())
+	if err != nil {
+		log.Printf("console: api instance move %s/%s/%s: termination fence of %s: %v", acct.Sqid, app, host, obs.Claim.Op.Exec, err)
+		jsonError(w, http.StatusServiceUnavailable, "could not read the host roster. try again")
+		return
+	}
+	if fenced {
+		jsonError(w, http.StatusConflict, "the source box is not eligible to move from")
 		return
 	}
 	id, err := moves.NewMoveID(rand.Reader)
@@ -547,7 +601,8 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 		return
 	}
 	now := time.Now()
-	start := provision.MoveStartTransition(provision.MoveStart{ID: id, Incarnation: inc, From: rec.Region, To: to, Cut: cut, By: addr, Now: now})
+	ms := provision.MoveStart{ID: id, Incarnation: inc, From: rec.Region, To: to, Cut: cut, By: addr, Now: now}
+	start := provision.MoveStartTransition(ms)
 	// The record's own refusals (a move already journaled, a legacy move
 	// in flight) are tried on a copy first, so they too come before the
 	// claim CAS. The transition only replaces Move, so a shallow copy
@@ -558,23 +613,122 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 		return
 	}
 	exec := obs.Claim.Op.Exec
+	if s.cfg.HostClaim {
+		s.startClaimModeMove(w, r, acct, app, host, obs, ms, sel.Target, from, rec.Region, dir, roster)
+		return
+	}
 	moving, err := hostclaim.Update(ctx, s.cfg.Releases, obs, hostclaim.BeginMove(id, addr, exec, sel.Target, to, now))
 	if err != nil {
-		switch {
-		case errors.Is(err, hostclaim.ErrPendingChore):
-			jsonError(w, http.StatusConflict, "the instance has unfinished cleanup in "+to+". wait for it to finish")
-		case errors.Is(err, hostclaim.ErrConflict), errors.Is(err, hostclaim.ErrWrongState):
-			jsonError(w, http.StatusConflict, "the host claim changed under this request. try again")
-		default:
-			log.Printf("console: api instance move %s/%s/%s: claim CAS: %v", acct.Sqid, app, host, err)
-			jsonError(w, http.StatusBadGateway, "could not write the host claim")
-		}
+		moveClaimCASFailed(w, acct, app, host, to, err)
 		return
 	}
 	got, err := provision.SetRecordMove(ctx, s.cfg.Releases, acct.Sqid, app, host, start)
 	if err != nil {
 		log.Printf("console: api instance move %s/%s/%s: the claim is moving under %s but the record write failed: %v", acct.Sqid, app, host, id, err)
-		got = s.settleFailedMoveWrite(w, r, acct, app, host, id, exec, moving)
+		got = s.settleFailedMoveWrite(w, r, ctx, acct, app, host, id, exec, moving, false)
+		if got == nil {
+			return
+		}
+	}
+	s.bumpSerial(ctx)
+	writeJSON(w, http.StatusAccepted, s.moveViewOf(got))
+}
+
+// moveClaimCASFailed answers a refused or failed start CAS, plain or
+// admitted, with its recorded sentence. The error itself is only logged.
+func moveClaimCASFailed(w http.ResponseWriter, acct *Account, app, host, to string, err error) {
+	switch {
+	case errors.Is(err, hostclaim.ErrPendingChore):
+		jsonError(w, http.StatusConflict, "the instance has unfinished cleanup in "+to+". wait for it to finish")
+	case errors.Is(err, hostclaim.ErrConflict), errors.Is(err, hostclaim.ErrWrongState):
+		jsonError(w, http.StatusConflict, "the host claim changed under this request. try again")
+	default:
+		log.Printf("console: api instance move %s/%s/%s: claim CAS: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not write the host claim")
+	}
+}
+
+// startClaimModeMove is the request door's start on a host-claim console
+// (claim Plan 5 Task 7): the claim runtime's authority registers the move
+// under the app's admission (the registration id is the move id), then
+// BeginClaimMove CASes the same claim observation from serving to moving
+// with the app id, the registration and both roster enrollments on the op,
+// and StartClaimMoveRecord journals the move on the record as one effect
+// of that registration. The door never builds an authority of its own.
+//
+// Before anything is registered, the door's own roster observation (the
+// one E2 read) must place the move as BeginClaimMove will require: both
+// boxes active and enrolled, the source in the record's region, the target
+// in to, and no termination fence on the target. A roster that does not is
+// MV-N177. BeginClaimMove rereads the roster and the record; if it still
+// refuses (ErrIdentity, ErrRoster), something changed under the request
+// and the door does not guess what (MV-N178).
+//
+// Every refusal after RegisterMove and before the claim CAS writes nothing
+// but the registration, which the admission sweep settles once its TTL
+// passes. A failed record start after the CAS is settled as on the plain
+// path, with the release written under the registration's lifecycle grant.
+func (s *Server) startClaimModeMove(w http.ResponseWriter, r *http.Request, acct *Account, app, host string, obs hostclaim.Observed, ms provision.MoveStart, target, from, recRegion string, dir hostactors.Directory, roster hostactors.Observed) {
+	ctx := r.Context()
+	a := s.cfg.ClaimAuthority
+	to := ms.To
+	if !claimMoveRosterPlaces(roster.Roster, obs.Claim.Op.Exec, target, recRegion, to) {
+		jsonError(w, http.StatusConflict, "the host roster does not allow this move. the source and target must be active boxes in "+from+" and "+to)
+		return
+	}
+	fenced, err := dir.TerminationFence(ctx, roster, target, time.Now())
+	if err != nil {
+		log.Printf("console: api instance move %s/%s/%s: termination fence of %s: %v", acct.Sqid, app, host, target, err)
+		jsonError(w, http.StatusServiceUnavailable, "could not read the host roster. try again")
+		return
+	}
+	if fenced {
+		jsonError(w, http.StatusConflict, "the host roster does not allow this move. the source and target must be active boxes in "+from+" and "+to)
+		return
+	}
+	appID, err := s.store.ClaimAppID(acct.ID, app)
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, hostops.ErrIdentity) {
+		jsonError(w, http.StatusConflict, "this app has no host-claim admission yet. try again shortly")
+		return
+	}
+	if err != nil {
+		log.Printf("console: api instance move %s/%s/%s: app id: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusServiceUnavailable, "could not read this app's admission. try again")
+		return
+	}
+	h, err := a.RegisterMove(ctx, obs, appID, ms.ID)
+	if err != nil {
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			jsonError(w, http.StatusConflict, "this app has no host-claim admission yet. try again shortly")
+		case errors.Is(err, hostops.ErrPending):
+			jsonError(w, http.StatusConflict, "another operation holds this app. try again when it finishes")
+		default:
+			log.Printf("console: api instance move %s/%s/%s: register move %s: %v", acct.Sqid, app, host, ms.ID, err)
+			jsonError(w, http.StatusBadGateway, "could not register the move. try again")
+		}
+		return
+	}
+	moving, err := hostops.BeginClaimMove(ctx, s.cfg.Releases, a.Directory, h, obs, ms.ID, ms.By, target, to, ms.Now)
+	if err != nil {
+		switch {
+		case errors.Is(err, hostops.ErrIdentity), errors.Is(err, hostactors.ErrRoster):
+			log.Printf("console: api instance move %s/%s/%s: begin move %s: %v", acct.Sqid, app, host, ms.ID, err)
+			jsonError(w, http.StatusConflict, "the instance or its boxes changed under this request. read its state and try again")
+		case errors.Is(err, hostops.ErrPending):
+			jsonError(w, http.StatusConflict, "another operation holds this app. try again when it finishes")
+		default:
+			moveClaimCASFailed(w, acct, app, host, to, err)
+		}
+		return
+	}
+	got, err := hostops.StartClaimMoveRecord(ctx, s.cfg.Releases, h, moving, ms)
+	if err != nil {
+		log.Printf("console: api instance move %s/%s/%s: the claim is moving under %s but the record start failed: %v", acct.Sqid, app, host, ms.ID, err)
+		// No retry is promised (MV-N179): the record-start effect is left
+		// uncertain and refuses the next start on this record until the
+		// claim code resolves it (task E-switch fix round 2).
+		got = s.settleFailedMoveWrite(w, r, h.Lifecycle(ctx), acct, app, host, ms.ID, obs.Claim.Op.Exec, moving, true)
 		if got == nil {
 			return
 		}
@@ -598,8 +752,16 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 //     the switch is turned on anywhere, finds a moving claim with no
 //     journaled move and releases it.
 //
+// claimCtx carries the authority the release's claim writes run under: the
+// request's own context on the plain path, the move registration's
+// lifecycle grant on a host-claim console (whose data boundary refuses an
+// unbound claim CAS). held picks the 502's sentence once the claim is
+// released: the plain path's invites a retry; the host-claim path's
+// (MV-N179, held) does not, because its record-start effect stays uncertain
+// and blocks the next one until the claim code can resolve it.
+//
 // It answers w itself and returns nil in every case but the first.
-func (s *Server) settleFailedMoveWrite(w http.ResponseWriter, r *http.Request, acct *Account, app, host, id, exec string, moving hostclaim.Observed) *provision.Record {
+func (s *Server) settleFailedMoveWrite(w http.ResponseWriter, r *http.Request, claimCtx context.Context, acct *Account, app, host, id, exec string, moving hostclaim.Observed, held bool) *provision.Record {
 	ctx := r.Context()
 	unknown := func(why string, err error) {
 		log.Printf("console: api instance move %s/%s/%s: move %s: %s: %v; the claim is left moving", acct.Sqid, app, host, id, why, err)
@@ -619,17 +781,21 @@ func (s *Server) settleFailedMoveWrite(w http.ResponseWriter, r *http.Request, a
 		}
 		return hostclaim.ReleaseMove(id, exec)(c)
 	}
-	_, err = hostclaim.Update(ctx, s.cfg.Releases, moving, release)
+	_, err = hostclaim.Update(claimCtx, s.cfg.Releases, moving, release)
 	if errors.Is(err, hostclaim.ErrConflict) {
 		// Something else wrote the claim since the CAS: read it and try
 		// once more. The guard refuses unless it is still this move.
 		var cur hostclaim.Observed
 		if cur, err = hostclaim.Read(ctx, s.cfg.Releases, host); err == nil {
-			_, err = hostclaim.Update(ctx, s.cfg.Releases, cur, release)
+			_, err = hostclaim.Update(claimCtx, s.cfg.Releases, cur, release)
 		}
 	}
 	if err != nil {
 		unknown("claim release", err)
+		return nil
+	}
+	if held {
+		jsonError(w, http.StatusBadGateway, "the move could not be recorded and is held until an operator checks the record")
 		return nil
 	}
 	jsonError(w, http.StatusBadGateway, "could not record the move. try again")
@@ -748,4 +914,28 @@ func phase1Conflict(err error) string {
 		return msg
 	}
 	return "this move's state does not allow that. read its state and try again"
+}
+
+// claimMoveRosterPlaces is BeginClaimMove's roster precondition, read from
+// the door's own observation: both boxes have active, enrolled entries
+// under their box references, they differ, the source is in the record's
+// region and the target in to, which is not the source's region.
+func claimMoveRosterPlaces(r hostactors.Roster, source, target, recRegion, to string) bool {
+	src, sourceOK := r.Boxes[source]
+	dst, targetOK := r.Boxes[target]
+	return sourceOK && targetOK && source != target && src.State == "active" && dst.State == "active" && src.Enrollment != "" && dst.Enrollment != "" &&
+		src.Region != "" && src.Region == recRegion && dst.Region == to && src.Region != to
+}
+
+// sourceEnrollment is the enrollment of the box that executes the claim, and
+// whether the roster lets a move start from it: an entry under that box
+// reference (never a label), in state "active", with a non-empty
+// enrollment. The termination fence is a separate check on the same
+// observation.
+func sourceEnrollment(r hostactors.Roster, box string) (string, bool) {
+	b, ok := r.Boxes[box]
+	if !ok || b.State != "active" || b.Enrollment == "" {
+		return "", false
+	}
+	return b.Enrollment, true
 }

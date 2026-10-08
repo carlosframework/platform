@@ -407,7 +407,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		} else {
 			eb.Mirror = m
 		}
-		armMovesPass(*cfg, dd, reg, svc, eb)
+		armMovesPass(*cfg, dd, reg, svc, eb, claims.Writes)
 		// The startup sweep (design §6.7): a leftover instance unit from a
 		// previous agent process, one this box's registry no longer holds
 		// a live wake for, is stopped before this process starts spawning
@@ -527,6 +527,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	}
 	schedStore, schedErr := openDeployStore(context.Background())
 	sd := armSchedule(reg, schedStore, schedErr, svc, sink, dd)
+	// Move holds (moves spec §9.4): one gate for the runner, the converger
+	// and a cut's drain, and the converger's freeze. Nothing with the
+	// Phase 1 switch off.
+	armScheduleHolds(sd, armedHoldView())
 	if err := configureScheduleClaims(claims, sd); err != nil {
 		log.Fatalf("agent: host claims: %v", err)
 	}
@@ -1137,6 +1141,9 @@ func reconcileSerialized(ctx context.Context, s release.Store, reg *registry.Reg
 			return mintLayoutIntentWith(ctx, s, reg.List)
 		}
 	}
+	// Move holds (moves spec §9.6): participant rows minted held and kept.
+	// Unchanged with the Phase 1 switch off.
+	cfg = withMovesHolds(cfg)
 	return errors.Join(
 		provision.Reconcile(ctx, s, reg, cfg),
 		provision.ReconcileSidecars(ctx, s, reg, cfg),
@@ -2198,6 +2205,10 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	sidecarWakeMem := newSidecarWakeMemory(writes.Enabled)
 	sidecarWakeSeed(ctx, reg, store, sidecarWakeMem)
 	sidecarWake := wakeFn(svc)
+	// The moves hold view, built before the converge below: that converge
+	// runs before the first moves pass, and an unbuilt view freezes every
+	// host (moves spec §9.4). Nothing with the Phase 1 switch off.
+	refreshMovesHolds(ctx, store)
 	// The schedule converge's own seed, on restartSeed's precedent and for the
 	// same shape of reason: the leg below runs only on a serial MOVE, so
 	// without one pass here a box that booted after the bump would carry no

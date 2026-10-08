@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/lease"
@@ -27,6 +28,31 @@ type guardedMirror struct {
 	g   moves.Guarded
 	dst string            // the target bucket: the only bucket the guard covers
 	own lease.MirrorStore // the source's own bucket: receipts and the ledger
+
+	// lastSign is the latest signing time the guard handed out through
+	// this mirror: the cut's seal bound (ruling G7) is computed from it.
+	mu       sync.Mutex
+	lastSign time.Time
+}
+
+// before is Guarded.Before, recording the signing time it hands out.
+func (m *guardedMirror) before(fn func(signAt time.Time) error) error {
+	return m.g.Before(func(signAt time.Time) error {
+		m.mu.Lock()
+		if signAt.After(m.lastSign) {
+			m.lastSign = signAt
+		}
+		m.mu.Unlock()
+		return fn(signAt)
+	})
+}
+
+// lastSigned is the latest signing time handed out, or zero when none was:
+// a request signed then can land until lastSigned + moves.SignatureLife.
+func (m *guardedMirror) lastSigned() time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastSign
 }
 
 var (
@@ -47,7 +73,7 @@ func (m *guardedMirror) Get(ctx context.Context, bucket, key string) ([]byte, er
 }
 
 func (m *guardedMirror) CopyVersioned(ctx context.Context, srcBucket, srcKey, srcETag, dstBucket, dstKey string) (etag, versionID string, err error) {
-	err = m.g.Before(func(signAt time.Time) error {
+	err = m.before(func(signAt time.Time) error {
 		var cerr error
 		etag, versionID, cerr = m.w.CopyVersionedAt(ctx, signAt, srcBucket, srcKey, srcETag, dstBucket, dstKey)
 		return cerr
@@ -63,7 +89,7 @@ func (m *guardedMirror) Copy(ctx context.Context, srcBucket, srcKey, srcETag, ds
 }
 
 func (m *guardedMirror) PutVersioned(ctx context.Context, bucket, key string, body []byte) (versionID string, err error) {
-	err = m.g.Before(func(signAt time.Time) error {
+	err = m.before(func(signAt time.Time) error {
 		var perr error
 		versionID, perr = m.w.PutVersionedAt(ctx, signAt, bucket, key, body)
 		return perr
@@ -75,7 +101,7 @@ func (m *guardedMirror) PutVersioned(ctx context.Context, bucket, key string, bo
 // read from disk inside the guarded call: a retry opens it again under a
 // new check.
 func (m *guardedMirror) PutFileVersioned(ctx context.Context, bucket, key, path string, size int64, sha256Hex string) (versionID string, err error) {
-	err = m.g.Before(func(signAt time.Time) error {
+	err = m.before(func(signAt time.Time) error {
 		f, oerr := os.Open(path)
 		if oerr != nil {
 			return oerr
@@ -91,7 +117,7 @@ func (m *guardedMirror) PutFileVersioned(ctx context.Context, bucket, key, path 
 // PutIfAbsentVersioned is move.json's create-only write; an existing object
 // is lease.ErrExists.
 func (m *guardedMirror) PutIfAbsentVersioned(ctx context.Context, bucket, key string, body []byte) (versionID string, err error) {
-	err = m.g.Before(func(signAt time.Time) error {
+	err = m.before(func(signAt time.Time) error {
 		var perr error
 		versionID, perr = m.w.PutIfAbsentVersionedAt(ctx, signAt, bucket, key, body)
 		return perr
@@ -111,7 +137,7 @@ func (m *guardedMirror) Delete(ctx context.Context, bucket, key string) error {
 	if bucket != m.dst {
 		return m.own.Delete(ctx, bucket, key)
 	}
-	return m.g.Before(func(signAt time.Time) error {
+	return m.before(func(signAt time.Time) error {
 		return m.w.DeleteAt(ctx, signAt, bucket, key)
 	})
 }

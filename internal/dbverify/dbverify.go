@@ -126,6 +126,42 @@ func Load(ctx context.Context, s release.Store) (*Record, error) {
 	return &rec, nil
 }
 
+// RemoveHost drops host's verdict from the record: a moved instance's
+// replica is no longer this fleet's to verify where it was (moves spec
+// §6.3, §7.6 local). The load, the delete and the put run inside each CAS
+// attempt (moves Plan 2 ruling G31), so a record another writer changed
+// between the read and the write is re-read, never overwritten with a stale
+// body. No record, or no entry for the host, is nothing to do.
+func RemoveHost(ctx context.Context, s release.Store, host string) error {
+	for attempt := 0; attempt < 3; attempt++ {
+		body, etag, err := s.Get(ctx, Key)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("get %s: %w", Key, err)
+		}
+		var rec Record
+		if err := json.Unmarshal(body, &rec); err != nil {
+			return fmt.Errorf("parse %s: %w", Key, err)
+		}
+		if _, ok := rec.Hosts[host]; !ok {
+			return nil
+		}
+		delete(rec.Hosts, host)
+		next, err := json.Marshal(&rec)
+		if err != nil {
+			return err
+		}
+		if _, err := s.Put(ctx, Key, next, etag); err == nil {
+			return nil
+		} else if !errors.Is(err, release.ErrCASConflict) {
+			return fmt.Errorf("put %s: %w", Key, err)
+		}
+	}
+	return fmt.Errorf("put %s: lost three CAS races", Key)
+}
+
 // Publish writes rec, replacing whatever is there. Three attempts on a lost
 // CAS race, the recipe usage.UpsertEdgeDay and host.putReplacing both use.
 func Publish(ctx context.Context, s release.Store, rec *Record) error {

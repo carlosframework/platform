@@ -3150,3 +3150,404 @@ func TestReconcileAdoptsAHandAddedNestedRoute(t *testing.T) {
 		t.Errorf("adoption rewrote the nested paths: %+v", got)
 	}
 }
+
+// ---- move holds (moves spec §5.2, §9.6, §19 K9) ----
+
+// movingRecord is acme with a Phase 1 move from ie to uk after the flip: the
+// record's region is already the target's.
+func movingRecord(sqid string) Record {
+	rec := acmeRecord(sqid)
+	rec.Region = "uk"
+	rec.Move = &MoveState{ID: "mv_acme", From: "ie", To: "uk", State: MoveLanding, LandingPhase: LandChecking,
+		RequestedAt: time.Now(), UpdatedAt: time.Now()}
+	return rec
+}
+
+// holdLog records the hold writes a pass reports through HoldWritten.
+type holdLog struct{ hosts []string }
+
+func (h *holdLog) written(host string) { h.hosts = append(h.hosts, host) }
+
+// Review Focus 5: on the target the landing row is minted held and never
+// ready, at flat paths whatever the box's layout intent says (G11); on the
+// source, a participant's moving row survives the record naming another
+// region, and without the participant answer it is removed as today.
+func TestReconcileHoldsParticipantRows(t *testing.T) {
+	s, sqid := setup(t)
+	rec := movingRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	hold := func(r Record) (string, string, bool) {
+		if r.Host == rec.Host && r.Move != nil {
+			return "landing", r.Move.ID, true
+		}
+		return "", "", false
+	}
+
+	// The uk box: minted held, twice over, never ready; flat paths.
+	uk := regWith(t)
+	var wrote holdLog
+	ukCfg := ReconcileConfig{Region: "uk", Pools: []string{"tito"}, DataDir: "/data", Hold: hold, HoldWritten: wrote.written,
+		Layout: func(context.Context, release.Store) (string, error) { return release.LayoutModeNested, nil }}
+	for pass := 1; pass <= 2; pass++ {
+		if err := Reconcile(ctx, s, uk, ukCfg); err != nil {
+			t.Fatal(err)
+		}
+		got := mustGet(t, uk, rec.Host)
+		if got.Status != "landing" || got.HoldOp != "mv_acme" {
+			t.Fatalf("pass %d: the uk row is %q held by %q, want landing held by mv_acme", pass, got.Status, got.HoldOp)
+		}
+		if got.DBPath != DefaultDBPath("/data", rec.Host) || got.Socket != DefaultSocket(rec.Host) {
+			t.Fatalf("pass %d: the held row is not flat: db %q socket %q", pass, got.DBPath, got.Socket)
+		}
+	}
+	if len(wrote.hosts) != 1 || wrote.hosts[0] != rec.Host {
+		t.Fatalf("hold writes reported = %v, want the one mint", wrote.hosts)
+	}
+
+	// The ie box: the source's moving row, held by the move.
+	ieRow := routeFor(acmeRecord(sqid), "/data", `["seed"]`, false)
+	ieRow.Status, ieRow.HoldOp = "moving", "mv_acme"
+	ie := regWith(t, ieRow)
+	keep := true
+	ieCfg := ReconcileConfig{Region: "ie", Pools: []string{"tito"}, DataDir: "/data",
+		KeepParticipant: func(host string) bool { return keep && host == rec.Host }}
+	if err := Reconcile(ctx, s, ie, ieCfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, ie, rec.Host); got.Status != "moving" || got.HoldOp != "mv_acme" {
+		t.Fatalf("the participant's row changed: %+v", got)
+	}
+	keep = false
+	if err := Reconcile(ctx, s, ie, ieCfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, err := ie.Get(rec.Host); err != nil || rt != nil {
+		t.Fatalf("without the participant answer the row was not removed: %+v %v", rt, err)
+	}
+}
+
+// A held mint goes through the claim hook as a ready mint does (claim Plan
+// 6b): with claims on, the row is minted held under the owner the hook
+// grants, flat, and a later pass over it keeps it held; a held mint the box
+// refuses (no inbound, the config gate) never reaches the hook. The hold and
+// the claim both have to allow the mint.
+func TestReconcileHeldMintGoesThroughTheClaimHook(t *testing.T) {
+	hold := func(host string) func(Record) (string, string, bool) {
+		return func(r Record) (string, string, bool) {
+			if r.Host == host {
+				return "landing", "mv_acme", true
+			}
+			return "", "", false
+		}
+	}
+	t.Run("minted held under the hook's owner", func(t *testing.T) {
+		s, reg, host, cfg := instanceClaimFixture(t)
+		fx := newClaimEffects(t)
+		var wrote holdLog
+		cfg.ClaimInstall, cfg.Hold, cfg.HoldWritten = fx.hook(t), hold(host), wrote.written
+		cfg.Layout = func(context.Context, release.Store) (string, error) { return release.LayoutModeNested, nil }
+		for pass := 1; pass <= 2; pass++ {
+			if err := Reconcile(ctx, s, reg, cfg); err != nil {
+				t.Fatal(err)
+			}
+			got := mustGet(t, reg, host)
+			if got.Status != "landing" || got.HoldOp != "mv_acme" {
+				t.Fatalf("pass %d: the row is %q held by %q, want landing held by mv_acme", pass, got.Status, got.HoldOp)
+			}
+			if got.ClaimOwnership != fx.owner {
+				t.Fatalf("pass %d: the held row's ownership is %+v, want the hook's %+v", pass, got.ClaimOwnership, fx.owner)
+			}
+			if got.DBPath != DefaultDBPath(cfg.DataDir, host) || got.Socket != DefaultSocket(host) {
+				t.Fatalf("pass %d: the held row is not flat: db %q socket %q", pass, got.DBPath, got.Socket)
+			}
+		}
+		fx.reached(t, 2, "the held mint, then the kept row")
+		if len(wrote.hosts) != 1 || wrote.hosts[0] != host {
+			t.Fatalf("hold writes reported = %v, want the one mint", wrote.hosts)
+		}
+	})
+	t.Run("a refused held mint never reaches the hook", func(t *testing.T) {
+		refuse := errors.New("no sealed config")
+		cases := []struct {
+			name  string
+			apply func(*ReconcileConfig)
+		}{
+			{"inbound none", func(cfg *ReconcileConfig) { cfg.Inbound = InboundNone }},
+			{"config gate", func(cfg *ReconcileConfig) {
+				cfg.ConfigGate = func(context.Context, registry.Route) error { return refuse }
+			}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				s, reg, host, cfg := instanceClaimFixture(t)
+				fx := newClaimEffects(t)
+				cfg.ClaimInstall, cfg.Hold = fx.hook(t), hold(host)
+				tc.apply(&cfg)
+				if err := Reconcile(ctx, s, reg, cfg); err != nil {
+					t.Fatal(err)
+				}
+				fx.untouched(t, tc.name)
+				if got, err := reg.Get(host); err != nil || got != nil {
+					t.Fatalf("a refused held mint wrote a route: %+v %v", got, err)
+				}
+			})
+		}
+	})
+}
+
+// G10: Upsert cannot hold an existing row, so Hold on an unheld row of this
+// pass's own is SetHold, and reported; a row already held by the same op is
+// left as is, unreported; a row held by another op is left alone; a row this
+// pass does not own is not taken into a move.
+func TestReconcileHoldsAnExistingRow(t *testing.T) {
+	s, sqid := setup(t)
+	rec := movingRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	owned := routeFor(rec, "/data", `["seed"]`, false)
+	cases := []struct {
+		name               string
+		row                registry.Route
+		wantStatus, wantOp string
+		reported           bool
+	}{
+		{"unheld, owned", owned, "landing", "mv_acme", true},
+		{"held by this op", withHold(owned, "landing", "mv_acme"), "landing", "mv_acme", false},
+		{"held by another op", withHold(owned, "restoring", "rb_other"), "restoring", "rb_other", false},
+		{"not this pass's row", registry.Route{Host: rec.Host, Kind: "instance", App: "other", Status: "ready", Addr: "127.0.0.1:9"}, "ready", "", false},
+		// A recovery hold is written by the operation itself, which opens its
+		// own row while the record still names the recovery (§7.4 reverting
+		// probed, §7.8 opened): an unheld row there is one it opened.
+		{"unheld, a recovery hold", owned, "ready", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			reg := regWith(t, c.row)
+			var wrote holdLog
+			status := "landing"
+			if strings.Contains(c.name, "recovery") {
+				status = "restoring"
+			}
+			cfg := ReconcileConfig{Region: "uk", Pools: []string{"tito"}, DataDir: "/data", HoldWritten: wrote.written,
+				Hold: func(r Record) (string, string, bool) { return status, r.Move.ID, r.Move.State == MoveLanding }}
+			if err := Reconcile(ctx, s, reg, cfg); err != nil {
+				t.Fatal(err)
+			}
+			got := mustGet(t, reg, rec.Host)
+			if got.Status != c.wantStatus || got.HoldOp != c.wantOp {
+				t.Fatalf("row is %q held by %q, want %q held by %q", got.Status, got.HoldOp, c.wantStatus, c.wantOp)
+			}
+			if reported := len(wrote.hosts) > 0; reported != c.reported {
+				t.Fatalf("hold write reported = %v, want %v", wrote.hosts, c.reported)
+			}
+		})
+	}
+}
+
+func withHold(rt registry.Route, status, op string) registry.Route {
+	rt.Status, rt.HoldOp = status, op
+	return rt
+}
+
+// A dry run reports a held mint and writes nothing.
+func TestReconcileDryRunWritesNoHold(t *testing.T) {
+	s, sqid := setup(t)
+	rec := movingRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	var wrote holdLog
+	cfg := ReconcileConfig{Region: "uk", Pools: []string{"tito"}, DataDir: "/data", DryRun: true, HoldWritten: wrote.written,
+		Hold: func(Record) (string, string, bool) { return "landing", "mv_acme", true }}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, _ := reg.Get(rec.Host); rt != nil || len(wrote.hosts) != 0 {
+		t.Fatalf("a dry run wrote: %+v %v", rt, wrote.hosts)
+	}
+}
+
+// changingStore answers the record's key with first, then with every later
+// read with later: the record moved on between the pass's listing and its
+// hold write.
+type changingStore struct {
+	release.Store
+	key          string
+	reads        int
+	first, later []byte
+}
+
+func (c *changingStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == c.key {
+		c.reads++
+		body := c.later
+		if c.reads == 1 {
+			body = c.first
+		}
+		return body, fmt.Sprintf("etag-%d", c.reads), nil
+	}
+	return c.Store.Get(ctx, key)
+}
+
+// A hold write on an existing row re-reads the record first: the target
+// opens its row right after its commit, and the pass's listing (read before
+// the routes) can still say landing. A record that has moved on is not held
+// again.
+func TestReconcileHoldRereadsTheRecordBeforeHoldingARow(t *testing.T) {
+	s, sqid := setup(t)
+	rec := movingRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	committed := rec
+	m := *rec.Move
+	m.State = MoveCommitted
+	committed.Move = &m
+	cs := &changingStore{Store: s, key: RecordKey(rec.Account, rec.App, rec.Host), first: mustJSON(t, rec), later: mustJSON(t, committed)}
+	reg := regWith(t, routeFor(rec, "/data", `["seed"]`, false)) // the target's row, opened
+	var wrote holdLog
+	cfg := ReconcileConfig{Region: "uk", Pools: []string{"tito"}, DataDir: "/data", HoldWritten: wrote.written,
+		Hold: func(r Record) (string, string, bool) { return "landing", r.Move.ID, r.Move.State == MoveLanding }}
+	if err := Reconcile(ctx, cs, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cs.reads < 2 {
+		t.Fatalf("the record was read %d time(s); the hold write did not re-read it", cs.reads)
+	}
+	if got := mustGet(t, reg, rec.Host); got.Status != "ready" || got.HoldOp != "" || len(wrote.hosts) != 0 {
+		t.Fatalf("an opened row was held again from a stale listing: %+v %v", got, wrote.hosts)
+	}
+}
+
+// Fix round 1 (task-6-review, Important 2): the hold write on an existing
+// row is SetHoldIf, conditional on the row still being unheld in the same
+// statement. Another op that takes the row after the pass's listing (here
+// while the pass is paused just before its write) keeps it: the stale write
+// does not land and nothing is reported.
+func TestReconcileHoldWriteIsRefusedWhenAnotherOpTookTheRow(t *testing.T) {
+	s, sqid := setup(t)
+	rec := movingRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t, routeFor(rec, "/data", `["seed"]`, false)) // unheld at the listing
+	var wrote holdLog
+	cfg := ReconcileConfig{Region: "uk", Pools: []string{"tito"}, DataDir: "/data", HoldWritten: wrote.written,
+		Hold: func(r Record) (string, string, bool) { return "landing", r.Move.ID, r.Move.State == MoveLanding }}
+	paused := 0
+	cfg.beforeHoldWrite = func(host string) {
+		paused++
+		// A rollback's hold, from a writer outside this pass's lock (root,
+		// or another process): the row is another op's by the time the
+		// pass writes.
+		if err := reg.SetHold(host, "restoring", "rb_other"); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if paused != 1 {
+		t.Fatalf("the pass paused %d time(s) before a hold write, want once", paused)
+	}
+	if got := mustGet(t, reg, rec.Host); got.Status != "restoring" || got.HoldOp != "rb_other" {
+		t.Fatalf("the stale hold write landed over another op's: %+v", got)
+	}
+	if len(wrote.hosts) != 0 {
+		t.Fatalf("a refused hold write was reported: %v", wrote.hosts)
+	}
+}
+
+// Fix round 1 (task-6-review, Important 2): the hold decision, from the
+// record re-read through the write, runs under the host's hold lock, the
+// one the landing's open and finalisation take (WithHostHoldLock). An open
+// that arrives inside that window waits for the write, then finds the hold
+// under its own op and releases it; it can never run between the re-read
+// and the write, so the pass cannot re-hold a row the move has opened. A
+// later pass sees the committed record and leaves the opened row alone.
+func TestReconcileHoldWriteIsSerialisedWithTheMoveOpening(t *testing.T) {
+	s, sqid := setup(t)
+	rec := movingRecord(sqid)
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t, routeFor(rec, "/data", `["seed"]`, false))
+	var wrote holdLog
+	cfg := ReconcileConfig{Region: "uk", Pools: []string{"tito"}, DataDir: "/data", HoldWritten: wrote.written,
+		Hold: func(r Record) (string, string, bool) { return "landing", r.Move.ID, r.Move.State == MoveLanding }}
+	opened := make(chan struct{})
+	cfg.beforeHoldWrite = func(host string) {
+		// The target's open, racing the write: the commit (record CAS) and
+		// the conditional release, under the same lock.
+		go func() {
+			defer close(opened)
+			WithHostHoldLock(host, func() {
+				fresh, etag, err := GetRecordETag(ctx, s, rec.Account, rec.App, rec.Host)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				m := *fresh.Move
+				m.State = MoveCommitted
+				fresh.Move = &m
+				if _, err := s.Put(ctx, RecordKey(rec.Account, rec.App, rec.Host), mustJSON(t, fresh), etag); err != nil {
+					t.Error(err)
+				}
+				if ok, err := reg.ReleaseHold(host, rec.Move.ID); err != nil || !ok {
+					t.Errorf("the open found no hold under its own op to release: %v %v", ok, err)
+				}
+			})
+		}()
+		select {
+		case <-opened:
+			t.Error("the open ran inside the pass's hold decision")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the open never got the lock after the pass")
+	}
+	if got := mustGet(t, reg, rec.Host); got.Status != "ready" || got.HoldOp != "" {
+		t.Fatalf("after the open the row is %+v, want ready and unheld", got)
+	}
+	if len(wrote.hosts) != 1 {
+		t.Fatalf("hold writes reported = %v, want the pass's one write before the open", wrote.hosts)
+	}
+	cfg.beforeHoldWrite = func(string) { t.Error("a later pass tried to hold the opened row") }
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, rec.Host); got.Status != "ready" || got.HoldOp != "" || len(wrote.hosts) != 1 {
+		t.Fatalf("a later pass re-held the opened row: %+v %v", got, wrote.hosts)
+	}
+}
+
+// WithHostHoldLock is exclusive per host and independent across hosts.
+func TestWithHostHoldLockIsExclusivePerHost(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	go WithHostHoldLock("a.go.tito.io", func() { close(entered); <-release })
+	<-entered
+	WithHostHoldLock("b.go.tito.io", func() {}) // another host's lock is free
+	second := make(chan struct{})
+	go func() { WithHostHoldLock("a.go.tito.io", func() {}); close(second) }()
+	select {
+	case <-second:
+		t.Fatal("a second holder entered the host's lock")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-second:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lock was not handed on")
+	}
+}
