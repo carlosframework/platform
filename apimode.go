@@ -766,8 +766,13 @@ func resolvedAccount(sess *apiSession, raw, rawID *string) apiAcct {
 // is a genuine server diagnosis, and apiErrorFromBody surfaces THAT text
 // instead — never rewritten into this one.
 func notFoundErr() error {
-	return errors.New("not found: check --account and --app, and that your token's address is a member")
+	return errMembershipNotFound
 }
+
+// errMembershipNotFound is notFoundErr's one value, so a caller that can
+// narrow the riddle (recordNotFound, instances_cli.go) can recognise it with
+// errors.Is rather than by matching its text.
+var errMembershipNotFound = errors.New("not found: check --account and --app, and that your token's address is a member")
 
 // hasJSONError reports whether a body carries the {"error": "..."} shape —
 // the difference between a door's own diagnosis and the mux's byte-identical
@@ -3486,6 +3491,9 @@ type apiRouteRow struct {
 	Provisioned bool   `json:"provisioned"`
 	Replication string `json:"replication"`
 	DBBytes     *int64 `json:"db_bytes,omitempty"` // nil = unknown, printed as a dash
+	// PlatformCanary is a route the domains reconciler owns whole; a console
+	// that predates the field sends nothing and this reads false.
+	PlatformCanary bool `json:"platform_canary,omitempty"`
 }
 
 // apiRoutePathRow is one path route of the same answer: a leading URL

@@ -71,6 +71,12 @@ type apiRoute struct {
 	// it — the same box-snapshot join, and the same staleness rule, as the
 	// instance list's db_bytes. Absent when unknown, never 0.
 	DBBytes *int64 `json:"db_bytes,omitempty"`
+	// PlatformCanary marks a route the domains reconciler mints and rebuilds
+	// whole (registry Platform && Canary), so neither its channel nor its
+	// environment is anybody's to set, here or with `carlos route` on the
+	// box. The CLI reads it to avoid recommending that command for one of
+	// these after an instance write misses (#264). Additive, omitempty.
+	PlatformCanary bool `json:"platform_canary,omitempty"`
 }
 
 // apiRoutePath is one path route: a leading URL segment on Host that is
@@ -157,6 +163,7 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 			Health: health[rt.Host], Hibernate: rt.Hibernate, Unit: rt.Unit,
 			Backing: rt.Backing, Provisioned: rt.Provisioned,
 			Replication: rt.Replication, DBBytes: join.dbSize(rt.Host),
+			PlatformCanary: rt.Platform && rt.Canary,
 		})
 	}
 	// Sorted by host: registry order is not stable across passes, and a

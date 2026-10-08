@@ -666,6 +666,9 @@ func runInstancesSetChannel(args []string) {
 	if *host == "" || *channel == "" {
 		log.Fatal(instancesRecordsUsage)
 	}
+	// Records and routes are keyed lowercase, so a host typed with capitals
+	// would miss both and read as a typo (#264).
+	*host = strings.ToLower(strings.TrimSpace(*host))
 	sess := requireAPISession("set-channel", *consoleFlag)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
@@ -682,6 +685,10 @@ func runInstancesSetChannel(args []string) {
 				strings.TrimSpace(*host), strings.TrimSpace(*channel), prop.Needed, prop.ConsoleURL)
 			return
 		}
+		ch := strings.TrimSpace(*channel)
+		err = recordNotFound(context.Background(), sess, acct, app2, strings.TrimSpace(*host), err, func(h string) string {
+			return fmt.Sprintf("%s is a box route with no instance record, so the console has nothing to move. until it is adopted as an instance, move it on its box: carlos route --host %s --channel %s", h, h, ch)
+		})
 		log.Fatalf("instances set-channel: %v", err)
 	}
 	fmt.Fprintf(stdout, "%s %s to %s\n", colorFor(stdout).ok("moved"), rec.Host, rec.Channel)
@@ -694,6 +701,42 @@ func runInstancesSetChannel(args []string) {
 	} else {
 		mutedf(stdout, "  the change lands on its box within seconds of the next converge tick")
 	}
+}
+
+// recordNotFound narrows the membership 404 a record write answers when its
+// host names no record (#264). The console answers "no such record" and "not
+// your app" with the same bytes on purpose (handleAPIInstanceUpdate), so the
+// write alone cannot tell them apart. The app's route list can: it sits
+// behind the same membership gate, so an answer from it proves the account,
+// app and membership right, and leaves the record as the thing missing.
+//
+// A host the list carries is a box route with no instance record, such as
+// one a tenant's own tooling writes into the box registry. Those are rebound
+// on the box until #261's adoption door gives them a
+// record, and boxRoute says how, except for a platform canary, which
+// `carlos route` refuses on both axes because the domains reconciler
+// rebuilds its row. A host the list does not carry is most likely a typo,
+// but the list is only the console's own box, so the message says no more
+// than that. When the list does not answer either, the account or app
+// really may be wrong, and the membership message stands.
+func recordNotFound(ctx context.Context, sess *apiSession, a apiAcct, app, host string, err error, boxRoute func(host string) string) error {
+	if !errors.Is(err, errMembershipNotFound) {
+		return err
+	}
+	rows, _, lerr := sess.routeList(ctx, a, app)
+	if lerr != nil {
+		return err
+	}
+	for _, r := range rows {
+		if r.Host != host {
+			continue
+		}
+		if r.PlatformCanary {
+			return fmt.Errorf("%s is a canary route the platform mints for %s, and the platform sets its channel and environment. neither can be changed by hand", host, app)
+		}
+		return errors.New(boxRoute(host))
+	}
+	return fmt.Errorf("%s has no instance named %s, and this console's box has no route by that name. your account and app are fine. carlos instances list --app %s shows its instances", app, host, app)
 }
 
 // environmentSuffix renders a record's config binding for a one-line
@@ -741,6 +784,8 @@ func runInstancesSetEnvironment(args []string) {
 	if *host == "" || !flagWasSet(fs, "environment") {
 		log.Fatal(instancesRecordsUsage)
 	}
+	// Lowercased for set-channel's reason.
+	*host = strings.ToLower(strings.TrimSpace(*host))
 	env := strings.TrimSpace(*environment)
 	// Checked here as well as at the door, so a typo costs a refusal rather
 	// than a round trip. "default" is not a bundle name — it is the absence
@@ -761,6 +806,15 @@ func runInstancesSetEnvironment(args []string) {
 				strings.TrimSpace(*host), prop.Needed, prop.ConsoleURL)
 			return
 		}
+		err = recordNotFound(context.Background(), sess, acct, app2, strings.TrimSpace(*host), err, func(h string) string {
+			// The box verb spells "back to the default bundle" as "-", where
+			// this one spells it as an empty value.
+			boxEnv := env
+			if boxEnv == "" {
+				boxEnv = "-"
+			}
+			return fmt.Sprintf("%s is a box route with no instance record, so the console has nothing to rebind. until it is adopted as an instance, bind it on its box: carlos route --host %s --environment %s", h, h, boxEnv)
+		})
 		log.Fatalf("instances set-environment: %v", err)
 	}
 	if rec.Environment == "" {

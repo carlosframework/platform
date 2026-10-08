@@ -175,6 +175,52 @@ func TestAPIRoutesReportsTheReplicationRung(t *testing.T) {
 // TestAPIRoutesListsOnlyThisAppsRoutes: the registry holds every tenant's
 // rows, and the tenant boundary is the only thing standing between a
 // caller and a neighbour's upstream addresses and unit names.
+// TestAPIRoutesMarksPlatformCanaries: a route the domains reconciler mints
+// and rebuilds (Platform && Canary) says so, and nothing else does, because
+// the CLI reads this to keep from recommending `carlos route` for a row that
+// verb refuses (#264). A Platform route that is not a canary stays
+// unmarked: `carlos route --host` may bind that one.
+func TestAPIRoutesMarksPlatformCanaries(t *testing.T) {
+	fx, token := configFixture(t, "code-routes-canary")
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "shop", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []registry.Route{
+		{Host: "canary-ab12.shop.bab.oncarlos.test", Kind: "instance", Status: "ready", App: "shop",
+			Account: "bab", Addr: "127.0.0.1:9005", Channel: "canary/ab12", Platform: true, Canary: true},
+		{Host: "shop.bab.oncarlos.test", Kind: "instance", Status: "ready", App: "shop",
+			Account: "bab", Addr: "127.0.0.1:9006", Channel: "stable", Platform: true},
+		{Host: "shop.example.com", Kind: "instance", Status: "ready", App: "shop",
+			Account: "bab", Addr: "127.0.0.1:9007", Channel: "stable"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status, out := getJSON(t, routesURL(fx, "shop"), token)
+	if status != http.StatusOK {
+		t.Fatalf("GET routes = %d %v", status, out)
+	}
+	byHost := hostsOf(t, out)
+	for host, want := range map[string]bool{
+		"canary-ab12.shop.bab.oncarlos.test": true,
+		"shop.bab.oncarlos.test":             false,
+		"shop.example.com":                   false,
+	} {
+		row, ok := byHost[host]
+		if !ok {
+			t.Fatalf("routes = %v, want %s listed", out["routes"], host)
+		}
+		if got, _ := row["platform_canary"].(bool); got != want {
+			t.Errorf("%s platform_canary = %v, want %v", host, row["platform_canary"], want)
+		}
+	}
+}
+
 func TestAPIRoutesListsOnlyThisAppsRoutes(t *testing.T) {
 	fx, token := routesFixture(t, "code-routes-scope")
 	status, out := getJSON(t, routesURL(fx, "titogo"), token)

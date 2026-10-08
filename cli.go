@@ -587,7 +587,20 @@ func runRoute(args []string) {
 		"allow repointing to a channel that RESOLVES but holds a different version than the route currently serves "+
 			"(never overrides an unresolvable target, a bad signature, or a missing pubkey)")
 	dryRun := fs.Bool("dry-run", false, "run the full safety-rail check and print the plan, but write nothing")
-	fs.Usage = flagUsage(fs, "")
+	const usage = "usage: carlos route --host <host> [--channel <channel>] [--environment <name>] [--tunnel <name>] [--registry <db>] [--allow-version-change] [--dry-run]\n" +
+		"   or: carlos route --app <app> [--channel <channel>] [--environment <name>] [--account <sqid|name|all>] [--account-id <sqid>] [--registry <db>] [--allow-version-change] [--dry-run]\n" +
+		"       (--account-id names ONE account by sqid and supersedes --account, \"all\" included; --tunnel is --host only)\n" +
+		"   or: carlos route --host <host> (--grant | --revoke) <port:n|host-role|doc-engine> [--registry <db>] [--dry-run]\n" +
+		"   or: carlos route --host <host> --hibernate[=false] [--registry <db>] [--dry-run]\n" +
+		"   or: carlos route --host <host> --backing <unit|\"\"> [--registry <db>] [--dry-run]\n" +
+		"   or: carlos route --host <host> --unit <name.service|-> [--registry <db>] [--dry-run]\n" +
+		`   or: carlos route --host <host> --replication <stream|batched|daily|-> [--registry <db>] [--dry-run]`
+	// -h names the remote verbs, because this one only ever finds the box
+	// it runs on: someone holding just this verb could not tell that a
+	// signed-in CLI changes a route's channel or environment from anywhere
+	// (#264).
+	fs.Usage = flagUsage(fs, usage+"\n\n"+
+		"This edits the routing table on the box it runs on, so it has to run there. To change a route's channel or environment from your own machine, sign in and use carlos instances set-channel or carlos instances set-environment.")
 	fs.Parse(args)
 	// --hibernate has to be TRI-state: a plain flag.Bool cannot tell "the
 	// operator did not mention hibernation" from "the operator asked for
@@ -621,14 +634,6 @@ func runRoute(args []string) {
 		}
 	})
 
-	const usage = "usage: carlos route --host <host> [--channel <channel>] [--environment <name>] [--tunnel <name>] [--registry <db>] [--allow-version-change] [--dry-run]\n" +
-		"   or: carlos route --app <app> [--channel <channel>] [--environment <name>] [--account <sqid|name|all>] [--account-id <sqid>] [--registry <db>] [--allow-version-change] [--dry-run]\n" +
-		"       (--account-id names ONE account by sqid and supersedes --account, \"all\" included; --tunnel is --host only)\n" +
-		"   or: carlos route --host <host> (--grant | --revoke) <port:n|host-role|doc-engine> [--registry <db>] [--dry-run]\n" +
-		"   or: carlos route --host <host> --hibernate[=false] [--registry <db>] [--dry-run]\n" +
-		"   or: carlos route --host <host> --backing <unit|\"\"> [--registry <db>] [--dry-run]\n" +
-		"   or: carlos route --host <host> --unit <name.service|-> [--registry <db>] [--dry-run]\n" +
-		`   or: carlos route --host <host> --replication <stream|batched|daily|-> [--registry <db>] [--dry-run]`
 	if *host == "" && *app == "" {
 		log.Fatal(usage)
 	}
