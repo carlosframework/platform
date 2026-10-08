@@ -23,6 +23,7 @@ import (
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/version"
 )
 
 // Server is the root instance-control service (design §5). It does four
@@ -78,6 +79,19 @@ type Server struct {
 	// constant: nothing from a request reaches it.
 	Run func(ctx context.Context, args ...string) (string, error)
 
+	// Build is the build this process runs (version.Build), answered on
+	// every /ready as the BuildHeader so the agent can see it talks to
+	// its own release (#256). Empty sends no header, which a client of
+	// this release reads as an older service.
+	Build string
+	// ExeCurrent reports whether this process still runs the installed
+	// platform binary; nil skips the check. Production compares
+	// /proc/self/exe with /opt/carlos/carlos by identity
+	// (installedBinaryCurrent). Asked on every /ready, not once at probe
+	// time, because the binary can change at any moment after the probe
+	// ran: that is exactly the stale-service case of #256.
+	ExeCurrent func() error
+
 	// cgroupWaitBudget bounds a wait for an empty cgroup; tests shorten it.
 	cgroupWaitBudget time.Duration
 
@@ -130,6 +144,8 @@ func runWithClaim(args []string, claim http.Handler) {
 		DataRoot:     "/data/instances",
 		Statfs:       statfsBytes,
 		DiskEvery:    30 * time.Second,
+		Build:        version.Build,
+		ExeCurrent:   installedBinaryCurrent,
 	}
 	ln, activated, err := activatedListener()
 	if err != nil {
@@ -578,6 +594,9 @@ func (s *Server) waitInactiveOrFailed(ctx context.Context, unit string, every ti
 }
 
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	if s.Build != "" {
+		w.Header().Set(BuildHeader, s.Build)
+	}
 	rep, ready := s.Ready()
 	if ready {
 		w.WriteHeader(http.StatusNoContent)
@@ -586,18 +605,50 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusServiceUnavailable, rep)
 }
 
-// Ready returns the last probe verdict. Before the first probe has ever
-// run, there is no verdict to report, so a synthetic line names that
-// reason explicitly rather than answering with an empty Lines (final
-// review, plan 2, item 6): a caller reading /ready during startup should
-// see why, not a report that looks like every check silently passed.
+// Ready returns the last probe verdict, plus the one check that cannot
+// wait for the next probe: that this process still runs the installed
+// binary (ExeCurrent). Before the first probe has ever run, there is no
+// verdict to report, so a synthetic line names that reason explicitly
+// rather than answering with an empty Lines (final review, plan 2, item
+// 6): a caller reading /ready during startup should see why, not a report
+// that looks like every check silently passed.
 func (s *Server) Ready() (ProbeReport, bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.probed {
-		return ProbeReport{Lines: []VerdictLine{{Check: "probe", Verdict: "fail", Detail: "not yet run"}}}, false
+	rep, probed := s.report, s.probed
+	s.mu.Unlock()
+	if !probed {
+		rep = ProbeReport{Lines: []VerdictLine{{Check: "probe", Verdict: "fail", Detail: "not yet run"}}}
 	}
-	return s.report, s.report.Ready
+	if s.ExeCurrent != nil {
+		if err := s.ExeCurrent(); err != nil {
+			// A copy: the stored report must not grow a line per call.
+			rep = ProbeReport{Ready: false, Lines: append(append([]VerdictLine(nil), rep.Lines...),
+				VerdictLine{Check: "binary", Verdict: "fail", Detail: err.Error()})}
+		}
+	}
+	return rep, rep.Ready
+}
+
+// installedBinaryCurrent is ExeCurrent in production: /proc/self/exe
+// resolves to the file this process was started from, even after that
+// file was renamed over (the kernel reports it as deleted), and
+// os.SameFile compares device and inode, so a service started from the
+// previous release's binary answers a mismatch the moment carlos system
+// apply renames the new one into place, and keeps answering it until it
+// is restarted (#256).
+func installedBinaryCurrent() error {
+	running, err := os.Stat("/proc/self/exe")
+	if err != nil {
+		return fmt.Errorf("stat /proc/self/exe: %v", err)
+	}
+	installed, err := os.Stat(SystemBinary)
+	if err != nil {
+		return fmt.Errorf("stat %s: %v", SystemBinary, err)
+	}
+	if !os.SameFile(running, installed) {
+		return fmt.Errorf("instance control is running a binary that is no longer %s; restart carlos-instance-control.service", SystemBinary)
+	}
+	return nil
 }
 
 func (s *Server) waitBudget() time.Duration {

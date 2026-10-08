@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/version"
 )
 
 type fakeCtl struct {
@@ -96,6 +98,9 @@ func serveOnSocket(t *testing.T, ctl *fakeCtl, configure ...func(*Server)) (*Ser
 		FixtureOK:  func() error { return nil },
 		ProbeEvery: time.Hour,
 		Logf:       t.Logf,
+		// The same binary as the Client this test process is, as in
+		// production, where both are /opt/carlos/carlos.
+		Build: version.Build,
 	}
 	for _, configure := range configure {
 		configure(s)
@@ -628,5 +633,59 @@ func TestMountpointInspectionUnverifiedDoesNotBlock(t *testing.T) {
 	s.RunProbe(context.Background())
 	if resp, _ := c.Get("http://unix/ready"); resp.StatusCode != 503 {
 		t.Error("a failing probe read as ready")
+	}
+}
+
+// Discussion #256: carlos-instance-control.service ran the previous
+// release's binary for three weeks and served the new release's units.
+// /ready now asks, on every call, whether this process still runs the
+// installed binary, and a mismatch is a failing line whatever the probe
+// said; it names the restart that clears it.
+func TestReadyRefusesWhenTheRunningBinaryIsNotTheInstalledOne(t *testing.T) {
+	ctl := &fakeCtl{}
+	stale := errors.New("instance control is running a binary that is no longer /opt/carlos/carlos; restart carlos-instance-control.service")
+	var exeErr error
+	s, c := newServer(t, ctl, func(s *Server) {
+		s.ExeCurrent = func() error { return exeErr }
+		s.Build = "abc1234"
+	})
+	b, _ := json.Marshal(ProbeReport{Ready: true, Lines: []VerdictLine{{Check: "pid1", Verdict: "ok"}}})
+	if err := os.WriteFile(s.ProbeOut, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.RunProbe(context.Background())
+	resp, err := c.Get("http://unix/ready")
+	if err != nil || resp.StatusCode != 204 {
+		t.Fatalf("current binary: %v %v", resp, err)
+	}
+	if got := resp.Header.Get(BuildHeader); got != "abc1234" {
+		t.Fatalf("%s = %q, want the service's build", BuildHeader, got)
+	}
+	exeErr = stale
+	resp, err = c.Get("http://unix/ready")
+	if err != nil || resp.StatusCode != 503 {
+		t.Fatalf("stale binary: %v %v", resp, err)
+	}
+	if got := resp.Header.Get(BuildHeader); got != "abc1234" {
+		t.Fatalf("%s on a 503 = %q, want the service's build", BuildHeader, got)
+	}
+	var got ProbeReport
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Ready || len(got.Lines) != 2 || got.Lines[1].Check != "binary" || got.Lines[1].Verdict != "fail" || !strings.Contains(got.Lines[1].Detail, "restart carlos-instance-control.service") {
+		t.Fatalf("body = %+v", got)
+	}
+	// The stored report is not what grew: the next call carries one
+	// binary line, not two.
+	resp, _ = c.Get("http://unix/ready")
+	got = ProbeReport{}
+	_ = json.NewDecoder(resp.Body).Decode(&got)
+	if len(got.Lines) != 2 {
+		t.Fatalf("second call = %+v, want the probe line and one binary line", got)
+	}
+	exeErr = nil
+	if resp, err := c.Get("http://unix/ready"); err != nil || resp.StatusCode != 204 {
+		t.Fatalf("after the restart: %v %v", resp, err)
 	}
 }

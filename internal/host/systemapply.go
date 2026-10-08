@@ -44,8 +44,13 @@ import (
 // finds is refuse the install.
 
 const (
-	systemEdgeUnit      = "carlos-edge"
-	systemRelayUnit     = "carlos-relay"
+	systemEdgeUnit  = "carlos-edge"
+	systemRelayUnit = "carlos-relay"
+	// systemControlUnit is the root instance-control service (isolated-exec
+	// design §5). It execs /opt/carlos/carlos and stays up for weeks once
+	// the first wake activated it, so every install that changes the
+	// binary restarts it (restartInstanceControl; discussion #256).
+	systemControlUnit   = "carlos-instance-control.service"
 	systemLockFile      = "lock"
 	systemMaxRequest    = 4 << 10
 	systemGateWait      = 20 * time.Second
@@ -527,6 +532,11 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 	j.Phase = systemPhaseUnits
 	if err := a.journal(j); err != nil {
 		return fail("journal", err)
+	}
+	// The control service before the edge; see restartInstanceControl for
+	// why that order, and why a restart that may drop a wake is safe here.
+	if err := a.restartInstanceControl(); err != nil {
+		return fail("instance-control restart", err)
 	}
 	if err := a.restartEdge(); err != nil {
 		return fail("restart", err)
@@ -1280,6 +1290,48 @@ func (a *systemApplier) restartEdge() error {
 	return err
 }
 
+// restartInstanceControl restarts carlos-instance-control.service, the
+// root service that starts every nested instance (design §5). It is
+// socket-activated and then stays up: on the flagship it had run the
+// 2026-09-16 binary for three weeks when v0.25.1 was installed around it
+// (discussion #256). A control service of the previous release serves the
+// new release's unit templates, which bind sources only the new code
+// writes (/run/carlos-control/exe/<iid>/), so every nested start failed
+// at namespace setup and the probe unit, run by the same stale service,
+// failed the same way: the box reported not ready with the right binary
+// on disk and nothing to say why.
+//
+// Order: after the new units are installed and daemon-reload has run, and
+// BEFORE the edge restarts. The new service then runs its start-up probe
+// against the old edge, which is up, so the verdict it records is real
+// (a probe with no edge cgroup fails on cgroup-ro); and by the time the
+// new agent starts, the service it calls is already the new build, so
+// there is no window in which a new agent asks an old service to start
+// units it cannot. A wake in flight at this moment is lost, and that is
+// safe: the edge restart one step later stops every instance anyway
+// (BindsTo=carlos-edge.service), so the wake fails either way; the
+// systemctl start the dropped request was running is a job systemd
+// finishes on its own; the agent reads the dropped connection as a failed
+// wake and sends the stop, which the socket unit, up throughout, queues
+// for the restarted service. Flat hosts never pass through this service.
+//
+// A build that ships no control service (a downgrade below v0.20, whose
+// unit installUnits has just disabled and removed) has nothing to
+// restart; that is the one case this returns nil without calling
+// systemctl. reset-failed first, as restartEdge does, so a unit that hit
+// its start limit can be restarted at all.
+func (a *systemApplier) restartInstanceControl() error {
+	if _, err := os.Stat(filepath.Join(a.etcDir, "systemd", "system", systemControlUnit)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	a.ops.systemctl("reset-failed", systemControlUnit)
+	_, err := a.ops.systemctl("restart", systemControlUnit)
+	return err
+}
+
 // restartRelay mirrors restartEdge for the relay (relay spec §3), with one
 // difference that decides its shape: the relay is optional. A box with no
 // /etc/carlos/relay-masters must not be handed a relay it never asked for.
@@ -1464,6 +1516,14 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 	// carlos.prev, now on disk: what this rollback's journal finish makes
 	// current, checked again under activationGuard at that finish.
 	restored, _ := readLine(prevVersionPath(a.optDir))
+	// The previous binary is on disk, so the control service goes back
+	// too, before the edge, as on the way forward. Logged, not fatal: a
+	// rollback's job is a good edge, and a control service that would
+	// not restart is caught by the agent's readiness check (it refuses
+	// nested wakes until the service runs the installed binary).
+	if err := a.restartInstanceControl(); err != nil {
+		a.ops.logf("system apply: rollback: instance-control restart: %v (nested wakes refuse until it is restarted)", err)
+	}
 	if err := a.restartEdge(); err != nil {
 		return failed("restart", err) // journal kept: the edge is still to come back
 	}
@@ -1712,6 +1772,15 @@ func (a *systemApplier) recoverIfNeeded(ctx context.Context) (bool, error) {
 	// carlos.prev, now on disk: what the finish below makes current.
 	restored, _ := readLine(prevVersionPath(a.optDir))
 	if a.ops.edgeStartedThisBoot() {
+		// The control service first, as in install and rollback. Not at
+		// boot: it is socket-activated and not yet running, and started
+		// before the edge it would run its probe against an edge whose
+		// cgroup does not exist yet and record a failing verdict for the
+		// next five minutes. Blocking is safe: nothing orders this unit
+		// against carlos-system-recover.service.
+		if err := a.restartInstanceControl(); err != nil {
+			a.ops.logf("system apply: recovery: instance-control restart: %v (nested wakes refuse until it is restarted)", err)
+		}
 		a.ops.systemctl("reset-failed", systemEdgeUnit)
 		// --no-block: this can be running as the edge's own OnFailure=
 		// handler, and a blocking restart of the unit that triggered it

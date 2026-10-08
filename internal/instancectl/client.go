@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/version"
 )
 
 // Deadlines per verb (design §5.3). A start or stop that exceeds its
@@ -34,9 +36,25 @@ type Client struct {
 	// Dial is the dialer; nil means net.Dialer. Tests do not need to override
 	// it, but a caller composing several clients may.
 	Dial func(ctx context.Context, path string) (net.Conn, error)
+	// Build is the build this agent runs. Ready refuses a service whose
+	// BuildHeader does not name it (#256); empty skips the comparison,
+	// for tests that build a Client literal. NewClient sets version.Build.
+	Build string
 }
 
-func NewClient(path string) *Client { return &Client{Path: path} }
+func NewClient(path string) *Client { return &Client{Path: path, Build: version.Build} }
+
+// StaleBuildError is Ready's answer to a control service running a build
+// other than the agent's own: the service outlived a binary change and
+// serves this release's units with the previous release's code (#256).
+type StaleBuildError struct{ Running, Want string }
+
+func (e *StaleBuildError) Error() string {
+	if e.Running == "" {
+		return fmt.Sprintf("instance control: carlos-instance-control.service is running an older build than this agent (%s); restart carlos-instance-control.service", e.Want)
+	}
+	return fmt.Sprintf("instance control: carlos-instance-control.service is running build %s, this agent is %s; restart carlos-instance-control.service", e.Running, e.Want)
+}
 
 // NotReadyError carries the probe verdict a 503 /ready returned.
 type NotReadyError struct{ Report ProbeReport }
@@ -76,7 +94,7 @@ func (c *Client) httpClient() *http.Client {
 // there is one. A non-2xx answer becomes an error carrying the server's
 // message; a dial failure names the socket so a forgotten enable reads as
 // what it is from carlos logs.
-func (c *Client) do(ctx context.Context, deadline time.Duration, method, path string, q url.Values, out any) (int, error) {
+func (c *Client) do(ctx context.Context, deadline time.Duration, method, path string, q url.Values, out any) (int, http.Header, error) {
 	ctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 	u := "http://control" + path
@@ -85,18 +103,18 @@ func (c *Client) do(ctx context.Context, deadline time.Duration, method, path st
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u, nil)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("instance control socket %s: %w", c.Path, err)
+		return 0, nil, fmt.Errorf("instance control socket %s: %w", c.Path, err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode == http.StatusServiceUnavailable && path == "/ready" {
 		var r ProbeReport
 		_ = json.Unmarshal(body, &r)
-		return resp.StatusCode, &NotReadyError{Report: r}
+		return resp.StatusCode, resp.Header, &NotReadyError{Report: r}
 	}
 	// A 502 from /sweep still carries the units it did and didn't manage to
 	// stop, so it is decoded into out here even though it is about to be
@@ -104,13 +122,13 @@ func (c *Client) do(ctx context.Context, deadline time.Duration, method, path st
 	// the failure, not instead of it.
 	if out != nil && len(body) > 0 && (resp.StatusCode/100 == 2 || (resp.StatusCode == http.StatusBadGateway && path == "/sweep")) {
 		if err := json.Unmarshal(body, out); err != nil {
-			return resp.StatusCode, fmt.Errorf("instance control %s: %v", path, err)
+			return resp.StatusCode, resp.Header, fmt.Errorf("instance control %s: %v", path, err)
 		}
 	}
 	if resp.StatusCode/100 != 2 {
-		return resp.StatusCode, fmt.Errorf("instance control %s: %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+		return resp.StatusCode, resp.Header, fmt.Errorf("instance control %s: %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	return resp.StatusCode, nil
+	return resp.StatusCode, resp.Header, nil
 }
 
 func hostRole(host string, role Role) url.Values {
@@ -127,7 +145,7 @@ func (c *Client) Start(ctx context.Context, host string, role Role, memoryMax in
 	q := hostRole(host, role)
 	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
 	var out StartResponse
-	if _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/start", q, &out); err != nil {
+	if _, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/start", q, &out); err != nil {
 		return "", err
 	}
 	return out.InvocationID, nil
@@ -138,17 +156,17 @@ func (c *Client) Seed(ctx context.Context, host string, memoryMax int64) (SeedRe
 	q := hostRole(host, "")
 	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
 	var out SeedResponse
-	_, err := c.do(ctx, DeadlineSeed, http.MethodPost, "/seed", q, &out)
+	_, _, err := c.do(ctx, DeadlineSeed, http.MethodPost, "/seed", q, &out)
 	return out, err
 }
 
 func (c *Client) Stop(ctx context.Context, host string, role Role) error {
-	_, err := c.do(ctx, DeadlineControl, http.MethodPost, "/stop", hostRole(host, role), nil)
+	_, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/stop", hostRole(host, role), nil)
 	return err
 }
 
 func (c *Client) Reset(ctx context.Context, host string, role Role) error {
-	_, err := c.do(ctx, DeadlineControl, http.MethodPost, "/reset", hostRole(host, role), nil)
+	_, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/reset", hostRole(host, role), nil)
 	return err
 }
 
@@ -157,15 +175,24 @@ func (c *Client) Reset(ctx context.Context, host string, role Role) error {
 // returned with the error.
 func (c *Client) Sweep(ctx context.Context) (SweepResponse, error) {
 	var out SweepResponse
-	status, err := c.do(ctx, DeadlineSweep, http.MethodPost, "/sweep", nil, &out)
+	status, _, err := c.do(ctx, DeadlineSweep, http.MethodPost, "/sweep", nil, &out)
 	if err != nil && status == http.StatusBadGateway {
 		return out, errors.Join(err, errors.New("some instance units would not stop"))
 	}
 	return out, err
 }
 
-// Ready is nil on 204 and a *NotReadyError on 503.
+// Ready is nil on 204 from a service of this agent's own build, a
+// *NotReadyError on 503, and a *StaleBuildError on a 204 whose BuildHeader
+// is missing or names another build (#256). The verdict is asked first:
+// a service that is both stale and not ready says why it is not ready.
 func (c *Client) Ready(ctx context.Context) error {
-	_, err := c.do(ctx, DeadlineReady, http.MethodGet, "/ready", nil, nil)
-	return err
+	_, hdr, err := c.do(ctx, DeadlineReady, http.MethodGet, "/ready", nil, nil)
+	if err != nil {
+		return err
+	}
+	if got := hdr.Get(BuildHeader); c.Build != "" && got != c.Build {
+		return &StaleBuildError{Running: got, Want: c.Build}
+	}
+	return nil
 }

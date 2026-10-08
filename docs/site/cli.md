@@ -1845,9 +1845,9 @@ owns.
 
 `update` promotes a public release (or, with `--file`, a binary you built) to
 `canary` or `stable`; every box on that channel fetches it through its normal
-store, verifies it against the signed pointer, installs it, restarts its edge,
-and rolls back to the previous binary if the new one does not come up and stay
-up. `status` shows each box's platform, channel, running build, the channel's
+store, verifies it against the signed pointer, installs it, restarts its
+instance-control service and then its edge, and rolls back to the previous
+binary if the new one does not come up and stay up. `status` shows each box's platform, channel, running build, the channel's
 target, and the last apply outcome with its reason. `rollback` points a channel
 back at the release before this one, and every box on it rolls back the same
 way it rolled forward. All three talk to your console. You need to be an owner
@@ -2029,6 +2029,14 @@ it when the agent connects; it starts, stops and sweeps the
 its slice before a start, and runs the isolation probe at start and every
 five minutes. It accepts a connection only from the edge unit's own main
 process. Not for operators: there is nothing to type.
+
+It stays up once the first wake has started it, so it has to be restarted
+whenever the platform binary changes; `carlos system update` does that, and
+a hand roll must too. A box checks both ends: the service refuses to be
+ready while the binary it runs is no longer `/opt/carlos/carlos`, and the
+agent refuses to wake isolated instances while the service reports another
+build than its own, or none. Either way the reason in `carlos logs` ends
+with `restart carlos-instance-control.service`.
 
 ### carlos instance-exec
 

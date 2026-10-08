@@ -168,6 +168,14 @@ type ProbeReport struct {
 	Lines []VerdictLine `json:"lines"`
 }
 
+// BuildHeader carries the control service's version.Build on every /ready
+// answer (#256). The agent compares it with its own: both are meant to be
+// /opt/carlos/carlos, and a service that reports another build, or none
+// (a release before this header), is one carlos system apply or the roll
+// script left running across a binary change. Nested wakes refuse until
+// it is restarted, with that as the reason.
+const BuildHeader = "X-Carlos-Build"
+
 // Responses of the control verbs (design §5.3).
 type StartResponse struct {
 	InvocationID string `json:"invocation_id"`

@@ -119,3 +119,42 @@ func TestClientRefusesWhenTheSocketIsAbsent(t *testing.T) {
 		t.Fatalf("absent socket: %v", err)
 	}
 }
+
+// The agent side of #256: a 204 from a service that reports another build,
+// or none at all (a release before the header), is not ready. Both are
+// the service carlos system apply or the roll script left running across
+// a binary change, and the error names the restart.
+func TestClientReadyRefusesAControlServiceOfAnotherBuild(t *testing.T) {
+	ctl := &fakeCtl{}
+	s, c := newClient(t, ctl, func(s *Server) { s.Build = "" })
+	b, _ := json.Marshal(ProbeReport{Ready: true, Lines: []VerdictLine{{Check: "pid1", Verdict: "ok"}}})
+	if err := os.WriteFile(s.ProbeOut, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.RunProbe(context.Background())
+	c.Build = "new1234"
+	err := c.Ready(context.Background())
+	var stale *StaleBuildError
+	if !errors.As(err, &stale) || stale.Running != "" || !strings.Contains(err.Error(), "older build") || !strings.Contains(err.Error(), "restart carlos-instance-control.service") {
+		t.Fatalf("no header: Ready = %v", err)
+	}
+	s.Build = "old5678"
+	err = c.Ready(context.Background())
+	if !errors.As(err, &stale) || stale.Running != "old5678" || !strings.Contains(err.Error(), "running build old5678, this agent is new1234") {
+		t.Fatalf("other build: Ready = %v", err)
+	}
+	s.Build = "new1234"
+	if err := c.Ready(context.Background()); err != nil {
+		t.Fatalf("same build: Ready = %v", err)
+	}
+	// A client with no build of its own (a test's literal) does not judge.
+	c.Build = ""
+	s.Build = ""
+	if err := c.Ready(context.Background()); err != nil {
+		t.Fatalf("unjudged: Ready = %v", err)
+	}
+	// NewClient judges with this process's own build.
+	if NewClient(c.Path).Build == "" {
+		t.Fatal("NewClient left Build empty; production would never check")
+	}
+}
