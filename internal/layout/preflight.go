@@ -290,8 +290,66 @@ func LinkCheck(p *Plan, at func(Artifact) string) error {
 			}
 			continue
 		}
+		if a.Extra && fi.IsDir() {
+			if err := walkExtraLinks(p.Host, p.DataDir, path); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := oneName(p.Host, p.DataDir, path, fi); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// walkExtraLinks is walkLinks for a directory an app made for itself
+// (extras.go), with one allowance the shadow directory does not need: a
+// file with several names may be moved when EVERY one of those names is
+// inside the directory, since the move carries them all and nothing
+// outside can reach the file afterwards. Apps deduplicate content by
+// hard-linking inside their own blob store, and refusing that would hold
+// a host down for its own ordinary files. A name outside the directory
+// is still a second reader and writer the move does not know about, and
+// is refused with the inode and the find that lists it. Symlinks and
+// special files are refused as in walkLinks.
+func walkExtraLinks(host, dataDir, root string) error {
+	type linked struct {
+		path  string
+		nlink uint64
+		seen  uint64
+	}
+	byInode := map[uint64]*linked{}
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return fmt.Errorf("layout: %s: %w", host, err)
+		}
+		if d.IsDir() {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return fmt.Errorf("layout: %s: %w", host, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("layout: %s: %s is not a regular file (%v); refusing to move it", host, path, fi.Mode().Type())
+		}
+		if n, ino := linkCount(fi); n > 1 {
+			l := byInode[ino]
+			if l == nil {
+				l = &linked{path: path, nlink: n}
+				byInode[ino] = l
+			}
+			l.seen++
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for ino, l := range byInode {
+		if l.seen < l.nlink {
+			return fmt.Errorf("layout: %s: %s has %d names (hard links, inode %d) and only %d of them are inside %s; refusing to move a file something else can still reach. find the others with: find %s -xdev -samefile %s", host, l.path, l.nlink, ino, l.seen, root, dataDir, l.path)
 		}
 	}
 	return nil

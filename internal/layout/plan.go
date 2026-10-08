@@ -54,6 +54,11 @@ type Artifact struct {
 	// name alone, §3.3), so Present is always false here; the pass fills
 	// it in during preflight.
 	Present bool
+	// Extra marks an entry the app made for itself under the host's name
+	// (extras.go), found by ScanExtras or recorded in the journal rather
+	// than derived by PlanFor. Always Present: it is in the plan because
+	// it was seen. Name is the entry's own base name.
+	Extra bool
 }
 
 // Plan is everything the pass will do for one host, computed before it
@@ -184,10 +189,15 @@ func PlanFor(dataDir, socketDir, host string, mode Mode) (*Plan, error) {
 }
 
 // Journal builds the journal for this plan with the given presence
-// vector (one bool per artifact, artifactNames order).
+// vector (one bool per fixed artifact, artifactNames order), plus the
+// plan's extra entries by name.
 func (p *Plan) Journal(present []bool) *Journal {
 	j := &Journal{Host: p.Host, Mode: p.Mode, From: p.From, To: p.To, Phase: PhaseFiles}
 	for i, a := range p.Artifacts {
+		if a.Extra {
+			j.Extra = append(j.Extra, JournalArtifact{Name: a.Name, Present: true})
+			continue
+		}
 		j.Artifacts = append(j.Artifacts, JournalArtifact{Name: a.Name, Present: i < len(present) && present[i]})
 	}
 	return j
