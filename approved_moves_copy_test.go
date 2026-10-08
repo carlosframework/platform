@@ -39,6 +39,7 @@ const movesCopyRecordPath = "docs/superpowers/plans/2026-10-06-moves-phase1-copy
 // "Gate and copy" task appends its ids here as it appends its rows to the
 // record. The record and this literal must agree both ways.
 var movesCopyIDs = []string{
+	"HC5-N1",
 	"M-C1", "M-C2", "M-C3", "M-C4", "M-C5", "M-C6", "M-C7", "M-C8", "M-C9",
 	"M-C10", "M-C11", "M-C12", "M-C13", "M-C14", "M-C15", "M-C16", "M-C17",
 	"M-C18", "M-C19", "M-C20", "M-C21", "M-C22", "MV-N1", "MV-N2", "MV-N3",
@@ -82,7 +83,7 @@ func (r copyRow) Path() string {
 	return r.File
 }
 
-var movesCopyIDPattern = regexp.MustCompile(`^(M-C|MV-N)[0-9]+$`)
+var movesCopyIDPattern = regexp.MustCompile(`^(M-C|MV-N|HC5-N)[0-9]+$`)
 
 // parseMovesCopyRecord reads the record's tables. A data row is a line that
 // follows a `| id | file | text | status |` header; the separator line is
@@ -139,7 +140,7 @@ func parseMovesCopyTable(src, name string) ([]copyRow, error) {
 			Status: cells[last],
 		}
 		if !movesCopyIDPattern.MatchString(r.ID) {
-			return nil, fmt.Errorf("%s: %q is not an M-C<n> or MV-N<n> id", at, r.ID)
+			return nil, fmt.Errorf("%s: %q is not an M-C<n>, MV-N<n> or HC5-N<n> id", at, r.ID)
 		}
 		if r.File == "" || r.Text == "" {
 			return nil, fmt.Errorf("%s: %s has an empty file or text cell", at, r.ID)
@@ -308,12 +309,25 @@ func checkMovesNoEmDash(rows []copyRow) []string {
 
 func mustParseMovesRecord(t *testing.T) []copyRow {
 	t.Helper()
-	rows, err := parseMovesCopyRecord(movesCopyRecordPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) == 0 {
-		t.Fatal("the record has no rows")
+	var rows []copyRow
+	seen := map[string]bool{}
+	// Claim Plan 5 owns this additional refusal. Keep its pending record
+	// beside the integration tests without editing the separate Moves plan.
+	for _, path := range []string{movesCopyRecordPath, "testdata/claim-moves-copy.md"} {
+		part, err := parseMovesCopyRecord(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(part) == 0 {
+			t.Fatalf("%s has no rows", path)
+		}
+		for _, row := range part {
+			if seen[row.ID] {
+				t.Fatalf("copy id %s occurs in multiple records", row.ID)
+			}
+			seen[row.ID] = true
+		}
+		rows = append(rows, part...)
 	}
 	return rows
 }
@@ -522,6 +536,7 @@ func TestMovesTextAppliedPlaceholders(t *testing.T) {
 var movesScanFiles = []string{
 	"cmd/console/main.go",
 	"internal/activator/backend_exec.go",
+	"internal/activator/claimwake.go",
 	"internal/appconfig/configack.go",
 	"internal/appconfig/environments.go",
 	"internal/appconfig/instances.go",
@@ -563,6 +578,7 @@ var movesScanFiles = []string{
 	"internal/host/systemapply.go",
 	"internal/hostbox/writer.go",
 	"internal/hostclaim/move.go",
+	"internal/hostops/storage_classifier.go",
 	"internal/lease/endpoint.go",
 	"internal/lease/health.go",
 	"internal/lease/lease.go",

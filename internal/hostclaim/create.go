@@ -85,7 +85,7 @@ func CompleteCreate(opID, execBox string) func(*Claim) error {
 		if err := RequireOp(opID)(c); err != nil {
 			return err
 		}
-		if c.Op.Kind != KindCreating || execBox == "" {
+		if c.Op.Kind != KindCreating || c.Op.Phase == "cancelling" || execBox == "" || (c.Op.Intent["selected_executor"] != "" && execBox != c.Op.Intent["selected_executor"]) {
 			return fmt.Errorf("%w: kind %q", ErrWrongState, c.Op.Kind)
 		}
 		if err := requireNoCreateAuthority(c); err != nil {
@@ -123,7 +123,9 @@ func CancelCreate(opID string, now time.Time) func(*Claim) error {
 }
 
 func requireNoCreateAuthority(c *Claim) error {
-	if c.Op.Exec != "" || len(c.Op.Participants) > 0 || c.Holder.Stamp != 0 {
+	selected := c.Op.Intent["selected_executor"]
+	selectedOnly := len(c.Op.Participants) == 1 && selected != "" && c.Op.Participants[0] == selected && c.Op.Intent["executor_enrollment"] != ""
+	if c.Op.Exec != "" || (len(c.Op.Participants) > 0 && !selectedOnly) || c.Holder.Stamp != 0 {
 		return fmt.Errorf("%w: create carries execution authority", ErrWrongState)
 	}
 	return nil

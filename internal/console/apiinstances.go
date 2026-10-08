@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/gate"
+	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -476,6 +477,15 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		next = encodeInstanceCursor(matched[end-1].Host)
 	} else {
 		end = total
+	}
+	if s.cfg.HostClaim {
+		pending, err := s.claimPendingViews(ctx, acct.Sqid, app, "instance")
+		if err != nil {
+			jsonError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"instances": matched[start:end], "truncated": truncated, "total": total, "counts": counts, "next_cursor": next, "operations": pending})
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"instances": matched[start:end], "truncated": truncated,
@@ -1162,11 +1172,42 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	cancel()
 	ctx, cancel = context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	var claimRequest *claimCreateRequest
+	createContext := r.Context()
+	if s.cfg.HostClaim {
+		var createErr error
+		claimRequest, createErr = s.beginClaimCreate(r.Context(), acct, app, host, principal, func(now time.Time, acquisition string) (hostops.Record, error) {
+			rec.CreatedAt = time.Time{}
+			rec.Acquisition = acquisition
+			region := s.cfg.dbClaimRegion()
+			if rec.Region != "" {
+				region = rec.Region
+			}
+			prepared, err := hostops.PrepareInstance(rec, now, region)
+			if err == nil {
+				rec.CreatedAt = now
+			}
+			return prepared, err
+		})
+		if createErr != nil {
+			jsonError(w, http.StatusConflict, createErr.Error())
+			return
+		}
+		defer claimRequest.Close()
+		createContext = claimRequest.Context
+	}
 	if m.PrivateStorage {
 		// r.Context(), not ctx: the walk takes storeGrantTimeout, which is
 		// longer than this handler's own deadline.
-		storeRec, ok := s.instanceStoreProvision(r.Context(), w, acct, app, rec.Environment, principal)
+		var storeResponse http.ResponseWriter = w
+		if claimRequest != nil {
+			storeResponse = &claimPrivateResponse{header: make(http.Header)}
+		}
+		storeRec, ok := s.instanceStoreProvision(createContext, storeResponse, acct, app, rec.Environment, principal)
 		if !ok {
+			if claimRequest != nil {
+				writeJSON(w, http.StatusAccepted, map[string]string{"host": host, "operation_id": claimRequest.Observed.Claim.Op.ID, "phase": claimRequest.Observed.Claim.Op.Kind})
+			}
 			return
 		}
 		privateBucket = storeBucketName(storeRec)
@@ -1180,7 +1221,15 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		ctx, recancel = context.WithTimeout(r.Context(), instanceStoreTimeout)
 		defer recancel()
 	}
-	if err := provision.CreateRecord(ctx, s.cfg.Releases, rec); err != nil {
+	var recordWriteErr error
+	if claimRequest != nil {
+		if !s.finishClaimCreate(w, claimRequest) {
+			return
+		}
+	} else {
+		recordWriteErr = provision.CreateRecord(ctx, s.cfg.Releases, rec)
+	}
+	if err := recordWriteErr; err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
 			// A lost race against a second signup for the same host, or a
 			// plain duplicate. Either way the winner's record stands.
@@ -1198,7 +1247,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// re-check a rename makes (appsettings.go).
 	if siblingLabel != "" {
 		if live, trashed, err := s.store.AppNameState(acct.ID, siblingLabel); err == nil && (live || trashed) {
-			if derr := provision.DeleteRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); derr != nil {
+			if derr := s.retireInstanceRecord(ctx, acct.Sqid, app, host, principal, mustCreateIncarnation(acct.Sqid, app, host, rec.CreatedAt)); derr != nil {
 				log.Printf("console: api instances create %s/%s/%s: %s was claimed mid-create and UNDO FAILED: %v", acct.Sqid, app, host, siblingLabel, derr)
 			}
 			if privateBucket != "" {
@@ -1736,7 +1785,19 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadRequest, "invalid host")
 		return
 	}
-	if err := provision.DeleteRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); err != nil {
+	if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, principal, ""); err != nil {
+		// An accepted delete is this principal's durable request: audit it
+		// and announce it before answering 202 with the operation.
+		if accepted, ok := claimRetireAcceptedOf(err); ok {
+			s.auditActivity(acct, app, principal, Activity{
+				Action: "instance-delete", TargetType: "instance", Target: host, Message: message,
+				Detail: "delete of instance " + host + " accepted, operation " + accepted.operation + " (cli)",
+			})
+			s.bumpSerial(ctx)
+		}
+		if s.writeClaimPending(w, err) {
+			return
+		}
 		log.Printf("console: api instances delete %s/%s/%s: %v", acct.Sqid, app, host, err)
 		jsonError(w, http.StatusBadGateway, "could not delete the instance — try again")
 		return
@@ -1798,7 +1859,7 @@ func (s *Server) handleAPIInstanceToken(w http.ResponseWriter, r *http.Request) 
 	if label == "" {
 		label = app + " instance token"
 	}
-	raw, err := s.store.NewAppToken(acct.ID, app, addr, label, time.Now())
+	raw, err := s.store.NewAppTokenContext(r.Context(), acct.ID, app, addr, label, time.Now())
 	if err != nil {
 		log.Printf("console: api instance token %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusInternalServerError, "could not mint the token — try again")

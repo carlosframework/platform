@@ -188,7 +188,7 @@ func ValidBucketName(name string) bool { return bucketNameRe.MatchString(name) }
 // only on the FIRST grant, with the block itself: a re-run repairs an estate
 // whose authority was already established and must not restate it, exactly as
 // it must not re-choose the bucket.
-func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
+func claimRawGrant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	sealPub *ecdh.PublicKey, acct, app, actor, source, adoptBucket string, now time.Time) (*Record, error) {
 	return GrantIn(ctx, s, p, d, sealPub, acct, app, "", actor, source, adoptBucket, now)
 }
@@ -198,7 +198,7 @@ func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 // IAM principal and delivered bundle are all its own. Every property Grant's
 // doc comment states holds here unchanged — the environment is another
 // coordinate of WHICH estate, never a change to how the walk behaves.
-func GrantIn(ctx context.Context, s release.Store, p Provisioner, d Deployment,
+func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	sealPub *ecdh.PublicKey, acct, app, env, actor, source, adoptBucket string, now time.Time) (*Record, error) {
 	// 1. resolve + write the grant block
 	rec, etag, err := GetIn(ctx, s, acct, app, env)
@@ -413,7 +413,7 @@ func GrantIn(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 // names the key this walk started from, i.e. no other rotation landed in
 // between. A blind retry would clobber a concurrent rotate and strand ITS
 // delivered key, which is the exact failure the retry exists to prevent.
-func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+func claimRawRotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
 	acct, app string, now time.Time) (*Record, error) {
 	return RotateIn(ctx, s, p, sealPub, acct, app, "", now)
 }
@@ -421,7 +421,7 @@ func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 // RotateIn is Rotate for one store of an app. Coordinates come from that
 // store's own record, so a rotation of an environment store never reaches for
 // the app store's bucket, principal or bundle.
-func RotateIn(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+func claimRawRotateIn(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
 	acct, app, env string, now time.Time) (*Record, error) {
 	rec, etag, err := GetIn(ctx, s, acct, app, env)
 	if err != nil {
@@ -496,13 +496,13 @@ func RotateIn(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh
 // using, which is why it is a separate verb a member asks for rather than a
 // timer: only the member knows every host, worker and hibernating tenant has
 // picked the new pair up.
-func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app string) (*Record, error) {
+func claimRawRotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app string) (*Record, error) {
 	return RotateFinishIn(ctx, s, p, acct, app, "")
 }
 
 // RotateFinishIn is RotateFinish for one store of an app — the pending key it
 // deletes is that store's own, named by that store's own record.
-func RotateFinishIn(ctx context.Context, s release.Store, p Provisioner, acct, app, env string) (*Record, error) {
+func claimRawRotateFinishIn(ctx context.Context, s release.Store, p Provisioner, acct, app, env string) (*Record, error) {
 	rec, etag, err := GetIn(ctx, s, acct, app, env)
 	if err != nil {
 		return nil, err
@@ -552,7 +552,7 @@ func RotateFinishIn(ctx context.Context, s release.Store, p Provisioner, acct, a
 // it as trivially deletable would erase the only record naming that estate,
 // which is precisely the failure §9's ordering rule exists to prevent. Only a
 // record with NO grant at all — declared, never acted on — dies trivially.
-func Teardown(ctx context.Context, s release.Store, p Provisioner, sc Scanner, acct, app string) error {
+func claimRawTeardown(ctx context.Context, s release.Store, p Provisioner, sc Scanner, acct, app string) error {
 	return TeardownIn(ctx, s, p, sc, acct, app, "")
 }
 
@@ -560,7 +560,7 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, sc Scanner, a
 // store down never touches the app's own store, or any other environment's:
 // the bucket, the principal and the bundle the vars come out of are all named
 // by this record alone.
-func TeardownIn(ctx context.Context, s release.Store, p Provisioner, sc Scanner, acct, app, env string) error {
+func claimRawTeardownIn(ctx context.Context, s release.Store, p Provisioner, sc Scanner, acct, app, env string) error {
 	rec, _, err := GetIn(ctx, s, acct, app, env)
 	if err != nil {
 		return err
@@ -893,4 +893,60 @@ func writeEnv(ctx context.Context, s release.Store, sealPub *ecdh.PublicKey,
 		return fmt.Errorf("objstore: deliver store config for %s/%s environment %s: %w", acct, app, env, err)
 	}
 	return nil
+}
+func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment, sealPub *ecdh.PublicKey, acct, app, actor, source, adoptBucket string, now time.Time) (claimResult0 *Record, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.Grant", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawGrant(claimContext, s, p, d, sealPub, acct, app, actor, source, adoptBucket, now)
+		return claimResult1
+	})
+	return
+}
+func GrantIn(ctx context.Context, s release.Store, p Provisioner, d Deployment, sealPub *ecdh.PublicKey, acct, app, env, actor, source, adoptBucket string, now time.Time) (claimResult0 *Record, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.GrantIn", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawGrantIn(claimContext, s, p, d, sealPub, acct, app, env, actor, source, adoptBucket, now)
+		return claimResult1
+	})
+	return
+}
+func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey, acct, app string, now time.Time) (claimResult0 *Record, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.Rotate", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawRotate(claimContext, s, p, sealPub, acct, app, now)
+		return claimResult1
+	})
+	return
+}
+func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app string) (claimResult0 *Record, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.RotateFinish", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawRotateFinish(claimContext, s, p, acct, app)
+		return claimResult1
+	})
+	return
+}
+func RotateFinishIn(ctx context.Context, s release.Store, p Provisioner, acct, app, env string) (claimResult0 *Record, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.RotateFinishIn", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawRotateFinishIn(claimContext, s, p, acct, app, env)
+		return claimResult1
+	})
+	return
+}
+func RotateIn(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey, acct, app, env string, now time.Time) (claimResult0 *Record, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.RotateIn", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawRotateIn(claimContext, s, p, sealPub, acct, app, env, now)
+		return claimResult1
+	})
+	return
+}
+func Teardown(ctx context.Context, s release.Store, p Provisioner, sc Scanner, acct, app string) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "objstore.Teardown", func(claimContext context.Context) error {
+		claimResult0 = claimRawTeardown(claimContext, s, p, sc, acct, app)
+		return claimResult0
+	})
+	return
+}
+func TeardownIn(ctx context.Context, s release.Store, p Provisioner, sc Scanner, acct, app, env string) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "objstore.TeardownIn", func(claimContext context.Context) error {
+		claimResult0 = claimRawTeardownIn(claimContext, s, p, sc, acct, app, env)
+		return claimResult0
+	})
+	return
 }

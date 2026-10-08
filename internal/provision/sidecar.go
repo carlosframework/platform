@@ -279,7 +279,7 @@ func GetSidecarManifestETag(ctx context.Context, s release.Store, acct, app stri
 // etag, put, one retry on a lost race), the PutManifest shape, because
 // unlike a record this object is meant to be overwritten as an operator
 // adjusts policy, not created once.
-func PutSidecarManifest(ctx context.Context, s release.Store, acct, app string, m SidecarManifest) error {
+func claimRawPutSidecarManifest(ctx context.Context, s release.Store, acct, app string, m SidecarManifest) error {
 	key := SidecarManifestKey(acct, app)
 	body, err := json.Marshal(m)
 	if err != nil {
@@ -308,7 +308,7 @@ func PutSidecarManifest(ctx context.Context, s release.Store, acct, app string, 
 // the write create-only. Unlike PutSidecarManifest's upsert (which re-reads
 // inside and retries, so the last writer always wins) a lost race here
 // surfaces as release.ErrCASConflict for the caller to answer.
-func PutSidecarManifestIfMatch(ctx context.Context, s release.Store, acct, app string, m SidecarManifest, etag string) error {
+func claimRawPutSidecarManifestIfMatch(ctx context.Context, s release.Store, acct, app string, m SidecarManifest, etag string) error {
 	body, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -398,4 +398,18 @@ func ListSidecarRecords(ctx context.Context, s release.Store, acct, app string, 
 // record is not an error.
 func DeleteSidecarRecord(ctx context.Context, s release.Store, acct, app, name string) error {
 	return s.Delete(ctx, SidecarRecordKey(acct, app, name))
+}
+func PutSidecarManifest(ctx context.Context, s release.Store, acct, app string, m SidecarManifest) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "provision.PutSidecarManifest", func(claimContext context.Context) error {
+		claimResult0 = claimRawPutSidecarManifest(claimContext, s, acct, app, m)
+		return claimResult0
+	})
+	return
+}
+func PutSidecarManifestIfMatch(ctx context.Context, s release.Store, acct, app string, m SidecarManifest, etag string) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "provision.PutSidecarManifestIfMatch", func(claimContext context.Context) error {
+		claimResult0 = claimRawPutSidecarManifestIfMatch(claimContext, s, acct, app, m, etag)
+		return claimResult0
+	})
+	return
 }

@@ -121,7 +121,7 @@ func LoadInstanceConfig(ctx context.Context, s release.Store, acct, app, host st
 // manifest that EXISTS is a state the sweeps converge a file to, and
 // minting one to hold nothing would deliver an empty file to a live
 // instance.
-func ApplyInstance(ctx context.Context, s release.Store, acct, app, host string, sets map[string]Var, unsets []string) (int, string, error) {
+func claimRawApplyInstance(ctx context.Context, s release.Store, acct, app, host string, sets map[string]Var, unsets []string) (int, string, error) {
 	if !release.ValidAccount(acct) {
 		return 0, "", fmt.Errorf("config: invalid account %q", acct)
 	}
@@ -154,7 +154,7 @@ func ApplyInstance(ctx context.Context, s release.Store, acct, app, host string,
 // would mean a Get before every delete to find out, and one redundant touch
 // costs a tiny object write where a missed one costs an hour of a live
 // instance holding config nothing meant it to have.
-func DeleteInstanceConfig(ctx context.Context, s release.Store, acct, app, host string) error {
+func claimRawDeleteInstanceConfig(ctx context.Context, s release.Store, acct, app, host string) error {
 	if !release.ValidAccount(acct) {
 		return fmt.Errorf("config: invalid account %q", acct)
 	}
@@ -367,4 +367,18 @@ func instanceOverlayLoader(ctx context.Context, s release.Store) func(acct, app,
 		}
 		return m, etag, nil
 	}
+}
+func ApplyInstance(ctx context.Context, s release.Store, acct, app, host string, sets map[string]Var, unsets []string) (claimResult0 int, claimResult1 string, claimResult2 error) {
+	claimResult2 = release.WithAppMutation(ctx, s, acct, app, "appconfig.ApplyInstance", func(claimContext context.Context) error {
+		claimResult0, claimResult1, claimResult2 = claimRawApplyInstance(claimContext, s, acct, app, host, sets, unsets)
+		return claimResult2
+	})
+	return
+}
+func DeleteInstanceConfig(ctx context.Context, s release.Store, acct, app, host string) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "appconfig.DeleteInstanceConfig", func(claimContext context.Context) error {
+		claimResult0 = claimRawDeleteInstanceConfig(claimContext, s, acct, app, host)
+		return claimResult0
+	})
+	return
 }

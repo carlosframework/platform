@@ -212,7 +212,7 @@ func applyAt(ctx context.Context, s release.Store, key, app, bundle string, sets
 const DefaultBundle = "default"
 
 // SetEnv writes one or more plaintext config vars.
-func SetEnv(ctx context.Context, s release.Store, acct, app string, kv map[string]string) error {
+func claimRawSetEnv(ctx context.Context, s release.Store, acct, app string, kv map[string]string) error {
 	sets := make(map[string]Var, len(kv))
 	for k, v := range kv {
 		sets[k] = Var{Kind: "env", Value: v}
@@ -224,7 +224,7 @@ func SetEnv(ctx context.Context, s release.Store, acct, app string, kv map[strin
 // SetSecret writes one or more secrets. sealed values must already be
 // Seal-produced envelopes — this function stores them opaquely and never
 // sees plaintext.
-func SetSecret(ctx context.Context, s release.Store, acct, app string, sealed map[string]string) error {
+func claimRawSetSecret(ctx context.Context, s release.Store, acct, app string, sealed map[string]string) error {
 	sets := make(map[string]Var, len(sealed))
 	for k, v := range sealed {
 		sets[k] = Var{Kind: "secret", Envelope: v}
@@ -237,7 +237,7 @@ func SetSecret(ctx context.Context, s release.Store, acct, app string, sealed ma
 // returning how many of keys were actually there. Unsetting a key that isn't
 // set is a no-op success, matching heroku config:unset's idempotence —
 // unsetting from a bundle that does not EXIST is not (see applyAt).
-func Unset(ctx context.Context, s release.Store, acct, app string, keys []string) (int, error) {
+func claimRawUnset(ctx context.Context, s release.Store, acct, app string, keys []string) (int, error) {
 	return apply(ctx, s, acct, app, DefaultBundle, nil, keys)
 }
 
@@ -245,7 +245,7 @@ func Unset(ctx context.Context, s release.Store, acct, app string, keys []string
 // exec_delivery field — issue #18's TCP-addr exec route opt-in (see
 // Manifest.ExecDelivery). The app-level door, unchanged in behaviour and
 // signature; SetExecDeliveryAt is the general one.
-func SetExecDelivery(ctx context.Context, s release.Store, acct, app, value string) error {
+func claimRawSetExecDelivery(ctx context.Context, s release.Store, acct, app, value string) error {
 	return SetExecDeliveryAt(ctx, s, acct, app, "", value)
 }
 
@@ -270,7 +270,7 @@ func SetExecDelivery(ctx context.Context, s release.Store, acct, app, value stri
 // minting an empty bundle just to hold an absent flag would satisfy
 // `carlos route -environment`'s existence rail and Sync's "configured,
 // then fully unset" state for nothing the operator asked for.
-func SetExecDeliveryAt(ctx context.Context, s release.Store, acct, app, envName, value string) error {
+func claimRawSetExecDeliveryAt(ctx context.Context, s release.Store, acct, app, envName, value string) error {
 	if !release.ValidAccount(acct) {
 		return fmt.Errorf("config: invalid account %q", acct)
 	}
@@ -312,4 +312,39 @@ func SetExecDeliveryAt(ctx context.Context, s release.Store, acct, app, envName,
 	// new bundle awareness for this half.
 	touchLogged(ctx, s, acct, app)
 	return nil
+}
+func SetEnv(ctx context.Context, s release.Store, acct, app string, kv map[string]string) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "appconfig.SetEnv", func(claimContext context.Context) error {
+		claimResult0 = claimRawSetEnv(claimContext, s, acct, app, kv)
+		return claimResult0
+	})
+	return
+}
+func SetExecDelivery(ctx context.Context, s release.Store, acct, app, value string) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "appconfig.SetExecDelivery", func(claimContext context.Context) error {
+		claimResult0 = claimRawSetExecDelivery(claimContext, s, acct, app, value)
+		return claimResult0
+	})
+	return
+}
+func SetExecDeliveryAt(ctx context.Context, s release.Store, acct, app, envName, value string) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "appconfig.SetExecDeliveryAt", func(claimContext context.Context) error {
+		claimResult0 = claimRawSetExecDeliveryAt(claimContext, s, acct, app, envName, value)
+		return claimResult0
+	})
+	return
+}
+func SetSecret(ctx context.Context, s release.Store, acct, app string, sealed map[string]string) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "appconfig.SetSecret", func(claimContext context.Context) error {
+		claimResult0 = claimRawSetSecret(claimContext, s, acct, app, sealed)
+		return claimResult0
+	})
+	return
+}
+func Unset(ctx context.Context, s release.Store, acct, app string, keys []string) (claimResult0 int, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "appconfig.Unset", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawUnset(claimContext, s, acct, app, keys)
+		return claimResult1
+	})
+	return
 }

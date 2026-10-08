@@ -20,6 +20,7 @@ import (
 	"go/token"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strconv"
@@ -248,6 +249,14 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := openTestStore(t)
+			if tc.hostClaim {
+				var err error
+				st, err = OpenGated(filepath.Join(t.TempDir(), "gated.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { st.Close() })
+			}
 			s, err := NewServer(Config{Origin: "https://console.example", Keymail: "https://keymail.example", HostClaim: tc.hostClaim, MovesEnabled: tc.moves}, st)
 			if err != nil {
 				t.Fatal(err)
@@ -574,7 +583,7 @@ func scanCLISource(t *testing.T) *cliSource {
 			// variable rather than a literal, and it is the mechanism these
 			// tests are asserting ABOUT — reading it as a door would be
 			// reading the lock as a way in. It is the only exemption.
-			if fd.Name != nil && fd.Name.Name == "cliRoute" {
+			if fd.Name != nil && (fd.Name.Name == "cliRoute" || fd.Name.Name == "registerRoute") {
 				continue
 			}
 			src.inspect(t, fd.Body)
@@ -611,7 +620,7 @@ func (src *cliSource) inspect(t *testing.T, body *ast.BlockStmt) {
 			if !strings.Contains(pattern, "/api/cli/") {
 				t.Errorf("%s: registered through cliRoute but is not under /api/cli/", pattern)
 			}
-		case "Handle", "HandleFunc":
+		case "Handle", "HandleFunc", "registerRoute":
 			pattern, isLit := stringLit(call.Args[0])
 			// The bypass guard, and the reason this pass is package-wide: an
 			// /api/cli/ door registered anywhere but cliRoute names no roles
@@ -621,7 +630,7 @@ func (src *cliSource) inspect(t *testing.T, body *ast.BlockStmt) {
 					pattern, src.fset.Position(call.Pos()), sel.Sel.Name)
 				return true
 			}
-			if !isMuxRegistration(sel) {
+			if sel.Sel.Name != "registerRoute" && !isMuxRegistration(sel) {
 				return true
 			}
 			if !isLit {

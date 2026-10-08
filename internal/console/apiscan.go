@@ -341,20 +341,33 @@ func (s *Server) handleAPIScanGrant(w http.ResponseWriter, r *http.Request) {
 	// Enable on the backend BEFORE recording it. If the record said enabled
 	// and the backend was not, the sweep would run against a store nothing had
 	// prepared; the other order merely repeats an idempotent enable.
-	if err := s.cfg.StoreScanner.EnsureEnabled(ctx, rec.Provisioned.Bucket); err != nil {
+	//
+	// The backend enable and the record write are one app mutation: a
+	// foreign operation on the app refuses both, and neither lands outside it.
+	enabled := false
+	bucket := rec.Provisioned.Bucket
+	err = s.appMutation(ctx, acct, app, "store-scan-grant", func(ctx context.Context) error {
+		if err := s.cfg.StoreScanner.EnsureEnabled(ctx, bucket); err != nil {
+			return err
+		}
+		enabled = true
+		var err error
+		rec, err = s.writeScanRecord(ctx, acct, app, func(rec *objstore.Record) error {
+			if rec.Scanning == nil {
+				rec.Scanning = &objstore.ScanBlock{}
+			}
+			rec.Scanning.Enabled = &objstore.ScanEnabled{
+				Engine: engine, At: time.Now().UTC(), By: addr,
+			}
+			return nil
+		})
+		return err
+	})
+	if err != nil && !enabled {
 		log.Printf("console: api scan grant %s/%s: enable: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not enable scanning on the store — try again")
 		return
 	}
-	rec, err = s.writeScanRecord(ctx, acct, app, func(rec *objstore.Record) error {
-		if rec.Scanning == nil {
-			rec.Scanning = &objstore.ScanBlock{}
-		}
-		rec.Scanning.Enabled = &objstore.ScanEnabled{
-			Engine: engine, At: time.Now().UTC(), By: addr,
-		}
-		return nil
-	})
 	if err != nil {
 		log.Printf("console: api scan grant %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not record the engine — try again")
@@ -395,20 +408,27 @@ func (s *Server) handleAPIScanRevoke(w http.ResponseWriter, r *http.Request) {
 	// Best effort on the backend, and only when there IS one. A revoke whose
 	// EnsureDisabled failed must still clear the record, or the operator has
 	// no way to stop enforcement.
-	if rec, _, err := objstore.Get(ctx, s.cfg.Releases, acct.Sqid, app); err == nil &&
-		rec != nil && rec.Provisioned != nil && s.cfg.StoreScanner != nil {
-		if derr := s.cfg.StoreScanner.EnsureDisabled(ctx, rec.Provisioned.Bucket); derr != nil {
-			log.Printf("console: api scan revoke %s/%s: disable: %v", acct.Sqid, app, derr)
+	//
+	// The backend disable and the record write are one app mutation, as in
+	// grant; the regrant below opens its own.
+	var rec *objstore.Record
+	err := s.appMutation(ctx, acct, app, "store-scan-revoke", func(ctx context.Context) error {
+		if cur, _, err := objstore.Get(ctx, s.cfg.Releases, acct.Sqid, app); err == nil &&
+			cur != nil && cur.Provisioned != nil && s.cfg.StoreScanner != nil {
+			if derr := s.cfg.StoreScanner.EnsureDisabled(ctx, cur.Provisioned.Bucket); derr != nil {
+				log.Printf("console: api scan revoke %s/%s: disable: %v", acct.Sqid, app, derr)
+			}
 		}
-	}
-
-	rec, err := s.writeScanRecord(ctx, acct, app, func(rec *objstore.Record) error {
-		if rec.Scanning == nil {
+		var err error
+		rec, err = s.writeScanRecord(ctx, acct, app, func(rec *objstore.Record) error {
+			if rec.Scanning == nil {
+				return nil
+			}
+			rec.Scanning.Enabled = nil
+			rec.Scanning.Enforce = nil
 			return nil
-		}
-		rec.Scanning.Enabled = nil
-		rec.Scanning.Enforce = nil
-		return nil
+		})
+		return err
 	})
 	if err != nil {
 		log.Printf("console: api scan revoke %s/%s: %v", acct.Sqid, app, err)
@@ -555,8 +575,10 @@ func (s *Server) regrantForScanning(ctx context.Context, pub *ecdh.PublicKey, ac
 	if rec.Grant != nil && rec.Grant.Source != "" {
 		source = rec.Grant.Source
 	}
-	_, err = objstore.Grant(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
-		pub, acct.Sqid, app, addr, source, "", time.Now())
+	_, err = claimAppCall(s, ctx, acct, app, "scan-regrant", func(ctx context.Context) (*objstore.Record, error) {
+		return objstore.Grant(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
+			pub, acct.Sqid, app, addr, source, "", time.Now())
+	})
 	return err
 }
 

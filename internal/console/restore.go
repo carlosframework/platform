@@ -56,6 +56,9 @@ func (s *Server) restoreApp(ctx context.Context, acct *Account, app string, now 
 	if s.cfg.Releases == nil {
 		return &restoreFailure{Marker: true, Err: errors.New("console: no deployment bucket on this host")}
 	}
+	if s.cfg.HostClaim {
+		return s.restoreClaimApp(ctx, acct, app, now)
+	}
 	defer s.lockAccount(acct.Sqid)()
 	defer s.lockApp(acct.Sqid, app)()
 	// The row as it stood before the settle, read under the lock. A trashed
@@ -88,15 +91,15 @@ func (s *Server) restoreApp(ctx context.Context, acct *Account, app string, now 
 			}
 			return &restoreFailure{Marker: true, Err: err}
 		}
-		if _, err := s.store.BumpTrashedExpiry(acct.ID, app, now); err != nil {
+		if _, err := s.store.BumpTrashedExpiryContext(ctx, acct.ID, app, now); err != nil {
 			return &restoreFailure{Marker: true, Err: err}
 		}
 	}
-	if _, err := s.store.SetRestoring(acct.ID, app, true); err != nil {
+	if _, err := s.store.SetRestoringContext(ctx, acct.ID, app, true); err != nil {
 		return &restoreFailure{Marker: true, Err: err}
 	}
 	if err := release.RestoreApp(ctx, s.cfg.Releases, acct.Sqid, app); err != nil {
-		if _, cerr := s.store.SetRestoring(acct.ID, app, false); cerr != nil {
+		if _, cerr := s.store.SetRestoringContext(ctx, acct.ID, app, false); cerr != nil {
 			log.Printf("console: restore %s/%s: release restoring after a failed marker delete: %v", acct.Sqid, app, cerr)
 		}
 		return &restoreFailure{Marker: true, Err: err}

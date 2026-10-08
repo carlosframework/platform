@@ -131,7 +131,7 @@ func getFeatures(ctx context.Context, s Store, acct, app string) (*Features, str
 // retention pattern: two writers racing is last-writer-wins on the MERGED
 // map, which is the right answer for a handful of switches — but a
 // conflict must re-read and re-merge, never blind-write.
-func UpdateFeatures(ctx context.Context, s Store, acct, app string, set map[string]string, unset []string, setBy string, now time.Time) (*Features, bool, error) {
+func claimRawUpdateFeatures(ctx context.Context, s Store, acct, app string, set map[string]string, unset []string, setBy string, now time.Time) (*Features, bool, error) {
 	if !ValidAccount(acct) {
 		return nil, false, fmt.Errorf("features: invalid account %q", acct)
 	}
@@ -210,4 +210,11 @@ func UpdateFeatures(ctx context.Context, s Store, acct, app string, set map[stri
 		return next, true, nil
 	}
 	return nil, false, fmt.Errorf("features: could not write %s: %w", key, lastErr)
+}
+func UpdateFeatures(ctx context.Context, s Store, acct, app string, set map[string]string, unset []string, setBy string, now time.Time) (claimResult0 *Features, claimResult1 bool, claimResult2 error) {
+	claimResult2 = WithAppMutation(ctx, s, acct, app, "release.UpdateFeatures", func(claimContext context.Context) error {
+		claimResult0, claimResult1, claimResult2 = claimRawUpdateFeatures(claimContext, s, acct, app, set, unset, setBy, now)
+		return claimResult2
+	})
+	return
 }

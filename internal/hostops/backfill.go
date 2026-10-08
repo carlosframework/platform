@@ -83,6 +83,7 @@ type Backfill struct {
 }
 type ProductionAuthority struct {
 	Store                            release.Store
+	Control                          *ControlWriter
 	Directory                        hostactors.Directory
 	Now                              func() time.Time
 	ConsoleID, Enrollment, Namespace string

@@ -33,7 +33,7 @@ var ErrBusy = errors.New("ledger: append contention")
 // A lost HEAD race re-reads and re-chains (up to 4 attempts). An entry
 // object orphaned by a lost race is harmless: nothing references it, and
 // Verify walks only the chain.
-func Append(ctx context.Context, st release.Store, sqid, app, name, writer string,
+func claimRawAppend(ctx context.Context, st release.Store, sqid, app, name, writer string,
 	payload json.RawMessage, now func() time.Time) (Appended, error) {
 	if !ValidName(name) {
 		return Appended{}, fmt.Errorf("ledger: invalid ledger name %q", name)

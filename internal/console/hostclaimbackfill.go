@@ -52,6 +52,13 @@ func (s *Server) RunClaimRecoveryPass(ctx context.Context) error {
 	if !s.cfg.HostClaim {
 		return nil
 	}
+	if a := s.cfg.ClaimAuthority; a != nil && a.Control != nil {
+		return a.Control.RunRecovery(ctx, s.runClaimRecoveryPassBody)
+	}
+	return s.runClaimRecoveryPassBody(ctx)
+}
+
+func (s *Server) runClaimRecoveryPassBody(ctx context.Context) error {
 	var errs []error
 	if err := s.ReconcileHostClaims(ctx); err != nil {
 		errs = append(errs, err)
@@ -60,6 +67,9 @@ func (s *Server) RunClaimRecoveryPass(ctx context.Context) error {
 		if err := s.cfg.HostClaimRecovery.Pass(ctx); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if s.cfg.ClaimAuthority != nil {
+		errs = append(errs, s.SweepClaimHolds(ctx))
 	}
 	return errors.Join(errs...)
 }

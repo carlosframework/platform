@@ -256,7 +256,7 @@ func (g *ScopedRestartGeneration) PendingSince(mark string) (pending []RestartRe
 // The retry budget is small on purpose. This is a human-paced verb; a
 // contended object means something is wrong that another lap will not fix,
 // and the caller gets an error rather than a lie.
-func AppendRestartScope(ctx context.Context, s Store, acct, app string, scope RestartScope) (RestartRequest, error) {
+func claimRawAppendRestartScope(ctx context.Context, s Store, acct, app string, scope RestartScope) (RestartRequest, error) {
 	if !ValidAccount(acct) {
 		return RestartRequest{}, fmt.Errorf("restart: invalid account %q", acct)
 	}
@@ -311,4 +311,11 @@ func AppendRestartScope(ctx context.Context, s Store, acct, app string, scope Re
 		return req, nil
 	}
 	return RestartRequest{}, fmt.Errorf("restart: %s is being written by someone else — nothing was requested; try again: %w", key, lastErr)
+}
+func AppendRestartScope(ctx context.Context, s Store, acct, app string, scope RestartScope) (claimResult0 RestartRequest, claimResult1 error) {
+	claimResult1 = WithAppMutation(ctx, s, acct, app, "release.AppendRestartScope", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawAppendRestartScope(claimContext, s, acct, app, scope)
+		return claimResult1
+	})
+	return
 }

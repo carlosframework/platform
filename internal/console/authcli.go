@@ -435,7 +435,7 @@ func (s *Server) cliRoute(pattern string, allow svcrole.Set, h http.HandlerFunc)
 		s.cliRoles = map[string]svcrole.Set{}
 	}
 	s.cliRoles[pattern] = allow
-	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+	s.registerRoute(pattern, func(w http.ResponseWriter, r *http.Request) {
 		p, ok := s.store.CLIPrincipal(bearer(r), time.Now())
 		if !ok {
 			// The same 401, with the same body, cliUser has always given:
@@ -475,18 +475,18 @@ func (s *Server) cliRoute(pattern string, allow svcrole.Set, h http.HandlerFunc)
 // Every /api/cli/ door goes through cliRoute and names its roles. Pinned by
 // TestEveryCLIDoorNamesItsRoles.
 func (s *Server) registerCLIRoutes() {
-	s.mux.HandleFunc("POST /auth/cli/start", s.handleCLIStart)
-	s.mux.HandleFunc("POST /auth/cli/poll", s.handleCLIPoll)
-	s.mux.HandleFunc("GET /auth/cli", s.handleCLIApprovePage)
-	s.mux.HandleFunc("POST /auth/cli/approve", s.handleCLIApprove)
-	s.mux.HandleFunc("GET /settings", s.handleCLITokens)
-	s.mux.HandleFunc("GET /auth/cli/tokens", func(w http.ResponseWriter, r *http.Request) {
+	s.registerRoute("POST /auth/cli/start", s.handleCLIStart)
+	s.registerRoute("POST /auth/cli/poll", s.handleCLIPoll)
+	s.registerRoute("GET /auth/cli", s.handleCLIApprovePage)
+	s.registerRoute("POST /auth/cli/approve", s.handleCLIApprove)
+	s.registerRoute("GET /settings", s.handleCLITokens)
+	s.registerRoute("GET /auth/cli/tokens", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/settings", http.StatusSeeOther)
 	})
-	s.mux.HandleFunc("POST /auth/cli/tokens/revoke", s.handleCLITokenRevoke)
-	s.mux.HandleFunc("GET /auth/cli/whoami", s.handleCLIWhoami)
-	s.mux.HandleFunc("POST /auth/cli/revoke", s.handleCLIRevoke)
-	s.mux.HandleFunc("POST /auth/cli/accounts", s.handleCLINewAccount)
+	s.registerRoute("POST /auth/cli/tokens/revoke", s.handleCLITokenRevoke)
+	s.registerRoute("GET /auth/cli/whoami", s.handleCLIWhoami)
+	s.registerRoute("POST /auth/cli/revoke", s.handleCLIRevoke)
+	s.registerRoute("POST /auth/cli/accounts", s.handleCLINewAccount)
 	// The CLI's read-only API (apicli.go) — deliberately a different prefix
 	// (/api/cli/) from the identity routes above (/auth/cli/), which must not
 	// move now that CLIs depend on them.
@@ -1582,8 +1582,17 @@ func (s *Server) handleCLITokenRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	// Scoped to the signed-in address inside the store call: an id belonging
 	// to somebody else simply is not found.
-	if err := s.store.RevokeCLIToken(addr, r.FormValue("id")); err != nil {
-		s.setFlash(w, "err", "That terminal is already gone.")
+	//
+	// A legacy app token's DELETE is admitted for its app (the claim gate), so
+	// it runs under the request context; a refused or failed admission is not
+	// "already gone", and the row is still live.
+	if err := s.store.RevokeCLITokenContext(r.Context(), addr, r.FormValue("id")); err != nil {
+		if s.cfg.HostClaim && !errors.Is(err, errNoSuchCLIToken) {
+			log.Printf("console: cli token revoke %s: %v", addr, err)
+			s.setFlash(w, "err", "Could not revoke that credential, so it may still be live. Try again.")
+		} else {
+			s.setFlash(w, "err", "That terminal is already gone.")
+		}
 	} else {
 		s.setFlash(w, "ok", "Revoked — that terminal can no longer act as you.")
 	}
@@ -1617,7 +1626,7 @@ func (s *Server) handleCLIRevoke(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.cliUser(w, r); !ok {
 		return
 	}
-	if err := s.store.RevokeCLITokenValue(bearer(r)); err != nil {
+	if err := s.store.RevokeCLITokenValueContext(r.Context(), bearer(r)); err != nil {
 		log.Printf("console: cli revoke: %v", err)
 		jsonError(w, http.StatusInternalServerError, "could not revoke the token")
 		return

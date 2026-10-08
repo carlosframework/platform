@@ -57,7 +57,7 @@ type Status struct {
 // this reads the current etag first; a conflict (two writers for one host —
 // not a designed state) re-reads once. Never loops: a report is
 // best-effort and the next fire rewrites it anyway.
-func WriteStatus(ctx context.Context, s release.Store, acct, app string, st Status) error {
+func claimRawWriteStatus(ctx context.Context, s release.Store, acct, app string, st Status) error {
 	if err := checkIDs(acct, app); err != nil {
 		return err
 	}
@@ -120,4 +120,11 @@ func ListStatus(ctx context.Context, s release.Store, acct, app string) ([]Statu
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Host < out[j].Host })
 	return out, errors.Join(errs...)
+}
+func WriteStatus(ctx context.Context, s release.Store, acct, app string, st Status) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "schedule.WriteStatus", func(claimContext context.Context) error {
+		claimResult0 = claimRawWriteStatus(claimContext, s, acct, app, st)
+		return claimResult0
+	})
+	return
 }

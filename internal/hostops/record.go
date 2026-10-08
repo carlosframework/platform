@@ -23,9 +23,10 @@ var (
 )
 
 type Record struct {
-	Holder hostclaim.NewHolder
-	Body   []byte
-	ETag   string
+	VerifiedOwnership bool // Set only after current DNS/platform proof; never decoded from JSON.
+	Holder            hostclaim.NewHolder
+	Body              []byte
+	ETag              string
 }
 
 func decode(body []byte, out any) error {

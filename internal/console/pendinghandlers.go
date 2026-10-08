@@ -239,7 +239,7 @@ func (s *Server) proposeThenExecute(ctx context.Context, acct *Account, app, kin
 		log.Printf("console: propose %s %s/%s: marshal: %v", kind, acct.Sqid, app, err)
 		return "err", "Could not record that proposal. Please try again."
 	}
-	pc, err := s.store.ProposeChange(acct.ID, app, kind, raw, quorum, proposer, true, time.Now())
+	pc, err := s.store.ProposeChangeContext(ctx, acct.ID, app, kind, raw, quorum, proposer, true, time.Now())
 	if err != nil {
 		log.Printf("console: propose %s %s/%s: %v", kind, acct.Sqid, app, err)
 		return "err", "Could not record that proposal. Please try again."
@@ -367,7 +367,7 @@ func (s *Server) executePending(ctx context.Context, acct *Account, app, actor s
 	if err != nil {
 		return "", err
 	}
-	if err := s.store.MarkExecuted(pc.ID, time.Now()); err != nil {
+	if err := s.store.MarkExecutedContext(ctx, pc.AccountID, pc.App, pc.ID, time.Now()); err != nil {
 		// The write above already landed. Failing the caller here would say
 		// "that didn't work" about something that did; the cost of the miss
 		// is a change that stays listed, and every kind's own pin refuses a
@@ -698,7 +698,7 @@ func (s *Server) handlePendingConfirm(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, appPath(acct, app), http.StatusSeeOther)
 	}
-	pc, _, err := s.store.ConfirmChange(pc.ID, addr, time.Now())
+	pc, _, err := s.store.ConfirmChangeContext(r.Context(), acct.ID, app, pc.ID, addr, time.Now())
 	if err != nil {
 		s.refuseConfirm(w, r, err)
 		return
@@ -779,7 +779,7 @@ func (s *Server) handlePendingReject(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if err := s.store.DeleteChange(pc.ID); err != nil {
+	if err := s.store.DeleteChangeContext(r.Context(), acct.ID, app, pc.ID); err != nil {
 		log.Printf("console: reject pending change %s: %v", pc.ID, err)
 		s.setFlash(w, "err", "Could not withdraw that change. Please try again.")
 		http.Redirect(w, r, appPath(acct, app), http.StatusSeeOther)
@@ -801,7 +801,7 @@ func (s *Server) handleAPIPending(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	list, err := s.store.PendingChangesFor(acct.ID, app, time.Now())
+	list, err := s.store.PendingChangesForContext(r.Context(), acct.ID, app, time.Now())
 	if err != nil {
 		log.Printf("console: api pending %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusInternalServerError, "could not read pending changes")

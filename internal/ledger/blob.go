@@ -8,7 +8,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-func PutBlob(ctx context.Context, st release.Store, sqid, app, name string, body []byte) (string, error) {
+func claimRawPutBlob(ctx context.Context, st release.Store, sqid, app, name string, body []byte) (string, error) {
 	if !ValidName(name) {
 		return "", fmt.Errorf("ledger: invalid ledger name %q", name)
 	}

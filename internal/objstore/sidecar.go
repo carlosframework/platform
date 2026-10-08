@@ -125,7 +125,7 @@ func GetSidecar(ctx context.Context, s release.Store, acct, app string) (*ScanSi
 // PutSidecar writes with the caller's CAS position; etag "" is create-only.
 // It stamps Schema, Account and App the way Put stamps Schema and App, so a
 // caller cannot write a body that disagrees with its own path.
-func PutSidecar(ctx context.Context, s release.Store, acct, app string, sc *ScanSidecar, etag string) (string, error) {
+func claimRawPutSidecar(ctx context.Context, s release.Store, acct, app string, sc *ScanSidecar, etag string) (string, error) {
 	sc.Schema = SidecarSchema
 	sc.Account = acct
 	sc.App = app
@@ -134,4 +134,11 @@ func PutSidecar(ctx context.Context, s release.Store, acct, app string, sc *Scan
 		return "", err
 	}
 	return s.Put(ctx, ScanKey(acct, app), append(body, '\n'), etag)
+}
+func PutSidecar(ctx context.Context, s release.Store, acct, app string, sc *ScanSidecar, etag string) (claimResult0 string, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.PutSidecar", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawPutSidecar(claimContext, s, acct, app, sc, etag)
+		return claimResult1
+	})
+	return
 }

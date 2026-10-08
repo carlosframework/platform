@@ -49,6 +49,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -151,6 +152,15 @@ func (s *Server) handleAPISidecarList(w http.ResponseWriter, r *http.Request) {
 	out := make([]sidecarListRecord, 0, len(recs))
 	for _, rec := range recs {
 		out = append(out, sidecarListRecord{SidecarRecord: rec, RunningVersion: join.versions[rec.Host]})
+	}
+	if s.cfg.HostClaim {
+		pending, err := s.claimPendingViews(ctx, acct.Sqid, app, "sidecar")
+		if err != nil {
+			jsonError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sidecars": out, "truncated": truncated, "operations": pending})
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sidecars": out, "truncated": truncated})
 }
@@ -330,7 +340,33 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 	cancel()
 	ctx, cancel = context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	if err := provision.CreateSidecarRecord(ctx, s.cfg.Releases, rec); err != nil {
+	var recordWriteErr error
+	if s.cfg.HostClaim {
+		request, err := s.beginClaimCreate(r.Context(), acct, app, rec.Host, principal, func(now time.Time, acquisition string) (hostops.Record, error) {
+			rec.CreatedAt = time.Time{}
+			rec.Acquisition = acquisition
+			region := s.cfg.dbClaimRegion()
+			if rec.Region != "" {
+				region = rec.Region
+			}
+			prepared, err := hostops.PrepareSidecar(rec, now, region)
+			if err == nil {
+				rec.CreatedAt = now
+			}
+			return prepared, err
+		})
+		if err != nil {
+			jsonError(w, http.StatusConflict, err.Error())
+			return
+		}
+		defer request.Close()
+		if !s.finishClaimCreate(w, request) {
+			return
+		}
+	} else {
+		recordWriteErr = provision.CreateSidecarRecord(ctx, s.cfg.Releases, rec)
+	}
+	if err := recordWriteErr; err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
 			// A lost race against a second create for the same name, or a
 			// plain duplicate. Either way the winner's record stands.
@@ -374,7 +410,16 @@ func (s *Server) handleAPISidecarDelete(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, http.StatusBadRequest, "invalid name")
 		return
 	}
-	if err := provision.DeleteSidecarRecord(ctx, s.cfg.Releases, acct.Sqid, app, name); err != nil {
+	if err := s.retireHostRecord(ctx, provision.RetireRef{Family: "sidecar", Account: acct.Sqid, App: app, Host: provision.SidecarHost(name, app, acct.Sqid), Name: name, By: principal}); err != nil {
+		// An accepted delete is this principal's durable request: audit it
+		// and announce it before answering 202 with the operation.
+		if accepted, ok := claimRetireAcceptedOf(err); ok {
+			s.audit(acct, app, principal, "sidecar-delete", "delete of sidecar "+name+" accepted, operation "+accepted.operation+" (cli)")
+			s.bumpSerial(ctx)
+		}
+		if s.writeClaimPending(w, err) {
+			return
+		}
 		log.Printf("console: api sidecars delete %s/%s/%s: %v", acct.Sqid, app, name, err)
 		jsonError(w, http.StatusBadGateway, "could not delete the sidecar — try again")
 		return
@@ -387,7 +432,7 @@ func (s *Server) handleAPISidecarDelete(w http.ResponseWriter, r *http.Request) 
 	// of a wake object is recorded silently and never replayed —
 	// host/sidecarwake.go), which is exactly why a failure here is logged
 	// rather than reported: the caller's goal is reached either way.
-	if err := s.cfg.Releases.Delete(ctx, release.SidecarWakeKey(acct.Sqid, app, name)); err != nil {
+	if err := s.deleteLegacySidecarWake(ctx, acct.Sqid, app, name); err != nil {
 		log.Printf("console: api sidecars delete %s/%s/%s: wake object: %v", acct.Sqid, app, name, err)
 	}
 	// Audited whether or not an object was actually there to remove:
@@ -437,7 +482,7 @@ func (s *Server) handleAPISidecarWake(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not read the sidecar")
 		return
 	}
-	if err := release.TouchSidecarWake(ctx, s.cfg.Releases, acct.Sqid, app, name,
+	if err := s.touchSidecarWake(ctx, acct.Sqid, app, name,
 		principal, "carlos sidecars wake"); err != nil {
 		log.Printf("console: api sidecars wake %s/%s/%s: %v", acct.Sqid, app, name, err)
 		jsonError(w, http.StatusBadGateway, "could not request the wake — try again")

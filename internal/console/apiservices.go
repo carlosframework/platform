@@ -223,7 +223,7 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	actor := auditActor(p, acct)
-	secret, err := s.store.NewServicePrincipalScoped(acct.ID, name, app, role, req.Rungs, actor, time.Now())
+	secret, err := s.store.NewServicePrincipalScopedContext(r.Context(), acct.ID, name, app, role, req.Rungs, actor, time.Now())
 	if err != nil {
 		// The sentinel, not a string match: a name collision is the
 		// caller's to fix and a busy database is not, and the two must not
@@ -522,7 +522,12 @@ func (s *Server) handleAPIServiceRotate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	name := h.name
-	secret, err := s.store.RotateServicePrincipal(acct.ID, name, time.Now())
+	var secret string
+	err := s.serviceCredentialWrite(r.Context(), acct, h, "sql.RotateServicePrincipal", func(st *Store) error {
+		var err error
+		secret, err = st.RotateServicePrincipal(acct.ID, name, time.Now())
+		return err
+	})
 	if err != nil {
 		// Within an account the caller already owns, an unknown name is an
 		// ordinary not-found rather than a cross-tenant probe — the same
@@ -619,16 +624,16 @@ func (s *Server) handleAPIServiceRevoke(w http.ResponseWriter, r *http.Request) 
 	// never a revoke.
 	row, found := s.findServiceCredential(acct.ID, h)
 
-	var err error
-	if h.name != "" {
-		err = s.store.RevokeServicePrincipal(acct.ID, h.name, time.Now())
-	} else {
+	err := s.serviceCredentialWrite(r.Context(), acct, h, "sql.RevokeServicePrincipal", func(st *Store) error {
+		if h.name != "" {
+			return st.RevokeServicePrincipal(acct.ID, h.name, time.Now())
+		}
 		// The universal handle: account-scoped, and the only one that
 		// reaches a nameless row. Safe by construction — a person's own
 		// cli_tokens row carries account_id = 0, so an account-scoped
 		// revoke cannot reach a human's terminal token (RevokeAccountToken).
-		err = s.store.RevokeAccountToken(acct.ID, h.id, time.Now())
-	}
+		return st.RevokeAccountToken(acct.ID, h.id, time.Now())
+	})
 	if err != nil && !errors.Is(err, ErrNoServicePrincipal) {
 		log.Printf("console: service revoke %s: %v", acct.Sqid, err)
 		jsonError(w, http.StatusInternalServerError, "could not revoke the credential — try again")

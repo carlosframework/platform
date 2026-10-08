@@ -98,10 +98,12 @@ type Op struct {
 }
 
 type Touched struct {
-	Complete    bool     `json:"complete"`
-	Regions     []string `json:"regions,omitempty"`
-	Boxes       []string `json:"boxes,omitempty"`
-	DiscoveryOp string   `json:"discovery_op,omitempty"`
+	DiscoveryBound bool     `json:"discovery_bound,omitempty"`
+	DiscoveryBoxes []string `json:"discovery_boxes,omitempty"`
+	Complete       bool     `json:"complete"`
+	Regions        []string `json:"regions,omitempty"`
+	Boxes          []string `json:"boxes,omitempty"`
+	DiscoveryOp    string   `json:"discovery_op,omitempty"`
 }
 
 // InventoryEntry is one box's local paths for the host (§6.3), each tagged
@@ -133,15 +135,17 @@ func (p *ParkScope) Validate(host string) error {
 }
 
 type Obligation struct {
-	Park       *ParkScope `json:"park,omitempty"`
-	ID         string     `json:"id"`
-	Op         string     `json:"op"`
-	Kind       string     `json:"kind"` // "park-replica" | "park-local" | "park-generation"
-	Region     string     `json:"region,omitempty"`
-	Generation string     `json:"generation,omitempty"`
-	Box        string     `json:"box,omitempty"`
-	Retirement string     `json:"retirement"`
-	Owner      string     `json:"owner"` // "region:<r>" | "box:<b>"
+	EvidenceRefs map[string]RetirementEvidenceRef `json:"evidence_refs,omitempty"`
+	ParkTarget   string                           `json:"park_target,omitempty"`
+	Park         *ParkScope                       `json:"park,omitempty"`
+	ID           string                           `json:"id"`
+	Op           string                           `json:"op"`
+	Kind         string                           `json:"kind"` // "park-replica" | "park-local" | "park-generation"
+	Region       string                           `json:"region,omitempty"`
+	Generation   string                           `json:"generation,omitempty"`
+	Box          string                           `json:"box,omitempty"`
+	Retirement   string                           `json:"retirement"`
+	Owner        string                           `json:"owner"` // "region:<r>" | "box:<b>"
 }
 
 type CancelledCreate struct {

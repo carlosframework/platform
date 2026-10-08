@@ -28,6 +28,7 @@ package console
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"debug/buildinfo"
 	"debug/elf"
@@ -237,7 +238,9 @@ func (s *Server) handleAppControlPlaneClear(w http.ResponseWriter, r *http.Reque
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
-	if err := s.store.SetAppControlPlane(acct.ID, app, false); err != nil {
+	if err := s.claimAppMutation(r.Context(), acct, app, "protection", func(ctx context.Context) error {
+		return s.store.SetAppControlPlaneContext(ctx, acct.ID, app, false)
+	}); err != nil {
 		log.Printf("console: control-plane clear %s/%s: %v", acct.Sqid, app, err)
 		back("err", "Could not clear the control-plane flag — nothing was changed. Try again.")
 		return
@@ -291,7 +294,9 @@ func (s *Server) handleAppControlPlaneSet(w http.ResponseWriter, r *http.Request
 		back("err", app+" is already marked as the control plane.")
 		return
 	}
-	if err := s.store.SetAppControlPlane(acct.ID, app, true); err != nil {
+	if err := s.claimAppMutation(r.Context(), acct, app, "protection", func(ctx context.Context) error {
+		return s.store.SetAppControlPlaneContext(ctx, acct.ID, app, true)
+	}); err != nil {
 		if errors.Is(err, ErrTemporaryApp) {
 			// A keep cannot race it: under the lock above, nothing can turn a
 			// permanent app temporary, so a fresh ErrTemporaryApp here means

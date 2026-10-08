@@ -16,6 +16,7 @@ package console
 // CLI.
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -106,7 +107,7 @@ func newChangeID() (string, error) {
 // console/step-up proposal's row and its first confirmation must never be
 // separable by a crash, or a reader could observe a change credited to
 // nobody despite the proposer having just proved presence for it.
-func (s *Store) ProposeChange(accountID int64, app, kind string, payload []byte, quorum int, proposer string, proposerConfirmed bool, now time.Time) (*PendingChange, error) {
+func (s *Store) claimRawProposeChange(accountID int64, app, kind string, payload []byte, quorum int, proposer string, proposerConfirmed bool, now time.Time) (*PendingChange, error) {
 	id, err := newChangeID()
 	if err != nil {
 		return nil, err
@@ -192,7 +193,7 @@ func (s *Store) ConfirmChange(id, address string, now time.Time) (*PendingChange
 }
 
 // PendingChangesFor lists an account/app's unexpired, unexecuted changes.
-func (s *Store) PendingChangesFor(accountID int64, app string, now time.Time) ([]PendingChange, error) {
+func (s *Store) claimRawPendingChangesFor(accountID int64, app string, now time.Time) ([]PendingChange, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
@@ -381,4 +382,25 @@ func confirmsFor(tx *sql.Tx, id string) ([]string, error) {
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+func (s *Store) PendingChangesFor(accountID int64, app string, now time.Time) (claimResult0 []PendingChange, claimResult1 error) {
+	return s.PendingChangesForContext(context.Background(), accountID, app, now)
+}
+
+// PendingChangesForContext is a read: its transaction only SELECTs, so it
+// takes no app mutation. Taking one would make every page and CLI list that
+// shows the pending card register with the gate and refuse under a foreign
+// operation. The armed triggers still refuse any write it could ever grow.
+func (s *Store) PendingChangesForContext(claimContext context.Context, accountID int64, app string, now time.Time) (claimResult0 []PendingChange, claimResult1 error) {
+	return s.claimRawPendingChangesFor(accountID, app, now)
+}
+func (s *Store) ProposeChange(accountID int64, app, kind string, payload []byte, quorum int, proposer string, proposerConfirmed bool, now time.Time) (claimResult0 *PendingChange, claimResult1 error) {
+	return s.ProposeChangeContext(context.Background(), accountID, app, kind, payload, quorum, proposer, proposerConfirmed, now)
+}
+func (s *Store) ProposeChangeContext(claimContext context.Context, accountID int64, app, kind string, payload []byte, quorum int, proposer string, proposerConfirmed bool, now time.Time) (claimResult0 *PendingChange, claimResult1 error) {
+	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.ProposeChange", func(claimView *Store) error {
+		claimResult0, claimResult1 = claimView.claimRawProposeChange(accountID, app, kind, payload, quorum, proposer, proposerConfirmed, now)
+		return claimResult1
+	})
+	return
 }

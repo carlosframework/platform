@@ -214,6 +214,13 @@ func (s *Server) moveTransitionP1(w http.ResponseWriter, r *http.Request, acct *
 
 func (s *Server) moveTransitionSaying(w http.ResponseWriter, r *http.Request, acct *Account, app, host string, mut func(*provision.Record) error, okStatus int, conflict func(error) string, failed string) {
 	ctx := r.Context()
+	// Host-claim consoles: request, cut and abort all rewrite the record's
+	// move journal, which only the (unbuilt) Moves protocol may do under
+	// its own operation. Refused before any write.
+	if s.cfg.HostClaim {
+		jsonError(w, http.StatusConflict, claimMoveUnsupportedMsg)
+		return
+	}
 	rec, err := provision.SetRecordMove(ctx, s.cfg.Releases, acct.Sqid, app, host, mut)
 	if errors.Is(err, provision.ErrMoveConflict) {
 		jsonError(w, http.StatusConflict, conflict(err))
@@ -384,6 +391,15 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 	}
 	acct, app, host, rec, addr, ok := s.moveOperatorGate(w, r)
 	if !ok {
+		return
+	}
+	// Host-claim consoles: the start below has no app admission. Its claim
+	// mode form is hostops.BeginClaimMove under a RegisterMove handle, then
+	// hostops.StartClaimMoveRecord; neither is wired until the Moves
+	// coordinator owns the effects. Refused before any write, like cut and
+	// abort (moveTransitionSaying).
+	if s.cfg.HostClaim {
+		jsonError(w, http.StatusConflict, claimMoveUnsupportedMsg)
 		return
 	}
 	ctx := r.Context()

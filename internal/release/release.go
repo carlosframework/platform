@@ -31,13 +31,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/carlosframework/platform/internal/controlname"
 	"os"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/caps"
+	"github.com/carlosframework/platform/internal/controlname"
 )
 
 // Manifest describes one shipped release of one app. It is content-addressed
@@ -592,7 +592,7 @@ func ParsePublicKey(b64, src string) (ed25519.PublicKey, error) {
 // files is keyed by artifact map key ("linux-arm64", "site", ...). Ship
 // fills each Artifact's SHA256/Size from the bytes (and, when already set,
 // requires them to match); an empty Artifact.File defaults to the map key.
-func Ship(ctx context.Context, s Store, acct string, m Manifest, files map[string][]byte) error {
+func claimRawShip(ctx context.Context, s Store, acct string, m Manifest, files map[string][]byte) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("ship: invalid account %q", acct)
 	}
@@ -715,7 +715,7 @@ func (sg Signer) Promote(ctx context.Context, s Store, acct, app, channel, versi
 // changes the version. It is checked on the very pointer whose etag the write
 // is conditional on, so a promote that lands in between fails the write
 // rather than being overwritten. "" means no check.
-func (sg Signer) promote(ctx context.Context, s Store, acct, app, channel, version string, authorize func(*Pipeline) error, expectVersion string, rec ...Promotion) error {
+func (sg Signer) claimRawPromote(ctx context.Context, s Store, acct, app, channel, version string, authorize func(*Pipeline) error, expectVersion string, rec ...Promotion) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("promote: invalid account %q", acct)
 	}
@@ -929,7 +929,7 @@ func PromoteOnLadder(ctx context.Context, s Store, priv ed25519.PrivateKey, acct
 // BUILD is mature enough for the rung, the grant asks whether this KEY may
 // reach it at all. -hotfix bypasses the first and can never bypass the
 // second — a bypass an operator can type is not a way to widen a delegation.
-func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channel, version string, opt PromoteOptions) (PromoteResult, error) {
+func (sg Signer) claimRawPromoteOnLadder(ctx context.Context, s Store, acct, app, channel, version string, opt PromoteOptions) (PromoteResult, error) {
 	res := PromoteResult{Hotfix: opt.Hotfix}
 	if !ValidAccount(acct) {
 		return res, fmt.Errorf("promote: invalid account %q", acct)
@@ -1153,7 +1153,7 @@ func (sg Signer) Rollback(ctx context.Context, s Store, acct, app, channel strin
 // RollbackAuthorized is Rollback with an optional authorize hook, called on a
 // pipeline read after the pointer read and before the conditional write. nil
 // means no hook and no extra reads.
-func (sg Signer) RollbackAuthorized(ctx context.Context, s Store, acct, app, channel string, authorize func(*Pipeline) error) error {
+func (sg Signer) claimRawRollbackAuthorized(ctx context.Context, s Store, acct, app, channel string, authorize func(*Pipeline) error) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("rollback: invalid account %q", acct)
 	}
@@ -1215,7 +1215,7 @@ func (sg Signer) RollbackAuthorized(ctx context.Context, s Store, acct, app, cha
 // keys on the box's own first sighting of the VERSION (bake.go), which this
 // write does not change, and the console suppresses its bakes-until
 // estimate for a waived head.
-func FastTrack(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, actor string) (string, error) {
+func claimRawFastTrack(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, actor string) (string, error) {
 	sg := RootSigner(priv)
 	if !ValidAccount(acct) {
 		return "", fmt.Errorf("fast-track: invalid account %q", acct)
@@ -1263,4 +1263,11 @@ func prependCapped[T any](v T, list []T, max int) []T {
 		out = out[:max]
 	}
 	return out
+}
+func FastTrack(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, actor string) (claimResult0 string, claimResult1 error) {
+	claimResult1 = WithAppMutation(ctx, s, acct, app, "release.FastTrack", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawFastTrack(claimContext, s, priv, acct, app, channel, actor)
+		return claimResult1
+	})
+	return
 }

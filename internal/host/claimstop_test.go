@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"os"
@@ -79,7 +80,7 @@ func claimStopFixture(t *testing.T) (ClaimStopCoordinator, StopRequest, *failPut
 	store := &failPutStore{Store: base}
 	ids := []string{"fence-1", "receipt-1", "fence-retry", "receipt-retry"}
 	now := time.Date(2026, 10, 6, 17, 0, 0, 123, time.UTC)
-	c := ClaimStopCoordinator{Guard: guard, Claims: stopClaimReader{obs}, CarlosUID: 1001, Evidence: store,
+	c := ClaimStopCoordinator{EvidenceSigner: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), RequestLimit: 120 * time.Second, Guard: guard, Claims: stopClaimReader{obs}, CarlosUID: 1001, Evidence: store,
 		Peers: stopPeerFunc(func(context.Context) (StopPeer, error) {
 			return StopPeer{UID: 1001, PID: 42, ProcessStart: "start-42", BootID: "boot-1", ControllerID: "controller-1"}, nil
 		}),

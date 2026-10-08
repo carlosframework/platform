@@ -61,8 +61,10 @@ func (c Controller) RetireRecord(ctx context.Context, ref provision.RetireRef) e
 	case hostclaim.KindDeleting:
 		return c.Retire(ctx, ref.Host, obs.Claim.Op.ID)
 	case hostclaim.KindParking:
-		// Record withdrawal completed. Chores still block reuse in the claim.
-		return nil
+		if len(obs.Claim.Obligations) != 0 {
+			return ErrPending
+		}
+		return c.Free(ctx, ref.Host, obs.Claim.Op.ID)
 	default:
 		return ErrPending // A purge is driven by its journal, never this path.
 	}

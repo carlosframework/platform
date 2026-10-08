@@ -58,7 +58,7 @@ func ProductionKey(acct, app string) string {
 // (a concurrent flip surfaces as ErrCASConflict — re-ask, never overwrite
 // blind). SetAt is stamped here; boxes use their OWN sighting for the
 // ratchet and this stamp only as a replay floor.
-func SetProduction(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app string, production bool, actor string) error {
+func claimRawSetProduction(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app string, production bool, actor string) error {
 	if len(priv) != ed25519.PrivateKeySize {
 		return fmt.Errorf("set production: no usable release signing key")
 	}
@@ -188,4 +188,11 @@ func validateProductionFlag(f *ProductionFlag, wantAcct, wantApp string) error {
 		return fmt.Errorf("production flag has no set_at")
 	}
 	return nil
+}
+func SetProduction(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app string, production bool, actor string) (claimResult0 error) {
+	claimResult0 = WithAppMutation(ctx, s, acct, app, "release.SetProduction", func(claimContext context.Context) error {
+		claimResult0 = claimRawSetProduction(claimContext, s, priv, acct, app, production, actor)
+		return claimResult0
+	})
+	return
 }

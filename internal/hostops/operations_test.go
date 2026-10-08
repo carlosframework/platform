@@ -225,7 +225,7 @@ func TestRetireWaitsForExactRecordAndAuthority(t *testing.T) {
 		t.Fatal("parked after 412")
 	}
 	f.store.beforeDelete = nil
-	if err := f.c.Retire(f.ctx, obs.Host, deleting.Claim.Op.ID); err != nil {
+	if err := f.c.Retire(f.ctx, obs.Host, deleting.Claim.Op.ID); !errors.Is(err, ErrPending) {
 		t.Fatal(err)
 	}
 	current, _ = hostclaim.Read(f.ctx, f.store, obs.Host)
@@ -317,7 +317,7 @@ func TestPurgeRetiresUnderOwnOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.auth.err = nil
-	if err := f.c.Retire(f.ctx, obs.Host, "purge"); err != nil {
+	if err := f.c.Retire(f.ctx, obs.Host, "purge"); !errors.Is(err, ErrPending) {
 		t.Fatal(err)
 	}
 	got, _ := hostclaim.Read(f.ctx, f.store, obs.Host)
@@ -625,5 +625,23 @@ func TestAdoptLegacyRepairRequiresCensusIdentityAndFreshRecord(t *testing.T) {
 				t.Fatalf("refused repair changed claim: writes=%d, read=%v", writes, readErr)
 			}
 		})
+	}
+}
+
+func TestCompleteMetadataPlacementPreservesExecution(t *testing.T) {
+	claim := hostclaim.Claim{Holder: &hostclaim.Holder{Incarnation: "old", Stamp: 42}, Gen: 50,
+		Op:          hostclaim.Op{Kind: hostclaim.KindPlacing, ID: "place", Exec: "box", Participants: []string{"box"}, Intent: map[string]string{"app_id": "app"}},
+		Obligations: []hostclaim.Obligation{{ID: "keep", Op: "old", Kind: "park-local", Box: "other", Owner: "box:other"}}}
+	if err := CompleteMetadataPlacement("wrong", "app")(&claim); err == nil {
+		t.Fatal("wrong operation accepted")
+	}
+	if err := CompleteMetadataPlacement("place", "wrong")(&claim); err == nil {
+		t.Fatal("wrong app accepted")
+	}
+	if err := CompleteMetadataPlacement("place", "app")(&claim); err != nil {
+		t.Fatal(err)
+	}
+	if claim.Op.Kind != hostclaim.KindServing || claim.Op.Exec != "box" || claim.Holder.Stamp != 42 || len(claim.Obligations) != 1 || claim.Gen != 50 {
+		t.Fatalf("authority changed: %+v", claim)
 	}
 }

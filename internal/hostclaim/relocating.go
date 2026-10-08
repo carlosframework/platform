@@ -16,7 +16,9 @@ const KindRelocating = "relocating"
 // MoveFlip and makes the move terminal for every cutting/flip transition.
 // It preserves the old move journal for replay, and binds this op, incarnation,
 // source and exact fence reference. A snapshot of an undecided record is not
-// an implementation of this interface.
+// an implementation of this interface. While the claim is moving the source
+// is its "source" and the region is the record's; once relocating they are
+// its "source_box" and "region". The returned region is the record's.
 type PreFlipGuard interface {
 	CheckMovingBeforeFlip(context.Context, Observed, string, FenceRef) (string, error)
 }
@@ -66,10 +68,11 @@ func ConvertMovingToRelocating(ctx context.Context, s release.Store, observed Ob
 	if opID == "" || before.Op.ID != opID {
 		return Observed{}, ErrStaleOp
 	}
-	// The move's own intent, as BeginMove writes it: "source" and "target",
-	// plus the source enrollment the request door records from the roster.
+	// The move's own intent, as BeginAdmittedMove writes it: "source" and
+	// "target", the source enrollment from the signed roster, and the app
+	// admission the request ran under (claim Plan 5 Task 7).
 	source := before.Op.Intent["source"]
-	if before.Holder == nil || !validBoxReference(source) || source == "none" || before.Op.Intent["source_enrollment"] == "" || before.Holder.Family != "instance" || before.Op.Kind != KindMoving || before.Op.Phase == "landing" || before.Op.Phase == "committed" {
+	if before.Holder == nil || !validBoxReference(source) || source == "none" || before.Op.Intent["source_enrollment"] == "" || before.Op.Intent["app_id"] == "" || before.Op.Intent["admission_id"] != before.Op.ID || before.Holder.Family != "instance" || before.Op.Kind != KindMoving || before.Op.Phase == "landing" || before.Op.Phase == "committed" {
 		return Observed{}, ErrWrongState
 	}
 	// Check the instance record even while the claim still says moving: the
@@ -82,12 +85,26 @@ func ConvertMovingToRelocating(ctx context.Context, s release.Store, observed Ob
 	if err != nil {
 		return Observed{}, err
 	}
+	// The region is the guard's (the authoritative record) and must equal the
+	// fence's roster binding; the claim names only the target region.
 	if region == "" || region != fence.binding.Region || source != fence.record.Box || before.Op.Intent["source_enrollment"] != ref.Enrollment || (before.Op.Exec != fence.record.Box && before.Op.Exec != "none" && before.Op.Exec != "") {
 		return Observed{}, ErrFence
 	}
 	raw, err := json.Marshal(ref)
 	if err != nil {
 		return Observed{}, err
+	}
+	decisionDigest := ""
+	if bound, ok := guard.(interface {
+		ConversionDecisionDigest(context.Context, Observed, string, FenceRef) (string, error)
+	}); ok {
+		decisionDigest, err = bound.ConversionDecisionDigest(ctx, observed, opID, ref)
+		if err != nil {
+			return Observed{}, err
+		}
+		if !isHex64(decisionDigest) {
+			return Observed{}, ErrWrongState
+		}
 	}
 	return Update(ctx, s, observed, func(c *Claim) error {
 		if c.Op.ID != opID || c.Op.Kind != KindMoving || c.Op.Phase != before.Op.Phase {
@@ -115,11 +132,13 @@ func ConvertMovingToRelocating(ctx context.Context, s release.Store, observed Ob
 		c.Op.Journal["source_generation"] = c.Holder.Generation
 		c.Op.Journal["roster_revision"] = strconv.FormatUint(fence.binding.RosterRevision, 10)
 		c.Op.Journal["roster_etag"] = fence.binding.RosterETag
-		if admission := before.Op.Intent["admission_id"]; admission != "" {
-			c.Op.Journal["admission_id"] = admission
-		}
+		c.Op.Journal["app_id"] = before.Op.Intent["app_id"]
+		c.Op.Journal["admission_id"] = before.Op.Intent["admission_id"]
 		c.Op.Journal["conversion_claim_gen"] = strconv.FormatUint(before.Gen, 10)
 		c.Op.Journal["conversion_claim_etag"] = observed.ETag
+		if decisionDigest != "" {
+			c.Op.Journal["conversion_decision_sha256"] = decisionDigest
+		}
 		c.Op.Kind, c.Op.Phase, c.Op.Exec = KindRelocating, "pinning", "none"
 		if c.Op.Intent == nil {
 			c.Op.Intent = map[string]string{}
@@ -145,3 +164,9 @@ func ConvertMovingToRelocating(ctx context.Context, s release.Store, observed Ob
 		return nil
 	})
 }
+
+// Box and Region expose a verified fence's terminated box and its roster
+// region binding, so a caller binds them to the authoritative record rather
+// than to a decoded reference.
+func (v VerifiedFence) Box() string    { return v.record.Box }
+func (v VerifiedFence) Region() string { return v.binding.Region }

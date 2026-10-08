@@ -263,7 +263,7 @@ func (s *Server) keepApp(ctx context.Context, acct *Account, app string, now tim
 	if _, err := s.temporaryLive(ctx, acct, app, now); err != nil {
 		return err
 	}
-	ok, err := s.store.KeepApp(acct.ID, app)
+	ok, err := s.store.KeepAppContext(ctx, acct.ID, app)
 	if err != nil {
 		return err
 	}
@@ -281,7 +281,7 @@ func (s *Server) setAppTTL(ctx context.Context, acct *Account, app string, ttl t
 		return time.Time{}, err
 	}
 	exp := now.Add(ttl).Truncate(time.Second)
-	ok, err := s.store.SetAppExpiry(acct.ID, app, exp)
+	ok, err := s.store.SetAppExpiryContext(ctx, acct.ID, app, exp)
 	if err != nil {
 		return time.Time{}, err
 	}

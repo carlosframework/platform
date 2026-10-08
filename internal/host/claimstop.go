@@ -3,6 +3,7 @@ package host
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostevidence"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -88,6 +90,7 @@ type StopKernelVerifier interface {
 }
 
 type StopReceipt struct {
+	RequestLimitNS      int64     `json:"request_limit_ns"`
 	Region              string    `json:"region,omitempty"`
 	ClaimETag           string    `json:"claim_etag,omitempty"`
 	ObservedBootID      string    `json:"observed_boot_id,omitempty"`
@@ -125,16 +128,18 @@ type StopResult struct {
 }
 
 type ClaimStopCoordinator struct {
-	Guard     hostguard.Guard
-	Claims    StopClaimReader
-	Peers     StopPeerProvider
-	Inventory StopInventoryReader
-	Drainer   StopDrainer
-	Kernel    StopKernelVerifier
-	Evidence  release.Store
-	CarlosUID uint32
-	NewID     func() string
-	Now       func() time.Time
+	EvidenceSigner ed25519.PrivateKey
+	RequestLimit   time.Duration
+	Guard          hostguard.Guard
+	Claims         StopClaimReader
+	Peers          StopPeerProvider
+	Inventory      StopInventoryReader
+	Drainer        StopDrainer
+	Kernel         StopKernelVerifier
+	Evidence       release.Store
+	CarlosUID      uint32
+	NewID          func() string
+	Now            func() time.Time
 }
 
 func stopComponent(s string) bool {
@@ -150,6 +155,9 @@ func stopDigest(s string) bool {
 }
 
 func (c ClaimStopCoordinator) validateRequest(r StopRequest) error {
+	if len(c.EvidenceSigner) != ed25519.PrivateKeySize || c.RequestLimit != hostbox.RequestLimit {
+		return ErrClaimStopUnavailable
+	}
 	if c.CarlosUID == 0 || c.Peers == nil || c.Claims == nil || c.Inventory == nil || c.Drainer == nil || c.Kernel == nil || c.Evidence == nil || c.NewID == nil || c.Now == nil ||
 		!stopComponent(r.Host) || !stopOperationTuple(r.OperationID, r.Phase, r.ObligationID) || !stopComponent(r.Box) ||
 		!stopComponent(r.Enrollment) || r.Incarnation == "" || r.InstallationStamp == 0 || r.WriterSession == 0 ||
@@ -289,7 +297,7 @@ func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest)
 	if evidenceAt.IsZero() || !stopDigest(kernel.InventorySHA256) || !stopDigest(kernel.LocalJournalSHA256) || len(kernel.CgroupIdentities) == 0 {
 		return StopResult{}, ErrClaimStopReceipt
 	}
-	receipt := StopReceipt{Region: req.Region, ClaimETag: target.ClaimETag, ObservedBootID: kernel.ObservedBootID, V: 1, ID: receiptID, Host: req.Host, Incarnation: req.Incarnation,
+	receipt := StopReceipt{RequestLimitNS: int64(c.RequestLimit), Region: req.Region, ClaimETag: target.ClaimETag, ObservedBootID: kernel.ObservedBootID, V: 1, ID: receiptID, Host: req.Host, Incarnation: req.Incarnation,
 		InstallationStamp: req.InstallationStamp, WriterSession: req.WriterSession, OperationID: req.OperationID,
 		Phase: req.Phase, ObligationID: req.ObligationID, Box: req.Box, Enrollment: req.Enrollment,
 		BootID: req.BootID, ControllerID: req.ControllerID, ClaimGen: target.ClaimGen,
@@ -359,19 +367,10 @@ func (c ClaimStopCoordinator) Publish(ctx context.Context, result StopResult) er
 		!bytes.Equal(result.Bytes, mustMarshalStopReceipt(receipt)) {
 		return ErrClaimStopReceipt
 	}
-	if _, err := c.Evidence.Put(ctx, result.Key, result.Bytes, ""); err == nil {
-		return nil
-	} else if !errors.Is(err, release.ErrCASConflict) {
-		return err
+	if len(c.EvidenceSigner) != ed25519.PrivateKeySize || c.RequestLimit != hostbox.RequestLimit || receipt.RequestLimitNS != int64(c.RequestLimit) {
+		return ErrClaimStopUnavailable
 	}
-	body, _, err := c.Evidence.Get(ctx, result.Key)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(body, result.Bytes) {
-		return ErrClaimStopReceipt
-	}
-	return nil
+	return hostevidence.Publish(ctx, c.Evidence, c.EvidenceSigner, result.Key, result.Bytes)
 }
 
 func stopOperationTuple(op, phase, obligation string) bool {

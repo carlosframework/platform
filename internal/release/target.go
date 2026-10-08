@@ -66,7 +66,7 @@ func GetTarget(ctx context.Context, s Store, acct, app string) (*VersionTarget, 
 // SetTarget validates and writes the target. A target must be a bare
 // semver strictly greater than every existing tag — a released version is
 // history, and history is not reopened.
-func SetTarget(ctx context.Context, s Store, acct, app, target, actor string, now time.Time) error {
+func claimRawSetTarget(ctx context.Context, s Store, acct, app, target, actor string, now time.Time) error {
 	t, ok := ParseSemVer(target)
 	if !ok {
 		return fmt.Errorf("version target %q: want MAJOR.MINOR.PATCH, like 0.5.0", target)
@@ -148,4 +148,11 @@ func NextIteration(ctx context.Context, s Store, acct, app string, t SemVer) (st
 		}
 	}
 	return IterationVersion(t, max+1), nil
+}
+func SetTarget(ctx context.Context, s Store, acct, app, target, actor string, now time.Time) (claimResult0 error) {
+	claimResult0 = WithAppMutation(ctx, s, acct, app, "release.SetTarget", func(claimContext context.Context) error {
+		claimResult0 = claimRawSetTarget(claimContext, s, acct, app, target, actor, now)
+		return claimResult0
+	})
+	return
 }

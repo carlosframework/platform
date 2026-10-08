@@ -180,6 +180,9 @@ func KeyIn(acct, app, env string) string {
 // prefix is ours alone, so anything else under it is somebody's hand edit,
 // and a malformed name must not become a bucket coordinate.
 func StoreEnvironments(ctx context.Context, s release.Store, acct, app string) ([]string, error) {
+	if _, enabled := s.(release.AppMutationRunner); enabled {
+		return StrictStoreEnvironments(ctx, s, acct, app)
+	}
 	if !release.ValidAccount(acct) {
 		return nil, fmt.Errorf("objstore: invalid account %q", acct)
 	}
@@ -234,6 +237,16 @@ func Get(ctx context.Context, s release.Store, acct, app string) (*Record, strin
 // Same rule provision.GetRecord applies to a record that lies about its own
 // identity.
 func GetIn(ctx context.Context, s release.Store, acct, app, env string) (*Record, string, error) {
+	_, strict := s.(release.AppMutationRunner)
+	return getIn(ctx, s, acct, app, env, strict)
+}
+
+// StrictGetIn validates the record before it can supply teardown coordinates.
+func StrictGetIn(ctx context.Context, s release.Store, acct, app, env string) (*Record, string, error) {
+	return getIn(ctx, s, acct, app, env, true)
+}
+
+func getIn(ctx context.Context, s release.Store, acct, app, env string, strict bool) (*Record, string, error) {
 	if !release.ValidAccount(acct) {
 		return nil, "", fmt.Errorf("objstore: invalid account %q", acct)
 	}
@@ -255,6 +268,9 @@ func GetIn(ctx context.Context, s release.Store, acct, app, env string) (*Record
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return nil, "", fmt.Errorf("objstore: %s: %w", key, err)
 	}
+	if strict && (rec.Schema < 0 || rec.Schema > Schema || rec.App != app) {
+		return nil, "", fmt.Errorf("%w: %s", ErrStoreInventory, key)
+	}
 	if rec.Environment != env {
 		return nil, "", fmt.Errorf("objstore: %s names environment %q, not %q — refusing to read a record that disagrees with its own key",
 			key, rec.Environment, env)
@@ -265,14 +281,14 @@ func GetIn(ctx context.Context, s release.Store, acct, app, env string) (*Record
 // Put writes the record with the caller's CAS position; etag "" is
 // create-only. Every writer is a read-modify-write, so a lost race is
 // release.ErrCASConflict for the caller to surface, never to absorb.
-func Put(ctx context.Context, s release.Store, acct, app string, rec *Record, etag string) (string, error) {
+func claimRawPut(ctx context.Context, s release.Store, acct, app string, rec *Record, etag string) (string, error) {
 	return PutIn(ctx, s, acct, app, "", rec, etag)
 }
 
 // PutIn writes one store of an app, stamping App and Environment from the key
 // it is writing to — neither is trusted from the caller, so a record can never
 // disagree with where it lives (GetIn refuses one that does).
-func PutIn(ctx context.Context, s release.Store, acct, app, env string, rec *Record, etag string) (string, error) {
+func claimRawPutIn(ctx context.Context, s release.Store, acct, app, env string, rec *Record, etag string) (string, error) {
 	if env != "" && !appconfig.ValidEnvironmentName(env) {
 		return "", fmt.Errorf("objstore: invalid environment %q", env)
 	}
@@ -284,4 +300,60 @@ func PutIn(ctx context.Context, s release.Store, acct, app, env string, rec *Rec
 		return "", err
 	}
 	return s.Put(ctx, KeyIn(acct, app, env), append(body, '\n'), etag)
+}
+func Put(ctx context.Context, s release.Store, acct, app string, rec *Record, etag string) (claimResult0 string, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.Put", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawPut(claimContext, s, acct, app, rec, etag)
+		return claimResult1
+	})
+	return
+}
+func PutIn(ctx context.Context, s release.Store, acct, app, env string, rec *Record, etag string) (claimResult0 string, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.PutIn", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawPutIn(claimContext, s, acct, app, env, rec, etag)
+		return claimResult1
+	})
+	return
+}
+
+// ErrStoreInventory means a store listing or body cannot establish its estate.
+var ErrStoreInventory = errors.New("objstore: invalid store inventory")
+
+// StrictStoreEnvironments validates every listed key and body. A listed
+// record that cannot be read is not evidence of an empty environment.
+func StrictStoreEnvironments(ctx context.Context, s release.Store, acct, app string) ([]string, error) {
+	if !release.ValidAccount(acct) || !release.ValidApp(app) {
+		return nil, ErrStoreInventory
+	}
+	prefix := StoresPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(keys))
+	seen := map[string]bool{}
+	for _, key := range keys {
+		name, ok := strings.CutPrefix(key, prefix)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", ErrStoreInventory, key)
+		}
+		name, ok = strings.CutSuffix(name, ".json")
+		if !ok || !appconfig.ValidEnvironmentName(name) || key != KeyIn(acct, app, name) {
+			return nil, fmt.Errorf("%w: %s", ErrStoreInventory, key)
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		rec, _, err := StrictGetIn(ctx, s, acct, app, name)
+		if err != nil {
+			return nil, err
+		}
+		if rec == nil {
+			return nil, fmt.Errorf("%w: listed record %s is absent", ErrStoreInventory, key)
+		}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out, nil
 }

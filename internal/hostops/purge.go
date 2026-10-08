@@ -194,3 +194,13 @@ func BeginPlacement(id, by, target string, now time.Time, regions, boxes []strin
 		return nil
 	}
 }
+
+func CompleteMetadataPlacement(id, appID string) func(*hostclaim.Claim) error {
+	return func(c *hostclaim.Claim) error {
+		if id == "" || appID == "" || c.Holder == nil || c.Op.Kind != hostclaim.KindPlacing || c.Op.ID != id || c.Op.Intent["app_id"] != appID {
+			return ErrPending
+		}
+		c.Op = hostclaim.Op{Kind: hostclaim.KindServing, Exec: c.Op.Exec, Participants: c.Op.Participants}
+		return nil
+	}
+}

@@ -44,6 +44,11 @@ const domainClaimsPrefix = "email/domain-claims/"
 
 func domainClaimKey(domain string) string { return domainClaimsPrefix + domain + ".json" }
 
+// DomainClaimKey is domainClaimKey for the console's backend boundary, which
+// binds an SES identity or DNS name to the account holding this claim. The
+// caller validates domain (ValidDomain) before building a key from it.
+func DomainClaimKey(domain string) string { return domainClaimKey(domain) }
+
 // DomainClaim is the wire shape at domainClaimKey(Domain) — the global
 // record of which account claimed a sending domain first. Exported (unlike
 // the rest of this file) so ListDomainClaims can hand it to a caller
@@ -89,6 +94,11 @@ func (c *DomainClaim) createdIdentityIn(region string) bool {
 	}
 	return false
 }
+
+// CreatedIdentityIn is createdIdentityIn for the console's backend boundary:
+// a DeleteIdentity is provable only for an identity this claim's walk
+// created, the same rule every delete in this package already applies.
+func (c *DomainClaim) CreatedIdentityIn(region string) bool { return c.createdIdentityIn(region) }
 
 // ErrDomainClaimed is returned by EnsureDomain when the domain's global
 // claim is held by a DIFFERENT account. Deliberately neutral — it never
@@ -447,6 +457,56 @@ func ListDomainClaims(ctx context.Context, s release.Store) ([]DomainClaim, erro
 		if c.Schema > 1 {
 			log.Printf("mail: domain claim %s: schema %d is newer than this binary understands, skipping", key, c.Schema)
 			continue
+		}
+		claims = append(claims, c)
+	}
+	return claims, nil
+}
+
+// ErrDomainInventory is a strict inventory's refusal: some object under the
+// listed prefix could not be read or did not parse as exactly what its key
+// names, so the listing cannot be called complete.
+var ErrDomainInventory = errors.New("mail: domain inventory incomplete")
+
+// StrictDomainClaims is ListDomainClaims for a caller that must see EVERY
+// claim (the enabled purge's readiness, capture and teardown, C6). Any
+// listed object that fails to read, does not parse, carries an unsupported
+// schema, or does not match its own key (domain, account) aborts the whole
+// inventory with ErrDomainInventory instead of being skipped: an unreadable
+// orphan claim must stop a purge, never survive it with its SES identity.
+func StrictDomainClaims(ctx context.Context, s release.Store) ([]DomainClaim, error) {
+	keys, err := s.List(ctx, domainClaimsPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("mail: list domain claims: %w", err)
+	}
+	claims := make([]DomainClaim, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		// A listing may repeat a key (paged or eventually consistent stores);
+		// one claim must count once, never twice.
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		domain, ok := strings.CutSuffix(strings.TrimPrefix(key, domainClaimsPrefix), ".json")
+		if !strings.HasPrefix(key, domainClaimsPrefix) || !ok || !ValidDomain(domain) || key != domainClaimKey(domain) {
+			return nil, fmt.Errorf("%w: unexpected claim key %q", ErrDomainInventory, key)
+		}
+		raw, _, err := s.Get(ctx, key)
+		if err != nil {
+			return nil, fmt.Errorf("%w: claim %s: %v", ErrDomainInventory, key, err)
+		}
+		var c DomainClaim
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return nil, fmt.Errorf("%w: claim %s: unparseable: %v", ErrDomainInventory, key, err)
+		}
+		// Schema 0 is a claim written before the field existed, which the
+		// single-claim reader (getDomainClaimETag) also accepts. App is
+		// attribution and may be empty on such a claim; when present it must
+		// be a valid app name, since purge and teardown match on it.
+		if c.Schema < 0 || c.Schema > 1 || c.Domain != domain || !release.ValidAccount(c.Account) ||
+			(c.App != "" && !release.ValidApp(c.App)) {
+			return nil, fmt.Errorf("%w: claim %s: unsupported or mismatched body", ErrDomainInventory, key)
 		}
 		claims = append(claims, c)
 	}

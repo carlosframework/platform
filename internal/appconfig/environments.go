@@ -84,7 +84,7 @@ func LoadEnvironment(ctx context.Context, s release.Store, acct, app, envName st
 // same CAS read-modify-write path SetEnv/SetSecret/Unset use for the default
 // bundle (applyAt) — a named environment gets the same racing-write
 // ErrCASConflict discipline the default bundle already has.
-func SaveEnvironment(ctx context.Context, s release.Store, acct, app, envName string, sets map[string]Var, unsets []string) error {
+func claimRawSaveEnvironment(ctx context.Context, s release.Store, acct, app, envName string, sets map[string]Var, unsets []string) error {
 	_, err := applyEnvironment(ctx, s, acct, app, envName, sets, unsets)
 	return err
 }
@@ -95,7 +95,7 @@ func SaveEnvironment(ctx context.Context, s release.Store, acct, app, envName st
 // (2026-08-02 review, MINOR 9) — and because a bundle that does not exist is
 // refused here rather than minted (applyAt's doc comment has the why; a
 // phantom bundle satisfies `carlos route -environment`'s existence rail).
-func UnsetEnvironment(ctx context.Context, s release.Store, acct, app, envName string, keys []string) (int, error) {
+func claimRawUnsetEnvironment(ctx context.Context, s release.Store, acct, app, envName string, keys []string) (int, error) {
 	return applyEnvironment(ctx, s, acct, app, envName, nil, keys)
 }
 
@@ -212,4 +212,18 @@ func loadMergedETags(ctx context.Context, s release.Store, acct, app, envName st
 		merged.Vars[k] = v
 	}
 	return merged, defETag, envETag, nil
+}
+func SaveEnvironment(ctx context.Context, s release.Store, acct, app, envName string, sets map[string]Var, unsets []string) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "appconfig.SaveEnvironment", func(claimContext context.Context) error {
+		claimResult0 = claimRawSaveEnvironment(claimContext, s, acct, app, envName, sets, unsets)
+		return claimResult0
+	})
+	return
+}
+func UnsetEnvironment(ctx context.Context, s release.Store, acct, app, envName string, keys []string) (claimResult0 int, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "appconfig.UnsetEnvironment", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawUnsetEnvironment(claimContext, s, acct, app, envName, keys)
+		return claimResult1
+	})
+	return
 }

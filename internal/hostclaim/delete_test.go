@@ -86,9 +86,9 @@ func TestIncompleteTouchedParksEverywhere(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertParkingTargets(t, o.Claim.Obligations, []Obligation{
-		{Op: "op_d1", Kind: "park-replica", Region: "ie", Owner: "region:ie"},
-		{Op: "op_d1", Kind: "park-replica", Region: "uk", Owner: "region:uk"},
-		{Op: "op_d1", Kind: "park-replica", Region: "us", Owner: "region:us"},
+		{ParkTarget: "instances/" + testHost + "/" + o.Claim.Holder.Incarnation, Op: "op_d1", Kind: "park-replica", Region: "ie", Owner: "region:ie"},
+		{ParkTarget: "instances/" + testHost + "/" + o.Claim.Holder.Incarnation, Op: "op_d1", Kind: "park-replica", Region: "uk", Owner: "region:uk"},
+		{ParkTarget: "instances/" + testHost + "/" + o.Claim.Holder.Incarnation, Op: "op_d1", Kind: "park-replica", Region: "us", Owner: "region:us"},
 		{Op: "op_d1", Kind: "park-local", Box: "adi-knitting", Owner: "box:adi-knitting"},
 		{Op: "op_d1", Kind: "park-local", Box: "b1", Owner: "box:b1"},
 		{Op: "op_d1", Kind: "park-local", Box: "b2", Owner: "box:b2"},
@@ -179,9 +179,9 @@ func TestIncompleteAdoptionPreservesParkingTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertParkingTargets(t, o.Claim.Obligations, []Obligation{
-		{Op: "op_adopt", Kind: "park-replica", Region: "uk", Owner: "region:uk"},
+		{ParkTarget: "instances/" + testHost, Op: "op_adopt", Kind: "park-replica", Region: "uk", Owner: "region:uk"},
 		{Op: "op_adopt", Kind: "park-local", Box: "B2", Owner: "box:B2"},
-		{Op: "op_d", Kind: "park-replica", Region: "ie", Owner: "region:ie"},
+		{ParkTarget: "instances/" + testHost, Op: "op_d", Kind: "park-replica", Region: "ie", Owner: "region:ie"},
 		{Op: "op_d", Kind: "park-local", Box: "B0", Owner: "box:B0"},
 	})
 	for _, ob := range o.Claim.Obligations {

@@ -11,6 +11,9 @@ import (
 )
 
 func (s *Server) retireHostRecord(ctx context.Context, ref provision.RetireRef) error {
+	if s.cfg.HostClaim {
+		return s.retireClaimHostRecord(ctx, ref)
+	}
 	var claims provision.ClaimRetirer
 	if s.cfg.HostClaimOps != nil {
 		claims = s.cfg.HostClaimOps
@@ -58,6 +61,9 @@ func (s *Server) claimRecoveryPass(ctx context.Context) error {
 	}
 	if s.cfg.HostClaimRecovery == nil {
 		return hostops.ErrContract
+	}
+	if a := s.cfg.ClaimAuthority; a != nil && a.Control != nil {
+		return a.Control.RecoveryPass(ctx, *s.cfg.HostClaimRecovery)
 	}
 	return s.cfg.HostClaimRecovery.Pass(ctx)
 }

@@ -40,7 +40,7 @@ func AppTombstoneKey(acct, app string) string {
 // TrashApp writes the trash marker, create-only. Trashing an app that is
 // already in the trash is a no-op that does NOT move the cooloff clock or
 // rewrite the actor — the first trash is the one on record.
-func TrashApp(ctx context.Context, s Store, acct, app, actor string, now time.Time) error {
+func claimRawTrashApp(ctx context.Context, s Store, acct, app, actor string, now time.Time) error {
 	body, err := json.Marshal(AppTombstone{
 		Schema: 1, Account: acct, App: app, DeletedAt: now.UTC(), Actor: actor,
 	})
@@ -295,4 +295,11 @@ func purgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app str
 		}
 	}
 	return s.Delete(ctx, marker)
+}
+func TrashApp(ctx context.Context, s Store, acct, app, actor string, now time.Time) (claimResult0 error) {
+	claimResult0 = WithAppMutation(ctx, s, acct, app, "release.TrashApp", func(claimContext context.Context) error {
+		claimResult0 = claimRawTrashApp(claimContext, s, acct, app, actor, now)
+		return claimResult0
+	})
+	return
 }

@@ -169,7 +169,7 @@ func (s *Server) expireOne(ctx context.Context, r AppRow, now time.Time, ev evid
 		log.Printf("console: expiry pass: re-read marker %s/%s: %v", r.Sqid, r.App, err)
 		return
 	}
-	if ok, err := s.store.ExpireAppRow(r.AccountID, r.App, tomb.DeletedAt); err != nil || !ok {
+	if ok, err := s.store.ExpireAppRowContext(ctx, r.AccountID, r.App, tomb.DeletedAt); err != nil || !ok {
 		// The marker stands and the row is live. The next door or pass to
 		// touch the app settles it, with the temporary window (spec §5).
 		log.Printf("console: expiry pass: mark %s/%s trashed: changed=%v err=%v", r.Sqid, r.App, ok, err)

@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/carlosframework/platform/internal/controlname"
 	"log"
 	"net"
 	"os"
@@ -24,11 +23,11 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
-
+	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // Record is the wire shape at apps/<sqid>/<app>/instances/<host>.json — one
@@ -798,7 +797,7 @@ func GetManifestETag(ctx context.Context, s release.Store, acct, app string) (*M
 // etag, put, one retry on a lost race), the WriteAccountManifest shape,
 // because unlike a record this object is meant to be overwritten as an
 // operator adjusts policy, not created once.
-func PutManifest(ctx context.Context, s release.Store, acct, app string, m Manifest) error {
+func claimRawPutManifest(ctx context.Context, s release.Store, acct, app string, m Manifest) error {
 	key := ManifestKey(acct, app)
 	body, err := json.Marshal(m)
 	if err != nil {
@@ -831,7 +830,7 @@ func PutManifest(ctx context.Context, s release.Store, acct, app string, m Manif
 // only honest if nothing can slip in between the check and the write
 // (review 2026-08-06 — an operator's store-mode manifest landing in that
 // window must never be silently re-homed).
-func PutManifestIfMatch(ctx context.Context, s release.Store, acct, app string, m Manifest, etag string) error {
+func claimRawPutManifestIfMatch(ctx context.Context, s release.Store, acct, app string, m Manifest, etag string) error {
 	body, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -971,6 +970,10 @@ type MoveState struct {
 
 	Rollback *MoveRollback `json:"rollback,omitempty"`
 	Reason   string        `json:"reason,omitempty"`
+
+	// Relocation is the durable pre-flip conversion decision
+	// (move_relocation.go). It never installs anything.
+	Relocation *MoveRelocationDecision `json:"relocation,omitempty"`
 }
 
 // MoveInputs (what the target was checked against, §7.3 T3) is NOT
@@ -1417,7 +1420,7 @@ func DeleteRecord(ctx context.Context, s release.Store, acct, app, host string) 
 // An empty etag is rejected rather than quietly becoming a create-only Put:
 // this verb is "rewrite what I read", and a caller that reached here with no
 // etag read nothing.
-func UpdateRecord(ctx context.Context, s release.Store, rec Record, etag string) error {
+func claimRawUpdateRecord(ctx context.Context, s release.Store, rec Record, etag string) error {
 	if etag == "" {
 		return fmt.Errorf("provision: update %s/%s/%s: no etag — an update must be guarded by the read it was decided from",
 			rec.Account, rec.App, rec.Host)
@@ -1677,4 +1680,18 @@ func LongestSocketAddress() int {
 		}
 	}
 	return longest
+}
+func PutManifest(ctx context.Context, s release.Store, acct, app string, m Manifest) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "provision.PutManifest", func(claimContext context.Context) error {
+		claimResult0 = claimRawPutManifest(claimContext, s, acct, app, m)
+		return claimResult0
+	})
+	return
+}
+func PutManifestIfMatch(ctx context.Context, s release.Store, acct, app string, m Manifest, etag string) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "provision.PutManifestIfMatch", func(claimContext context.Context) error {
+		claimResult0 = claimRawPutManifestIfMatch(claimContext, s, acct, app, m, etag)
+		return claimResult0
+	})
+	return
 }

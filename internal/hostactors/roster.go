@@ -5,15 +5,16 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
-	"github.com/carlosframework/platform/internal/boxid"
-	"github.com/carlosframework/platform/internal/hostquarantine"
-	"github.com/carlosframework/platform/internal/release"
 	"math"
 	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/boxid"
+	"github.com/carlosframework/platform/internal/hostquarantine"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 const Key = "control/host-actors.json"
@@ -57,6 +58,7 @@ type Reservation struct {
 	Hashes            map[string][]string        `json:"hashes,omitempty"`
 }
 type Roster struct {
+	RequestLimitNS     int64                        `json:"request_limit_ns,omitempty"`
 	EnrollmentAttempts map[string]EnrollmentAttempt `json:"enrollment_attempts,omitempty"`
 	Publication        string                       `json:"publication,omitempty"`
 	FloorSHA256        string                       `json:"floor_sha256,omitempty"`

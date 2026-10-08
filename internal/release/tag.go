@@ -110,7 +110,7 @@ func writeTag(ctx context.Context, s Store, acct, app string, t *Tag) error {
 //	                     target auto-advances to the next patch —
 //	                     best-effort, and never past a target the
 //	                     operator already raised.
-func EnsureTag(ctx context.Context, s Store, acct, app, releaseVersion, actor string, now time.Time) (*Tag, bool, error) {
+func claimRawEnsureTag(ctx context.Context, s Store, acct, app, releaseVersion, actor string, now time.Time) (*Tag, bool, error) {
 	target, n, ok := SplitIteration(releaseVersion)
 	if !ok {
 		return nil, false, nil
@@ -184,4 +184,11 @@ func EnsureTag(ctx context.Context, s Store, acct, app, releaseVersion, actor st
 		}
 	}
 	return tag, true, nil
+}
+func EnsureTag(ctx context.Context, s Store, acct, app, releaseVersion, actor string, now time.Time) (claimResult0 *Tag, claimResult1 bool, claimResult2 error) {
+	claimResult2 = WithAppMutation(ctx, s, acct, app, "release.EnsureTag", func(claimContext context.Context) error {
+		claimResult0, claimResult1, claimResult2 = claimRawEnsureTag(claimContext, s, acct, app, releaseVersion, actor, now)
+		return claimResult2
+	})
+	return
 }

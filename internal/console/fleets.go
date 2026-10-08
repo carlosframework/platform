@@ -36,6 +36,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -607,7 +608,34 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	// the ORDER MATTERS paragraph above applies to routes-before-records, one
 	// step earlier: a concurrent instance-create must never inherit a target
 	// this request has not actually committed to.
-	if err := s.store.SetAppPlacement(acct.ID, app, target); err != nil {
+	if s.cfg.HostClaim {
+		if s.cfg.ClaimPlacement == nil {
+			return http.StatusServiceUnavailable, hostops.ErrContract.Error()
+		}
+		id, err := s.cfg.ClaimPlacement.Start(ctx, acct.Sqid, app, target, "console")
+		if err != nil && !errors.Is(err, hostops.ErrPending) {
+			return http.StatusConflict, err.Error()
+		}
+		if id == "" {
+			return http.StatusConflict, hostops.ErrPending.Error()
+		}
+		appID, err := s.store.ClaimAppID(acct.ID, app)
+		if err != nil {
+			return http.StatusServiceUnavailable, err.Error()
+		}
+		admission, err := hostops.ReadAdmission(ctx, s.cfg.Releases, acct.Sqid, app, appID)
+		if err != nil {
+			return http.StatusServiceUnavailable, err.Error()
+		}
+		if admission.Value.Op == nil {
+			return 0, ""
+		}
+		if admission.Value.Op.ID != id {
+			return http.StatusConflict, hostops.ErrPending.Error()
+		}
+		return http.StatusAccepted, id
+	}
+	if err := s.store.SetAppPlacementContext(ctx, acct.ID, app, target); err != nil {
 		log.Printf("console: place %s/%s: set placement: %v", acct.Sqid, app, err)
 		return http.StatusInternalServerError, "could not record placement — try again"
 	}
@@ -692,6 +720,9 @@ func (s *Server) handleAPIPlace(w http.ResponseWriter, r *http.Request) {
 		// not-found, never a JSON message of its own.
 		http.NotFound(w, r)
 		return
+	case status == http.StatusAccepted:
+		writeJSON(w, http.StatusAccepted, map[string]any{"operation_id": msg, "phase": "pending"})
+		return
 	case status != 0:
 		jsonError(w, status, msg)
 		return
@@ -750,6 +781,9 @@ func (s *Server) handleAppPlace(w http.ResponseWriter, r *http.Request) {
 	case status == http.StatusNotFound:
 		http.NotFound(w, r)
 		return
+	case status == http.StatusAccepted:
+		writeJSON(w, http.StatusAccepted, map[string]any{"operation_id": msg, "phase": "pending"})
+		return
 	case status != 0:
 		back("err", msg)
 		return
@@ -795,6 +829,9 @@ func (s *Server) handleFleetPlacePage(w http.ResponseWriter, r *http.Request) {
 	switch status, msg := s.placeAppTarget(r.Context(), acct, app, target); {
 	case status == http.StatusNotFound:
 		http.NotFound(w, r)
+		return
+	case status == http.StatusAccepted:
+		writeJSON(w, http.StatusAccepted, map[string]any{"operation_id": msg, "phase": "pending"})
 		return
 	case status != 0:
 		back("err", msg)

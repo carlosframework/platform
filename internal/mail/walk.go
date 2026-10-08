@@ -163,7 +163,7 @@ func platformNameOwnedBy(d Deployment, domain, acct string) bool {
 // claim AFTER EnsureIdentity (the reverse order) would not close this: two
 // accounts could each mint an identity and only discover the conflict from
 // the fleet, by which point both already hold a working ARN.
-func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
+func claimUnserializedEnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
 	d Deployment, acct, app, domain string, now time.Time) (*DomainRecord, []dnsrec.Record, error) {
 
 	if !release.ValidAccount(acct) {
@@ -415,7 +415,7 @@ func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.
 // whose policy could be stale. An app that IS provisioned and whose grant
 // cannot be computed is an error, not a skip — that is a policy this
 // function was asked to refresh and could not.
-func RefreshPolicies(ctx context.Context, s release.Store, p Provisioner, acct string, apps []string) error {
+func claimUnserializedRefreshPolicies(ctx context.Context, s release.Store, p Provisioner, acct string, apps []string) error {
 	for _, app := range apps {
 		rec, _, err := Get(ctx, s, acct, app)
 		if err != nil {
@@ -481,7 +481,7 @@ func ConfigSetName(acct string) string { return "carlos-" + acct }
 // The status is recomputed from scratch each call rather than latched, so a
 // domain that SES later reports FAILED leaves verified, and one that
 // recovers leaves failed.
-func VerifyDomain(ctx context.Context, s release.Store, p Provisioner, d Deployment,
+func claimUnserializedVerifyDomain(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	acct, domain, region string, now time.Time) (*DomainRecord, error) {
 
 	rec, etag, err := GetDomain(ctx, s, acct, domain)
@@ -609,7 +609,7 @@ func SMTPHost(region string) string { return "email-smtp." + region + ".amazonaw
 // Declare records the member's half. It does NOT validate the From address
 // against a domain, because a member may declare before any domain is
 // verified; Enable is where the two meet and where a mismatch is refused.
-func Declare(ctx context.Context, s release.Store, acct, app, envPrefix, from, actor string,
+func claimUnserializedDeclare(ctx context.Context, s release.Store, acct, app, envPrefix, from, actor string,
 	now time.Time) (*Record, error) {
 
 	if envPrefix == "" {
@@ -653,7 +653,14 @@ func Declare(ctx context.Context, s release.Store, acct, app, envPrefix, from, a
 // grantedDomains is every domain in the account whose record names this app
 // and which has at least one VERIFIED region.
 func grantedDomains(ctx context.Context, s release.Store, acct, app string) ([]*DomainRecord, error) {
-	all, err := ListDomains(ctx, s, acct)
+	// Enabled: a record that cannot be read must not silently drop a domain
+	// from a policy about to be written wholesale (a shrink). The preflight
+	// already read strictly; this keeps the read itself honest.
+	list := ListDomains
+	if _, enabled := s.(ClaimMailStore); enabled {
+		list = StrictListDomains
+	}
+	all, err := list(ctx, s, acct)
 	if err != nil {
 		return nil, err
 	}
@@ -738,7 +745,7 @@ func EnvDelivered(ctx context.Context, s release.Store, acct, app, prefix, wantK
 // checked; anything less and the rest of the walk runs too, because a
 // missing or stale variable means the app cannot send what the record
 // promises.
-func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+func claimUnserializedEnable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
 	d Deployment, acct, app string, now time.Time) (*Record, error) {
 
 	rec, etag, err := Get(ctx, s, acct, app)
@@ -886,7 +893,7 @@ func containsString(xs []string, want string) bool {
 // entire reason Source exists: an operator raising a cap is a decision, and
 // a nightly tier pass that flattened it back would revoke that decision
 // silently, days later, with nothing to point at.
-func ApplyGrant(ctx context.Context, s release.Store, acct, app string,
+func claimUnserializedApplyGrant(ctx context.Context, s release.Store, acct, app string,
 	domains []string, dailyCap int, source, actor string, now time.Time) (*Record, error) {
 
 	rec, etag, err := Get(ctx, s, acct, app)
@@ -993,7 +1000,7 @@ func enforceKeyActive(ctx context.Context, p Provisioner, user, keyID string, ac
 //
 // The overlap consumes IAM's ceiling of two access keys per user, which is
 // exactly why standalone credentials get their own principal.
-func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+func claimUnserializedRotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
 	d Deployment, acct, app string, now time.Time) (*Record, error) {
 
 	rec, etag, err := Get(ctx, s, acct, app)
@@ -1047,7 +1054,7 @@ func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 // RotateFinish closes the two-key window. This is the only walk that
 // destroys a credential an app might still be using, which is why it is a
 // separate, explicit verb rather than the tail of Rotate.
-func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app string) (*Record, error) {
+func claimUnserializedRotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app string) (*Record, error) {
 	rec, etag, err := Get(ctx, s, acct, app)
 	if err != nil {
 		return nil, err
@@ -1077,7 +1084,7 @@ var ErrPerInstance = errors.New("mail: the app sender is in per-instance mode")
 // SetPaused stops or resumes the APP sender, which is every sender an app
 // has until instance senders exist. Its signature is unchanged so the
 // operator door and the limiter keep calling it exactly as they did.
-func SetPaused(ctx context.Context, s release.Store, p Provisioner,
+func claimUnserializedSetPaused(ctx context.Context, s release.Store, p Provisioner,
 	acct, app string, paused bool, kind string, now time.Time) (*Record, error) {
 
 	sn, err := SetSenderPaused(ctx, s, p, acct, app, SenderAppID, paused, kind, now)
@@ -1110,7 +1117,7 @@ func SetPaused(ctx context.Context, s release.Store, p Provisioner,
 // A resume is refused while PerInstance is set: the app's instances still
 // hold this credential, and re-arming it is exactly what per-instance mode
 // exists to prevent. A pause is always allowed.
-func SetSenderPaused(ctx context.Context, s release.Store, p Provisioner,
+func claimUnserializedSetSenderPaused(ctx context.Context, s release.Store, p Provisioner,
 	acct, app, sender string, paused bool, kind string, now time.Time) (*Sender, error) {
 
 	sn, etag, err := GetSender(ctx, s, acct, app, sender)
@@ -1151,7 +1158,7 @@ func SetSenderPaused(ctx context.Context, s release.Store, p Provisioner,
 }
 
 // CreateStandalone mints a displayed credential on its OWN IAM principal.
-func CreateStandalone(ctx context.Context, s release.Store, p Provisioner, d Deployment,
+func claimUnserializedCreateStandalone(ctx context.Context, s release.Store, p Provisioner, d Deployment,
 	acct, app, name, actor string, now time.Time) (StandaloneCreds, error) {
 
 	// A credential name is not an env prefix — this is just
@@ -1247,9 +1254,12 @@ var standaloneNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,30}$`)
 
 func validStandaloneName(n string) bool { return standaloneNameRe.MatchString(n) }
 
+// ValidStandaloneName is validStandaloneName for callers outside the package.
+func ValidStandaloneName(n string) bool { return validStandaloneName(n) }
+
 // RevokeStandalone deletes one displayed credential and its principal. It
 // cannot disturb delivery, which is the point of the separate user.
-func RevokeStandalone(ctx context.Context, s release.Store, p Provisioner, acct, app, name string) error {
+func claimUnserializedRevokeStandalone(ctx context.Context, s release.Store, p Provisioner, acct, app, name string) error {
 	rec, etag, err := Get(ctx, s, acct, app)
 	if err != nil {
 		return err
@@ -1460,8 +1470,26 @@ func detachDomainApp(ctx context.Context, s release.Store, p Provisioner, w dnsr
 // automatically on a half-failure; the caller must retry it to completion.
 // A reconciler that notices and repairs a half-torn-down app is out of
 // scope here.
-func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
+func claimUnserializedTeardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
 	d Deployment, acct, app string) error {
+
+	// Enabled: complete inventories (C6). A record or claim that cannot be
+	// read must stop the teardown, not be skipped and outlive it. Checked
+	// before the first effect, and read again where each list is used.
+	_, strict := s.(ClaimMailStore)
+	listDomains, listClaims := ListDomains, ListDomainClaims
+	if strict {
+		listDomains = StrictListDomains
+		listClaims = func(ctx context.Context, s release.Store) ([]DomainClaim, error) {
+			return StrictDomainClaims(ctx, s)
+		}
+		if _, err := listDomains(ctx, s, acct); err != nil {
+			return err
+		}
+		if _, err := listClaims(ctx, s); err != nil {
+			return err
+		}
+	}
 
 	rec, _, err := Get(ctx, s, acct, app)
 	if err != nil {
@@ -1490,7 +1518,7 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 		}
 	}
 
-	domains, err := ListDomains(ctx, s, acct)
+	domains, err := listDomains(ctx, s, acct)
 	if err != nil {
 		return err
 	}
@@ -1549,7 +1577,7 @@ func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writ
 	// DomainClaim.App now carries that attribution (set once, at claimDomain's
 	// first write, never rewritten by a later idempotent re-claim), so the
 	// sweep only ever releases a claim THIS app created.
-	claims, err := ListDomainClaims(ctx, s)
+	claims, err := listClaims(ctx, s)
 	if err != nil {
 		return err
 	}
@@ -1674,7 +1702,7 @@ type DomainRemoval struct {
 // (RefreshPolicies) failed. Re-running this verb would then answer
 // ErrDomainNotReferenced, correctly — the owed repair is `carlos email
 // enable`, which rewrites that policy wholesale on every call.
-func RemoveDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
+func claimUnserializedRemoveDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
 	d Deployment, acct, app, domain string) (*DomainRemoval, error) {
 
 	if !release.ValidAccount(acct) {
@@ -1787,4 +1815,262 @@ func removeOrphanedClaim(ctx context.Context, s release.Store, p Provisioner,
 	return &DomainRemoval{
 		Domain: domain, Kind: DomainKindFor(d, domain), TornDown: true, ClaimOnly: true,
 	}, nil
+}
+
+func EnsureDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
+	d Deployment, acct, app, domain string, now time.Time) (*DomainRecord, []dnsrec.Record, error) {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedEnsureDomain(ctx, s, p, w, d, acct, app, domain, now)
+	}
+	var claimResult0 *DomainRecord
+	var claimResult1 []dnsrec.Record
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}, Domain: domain, Refresh: true}, func(ctx context.Context) error {
+			if p != nil {
+				p = claimMarkedProvisioner{raw: p}
+			}
+			if w != nil {
+				w = claimMarkedWriter{raw: w}
+			}
+			var err error
+			claimResult0, claimResult1, err = claimUnserializedEnsureDomain(ctx, s, p, w, d, acct, app, domain, now)
+			return err
+		})
+	})
+	return claimResult0, claimResult1, claimErr
+}
+
+func RefreshPolicies(ctx context.Context, s release.Store, p Provisioner, acct string, apps []string) error {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedRefreshPolicies(ctx, s, p, acct, apps)
+	}
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: apps, Refresh: true}, func(ctx context.Context) error {
+			if p != nil {
+				p = claimMarkedProvisioner{raw: p}
+			}
+			return claimUnserializedRefreshPolicies(ctx, s, p, acct, apps)
+		})
+	})
+	return claimErr
+}
+
+func VerifyDomain(ctx context.Context, s release.Store, p Provisioner, d Deployment,
+	acct, domain, region string, now time.Time) (*DomainRecord, error) {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedVerifyDomain(ctx, s, p, d, acct, domain, region, now)
+	}
+	var claimResult0 *DomainRecord
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Domain: domain, Refresh: true}, func(ctx context.Context) error {
+			if p != nil {
+				p = claimMarkedProvisioner{raw: p}
+			}
+			var err error
+			claimResult0, err = claimUnserializedVerifyDomain(ctx, s, p, d, acct, domain, region, now)
+			return err
+		})
+	})
+	return claimResult0, claimErr
+}
+
+func Declare(ctx context.Context, s release.Store, acct, app, envPrefix, from, actor string,
+	now time.Time) (*Record, error) {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedDeclare(ctx, s, acct, app, envPrefix, from, actor, now)
+	}
+	var claimResult0 *Record
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}}, func(ctx context.Context) error {
+			var err error
+			claimResult0, err = claimUnserializedDeclare(ctx, s, acct, app, envPrefix, from, actor, now)
+			return err
+		})
+	})
+	return claimResult0, claimErr
+}
+
+func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+	d Deployment, acct, app string, now time.Time) (*Record, error) {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedEnable(ctx, s, p, sealPub, d, acct, app, now)
+	}
+	var claimResult0 *Record
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}, Refresh: true}, func(ctx context.Context) error {
+			if p != nil {
+				p = claimMarkedProvisioner{raw: p}
+			}
+			var err error
+			claimResult0, err = claimUnserializedEnable(ctx, s, p, sealPub, d, acct, app, now)
+			return err
+		})
+	})
+	return claimResult0, claimErr
+}
+
+func ApplyGrant(ctx context.Context, s release.Store, acct, app string,
+	domains []string, dailyCap int, source, actor string, now time.Time) (*Record, error) {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedApplyGrant(ctx, s, acct, app, domains, dailyCap, source, actor, now)
+	}
+	var claimResult0 *Record
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}}, func(ctx context.Context) error {
+			var err error
+			claimResult0, err = claimUnserializedApplyGrant(ctx, s, acct, app, domains, dailyCap, source, actor, now)
+			return err
+		})
+	})
+	return claimResult0, claimErr
+}
+
+func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+	d Deployment, acct, app string, now time.Time) (*Record, error) {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedRotate(ctx, s, p, sealPub, d, acct, app, now)
+	}
+	var claimResult0 *Record
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}}, func(ctx context.Context) error {
+			if p != nil {
+				p = claimMarkedProvisioner{raw: p}
+			}
+			var err error
+			claimResult0, err = claimUnserializedRotate(ctx, s, p, sealPub, d, acct, app, now)
+			return err
+		})
+	})
+	return claimResult0, claimErr
+}
+
+func RotateFinish(ctx context.Context, s release.Store, p Provisioner, acct, app string) (*Record, error) {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedRotateFinish(ctx, s, p, acct, app)
+	}
+	var claimResult0 *Record
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}}, func(ctx context.Context) error {
+			if p != nil {
+				p = claimMarkedProvisioner{raw: p}
+			}
+			var err error
+			claimResult0, err = claimUnserializedRotateFinish(ctx, s, p, acct, app)
+			return err
+		})
+	})
+	return claimResult0, claimErr
+}
+
+func SetPaused(ctx context.Context, s release.Store, p Provisioner,
+	acct, app string, paused bool, kind string, now time.Time) (*Record, error) {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedSetPaused(ctx, s, p, acct, app, paused, kind, now)
+	}
+	var claimResult0 *Record
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}}, func(ctx context.Context) error {
+			if p != nil {
+				p = claimMarkedProvisioner{raw: p}
+			}
+			var err error
+			claimResult0, err = claimUnserializedSetPaused(ctx, s, p, acct, app, paused, kind, now)
+			return err
+		})
+	})
+	return claimResult0, claimErr
+}
+
+func SetSenderPaused(ctx context.Context, s release.Store, p Provisioner,
+	acct, app, sender string, paused bool, kind string, now time.Time) (*Sender, error) {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedSetSenderPaused(ctx, s, p, acct, app, sender, paused, kind, now)
+	}
+	var claimResult0 *Sender
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}}, func(ctx context.Context) error {
+			if p != nil {
+				p = claimMarkedProvisioner{raw: p}
+			}
+			var err error
+			claimResult0, err = claimUnserializedSetSenderPaused(ctx, s, p, acct, app, sender, paused, kind, now)
+			return err
+		})
+	})
+	return claimResult0, claimErr
+}
+
+func CreateStandalone(ctx context.Context, s release.Store, p Provisioner, d Deployment,
+	acct, app, name, actor string, now time.Time) (StandaloneCreds, error) {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedCreateStandalone(ctx, s, p, d, acct, app, name, actor, now)
+	}
+	var claimResult0 StandaloneCreds
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}, Refresh: true}, func(ctx context.Context) error {
+			if p != nil {
+				p = claimMarkedProvisioner{raw: p}
+			}
+			var err error
+			claimResult0, err = claimUnserializedCreateStandalone(ctx, s, p, d, acct, app, name, actor, now)
+			return err
+		})
+	})
+	return claimResult0, claimErr
+}
+
+func RevokeStandalone(ctx context.Context, s release.Store, p Provisioner, acct, app, name string) error {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedRevokeStandalone(ctx, s, p, acct, app, name)
+	}
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}}, func(ctx context.Context) error {
+			if p != nil {
+				p = claimMarkedProvisioner{raw: p}
+			}
+			return claimUnserializedRevokeStandalone(ctx, s, p, acct, app, name)
+		})
+	})
+	return claimErr
+}
+
+func Teardown(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
+	d Deployment, acct, app string) error {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedTeardown(ctx, s, p, w, d, acct, app)
+	}
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}, AppDomains: app}, func(ctx context.Context) error {
+			if p != nil {
+				p = claimMarkedProvisioner{raw: p}
+			}
+			if w != nil {
+				w = claimMarkedWriter{raw: w}
+			}
+			return claimUnserializedTeardown(ctx, s, p, w, d, acct, app)
+		})
+	})
+	return claimErr
+}
+
+func RemoveDomain(ctx context.Context, s release.Store, p Provisioner, w dnsrec.Writer,
+	d Deployment, acct, app, domain string) (*DomainRemoval, error) {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedRemoveDomain(ctx, s, p, w, d, acct, app, domain)
+	}
+	var claimResult0 *DomainRemoval
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}, Domain: domain, Refresh: true}, func(ctx context.Context) error {
+			if p != nil {
+				p = claimMarkedProvisioner{raw: p}
+			}
+			if w != nil {
+				w = claimMarkedWriter{raw: w}
+			}
+			var err error
+			claimResult0, err = claimUnserializedRemoveDomain(ctx, s, p, w, d, acct, app, domain)
+			return err
+		})
+	})
+	return claimResult0, claimErr
 }

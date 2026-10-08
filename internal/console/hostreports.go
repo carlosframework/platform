@@ -5,19 +5,29 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/carlosframework/platform/internal/hostactors"
-	"github.com/carlosframework/platform/internal/hostfloor"
-	"github.com/carlosframework/platform/internal/release"
-	"github.com/carlosframework/platform/internal/version"
 	"log"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/hostactors"
+	"github.com/carlosframework/platform/internal/hostfloor"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/version"
 )
 
+// hostRunningImage is the census's seam for what this process is running. It
+// is nil in production, where the console reads its guard files off the box
+// (/opt/carlos/system/guard and the systemd drop-in); a test that has no box
+// installs one, so the worker's real write path can be exercised.
+var hostRunningImage func() (hostfloor.Running, error)
+
 func (s *Server) localHostReport(ctx context.Context) (hostactors.Report, error) {
+	if hostRunningImage != nil {
+		return s.hostReport(ctx, hostRunningImage)
+	}
 	disk := hostfloor.Disk{Dir: filepath.Join(release.OptDir(), "system", "guard"), Bucket: s.cfg.Bucket, PublicKey: s.cfg.ReleasePub}
 	return s.hostReport(ctx, func() (hostfloor.Running, error) {
 		return disk.Running(version.Build, runtime.GOOS+"-"+runtime.GOARCH, "console")

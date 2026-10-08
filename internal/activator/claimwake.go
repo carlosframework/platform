@@ -99,6 +99,9 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 		stopErr := r.StopForeign(ctx, e.host)
 		return nil, errors.Join(hostbox.ErrChanged, stopErr)
 	}
+	if e.route.WakeIncarnation != "" && (observed.Claim == nil || observed.Claim.Holder == nil || observed.Claim.Holder.Incarnation != e.route.WakeIncarnation) {
+		return nil, hostbox.ErrChanged
+	}
 	if err := hostbox.WakePhase(observed.Claim, r.Box, false); err != nil {
 		return nil, err
 	}
@@ -124,7 +127,7 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 	if err != nil {
 		return nil, err
 	}
-	if admitted.Claim == nil || admitted.Claim.Holder == nil || observed.Claim.Holder == nil || admitted.Claim.Holder.Session <= observed.Claim.Holder.Session || admitted.Claim.Holder.Generation == observed.Claim.Holder.Generation {
+	if admitted.Claim == nil || admitted.Claim.Holder == nil || observed.Claim.Holder == nil || admitted.Claim.Holder.Incarnation != observed.Claim.Holder.Incarnation || admitted.Claim.Holder.Session <= observed.Claim.Holder.Session || admitted.Claim.Holder.Generation == observed.Claim.Holder.Generation {
 		return nil, hostbox.ErrChanged
 	}
 	e.route = rt

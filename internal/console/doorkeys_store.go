@@ -12,6 +12,7 @@ package console
 // database.
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -69,7 +70,7 @@ ON CONFLICT (account_id, app) DO UPDATE SET revision = revision + 1`, accountID,
 // DoorKeyInsert stores a newly minted key's digest and bumps the app's
 // revision in the same transaction. It refuses with errDoorKeysFull when the
 // app already has doorkey.MaxKeys live keys.
-func (s *Store) DoorKeyInsert(accountID int64, app string, e doorkey.Entry) (uint64, error) {
+func (s *Store) claimRawDoorKeyInsert(accountID int64, app string, e doorkey.Entry) (uint64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
@@ -100,7 +101,7 @@ VALUES (?, ?, ?, ?, ?, ?)`, accountID, app, e.ID, e.SHA256, e.Label, created.Uni
 
 // DoorKeyRevoke marks one live key revoked and bumps the app's revision in
 // the same transaction. An unknown or already revoked id is os.ErrNotExist.
-func (s *Store) DoorKeyRevoke(accountID int64, app, id string) (uint64, error) {
+func (s *Store) claimRawDoorKeyRevoke(accountID int64, app, id string) (uint64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
@@ -144,7 +145,7 @@ WHERE account_id = ? AND app = ? AND revoked_at = 0`, time.Now().UnixNano(), acc
 // DoorKeysLive reads the app's live keys and its revision in one
 // transaction, so the two always describe the same key set. An app with no
 // revision row answers no keys at revision 0.
-func (s *Store) DoorKeysLive(accountID int64, app string) ([]doorkey.Entry, uint64, error) {
+func (s *Store) claimRawDoorKeysLive(accountID int64, app string) ([]doorkey.Entry, uint64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, 0, err
@@ -210,7 +211,7 @@ JOIN accounts a ON a.id = r.account_id ORDER BY a.sqid, r.app`)
 // bucket carries a verified revision above the database's (a restore, or a
 // second writer), so the next record it signs is above anything a box may
 // already have admitted.
-func (s *Store) DoorKeyAdvanceRevision(accountID int64, app string, past uint64) (uint64, error) {
+func (s *Store) claimRawDoorKeyAdvanceRevision(accountID int64, app string, past uint64) (uint64, error) {
 	if past >= 1<<63-1 {
 		return 0, fmt.Errorf("console: door-key revision %d out of range", past)
 	}
@@ -230,4 +231,44 @@ ON CONFLICT (account_id, app) DO UPDATE SET revision = excluded.revision WHERE r
 		return 0, err
 	}
 	return rev, tx.Commit()
+}
+func (s *Store) DoorKeyAdvanceRevision(accountID int64, app string, past uint64) (claimResult0 uint64, claimResult1 error) {
+	return s.DoorKeyAdvanceRevisionContext(context.Background(), accountID, app, past)
+}
+func (s *Store) DoorKeyAdvanceRevisionContext(claimContext context.Context, accountID int64, app string, past uint64) (claimResult0 uint64, claimResult1 error) {
+	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.DoorKeyAdvanceRevision", func(claimView *Store) error {
+		claimResult0, claimResult1 = claimView.claimRawDoorKeyAdvanceRevision(accountID, app, past)
+		return claimResult1
+	})
+	return
+}
+func (s *Store) DoorKeyInsert(accountID int64, app string, e doorkey.Entry) (claimResult0 uint64, claimResult1 error) {
+	return s.DoorKeyInsertContext(context.Background(), accountID, app, e)
+}
+func (s *Store) DoorKeyInsertContext(claimContext context.Context, accountID int64, app string, e doorkey.Entry) (claimResult0 uint64, claimResult1 error) {
+	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.DoorKeyInsert", func(claimView *Store) error {
+		claimResult0, claimResult1 = claimView.claimRawDoorKeyInsert(accountID, app, e)
+		return claimResult1
+	})
+	return
+}
+func (s *Store) DoorKeyRevoke(accountID int64, app, id string) (claimResult0 uint64, claimResult1 error) {
+	return s.DoorKeyRevokeContext(context.Background(), accountID, app, id)
+}
+func (s *Store) DoorKeyRevokeContext(claimContext context.Context, accountID int64, app, id string) (claimResult0 uint64, claimResult1 error) {
+	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.DoorKeyRevoke", func(claimView *Store) error {
+		claimResult0, claimResult1 = claimView.claimRawDoorKeyRevoke(accountID, app, id)
+		return claimResult1
+	})
+	return
+}
+func (s *Store) DoorKeysLive(accountID int64, app string) (claimResult0 []doorkey.Entry, claimResult1 uint64, claimResult2 error) {
+	return s.DoorKeysLiveContext(context.Background(), accountID, app)
+}
+
+// DoorKeysLiveContext is a read: its transaction only SELECTs, so it takes no
+// app mutation and the door-key list stays a read under a foreign operation.
+// The armed triggers still refuse any write it could ever grow.
+func (s *Store) DoorKeysLiveContext(claimContext context.Context, accountID int64, app string) (claimResult0 []doorkey.Entry, claimResult1 uint64, claimResult2 error) {
+	return s.claimRawDoorKeysLive(accountID, app)
 }

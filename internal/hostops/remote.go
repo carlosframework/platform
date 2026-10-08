@@ -29,9 +29,6 @@ func RunOwnedRemote(ctx context.Context, e *park.Engine, w park.Work, scope Park
 		if ob.Region != e.Region || ob.Owner != "region:"+e.Region || (ob.Kind != "park-replica" && ob.Kind != "park-generation") {
 			return ErrIdentity
 		}
-		if err := e.Authorize(ctx, obs, ob); err != nil {
-			return err
-		}
 		if ob.Park == nil {
 			p, err := scope(ctx, obs, ob)
 			if err != nil {

@@ -54,15 +54,26 @@ func (s *Store) RecordMailMessageEvent(ctx context.Context, acct, app, notice st
 		sender = 1
 	}
 	detail := ev.Detail.Summary()
-	for _, o := range ev.Recipients() {
-		if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO mail_events
+	if recipients := ev.Recipients(); len(recipients) > 0 {
+		// acct/app's rows only, under that app's permit (claim_mail_sql.go).
+		err := s.withMailAppSQL(ctx, acct, app, "sql.RecordMailMessageEvent", func(v *Store) error {
+			for _, o := range recipients {
+				if _, err := v.db.ExecContext(ctx, `INSERT OR IGNORE INTO mail_events
   (account, app, notice, recipient, message_id, type, status, diagnostic, detail, by_sender, at, received_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			acct, app, notice, o.Recipient, ev.MessageID, ev.Type, o.Status, o.Diagnostic, detail, sender,
-			at.Unix(), now.Unix()); err != nil {
+					acct, app, notice, o.Recipient, ev.MessageID, ev.Type, o.Status, o.Diagnostic, detail, sender,
+					at.Unix(), now.Unix()); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
 			return err
 		}
 	}
+	// After the app's own write and outside it: the prune touches other
+	// apps' rows, each under its own permit.
 	return s.pruneMailEvents(ctx, now)
 }
 
@@ -211,6 +222,13 @@ func (s *Store) pruneMailEvents(ctx context.Context, now time.Time) error {
 	}
 	if !s.mailEventsPruned.CompareAndSwap(last, now.Unix()) {
 		return nil
+	}
+	if s.gate != nil && s.bound == nil {
+		// Gated: one app at a time, each under its own permit. The stamp
+		// stays on a partial failure: an app that refuses (an operation
+		// holds it) is retried next window, not on every notification,
+		// which would open an operation per app per event.
+		return s.pruneMailAppRows(ctx, "mail_events", "received_at", now.Add(-mailEventsRetention).Unix(), "sql.PruneMailEvents")
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM mail_events WHERE received_at < ?`, now.Add(-mailEventsRetention).Unix()); err != nil {
 		// Not pruned, so not stamped: the next notification tries again

@@ -70,7 +70,7 @@ func RestartGenKey(acct, app string) string { return AppPrefix(acct, app) + "res
 // (etag ""), which is what makes the conflict carve-out safe: two first
 // touches race, one wins, both callers are correct — both asked for a restart,
 // and exactly one restart is what the box will do.
-func TouchRestartGen(ctx context.Context, s Store, acct, app string) error {
+func claimRawTouchRestartGen(ctx context.Context, s Store, acct, app string) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("restart: invalid account %q", acct)
 	}
@@ -104,4 +104,11 @@ func TouchRestartGen(ctx context.Context, s Store, acct, app string) error {
 		return err
 	}
 	return nil
+}
+func TouchRestartGen(ctx context.Context, s Store, acct, app string) (claimResult0 error) {
+	claimResult0 = WithAppMutation(ctx, s, acct, app, "release.TouchRestartGen", func(claimContext context.Context) error {
+		claimResult0 = claimRawTouchRestartGen(claimContext, s, acct, app)
+		return claimResult0
+	})
+	return
 }

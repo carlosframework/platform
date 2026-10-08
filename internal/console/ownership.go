@@ -19,10 +19,12 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
@@ -406,6 +408,37 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 		fail(purgeAdvice(err, app))
 		return
 	}
+	if s.cfg.HostClaim {
+		if s.cfg.ClaimPurge == nil {
+			jsonError(w, http.StatusServiceUnavailable, hostops.ErrContract.Error())
+			return
+		}
+		id, err := s.cfg.ClaimPurge.Request(r.Context(), acct.Sqid, app,
+			s.cfg.ClaimPurge.Controller.NewID(), "owner", addr)
+		if err != nil && !errors.Is(err, hostops.ErrPending) {
+			jsonError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if id == "" {
+			jsonError(w, http.StatusConflict, hostops.ErrPending.Error())
+			return
+		}
+		journal, _, readErr := hostops.ReadPurge(r.Context(), s.cfg.Releases, acct.Sqid, app)
+		if readErr == nil && journal.ID == id {
+			writeJSON(w, http.StatusAccepted, map[string]any{"operation_id": id, "phase": journal.Phase})
+			return
+		}
+		if errors.Is(readErr, os.ErrNotExist) {
+			// Only this call's successful final completion reaches this branch.
+			if err == nil {
+				writeJSON(w, http.StatusOK, map[string]any{"operation_id": id, "phase": "done"})
+				return
+			}
+		}
+		jsonError(w, http.StatusServiceUnavailable, hostops.ErrPending.Error())
+		return
+	}
+
 	// R5 (review follow-up): this refusal — "there is an email estate but
 	// no MailProvisioner to tear it down with" — is read and checked BEFORE
 	// the store teardown below, not after. It used to sit next to the

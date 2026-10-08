@@ -646,7 +646,7 @@ func (s *Server) handleAPIEmailDeclare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	changed := rec0 == nil || rec0.Declared == nil || rec0.Declared.EnvPrefix != prefix || rec0.Declared.From != from
-	rec, err := mail.Declare(ctx, s.cfg.Releases, acct.Sqid, app, prefix, from, addr, time.Now())
+	rec, err := mail.Declare(ctx, s.claimMailStore(), acct.Sqid, app, prefix, from, addr, time.Now())
 	if err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
 			jsonError(w, http.StatusConflict, "the email record changed underneath you — try again")
@@ -1019,7 +1019,7 @@ func (s *Server) handleAPIEmailDomainEnsure(w http.ResponseWriter, r *http.Reque
 	ctx, cancel := context.WithTimeout(r.Context(), mailDomainTimeout)
 	defer cancel()
 	d, writer := s.mailDeploymentFor()
-	rec, pending, err := mail.EnsureDomain(ctx, s.cfg.Releases, s.cfg.MailProvisioner, writer, d, acct.Sqid, app, domain, time.Now())
+	rec, pending, err := mail.EnsureDomain(ctx, s.claimMailStore(), s.cfg.MailProvisioner, writer, d, acct.Sqid, app, domain, time.Now())
 	if err != nil {
 		// I3 (Task 17a review follow-up): ErrDomainClaimed is a refusal a
 		// retry cannot change, not a transient failure. Rendering it as the
@@ -1115,7 +1115,7 @@ func (s *Server) handleAPIEmailDomainVerify(w http.ResponseWriter, r *http.Reque
 	// configuration set against it (#272): the binding SES should have is a
 	// function of whether this deployment has an SNS topic, not of what the
 	// record last recorded.
-	rec, err := mail.VerifyDomain(ctx, s.cfg.Releases, s.cfg.MailProvisioner,
+	rec, err := mail.VerifyDomain(ctx, s.claimMailStore(), s.cfg.MailProvisioner,
 		s.cfg.MailDeployment, acct.Sqid, domain, region, time.Now())
 	if errors.Is(err, mail.ErrDomainClaimed) {
 		// The claim lapsed unverified and another account took the domain
@@ -1178,7 +1178,7 @@ func (s *Server) handleAPIEmailDomainRemove(w http.ResponseWriter, r *http.Reque
 	ctx, cancel := context.WithTimeout(r.Context(), mailDomainTimeout)
 	defer cancel()
 	d, writer := s.mailDeploymentFor()
-	out, err := mail.RemoveDomain(ctx, s.cfg.Releases, s.cfg.MailProvisioner, writer, d, acct.Sqid, app, domain)
+	out, err := mail.RemoveDomain(ctx, s.claimMailStore(), s.cfg.MailProvisioner, writer, d, acct.Sqid, app, domain)
 	if err != nil {
 		// The From refusal is a 409, not a 400: it is a conflict with state
 		// the caller can change (move the From, then remove the domain),
@@ -1294,7 +1294,7 @@ func (s *Server) handleAPIEmailEnable(w http.ResponseWriter, r *http.Request) {
 		names = append(names, d.Domain)
 	}
 	sort.Strings(names)
-	if _, err := mail.ApplyGrant(ctx, s.cfg.Releases, acct.Sqid, app, names, TierCap(tier), "tier:"+tier, addr, time.Now()); err != nil {
+	if _, err := mail.ApplyGrant(ctx, s.claimMailStore(), acct.Sqid, app, names, TierCap(tier), "tier:"+tier, addr, time.Now()); err != nil {
 		if errors.Is(err, mail.ErrNotDeclared) {
 			jsonError(w, http.StatusConflict, "no email is declared for this app — declare it first")
 			return
@@ -1304,7 +1304,7 @@ func (s *Server) handleAPIEmailEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rec, err := mail.Enable(ctx, s.cfg.Releases, s.cfg.MailProvisioner, pub, s.cfg.MailDeployment, acct.Sqid, app, time.Now())
+	rec, err := mail.Enable(ctx, s.claimMailStore(), s.cfg.MailProvisioner, pub, s.cfg.MailDeployment, acct.Sqid, app, time.Now())
 	switch {
 	case errors.Is(err, mail.ErrNotDeclared):
 		jsonError(w, http.StatusConflict, "no email is declared for this app — declare it first")
@@ -1349,7 +1349,7 @@ func (s *Server) handleAPIEmailRotate(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("finish") == "1" {
 		ctx, cancel := context.WithTimeout(r.Context(), mailRotateTimeout)
 		defer cancel()
-		rec, err := mail.RotateFinish(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct.Sqid, app)
+		rec, err := mail.RotateFinish(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct.Sqid, app)
 		if errors.Is(err, mail.ErrNotProvisioned) {
 			jsonError(w, http.StatusConflict, "no provisioned email credential to finish rotating — enable email first")
 			return
@@ -1372,7 +1372,7 @@ func (s *Server) handleAPIEmailRotate(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), mailRotateTimeout)
 	defer cancel()
-	rec, err := mail.Rotate(ctx, s.cfg.Releases, s.cfg.MailProvisioner, pub, s.cfg.MailDeployment, acct.Sqid, app, time.Now())
+	rec, err := mail.Rotate(ctx, s.claimMailStore(), s.cfg.MailProvisioner, pub, s.cfg.MailDeployment, acct.Sqid, app, time.Now())
 	switch {
 	case errors.Is(err, mail.ErrNotDeclared):
 		jsonError(w, http.StatusConflict, "no email is declared for this app — declare it first")
@@ -1422,7 +1422,7 @@ func (s *Server) handleAPIEmailCredentialsCreate(w http.ResponseWriter, r *http.
 	name := strings.TrimSpace(req.Name)
 	ctx, cancel := context.WithTimeout(r.Context(), mailStandaloneTimeout)
 	defer cancel()
-	creds, err := mail.CreateStandalone(ctx, s.cfg.Releases, s.cfg.MailProvisioner, s.cfg.MailDeployment, acct.Sqid, app, name, addr, time.Now())
+	creds, err := mail.CreateStandalone(ctx, s.claimMailStore(), s.cfg.MailProvisioner, s.cfg.MailDeployment, acct.Sqid, app, name, addr, time.Now())
 	switch {
 	case errors.Is(err, mail.ErrNotDeclared):
 		jsonError(w, http.StatusConflict, "no email is declared for this app — declare it first")
@@ -1485,7 +1485,7 @@ func (s *Server) handleAPIEmailCredentialsRevoke(w http.ResponseWriter, r *http.
 		jsonError(w, http.StatusNotFound, fmt.Sprintf("no credential named %q for this app", name))
 		return
 	}
-	if err := mail.RevokeStandalone(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct.Sqid, app, name); err != nil {
+	if err := mail.RevokeStandalone(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct.Sqid, app, name); err != nil {
 		log.Printf("console: api email credentials revoke %s/%s (%s): %v", acct.Sqid, app, name, err)
 		jsonError(w, http.StatusBadGateway, "could not revoke the credential — try again")
 		return
@@ -1573,7 +1573,7 @@ func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
 			names = append(names, d.Domain)
 		}
 		sort.Strings(names)
-		if _, err := mail.ApplyGrant(ctx, s.cfg.Releases, acct.Sqid, app, names, req.DailyCap, "operator", addr, time.Now()); err != nil {
+		if _, err := mail.ApplyGrant(ctx, s.claimMailStore(), acct.Sqid, app, names, req.DailyCap, "operator", addr, time.Now()); err != nil {
 			if errors.Is(err, mail.ErrNotDeclared) {
 				jsonError(w, http.StatusConflict, "no email is declared for this app — declare it first")
 				return
@@ -1594,7 +1594,7 @@ func (s *Server) handleAPIEmailPause(w http.ResponseWriter, r *http.Request) {
 		// by mailcounts.go's enforceMailLimits (I3, review follow-up). An
 		// empty PauseKind is exactly what makes a manual pause never
 		// auto-resume on the UTC day roll, same as a rate pause.
-		rec, err = mail.SetPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct.Sqid, app, *req.Paused, "", time.Now())
+		rec, err = mail.SetPaused(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct.Sqid, app, *req.Paused, "", time.Now())
 		if errors.Is(err, mail.ErrNotProvisioned) {
 			jsonError(w, http.StatusConflict, "no provisioned email credential to pause — enable email first")
 			return

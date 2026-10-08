@@ -40,7 +40,14 @@ import (
 // It carries no authority: the worst a forged touch can do is wake a
 // sidecar that was going to run under its own signed release anyway. Waking
 // is not deciding what runs, the same way a restart-generation touch isn't.
+type SidecarWakeIdentity struct {
+	AppID       string `json:"app_id,omitempty"`
+	Incarnation string `json:"incarnation,omitempty"`
+	RequestID   string `json:"request_id,omitempty"`
+}
+
 type SidecarWake struct {
+	SidecarWakeIdentity
 	Schema     int    `json:"schema"` // 1
 	Generation int    `json:"generation"`
 	At         string `json:"at"`
@@ -81,7 +88,7 @@ func validSidecarWakeName(name string) bool { return sidecarWakeNameRe.MatchStri
 // touches race, one wins, both callers are correct — both asked for a wake,
 // and exactly one wake is what the box will do (WakeWorker is idempotent
 // regardless).
-func TouchSidecarWake(ctx context.Context, s Store, acct, app, name, by, reason string) error {
+func claimRawTouchSidecarWake(ctx context.Context, s Store, acct, app, name, by, reason string, identity ...SidecarWakeIdentity) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("sidecar wake: invalid account %q", acct)
 	}
@@ -90,6 +97,16 @@ func TouchSidecarWake(ctx context.Context, s Store, acct, app, name, by, reason 
 	}
 	if !validSidecarWakeName(name) {
 		return fmt.Errorf("sidecar wake: invalid sidecar name %q", name)
+	}
+	var binding SidecarWakeIdentity
+	if len(identity) > 1 {
+		return fmt.Errorf("sidecar wake: multiple identities")
+	}
+	if len(identity) == 1 {
+		binding = identity[0]
+		if binding.AppID == "" || binding.Incarnation == "" || binding.RequestID == "" {
+			return fmt.Errorf("sidecar wake: incomplete identity")
+		}
 	}
 	key := SidecarWakeKey(acct, app, name)
 	raw, etag, err := s.Get(ctx, key)
@@ -107,20 +124,28 @@ func TouchSidecarWake(ctx context.Context, s Store, acct, app, name, by, reason 
 		}
 	}
 	body, err := json.Marshal(SidecarWake{
-		Schema:     1,
-		Generation: gen + 1,
-		At:         time.Now().UTC().Format(time.RFC3339),
-		By:         by,
-		Reason:     reason,
+		SidecarWakeIdentity: binding,
+		Schema:              1,
+		Generation:          gen + 1,
+		At:                  time.Now().UTC().Format(time.RFC3339),
+		By:                  by,
+		Reason:              reason,
 	})
 	if err != nil {
 		return err
 	}
 	if _, err := s.Put(ctx, key, body, etag); err != nil {
-		if errors.Is(err, ErrCASConflict) {
+		if errors.Is(err, ErrCASConflict) && len(identity) == 0 {
 			return nil
 		}
 		return err
 	}
 	return nil
+}
+func TouchSidecarWake(ctx context.Context, s Store, acct, app, name, by, reason string, identity ...SidecarWakeIdentity) (claimResult0 error) {
+	claimResult0 = WithAppMutation(ctx, s, acct, app, "release.TouchSidecarWake", func(claimContext context.Context) error {
+		claimResult0 = claimRawTouchSidecarWake(claimContext, s, acct, app, name, by, reason, identity...)
+		return claimResult0
+	})
+	return
 }

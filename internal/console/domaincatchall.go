@@ -78,6 +78,11 @@ func (s *Server) catchallParentRefused(parent, account string) bool {
 // A temporary app is refused here, as attachDomainAs refuses one: the
 // browser door reaches this without passing through attachDomain.
 func (s *Server) attachInstanceCatchall(ctx context.Context, acct *Account, app, parent, principal, message string) (created bool, ref *doorRefusal) {
+	// Host-claim consoles: catch-all claims are written only by the legacy
+	// capability path, an intentionally unsupported operation here.
+	if s.cfg.HostClaim {
+		return false, &doorRefusal{http.StatusConflict, claimRefusalText(errClaimAliasCapabilitiesUnsupported)}
+	}
 	if ref := s.bucketRefusal(); ref != nil {
 		return false, ref
 	}
@@ -114,7 +119,7 @@ func (s *Server) detachInstanceCatchall(ctx context.Context, acct *Account, app,
 		return false, errors.New("no deployment bucket on this host")
 	}
 	host := domains.InstanceCatchallHost(parent)
-	removed, err = domains.DetachClaim(ctx, s.cfg.Releases, host, acct.Sqid, app)
+	removed, err = s.detachDomainClaim(ctx, host, acct.Sqid, app)
 	if err != nil {
 		return false, err
 	}

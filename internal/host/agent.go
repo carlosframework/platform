@@ -558,7 +558,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	// The memory early-warning (memory-pressure spec §2.4): per box, gated
 	// by CARLOS_HOST_METRICS — one log line and nothing else where unset.
 	go memwatchLoop()
-	go domainsLoop(reg, peekAcmeCache(args))
+	go domainsLoop(reg, peekAcmeCache(args), claims.Writes.Enabled)
 	go instancesLoop(reg, claims.Writes, claims.Providers.Provision)
 	// The deployment-global election, armed BEFORE the loops it gates so a
 	// single-box deployment is holding well before their first tick (a
@@ -2195,7 +2195,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// same reason: one silent read per served sidecar at arming so the
 	// FIRST wake request after a boot is acted on rather than swallowed as
 	// the baseline (sidecarWakeSeed's own doc comment).
-	sidecarWakeMem := newSidecarWakeMemory()
+	sidecarWakeMem := newSidecarWakeMemory(writes.Enabled)
 	sidecarWakeSeed(ctx, reg, store, sidecarWakeMem)
 	sidecarWake := wakeFn(svc)
 	// The schedule converge's own seed, on restartSeed's precedent and for the
@@ -2662,7 +2662,7 @@ func ReadPlacementRegion() string { return readPlacementRegion() }
 // behavior lives in domainsTickConfig and domains.Reconcile. Missing config
 // disables the loop with one log line, the same inert-until-configured
 // shape as its siblings.
-func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
+func domainsLoop(reg *registry.Registry, acmeCacheFlag string, hostClaim bool) {
 	ctx := context.Background()
 	// The inert gate is checked BEFORE readPublicIP: an unconfigured
 	// deployment must make no IMDS call at all (a 2s link-local probe on
@@ -2675,6 +2675,7 @@ func domainsLoop(reg *registry.Registry, acmeCacheFlag string) {
 		return
 	}
 	cfg, envIPs, keyErr := domainsTickConfig(os.Getenv, readPublicIP())
+	cfg.HostClaim = hostClaim
 	if cfg.AppsDomain == "" {
 		log.Printf("agent: domains loop disabled: PLATFORM_APPS_DOMAIN is not set")
 		return

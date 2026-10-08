@@ -481,12 +481,12 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		// missing row (store.go), so they are safe here only because claimOK
 		// guarantees CreateAppIn just succeeded.
 		if req.ControlPlane {
-			if err := s.store.SetAppControlPlane(acct.ID, name, true); err != nil {
+			if err := s.store.SetAppControlPlaneContext(r.Context(), acct.ID, name, true); err != nil {
 				log.Printf("console: claim %s/%s: set control_plane: %v", acct.Sqid, name, err)
 			}
 		}
 		if probe != "" {
-			if err := s.store.SetAppBuildProbe(acct.ID, name, probe); err != nil {
+			if err := s.store.SetAppBuildProbeContext(r.Context(), acct.ID, name, probe); err != nil {
 				log.Printf("console: claim %s/%s: set build_probe: %v", acct.Sqid, name, err)
 			}
 		}
@@ -1464,7 +1464,7 @@ func (s *Server) handleAPITrashApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deletedAt := tomb.DeletedAt
-	if err := s.store.TrashAppRow(acct.ID, app, deletedAt); err != nil {
+	if err := s.store.TrashAppRowContext(r.Context(), acct.ID, app, deletedAt); err != nil {
 		log.Printf("console: api trash row %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusInternalServerError,
 			"the trash marker was written, but this console's own record did not update —"+

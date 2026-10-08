@@ -217,7 +217,7 @@ func modify(ctx context.Context, s release.Store, acct, app string, now time.Tim
 
 // UpsertSchedule validates sc, normalises its every/cron text to what
 // ParseSpec reads back, then replaces-or-appends it by name.
-func UpsertSchedule(ctx context.Context, s release.Store, acct, app string, sc Schedule, now time.Time) (Declaration, error) {
+func claimRawUpsertSchedule(ctx context.Context, s release.Store, acct, app string, sc Schedule, now time.Time) (Declaration, error) {
 	sp, err := sc.validate() // one parse of every/cron, not Validate then Spec
 	if err != nil {
 		return Declaration{}, err
@@ -245,7 +245,7 @@ func UpsertSchedule(ctx context.Context, s release.Store, acct, app string, sc S
 // RemoveSchedule drops name; present reports whether it was there. Removing
 // an absent name still rewrites updated_at — harmless, and it keeps the
 // door's answer uniform.
-func RemoveSchedule(ctx context.Context, s release.Store, acct, app, name string, now time.Time) (Declaration, bool, error) {
+func claimRawRemoveSchedule(ctx context.Context, s release.Store, acct, app, name string, now time.Time) (Declaration, bool, error) {
 	present := false
 	d, err := modify(ctx, s, acct, app, now, func(d *Declaration) error {
 		kept := d.Schedules[:0]
@@ -273,7 +273,7 @@ type RunSignal struct {
 
 // TouchRun bumps the run signal for name. A CAS conflict is success: the
 // signal already fired.
-func TouchRun(ctx context.Context, s release.Store, acct, app, name string, now time.Time) error {
+func claimRawTouchRun(ctx context.Context, s release.Store, acct, app, name string, now time.Time) error {
 	if err := checkIDs(acct, app); err != nil {
 		return err
 	}
@@ -300,4 +300,25 @@ func TouchRun(ctx context.Context, s release.Store, acct, app, name string, now 
 		return err
 	}
 	return nil
+}
+func RemoveSchedule(ctx context.Context, s release.Store, acct, app, name string, now time.Time) (claimResult0 Declaration, claimResult1 bool, claimResult2 error) {
+	claimResult2 = release.WithAppMutation(ctx, s, acct, app, "schedule.RemoveSchedule", func(claimContext context.Context) error {
+		claimResult0, claimResult1, claimResult2 = claimRawRemoveSchedule(claimContext, s, acct, app, name, now)
+		return claimResult2
+	})
+	return
+}
+func TouchRun(ctx context.Context, s release.Store, acct, app, name string, now time.Time) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "schedule.TouchRun", func(claimContext context.Context) error {
+		claimResult0 = claimRawTouchRun(claimContext, s, acct, app, name, now)
+		return claimResult0
+	})
+	return
+}
+func UpsertSchedule(ctx context.Context, s release.Store, acct, app string, sc Schedule, now time.Time) (claimResult0 Declaration, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "schedule.UpsertSchedule", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawUpsertSchedule(claimContext, s, acct, app, sc, now)
+		return claimResult1
+	})
+	return
 }

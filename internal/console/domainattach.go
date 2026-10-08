@@ -61,6 +61,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -88,12 +89,14 @@ type doorRefusal struct {
 // first-route branch no record was declared. Verify is the TXT record that
 // proves it; re-attaching once it is published turns the claim verified.
 type attachResult struct {
-	Claim      domains.Claim
-	Created    bool
-	FirstRoute bool   // a declared record backs this attach
-	Channel    string // channel the first-route record follows ("" for alias)
-	Pending    bool
-	Verify     dnsRecord
+	OperationID    string
+	OperationPhase string
+	Claim          domains.Claim
+	Created        bool
+	FirstRoute     bool   // a declared record backs this attach
+	Channel        string // channel the first-route record follows ("" for alias)
+	Pending        bool
+	Verify         dnsRecord
 }
 
 // attachDomain claims host for acct's app and, when the app has no route to
@@ -167,7 +170,7 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 		if ref := s.heldElsewhere(ctx, host, acct.Sqid, app); ref != nil {
 			return attachResult{}, ref
 		}
-		created, changed, pending, err := domains.AttachClaimProven(ctx, s.cfg.Releases, claim, time.Now(), prove)
+		created, changed, pending, err := s.attachDomainClaim(ctx, acct, app, claim, time.Now(), prove)
 		if err != nil {
 			return attachResult{}, claimRefusal(host, err)
 		}
@@ -205,7 +208,10 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	if ref := s.heldElsewhere(ctx, host, acct.Sqid, app); ref != nil {
 		return attachResult{}, ref
 	}
-	created, changed, pending, err := domains.AttachClaimProven(ctx, s.cfg.Releases, claim, time.Now(), prove)
+	if s.cfg.HostClaim {
+		return s.attachClaimFirstRoute(ctx, acct, app, host, channel, principal)
+	}
+	created, changed, pending, err := s.attachDomainClaim(ctx, acct, app, claim, time.Now(), prove)
 	if err != nil {
 		return attachResult{}, claimRefusal(host, err)
 	}
@@ -340,7 +346,18 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 		// First-route: the record goes before the claim, the mirror of
 		// attach. A record left behind by a released claim would keep a
 		// route alive for a host anyone may now claim.
-		if err := provision.DeleteRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); err != nil {
+		if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, "domain-detach", claim.RecordIncarnation); err != nil {
+			// The record's delete operation is durable and still running
+			// (or another operation holds the app): the hostname stays
+			// claimed until a later detach finds the record gone.
+			if accepted, ok := claimRetireAcceptedOf(err); ok {
+				s.audit(acct, app, principal, "domain-detach", "removal of the route for "+host+" accepted, operation "+accepted.operation)
+				s.bumpSerial(ctx)
+				return &doorRefusal{http.StatusConflict, claimDetachInProgressMsg}
+			}
+			if errors.Is(err, hostops.ErrPending) {
+				return &doorRefusal{http.StatusConflict, claimRetireBusyMsg}
+			}
 			log.Printf("console: detach %s: record delete: %v", host, err)
 			return &doorRefusal{http.StatusInternalServerError,
 				"could not remove this domain's route — it is still attached, try again"}
@@ -350,7 +367,13 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 	// the read above already proved it, so removed=false here can only mean
 	// a race this call lost — in which case nothing was written and nothing
 	// announces.
-	removed, err := domains.DetachClaim(ctx, s.cfg.Releases, host, acct.Sqid, app)
+	removed, err := s.detachDomainClaim(ctx, host, acct.Sqid, app)
+	if msg, ok := claimAliasRefusal(err); ok {
+		return &doorRefusal{http.StatusConflict, msg}
+	}
+	if errors.Is(err, hostops.ErrContract) {
+		return &doorRefusal{http.StatusConflict, err.Error()}
+	}
 	if err != nil {
 		log.Printf("console: detach %s: claim delete: %v", host, err)
 		return &doorRefusal{http.StatusInternalServerError,
@@ -527,15 +550,18 @@ func (s *Server) bucketRefusal() *doorRefusal {
 // domain list, and clearable with detach. That is the failure this ordering
 // was chosen to have.
 func (s *Server) rollbackAttach(ctx context.Context, acct *Account, app, host string, dropRecord, dropClaim bool) {
+	if s.cfg.HostClaim {
+		return
+	}
 	if dropRecord {
-		if err := provision.DeleteRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); err != nil {
+		if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, "attach-rollback", ""); err != nil {
 			log.Printf("console: attach %s: record rollback: %v", host, err)
 		}
 	}
 	if !dropClaim {
 		return
 	}
-	if _, err := domains.DetachClaim(ctx, s.cfg.Releases, host, acct.Sqid, app); err != nil {
+	if _, err := s.detachDomainClaim(ctx, host, acct.Sqid, app); err != nil {
 		log.Printf("console: attach %s: claim rollback: %v (claim is stranded — detach clears it)", host, err)
 	}
 }
@@ -546,6 +572,15 @@ func (s *Server) rollbackAttach(ctx context.Context, acct *Account, app, host st
 // the same bytes the CLI API door answers, so the two doors cannot be
 // diffed against each other to learn anything either one refuses to say.
 func claimRefusal(host string, err error) *doorRefusal {
+	if msg, ok := claimAliasRefusal(err); ok {
+		return &doorRefusal{http.StatusConflict, msg}
+	}
+	if errors.Is(err, hostops.ErrPending) {
+		return &doorRefusal{http.StatusConflict, claimRetireBusyMsg}
+	}
+	if errors.Is(err, hostops.ErrContract) {
+		return &doorRefusal{http.StatusConflict, err.Error()}
+	}
 	if errors.Is(err, domains.ErrHostUnavailable) {
 		return &doorRefusal{http.StatusConflict, hostUnavailableMsg}
 	}

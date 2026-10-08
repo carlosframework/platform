@@ -77,7 +77,7 @@ func GetRetention(ctx context.Context, s Store, acct, app string) (*Retention, e
 // short retry: two members racing a set is last-writer-wins, which is the
 // right answer for a policy knob — but a conflict must re-read the etag,
 // never blind-write.
-func SetRetention(ctx context.Context, s Store, acct, app string, keep int, setBy string, now time.Time) error {
+func claimRawSetRetention(ctx context.Context, s Store, acct, app string, keep int, setBy string, now time.Time) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("retention: invalid account %q", acct)
 	}
@@ -114,7 +114,7 @@ func SetRetention(ctx context.Context, s Store, acct, app string, keep int, setB
 
 // ClearRetention turns retention off by deleting the record. Idempotent by
 // the store's own Delete contract.
-func ClearRetention(ctx context.Context, s Store, acct, app string) error {
+func claimRawClearRetention(ctx context.Context, s Store, acct, app string) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("retention: invalid account %q", acct)
 	}
@@ -122,4 +122,18 @@ func ClearRetention(ctx context.Context, s Store, acct, app string) error {
 		return fmt.Errorf("retention: invalid app %q", app)
 	}
 	return s.Delete(ctx, RetentionKey(acct, app))
+}
+func ClearRetention(ctx context.Context, s Store, acct, app string) (claimResult0 error) {
+	claimResult0 = WithAppMutation(ctx, s, acct, app, "release.ClearRetention", func(claimContext context.Context) error {
+		claimResult0 = claimRawClearRetention(claimContext, s, acct, app)
+		return claimResult0
+	})
+	return
+}
+func SetRetention(ctx context.Context, s Store, acct, app string, keep int, setBy string, now time.Time) (claimResult0 error) {
+	claimResult0 = WithAppMutation(ctx, s, acct, app, "release.SetRetention", func(claimContext context.Context) error {
+		claimResult0 = claimRawSetRetention(claimContext, s, acct, app, keep, setBy, now)
+		return claimResult0
+	})
+	return
 }

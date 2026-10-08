@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/hostbox"
@@ -65,6 +66,9 @@ func retirementRecoveryReceipts(t *testing.T, f *recoveryFixture) []StopReceipt 
 	}
 	out := make([]StopReceipt, 0, len(keys))
 	for _, key := range keys {
+		if !strings.HasSuffix(key, ".json") {
+			continue
+		}
 		body, _, err := f.evidence.Get(t.Context(), key)
 		if err != nil {
 			t.Fatal(err)

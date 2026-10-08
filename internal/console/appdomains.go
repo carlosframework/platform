@@ -78,6 +78,10 @@ func (s *Server) handleAppDomainAttach(w http.ResponseWriter, r *http.Request) {
 		s.renderDoorRefusal(w, r, ref)
 		return
 	}
+	if res.OperationID != "" {
+		writeJSON(w, http.StatusAccepted, map[string]string{"host": host, "operation_id": res.OperationID, "phase": res.OperationPhase})
+		return
+	}
 	msg := "Attached " + host + " — it now aliases the app's existing route."
 	if res.FirstRoute {
 		msg = "Attached " + host + " as the app's first route, following " + res.Channel + "."
@@ -118,6 +122,10 @@ func (s *Server) handleAppDomainDetach(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if parent, ok := domains.ParseInstanceCatchallHost(host); ok {
 		if _, err := s.detachInstanceCatchall(ctx, acct, app, parent, addr); err != nil {
+			if msg, ok := claimAliasRefusal(err); ok {
+				s.renderMessage(w, r, http.StatusConflict, "Refused", msg)
+				return
+			}
 			log.Printf("console: detach %s/%s %s: %v", acct.Sqid, app, host, err)
 			s.renderMessage(w, r, http.StatusBadGateway, "Refused", "Could not detach the catch-all — try again.")
 			return

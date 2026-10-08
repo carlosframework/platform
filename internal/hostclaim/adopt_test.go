@@ -54,7 +54,7 @@ func TestAdoptAndDiscoveryCompletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertParkingTargets(t, o.Claim.Obligations, []Obligation{
-		{Op: "op_d", Kind: "park-replica", Region: "ie", Owner: "region:ie"},
+		{ParkTarget: "instances/" + testHost, Op: "op_d", Kind: "park-replica", Region: "ie", Owner: "region:ie"},
 		{Op: "op_d", Kind: "park-local", Box: "adi-knitting", Owner: "box:adi-knitting"},
 	})
 }
@@ -101,7 +101,7 @@ func TestAdoptWithoutDiscoveryTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertParkingTargets(t, o.Claim.Obligations, []Obligation{
-		{Op: "op_d", Kind: "park-replica", Region: "ie", Owner: "region:ie"},
+		{ParkTarget: "instances/" + testHost, Op: "op_d", Kind: "park-replica", Region: "ie", Owner: "region:ie"},
 		{Op: "op_d", Kind: "park-local", Box: "B0", Owner: "box:B0"},
 	})
 }

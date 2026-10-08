@@ -66,8 +66,12 @@ func ToParking(opID string, allRegions, allBoxes []string, newID func() string) 
 }
 
 func appendParkObligations(c *Claim, opID string, regions, boxes []string, newID func() string) {
+	target := ""
+	if c.Holder != nil {
+		target = c.Holder.Location
+	}
 	for _, r := range regions {
-		c.Obligations = append(c.Obligations, Obligation{ID: newID(), Op: opID, Kind: "park-replica", Region: r, Retirement: newID(), Owner: "region:" + r})
+		c.Obligations = append(c.Obligations, Obligation{ParkTarget: target, ID: newID(), Op: opID, Kind: "park-replica", Region: r, Retirement: newID(), Owner: "region:" + r})
 	}
 	for _, b := range boxes {
 		c.Obligations = append(c.Obligations, Obligation{ID: newID(), Op: opID, Kind: "park-local", Box: b, Retirement: newID(), Owner: "box:" + b})

@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -22,6 +23,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/park"
@@ -37,6 +39,8 @@ type ClaimRuntimeResources struct {
 }
 
 type ClaimOwnerBindings struct {
+	RetirementAuthority *hostops.ProductionAuthority
+	EvidenceKey         ed25519.PrivateKey
 	Identity            hostbox.IdentityProvider
 	Local               hostbox.LocalAuthority
 	Controllers         StopControllerReader
@@ -125,6 +129,10 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	ctx, finishStartup := context.WithTimeout(ctx, 2*time.Minute)
 	defer finishStartup()
 	actor, err := owners.Identity.Verify(ctx)
+	if err != nil {
+		return nil, err
+	}
+	stop, err := owners.claimEvidenceCoordinator(ctx, store, r.Mode, actor)
 	if err != nil {
 		return nil, err
 	}
@@ -228,8 +236,11 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	// ClaimAssembly.Build binds Retries.StopAttempt to the attempt's persisted
 	// boot and controller tuple; a wake runtime cannot be wrapped without it.
 	reconcile := &hostbox.ReconcileAdapter{Registry: r.Registry, Inventory: inventory, Retirement: hostbox.TypedRetirement{JournalDir: filepath.Join(local, "retire")}}
-	stop := &ClaimStopCoordinator{Guard: guard, Claims: hostguard.StoreReader{Store: store}, Inventory: inventory, Evidence: store, NewID: newID, Now: time.Now}
-	assembly := &ClaimAssembly{SharedPaths: claimGlobalSharedPaths(r), Mode: r.Mode, Producers: producers, Launches: launches, ManagedRoots: roots, Reconcile: reconcile, RootJournal: launches, Controllers: owners.Controllers, Claims: store, Guard: guard, Identity: owners.Identity, Local: owners.Local, Policy: hostbox.Policy{Inputs: owners.InputPolicy, Moves: owners.MovesPolicy, Held: hostbox.RegistryHoldPolicy(r.Registry)}, Data: owners.Data, Wake: wake, Stop: stop, Evidence: owners.Evidence, LeaseSet: owners.LeaseSet, View: owners.View, Authorize: owners.Authorize, AdmissionEvidence: owners.AdmissionEvidence, PublicationEvidence: owners.PublicationEvidence, NewID: newID}
+	stop.Guard = guard
+	stop.Claims = hostguard.StoreReader{Store: store}
+	stop.Inventory = inventory
+	stop.NewID = newID
+	assembly := &ClaimAssembly{RetirementAuthority: owners.RetirementAuthority, SharedPaths: claimGlobalSharedPaths(r), Mode: r.Mode, Producers: producers, Launches: launches, ManagedRoots: roots, Reconcile: reconcile, RootJournal: launches, Controllers: owners.Controllers, Claims: store, Guard: guard, Identity: owners.Identity, Local: owners.Local, Policy: hostbox.Policy{Inputs: owners.InputPolicy, Moves: owners.MovesPolicy, Held: hostbox.RegistryHoldPolicy(r.Registry)}, Data: owners.Data, Wake: wake, Stop: stop, Evidence: owners.Evidence, LeaseSet: owners.LeaseSet, View: owners.View, Authorize: owners.Authorize, AdmissionEvidence: owners.AdmissionEvidence, PublicationEvidence: owners.PublicationEvidence, NewID: newID}
 	var closeMu sync.Mutex
 	closed := false
 	assembly.Close = func(ctx context.Context) error {

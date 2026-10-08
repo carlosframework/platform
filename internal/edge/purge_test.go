@@ -107,7 +107,7 @@ func TestListenPurgeSocketFileIsOwnerOnly(t *testing.T) {
 // that opens and closes a purge listener back-to-back around a single unit
 // start hits this every time, not just occasionally.
 func TestListenPurgeCloseImmediatelyAfterOpenRemovesSocketFile(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortPurgeSocketDir(t)
 	sock := filepath.Join(dir, "instance.sock")
 	pl, err := ListenPurge(sock, "a.example", NewCache(10, 1<<20))
 	if err != nil {
@@ -132,7 +132,7 @@ func TestListenPurgeCloseImmediatelyAfterOpenRemovesSocketFile(t *testing.T) {
 // Close can therefore keep issuing purges after Close returns, defeating
 // the whole point of closing the listener.
 func TestListenPurgeCloseRefusesRequestsOnAlreadyEstablishedConnections(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortPurgeSocketDir(t)
 	sock := filepath.Join(dir, "instance.sock")
 	cache := NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes)
 	cache.Put(CacheKey{Host: "a.example", Method: "GET", Path: "/event"}, "", &CachedResponse{
@@ -254,4 +254,18 @@ func TestListenPurgeStarWithAQueryIsRefused(t *testing.T) {
 	if _, ok := cache.get(k); !ok {
 		t.Fatal("a refused body purged the host anyway")
 	}
+}
+
+func shortPurgeSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp(os.TempDir(), "purge-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
 }

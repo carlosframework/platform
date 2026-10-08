@@ -770,6 +770,12 @@ func (s *Server) handleAppRename(w http.ResponseWriter, r *http.Request) {
 		back("err", msg)
 		return
 	}
+	// Host-claim consoles refuse every rename, recordless or not, before
+	// any lock, registration or write (claimRenameUnsupportedMsg).
+	if s.cfg.HostClaim {
+		s.renderMessage(w, r, http.StatusConflict, "Not available", claimRenameUnsupportedMsg)
+		return
+	}
 	defer s.lockApp(acct.Sqid, app)()
 	if msg, _ := s.temporaryRefusal(acct, app, "rename it"); msg != "" {
 		back("err", msg)
@@ -1088,7 +1094,7 @@ func (s *Server) handleAppDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deletedAt := tomb.DeletedAt
-	if err := s.store.TrashAppRow(acct.ID, app, deletedAt); err != nil {
+	if err := s.store.TrashAppRowContext(r.Context(), acct.ID, app, deletedAt); err != nil {
 		log.Printf("console: trash row %s/%s: %v", acct.Sqid, app, err)
 		back("err", "The trash marker was written, but this console's record did not update — reload; if the app still shows, try deleting again.")
 		return
@@ -1251,7 +1257,9 @@ func (s *Server) handleStoreDestroy(w http.ResponseWriter, r *http.Request) {
 	// button says "Destroy store", and the success flash below names only
 	// the object store. Email teardown belongs to ownership.go's
 	// handlePurgeApp, which destroys the whole app and says so.
-	if err := objstore.TeardownIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreScanner, acct.Sqid, app, env); err != nil {
+	if err := s.claimAppMutation(ctx, acct, app, "store-destroy", func(ctx context.Context) error {
+		return objstore.TeardownIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreScanner, acct.Sqid, app, env)
+	}); err != nil {
 		log.Printf("console: store destroy %s/%s%s: %v", acct.Sqid, app, storeEnvSuffix(env), err)
 		if errors.Is(err, release.ErrCASConflict) {
 			fail("The store changed while you confirmed — nothing was destroyed; reload and try again.")
@@ -1321,6 +1329,13 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 	// one account's prefix by every box in the fleet (controlplane.go).
 	if msg, _ := s.controlPlaneRefusal(acct, app, "moved to another account"); msg != "" {
 		back("err", msg)
+		return
+	}
+	// Host-claim consoles refuse every account transfer, recordless or
+	// not, before any lock, registration or write
+	// (claimTransferUnsupportedMsg).
+	if s.cfg.HostClaim {
+		s.renderMessage(w, r, http.StatusConflict, "Not available", claimTransferUnsupportedMsg)
 		return
 	}
 	defer s.lockApp(acct.Sqid, app)()
@@ -1415,7 +1430,7 @@ func (s *Server) handleAppMoveAccount(w http.ResponseWriter, r *http.Request) {
 	// MoveApp revoked the name's door keys on both sides; tell the boxes now.
 	s.republishDoorKeys(r, acct, app)
 	s.republishDoorKeys(r, dest, app)
-	if err := s.store.RecordEvent(dest.ID, app, addr, "move", "arrived from account "+acct.Name+" ("+acct.Sqid+")", time.Now()); err != nil {
+	if err := s.store.RecordEventContext(r.Context(), dest.ID, app, addr, "move", "arrived from account "+acct.Name+" ("+acct.Sqid+")", time.Now()); err != nil {
 		log.Printf("console: move event %s: %v", app, err)
 	}
 	s.setFlash(w, "ok", "Moved "+app+" to "+dest.Name+" — console and routes agree again.")

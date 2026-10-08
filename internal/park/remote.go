@@ -116,6 +116,9 @@ func (e Engine) Bind(ctx context.Context, w Work, p hostclaim.ParkScope) error {
 	if !ok {
 		return ErrChanged
 	}
+	if o.ParkTarget != "" && o.ParkTarget != p.Location {
+		return ErrUnsafe
+	}
 	if o.Park != nil {
 		if o.Park.Location == p.Location && o.Park.Incarnation == p.Incarnation && o.Park.RequestLimit == p.RequestLimit && o.Park.EvidenceAt.Equal(p.EvidenceAt) {
 			return nil

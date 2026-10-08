@@ -278,7 +278,7 @@ func materializeOwner(st *Store, key string, m accountManifest, created time.Tim
 //
 // Best-effort like the rest of this file: a nil store or a failed listing is
 // "nothing to catch up on", never a reason to stop the console.
-func MaterializeApps(ctx context.Context, s release.Store, st *Store) error {
+func MaterializeApps(ctx context.Context, s release.Store, st *Store, claimEnabled ...bool) error {
 	if s == nil {
 		return nil
 	}
@@ -350,6 +350,15 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store) error {
 		}
 	}
 	for _, r := range rows {
+		if len(claimEnabled) > 0 && claimEnabled[0] {
+			handled, claimErr := materializeClaimApp(ctx, s, st, r.AccountID, r.Sqid, r.App, time.Now())
+			if claimErr != nil {
+				log.Printf("console: hold app materialization %s/%s: %v", r.Sqid, r.App, claimErr)
+			}
+			if handled {
+				continue
+			}
+		}
 		bs := state["apps/"+r.Sqid+"/"+r.App+"/"]
 		switch {
 		case bs.marker:
@@ -369,7 +378,7 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store) error {
 				// A restore that crashed before deleting the marker: release
 				// its cap slot; the app stays in the Trash (spec §6).
 				if r.Restoring {
-					if _, err := st.SetRestoring(r.AccountID, r.App, false); err != nil {
+					if _, err := st.SetRestoringContext(ctx, r.AccountID, r.App, false); err != nil {
 						log.Printf("console: clear restoring on %s/%s: %v", r.Sqid, r.App, err)
 					}
 				}
@@ -377,7 +386,7 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store) error {
 			}
 			// The clock comes from the MARKER. TrashAppRow also sets the
 			// 3-day window when the row is temporary (spec §5 "Materialize").
-			if err := st.TrashAppRow(r.AccountID, r.App, tomb.DeletedAt); err != nil {
+			if err := st.TrashAppRowContext(ctx, r.AccountID, r.App, tomb.DeletedAt); err != nil {
 				log.Printf("console: mark %s/%s trashed: %v", r.Sqid, r.App, err)
 				continue
 			}
@@ -418,13 +427,13 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store) error {
 // up if we can, log and carry on if we cannot. Separated from
 // MaterializeAccounts so the failure policy lives in ONE place rather than
 // being re-decided by the server, the member verb and whatever comes next.
-func materializeQuietly(ctx context.Context, s release.Store, st *Store) {
+func materializeQuietly(ctx context.Context, s release.Store, st *Store, claimEnabled ...bool) {
 	if _, err := MaterializeAccounts(ctx, s, st); err != nil {
 		log.Printf("console: could not materialize accounts from the bucket: %v", err)
 	}
 	// After accounts, always: a reaped account's app rows are gone with it, so
 	// this pass then has nothing to say about them.
-	if err := MaterializeApps(ctx, s, st); err != nil {
+	if err := MaterializeApps(ctx, s, st, claimEnabled...); err != nil {
 		log.Printf("console: could not converge app rows with the bucket: %v", err)
 	}
 }

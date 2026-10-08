@@ -110,7 +110,7 @@ func PruneEligible(ctx context.Context, s Store, pub ed25519.PublicKey, acct, ap
 // a manifest-present/artifacts-missing state until the next prune tick
 // re-deletes it. Same accepted-TOCTOU family as the spec's promote-vs-prune
 // ruling.
-func DeleteVersion(ctx context.Context, s Store, acct, app, version string) error {
+func claimRawDeleteVersion(ctx context.Context, s Store, acct, app, version string) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("delete version: invalid account %q", acct)
 	}
@@ -138,4 +138,11 @@ func DeleteVersion(ctx context.Context, s Store, acct, app, version string) erro
 		}
 	}
 	return nil
+}
+func DeleteVersion(ctx context.Context, s Store, acct, app, version string) (claimResult0 error) {
+	claimResult0 = WithAppMutation(ctx, s, acct, app, "release.DeleteVersion", func(claimContext context.Context) error {
+		claimResult0 = claimRawDeleteVersion(claimContext, s, acct, app, version)
+		return claimResult0
+	})
+	return
 }

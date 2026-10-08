@@ -69,7 +69,16 @@ func TestDoorPlanRegionStartup(t *testing.T) {
 			case "door-off":
 				cfg.HibernateBucket = ""
 			}
-			_, err := NewServer(cfg, fx.st)
+			st := fx.st
+			if cfg.HostClaim {
+				var err error
+				st, err = OpenGated(filepath.Join(t.TempDir(), "gated.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { st.Close() })
+			}
+			_, err := NewServer(cfg, st)
 			if mode == "unresolved" {
 				if err == nil || !strings.Contains(err.Error(), "region") {
 					t.Fatalf("startup without a region: %v", err)

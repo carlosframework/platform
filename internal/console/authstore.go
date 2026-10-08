@@ -21,6 +21,7 @@
 package console
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"database/sql"
@@ -502,7 +503,7 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 // credential whose rotation is one `carlos env set` + bounce away. Revocation
 // (the minting member's tokens page, where it lists under their address) is
 // the control.
-func (s *Store) NewAppToken(accountID int64, app, mintedBy, label string, now time.Time) (string, error) {
+func (s *Store) claimRawNewAppToken(accountID int64, app, mintedBy, label string, now time.Time) (string, error) {
 	raw, err := randomToken()
 	if err != nil {
 		return "", err
@@ -611,6 +612,39 @@ FROM cli_tokens WHERE address = ? AND revoked_at = 0 ORDER BY created_at DESC, t
 // RevokeCLIToken kills one token by its listing id, scoped to its owner: an
 // id is not a secret, so the address is what makes this safe.
 func (s *Store) RevokeCLIToken(address, id string) error {
+	return s.RevokeCLITokenContext(context.Background(), address, id)
+}
+
+// errNoSuchCLIToken is RevokeCLIToken's "nothing matched": the row is gone, or
+// was never this address's. Every other error is a failure to act.
+var errNoSuchCLIToken = errors.New("console: no such token")
+
+// RevokeCLITokenContext is RevokeCLIToken under a caller context. A person's
+// terminal token (app ”) is deployment-free SQL and deletes directly. A
+// legacy kind='app' (or service) row names an app incarnation, so its DELETE
+// is admitted for that app first, exactly as NewAppToken's INSERT is; on a
+// console without the host claim there is no gate and this is the same single
+// DELETE as before.
+func (s *Store) RevokeCLITokenContext(ctx context.Context, address, id string) error {
+	if s.gate == nil {
+		return s.claimRawRevokeCLIToken(address, id)
+	}
+	var accountID int64
+	var app string
+	err := s.db.QueryRowContext(ctx, `SELECT account_id, app FROM cli_tokens WHERE token_hash = ? AND address = ?`,
+		id, address).Scan(&accountID, &app)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errNoSuchCLIToken
+	}
+	if err != nil {
+		return err
+	}
+	return s.withAutoAppSQL(ctx, accountID, app, "sql.RevokeCLIToken", func(view *Store) error {
+		return view.claimRawRevokeCLIToken(address, id)
+	})
+}
+
+func (s *Store) claimRawRevokeCLIToken(address, id string) error {
 	res, err := s.db.Exec(`DELETE FROM cli_tokens WHERE token_hash = ? AND address = ?`, id, address)
 	if err != nil {
 		return err
@@ -620,7 +654,7 @@ func (s *Store) RevokeCLIToken(address, id string) error {
 		return err
 	}
 	if n == 0 {
-		return errors.New("console: no such token")
+		return errNoSuchCLIToken
 	}
 	return nil
 }
@@ -629,6 +663,46 @@ func (s *Store) RevokeCLIToken(address, id string) error {
 // logout` sends, so signing out of a terminal actually retires the credential
 // rather than just forgetting it locally.
 func (s *Store) RevokeCLITokenValue(rawToken string) error {
-	_, err := s.db.Exec(`DELETE FROM cli_tokens WHERE token_hash = ?`, hashToken(rawToken))
+	return s.RevokeCLITokenValueContext(context.Background(), rawToken)
+}
+
+// RevokeCLITokenValueContext is RevokeCLITokenValue under a caller context. The
+// DELETE matches on the hash alone, so it removes a legacy kind='app' or a
+// service row exactly as it removes a person's: the only route that calls it
+// sits behind cliUser, which admits person tokens (app ”) alone, but the method
+// does not rely on that. A row naming an app incarnation is admitted for that
+// app first, as RevokeCLITokenContext and NewAppToken are; a token that matches
+// nothing is not an error, as before.
+func (s *Store) RevokeCLITokenValueContext(ctx context.Context, rawToken string) error {
+	hash := hashToken(rawToken)
+	if s.gate == nil {
+		return s.claimRawRevokeCLITokenValue(hash)
+	}
+	var accountID int64
+	var app string
+	err := s.db.QueryRowContext(ctx, `SELECT account_id, app FROM cli_tokens WHERE token_hash = ?`, hash).Scan(&accountID, &app)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.withAutoAppSQL(ctx, accountID, app, "sql.RevokeCLITokenValue", func(view *Store) error {
+		return view.claimRawRevokeCLITokenValue(hash)
+	})
+}
+
+func (s *Store) claimRawRevokeCLITokenValue(hash string) error {
+	_, err := s.db.Exec(`DELETE FROM cli_tokens WHERE token_hash = ?`, hash)
 	return err
+}
+func (s *Store) NewAppToken(accountID int64, app, mintedBy, label string, now time.Time) (claimResult0 string, claimResult1 error) {
+	return s.NewAppTokenContext(context.Background(), accountID, app, mintedBy, label, now)
+}
+func (s *Store) NewAppTokenContext(claimContext context.Context, accountID int64, app, mintedBy, label string, now time.Time) (claimResult0 string, claimResult1 error) {
+	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.NewAppToken", func(claimView *Store) error {
+		claimResult0, claimResult1 = claimView.claimRawNewAppToken(accountID, app, mintedBy, label, now)
+		return claimResult1
+	})
+	return
 }

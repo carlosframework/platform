@@ -265,7 +265,9 @@ func (s *Server) ensureProductionForBakes(ctx context.Context, acct *Account, ap
 	if flag != nil && flag.Production {
 		return // already true — never re-declared, never downgraded
 	}
-	if err := release.SetProduction(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, true, actor); err != nil {
+	if err := s.claimAppMutation(ctx, acct, app, "protection", func(ctx context.Context) error {
+		return release.SetProduction(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, true, actor)
+	}); err != nil {
 		log.Printf("console: pipeline %s/%s: set production for bake fallback: %v", acct.Sqid, app, err)
 		return
 	}

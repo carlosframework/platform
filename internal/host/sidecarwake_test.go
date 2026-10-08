@@ -43,7 +43,7 @@ func TestSidecarWakeChangesEtagMoveReportsExactlyThatSidecar(t *testing.T) {
 		wakeSidecarRoute("bot.eleven.sidecar.internal", "bdm", "eleven", "bot"),
 		wakeSidecarRoute("other.eleven.sidecar.internal", "bdm", "eleven", "other"),
 	}
-	mem := newSidecarWakeMemory()
+	mem := newSidecarWakeMemory(false)
 	sidecarWakeChanges(ctx, routes, s, mem) // seed: first sight of both, silently
 
 	touchSidecarWake(t, ctx, s, "bdm", "eleven", "bot")
@@ -60,7 +60,7 @@ func TestSidecarWakeChangesUnchangedEtagReportsNothing(t *testing.T) {
 	ctx, s := genKit(t)
 	routes := []registry.Route{wakeSidecarRoute("bot.eleven.sidecar.internal", "bdm", "eleven", "bot")}
 	touchSidecarWake(t, ctx, s, "bdm", "eleven", "bot")
-	mem := newSidecarWakeMemory()
+	mem := newSidecarWakeMemory(false)
 	sidecarWakeChanges(ctx, routes, s, mem) // seed
 
 	got, errs := sidecarWakeChanges(ctx, routes, s, mem)
@@ -85,7 +85,7 @@ func TestSidecarWakeChangesBaselinePassDoesNotReplay(t *testing.T) {
 	// long-lived wake request or a box that just (re)started sees.
 	touchSidecarWake(t, ctx, s, "bdm", "eleven", "bot")
 	routes := []registry.Route{wakeSidecarRoute("bot.eleven.sidecar.internal", "bdm", "eleven", "bot")}
-	mem := newSidecarWakeMemory()
+	mem := newSidecarWakeMemory(false)
 
 	got, errs := sidecarWakeChanges(ctx, routes, s, mem)
 	if len(errs) != 0 {
@@ -120,7 +120,7 @@ func TestSidecarWakeChangesBaselinePassDoesNotReplay(t *testing.T) {
 func TestSidecarWakeChangesRouteMintedAfterTheBaselineIsWoken(t *testing.T) {
 	ctx, s := genKit(t)
 	existing := wakeSidecarRoute("old.eleven.sidecar.internal", "bdm", "eleven", "old")
-	mem := newSidecarWakeMemory()
+	mem := newSidecarWakeMemory(false)
 	sidecarWakeChanges(ctx, []registry.Route{existing}, s, mem) // arming: this box's baseline
 
 	// The console creates a sidecar and wakes it; this box's next tick mints
@@ -142,7 +142,7 @@ func TestSidecarWakeChangesRouteMintedAfterTheBaselineIsWoken(t *testing.T) {
 // wakes a hibernating sidecar nobody asked to run.
 func TestSidecarWakeChangesRouteMintedWithNoWakeObjectIsSilent(t *testing.T) {
 	ctx, s := genKit(t)
-	mem := newSidecarWakeMemory()
+	mem := newSidecarWakeMemory(false)
 	sidecarWakeChanges(ctx, nil, s, mem) // arming on a box with no sidecars
 
 	minted := wakeSidecarRoute("bot.eleven.sidecar.internal", "bdm", "eleven", "bot")
@@ -171,7 +171,7 @@ func TestSidecarWakeSeedListFailureLeavesTheBaselineToTheFirstPass(t *testing.T)
 	ctx, s := genKit(t)
 	touchSidecarWake(t, ctx, s, "bdm", "eleven", "bot") // history, from before this agent
 	routes := []registry.Route{wakeSidecarRoute("bot.eleven.sidecar.internal", "bdm", "eleven", "bot")}
-	mem := newSidecarWakeMemory() // arming never completed: no List, nothing seeded
+	mem := newSidecarWakeMemory(false) // arming never completed: no List, nothing seeded
 
 	got, errs := sidecarWakeChanges(ctx, routes, s, mem)
 	if len(errs) != 0 {
@@ -200,7 +200,7 @@ func TestSidecarWakeChangesReadErrorDoesNotSuppressOthers(t *testing.T) {
 		wakeSidecarRoute("bot.eleven.sidecar.internal", "bdm", "eleven", "bot"),
 		wakeSidecarRoute("worker.titogo.sidecar.internal", "bdm", "titogo", "worker"),
 	}
-	mem := newSidecarWakeMemory()
+	mem := newSidecarWakeMemory(false)
 	sidecarWakeChanges(ctx, routes, s0, mem) // seed both, absent
 
 	touchSidecarWake(t, ctx, s0, "bdm", "eleven", "bot")
@@ -223,7 +223,7 @@ func TestSidecarWakeChangesIgnoresUnservedSidecar(t *testing.T) {
 	ctx, s := genKit(t)
 	touchSidecarWake(t, ctx, s, "bdm", "eleven", "ghost") // no route for "ghost" at all
 	routes := []registry.Route{wakeSidecarRoute("bot.eleven.sidecar.internal", "bdm", "eleven", "bot")}
-	mem := newSidecarWakeMemory()
+	mem := newSidecarWakeMemory(false)
 	sidecarWakeChanges(ctx, routes, s, mem) // seed
 
 	touchSidecarWake(t, ctx, s, "bdm", "eleven", "ghost") // "ghost" moves again
@@ -251,7 +251,7 @@ func TestSidecarWakeChangesIgnoresNonSidecarRouteWithMatchingSlug(t *testing.T) 
 	notSidecar := execRoute("app.example.com", "bdm", "eleven")
 	notSidecar.Slug = "bot" // same name a sidecar could carry, wrong Kind
 	routes := []registry.Route{notSidecar}
-	mem := newSidecarWakeMemory()
+	mem := newSidecarWakeMemory(false)
 
 	got, errs := sidecarWakeChanges(ctx, routes, s, mem)
 	if len(errs) != 0 {
@@ -417,7 +417,7 @@ func TestSidecarWakeLegActsOnBumpedGeneration(t *testing.T) {
 			t.Fatalf("upsert %s: %v", rt.Host, err)
 		}
 	}
-	mem := newSidecarWakeMemory()
+	mem := newSidecarWakeMemory(false)
 	sidecarWakeSeed(ctx, reg, s, mem)
 
 	touchSidecarWake(t, ctx, s, "bdm", "eleven", "bot")
@@ -450,7 +450,7 @@ func TestSidecarWakeLegActsOnBumpedGeneration(t *testing.T) {
 func TestSidecarWakeLegCreateThenWakeInOneTickStillWakesIt(t *testing.T) {
 	ctx, s := genKit(t)
 	reg := restartTestRegistry(t)
-	mem := newSidecarWakeMemory()
+	mem := newSidecarWakeMemory(false)
 	sidecarWakeSeed(ctx, reg, s, mem) // arming: no sidecar routes yet
 
 	// create + wake, both before this box's next tick.
@@ -499,7 +499,7 @@ func TestSidecarWakeLegAfterAnAgentRestartReplaysNothing(t *testing.T) {
 	touchSidecarWake(t, ctx, s, "bdm", "eleven", "bot")   // history
 	touchSidecarWake(t, ctx, s, "bdm", "eleven", "other") // history
 
-	mem := newSidecarWakeMemory() // a fresh process
+	mem := newSidecarWakeMemory(false) // a fresh process
 	sidecarWakeSeed(ctx, reg, s, mem)
 	if len(mem.etags) != 2 {
 		t.Fatalf("the arming pass recorded %d etags, want 2 — a baseline that records nothing is no baseline at all", len(mem.etags))
@@ -534,7 +534,7 @@ func TestSidecarWakeLegAfterAnAgentRestartReplaysNothing(t *testing.T) {
 func TestSidecarWakeLegReturnsBeforeASlowWakeCompletes(t *testing.T) {
 	ctx, s := genKit(t)
 	routes := []registry.Route{wakeSidecarRoute("bot.eleven.sidecar.internal", "bdm", "eleven", "bot")}
-	mem := newSidecarWakeMemory()
+	mem := newSidecarWakeMemory(false)
 	sidecarWakeChanges(ctx, routes, s, mem) // seed
 	touchSidecarWake(t, ctx, s, "bdm", "eleven", "bot")
 

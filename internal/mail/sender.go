@@ -242,6 +242,61 @@ func senderSlug(acct, app, id, salt string) string {
 	return strings.ToLower(enc[:senderSlugLen])
 }
 
+// SenderOwnsUserName reports whether user is a name that sender id of
+// (acct, app) can own, by FORWARD rendering only: nothing is parsed back out
+// of user at a hyphen or at "+s+". It is what the console's backend boundary
+// checks a caller index against, so an index can never move a principal out
+// of the namespace its own (acct, app, sender) renders.
+//
+// The app sender owns exactly UserName(acct, app) and every
+// StandaloneUserName(acct, app, n) for a valid credential name n. A slugged
+// sender owns the names SenderNames renders for SOME salt: the prefix
+// carlos-mail-<acct>-<app component>+i+, then an 8 character slug, then
+// optionally +s+ and a valid credential name. The salt is not known here (a
+// moved salt is written back only after the index), so the slug's shape is
+// checked and the create-only index entry is what binds the exact name.
+// The forms cannot collide across owners: an account sqid is lowercase
+// letters only, and neither an app name nor a credential name can contain
+// "+".
+func SenderOwnsUserName(acct, app, id, user string) bool {
+	if id == SenderAppID {
+		if user == UserName(acct, app) {
+			return true
+		}
+		prefix := StandaloneUserName(acct, app, "")
+		cred, ok := strings.CutPrefix(user, prefix)
+		return ok && validStandaloneName(cred) && StandaloneUserName(acct, app, cred) == user
+	}
+	n, err := SenderNames(acct, app, id, "")
+	if err != nil || len(n.IAMUser) <= senderSlugLen {
+		return false
+	}
+	rest, ok := strings.CutPrefix(user, n.IAMUser[:len(n.IAMUser)-senderSlugLen])
+	if !ok || len(rest) < senderSlugLen || !validSenderSlug(rest[:senderSlugLen]) {
+		return false
+	}
+	slugged := user[:len(user)-len(rest)+senderSlugLen]
+	if len(rest) == senderSlugLen {
+		return len(user) <= iamUserNameMax
+	}
+	cred, ok := strings.CutPrefix(rest[senderSlugLen:], "+s+")
+	return ok && validStandaloneName(cred) && slugged+"+s+"+cred == user && len(user) <= iamUserNameMax
+}
+
+// validSenderSlug is senderSlug's output alphabet and length: lowercased
+// unpadded base32.
+func validSenderSlug(s string) bool {
+	if len(s) != senderSlugLen {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z') && !(c >= '2' && c <= '7') {
+			return false
+		}
+	}
+	return true
+}
+
 // callersPrefix is the reverse index from an IAM caller name to the sender
 // that owns it. GLOBAL, not under apps/<acct>/<app>/, because SES hands the
 // ingest a bare user name with no account attached and the ingest has
@@ -298,7 +353,7 @@ func GetCallerIndex(ctx context.Context, s release.Store, iamUser string) (*Call
 // writing it before EnsureUser would be worse: a crash between the index
 // write and the user's creation would strand the name against a principal
 // that does not exist.
-func PutCallerIndex(ctx context.Context, s release.Store, iamUser, acct, app, sender string, now time.Time) error {
+func claimUnserializedPutCallerIndex(ctx context.Context, s release.Store, iamUser, acct, app, sender string, now time.Time) error {
 	body, err := json.Marshal(CallerIndex{Schema: 1, IAMUser: iamUser, Account: acct, App: app, Sender: sender, CreatedAt: now})
 	if err != nil {
 		return err
@@ -327,7 +382,7 @@ func PutCallerIndex(ctx context.Context, s release.Store, iamUser, acct, app, se
 // DeleteCallerIndex removes an entry, but only when it is held by this
 // sender, the same owner gate releaseDomainClaim applies. An entry already
 // absent is a quiet no-op, so a retried teardown is not an error.
-func DeleteCallerIndex(ctx context.Context, s release.Store, iamUser, acct, app, sender string) error {
+func claimUnserializedDeleteCallerIndex(ctx context.Context, s release.Store, iamUser, acct, app, sender string) error {
 	cur, err := GetCallerIndex(ctx, s, iamUser)
 	if err != nil || cur == nil {
 		return err
@@ -344,7 +399,7 @@ func DeleteCallerIndex(ctx context.Context, s release.Store, iamUser, acct, app,
 // It reports whether the salt moved, because a moved salt has to be written
 // back to the sender record under its own CAS or the next enable computes a
 // different name again and the estate grows an orphan.
-func ResolveSenderNames(ctx context.Context, s release.Store, acct, app string, sn *Sender, now time.Time) (SenderNameSet, bool, error) {
+func claimUnserializedResolveSenderNames(ctx context.Context, s release.Store, acct, app string, sn *Sender, now time.Time) (SenderNameSet, bool, error) {
 	salted := false
 	for attempt := 0; attempt < 4; attempt++ {
 		names, err := SenderNames(acct, app, sn.ID, sn.Salt)
@@ -409,4 +464,44 @@ func SenderOfCaller(ctx context.Context, s release.Store, caller string) (string
 		return "", "", "", false
 	}
 	return idx.Account, idx.App, idx.Sender, true
+}
+
+func PutCallerIndex(ctx context.Context, s release.Store, iamUser, acct, app, sender string, now time.Time) error {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedPutCallerIndex(ctx, s, iamUser, acct, app, sender, now)
+	}
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}}, func(ctx context.Context) error {
+			return claimUnserializedPutCallerIndex(ctx, s, iamUser, acct, app, sender, now)
+		})
+	})
+	return claimErr
+}
+
+func DeleteCallerIndex(ctx context.Context, s release.Store, iamUser, acct, app, sender string) error {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedDeleteCallerIndex(ctx, s, iamUser, acct, app, sender)
+	}
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}}, func(ctx context.Context) error {
+			return claimUnserializedDeleteCallerIndex(ctx, s, iamUser, acct, app, sender)
+		})
+	})
+	return claimErr
+}
+
+func ResolveSenderNames(ctx context.Context, s release.Store, acct, app string, sn *Sender, now time.Time) (SenderNameSet, bool, error) {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedResolveSenderNames(ctx, s, acct, app, sn, now)
+	}
+	var claimResult0 SenderNameSet
+	var claimResult1 bool
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}}, func(ctx context.Context) error {
+			var err error
+			claimResult0, claimResult1, err = claimUnserializedResolveSenderNames(ctx, s, acct, app, sn, now)
+			return err
+		})
+	})
+	return claimResult0, claimResult1, claimErr
 }

@@ -12,7 +12,7 @@ import (
 )
 
 func TestHostClaimRoutesArePersonOperatorFlagGatedAndInert(t *testing.T) {
-	st := openTestStore(t)
+	st := openGatedStore(t)
 	rel := release.NewDirStore(t.TempDir())
 	disabled, err := NewServer(Config{Origin: "https://console.example", Keymail: "https://keymail.example", Releases: rel}, st)
 	if err != nil {

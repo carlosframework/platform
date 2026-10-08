@@ -23,6 +23,8 @@ func Adopt(nh NewHolder, servingBox string, otherRegions, otherBoxes []string, o
 		appendParkObligations(c, opID, otherRegions, otherBoxes, newID)
 		if len(c.Obligations) > 0 {
 			c.Touched.Complete, c.Touched.DiscoveryOp = false, opID
+			c.Touched.DiscoveryBound = true
+			c.Touched.DiscoveryBoxes = append([]string(nil), otherBoxes...)
 		}
 		return nil
 	}

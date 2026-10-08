@@ -76,7 +76,6 @@ import (
 	"crypto/ed25519"
 	"flag"
 	"fmt"
-	"github.com/carlosframework/platform/internal/lease"
 	"log"
 	"net"
 	"net/http"
@@ -94,6 +93,7 @@ import (
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/geoip"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/objstore"
@@ -272,7 +272,7 @@ func serve() {
 	} else {
 		log.Print("console: CARLOS_RELEASE_KEY unset — promotions disabled, running read-only")
 	}
-	st := openConsoleDB()
+	st := openServeDB(hostClaimEnabled(os.Getenv))
 	storeProvisioner, storeDeployment := storeBackend()
 	storeScanner, seedAntivirus := storeScannerFor(storeDeployment)
 	mailDep := mailDeployment()
@@ -283,8 +283,18 @@ func serve() {
 	dbBucket, dbRegion, dbPrefix, placement := dbDoorWiring()
 	hostClaim := hostClaimEnabled(os.Getenv)
 	var dbVersions lease.VersionedStore
-	if hostClaim && dbBucket != "" {
-		dbVersions, err = lease.NewVersionedS3(context.Background(), map[string]string{dbBucket: dbRegion})
+	if hostClaim {
+		buckets := map[string]string{}
+		if dbBucket != "" {
+			buckets[dbBucket] = dbRegion
+		}
+		if controlBucket := strings.TrimSpace(os.Getenv("CARLOS_DEPLOYMENT_BUCKET")); controlBucket != "" {
+			// Match release.NewS3Store's AWS region/default-config resolution.
+			if _, known := buckets[controlBucket]; !known {
+				buckets[controlBucket] = strings.TrimSpace(os.Getenv("AWS_REGION"))
+			}
+		}
+		dbVersions, err = lease.NewVersionedS3(context.Background(), buckets)
 		if err != nil {
 			log.Fatalf("console: versioned database reader: %v", err)
 		}
@@ -396,75 +406,65 @@ func serve() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	// The alert watcher polls alerts/boxes/*.json every minute and keymails
-	// operators on each fire/clear (internal/console/alertwatch.go). Started
-	// here rather than in NewServer so constructing a Server — which every
-	// console test does — never starts a goroutine or sends mail.
-	go srv.StartHostReports(context.Background())
-	go srv.StartAlertWatcher(context.Background())
-	// The geoip orphan sweep and D1 expiry, at startup and daily.
-	srv.StartGeoipJobs(context.Background())
-	// The moves console record (moves Task 13): only with the switch on,
-	// best-effort, logged by the method itself.
-	go srv.PublishMovesConsole(context.Background())
 	// The senders migration's tail (tenant-email senders design §5): once a
 	// release has passed with every console writing senders/app.json, an
 	// operator sets CARLOS_MAIL_LEGACY_SWEEP=1 and the next start deletes the
 	// email.json objects that have already been replaced. Off by default, and
 	// it never touches an app that has not been migrated.
 	if os.Getenv("CARLOS_MAIL_LEGACY_SWEEP") == "1" {
-		go func() {
-			n, err := mail.SweepLegacyRecords(context.Background(), rel, true)
-			if err != nil {
-				log.Printf("console: mail legacy sweep: %v", err)
-				return
-			}
-			log.Printf("console: mail legacy sweep -> %d email.json objects removed", n)
-			if err := st.DropLegacyMailCounts(true); err != nil {
-				log.Printf("console: mail legacy sweep: dropping mail_counts -> %v", err)
-			}
-		}()
+		go sweepLegacyMail(cfg.HostClaim, rel, st)
 	}
+	if err := srv.ConfigureClaimRuntime(context.Background()); err != nil {
+		log.Fatalf("console: claim recovery: %v", err)
+	}
+	// The alert watcher polls alerts/boxes/*.json every minute and keymails
+	// operators on each fire/clear (internal/console/alertwatch.go). Started
+	// here rather than in NewServer so constructing a Server — which every
+	// console test does — never starts a goroutine or sends mail.
+	go srv.RunClaimWorker(context.Background(), "StartHostReports")
+	go srv.RunClaimWorker(context.Background(), "StartAlertWatcher")
+	// The geoip orphan sweep and D1 expiry, at startup and daily.
+	go srv.RunClaimWorker(context.Background(), "StartGeoipJobs")
+	// The moves console record (moves Task 13): only with the switch on,
+	// best-effort, logged by the method itself.
+	go srv.RunClaimWorker(context.Background(), "PublishMovesConsole")
 	// The economics pass writes the daily usage/census/storage/statement
 	// objects and pulls the AWS bill (internal/console/economicspass.go).
 	// Same placement rule as the alert watcher: started here, never in
 	// NewServer, so constructing a Server stays goroutine-free.
-	if err := srv.ConfigureClaimBackfill(); err != nil {
-		log.Printf("console: claim recovery: %v", err)
-	}
-	go srv.StartClaimRecoveryPass(context.Background())
-	go srv.StartEconomicsPass(context.Background())
+	go srv.RunClaimWorker(context.Background(), "StartClaimRecoveryPass")
+	go srv.RunClaimWorker(context.Background(), "StartEconomicsPass")
 	// The infrastructure inventory pass writes infra/inventory.json for
 	// /fleet/architecture (internal/console/infrapass.go). Same placement
 	// rule as the economics pass: started here, never in NewServer.
-	go srv.StartInfraPass(context.Background())
+	go srv.RunClaimWorker(context.Background(), "StartInfraPass")
 	// The object-storage scan pass advances each opted-in store's coverage
 	// (internal/console/scanpass.go). Same placement rule again: started
 	// here, never in NewServer. It returns immediately when no engine is
 	// configured, which is every deployment that has not opted in.
-	go srv.StartScanPass(context.Background())
+	go srv.RunClaimWorker(context.Background(), "StartScanPass")
 	// The temporary-app expiry pass (internal/console/expirypass.go). Same
 	// placement rule as every pass above: started here, never in NewServer.
-	go srv.StartExpiryPass(context.Background())
+	go srv.RunClaimWorker(context.Background(), "StartExpiryPass")
 	// The relay's writer lease and its converging reconcile
 	// (internal/console/relayops.go). Same placement rule as every pass
 	// above, and it returns immediately when CARLOS_RELAY_REGIONS is empty —
 	// which is every deployment that has not armed a relay.
-	go srv.StartRelay(context.Background())
+	go srv.RunClaimWorker(context.Background(), "StartRelay")
 	// The email-events push (internal/console/mailpush.go): delivers the
 	// SES outcomes an app asked to be told about. Same placement rule as
 	// every pass above; with nothing queued, a pass is two indexed queries.
-	go srv.StartMailEventPush(context.Background())
+	go srv.RunClaimWorker(context.Background(), "StartMailEventPush")
 	// Door keys (#175 P7): re-sign every app's record before its 72-hour
 	// expiry, once at startup and then every 12 hours. Inert without a
 	// signing key or a deployment bucket.
-	go srv.StartDoorKeyResign(context.Background())
+	go srv.RunClaimWorker(context.Background(), "StartDoorKeyResign")
 	// Once, at boot: log any route already sitting at another app's platform
 	// apex (internal/console/apex.go). Reports; repairs nothing.
-	go srv.ReportApexSquats(context.Background())
+	go srv.RunClaimWorker(context.Background(), "ReportApexSquats")
 	// Spec §5.7: after any roll, list possible placement discrepancies for
 	// operator review. Read-only; never blocks startup.
-	go srv.LogPlacementDiscrepancies(context.Background())
+	go srv.RunClaimWorker(context.Background(), "LogPlacementDiscrepancies")
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -505,8 +505,30 @@ func serve() {
 	log.Fatal(httpSrv.Serve(ln))
 }
 
+// openServeDB is openConsoleDB for the serving console. With
+// CARLOS_HOST_CLAIM on, the database opens gated: the schema migrates on the
+// trusted boot seam, the table census runs, and every connection is armed
+// before NewServer, so no handler or pass ever sees an unarmed connection.
+// Flag-off it is openConsoleDB.
+func openServeDB(hostClaim bool) *console.Store {
+	if !hostClaim {
+		return openConsoleDB()
+	}
+	st, err := console.OpenGated(envOr("CONSOLE_DB", "/data/console/console.db"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	return st
+}
+
 func openConsoleDB() *console.Store {
-	st, err := console.Open(envOr("CONSOLE_DB", "/data/console/console.db"))
+	// Administrative verbs share the structural SQL boundary. Without an
+	// app permit, legacy app grants and migration refuse in enabled mode.
+	opener := console.Open
+	if hostClaimEnabled(os.Getenv) {
+		opener = console.OpenGated
+	}
+	st, err := opener(envOr("CONSOLE_DB", "/data/console/console.db"))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -1359,4 +1381,20 @@ func geoLocator(sw *geo.Swappable) geo.Locator {
 		return nil
 	}
 	return sw
+}
+
+func sweepLegacyMail(claims bool, rel release.Store, st *console.Store) {
+	if claims {
+		log.Printf("console: mail legacy sweep: %v", mail.ErrClaimMailPending)
+		return
+	}
+	n, err := mail.SweepLegacyRecords(context.Background(), rel, true)
+	if err != nil {
+		log.Printf("console: mail legacy sweep: %v", err)
+		return
+	}
+	log.Printf("console: mail legacy sweep -> %d email.json objects removed", n)
+	if err := st.DropLegacyMailCounts(true); err != nil {
+		log.Printf("console: mail legacy sweep: dropping mail_counts -> %v", err)
+	}
 }

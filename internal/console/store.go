@@ -40,15 +40,34 @@ const (
 // channels) is never in here — that is read live from the registry and the
 // deployment bucket.
 type Store struct {
-	db *sql.DB
+	claimBucket   release.Store
+	claimSQLAdmit func(context.Context, string, string, string, func(context.Context) error) error
+
+	// db is what every query runs on: the plain pool, or, inside
+	// WithAppMutation, the bound view (store_gate.go).
+	db sqlHandle
+	// rawPool and rawBoot are the raw handles, private to Open, Close,
+	// withClaimSQL and the boot seam (claim_sql_census_test.go keeps them
+	// there). Flag-off, both are db itself.
+	rawPool *sql.DB
+	rawBoot *sql.DB
+	// gate is the structural SQL gate; nil flag-off. bound is set on the
+	// narrow view withClaimSQL hands its callback.
+	gate  *claimGate
+	bound *claimBinding
 
 	// mailEventsPruned is when mail_events was last trimmed to its
 	// retention window, as unix seconds (mailevents.go). Zero means not yet
 	// this process, which is what makes the first event after a restart
-	// prune.
-	mailEventsPruned atomic.Int64
+	// prune. The stamps are pointers so a Store view shares them with the
+	// Store it was cut from.
+	mailEventsPruned *atomic.Int64
 	// mailPushPruned is the same stamp for the push queue (mailpush.go).
-	mailPushPruned atomic.Int64
+	mailPushPruned *atomic.Int64
+}
+
+func newStore(db *sql.DB) *Store {
+	return &Store{db: db, rawPool: db, rawBoot: db, mailEventsPruned: new(atomic.Int64), mailPushPruned: new(atomic.Int64)}
 }
 
 // Open opens (creating if needed) the console DB at path.
@@ -76,7 +95,7 @@ func Open(path string) (*Store, error) {
 			return nil, err
 		}
 	}
-	s := &Store{db: db}
+	s := newStore(db)
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
@@ -84,8 +103,20 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
-// Close releases the underlying database handle.
-func (s *Store) Close() error { return s.db.Close() }
+// Close releases the underlying database handles. A WithAppMutation view
+// cannot close the store it was cut from.
+func (s *Store) Close() error {
+	if s.bound != nil {
+		return fmt.Errorf("%w: a claim SQL view cannot close the store", ErrClaimSQLScope)
+	}
+	err := s.rawPool.Close()
+	if s.rawBoot != s.rawPool {
+		if berr := s.rawBoot.Close(); err == nil {
+			err = berr
+		}
+	}
+	return err
+}
 
 // migrate is additive-only (CREATE TABLE IF NOT EXISTS); future columns go
 // in the ALTER list, whose "duplicate column" error is swallowed so the list
@@ -1527,7 +1558,7 @@ func (s *Store) HasAppIn(accountID int64, app string) (bool, error) {
 // row is guaranteed to exist here: every caller reaches this only after
 // apiAccountApp's HasAppIn gate (place) or a just-succeeded CreateAppIn
 // (create-with-place), so this is a plain UPDATE, never an upsert.
-func (s *Store) SetAppPlacement(accountID int64, app, target string) error {
+func (s *Store) claimRawSetAppPlacement(accountID int64, app, target string) error {
 	_, err := s.db.Exec(`UPDATE apps SET placement = ? WHERE account_id = ? AND app = ?`,
 		target, accountID, app)
 	return err
@@ -1558,7 +1589,7 @@ func (s *Store) AppFlags(accountID int64, app string) (controlPlane bool, buildP
 // and a temporary app exists to be destroyed (temporary static sites §4).
 // The row is guaranteed to exist: both callers reach this straight after a
 // successful CreateAppIn or behind apiAccountApp's gate.
-func (s *Store) SetAppControlPlane(accountID int64, app string, on bool) error {
+func (s *Store) claimRawSetAppControlPlane(accountID int64, app string, on bool) error {
 	if !on {
 		_, err := s.db.Exec(`UPDATE apps SET control_plane = 0 WHERE account_id = ? AND app = ?`, accountID, app)
 		return err
@@ -1577,7 +1608,7 @@ func (s *Store) SetAppControlPlane(accountID int64, app string, on bool) error {
 
 // SetAppBuildProbe stamps the deploy watch's probe path. "" clears it back to
 // header-watching.
-func (s *Store) SetAppBuildProbe(accountID int64, app, path string) error {
+func (s *Store) claimRawSetAppBuildProbe(accountID int64, app, path string) error {
 	_, err := s.db.Exec(`UPDATE apps SET build_probe = ? WHERE account_id = ? AND app = ?`,
 		path, accountID, app)
 	return err
@@ -1611,7 +1642,7 @@ func (s *Store) AppPlacement(accountID int64, app string) (string, error) {
 // marker's deleted_at and purge_after is 3 days later (temporary static sites
 // spec §5). The window is bound to the marker's clock and to whether the row
 // was temporary when the marker was found; a permanent row gets 0 for both.
-func (s *Store) TrashAppRow(accountID int64, app string, now time.Time) error {
+func (s *Store) claimRawTrashAppRow(accountID int64, app string, now time.Time) error {
 	at := now.Unix()
 	_, err := s.db.Exec(`UPDATE apps SET deleted_at = ?,
   purge_for   = CASE WHEN expires_at > 0 THEN ? ELSE 0 END,
@@ -2311,14 +2342,14 @@ type Activity struct {
 // own a "blog", and a shared activity stream would show each of them the
 // other's actions — including the other account's member addresses, which is
 // a membership leak dressed up as a convenience.
-func (s *Store) RecordEvent(accountID int64, app, address, action, detail string, now time.Time) error {
+func (s *Store) claimRawRecordEvent(accountID int64, app, address, action, detail string, now time.Time) error {
 	return s.RecordActivity(accountID, app, address, Activity{Action: action, Detail: detail}, now)
 }
 
 // RecordActivity appends a structured audit row. The account and app remain
 // separate arguments so callers cannot accidentally move either into
 // user-controlled metadata.
-func (s *Store) RecordActivity(accountID int64, app, address string, activity Activity, now time.Time) error {
+func (s *Store) claimRawRecordActivity(accountID int64, app, address string, activity Activity, now time.Time) error {
 	_, err := s.db.Exec(`INSERT INTO audit
   (account_id, app, address, action, target_type, target, message, detail, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, accountID, app, address, activity.Action,
@@ -2394,4 +2425,64 @@ func (s *Store) SigningKey() (*ecdsa.PrivateKey, error) {
 		return nil, err
 	}
 	return load()
+}
+func (s *Store) RecordActivity(accountID int64, app, address string, activity Activity, now time.Time) (claimResult0 error) {
+	return s.RecordActivityContext(context.Background(), accountID, app, address, activity, now)
+}
+func (s *Store) RecordActivityContext(claimContext context.Context, accountID int64, app, address string, activity Activity, now time.Time) (claimResult0 error) {
+	claimResult0 = s.withAutoAppSQL(claimContext, accountID, app, "sql.RecordActivity", func(claimView *Store) error {
+		claimResult0 = claimView.claimRawRecordActivity(accountID, app, address, activity, now)
+		return claimResult0
+	})
+	return
+}
+func (s *Store) RecordEvent(accountID int64, app, address, action, detail string, now time.Time) (claimResult0 error) {
+	return s.RecordEventContext(context.Background(), accountID, app, address, action, detail, now)
+}
+func (s *Store) RecordEventContext(claimContext context.Context, accountID int64, app, address, action, detail string, now time.Time) (claimResult0 error) {
+	claimResult0 = s.withAutoAppSQL(claimContext, accountID, app, "sql.RecordEvent", func(claimView *Store) error {
+		claimResult0 = claimView.claimRawRecordEvent(accountID, app, address, action, detail, now)
+		return claimResult0
+	})
+	return
+}
+func (s *Store) SetAppBuildProbe(accountID int64, app, path string) (claimResult0 error) {
+	return s.SetAppBuildProbeContext(context.Background(), accountID, app, path)
+}
+func (s *Store) SetAppBuildProbeContext(claimContext context.Context, accountID int64, app, path string) (claimResult0 error) {
+	claimResult0 = s.withAutoAppSQL(claimContext, accountID, app, "sql.SetAppBuildProbe", func(claimView *Store) error {
+		claimResult0 = claimView.claimRawSetAppBuildProbe(accountID, app, path)
+		return claimResult0
+	})
+	return
+}
+func (s *Store) SetAppControlPlane(accountID int64, app string, on bool) (claimResult0 error) {
+	return s.SetAppControlPlaneContext(context.Background(), accountID, app, on)
+}
+func (s *Store) SetAppControlPlaneContext(claimContext context.Context, accountID int64, app string, on bool) (claimResult0 error) {
+	claimResult0 = s.withAutoAppSQL(claimContext, accountID, app, "sql.SetAppControlPlane", func(claimView *Store) error {
+		claimResult0 = claimView.claimRawSetAppControlPlane(accountID, app, on)
+		return claimResult0
+	})
+	return
+}
+func (s *Store) SetAppPlacement(accountID int64, app, target string) (claimResult0 error) {
+	return s.SetAppPlacementContext(context.Background(), accountID, app, target)
+}
+func (s *Store) SetAppPlacementContext(claimContext context.Context, accountID int64, app, target string) (claimResult0 error) {
+	claimResult0 = s.withAutoAppSQL(claimContext, accountID, app, "sql.SetAppPlacement", func(claimView *Store) error {
+		claimResult0 = claimView.claimRawSetAppPlacement(accountID, app, target)
+		return claimResult0
+	})
+	return
+}
+func (s *Store) TrashAppRow(accountID int64, app string, now time.Time) (claimResult0 error) {
+	return s.TrashAppRowContext(context.Background(), accountID, app, now)
+}
+func (s *Store) TrashAppRowContext(claimContext context.Context, accountID int64, app string, now time.Time) (claimResult0 error) {
+	claimResult0 = s.withAutoAppSQL(claimContext, accountID, app, "sql.TrashAppRow", func(claimView *Store) error {
+		claimResult0 = claimView.claimRawTrashAppRow(accountID, app, now)
+		return claimResult0
+	})
+	return
 }

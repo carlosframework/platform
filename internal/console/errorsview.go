@@ -321,7 +321,7 @@ func (s *Server) handleAppErrorLevel(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
-	if err := telemetry.Update(r.Context(), s.cfg.Releases, telemetry.AppKey(acct.Sqid, app), func(st *telemetry.Settings) {
+	if err := s.updateAppTelemetry(r.Context(), acct, app, "errors-level", func(st *telemetry.Settings) {
 		st.Errors = &telemetry.Errors{LogLevel: level}
 	}); err != nil {
 		log.Printf("console: errors level %s/%s: %v", acct.Sqid, app, err)

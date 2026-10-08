@@ -19,6 +19,7 @@
 package console
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -196,14 +197,14 @@ var ErrRungsNeedDeploy = errors.New("console: only a deploy credential takes run
 // rotated_at is stamped equal to created_at at mint: the current secret
 // began exactly when the credential did. RotateServicePrincipal advances it
 // on every later rotation without touching created_at.
-func (s *Store) NewServicePrincipal(accountID int64, name, app string, role svcrole.Role, mintedBy string, now time.Time) (string, error) {
+func (s *Store) claimRawNewServicePrincipal(accountID int64, name, app string, role svcrole.Role, mintedBy string, now time.Time) (string, error) {
 	return s.NewServicePrincipalScoped(accountID, name, app, role, nil, mintedBy, now)
 }
 
 // NewServicePrincipalScoped is NewServicePrincipal with a rung scope, which
 // only a deploy credential takes. The rules live here rather than in a
 // handler for the reason the Service rule does: there are two mint doors.
-func (s *Store) NewServicePrincipalScoped(accountID int64, name, app string, role svcrole.Role, rungs []string, mintedBy string, now time.Time) (string, error) {
+func (s *Store) claimRawNewServicePrincipalScoped(accountID int64, name, app string, role svcrole.Role, rungs []string, mintedBy string, now time.Time) (string, error) {
 	if name == "" {
 		return "", errors.New("console: a service credential needs a name")
 	}
@@ -506,4 +507,24 @@ func (s *Server) wildFailTripped(p Principal, now time.Time) bool {
 // service, so the ceiling behind it does not either.
 func (s *Server) allowDomains(p Principal, now time.Time) bool {
 	return s.cli.domainsCeiling.allow(principalKey(p), now)
+}
+func (s *Store) NewServicePrincipal(accountID int64, name, app string, role svcrole.Role, mintedBy string, now time.Time) (claimResult0 string, claimResult1 error) {
+	return s.NewServicePrincipalContext(context.Background(), accountID, name, app, role, mintedBy, now)
+}
+func (s *Store) NewServicePrincipalContext(claimContext context.Context, accountID int64, name, app string, role svcrole.Role, mintedBy string, now time.Time) (claimResult0 string, claimResult1 error) {
+	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.NewServicePrincipal", func(claimView *Store) error {
+		claimResult0, claimResult1 = claimView.claimRawNewServicePrincipal(accountID, name, app, role, mintedBy, now)
+		return claimResult1
+	})
+	return
+}
+func (s *Store) NewServicePrincipalScoped(accountID int64, name, app string, role svcrole.Role, rungs []string, mintedBy string, now time.Time) (claimResult0 string, claimResult1 error) {
+	return s.NewServicePrincipalScopedContext(context.Background(), accountID, name, app, role, rungs, mintedBy, now)
+}
+func (s *Store) NewServicePrincipalScopedContext(claimContext context.Context, accountID int64, name, app string, role svcrole.Role, rungs []string, mintedBy string, now time.Time) (claimResult0 string, claimResult1 error) {
+	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.NewServicePrincipalScoped", func(claimView *Store) error {
+		claimResult0, claimResult1 = claimView.claimRawNewServicePrincipalScoped(accountID, name, app, role, rungs, mintedBy, now)
+		return claimResult1
+	})
+	return
 }

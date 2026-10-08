@@ -199,7 +199,7 @@ func TestCreateHomeRegionParksEffectiveRegion(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertParkingTargets(t, o.Claim.Obligations, []Obligation{
-		{Op: "op_d", Kind: "park-replica", Region: "ie", Owner: "region:ie"},
+		{ParkTarget: "instances/" + testHost + "/" + o.Claim.Holder.Incarnation, Op: "op_d", Kind: "park-replica", Region: "ie", Owner: "region:ie"},
 		{Op: "op_d", Kind: "park-local", Box: "B0", Owner: "box:B0"},
 	})
 }

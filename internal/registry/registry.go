@@ -36,7 +36,9 @@ type Registry struct {
 type Route struct {
 	ClaimOwnership
 
-	Host string
+	// WakeIncarnation is transient request state and is never persisted.
+	WakeIncarnation string `json:"-"`
+	Host            string
 	// Slug is the app-account short name usable on a root domain. Empty =
 	// subdomain-only.
 	Slug   string

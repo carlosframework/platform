@@ -51,6 +51,9 @@ func (g *c7Guard) CheckMovingBeforeFlip(_ context.Context, o Observed, id string
 	return "ie", nil
 }
 
+// c7Admission is what the claim-mode request door proves (Task 7).
+var c7Admission = MoveAdmission{AppID: "app-canonical", AdmissionID: "move-1", SourceEnrollment: strings.Repeat("a", 32), TargetEnrollment: strings.Repeat("c", 32)}
+
 type c7Store struct {
 	release.Store
 	puts int
@@ -69,8 +72,8 @@ func c7Fixture(t *testing.T) (*c7Store, Observed, FenceRef, c7Authority) {
 	o, err = Update(ctx, s, o, func(c *Claim) error {
 		c.Holder.Generation, c.Holder.Stamp = "gen-current", 17
 		c.Op = Op{ID: "move-1", Kind: KindMoving, Phase: "releasing", Exec: "adi-knitting",
-			// The intent BeginMove writes, plus the source enrollment the door adds.
-			Intent:  map[string]string{"to": "uk", "source": "adi-knitting", "target": "bri-knitting", "source_enrollment": strings.Repeat("a", 32)},
+			// The intent BeginAdmittedMove writes: the move's own keys plus its admission.
+			Intent:  map[string]string{"to": "uk", "source": "adi-knitting", "target": "bri-knitting", "app_id": c7Admission.AppID, "admission_id": c7Admission.AdmissionID, "source_enrollment": c7Admission.SourceEnrollment, "target_enrollment": c7Admission.TargetEnrollment},
 			Journal: map[string]string{"pin": "keep"}, Participants: []string{"adi-knitting", "bri-knitting"}}
 		c.Obligations = []Obligation{{ID: "staging", Op: "move-1", Kind: "park-replica", Region: "uk", Owner: "region:uk", Retirement: "retire-1", Park: &ParkScope{Location: "moves/" + testHost + "/move-1", Incarnation: c.Holder.Incarnation, EvidenceAt: time.Now().UTC(), RequestLimit: 120 * time.Second}}}
 		return nil
@@ -100,7 +103,7 @@ func TestC7ConversionPreservesOwnershipAndChores(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := after.Claim
-	if _, ok := c.Op.Journal["admission_id"]; ok || c.Op.Journal["source_stamp"] != "17" || c.Op.Journal["source_generation"] != "gen-current" || c.Op.Journal["roster_revision"] != "7" || c.Op.Journal["roster_etag"] != "roster-etag" || c.Op.Journal["reason"] != "source-terminated-before-flip" || c.Op.Journal["conversion_claim_etag"] != before.ETag {
+	if c.Op.Journal["admission_id"] != "move-1" || c.Op.Journal["app_id"] != "app-canonical" || c.Op.Journal["source_stamp"] != "17" || c.Op.Journal["source_generation"] != "gen-current" || c.Op.Journal["roster_revision"] != "7" || c.Op.Journal["roster_etag"] != "roster-etag" || c.Op.Journal["reason"] != "source-terminated-before-flip" || c.Op.Journal["conversion_claim_etag"] != before.ETag {
 		t.Fatalf("missing conversion authority: %+v", c.Op.Journal)
 	}
 	if s.puts != 1 || c.Gen != before.Claim.Gen+1 || guard.calls != 2 {
@@ -112,7 +115,7 @@ func TestC7ConversionPreservesOwnershipAndChores(t *testing.T) {
 	if c.Op.ID != "move-1" || c.Op.Kind != KindRelocating || c.Op.Phase != "pinning" || c.Op.Exec != "none" || c.Op.Intent["region"] != "ie" {
 		t.Fatalf("wrong conversion: %+v", c.Op)
 	}
-	if c.Op.Intent["target_box"] != "" || c.Op.Intent["target"] != "" || c.Op.Intent["move_target_box"] != "bri-knitting" || c.Op.Intent["move_to_region"] != "uk" || c.Op.Intent["source_box"] != "adi-knitting" || !reflect.DeepEqual(c.Op.Participants, []string{"bri-knitting"}) {
+	if c.Op.Intent["target_box"] != "" || c.Op.Intent["target"] != "" || c.Op.Intent["to"] != "" || c.Op.Intent["source"] != "" || c.Op.Intent["target_enrollment"] != "" || c.Op.Intent["move_target_box"] != "bri-knitting" || c.Op.Intent["move_to_region"] != "uk" || c.Op.Intent["move_target_enrollment"] != c7Admission.TargetEnrollment || c.Op.Intent["source_box"] != "adi-knitting" || !reflect.DeepEqual(c.Op.Participants, []string{"bri-knitting"}) {
 		t.Fatalf("target or barrier: %+v", c.Op)
 	}
 	var saved FenceRef
@@ -128,7 +131,7 @@ func TestC7ConversionPreservesOwnershipAndChores(t *testing.T) {
 }
 
 func TestC7ConversionRefusesWithoutWriting(t *testing.T) {
-	for _, tc := range []string{"landing-record", "flip-during-verify", "landing-claim", "wrong-op", "wrong-source", "wrong-enrollment", "wrong-region", "foreign-exec", "journal-rebind", "authority", "digest", "no-guard", "missing-enrollment", "missing-source"} {
+	for _, tc := range []string{"landing-record", "flip-during-verify", "landing-claim", "wrong-op", "wrong-source", "wrong-enrollment", "wrong-region", "foreign-exec", "journal-rebind", "authority", "digest", "no-guard", "missing-admission", "admission-not-op", "missing-app", "missing-enrollment", "missing-source", "legacy-source-box-only"} {
 		t.Run(tc, func(t *testing.T) {
 			s, o, ref, a := c7Fixture(t)
 			id := "move-1"
@@ -147,6 +150,7 @@ func TestC7ConversionRefusesWithoutWriting(t *testing.T) {
 			case "wrong-enrollment":
 				o.Claim.Op.Intent["source_enrollment"] = strings.Repeat("d", 32)
 			case "wrong-region":
+				// The record's region (the guard's) differs from the fence binding.
 				guard = &c7Guard{region: "uk"}
 			case "foreign-exec":
 				o.Claim.Op.Exec = "target"
@@ -158,9 +162,21 @@ func TestC7ConversionRefusesWithoutWriting(t *testing.T) {
 				ref.SHA256 = strings.Repeat("0", 64)
 			case "no-guard":
 				guard = nil
+			case "missing-admission":
+				delete(o.Claim.Op.Intent, "admission_id")
+			case "admission-not-op":
+				// A registration under another id is drained while the move runs.
+				o.Claim.Op.Intent["admission_id"] = "admission-existing"
+			case "missing-app":
+				delete(o.Claim.Op.Intent, "app_id")
 			case "missing-enrollment":
 				delete(o.Claim.Op.Intent, "source_enrollment")
 			case "missing-source":
+				delete(o.Claim.Op.Intent, "source")
+			case "legacy-source-box-only":
+				// The pre-C7 shape is no longer an input.
+				o.Claim.Op.Intent["source_box"] = o.Claim.Op.Intent["source"]
+				o.Claim.Op.Intent["source_region"] = "ie"
 				delete(o.Claim.Op.Intent, "source")
 			}
 			raw, _ := json.Marshal(o.Claim)
@@ -258,30 +274,72 @@ func TestC7JournalFenceCannotNameAnotherBox(t *testing.T) {
 	}
 }
 
-// The C7 contract with moves: a claim BeginMove produced, plus the source
-// enrollment the request door records, converts.
-func TestC7ConvertsAClaimBeginMoveProduced(t *testing.T) {
-	s, o, ref, a := c7Fixture(t)
-	ctx := context.Background()
-	var err error
-	o, err = Update(ctx, s, o, func(c *Claim) error {
-		c.Op = Op{Kind: KindServing, Exec: "adi-knitting"}
-		c.Obligations = nil
-		if err := BeginMove("move-1", "member", "adi-knitting", "bri-knitting", "uk", time.Now())(c); err != nil {
-			return err
+// The C7 contract with moves under Task 7: a claim BeginAdmittedMove produced
+// converts; the same move begun without its admission does not.
+func TestC7ConvertsOnlyAnAdmittedBeginMove(t *testing.T) {
+	for _, admitted := range []bool{true, false} {
+		t.Run(map[bool]string{true: "admitted", false: "unadmitted"}[admitted], func(t *testing.T) {
+			s, o, ref, a := c7Fixture(t)
+			ctx := context.Background()
+			var err error
+			o, err = Update(ctx, s, o, func(c *Claim) error {
+				c.Op = Op{Kind: KindServing, Exec: "adi-knitting"}
+				c.Obligations = nil
+				if admitted {
+					return BeginAdmittedMove("move-1", "member", "adi-knitting", "bri-knitting", "uk", time.Now(), c7Admission)(c)
+				}
+				return BeginMove("move-1", "member", "adi-knitting", "bri-knitting", "uk", time.Now())(c)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.puts = 0
+			after, err := ConvertMovingToRelocating(ctx, s, o, "move-1", ref, a, &c7Guard{})
+			if !admitted {
+				if !errors.Is(err, ErrWrongState) || s.puts != 0 {
+					t.Fatalf("unadmitted move converted: %v puts=%d", err, s.puts)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := after.Claim
+			if c.Op.Kind != KindRelocating || c.Op.Phase != "pinning" || c.Op.Intent["source_box"] != "adi-knitting" || c.Op.Intent["region"] != "ie" || c.Op.Journal["admission_id"] != c7Admission.AdmissionID || c.Op.Journal["app_id"] != c7Admission.AppID {
+				t.Fatalf("not converted: %+v", c.Op)
+			}
+		})
+	}
+}
+
+func TestBeginAdmittedMoveIsOneClosure(t *testing.T) {
+	now := time.Now()
+	serving := func() *Claim {
+		return &Claim{V: 2, Host: testHost, Gen: 3, Holder: &Holder{Family: "instance"}, Op: Op{Kind: KindServing, Exec: "adi-knitting"}}
+	}
+	c := serving()
+	if err := BeginAdmittedMove("move-1", "ops", "adi-knitting", "bri-knitting", "uk", now, c7Admission)(c); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"to": "uk", "source": "adi-knitting", "target": "bri-knitting", "app_id": c7Admission.AppID, "admission_id": c7Admission.AdmissionID, "source_enrollment": c7Admission.SourceEnrollment, "target_enrollment": c7Admission.TargetEnrollment}
+	if !reflect.DeepEqual(c.Op.Intent, want) || c.Op.Kind != KindMoving || c.Op.Exec != "adi-knitting" {
+		t.Fatalf("intent: %+v", c.Op)
+	}
+	for name, bad := range map[string]MoveAdmission{
+		"no-app":          {AdmissionID: "move-1", SourceEnrollment: c7Admission.SourceEnrollment, TargetEnrollment: c7Admission.TargetEnrollment},
+		"no-registration": {AppID: "a", SourceEnrollment: c7Admission.SourceEnrollment, TargetEnrollment: c7Admission.TargetEnrollment},
+		"other-op":        {AppID: "a", AdmissionID: "registration", SourceEnrollment: c7Admission.SourceEnrollment, TargetEnrollment: c7Admission.TargetEnrollment},
+		"bad-source":      {AppID: "a", AdmissionID: "move-1", SourceEnrollment: "short", TargetEnrollment: c7Admission.TargetEnrollment},
+		"upper-target":    {AppID: "a", AdmissionID: "move-1", SourceEnrollment: c7Admission.SourceEnrollment, TargetEnrollment: strings.Repeat("C", 32)},
+		"same-enrollment": {AppID: "a", AdmissionID: "move-1", SourceEnrollment: c7Admission.SourceEnrollment, TargetEnrollment: c7Admission.SourceEnrollment},
+	} {
+		c := serving()
+		before, _ := json.Marshal(c)
+		if err := BeginAdmittedMove("move-1", "ops", "adi-knitting", "bri-knitting", "uk", now, bad)(c); !errors.Is(err, ErrMalformed) {
+			t.Fatalf("%s: %v", name, err)
 		}
-		c.Op.Intent["source_enrollment"] = ref.Enrollment
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.puts = 0
-	after, err := ConvertMovingToRelocating(ctx, s, o, "move-1", ref, a, &c7Guard{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if after.Claim.Op.Kind != KindRelocating || after.Claim.Op.Phase != "pinning" || after.Claim.Op.Intent["source_box"] != "adi-knitting" {
-		t.Fatalf("not converted: %+v", after.Claim.Op)
+		if after, _ := json.Marshal(c); string(after) != string(before) {
+			t.Fatalf("%s: refusal changed the claim", name)
+		}
 	}
 }

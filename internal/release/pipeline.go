@@ -137,7 +137,7 @@ func DefaultPipelineChannels() []PipelineChannel { return []PipelineChannel{{Nam
 // (a concurrent write surfaces as ErrCASConflict — re-ask, never overwrite
 // blind). SetAt is stamped here, strictly after whatever this key's own
 // last signed write recorded.
-func SetPipeline(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app string, channels []PipelineChannel, actor string) (*Pipeline, error) {
+func claimRawSetPipeline(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app string, channels []PipelineChannel, actor string) (*Pipeline, error) {
 	if len(priv) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("set pipeline: no usable release signing key")
 	}
@@ -353,4 +353,11 @@ func PipelinePromotionAllowed(p *Pipeline, from, to string) error {
 	}
 	return fmt.Errorf("%s is entered from %s only, and this build is on %s — use --hotfix to bypass the order",
 		to, p.Channels[i-1].Name, describeRung(from))
+}
+func SetPipeline(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app string, channels []PipelineChannel, actor string) (claimResult0 *Pipeline, claimResult1 error) {
+	claimResult1 = WithAppMutation(ctx, s, acct, app, "release.SetPipeline", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawSetPipeline(claimContext, s, priv, acct, app, channels, actor)
+		return claimResult1
+	})
+	return
 }

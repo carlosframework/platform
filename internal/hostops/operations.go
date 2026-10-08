@@ -24,7 +24,10 @@ type Authority interface {
 }
 
 type Controller struct {
-	Store     release.Store
+	Store release.Store
+	// Control is the admission engine's typed writer (Task 7). nil in the
+	// C5-only slice; every admission/journal transition requires it.
+	Control   *ControlWriter
 	Authority Authority
 	Now       func() time.Time
 	NewID     func() string
@@ -50,9 +53,21 @@ func (c Controller) Attempt(ctx context.Context, before hostclaim.Observed, r Re
 	if err := c.Authority.Create(ctx, before, r, id); err != nil {
 		return hostclaim.Observed{}, err
 	}
-	obs, err := hostclaim.Update(ctx, c.Store, before, hostclaim.BeginCreate(r.Holder, r.Body, id, by, c.Now()))
+	var obs hostclaim.Observed
+	var err error
+	if production, ok := c.Authority.(productionCreateAuthority); ok {
+		obs, err = production.StartCreate(ctx, before, r, id, by)
+	} else {
+		obs, err = hostclaim.Update(ctx, c.Store, before, hostclaim.BeginCreate(r.Holder, r.Body, id, by, c.Now()))
+	}
 	if err != nil {
 		return hostclaim.Observed{}, err
+	}
+	if production, ok := c.Authority.(productionCreateAuthority); ok {
+		if err := production.RecordEffects(ctx, obs, r); err != nil {
+			return obs, err
+		}
+		return c.Complete(ctx, obs.Host, id)
 	}
 	// No raw record effect precedes the durable claim intent.
 	if _, err = c.Store.Put(ctx, r.Holder.Key, r.Body, ""); err != nil {
@@ -120,6 +135,11 @@ func (c Controller) RecoverCreate(ctx context.Context, host string) error {
 	}
 	r, err := ReadRecord(ctx, c.Store, obs.Claim.Holder.Key)
 	if errors.Is(err, os.ErrNotExist) {
+		if _, production := c.Authority.(productionCreateAuthority); production {
+			// The five-minute age is inspection eligibility. An absent record
+			// cannot settle a delayed ownership, store, or record effect.
+			return ErrPending
+		}
 		_, err = hostclaim.Update(ctx, c.Store, obs, hostclaim.CancelCreate(obs.Claim.Op.ID, c.Now()))
 		return err
 	}
@@ -229,6 +249,11 @@ func (c Controller) BeginRetire(ctx context.Context, key, by, expectedInc string
 	if err != nil {
 		return obs, err
 	}
+	if production, ok := c.Authority.(interface {
+		StartDeleteClaim(context.Context, hostclaim.Observed, Record, string) (hostclaim.Observed, error)
+	}); ok {
+		return production.StartDeleteClaim(ctx, obs, r, by)
+	}
 	return hostclaim.Update(ctx, c.Store, obs, hostclaim.BeginDelete(c.NewID(), by, r.ETag, c.Now(), regions, boxes))
 }
 
@@ -268,7 +293,15 @@ func (c Controller) Retire(ctx context.Context, host, id string) error {
 		return rerr
 	}
 	if rerr == nil {
-		if r.ETag != op.Intent["etag"] || !matches(r, obs.Claim.Holder) {
+		if !matches(r, obs.Claim.Holder) {
+			return ErrIdentity
+		}
+		if r.ETag != op.Intent["etag"] {
+			if authority, ok := c.Authority.(interface {
+				RefreshDeleteRecord(context.Context, hostclaim.Observed, Record) error
+			}); ok {
+				return authority.RefreshDeleteRecord(ctx, obs, r)
+			}
 			return ErrPending
 		}
 		if err := release.DeleteIfMatch(ctx, c.Store, r.Holder.Key, r.ETag); err != nil {
@@ -284,8 +317,15 @@ func (c Controller) Retire(ctx context.Context, host, id string) error {
 		return ErrPending
 	}
 	// The old observation binds the entire sequence to this operation.
-	_, err = hostclaim.Update(ctx, c.Store, obs, hostclaim.ToParking(id, regions, boxes, c.NewID))
-	return err
+	transition := hostclaim.ToParking(id, regions, boxes, c.NewID)
+	if _, production := c.Authority.(productionCreateAuthority); production {
+		transition = hostclaim.ToScopedParking(id, regions, boxes, c.NewID)
+	}
+	_, err = hostclaim.Update(ctx, c.Store, obs, transition)
+	if err != nil {
+		return err
+	}
+	return ErrPending
 }
 
 func (c Controller) Free(ctx context.Context, host, id string) error {

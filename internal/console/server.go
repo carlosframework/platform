@@ -14,8 +14,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/carlosframework/platform/internal/hostops"
-	"github.com/carlosframework/platform/internal/lease"
 	"html/template"
 	"log"
 	"math"
@@ -33,7 +31,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
-
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/boxid"
@@ -42,7 +39,9 @@ import (
 	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/geo"
+	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/infraview"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/objstore"
@@ -473,6 +472,9 @@ const (
 type Config struct {
 	HostClaimOps      *hostops.Controller
 	HostClaimRecovery *hostops.Recovery
+	ClaimAuthority    *hostops.ProductionAuthority
+	ClaimPurge        *ClaimPurgeCoordinator
+	ClaimPlacement    *ClaimPlacementCoordinator
 	HostConsoleID     string
 
 	HostClaim      bool
@@ -818,9 +820,16 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
-	dbHandleKey []byte
-	cfg         Config
-	store       *Store
+	// Enabled claim runtime (ConfigureClaimRuntime). Unset flag-off.
+	claimRuntimeConfigured bool
+	claimOwner             hostops.RegistrationOwner
+	claimMutationObserver  func(hostops.MutationEvent) // fixture recorder only
+	claimBackendObserver   func(backendEvent)          // fixture recorder only
+	claimEntries           claimInventory
+	claimWorkers           map[string]func(context.Context)
+	dbHandleKey            []byte
+	cfg                    Config
+	store                  *Store
 	// appRegionOf and beforeClaimInsert are TEST SEAMS (nil in
 	// production): a store failure on the app-region read (C20), and a
 	// competing insert landing after the region was resolved.
@@ -1181,6 +1190,9 @@ func normalizeDelegationZone(raw string) string {
 // NewServer wires a server over an opened Store, loading (or minting) the
 // console's Keymail signing key.
 func NewServer(cfg Config, st *Store) (*Server, error) {
+	if cfg.HostClaim && !st.claimGated() {
+		return nil, fmt.Errorf("CARLOS_HOST_CLAIM: %s", "the console database must be opened gated (console.OpenGated)")
+	}
 	if cfg.HostClaim && cfg.HibernateBucket != "" && cfg.dbClaimRegion() == "" {
 		return nil, fmt.Errorf("CARLOS_HOST_CLAIM: %s", "region is required")
 	}
@@ -1256,32 +1268,32 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	}
 	// No goroutine is started here: StartAlertWatcher is serve()'s job, so a
 	// test that constructs a Server gets a Server and nothing else.
-	s.mux.HandleFunc("GET /{$}", s.handleHome)
-	s.mux.HandleFunc("POST /auth/continue", s.handleContinue)
-	s.mux.HandleFunc("GET /auth/signin", s.handleSignin)
-	s.mux.HandleFunc("GET /auth/callback", s.handleCallback)
+	s.registerRoute("GET /{$}", s.handleHome)
+	s.registerRoute("POST /auth/continue", s.handleContinue)
+	s.registerRoute("GET /auth/signin", s.handleSignin)
+	s.registerRoute("GET /auth/callback", s.handleCallback)
 	// Passkey step-up (stepup.go): where a re-authentication lands, on its own
 	// route so a step-up code and a sign-in code are never interchangeable.
-	s.mux.HandleFunc("GET /auth/stepup/callback", s.handleStepUpCallback)
-	s.mux.HandleFunc("GET /auth/confirm", s.handleConfirm)
-	s.mux.HandleFunc("POST /auth/signout", s.handleSignout)
-	s.mux.HandleFunc("GET /fleet", s.handleFleet)
-	s.mux.HandleFunc("GET /fleet/store", s.handleStoreApprovalsPage)
-	s.mux.HandleFunc("POST /fleet/store/{account}/{decision}", s.handleStoreDecisionPage)
-	s.mux.HandleFunc("POST /a/{sqid}/store/apply", s.handleStoreApplyPage)
-	s.mux.HandleFunc("GET /fleet/metrics", s.handleFleetMetrics)
-	s.mux.HandleFunc("GET /fleet/economics", s.handleEconomics)
+	s.registerRoute("GET /auth/stepup/callback", s.handleStepUpCallback)
+	s.registerRoute("GET /auth/confirm", s.handleConfirm)
+	s.registerRoute("POST /auth/signout", s.handleSignout)
+	s.registerRoute("GET /fleet", s.handleFleet)
+	s.registerRoute("GET /fleet/store", s.handleStoreApprovalsPage)
+	s.registerRoute("POST /fleet/store/{account}/{decision}", s.handleStoreDecisionPage)
+	s.registerRoute("POST /a/{sqid}/store/apply", s.handleStoreApplyPage)
+	s.registerRoute("GET /fleet/metrics", s.handleFleetMetrics)
+	s.registerRoute("GET /fleet/economics", s.handleEconomics)
 	// The deployment's map (archpage.go), same operatorOnly gate. BOTH are
 	// registered WITHOUT a method prefix, for the reason spelled out below
 	// the economics doors: a "GET /path" pattern answers a POST with 405 +
 	// Allow, which distinguishes this route from an unrouted one to anyone
 	// who merely guessed the URL — the exact probe the gate exists to
 	// prevent. Each handler checks r.Method itself, first thing.
-	s.mux.HandleFunc("/fleet/architecture", s.handleArchitecture)
-	s.mux.HandleFunc("/fleet/architecture/refresh", s.handleArchitectureRefresh)
+	s.registerRoute("/fleet/architecture", s.handleArchitecture)
+	s.registerRoute("/fleet/architecture/refresh", s.handleArchitectureRefresh)
 	// Per-account table (Task 14): same gate, its own search/filter/cursor
 	// controls (econlistquery.go) over the same LoadEconomics rows.
-	s.mux.HandleFunc("GET /fleet/economics/accounts", s.handleEconomicsAccounts)
+	s.registerRoute("GET /fleet/economics/accounts", s.handleEconomicsAccounts)
 	// Unit economics (Task 12): scenario/bill writes, operator-only, same
 	// gate shape as handleFleet above. GET /fleet/economics is handled
 	// above by handleEconomics (Task 13). Registered WITHOUT a method
@@ -1291,13 +1303,13 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// probe handleFleet's 404-to-everyone gate exists to prevent. Each
 	// handler below checks r.Method itself, before anything else, so a
 	// wrong-method request is byte-identical to an unknown route.
-	s.mux.HandleFunc("/fleet/economics/scenarios", s.handleEconomicsScenarioSave)
-	s.mux.HandleFunc("/fleet/economics/bill", s.handleEconomicsBillSave)
-	s.mux.HandleFunc("/api/economics/bill", s.handleAPIEconomicsBill)
-	s.mux.HandleFunc("/api/economics/backhaul", s.handleAPIEconomicsBackhaul)
+	s.registerRoute("/fleet/economics/scenarios", s.handleEconomicsScenarioSave)
+	s.registerRoute("/fleet/economics/bill", s.handleEconomicsBillSave)
+	s.registerRoute("/api/economics/bill", s.handleAPIEconomicsBill)
+	s.registerRoute("/api/economics/backhaul", s.handleAPIEconomicsBackhaul)
 	// Account tier (economics-v2, Task 4): same bare-registration/method-
 	// first reasoning as the two doors above.
-	s.mux.HandleFunc("/fleet/economics/tier", s.handleEconomicsTierSave)
+	s.registerRoute("/fleet/economics/tier", s.handleEconomicsTierSave)
 	// CLI identity: the device-code login `carlos auth login` drives, the
 	// approval page, and the tokens an owner can see and kill (authcli.go).
 	// The db door's production replica reader (apidb.go); tests repoint it.
@@ -1314,127 +1326,127 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerEmailRoutes()
 	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
 	// account-by-session, so a link a teammate opens lands where you meant.
-	s.mux.HandleFunc("GET /a/{sqid}/{$}", s.handleAccountHome)
-	s.mux.HandleFunc("GET /a/{sqid}/fleet", s.handleAccountFleetTab)
-	s.mux.HandleFunc("GET /a/{sqid}/fleet/byo", s.handleFleetBYO)
-	s.mux.HandleFunc("GET /a/{sqid}/team", s.handleTeam)
-	s.mux.HandleFunc("GET /a/{sqid}/settings", s.handleAccountSettings)
-	s.mux.HandleFunc("POST /a/{sqid}/errors/level", s.handleAccountErrorLevel)
-	s.mux.HandleFunc("POST /a/{sqid}/analytics/setting", s.handleAccountAnalyticsSetting)
+	s.registerRoute("GET /a/{sqid}/{$}", s.handleAccountHome)
+	s.registerRoute("GET /a/{sqid}/fleet", s.handleAccountFleetTab)
+	s.registerRoute("GET /a/{sqid}/fleet/byo", s.handleFleetBYO)
+	s.registerRoute("GET /a/{sqid}/team", s.handleTeam)
+	s.registerRoute("GET /a/{sqid}/settings", s.handleAccountSettings)
+	s.registerRoute("POST /a/{sqid}/errors/level", s.handleAccountErrorLevel)
+	s.registerRoute("POST /a/{sqid}/analytics/setting", s.handleAccountAnalyticsSetting)
 	// Go 1.22's mux prefers this literal over apps/{app} below — exactly why
 	// "new" must be a reserved app name (claimApp): an app so named could
 	// never be viewed.
-	s.mux.HandleFunc("GET /a/{sqid}/apps/new", s.handleNewAppForm)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/new", s.handleNewApp)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/new/region", s.handleNewAppRegion)
-	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}", s.handleApp)
-	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
-	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/deployments", s.handleAppReleases)
-	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/account-review", s.handleAppAccountReview)
-	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
-	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/instances/{host}", s.handleAppInstance)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/restart", s.handleAppRestart)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/instances/{host}/restart", s.handleInstanceRestart)
-	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
-	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/logs/data", s.handleAppLogsData)
+	s.registerRoute("GET /a/{sqid}/apps/new", s.handleNewAppForm)
+	s.registerRoute("POST /a/{sqid}/apps/new", s.handleNewApp)
+	s.registerRoute("POST /a/{sqid}/apps/new/region", s.handleNewAppRegion)
+	s.registerRoute("GET /a/{sqid}/apps/{app}", s.handleApp)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/deployments", s.handleAppReleases)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/account-review", s.handleAppAccountReview)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/instances", s.handleAppInstances)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/instances/{host}", s.handleAppInstance)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/restart", s.handleAppRestart)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/instances/{host}/restart", s.handleInstanceRestart)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/logs/data", s.handleAppLogsData)
 	// The Errors tab and its two setting doors (errorsview.go): the tab is
 	// member-readable like every other app tab; the level is the owner's,
 	// at app and account level, and both POSTs go through the console gate
 	// (CSRF, then owner, then the byte-identical 404).
-	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/errors", s.handleAppErrors)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/errors/level", s.handleAppErrorLevel)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/errors", s.handleAppErrors)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/errors/level", s.handleAppErrorLevel)
 	// Availability (errorsview.go): the Errors tab's sibling for the
 	// failures that are the instance's, not the request's — edge 502/503/504
 	// by cause and the platform's lifecycle events. Member-readable, no
 	// setting of its own.
-	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/availability", s.handleAppAvailability)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/availability", s.handleAppAvailability)
 	// The Analytics tab (analyticsview.go) and the switch beside it. The tab
 	// is member-readable like every other app tab; the switch rides the same
 	// gate the errors level does at both levels, and bumps the serial where
 	// the errors level does not: a box acts on whether the edge counts.
-	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/analytics", s.handleAppAnalytics)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/analytics/setting", s.handleAppAnalyticsSetting)
-	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
-	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
-	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/settings/{section}", s.handleAppSettings)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/analytics", s.handleAppAnalytics)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/analytics/setting", s.handleAppAnalyticsSetting)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/settings/{section}", s.handleAppSettings)
 	// The pipeline settings page (pipelinepage.go, release pipelines v2 §5):
 	// GET renders the current (or default) channel list as an editable
 	// form; POST goes through the same guarded path the API PUT does.
-	s.mux.HandleFunc("GET /a/{sqid}/apps/{app}/pipeline", s.handlePipelineSettings)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/pipeline", s.handlePipelineSettingsSave)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/promote", s.handlePromote)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rollback", s.handleRollback)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/production", s.handleProduction)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/fasttrack", s.handleFastTrack)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/pipeline", s.handlePipelineSettings)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/pipeline", s.handlePipelineSettingsSave)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/promote", s.handlePromote)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/rollback", s.handleRollback)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/production", s.handleProduction)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/fasttrack", s.handleFastTrack)
 	// The pending-change doors (pendinghandlers.go, release pipelines v2 §4):
 	// confirm is member-gated with the passkey step-up LAST, reject is the
 	// proposer's or an owner's and deliberately carries no step-up — refusing
 	// authority is not exercising it.
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/pending/{id}/confirm", s.handlePendingConfirm)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/pending/{id}/reject", s.handlePendingReject)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary", s.handleNewCanary)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/canary/retire", s.handleRetireCanary)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/pending/{id}/confirm", s.handlePendingConfirm)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/pending/{id}/reject", s.handlePendingReject)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/canary", s.handleNewCanary)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/canary/retire", s.handleRetireCanary)
 	// The app Settings writes (appsettings.go): owner-only, and delete/move
 	// behind passkey step-up besides.
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/place", s.handleAppPlace)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/place", s.handleAppPlace)
 	// The password-gate form (appsettings.go's handleAppGate): member-gated,
 	// unlike the owner-only writes above it.
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/gate", s.handleAppGate)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/keep", s.handleAppKeep)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/gate", s.handleAppGate)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/keep", s.handleAppKeep)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
 	// The control-plane flag's two directions, both browser-only and both
 	// owner-only. Clearing is passkey-gated, setting is not — the asymmetry
 	// is spec §6's, and there is deliberately no API sibling for either
 	// (controlplane.go).
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/control-plane/clear", s.handleAppControlPlaneClear)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/control-plane/set", s.handleAppControlPlaneSet)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/control-plane/clear", s.handleAppControlPlaneClear)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/control-plane/set", s.handleAppControlPlaneSet)
 	// Custom domain attach/detach (appdomains.go, #82): owner-only, no
 	// passkey step-up (spec §6) — detach's guard is the typed-host confirm.
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/domains/attach", s.handleAppDomainAttach)
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/domains/detach", s.handleAppDomainDetach)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/domains/attach", s.handleAppDomainAttach)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/domains/detach", s.handleAppDomainDetach)
 
 	// Customer fleets (Task 9): the owner's own remote boxes and what's
 	// placed on them — member-readable, owner-gated for rotate/detach
 	// (fleets.go).
-	s.mux.HandleFunc("GET /a/{sqid}/fleets/{fleet}", s.handleFleetPage)
-	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/rotate", s.handleFleetRotateBoxPage)
-	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/detach", s.handleFleetDetachBoxPage)
-	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/tags", s.handleFleetTagBoxPage)
-	s.mux.HandleFunc("POST /a/{sqid}/fleets/{fleet}/place", s.handleFleetPlacePage)
+	s.registerRoute("GET /a/{sqid}/fleets/{fleet}", s.handleFleetPage)
+	s.registerRoute("POST /a/{sqid}/fleets/{fleet}/rotate", s.handleFleetRotateBoxPage)
+	s.registerRoute("POST /a/{sqid}/fleets/{fleet}/detach", s.handleFleetDetachBoxPage)
+	s.registerRoute("POST /a/{sqid}/fleets/{fleet}/tags", s.handleFleetTagBoxPage)
+	s.registerRoute("POST /a/{sqid}/fleets/{fleet}/place", s.handleFleetPlacePage)
 	// The object store's destroy door (appsettings.go, issue #55): the account
 	// owner, the bucket name typed out, and a passkey. It is the only console
 	// route that destroys a customer's objects outside the app trash, and
 	// unlike the trash there is no cooloff behind it.
-	s.mux.HandleFunc("POST /a/{sqid}/apps/{app}/store/destroy", s.handleStoreDestroy)
-	s.mux.HandleFunc("POST /a/{sqid}/invite", s.handleInvite)
-	s.mux.HandleFunc("POST /a/{sqid}/invite/revoke", s.handleRevokeInvite)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/store/destroy", s.handleStoreDestroy)
+	s.registerRoute("POST /a/{sqid}/invite", s.handleInvite)
+	s.registerRoute("POST /a/{sqid}/invite/revoke", s.handleRevokeInvite)
 	// Owner-only account administration, every one of them behind passkey
 	// step-up as well as ownership and CSRF (ownership.go, spec §7a).
-	s.mux.HandleFunc("POST /a/{sqid}/members/remove", s.handleRemoveMember)
-	s.mux.HandleFunc("POST /a/{sqid}/members/transfer", s.handleTransferOwnership)
-	s.mux.HandleFunc("POST /a/{sqid}/delete", s.handleDeleteAccount)
+	s.registerRoute("POST /a/{sqid}/members/remove", s.handleRemoveMember)
+	s.registerRoute("POST /a/{sqid}/members/transfer", s.handleTransferOwnership)
+	s.registerRoute("POST /a/{sqid}/delete", s.handleDeleteAccount)
 	// The service-credential pane's writes (svcpage.go, issue #220):
 	// owner-only, and create/rotate behind passkey step-up besides. Revoke
 	// deliberately is NOT — it is the emergency control, and it must not sit
 	// behind a round trip that fails closed. See svcpage.go's doc comment.
-	s.mux.HandleFunc("POST /a/{sqid}/services/new", s.handleServiceCreatePage)
-	s.mux.HandleFunc("POST /a/{sqid}/services/rotate", s.handleServiceRotatePage)
-	s.mux.HandleFunc("POST /a/{sqid}/services/revoke", s.handleServiceRevokePage)
-	s.mux.HandleFunc("GET /a/{sqid}/trash", s.handleTrash)
-	s.mux.HandleFunc("POST /a/{sqid}/trash/restore", s.handleRestoreApp)
-	s.mux.HandleFunc("POST /a/{sqid}/trash/delete", s.handlePurgeApp)
+	s.registerRoute("POST /a/{sqid}/services/new", s.handleServiceCreatePage)
+	s.registerRoute("POST /a/{sqid}/services/rotate", s.handleServiceRotatePage)
+	s.registerRoute("POST /a/{sqid}/services/revoke", s.handleServiceRevokePage)
+	s.registerRoute("GET /a/{sqid}/trash", s.handleTrash)
+	s.registerRoute("POST /a/{sqid}/trash/restore", s.handleRestoreApp)
+	s.registerRoute("POST /a/{sqid}/trash/delete", s.handlePurgeApp)
 	// GET only shows the invitation; joining is the POST its button sends
 	// (discussion #219, item 4).
-	s.mux.HandleFunc("GET /invite/{token}", s.handleInvitePage)
-	s.mux.HandleFunc("POST /invite/{token}", s.handleAcceptInvite)
-	s.mux.HandleFunc("GET /accounts/new", s.handleNewAccountForm)
-	s.mux.HandleFunc("POST /accounts/new", s.handleNewAccount)
+	s.registerRoute("GET /invite/{token}", s.handleInvitePage)
+	s.registerRoute("POST /invite/{token}", s.handleAcceptInvite)
+	s.registerRoute("GET /accounts/new", s.handleNewAccountForm)
+	s.registerRoute("POST /accounts/new", s.handleNewAccount)
 	// The pre-accounts URLs, kept as redirects so old links and bookmarks
 	// still land somewhere sensible rather than 404ing.
-	s.mux.HandleFunc("GET /apps", s.handleLegacyApps)
-	s.mux.HandleFunc("GET /apps/{app}", s.handleLegacyApp)
+	s.registerRoute("GET /apps", s.handleLegacyApps)
+	s.registerRoute("GET /apps/{app}", s.handleLegacyApp)
 	// "ok <build>" — the build comes from THIS PROCESS (ldflags, at link
 	// time), which is the whole point: X-Carlos-Version is stamped by the
 	// edge from the route row, so it reports the version adoption INTENDED
@@ -1444,7 +1456,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// "ok" stays the first token: internal/vet and the edge health probe read
 	// this endpoint and check status, not body, but keeping the prefix means
 	// a human or a script eyeballing it sees what it always saw.
-	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+	s.registerRoute("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "ok", version.Build)
 	})
 	// SES event ingest (sesevents.go, tenant-email spec §9): UNAUTHENTICATED,
@@ -1453,7 +1465,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// model lives inside handleSESEvents: a TopicArn allowlist, a
 	// label-aware SigningCertURL host check, and a verified signature,
 	// all run before any field of the message is trusted.
-	s.mux.HandleFunc("POST /api/ses/events", s.handleSESEvents)
+	s.registerRoute("POST /api/ses/events", s.handleSESEvents)
 	// Catch up on accounts minted outside this database — `carlos accounts
 	// create` writes the bucket manifest and the registry row and never opens
 	// console state. Startup is the natural place: the account switcher, the
@@ -1461,7 +1473,12 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// table, so an account the console has not materialized is invisible to
 	// all of them. Best-effort; a bucket hiccup must not stop the console
 	// booting.
-	materializeQuietly(context.Background(), cfg.Releases, st)
+	if cfg.HostClaim {
+		if err := st.migrateClaimAppIdentity(); err != nil {
+			return nil, err
+		}
+	}
+	materializeQuietly(context.Background(), cfg.Releases, st, cfg.HostClaim)
 	// The pre-accounts backfill: operators become owners of ops, every granted
 	// app name is claimed there, and non-operator grant holders are left out
 	// and REPORTED — a per-app grant was never authority over ops. Additive and
@@ -1476,6 +1493,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		log.Print(advice)
 	}
 	logRegionConfig(cfg)
+	s.registerClaimWorkers()
 	if cfg.Releases != nil {
 		s.geoip = newGeoipPublisher(cfg.Releases, cfg.GeoipStagingDir)
 	}
@@ -1507,41 +1525,54 @@ func (s *Server) PublishMovesConsole(ctx context.Context) error {
 }
 
 // StartGeoipJobs runs the orphan sweep and D1 expiry at startup and then
-// daily (geoip spec §3, D1). Started from cmd/console, like the alert
-// watcher, so constructing a Server in a test never starts a goroutine.
+// daily (geoip spec §3, D1), until ctx ends. It is the recorded worker
+// "StartGeoipJobs" (claim_workers.go) and, like every worker, blocks: cmd/console
+// starts it through RunClaimWorker, never NewServer, so constructing a Server in
+// a test never starts a goroutine. Every goroutine it starts is joined before it
+// returns, so a test that bounds it with a context leaves nothing behind. No
+// publisher (no bucket) means GeoIP is off here and it returns at once.
 func (s *Server) StartGeoipJobs(ctx context.Context) {
 	if s.geoip == nil {
 		return
 	}
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	if f, ok := newGeoipFeeder(s.cfg, s.geoip); ok {
 		log.Printf("console: geoip feed %s armed (first check in 5 minutes, then daily)", f.spec.Name)
-		go f.run(ctx)
+		wg.Add(1)
+		go func() { defer wg.Done(); f.run(ctx) }()
 	} else {
 		// Off the startup path, and bounded: a stalled bucket must not
 		// hold the console's start (code review R4-1).
-		go retryClearFeedStatus(ctx, s.cfg.Releases, 30*time.Second, 10*time.Minute)
+		wg.Add(1)
+		go func() { defer wg.Done(); retryClearFeedStatus(ctx, s.cfg.Releases, 30*time.Second, 10*time.Minute) }()
 	}
-	go func() {
-		for {
-			// Each bounded: these hold the publish slot, and a stalled
-			// bucket must not leave publish and off answering 409 forever.
-			sctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			if err := s.geoip.Sweep(sctx); err != nil {
-				log.Printf("console: geoip sweep: %v", err)
-			}
-			cancel()
-			ectx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			if _, err := s.geoip.ExpireIfDue(ectx, time.Now()); err != nil {
-				log.Printf("console: geoip expiry check: %v", err)
-			}
-			cancel()
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(24*time.Hour + mrand.N(time.Hour)):
-			}
+	for {
+		s.geoipPass(ctx)
+		t := time.NewTimer(24*time.Hour + mrand.N(time.Hour))
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
 		}
-	}()
+	}
+}
+
+// geoipPass is one synchronous orphan sweep and D1 expiry check. Each is
+// bounded: these hold the publish slot, and a stalled bucket must not leave
+// publish and off answering 409 forever.
+func (s *Server) geoipPass(ctx context.Context) {
+	sctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	if err := s.geoip.Sweep(sctx); err != nil {
+		log.Printf("console: geoip sweep: %v", err)
+	}
+	cancel()
+	ectx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	if _, err := s.geoip.ExpireIfDue(ectx, time.Now()); err != nil {
+		log.Printf("console: geoip expiry check: %v", err)
+	}
+	cancel()
 }
 
 // ServeHTTP checks the host-based redirect BEFORE the mux on purpose: it's
@@ -3152,7 +3183,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	} else {
 		p.Events = events
 	}
-	if pcs, err := s.store.PendingChangesFor(acct.ID, app, time.Now()); err != nil {
+	if pcs, err := s.store.PendingChangesForContext(r.Context(), acct.ID, app, time.Now()); err != nil {
 		log.Printf("console: pending changes %s/%s: %v", acct.Sqid, app, err)
 	} else if len(pcs) > 0 {
 		// One pipeline read for the whole card: the rows show the quorum
@@ -3175,7 +3206,7 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasSuffix(r.URL.Path, "/deployments") {
 		p.DeploymentTargets = assembleDeploymentTargets(p.Detail, acct.Sqid)
-		if pcs, err := s.store.PendingChangesFor(acct.ID, p.AppName, time.Now()); err != nil {
+		if pcs, err := s.store.PendingChangesForContext(r.Context(), acct.ID, p.AppName, time.Now()); err != nil {
 			log.Printf("console: pending changes %s/%s: %v", acct.Sqid, p.AppName, err)
 		} else if len(pcs) > 0 {
 			p.Pending = s.pendingChangeViews(pcs, s.pendingPipeline(r.Context(), acct, p.AppName))
@@ -3891,6 +3922,15 @@ func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, pl
 		if err != nil {
 			return claimStoreFailed, "", nil
 		}
+		if s.cfg.HostClaim && prefix == ownPrefix {
+			free, err := s.claimAdmissionNameFree(ctx, acct.Sqid, name)
+			if err != nil {
+				return claimStoreFailed, "", nil
+			}
+			if free {
+				continue
+			}
+		}
 		if len(keys) == 0 {
 			continue
 		}
@@ -3917,13 +3957,12 @@ func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, pl
 	if s.beforeClaimInsert != nil {
 		s.beforeClaimInsert()
 	}
-	var created bool
-	var err error
-	if temporary {
-		created, err = s.store.CreateTemporaryAppInRegion(acct.ID, name, addr, region, source, time.Now(), expiresAt)
-	} else {
-		created, err = s.store.CreateAppInRegion(acct.ID, name, addr, region, source, time.Now())
-	}
+	created, err := s.createClaimAppRow(ctx, acct, name, func(st *Store) (bool, error) {
+		if temporary {
+			return st.CreateTemporaryAppInRegion(acct.ID, name, addr, region, source, time.Now(), expiresAt)
+		}
+		return st.CreateAppInRegion(acct.ID, name, addr, region, source, time.Now())
+	})
 	if err != nil {
 		return claimCreateFailed, "", nil
 	}
@@ -3934,7 +3973,7 @@ func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, pl
 	// plan-R6 1). Only reached once the row is ours.
 	log.Printf("console: app region %s/%s: %s (%s)", acct.Sqid, name, s.homeRegionOut(region), source)
 	if placement != "" {
-		if err := s.store.SetAppPlacement(acct.ID, name, placement); err != nil {
+		if err := s.store.SetAppPlacementContext(ctx, acct.ID, name, placement); err != nil {
 			// Best-effort, like ensureAccountManifest below: the claim itself
 			// already succeeded and must not be undone by this — see this
 			// function's doc comment for why. `placed` stays "" so the
@@ -4233,7 +4272,9 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 				msg += " " + tmsg
 				break
 			}
-			if err := release.SetProduction(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, true, addr); err != nil {
+			if err := s.claimAppMutation(ctx, acct, app, "protection", func(ctx context.Context) error {
+				return release.SetProduction(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, true, addr)
+			}); err != nil {
 				log.Printf("console: enable_bake %s: %v", app, err)
 				msg += " Turning the safety delay on failed — use the toggle on the app's Versions tab."
 			} else {
@@ -4489,7 +4530,9 @@ func (s *Server) handleProduction(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if err := release.SetProduction(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, on, addr); err != nil {
+	if err := s.claimAppMutation(ctx, acct, app, "protection", func(ctx context.Context) error {
+		return release.SetProduction(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, on, addr)
+	}); err != nil {
 		log.Printf("console: production %s -> %v: %v", app, on, err)
 		back("err", "Could not change the safety delay: "+err.Error())
 		return
@@ -4848,7 +4891,9 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 		s.confirmRetireCanary(w, r, addr, raw, acct, role, app, name)
 		return
 	}
-	if err := s.cfg.Releases.Delete(ctx, key); err != nil {
+	if err := s.appMutation(ctx, acct, app, "canary-retire", func(ctx context.Context) error {
+		return s.cfg.Releases.Delete(ctx, key)
+	}); err != nil {
 		log.Printf("console: retire %s %s: %v", app, channel, err)
 		back("err", "Retiring the canary failed: "+err.Error())
 		return

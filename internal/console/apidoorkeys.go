@@ -91,7 +91,17 @@ func (s *Server) publishDoorKeys(ctx context.Context, acct *Account, app string)
 	mu := s.doorPublishLock(acct.Sqid, app)
 	mu.Lock()
 	defer mu.Unlock()
+	// The record read, the revision advance and the conditional write are
+	// one app mutation, so a foreign operation on the app refuses the whole
+	// publication rather than half of it.
+	return s.appMutation(ctx, acct, app, "door-keys-publish", func(ctx context.Context) error {
+		return s.publishDoorKeysLocked(ctx, acct, app, pub)
+	})
+}
 
+// publishDoorKeysLocked is steps 2 to 5 of publishDoorKeys, run with the
+// app's publication mutex held.
+func (s *Server) publishDoorKeysLocked(ctx context.Context, acct *Account, app string, pub ed25519.PublicKey) error {
 	key := doorkey.RecordKey(acct.Sqid, app)
 	var lost error
 	for attempt := 0; attempt < doorKeyPublishAttempts; attempt++ {
@@ -110,17 +120,17 @@ func (s *Server) publishDoorKeys(ctx context.Context, acct *Account, app string)
 			}
 		}
 
-		keys, rev, err := s.store.DoorKeysLive(acct.ID, app)
+		keys, rev, err := s.store.DoorKeysLiveContext(ctx, acct.ID, app)
 		if err != nil {
 			return fmt.Errorf("console: door keys %s/%s: %w", acct.Sqid, app, err)
 		}
 		if rev < bucketRev {
-			if _, err := s.store.DoorKeyAdvanceRevision(acct.ID, app, bucketRev); err != nil {
+			if _, err := s.store.DoorKeyAdvanceRevisionContext(ctx, acct.ID, app, bucketRev); err != nil {
 				return fmt.Errorf("console: door keys %s/%s: advance past %d: %w", acct.Sqid, app, bucketRev, err)
 			}
 			log.Printf("console: door keys %s/%s: database revision %d was below the bucket's %d; advanced past it",
 				acct.Sqid, app, rev, bucketRev)
-			if keys, rev, err = s.store.DoorKeysLive(acct.ID, app); err != nil {
+			if keys, rev, err = s.store.DoorKeysLiveContext(ctx, acct.ID, app); err != nil {
 				return fmt.Errorf("console: door keys %s/%s: %w", acct.Sqid, app, err)
 			}
 		}
@@ -218,7 +228,7 @@ func (s *Server) handleAPIDoorKeyMint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	entry.Label = cleanLabel(req.Label)
-	if _, err := s.store.DoorKeyInsert(acct.ID, app, entry); err != nil {
+	if _, err := s.store.DoorKeyInsertContext(r.Context(), acct.ID, app, entry); err != nil {
 		if errors.Is(err, errDoorKeysFull) {
 			jsonError(w, http.StatusConflict, fmt.Sprintf(
 				"this app already has %d door keys. revoke one before you mint another", doorkey.MaxKeys))
@@ -233,7 +243,7 @@ func (s *Server) handleAPIDoorKeyMint(w http.ResponseWriter, r *http.Request) {
 		// hashes is revoked rather than left holding one of the app's slots
 		// until the next re-sign publishes a key nobody has.
 		log.Printf("console: door key mint %s/%s: publish: %v", acct.Sqid, app, err)
-		if _, rerr := s.store.DoorKeyRevoke(acct.ID, app, entry.ID); rerr != nil {
+		if _, rerr := s.store.DoorKeyRevokeContext(r.Context(), acct.ID, app, entry.ID); rerr != nil {
 			log.Printf("console: door key mint %s/%s: withdraw unpublished key %s: %v", acct.Sqid, app, entry.ID, rerr)
 		}
 		jsonError(w, http.StatusBadGateway, "could not publish the door key. try again")
@@ -256,7 +266,7 @@ func (s *Server) handleAPIDoorKeyList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	keys, _, err := s.store.DoorKeysLive(acct.ID, app)
+	keys, _, err := s.store.DoorKeysLiveContext(r.Context(), acct.ID, app)
 	if err != nil {
 		log.Printf("console: door key list %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusInternalServerError, "could not list the door keys. try again")
@@ -293,7 +303,7 @@ func (s *Server) handleAPIDoorKeyRevoke(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	id := r.PathValue("id")
-	if _, err := s.store.DoorKeyRevoke(acct.ID, app, id); err != nil {
+	if _, err := s.store.DoorKeyRevokeContext(r.Context(), acct.ID, app, id); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			jsonError(w, http.StatusNotFound, "no live door key with that id")
 			return

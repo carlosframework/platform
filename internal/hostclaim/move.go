@@ -42,6 +42,50 @@ func BeginMove(opID, by, sourceBox, targetBox, targetRegion string, now time.Tim
 	}
 }
 
+// MoveAdmission is what a claim-mode request door proved before its start
+// CAS (claim Plan 5 Task 7): the canonical app id, the id of the exact
+// "move" registration the control writer minted for this claim observation
+// (always the move's op id, so admission draining keeps it while the op
+// holds the claim), and both boxes' enrollments from the signed roster.
+// hostclaim only records them; hostops.BeginClaimMove does the proving.
+type MoveAdmission struct {
+	AppID, AdmissionID, SourceEnrollment, TargetEnrollment string
+}
+
+// BeginAdmittedMove is BeginMove plus the admission it ran under, in the same
+// closure and so the same CAS. The move's own keys ("source", "target", "to")
+// are unchanged; "app_id", "admission_id", "source_enrollment" and
+// "target_enrollment" are additive. ConvertMovingToRelocating requires the
+// first three.
+func BeginAdmittedMove(opID, by, sourceBox, targetBox, targetRegion string, now time.Time, a MoveAdmission) func(*Claim) error {
+	return func(c *Claim) error {
+		if a.AppID == "" || a.AdmissionID == "" || a.AdmissionID != opID || !validEnrollment(a.SourceEnrollment) || !validEnrollment(a.TargetEnrollment) || a.SourceEnrollment == a.TargetEnrollment {
+			return fmt.Errorf("%w: an admitted move needs its app, its registration and both enrollments", ErrMalformed)
+		}
+		if err := BeginMove(opID, by, sourceBox, targetBox, targetRegion, now)(c); err != nil {
+			return err
+		}
+		c.Op.Intent["app_id"] = a.AppID
+		c.Op.Intent["admission_id"] = a.AdmissionID
+		c.Op.Intent["source_enrollment"] = a.SourceEnrollment
+		c.Op.Intent["target_enrollment"] = a.TargetEnrollment
+		return nil
+	}
+}
+
+// validEnrollment is the roster's enrollment token: 32 lowercase hex.
+func validEnrollment(e string) bool {
+	if len(e) != 32 {
+		return false
+	}
+	for _, r := range e {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // Touch is K12: a write site adds its region or box to touched before its
 // first write there, under the op it serves. Idempotent.
 func Touch(opID string, regions, boxes []string) func(*Claim) error {

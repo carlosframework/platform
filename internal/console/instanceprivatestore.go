@@ -177,6 +177,7 @@ func (s *Server) instanceStoreProvision(ctx context.Context, w http.ResponseWrit
 	if s.refuseTemporary(w, acct, app, "give it object storage") {
 		return nil, false
 	}
+	effectStore, effectProvisioner := claimStoreAdapters(ctx, s.cfg.Releases, s.cfg.StoreProvisioner)
 	if s.cfg.StoreProvisioner == nil {
 		// The manifest carries a policy this deployment cannot honour. The
 		// enable door refuses to write one in this state (§5), so reaching
@@ -220,7 +221,7 @@ func (s *Server) instanceStoreProvision(ctx context.Context, w http.ResponseWrit
 	if !ok {
 		return nil, false
 	}
-	rec, etag, err := objstore.GetIn(walkCtx, s.cfg.Releases, acct.Sqid, app, env)
+	rec, etag, err := objstore.GetIn(walkCtx, effectStore, acct.Sqid, app, env)
 	if err != nil {
 		log.Printf("console: instance store read %s/%s/%s: %v", acct.Sqid, app, env, err)
 		jsonError(w, http.StatusBadGateway, "could not read this instance's store record — try again")
@@ -235,7 +236,7 @@ func (s *Server) instanceStoreProvision(ctx context.Context, w http.ResponseWrit
 	// refuses with a 409, and this path has no member to show it to.
 	if rec.Declared == nil {
 		rec.Declared = &objstore.Declared{EnvPrefix: prefix, At: time.Now().UTC(), By: actor}
-		if _, err := objstore.PutIn(walkCtx, s.cfg.Releases, acct.Sqid, app, env, rec, etag); err != nil {
+		if _, err := objstore.PutIn(walkCtx, effectStore, acct.Sqid, app, env, rec, etag); err != nil {
 			if errors.Is(err, release.ErrCASConflict) {
 				jsonError(w, http.StatusConflict,
 					"this instance's store record changed while it was being created — try again")
@@ -246,7 +247,7 @@ func (s *Server) instanceStoreProvision(ctx context.Context, w http.ResponseWrit
 			return nil, false
 		}
 	}
-	out, err := objstore.GrantIn(walkCtx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
+	out, err := objstore.GrantIn(walkCtx, effectStore, effectProvisioner, s.cfg.StoreDeployment,
 		pub, acct.Sqid, app, env, e.Decision.By, objstore.GrantSourceAccountApproval, "", time.Now())
 	if errors.Is(err, objstore.ErrStoreNameTaken) {
 		log.Printf("console: instance store provision %s/%s/%s: %v", acct.Sqid, app, env, err)

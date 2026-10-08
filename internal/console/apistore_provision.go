@@ -58,8 +58,10 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	rec, err := objstore.GrantIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
-		pub, acct.Sqid, app, env, e.Decision.By, objstore.GrantSourceAccountApproval, "", time.Now())
+	rec, err := claimAppCall(s, ctx, acct, app, "store-provision", func(ctx context.Context) (*objstore.Record, error) {
+		return objstore.GrantIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
+			pub, acct.Sqid, app, env, e.Decision.By, objstore.GrantSourceAccountApproval, "", time.Now())
+	})
 	switch {
 	case errors.Is(err, objstore.ErrNotDeclared):
 		jsonError(w, http.StatusConflict, "no store is declared for this app. run `carlos store create` first")

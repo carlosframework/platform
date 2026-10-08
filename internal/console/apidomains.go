@@ -50,6 +50,7 @@ import (
 	"github.com/carlosframework/platform/internal/certwarm"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -353,6 +354,10 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
+	if s.cfg.HostClaim && (in.Wildcard != nil || in.Catchall != nil) {
+		jsonError(w, http.StatusConflict, claimRefusalText(errClaimAliasCapabilitiesUnsupported))
+		return
+	}
 	message, ok := checkedActivityMessage(w, in.Message)
 	if !ok {
 		return
@@ -454,6 +459,12 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		if res.FirstRoute || (res.Pending && route == "") {
 			route = host
 		}
+		if res.OperationID != "" {
+			answer := attachAnswer(host, route, res.Created, res.Pending, res.Verify)
+			answer["operation_id"], answer["phase"] = res.OperationID, res.OperationPhase
+			writeJSON(w, http.StatusAccepted, answer)
+			return
+		}
 		writeJSON(w, http.StatusOK, attachAnswer(host, route, res.Created, res.Pending, res.Verify))
 		return
 	}
@@ -514,7 +525,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
-	created, changed, pending, err := domains.AttachClaimProven(ctx, s.cfg.Releases, domains.Claim{
+	created, changed, pending, err := s.attachDomainClaim(ctx, acct, app, domains.Claim{
 		Host: host, Account: acct.Sqid, App: app, Route: route,
 		// UTC, like every other timestamp written to the bucket: these claims
 		// are read on boxes in other regions.
@@ -533,6 +544,13 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// distinguishing "held by another app of yours" from "held by a
 		// stranger" — would make this door a hostname-ownership oracle.
 		jsonError(w, http.StatusConflict, hostUnavailableMsg)
+		return
+	} else if msg, ok := claimAliasRefusal(err); ok {
+		jsonError(w, http.StatusConflict, msg)
+		return
+	} else if errors.Is(err, hostops.ErrPending) {
+		w.Header().Set("Retry-After", "2")
+		jsonError(w, http.StatusConflict, claimRetireBusyMsg)
 		return
 	} else if err != nil {
 		log.Printf("console: api domains attach %s/%s %s: %v", acct.Sqid, app, host, err)
@@ -602,6 +620,10 @@ const wildFailMsg = "too many wildcard attempts with no _acme-challenge CNAME in
 // actually named, so a caller flipping catchall alone cannot accidentally
 // clear an already-enabled wildcard, and vice versa.
 func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, ctx context.Context, acct *Account, app string, p Principal, host string, wantWildcard, wantCatchall *bool) (ok bool) {
+	if s.cfg.HostClaim {
+		jsonError(w, http.StatusConflict, claimRefusalText(errClaimAliasCapabilitiesUnsupported))
+		return false
+	}
 	principal := auditActor(p, acct)
 	cur, err := domains.GetClaim(ctx, s.cfg.Releases, host)
 	if err != nil {
@@ -921,6 +943,10 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 		defer cancel()
 		removed, err := s.detachInstanceCatchall(ctx, acct, app, parent, principal)
+		if msg, ok := claimAliasRefusal(err); ok {
+			jsonError(w, http.StatusConflict, msg)
+			return
+		}
 		if err != nil {
 			log.Printf("console: api domains detach %s/%s *.%s: %v", acct.Sqid, app, parent, err)
 			jsonError(w, http.StatusBadGateway, "could not detach the hostname — try again")
@@ -959,13 +985,28 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 	// neutrality answers as before.
 	if cur, err := domains.GetClaim(ctx, s.cfg.Releases, host); err == nil &&
 		cur.Account == acct.Sqid && cur.App == app && cur.Route == "" {
-		if err := provision.DeleteRecord(ctx, s.cfg.Releases, acct.Sqid, app, host); err != nil {
+		if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, principal, cur.RecordIncarnation); err != nil {
+			if accepted, ok := claimRetireAcceptedOf(err); ok {
+				s.audit(acct, app, principal, "domain-detach", "detach of hostname "+host+" accepted, operation "+accepted.operation+" (cli)")
+				s.bumpSerial(ctx)
+			}
+			if s.writeClaimPending(w, err) {
+				return
+			}
 			log.Printf("console: api domains detach %s/%s %s: record delete: %v", acct.Sqid, app, host, err)
 			jsonError(w, http.StatusBadGateway, "could not detach the hostname — try again")
 			return
 		}
 	}
-	removed, err := domains.DetachClaim(ctx, s.cfg.Releases, host, acct.Sqid, app)
+	removed, err := s.detachDomainClaim(ctx, host, acct.Sqid, app)
+	if msg, ok := claimAliasRefusal(err); ok {
+		jsonError(w, http.StatusConflict, msg)
+		return
+	}
+	if errors.Is(err, hostops.ErrContract) {
+		jsonError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		log.Printf("console: api domains detach %s/%s %s: %v", acct.Sqid, app, host, err)
 		jsonError(w, http.StatusBadGateway, "could not detach the hostname — try again")

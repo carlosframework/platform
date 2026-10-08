@@ -122,7 +122,7 @@ var (
 //
 // A nil sidecar with a nil error means there was nothing to do: no store, no
 // scanning enabled, or an app in the trash.
-func RunSweep(ctx context.Context, s release.Store, lister ObjectLister, sc Scanner,
+func claimRawRunSweep(ctx context.Context, s release.Store, lister ObjectLister, sc Scanner,
 	acct, app string, budget time.Duration) (*ScanSidecar, error) {
 
 	rec, _, err := Get(ctx, s, acct, app)
@@ -418,4 +418,11 @@ func writeSidecar(ctx context.Context, s release.Store, acct, app string,
 		return "", err
 	}
 	return newETag, nil
+}
+func RunSweep(ctx context.Context, s release.Store, lister ObjectLister, sc Scanner, acct, app string, budget time.Duration) (claimResult0 *ScanSidecar, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.RunSweep", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawRunSweep(claimContext, s, lister, sc, acct, app, budget)
+		return claimResult1
+	})
+	return
 }

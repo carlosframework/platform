@@ -149,7 +149,7 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	if err := telemetry.Update(ctx, s.cfg.Releases, telemetry.AppKey(acct.Sqid, app), func(st *telemetry.Settings) {
+	if err := s.updateAppTelemetry(ctx, acct, app, "telemetry", func(st *telemetry.Settings) {
 		if body.Errors != nil {
 			st.Errors = &telemetry.Errors{LogLevel: body.Errors.LogLevel}
 		}

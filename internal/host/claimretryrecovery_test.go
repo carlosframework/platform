@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -111,6 +112,7 @@ type recoveryFixture struct {
 	t               *testing.T
 	claims          release.Store
 	evidence        release.Store
+	signer          ed25519.PrivateKey
 	guard           hostguard.Guard
 	journal         *hostbox.LaunchJournal
 	kernel          *recoveryKernel
@@ -158,7 +160,7 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { journal.Close() })
-	return &recoveryFixture{t: t, claims: st, evidence: release.NewDirStore(t.TempDir()), guard: hostguard.Guard{DataDir: data, LockDir: t.TempDir(), Claims: hostguard.StoreReader{Store: st}}, journal: journal, kernel: &recoveryKernel{journal: journal}, now: now, recordPrelaunch: true}
+	return &recoveryFixture{t: t, claims: st, evidence: release.NewDirStore(t.TempDir()), signer: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)), guard: hostguard.Guard{DataDir: data, LockDir: t.TempDir(), Claims: hostguard.StoreReader{Store: st}}, journal: journal, kernel: &recoveryKernel{journal: journal}, now: now, recordPrelaunch: true}
 }
 
 func (f *recoveryFixture) newID() string { f.seq++; return fmt.Sprintf("id-%d", f.seq) }
@@ -189,7 +191,7 @@ func recoveryTuple(o hostclaim.Observed, l claimStopLocal) hostguard.FenceTarget
 // root is instance-control's coordinator for one request. The live peer is
 // whichever controller process the fixture most recently started.
 func (f *recoveryFixture) root(drain StopDrainer) ClaimStopCoordinator {
-	return ClaimStopCoordinator{Guard: f.guard, Claims: hostguard.StoreReader{Store: f.claims}, CarlosUID: 1001, Evidence: f.evidence, Drainer: drain, Kernel: f.kernel, NewID: f.newID, Now: func() time.Time { return f.now },
+	return ClaimStopCoordinator{EvidenceSigner: f.signer, RequestLimit: hostbox.RequestLimit, Guard: f.guard, Claims: hostguard.StoreReader{Store: f.claims}, CarlosUID: 1001, Evidence: f.evidence, Drainer: drain, Kernel: f.kernel, NewID: f.newID, Now: func() time.Time { return f.now },
 		Peers: stopPeerFunc(func(context.Context) (StopPeer, error) { return f.peer, nil }),
 		Inventory: stopInventoryFunc(func(ctx context.Context, host string) (StopInventory, error) {
 			o, err := hostclaim.Read(ctx, f.claims, host)
@@ -292,6 +294,9 @@ func (f *recoveryFixture) receipts() []StopReceipt {
 	}
 	out := []StopReceipt{}
 	for _, key := range keys {
+		if strings.HasSuffix(key, ".sig") {
+			continue
+		}
 		body, _, err := f.evidence.Get(f.t.Context(), key)
 		if err != nil {
 			f.t.Fatal(err)

@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"time"
@@ -130,7 +131,7 @@ func (s *Store) changed(query string, args ...any) (bool, error) {
 // becomes deleted_at and purge_for, and purge_after is 3 days later, guarded
 // by expires_at > 0 AND deleted_at = 0 so a keep that won the lock first
 // (expires_at = 0) makes this a no-op.
-func (s *Store) ExpireAppRow(accountID int64, app string, deletedAt time.Time) (bool, error) {
+func (s *Store) claimRawExpireAppRow(accountID int64, app string, deletedAt time.Time) (bool, error) {
 	at := deletedAt.Unix()
 	return s.changed(`UPDATE apps SET deleted_at = ?, purge_for = ?, purge_after = ?
 WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0`,
@@ -138,7 +139,7 @@ WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0`,
 }
 
 // KeepApp makes a live temporary app permanent (`carlos apps keep`).
-func (s *Store) KeepApp(accountID int64, app string) (bool, error) {
+func (s *Store) claimRawKeepApp(accountID int64, app string) (bool, error) {
 	return s.changed(`UPDATE apps SET expires_at = 0
 WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND restoring = 0`, accountID, app)
 }
@@ -146,7 +147,7 @@ WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND resto
 // SetAppExpiry moves a live temporary app's expiry (`carlos apps ttl`). It
 // only ever moves a non-zero expiry: there is no door that makes an existing
 // app temporary (spec §3).
-func (s *Store) SetAppExpiry(accountID int64, app string, expiresAt time.Time) (bool, error) {
+func (s *Store) claimRawSetAppExpiry(accountID int64, app string, expiresAt time.Time) (bool, error) {
 	return s.changed(`UPDATE apps SET expires_at = ?
 WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND restoring = 0`,
 		expiresAt.Unix(), accountID, app)
@@ -155,7 +156,7 @@ WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND resto
 // BumpTrashedExpiry is restore step 2 (spec §6): while the row is still
 // trashed, an expiry under an hour away becomes a week away, so the expiry
 // pass never sees an untrashed row with a stale expiry.
-func (s *Store) BumpTrashedExpiry(accountID int64, app string, now time.Time) (bool, error) {
+func (s *Store) claimRawBumpTrashedExpiry(accountID int64, app string, now time.Time) (bool, error) {
 	return s.changed(`UPDATE apps SET expires_at = ?
 WHERE account_id = ? AND app = ? AND expires_at > 0 AND expires_at < ? AND deleted_at != 0`,
 		now.Add(temporaryTTLDefault).Unix(), accountID, app, now.Add(temporaryRestoreFloor).Unix())
@@ -163,7 +164,7 @@ WHERE account_id = ? AND app = ? AND expires_at > 0 AND expires_at < ? AND delet
 
 // SetRestoring sets restore step 3's flag (only on a trashed row) or clears
 // it (settleApp, and a failed step 4).
-func (s *Store) SetRestoring(accountID int64, app string, on bool) (bool, error) {
+func (s *Store) claimRawSetRestoring(accountID int64, app string, on bool) (bool, error) {
 	if on {
 		return s.changed(`UPDATE apps SET restoring = 1 WHERE account_id = ? AND app = ? AND deleted_at != 0`, accountID, app)
 	}
@@ -216,4 +217,54 @@ func effectivePurgeAt(deletedAt, purgeAfter int64) time.Time {
 		return time.Unix(purgeAfter, 0).UTC()
 	}
 	return time.Unix(deletedAt, 0).UTC().Add(release.TrashCooloff)
+}
+func (s *Store) BumpTrashedExpiry(accountID int64, app string, now time.Time) (claimResult0 bool, claimResult1 error) {
+	return s.BumpTrashedExpiryContext(context.Background(), accountID, app, now)
+}
+func (s *Store) BumpTrashedExpiryContext(claimContext context.Context, accountID int64, app string, now time.Time) (claimResult0 bool, claimResult1 error) {
+	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.BumpTrashedExpiry", func(claimView *Store) error {
+		claimResult0, claimResult1 = claimView.claimRawBumpTrashedExpiry(accountID, app, now)
+		return claimResult1
+	})
+	return
+}
+func (s *Store) ExpireAppRow(accountID int64, app string, deletedAt time.Time) (claimResult0 bool, claimResult1 error) {
+	return s.ExpireAppRowContext(context.Background(), accountID, app, deletedAt)
+}
+func (s *Store) ExpireAppRowContext(claimContext context.Context, accountID int64, app string, deletedAt time.Time) (claimResult0 bool, claimResult1 error) {
+	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.ExpireAppRow", func(claimView *Store) error {
+		claimResult0, claimResult1 = claimView.claimRawExpireAppRow(accountID, app, deletedAt)
+		return claimResult1
+	})
+	return
+}
+func (s *Store) KeepApp(accountID int64, app string) (claimResult0 bool, claimResult1 error) {
+	return s.KeepAppContext(context.Background(), accountID, app)
+}
+func (s *Store) KeepAppContext(claimContext context.Context, accountID int64, app string) (claimResult0 bool, claimResult1 error) {
+	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.KeepApp", func(claimView *Store) error {
+		claimResult0, claimResult1 = claimView.claimRawKeepApp(accountID, app)
+		return claimResult1
+	})
+	return
+}
+func (s *Store) SetAppExpiry(accountID int64, app string, expiresAt time.Time) (claimResult0 bool, claimResult1 error) {
+	return s.SetAppExpiryContext(context.Background(), accountID, app, expiresAt)
+}
+func (s *Store) SetAppExpiryContext(claimContext context.Context, accountID int64, app string, expiresAt time.Time) (claimResult0 bool, claimResult1 error) {
+	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.SetAppExpiry", func(claimView *Store) error {
+		claimResult0, claimResult1 = claimView.claimRawSetAppExpiry(accountID, app, expiresAt)
+		return claimResult1
+	})
+	return
+}
+func (s *Store) SetRestoring(accountID int64, app string, on bool) (claimResult0 bool, claimResult1 error) {
+	return s.SetRestoringContext(context.Background(), accountID, app, on)
+}
+func (s *Store) SetRestoringContext(claimContext context.Context, accountID int64, app string, on bool) (claimResult0 bool, claimResult1 error) {
+	claimResult1 = s.withAutoAppSQL(claimContext, accountID, app, "sql.SetRestoring", func(claimView *Store) error {
+		claimResult0, claimResult1 = claimView.claimRawSetRestoring(accountID, app, on)
+		return claimResult1
+	})
+	return
 }

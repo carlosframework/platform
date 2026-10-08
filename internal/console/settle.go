@@ -88,12 +88,12 @@ func (s *Server) settleApp(ctx context.Context, accountID int64, sqid, app strin
 	if tomb != nil {
 		switch {
 		case !life.Trashed():
-			if err := s.store.TrashAppRow(accountID, app, tomb.DeletedAt); err != nil {
+			if err := s.store.TrashAppRowContext(ctx, accountID, app, tomb.DeletedAt); err != nil {
 				return err
 			}
 			log.Printf("console: %s/%s is in the trash in the bucket; marking it trashed here", sqid, app)
 		case life.Restoring:
-			if _, err := s.store.SetRestoring(accountID, app, false); err != nil {
+			if _, err := s.store.SetRestoringContext(ctx, accountID, app, false); err != nil {
 				return err
 			}
 			log.Printf("console: %s/%s: a restore did not remove the trash marker; it stays in the trash", sqid, app)

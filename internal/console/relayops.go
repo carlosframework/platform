@@ -737,6 +737,9 @@ func (s *Server) relayPublishOnce(ctx context.Context, etag string) error {
 	if err != nil {
 		return err
 	}
+	if s.relayGated() {
+		return s.relayPublishGated(ctx, etag, append(body, '\n'))
+	}
 	if err := s.requireRelayLease(); err != nil {
 		return err
 	}
@@ -961,6 +964,20 @@ func (s *Server) relayEnable(ctx context.Context, acct *Account, app string, reg
 	mu := s.relayAppLock(acct.Sqid, app)
 	mu.Lock()
 	defer mu.Unlock()
+	var out *relay.Record
+	err = s.relayAppMutation(ctx, acct.Sqid, app, "relay-enable", func(ctx context.Context) error {
+		var err error
+		out, err = s.relayEnableWalk(ctx, acct, app, want, by)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// relayEnableWalk is relayEnable's body under the app's lock and permit.
+func (s *Server) relayEnableWalk(ctx context.Context, acct *Account, app string, want []string, by string) (*relay.Record, error) {
 	if err := s.requireRelayLease(); err != nil {
 		return nil, err
 	}
@@ -1032,6 +1049,20 @@ func (s *Server) relayDisable(ctx context.Context, acct *Account, app string, by
 	mu := s.relayAppLock(acct.Sqid, app)
 	mu.Lock()
 	defer mu.Unlock()
+	var out *relay.Record
+	err := s.relayAppMutation(ctx, acct.Sqid, app, "relay-disable", func(ctx context.Context) error {
+		var err error
+		out, err = s.relayDisableWalk(ctx, acct, app, by)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// relayDisableWalk is relayDisable's body under the app's lock and permit.
+func (s *Server) relayDisableWalk(ctx context.Context, acct *Account, app string, by string) (*relay.Record, error) {
 	if err := s.requireRelayLease(); err != nil {
 		return nil, err
 	}
@@ -1092,6 +1123,20 @@ func (s *Server) relayAdopted(ctx context.Context, acct *Account, app, host, by 
 	mu := s.relayAppLock(acct.Sqid, app)
 	mu.Lock()
 	defer mu.Unlock()
+	var out *relay.Record
+	err := s.relayAppMutation(ctx, acct.Sqid, app, "relay-adopted", func(ctx context.Context) error {
+		var err error
+		out, err = s.relayAdoptedWalk(ctx, acct, app, host, by)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// relayAdoptedWalk is relayAdopted's body under the app's lock and permit.
+func (s *Server) relayAdoptedWalk(ctx context.Context, acct *Account, app, host, by string) (*relay.Record, error) {
 	if err := s.requireRelayLease(); err != nil {
 		return nil, err
 	}
@@ -1369,6 +1414,13 @@ func (s *Server) relayReissue(ctx context.Context, r relayAppRecord) error {
 	mu := s.relayAppLock(r.Account, r.App)
 	mu.Lock()
 	defer mu.Unlock()
+	return s.relayAppMutation(ctx, r.Account, r.App, "relay-reissue", func(ctx context.Context) error {
+		return s.relayReissueWalk(ctx, r)
+	})
+}
+
+// relayReissueWalk is relayReissue's body under the app's lock and permit.
+func (s *Server) relayReissueWalk(ctx context.Context, r relayAppRecord) error {
 	if err := s.requireRelayLease(); err != nil {
 		return err
 	}
@@ -1460,6 +1512,23 @@ func (s *Server) relayConverge(ctx context.Context, r relayAppRecord) (string, b
 	mu := s.relayAppLock(r.Account, r.App)
 	mu.Lock()
 	defer mu.Unlock()
+	var (
+		etag    string
+		changed bool
+	)
+	err := s.relayAppMutation(ctx, r.Account, r.App, "relay-converge", func(ctx context.Context) error {
+		var err error
+		etag, changed, err = s.relayConvergeWalk(ctx, r)
+		return err
+	})
+	if err != nil {
+		return "", false, err
+	}
+	return etag, changed, nil
+}
+
+// relayConvergeWalk is relayConverge's body under the app's lock and permit.
+func (s *Server) relayConvergeWalk(ctx context.Context, r relayAppRecord) (string, bool, error) {
 	if err := s.requireRelayLease(); err != nil {
 		return "", false, err
 	}
@@ -1518,6 +1587,13 @@ func (s *Server) relayMarkDone(ctx context.Context, r relayAppRecord, etag strin
 	mu := s.relayAppLock(r.Account, r.App)
 	mu.Lock()
 	defer mu.Unlock()
+	return s.relayAppMutation(ctx, r.Account, r.App, "relay-mark-done", func(ctx context.Context) error {
+		return s.relayMarkDoneWalk(ctx, r, etag)
+	})
+}
+
+// relayMarkDoneWalk is relayMarkDone's body under the app's lock and permit.
+func (s *Server) relayMarkDoneWalk(ctx context.Context, r relayAppRecord, etag string) error {
 	if err := s.requireRelayLease(); err != nil {
 		return err
 	}

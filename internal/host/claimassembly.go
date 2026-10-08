@@ -15,6 +15,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/park"
@@ -90,6 +91,7 @@ func WithClaimAssembly(ctx context.Context, a *ClaimAssembly) context.Context {
 // ClaimAssembly owns the concrete wiring. Dependencies retain their contract
 // names so a missing implementation cannot silently become permissive policy.
 type ClaimAssembly struct {
+	RetirementAuthority *hostops.ProductionAuthority
 	Mode                string
 	Producers           *ClaimProducerSet
 	Launches            *hostbox.LaunchJournal
@@ -125,7 +127,7 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 	if a.Reconcile != nil && a.Reconcile.Registry != nil {
 		a.Policy.Held = hostbox.RegistryHoldPolicy(a.Reconcile.Registry)
 	}
-	if ctx == nil || a.Claims == nil || a.Guard.DataDir == "" || a.Data == nil || a.Local == nil || a.Policy.Held == nil || a.Wake == nil || a.Stop == nil || a.Evidence == nil || a.LeaseSet == nil || a.View == nil || a.Authorize == nil || a.NewID == nil || a.AdmissionEvidence == nil || a.PublicationEvidence == nil || a.Reconcile == nil || a.Close == nil {
+	if ctx == nil || a.RetirementAuthority == nil || a.Claims == nil || a.Guard.DataDir == "" || a.Data == nil || a.Local == nil || a.Policy.Held == nil || a.Wake == nil || a.Stop == nil || a.Evidence == nil || a.LeaseSet == nil || a.View == nil || a.Authorize == nil || a.NewID == nil || a.AdmissionEvidence == nil || a.PublicationEvidence == nil || a.Reconcile == nil || a.Close == nil {
 		return ClaimProviders{}, hostwrite.ErrUnavailable
 	}
 	if a.Controllers == nil || a.Launches == nil || a.Reconcile.Registry == nil || a.Reconcile.Inventory == nil || !filepath.IsAbs(a.Reconcile.Retirement.JournalDir) {
@@ -193,6 +195,10 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 	regional := hostbox.RegionalWorker{Regional: hostbox.Regional{Engine: engine, Owner: func(ctx context.Context, _ hostclaim.Observed) error {
 		return enrollment.VerifyRegional(ctx, actor.Region, actor.Bucket, hostbox.RequestLimit)
 	}}, Enrollment: enrollment, Evidence: a.Evidence}
+	regional, err = hostops.NewClaimRegionalWorker(regional.Regional, enrollment, *a.RetirementAuthority, a.Evidence)
+	if err != nil {
+		return ClaimProviders{}, err
+	}
 	return ClaimProviders{Delivery: ClaimTimerDelivery(a.Producers, a.NewID), Selector: source, Wake: wake, Regional: regional, Stop: a.Stop, Provision: a.Provision, Close: a.Close}, nil
 }
 

@@ -26,6 +26,7 @@ package host
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -65,7 +66,9 @@ func sidecarsServed(routes []registry.Route) map[[3]string]registry.Route {
 // and a bare map cannot tell them apart, which is exactly how the
 // create-then-wake flow came to swallow its own first wake.
 type sidecarWakeMemory struct {
-	etags map[[3]string]string
+	claimsEnabled bool
+	identities    map[string]release.SidecarWake
+	etags         map[[3]string]string
 	// seeded is set by the first completed pass (the arming one in
 	// production, sidecarWakeSeed; the first leg pass when arming's route
 	// list could not be read). Before it, first sight is the baseline; after
@@ -73,8 +76,8 @@ type sidecarWakeMemory struct {
 	seeded bool
 }
 
-func newSidecarWakeMemory() *sidecarWakeMemory {
-	return &sidecarWakeMemory{etags: map[[3]string]string{}}
+func newSidecarWakeMemory(claimsEnabled bool) *sidecarWakeMemory {
+	return &sidecarWakeMemory{claimsEnabled: claimsEnabled, identities: map[string]release.SidecarWake{}, etags: map[[3]string]string{}}
 }
 
 // sidecarWakeChanges is sidecar-wake's counterpart to restartGenPass: read
@@ -130,13 +133,28 @@ func sidecarWakeChanges(ctx context.Context, routes []registry.Route, store rele
 	baseline := !mem.seeded
 	for k, rt := range served {
 		live[k] = true
-		_, etag, err := store.Get(ctx, release.SidecarWakeKey(k[0], k[1], k[2]))
+		raw, etag, err := store.Get(ctx, release.SidecarWakeKey(k[0], k[1], k[2]))
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 			etag = genAbsent
 		case err != nil:
 			readErrs = append(readErrs, fmt.Errorf("%s/%s/%s: %w", k[0], k[1], k[2], err))
 			continue // cache entry untouched: unknown this tick, not changed
+		}
+		if mem.claimsEnabled {
+			var signal release.SidecarWake
+			if etag == genAbsent || json.Unmarshal(raw, &signal) != nil {
+				continue
+			}
+			if err := verifySidecarWake(ctx, store, rt, signal); err != nil {
+				readErrs = append(readErrs, err)
+				continue
+			}
+			if mem.identities == nil {
+				mem.identities = map[string]release.SidecarWake{}
+			}
+			mem.identities[rt.Host] = signal
+			etag = signal.AppID + "/" + signal.Incarnation + "/" + signal.RequestID
 		}
 		prev, seen := mem.etags[k]
 		mem.etags[k] = etag
@@ -206,6 +224,23 @@ func sidecarWakeLeg(ctx context.Context, routes []registry.Route, store release.
 	}
 	if len(moved) == 0 {
 		return moved, readErrs
+	}
+	if mem.claimsEnabled {
+		captured := make(map[string]release.SidecarWake, len(moved))
+		for _, rt := range moved {
+			captured[rt.Host] = mem.identities[rt.Host]
+		}
+		original := wake
+		wake = func(rt registry.Route) error {
+			if err := verifySidecarWake(ctx, store, rt, captured[rt.Host]); err != nil {
+				return err
+			}
+			rt.WakeIncarnation = captured[rt.Host].Incarnation
+			if original == nil {
+				return nil
+			}
+			return original(rt)
+		}
 	}
 	dispatchSidecarWakes(moved, wake)
 	log.Printf("agent: sidecar wake requested for %d sidecar(s) on this box", len(moved))

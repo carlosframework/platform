@@ -1,0 +1,102 @@
+package console
+
+import (
+	"bytes"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// The reviewed inventory is committed. The test never regenerates it: new
+// constructors or typed control callers need a matching coverage change.
+func claimAuthoritySites(t *testing.T) []string {
+	t.Helper()
+	selected := map[string]bool{
+		"NewDirStore": true, "Open": true, "OpenDB": true,
+		"NewConditionalRecordStore": true, "NewVersionedBoundary": true, "NewFromConfig": true, "S3ClientFor": true, "NewControlWriter": true, "NewRestoreControl": true, "NewMutationBoundary": true,
+		"NewObservedMutationBoundary": true, "NewProductionMutationCheck": true,
+		"NewS3Store": true, "NewVersionedS3": true, "NewAWSProvisioner": true,
+		"NewClamAVScanner": true, "NewRoute53Writer": true, "BeginExclusive": true,
+		"ResumeExclusive": true, "RegisterStart": true, "FinishWakeRetryReset": true, "ReservePurge": true,
+		"BeginPurge": true, "SavePurgeJournal": true, "RemovePurgeJournal": true,
+		"AcquireMailGate": true, "ReleaseMailGate": true, "EnrollNewApp": true,
+		"EnrollBackfillApp": true, "OpenGated": true, "WithAppMutation": true,
+		"withClaimSQL": true, "WithProjection": true,
+		"BindMutationRunner": true, "claimEnrollmentContext": true,
+	}
+	fs := token.NewFileSet()
+	var sites []string
+	for _, dir := range []string{".", "../hostops", "../mail", "../../cmd/console"} {
+		es, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range es {
+			if !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+				continue
+			}
+			name := filepath.Join(dir, e.Name())
+			f, err := parser.ParseFile(fs, name, nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range f.Decls {
+				fn, ok := d.(*ast.FuncDecl)
+				if !ok || fn.Body == nil {
+					continue
+				}
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					var method string
+					switch c := call.Fun.(type) {
+					case *ast.SelectorExpr:
+						method = c.Sel.Name
+					case *ast.Ident:
+						method = c.Name
+					}
+					if !selected[method] {
+						return true
+					}
+					var b bytes.Buffer
+					if err := format.Node(&b, fs, call); err != nil {
+						t.Fatal(err)
+					}
+					sites = append(sites, filepath.ToSlash(name)+"|"+fn.Name.Name+"|"+strings.Join(strings.Fields(b.String()), " "))
+					return true
+				})
+			}
+		}
+	}
+	slices.Sort(sites)
+	return sites
+}
+func TestClaimAuthoritySourceCensus(t *testing.T) {
+	b, err := os.ReadFile("testdata/claim-authority-sites.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Split(strings.TrimSpace(string(b)), "\n")
+	slices.Sort(want)
+	got := claimAuthoritySites(t)
+	if !slices.Equal(got, want) {
+		for _, s := range got {
+			if !slices.Contains(want, s) {
+				t.Errorf("unreviewed authority use: %s", s)
+			}
+		}
+		for _, s := range want {
+			if !slices.Contains(got, s) {
+				t.Errorf("stale authority fixture: %s", s)
+			}
+		}
+	}
+}

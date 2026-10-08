@@ -457,7 +457,9 @@ func (s *Server) handleAPIStoreCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if rec.Declared == nil || storeEffectivePrefix(rec) != prefix {
 		rec.Declared = &objstore.Declared{EnvPrefix: prefix, At: time.Now().UTC(), By: addr}
-		if _, err := objstore.PutIn(ctx, s.cfg.Releases, acct.Sqid, app, env, rec, etag); err != nil {
+		if _, err := claimAppCall(s, ctx, acct, app, "store-declare", func(ctx context.Context) (string, error) {
+			return objstore.PutIn(ctx, s.cfg.Releases, acct.Sqid, app, env, rec, etag)
+		}); err != nil {
 			if errors.Is(err, release.ErrCASConflict) {
 				// Someone else wrote this record between our read and our write —
 				// plausibly the operator's grant landing. Re-read and re-ask; this
@@ -812,8 +814,10 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), storeGrantTimeout)
 	defer cancel()
 	defer s.storeWalks.lock(acct.Sqid, app, env)()
-	rec, err := objstore.GrantIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
-		pub, acct.Sqid, app, env, addr, objstore.GrantSourceOperator, bucket, time.Now())
+	rec, err := claimAppCall(s, ctx, acct, app, "store-grant", func(ctx context.Context) (*objstore.Record, error) {
+		return objstore.GrantIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
+			pub, acct.Sqid, app, env, addr, objstore.GrantSourceOperator, bucket, time.Now())
+	})
 	switch {
 	case errors.Is(err, objstore.ErrNotDeclared):
 		// The operator's verb never invents the member's half: the env prefix
@@ -885,7 +889,9 @@ func (s *Server) handleAPIStoreRotate(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), storeRotateTimeout)
 	defer cancel()
 	defer s.storeWalks.lock(acct.Sqid, app, env)()
-	rec, err := objstore.RotateIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, pub, acct.Sqid, app, env, time.Now())
+	rec, err := claimAppCall(s, ctx, acct, app, "store-rotate", func(ctx context.Context) (*objstore.Record, error) {
+		return objstore.RotateIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, pub, acct.Sqid, app, env, time.Now())
+	})
 	switch {
 	case errors.Is(err, objstore.ErrNotProvisioned), errors.Is(err, objstore.ErrNotDeclared):
 		// Rotation edits an existing estate; it never creates one, because the
@@ -953,7 +959,9 @@ func (s *Server) handleAPIStoreRotateFinish(w http.ResponseWriter, r *http.Reque
 	ctx, cancel := context.WithTimeout(r.Context(), storeRotateTimeout)
 	defer cancel()
 	defer s.storeWalks.lock(acct.Sqid, app, env)()
-	rec, err := objstore.RotateFinishIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app, env)
+	rec, err := claimAppCall(s, ctx, acct, app, "store-rotate-finish", func(ctx context.Context) (*objstore.Record, error) {
+		return objstore.RotateFinishIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, acct.Sqid, app, env)
+	})
 	switch {
 	case errors.Is(err, objstore.ErrNotProvisioned):
 		jsonError(w, http.StatusConflict,

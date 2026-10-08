@@ -56,7 +56,7 @@ func (s *Server) handleAPIBuildProbe(w http.ResponseWriter, r *http.Request) {
 			`build_probe must be an absolute URL path with no query, e.g. "/healthz"`)
 		return
 	}
-	if err := s.store.SetAppBuildProbe(acct.ID, app, probe); err != nil {
+	if err := s.store.SetAppBuildProbeContext(r.Context(), acct.ID, app, probe); err != nil {
 		jsonError(w, http.StatusInternalServerError, "could not save the build probe — try again")
 		return
 	}

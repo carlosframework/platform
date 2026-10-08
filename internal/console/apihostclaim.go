@@ -2,15 +2,18 @@ package console
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
+	"time"
+
 	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostfence"
 	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/hostresolve"
 	"github.com/carlosframework/platform/internal/release"
-	"io"
-	"net/http"
-	"time"
 )
+
+const claimHostResolveUnsupportedMsg = "host-loss resolution is unavailable until its lifecycle authority is connected"
 
 const hostClaimUnavailable = "host claim authority is unavailable"
 
@@ -97,6 +100,13 @@ func (s *Server) handleAPIHostResolve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleHostWakeRetryReset(w, r, actor, raw)
+		return
+	}
+	// This service changes claim roots; an ordinary app permit is not its
+	// authority. Refuse before acceptance or quarantine until the owning
+	// lifecycle protocol supplies a scoped writer.
+	if s.cfg.HostClaim {
+		jsonError(w, http.StatusConflict, claimHostResolveUnsupportedMsg)
 		return
 	}
 	svc := s.hostResolver()

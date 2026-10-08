@@ -24,6 +24,7 @@ import (
 // field is a seam: the tests inject fixtures, the agent injects production
 // values (internal/host wires it).
 type Config struct {
+	HostClaim bool
 	// AppsDomain is the deployment's platform apps domain (flagship:
 	// "oncarlos.com"). "" makes the WHOLE pass inert — no minting, no
 	// manifests read, zero registry writes — the litestream convention:
@@ -227,6 +228,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// the marker goes last.
 	for k, tomb := range trashed {
 		if cfg.Now().Sub(tomb.DeletedAt) < release.TrashCooloff {
+			continue
+		}
+		if cfg.HostClaim {
+			if err := release.RequestClaimAutoPurge(ctx, s, k.acct, k.app, cfg.Now()); err != nil {
+				log.Printf("domains: request auto-purge %s/%s: %v", k.acct, k.app, err)
+			}
 			continue
 		}
 		if err := release.PurgeApp(ctx, s, cfg.ReleasePub, k.acct, k.app, cfg.Now()); err != nil {

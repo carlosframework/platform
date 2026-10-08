@@ -21,7 +21,7 @@ import (
 // a TCP connect that never succeeds.
 func goodEnv(t *testing.T) probeEnv {
 	t.Helper()
-	root := t.TempDir()
+	root := shortProbeSocketDir(t)
 	mk := func(p string) string {
 		if err := os.MkdirAll(filepath.Join(root, p), 0o700); err != nil {
 			t.Fatal(err)
@@ -357,4 +357,18 @@ func TestRealSymlinkCheckReportsAPlantedName(t *testing.T) {
 	if fi, statErr := os.Stat(filepath.Join(dir, "planted")); statErr != nil || !fi.IsDir() {
 		t.Errorf("the planted entry was removed: %v, %v", fi, statErr)
 	}
+}
+
+func shortProbeSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp(os.TempDir(), "probe-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
 }

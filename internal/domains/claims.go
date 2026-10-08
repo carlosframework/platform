@@ -195,7 +195,7 @@ var ErrParentNotHeld = errors.New("parent hostname not held by this account")
 // The check and the write are two objects and not atomic. The race it
 // leaves is the parent claim being released between them, which the box
 // check answers.
-func AttachInstanceCatchall(ctx context.Context, s release.Store, parent, account, app, createdAt, createdBy string) (created bool, err error) {
+func claimRawAttachInstanceCatchall(ctx context.Context, s release.Store, parent, account, app, createdAt, createdBy string) (created bool, err error) {
 	apex, err := GetClaim(ctx, s, parent)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, ErrParentNotHeld
@@ -522,7 +522,7 @@ func AttachClaimProven(ctx context.Context, s release.Store, c Claim, now time.T
 // holder — so an old owner's detach that read its own claim must not land
 // after that replacement and delete the new owner's. A changed claim
 // answers removed=false, like any claim that is not the caller's.
-func DetachClaim(ctx context.Context, s release.Store, host, account, app string) (bool, error) {
+func claimRawDetachClaim(ctx context.Context, s release.Store, host, account, app string) (bool, error) {
 	cur, etag, err := getClaimETag(ctx, s, host)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -669,7 +669,7 @@ var ErrCatchallNeedsWildcard = errors.New("catchall requires wildcard (no cert c
 // preserves every other field. Owner-gated: a caller who does not hold the
 // claim gets the same neutral ErrHostUnavailable the attach door uses, and
 // a missing claim answers identically (no existence oracle).
-func SetClaimCapabilities(ctx context.Context, s release.Store, host, account, app string, wildcard, catchall bool) (changed bool, err error) {
+func claimRawSetClaimCapabilities(ctx context.Context, s release.Store, host, account, app string, wildcard, catchall bool) (changed bool, err error) {
 	if catchall && !wildcard {
 		return false, ErrCatchallNeedsWildcard
 	}
@@ -768,7 +768,7 @@ func validPathPrefix(p string) bool {
 // Owner-gated exactly as SetClaimCapabilities is: a caller who does not hold
 // the claim gets the neutral ErrHostUnavailable, and a missing claim answers
 // identically, so this door is not an existence oracle.
-func SetClaimPaths(ctx context.Context, s release.Store, host, account, app string, paths map[string]string) (changed bool, err error) {
+func claimRawSetClaimPaths(ctx context.Context, s release.Store, host, account, app string, paths map[string]string) (changed bool, err error) {
 	if len(paths) > MaxPathsPerClaim {
 		return false, ErrTooManyPaths
 	}
@@ -834,4 +834,32 @@ func samePaths(a, b map[string]string) bool {
 		}
 	}
 	return true
+}
+func AttachInstanceCatchall(ctx context.Context, s release.Store, parent, account, app, createdAt, createdBy string) (claimResult0 bool, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, account, app, "domains.AttachInstanceCatchall", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawAttachInstanceCatchall(claimContext, s, parent, account, app, createdAt, createdBy)
+		return claimResult1
+	})
+	return
+}
+func DetachClaim(ctx context.Context, s release.Store, host, account, app string) (claimResult0 bool, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, account, app, "domains.DetachClaim", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawDetachClaim(claimContext, s, host, account, app)
+		return claimResult1
+	})
+	return
+}
+func SetClaimCapabilities(ctx context.Context, s release.Store, host, account, app string, wildcard, catchall bool) (claimResult0 bool, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, account, app, "domains.SetClaimCapabilities", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawSetClaimCapabilities(claimContext, s, host, account, app, wildcard, catchall)
+		return claimResult1
+	})
+	return
+}
+func SetClaimPaths(ctx context.Context, s release.Store, host, account, app string, paths map[string]string) (claimResult0 bool, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, account, app, "domains.SetClaimPaths", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawSetClaimPaths(claimContext, s, host, account, app, paths)
+		return claimResult1
+	})
+	return
 }

@@ -87,7 +87,7 @@ func ScanResultsPrefix(acct, app string) string {
 // result object is found by nothing, blocks the app-name claim gate, and
 // because materialize counts any key under an app prefix and fails toward
 // keeping the row, it RESURRECTS the deleted app on the next console boot.
-func WriteScanResult(ctx context.Context, s release.Store, acct, app string, res *ScanResult) error {
+func claimRawWriteScanResult(ctx context.Context, s release.Store, acct, app string, res *ScanResult) error {
 	res.Schema = ScanResultSchema
 	body, err := json.MarshalIndent(res, "", "  ")
 	if err != nil {
@@ -145,7 +145,7 @@ func ReadScanResult(ctx context.Context, s release.Store, acct, app, objectKey, 
 // DeleteScanResult drops one key's result — called when a later scan DOES
 // persist a verdict onto the object, so the fallback cannot outlive the real
 // answer.
-func DeleteScanResult(ctx context.Context, s release.Store, acct, app, objectKey string) error {
+func claimRawDeleteScanResult(ctx context.Context, s release.Store, acct, app, objectKey string) error {
 	err := s.Delete(ctx, ScanResultKey(acct, app, objectKey))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -157,7 +157,7 @@ func DeleteScanResult(ctx context.Context, s release.Store, acct, app, objectKey
 // may no longer be scanned at all. A result object outliving consent is a
 // verdict no door is allowed to answer from, and it is the orphan that blocks
 // the app-name claim gate.
-func DeleteScanResults(ctx context.Context, s release.Store, acct, app string) error {
+func claimRawDeleteScanResults(ctx context.Context, s release.Store, acct, app string) error {
 	keys, err := s.List(ctx, ScanResultsPrefix(acct, app))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -190,7 +190,7 @@ func DeleteScanResults(ctx context.Context, s release.Store, acct, app string) e
 // ModLister is optional (release/store.go:161), exactly as storagePass treats
 // SizeLister: a store that cannot answer is skipped, not an error — the caller
 // logs once rather than failing a tick over a capability a test fake lacks.
-func CollectScanResults(ctx context.Context, s release.Store, acct, app string, before time.Time) (int, error) {
+func claimRawCollectScanResults(ctx context.Context, s release.Store, acct, app string, before time.Time) (int, error) {
 	ml, ok := s.(release.ModLister)
 	if !ok {
 		return 0, ErrNoModLister
@@ -219,3 +219,32 @@ func CollectScanResults(ctx context.Context, s release.Store, acct, app string, 
 // skips the age sweep and says so once, rather than treating a missing
 // capability as a failure.
 var ErrNoModLister = errors.New("objstore: this store cannot list modification times")
+
+func CollectScanResults(ctx context.Context, s release.Store, acct, app string, before time.Time) (claimResult0 int, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.CollectScanResults", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawCollectScanResults(claimContext, s, acct, app, before)
+		return claimResult1
+	})
+	return
+}
+func DeleteScanResult(ctx context.Context, s release.Store, acct, app, objectKey string) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "objstore.DeleteScanResult", func(claimContext context.Context) error {
+		claimResult0 = claimRawDeleteScanResult(claimContext, s, acct, app, objectKey)
+		return claimResult0
+	})
+	return
+}
+func DeleteScanResults(ctx context.Context, s release.Store, acct, app string) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "objstore.DeleteScanResults", func(claimContext context.Context) error {
+		claimResult0 = claimRawDeleteScanResults(claimContext, s, acct, app)
+		return claimResult0
+	})
+	return
+}
+func WriteScanResult(ctx context.Context, s release.Store, acct, app string, res *ScanResult) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "objstore.WriteScanResult", func(claimContext context.Context) error {
+		claimResult0 = claimRawWriteScanResult(claimContext, s, acct, app, res)
+		return claimResult0
+	})
+	return
+}

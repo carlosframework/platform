@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"net"
@@ -24,7 +25,7 @@ func NewProductionClaimStopHandler(c ClaimStopCoordinator, j hostbox.StopKernelJ
 	if len(roots) != 1 || len(roots[0]) == 0 {
 		return nil, ErrClaimStopUnavailable
 	}
-	if c.Claims == nil || c.Inventory == nil || c.Evidence == nil || j == nil || controllers == nil {
+	if len(c.EvidenceSigner) != ed25519.PrivateKeySize || c.RequestLimit != hostbox.RequestLimit || c.Claims == nil || c.Inventory == nil || c.Evidence == nil || j == nil || controllers == nil {
 		return nil, ErrClaimStopUnavailable
 	}
 	u, err := user.Lookup("carlos")

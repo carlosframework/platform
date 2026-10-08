@@ -105,7 +105,7 @@ func GetDomain(ctx context.Context, s release.Store, acct, domain string) (*Doma
 	return &rec, etag, nil
 }
 
-func PutDomain(ctx context.Context, s release.Store, acct string, rec *DomainRecord, etag string) (string, error) {
+func claimUnserializedPutDomain(ctx context.Context, s release.Store, acct string, rec *DomainRecord, etag string) (string, error) {
 	if !ValidDomain(rec.Domain) {
 		return "", fmt.Errorf("mail: invalid domain %q", rec.Domain)
 	}
@@ -137,6 +137,53 @@ func ListDomains(ctx context.Context, s release.Store, acct string) ([]*DomainRe
 		var rec DomainRecord
 		if json.Unmarshal(raw, &rec) != nil {
 			continue
+		}
+		out = append(out, &rec)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Domain < out[j].Domain })
+	return out, nil
+}
+
+// StrictListDomains is ListDomains for the enabled paths that must see EVERY
+// record of the account: an unreadable, malformed, newer-schema or
+// key-mismatched record aborts with ErrDomainInventory instead of being
+// skipped.
+func StrictListDomains(ctx context.Context, s release.Store, acct string) ([]*DomainRecord, error) {
+	if !release.ValidAccount(acct) {
+		return nil, fmt.Errorf("mail: invalid account %q", acct)
+	}
+	keys, err := s.List(ctx, DomainsPrefix(acct))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*DomainRecord, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		// A repeated key in the listing must count once.
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		raw, _, err := s.Get(ctx, k)
+		if err != nil {
+			return nil, fmt.Errorf("%w: record %s: %v", ErrDomainInventory, k, err)
+		}
+		var rec DomainRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			return nil, fmt.Errorf("%w: record %s: unparseable: %v", ErrDomainInventory, k, err)
+		}
+		if rec.Schema < 0 || rec.Schema > Schema || !ValidDomain(rec.Domain) || DomainKey(acct, rec.Domain) != k {
+			return nil, fmt.Errorf("%w: record %s: unsupported or mismatched body", ErrDomainInventory, k)
+		}
+		for _, app := range rec.Apps {
+			if !release.ValidApp(app) {
+				return nil, fmt.Errorf("%w: record %s: invalid member", ErrDomainInventory, k)
+			}
+		}
+		for region, state := range rec.Regions {
+			if region == "" || state == nil {
+				return nil, fmt.Errorf("%w: record %s: invalid region", ErrDomainInventory, k)
+			}
 		}
 		out = append(out, &rec)
 	}
@@ -218,4 +265,19 @@ func (r *DomainRecord) RemoveApp(app string) bool {
 		}
 	}
 	return false
+}
+
+func PutDomain(ctx context.Context, s release.Store, acct string, rec *DomainRecord, etag string) (string, error) {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedPutDomain(ctx, s, acct, rec, etag)
+	}
+	var claimResult0 string
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimPutDomainPlan(rec), func(ctx context.Context) error {
+			var err error
+			claimResult0, err = claimUnserializedPutDomain(ctx, s, acct, rec, etag)
+			return err
+		})
+	})
+	return claimResult0, claimErr
 }

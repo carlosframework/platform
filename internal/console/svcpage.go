@@ -334,7 +334,7 @@ func (s *Server) handleServiceCreatePage(w http.ResponseWriter, r *http.Request)
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
-	secret, err := s.store.NewServicePrincipalScoped(acct.ID, name, app, role, r.Form["rungs"], addr, time.Now())
+	secret, err := s.store.NewServicePrincipalScopedContext(r.Context(), acct.ID, name, app, role, r.Form["rungs"], addr, time.Now())
 	if err != nil {
 		// The sentinel, not a string match: a name collision is the owner's
 		// to fix and a busy database is not.
@@ -422,7 +422,12 @@ func (s *Server) handleServiceRotatePage(w http.ResponseWriter, r *http.Request)
 	if !s.requireFreshAuth(w, r, addr, raw) {
 		return
 	}
-	secret, err := s.store.RotateServicePrincipal(acct.ID, name, time.Now())
+	var secret string
+	err := s.serviceCredentialWrite(r.Context(), acct, serviceHandle{name: name}, "sql.RotateServicePrincipal", func(st *Store) error {
+		var err error
+		secret, err = st.RotateServicePrincipal(acct.ID, name, time.Now())
+		return err
+	})
 	if err != nil {
 		if errors.Is(err, ErrNoServicePrincipal) {
 			back("err", "There is no live credential called “"+name+"” in this account. Nothing was rotated.")
@@ -512,16 +517,16 @@ func (s *Server) handleServiceRevokePage(w http.ResponseWriter, r *http.Request)
 	// filing and never a revoke.
 	row, found := s.findServiceCredential(acct.ID, h)
 
-	var err error
-	if h.name != "" {
-		err = s.store.RevokeServicePrincipal(acct.ID, h.name, time.Now())
-	} else {
+	err := s.serviceCredentialWrite(r.Context(), acct, h, "sql.RevokeServicePrincipal", func(st *Store) error {
+		if h.name != "" {
+			return st.RevokeServicePrincipal(acct.ID, h.name, time.Now())
+		}
 		// The universal handle, account-scoped, and the only one that reaches
 		// a nameless row. Safe by construction: a person's cli_tokens row
 		// carries account_id = 0, so an account-scoped revoke can never reach
 		// a human's terminal token (RevokeAccountToken).
-		err = s.store.RevokeAccountToken(acct.ID, h.id, time.Now())
-	}
+		return st.RevokeAccountToken(acct.ID, h.id, time.Now())
+	})
 	if err != nil && !errors.Is(err, ErrNoServicePrincipal) {
 		log.Printf("console: service revoke %s: %v", acct.Sqid, err)
 		back("err", "Could not revoke the credential — it may still be live. Try again.")

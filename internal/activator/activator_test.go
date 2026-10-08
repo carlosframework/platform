@@ -4890,7 +4890,7 @@ func TestExecBackendStartPassesControlSocketInEnvAndStartsPurgeListener(t *testi
 	rt := registry.Route{
 		Host:   "control-socket.example.com",
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 	wantControlSocket := rt.Socket + ".control"
 
@@ -4956,7 +4956,7 @@ func TestExecBackendStartWithNilCacheStillBindsControlSocket(t *testing.T) {
 	rt := registry.Route{
 		Host:   host,
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 	wantControlSocket := rt.Socket + ".control"
 
@@ -5039,7 +5039,7 @@ func (f *fakeTimerStore) CountTimers(host, kind string) (int, error)      { retu
 func startAndReachControlSocket(t *testing.T, b *ExecBackend, host string) (controlSocket, token string, stop func()) {
 	t.Helper()
 	stageRecordingLiveFullEnv(t, b, host, "v1")
-	rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(t.TempDir(), "instance.sock")}
+	rt := registry.Route{Host: host, Kind: "instance", Socket: tmpSock(t)}
 	controlSocket = rt.Socket + ".control"
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -5221,7 +5221,7 @@ func TestExecBackendStartAdvertisesHeaderPurgeChannel(t *testing.T) {
 	rt := registry.Route{
 		Host:   host,
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -5305,7 +5305,7 @@ func TestExecBackendStartTenantCannotClaimAbsentPurgeChannel(t *testing.T) {
 	rt := registry.Route{
 		Host:   host,
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -5353,7 +5353,7 @@ func TestExecBackendStartOverridesTenantSuppliedPurgeVars(t *testing.T) {
 	rt := registry.Route{
 		Host:   host,
 		Kind:   "instance",
-		Socket: filepath.Join(t.TempDir(), "instance.sock"),
+		Socket: tmpSock(t),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

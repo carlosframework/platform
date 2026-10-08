@@ -188,7 +188,7 @@ func (i *QueueIndex) Len() int {
 // from it, so a door that forgot to stamp it would mint an id sorting at year
 // one and an item the very next drain discards as expired — a 202 that means
 // nothing. One writer, one clock.
-func Enqueue(ctx context.Context, s release.Store, idx *QueueIndex, acct, app string, item *QueueItem, now time.Time) (string, error) {
+func claimRawEnqueue(ctx context.Context, s release.Store, idx *QueueIndex, acct, app string, item *QueueItem, now time.Time) (string, error) {
 	item.Schema = QueueSchema
 	item.At = now.UTC()
 	body, err := json.MarshalIndent(item, "", "  ")
@@ -244,7 +244,7 @@ var ErrNoEngine = errors.New("objstore: no scanning engine")
 // It owns Observe and Release. Console cannot: Observe must happen BEFORE the
 // listing, and that ordering is exactly what the generation counter protects —
 // a caller that could get it wrong would be a caller that eventually does.
-func DrainApp(ctx context.Context, s release.Store, sc Scanner, idx *QueueIndex,
+func claimRawDrainApp(ctx context.Context, s release.Store, sc Scanner, idx *QueueIndex,
 	acct, app string, cap int, now time.Time) (done []Drained, listedEmpty bool, err error) {
 
 	// In words rather than as a nil dereference, the way RunSweep refuses
@@ -547,4 +547,18 @@ func readQueueItem(ctx context.Context, s release.Store, key string) (*QueueItem
 		return nil, fmt.Errorf("%w %s: schema %d is not %d", errQueueItemUnreadable, key, item.Schema, QueueSchema)
 	}
 	return &item, nil
+}
+func DrainApp(ctx context.Context, s release.Store, sc Scanner, idx *QueueIndex, acct, app string, cap int, now time.Time) (claimResult0 []Drained, claimResult1 bool, claimResult2 error) {
+	claimResult2 = release.WithAppMutation(ctx, s, acct, app, "objstore.DrainApp", func(claimContext context.Context) error {
+		claimResult0, claimResult1, claimResult2 = claimRawDrainApp(claimContext, s, sc, idx, acct, app, cap, now)
+		return claimResult2
+	})
+	return
+}
+func Enqueue(ctx context.Context, s release.Store, idx *QueueIndex, acct, app string, item *QueueItem, now time.Time) (claimResult0 string, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.Enqueue", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawEnqueue(claimContext, s, idx, acct, app, item, now)
+		return claimResult1
+	})
+	return
 }

@@ -30,7 +30,7 @@ func resetRequest(t *testing.T, s *Server, url, token, body string) (int, string
 	return rec.Code, rec.Body.String()
 }
 func TestHostWakeResetMountedOperatorGates(t *testing.T) {
-	st := openTestStore(t)
+	st := openGatedStore(t)
 	now := time.Now()
 	user, device, err := st.NewCLIAuth("reset", "127.0.0.1", now)
 	if err != nil {

@@ -194,13 +194,26 @@ func Get(ctx context.Context, s release.Store, acct, app string) (*Record, strin
 
 // Put writes the app sender at the caller's CAS position; etag "" is
 // create-only. It ALWAYS writes the sender key, never the legacy one.
-func Put(ctx context.Context, s release.Store, acct, app string, rec *Record, etag string) (string, error) {
+func claimUnserializedPut(ctx context.Context, s release.Store, acct, app string, rec *Record, etag string) (string, error) {
 	return PutSender(ctx, s, acct, app, rec.sender(), etag)
 }
 
 // GetSender reads one sender. The app sender falls back to LegacyKey with an
 // empty etag; any other sender has no legacy form and is simply absent.
 func GetSender(ctx context.Context, s release.Store, acct, app, id string) (*Sender, string, error) {
+	_, strict := s.(ClaimMailStore)
+	return getSender(ctx, s, acct, app, id, strict)
+}
+
+func StrictGet(ctx context.Context, s release.Store, acct, app string) (*Record, string, error) {
+	sn, etag, err := getSender(ctx, s, acct, app, SenderAppID, true)
+	if err != nil || sn == nil {
+		return nil, "", err
+	}
+	return sn.record(app), etag, nil
+}
+
+func getSender(ctx context.Context, s release.Store, acct, app, id string, strict bool) (*Sender, string, error) {
 	if !release.ValidAccount(acct) {
 		return nil, "", fmt.Errorf("mail: invalid account %q", acct)
 	}
@@ -215,6 +228,11 @@ func GetSender(ctx context.Context, s release.Store, acct, app, id string) (*Sen
 		var sn Sender
 		if err := json.Unmarshal(raw, &sn); err != nil {
 			return nil, "", fmt.Errorf("mail: %s: %w", SenderKey(acct, app, id), err)
+		}
+		if strict && (sn.Schema < 0 || sn.Schema > Schema || sn.ID != id ||
+			(id == SenderAppID && (sn.Scope != ScopeApp || sn.Host != "" || sn.Source != SourceDomain)) ||
+			(id != SenderAppID && sn.Scope != ScopeInstance)) {
+			return nil, "", ErrDomainInventory
 		}
 		return &sn, etag, nil
 	}
@@ -235,6 +253,9 @@ func GetSender(ctx context.Context, s release.Store, acct, app, id string) (*Sen
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return nil, "", fmt.Errorf("mail: %s: %w", LegacyKey(acct, app), err)
 	}
+	if strict && (rec.Schema < 0 || rec.Schema > Schema || rec.App != app) {
+		return nil, "", ErrDomainInventory
+	}
 	// The empty etag is the whole of the migration's safety: it makes the
 	// caller's Put a create, so two consoles racing the first sender write
 	// cannot both win.
@@ -242,7 +263,7 @@ func GetSender(ctx context.Context, s release.Store, acct, app, id string) (*Sen
 }
 
 // PutSender writes one sender at the caller's CAS position.
-func PutSender(ctx context.Context, s release.Store, acct, app string, sn *Sender, etag string) (string, error) {
+func claimUnserializedPutSender(ctx context.Context, s release.Store, acct, app string, sn *Sender, etag string) (string, error) {
 	if !ValidSenderID(sn.ID) {
 		return "", fmt.Errorf("mail: invalid sender id %q", sn.ID)
 	}
@@ -317,4 +338,34 @@ func ListSenders(ctx context.Context, s release.Store, acct, app string) ([]*Sen
 		out = append(out, appSender)
 	}
 	return append(out, rest...), nil
+}
+
+func Put(ctx context.Context, s release.Store, acct, app string, rec *Record, etag string) (string, error) {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedPut(ctx, s, acct, app, rec, etag)
+	}
+	var claimResult0 string
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}}, func(ctx context.Context) error {
+			var err error
+			claimResult0, err = claimUnserializedPut(ctx, s, acct, app, rec, etag)
+			return err
+		})
+	})
+	return claimResult0, claimErr
+}
+
+func PutSender(ctx context.Context, s release.Store, acct, app string, sn *Sender, etag string) (string, error) {
+	if _, enabled := s.(ClaimMailStore); !enabled {
+		return claimUnserializedPutSender(ctx, s, acct, app, sn, etag)
+	}
+	var claimResult0 string
+	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
+		return claimMailAdmitted(ctx, s, acct, claimMailPlan{Apps: []string{app}}, func(ctx context.Context) error {
+			var err error
+			claimResult0, err = claimUnserializedPutSender(ctx, s, acct, app, sn, etag)
+			return err
+		})
+	})
+	return claimResult0, claimErr
 }

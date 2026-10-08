@@ -58,7 +58,7 @@ const manifestAttempts = 4
 // — on whatever manifest each attempt actually read, including the re-read
 // after a lost race, rather than on a snapshot that a concurrent publisher
 // has already moved past.
-func UpdateManifest(ctx context.Context, st release.Store, sqid, app string,
+func claimRawUpdateManifest(ctx context.Context, st release.Store, sqid, app string,
 	apply func(*Manifest) error) (Manifest, error) {
 	key := ManifestKey(sqid, app)
 	var lastErr error

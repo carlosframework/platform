@@ -1,0 +1,1 @@
+route POST /api/cli/apps/{account}/{app}/instances/{host}/move/resolve

@@ -62,7 +62,7 @@ func GenKey(acct, app string) string { return release.AppPrefix(acct, app) + "co
 // Exported because `carlos env sync` (and the console door behind it) is a
 // bare touch with no config write attached — the escape hatch for "apply
 // what's already in the bucket, now".
-func TouchGeneration(ctx context.Context, s release.Store, acct, app string) error {
+func claimRawTouchGeneration(ctx context.Context, s release.Store, acct, app string) error {
 	if !release.ValidAccount(acct) {
 		return fmt.Errorf("config: invalid account %q", acct)
 	}
@@ -116,13 +116,34 @@ func touchLogged(ctx context.Context, s release.Store, acct, app string) {
 // mean a half-applied request whenever the second one lost a race.
 // SetEnv/SetSecret/Unset remain the narrow verbs the CLI's direct mode uses;
 // this is the same underlying path, just not pre-narrowed to one kind.
-func Apply(ctx context.Context, s release.Store, acct, app string, sets map[string]Var, unsets []string) (int, error) {
+func claimRawApply(ctx context.Context, s release.Store, acct, app string, sets map[string]Var, unsets []string) (int, error) {
 	return apply(ctx, s, acct, app, DefaultBundle, sets, unsets)
 }
 
 // ApplyEnvironment is Apply for a named environment bundle — same one-write
 // mixed set/unset contract, same refusal to create a bundle on an
 // unset-only call (see applyAt).
-func ApplyEnvironment(ctx context.Context, s release.Store, acct, app, envName string, sets map[string]Var, unsets []string) (int, error) {
+func claimRawApplyEnvironment(ctx context.Context, s release.Store, acct, app, envName string, sets map[string]Var, unsets []string) (int, error) {
 	return applyEnvironment(ctx, s, acct, app, envName, sets, unsets)
+}
+func Apply(ctx context.Context, s release.Store, acct, app string, sets map[string]Var, unsets []string) (claimResult0 int, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "appconfig.Apply", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawApply(claimContext, s, acct, app, sets, unsets)
+		return claimResult1
+	})
+	return
+}
+func ApplyEnvironment(ctx context.Context, s release.Store, acct, app, envName string, sets map[string]Var, unsets []string) (claimResult0 int, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "appconfig.ApplyEnvironment", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawApplyEnvironment(claimContext, s, acct, app, envName, sets, unsets)
+		return claimResult1
+	})
+	return
+}
+func TouchGeneration(ctx context.Context, s release.Store, acct, app string) (claimResult0 error) {
+	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "appconfig.TouchGeneration", func(claimContext context.Context) error {
+		claimResult0 = claimRawTouchGeneration(claimContext, s, acct, app)
+		return claimResult0
+	})
+	return
 }

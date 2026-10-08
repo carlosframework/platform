@@ -116,8 +116,12 @@ func (s *Store) RecordMailEvent(ctx context.Context, acct, app, sender, day, evT
 	q := fmt.Sprintf(`INSERT INTO mail_sender_counts (account, app, sender, day, %s)
 VALUES (?, ?, ?, ?, 1)
 ON CONFLICT(account, app, sender, day) DO UPDATE SET %s = %s + 1`, col, col, col)
-	_, err := s.db.ExecContext(ctx, q, acct, app, sender, day)
-	return err
+	// A write of acct/app's row alone, under that app's permit
+	// (claim_mail_sql.go).
+	return s.withMailAppSQL(ctx, acct, app, "sql.RecordMailEvent", func(v *Store) error {
+		_, err := v.db.ExecContext(ctx, q, acct, app, sender, day)
+		return err
+	})
 }
 
 // MailCounts returns one sender's counts for one UTC day. An EMPTY sender
@@ -187,7 +191,7 @@ func (s *Server) resumeStaleCapPause(ctx context.Context, acct, app, sender stri
 		// future) — not a day roll yet.
 		return sn, false, nil
 	}
-	if _, err := mail.SetSenderPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct, app, sender, false, "", now); err != nil {
+	if _, err := mail.SetSenderPaused(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct, app, sender, false, "", now); err != nil {
 		return nil, false, err
 	}
 	if a, err := s.store.AccountBySqid(acct); err != nil {
@@ -274,7 +278,7 @@ func (s *Server) enforceMailLimits(ctx context.Context, acct, app, sender string
 		return false, "", nil
 	}
 
-	if _, err := mail.SetSenderPaused(ctx, s.cfg.Releases, s.cfg.MailProvisioner, acct, app, sender, true, kind, now); err != nil {
+	if _, err := mail.SetSenderPaused(ctx, s.claimMailStore(), s.cfg.MailProvisioner, acct, app, sender, true, kind, now); err != nil {
 		return false, "", err
 	}
 	// Audit AFTER the write it announces, and never before — a pause the
