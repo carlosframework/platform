@@ -3,6 +3,7 @@
 package layout
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,5 +97,98 @@ func TestUnattributedEntriesSkipsHostsAndPlatformNames(t *testing.T) {
 	want := []string{filepath.Join(dd, "blobs"), filepath.Join(dd, "cache.tmp")}
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Fatalf("UnattributedEntries = %v, want %v", got, want)
+	}
+}
+
+// Review (#256 B): ownership knows more than the rows. A host deleted or
+// moved away leaves its platform-named files behind, and when its name
+// extends this host's, the shorter host's scan must not sweep them in,
+// nor the app entries beside them that the files are evidence of. Each
+// platform shape, for a dotted and a dashed extension, with no row for
+// either: none is an extra, and each is reported with "no row".
+func TestScanExtrasLeavesAnotherHostsPlatformFilesAlone(t *testing.T) {
+	dd, rd := t.TempDir(), t.TempDir()
+	shapes := func(x string) []string {
+		return []string{x + ".env", x + ".db", x + ".db-wal", x + ".db-shm", x + ".config.env", x + "-sidecar.env", ".activator-" + x + ".db-litestream", x + ".db.corrupt"}
+	}
+	var planted []string
+	for _, x := range []string{host + ".au", host + "-staging"} {
+		planted = append(planted, shapes(x)...)
+		// The app entries of that host, which only its files evidence.
+		planted = append(planted, x, x+"-blobs")
+	}
+	planted = append(planted, host, host+"-blobs")
+	for _, name := range planted {
+		if err := os.MkdirAll(filepath.Join(dd, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, mode := range []Mode{ModeNested, ModeFlat} {
+		p, err := PlanFor(dd, rd, host, mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var logged []string
+		p.Logf = func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) }
+		if mode == ModeFlat {
+			// The revert scans the instance directory; stage the same
+			// names there to show the rule holds in that direction too.
+			raw := rawInstanceDir(dd, host)
+			for _, name := range planted {
+				if err := os.MkdirAll(filepath.Join(raw, name), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			os.RemoveAll(filepath.Join(dd, host))
+			os.RemoveAll(filepath.Join(dd, host+"-blobs"))
+		}
+		got, err := ScanExtras(p, []string{replica})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(got, " ") != host+" "+host+"-blobs" {
+			t.Errorf("%s: ScanExtras = %v, want only the host's own two entries", mode, got)
+		}
+		joined := strings.Join(logged, "\n")
+		for _, x := range []string{host + ".au", host + "-staging"} {
+			for _, name := range append(shapes(x), x, x+"-blobs") {
+				if !strings.Contains(joined, name+" ("+x+"'s, which has no row on this box)") {
+					t.Errorf("%s: %s not reported as %s's with no row:\n%s", mode, name, x, joined)
+				}
+			}
+		}
+	}
+	// And a host that is a row: reported as its own, without the "no row".
+	p, _ := PlanFor(dd, rd, host, ModeNested)
+	var logged []string
+	p.Logf = func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) }
+	if _, err := ScanExtras(p, []string{host + ".au"}); err != nil {
+		t.Fatal(err)
+	}
+	if j := strings.Join(logged, "\n"); !strings.Contains(j, host+".au.env ("+host+".au's)") || strings.Contains(j, host+".au.env ("+host+".au's, which") {
+		t.Errorf("a host with a row is reported wrongly:\n%s", j)
+	}
+}
+
+func TestFixedShapeHostReadsEveryPlatformShape(t *testing.T) {
+	for name, want := range map[string]string{
+		"a.example.com.env":                      "a.example.com",
+		"a.example.com.db":                       "a.example.com",
+		"a.example.com.db-wal":                   "a.example.com",
+		"a.example.com.db-shm":                   "a.example.com",
+		"a.example.com.config.env":               "a.example.com",
+		"a.example.com-sidecar.env":              "a.example.com",
+		"a.example.com.db.corrupt":               "a.example.com",
+		".activator-a.example.com.db-litestream": "a.example.com",
+		"a.example.com":                          "",
+		"a.example.com-blobs":                    "",
+		"litestream.env":                         "",
+		"registry.db":                            "",
+		".env":                                   "",
+	} {
+		got, ok := fixedShapeHost(name)
+		if got != want || ok != (want != "") {
+			t.Errorf("fixedShapeHost(%q) = %q %v, want %q", name, got, ok, want)
+		}
 	}
 }

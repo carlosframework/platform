@@ -101,6 +101,9 @@ func TestConvergeMovesAppCreatedEntriesWithTheHost(t *testing.T) {
 	if strings.Contains(joined, filepath.Join(p.DataDir, decoy)) {
 		t.Errorf("the decoy host's own directory was reported as unowned:\n%s", joined)
 	}
+	if !strings.Contains(joined, "named for another host: "+decoy+" ("+decoy+"'s), "+decoy+"-blobs ("+decoy+"'s)") {
+		t.Errorf("the decoy host's entries were not reported as left for it:\n%s", joined)
+	}
 
 	// Revert brings the same names back, and only those.
 	res = byHost(t, p.Converge(context.Background(), ModeFlat))
@@ -279,5 +282,46 @@ func TestRecoverRefusesAJournalNamingAnotherHostsEntry(t *testing.T) {
 	}
 	if !JournalPresent(p.DataDir, host) {
 		t.Fatal("the refused journal was removed")
+	}
+}
+
+// Review (#256 B): the hosts migrated before the pass carried the app's
+// entries along (the 104 on IE) still have them in the data directory,
+// where the namespace cannot see them. The pass never moves a nested
+// host's files, but it says so on every pass, in the log and in the
+// host's status note, until an operator has moved them.
+func TestConvergeReportsFlatLeftoversOfANestedHost(t *testing.T) {
+	p, _ := box(t)
+	if res := byHost(t, p.Converge(context.Background(), ModeNested)); res[host].Outcome != "migrated" {
+		t.Fatalf("setup: %+v", res[host])
+	}
+	// What an earlier release left behind: the app's directory, and a
+	// platform-named file minted at the flat path since.
+	seedAppEntries(t, p.DataDir, host)
+	if err := os.WriteFile(filepath.Join(p.DataDir, host+".env"), []byte("CARLOS_ADMIN_TOKEN=old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logged []string
+	p.Logf = func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) }
+	res := byHost(t, p.Converge(context.Background(), ModeNested))
+	if res[host].Outcome != "unchanged" {
+		t.Fatalf("%+v", res[host])
+	}
+	want := "still in " + p.DataDir + " from before its move, where the instance cannot see them: " +
+		filepath.Join(p.DataDir, host) + ", " + filepath.Join(p.DataDir, host+"-blobs") + ", " + filepath.Join(p.DataDir, host+".cache") + ", " + filepath.Join(p.DataDir, host+".env") +
+		". move what the app needs into " + rawInstanceDir(p.DataDir, host) + " by hand"
+	if j := strings.Join(logged, "\n"); !strings.Contains(j, "layout: "+host+": "+want) {
+		t.Errorf("log:\n%s\nwant a line with:\n%s", j, want)
+	}
+	if n := p.Note(host); n != want {
+		t.Errorf("note = %q", n)
+	}
+	for _, rel := range []string{filepath.Join(host, "instance.key"), host + ".env"} {
+		if _, err := os.Stat(filepath.Join(p.DataDir, rel)); err != nil {
+			t.Errorf("a report moved %s: %v", rel, err)
+		}
+	}
+	if n := p.Note(replica); strings.Contains(n, "still in") {
+		t.Errorf("the replica, with nothing left behind, got the note: %q", n)
 	}
 }

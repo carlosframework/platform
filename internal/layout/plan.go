@@ -73,6 +73,16 @@ type Plan struct {
 	// the plan can find the pass's own directory under it (the aside
 	// directory, outside any instance tree) without being handed it again.
 	DataDir string
+	// Logf is the pass's logger, set by the pass after PlanFor so the
+	// checks that run on the plan (the extras scan, the link walk) can
+	// say what they are doing and what they left. Nil logs nothing.
+	Logf func(string, ...any)
+}
+
+func (p *Plan) logf(format string, a ...any) {
+	if p.Logf != nil {
+		p.Logf(format, a...)
+	}
 }
 
 // artifactNames is the fixed order of the nine artifacts the pass tracks.

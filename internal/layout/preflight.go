@@ -291,6 +291,10 @@ func LinkCheck(p *Plan, at func(Artifact) string) error {
 			continue
 		}
 		if a.Extra && fi.IsDir() {
+			// Said before the walk, which stats every file: a blob store
+			// can be large, the host is stopped meanwhile, and the walk
+			// runs twice (sources, then destinations).
+			p.logf("layout: %s: checking every file under %s for hard links and symlinks before the move goes on", p.Host, path)
 			if err := walkExtraLinks(p.Host, p.DataDir, path); err != nil {
 				return err
 			}

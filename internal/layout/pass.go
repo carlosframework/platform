@@ -296,6 +296,17 @@ func (p *Pass) convergeHost(ctx context.Context, rt registry.Route, routes []reg
 	case activator.LayoutNested:
 		if mode == ModeNested {
 			p.forgetAwake(rt.Host)
+			// A host moved before the pass took the app's own entries
+			// with it (#256) has them still in the data directory,
+			// where its namespace cannot see them. Nothing moves here:
+			// the host is running, and what the app has minted since
+			// may be the copy it wants. Said on every pass, so an
+			// operator reading status or the log sees it while it lasts.
+			if left := FlatLeftovers(p.DataDir, rt.Host, hostsOf(routes)); len(left) > 0 {
+				text := fmt.Sprintf("still in %s from before its move, where the instance cannot see them: %s. move what the app needs into %s by hand", p.DataDir, strings.Join(left, ", "), rawInstanceDir(p.DataDir, rt.Host))
+				p.logf("layout: %s: %s", rt.Host, text)
+				p.note(rt.Host, text)
+			}
 			return Result{rt.Host, "unchanged", ""}
 		}
 	case activator.LayoutFlat:
@@ -330,6 +341,7 @@ func (p *Pass) migrateHost(ctx context.Context, host string, routes []registry.R
 	if err != nil {
 		return Result{host, "refused", err.Error()}
 	}
+	plan.Logf = p.logf
 	if err := Preflight(plan, routes); err != nil {
 		return Result{host, "refused", err.Error()}
 	}
@@ -549,6 +561,8 @@ func (p *Pass) recheck(host string, routes []registry.Route) (reason string, pla
 	if err != nil {
 		return err.Error(), false
 	}
+	plan.Logf = p.logf
+
 	if err := Preflight(plan, routes); err != nil {
 		return err.Error(), false
 	}
@@ -756,6 +770,8 @@ func (p *Pass) shift(host string, mode Mode, prior *Journal) (res Result, h hand
 	if err != nil {
 		return Result{host, "refused", err.Error()}, handoverNone, false
 	}
+	plan.Logf = p.logf
+
 	if err := Preflight(plan, routes); err != nil {
 		return Result{host, "refused", err.Error()}, handoverNone, false
 	}
@@ -1094,6 +1110,8 @@ func (p *Pass) recoverHost(ctx context.Context, host string, byHost map[string]r
 	if err != nil {
 		return Result{host, "refused", notActing(err)}
 	}
+	plan.Logf = p.logf
+
 	hosts := make([]string, 0, len(byHost))
 	for h := range byHost {
 		hosts = append(hosts, h)
