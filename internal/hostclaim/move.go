@@ -421,7 +421,7 @@ func queueLocalPark(c *Claim, opID, box string, newID func() string) {
 // Claim states in which a region's whole location is retired (§6.4, §7.8):
 // the landing after the commit, and a rollback from the target's release.
 const (
-	phaseLandingCommitted  = "committed"
+	PhaseCommitted         = "committed"
 	phaseRestoringReleased = "released"
 	phaseRestoringClaimed  = "claimed"
 )
@@ -441,7 +441,7 @@ const (
 func requireRetiredRegion(c *Claim, region, box string) error {
 	to := c.Op.Intent["to"]
 	switch {
-	case c.Op.Kind == KindLanding && c.Op.Phase == phaseLandingCommitted:
+	case c.Op.Kind == KindLanding && c.Op.Phase == PhaseCommitted:
 		if to != "" && region != to && (box == "" || box == c.Op.Intent["source"]) {
 			return nil
 		}
@@ -555,6 +555,59 @@ func CompleteLocalPark(opID, box string, earlierStamp uint64) func(*Claim) error
 					return fmt.Errorf("%w: %s still lists paths of stamp %d", ErrWrongState, box, earlierStamp)
 				}
 				return CompleteObligation(opID, o.ID)(c)
+			}
+		}
+		return nil
+	}
+}
+
+// Commit is the claim half of the record's commit (§7.5, §7.9 step 1): the
+// landing goes to committed and, in the same write, the parks the commit owes
+// are queued through the Plan 2 helpers: the source region's whole location
+// (QueueLocationPark, which holds the lifecycle and exact-location checks),
+// the source box's park-local, and the target region's staging lane
+// (QueueStagingPark). The source's park-local is queued only when the source
+// box lists paths of the journalled source stamp S (InventoryHasStamp, H5b);
+// otherwise none is. CoverRegionPredecessors then covers the source region's
+// admission records. holder.stamp, session and generation are not touched
+// (R10-3, H3).
+//
+// Idempotent under the op: a landing already committed returns nil and queues
+// nothing. A refused commit leaves the claim as it found it.
+func Commit(opID, sourceRegion, sourceBox, targetRegion string, sourceScope, stagingScope ParkScope, newID func() string) func(*Claim) error {
+	return func(c *Claim) error {
+		if err := RequireOp(opID)(c); err != nil {
+			return err
+		}
+		if c.Op.Kind != KindLanding {
+			return fmt.Errorf("%w: kind %q", ErrWrongState, c.Op.Kind)
+		}
+		if c.Op.Phase == PhaseCommitted {
+			return nil
+		}
+		if c.Op.Phase != "probing" && c.Op.Phase != "probed" {
+			return fmt.Errorf("%w: phase %q", ErrWrongState, c.Op.Phase)
+		}
+		if len(c.Op.Participants) != 2 || c.Op.Exec != c.Op.Participants[1] {
+			return fmt.Errorf("%w: exec %q is not the target", ErrWrongState, c.Op.Exec)
+		}
+		if sourceBox != c.Op.Participants[0] {
+			return fmt.Errorf("%w: %q is not the move's source", ErrWrongState, sourceBox)
+		}
+		parkBox := ""
+		if stamp, err := strconv.ParseUint(c.Op.Journal[JournalSourceStamp], 10, 64); err == nil && InventoryHasStamp(c, sourceBox, stamp) {
+			parkBox = sourceBox
+		}
+		phase, obligations := c.Op.Phase, len(c.Obligations)
+		c.Op.Phase = PhaseCommitted
+		for _, step := range []func(*Claim) error{
+			QueueLocationPark(opID, sourceRegion, parkBox, sourceScope, newID),
+			QueueStagingPark(opID, targetRegion, stagingScope, newID),
+			CoverRegionPredecessors(opID, PhaseCommitted, sourceRegion),
+		} {
+			if err := step(c); err != nil {
+				c.Op.Phase, c.Obligations = phase, c.Obligations[:obligations]
+				return err
 			}
 		}
 		return nil

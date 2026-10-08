@@ -2885,7 +2885,10 @@ runs anywhere. It converges when the target returns (INV-3).
 ### 7.9 Commit and finalization (codex 6)
 
 1. **Commit** (target): record CAS `probed` → `committed`, conditional on
-   `now ≤ cut_deadline` (§7.4); then the claim follows (§7.5): phase
+   `now ≤ cut_deadline` (§7.4). The commit is also refused once a rollback
+   reason is recorded, and it is bounded by the earlier of `cut_deadline`
+   and `landing_deadline` (§7.8 makes the second a rollback trigger; Plan 2
+   ruling P2-deadline). Then the claim follows (§7.5): phase
    `committed`, plus the obligations in the same claim write,
    `park-superseded` for the source's location in its region and box,
    and `park-staging` for the target's staging (§19.3).

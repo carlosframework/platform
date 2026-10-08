@@ -231,7 +231,12 @@ Columns: id, file, text, status.
 
 ## Plan 3
 
-(appended by Plan 3 Task 9)
+(Task 2's rows, then the rest appended by Plan 3 Task 9)
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N182 | internal/provision/provision.go | the probe ran out of attempts | pending |
+| MV-N183 | internal/provision/provision.go | the commit came after the deadline | pending |
 
 ## Plan 4
 

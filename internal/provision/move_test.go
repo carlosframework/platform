@@ -623,3 +623,180 @@ func TestMarkRollbackRecordsASentenceOnALandingRecord(t *testing.T) {
 		t.Fatal("LandingOrder hands out the package's slice")
 	}
 }
+
+func commitTestRecord(g MoveGuard, dl time.Time) *Record {
+	return &Record{Region: "uk", Move: &MoveState{ID: g.ID, Incarnation: g.Incarnation, From: "ie", To: "uk", State: MoveLanding, LandingPhase: LandProbed, CutDeadline: &dl}}
+}
+
+func TestCommitRefusedPastTheDeadline(t *testing.T) {
+	g := MoveGuard{ID: "mv_abcdefghijklmnopqrstuvwxyz", Incarnation: strings.Repeat("ab", 32)}
+	now := time.Date(2026, 10, 6, 9, 0, 0, 0, time.UTC)
+	dl := now.Add(115 * time.Second)
+	cut := now.Add(-10 * time.Second)
+	rec := &Record{Region: "uk", Move: &MoveState{ID: g.ID, Incarnation: g.Incarnation, From: "ie", To: "uk", State: MoveLanding, LandingPhase: LandProbed, CutDeadline: &dl, CutAt: &cut}}
+	if err := MoveCommit(g, dl.Add(time.Second))(rec); !errors.Is(err, ErrCutDeadline) || !errors.Is(err, ErrMoveConflict) || rec.Move.State != MoveLanding {
+		t.Fatalf("late commit: %v %s", err, rec.Move.State)
+	}
+	if err := MoveCommit(g, dl)(rec); err != nil || rec.Move.State != MoveCommitted || rec.Move.CommittedAt == nil {
+		t.Fatalf("commit at the deadline: %v", err)
+	}
+	if err := MoveCommit(g, dl)(rec); !errors.Is(err, ErrMoveConflict) {
+		t.Fatal("second commit")
+	}
+	if err := MoveClose(g, now)(rec); !errors.Is(err, ErrMoveConflict) {
+		t.Fatal("close before open and park")
+	}
+	if err := MoveOpened(g, now)(rec); err != nil || rec.Move.OpenedAt == nil {
+		t.Fatal(err)
+	}
+	if err := MoveClose(g, now)(rec); !errors.Is(err, ErrMoveConflict) || rec.Move == nil {
+		t.Fatalf("close before the source park: %v", err)
+	}
+	if err := MoveSourceParked(g, now)(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := MoveClose(g, now)(rec); err != nil || rec.Move != nil || rec.Region != "uk" || rec.LastMove == nil || rec.LastMove.ID != g.ID || rec.LastMove.Outcome != "done" {
+		t.Fatalf("close: %v %+v", err, rec)
+	}
+	if rec.LastMove.OfflineS != 10 || !rec.LastMove.At.Equal(now) {
+		t.Fatalf("last move: %+v", rec.LastMove)
+	}
+}
+
+// Ruling H8: a recorded rollback wins over a commit, and the earlier of the
+// cut and landing deadlines bounds it.
+func TestCommitRefusesARecordedRollbackAndTheEarlierDeadline(t *testing.T) {
+	g := cutTestGuard()
+	now := time.Date(2026, 10, 6, 9, 0, 0, 0, time.UTC)
+	cutDL, landDL := now.Add(115*time.Second), now.Add(60*time.Second)
+	rec := commitTestRecord(g, cutDL)
+	rec.Move.LandingDeadline = &landDL
+	if err := MoveCommit(g, landDL.Add(time.Second))(rec); !errors.Is(err, ErrCutDeadline) || rec.Move.State != MoveLanding {
+		t.Fatalf("past the landing deadline, inside the cut's: %v", err)
+	}
+	if err := MoveCommit(g, landDL)(rec); err != nil || rec.Move.State != MoveCommitted {
+		t.Fatalf("at the earlier deadline: %v", err)
+	}
+	// The landing deadline alone does not stand in for the cut's.
+	rec = commitTestRecord(g, landDL)
+	rec.Move.LandingDeadline = &cutDL
+	if err := MoveCommit(g, landDL.Add(time.Second))(rec); !errors.Is(err, ErrCutDeadline) {
+		t.Fatalf("past the cut deadline, inside the landing's: %v", err)
+	}
+	// A recorded rollback reason refuses the commit; nothing is written.
+	rec = commitTestRecord(g, cutDL)
+	if err := MoveMarkRollback(g, RollbackLandingDeadline)(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := MoveCommit(g, now)(rec); !errors.Is(err, ErrMoveConflict) || errors.Is(err, ErrCutDeadline) || rec.Move.State != MoveLanding || rec.Move.CommittedAt != nil {
+		t.Fatalf("commit over a rollback marker: %v %+v", err, rec.Move)
+	}
+	// No cut deadline recorded: the commit cannot be shown to be in time.
+	rec = commitTestRecord(g, cutDL)
+	rec.Move.CutDeadline = nil
+	if err := MoveCommit(g, now)(rec); !errors.Is(err, ErrCutDeadline) {
+		t.Fatalf("no cut deadline: %v", err)
+	}
+	// Not probed yet, a replacement move, and a record with no move.
+	for _, phase := range []string{LandChecking, LandRestored, LandProbing} {
+		rec = commitTestRecord(g, cutDL)
+		rec.Move.LandingPhase = phase
+		if err := MoveCommit(g, now)(rec); !errors.Is(err, ErrMoveConflict) || rec.Move.State != MoveLanding {
+			t.Fatalf("commit from %s: %v", phase, err)
+		}
+	}
+	other := MoveGuard{ID: g.ID, Incarnation: strings.Repeat("cd", 32)}
+	if err := MoveCommit(other, now)(commitTestRecord(g, cutDL)); !errors.Is(err, ErrMoveConflict) {
+		t.Fatalf("another incarnation: %v", err)
+	}
+	if err := MoveCommit(g, now)(&Record{}); !errors.Is(err, ErrMoveConflict) {
+		t.Fatalf("no move: %v", err)
+	}
+}
+
+func TestOpenedParkedAndCloseAreCommittedOnly(t *testing.T) {
+	g := cutTestGuard()
+	now := time.Date(2026, 10, 6, 9, 0, 0, 0, time.UTC)
+	later := now.Add(time.Minute)
+	for _, state := range []string{MoveLanding, MoveCutting, MoveReverting, MoveRollingBack} {
+		for name, step := range map[string]func(*Record) error{"opened": MoveOpened(g, now), "parked": MoveSourceParked(g, now), "close": MoveClose(g, now)} {
+			rec := commitTestRecord(g, now)
+			rec.Move.State = state
+			if err := step(rec); !errors.Is(err, ErrMoveConflict) || rec.Move == nil || rec.Move.OpenedAt != nil || rec.Move.SourceParkedAt != nil {
+				t.Fatalf("%s from %s: %v", name, state, err)
+			}
+		}
+	}
+	// A replay keeps the first stamp.
+	rec := commitTestRecord(g, now)
+	rec.Move.State = MoveCommitted
+	if err := MoveOpened(g, now)(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := MoveOpened(g, later)(rec); err != nil || !rec.Move.OpenedAt.Equal(now) {
+		t.Fatalf("opened replay: %v %v", err, rec.Move.OpenedAt)
+	}
+	if err := MoveSourceParked(g, now)(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := MoveSourceParked(g, later)(rec); err != nil || !rec.Move.SourceParkedAt.Equal(now) {
+		t.Fatalf("parked replay: %v %v", err, rec.Move.SourceParkedAt)
+	}
+	// Close with no cut_at recorded (a record from before it was stamped):
+	// the outcome is written and the offline time is left at zero.
+	if err := MoveClose(g, later)(rec); err != nil || rec.Move != nil || rec.LastMove == nil || rec.LastMove.OfflineS != 0 {
+		t.Fatalf("close without cut_at: %v %+v", err, rec.LastMove)
+	}
+	// Close refuses a record whose region is not the target's.
+	rec = commitTestRecord(g, now)
+	rec.Move.State, rec.Move.OpenedAt, rec.Move.SourceParkedAt = MoveCommitted, &now, &now
+	rec.Region = "ie"
+	if err := MoveClose(g, later)(rec); !errors.Is(err, ErrMoveConflict) || rec.Move == nil || rec.LastMove != nil {
+		t.Fatalf("close with the region still the source's: %v", err)
+	}
+}
+
+func TestProbeAttemptRecordsTheCountOnAProbingLanding(t *testing.T) {
+	g := cutTestGuard()
+	now := time.Date(2026, 10, 6, 9, 0, 0, 0, time.UTC)
+	rec := commitTestRecord(g, now)
+	rec.Move.LandingPhase = LandProbing
+	for _, n := range []int{1, 1, 2, 3} {
+		if err := MoveProbeAttempt(g, n)(rec); err != nil || rec.Move.Landing == nil || rec.Move.Landing.Attempts != n {
+			t.Fatalf("attempt %d: %v %+v", n, err, rec.Move.Landing)
+		}
+	}
+	rec.Move.Landing.InstalledDBSHA256 = "keep"
+	if err := MoveProbeAttempt(g, 4)(rec); err != nil || rec.Move.Landing.InstalledDBSHA256 != "keep" {
+		t.Fatalf("the install digest was lost: %v %+v", err, rec.Move.Landing)
+	}
+	for _, n := range []int{3, 0, -1} {
+		if err := MoveProbeAttempt(g, n)(rec); !errors.Is(err, ErrMoveConflict) || rec.Move.Landing.Attempts != 4 {
+			t.Fatalf("attempt %d after 4: %v %+v", n, err, rec.Move.Landing)
+		}
+	}
+	for _, phase := range []string{LandChecking, LandRestored, LandProbed} {
+		rec := commitTestRecord(g, now)
+		rec.Move.LandingPhase = phase
+		if err := MoveProbeAttempt(g, 1)(rec); !errors.Is(err, ErrMoveConflict) || rec.Move.Landing != nil {
+			t.Fatalf("from %s: %v", phase, err)
+		}
+	}
+	rec = commitTestRecord(g, now)
+	rec.Move.LandingPhase = LandProbing
+	if err := MoveMarkRollback(g, RollbackProbeAttempts)(rec); err != nil || rec.Move.Reason != RollbackProbeAttempts {
+		t.Fatalf("out of attempts: %v %q", err, rec.Move.Reason)
+	}
+	if err := MoveProbeAttempt(g, 1)(rec); !errors.Is(err, ErrMoveConflict) || rec.Move.Landing != nil {
+		t.Fatalf("an attempt over a rollback marker: %v", err)
+	}
+	rec = commitTestRecord(g, now)
+	if err := MoveMarkRollback(g, RollbackCommitDeadline)(rec); err != nil || rec.Move.Reason != RollbackCommitDeadline {
+		t.Fatalf("commit past the deadline: %v %q", err, rec.Move.Reason)
+	}
+	rec = commitTestRecord(g, now)
+	rec.Move.State = MoveCommitted
+	if err := MoveProbeAttempt(g, 1)(rec); !errors.Is(err, ErrMoveConflict) {
+		t.Fatalf("committed: %v", err)
+	}
+}

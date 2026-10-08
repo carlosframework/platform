@@ -1566,6 +1566,12 @@ const (
 	// installation registered them, so nothing retired them). They are not
 	// the landing's to clear (final review, finding 1).
 	RollbackFilesOccupied = "the files directory already holds files this move did not write"
+	// RollbackProbeAttempts: the probe used every attempt it was given
+	// without the app answering (§7.7).
+	RollbackProbeAttempts = "the probe ran out of attempts"
+	// RollbackCommitDeadline: the probe passed, but the commit would have
+	// come after the cut or landing deadline (§7.9).
+	RollbackCommitDeadline = "the commit came after the deadline"
 )
 
 // MoveMarkRollback records on a landing record why the landing stopped
@@ -1600,9 +1606,138 @@ func MoveMarkRollback(g MoveGuard, reason string) func(*Record) error {
 			rec.Move.Reason = RollbackInstallMismatch
 		case RollbackFilesOccupied:
 			rec.Move.Reason = RollbackFilesOccupied
+		case RollbackProbeAttempts:
+			rec.Move.Reason = RollbackProbeAttempts
+		case RollbackCommitDeadline:
+			rec.Move.Reason = RollbackCommitDeadline
 		default:
 			return fmt.Errorf("provision: rollback reason %q has no recorded sentence", reason)
 		}
+		return nil
+	}
+}
+
+// MoveProbeAttempt records, on a landing in its probing phase, how many
+// probe attempts have begun (§7.7). The count only goes up: the same n again
+// is a replay and changes nothing, a smaller one is a late write from an
+// earlier attempt and is refused. It is refused too once a rollback reason
+// is recorded, because the probe is then over. A record at probing says
+// only that the probe is running and how many attempts it has made; whether
+// the attempt's first start has been journalled is the claim's to say
+// (hostclaim.WakeRetryAttempt), not the record's.
+func MoveProbeAttempt(g MoveGuard, n int) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		m := rec.Move
+		if m.State != MoveLanding || m.LandingPhase != LandProbing || m.Reason != "" {
+			return fmt.Errorf("%w: probe attempts are counted while a landing is probing", ErrMoveConflict)
+		}
+		have := 0
+		if m.Landing != nil {
+			have = m.Landing.Attempts
+		}
+		if n < 1 || n < have {
+			return fmt.Errorf("%w: the attempt count does not go down", ErrMoveConflict)
+		}
+		if m.Landing == nil {
+			m.Landing = &MoveLandingJournal{}
+		}
+		m.Landing.Attempts = n
+		return nil
+	}
+}
+
+// ErrCutDeadline is a commit attempted after the deadline that bounds it
+// (§7.4, §7.9): the record CAS is the decision, so the deadline cannot be
+// passed between the record write and the claim write.
+var ErrCutDeadline = fmt.Errorf("%w: the commit deadline has passed", ErrMoveConflict)
+
+// MoveCommit is the commit (§7.9): landing/probed to committed, in one
+// record write. It is refused when a rollback reason is already recorded, so
+// a recorded rollback wins over a commit that raced it, and when now is
+// after the earlier of cut_deadline and landing_deadline (ruling H8: §7.9
+// names the first and §7.8 makes the second a rollback trigger, so the
+// earlier bounds the commit). A record with no cut_deadline cannot be shown
+// to be in time and is refused. now equal to the deadline is in time.
+//
+// A replay finds the move already committed and is an ErrMoveConflict; the
+// caller re-reads the record and accepts committed for its own move (H22).
+func MoveCommit(g MoveGuard, now time.Time) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		m := rec.Move
+		if m.State != MoveLanding || m.LandingPhase != LandProbed {
+			return fmt.Errorf("%w: commit follows probed", ErrMoveConflict)
+		}
+		if m.Reason != "" {
+			return fmt.Errorf("%w: a rollback is recorded for this landing", ErrMoveConflict)
+		}
+		if m.CutDeadline == nil || now.After(*m.CutDeadline) || (m.LandingDeadline != nil && now.After(*m.LandingDeadline)) {
+			return ErrCutDeadline
+		}
+		t := now.UTC()
+		m.State, m.CommittedAt = MoveCommitted, &t
+		return nil
+	}
+}
+
+// committedStamp stamps one of a committed move's obligations. The first
+// stamp stands: a replay changes nothing.
+func committedStamp(g MoveGuard, now time.Time, field func(*MoveState) **time.Time) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		if rec.Move.State != MoveCommitted {
+			return fmt.Errorf("%w: this follows the commit", ErrMoveConflict)
+		}
+		if p := field(rec.Move); *p == nil {
+			t := now.UTC()
+			*p = &t
+		}
+		return nil
+	}
+}
+
+// MoveOpened stamps opened_at on a committed move: the target is serving
+// (§7.9).
+func MoveOpened(g MoveGuard, now time.Time) func(*Record) error {
+	return committedStamp(g, now, func(m *MoveState) **time.Time { return &m.OpenedAt })
+}
+
+// MoveSourceParked stamps source_parked_at on a committed move: the source
+// has parked what it kept (§7.9).
+func MoveSourceParked(g MoveGuard, now time.Time) func(*Record) error {
+	return committedStamp(g, now, func(m *MoveState) **time.Time { return &m.SourceParkedAt })
+}
+
+// MoveClose is the close (§7.9 step 5, index D11): a committed move with
+// both obligations stamped clears Move and leaves the outcome in LastMove,
+// in the same write. The region is already the target's from the flip; a
+// record whose region is not is refused rather than closed on a lie. The
+// offline time is opened_at minus cut_at, zero when cut_at was never
+// stamped. Plan 5 calls it once no obligation under the move remains.
+func MoveClose(g MoveGuard, now time.Time) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		m := rec.Move
+		if m.State != MoveCommitted || m.OpenedAt == nil || m.SourceParkedAt == nil {
+			return fmt.Errorf("%w: close follows the open and the source park", ErrMoveConflict)
+		}
+		if rec.Region != m.To {
+			return fmt.Errorf("%w: the record's region is not the target's", ErrMoveConflict)
+		}
+		out := &MoveOutcome{ID: g.ID, Outcome: "done", At: now.UTC()}
+		if m.CutAt != nil {
+			out.OfflineS = m.OpenedAt.Sub(*m.CutAt).Seconds()
+		}
+		rec.LastMove, rec.Move = out, nil
 		return nil
 	}
 }
