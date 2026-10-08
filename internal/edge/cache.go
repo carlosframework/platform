@@ -47,6 +47,15 @@ type CachedResponse struct {
 	Body       []byte
 	StoredAt   time.Time
 	TTL        time.Duration
+	// Route and Gen tag an entry with the RESOLVED serving route (the
+	// instance host, whatever name the request used: an alias, a wildcard,
+	// a path-routed front door) and the generation of it that produced the
+	// response (zero-downtime spec §7.2). Empty Route: untagged, which is
+	// every entry with generations off and every route the activator does
+	// not manage. A tagged entry is live only while Gen is still the
+	// route's newest generation (SetGenerations).
+	Route string
+	Gen   uint64
 }
 
 // Cache is an in-memory, per-host response cache for cacheable GET/HEAD
@@ -64,6 +73,10 @@ type Cache struct {
 	byURL        map[cacheURLKey]map[cacheFullKey]*list.Element  // urlKey -> its Vary variants
 	byPath       map[cachePathKey]map[cacheFullKey]*list.Element // pathKey -> every entry under that path
 	byHost       map[string]map[cacheFullKey]*list.Element       // host -> every entry for that host
+	// genOf answers a tagged entry's route's newest generation
+	// (SetGenerations); nil with generations off. Called under mu, so it
+	// must take no lock its own side holds while calling into the cache.
+	genOf func(route string) (uint64, bool)
 }
 
 type cacheURLKey struct {
@@ -139,6 +152,30 @@ func NewCache(maxEntries, maxBodyBytes int) *Cache {
 		byPath:       make(map[cachePathKey]map[cacheFullKey]*list.Element),
 		byHost:       make(map[string]map[cacheFullKey]*list.Element),
 	}
+}
+
+// SetGenerations arms the generation guard (spec §7.2): a tagged entry is
+// refused at Put, and treated as a miss at lookup, unless its Gen is
+// genOf(Route). The edge calls it once, from EnableCache, only with
+// generations on.
+func (c *Cache) SetGenerations(genOf func(route string) (uint64, bool)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.genOf = genOf
+}
+
+// genCurrentLocked reports whether resp may be served or stored: untagged,
+// or tagged with its route's newest generation. A tagged entry with no
+// guard armed is not current: it cannot be vouched for. Caller holds c.mu.
+func (c *Cache) genCurrentLocked(resp *CachedResponse) bool {
+	if resp.Route == "" {
+		return true
+	}
+	if c.genOf == nil {
+		return false
+	}
+	n, ok := c.genOf(resp.Route)
+	return ok && n == resp.Gen
 }
 
 func (k CacheKey) urlKey() cacheURLKey {
@@ -246,6 +283,12 @@ func (c *Cache) selectLocked(uk cacheURLKey, want func(*cacheEntry) bool) (*Cach
 		if !want(e) {
 			continue
 		}
+		// A generation that is no longer its route's newest is a miss for
+		// every name the route answers to (spec §7.2). Left in place: the
+		// switch's purge, the TTL or the LRU reclaims it.
+		if !c.genCurrentLocked(e.resp) {
+			continue
+		}
 		if bestEntry == nil || better(e, bestEntry) {
 			best, bestEntry = el, e
 		}
@@ -319,6 +362,12 @@ func (c *Cache) Put(key CacheKey, vary string, resp *CachedResponse) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// A response whose generation stopped being current while it was in
+	// flight (a late answer from a draining process) never fills the cache
+	// after the switch (spec §7.2).
+	if !c.genCurrentLocked(resp) {
+		return
+	}
 	fk := key.fullKey(canonicalVary(vary))
 	uk := fk.cacheURLKey
 	if el, ok := c.entries[fk]; ok {

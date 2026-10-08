@@ -322,6 +322,29 @@ func (b *SplitBackend) NextDue(ctx context.Context, rt registry.Route) (int64, e
 }
 func (b *SplitBackend) HasSidecar(rt registry.Route) bool { return b.pick(rt).HasSidecar(rt) }
 
+// StartGen dispatches like Start. A side without generation support (the
+// unit side: systemd binds a unit tenant's canonical socket) is started
+// with Start and gets the canonical handle.
+func (b *SplitBackend) StartGen(ctx context.Context, rt registry.Route, n uint64, perGen bool) (Proc, Gen, error) {
+	if g, ok := b.pick(rt).(GenBackend); ok {
+		return g.StartGen(ctx, rt, n, perGen)
+	}
+	proc, ver, err := b.pick(rt).Start(ctx, rt)
+	if err != nil {
+		return proc, Gen{}, err
+	}
+	return proc, canonicalGen(rt, n, ver), nil
+}
+
+// NextDueVia dispatches like NextDue; a side without generation support
+// answers on rt's own socket.
+func (b *SplitBackend) NextDueVia(ctx context.Context, rt registry.Route, socket string) (int64, error) {
+	if g, ok := b.pick(rt).(GenBackend); ok {
+		return g.NextDueVia(ctx, rt, socket)
+	}
+	return b.pick(rt).NextDue(ctx, rt)
+}
+
 // Layout implements Classifier for the composed backend: a unit-backed row
 // is always today's flat unit shape (the exec-only layouts do not apply to
 // it), and an exec row defers to the exec side's own classification.

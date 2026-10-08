@@ -1063,6 +1063,14 @@ func (b *ExecBackend) waitSeedCgroupEmpty(ctx context.Context, rt registry.Route
 // same env file the spawn path hands the child (the activator holds it either
 // way).
 func (b *ExecBackend) NextDue(ctx context.Context, rt registry.Route) (int64, error) {
+	return b.NextDueVia(ctx, rt, rt.Socket)
+}
+
+// NextDueVia is NextDue dialling socket instead of rt.Socket: the activator
+// passes the instance's current generation socket (AppSocket, zero-downtime
+// spec §7.1), because with generations on nothing listens on the canonical
+// path. With them off the activator passes rt.Socket, which is NextDue.
+func (b *ExecBackend) NextDueVia(ctx context.Context, rt registry.Route, socket string) (int64, error) {
 	paths := b.pathsFor(rt)
 	// A nested host's env file lives on tenant-writable ground (design
 	// §3.2), the same as instanceEnv's read of it: go through instancefs
@@ -1087,7 +1095,7 @@ func (b *ExecBackend) NextDue(ctx context.Context, rt registry.Route) (int64, er
 		return 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := socketClient(rt.Socket).Do(req)
+	resp, err := socketClient(socket).Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -1131,17 +1139,94 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	p := b.pathsFor(rt)
 	switch p.layout {
 	case LayoutNested:
-		return b.startUnit(ctx, rt)
+		return b.startUnitAt(ctx, rt, rt.Socket)
 	case LayoutFenced, LayoutConflict:
 		return nil, "", fmt.Errorf("%s: refusing to wake: %s", rt.Host, p.reason)
 	}
-	return b.startChild(ctx, rt)
+	return b.startChildAt(ctx, rt, rt.Socket)
 }
 
-// startChild is Start's exec-child body (flat and foreign layouts):
+// StartGen is Start for generation n (zero-downtime spec §7.1). perGen false
+// is Start exactly: the canonical socket, the canonical control socket, the
+// same argv. perGen true binds the generation's own socket: GenSocketPath
+// for a flat row, app.<n>.sock in the instance run dir for a nested one. A
+// foreign row keeps its canonical socket either way: it is outside the two
+// layouts the spec gives generation paths to, and keeping it is the
+// conservative reading (plan 1, "Spec questions").
+//
+// The stale-file rule (spec §7.1): before the app binds, the file at THIS
+// generation's own path is removed (left there by an earlier agent process,
+// whose counter started at 1 like this one's). A sibling generation's path
+// is never touched.
+func (b *ExecBackend) StartGen(ctx context.Context, rt registry.Route, n uint64, perGen bool) (Proc, Gen, error) {
+	p := b.pathsFor(rt)
+	sock := rt.Socket
+	if perGen {
+		switch p.layout {
+		case LayoutFlat:
+			sock = b.flatGenSocket(rt.Host, n)
+		case LayoutNested:
+			sock = nestedGenSocketIn(p.runDir, n)
+		}
+	}
+	var (
+		proc Proc
+		ver  string
+		err  error
+	)
+	switch p.layout {
+	case LayoutNested:
+		// prepareAt removes the stale file at sock for the nested layout.
+		proc, ver, err = b.startUnitAt(ctx, rt, sock)
+	case LayoutFenced, LayoutConflict:
+		return nil, Gen{}, fmt.Errorf("%s: refusing to wake: %s", rt.Host, p.reason)
+	default:
+		if !perGen {
+			// A link left at the canonical path by an agent that ran with
+			// generations on would make the app's bind fail.
+			if err := clearLeftoverCanonicalLink(rt.Socket); err != nil {
+				return nil, Gen{}, fmt.Errorf("%s: leftover canonical link: %w", rt.Host, err)
+			}
+		}
+		if sock != rt.Socket {
+			if err := clearOwnGenSocket(sock); err != nil {
+				return nil, Gen{}, fmt.Errorf("%s: generation socket: %w", rt.Host, err)
+			}
+		}
+		proc, ver, err = b.startChildAt(ctx, rt, sock)
+	}
+	if err != nil {
+		return proc, Gen{}, err
+	}
+	return proc, Gen{N: n, Socket: sock, Control: sock + ".control", Build: ver}, nil
+}
+
+// flatGenSocket is GenSocketPath, under RunDirOverride/g in a test.
+func (b *ExecBackend) flatGenSocket(host string, n uint64) string {
+	if b.RunDirOverride != "" {
+		return genSocketPathIn(filepath.Join(b.RunDirOverride, "g"), host, n)
+	}
+	return GenSocketPath(host, n)
+}
+
+// clearOwnGenSocket makes the flat generation directory and removes a stale
+// file at sock, and only at sock. The directory inherits /run/carlos's
+// setgid carlos-sockets group, as the nested run dirs do.
+func clearOwnGenSocket(sock string) error {
+	if err := os.MkdirAll(filepath.Dir(sock), 0o750|os.ModeSetgid); err != nil {
+		return err
+	}
+	if err := os.Remove(sock); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// startChildAt is Start's exec-child body (flat and foreign layouts):
 // exec of the versioned binary directly, exactly as before nested layouts
-// existed.
-func (b *ExecBackend) startChild(ctx context.Context, rt registry.Route) (Proc, string, error) {
+// existed. sock is the app socket this spawn binds: rt.Socket, or a
+// generation socket (StartGen).
+func (b *ExecBackend) startChildAt(ctx context.Context, rt registry.Route, sock string) (Proc, string, error) {
 	host := rt.Host
 	paths := b.pathsFor(rt)
 	dbPath := paths.dbPath
@@ -1176,7 +1261,7 @@ func (b *ExecBackend) startChild(ctx context.Context, rt registry.Route) (Proc, 
 	// passing --control-socket would refuse to start every app that hasn't
 	// also shipped support for it, a fleet-wide outage on agent upgrade. An
 	// environment variable a binary doesn't know about is simply ignored.
-	controlSocket := rt.Socket + ".control"
+	controlSocket := sock + ".control"
 	// Bind the control channel BEFORE the spawn, so CARLOS_CONTROL_SOCKET can
 	// follow the OUTCOME rather than the intention. It used to be set from
 	// "b.Cache != nil" and the listener started afterwards; now that the
@@ -1240,7 +1325,7 @@ func (b *ExecBackend) startChild(ctx context.Context, rt registry.Route) (Proc, 
 	// the rollout ordering harmless. It does not replace the socket channel;
 	// both are live for exec-backed instances, and converging them is deferred
 	// (spec §10.3).
-	childVars := b.agentOwnedVars(rt, fileEnv, ctl != nil)
+	childVars := b.agentOwnedVars(rt, controlSocket, fileEnv, ctl != nil)
 	// Record the build we're about to exec — read the symlink immediately before
 	// the start so it names the version the kernel will resolve. Reading it here,
 	// rather than back in wake() after the health wait, closes a real window: a
@@ -1258,7 +1343,7 @@ func (b *ExecBackend) startChild(ctx context.Context, rt registry.Route) (Proc, 
 	// twice — the manager's clone3-refusal fallback — so everything about
 	// the Cmd is configured inside it.
 	cmd, settle, err := b.spawnInCgroup(rt, func() *exec.Cmd {
-		cmd := exec.Command(bin, "--socket", rt.Socket, "--db", dbPath)
+		cmd := exec.Command(bin, "--socket", sock, "--db", dbPath)
 		cmd.Env = childEnv(childVars)
 		// The child logs through the agent's own stderr/stdout (journald
 		// under systemd); there's no per-instance unit to own a log stream
@@ -1308,13 +1393,13 @@ func (b *ExecBackend) startChild(ctx context.Context, rt registry.Route) (Proc, 
 		close(p.done)
 	}()
 
-	if err := waitHealthyCtx(ctx, rt.Socket, spawnHealthTimeout); err != nil {
+	if err := waitHealthyCtx(ctx, sock, spawnHealthTimeout); err != nil {
 		stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
 		defer cancel()
 		_ = p.Stop(stopCtx)
 		return nil, "", err
 	}
-	b.normalizeSocketMode(rt, p)
+	b.normalizeSocketMode(rt, sock, p)
 	return p, spawnVer, nil
 }
 
@@ -1325,10 +1410,10 @@ func (b *ExecBackend) startChild(ctx context.Context, rt registry.Route) (Proc, 
 // (design §7.2): haveControl is whether this call's control listener
 // actually bound. childVars must follow the OUTCOME of the bind, not the
 // intention, per the long comment this replaced, still true here.
-func (b *ExecBackend) agentOwnedVars(rt registry.Route, fileEnv map[string]string, haveControl bool) map[string]string {
+func (b *ExecBackend) agentOwnedVars(rt registry.Route, control string, fileEnv map[string]string, haveControl bool) map[string]string {
 	childVars := fileEnv
 	if haveControl {
-		childVars = withVar(childVars, "CARLOS_CONTROL_SOCKET", rt.Socket+".control")
+		childVars = withVar(childVars, "CARLOS_CONTROL_SOCKET", control)
 	} else {
 		childVars = withoutVars(childVars, "CARLOS_CONTROL_SOCKET")
 	}
@@ -1384,30 +1469,30 @@ func seedVars(fileEnv map[string]string, host string) map[string]string {
 // anything. All three branches log and never fail the wake: a box with
 // no consumers must not lose a healthy wake to a normalization it
 // doesn't need.
-func (b *ExecBackend) normalizeSocketMode(rt registry.Route, proc Proc) {
+func (b *ExecBackend) normalizeSocketMode(rt registry.Route, sock string, proc Proc) {
 	host := rt.Host
 	if proc.Exited() {
 		log.Printf("activator: %s: child exited during the health wait (external process serving its socket?) — not normalizing the socket mode", host)
-	} else if fi, statErr := os.Lstat(rt.Socket); statErr != nil || fi.Mode()&os.ModeSocket == 0 {
-		log.Printf("activator: %s: %s is not a socket we can normalize (stat: %v)", host, rt.Socket, statErr)
-	} else if err := os.Chmod(rt.Socket, 0o660); err != nil {
+	} else if fi, statErr := os.Lstat(sock); statErr != nil || fi.Mode()&os.ModeSocket == 0 {
+		log.Printf("activator: %s: %s is not a socket we can normalize (stat: %v)", host, sock, statErr)
+	} else if err := os.Chmod(sock, 0o660); err != nil {
 		log.Printf("activator: normalize socket mode for %s: %v (enrolled consumers would get permission denied)", host, err)
 	}
 }
 
-// startUnit is Start's nested body (design §6): the same admin token, env
+// startUnitAt is Start's nested body (design §6): the same admin token, env
 // composition and health gate as startChild, but the process itself is
 // started by the root instance-control channel from a launch file rather
 // than exec'd directly. The agent has no privilege to enter the tenant's
 // namespace, only the control service does.
-func (b *ExecBackend) startUnit(ctx context.Context, rt registry.Route) (Proc, string, error) {
+func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock string) (Proc, string, error) {
 	if err := b.nestedGate(rt); err != nil {
 		return nil, "", err
 	}
 	if err := b.ensureLiveLink(ctx, rt.Host); err != nil {
 		return nil, "", err
 	}
-	p, ctl, logs, fileEnv, err := b.prepare(rt, instancectl.RoleRun)
+	p, ctl, logs, fileEnv, err := b.prepareAt(rt, instancectl.RoleRun, sock)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1418,8 +1503,8 @@ func (b *ExecBackend) startUnit(ctx context.Context, rt registry.Route) (Proc, s
 		logs.Close()
 		return nil, "", err
 	}
-	childVars := b.agentOwnedVars(rt, fileEnv, ctl != nil)
-	argv := []string{b.liveLink(rt.Host), "--socket", rt.Socket, "--db", p.dbPath}
+	childVars := b.agentOwnedVars(rt, sock+".control", fileEnv, ctl != nil)
+	argv := []string{b.liveLink(rt.Host), "--socket", sock, "--db", p.dbPath}
 	if err := b.writeLaunch(p, instancectl.RoleRun, rt.Host, argv, childEnv(childVars)); err != nil {
 		return fail(err)
 	}
@@ -1446,7 +1531,7 @@ func (b *ExecBackend) startUnit(ctx context.Context, rt registry.Route) (Proc, s
 			log.Printf("activator: purged %d cached response(s) for %s on spawn", n, rt.Host)
 		}
 	}
-	if err := waitHealthyCtx(ctx, rt.Socket, spawnHealthTimeout); err != nil {
+	if err := waitHealthyCtx(ctx, sock, spawnHealthTimeout); err != nil {
 		// Set before the Stop call below, closing the same race Stop's own
 		// internal set leaves open by a few instructions: observe runs
 		// concurrently from the moment newUnitProc started it, and setting
@@ -1467,7 +1552,7 @@ func (b *ExecBackend) startUnit(ctx context.Context, rt registry.Route) (Proc, s
 		}
 		return nil, "", err
 	}
-	b.normalizeSocketMode(rt, up)
+	b.normalizeSocketMode(rt, sock, up)
 	return up, spawnVer, nil
 }
 
@@ -1567,7 +1652,7 @@ func (b *ExecBackend) LaunchEnvironment(rt registry.Route) (map[string]string, [
 	sort.Strings(shadowed)
 	fileEnv := mergeEnv(cfgEnv, ownEnv)
 	out := map[string]string{}
-	for _, kv := range childEnv(b.agentOwnedVars(rt, fileEnv, true)) {
+	for _, kv := range childEnv(b.agentOwnedVars(rt, rt.Socket+".control", fileEnv, true)) {
 		if i := strings.IndexByte(kv, '='); i > 0 {
 			out[kv[:i]] = kv[i+1:]
 		}

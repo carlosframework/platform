@@ -31,6 +31,14 @@ import (
 // and stale records cleared. It returns the listeners so the caller can
 // hand them to the proc or close them on a failed start.
 func (b *ExecBackend) prepare(rt registry.Route, role instancectl.Role) (instancePaths, *edge.ControlListener, *logListener, map[string]string, error) {
+	return b.prepareAt(rt, role, rt.Socket)
+}
+
+// prepareAt is prepare for a run role whose app socket is sock: rt.Socket,
+// or a generation socket (StartGen, zero-downtime spec §7.1). Only the
+// file at sock is removed, never a sibling generation's, and the control
+// listener binds sock + ".control". The seed and sidecar roles ignore sock.
+func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock string) (instancePaths, *edge.ControlListener, *logListener, map[string]string, error) {
 	p := b.pathsFor(rt)
 	if err := os.MkdirAll(p.dataDir, 0o700); err != nil {
 		return p, nil, nil, nil, err
@@ -88,8 +96,8 @@ func (b *ExecBackend) prepare(rt registry.Route, role instancectl.Role) (instanc
 		// no member-facing diagnosis at all, unlike the flat path's #129
 		// handling, which at least turns the bind failure into a named
 		// error (memberSafeWakeReason).
-		_ = os.Remove(rt.Socket)
-		ctl = b.listenControl(rt, p.envFile)
+		_ = os.Remove(sock)
+		ctl = b.listenControl(rt, sock+".control", p.envFile)
 	}
 	logs, err := listenLogs(b.logSocket(rt.Host, role), b.logEmitter(rt))
 	if err != nil {
@@ -106,7 +114,7 @@ func (b *ExecBackend) prepare(rt registry.Route, role instancectl.Role) (instanc
 // reading beneath the instance directory rather than following a plain
 // path, design §3.2); a bind failure is logged and the instance runs
 // without its control verbs, as today.
-func (b *ExecBackend) listenControl(rt registry.Route, envPath string) *edge.ControlListener {
+func (b *ExecBackend) listenControl(rt registry.Route, control, envPath string) *edge.ControlListener {
 	tokenReader := func() (string, error) {
 		env, err := readEnvFileBeneath(filepath.Dir(envPath), filepath.Base(envPath))
 		if err != nil {
@@ -118,7 +126,7 @@ func (b *ExecBackend) listenControl(rt registry.Route, envPath string) *edge.Con
 	if b.Timers != nil {
 		mount = func(mux *http.ServeMux) { schedule.Mount(mux, rt.Host, b.Timers, tokenReader, time.Now) }
 	}
-	ctl, err := edge.ListenControl(rt.Socket+".control", rt.Host, b.Cache, mount)
+	ctl, err := edge.ListenControl(control, rt.Host, b.Cache, mount)
 	if err != nil {
 		log.Printf("activator: control listener for %s: %v (continuing without it)", rt.Host, err)
 		return nil

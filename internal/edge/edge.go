@@ -59,7 +59,6 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
-	"github.com/carlosframework/platform/internal/unixdial"
 )
 
 // Default cache sizing for EnableCache: 4096 entries is comfortably above a
@@ -276,6 +275,14 @@ type Edge struct {
 	doorAddr  string
 	doorKeys  *doorKeyMirror
 	closeDoor func()
+	// gens is the activator's generation view (zero-downtime spec §7.2),
+	// set in New only when the activator implements GenSource AND its
+	// switch is on; genPools is the edge's per-generation-socket idle
+	// pools, retired through gens.OnGenRetired. Both nil with the switch off
+	// (CARLOS_SWAP unset), and then nothing below reads them: managed
+	// routes get unixProxy(t.Socket) and the row's version, as before.
+	gens     GenSource
+	genPools *GenPools
 }
 
 // RunOption configures the Edge that Run/RunWithActivator* builds, before it
@@ -349,6 +356,10 @@ type upstream struct {
 	// captured here would be a stale copy of the target's entry the moment
 	// the target's route changed within the same map build.
 	paths map[string]string
+	// genManaged marks an activator-managed instance proxied through
+	// appSocketProxy (generations on). Its cacheable responses are stored
+	// only when tagged with the generation that served them (cache.go).
+	genManaged bool
 }
 
 // New builds an Edge over reg and performs the startup reload. act may be nil
@@ -357,6 +368,12 @@ func New(reg *registry.Registry, act Activator) (*Edge, error) {
 	e := &Edge{reg: reg, act: act, gate: gate.New(), probers: newProberSet(), gzipOn: gzipEnabled(), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv()}
 	e.geo = geo.NewSwappable()
 	e.geoLookup = e.geo.Lookup
+	// Generations (zero-downtime spec §7.2), before the startup Reload so
+	// its first table build already proxies through them.
+	if gs, ok := act.(GenSource); ok && gs.GenerationsOn() {
+		e.gens, e.genPools = gs, NewGenPools()
+		gs.OnGenRetired(e.genPools.Retire)
+	}
 	if err := e.Reload(); err != nil {
 		return nil, err
 	}
@@ -388,6 +405,11 @@ func (e *Edge) EnableStatic(store release.Store, pub ed25519.PublicKey, cacheDir
 // existing nil-means-disabled convention for Activator.
 func (e *Edge) EnableCache(cache *Cache) {
 	e.cache = cache
+	// The generation guard (spec §7.2), only with generations on: e.gens is
+	// nil otherwise and the cache stays untagged, exactly as before.
+	if cache != nil && e.gens != nil {
+		cache.SetGenerations(e.gens.CacheGen)
+	}
 }
 
 // EnableTunnels wires the reverse-channel hub in: the edge answers hub.Host()
@@ -622,6 +644,9 @@ func (e *Edge) Reload() error {
 		// viaTunnel: this host's bytes leave the box over a reverse channel,
 		// which is what disqualifies it from hibernation below.
 		viaTunnel := false
+		// genManaged: an activator-managed instance reached through its
+		// current generation (appSocketProxy), generations on only.
+		genManaged := false
 		fleet, isFleetPlaced := registry.FleetPlacement(t.Region)
 		switch {
 		// Both reverse proxies get the Carlos-Purge response hook
@@ -682,7 +707,17 @@ func (e *Edge) Reload() error {
 			proxy = p
 			viaTunnel = true
 		case t.Socket != "":
-			p := unixProxy(t.Socket)
+			// An activator-managed instance's process binds a generation
+			// socket, not t.Socket, once generations are on (spec §7.1):
+			// every new connection asks the activator for the current one.
+			// t.Kind/t.Hibernate are the activator-managed test below
+			// (hib); viaTunnel is false in this arm by construction.
+			var p *httputil.ReverseProxy
+			if e.gens != nil && t.Kind == "instance" && t.Hibernate {
+				p, genManaged = appSocketProxy(t.Host, e.gens, e.genPools), true
+			} else {
+				p = unixProxy(t.Socket)
+			}
 			p.ModifyResponse = e.responseModifier(t)
 			proxy = p
 		// TCP upstreams. The gate is AddrList (registry), not t.Addr, so a
@@ -772,7 +807,11 @@ func (e *Edge) Reload() error {
 		// wrapping those would put a version on a response that is serving
 		// none, which is exactly the false "verified" the header exists to
 		// prevent.
-		if t.Version != "" && t.Kind != "static" && t.Kind != "status" {
+		//
+		// A genManaged route is excluded too: its header comes from the
+		// generation that served the request (genRoundTripper, spec §7.2),
+		// and the registry's Version names only what is installed.
+		if t.Version != "" && t.Kind != "static" && t.Kind != "status" && !genManaged {
 			proxy = versionHeader(t.Version, proxy)
 		}
 		// Hibernation is per-host: only an instance whose route carries the
@@ -833,7 +872,7 @@ func (e *Edge) Reload() error {
 				"route %s is a hibernating instance but this box has no activator, so nothing here will create %s or start its process. If this box runs `carlos agent`, set CARLOS_HIBERNATE_BUCKET in /etc/carlos/host.env and restart carlos-edge; `carlos edge` on its own never runs instances.",
 				t.Host, t.Socket))
 		}
-		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib, viaTunnel: viaTunnel}
+		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib, viaTunnel: viaTunnel, genManaged: genManaged}
 	}
 	// Path routes, folded BEFORE aliases so an alias of a prefix-routed
 	// hostname inherits its map along with everything else it copies — an
@@ -1709,7 +1748,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// The response is always recorded (even when not cacheable, in which
 		// case maybeStore is a no-op on rec.cacheable) so this branch stays a
 		// single shape regardless of method.
-		rec := &recordingResponseWriter{ResponseWriter: w, request: r, cacheable: cacheable, maxBody: e.cacheMaxBody()}
+		rec := &recordingResponseWriter{ResponseWriter: w, request: r, cacheable: cacheable, genManaged: up.genManaged, maxBody: e.cacheMaxBody()}
 		if e.act.ServeHTTP(rec, r, up.route, up.proxy) {
 			e.maybeStore(key, rec)
 			return
@@ -1825,13 +1864,25 @@ func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	// request — and so a response that varies by different headers, or doesn't
 	// vary at all, becomes a variant beside this one rather than a replacement
 	// for it.
-	e.cache.Put(key, vary, &CachedResponse{
+	resp := &CachedResponse{
 		StatusCode: rec.status,
 		Header:     rec.Header().Clone(),
 		Body:       rec.body,
 		StoredAt:   time.Now(),
 		TTL:        ttl,
-	})
+	}
+	// Tagged with the resolved serving route and its generation (spec
+	// §7.2). A managed response that no generation is recorded for (it
+	// reached the process before any generation was current) is not stored:
+	// nothing could later prove it current.
+	if rec.genManaged {
+		route, n, ok := servedGen(rec.request)
+		if !ok {
+			return
+		}
+		resp.Route, resp.Gen = route, n
+	}
+	e.cache.Put(key, vary, resp)
 }
 
 // hasTrailerSetCookie reports whether h carries a Set-Cookie TRAILER. An
@@ -2045,11 +2096,14 @@ type recordingResponseWriter struct {
 	http.ResponseWriter
 	request   *http.Request
 	cacheable bool
-	maxBody   int
-	status    int
-	body      []byte
-	truncated bool
-	wroteHdr  bool
+	// genManaged: the response came through appSocketProxy, so maybeStore
+	// stores it only tagged with the generation that served it.
+	genManaged bool
+	maxBody    int
+	status     int
+	body       []byte
+	truncated  bool
+	wroteHdr   bool
 }
 
 func (r *recordingResponseWriter) WriteHeader(status int) {
@@ -2967,22 +3021,7 @@ func backhaulProxy(host, eip, box, auth string, tr http.RoundTripper, logThrottl
 // in-flight request is never 502'd mid-deploy; a sustained-down backend hangs
 // this long before 502 (rare: systemd Restart=always makes "down" transient).
 func dialUnixWithRetry(ctx context.Context, d *net.Dialer, socketPath string) (net.Conn, error) {
-	const window = 13 * time.Second
-	deadline := time.Now().Add(window)
-	for {
-		conn, err := unixdial.Checked(ctx, d, socketPath)
-		if err == nil {
-			return conn, nil
-		}
-		if ctx.Err() != nil || !isRetryableDialErr(err) || time.Now().After(deadline) {
-			return nil, err
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
+	return dialUnixRetrying(ctx, d, func() (string, bool) { return socketPath, true })
 }
 
 func isRetryableDialErr(err error) bool {

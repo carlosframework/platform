@@ -30,6 +30,11 @@ type outcome struct {
 	answered bool
 	cause    string
 	start    time.Time // when the edge began serving, so a proxy failure knows how long the client waited
+	// genHost and gen name the generation whose connection pool carried the
+	// request (genproxy.go), set only by an activator-managed route with
+	// generations on. The cache tags what it stores with them (spec §7.2).
+	genHost string
+	gen     uint64
 }
 
 // causeClientGone is the cause noted when a proxy fails because the CLIENT
@@ -82,4 +87,20 @@ func noteCause(r *http.Request, cause string) {
 	if o, ok := r.Context().Value(answeredKey{}).(*outcome); ok {
 		o.cause = cause
 	}
+}
+
+// noteServedGen records on r's outcome that generation n of host carried
+// the request; a no-op when r carries no outcome, like MarkAnswered.
+func noteServedGen(r *http.Request, host string, n uint64) {
+	if o, ok := r.Context().Value(answeredKey{}).(*outcome); ok {
+		o.genHost, o.gen = host, n
+	}
+}
+
+// servedGen is what noteServedGen recorded: ok false when nothing was.
+func servedGen(r *http.Request) (host string, n uint64, ok bool) {
+	if o, isOutcome := r.Context().Value(answeredKey{}).(*outcome); isOutcome && o.gen != 0 {
+		return o.genHost, o.gen, true
+	}
+	return "", 0, false
 }

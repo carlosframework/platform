@@ -382,6 +382,12 @@ type actEntry struct {
 	spawnVersion string
 	staleSince   time.Time
 
+	// gen is the generation this entry's process is (zero-downtime spec
+	// §7.1): its number, socket, control socket and build. Set under a.mu at
+	// the awake transition and never changed after it in this plan (plan 3's
+	// switch replaces it). Zero for a worker and before the wake resolves.
+	gen Gen
+
 	// Sidecar co-spawn: the sidecar exists exactly while its instance is
 	// awake. All sidecar fields are written under a.mu in the awake state only
 	// (wake's attach, the sweeper's restart); a stop flips the state under the
@@ -661,6 +667,18 @@ type Service struct {
 	sweepStop chan struct{}
 	sweepDone chan struct{}
 
+	// gens is the generations switch (SetGenerations) as read at New. Off:
+	// every spawn binds the canonical socket and no retire hook fires.
+	gens bool
+	// cacheGens is host -> *atomic.Uint64, the newest generation that has
+	// been current for that host (CacheGen). A sync.Map, never under a.mu:
+	// the edge cache reads it while holding the cache's own lock.
+	cacheGens sync.Map
+	// retiredMu guards retiredHooks (OnGenRetired). A leaf lock: nothing is
+	// called while it is held.
+	retiredMu    sync.Mutex
+	retiredHooks []func(host, socket string)
+
 	// OnWake, when set, is called with the ROUTE after EVERY successful wake
 	// — fleet boxes use it to publish a binding object to the deployment
 	// bucket (customer-fleets plan, Task 6) naming this box as the current
@@ -691,6 +709,7 @@ func New(cfg Config, backend Backend, due DueStore) *Service {
 		due:     due,
 		now:     time.Now,
 		entries: make(map[string]*actEntry),
+		gens:    GenerationsEnabled(),
 	}
 	// The service lifetime, cancelled by Shutdown. Only work that a shutdown
 	// should ABANDON hangs off it — today that is exactly the supervised
@@ -993,6 +1012,24 @@ func (a *Service) wake(e *actEntry) {
 		// cycle. Fresh wake, so it can't be stale yet.
 		e.spawnVersion = w.spawnVersion
 		e.staleSince = time.Time{}
+		// The generation is current from here (spec §7.1). A wake the
+		// claim path ran (doClaimWake) spawned through its provider, not
+		// startGen, so it gets the canonical handle and a number of its own.
+		e.gen = w.gen
+		if e.gen.N == 0 && !e.worker {
+			e.gen = canonicalGen(e.route, nextGen(), w.spawnVersion)
+		}
+		if e.gen.N != 0 {
+			a.noteCurrent(e.host, e.gen.N)
+		}
+		// Outside consumers of the canonical path reach the generation
+		// that just became current (spec §7.1). A failed link costs them
+		// the canonical path, not the wake: internal traffic never uses it.
+		if a.gens && linksCanonical(e.route, e.gen) {
+			if err := swapCanonicalLink(e.route.Socket, e.gen.Socket); err != nil {
+				log.Printf("activator: %s: link %s to %s: %v (processes dialling the canonical path will not reach it)", e.host, e.route.Socket, e.gen.Socket, err)
+			}
+		}
 		if a.fences[e.host] != 0 {
 			a.beginStopLocked(e)
 		} else if e.bounceAfterWake {
@@ -1075,6 +1112,7 @@ type wokenInstance struct {
 	sidecar          Proc
 	sidecarWanted    bool
 	spawnVersion     string // live/<host> target read at exec — for build convergence
+	gen              Gen    // the spawned generation's handle (instances only; zero for a worker)
 	// spawnTook is how long Backend.Start took: exec to the socket accepting,
 	// which is the instance's OWN boot and nothing of the platform's. wakeTook
 	// is the whole wake around it, filled in by wake() rather than here
@@ -1279,7 +1317,9 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		}
 		proc, spawnVer, err = a.backend.StartWorker(ctx, rt, workerEnv(a.agentSocket(), host, token))
 	} else {
-		proc, spawnVer, err = a.backend.Start(ctx, rt)
+		var g Gen
+		proc, g, err = a.startGen(ctx, rt)
+		spawnVer, w.gen = g.Build, g
 	}
 	spawnTook := a.now().Sub(spawnStart)
 	w.proc = proc
@@ -2214,7 +2254,7 @@ func (a *Service) stop(e *actEntry) {
 	// sidecar's ONLY way back up, since nothing can dial one.
 	if !e.worker {
 		dueCtx, cancelDue := context.WithTimeout(context.Background(), 5*time.Second)
-		due, err := a.backend.NextDue(dueCtx, e.route)
+		due, err := a.nextDue(dueCtx, e)
 		cancelDue()
 		if err != nil {
 			log.Printf("activator: next-due probe %s: %v — recording none (it sleeps until a request)", e.host, err)
@@ -2371,7 +2411,19 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 	e.stopOutcome = outcome
 	a.rememberStopLocked(e.host, outcome)
 	delete(a.entries, e.host)
+	retired := e.gen
+	// The canonical link goes with the last generation (spec §7.1). Under
+	// a.mu, the lock the awake transition creates links under, so a new
+	// entry's link cannot be removed by this one's stop.
+	if a.gens && linksCanonical(e.route, retired) {
+		if err := removeCanonicalLink(e.route.Socket, retired.Socket); err != nil {
+			log.Printf("activator: %s: remove link %s: %v", e.host, e.route.Socket, err)
+		}
+	}
 	a.mu.Unlock()
+	// The generation stopped being current when its entry went (spec §7.2:
+	// its idle connections close now, not at the transport's idle timeout).
+	a.genRetired(e.host, retired)
 	close(e.stopped)
 	log.Printf("activator: %s hibernated", e.host)
 }

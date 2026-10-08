@@ -558,7 +558,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	if errSink != nil {
 		go errshipLoop(errSink, status.Label(readMachineID()))
 	}
-	go statusLoop(reg)
+	go statusLoop(reg, svc)
 	// The memory early-warning (memory-pressure spec §2.4): per box, gated
 	// by CARLOS_HOST_METRICS — one log line and nothing else where unset.
 	go memwatchLoop()
@@ -693,6 +693,17 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	// and releases the lock, so the next box (or this one, a second later)
 	// takes over immediately.
 	stopHousekeeper()
+}
+
+// statusSocketProbe is the kernel-table probe the status loop hands
+// wrapListeningProbe: listeningProbe itself with generations off (or no
+// activator), and pointed at each managed route's current generation with
+// them on (currentSocketProbe).
+func statusSocketProbe(routes []registry.Route, svc *activator.Service) func(string) *bool {
+	if svc == nil || !svc.GenerationsOn() {
+		return listeningProbe
+	}
+	return currentSocketProbe(routes, svc.AppSocket, listeningProbe)
 }
 
 func configureWakeClaims(w *ClaimWiring, cfg *activator.Config) error {
@@ -3075,7 +3086,7 @@ func upstreamStates() map[string][]status.UpstreamState {
 // logging that every 5 minutes forever would bury the log in noise. Any
 // OTHER acquire error (a real S3/credential problem) is logged, same as any
 // other tick failure.
-func statusLoop(reg *registry.Registry) {
+func statusLoop(reg *registry.Registry, svc *activator.Service) {
 	ctx := context.Background()
 	// bucket is read for the lease key alone (lease.Acquire below), which a
 	// fleet box never reaches: shouldSkipPublisherElection short-circuits the
@@ -3188,7 +3199,7 @@ func statusLoop(reg *registry.Registry) {
 			Region:     boxRegion,
 			MemFrac:    readMemFrac(),
 			DiskFrac:   readDiskFrac(),
-			Listening:  wrapListeningProbe(unitBackedSockets(routes), listeningProbe),
+			Listening:  wrapListeningProbe(unitBackedSockets(routes), statusSocketProbe(routes, svc)),
 			// One systemctl call per 5-minute tick, asking the only question
 			// that catches an enabled-but-never-armed adoption timer — the
 			// flagship's silent no-adopt state, which nothing on any page

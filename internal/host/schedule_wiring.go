@@ -300,6 +300,31 @@ type activatorDeliverer struct {
 	// rather than waiting out edge.UnixProxy's 90s IdleConnTimeout.
 	mu      sync.Mutex
 	proxies map[string]http.Handler
+
+	// genPools is the delivery leg's own per-generation-socket pools, used
+	// instead of proxies for an activator-managed instance once generations
+	// are on (zero-downtime spec §7.1): a tick reaches the CURRENT
+	// generation, asked per connection. Made on first use and retired
+	// through the activator's hook, so a retired generation's pool closes
+	// with it rather than waiting for the daily prune. Nil with generations
+	// off, and nothing below reads it then.
+	genOnce  sync.Once
+	genPools *edge.GenPools
+}
+
+// managedByGenerations reports whether rt's ticks go through the current
+// generation: generations on, and an activator-managed instance.
+func (d *activatorDeliverer) managedByGenerations(rt registry.Route) bool {
+	return d.svc != nil && d.svc.GenerationsOn() && rt.Kind == "instance" && rt.Hibernate
+}
+
+// genProxyFor is the AppSocket proxy for host over the leg's own pools.
+func (d *activatorDeliverer) genProxyFor(host string) http.Handler {
+	d.genOnce.Do(func() {
+		d.genPools = edge.NewGenPools()
+		d.svc.OnGenRetired(d.genPools.Retire)
+	})
+	return edge.AppSocketProxy(host, d.svc, d.genPools)
 }
 
 // maxProxyCache is that ceiling. Deliberately well above the number of
@@ -381,7 +406,16 @@ func (d *activatorDeliverer) deliverSelected(ctx context.Context, rt registry.Ro
 		// to an empty path (which would be a connect-refused every 15s).
 		return 0, errors.New("no socket for route " + rt.Host)
 	}
-	proxy := d.proxyFor(rt.Socket)
+	// Generations on: the proxy asks the activator for the current
+	// generation's socket per connection (spec §7.1). Off: the cached proxy
+	// on rt.Socket, exactly as before.
+	gen := d.managedByGenerations(rt)
+	var proxy http.Handler
+	if gen {
+		proxy = d.genProxyFor(rt.Host)
+	} else {
+		proxy = d.proxyFor(rt.Socket)
+	}
 	var admissionErr error
 	if admit != nil {
 		next := proxy
@@ -416,8 +450,11 @@ func (d *activatorDeliverer) deliverSelected(ctx context.Context, rt registry.Ro
 		// this socket's pool; the next tick dials fresh. Not the case a
 		// reader expects here: a socket that will not dial is ReverseProxy's
 		// own 502 with no error, and it has nothing pooled to retire anyway.
-		// Retired ROUTES are reclaimed by RetainSockets, not from here.
-		d.dropProxy(rt.Socket)
+		// Retired ROUTES are reclaimed by RetainSockets, not from here. A
+		// generation's pool is retired by the activator's hook instead.
+		if !gen {
+			d.dropProxy(rt.Socket)
+		}
 	}
 	if err != nil && ctx.Err() == nil {
 		// Redacted for the same reason as the token error: this string is

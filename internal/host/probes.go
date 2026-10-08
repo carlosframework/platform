@@ -297,6 +297,30 @@ func wrapListeningProbe(unitBacked map[string]bool, probe func(string) *bool) fu
 	}
 }
 
+// currentSocketProbe points probe at each activator-managed route's CURRENT
+// generation socket (zero-downtime spec §7.1): with generations on, nothing
+// binds a managed route's canonical path, so the kernel table would call
+// every awake instance asleep. A route the activator reports no current
+// generation for (asleep) is probed at its canonical path, where nothing
+// listens: asleep, which is the truth. Any other socket passes straight
+// through. appSocket is the activator's AppSocket.
+func currentSocketProbe(routes []registry.Route, appSocket func(host string) (string, bool), probe func(string) *bool) func(string) *bool {
+	hostOf := map[string]string{}
+	for _, r := range routes {
+		if r.Kind == "instance" && r.Hibernate && r.Socket != "" && r.Backing != registry.BackingUnit {
+			hostOf[r.Socket] = r.Host
+		}
+	}
+	return func(sock string) *bool {
+		if host, ok := hostOf[sock]; ok {
+			if cur, ok := appSocket(host); ok {
+				return probe(cur)
+			}
+		}
+		return probe(sock)
+	}
+}
+
 // parseMeminfoBytes reads /proc/meminfo's MemTotal and MemAvailable (both in
 // kB) and returns them converted to bytes. Either field missing or
 // unparsable -> nil for both.

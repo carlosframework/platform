@@ -12,6 +12,7 @@ import (
 	"log"
 	"math/rand/v2"
 	"net"
+	"os"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
@@ -70,6 +71,31 @@ func socketServing(socket string) bool {
 	return true
 }
 
+// advisorySocketServing is the advisory's probe with generations on. A
+// managed instance's canonical path is then the activator's own symlink to
+// its current generation (zero-downtime spec §7.1), which socketServing's
+// checked dial would report as a peer mismatch every hour. A link naming
+// the host's current generation is the activator's and is not a stray;
+// every other path is probed as before. appSocket is the activator's.
+func advisorySocketServing(routes []registry.Route, appSocket func(host string) (string, bool), serving func(string) bool) func(string) bool {
+	hostOf := map[string]string{}
+	for _, r := range routes {
+		if r.Kind == "instance" && r.Hibernate && r.Socket != "" && r.Backing != registry.BackingUnit {
+			hostOf[r.Socket] = r.Host
+		}
+	}
+	return func(sock string) bool {
+		if host, ok := hostOf[sock]; ok {
+			if cur, ok := appSocket(host); ok {
+				if target, err := os.Readlink(sock); err == nil && target == cur {
+					return false
+				}
+			}
+		}
+		return serving(sock)
+	}
+}
+
 // socketAdvisoryLoop runs the advisory hourly, first pass ~1min after
 // boot, like its sibling loops. svc may be nil (activator unarmed):
 // owns is then constantly false and every live socket on an exec route
@@ -87,7 +113,11 @@ func socketAdvisoryLoop(reg *registry.Registry, svc *activator.Service) {
 			log.Printf("agent: socket advisory: list routes: %v", err)
 			continue
 		}
-		for _, rt := range warnExternalSockets(routes, socketServing, owns) {
+		serving := socketServing
+		if svc != nil && svc.GenerationsOn() {
+			serving = advisorySocketServing(routes, svc.AppSocket, socketServing)
+		}
+		for _, rt := range warnExternalSockets(routes, serving, owns) {
 			if rt.Hibernate {
 				log.Printf("agent: route %s is activator-managed (hibernate=1) but its socket %s is served by a process the activator did not spawn — a stray supervisor is squatting the socket and will fight the wake path; find and retire it (see platform issue #17)", rt.Host, rt.Socket)
 			} else {
