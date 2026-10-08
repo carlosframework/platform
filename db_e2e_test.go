@@ -9,8 +9,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -123,7 +125,26 @@ func TestE2EDBThroughConsole(t *testing.T) {
 	tmp := t.TempDir()
 	const host = "acme.go.tito.io"
 	replicaRoot := filepath.Join(tmp, "data")
-	dbdoortest.Replicate(t, filepath.Join(replicaRoot, "instances", host), 3)
+	// Two batches, then a third in a later whole second, so --at can
+	// name a time between them in the fake S3's second-resolution listing.
+	replicaDir := filepath.Join(replicaRoot, "instances", host)
+	src := dbdoortest.Replicate(t, replicaDir, 2)
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second + 10*time.Millisecond)))
+	between := time.Now()
+	time.Sleep(time.Until(between.Truncate(time.Second).Add(time.Second + 10*time.Millisecond)))
+	{
+		db, err := sql.Open("sqlite", src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < dbdoortest.Rows; i++ {
+			if _, err := db.Exec(`INSERT INTO t (body) VALUES (?)`, fmt.Sprintf("row-2-%d", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		db.Close()
+		dbdoortest.Sync(t, src, replicaDir)
+	}
 	// lock.json sits under the same prefix in production. Nothing may fetch it.
 	if err := os.WriteFile(filepath.Join(replicaRoot, "instances", host, "lock.json"), []byte(`{"owner":"box"}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -218,6 +239,19 @@ func TestE2EDBThroughConsole(t *testing.T) {
 	var rows bytes.Buffer
 	if err := runQuery(&rows, out, "SELECT count(*) AS n FROM t"); err != nil || rows.String() != "n\n"+strconv.Itoa(3*dbdoortest.Rows)+"\n" {
 		t.Fatalf("pulled copy = %q %v", rows.String(), err)
+	}
+
+	// pull --at: the copy as of a time between the second and third
+	// batches holds the first two, and says which time it was asked for.
+	outAt := filepath.Join(t.TempDir(), "pulled-at.db")
+	buf.Reset()
+	runDB([]string{"pull", "--console", ts.URL, "--app", "titogo", "--account", "ops", "--instance", host, "--out", outAt, "--at", between.UTC().Format(time.RFC3339Nano)})
+	if want := "the last one replicated before " + dbTime(between); !strings.Contains(buf.String(), want) {
+		t.Errorf("pull --at said %q, want it to mention %q", buf.String(), want)
+	}
+	rows.Reset()
+	if err := runQuery(&rows, outAt, "SELECT count(*) AS n FROM t"); err != nil || rows.String() != "n\n"+strconv.Itoa(2*dbdoortest.Rows)+"\n" {
+		t.Fatalf("copy as of %v = %q %v, want %d rows", between, rows.String(), err, 2*dbdoortest.Rows)
 	}
 
 	// query: rows on stdout, nothing else.

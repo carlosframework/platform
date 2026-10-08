@@ -26,7 +26,33 @@ var (
 	// ErrCheckFailed: the copy restored, but lease.CheckDB refused it. It
 	// is never handed over.
 	ErrCheckFailed = errors.New("dbdoor: the restored copy failed its check")
+	// ErrBeforeHistory: an as-of restore asked for a time earlier than
+	// anything the replica keeps. RestoreAsOf returns it as a
+	// *BeforeHistoryError naming the oldest point there is.
+	ErrBeforeHistory = errors.New("dbdoor: the time is earlier than the history the replica keeps")
+	// ErrNoTimes: an as-of restore met a listing with no file times (the
+	// claim-mode door sends none). litestream reads a zero time as "before
+	// T" and would restore the newest copy, so this refuses instead.
+	ErrNoTimes = errors.New("dbdoor: the replica's listing carries no times, so it cannot be read as of a time")
 )
+
+// EarliestAsOf is the earliest time RestoreAsOf asks litestream for. Any
+// earlier request is moved to it: it is before every replica's history,
+// and unlike Go's zero time it cannot mean "the newest copy".
+var EarliestAsOf = time.Unix(0, 0).UTC()
+
+// BeforeHistoryError is ErrBeforeHistory with the oldest point the replica
+// keeps: the earliest time an as-of restore can ask for, the first whole
+// second after the oldest file a restore could start from was listed.
+type BeforeHistoryError struct {
+	Oldest time.Time
+}
+
+func (e *BeforeHistoryError) Error() string {
+	return fmt.Sprintf("%v (the oldest point kept is %s)", ErrBeforeHistory, e.Oldest.UTC().Format(time.RFC3339))
+}
+
+func (e *BeforeHistoryError) Is(target error) bool { return target == ErrBeforeHistory }
 
 // Restored is a private copy of a replica on this machine.
 type Restored struct {
@@ -62,6 +88,26 @@ var checkDB = lease.CheckDBContext
 // recovery. On any failure the directory is removed, so no copy of
 // production data is left behind.
 func RestoreTo(ctx context.Context, c *Client, parent string) (*Restored, error) {
+	return RestoreAsOf(ctx, c, parent, time.Time{})
+}
+
+// RestoreAsOf is RestoreTo stopped at a point in time: the copy holds every
+// file replicated before at and nothing after it. A zero at is the newest
+// copy, which is RestoreTo.
+//
+// The plan is litestream's own (Timestamp set, TXID not). It keeps a file
+// only if its listed time is before at, and the door lists S3's
+// LastModified, the upload time, which is never earlier than the writes a
+// file holds. at is rounded down to its second first (restoreOnce says
+// why). So the copy can be older than at, never newer. Restored.At
+// says what it actually holds.
+func RestoreAsOf(ctx context.Context, c *Client, parent string, at time.Time) (*Restored, error) {
+	// A requested time that rounds down to Go's zero time would read as
+	// "the newest copy" to litestream. Anything that early is before every
+	// replica's history, so it is asked as the Unix epoch, which still is.
+	if !at.IsZero() && at.Truncate(time.Second).Before(EarliestAsOf) {
+		at = EarliestAsOf
+	}
 	dir, err := os.MkdirTemp(parent, "carlos-db-")
 	if err != nil {
 		return nil, err
@@ -75,8 +121,8 @@ func RestoreTo(ctx context.Context, c *Client, parent string) (*Restored, error)
 	out := filepath.Join(dir, restoredName)
 	var rec *recorder
 	for attempt := 0; ; attempt++ {
-		rec = &recorder{Client: c, dir: dir}
-		err = restoreOnce(ctx, rec, out)
+		rec = &recorder{Client: c, dir: dir, at: at}
+		err = restoreOnce(ctx, rec, out, at)
 		if err == nil {
 			break
 		}
@@ -102,7 +148,17 @@ func RestoreTo(ctx context.Context, c *Client, parent string) (*Restored, error)
 			return nil, cerr
 		}
 		switch {
+		case errors.Is(err, ErrNoTimes):
+			return nil, ErrNoTimes
 		case errors.Is(err, litestream.ErrNoSnapshots) || errors.Is(err, litestream.ErrTxNotAvailable):
+			if oldest := rec.oldestStart(); !at.IsZero() && !oldest.IsZero() {
+				if !oldest.Before(at.Truncate(time.Second)) {
+					// The first whole second after the oldest file: the
+					// earliest --at that, rounded down, still includes it.
+					return nil, &BeforeHistoryError{Oldest: oldest.Truncate(time.Second).Add(time.Second)}
+				}
+				return nil, err
+			}
 			return nil, ErrNothingReplicated
 		case vanished && !errors.Is(err, os.ErrNotExist):
 			return nil, fmt.Errorf("%w: %w", os.ErrNotExist, err)
@@ -129,9 +185,14 @@ func RestoreTo(ctx context.Context, c *Client, parent string) (*Restored, error)
 	return &Restored{Path: out, Dir: dir, TXID: txid, At: at}, nil
 }
 
-func restoreOnce(ctx context.Context, client litestream.ReplicaClient, out string) error {
+func restoreOnce(ctx context.Context, client litestream.ReplicaClient, out string, at time.Time) error {
 	opt := litestream.NewRestoreOptions()
 	opt.OutputPath = out
+	// S3 lists LastModified to the whole second, rounded down: a file
+	// uploaded at 14:00:00.7 lists as 14:00:00, before a T of 14:00:00.5,
+	// though it holds writes after T. Rounding T down to its second keeps
+	// it out: a listed time before a whole second means an upload before it.
+	opt.Timestamp = at.Truncate(time.Second)
 	// Follow stays false (spec §12 condition ii); IntegrityCheck is left at
 	// litestream's default and CheckDB runs after (condition iii).
 	return litestream.NewReplicaWithClient(nil, client).Restore(ctx, opt)
@@ -153,8 +214,51 @@ type recorder struct {
 	mu          sync.Mutex
 	vanished    bool
 	checkFailed bool
+	at          time.Time // the as-of time; zero for the newest copy
+	oldest      time.Time // earliest time of a file a restore can start from
 	maxTXID     ltx.TXID
 	header      *bytes.Buffer // first ltx.HeaderSize bytes of the maxTXID file
+}
+
+// LTXFiles passes the listing through, and for an as-of restore checks it
+// first: every file must carry a time, and the earliest file a restore can
+// start from (any snapshot, or a file beginning at the first transaction)
+// is remembered so a time before it can be named.
+func (r *recorder) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	itr, err := r.Client.LTXFiles(ctx, level, seek, useMetadata)
+	if err != nil || r.at.IsZero() {
+		return itr, err
+	}
+	var infos []*ltx.FileInfo
+	for itr.Next() {
+		infos = append(infos, itr.Item())
+	}
+	err = itr.Err()
+	if cerr := itr.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, f := range infos {
+		if f.CreatedAt.IsZero() {
+			return nil, ErrNoTimes
+		}
+		if level == litestream.SnapshotLevel || f.MinTXID == 1 {
+			if r.oldest.IsZero() || f.CreatedAt.Before(r.oldest) {
+				r.oldest = f.CreatedAt
+			}
+		}
+	}
+	return ltx.NewFileInfoSliceIterator(infos), nil
+}
+
+func (r *recorder) oldestStart() time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.oldest
 }
 
 func (r *recorder) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {

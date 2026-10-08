@@ -45,6 +45,11 @@ const dbUsage = `usage: carlos db <verb> --app <a> [--instance <host>] [flags]
   query  --sql <text>   restore a copy and run one read-only query against it;
                         rows go to stdout, tab-separated, with a header row
 
+Add --at <time> to either verb to read the database as it was at that
+time, for example --at 2026-10-07T14:00:00Z. The copy holds every change
+replicated before then, so it can be a little older than the time you give.
+How far back you can go depends on how much history the platform keeps.
+
 Both read the platform's replica of the database, never the live one, and
 nothing you do to the copy reaches the instance. --instance names which of
 the app's instances to read; it may be left out when the app has one. The
@@ -76,6 +81,9 @@ type dbTarget struct {
 	acct apiAcct
 	app  string
 	host string
+	// at is --at: the copy holds what was replicated before it. Zero is
+	// the newest copy.
+	at time.Time
 }
 
 // dbFlags registers the flags both verbs share and returns the resolver.
@@ -86,7 +94,14 @@ func dbFlags(fs *flag.FlagSet, verb string) func() dbTarget {
 	instance := fs.String("instance", "", "the instance whose database to read (may be left out when the app has one)")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := consoleOption(fs, "console to read through (default: the only logged-in one)")
+	atRaw := fs.String("at", "", "read the database as it was at this time (RFC 3339, for example 2026-10-07T14:00:00Z)")
 	return func() dbTarget {
+		// Before any network: a time that can't be read is the person's
+		// to fix, and costs nothing to refuse.
+		at, err := parseDBAt(*atRaw, time.Now())
+		if err != nil {
+			log.Fatalf("carlos db %s: %v", verb, err)
+		}
 		sess := requireDBAPISession(*consoleFlag)
 		printUsing(os.Stderr, sess)
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
@@ -95,8 +110,34 @@ func dbFlags(fs *flag.FlagSet, verb string) func() dbTarget {
 		if err != nil {
 			log.Fatalf("carlos db %s: %v", verb, err)
 		}
-		return dbTarget{sess: sess, acct: acct, app: name, host: host}
+		return dbTarget{sess: sess, acct: acct, app: name, host: host, at: at}
 	}
+}
+
+// parseDBAt reads --at. Empty is the zero time, the newest copy. A time
+// must carry its zone: a bare clock time would be read in whichever zone
+// this shell is in, and the copy would silently be hours off. A time after
+// now is refused rather than quietly answered with the newest copy, so
+// nobody holds a copy labelled with a moment that hasn't happened.
+func parseDBAt(raw string, now time.Time) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, nil
+	}
+	at, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("--at %q is not a time. Write it in RFC 3339 with a time zone, for example 2026-10-07T14:00:00Z for UTC", raw)
+	}
+	if at.After(now) {
+		return time.Time{}, fmt.Errorf("--at %s is in the future. Leave --at out to read the newest copy", raw)
+	}
+	// 0001-01-01T00:00:00Z parses to Go's zero time, which means "no
+	// --at". It is before any history, so it is asked as the earliest
+	// time instead, and gets the before-history answer.
+	if at.Before(dbdoor.EarliestAsOf) {
+		at = dbdoor.EarliestAsOf
+	}
+	return at, nil
 }
 
 // requireDBAPISession resolves signed-in mode, refusing direct bucket mode
@@ -146,7 +187,7 @@ func resolveDBInstance(ctx context.Context, sess *apiSession, acct apiAcct, app,
 // dbRestore restores the target's replica into a private directory under
 // the system temp dir. The caller removes Restored.Dir.
 func dbRestore(ctx context.Context, t dbTarget) (*dbdoor.Restored, error) {
-	r, err := dbdoor.RestoreTo(ctx, t.sess.dbClient(t.acct, t.app, t.host), "")
+	r, err := dbdoor.RestoreAsOf(ctx, t.sess.dbClient(t.acct, t.app, t.host), "", t.at)
 	if err != nil {
 		return nil, dbRestoreError(t.host, err)
 	}
@@ -158,7 +199,12 @@ func dbRestore(ctx context.Context, t dbTarget) (*dbdoor.Restored, error) {
 // named here so none of them reads as a transient "no replica found".
 func dbRestoreError(host string, err error) error {
 	var door *dbdoor.DoorError
+	var before *dbdoor.BeforeHistoryError
 	switch {
+	case errors.As(err, &before):
+		return fmt.Errorf("%s's replica does not go back that far. The oldest point it keeps is %s", host, dbTime(before.Oldest))
+	case errors.Is(err, dbdoor.ErrNoTimes):
+		return fmt.Errorf("%s's replica can't be read as of a time yet. Leave --at out to read the newest copy", host)
 	case errors.As(err, &door) && door.Status == 404:
 		return fmt.Errorf("no instance %s that you can read", host)
 	case errors.As(err, &door):
@@ -181,7 +227,26 @@ func dbAsOf(r *dbdoor.Restored) string {
 	if r.At.IsZero() {
 		return fmt.Sprintf("transaction %d", r.TXID)
 	}
-	return fmt.Sprintf("transaction %d, written %s", r.TXID, r.At.UTC().Format("2006-01-02 15:04:05 UTC"))
+	return fmt.Sprintf("transaction %d, written %s", r.TXID, dbTime(r.At))
+}
+
+func dbTime(t time.Time) string { return t.UTC().Format("2006-01-02 15:04:05 UTC") }
+
+// dbPullHolds is pull's line saying what the copy holds; with --at it also
+// names the requested time, since the copy can be older than it.
+func dbPullHolds(r *dbdoor.Restored, at time.Time) string {
+	if at.IsZero() {
+		return fmt.Sprintf("It holds every change up to %s.\n", dbAsOf(r))
+	}
+	return fmt.Sprintf("It holds every change up to %s, the last one replicated before %s.\n", dbAsOf(r), dbTime(at))
+}
+
+// dbQueryStatus is query's stderr line before the rows.
+func dbQueryStatus(host string, r *dbdoor.Restored, at time.Time) string {
+	if at.IsZero() {
+		return fmt.Sprintf("Querying a copy of %s's database, up to %s. Nothing you run here reaches %s.\n", host, dbAsOf(r), host)
+	}
+	return fmt.Sprintf("Querying a copy of %s's database as it was before %s, up to %s. Nothing you run here reaches %s.\n", host, dbTime(at), dbAsOf(r), host)
 }
 
 func runDBPull(args []string) {
@@ -219,7 +284,7 @@ func dbPull(ctx context.Context, t dbTarget, out string) error {
 		return err
 	}
 	fmt.Fprintf(stdout, "Saved a copy of %s's database to %s.\n", t.host, out)
-	fmt.Fprintf(stdout, "It holds every change up to %s.\n", dbAsOf(r))
+	fmt.Fprint(stdout, dbPullHolds(r, t.at))
 	fmt.Fprintf(stdout, "It is a copy. Nothing you do to it reaches %s.\n", t.host)
 	return nil
 }
@@ -312,8 +377,7 @@ func dbQuery(ctx context.Context, t dbTarget, sqlText string) error {
 		return err
 	}
 	defer os.RemoveAll(r.Dir)
-	fmt.Fprintf(os.Stderr, "Querying a copy of %s's database, up to %s. Nothing you run here reaches %s.\n",
-		t.host, dbAsOf(r), t.host)
+	fmt.Fprint(os.Stderr, dbQueryStatus(t.host, r, t.at))
 	return runQueryContext(ctx, stdout, r.Path, sqlText)
 }
 
