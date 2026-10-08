@@ -114,6 +114,35 @@ func TestExecBackendStartChildRegion(t *testing.T) {
 	}
 }
 
+// Every exec child is told which host it is, in its environment, from the
+// row (discussion #256): an app that used to read its hostname off its
+// socket's file name has nothing to read nested (app.sock). The variable
+// is agent-owned: a tenant's own env file cannot make an app another host.
+func TestExecBackendStartChildHandsTheHost(t *testing.T) {
+	b := testExecBackend(t)
+	host := "host-env.example.com"
+	_, envPath := stageRecordingLiveFullEnv(t, b, host, "v1")
+	if err := os.WriteFile(filepath.Join(b.DataDir, host+".env"), []byte("CARLOS_HOST=forged.example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(t.TempDir(), "instance.sock")}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	proc, _, _ := b.Start(ctx, rt) // fake binary never binds the socket; health-wait error expected
+	if proc != nil {
+		defer proc.Stop(context.Background())
+	}
+	child := map[string]string{}
+	for _, line := range strings.Split(waitForFile(t, envPath, time.Second), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			child[k] = v
+		}
+	}
+	if got := child["CARLOS_HOST"]; got != host {
+		t.Fatalf("child CARLOS_HOST = %q, want %q", got, host)
+	}
+}
+
 // The staging fallback (issue #331): a host whose ordinary prefix is empty
 // restores from a move's staged copy — promoted server-side, dropped after
 // a clean restore — and the ordinary prefix ALWAYS wins when it exists.
@@ -348,7 +377,11 @@ func TestLaunchEnvironmentComposesTheSpawnEnvironment(t *testing.T) {
 			env["MINE"] == "1", env["UNRELATED"] == "yes", env["CARLOS_SECRETS_KEY"] != "", env["CARLOS_ADMIN_TOKEN"] == "t")
 	}
 	// The agent-owned layer, exactly as agentOwnedVars composes it: the
-	// tenant's region and purge values are overridden or removed.
+	// tenant's region and purge values are overridden or removed, and the
+	// host is the row's (#256).
+	if env["CARLOS_HOST"] != rt.Host {
+		t.Fatalf("CARLOS_HOST = %q, want the row's host %q", env["CARLOS_HOST"], rt.Host)
+	}
 	if env["CARLOS_REGION"] != "ie" || env["CARLOS_CONTROL_SOCKET"] != rt.Socket+".control" {
 		t.Fatalf("agent-owned vars: CARLOS_REGION is the backend's: %v; CARLOS_CONTROL_SOCKET is the route's control path: %v",
 			env["CARLOS_REGION"] == "ie", env["CARLOS_CONTROL_SOCKET"] == rt.Socket+".control")

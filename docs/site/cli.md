@@ -674,6 +674,25 @@ holds the account's authoritative data, and until a batch of orders drains
 home it holds order data in its own region — so the placement set is an
 explicit decision on the home's record, never a default.
 
+#### What an instance is started with
+
+A hibernating instance is started by the box when a request arrives for it,
+as `<your binary> --socket <path> --db <path>`: the unix socket to serve on,
+and the SQLite database that is yours. Its environment is your app's config
+bundle, with the instance's own `<host>.env` layered on top, plus a few
+variables the platform sets and that no bundle can override:
+
+| Variable | Value |
+|---|---|
+| `CARLOS_HOST` | the instance's hostname, exactly as in `carlos instances list`. Read this, never the socket's file name, which says nothing about the host on an isolated box |
+| `CARLOS_REGION` | the box's region code, such as `ie` |
+| `CARLOS_CONTROL_SOCKET` | the socket the platform listens on for your app's purge and scheduling calls |
+| `CARLOS_PURGE` | `header` when the edge honours a `Carlos-Purge` response header |
+| `CARLOS_ADMIN_TOKEN` | a secret shared with this one instance: the platform presents it when it calls your app, and your app presents it on `CARLOS_CONTROL_SOCKET` |
+
+A seed (the `--seed` command of `carlos instances enable`) runs with the same
+environment, `CARLOS_HOST` included, and no control socket.
+
 #### Storage of its own, for every instance
 
 `--private-storage` on `enable` is one declaration that changes what every
