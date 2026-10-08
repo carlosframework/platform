@@ -72,6 +72,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // SidecarHeader marks every request a co-spawned sidecar makes to its own
@@ -206,13 +207,6 @@ type Backend interface {
 // in production (routes.next_due), so a sleeping host's timer survives agent
 // restarts instead of dying with the process. *registry.Registry satisfies it
 // directly.
-//
-// SetVersions rides along here rather than on a separate interface (Task 8):
-// the registry handle Service already holds for the due-time index is the
-// same one that owns routes.version/prev_version, and in every deployment
-// (production and every test in this package) the two are the same
-// *registry.Registry — a second interface would only name a distinction
-// that doesn't exist anywhere it's used. NoteWorkerReady is its one caller.
 type DueStore interface {
 	SetNextDue(host string, due int64) error
 	// ClearNextDueIf consumes a FIRED due time — see the registry's own doc
@@ -224,7 +218,6 @@ type DueStore interface {
 	// so the sweep can start one that appeared after the agent's boot pass —
 	// which runs once, at arming, and never again.
 	AlwaysOnWorkers() ([]registry.Route, error)
-	SetVersions(host, ver, prev string) error
 	// EarliestTimers is the hibernation guard's input: host -> soonest armed
 	// timer. Read with DueInstances, before the sweep takes a.mu.
 	EarliestTimers() (map[string]int64, error)
@@ -443,9 +436,20 @@ type actEntry struct {
 	// and never written again, like the other construction-time worker fields.
 	dueFired int64
 
-	workerToken   string    // the per-wake agent-socket token
-	spawnedAt     time.Time // when this child spawned — the max_run and healthy-run clock
-	workerVersion string    // the build the child reported over the agent socket
+	workerToken string    // the per-wake agent-socket token
+	spawnedAt   time.Time // when this child spawned — the max_run and healthy-run clock
+	// workerVersion is what the child last reported over the agent socket:
+	// DISPLAY metadata only (spec §7.9). It can be empty or an app-chosen
+	// string, so it never identifies the executable and is never written to
+	// the registry, whose Version is root's install stamp.
+	workerVersion string
+	// workerServing is the build this worker's current child was exec'd
+	// from, captured by the backend at the exec (spec §7.9): staged path and
+	// sha256. Crash and max_run recycles respawn exactly this, never what
+	// live/<host> names by then. Zero when the backend could not report it.
+	// Written under a.mu at the awake transition and on every installed
+	// respawn.
+	workerServing release.StagedIdentity
 
 	// Crash-restart pacing for an always-on worker, the co-spawn supervisor's
 	// rule applied to a standalone member: doubling, capped, and reset by a
@@ -660,6 +664,12 @@ type Service struct {
 	// new may be spawned against a DB whose lease is about to be released.
 	shuttingDown bool
 
+	// convergeBudget is how many build-convergence cycles this sweep may
+	// still start: reset to maxConvergeCyclesPerSweep at the top of every
+	// sweepOnce, and spent by the sweep's drift check and by a recycle that
+	// converges (recycleWorkerLocked), so the two share one pace. Under a.mu.
+	convergeBudget int
+
 	fences            map[string]uint64
 	tokenPreparations map[string]chan struct{}
 	stopHistory       map[string]*stopObservation
@@ -698,6 +708,36 @@ type Service struct {
 	// made a security-relevant refusal depend on an I/O call that can fail —
 	// and fail OPEN, since a read error must not stop legitimate bindings.
 	OnWake func(rt registry.Route)
+
+	// CoalesceRecycle, when set, is asked before a worker is recycled for a
+	// crash or max_run (spec §7.9). True means an attempt for that host (a
+	// queued release attempt admissible now, or one already running) will
+	// make the one spawn itself, so the recycle is skipped. The sweep asks
+	// again next time if the child is still due. Nil, the default and the
+	// whole of plan 4, recycles every time. It is called with a.mu held: it
+	// must answer from its own state, never block, and never call back into
+	// Service. Set before Start, like OnWake. Plan 5's scheduler fills it.
+	CoalesceRecycle func(host string) bool
+
+	// GenerationsFile, when set, is where the activator publishes every
+	// worker's captured serving build for root's pin set
+	// (release.GenerationsPath of the data dir root's passes use as BakeDir;
+	// see generations.go). Empty publishes nothing. Set before Start and
+	// before any wake, like OnWake.
+	GenerationsFile string
+
+	// genMu serialises the generations file's writers (persistGenerations).
+	// It is taken BEFORE a.mu, never while holding it. genWritten (a write
+	// has succeeded) and genDirty (the last write failed; the sweep retries)
+	// are read and written under genMu only.
+	genMu      sync.Mutex
+	genWritten bool
+	genDirty   bool
+	// genPending holds the builds spawns are about to exec, published
+	// before each exec (generations.go, ruling R19 item 3); genPendingSeq
+	// names them. Both under a.mu.
+	genPending    map[pendingGeneration]pendingBuild
+	genPendingSeq uint64
 }
 
 // New wires the state machine to its side-effect backend and due-time store.
@@ -1011,6 +1051,7 @@ func (a *Service) wake(e *actEntry) {
 		// the sweep would never converge it). Empty = unknown → the sweep won't
 		// cycle. Fresh wake, so it can't be stale yet.
 		e.spawnVersion = w.spawnVersion
+		e.workerServing = w.spawnIdentity
 		e.staleSince = time.Time{}
 		// The generation is current from here (spec §7.1). A wake the
 		// claim path ran (doClaimWake) spawned through its provider, not
@@ -1053,6 +1094,11 @@ func (a *Service) wake(e *actEntry) {
 	}
 	a.mu.Unlock()
 	close(e.ready)
+	if err != nil && e.worker {
+		// The failed wake's entry is gone, and with it any build its spawn
+		// published (generations.go).
+		_ = a.persistGenerations()
+	}
 }
 
 // wakeEventMessage is the member-facing wake line, split out so the one thing
@@ -1111,8 +1157,9 @@ type wokenInstance struct {
 	proc             Proc
 	sidecar          Proc
 	sidecarWanted    bool
-	spawnVersion     string // live/<host> target read at exec — for build convergence
-	gen              Gen    // the spawned generation's handle (instances only; zero for a worker)
+	spawnVersion     string                 // live/<host> target read at exec — for build convergence
+	spawnIdentity    release.StagedIdentity // the build exec'd, as the backend captured it (workers; spec §7.9)
+	gen              Gen                    // the spawned generation's handle (instances only; zero for a worker)
 	// spawnTook is how long Backend.Start took: exec to the socket accepting,
 	// which is the instance's OWN boot and nothing of the platform's. wakeTook
 	// is the whole wake around it, filled in by wake() rather than here
@@ -1300,22 +1347,33 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		// full window. Publishing early gives nothing away: a wake that fails
 		// deletes its entry, so the token still dies with it.
 		a.setWorkerToken(e, token)
-		// Clear any version this row carries from a previous incarnation
-		// BEFORE spawning: this wake is a new incarnation, and until it
-		// reports for itself over the agent socket, §9.2's honesty rule says
-		// the row must read unknown — never the outgoing (or, on a fresh
-		// boot, simply stale) incarnation's claim. Ordered before StartWorker
-		// deliberately: NoteWorkerReady runs on a completely different
-		// goroutine (the agent socket's HTTP handler), which can observe the
-		// spawn and report moments after it starts — clearing AFTER the spawn
-		// could land behind a fast child's own report and erase it. prev
-		// mirrors NoteWorkerReady's own convention (e.route.Version, not a
-		// fresh registry read) so the two writers agree on what "previous"
-		// means.
-		if cerr := a.due.SetVersions(host, "", rt.Version); cerr != nil {
-			log.Printf("activator: clear worker version for %s: %v", host, cerr)
+		// No registry write (spec §7.9): the row's Version is root's install
+		// stamp, and the build this child runs is the identity the backend
+		// captures at the exec, not anything the child later says.
+		//
+		// The generations file exists before any worker runs (ruling R17).
+		a.publishGenerationsBeforeSpawn()
+		var (
+			ident release.StagedIdentity
+			pend  pendingGeneration
+		)
+		// startWorker publishes the build before its exec (ruling R19
+		// item 3), and refuses the spawn when it cannot.
+		proc, ident, pend, err = a.startWorker(ctx, rt, workerEnv(a.agentSocket(), host, token), nil)
+		spawnVer, w.spawnIdentity = ident.Version, ident
+		if err == nil {
+			// Installed while the entry is still waking, in place of the
+			// pending build, in one critical section, so no snapshot sees
+			// neither: the child is running these bytes from this moment,
+			// settle window or not, so root must keep counting them as
+			// referenced. The awake transition stores the same identity
+			// again.
+			a.mu.Lock()
+			e.workerServing = ident
+			a.dropPendingGenerationLocked(pend)
+			a.mu.Unlock()
+			_ = a.persistGenerations()
 		}
-		proc, spawnVer, err = a.backend.StartWorker(ctx, rt, workerEnv(a.agentSocket(), host, token))
 	} else {
 		var g Gen
 		proc, g, err = a.startGen(ctx, rt)
@@ -1853,7 +1911,7 @@ func (a *Service) restartWorkerLocked(e *actEntry, now time.Time) {
 	e.workerRetryAt = now.Add(e.workerBackoff)
 	log.Printf("activator: worker %s exited — restarting (backoff now %s)", e.host, e.workerBackoff)
 	// nil: this child is already dead, so there is nothing to retire first.
-	a.respawnWorkerLocked(e, nil, "exited")
+	a.recycleWorkerLocked(e, nil, "exited")
 }
 
 // convergeWorkerLocked replaces an always-on worker's child with one exec'd
@@ -1861,8 +1919,12 @@ func (a *Service) restartWorkerLocked(e *actEntry, now time.Time) {
 // already established the drift persisted past ConvergeGrace and that the
 // per-sweep budget allows it. The old child is retired first: it is alive, and
 // two incarnations of an outbound worker would double its work.
+//
+// nil: a converge execs what live/<host> names now. Until plan 5 queues it as
+// a paced release attempt, this is the one path that moves a worker to a
+// different installed build.
 func (a *Service) convergeWorkerLocked(e *actEntry) {
-	a.respawnWorkerLocked(e, e.proc, "converging onto a new build")
+	a.respawnWorkerLocked(e, e.proc, "converging onto a new build", nil)
 }
 
 // workerSpawnTimeout bounds a supervised respawn's exec. It is generous
@@ -1877,6 +1939,14 @@ const workerSpawnTimeout = 2 * time.Minute
 // respawnWorkerLocked replaces a worker's child on the SAME entry, keeping its
 // lease and replication: only the process is new. The caller holds a.mu.
 // stopOld is the child to retire first (nil when it is already dead).
+//
+// onto is the build to exec: the captured serving build for a recycle
+// (recycleWorkerLocked), or nil for a converge, which execs what live/<host>
+// names now. A recycle onto a staged copy whose bytes have changed is refused
+// by the backend (release.ErrStagedCopyChanged) and lands in the failed-spawn
+// arm below, which keeps the captured build: the worker stays down, and each
+// crash restart asks for that build again and is refused again while its
+// bytes differ (spec §4.2, ruling R17).
 //
 // Everything expensive happens OFF a.mu, on its own goroutine. That is not a
 // stylistic preference: ExecBackend.StartWorker can materialize a build from
@@ -1905,7 +1975,7 @@ const workerSpawnTimeout = 2 * time.Minute
 // A failed spawn deliberately leaves the dead child in place: the next sweep
 // sees Exited and the crash-restart path takes over with its backoff. A failed
 // converge degrades into supervision rather than into a hole.
-func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string) {
+func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, onto *release.StagedIdentity) {
 	e.workerRespawning = true
 	e.respawnDone = make(chan struct{})
 	done, rt, host := e.respawnDone, e.route, e.host
@@ -1920,10 +1990,11 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string) {
 		// it.
 		defer close(done)
 		var (
-			proc     Proc
-			spawnVer string
-			tok      string
-			err      error
+			proc  Proc
+			ident release.StagedIdentity
+			pend  pendingGeneration // the build published before the exec
+			tok   string
+			err   error
 			// refused is the config gate's answer for this respawn (amadan
 			// #213). The lease is still held, so Acquire's gate is not in
 			// the way, and a respawn onto config this box cannot provide
@@ -1950,25 +2021,13 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string) {
 			// of blocking on it. The timeout is the slow-materialize bound;
 			// the parent is the "are we still here at all" one.
 			ctx, cancel := context.WithTimeout(a.lifeCtx, workerSpawnTimeout)
-			// Clear the persisted running version BEFORE spawning: a respawn
-			// (crash restart or build convergence) is a new incarnation on
-			// the SAME entry, and the outgoing child's version must not go
-			// on claiming to be current once its process is gone. Ordered
-			// before StartWorker for the same race NoteWorkerReady is on the
-			// other side of — a fast /v1/ready from the freshly spawned
-			// child must land AFTER this clear, never be overwritten by it.
-			// Placed inside `wanted` deliberately: an abandoned respawn (the
-			// entry was stopped or replaced before we got here) must not
-			// clear a row that isn't this attempt's to touch.
 			if g, ok := a.backend.(configAdmitter); ok {
 				refused = g.AdmitConfig(ctx, rt)
 			}
 			if refused == nil {
-				if cerr := a.due.SetVersions(host, "", rt.Version); cerr != nil {
-					log.Printf("activator: clear worker version for %s: %v", host, cerr)
-				}
+				// No registry write (spec §7.9): see doWake.
 				if tok, err = newWorkerToken(); err == nil {
-					proc, spawnVer, err = a.backend.StartWorker(ctx, rt, workerEnv(a.agentSocket(), host, tok))
+					proc, ident, pend, err = a.startWorker(ctx, rt, workerEnv(a.agentSocket(), host, tok), onto)
 				}
 			}
 			cancel()
@@ -1988,6 +2047,13 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string) {
 				_ = proc.Stop(shedCtx)
 				shedCancel()
 			}
+			if pend != 0 {
+				// Its published build stays listed until the child is shed.
+				a.mu.Lock()
+				a.dropPendingGenerationLocked(pend)
+				a.mu.Unlock()
+				_ = a.persistGenerations()
+			}
 		case refused != nil:
 			// Stand down: the old child is already gone, and nothing may
 			// start in its place. A normal stop checkpoints and releases the
@@ -1998,18 +2064,37 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string) {
 			a.mu.Unlock()
 			log.Printf("activator: worker %s NOT respawned (%s): %v — standing down and releasing its lease", host, why, refused)
 		case err != nil:
+			// The captured build is kept whatever the failure, a refused
+			// recycle (release.ErrStagedCopyChanged) included: spec §4.2
+			// refuses a recovery onto changed bytes, and that refusal must
+			// outlast the retry (ruling R17), so the next crash restart asks
+			// for the same captured build again. Only a converge, admitted
+			// on its own terms, moves the worker onto another build.
 			a.mu.Unlock()
 			log.Printf("activator: WORKER %s failed to respawn (%s): %v — the sweep's crash restart takes it from here", host, why, err)
 			emitEvent(a.Logs, rt, "error", "sidecar could not be restarted — retrying")
 		default:
 			e.proc = proc
 			e.workerToken = tok
-			e.spawnVersion = spawnVer
-			e.staleSince = time.Time{} // fresh exec: it cannot be stale yet
+			e.spawnVersion = ident.Version
+			e.workerServing = ident
+			e.workerVersion = "" // the new child has not reported yet
+			// The captured build replaces the one published before the exec.
+			a.dropPendingGenerationLocked(pend)
+			// Only an exec from the live link starts a fresh drift clock. A
+			// recycle onto the same captured build serves exactly what it
+			// served before, so a drift it was serving keeps its age, and a
+			// max_run shorter than ConvergeGrace cannot starve the converge
+			// (ruling R13).
+			if onto == nil {
+				e.staleSince = time.Time{}
+			}
 			e.spawnedAt = a.now()
 			e.lastActive = a.now()
 			a.mu.Unlock()
-			log.Printf("activator: worker %s respawned (%s), now running %s", host, why, spawnVer)
+			// The captured build may have changed (a converge): publish it.
+			_ = a.persistGenerations()
+			log.Printf("activator: worker %s respawned (%s), now running %s", host, why, ident.Version)
 			emitEvent(a.Logs, rt, "info", "sidecar restarted")
 		}
 	}()
@@ -2027,53 +2112,28 @@ func (a *Service) NoteWorkerContact(host string) {
 	}
 }
 
-// NoteWorkerReady records a worker's own "I am up" — last-activity, the build
-// it reports running, and the end of its settle window. Deliberately the
-// child's claim, not ours: §9.2's honesty rule is that a sidecar which never
-// reports shows unknown, never "current".
+// NoteWorkerReady records a worker's own "I am up": last-activity, the end
+// of its settle window, and the build it SAYS it runs. That claim is display
+// metadata only (zero-downtime deploys spec §7.9): it can be empty or an
+// app-chosen string, so it never identifies the executable, never overwrites
+// registry Version (root's install stamp) and never decides a recycle. The
+// serving build is workerServing, captured at the exec.
 //
-// It acts on a WAKING entry as well as an awake one — that is the whole point
+// It acts on a WAKING entry as well as an awake one, which is the whole point
 // of the settle window: a child that boots fast says so and its wake resolves
 // immediately instead of waiting out sidecarSettle.
-//
-// The registry write (Task 8) is the durable half of the same claim — the
-// in-memory e.workerVersion above is what the agent itself remembers between
-// restarts of nothing; the row is what `carlos sidecars ls` and everything
-// else off-process reads. It happens OUTSIDE a.mu: SetVersions is a SQL
-// write, and nothing under the entry lock should wait on disk.
-//
-// An EMPTY version is never written. §9.2's rule is that a sidecar which
-// never reports shows unknown — and the registry's own default for an
-// unset version IS the empty string (SetVersions is never called for a
-// fresh row), so "unknown" is represented by an ABSENT write, not by a
-// stamped "". Calling SetVersions with "" here would be a stamp: it would
-// overwrite whatever version the row already carried (from an earlier
-// report, or an adopt pass) with a value that reads as "verified empty"
-// rather than "this child said nothing this time" — the overclaim the rule
-// exists to forbid. So an empty report still ends the settle window and
-// stamps last-activity (the child IS up; it just isn't naming a build) and
-// simply skips the write.
 func (a *Service) NoteWorkerReady(host, version string) {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	e := a.entries[host]
 	if e == nil || !e.worker {
-		a.mu.Unlock()
 		return
 	}
 	e.lastActive = a.now()
 	e.workerVersion = version
-	prev := e.route.Version
 	if !e.readyNoted {
 		e.readyNoted = true
 		close(e.readyc)
-	}
-	a.mu.Unlock()
-
-	if version == "" {
-		return
-	}
-	if err := a.due.SetVersions(host, version, prev); err != nil {
-		log.Printf("activator: record worker version for %s: %v", host, err)
 	}
 }
 
@@ -2421,6 +2481,10 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 		}
 	}
 	a.mu.Unlock()
+	if e.worker {
+		// Its child is gone, so its build is no longer referenced by it.
+		_ = a.persistGenerations()
+	}
 	// The generation stopped being current when its entry went (spec §7.2:
 	// its idle connections close now, not at the transport's idle timeout).
 	a.genRetired(e.host, retired)
@@ -2498,7 +2562,9 @@ func (a *Service) sweepOnce() {
 	// a separate call at all: a pendingStop entry is in actStopping, not
 	// actAwake, so the idle pass would never reach it.
 	a.finishPendingStops()
-	cycled := 0 // build-convergence cycles started this tick (rate-limited)
+	// Build-convergence cycles this tick may start (rate-limited), shared
+	// with the recycles below that converge instead (recycleWorkerLocked).
+	a.convergeBudget = maxConvergeCyclesPerSweep
 	for _, e := range a.entries {
 		if a.fences[e.host] != 0 {
 			continue
@@ -2619,7 +2685,7 @@ func (a *Service) sweepOnce() {
 		if e.worker && e.workerMaxRun > 0 && now.Sub(e.spawnedAt) >= e.workerMaxRun {
 			if !e.route.Hibernate {
 				log.Printf("activator: always-on sidecar %s hit its max_run of %s — recycling its child", e.host, e.workerMaxRun)
-				a.respawnWorkerLocked(e, e.proc, "hit its max_run")
+				a.recycleWorkerLocked(e, e.proc, "hit its max_run")
 				continue
 			}
 			log.Printf("activator: %s hit its max_run of %s — stopping", e.host, e.workerMaxRun)
@@ -2644,7 +2710,7 @@ func (a *Service) sweepOnce() {
 		cur, readErr := a.liveVer(e.host)
 		cycle, next := ConvergeDecision(cur, readErr, e.spawnVersion, e.staleSince, now, ConvergeGrace)
 		e.staleSince = next
-		if cycle && cycled < maxConvergeCyclesPerSweep {
+		if cycle && a.convergeBudget > 0 {
 			// An always-on worker converges as one MOVE, not as a cycle: the
 			// cycle's second half is "something wakes it back up", and a
 			// worker with no request path and no schedule has nothing that
@@ -2656,12 +2722,12 @@ func (a *Service) sweepOnce() {
 			if e.worker && !e.route.Hibernate {
 				log.Printf("activator: worker %s serving %s but live symlink is now %s — respawning onto the new build", e.host, e.spawnVersion, cur)
 				a.convergeWorkerLocked(e)
-				cycled++
+				a.convergeBudget--
 				continue
 			}
 			log.Printf("activator: %s serving %s but live symlink is now %s — cycling onto the new build", e.host, e.spawnVersion, cur)
 			a.beginStopLocked(e)
-			cycled++
+			a.convergeBudget--
 			continue
 		}
 		// Sidecar supervision — Restart=always, sweep-driven, no supervisor
@@ -2858,6 +2924,8 @@ func (a *Service) sweepOnce() {
 		started++
 	}
 	a.mu.Unlock()
+	// A generations file write that failed is retried here, off a.mu.
+	a.retryGenerations()
 }
 
 // RetireExcept stops (final checkpoint + lease release) every live entry whose

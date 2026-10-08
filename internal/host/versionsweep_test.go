@@ -33,6 +33,12 @@ func stageSweepVersion(t *testing.T, optDir, acct, ver, app string, age time.Dur
 	}
 }
 
+// noGenerations is a generations file path with neither file present: no
+// generations, every box before its agent first published.
+func noGenerations(t *testing.T) string {
+	return release.GenerationsPath(t.TempDir())
+}
+
 func staged(t *testing.T, optDir, ver string) bool {
 	t.Helper()
 	_, err := os.Stat(filepath.Join(optDir, "versions", ver))
@@ -48,7 +54,7 @@ func TestSweepStagedVersionsPinsPrevVersion(t *testing.T) {
 	stageSweepVersion(t, opt, "acct1", "v1", "blog", 48*time.Hour)
 
 	reg := fakeLister{routes: []registry.Route{{Host: "blog.example.com", Version: "v3", PrevVersion: "v2"}}}
-	sweepStagedVersions(reg, opt, 6*time.Hour, time.Now())
+	sweepStagedVersions(reg, opt, noGenerations(t), 6*time.Hour, time.Now())
 
 	if !staged(t, opt, "v3") {
 		t.Error("v3 (Version) was removed")
@@ -67,7 +73,7 @@ func TestSweepStagedVersionsIgnoresEmptyVersions(t *testing.T) {
 	opt := t.TempDir()
 	stageSweepVersion(t, opt, "acct1", "v1", "blog", 48*time.Hour)
 	reg := fakeLister{routes: []registry.Route{{Host: "pending.example.com"}}}
-	sweepStagedVersions(reg, opt, 6*time.Hour, time.Now())
+	sweepStagedVersions(reg, opt, noGenerations(t), 6*time.Hour, time.Now())
 	if staged(t, opt, "v1") {
 		t.Error("v1 survived a pin set that should be empty")
 	}
@@ -78,7 +84,7 @@ func TestSweepStagedVersionsIgnoresEmptyVersions(t *testing.T) {
 func TestSweepStagedVersionsDeletesNothingWhenRegistryFails(t *testing.T) {
 	opt := t.TempDir()
 	stageSweepVersion(t, opt, "acct1", "v1", "blog", 48*time.Hour)
-	sweepStagedVersions(fakeLister{err: errors.New("database is locked")}, opt, 6*time.Hour, time.Now())
+	sweepStagedVersions(fakeLister{err: errors.New("database is locked")}, opt, noGenerations(t), 6*time.Hour, time.Now())
 	if !staged(t, opt, "v1") {
 		t.Error("swept with an unreadable registry")
 	}
@@ -94,7 +100,7 @@ func TestSweepStagedVersionsDeletesNothingWhenLivePinsFail(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(opt, "live", "stray"), []byte("not a link"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sweepStagedVersions(fakeLister{}, opt, 6*time.Hour, time.Now())
+	sweepStagedVersions(fakeLister{}, opt, noGenerations(t), 6*time.Hour, time.Now())
 	if !staged(t, opt, "v1") {
 		t.Error("swept with an unreadable live dir")
 	}
@@ -111,9 +117,71 @@ func TestSweepStagedVersionsBelievesLiveLinkOverRegistry(t *testing.T) {
 	}
 	// The registry still says v1 — the version write never landed.
 	reg := fakeLister{routes: []registry.Route{{Host: "edge.example.com", Version: "v1"}}}
-	sweepStagedVersions(reg, opt, 6*time.Hour, time.Now())
+	sweepStagedVersions(reg, opt, noGenerations(t), 6*time.Hour, time.Now())
 	if !staged(t, opt, "v2") {
 		t.Fatal("the running version was removed because the registry had not caught up")
+	}
+}
+
+// Ruling R19 item 1 (Astra r3 F1(a)): a worker's captured build that only
+// the generations file still names (by version, or by staged path alone)
+// survives the sweep past its grace. What nothing names is still removed.
+func TestSweepStagedVersionsKeepsBuildsTheGenerationsFileNames(t *testing.T) {
+	opt := t.TempDir()
+	for _, v := range []string{"v0", "v1", "v2", "v3"} {
+		stageSweepVersion(t, opt, "acct1", v, "bot", 48*time.Hour)
+	}
+	gen := noGenerations(t)
+	if err := release.WriteGenerations(gen, release.Generations{
+		Hosts: map[string][]string{"bot.example.com": {"v1"}},
+		Paths: map[string][]string{"chained.example.com": {release.VersionPath(opt, "acct1", "v2", "bot")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg := fakeLister{routes: []registry.Route{{Host: "bot.example.com", Version: "v3"}}}
+	sweepStagedVersions(reg, opt, gen, 6*time.Hour, time.Now())
+	if !staged(t, opt, "v1") {
+		t.Error("v1 was removed; the generations file names it as a running worker's build")
+	}
+	if !staged(t, opt, "v2") {
+		t.Error("v2 was removed; the generations file names its staged path")
+	}
+	if !staged(t, opt, "v3") {
+		t.Error("v3 (Version) was removed")
+	}
+	if staged(t, opt, "v0") {
+		t.Error("v0 survived; nothing names it and it is older than the grace")
+	}
+}
+
+// Ruling R19 item 1: a generations file that does not read, or whose
+// publication did not finish (the intent ahead of the file), is an incomplete
+// pin set, and the sweep removes nothing that pass.
+func TestSweepStagedVersionsDeletesNothingWhenTheGenerationsFileIsIncomplete(t *testing.T) {
+	for name, files := range map[string][2]string{
+		"unreadable":   {"", `{"schema":1,"hosts":{"bot.exa`},
+		"intent ahead": {"2", `{"schema":1,"seq":1,"complete":true,"hosts":{}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opt := t.TempDir()
+			stageSweepVersion(t, opt, "acct1", "v1", "bot", 48*time.Hour)
+			gen := noGenerations(t)
+			if err := os.MkdirAll(filepath.Dir(gen), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if files[0] != "" {
+				if err := os.WriteFile(release.GenerationsSeqPath(gen), []byte(files[0]), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(gen, []byte(files[1]), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			sweepStagedVersions(fakeLister{}, opt, gen, 6*time.Hour, time.Now())
+			if !staged(t, opt, "v1") {
+				t.Error("swept with an incomplete generations file")
+			}
+		})
 	}
 }
 

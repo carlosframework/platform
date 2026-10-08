@@ -365,6 +365,18 @@ func (b *SplitBackend) StartWorker(ctx context.Context, rt registry.Route, env m
 	return b.pick(rt).StartWorker(ctx, rt, env)
 }
 
+// StartWorkerStaged forwards spec §7.9's staged spawn to the backend the
+// route picks. One without the capability (UnitBackend, which refuses
+// workers anyway) gets today's StartWorker, and its identity is the version
+// alone, which no recycle can be verified against.
+func (b *SplitBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, env map[string]string, onto *release.StagedIdentity) (Proc, release.StagedIdentity, error) {
+	if s, ok := b.pick(rt).(stagedWorkerStarter); ok {
+		return s.StartWorkerStaged(ctx, rt, env, onto)
+	}
+	p, ver, err := b.pick(rt).StartWorker(ctx, rt, env)
+	return p, release.StagedIdentity{Version: ver}, err
+}
+
 // LiveVersion forwards to the exec side's reader when it has one — both
 // backings share the live/<host> symlink layout, so one reader serves the
 // convergence sweep for every host. (New picks this up via the optional

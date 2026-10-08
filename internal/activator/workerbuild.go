@@ -1,0 +1,171 @@
+package activator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// stagedWorkerStarter is the optional Backend capability behind spec §7.9:
+// spawn a worker from a NAMED staged build (onto != nil, a recycle) or from
+// whatever live/<host> names now (onto == nil, a wake or a converge), and say
+// exactly which bytes were exec'd. ExecBackend and SplitBackend have it. A
+// backend without it keeps today's StartWorker, and its workers have no
+// captured identity to recycle onto. An implementation runs ctx's
+// before-exec hook (runBeforeExec) once it has resolved the identity and
+// before it execs, and does not exec when the hook fails (ruling R19 item 3).
+type stagedWorkerStarter interface {
+	StartWorkerStaged(ctx context.Context, rt registry.Route, env map[string]string, onto *release.StagedIdentity) (Proc, release.StagedIdentity, error)
+}
+
+var (
+	_ stagedWorkerStarter = (*ExecBackend)(nil)
+	_ stagedWorkerStarter = (*SplitBackend)(nil)
+)
+
+// ErrBuildNotPublished is a worker spawn refused because the build it was
+// about to exec could not be written to the generations file first (ruling
+// R19 item 3): root could not see that build as referenced, so it is not
+// run. The failed-spawn handling applies, and the sweep retries the write.
+var ErrBuildNotPublished = errors.New("worker build not published before its exec")
+
+// beforeExecKey carries the activator's before-exec hook on a spawn's
+// context (withBeforeExec).
+type beforeExecKey struct{}
+
+// withBeforeExec returns ctx carrying f, the hook a staged worker spawn runs
+// between resolving the identity it will exec and the exec itself (ruling R19
+// item 3). It rides on the context so StartWorkerStaged's signature, and the
+// stagedWorkerStarter interface, stay as they are.
+func withBeforeExec(ctx context.Context, f func(release.StagedIdentity) error) context.Context {
+	return context.WithValue(ctx, beforeExecKey{}, f)
+}
+
+// runBeforeExec runs ctx's before-exec hook, if any, with the identity about
+// to be exec'd. A backend that implements stagedWorkerStarter calls it after
+// resolving that identity and before the exec, and does not exec when it
+// returns an error.
+func runBeforeExec(ctx context.Context, id release.StagedIdentity) error {
+	if f, ok := ctx.Value(beforeExecKey{}).(func(release.StagedIdentity) error); ok && f != nil {
+		return f(id)
+	}
+	return nil
+}
+
+// startWorker spawns through the staged capability when the backend has it,
+// and through StartWorker otherwise. Never call it with a.mu held.
+//
+// Through the staged capability, the build about to be exec'd is published
+// BEFORE the exec (ruling R19 item 3): the backend's before-exec hook records
+// it as a pending generation and writes the generations file. A write that
+// fails refuses the spawn with ErrBuildNotPublished. The returned
+// pendingGeneration names that record. On an error startWorker has already
+// dropped it; on success the caller drops it (dropPendingGenerationLocked)
+// under a.mu in the same critical section that installs the captured
+// identity, or after shedding the child, and then publishes again.
+func (a *Service) startWorker(ctx context.Context, rt registry.Route, env map[string]string, onto *release.StagedIdentity) (Proc, release.StagedIdentity, pendingGeneration, error) {
+	s, ok := a.backend.(stagedWorkerStarter)
+	if !ok {
+		p, ver, err := a.backend.StartWorker(ctx, rt, env)
+		return p, release.StagedIdentity{Version: ver}, 0, err
+	}
+	var pend pendingGeneration
+	hook := func(id release.StagedIdentity) error {
+		if pend != 0 {
+			a.mu.Lock()
+			a.dropPendingGenerationLocked(pend)
+			a.mu.Unlock()
+		}
+		pend = a.addPendingGeneration(rt.Host, id)
+		if err := a.persistGenerations(); err != nil {
+			log.Printf("activator: worker %s not spawned: the build it would exec (%s %s) could not be published first: %v", rt.Host, id.Version, id.StagedPath, err)
+			return fmt.Errorf("%w: %v", ErrBuildNotPublished, err)
+		}
+		return nil
+	}
+	p, id, err := s.StartWorkerStaged(withBeforeExec(ctx, hook), rt, env, onto)
+	if err != nil && pend != 0 {
+		a.mu.Lock()
+		a.dropPendingGenerationLocked(pend)
+		a.mu.Unlock()
+		_ = a.persistGenerations()
+		pend = 0
+	}
+	return p, id, pend, err
+}
+
+// recycleWorkerLocked replaces a worker's child for a reason that is not a
+// build change: a crash, or an always-on worker's max_run. Automatic
+// recycling never changes a worker's build (spec §7.9): the child is
+// respawned from its SERVING build, the staged path and digest captured at
+// its exec, whatever live/<host> names by now. The caller holds a.mu.
+//
+// CoalesceRecycle is asked first. When it says a queued release attempt is
+// admissible now, that attempt makes the one spawn and the recycle is
+// skipped. A worker spawned by a backend without the staged capability has
+// no captured build, and keeps today's respawn from the live link.
+//
+// Then the drift (ruling R13). Until plan 5 queues it as a release attempt,
+// the converge is the one path that moves a worker onto an installed build,
+// so a recycle must not starve it: an exited worker never reaches the
+// sweep's drift check, and a max_run shorter than ConvergeGrace would recycle
+// before the check fired. So the recycle reads live/<host> as the sweep does
+// (ConvergeDecision over a.liveVer and spawnVersion), starting the drift
+// clock if this is the first sight of it, and once the drift has lasted
+// ConvergeGrace it converges instead (onto nil).
+//
+// That converge is paced like the sweep's own (ruling R17): it spends the
+// sweep's converge budget (a.convergeBudget, reset each sweep), so a box
+// whose workers' recycles fall due together still moves at most
+// maxConvergeCyclesPerSweep of them per sweep. And it happens only while no
+// scheduler is present: when CoalesceRecycle is set (plan 5), that
+// scheduler's admission owns every build change, so a recycle it did not
+// coalesce never converges. Either way, a converge that is not admitted
+// recycles the captured build, and the drift keeps its age for a later
+// sweep.
+func (a *Service) recycleWorkerLocked(e *actEntry, stopOld Proc, why string) {
+	if hook := a.CoalesceRecycle; hook != nil && hook(e.host) {
+		log.Printf("activator: worker %s %s; a queued release attempt makes the spawn instead of a recycle", e.host, why)
+		return
+	}
+	var onto *release.StagedIdentity
+	if e.workerServing.StagedPath != "" {
+		cur, readErr := a.liveVer(e.host)
+		converge, next := ConvergeDecision(cur, readErr, e.spawnVersion, e.staleSince, a.now(), ConvergeGrace)
+		e.staleSince = next
+		switch {
+		case !converge:
+		case a.CoalesceRecycle != nil:
+			log.Printf("activator: worker %s %s; live/%s names %s, but the release scheduler owns build changes, so it recycles its captured build %s", e.host, why, e.host, cur, e.spawnVersion)
+		case a.convergeBudget <= 0:
+			log.Printf("activator: worker %s %s; live/%s names %s, but this sweep's converge budget is spent, so it recycles its captured build %s and converges on a later sweep", e.host, why, e.host, cur, e.spawnVersion)
+		default:
+			a.convergeBudget--
+			log.Printf("activator: worker %s %s; it serves %s but live/%s has named %s for at least %s, so it converges onto the new build instead of recycling", e.host, why, e.spawnVersion, e.host, cur, ConvergeGrace)
+			a.respawnWorkerLocked(e, stopOld, "converging onto a new build", nil)
+			return
+		}
+		id := e.workerServing
+		onto = &id
+	} else {
+		log.Printf("activator: worker %s %s; no captured build to recycle onto, so it respawns from live/%s", e.host, why, e.host)
+	}
+	a.respawnWorkerLocked(e, stopOld, why, onto)
+}
+
+// WorkerReportedVersion is what host's worker last said it runs, over the
+// agent socket: display metadata only (spec §7.9). It may be empty or an
+// app-chosen string, and it never identifies the executable. "" when no
+// worker entry exists.
+func (a *Service) WorkerReportedVersion(host string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if e := a.entries[host]; e != nil && e.worker {
+		return e.workerVersion
+	}
+	return ""
+}

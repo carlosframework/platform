@@ -1819,33 +1819,70 @@ func (b *ExecBackend) startSidecarChild(_ context.Context, rt registry.Route) (P
 	return p, nil
 }
 
-// StartWorker execs the host's live symlink with the route's declared argv
-// (rt.Args, a JSON array — a sidecar's `["sidecar","run"]` today, any argv a
-// future worker kind declares tomorrow) under the instance's own env layers,
-// CARLOS_*-clean like every other child this backend spawns. Like
-// StartSidecar, deliberately NO health wait: a worker binds nothing by
-// definition — no socket, no port — so there is nothing waitHealthyCtx could
-// ever dial. Unlike StartSidecar, the caller supplies extra env (the
-// per-wake sidecar token) that must WIN over the tenant's own <host>.env —
-// applied last, after instanceEnv's own merge, for exactly that reason.
+// StartWorker is StartWorkerStaged onto whatever live/<host> names now. Its
+// string result is that build's version, as it always was.
 func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra map[string]string) (Proc, string, error) {
+	p, id, err := b.StartWorkerStaged(ctx, rt, extra, nil)
+	return p, id.Version, err
+}
+
+// StartWorkerStaged execs a worker with the route's declared argv (rt.Args, a
+// JSON array: a sidecar's `["sidecar","run"]` today) under the instance's own
+// env layers, CARLOS_*-clean like every other child this backend spawns, and
+// with NO health wait: a worker binds nothing, so there is nothing
+// waitHealthyCtx could dial. extra (the per-wake sidecar token) is applied
+// last and wins over the tenant's own <host>.env.
+//
+// What it execs is a staged build BY PATH, never live/<host> (zero-downtime
+// deploys spec §7.9):
+//   - onto == nil (a wake, or a converge onto a new build): the live link is
+//     ensured, read ONCE, and the file it names is hashed and exec'd;
+//   - onto != nil (a crash or max_run recycle): onto.StagedPath is checked
+//     against onto.Digest (release.VerifyStaged) and exec'd. A copy that has
+//     changed is refused with release.ErrStagedCopyChanged and nothing runs.
+//
+// The identity returned is the build exec'd, the agent's serving identity for
+// this child. What the child later reports over the agent socket is display
+// metadata only.
+//
+// Between resolving that identity and the exec it runs ctx's before-exec hook
+// (runBeforeExec), through which the activator publishes the build first; a
+// hook error means nothing runs (ruling R19 item 3).
+func (b *ExecBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, extra map[string]string, onto *release.StagedIdentity) (Proc, release.StagedIdentity, error) {
 	var argv []string
 	if err := json.Unmarshal([]byte(rt.Args), &argv); err != nil || len(argv) == 0 {
-		return nil, "", fmt.Errorf("worker %s: no runnable argv in args %q", rt.Host, rt.Args)
+		return nil, release.StagedIdentity{}, fmt.Errorf("worker %s: no runnable argv in args %q", rt.Host, rt.Args)
 	}
-	if err := b.ensureLiveLink(ctx, rt.Host); err != nil {
-		return nil, "", err
+	var id release.StagedIdentity
+	if onto == nil {
+		if err := b.ensureLiveLink(ctx, rt.Host); err != nil {
+			return nil, release.StagedIdentity{}, err
+		}
+		got, err := release.ResolveLive(b.OptDir, rt.Host)
+		if err != nil {
+			return nil, release.StagedIdentity{}, fmt.Errorf("worker %s: %w", rt.Host, err)
+		}
+		id = got
+	} else {
+		if err := release.VerifyStaged(*onto); err != nil {
+			return nil, release.StagedIdentity{}, fmt.Errorf("worker %s: not recycled onto %s: %w", rt.Host, onto.Version, err)
+		}
+		id = *onto
 	}
-	// Read immediately before the spawn, same reasoning as Start: the
-	// version this call returns must name the build actually exec'd.
-	spawnVer, _ := b.LiveVersion(rt.Host)
 
 	fileEnv, err := b.instanceEnv(rt)
 	if err != nil {
-		return nil, "", err
+		return nil, release.StagedIdentity{}, err
 	}
 	for k, v := range extra {
 		fileEnv = withVar(fileEnv, k, v)
+	}
+
+	// The identity is resolved and nothing has run: the activator publishes
+	// the build now, before the exec, and a failure means no child (ruling
+	// R19 item 3).
+	if err := runBeforeExec(ctx, id); err != nil {
+		return nil, release.StagedIdentity{}, fmt.Errorf("worker %s: %w", rt.Host, err)
 	}
 
 	// Through spawnInCgroup, not Cgroups.Start directly: that seam is what
@@ -1854,13 +1891,13 @@ func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra 
 	// ships an uncapped process — the exact failure spawnInCgroup's own
 	// comment names.
 	cmd, settle, err := b.spawnInCgroup(rt, func() *exec.Cmd {
-		cmd := exec.Command(b.liveLink(rt.Host), argv...)
+		cmd := exec.Command(id.StagedPath, argv...)
 		cmd.Env = childEnv(fileEnv)
 		b.teeStd(cmd, rt)
 		return cmd
 	})
 	if err != nil {
-		return nil, "", err
+		return nil, release.StagedIdentity{}, err
 	}
 	p := &childProc{cmd: cmd, done: make(chan struct{})}
 	go func() {
@@ -1882,7 +1919,7 @@ func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra 
 		b.cleanupHost(rt.Host)
 		close(p.done)
 	}()
-	return p, spawnVer, nil
+	return p, id, nil
 }
 
 // startSidecarUnit is StartSidecar's nested body: a sidecar has no health

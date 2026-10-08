@@ -67,6 +67,16 @@ type Manifest struct {
 	// D2 (program.go).
 	Program       string `json:"program,omitempty"`
 	ProgramChange bool   `json:"program_change,omitempty"`
+	// Swap is this release's own swap demand (zero-downtime deploys spec
+	// §4.2). DemandHold says the build's boot must not share the instance's
+	// database with the build before it, so an awake instance moves onto it
+	// stop-then-start. Empty means the release demands nothing and the app's
+	// policy decides. ADDITIVE to schema 1 like Label: absent from every
+	// manifest written before it, omitted from marshal when empty, ignored by
+	// old binaries. A box reads it from the CANONICAL manifest only
+	// (CanonicalDemand), never from its staged copy, because a root older
+	// than this field re-marshalled its copies without it.
+	Swap string `json:"swap,omitempty"`
 	// Artifacts is keyed "linux-arm64" etc for binaries, or "site" for a
 	// static tree tar.
 	Artifacts map[string]Artifact `json:"artifacts"`
@@ -597,6 +607,13 @@ func claimRawShip(ctx context.Context, s Store, acct string, m Manifest, files m
 		return fmt.Errorf("ship: invalid account %q", acct)
 	}
 	m.Schema = 1
+	// Ship is where a person is present to read a refusal, so the one value
+	// a release may demand is enforced here. Reads stay permissive
+	// (NormalizeDemand): a value from a newer shipper must not stop a box
+	// staging the release, only stop an overlap.
+	if m.Swap != "" && m.Swap != DemandHold {
+		return fmt.Errorf("ship: swap %q: a release can demand %q or nothing", m.Swap, DemandHold)
+	}
 	for k, a := range m.Artifacts {
 		b, ok := files[k]
 		if !ok {
@@ -665,21 +682,29 @@ func putImmutable(ctx context.Context, s Store, key string, body []byte) error {
 // that one. Not-found is os.ErrNotExist-wrapped, and names `accounts migrate
 // -from legacy` for a deployment whose objects never moved.
 func GetManifest(ctx context.Context, s Store, acct, app, version string) (*Manifest, error) {
+	m, _, err := GetManifestRaw(ctx, s, acct, app, version)
+	return m, err
+}
+
+// GetManifestRaw is GetManifest that also returns the exact bytes it read, so
+// a box can keep them (the staged sibling) rather than a re-marshal that
+// drops every field this binary does not know (spec §4.2).
+func GetManifestRaw(ctx context.Context, s Store, acct, app, version string) (*Manifest, []byte, error) {
 	raw, _, err := GetQualified(ctx, s, ManifestKey(acct, app, version))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var m Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, fmt.Errorf("manifest %s/%s: %v", app, version, err)
+		return nil, nil, fmt.Errorf("manifest %s/%s: %v", app, version, err)
 	}
 	if err := validateManifest(&m); err != nil {
-		return nil, fmt.Errorf("manifest %s/%s: %w", app, version, err)
+		return nil, nil, fmt.Errorf("manifest %s/%s: %w", app, version, err)
 	}
 	if m.App != app || m.Version != version {
-		return nil, fmt.Errorf("manifest at %s names %s/%s", ManifestKey(acct, app, version), m.App, m.Version)
+		return nil, nil, fmt.Errorf("manifest at %s names %s/%s", ManifestKey(acct, app, version), m.App, m.Version)
 	}
-	return &m, nil
+	return &m, raw, nil
 }
 
 // Promote points a channel at a shipped version with the deployment's root

@@ -10,7 +10,8 @@ import (
 )
 
 // MaterializeHost stages host's channel head and points its live symlink —
-// the cold-wake, on-demand form of the adopt pass (carlos-deploy spec §5).
+// the cold-wake, on-demand form of the adopt pass (carlos-deploy spec §5),
+// for an instance or a native sidecar (zero-downtime deploys spec §7.9).
 // It IS the adopt pass, filtered to one host with restart=nil (the host is
 // cold; the activator execing it is the "restart"): bake holds, signature
 // verification, staging, and the Version stamp are all the pass's own —

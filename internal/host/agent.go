@@ -387,6 +387,13 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// (design §6.8). The registry satisfies RouteLookup with its own
 		// Get, exactly as DueStore above.
 		svc.Routes = reg
+		// Every worker's captured serving build, published for root's pin
+		// set (zero-downtime deploys spec §4.2, ruling R17), whatever
+		// CARLOS_SWAP says. dd is dataDir(), the same data dir root's
+		// RunAdopt and this agent's passes hand release.BakeDir, which is
+		// where the pass reads release.GenerationsPath from. Set before
+		// Start and before any wake.
+		svc.GenerationsFile = release.GenerationsPath(dd)
 		if fleetStore != nil {
 			// MUST be assigned before Start() below spawns the sweeper
 			// goroutine, which reads svc.OnWake on every successful wake from

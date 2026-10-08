@@ -169,13 +169,14 @@ func StagedManifestPath(optDir, acct, ver, app string) string {
 // suite (no test kills a fault injected between the write and the rename);
 // it is the same primitive StageArtifact already trusts for the binary.
 //
-// raw is whatever bytes the caller already has (ensureStaged's
-// json.MarshalIndent of the fetched Manifest) — this is the ONE write path
-// that skips StageArtifact, so it repeats StageArtifact's three charset
-// gates itself rather than relying on a caller that staged the binary
-// first: the back-fill branch calls this with no StageArtifact call in the
-// same pass, and the reserved-word/traversal protection those gates give
-// the binary's path must cover this sibling path too.
+// raw is the canonical manifest's bytes as the store returned them
+// (GetManifestRaw), so the sibling is lossless (zero-downtime deploys spec
+// §4.2). This is the ONE write path that skips StageArtifact, so it repeats
+// StageArtifact's three charset gates itself rather than relying on a caller
+// that staged the binary first: the back-fill branch calls this with no
+// StageArtifact call in the same pass, and the reserved-word/traversal
+// protection those gates give the binary's path must cover this sibling path
+// too.
 func StageManifest(optDir, acct, ver, app string, raw []byte) error {
 	if !ValidVersion(ver) {
 		return fmt.Errorf("invalid version %q (allowed: letters, digits, . _ -)", ver)
@@ -233,13 +234,12 @@ func StageManifest(optDir, acct, ver, app string, raw []byte) error {
 // reserved-word gate under keymail's own identity, and its capabilities
 // (host_role's User=, runtime_dir, ports) would land on keymail's unit.
 //
-// The sibling is a deliberately LOSSY re-marshal of the bucket's manifest:
-// json.MarshalIndent drops any top-level key this binary's Manifest struct
-// doesn't know, and caps.Set's decoder notes (unknown fields inside a known
-// capability) are unexported and never survive the round trip. The bucket
-// object stays the canonical copy; this sibling exists only so the converge
-// pass can read a running version's capabilities without a bucket round
-// trip on every tick.
+// A sibling staged by this binary or later is the canonical manifest's exact
+// bytes. One staged by an older binary is a LOSSY re-marshal: it drops any
+// top-level key that binary's Manifest struct did not know, `swap` included.
+// So the bucket object stays the authority for anything a box acts on
+// (CanonicalDemand); this sibling exists so the converge pass can read a
+// running version's capabilities without a bucket round trip on every tick.
 func ReadStagedManifest(optDir, acct, ver, app string) (*Manifest, error) {
 	raw, err := os.ReadFile(StagedManifestPath(optDir, acct, ver, app))
 	if err != nil {
@@ -295,21 +295,32 @@ func LiveVersion(optDir, host string) (string, error) {
 		}
 		return "", err
 	}
-	// target is <opt>/versions/<ver>/<app> (ops) or
-	// <opt>/versions/<ver>/<acct>/<app> (everyone else), so the version is the
-	// FIRST segment under the versions dir — not simply the parent directory,
-	// which would read an account sqid as a version.
-	rel, err := filepath.Rel(versionsDir(optDir), target)
+	return versionOfTarget(optDir, target), nil
+}
+
+// versionOfTarget is the version a live link's RAW target names, or "" when
+// the target is not under the version store. target is
+// <opt>/versions/<ver>/<app> (ops) or <opt>/versions/<ver>/<acct>/<app>
+// (everyone else), so the version is the FIRST segment under the versions
+// dir, not simply the parent directory, which would read an account sqid as
+// a version. A target outside the store, or a relative one, is not ours to
+// interpret: "" is the same answer an absent link gets.
+func versionOfTarget(optDir, target string) string {
+	return versionUnder(versionsDir(optDir), target)
+}
+
+// versionUnder is versionOfTarget against a given versions dir: the first
+// segment of target under vdir, or "" when target is not below it.
+func versionUnder(vdir, target string) string {
+	rel, err := filepath.Rel(vdir, target)
 	if err != nil || strings.HasPrefix(rel, "..") {
-		// A link pointing outside the version store isn't ours to interpret;
-		// "" means "not under version management", the same answer as absent.
-		return "", nil
+		return ""
 	}
 	ver, _, ok := strings.Cut(filepath.ToSlash(rel), "/")
 	if !ok {
-		return "", nil
+		return ""
 	}
-	return ver, nil
+	return ver
 }
 
 // WaitHealthyVersion waits until the host behind socket not only answers but

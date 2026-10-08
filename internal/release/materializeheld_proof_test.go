@@ -208,18 +208,17 @@ func TestHeldStageProofBrokenPolicyIsRefused(t *testing.T) {
 }
 
 // bind: the manifest's sha256 is proven, but the staged file holds other
-// bytes. Refused before publishing, with adoption's not-proven record.
+// bytes (a kept stale copy: see stageStaleCopyKept). Refused before
+// publishing, with adoption's not-proven record.
 func TestHeldStageProofBindingRefusesOtherStagedBytes(t *testing.T) {
 	e := newHeldProofEnv(t)
 	e.require(t, "console")
 	e.prove(t, e.pinnedSHA)
 	stale := []byte("not the shipped bytes")
-	if err := StageArtifact(e.opt, "bab", "v1", "console", stale); err != nil {
-		t.Fatal(err)
-	}
+	down := stageStaleCopyKept(t, e.ctx, e.store, e.opt, "bab", "console", "v1", stale)
 	// bind runs inside the publication (fix round 1), so the guard is asked
 	// and the refusal comes from within it.
-	err, _, out := e.materialize(t, e.store)
+	err, _, out := e.materialize(t, down)
 	if !errors.Is(err, ErrHeldNotProven) || e.live() != "v0" {
 		t.Fatalf("MaterializeHeld: %v, live %q; want ErrHeldNotProven and v0", err, e.live())
 	}
@@ -377,10 +376,8 @@ func TestHeldStageProofRefusalCarriesTheMove(t *testing.T) {
 	e := newHeldProofEnv(t)
 	e.require(t, "console")
 	e.prove(t, e.pinnedSHA)
-	if err := StageArtifact(e.opt, "bab", "v1", "console", []byte("not the shipped bytes")); err != nil {
-		t.Fatal(err)
-	}
-	e.materialize(t, e.store)
+	down := stageStaleCopyKept(t, e.ctx, e.store, e.opt, "bab", "console", "v1", []byte("not the shipped bytes"))
+	e.materialize(t, down)
 	r, _ := ReadRefusal(HeldRefusalBase(e.bake), heldTestHost)
 	if r == nil || r.MoveOp != heldTestOp || r.Kind != RefusalNotProven {
 		t.Fatalf("refusal = %+v, want a not-proven record naming op %s", r, heldTestOp)
@@ -404,10 +401,8 @@ func TestHeldStageProofLeavesAnAdoptionRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := os.ReadFile(filepath.Join(RefusalDir(e.bake), heldTestHost+".json"))
-	if err := StageArtifact(e.opt, "bab", "v1", "console", []byte("not the shipped bytes")); err != nil {
-		t.Fatal(err)
-	}
-	err, _, _ := e.materialize(t, e.store)
+	down := stageStaleCopyKept(t, e.ctx, e.store, e.opt, "bab", "console", "v1", []byte("not the shipped bytes"))
+	err, _, _ := e.materialize(t, down)
 	if !errors.Is(err, ErrHeldNotProven) {
 		t.Fatalf("MaterializeHeld: %v, want ErrHeldNotProven", err)
 	}
@@ -426,10 +421,8 @@ func TestHeldStageProofSuccessRetiresTheMovesRefusal(t *testing.T) {
 	e := newHeldProofEnv(t)
 	e.require(t, "console")
 	e.prove(t, e.pinnedSHA)
-	if err := StageArtifact(e.opt, "bab", "v1", "console", []byte("not the shipped bytes")); err != nil {
-		t.Fatal(err)
-	}
-	e.materialize(t, e.store)
+	down := stageStaleCopyKept(t, e.ctx, e.store, e.opt, "bab", "console", "v1", []byte("not the shipped bytes"))
+	e.materialize(t, down)
 	if r, _ := ReadRefusal(HeldRefusalBase(e.bake), heldTestHost); r == nil {
 		t.Fatal("no refusal to retire")
 	}

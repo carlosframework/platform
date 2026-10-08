@@ -40,11 +40,13 @@ type routeLister interface {
 // sweepStagedVersions evicts the staged version trees nothing on this box
 // still names (discussion #111).
 //
+// genPath is the generations file (release.GenerationsPath of the data dir).
+//
 // It never fails the pass. Every failure path here declines to delete and
-// returns: an unreadable live dir or an unlistable registry means the pin set
-// is incomplete, and an incomplete pin set is how a running app loses its
+// returns: an unreadable live dir, an unlistable registry or an incomplete
+// generations file means the pin set is incomplete, and an incomplete pin set is how a running app loses its
 // binary. Freeing disk an hour later is cheap; deleting a live version is not.
-func sweepStagedVersions(reg routeLister, optDir string, grace time.Duration, now time.Time) {
+func sweepStagedVersions(reg routeLister, optDir, genPath string, grace time.Duration, now time.Time) {
 	pinned, err := release.LivePins(optDir)
 	if err != nil {
 		log.Printf("adopt: staged-version sweep skipped: %v", err)
@@ -66,6 +68,19 @@ func sweepStagedVersions(reg routeLister, optDir string, grace time.Duration, no
 		if r.PrevVersion != "" {
 			pinned[r.PrevVersion] = true
 		}
+	}
+	// Every live or pending generation the agent published (spec §8.5,
+	// ruling R19 item 1): a worker's captured build stays pinned after the
+	// live link and the row have both moved on. Neither file present is no
+	// generations; a file that does not read or whose publication did not
+	// finish is an incomplete pin set.
+	gens, err := release.GenerationVersions(genPath, optDir)
+	if err != nil {
+		log.Printf("adopt: staged-version sweep skipped: generations: %v", err)
+		return
+	}
+	for v := range gens {
+		pinned[v] = true
 	}
 	res, err := release.SweepStaged(optDir, pinned, grace, now)
 	if err != nil {
@@ -90,5 +105,5 @@ func sweepStagedVersions(reg routeLister, optDir string, grace time.Duration, no
 // sweepStagedVersionsPass is the RunAdopt entry point: the grace from the
 // environment, the clock from the wall.
 func sweepStagedVersionsPass(reg routeLister) {
-	sweepStagedVersions(reg, release.OptDir(), versionSweepGrace(os.Getenv), time.Now())
+	sweepStagedVersions(reg, release.OptDir(), release.GenerationsPath(dataDir()), versionSweepGrace(os.Getenv), time.Now())
 }
