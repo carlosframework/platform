@@ -559,12 +559,17 @@ func TestMoveMutationsAreOperatorOnly(t *testing.T) {
 	if claimBytes(t, fx, "acme.go.tito.io") != "" {
 		t.Fatal("a refused mutation wrote a claim")
 	}
-	// An operator reaches the resolve door, which has nothing to do yet.
+	// An operator reaches the resolve door. A retry with no move in flight
+	// is the guarded transition's own 409; a body that asks for nothing the
+	// door does yet is "nothing to resolve yet".
 	if err := fx.st.SetOperator("alice@keymail.dev", true); err != nil {
 		t.Fatal(err)
 	}
-	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/resolve", token, `{"retry":true}`); code != http.StatusConflict || !strings.Contains(out, "nothing to resolve yet") {
-		t.Fatalf("resolve as an operator = %d %s", code, out)
+	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/resolve", token, `{"retry":true}`); code != http.StatusConflict || errorText(out) != "no journaled move in flight" {
+		t.Fatalf("resolve --retry as an operator with no move = %d %s", code, out)
+	}
+	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/resolve", token, `{}`); code != http.StatusConflict || errorText(out) != "nothing to resolve yet" {
+		t.Fatalf("resolve with nothing asked as an operator = %d %s", code, out)
 	}
 }
 
@@ -1414,5 +1419,229 @@ func rewriteClaim(t *testing.T, fx *consoleFixture, host string, edit func(*host
 	}
 	if _, err := hostclaim.Update(context.Background(), fx.rel, obs, func(c *hostclaim.Claim) error { edit(c); return nil }); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Plan 4 Task 1 (ruling J20): the rollback, retry and declare-lost refusals
+// reach an operator as their recorded sentences, taken from the transitions
+// themselves, not the fixed sentence.
+func TestPhase1ConflictPassesPlan4Refusals(t *testing.T) {
+	g := provision.MoveGuard{ID: "mv_abcdefghijklmnopqrstuvwxyz", Incarnation: strings.Repeat("ab", 32)}
+	now := time.Date(2026, 10, 6, 9, 0, 0, 0, time.UTC)
+	const rb = "rb_abcdefghijklmnopqrstuvwxyz"
+	committed := &provision.Record{Region: "uk", Move: &provision.MoveState{ID: g.ID, Incarnation: g.Incarnation, From: "ie", To: "uk", State: provision.MoveCommitted}}
+	notStuck := &provision.Record{Region: "ie", Move: &provision.MoveState{ID: g.ID, Incarnation: g.Incarnation, From: "ie", To: "uk", State: provision.MoveReverting}}
+	cleaned := &provision.Record{Region: "ie", Move: &provision.MoveState{ID: g.ID, Incarnation: g.Incarnation, From: "ie", To: "uk", State: provision.MoveRollingBack,
+		Rollback: &provision.MoveRollback{ID: rb, TargetPhase: provision.RbTargetCleaned}}}
+	for want, err := range map[string]error{
+		provision.RefusedCommitted:        provision.MoveRollBack(g, rb, provision.RollbackLandingDeadline, now)(committed),
+		provision.RefusedNotStuck:         provision.MoveRetry(g)(notStuck),
+		provision.RefusedNothingToDeclare: provision.MoveRollbackTargetLost(g, "control/losses/x.json", now)(cleaned),
+	} {
+		if !errors.Is(err, provision.ErrMoveConflict) {
+			t.Fatalf("%q: %v", want, err)
+		}
+		if got := phase1Conflict(err); got != want {
+			t.Fatalf("phase1Conflict(%v) = %q, want %q", err, got, want)
+		}
+	}
+	// Ruling J9 (fix round 1): the four reasons Plan 4 records are spoken as
+	// their recorded sentences too, not the fixed one.
+	for _, reason := range []string{provision.RollbackDeclaredLost, provision.StuckBaselineMismatch, provision.StuckRecoveryProbeAttempts, provision.StuckRevertProbeBudget,
+		provision.StuckReturnFilesOccupied, provision.StuckReturnInstallMismatch, provision.StuckReturnUnknownStamp,
+		provision.StuckReturnTargetDatabase, provision.StuckReturnTargetChanged, provision.StuckReturnTargetFiles} {
+		err := fmt.Errorf("%w: %s", provision.ErrMoveConflict, reason)
+		if got := phase1Conflict(err); got != reason {
+			t.Fatalf("phase1Conflict(%v) = %q, want %q", err, got, reason)
+		}
+	}
+}
+
+// stuckMove is a move journal stuck in the given way, as the box's own
+// transitions leave one (MoveMarkStuck), for the resolve door to act on.
+func stuckMove(t *testing.T, fx *consoleFixture, setup func(*provision.MoveState), reason string) provision.MoveGuard {
+	t.Helper()
+	g := provision.MoveGuard{ID: "mv_abcdefghijklmnopqrstuvwxyz", Incarnation: strings.Repeat("ab", 32)}
+	ctx := context.Background()
+	if _, err := provision.SetRecordMove(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io", func(rec *provision.Record) error {
+		rec.Move = &provision.MoveState{ID: g.ID, Incarnation: g.Incarnation, From: "ie", To: "uk", Cut: "auto", RequestedAt: time.Now().UTC()}
+		setup(rec.Move)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if reason != "" {
+		if _, err := provision.SetRecordMove(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MoveMarkStuck(g, reason)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return g
+}
+
+// resolveRetryBody is the resolve door's retry request.
+const resolveRetryBody = `{"retry":true}`
+
+// TestResolveRetryFromStuckOnly (Plan 4 Task 7, §7.10): the resolve door's
+// {"retry": true} runs provision.MoveRetry under the guard from the record,
+// and answers 409 unless the move is stuck. The retry clears the stuck
+// reason only; the box resumes at the phase StuckAt names. The answer is
+// the flat view, which carries no reason.
+func TestResolveRetryFromStuckOnly(t *testing.T) {
+	fx, token := operatorInstanceFixture(t, "code-inst-move-retry")
+	m := titoManifest()
+	m.Regions = nil
+	m.Pool = ""
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+	ctx := context.Background()
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, out)
+	}
+	resolveURL := u + "/acme.go.tito.io/move/resolve"
+	const rb = "rb_abcdefghijklmnopqrstuvwxyz"
+	read := func() *provision.Record {
+		t.Helper()
+		rec, err := provision.GetRecord(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	moveBytes := func() string {
+		t.Helper()
+		b, err := json.Marshal(read().Move)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	clear := func() {
+		t.Helper()
+		if _, err := provision.SetRecordMove(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io", func(rec *provision.Record) error { rec.Move = nil; return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	serial := func() string {
+		t.Helper()
+		b, _, err := fx.rel.Get(ctx, "control/serial")
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	}
+
+	// No move in flight: the guarded transition's own 409, nothing written.
+	if code, _, out := rawReq(t, http.MethodPost, resolveURL, token, resolveRetryBody); code != http.StatusConflict || errorText(out) != "no journaled move in flight" {
+		t.Fatalf("retry with no move = %d %s", code, out)
+	}
+
+	// A move that is not stuck is refused with the recorded sentence and
+	// writes nothing, in every state a move can be in.
+	for _, c := range []struct {
+		name  string
+		setup func(*provision.MoveState)
+	}{
+		{"preparing", func(m *provision.MoveState) { m.State = provision.MovePreparing }},
+		{"ready", func(m *provision.MoveState) { m.State = provision.MoveReady }},
+		{"cutting", func(m *provision.MoveState) { m.State, m.CutPhase = provision.MoveCutting, provision.CutAdmitted }},
+		{"aborting", func(m *provision.MoveState) { m.State = provision.MoveAborting }},
+		{"landing", func(m *provision.MoveState) { m.State = provision.MoveLanding }},
+		{"committed", func(m *provision.MoveState) { m.State = provision.MoveCommitted }},
+		{"rolling back", func(m *provision.MoveState) {
+			m.State, m.Rollback = provision.MoveRollingBack, &provision.MoveRollback{ID: rb, SourcePhase: provision.RbSourceVerified}
+		}},
+		{"reverting", func(m *provision.MoveState) { m.State = provision.MoveReverting }},
+	} {
+		stuckMove(t, fx, c.setup, "")
+		before, ser := moveBytes(), serial()
+		if code, _, out := rawReq(t, http.MethodPost, resolveURL, token, resolveRetryBody); code != http.StatusConflict || errorText(out) != provision.RefusedNotStuck {
+			t.Fatalf("retry of a move that is %s = %d %s, want %q", c.name, code, out, provision.RefusedNotStuck)
+		}
+		if moveBytes() != before || serial() != ser {
+			t.Fatalf("a refused retry of a move that is %s wrote", c.name)
+		}
+		clear()
+	}
+
+	// A body that asks for no retry changes nothing, and a stuck move stays
+	// stuck. A body that is not JSON is the family's 400.
+	stuckMove(t, fx, func(m *provision.MoveState) {
+		m.State, m.Rollback = provision.MoveRollingBack, &provision.MoveRollback{ID: rb, Reason: provision.RollbackLandingDeadline, TargetPhase: provision.RbTargetCleaned, SourcePhase: provision.RbSourceVerified}
+	}, provision.StuckBaselineMismatch)
+	before := moveBytes()
+	for _, body := range []string{`{}`, `{"retry":false}`} {
+		if code, _, out := rawReq(t, http.MethodPost, resolveURL, token, body); code != http.StatusConflict || errorText(out) != "nothing to resolve yet" {
+			t.Fatalf("resolve %s = %d %s", body, code, out)
+		}
+	}
+	if code, _, out := rawReq(t, http.MethodPost, resolveURL, token, `{"retry":`); code != http.StatusBadRequest {
+		t.Fatalf("resolve with a broken body = %d %s", code, out)
+	}
+	if moveBytes() != before {
+		t.Fatal("a resolve that asked for no retry wrote")
+	}
+	clear()
+
+	// Stuck rollbacks: each returns to the source phase StuckAt names, with
+	// the stuck reason cleared and every other field kept.
+	for _, c := range []struct {
+		name, reason, at string
+	}{
+		{"a baseline mismatch", provision.StuckBaselineMismatch, provision.RbSourceVerified},
+		{"a recovery probe out of attempts", provision.StuckRecoveryProbeAttempts, provision.RbSourceProbing},
+	} {
+		stuckMove(t, fx, func(m *provision.MoveState) {
+			m.State, m.Reason = provision.MoveRollingBack, provision.RollbackLandingDeadline
+			m.Rollback = &provision.MoveRollback{ID: rb, Reason: provision.RollbackLandingDeadline, TargetPhase: provision.RbTargetCleaned, SourcePhase: c.at}
+		}, c.reason)
+		stuck := read().Move
+		if stuck.State != provision.MoveStuck || stuck.StuckReason != c.reason || stuck.Rollback.StuckAt != c.at {
+			t.Fatalf("%s: setup %+v %+v", c.name, stuck, stuck.Rollback)
+		}
+		ser := serial()
+		code, _, out := rawReq(t, http.MethodPost, resolveURL, token, resolveRetryBody)
+		if code != http.StatusAccepted {
+			t.Fatalf("retry after %s = %d %s", c.name, code, out)
+		}
+		var view map[string]any
+		if err := json.Unmarshal([]byte(out), &view); err != nil {
+			t.Fatal(err)
+		}
+		if len(view) != 3 || view["state"] != provision.MoveRollingBack || view["target"] != "uk" || view["updated_at"] == nil {
+			t.Fatalf("retry after %s answered %s, want the flat view in rolling_back", c.name, out)
+		}
+		got := read().Move
+		want := *stuck
+		want.State, want.StuckReason, want.UpdatedAt = provision.MoveRollingBack, "", got.UpdatedAt
+		rbWant := *stuck.Rollback
+		rbWant.SourcePhase, rbWant.StuckAt = c.at, ""
+		want.Rollback = &rbWant
+		if !reflect.DeepEqual(*got, want) {
+			t.Fatalf("retry after %s:\n got %+v / %+v\nwant %+v / %+v", c.name, *got, *got.Rollback, want, rbWant)
+		}
+		if serial() == ser {
+			t.Fatalf("retry after %s did not bump the serial, so the box would not notice", c.name)
+		}
+		// Not stuck any more: a second retry is refused.
+		if code, _, out := rawReq(t, http.MethodPost, resolveURL, token, resolveRetryBody); code != http.StatusConflict || errorText(out) != provision.RefusedNotStuck {
+			t.Fatalf("second retry after %s = %d %s", c.name, code, out)
+		}
+		clear()
+	}
+
+	// A stuck revert has no rollback to return to: it goes back to
+	// reverting, and keeps the cause the revert recorded.
+	stuckMove(t, fx, func(m *provision.MoveState) {
+		m.State, m.Reason = provision.MoveReverting, provision.RevertCutDeadline
+	}, provision.StuckRevertProbeBudget)
+	if got := read().Move; got.State != provision.MoveStuck || got.StuckReason != provision.StuckRevertProbeBudget {
+		t.Fatalf("revert setup %+v", got)
+	}
+	code, _, out := rawReq(t, http.MethodPost, resolveURL, token, resolveRetryBody)
+	if code != http.StatusAccepted || !strings.Contains(out, `"state":"reverting"`) {
+		t.Fatalf("retry of a stuck revert = %d %s", code, out)
+	}
+	if got := read().Move; got.State != provision.MoveReverting || got.StuckReason != "" || got.Reason != provision.RevertCutDeadline || got.Rollback != nil {
+		t.Fatalf("a retried revert %+v", got)
 	}
 }

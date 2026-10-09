@@ -8,18 +8,13 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/hostwrite"
-	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
-	"github.com/carlosframework/platform/internal/moves/archive"
-	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -35,7 +30,10 @@ import (
 // decision, the claim follows it). Nothing is carried in memory between
 // passes but the own-location lease (building through published): every
 // phase resumes from the record, the claim, this box's own bucket and the
-// op journal (moves.Journal, <DataDir>/.moves/<host>/<op>/).
+// op journal (moves.Journal, <DataDir>/.moves/<host>/<op>/). checking is
+// the landing's own; parking to restored run in the generation installer
+// the dirty return shares (movesinstall.go, Plan 4 Task 3), bound to this
+// landing by installSource.
 //
 // Phase names (ruling G8, the cut's convention). A record at X means every
 // phase before X is complete and X's own work may have begun; a replay of X
@@ -114,6 +112,7 @@ const (
 	landStepVerify        = "verify"         // the restore-verification entry is gone
 	landStepFilesManifest = "files_manifest" // the prepared files manifest (C8; skipped until it exists)
 	landStepFilesGen      = "files_gen"      // .files-gen written
+	landStepPreInstall    = "pre_install"    // the database's siblings absent before its install (JSON preInstall)
 )
 
 // landingFilesManifestSkipped is what the files_manifest step records while
@@ -127,7 +126,6 @@ type landingRun struct {
 	rec   provision.Record
 	g     provision.MoveGuard
 	guard hostguard.Guard
-	local park.Local
 }
 
 // landingArmed reports whether this box can run the landing: every hook
@@ -143,6 +141,18 @@ func landingArmed(cfg moveCfg) bool {
 // landingPass is the MoveLanding arm of phase1MoveRound.
 func (w *movesWorker) landingPass(ctx context.Context, s release.Store, rec provision.Record) error {
 	cfg := w.cfg
+	// The rollback decision (movesrollback.go, J10, J11): a recorded mark
+	// or the landing's deadline, at any phase, armed or not. A landing the
+	// decision took is abandoned, and with it the location's lease a build
+	// keeps across passes (building through published): it is released
+	// here, before the pass ends, or the target's cleaning could never take
+	// the same lease (the final review's finding 2).
+	if done, err := w.rollBackLanding(ctx, s, rec); done || err != nil {
+		if done {
+			releaseOwnLease(w, rec.Host)
+		}
+		return err
+	}
 	if !landingArmed(cfg) {
 		w.notice(rec.Host+"#landing", "moves: %s: the landing of %s waits: this box's landing is not armed (claim Plan 6b's regional runner and Plan 5's park view are needed)", rec.Host, rec.Move.ID)
 		return nil
@@ -151,14 +161,6 @@ func (w *movesWorker) landingPass(ctx context.Context, s release.Store, rec prov
 	l.guard = cfg.Guard
 	if l.guard.Claims == nil {
 		l.guard.Claims = hostguard.StoreReader{Store: s}
-	}
-	l.local = cfg.Local
-	l.local.Guard, l.local.Claims = l.guard, s
-	if l.local.Box == "" {
-		l.local.Box = cfg.Box
-	}
-	if l.local.Authorize == nil {
-		l.local.Authorize = l.authorizeChore
 	}
 	defer l.settleLease()
 	for i := 0; i < landingStepsPerPass; i++ {
@@ -196,7 +198,8 @@ func (l *landingRun) step(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	if m.Reason != "" {
-		l.w.notice(l.rec.Host+"#rollback", "moves: %s: landing %s is marked for rollback (%s); the rollback is Plan 4's", l.rec.Host, l.g.ID, m.Reason)
+		// Marked: the next pass's rollback decision (rollBackLanding) rolls
+		// it back; markRollback nudged the serial for it.
 		return false, nil
 	}
 	if landingBefore(m.LandingPhase, provision.LandRestored) && l.pastDeadline() {
@@ -205,16 +208,10 @@ func (l *landingRun) step(ctx context.Context) (bool, error) {
 	switch m.LandingPhase {
 	case provision.LandChecking:
 		return l.checking(ctx)
-	case provision.LandParking:
-		return l.parking(ctx)
-	case provision.LandBuilding:
-		return l.building(ctx)
-	case provision.LandPublished:
-		return l.published(ctx)
-	case provision.LandLocal:
-		return l.local_(ctx)
-	case provision.LandConfigured:
-		return l.configured(ctx)
+	case provision.LandParking, provision.LandBuilding, provision.LandPublished, provision.LandLocal, provision.LandConfigured:
+		// parking to restored are the shared installer's (movesinstall.go).
+		advanced, _, err := installGeneration(ctx, l.s, l.w, l.rec, l.installSource())
+		return advanced, err
 	case provision.LandRestored:
 		// The install is complete and the probe's (Plan 3). The one thing
 		// still this pass's is the claim half of the last CAS: a crash after
@@ -426,23 +423,6 @@ func (l *landingRun) journal() (*moves.Journal, error) {
 	return moves.ReadJournal(l.cfg().DataDir, l.rec.Host, l.g.ID)
 }
 
-func (l *landingRun) journalDir() string {
-	return moves.JournalDir(l.cfg().DataDir, l.rec.Host, l.g.ID)
-}
-
-// buildDir is BuildGeneration's scratch, <JournalDir>/build/ (ruling G34),
-// on the data disk so the result renames into DBPath.
-func (l *landingRun) buildDir() string { return filepath.Join(l.journalDir(), "build") }
-
-// versioned is this box's own bucket by exact version.
-func (l *landingRun) versioned(ctx context.Context) (lease.VersionedStore, error) {
-	cfg := l.cfg()
-	if cfg.Versioned == nil {
-		return nil, errors.New("no versioned store on this box")
-	}
-	return cfg.Versioned(ctx, cfg.OwnBucket, cfg.OwnBucketRegion)
-}
-
 // ensureLocalDirs creates the two directories the host guard and park.Local
 // require under the data directory (hostguard/ for the installation record,
 // .parked/ for retired artifacts). On a box with claims on they exist
@@ -594,195 +574,6 @@ func (l *landingRun) checking(ctx context.Context) (bool, error) {
 	return l.advance(ctx, provision.LandChecking, provision.LandParking, nil)
 }
 
-// parking (§7.6, D6): whatever an earlier stay of this incarnation left at
-// holder.location in this box's own bucket is parked before the build
-// writes beside it, one park-generation chore per generation (the origin as
-// @root), scoped to the location with the flip's time as the evidence
-// horizon. Each chore is run once per pass through the park engine, which
-// takes the location's lease itself (ErrPending is the expected answer: the
-// acknowledgement waits for the horizon, and is C4's runner's); the phase
-// advances once every chore's manifest exists and its deletion set is gone
-// (Engine.Parked). Per-generation chores are what let the acknowledgement
-// finish after the probe makes the new generation live here.
-//
-// A replay finds parking and continues from the claim: the residue list is
-// journalled so the chores are the same ones, the queue is idempotent per
-// generation, and Engine.Run resumes a chore from its manifest.
-func (l *landingRun) parking(ctx context.Context) (bool, error) {
-	cfg := l.cfg()
-	host, id := l.rec.Host, l.g.ID
-	obs, err := l.syncClaimPhase(ctx)
-	if err != nil {
-		return false, err
-	}
-	if err := l.requirePhase(obs, provision.LandParking); err != nil {
-		return false, err
-	}
-	holder := *obs.Claim.Holder
-	location := strings.TrimSuffix(holder.Location, "/")
-	vs, err := l.versioned(ctx)
-	if err != nil {
-		return false, err
-	}
-	j, err := l.journal()
-	if err != nil {
-		return false, err
-	}
-	var gens []string
-	if raw, ok := j.Steps[landStepResidue]; ok {
-		if err := json.Unmarshal([]byte(raw), &gens); err != nil {
-			return false, fmt.Errorf("the journal's residue list: %w", err)
-		}
-	} else {
-		objs, err := vs.ListVersions(ctx, cfg.OwnBucket, location+"/")
-		if err != nil {
-			return false, fmt.Errorf("list %s: %w", location, err)
-		}
-		seen := map[string]bool{}
-		for _, o := range objs {
-			if o.Key == location+"/lock.json" {
-				continue
-			}
-			g, ok := landingGenerationOf(location, o.Key)
-			if !ok {
-				return false, fmt.Errorf("%s is not an object of a generation this landing can classify", o.Key)
-			}
-			if g == id || g == landingMarkerGeneration {
-				// The landing's own generation is never residue, and the
-				// marker is superseded by the probe, never parked.
-				continue
-			}
-			if g == "" {
-				g = hostclaim.RootGeneration
-			}
-			seen[g] = true
-		}
-		for g := range seen {
-			gens = append(gens, g)
-		}
-		sort.Strings(gens)
-		body, err := json.Marshal(gens)
-		if err != nil {
-			return false, err
-		}
-		j.Phase = provision.LandParking
-		j.Mark(landStepResidue, string(body))
-		if err := j.Write(cfg.DataDir); err != nil {
-			return false, err
-		}
-	}
-	if len(gens) == 0 {
-		return l.advance(ctx, provision.LandParking, provision.LandBuilding, nil)
-	}
-	if l.rec.Move.FlippedAt == nil {
-		return false, fmt.Errorf("move %s: the record has no flip time", id)
-	}
-	scope := hostclaim.ParkScope{Location: location, Incarnation: holder.Incarnation, EvidenceAt: l.rec.Move.FlippedAt.UTC(), RequestLimit: landingRequestLimit}
-	if obs, err = hostclaim.Update(ctx, l.s, obs, hostclaim.QueueResidueParks(id, cfg.Region, scope, gens, obligationID)); err != nil {
-		return false, fmt.Errorf("queue the residue parks: %w", err)
-	}
-	if err := l.fault("after-residue-queued"); err != nil {
-		return false, err
-	}
-	eng := l.engine(vs)
-	pending := 0
-	for _, o := range obs.Claim.Obligations {
-		if o.Op != id || o.Kind != "park-generation" || o.Region != cfg.Region {
-			continue
-		}
-		w := park.Work{Host: host, ID: o.ID, Op: id}
-		if err := eng.Run(ctx, w); err != nil && !errors.Is(err, park.ErrPending) {
-			return false, fmt.Errorf("park generation %s: %w", o.Generation, err)
-		}
-		parked, err := eng.Parked(ctx, w)
-		if errors.Is(err, park.ErrChanged) {
-			continue // acknowledged already
-		}
-		if err != nil {
-			return false, fmt.Errorf("park generation %s: %w", o.Generation, err)
-		}
-		if !parked {
-			pending++
-		}
-	}
-	if pending > 0 {
-		l.w.notice(host+"#parking", "moves: %s: %d residue park(s) are not complete yet", host, pending)
-		return false, nil
-	}
-	return l.advance(ctx, provision.LandParking, provision.LandBuilding, nil)
-}
-
-// building (§7.6, §5.1 step 2): the generation built from the seal's pinned
-// replica versions under the location's lease (moves.BuildGeneration: the
-// intent, the snapshot, the anchor, the completed install manifest, every
-// one create-only), with the result left at <JournalDir>/build/<host>.db
-// for the restore. The manifest goes into the journal.
-//
-// A replay finds building and builds again: BuildGeneration reuses what it
-// finds under the generation's keys and refuses anything it did not make.
-func (l *landingRun) building(ctx context.Context) (bool, error) {
-	cfg := l.cfg()
-	host, id := l.rec.Host, l.g.ID
-	obs, err := l.syncClaimPhase(ctx)
-	if err != nil {
-		return false, err
-	}
-	if err := l.requirePhase(obs, provision.LandBuilding); err != nil {
-		return false, err
-	}
-	holder := *obs.Claim.Holder
-	held, waiting, err := l.lease(ctx, holder)
-	if waiting || err != nil {
-		return false, err
-	}
-	seal, err := journalledSeal(obs.Claim)
-	if err != nil {
-		return false, err
-	}
-	src := l.rec.Move.Source
-	if src == nil || seal.N != src.FinalTXID {
-		return false, fmt.Errorf("move %s: the seal is at TXID %d and the record at %d", id, seal.N, srcTXID(src))
-	}
-	vs, err := l.versioned(ctx)
-	if err != nil {
-		return false, err
-	}
-	if err := held.Check(ctx); err != nil {
-		return false, fmt.Errorf("the location's lease: %w", err)
-	}
-	// Every generation request runs under live lease authority (fix round
-	// 1, item 3): the store checks the lease before each call, as the cut's
-	// guarded writes check theirs, the requests run under a context the
-	// lease's loss cancels (leaseContext, fix round 2), and the lease is
-	// checked again before the build's completion is recorded.
-	m, err := moves.BuildGeneration(leaseContext(ctx, held), moves.BuildInputs{Store: leasedStore{VersionedStore: vs, check: held.Check}, Bucket: cfg.OwnBucket, Source: seal.Replica, N: seal.N,
-		GenerationPrefix: moves.GenerationPrefix(holder.Location, id), Op: id, Host: host, WorkDir: l.buildDir(), Now: cfg.Now})
-	if err != nil {
-		return false, fmt.Errorf("build the generation: %w", err)
-	}
-	if err := held.Check(ctx); err != nil {
-		return false, fmt.Errorf("the location's lease after the build: %w", err)
-	}
-	body, err := json.Marshal(m)
-	if err != nil {
-		return false, err
-	}
-	j, err := l.journal()
-	if err != nil {
-		return false, err
-	}
-	j.Phase = provision.LandBuilding
-	j.Mark(landStepInstall, string(body))
-	if err := j.Write(cfg.DataDir); err != nil {
-		return false, err
-	}
-	if err := l.fault("after-build"); err != nil {
-		return false, err
-	}
-	log.Printf("moves: %s: generation %s built at TXID %d", host, id, m.N)
-	return l.advance(ctx, provision.LandBuilding, provision.LandPublished, nil)
-}
-
 func srcTXID(src *provision.MoveSource) uint64 {
 	if src == nil {
 		return 0
@@ -790,287 +581,64 @@ func srcTXID(src *provision.MoveSource) uint64 {
 	return src.FinalTXID
 }
 
-// published (§7.6): the build is complete and recorded; generation.json is
-// not written here (R10-3: the probe's cold admission publishes it). The
-// journal records the phase, the record advances to local and the location's
-// lease is released: the build was the only writer that needed it.
-func (l *landingRun) published(ctx context.Context) (bool, error) {
-	obs, err := l.syncClaimPhase(ctx)
-	if err != nil {
-		return false, err
-	}
-	if err := l.requirePhase(obs, provision.LandPublished); err != nil {
-		return false, err
-	}
-	j, err := l.journal()
-	if err != nil {
-		return false, err
-	}
-	if !j.Done(landStepInstall) {
-		return false, fmt.Errorf("move %s: published without an install manifest in the journal", l.g.ID)
-	}
-	j.Phase = provision.LandPublished
-	j.Mark(landStepPublished, l.cfg().Now().UTC().Format(time.RFC3339Nano))
-	if err := j.Write(l.cfg().DataDir); err != nil {
-		return false, err
-	}
-	ok, err := l.advance(ctx, provision.LandPublished, provision.LandLocal, nil)
-	if ok {
-		l.releaseLease()
-	}
-	return ok, err
-}
-
-// local (§7.6), each sub-step journalled and skipped on a replay once done,
-// in this order (round-2 finding 8): (1) the installation record must be at
-// F; (2) an earlier stay's artifacts tagged S' are parked into .parked/
-// through park.Local (which refuses a path tagged with another stamp), or a
-// park-local left with nothing to retire is completed; (3) the sealed
-// archive, read by exact version and verified, is extracted into this op's
-// own staging, <JournalDir>/extract/, and then, inside the host guard, moved
-// to the files directory and <host>.env when nothing this landing did not
-// write is there (installFiles: the landing never deletes at the live
-// paths, final review finding 1; a retry clears only its staging); (4) the
-// new paths are registered under F; (5) the timers
-// table is the sealed snapshot with its registrations, the carried columns
-// are set and the restore-verification entry removed; (6) the prepared
-// files manifest, skipped with a log line until C8 exists; (7) the files
-// directory is synced and .files-gen written last, so its presence vouches
-// for every step before it.
-//
-// A replay finds local and finishes what the journal does not record;
-// nothing here is read by the probe before .files-gen exists.
-func (l *landingRun) local_(ctx context.Context) (bool, error) {
-	cfg := l.cfg()
-	host, id := l.rec.Host, l.g.ID
-	obs, err := l.syncClaimPhase(ctx)
-	if err != nil {
-		return false, err
-	}
-	if err := l.requirePhase(obs, provision.LandLocal); err != nil {
-		return false, err
-	}
-	holder := *obs.Claim.Holder
-	src := l.rec.Move.Source
-	if src == nil || src.Files == nil {
-		return false, fmt.Errorf("move %s: the record has no source baselines", id)
-	}
-	seal, err := journalledSeal(obs.Claim)
-	if err != nil {
-		return false, err
-	}
-	j, err := l.journal()
-	if err != nil {
-		return false, err
-	}
-	j.Phase = provision.LandLocal
-	mark := func(step, value string) error {
-		j.Mark(step, value)
-		if err := j.Write(cfg.DataDir); err != nil {
-			return err
-		}
-		return l.fault("after-" + step)
-	}
-	captured, err := l.capture(holder)
-	if err != nil {
-		return false, err
-	}
-	if !j.Done(landStepRetired) {
-		if raw, ok := j.Steps[landStepPrevious]; ok {
-			earlier, err := strconv.ParseUint(raw, 10, 64)
-			if err != nil || earlier == 0 {
-				return false, fmt.Errorf("the journal's previous stamp %q", raw)
-			}
-			var chore *hostclaim.Obligation
-			for i := range obs.Claim.Obligations {
-				if o := &obs.Claim.Obligations[i]; o.Op == id && o.Kind == "park-local" && o.Box == cfg.Box {
-					chore = o
+// installSource binds the shared installer (movesinstall.go) to this
+// landing: the claim follows each record step (syncClaimPhase walks it,
+// mirrorPhase writes it), the claim check is the landing op at the phase
+// with this box executing, the record check a landing at the phase with no
+// rollback reason, the refusal the rollback marker (Plan 4's rollback
+// transition replaces markRollback), the phase advance MoveLandingPhase
+// stamping landing.installed_db_sha256 at the end of configured, and the
+// generation, the hold and the archive all the move id's.
+func (l *landingRun) installSource() installSource {
+	m := l.rec.Move
+	return installSource{
+		OpID: l.g.ID, Host: l.rec.Host, Role: roleTarget, Name: "landing",
+		Lane: moves.StagingPrefix(l.rec.Host, l.g.ID), Seal: journalledSeal, Baseline: m.Source,
+		GenerationOp: l.g.ID, HoldOp: l.g.ID, PinInputs: m.Inputs,
+		Phases: [6]string{provision.LandParking, provision.LandBuilding, provision.LandPublished,
+			provision.LandLocal, provision.LandConfigured, provision.LandRestored},
+		Phase: func(from, to string, st installStamp) func(*provision.Record) error {
+			var stamp func(*provision.MoveState)
+			if sha := st.InstalledDBSHA256; sha != "" {
+				stamp = func(m *provision.MoveState) {
+					if m.Landing == nil {
+						m.Landing = &provision.MoveLandingJournal{}
+					}
+					m.Landing.InstalledDBSHA256 = sha
 				}
 			}
-			switch {
-			case chore != nil && hostclaim.InventoryHasStamp(obs.Claim, cfg.Box, earlier):
-				if err := l.local.RetireArtifacts(ctx, host, captured, chore.ID, id, earlier); err != nil {
-					return false, fmt.Errorf("retire the earlier stay's artifacts: %w", err)
-				}
-				log.Printf("moves: %s: the earlier stay's artifacts (stamp %d) are parked", host, earlier)
-			case chore != nil:
-				if _, err := hostclaim.Update(ctx, l.s, obs, hostclaim.CompleteLocalPark(id, cfg.Box, earlier)); err != nil {
-					return false, fmt.Errorf("complete the local park: %w", err)
-				}
+			return provision.MoveLandingPhase(l.g, from, to, stamp)
+		},
+		Mirror:     l.mirrorPhase,
+		Sync:       l.syncClaimPhase,
+		ClaimCheck: l.landingCheck,
+		RecordPhase: func(rec *provision.Record) (string, error) {
+			m := rec.Move
+			if m == nil || m.ID != l.g.ID || m.Incarnation != l.g.Incarnation || m.State != provision.MoveLanding || m.Reason != "" {
+				return "", fmt.Errorf("%w: the record is no longer landing %s", errLandingChanged, l.g.ID)
 			}
-		}
-		if err := mark(landStepRetired, ""); err != nil {
-			return false, err
-		}
+			return m.LandingPhase, nil
+		},
+		Refuse: func(ctx context.Context, why installRefusal) (bool, string, error) {
+			var reason string
+			switch why {
+			case refuseFilesOccupied:
+				reason = provision.RollbackFilesOccupied
+			case refuseInstallMismatch:
+				reason = provision.RollbackInstallMismatch
+			case refuseConfigChanged:
+				reason = provision.RollbackConfigChanged
+			case refuseDeadline:
+				reason = provision.RollbackLandingDeadline
+			default:
+				return false, "", fmt.Errorf("move %s: a landing has no refusal %d", l.g.ID, why)
+			}
+			ok, err := l.markRollback(ctx, reason)
+			if !ok {
+				return false, "", err
+			}
+			return true, reason, err
+		},
+		PastDeadline: l.pastDeadline,
 	}
-	dir, envPath := cfg.FilesDir(host)
-	if !j.Done(landStepExtracted) {
-		outcome, err := l.installFiles(ctx, j, mark, captured, seal, *src.Files, dir, envPath)
-		switch {
-		case err != nil:
-			return false, err
-		case outcome == restoreMarked:
-			return true, nil // the record changed: the rollback marker
-		case outcome == restoreWaiting:
-			return false, nil
-		}
-	}
-	if !j.Done(landStepInventory) {
-		paths := []string{host + ".db", host + ".db.gen", host, host + ".env"}
-		if err := l.local.RecordInventory(ctx, host, captured, "flat", paths, l.landingCheck(provision.LandLocal)); err != nil {
-			return false, fmt.Errorf("record the inventory: %w", err)
-		}
-		if err := mark(landStepInventory, ""); err != nil {
-			return false, err
-		}
-	}
-	if !j.Done(landStepTimers) {
-		rows, err := l.sealedTimers(ctx, seal, src.TimersSHA256)
-		if err != nil {
-			return false, err
-		}
-		if err := cfg.ReplaceTimers(ctx, host, rows); err != nil {
-			return false, fmt.Errorf("replace the timers: %w", err)
-		}
-		if err := mark(landStepTimers, strconv.Itoa(len(rows))); err != nil {
-			return false, err
-		}
-	}
-	if !j.Done(landStepColumns) {
-		if err := cfg.SetReplication(host, src.Replication); err != nil {
-			return false, fmt.Errorf("set replication: %w", err)
-		}
-		if err := cfg.SetNextDue(host, src.NextDue); err != nil {
-			return false, fmt.Errorf("set next_due: %w", err)
-		}
-		if err := mark(landStepColumns, ""); err != nil {
-			return false, err
-		}
-	}
-	if !j.Done(landStepVerify) {
-		if err := cfg.RemoveVerifyEntry(ctx, l.s, host); err != nil {
-			return false, fmt.Errorf("remove the restore-verification entry: %w", err)
-		}
-		if err := mark(landStepVerify, ""); err != nil {
-			return false, err
-		}
-	}
-	if !j.Done(landStepFilesManifest) {
-		// Spec rev 7.22 §7.6 (L17, R19-1): the prepared files manifest under
-		// files/g-<move id>/ in the location, bound to {location, g-<op>, op,
-		// F}. Its build (C8, files.BuildPrepared) is not on main; until it
-		// is, the step is recorded as skipped and the probe's admission
-		// establishes the files baseline (Plan 3).
-		log.Printf("moves: %s: %s", host, landingFilesManifestSkipped)
-		if err := mark(landStepFilesManifest, landingFilesManifestSkipped); err != nil {
-			return false, err
-		}
-	}
-	if err := l.fault("before-files-gen"); err != nil {
-		return false, err
-	}
-	marker, err := json.Marshal(filesGenMarker{Op: id, Incarnation: holder.Incarnation})
-	if err != nil {
-		return false, err
-	}
-	placed, err := journalledStaged(j, landStepFilesPlaced)
-	if err != nil {
-		return false, err
-	}
-	// The marker goes into the files directory this landing placed, and
-	// only while the installation is still this landing's (final review,
-	// finding 2): inside the guard, the directory is the receipt's.
-	if err := l.guarded(ctx, captured, provision.LandLocal, func() error {
-		if ok, err := sameIdentity(dir, placed.Files); err != nil || !ok {
-			return fmt.Errorf("%w: %s is not the files directory this landing placed (%v)", errLandingChanged, dir, err)
-		}
-		if err := syncPath(dir); err != nil {
-			return err
-		}
-		return writeFileAtomic(filepath.Join(dir, archive.MarkerName), marker, 0o644)
-	}); err != nil {
-		return false, fmt.Errorf("write %s: %w", archive.MarkerName, err)
-	}
-	if err := mark(landStepFilesGen, ""); err != nil {
-		return false, err
-	}
-	log.Printf("moves: %s: files, environment, timers and columns installed; %s written", host, archive.MarkerName)
-	return l.advance(ctx, provision.LandLocal, provision.LandConfigured, nil)
-}
-
-// configured (§7.6, §9.1, §9.2): the held row rendered (RenderHeld, the
-// move-bound ack), its bundle and overlay etags required to be the ones
-// pinned at readiness (else the rollback marker, "configuration changed
-// during the move"); the pinned release live and proven for the held row
-// through Plan 1's T7 hook (ruling G4: "waiting for the root stage pass"
-// waits, anything else waits until the landing's deadline marks the
-// rollback);
-// then the install the brief lists under `restored`: the built database's
-// sha256 against the manifest, lease.CheckDB, the rename into DBPath (G34),
-// <dbPath>.gen through hostbox's marker writer naming the prepared
-// generation (ruling G2), and the CAS to restored stamping
-// landing.installed_db_sha256.
-//
-// A replay finds configured and does it all again: the render and the
-// release check are idempotent reads and writes of the same bytes; a
-// database already at DBPath with the manifest's sha256 is this landing's
-// own install, so only the marker is written again.
-func (l *landingRun) configured(ctx context.Context) (bool, error) {
-	cfg := l.cfg()
-	host, id := l.rec.Host, l.g.ID
-	obs, err := l.syncClaimPhase(ctx)
-	if err != nil {
-		return false, err
-	}
-	if err := l.requirePhase(obs, provision.LandConfigured); err != nil {
-		return false, err
-	}
-	in := l.rec.Move.Inputs
-	if in == nil {
-		return false, fmt.Errorf("move %s: the record has no pinned inputs", id)
-	}
-	rt, err := l.route()
-	if err != nil {
-		return false, err
-	}
-	hr, err := cfg.RenderHeld(ctx, l.s, rt, id)
-	if err != nil {
-		return false, fmt.Errorf("render the held row: %w", err)
-	}
-	if !sameBundle(hr.BundleETags, in.BundleETags) || hr.OverlayETag != in.OverlayETag {
-		log.Printf("moves: %s: the render's etags (%v, overlay %q) are not the pinned ones (%v, overlay %q)", host, hr.BundleETags, hr.OverlayETag, in.BundleETags, in.OverlayETag)
-		return l.markRollback(ctx, provision.RollbackConfigChanged)
-	}
-	if c := cfg.ReleaseReady(ctx, l.s, l.rec, in.Release); !c.OK {
-		l.w.notice(host+"#release", "moves: %s: release %s is not live and proven for the held row yet (%s); retrying until the landing's deadline", host, in.Release, c.Reason)
-		return false, nil
-	}
-	if err := l.fault("after-release-ready"); err != nil {
-		return false, err
-	}
-	// The render, the release gate and the install can outlast the deadline
-	// (fix round 1, item 4): it is checked again before the install and
-	// right before the transition that names it complete.
-	if l.pastDeadline() {
-		return l.markRollback(ctx, provision.RollbackLandingDeadline)
-	}
-	sha, outcome, err := l.restore(ctx, obs)
-	if err != nil {
-		return false, err
-	}
-	switch outcome {
-	case restoreWaiting:
-		return false, nil
-	case restoreMarked:
-		return true, nil // the record changed: the rollback marker, not an install
-	}
-	if l.pastDeadline() {
-		return l.markRollback(ctx, provision.RollbackLandingDeadline)
-	}
-	return l.advance(ctx, provision.LandConfigured, provision.LandRestored, func(m *provision.MoveState) {
-		if m.Landing == nil {
-			m.Landing = &provision.MoveLandingJournal{}
-		}
-		m.Landing.InstalledDBSHA256 = sha
-	})
 }

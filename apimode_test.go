@@ -1054,6 +1054,11 @@ func TestShipVerbAPIMode(t *testing.T) {
 	useTempCredentials(t)
 	clearDeploymentEnv(t)
 	checkNoRegistry := requireNoRegistryTouch(t)
+	// The working directory useTempCredentials picks is under $TMPDIR, which
+	// can sit inside the operator's real home; the .carlos/config walk goes
+	// up from it and would find the real ~/.carlos/config. Name a config
+	// file of the test's own (missing, so no opinion) and skip discovery.
+	t.Setenv("CARLOS_CONFIG", filepath.Join(t.TempDir(), "config"))
 
 	var reqCount int32
 	mux := http.NewServeMux()

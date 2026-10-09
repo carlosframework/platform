@@ -968,8 +968,24 @@ type MoveState struct {
 	OpenedAt       *time.Time `json:"opened_at,omitempty"`
 	SourceParkedAt *time.Time `json:"source_parked_at,omitempty"`
 
+	// ReopenedAt is when a revert's source answered its probe again
+	// (rev_phase probed, ruling J26): a revert has no Rollback journal, and
+	// MoveRevertClose counts the offline time from CutAt to this stamp.
+	ReopenedAt *time.Time `json:"reopened_at,omitempty"`
+	// RecoveryInputs are the inputs a revert's probe rendered (Plan 4 Task
+	// 6; §7.7, J18), recorded before the render by MoveRecordRevertInputs;
+	// never compared with Inputs. A rollback keeps its own in
+	// Rollback.RecoveryInputs.
+	RecoveryInputs *MoveInputs `json:"recovery_inputs,omitempty"`
+
 	Rollback *MoveRollback `json:"rollback,omitempty"`
 	Reason   string        `json:"reason,omitempty"`
+	// StuckReason is why a stuck move waits for an operator (§7.8 stuck),
+	// a recorded sentence that MoveMarkStuck writes and MoveRetry clears.
+	// It is a field of its own so that Reason keeps the move's cause (a
+	// revert's, a landing's mark) and Rollback.Reason the rollback's
+	// through a stuck and a retry.
+	StuckReason string `json:"stuck_reason,omitempty"`
 
 	// Relocation is the durable pre-flip conversion decision
 	// (move_relocation.go). It never installs anything.
@@ -1029,6 +1045,15 @@ type MoveRollback struct {
 	OpenedAt        *time.Time `json:"opened_at,omitempty"`
 	TargetParkedAt  *time.Time `json:"target_parked_at,omitempty"`
 	ReleaseDeadline *time.Time `json:"release_deadline,omitempty"`
+	// StuckAt is the source phase a stuck rollback stopped in (§7.8 stuck);
+	// MoveRetry returns the source to it, so a verification mismatch is
+	// verified again and never bypassed (INV-4). Empty unless stuck.
+	StuckAt string `json:"stuck_at,omitempty"`
+	// LossRef is the declared loss's record key, or the termination fence
+	// record key (§7.10, spec rev 7.19), and LostAt when the record took
+	// it. Written once, by MoveRollbackTargetLost.
+	LossRef string     `json:"loss_ref,omitempty"`
+	LostAt  *time.Time `json:"lost_at,omitempty"`
 	// RecoveryInputs are the inputs a recovery install rendered itself
 	// (§7.7, J2-R2-5); never compared with Inputs.
 	RecoveryInputs *MoveInputs `json:"recovery_inputs,omitempty"`
@@ -1095,6 +1120,10 @@ const (
 	RbTargetReturned  = "returned"
 	RbTargetCleaning  = "cleaning"
 	RbTargetCleaned   = "cleaned"
+	// RbTargetLost is the declared-loss decision (§7.10), a phase of its
+	// own: no forward step leaves it and the source's waiting never takes
+	// it. Only MoveRollbackLossCommitted moves it on, to released.
+	RbTargetLost = "lost"
 
 	RbSourceWaiting    = "waiting"
 	RbSourceClaimed    = "claimed"
@@ -1199,6 +1228,15 @@ func MoveStartTransition(p MoveStart) func(*Record) error {
 // rollback prefix: the copy is forced, because moves imports provision, so
 // provision cannot import moves. Keep the two in step.
 var moveIDShape = regexp.MustCompile(`^mv_[a-z2-7]{26}$`)
+
+// rollbackIDShape is a rollback id: "rb_" and 26 lowercase base32
+// characters, the other half of moves.opIDShape (moves.NewRollbackID mints
+// it). Twin of moves.ValidOpID's rollback form, for the same reason as
+// moveIDShape; moves' tests hold the two to each other.
+var rollbackIDShape = regexp.MustCompile(`^rb_[a-z2-7]{26}$`)
+
+// ValidRollbackID reports a rollback id (rollbackIDShape).
+func ValidRollbackID(id string) bool { return rollbackIDShape.MatchString(id) }
 
 // MoveGuard is what every Phase 1 transition carries (§7.2): the move id
 // and the holder incarnation. A write whose guard does not match the
@@ -1736,6 +1774,556 @@ func MoveClose(g MoveGuard, now time.Time) func(*Record) error {
 		out := &MoveOutcome{ID: g.ID, Outcome: "done", At: now.UTC()}
 		if m.CutAt != nil {
 			out.OfflineS = m.OpenedAt.Sub(*m.CutAt).Seconds()
+		}
+		rec.LastMove, rec.Move = out, nil
+		return nil
+	}
+}
+
+// RollbackDeclaredLost is the rollback reason the declare-lost door
+// records (§7.10): the target box was declared lost before the move
+// committed. A recorded sentence, so it names no box; the box is in the
+// loss record LossRef names.
+const RollbackDeclaredLost = "the target box was declared lost"
+
+// The reasons a move may record when it stops for an operator (§7.8 stuck,
+// §7.4 reverting). Each reaches `carlos move status` through
+// Move.StuckReason, so each is a recorded sentence with a copy row, and each
+// belongs to the phases MoveMarkStuck names for it.
+const (
+	// StuckBaselineMismatch: the source's files or timers do not hash to
+	// what it recorded when it stopped (INV-4). A rollback's clean return
+	// at restoring or verified, or a revert's verify.
+	StuckBaselineMismatch = "the source no longer matches what it recorded when it stopped"
+	// StuckRecoveryProbeAttempts: a recovery probe, a rollback's or a
+	// revert's, used every attempt it was given without the app answering
+	// (§7.7, nine).
+	StuckRecoveryProbeAttempts = "the recovery probe ran out of attempts"
+	// StuckRevertProbeBudget: a revert's probes failed for 15 minutes.
+	StuckRevertProbeBudget = "the source did not answer within 15 minutes of moving back"
+	// StuckReturnFilesOccupied: a dirty return's install (Plan 4 Task 3,
+	// ruling J13) found the files directory or <host>.env holding what it
+	// did not write after the source's own pre-move files were parked. A
+	// rollback whose source is at local.
+	StuckReturnFilesOccupied = "the files directory holds files the return did not write"
+	// StuckReturnInstallMismatch: the database a dirty return built from its
+	// lane does not verify. A rollback whose source is at configured, where
+	// the database is installed.
+	StuckReturnInstallMismatch = "the returned database does not match the build"
+	// StuckReturnUnknownStamp: a dirty return's install found the source's
+	// inventory listing paths under a stamp that is neither the source's own
+	// S nor one the claim shows superseded on this box (live, unknown, or
+	// another holder's). Nothing is moved. A rollback whose source is at
+	// local.
+	StuckReturnUnknownStamp = "the source holds files of an installation the return cannot account for"
+	// The target's dirty return (Plan 4 Task 4, fix round 1, ruling 2):
+	// what the target must send back cannot be built from what it holds,
+	// so no retry by itself can help. Each is a dirty rollback's whose
+	// target is at returning; the target keeps its phase and everything it
+	// holds, and a retry runs the return again.
+	//
+	// StuckReturnTargetDatabase: the stopped database the return must
+	// snapshot is missing or not a database.
+	StuckReturnTargetDatabase = "the target's stopped database is missing"
+	// StuckReturnTargetChanged: the database, its position, the files or
+	// the timers are no longer what the target recorded when it stopped.
+	StuckReturnTargetChanged = "the target changed after it stopped"
+	// StuckReturnTargetFiles: the target's files directory cannot be
+	// archived (a special file, over the cap, too many entries, a path too
+	// long).
+	StuckReturnTargetFiles = "the target's files cannot be archived"
+)
+
+// The refusals of this section that reach an operator through a door
+// (phase1Conflict passes each through; copy record, Plan 4).
+const (
+	// RefusedCommitted: MoveRollBack found the record committed. The commit
+	// won the race (§7.9); the target is authoritative.
+	RefusedCommitted = "the move has committed. it cannot roll back"
+	// RefusedNotStuck: MoveRetry on a move that is not stuck.
+	RefusedNotStuck = "the move is not stuck. there is nothing to retry"
+	// RefusedNothingToDeclare: MoveRollbackTargetLost from a target phase
+	// that is past the window a loss can be declared in.
+	RefusedNothingToDeclare = "the target holds nothing the move still needs. there is nothing to declare lost"
+)
+
+// rollbackReleaseBudget bounds the target's release (§7.8): the console
+// pages on ReleaseDeadline.
+const rollbackReleaseBudget = 15 * time.Minute
+
+// MoveRollBack is the rollback decision (§7.8): a landing, at any landing
+// phase, to rolling_back, in one record write that also moves the region
+// back to From. It is the landing's decision against the commit's: a
+// committed record refuses it (RefusedCommitted), and once it is written
+// the commit is refused, because the state is no longer landing.
+//
+// rbID is the rollback id the caller minted (moves.NewRollbackID). The
+// rollback's reason is the landing's recorded mark when there is one (the
+// first reason stands, as in MoveMarkRollback), else reason, which must be
+// a recorded Rollback constant (a reason given beside a mark must be one
+// too, though the mark wins). The mark stays on Move.Reason: it is copied,
+// not moved. LandingPhase and Landing are kept (the target's release reads
+// them). A replay finds rolling_back and is an
+// ErrMoveConflict; the caller re-reads.
+func MoveRollBack(g MoveGuard, rbID, reason string, now time.Time) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		m := rec.Move
+		if m.State == MoveCommitted {
+			return fmt.Errorf("%w: %s", ErrMoveConflict, RefusedCommitted)
+		}
+		if m.State != MoveLanding {
+			return fmt.Errorf("%w: a rollback is a landing's", ErrMoveConflict)
+		}
+		if !rollbackIDShape.MatchString(rbID) || now.IsZero() {
+			return fmt.Errorf("provision: malformed rollback %q", rbID)
+		}
+		if reason != "" && !recordedRollbackReason(reason) {
+			return fmt.Errorf("provision: rollback reason %q has no recorded sentence", reason)
+		}
+		why := reason
+		if m.Reason != "" {
+			why = m.Reason
+		}
+		rb := &MoveRollback{ID: rbID, TargetPhase: RbTargetReleasing, SourcePhase: RbSourceWaiting}
+		switch why {
+		case RollbackConfigChanged:
+			rb.Reason = RollbackConfigChanged
+		case RollbackLandingDeadline:
+			rb.Reason = RollbackLandingDeadline
+		case RollbackClaimWired:
+			rb.Reason = RollbackClaimWired
+		case RollbackLandingLayout:
+			rb.Reason = RollbackLandingLayout
+		case RollbackInstallMismatch:
+			rb.Reason = RollbackInstallMismatch
+		case RollbackFilesOccupied:
+			rb.Reason = RollbackFilesOccupied
+		case RollbackProbeAttempts:
+			rb.Reason = RollbackProbeAttempts
+		case RollbackCommitDeadline:
+			rb.Reason = RollbackCommitDeadline
+		case RollbackDeclaredLost:
+			rb.Reason = RollbackDeclaredLost
+		default:
+			return fmt.Errorf("provision: rollback reason %q has no recorded sentence", why)
+		}
+		t := now.UTC()
+		d := t.Add(rollbackReleaseBudget)
+		rb.RequestedAt, rb.ReleaseDeadline = &t, &d
+		rec.Region = m.From
+		m.State, m.Rollback = MoveRollingBack, rb
+		return nil
+	}
+}
+
+// recordedRollbackReason reports whether r is one of the sentences
+// MoveRollBack records.
+func recordedRollbackReason(r string) bool {
+	switch r {
+	case RollbackConfigChanged, RollbackLandingDeadline, RollbackClaimWired, RollbackLandingLayout, RollbackInstallMismatch,
+		RollbackFilesOccupied, RollbackProbeAttempts, RollbackCommitDeadline, RollbackDeclaredLost:
+		return true
+	}
+	return false
+}
+
+// rollingBack checks the guard and that the record is a rolling_back move
+// with its journal.
+func rollingBack(g MoveGuard, rec *Record) (*MoveRollback, error) {
+	if err := g.check(rec); err != nil {
+		return nil, err
+	}
+	if rec.Move.State != MoveRollingBack || rec.Move.Rollback == nil {
+		return nil, fmt.Errorf("%w: the move is %s, not rolling back", ErrMoveConflict, rec.Move.State)
+	}
+	return rec.Move.Rollback, nil
+}
+
+// rbTargetOrder is the target's rollback order (§7.8 target table). A
+// clean release skips returning and returned; a dirty one may not.
+var rbTargetOrder = []string{RbTargetReleasing, RbTargetReleased, RbTargetReturning, RbTargetReturned, RbTargetCleaning, RbTargetCleaned}
+
+// MoveRollbackTargetPhase advances the target's rollback phase one step
+// under the guard (§7.8). Beyond the order: released goes to returning
+// only when Dirty and to cleaning only when not, and cleaning waits for the
+// source's RecoveredAt (Review Focus 4). It never leaves lost: a declared
+// loss has its own closures (MoveRollbackLossCommitted,
+// MoveLostTargetParked). stamp runs after the checks.
+func MoveRollbackTargetPhase(g MoveGuard, from, to string, stamp func(*MoveRollback)) func(*Record) error {
+	return func(rec *Record) error {
+		rb, err := rollingBack(g, rec)
+		if err != nil {
+			return err
+		}
+		ok := rb.TargetPhase == from
+		switch {
+		case !ok:
+		case from == RbTargetReleased && to == RbTargetCleaning:
+			ok = !rb.Dirty
+		case from == RbTargetReleased && to == RbTargetReturning:
+			ok = rb.Dirty
+		default:
+			ok = nextIn(rbTargetOrder, from, to)
+		}
+		if ok && to == RbTargetCleaning && rb.RecoveredAt == nil {
+			ok = false
+		}
+		if !ok {
+			return fmt.Errorf("%w: the target's rollback is %s (dirty %t), step expects %s to %s", ErrMoveConflict, rb.TargetPhase, rb.Dirty, from, to)
+		}
+		rb.TargetPhase = to
+		if stamp != nil {
+			stamp(rb)
+		}
+		return nil
+	}
+}
+
+// The source's rollback orders (§7.8 source table): the clean return
+// verifies its own copy, the dirty return installs the target's.
+var (
+	rbSourceHead  = []string{RbSourceWaiting, RbSourceClaimed, RbSourceRestoring}
+	rbSourceClean = []string{RbSourceRestoring, RbSourceVerified, RbSourceProbing}
+	rbSourceDirty = []string{RbSourceRestoring, RbSourceParking, RbSourceBuilding, RbSourcePublished, RbSourceLocal, RbSourceConfigured, RbSourceRestored, RbSourceProbing}
+	rbSourceTail  = []string{RbSourceProbing, RbSourceProbed, RbSourceRecovered, RbSourceOpened}
+)
+
+// MoveRollbackSourcePhase advances the source's rollback phase one step
+// under the guard (§7.8). The branch after restoring is the target's
+// Dirty: clean verifies, dirty installs. waiting ends only on the target's
+// evidence, released clean or returned dirty; a target at lost is never
+// taken (§7.10), only the released a loss commit writes. stamp runs after
+// the checks.
+func MoveRollbackSourcePhase(g MoveGuard, from, to string, stamp func(*MoveRollback)) func(*Record) error {
+	return func(rec *Record) error {
+		rb, err := rollingBack(g, rec)
+		if err != nil {
+			return err
+		}
+		branch := rbSourceClean
+		if rb.Dirty {
+			branch = rbSourceDirty
+		}
+		ok := rb.SourcePhase == from && (nextIn(rbSourceHead, from, to) || nextIn(branch, from, to) || nextIn(rbSourceTail, from, to))
+		if ok && from == RbSourceWaiting {
+			ok = (rb.TargetPhase == RbTargetReleased && !rb.Dirty) || (rb.TargetPhase == RbTargetReturned && rb.Dirty)
+		}
+		if !ok {
+			return fmt.Errorf("%w: the source's rollback is %s (target %s, dirty %t), step expects %s to %s", ErrMoveConflict, rb.SourcePhase, rb.TargetPhase, rb.Dirty, from, to)
+		}
+		rb.SourcePhase = to
+		if stamp != nil {
+			stamp(rb)
+		}
+		return nil
+	}
+}
+
+// MoveRecordRecoveryInputs records the inputs a rollback's recovery probe
+// is about to render (§7.7, J2-R2-5; Plan 4 Task 5, Task 3b concern 3): the
+// probe renders the current bundle, overlay and release and records them
+// first, so the held render and the launch it then writes are bound to what
+// the record says (MovesClaimPolicy). It is legal only on this rollback
+// (rbID) while its source is at probing, and writes Rollback.RecoveryInputs
+// alone: a dirty return's configured recorded its own, and a restarted
+// probe's are the ones it renders now; neither is ever compared with
+// move.inputs. The release must be named. in is copied.
+func MoveRecordRecoveryInputs(g MoveGuard, rbID string, in MoveInputs) func(*Record) error {
+	return func(rec *Record) error {
+		if in.Release == "" {
+			return fmt.Errorf("provision: recovery inputs name the release")
+		}
+		rb, err := rollingBack(g, rec)
+		if err != nil {
+			return err
+		}
+		if rb.ID != rbID || rb.SourcePhase != RbSourceProbing {
+			return fmt.Errorf("%w: recovery inputs are recorded by rollback %s at probing (the record is %s at %s)", ErrMoveConflict, rbID, rb.ID, rb.SourcePhase)
+		}
+		cp := in
+		cp.BundleETags = make(map[string]string, len(in.BundleETags))
+		for k, v := range in.BundleETags {
+			cp.BundleETags[k] = v
+		}
+		rb.RecoveryInputs = &cp
+		return nil
+	}
+}
+
+// MoveMarkStuck stops a recovery for an operator (§7.8 stuck, §7.4
+// reverting): rolling_back or reverting to stuck, with a recorded reason
+// in Move.StuckReason, the one field it writes besides the state and
+// StuckAt (Move.Reason and Rollback.Reason keep the cause). Each reason
+// belongs to its phases:
+//
+//   - StuckBaselineMismatch: a rollback whose source is at restoring or
+//     verified (a clean return's verification, INV-4), or a revert (its
+//     verify);
+//   - StuckRecoveryProbeAttempts: a rollback whose source is at probing;
+//   - StuckReturnFilesOccupied and StuckReturnUnknownStamp: a dirty
+//     rollback whose source is at local (the shared installer, Plan 4
+//     Task 3);
+//   - StuckReturnInstallMismatch: a dirty rollback whose source is at
+//     configured;
+//   - StuckReturnTargetDatabase, StuckReturnTargetChanged and
+//     StuckReturnTargetFiles: a dirty rollback whose target is at returning
+//     (the source still waiting for it); the target phase is kept, so a
+//     retry runs the return again;
+//   - StuckRevertProbeBudget: a revert;
+//   - StuckRecoveryProbeAttempts: a revert too, whose probe has the recovery
+//     probe's nine attempts as well as its fifteen minutes (§7.7; Plan 4
+//     Task 6 fix round 1).
+//
+// A rollback records the source phase in StuckAt, which MoveRetry returns
+// to; a revert has no Rollback journal and resumes from the claim's
+// rev_phase (ruling J20). The same reason again on a stuck record is a
+// replay; another is a conflict. Any other text is refused, and nothing is
+// written.
+func MoveMarkStuck(g MoveGuard, reason string) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		m := rec.Move
+		var why string
+		switch reason {
+		case StuckBaselineMismatch:
+			why = StuckBaselineMismatch
+		case StuckRecoveryProbeAttempts:
+			why = StuckRecoveryProbeAttempts
+		case StuckRevertProbeBudget:
+			why = StuckRevertProbeBudget
+		case StuckReturnFilesOccupied:
+			why = StuckReturnFilesOccupied
+		case StuckReturnInstallMismatch:
+			why = StuckReturnInstallMismatch
+		case StuckReturnUnknownStamp:
+			why = StuckReturnUnknownStamp
+		case StuckReturnTargetDatabase:
+			why = StuckReturnTargetDatabase
+		case StuckReturnTargetChanged:
+			why = StuckReturnTargetChanged
+		case StuckReturnTargetFiles:
+			why = StuckReturnTargetFiles
+		default:
+			return fmt.Errorf("provision: stuck reason %q has no recorded sentence", reason)
+		}
+		if m.State == MoveStuck && m.StuckReason == why {
+			return nil
+		}
+		ok := false
+		switch m.State {
+		case MoveRollingBack:
+			if rb := m.Rollback; rb != nil {
+				switch why {
+				case StuckBaselineMismatch:
+					ok = rb.SourcePhase == RbSourceRestoring || rb.SourcePhase == RbSourceVerified
+				case StuckRecoveryProbeAttempts:
+					ok = rb.SourcePhase == RbSourceProbing
+				case StuckReturnFilesOccupied, StuckReturnUnknownStamp:
+					ok = rb.Dirty && rb.SourcePhase == RbSourceLocal
+				case StuckReturnInstallMismatch:
+					ok = rb.Dirty && rb.SourcePhase == RbSourceConfigured
+				case StuckReturnTargetDatabase, StuckReturnTargetChanged, StuckReturnTargetFiles:
+					ok = rb.Dirty && rb.TargetPhase == RbTargetReturning && rb.SourcePhase == RbSourceWaiting
+				}
+			}
+		case MoveReverting:
+			ok = why == StuckBaselineMismatch || why == StuckRevertProbeBudget || why == StuckRecoveryProbeAttempts
+		}
+		if !ok {
+			return fmt.Errorf("%w: the move cannot stop here for that reason", ErrMoveConflict)
+		}
+		if m.Rollback != nil {
+			m.Rollback.StuckAt = m.Rollback.SourcePhase
+		}
+		m.State = MoveStuck
+		m.StuckReason = why
+		return nil
+	}
+}
+
+// MoveRetry is the operator's --retry (§7.8, Task 7): stuck back to the
+// recovery it stopped. A rollback returns to rolling_back with the source
+// at the phase StuckAt names, so a mismatch verifies again and a probe
+// probes again; a revert (no Rollback) returns to reverting. It clears
+// Move.StuckReason and StuckAt only: the move's cause (Move.Reason) and the
+// rollback's (Rollback.Reason) stay.
+func MoveRetry(g MoveGuard) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		m := rec.Move
+		if m.State != MoveStuck {
+			return fmt.Errorf("%w: %s", ErrMoveConflict, RefusedNotStuck)
+		}
+		if rb := m.Rollback; rb != nil {
+			if rb.StuckAt == "" {
+				return fmt.Errorf("%w: the stuck rollback records no phase to return to", ErrMoveConflict)
+			}
+			m.State, rb.SourcePhase, rb.StuckAt = MoveRollingBack, rb.StuckAt, ""
+		} else {
+			m.State = MoveReverting
+		}
+		m.StuckReason = ""
+		return nil
+	}
+}
+
+// MoveRollbackTargetLost is the declared-loss decision on the record
+// (§7.10): the target phase goes to lost, recording the loss record key
+// (or the termination fence record key) and when. Legal while the target
+// still holds something the source needs: releasing, returning, or
+// released dirty and not yet returned. Dirty is left as it was. The same
+// lossRef again is a replay; another is a conflict. The source's recovery
+// does not take lost: MoveRollbackLossCommitted moves it on once the claim
+// carries the declaration.
+func MoveRollbackTargetLost(g MoveGuard, lossRef string, now time.Time) func(*Record) error {
+	return func(rec *Record) error {
+		if lossRef == "" || now.IsZero() {
+			return fmt.Errorf("provision: malformed loss declaration")
+		}
+		rb, err := rollingBack(g, rec)
+		if err != nil {
+			return err
+		}
+		switch {
+		case rb.TargetPhase == RbTargetLost && rb.LossRef == lossRef:
+			return nil
+		case rb.TargetPhase == RbTargetLost:
+			return fmt.Errorf("%w: another loss is recorded for this target", ErrMoveConflict)
+		case rb.TargetPhase == RbTargetReleasing, rb.TargetPhase == RbTargetReturning, rb.TargetPhase == RbTargetReleased && rb.Dirty:
+		default:
+			return fmt.Errorf("%w: %s", ErrMoveConflict, RefusedNothingToDeclare)
+		}
+		t := now.UTC()
+		rb.TargetPhase, rb.LossRef, rb.LostAt = RbTargetLost, lossRef, &t
+		return nil
+	}
+}
+
+// MoveRollbackLossCommitted closes a declared loss on the record (§7.10):
+// lost to released, clean, with LossRef as the evidence, so the source's
+// waiting takes it as a clean release. The caller writes it only after the
+// claim carries the declaration (its loss record committed). A replay
+// finds released with that evidence and changes nothing.
+func MoveRollbackLossCommitted(g MoveGuard) func(*Record) error {
+	return func(rec *Record) error {
+		rb, err := rollingBack(g, rec)
+		if err != nil {
+			return err
+		}
+		if rb.TargetPhase == RbTargetReleased && rb.LossRef != "" && rb.Evidence == rb.LossRef && !rb.Dirty {
+			return nil
+		}
+		if rb.TargetPhase != RbTargetLost || rb.LossRef == "" {
+			return fmt.Errorf("%w: the target's rollback is %s, not lost", ErrMoveConflict, rb.TargetPhase)
+		}
+		rb.TargetPhase, rb.Dirty, rb.Evidence = RbTargetReleased, false, rb.LossRef
+		return nil
+	}
+}
+
+// MoveRolledBackClose is a rollback's close (§7.8 rolled_back, index D11):
+// a rolling_back move whose source has recovered and opened and whose
+// target has parked clears Move and leaves the outcome in LastMove, in the
+// same write. The region is already From (MoveRollBack); a record whose
+// region is not is refused. The offline time is the rollback's OpenedAt
+// minus CutAt, zero when CutAt was never stamped.
+func MoveRolledBackClose(g MoveGuard, now time.Time) func(*Record) error {
+	return func(rec *Record) error {
+		rb, err := rollingBack(g, rec)
+		if err != nil {
+			return err
+		}
+		m := rec.Move
+		if rb.RecoveredAt == nil || rb.OpenedAt == nil || rb.TargetParkedAt == nil {
+			return fmt.Errorf("%w: close follows the recovery, the open and the target park", ErrMoveConflict)
+		}
+		if rec.Region != m.From {
+			return fmt.Errorf("%w: the record's region is not the source's", ErrMoveConflict)
+		}
+		out := &MoveOutcome{ID: g.ID, Outcome: "rolled_back", At: now.UTC()}
+		if m.CutAt != nil {
+			out.OfflineS = rb.OpenedAt.Sub(*m.CutAt).Seconds()
+		}
+		rec.LastMove, rec.Move = out, nil
+		return nil
+	}
+}
+
+// MoveRevertReopened stamps ReopenedAt on a reverting move: its source
+// answered the probe (rev_phase probed, ruling J26). The first stamp
+// stands.
+func MoveRevertReopened(g MoveGuard, now time.Time) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		if rec.Move.State != MoveReverting {
+			return fmt.Errorf("%w: the reopen is a revert's", ErrMoveConflict)
+		}
+		if rec.Move.ReopenedAt == nil {
+			t := now.UTC()
+			rec.Move.ReopenedAt = &t
+		}
+		return nil
+	}
+}
+
+// MoveRecordRevertInputs records the inputs a revert's probe is about to
+// render (Plan 4 Task 6; §7.7, J18): the current bundle, overlay and release,
+// written before the render so the held render and the launch are bound to
+// what the record says. It is legal on a reverting move that has not
+// reopened (a revert has no Rollback journal, so the inputs are the move's
+// own RecoveryInputs), and writes nothing else; a later probe's replace an
+// earlier one's. They are never compared with Inputs. The release must be
+// named. in is copied.
+func MoveRecordRevertInputs(g MoveGuard, in MoveInputs) func(*Record) error {
+	return func(rec *Record) error {
+		if in.Release == "" {
+			return fmt.Errorf("provision: recovery inputs name the release")
+		}
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		if rec.Move.State != MoveReverting || rec.Move.ReopenedAt != nil {
+			return fmt.Errorf("%w: a revert's recovery inputs are recorded before it reopens", ErrMoveConflict)
+		}
+		cp := in
+		cp.BundleETags = make(map[string]string, len(in.BundleETags))
+		for k, v := range in.BundleETags {
+			cp.BundleETags[k] = v
+		}
+		rec.Move.RecoveryInputs = &cp
+		return nil
+	}
+}
+
+// MoveRevertClose is a revert's close (§7.4 reverting, index D11): the
+// caller has seen the claim's rev_phase at opened; the record needs its
+// ReopenedAt. Move is cleared and LastMove says rolled_back, the offline
+// time counted from CutAt to the reopen. A revert never flipped, so the
+// region is From; a record whose region is not is refused.
+func MoveRevertClose(g MoveGuard, now time.Time) func(*Record) error {
+	return func(rec *Record) error {
+		if err := g.check(rec); err != nil {
+			return err
+		}
+		m := rec.Move
+		if m.State != MoveReverting || m.ReopenedAt == nil {
+			return fmt.Errorf("%w: a revert closes after its source reopens", ErrMoveConflict)
+		}
+		if rec.Region != m.From {
+			return fmt.Errorf("%w: the record's region is not the source's", ErrMoveConflict)
+		}
+		out := &MoveOutcome{ID: g.ID, Outcome: "rolled_back", At: now.UTC()}
+		if m.CutAt != nil {
+			out.OfflineS = m.ReopenedAt.Sub(*m.CutAt).Seconds()
 		}
 		rec.LastMove, rec.Move = out, nil
 		return nil

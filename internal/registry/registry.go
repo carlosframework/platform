@@ -1118,6 +1118,30 @@ func (r *Registry) SetHoldIf(host, status, op, expectOp string) (bool, error) {
 	return n > 0, err
 }
 
+// HandHold hands a held row from one op to another in one statement: the
+// row is held status under toOp only while its hold_op is still fromOp
+// (moves Plan 4, ruling J3). It is the one takeover there is, between the
+// two ops of one move: the move id hands its landing or moving hold to the
+// rollback id. Releasing first and holding after would leave the row
+// unheld between the two writes. An unheld row is never taken (SetHoldIf
+// with expectOp "" is that), and a row held by any other op is left alone.
+// false with no error means nothing matched: the row's hold changed since
+// the caller read it (a replay finds it already handed over), or there is
+// no row. The box never calls this directly: internal/host's handHold
+// wraps it under WithHostHoldLock and touches the stage-requested marker
+// after a hand-over that landed, which this package cannot reach.
+func (r *Registry) HandHold(host, status, toOp, fromOp string) (bool, error) {
+	if !IsHold(status) || toOp == "" || fromOp == "" || toOp == fromOp {
+		return false, fmt.Errorf("registry: hand %s from %q to %q as %q is not a hand-over between two ops' holds", host, fromOp, toOp, status)
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET status = ?, hold_op = ? WHERE host = ? AND hold_op = ?`, status, toOp, host, fromOp)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // ReleaseHold is §5.2's one conditional statement: a row leaves a hold only
 // under the op that holds it. false means nothing matched (a late write from a
 // finished operation, an unheld row, or an empty op).

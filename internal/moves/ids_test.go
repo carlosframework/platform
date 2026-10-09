@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/carlosframework/platform/internal/provision"
 )
 
 func TestOpIDsAreShapedBySpec(t *testing.T) {
@@ -37,5 +39,29 @@ func TestOpIDMintFailsOnShortRandomSource(t *testing.T) {
 	}
 	if id, err := NewRollbackID(strings.NewReader("")); err == nil || id != "" {
 		t.Fatalf("empty reader gave %q, %v", id, err)
+	}
+}
+
+// opIDShape and provision's two shapes are twins (moves imports provision,
+// so the copy is forced): every id minted here passes provision's check for
+// its kind and fails the other's, and ValidOpID agrees with the pair.
+func TestOpIDShapeTwinsProvision(t *testing.T) {
+	for i := 0; i < 64; i++ {
+		mv, err := NewMoveID(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rb, err := NewRollbackID(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !provision.ValidMoveID(mv) || provision.ValidRollbackID(mv) || !provision.ValidRollbackID(rb) || provision.ValidMoveID(rb) {
+			t.Fatalf("minted %q and %q disagree with provision", mv, rb)
+		}
+	}
+	for _, id := range []string{"mv_abcdefghijklmnopqrstuvwxyz", "rb_abcdefghijklmnopqrstuvwxyz", "rb_short", "xx_abcdefghijklmnopqrstuvwxyz", "rb_ABCDEFGHIJKLMNOPQRSTUVWXYZ", ""} {
+		if ValidOpID(id) != (provision.ValidMoveID(id) || provision.ValidRollbackID(id)) {
+			t.Fatalf("ValidOpID(%q) disagrees with provision", id)
+		}
 	}
 }

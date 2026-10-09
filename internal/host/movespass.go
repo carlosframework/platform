@@ -319,6 +319,16 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 		// under the host's hold lock, not a claim-selected write (ruling
 		// H5(d)). Unarmed with ParkLeases, as the landing is.
 		cfg.DeleteHeld = reg.DeleteIfHoldWithTimers
+		// The rollback's release hands the row's hold from the move to the
+		// rollback, touching the stage-requested marker (ruling J3).
+		cfg.HandHold = handHold(reg, holdStageRequester(dataDir))
+		// The recovery's open ends the rollback's hold on the source's row,
+		// a plain registry call under the host's hold lock (J12).
+		cfg.ReleaseHeld = releaseHeld(reg, holdStageRequester(dataDir))
+		// The revert's hold goes from moving to restoring under the move
+		// id, a conditional status change under the host's hold lock
+		// (movesrevert.go, Task 6).
+		cfg.RestatusHold = restatusHold(reg, holdStageRequester(dataDir))
 	}
 	if eb != nil {
 		// A box with no delegated cgroup has no manager, and Reconstruct
@@ -560,6 +570,44 @@ type moveCfg struct {
 	// its test seam, nil in production.
 	DeleteHeld func(host, op string) (bool, error)
 	finalFault func(point string) error
+
+	// The rollback on the target (§7.8, movesrollback.go). HandHold hands
+	// the row's hold from the move to its rollback (handHold, ruling J3).
+	// LogEvent records a move event (moves.LogEvent, Plan 6): nil in
+	// production, where the event is a log line (ruling J18). The target's
+	// half also uses the cut's stop hooks, the landing's park hooks and
+	// DeleteHeld above; ParkLeases nil leaves it unarmed in production
+	// (rollbackTargetArmed). rbFault is its test seam, nil in production.
+	HandHold func(host, status, toOp, fromOp string, validate func() error) (bool, error)
+	LogEvent func(ctx context.Context, rec provision.Record, event string)
+	rbFault  func(point string) error
+
+	// The source's recovery after a rollback (§7.8, movesrecover.go).
+	// ReleaseHeld opens the row: registry.ReleaseHold under the op that
+	// holds it, touching the stage-requested marker when it landed
+	// (releaseHeld); the caller holds provision.WithHostHoldLock (J12). The
+	// recovery also uses HandHold, LogEvent, the landing's hooks (the dirty
+	// return's install) and Timers above; ParkLeases nil leaves it unarmed
+	// in production (recoverySourceArmed). recoveryProbe is the recovery's
+	// probe (Task 9, BLOCKED-ON-CLAIM C1, rulings J2 and J18): nil in
+	// production, where probing logs and waits, and faked in the tests.
+	// rcFault is the recovery's test seam, nil in production.
+	ReleaseHeld   func(host, op string) (bool, error)
+	recoveryProbe func(ctx context.Context, s release.Store, rec provision.Record, req recoveryProbeRequest) (recoveryProbeOutcome, error)
+	rcFault       func(point string) error
+
+	// The revert on the source (§7.4 reverting, movesrevert.go).
+	// RestatusHold changes the status of a hold the op already has, moving
+	// to restoring under the move id: registry.SetHoldIf expecting the op
+	// itself, under the host's hold lock, after the caller's validation,
+	// touching the stage-requested marker when it landed (restatusHold). The
+	// revert also uses the cut's hooks, ReleaseHeld, Timers, FilesDir,
+	// LogEvent and recoveryProbe above; recoveryProbe nil leaves it unarmed in
+	// production (revertSourceArmed), and the target region's lane park needs
+	// ParkLeases (revertLaneArmed). rvFault is its test seam, nil in
+	// production.
+	RestatusHold func(host, status, op string, validate func() error) (bool, error)
+	rvFault      func(point string) error
 }
 
 // defaultMoveReadyDelta is the readiness bar when
@@ -628,6 +676,35 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 				if rec.Region == cfg.Region {
 					w.notice(rec.Host+"#switch", "moves: %s: move %s waits: %s is off on this box", rec.Host, rec.Move.ID, moves.SwitchEnv)
 				}
+				continue
+			}
+			if rec.Move.State == provision.MoveRollingBack && movesParticipantRecord(cfg, rec) == roleSource {
+				// The source's recovery after a rollback (movesrecover.go,
+				// Plan 4 Task 5): the record's region is the source's again,
+				// and this box is the move's source by the post-flip
+				// participant rule (J10), whether or not it still has the row.
+				if err := w.recoverSource(ctx, s, rec); err != nil {
+					w.logTrouble(rec.Host, err)
+					continue
+				}
+				w.trouble.Delete(rec.Host)
+				continue
+			}
+			if rec.Move.State == provision.MoveReverting && movesParticipantRecord(cfg, rec) == roleSource {
+				// The revert on the source (movesrevert.go, Plan 4 Task 6):
+				// the record never flipped, and this box is the move's
+				// source by the same participant rule (J10). Its entry
+				// gives up execution through the cut, which reads the
+				// fleet; the rest does not need it.
+				var f *moveFleet
+				if loadFleet() {
+					f = fleet
+				}
+				if err := w.revertSource(ctx, s, rec, f); err != nil {
+					w.logTrouble(rec.Host, err)
+					continue
+				}
+				w.trouble.Delete(rec.Host)
 				continue
 			}
 			if rec.Region != cfg.Region || (cfg.OwnsRoute != nil && !cfg.OwnsRoute(rec.Host)) {

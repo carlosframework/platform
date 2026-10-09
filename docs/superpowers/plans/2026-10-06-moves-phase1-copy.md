@@ -243,7 +243,23 @@ Columns: id, file, text, status.
 
 ## Plan 4
 
-(appended by Plan 4 Task 11)
+(each task's rows in the task that writes them, ruling J23; the rest appended by Plan 4 Task 11)
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N300 | internal/provision/provision.go | the target box was declared lost | pending |
+| MV-N301 | internal/provision/provision.go | the source no longer matches what it recorded when it stopped | pending |
+| MV-N302 | internal/provision/provision.go | the recovery probe ran out of attempts | pending |
+| MV-N303 | internal/provision/provision.go | the source did not answer within 15 minutes of moving back | pending |
+| MV-N304 | internal/provision/provision.go | the move has committed. it cannot roll back | pending |
+| MV-N305 | internal/provision/provision.go | the move is not stuck. there is nothing to retry | pending |
+| MV-N306 | internal/provision/provision.go | the target holds nothing the move still needs. there is nothing to declare lost | pending |
+| MV-N307 | internal/provision/provision.go | the files directory holds files the return did not write | pending |
+| MV-N308 | internal/provision/provision.go | the returned database does not match the build | pending |
+| MV-N309 | internal/provision/provision.go | the source holds files of an installation the return cannot account for | pending |
+| MV-N310 | internal/provision/provision.go | the target's stopped database is missing | pending |
+| MV-N311 | internal/provision/provision.go | the target changed after it stopped | pending |
+| MV-N312 | internal/provision/provision.go | the target's files cannot be archived | pending |
 
 ## Plan 5
 

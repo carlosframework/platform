@@ -189,9 +189,11 @@ func phase1MoveRound(ctx context.Context, s release.Store, w *movesWorker, rec p
 	case provision.MoveCutting:
 		return w.runCut(ctx, s, rec, fleet)
 	case provision.MoveReverting:
-		// The record decided the revert; the claim follows it (§7.5). The
-		// recovery itself is Plan 4's.
-		return w.revertClaim(ctx, s, rec)
+		// The record decided the revert; the claim follows it (§7.5), and
+		// the source recovers (movesrevert.go, Plan 4 Task 6, ruling J7).
+		// movesPass routes a reverting record by the participant rule
+		// before it gets here; this arm is the same step.
+		return w.revertSource(ctx, s, rec, &fleet)
 	case provision.MoveLanding:
 		// The target's (ruling G34): after the flip the record's region is
 		// this box's and reconcile has minted the held row, so OwnsRoute

@@ -532,3 +532,59 @@ func TestSetHoldIfIsConditionalOnTheCurrentOp(t *testing.T) {
 		t.Fatalf("hold after release: %v %v", ok, err)
 	}
 }
+
+// Ruling J3: a rollback takes over the move's hold in one statement, so the
+// row is never unheld between the two ops.
+func TestHandHold(t *testing.T) {
+	const rb = "rb_abcdefghijklmnopqrstuvwxyz"
+	r := holdFixture(t, "h")
+	if err := r.SetHold("h", "landing", holdOpA); err != nil {
+		t.Fatal(err)
+	}
+	// Held by another op: nothing moves.
+	if ok, err := r.HandHold("h", "releasing", rb, holdOpB); err != nil || ok {
+		t.Fatalf("hand-over from an op that does not hold the row: %v %v", ok, err)
+	}
+	if rt, _ := r.Get("h"); rt.Status != "landing" || rt.HoldOp != holdOpA {
+		t.Fatalf("row changed by the refusal: %+v", rt)
+	}
+	// The hand-over: one write, the new op and status.
+	if ok, err := r.HandHold("h", "releasing", rb, holdOpA); err != nil || !ok {
+		t.Fatalf("hand-over: %v %v", ok, err)
+	}
+	if rt, _ := r.Get("h"); rt.Status != "releasing" || rt.HoldOp != rb {
+		t.Fatalf("after the hand-over: %+v", rt)
+	}
+	// A replay finds the row already handed over and matches nothing.
+	if ok, err := r.HandHold("h", "releasing", rb, holdOpA); err != nil || ok {
+		t.Fatalf("replay: %v %v", ok, err)
+	}
+	// An unheld row is not taken: that is SetHoldIf's, with expectOp "".
+	if err := r.Upsert(Route{Host: "plain", Kind: "instance", Socket: "/s"}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.HandHold("plain", "restoring", rb, holdOpA); err != nil || ok {
+		t.Fatalf("unheld row: %v %v", ok, err)
+	}
+	if rt, _ := r.Get("plain"); rt.HoldOp != "" || IsHold(rt.Status) {
+		t.Fatalf("unheld row taken: %+v", rt)
+	}
+	// An absent row matches nothing.
+	if ok, err := r.HandHold("absent", "restoring", rb, holdOpA); err != nil || ok {
+		t.Fatalf("absent row: %v %v", ok, err)
+	}
+	// Malformed: not a hold status, an empty op on either side, the same op.
+	for name, c := range map[string][3]string{
+		"ready":   {"ready", rb, rb},
+		"no to":   {"restoring", "", holdOpA},
+		"no from": {"restoring", rb, ""},
+		"same op": {"restoring", rb, rb},
+	} {
+		if ok, err := r.HandHold("h", c[0], c[1], c[2]); err == nil || ok {
+			t.Fatalf("%s: %v %v", name, ok, err)
+		}
+	}
+	if rt, _ := r.Get("h"); rt.Status != "releasing" || rt.HoldOp != rb {
+		t.Fatalf("row changed by a malformed hand-over: %+v", rt)
+	}
+}

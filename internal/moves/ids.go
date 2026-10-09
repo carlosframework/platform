@@ -14,8 +14,9 @@ import (
 // opIDShape is §3: a role prefix and 26 lowercase base32 characters (16
 // random bytes, no padding).
 //
-// Twin of provision.moveIDShape: the copy is forced, because moves imports
-// provision, so provision cannot import moves.
+// Twin of provision.moveIDShape and provision.rollbackIDShape: the copy is
+// forced, because moves imports provision, so provision cannot import
+// moves. TestOpIDShapeTwinsProvision holds the three together.
 var opIDShape = regexp.MustCompile(`^(mv|rb)_[a-z2-7]{26}$`)
 
 var lowerBase32 = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)

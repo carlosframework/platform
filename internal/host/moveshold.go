@@ -8,6 +8,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/schedule"
 )
@@ -282,4 +283,49 @@ func holdStageRequester(dd string) func(host string) {
 		log.Printf("agent: %s: held for a move; asked root to re-judge what it staged", host)
 	})
 	return func(host string) { req(host, "", nil) }
+}
+
+// handHold is the box's hand-over of a move's hold to its rollback (ruling
+// J3): registry.HandHold under WithHostHoldLock, then written (in production
+// holdStageRequester) only when the hand-over landed, so root re-judges what
+// it staged under the new hold. A refusal, an absent row or a replay touches
+// nothing. Every caller hands a hold over through this wrapper, never through
+// registry.HandHold directly, which cannot reach the marker.
+//
+// validate, when not nil, is the caller's own fresh check (Task 4 fix round
+// 1, ruling 1; J3's record check): it runs under the hold lock, after the
+// row is re-read and before anything is decided, and an error from it moves
+// nothing and is returned. It runs inside WithHostHoldLock, so it must not
+// take that lock again; a provision record read is what it is for.
+//
+// true means the row is held status under toOp: the hand-over landed, or a
+// replay found it already done. false with no error means nothing matched:
+// the row is held by some other op, unheld, or absent.
+func handHold(reg *registry.Registry, written func(host string)) func(host, status, toOp, fromOp string, validate func() error) (bool, error) {
+	return func(host, status, toOp, fromOp string, validate func() error) (bool, error) {
+		var handed bool
+		var err error
+		provision.WithHostHoldLock(host, func() {
+			var rt *registry.Route
+			if rt, err = reg.Get(host); err != nil || rt == nil {
+				return
+			}
+			if validate != nil {
+				if err = validate(); err != nil {
+					return
+				}
+			}
+			if rt.HoldOp == toOp && rt.Status == status && toOp != "" {
+				handed = true
+				return
+			}
+			if handed, err = reg.HandHold(host, status, toOp, fromOp); err != nil || !handed {
+				return
+			}
+			if written != nil {
+				written(host)
+			}
+		})
+		return handed, err
+	}
 }

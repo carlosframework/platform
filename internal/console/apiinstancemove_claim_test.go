@@ -62,6 +62,46 @@ func TestMoveDoorPhase1RefusedUnderHostClaim(t *testing.T) {
 	}
 }
 
+// Ruling J17 (Plan 4 Task 7): under the host claim the resolve door's
+// {"retry": true} record write answers HC5-N1 like the other console move
+// writes, before any write, even on a stuck move. Claim Plan 10 adds the
+// console move grant that covers resolve --retry.
+func TestResolveRetryRefusedUnderHostClaim(t *testing.T) {
+	fx, token := operatorInstanceFixture(t, "code-inst-move-claim-retry")
+	m := titoManifest()
+	m.Regions = nil
+	m.Pool = ""
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+	if code, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); code != http.StatusCreated {
+		t.Fatalf("create = %d %s", code, out)
+	}
+	stuckMove(t, fx, func(m *provision.MoveState) {
+		m.State, m.Rollback = provision.MoveRollingBack, &provision.MoveRollback{ID: "rb_abcdefghijklmnopqrstuvwxyz", SourcePhase: provision.RbSourceVerified}
+	}, provision.StuckBaselineMismatch)
+	ctx := context.Background()
+	rec, err := provision.GetRecord(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := json.Marshal(rec.Move)
+	fx.srv.cfg.HostClaim = true
+	code, _, out := rawReq(t, http.MethodPost, u+"/acme.go.tito.io/move/resolve", token, `{"retry":true}`)
+	if code != http.StatusConflict || errorText(out) != claimMoveUnsupportedMsg {
+		t.Fatalf("resolve --retry under the host claim = %d %s", code, out)
+	}
+	rec, err = provision.GetRecord(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := json.Marshal(rec.Move); string(after) != string(before) {
+		t.Fatalf("a refused retry wrote the record:\n%s\n%s", before, after)
+	}
+	if rec.Move.State != provision.MoveStuck {
+		t.Fatalf("the move is %s, want stuck", rec.Move.State)
+	}
+}
+
 // claimMoveAppID is the canonical app id armClaimMoves binds titogo to.
 const claimMoveAppID = "titogo-canonical"
 

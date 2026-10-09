@@ -40,6 +40,12 @@ type localArtifactPark struct {
 	NewID func() string
 	// Fault is the test seam, after the plan and after each rename.
 	Fault func(point string) error
+	// Owns, when set, is asked about each candidate present when the plan
+	// is made, with its identity: false records it in the plan as not this
+	// park's (Unowned), so it is logged and left where it is, then and on
+	// every replay. The rollback's cleaning passes its ownership evidence
+	// here (the final review's finding 1); nil owns every candidate.
+	Owns func(path, id string) (bool, error)
 }
 
 // localParkPlan is what is journalled before the first rename: the
@@ -53,6 +59,10 @@ type localParkPlan struct {
 type localParkItem struct {
 	Path string `json:"path"`
 	ID   string `json:"id,omitempty"`
+	// Unowned is a candidate that was present when the plan was made but
+	// that the park has no record of creating (localArtifactPark.Owns): ID
+	// is empty, and it is never moved.
+	Unowned bool `json:"unowned,omitempty"`
 }
 
 // localParkReceipt sits beside artifacts/ in the retirement, so a later
@@ -123,9 +133,10 @@ func artifactPathOK(p string) bool {
 //     a fresh rename is (a stop between the rename and its syncs leaves the
 //     rename undurable, fix round 1), and is then done;
 //   - one still at its live path with its identity is renamed;
-//   - one recorded absent, or whose live path now holds something with
-//     another identity, is not this park's: it is left where it is, never
-//     moved or removed;
+//   - one recorded absent, or unowned (present, but with no record that
+//     this park's op created it), or whose live path now holds something
+//     with another identity, is not this park's: it is left where it is,
+//     never moved or removed;
 //   - a destination that holds anything else is an error, and nothing more
 //     is moved.
 func parkLocalArtifacts(ctx context.Context, j *moves.Journal, mark func(step, value string) error, p localArtifactPark) (string, error) {
@@ -187,6 +198,10 @@ func parkLocalArtifacts(ctx context.Context, j *moves.Journal, mark func(step, v
 			return "", err
 		}
 		src, dst := filepath.Join(p.DataDir, it.Path), filepath.Join(dest, it.Path)
+		if it.Unowned {
+			log.Printf("moves: %s: %s has no record that %s created it; it is left where it is", p.Host, it.Path, p.Op)
+			continue
+		}
 		if it.ID == "" {
 			if _, err := os.Lstat(src); err == nil {
 				log.Printf("moves: %s: %s appeared after the park recorded it absent; it is not this park's and is left where it is", p.Host, it.Path)
@@ -243,7 +258,8 @@ func parkLocalArtifacts(ctx context.Context, j *moves.Journal, mark func(step, v
 	return plan.Retirement, nil
 }
 
-// plan records a fresh retirement id and each candidate's identity. The
+// plan records a fresh retirement id and each candidate's identity, or, for
+// a present candidate Owns refuses, that it is not this park's. The
 // retirement's directory must not exist yet: the id is this park's alone.
 func (p localArtifactPark) plan() (localParkPlan, error) {
 	plan := localParkPlan{Retirement: p.NewID(), Incarnation: p.Incarnation}
@@ -262,6 +278,16 @@ func (p localArtifactPark) plan() (localParkPlan, error) {
 		}
 		if err != nil {
 			return plan, err
+		}
+		if id != "" && p.Owns != nil {
+			owned, err := p.Owns(path, id)
+			if err != nil {
+				return plan, fmt.Errorf("the ownership of %s: %w", path, err)
+			}
+			if !owned {
+				plan.Items = append(plan.Items, localParkItem{Path: path, Unowned: true})
+				continue
+			}
 		}
 		plan.Items = append(plan.Items, localParkItem{Path: path, ID: id})
 	}

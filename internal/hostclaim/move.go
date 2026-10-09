@@ -1,10 +1,14 @@
 package hostclaim
 
 import (
+	"context"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // Move phases on the claim's op (moves spec §7.5, §19.1). The record
@@ -128,21 +132,30 @@ func RequireMoveOp(opID, kind, phase string) func(*Claim) error {
 	}
 }
 
-// ReleaseMove is K8: the interim abort hands the host back to serving. It
-// is legal only from moving, before the seal (phase "" or "aborting"), and
-// only once no obligation under this op remains. The serving op keeps
-// exec and records which move released it: operation-bound completion
+// ReleaseMove is K8: a move hands the host back to serving. It is legal
+// from the interim abort (moving before the seal, phase "" or "aborting"),
+// and from the end of each move outcome, read from op.phase (J1, J6): a
+// committed landing, an opened rollback (restoring) and an opened revert
+// (reverting). In those three the executor named must be the one executing.
+// It is legal only once no obligation under this op remains. The serving op
+// keeps exec and records which move released it: operation-bound completion
 // evidence for the abort's crash boundary (RequireReleasedMove).
 func ReleaseMove(opID, execBox string) func(*Claim) error {
 	return func(c *Claim) error {
 		if err := RequireOp(opID)(c); err != nil {
 			return err
 		}
-		if c.Op.Kind != KindMoving || (c.Op.Phase != PhaseMoving && c.Op.Phase != PhaseAborting) {
-			return fmt.Errorf("%w: op is %s/%q, a release needs moving before the seal", ErrWrongState, c.Op.Kind, c.Op.Phase)
+		abort := c.Op.Kind == KindMoving && (c.Op.Phase == PhaseMoving || c.Op.Phase == PhaseAborting)
+		ended := (c.Op.Kind == KindLanding && c.Op.Phase == PhaseCommitted) ||
+			((c.Op.Kind == KindRestoring || c.Op.Kind == KindReverting) && c.Op.Phase == PhaseOpened)
+		if !abort && !ended {
+			return fmt.Errorf("%w: op is %s/%q, a release needs moving before the seal, a committed landing or an opened recovery", ErrWrongState, c.Op.Kind, c.Op.Phase)
 		}
 		if execBox == "" {
 			return fmt.Errorf("%w: a release names the executor", ErrMalformed)
+		}
+		if ended && c.Op.Exec != execBox {
+			return fmt.Errorf("%w: exec is %q, the release names %q", ErrWrongState, c.Op.Exec, execBox)
 		}
 		for _, o := range c.Obligations {
 			if o.Op == opID {
@@ -296,7 +309,7 @@ func Revert(opID, sourceBox, targetRegion string, stagingScope *ParkScope, newID
 		}
 		if c.Op.Kind == KindReverting {
 			if c.Op.Exec == sourceBox && sourceBox != "" && len(c.Op.Participants) > 0 && c.Op.Participants[0] == sourceBox &&
-				c.Op.Journal[JournalEvidenceSource] != "" && c.Op.Journal[JournalRevPhase] == "evidence" &&
+				c.Op.Journal[JournalEvidenceSource] != "" && c.Op.Journal[JournalRevPhase] == RevPhaseEvidence &&
 				targetRegion != "" && c.Op.Intent["to"] == targetRegion && stagingScope != nil {
 				for _, o := range c.Obligations {
 					if o.Op == opID && o.Kind == "park-replica" && o.Region == targetRegion && o.Park != nil && sameParkScope(*o.Park, *stagingScope) {
@@ -326,7 +339,7 @@ func Revert(opID, sourceBox, targetRegion string, stagingScope *ParkScope, newID
 		}
 		c.Op.Kind, c.Op.Exec = KindReverting, sourceBox
 		if c.Op.Journal[JournalRevPhase] == "" {
-			setJournal(c, JournalRevPhase, "evidence")
+			setJournal(c, JournalRevPhase, RevPhaseEvidence)
 		}
 		for _, o := range c.Obligations {
 			if o.Op == opID && o.Kind == "park-replica" && o.Region == targetRegion {
@@ -418,13 +431,9 @@ func queueLocalPark(c *Claim, opID, box string, newID func() string) {
 	c.Obligations = append(c.Obligations, Obligation{ID: newID(), Op: opID, Kind: "park-local", Box: box, Retirement: newID(), Owner: "box:" + box})
 }
 
-// Claim states in which a region's whole location is retired (§6.4, §7.8):
-// the landing after the commit, and a rollback from the target's release.
-const (
-	PhaseCommitted         = "committed"
-	phaseRestoringReleased = "released"
-	phaseRestoringClaimed  = "claimed"
-)
+// PhaseCommitted is the landing after the commit: the source region's whole
+// location is retired from here (§6.4, §7.9).
+const PhaseCommitted = "committed"
 
 // requireRetiredRegion is QueueLocationPark's lifecycle check. A whole
 // location is parked only where the region has stopped being authoritative:
@@ -445,7 +454,7 @@ func requireRetiredRegion(c *Claim, region, box string) error {
 		if to != "" && region != to && (box == "" || box == c.Op.Intent["source"]) {
 			return nil
 		}
-	case c.Op.Kind == KindRestoring && (c.Op.Phase == phaseRestoringReleased || c.Op.Phase == phaseRestoringClaimed):
+	case c.Op.Kind == KindRestoring && (c.Op.Phase == PhaseReleased || c.Op.Phase == PhaseClaimed):
 		if to != "" && region == to && (box == "" || box == c.Op.Intent["target"]) {
 			return nil
 		}
@@ -654,6 +663,376 @@ func QueueResidueParks(opID, region string, location ParkScope, generations []st
 			s := location
 			c.Obligations = append(c.Obligations, Obligation{ID: newID(), Op: opID, Kind: "park-generation", Region: region, Generation: g, Retirement: newID(), Owner: "region:" + region, Park: &s})
 		}
+		return nil
+	}
+}
+
+// Recovery phases on the claim's op (spec §7.4, §7.8, §7.14; J1). The record
+// carries the detailed recovery journal; the claim mirrors the phases the
+// wake policy and the release key on, as the landing mirrors its own.
+//
+// restoring (a rollback, after the flip): the target's releasing and
+// released, the source's claimed, then probing (written before the source's
+// first recovery attempt), probed and opened.
+//
+// reverting (before the flip): op.phase stays the moving phase the revert
+// began from ("" or "sealed") through rev_phase evidence and verify, then
+// mirrors probing, probed and opened in the CAS that writes rev_phase.
+const (
+	PhaseReleasing = "releasing" // restoring: the target owes its stop evidence
+	PhaseReleased  = "released"  // restoring: the target gave execution up
+	PhaseClaimed   = "claimed"   // restoring: the source took execution back
+	PhaseProbing   = "probing"   // restoring, reverting: the recovery probe
+	PhaseProbed    = "probed"    // restoring, reverting: the probe passed
+	PhaseOpened    = "opened"    // restoring, reverting: the source serves again
+
+	RevPhaseEvidence = "evidence" // rev_phase: stop evidence before anything starts
+	RevPhaseVerify   = "verify"   // rev_phase: files and timers against the stopped digests
+)
+
+// JournalTargetStamp is the target installation's stamp F, journalled at the
+// rollback for its release (J15): the target's park-local is queued only
+// when its inventory lists paths of F.
+const JournalTargetStamp = "target_stamp"
+
+// journalReturnLane marks the return lane's park as queued, so a replay after
+// the park engine has completed it does not queue it again.
+const journalReturnLane = "return_lane"
+
+// RecoveryPhaseOrder is the op.phase order a recovery kind writes, or nil for
+// any other kind. A revert's phases before probing are the moving phase it
+// began from and are not listed.
+func RecoveryPhaseOrder(kind string) []string {
+	switch kind {
+	case KindRestoring:
+		return []string{PhaseReleasing, PhaseReleased, PhaseClaimed, PhaseProbing, PhaseProbed, PhaseOpened}
+	case KindReverting:
+		return []string{PhaseProbing, PhaseProbed, PhaseOpened}
+	}
+	return nil
+}
+
+// rollbackIDShape restates moves' rb_ op id shape (moves imports hostclaim, so
+// it cannot be called from here). TestRollBackTakesMintedRollbackIDs holds
+// the two together.
+var rollbackIDShape = regexp.MustCompile(`^rb_[a-z2-7]{26}$`)
+
+// inOneWrite runs steps in order as one transition: if any refuses, the claim
+// is put back exactly as it was found.
+func inOneWrite(c *Claim, steps ...func(*Claim) error) error {
+	saved, err := cloneClaim(c)
+	if err != nil {
+		return err
+	}
+	for _, step := range steps {
+		if err := step(c); err != nil {
+			*c = *saved
+			return err
+		}
+	}
+	return nil
+}
+
+// RollBack is the claim half of the record's rollback CAS (§7.5 rolling_back,
+// §7.8): landing, at any phase before the commit, to restoring/releasing
+// under the same op id, with the rollback id in the intent. Execution stays
+// with the target, which still owes its stop evidence; the holder is not
+// touched. The target installation's stamp F (holder.stamp now) is
+// journalled for TargetReleased (J15).
+//
+// The commit and the rollback race on the claim as on the record: a committed
+// landing refuses the rollback, and Commit refuses a restoring op. A replay
+// that finds this rollback already written (any restoring phase) is a no-op;
+// another rollback id is refused.
+func RollBack(opID, rbID string) func(*Claim) error {
+	return func(c *Claim) error {
+		if err := RequireOp(opID)(c); err != nil {
+			return err
+		}
+		if !rollbackIDShape.MatchString(rbID) {
+			return fmt.Errorf("%w: %q is not a rollback id", ErrMalformed, rbID)
+		}
+		if c.Op.Kind == KindRestoring {
+			if c.Op.Intent["rollback"] == rbID {
+				return nil
+			}
+			return fmt.Errorf("%w: the op is restoring under rollback %q", ErrWrongState, c.Op.Intent["rollback"])
+		}
+		if c.Op.Kind != KindLanding || c.Op.Phase == PhaseCommitted || c.Holder == nil {
+			return fmt.Errorf("%w: op is %s/%q, a rollback needs a landing before the commit", ErrWrongState, c.Op.Kind, c.Op.Phase)
+		}
+		intent := make(map[string]string, len(c.Op.Intent)+1)
+		for k, v := range c.Op.Intent {
+			intent[k] = v
+		}
+		intent["rollback"] = rbID
+		c.Op.Kind, c.Op.Phase, c.Op.Intent = KindRestoring, PhaseReleasing, intent
+		setJournal(c, JournalTargetStamp, strconv.FormatUint(c.Holder.Stamp, 10))
+		return nil
+	}
+}
+
+// RollBackFlipped is the rollback's claim writer for a record already at
+// landing (J16): when the claim is still moving/sealed (the flip's claim half
+// not yet written, G12) it writes Flip first, then RollBack, in one write;
+// over any other kind it is RollBack. A refused flip leaves the claim as found.
+func RollBackFlipped(opID, rbID, targetBox string, sourceStamp uint64, srcGen string) func(*Claim) error {
+	return func(c *Claim) error {
+		if err := RequireOp(opID)(c); err != nil {
+			return err
+		}
+		if !rollbackIDShape.MatchString(rbID) {
+			return fmt.Errorf("%w: %q is not a rollback id", ErrMalformed, rbID)
+		}
+		if c.Op.Kind != KindMoving {
+			return RollBack(opID, rbID)(c)
+		}
+		return inOneWrite(c, Flip(opID, targetBox, sourceStamp, srcGen), RollBack(opID, rbID))
+	}
+}
+
+// TargetReleased is the target's released CAS (§7.8): restoring/releasing,
+// with the target executing, gives execution up citing its stop evidence
+// (ExecToNone, evidence_target), moves to released and, in the same write,
+// queues the park of the target region's whole location (QueueLocationPark,
+// D6) and covers every admission record whose predecessor is in the target
+// region (CoverRegionPredecessors, claim rev 6.14 item 6, R12-3). The
+// target's park-local is queued only when its inventory lists paths of the
+// stamp journalled at the rollback (J15); otherwise none is, and the
+// target's cleaning parks its unregistered leftovers itself.
+//
+// A replay that finds the release written with the same evidence (released
+// or any later phase) is a no-op and queues nothing, even after a chore has
+// completed. A refused release leaves the claim as found.
+func TargetReleased(opID, targetBox, targetRegion, evidenceKey string, scope ParkScope, newID func() string) func(*Claim) error {
+	return func(c *Claim) error {
+		if err := RequireOp(opID)(c); err != nil {
+			return err
+		}
+		if c.Op.Kind != KindRestoring {
+			return fmt.Errorf("%w: op is %s/%q, a release needs a rollback", ErrWrongState, c.Op.Kind, c.Op.Phase)
+		}
+		if targetBox == "" || targetRegion == "" || evidenceKey == "" || newID == nil {
+			return fmt.Errorf("%w: a release names the target, its region and its evidence", ErrMalformed)
+		}
+		if c.Op.Phase != PhaseReleasing {
+			switch c.Op.Phase {
+			case PhaseReleased, PhaseClaimed, PhaseProbing, PhaseProbed, PhaseOpened:
+				if c.Op.Journal[JournalEvidenceTarget] == evidenceKey {
+					return nil
+				}
+			}
+			return fmt.Errorf("%w: op is %s/%q, not releasing with this evidence", ErrWrongState, c.Op.Kind, c.Op.Phase)
+		}
+		if len(c.Op.Participants) != 2 || c.Op.Participants[1] != targetBox || c.Op.Intent["target"] != targetBox || c.Op.Exec != targetBox {
+			return fmt.Errorf("%w: %q is not the executing target", ErrWrongState, targetBox)
+		}
+		if c.Op.Intent["to"] != targetRegion {
+			return fmt.Errorf("%w: %q is not the move's target region", ErrWrongState, targetRegion)
+		}
+		parkBox := ""
+		if stamp, err := strconv.ParseUint(c.Op.Journal[JournalTargetStamp], 10, 64); err == nil && InventoryHasStamp(c, targetBox, stamp) {
+			parkBox = targetBox
+		}
+		return inOneWrite(c,
+			ExecToNone(opID, targetBox, evidenceKey, JournalEvidenceTarget),
+			func(c *Claim) error { c.Op.Phase = PhaseReleased; return nil },
+			QueueLocationPark(opID, targetRegion, parkBox, scope, newID),
+			CoverRegionPredecessors(opID, PhaseReleased, targetRegion),
+		)
+	}
+}
+
+// ReturnFence is a termination fence for a move's target that the caller
+// verified before Update (VerifyReturnFence, J5): the op, the box and the
+// exact fence.<box> journal entry it verified. The zero value vouches for
+// nothing.
+type ReturnFence struct{ op, box, ref string }
+
+// VerifyReturnFence re-reads and verifies the fence the op journals for box
+// (VerifyOperationFence) and returns what ReturnToSource checks inside its
+// CAS. Run it on the observation that Update will write over.
+func VerifyReturnFence(ctx context.Context, s release.Store, authority FenceAuthority, op Op, box string) (ReturnFence, error) {
+	if err := VerifyOperationFence(ctx, s, authority, op, box); err != nil {
+		return ReturnFence{}, err
+	}
+	return ReturnFence{op: op.ID, box: box, ref: op.Journal["fence."+box]}, nil
+}
+
+// targetGaveUp is ReturnToSource's authority: the target's own stop evidence
+// (evidence_target); or an operator's declaration under this op (a loss.<id>
+// journal entry the claim records in loss_refs) that took the target out of
+// the participants; or a verified termination fence whose journal entry the
+// claim still carries.
+func targetGaveUp(c *Claim, opID string, fence ReturnFence) bool {
+	target := c.Op.Intent["target"]
+	if target == "" {
+		return false
+	}
+	if c.Op.Journal[JournalEvidenceTarget] != "" {
+		return true
+	}
+	if !stringPresent(c.Op.Participants, target) {
+		for _, id := range c.LossRefs {
+			if _, ok := c.Op.Journal["loss."+id]; ok {
+				return true
+			}
+		}
+	}
+	return fence.op == opID && fence.box == target && fence.ref != "" && c.Op.Journal["fence."+target] == fence.ref
+}
+
+// ReturnToSource is the source's claimed CAS (§7.8, K4): restoring/released
+// with nobody executing ("" after the target's evidence, "none" after a
+// declaration) and the target's authority given up (targetGaveUp) makes the
+// source, the move's first participant, the executor again at claimed.
+// holder.stamp is the source installation's stamp S the flip journalled; a
+// clean return also names the source's generation (src_gen) again. The
+// admissions are not touched (R11-4): the source's re-admission names the
+// target's writer, their last record, as its predecessor.
+//
+// A declared-lost target is not released by TargetReleased: the resolve door
+// steps the claim to released and queues the target region's park itself
+// (J16), so this transition is the same for every form. A replay at claimed
+// with the source executing is a no-op.
+func ReturnToSource(opID, sourceBox string, clean bool, fence ReturnFence) func(*Claim) error {
+	return func(c *Claim) error {
+		if err := RequireOp(opID)(c); err != nil {
+			return err
+		}
+		if sourceBox == "" {
+			return fmt.Errorf("%w: a return names the source", ErrMalformed)
+		}
+		if c.Op.Kind != KindRestoring || c.Holder == nil {
+			return fmt.Errorf("%w: op is %s/%q, a return needs a rollback", ErrWrongState, c.Op.Kind, c.Op.Phase)
+		}
+		if c.Op.Phase == PhaseClaimed && c.Op.Exec == sourceBox {
+			return nil
+		}
+		if c.Op.Phase != PhaseReleased || (c.Op.Exec != "" && c.Op.Exec != "none") {
+			return fmt.Errorf("%w: op is %s/%q with exec %q, a return needs the target released", ErrWrongState, c.Op.Kind, c.Op.Phase, c.Op.Exec)
+		}
+		if len(c.Op.Participants) == 0 || c.Op.Participants[0] != sourceBox || c.Op.Intent["source"] != sourceBox {
+			return fmt.Errorf("%w: %q is not the move's source", ErrWrongState, sourceBox)
+		}
+		if !targetGaveUp(c, opID, fence) {
+			return fmt.Errorf("%w: no evidence, declaration or verified fence for the target", ErrWrongState)
+		}
+		stamp, err := strconv.ParseUint(c.Op.Journal[JournalSourceStamp], 10, 64)
+		srcGen, flipped := c.Op.Journal[JournalSrcGen]
+		if err != nil || stamp == 0 || !flipped {
+			return fmt.Errorf("%w: the flip's source stamp and generation are not journalled", ErrWrongState)
+		}
+		c.Op.Exec, c.Op.Phase = sourceBox, PhaseClaimed
+		c.Holder.Stamp = stamp
+		if clean {
+			c.Holder.Generation = srcGen
+		}
+		return nil
+	}
+}
+
+// SetRestoringPhase steps a rollback's source recovery on the claim (J1):
+// claimed, probing, probed, opened, one step at a time, with the source
+// executing. releasing to released is TargetReleased's and released to
+// claimed is ReturnToSource's. A replay finds the phase moved and is refused.
+func SetRestoringPhase(opID, from, to string) func(*Claim) error {
+	return func(c *Claim) error {
+		if err := RequireMoveOp(opID, KindRestoring, from)(c); err != nil {
+			return err
+		}
+		step := from + ">" + to
+		if step != PhaseClaimed+">"+PhaseProbing && step != PhaseProbing+">"+PhaseProbed && step != PhaseProbed+">"+PhaseOpened {
+			return fmt.Errorf("%w: restoring does not step %q to %q", ErrWrongState, from, to)
+		}
+		if len(c.Op.Participants) == 0 || c.Op.Exec != c.Op.Participants[0] {
+			return fmt.Errorf("%w: exec %q is not the source", ErrWrongState, c.Op.Exec)
+		}
+		c.Op.Phase = to
+		return nil
+	}
+}
+
+// SetRevPhase steps a revert's journalled rev_phase (§7.4): evidence, verify,
+// probing, probed, opened. verify needs the files baseline the record keeps
+// from stopped (sourceBaseline); a revert from stopping has none and goes from
+// evidence straight to probing (J8). From probing on, op.phase is written in
+// the same CAS (J1); before it, op.phase is the moving phase the revert began
+// from. The source must be executing. A replay finds the phase moved and is
+// refused.
+func SetRevPhase(opID, from, to string, sourceBaseline bool) func(*Claim) error {
+	return func(c *Claim) error {
+		if err := RequireOp(opID)(c); err != nil {
+			return err
+		}
+		if c.Op.Kind != KindReverting || c.Op.Journal[JournalRevPhase] != from {
+			return fmt.Errorf("%w: op is %s with rev_phase %q, the step expects reverting at %q", ErrWrongState, c.Op.Kind, c.Op.Journal[JournalRevPhase], from)
+		}
+		if len(c.Op.Participants) == 0 || c.Op.Exec != c.Op.Participants[0] {
+			return fmt.Errorf("%w: exec %q is not the source", ErrWrongState, c.Op.Exec)
+		}
+		legal := false
+		switch from + ">" + to {
+		case RevPhaseEvidence + ">" + RevPhaseVerify:
+			legal = sourceBaseline
+		case RevPhaseEvidence + ">" + PhaseProbing:
+			legal = !sourceBaseline
+		case RevPhaseVerify + ">" + PhaseProbing, PhaseProbing + ">" + PhaseProbed, PhaseProbed + ">" + PhaseOpened:
+			legal = true
+		}
+		if !legal {
+			return fmt.Errorf("%w: rev_phase does not step %q to %q (baseline %v)", ErrWrongState, from, to, sourceBaseline)
+		}
+		mirrored := c.Op.Phase == from
+		if from == RevPhaseEvidence || from == RevPhaseVerify {
+			mirrored = c.Op.Phase == PhaseMoving || c.Op.Phase == PhaseSealed
+		}
+		if !mirrored {
+			return fmt.Errorf("%w: op.phase %q disagrees with rev_phase %q", ErrWrongState, c.Op.Phase, from)
+		}
+		setJournal(c, JournalRevPhase, to)
+		if to != RevPhaseVerify {
+			c.Op.Phase = to
+		}
+		return nil
+	}
+}
+
+// QueueReturnLanePark queues the park of a dirty rollback's return lane,
+// moves/<host>/<rollback id>, in the source's region (§7.8 probed): the
+// rollback's own lane, never the move's, the live location or the host-wide
+// staging prefix. It is legal at restoring/probed, composed into the probed
+// CAS. Idempotent: a chore already owed is not queued twice, and once the
+// park engine has completed it a replay does not queue it again.
+func QueueReturnLanePark(opID, sourceRegion string, scope ParkScope, newID func() string) func(*Claim) error {
+	return func(c *Claim) error {
+		var err error
+		if scope, err = parkQueueGuard(c, opID, sourceRegion, scope, newID); err != nil {
+			return err
+		}
+		rb := c.Op.Intent["rollback"]
+		if c.Op.Kind != KindRestoring || c.Op.Phase != PhaseProbed || !rollbackIDShape.MatchString(rb) {
+			return fmt.Errorf("%w: op is %s/%q, the return lane is parked at a rollback's probed", ErrWrongState, c.Op.Kind, c.Op.Phase)
+		}
+		if sourceRegion == c.Op.Intent["to"] {
+			return fmt.Errorf("%w: the return lane is in the source's region, not %s", ErrWrongState, sourceRegion)
+		}
+		if scope.Location != "moves/"+c.Host+"/"+rb {
+			return fmt.Errorf("%w: the return lane is this rollback's own lane, moves/%s/%s", ErrMalformed, c.Host, rb)
+		}
+		owed := false
+		for _, o := range c.Obligations {
+			if o.Op == opID && o.Kind == "park-replica" && o.Region == sourceRegion && o.Park != nil && isStagingLocation(o.Park.Location) {
+				owed = true
+			}
+		}
+		if !owed && c.Op.Journal[journalReturnLane] == scope.Location {
+			return nil
+		}
+		if _, err := queueReplicaPark(c, opID, sourceRegion, scope, newID); err != nil {
+			return err
+		}
+		setJournal(c, journalReturnLane, scope.Location)
 		return nil
 	}
 }

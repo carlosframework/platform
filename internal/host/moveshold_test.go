@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -316,5 +318,105 @@ func TestMovesHoldsAreMainWithTheSwitchOff(t *testing.T) {
 	cfg = withMovesHolds(provision.ReconcileConfig{})
 	if cfg.Hold == nil || cfg.KeepParticipant == nil || cfg.HoldWritten == nil {
 		t.Fatal("no reconcile hooks with the switch on")
+	}
+}
+
+// Ruling J3 (fix round 1): the hand-over of a move's hold to its rollback
+// touches the stage-requested marker when it lands, and only then.
+func TestHandHoldTouchesTheStageMarkerOnlyWhenItLands(t *testing.T) {
+	const rb = "rb_abcdefghijklmnopqrstuvwxyz"
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	if err := reg.Upsert(registry.Route{Host: p1Host, Kind: "instance", App: "app", Account: "bab", Status: "ready", Provisioned: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetHold(p1Host, "landing", p1ID); err != nil {
+		t.Fatal(err)
+	}
+	marker := func(dd string) bool {
+		_, err := os.Stat(filepath.Join(dd, stageRequestMarker))
+		return err == nil
+	}
+
+	// A refusal: the row is held by p1ID, not p1ID2. Nothing moves, no marker.
+	refused := t.TempDir()
+	if ok, err := handHold(reg, holdStageRequester(refused))(p1Host, "releasing", rb, p1ID2, nil); err != nil || ok || marker(refused) {
+		t.Fatalf("refused hand-over: %v %v, marker %v", ok, err, marker(refused))
+	}
+	if rt, _ := reg.Get(p1Host); rt.Status != "landing" || rt.HoldOp != p1ID {
+		t.Fatalf("row changed by a refusal: %+v", rt)
+	}
+	// An absent row: no marker.
+	if ok, err := handHold(reg, holdStageRequester(refused))("absent.example.com", "releasing", rb, p1ID, nil); err != nil || ok || marker(refused) {
+		t.Fatalf("absent row: %v %v, marker %v", ok, err, marker(refused))
+	}
+
+	// The hand-over: the row is the rollback's, and the marker is written.
+	landed := t.TempDir()
+	if ok, err := handHold(reg, holdStageRequester(landed))(p1Host, "releasing", rb, p1ID, nil); err != nil || !ok || !marker(landed) {
+		t.Fatalf("hand-over: %v %v, marker %v", ok, err, marker(landed))
+	}
+	if rt, _ := reg.Get(p1Host); rt.Status != "releasing" || rt.HoldOp != rb {
+		t.Fatalf("after the hand-over: %+v", rt)
+	}
+
+	// A replay finds the row already the rollback's: done, nothing written.
+	var touched []string
+	if ok, err := handHold(reg, func(h string) { touched = append(touched, h) })(p1Host, "releasing", rb, p1ID, nil); err != nil || !ok || len(touched) != 0 {
+		t.Fatalf("replay: %v %v, marker touched %d times", ok, err, len(touched))
+	}
+}
+
+// Task 4 fix round 1, ruling 1: the hand-over's caller validates its own
+// record under the hold lock, after the row is re-read and before the hold
+// moves. A validation that refuses moves nothing and writes no marker; one
+// that passes is asked once, and the hold moves. The lock is the wrapper's
+// alone: the callback runs inside it and must not take it again.
+func TestHandHoldValidatesUnderTheLock(t *testing.T) {
+	const rb = "rb_abcdefghijklmnopqrstuvwxyz"
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	if err := reg.Upsert(registry.Route{Host: p1Host, Kind: "instance", App: "app", Account: "bab", Status: "ready", Provisioned: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetHold(p1Host, "landing", p1ID); err != nil {
+		t.Fatal(err)
+	}
+	changed := errors.New("the record is no longer this rollback's release")
+	var seen []string
+	refused := t.TempDir()
+	ok, err := handHold(reg, holdStageRequester(refused))(p1Host, "releasing", rb, p1ID, func() error {
+		rt, _ := reg.Get(p1Host)
+		seen = append(seen, rt.Status+"/"+rt.HoldOp)
+		return changed
+	})
+	if !errors.Is(err, changed) || ok {
+		t.Fatalf("a refused validation: %v %v", ok, err)
+	}
+	if _, err := os.Stat(filepath.Join(refused, stageRequestMarker)); err == nil {
+		t.Fatal("a refused validation wrote the marker")
+	}
+	if rt, _ := reg.Get(p1Host); rt.Status != "landing" || rt.HoldOp != p1ID {
+		t.Fatalf("the hold moved under a refused validation: %+v", rt)
+	}
+	landed := t.TempDir()
+	if ok, err := handHold(reg, holdStageRequester(landed))(p1Host, "releasing", rb, p1ID, func() error {
+		rt, _ := reg.Get(p1Host)
+		seen = append(seen, rt.Status+"/"+rt.HoldOp)
+		return nil
+	}); err != nil || !ok {
+		t.Fatalf("a passing validation: %v %v", ok, err)
+	}
+	if rt, _ := reg.Get(p1Host); rt.Status != "releasing" || rt.HoldOp != rb {
+		t.Fatalf("after the hand-over: %+v", rt)
+	}
+	if strings.Join(seen, " ") != "landing/"+p1ID+" landing/"+p1ID {
+		t.Fatalf("validations saw %v, want the row before the hand-over, once each", seen)
 	}
 }

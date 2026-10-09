@@ -844,18 +844,40 @@ func (s *Server) handleAPIInstanceMoveAbort(w http.ResponseWriter, r *http.Reque
 }
 
 // handleAPIInstanceMoveResolve is the operator's door out of a stuck move
-// (M-C11). This plan gives it only its gate; Plan 4 Task 10 and Plan 6
-// Task 2 give it its body. With the switch off it is the 404 the route
-// answered before it existed.
+// (M-C11). Its body is {"retry": true} (Plan 4 Task 7, §7.8, §7.10): the
+// record write is provision.MoveRetry under the guard from the record, which
+// answers 409 unless the move is stuck. The retry clears the stuck reason
+// only; the box then resumes at the phase the stuck rollback recorded
+// (a verification runs again and is never bypassed, a probe gets its nine
+// attempts again, a revert resumes its rev_phase). The answer is the flat
+// view: the stuck reason is the CLI's to say (M-C11), read from the record.
+// Any other body is "nothing to resolve yet" until Plan 4 Task 10 and Plan 6
+// Task 2 give the door the rest. With the switch off it is the 404 the
+// route answered before it existed.
 func (s *Server) handleAPIInstanceMoveResolve(w http.ResponseWriter, r *http.Request) {
 	if !s.cfg.MovesEnabled {
 		http.NotFound(w, r)
 		return
 	}
-	if _, _, _, _, _, ok := s.moveOperatorGate(w, r); !ok {
+	acct, app, host, rec, _, ok := s.moveOperatorGate(w, r)
+	if !ok {
 		return
 	}
-	jsonError(w, http.StatusConflict, "nothing to resolve yet")
+	var req struct {
+		Retry bool `json:"retry"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if !req.Retry {
+		jsonError(w, http.StatusConflict, "nothing to resolve yet")
+		return
+	}
+	// The record write is a console move write, so on a host-claim console
+	// moveTransitionSaying refuses it with HC5-N1 before any write (ruling
+	// J17). Claim Plan 10's console move grant (platform-1e accepted J17)
+	// covers resolve --retry and lifts that refusal.
+	s.moveTransitionP1(w, r, acct, app, host, provision.MoveRetry(moveGuardOf(rec)), http.StatusAccepted)
 }
 
 // registerMovesPhase1Routes adds the routes that exist only with the switch
@@ -888,7 +910,9 @@ func legacyAbortOf(seen provision.MoveState) func(*provision.Record) error {
 }
 
 // phase1Conflict maps a provision transition refusal to its recorded
-// sentence (copy record MV-N12 to MV-N16, MV-N38 to MV-N46): never the
+// sentence (copy record MV-N12 to MV-N16, MV-N38 to MV-N46, and Plan 4's
+// MV-N300 to MV-N309: the rollback, retry and declare-lost refusals and the
+// rollback and stuck reasons): never the
 // "provision: move state conflict:" prefix, never an em dash. A refusal
 // this table does not know answers a fixed sentence, so a new provision
 // sentence cannot reach an operator unreviewed.
@@ -906,6 +930,28 @@ func phase1Conflict(err error) string {
 		msg == "already aborting",
 		msg == "no move in flight",
 		msg == moveChangedSentence,
+		// provision.RefusedCommitted, RefusedNotStuck and
+		// RefusedNothingToDeclare (TestPhase1ConflictPassesPlan4Refusals
+		// holds the literals to the constants).
+		msg == "the move has committed. it cannot roll back",
+		msg == "the move is not stuck. there is nothing to retry",
+		msg == "the target holds nothing the move still needs. there is nothing to declare lost",
+		// The reasons Plan 4 records (ruling J9): provision.RollbackDeclaredLost,
+		// StuckBaselineMismatch, StuckRecoveryProbeAttempts, StuckRevertProbeBudget,
+		// and the shared installer's StuckReturnFilesOccupied,
+		// StuckReturnInstallMismatch and StuckReturnUnknownStamp (Task 3), and
+		// the target's StuckReturnTargetDatabase, StuckReturnTargetChanged
+		// and StuckReturnTargetFiles (Task 4).
+		msg == "the target box was declared lost",
+		msg == "the source no longer matches what it recorded when it stopped",
+		msg == "the recovery probe ran out of attempts",
+		msg == "the source did not answer within 15 minutes of moving back",
+		msg == "the files directory holds files the return did not write",
+		msg == "the returned database does not match the build",
+		msg == "the source holds files of an installation the return cannot account for",
+		msg == "the target's stopped database is missing",
+		msg == "the target changed after it stopped",
+		msg == "the target's files cannot be archived",
 		strings.HasPrefix(msg, "the record's move is ") && strings.Contains(msg, " for incarnation "),
 		strings.HasPrefix(msg, "a move to ") && strings.Contains(msg, " is already "),
 		strings.HasPrefix(msg, "the instance is already in "),

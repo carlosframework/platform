@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -24,19 +25,20 @@ import (
 // only when every one of these holds, and refuses everything else with a
 // *MovesPolicyRefusal (fail closed):
 //
-//   - the claim's op is the landing of a move (hostclaim.KindLanding). The
-//     other move kinds grant nothing here: the source writes nothing held
-//     while moving, and the recoveries (reverting, restoring) are Plan 4's,
-//     which extends this table when it builds them;
+//   - the claim's op is the landing of a move (hostclaim.KindLanding), or a
+//     recovery (below). A moving op grants nothing: the source writes
+//     nothing held while moving;
 //   - the selection is the claim's: the same host, op, kind, phase and
 //     capture (holder incarnation and stamp);
 //   - this box is the target after the flip: the executor, the second
 //     participant, intent.target, and not intent.source; in the move's
 //     target region (intent.to); and not in lost;
 //   - the landing's phase permits the action (movesPhaseRights): held-timers
-//     from local, held-config and held-release from configured, restore and
-//     install from restored. These are the phases Plan 2 built (checking to
-//     restored). The probe's rights at probing (spawn, seed, writer, and the
+//     at local; held-config, held-release, restore and install at
+//     configured, the phase whose work installs the database before its
+//     closing CAS writes restored (G8; the final review's finding 3), so
+//     restored, the install complete, grants none of them. These are the
+//     phases Plan 2 built (checking to restored). The probe's rights at probing (spawn, seed, writer, and the
 //     held render before every probe, §7.7) and the ordinary wake rights at
 //     committed (§19.1) are Plan 3's rows, added when the probe is built;
 //   - the identity fits the action: a held-config write names the config
@@ -53,6 +55,44 @@ import (
 //     Move.Inputs present is the pin). Missing Move.Inputs, a record that
 //     is not this landing, a read error or no reader refuse. The record is
 //     read for these two actions only.
+//
+// The recoveries (moves Plan 4 Task 3b, ruling J12) are the source's rows,
+// granted only when every one of these holds:
+//
+//   - this box is the claim op's executor, as Policy.Check requires; the
+//     move's source (the first participant and intent.source, not
+//     intent.target); not in the target region (intent.to) but in the
+//     record's From; and not in lost;
+//   - the record, read for every recovery action, is this move and this
+//     holder incarnation: rolling_back for this rollback (Rollback.ID is
+//     intent.rollback) under restoring, reverting under reverting;
+//   - the row permits the action. restoring is keyed by the record's
+//     Rollback.SourcePhase: local grants held-timers, configured held-config,
+//     held-release, restore and install (the installer restores inside
+//     configured, before the CAS that writes restored, G8; restored grants
+//     nothing), each under the claim at claimed, for a dirty rollback, with the holder at the source's
+//     pre-move stamp S (op.journal.source_stamp); probing grants the held
+//     config render and the release materialization before every probe
+//     (§7.7) and spawn, under the claim at probing. reverting is keyed by
+//     the claim's rev_phase: probing grants the same three, with op.phase at
+//     probing (J1);
+//   - the identity fits the action, a spawn carrying the launch identity
+//     (Plan 3 H4): the config and the release it launches with;
+//   - the held config and release and the launch name the inputs the
+//     recovery rendered, Rollback.RecoveryInputs as the CAS that ends
+//     configured records them, never Move.Inputs (§7.7, J2-R2-5). Before
+//     they are recorded the render is granted on the rows above: configured
+//     is the render the record takes them from, and a clean return renders
+//     before its probe with no configured. A dirty return's probe, and every
+//     spawn, need them recorded. A revert records none: its render, its
+//     release and its launch are bound by shape only (a revert inputs field
+//     is carried to Tasks 6 and 9).
+//
+// The target's cleaning (ReplaceTimers(host, nil) at cleaning) and the
+// source's revert close are not rows here: their callers use plain registry
+// calls under WithHostHoldLock, as Plan 3 H5(d) ruled for the source's
+// finalization, and this policy refuses the target any write under a
+// recovery.
 //
 // Production registration. RegisterProductionClaimOwners requires every
 // owner, and the Inputs, PublicationEvidence and AdmissionEvidence owners
@@ -151,11 +191,13 @@ const (
 )
 
 // movesPhaseRights is the landing's table: the actions each phase permits
-// (§7.6). A phase or action not listed is refused.
+// (§7.6), keyed by the phase whose work makes the write. configured renders,
+// gates the release and installs the database; its closing CAS writes
+// restored (G8), so restored grants nothing. A phase or action not listed is
+// refused.
 var movesPhaseRights = map[string]map[string]bool{
 	provision.LandLocal:      {movesActionHeldTimers: true},
-	provision.LandConfigured: {movesActionHeldConfig: true, movesActionHeldRelease: true},
-	provision.LandRestored:   {movesActionRestore: true, movesActionInstall: true},
+	provision.LandConfigured: {movesActionHeldConfig: true, movesActionHeldRelease: true, movesActionRestore: true, movesActionInstall: true},
 }
 
 // movesPolicyActions is every action the policy knows. Anything else is
@@ -205,8 +247,10 @@ func MovesClaimPolicy(read MovesRecordReader) func(context.Context, *hostclaim.C
 		}
 		switch c.Op.Kind {
 		case hostclaim.KindLanding:
-		case hostclaim.KindMoving, hostclaim.KindReverting, hostclaim.KindRestoring:
-			return refuse("only the landing writes held state", nil)
+		case hostclaim.KindReverting, hostclaim.KindRestoring:
+			return movesRecoveryPolicy(ctx, read, c, s, id, refuse)
+		case hostclaim.KindMoving:
+			return refuse("a moving op writes nothing held", nil)
 		default:
 			return refuse("not a move", nil)
 		}
@@ -271,6 +315,158 @@ func MovesClaimPolicy(read MovesRecordReader) func(context.Context, *hostclaim.C
 		}
 		return nil
 	}
+}
+
+// recoveryRow is one row of a recovery's table: the claim phase it runs
+// under, whether it is the dirty return's install, and the actions it
+// grants.
+type recoveryRow struct {
+	claimPhase string
+	install    bool
+	actions    map[string]bool
+}
+
+// restoringRights is the source's table during a rollback, keyed by the
+// record's Rollback.SourcePhase (§7.8 source table) at the phase whose work
+// makes the write: the installer restores and installs inside configured,
+// before the CAS that writes restored (G8, J24), so restored grants nothing.
+// The claim stays at claimed through the dirty return's install (Task 3) and
+// mirrors probing (J1). A source phase not listed grants nothing.
+var restoringRights = map[string]recoveryRow{
+	provision.RbSourceLocal: {claimPhase: hostclaim.PhaseClaimed, install: true, actions: map[string]bool{movesActionHeldTimers: true}},
+	provision.RbSourceConfigured: {claimPhase: hostclaim.PhaseClaimed, install: true, actions: map[string]bool{
+		movesActionHeldConfig: true, movesActionHeldRelease: true, movesActionRestore: true, movesActionInstall: true}},
+	provision.RbSourceProbing: {claimPhase: hostclaim.PhaseProbing, actions: map[string]bool{movesActionHeldConfig: true, movesActionHeldRelease: true, movesActionSpawn: true}},
+}
+
+// revertingRights is the source's table during a revert, keyed by the
+// claim's rev_phase (§7.4), which op.phase mirrors from probing on (J1).
+var revertingRights = map[string]recoveryRow{
+	hostclaim.PhaseProbing: {claimPhase: hostclaim.PhaseProbing, actions: map[string]bool{movesActionHeldConfig: true, movesActionHeldRelease: true, movesActionSpawn: true}},
+}
+
+// movesRecoveryPolicy is MovesClaimPolicy's reverting and restoring rows:
+// see the file comment. The claim, the selection and the capture have
+// already been matched.
+func movesRecoveryPolicy(ctx context.Context, read MovesRecordReader, c *hostclaim.Claim, s hostbox.Selection, id hostwrite.Identity, refuse func(string, error) error) error {
+	if c.Op.Exec != s.Box {
+		return refuse("this box is not the executor", nil)
+	}
+	if len(c.Op.Participants) == 0 || c.Op.Participants[0] != s.Box || c.Op.Intent["source"] != s.Box || c.Op.Intent["target"] == s.Box {
+		return refuse("this box is not the move's source", nil)
+	}
+	if c.Op.Intent["to"] == s.Region {
+		return refuse("this region is the move's target region", nil)
+	}
+	for _, lost := range c.Lost {
+		if lost == s.Box {
+			return refuse("this box is declared lost", nil)
+		}
+	}
+	if read == nil {
+		return refuse("no record reader", nil)
+	}
+	if c.Holder.Account == "" || c.Holder.App == "" {
+		return refuse("the holder names no account or app", nil)
+	}
+	rec, err := read(ctx, c.Holder.Account, c.Holder.App, c.Host)
+	if err != nil {
+		return refuse("the record cannot be read", err)
+	}
+	if rec == nil || rec.Host != c.Host || rec.Move == nil || rec.Move.ID != s.Op || rec.Move.Incarnation != c.Holder.Incarnation {
+		return refuse("the record is not this move", nil)
+	}
+	if rec.Move.From != s.Region {
+		return refuse("this region is not the move's source region", nil)
+	}
+	var (
+		row      recoveryRow
+		ok       bool
+		rb       *provision.MoveRollback
+		recovery *provision.MoveInputs
+	)
+	switch c.Op.Kind {
+	case hostclaim.KindRestoring:
+		rb = rec.Move.Rollback
+		if rec.Move.State != provision.MoveRollingBack || rb == nil || rb.ID == "" || rb.ID != c.Op.Intent["rollback"] {
+			return refuse("the record is not this rollback", nil)
+		}
+		row, ok = restoringRights[rb.SourcePhase]
+		recovery = rb.RecoveryInputs
+	default: // hostclaim.KindReverting
+		if rec.Move.State != provision.MoveReverting {
+			return refuse("the record is not this revert", nil)
+		}
+		row, ok = revertingRights[c.Op.Journal[hostclaim.JournalRevPhase]]
+	}
+	if !ok || row.claimPhase != c.Op.Phase || !row.actions[s.Action] {
+		return refuse("the phase does not permit the action", nil)
+	}
+	if row.install {
+		if !rb.Dirty {
+			return refuse("only a dirty return installs", nil)
+		}
+		stamp, err := strconv.ParseUint(c.Op.Journal[hostclaim.JournalSourceStamp], 10, 64)
+		if err != nil || stamp == 0 || c.Holder.Stamp != stamp {
+			return refuse("the holder is not at the source's pre-move stamp", nil)
+		}
+	}
+	if !recoveryIdentityFits(s.Action, id) {
+		return refuse("the identity does not fit the action", nil)
+	}
+	if rb == nil {
+		// A revert records no recovery inputs: its render, its release and
+		// its launch are bound by shape, never by Move.Inputs.
+		return nil
+	}
+	switch s.Action {
+	case movesActionHeldConfig, movesActionHeldRelease:
+		if recovery == nil {
+			// configured renders the inputs its closing CAS records, and a
+			// clean return's render before its probe precedes the record.
+			if rb.SourcePhase == provision.RbSourceConfigured || !rb.Dirty {
+				return nil
+			}
+			return refuse("no recorded recovery inputs", nil)
+		}
+	case movesActionSpawn:
+		if recovery == nil {
+			return refuse("no recorded recovery inputs", nil)
+		}
+	default:
+		return nil
+	}
+	switch s.Action {
+	case movesActionHeldConfig:
+		if id.Config != HeldConfigIdentity(recovery.BundleETags, recovery.OverlayETag).Config {
+			return refuse("the config is not the recovery's", nil)
+		}
+	case movesActionHeldRelease:
+		if recovery.Release == "" {
+			return refuse("no recorded recovery release", nil)
+		}
+		if id.Release != recovery.Release {
+			return refuse("the release is not the recovery's", nil)
+		}
+	case movesActionSpawn:
+		if recovery.Release == "" {
+			return refuse("no recorded recovery release", nil)
+		}
+		if id.Config != HeldConfigIdentity(recovery.BundleETags, recovery.OverlayETag).Config || id.Release != recovery.Release {
+			return refuse("the launch is not the recovery's", nil)
+		}
+	}
+	return nil
+}
+
+// recoveryIdentityFits is movesIdentityFits for a recovery, with Plan 3
+// H4's launch identity: a spawn names both the config and the release it
+// launches with.
+func recoveryIdentityFits(action string, id hostwrite.Identity) bool {
+	if action == movesActionSpawn {
+		return id.Config != "" && id.Release != ""
+	}
+	return movesIdentityFits(action, id)
 }
 
 // movesIdentityFits: a held-config write names the config and no release,

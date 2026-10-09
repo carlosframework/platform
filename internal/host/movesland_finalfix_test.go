@@ -376,9 +376,8 @@ func TestLandingCutDeadlineMarksRollback(t *testing.T) {
 		d := setCutDeadline(t, h)
 		pastCut(h, d)
 		h.land(t)
-		if m := h.read(t, p1Host).Move; m.Reason != provision.RollbackLandingDeadline || m.LandingPhase != provision.LandChecking {
-			t.Fatalf("at checking past the cut deadline: %+v", m)
-		}
+		// The rollback decision reads the earlier deadline too (J11).
+		rolledBack(t, h, provision.RollbackLandingDeadline, provision.LandChecking)
 	})
 	t.Run("at configured while the release waits", func(t *testing.T) {
 		h := newLandingHarness(t)
@@ -392,10 +391,7 @@ func TestLandingCutDeadlineMarksRollback(t *testing.T) {
 		pastCut(h, d)
 		h.release = moves.Check{OK: true}
 		h.land(t)
-		m := h.read(t, p1Host).Move
-		if m.Reason != provision.RollbackLandingDeadline || m.LandingPhase != provision.LandConfigured {
-			t.Fatalf("at configured past the cut deadline: %+v", m)
-		}
+		rolledBack(t, h, provision.RollbackLandingDeadline, provision.LandConfigured)
 		if _, err := os.Stat(provision.DefaultDBPath(h.tdir, p1Host)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("installed past the cut deadline: %v", err)
 		}

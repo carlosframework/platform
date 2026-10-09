@@ -97,7 +97,7 @@ import (
 // movesSentenceFields are the struct fields that carry a sentence from the
 // function that makes it to the one that speaks it. A read of one as a
 // placeholder is forwarded, not wild, when every write to it is a sentence.
-var movesSentenceFields = map[string]bool{"Reason": true}
+var movesSentenceFields = map[string]bool{"Reason": true, "StuckReason": true}
 
 // fwdMark stands for a value that is a sink somewhere else (a forwarded
 // parameter, a field read): it is checked where it is made, not here.

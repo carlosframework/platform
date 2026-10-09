@@ -1060,11 +1060,12 @@ func TestLandingConfiguredPinsInputs(t *testing.T) {
 	if _, err := os.Stat(provision.DefaultDBPath(h.tdir, p1Host)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the database was installed under a mismatch: %v", err)
 	}
-	// A marked record is left alone.
-	before := m.UpdatedAt
+	// The next pass rolls the marked landing back (Plan 4's decision, J10),
+	// installing nothing.
 	h.land(t)
-	if after := h.read(t, p1Host).Move; !after.UpdatedAt.Equal(before) || after.Reason != provision.RollbackConfigChanged {
-		t.Fatalf("a marked record was written: %+v", after)
+	rolledBack(t, h, provision.RollbackConfigChanged, provision.LandConfigured)
+	if _, err := os.Stat(provision.DefaultDBPath(h.tdir, p1Host)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the rollback installed the database: %v", err)
 	}
 
 	h2 := newLandingHarness(t)
@@ -1079,16 +1080,14 @@ func TestLandingConfiguredPinsInputs(t *testing.T) {
 	h2.installed(t)
 }
 
-// landing_deadline passed before restored marks the rollback, at whatever
-// phase the landing is; at restored it is the probe's.
-func TestLandingDeadlineMarksRollback(t *testing.T) {
+// landing_deadline passed rolls the landing back (Plan 4's decision, J11),
+// at whatever phase the landing is, restored included.
+func TestLandingDeadlineRollsBack(t *testing.T) {
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.clock.Advance(cutLandingWindow + time.Minute)
 	h.land(t)
-	if m := h.read(t, p1Host).Move; m.Reason != provision.RollbackLandingDeadline || m.LandingPhase != provision.LandChecking {
-		t.Fatalf("at checking: %+v", m)
-	}
+	rolledBack(t, h, provision.RollbackLandingDeadline, provision.LandChecking)
 
 	h2 := newLandingHarness(t)
 	h2.flip(t)
@@ -1099,9 +1098,7 @@ func TestLandingDeadlineMarksRollback(t *testing.T) {
 	}
 	h2.clock.Advance(cutLandingWindow + time.Minute)
 	h2.land(t)
-	if m := h2.read(t, p1Host).Move; m.Reason != provision.RollbackLandingDeadline || m.LandingPhase != provision.LandConfigured {
-		t.Fatalf("at configured past the deadline: %+v", m)
-	}
+	rolledBack(t, h2, provision.RollbackLandingDeadline, provision.LandConfigured)
 
 	h3 := newLandingHarness(t)
 	h3.flip(t)
@@ -1109,9 +1106,7 @@ func TestLandingDeadlineMarksRollback(t *testing.T) {
 	h3.installed(t)
 	h3.clock.Advance(cutLandingWindow + time.Minute)
 	h3.land(t)
-	if m := h3.read(t, p1Host).Move; m.Reason != "" || m.LandingPhase != provision.LandRestored {
-		t.Fatalf("at restored past the deadline: %+v", m)
-	}
+	rolledBack(t, h3, provision.RollbackLandingDeadline, provision.LandRestored)
 }
 
 // Every phase is replay-safe: a crash after each durable side effect, then

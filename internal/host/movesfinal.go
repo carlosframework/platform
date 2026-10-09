@@ -117,6 +117,12 @@ func movesParticipantRecord(cfg moveCfg, rec provision.Record) string {
 	if cfg.OwnsRoute == nil || cfg.OwnsRoute(rec.Host) || moveJournalPresent(cfg.DataDir, rec.Host, m.ID) {
 		return role
 	}
+	// A revert never flipped: its target has neither the row nor a journal,
+	// and its one piece of work is the lane park the claim owes its region
+	// (movesrevert.go, Plan 4 Task 6).
+	if role == roleTarget && m.State == provision.MoveReverting {
+		return role
+	}
 	return roleNone
 }
 
@@ -132,11 +138,17 @@ func moveJournalPresent(dataDir, host, op string) bool {
 }
 
 // participantRound is a post-flip participant's step for a record the
-// region rule did not admit (movesPass). Only the source's finalization of a
-// committed move is built; the rest is Plan 4's.
+// region rule did not admit (movesPass): the source's finalization of a
+// committed move, and the target's half of a rollback (movesrollback.go,
+// J10). The rest is Plan 4's later tasks'.
 func (w *movesWorker) participantRound(ctx context.Context, s release.Store, rec provision.Record, role string) error {
-	if role == roleSource && rec.Move.State == provision.MoveCommitted {
+	switch {
+	case role == roleSource && rec.Move.State == provision.MoveCommitted:
 		return w.finalizeSource(ctx, s, rec)
+	case role == roleTarget && rec.Move.State == provision.MoveRollingBack:
+		return w.rollbackTarget(ctx, s, rec)
+	case role == roleTarget && rec.Move.State == provision.MoveReverting:
+		return w.revertLanePark(ctx, s, rec)
 	}
 	return nil
 }
@@ -471,12 +483,12 @@ func (f *sourceFinal) installation(ctx context.Context) (string, error) {
 }
 
 // sourceArtifactPaths are the source's artifacts at the flat paths (G11),
-// relative to the data directory: the database with its marker, journal,
-// quarantine and litestream shadow, the files directory and <host>.env.
+// relative to the data directory: the installation's (installArtifactPaths:
+// the database with its marker, journal, quarantine and litestream shadow,
+// the files directory and <host>.env), then the rendered config and the
+// sidecar's env. The order is the journalled plan's and does not change.
 func sourceArtifactPaths(host string) []string {
-	db := host + ".db"
-	return []string{db, db + ".gen", db + "-wal", db + "-shm", db + ".corrupt", ".activator-" + db + "-litestream", host, host + ".env",
-		host + ".config.env", host + "-sidecar.env"}
+	return append(installArtifactPaths(host), host+".config.env", host+"-sidecar.env")
 }
 
 // deleteRow is step 3's row and timers delete, under the host's hold lock
@@ -626,7 +638,8 @@ func parkFinalJournal(dataDir, host, op string, j *moves.Journal, mark func(step
 }
 
 // sweepFinalJournals is the local sweep of this box's op journals (fix round
-// 1, ruling 1), independent of any active move: a crash after the stamp and
+// 1, ruling 1; a rollback target's journals too, sweepRollbackJournal),
+// independent of any active move: a crash after the stamp and
 // before the journal's park, then the close, leaves a journal no record
 // routes back here (movesParticipantRecord answers nothing for a record with
 // no move). Each journal under <DataDir>/.moves/<host>/<op>/ that has reached
@@ -692,7 +705,16 @@ func (w *movesWorker) sweepFinalJournal(dataDir, host, op string, recs []provisi
 	}
 	stamp, reached := j.Steps[finalStepParked]
 	if !reached {
-		return nil
+		// Not a finalization's: a rollback source's recovery journal
+		// (movesrecover.go, Task 5 fix round 1), or a rollback's target
+		// journal (movesrollback.go, Task 4 fix round 1).
+		if _, ok := j.Steps[rcStepSource]; ok {
+			return w.sweepRecoveryJournal(dataDir, host, op, j, recs)
+		}
+		if _, ok := j.Steps[rvStepSource]; ok {
+			return w.sweepRevertJournal(dataDir, host, op, j, recs) // movesrevert.go, Task 6
+		}
+		return w.sweepRollbackJournal(dataDir, host, op, j, recs)
 	}
 	if stamp != "done" {
 		if len(recs) == 0 {

@@ -510,10 +510,17 @@ func (c *cutRun) stopped(ctx context.Context) (bool, error) {
 // giveUpExecution is stopped's first half, run while this box executes.
 // It returns a zero report when the phase ended without one (a revert, or
 // a file that changed).
+//
+// A revert's entry runs it too (revertSource, Plan 4 Task 6, ruling J7), on a
+// record already reverting: it then records no baselines (MoveRecordSource is
+// a cut's, at stopped; a revert from stopping has none, J8), and a files
+// directory that cannot be archived is no reason to revert again: the report
+// carries no files digest, and nothing compares one (§7.4 evidence).
 func (c *cutRun) giveUpExecution(ctx context.Context, obs hostclaim.Observed, stoppedKey string) (moves.StoppedReport, error) {
 	cfg := c.cfg()
 	host := c.rec.Host
 	holder := *obs.Claim.Holder
+	reverting := c.rec.Move.State == provision.MoveReverting
 	j, err := c.journal()
 	if err != nil {
 		return moves.StoppedReport{}, err
@@ -591,11 +598,16 @@ func (c *cutRun) giveUpExecution(ctx context.Context, obs hostclaim.Observed, st
 	dir, envPath := cfg.FilesDir(host)
 	plain, _, _, err := archivePlainDigest(dir, envPath)
 	if why, retry, ferr := archiveFailure(host, err); ferr != nil || why != "" || retry {
-		if why != "" {
+		switch {
+		case why != "" && reverting:
+			log.Printf("moves: %s: the revert's stopped report carries no files digest: %s", host, why)
+			plain = ""
+		case why != "":
 			_, rerr := c.revert(ctx, provision.RevertArchiveRefused)
 			return moves.StoppedReport{}, rerr
+		default:
+			return moves.StoppedReport{}, ferr
 		}
-		return moves.StoppedReport{}, ferr
 	}
 	var rt registry.Route
 	if cfg.Route != nil {
@@ -625,16 +637,18 @@ func (c *cutRun) giveUpExecution(ctx context.Context, obs hostclaim.Observed, st
 	if err := c.fault("after-report"); err != nil {
 		return moves.StoppedReport{}, err
 	}
-	src := provision.MoveSource{Replication: rt.Replication, NextDue: rt.NextDue, FinalTXID: report.FinalTXID, DBSHA256: report.DBSHA256,
-		Files: &provision.MoveFilesDigest{Plain: report.FilesPlain}, TimersSHA256: report.TimersSHA256, Evidence: stoppedKey}
-	if ok, err := c.cutTransition(ctx, "the source baselines", provision.MoveRecordSource(c.g, src)); !ok {
-		if err == nil {
-			err = errors.New("the record moved on")
+	if !reverting {
+		src := provision.MoveSource{Replication: rt.Replication, NextDue: rt.NextDue, FinalTXID: report.FinalTXID, DBSHA256: report.DBSHA256,
+			Files: &provision.MoveFilesDigest{Plain: report.FilesPlain}, TimersSHA256: report.TimersSHA256, Evidence: stoppedKey}
+		if ok, err := c.cutTransition(ctx, "the source baselines", provision.MoveRecordSource(c.g, src)); !ok {
+			if err == nil {
+				err = errors.New("the record moved on")
+			}
+			return moves.StoppedReport{}, err
 		}
-		return moves.StoppedReport{}, err
-	}
-	if err := c.fault("after-record-source"); err != nil {
-		return moves.StoppedReport{}, err
+		if err := c.fault("after-record-source"); err != nil {
+			return moves.StoppedReport{}, err
+		}
 	}
 	session := strconv.FormatUint(holder.Session, 10)
 	if _, err := hostclaim.Update(ctx, c.s, obs, func(cl *hostclaim.Claim) error {
