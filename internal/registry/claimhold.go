@@ -6,6 +6,11 @@ import "context"
 // The caller supplies phase authority; this transaction binds the exact row
 // and observed operation, and does not change the failed-host projection.
 func (r *Registry) SetClaimHold(ctx context.Context, host string, owner ClaimOwnership, expected, next string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(ctx, remoteRequest{Method: "SetClaimHold", Host: host, Owner: owner, Expected: expected, Next: next}, nil)
+		return err
+	}
+
 	if !owner.Valid() || host == "" {
 		return ErrClaimOwnership
 	}

@@ -151,6 +151,11 @@ func (r *Registry) freshFleetsConn() (*sql.DB, error) {
 
 // UpsertFleet inserts or updates a fleet's account/bucket linkage by name.
 func (r *Registry) UpsertFleet(f Fleet) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "UpsertFleet", F: f}, nil)
+		return err
+	}
+
 	if !ValidTunnelName(f.Name) {
 		return fmt.Errorf("invalid fleet name %q", f.Name)
 	}
@@ -176,6 +181,11 @@ ON CONFLICT(name) DO UPDATE SET
 // ON CONFLICT DO UPDATE would. created reports which caller won; a losing
 // call makes no change to the existing row at all — not even a rev bump.
 func (r *Registry) CreateFleet(f Fleet) (created bool, err error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "CreateFleet", F: f}, nil)
+		return out.Changed, err
+	}
+
 	if !ValidTunnelName(f.Name) {
 		return false, fmt.Errorf("invalid fleet name %q", f.Name)
 	}
@@ -199,6 +209,11 @@ ON CONFLICT(name) DO NOTHING`,
 
 // GetFleet returns the fleet named name, or (nil, nil) if there is none.
 func (r *Registry) GetFleet(name string) (*Fleet, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "GetFleet", Name: name}, nil)
+		return out.Fleet, err
+	}
+
 	row := r.sql.QueryRow(`SELECT name, account, bucket, created_at FROM fleets WHERE name = ?`, name)
 	var f Fleet
 	err := row.Scan(&f.Name, &f.Account, &f.Bucket, &f.CreatedAt)
@@ -213,6 +228,11 @@ func (r *Registry) GetFleet(name string) (*Fleet, error) {
 
 // ListFleets returns every fleet, ordered by name, over a fresh connection.
 func (r *Registry) ListFleets() ([]Fleet, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "ListFleets"}, nil)
+		return out.Fleets, err
+	}
+
 	db, err := r.freshFleetsConn()
 	if err != nil {
 		return nil, err
@@ -260,6 +280,11 @@ func (r *Registry) ListFleets() ([]Fleet, error) {
 // string matching, is how a caller tells this ordinary conflict apart from
 // an actual failure below.
 func (r *Registry) AddFleetBox(b FleetBox) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "AddFleetBox", B: b}, nil)
+		return err
+	}
+
 	if !ValidTunnelName(b.Fleet) {
 		return fmt.Errorf("invalid fleet name %q", b.Fleet)
 	}
@@ -322,6 +347,11 @@ WHERE fleet_boxes.status <> 'active'`,
 // rev: a sha256 token_hash is always 64 characters, so the rotation alone
 // changes no length Fingerprint could otherwise key off.
 func (r *Registry) SetFleetBoxToken(fleet, label, tokenHash string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetFleetBoxToken", Fleet: fleet, Label: label, TokenHash: tokenHash}, nil)
+		return err
+	}
+
 	if !ValidTunnelName(fleet) {
 		return fmt.Errorf("invalid fleet name %q", fleet)
 	}
@@ -348,6 +378,11 @@ func (r *Registry) SetFleetBoxToken(fleet, label, tokenHash string) error {
 // SetFleetBoxTags mirrors SetFleetBoxToken: same rev bump, same
 // RowsAffected guard for an unknown (fleet, label).
 func (r *Registry) SetFleetBoxTags(fleet, label, tags string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetFleetBoxTags", Fleet: fleet, Label: label, Tags: tags}, nil)
+		return err
+	}
+
 	if !ValidTunnelName(fleet) {
 		return fmt.Errorf("invalid fleet name %q", fleet)
 	}
@@ -377,6 +412,11 @@ func (r *Registry) SetFleetBoxTags(fleet, label, tags string) error {
 // off status = 'active', so a typo'd status here would make a live box
 // invisible to it.
 func (r *Registry) SetFleetBoxStatus(fleet, label, status string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetFleetBoxStatus", Fleet: fleet, Label: label, Status: status}, nil)
+		return err
+	}
+
 	if !ValidTunnelName(fleet) {
 		return fmt.Errorf("invalid fleet name %q", fleet)
 	}
@@ -403,6 +443,11 @@ func (r *Registry) SetFleetBoxStatus(fleet, label, status string) error {
 // ListFleetBoxes returns every box registered to fleet, ordered by label,
 // over a fresh connection (same rationale as ListFleets).
 func (r *Registry) ListFleetBoxes(fleet string) ([]FleetBox, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "ListFleetBoxes", Fleet: fleet}, nil)
+		return out.FleetBoxes, err
+	}
+
 	db, err := r.freshFleetsConn()
 	if err != nil {
 		return nil, err
@@ -457,6 +502,11 @@ func PlacementTarget(fleet string) string {
 // cross-process poll List/Fingerprint exist for (the edge holds a long-lived
 // Registry handle and reloads this whenever Fingerprint moves).
 func (r *Registry) FleetChannelAuth() (map[string]string, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "FleetChannelAuth"}, nil)
+		return out.StringMap, err
+	}
+
 	db, err := r.freshFleetsConn()
 	if err != nil {
 		return nil, err

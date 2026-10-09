@@ -271,27 +271,19 @@ func TestRegistryOpenHintSilentOnOtherErrors(t *testing.T) {
 	}
 }
 
-// TestOpenServiceRegistryConvergesOwnership pins the two halves as one
-// operation. `carlos adopt -restart-only` returns from RunAdopt within a few
-// lines of the open, so a converge that ever slid below that early return
-// would silently stop self-healing the pass that fires most often. Opening
-// through this helper is what makes the ordering unloseable — the test drives
-// the root arm with a service user that cannot resolve, so the one thing it
-// observes is that the open reached the converge at all.
-func TestOpenServiceRegistryConvergesOwnership(t *testing.T) {
+func TestOpenServiceRegistryRequiresServiceUser(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "registry.db")
-	logged := captureLog(t)
 	const noSuchUser = "carlos-no-such-service-user-8f21"
 	reg, err := openRegistryConverging(0, noSuchUser, path)
-	if err != nil {
-		t.Fatalf("open: %v", err)
+	if reg != nil {
+		reg.Close()
+		t.Fatal("root opened a registry without a service identity")
 	}
-	defer reg.Close()
-	if _, err := reg.List(); err != nil {
-		t.Fatalf("the helper returned an unusable registry: %v", err)
+	if err == nil {
+		t.Fatal("missing service user was accepted")
 	}
-	if !strings.Contains(logged(), noSuchUser) {
-		t.Errorf("opening the registry did not run the ownership converge; log was:\n%s", logged())
+	if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("root created the registry before resolving credentials: %v", statErr)
 	}
 }
 

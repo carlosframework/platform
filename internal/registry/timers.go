@@ -52,6 +52,11 @@ func scanTimer(row interface{ Scan(...any) error }) (Timer, error) {
 
 // UpsertTimer inserts t, or updates an existing row's spec/path. A changed spec/path or non-zero NextAt starts a new registration and resets attempts; unchanged declarations preserve delivery state.
 func (r *Registry) UpsertTimer(t Timer) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "UpsertTimer", T: t}, nil)
+		return err
+	}
+
 	if !hostwrite.Enabled(os.Getenv) {
 		return r.upsertLegacyTimer(t)
 	}
@@ -119,6 +124,11 @@ AND timers.claim_stamp=excluded.claim_stamp AND timers.claim_owner=excluded.clai
 // UpsertTimer is the wrong tool for that: it mints a fresh registration
 // and resets the runner's bookkeeping on a rearm.
 func (r *Registry) ReplaceTimers(host string, rows []Timer) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "ReplaceTimers", Host: host, Rows: rows}, nil)
+		return err
+	}
+
 	if !hostwrite.Enabled(os.Getenv) {
 		return r.replaceLegacyTimers(host, rows)
 	}
@@ -158,6 +168,11 @@ func (r *Registry) ReplaceTimers(host string, rows []Timer) error {
 }
 
 func (r *Registry) GetTimer(host, name string) (*Timer, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "GetTimer", Host: host, Name: name}, nil)
+		return out.Timer, err
+	}
+
 	t, err := scanTimer(r.sql.QueryRow(`SELECT `+timerCols+` FROM timers WHERE host=? AND name=?`, host, name))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, os.ErrNotExist
@@ -169,11 +184,21 @@ func (r *Registry) GetTimer(host, name string) (*Timer, error) {
 }
 
 func (r *Registry) DeleteTimer(host, name string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "DeleteTimer", Host: host, Name: name}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`DELETE FROM timers WHERE host=? AND name=?`, host, name)
 	return err
 }
 
 func (r *Registry) DeleteTimerRegistration(host, name, registration string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "DeleteTimerRegistration", Host: host, Name: name, Registration: registration}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`DELETE FROM timers WHERE host=? AND name=? AND registration=?`, host, name, registration)
 	return err
 }
@@ -196,6 +221,11 @@ func (r *Registry) queryTimers(q string, args ...any) ([]Timer, error) {
 }
 
 func (r *Registry) TimersFor(host string) ([]Timer, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "TimersFor", Host: host}, nil)
+		return out.Timers, err
+	}
+
 	return r.queryTimers(`SELECT `+timerCols+` FROM timers WHERE host=? ORDER BY name`, host)
 }
 
@@ -211,6 +241,11 @@ func (r *Registry) TimersFor(host string) ([]Timer, error) {
 // where the LIMIT is applied, instead of after it. An empty (or nil) slice
 // is no filter, which is the ordinary case: nothing in flight.
 func (r *Registry) DueTimers(now int64, limit int, excludeHosts []string) ([]Timer, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "DueTimers", Now: now, Limit: limit, ExcludeHosts: excludeHosts}, nil)
+		return out.Timers, err
+	}
+
 	return r.dueTimers(now, limit, excludeHosts, false)
 }
 
@@ -222,6 +257,11 @@ func (r *Registry) DueTimers(now int64, limit int, excludeHosts []string) ([]Tim
 // returns it. The runner asks this only with its hold wiring armed;
 // DueTimers stays main's query.
 func (r *Registry) DueUnheldTimers(now int64, limit int, excludeHosts []string) ([]Timer, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "DueUnheldTimers", Now: now, Limit: limit, ExcludeHosts: excludeHosts}, nil)
+		return out.Timers, err
+	}
+
 	return r.dueTimers(now, limit, excludeHosts, true)
 }
 
@@ -253,6 +293,11 @@ func (r *Registry) dueTimers(now int64, limit int, excludeHosts []string, skipHe
 // delivered (a `carlos schedule run` is its own occurrence, not an early
 // delivery of the next natural one).
 func (r *Registry) FireTimerNow(host, name string, now int64) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "FireTimerNow", Host: host, Name: name, Now: now}, nil)
+		return err
+	}
+
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return err
@@ -267,6 +312,11 @@ func (r *Registry) FireTimerNow(host, name string, now int64) error {
 // when the row advances, and the row's current DueAt when next is a retry
 // of the occurrence just attempted — the runner decides which.
 func (r *Registry) MarkTimerFired(host, name, registration string, at int64, status string, ms int64, attempts int, next, due int64) (bool, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "MarkTimerFired", Host: host, Name: name, Registration: registration, At: at, Status: status, Ms: ms, Attempts: attempts, NextAt: next, Due: due}, nil)
+		return out.Changed, err
+	}
+
 	res, err := r.sql.Exec(`UPDATE timers SET last_at=?, last_status=?, last_ms=?, attempts=?, next_at=?, due_at=? WHERE host=? AND name=? AND registration=?`,
 		at, status, ms, attempts, next, due, host, name, registration)
 	if err != nil {
@@ -280,11 +330,21 @@ func (r *Registry) MarkTimerFired(host, name, registration string, at int64, sta
 // it parked (schedule.StatusNeverFires); last_at stays as it was, so the
 // status reads as a condition, not a fire.
 func (r *Registry) SetTimerStatus(host, name, status string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetTimerStatus", Host: host, Name: name, Status: status}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`UPDATE timers SET last_status=? WHERE host=? AND name=?`, status, host, name)
 	return err
 }
 
 func (r *Registry) CountTimers(host, kind string) (int, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "CountTimers", Host: host, Kind: kind}, nil)
+		return out.Number, err
+	}
+
 	var n int
 	err := r.sql.QueryRow(`SELECT COUNT(*) FROM timers WHERE host=? AND kind=?`, host, kind).Scan(&n)
 	return n, err
@@ -302,6 +362,11 @@ func (r *Registry) CountTimers(host, kind string) (int, error) {
 // list is empty rather than hand the wipe over. A third caller should do the
 // same, or say in its own comment why the wipe is what it wants.
 func (r *Registry) PruneTimers(alive map[string]bool, doneBefore int64) (int, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "PruneTimers", Alive: alive, DoneBefore: doneBefore}, nil)
+		return out.Number, err
+	}
+
 	hosts := make([]any, 0, len(alive))
 	for h := range alive {
 		hosts = append(hosts, h)
@@ -326,6 +391,11 @@ func (r *Registry) PruneTimers(alive map[string]bool, doneBefore int64) (int, er
 }
 
 func (r *Registry) DeleteTimersExcept(host, kind string, keep map[string]bool) (int, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "DeleteTimersExcept", Host: host, Kind: kind, Keep: keep}, nil)
+		return out.Number, err
+	}
+
 	names := make([]any, 0, len(keep))
 	for n := range keep {
 		names = append(names, n)
@@ -357,6 +427,11 @@ func (r *Registry) DeleteTimersExcept(host, kind string, keep map[string]bool) (
 // the runner has not yet dated — and is excluded here rather than by the
 // caller, matching DueTimers' own `next_at > 0` gate.
 func (r *Registry) EarliestTimers() (map[string]int64, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "EarliestTimers"}, nil)
+		return out.Times, err
+	}
+
 	rows, err := r.sql.Query(`SELECT host, MIN(next_at) FROM timers WHERE next_at > 0 GROUP BY host`)
 	if err != nil {
 		return nil, err

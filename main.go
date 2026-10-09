@@ -26,6 +26,12 @@ func main() {
 		os.Exit(2)
 	}
 	cmd, args := os.Args[1], os.Args[2:]
+	if cmd == "__registry-child" {
+		if err := host.RunRegistryChild(args); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	switch cmd {
 	// Asking for help is not an error: it prints on stdout and exits 0, so
 	// `carlos help | less` works. A bare `carlos` still fails (stderr, 2).

@@ -3991,12 +3991,8 @@ func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensu
 	if !*restartOnly {
 		ensureUnits()
 	}
-	// openServiceRegistry, not registry.Open: this pass runs as root
-	// (carlos-adopt/-stage/-restart/-config-sync have no User=), opening the
-	// registry is what creates its -wal/-shm, and the helper hands them back
-	// to the user the edge runs as as part of the open. That matters most for
-	// -restart-only, which returns a dozen lines below — see registryowner.go
-	// for why a converge on every pass is what it takes.
+	// Root keeps SQLite in the service-user child for every adoption mode,
+	// including the early return for restart-only.
 	if !claimsEnabled {
 		reg, err = openServiceRegistry(*regPath)
 		if err != nil {

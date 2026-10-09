@@ -12,6 +12,11 @@ var ErrTimerChanged = errors.New("registry: timer registration changed")
 // UpsertTimerRegistration compares the captured registration and returns the
 // resulting registration in the same transaction. Empty means absent at read.
 func (r *Registry) UpsertTimerRegistration(t Timer, expected string) (*Timer, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "UpsertTimerRegistration", T: t, Expected: expected}, nil)
+		return out.Timer, err
+	}
+
 	tx, err := r.sql.Begin()
 	if err != nil {
 		return nil, err
@@ -64,6 +69,11 @@ func (r *Registry) UpsertTimerRegistration(t Timer, expected string) (*Timer, er
 }
 
 func (r *Registry) SetTimerStatusRegistration(host, name, registration, status string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetTimerStatusRegistration", Host: host, Name: name, Registration: registration, Status: status}, nil)
+		return err
+	}
+
 	if registration == "" {
 		return ErrTimerChanged
 	}
@@ -72,6 +82,11 @@ func (r *Registry) SetTimerStatusRegistration(host, name, registration, status s
 }
 
 func (r *Registry) FireTimerNowRegistration(host, name, registration string, now int64) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "FireTimerNowRegistration", Host: host, Name: name, Registration: registration, Now: now}, nil)
+		return err
+	}
+
 	if registration == "" {
 		return ErrTimerChanged
 	}

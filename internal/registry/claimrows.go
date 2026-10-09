@@ -53,6 +53,11 @@ func (r *Registry) migrateClaimOwnership() error {
 // AdoptClaimRoute is called only by the complete-census backfill coordinator.
 // The full observed row is compared inside the write transaction.
 func (r *Registry) AdoptClaimRoute(ctx context.Context, observed Route, owner ClaimOwnership) error {
+	if r.remote != nil {
+		_, err := r.remote.call(ctx, remoteRequest{Method: "AdoptClaimRoute", Observed: observed, Owner: owner}, nil)
+		return err
+	}
+
 	if !owner.Valid() || observed.ClaimOwnership != (ClaimOwnership{}) {
 		return ErrClaimOwnership
 	}
@@ -88,6 +93,14 @@ func (r *Registry) AdoptClaimRoute(ctx context.Context, observed Route, owner Cl
 // A missing or replacement row is successful only when this journal's committed
 // archive proves the predecessor was already removed by an earlier attempt.
 func (r *Registry) RetireClaimRows(ctx context.Context, journal string, targets []ClaimRow, archive func([]ClaimRowArchive) error) error {
+	if archive == nil {
+		return ErrClaimOwnership
+	}
+	if r.remote != nil {
+		_, err := r.remote.call(ctx, remoteRequest{Method: "RetireClaimRows", Journal: journal, Targets: targets}, func(out remoteResponse) error { return archive(out.Archives) })
+		return err
+	}
+
 	if journal == "" || len(targets) == 0 || archive == nil {
 		return ErrClaimOwnership
 	}
@@ -189,6 +202,11 @@ func (r *Registry) RetireClaimRows(ctx context.Context, journal string, targets 
 }
 
 func (r *Registry) AdoptClaimTimer(ctx context.Context, observed Timer, owner ClaimOwnership) error {
+	if r.remote != nil {
+		_, err := r.remote.call(ctx, remoteRequest{Method: "AdoptClaimTimer", ObservedValue: observed, Owner: owner}, nil)
+		return err
+	}
+
 	if !owner.Valid() || observed.ClaimOwnership != (ClaimOwnership{}) || observed.Registration == "" || owner.ClaimRowID != observed.Registration {
 		return ErrClaimOwnership
 	}

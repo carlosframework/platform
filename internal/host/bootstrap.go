@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -466,13 +467,8 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 		{filepath.Join(root, "etc", "sysusers.d"), 0o755},
 	}
 	for _, d := range dirs {
-		if err := os.MkdirAll(d.path, d.mode); err != nil {
-			return fmt.Errorf("mkdir %s: %v", d.path, err)
-		}
-		// MkdirAll's mode is masked by umask, and a pre-existing dir keeps its
-		// old mode; force it so re-runs converge (Eleven's staging lesson).
-		if err := os.Chmod(d.path, d.mode); err != nil {
-			return fmt.Errorf("chmod %s: %v", d.path, err)
+		if err := bootstrapMakeDir(d.path, d.mode); err != nil {
+			return fmt.Errorf("mkdir/chmod %s: %v", d.path, err)
 		}
 	}
 
@@ -485,7 +481,7 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 	// file owns it, and an edge running as serviceUser cannot write a
 	// root-owned registry: that is discussion #8, three region boxes left
 	// unstartable on 2026-08-31. Creating it here puts it inside the
-	// `chown -R /data` that privilegedPlan already runs, so it is
+	// descriptor-based ownership walk that privilegedPlan runs, so it is
 	// serviceUser's before anything can race for it.
 	//
 	// An empty file is a valid empty SQLite database — the first opener
@@ -504,14 +500,11 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 	// empty it. The script lives in the private platform-infrastructure repo;
 	// whoever widens what it copies has to exclude data/.
 	regPath := filepath.Join(dataDir, "registry.db")
-	if _, err := os.Stat(regPath); os.IsNotExist(err) {
-		f, err := os.OpenFile(regPath, os.O_CREATE|os.O_WRONLY, 0o640)
-		if err != nil {
-			return fmt.Errorf("create %s: %v", regPath, err)
-		}
-		if err := f.Close(); err != nil {
-			return fmt.Errorf("create %s: %v", regPath, err)
-		}
+	created, err := bootstrapCreateRegistry(regPath)
+	if err != nil {
+		return fmt.Errorf("create %s: %v", regPath, err)
+	}
+	if created {
 		fmt.Fprintf(out, "  created %s\n", regPath)
 	}
 
@@ -644,7 +637,7 @@ func unitNames() ([]string, error) {
 }
 
 // privilegedPlan is the exact non-systemctl privileged sequence a live
-// bootstrap runs — and the same sequence a staging run PRINTS instead of
+// bootstrap dispatches — and the same sequence a staging run PRINTS instead of
 // running (systemctlPlan's discipline, extended to the user/group half when
 // issue #103 added the consumers group): the two can never drift into
 // describing different behaviour.
@@ -652,11 +645,9 @@ func unitNames() ([]string, error) {
 // The sequence: service user, consumers group, ownership. Every chown
 // converges TOWARD the target state, never through an intermediate that
 // undoes a previous run's work: /run/carlos is recursively
-// serviceUser:socketsGroup — recursive on purpose, so a re-run (the
-// documented way to enroll another consumer) also converges the group on
-// every LIVE instance socket instead of resetting it to serviceUser's group
-// and stranding the already-enrolled consumers until each instance rebinds —
-// and apps/ (unit-tenant sockets, systemd-bound, no path consumers) is then
+// serviceUser:socketsGroup. Unsafe entries, including live sockets, are
+// logged and skipped; their creating units establish socket ownership.
+// The apps/ directory (unit-tenant sockets, no path consumers) is then
 // put back to serviceUser:serviceUser. The chmod re-asserts the setgid bit
 // the tmpfiles line promises; consumers enroll last, one usermod each
 // (`-aG` is append — an existing member is a no-op, so re-runs converge).
@@ -682,8 +673,23 @@ func privilegedPlan(consumers []string) [][]string {
 // guards that keep the raw commands idempotent: useradd and groupadd exit
 // non-zero when their subject already exists, and "already provisioned" is
 // bootstrap's normal re-run state, not an error. Everything else in the plan
-// is idempotent as-is.
+// is idempotent. Ownership and mode steps use descriptor helpers; the
+// command text is retained for staging output and is never sent to chown.
 func runPrivileged(args []string) error {
+	if len(args) == 4 && args[0] == "chown" && args[1] == "-R" {
+		owner := strings.SplitN(args[2], ":", 2)
+		if len(owner) != 2 {
+			return fmt.Errorf("invalid ownership %q", args[2])
+		}
+		uid, gid, err := bootstrapOwner(owner[0], owner[1])
+		if err != nil {
+			return err
+		}
+		return bootstrapChownTree(args[3], uid, gid)
+	}
+	if len(args) == 3 && args[0] == "chmod" && args[1] == "2750" {
+		return bootstrapMakeDir(args[2], 0o750|os.ModeSetgid)
+	}
 	// The subject is derived from the command line itself (both commands
 	// take it as their final argument), never from a package constant — a
 	// guard keyed to a constant would silently skip any SECOND useradd or
@@ -705,14 +711,33 @@ func runPrivileged(args []string) error {
 	return nil
 }
 
-// chownToService recursively gives a path to the service user (offcloud's
-// credentials file; the standard dirs go through privilegedPlan).
-func chownToService(path string) error {
-	out, err := exec.Command("chown", "-R", serviceUser+":"+serviceUser, path).CombinedOutput()
+func bootstrapOwner(owner, group string) (int, int, error) {
+	u, err := user.Lookup(owner)
 	if err != nil {
-		return fmt.Errorf("chown %s: %v: %s", path, err, strings.TrimSpace(string(out)))
+		return 0, 0, err
 	}
-	return nil
+	g, err := user.LookupGroup(group)
+	if err != nil {
+		return 0, 0, err
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return 0, 0, err
+	}
+	gid, err := strconv.Atoi(g.Gid)
+	return uid, gid, err
+}
+
+func chownToService(path string) error {
+	uid, gid, err := bootstrapOwner(serviceUser, serviceUser)
+	if err != nil {
+		return err
+	}
+	_, err = ownRegistryFile(path, uid, gid)
+	if err != nil {
+		log.Printf("ALERT: bootstrap: refusing ownership of %s: %v", path, err)
+	}
+	return err
 }
 
 func systemctl(args ...string) error {

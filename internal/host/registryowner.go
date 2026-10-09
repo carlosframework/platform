@@ -1,6 +1,7 @@
 package host
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -12,45 +13,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-// The registry is written by TWO users. `carlos agent` (carlos-edge.service)
-// runs as serviceUser; every adoption-shaped pass — carlos-adopt,
-// carlos-stage, carlos-restart, carlos-config-sync — runs as root, because a
-// pass writes /opt/carlos and cycles units via systemctl. Both open
-// /data/registry.db, and SQLite creates the database and its -wal/-shm
-// sidecars owned by whoever got there first.
-//
-// On an established box the edge got there first, the files are carlos-owned,
-// and root writing to them is fine. On a FRESH box it is a race that root can
-// win: `carlos bootstrap` arms adopt's .path and .timer before the edge has
-// ever started, so adopt can create the registry as root and leave the edge
-// unable to start at all:
-//
-//	agent: open registry /data/registry.db: attempt to write a readonly database (8)
-//
-// systemd gives up after five restarts in three seconds, so the box then sits
-// failed with no further attempts. All three region boxes brought up on
-// 2026-08-31 landed exactly there (discussion #8).
-//
-// Two fences, because one is not enough:
-//
-//  1. bootstrap creates the file itself, before the units that could race for
-//     it are armed (see bootstrap.go) — so root never gets to create it.
-//  2. every root pass converges the ownership afterwards, below. Chowning by
-//     hand once is NOT enough on a live box and the report says so: the armed
-//     path/timer units fire again and re-create the sidecars as root in
-//     between. Two of the three boxes needed the chown twice.
-
-// openServiceRegistry opens the registry for a root-side pass and converges
-// its ownership in the same breath.
-//
-// One function rather than two statements, because the two must not drift.
-// Opening the database is what CREATES the -wal/-shm, so the converge has to
-// follow the open — and `carlos adopt -restart-only` returns from RunAdopt a
-// few lines after it. A converge written as a separate statement that ever
-// slid below that early return would silently stop self-healing the restart
-// path, which is the pass that fires most often on a live box (carlos-restart
-// .path is per-request). Callers get the registry only through here, so there
-// is no ordering left to get wrong.
+// Root passes keep SQLite in a child running as the service user.
 func openServiceRegistry(path string) (*registry.Registry, error) {
 	return openRegistryConverging(os.Geteuid(), serviceUser, path)
 }
@@ -58,22 +21,31 @@ func openServiceRegistry(path string) (*registry.Registry, error) {
 // openRegistryConverging is openServiceRegistry with the two facts it reads
 // from the process passed in; see chownRegistryFiles.
 func openRegistryConverging(euid int, svcUser, path string) (*registry.Registry, error) {
-	reg, err := registry.Open(path)
+	if euid != 0 {
+		return registry.Open(path)
+	}
+	u, err := user.Lookup(svcUser)
 	if err != nil {
 		return nil, err
 	}
-	chownRegistryFiles(euid, svcUser, path)
-	return reg, nil
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return nil, err
+	}
+	gid, err := strconv.Atoi(u.Gid)
+	if err != nil {
+		return nil, err
+	}
+	if uid <= 0 || gid < 0 {
+		return nil, fmt.Errorf("registry: invalid service credentials")
+	}
+	if err := chownRegistryFiles(euid, svcUser, path); err != nil {
+		return nil, err
+	}
+	return openRegistryChild(path, uid, gid)
 }
 
-// chownRegistryToService leaves the registry and its WAL sidecars owned by
-// serviceUser. It is a no-op unless this process is root: a pass running as
-// the service user already creates everything with the right owner.
-//
-// Failures are logged, never fatal. An adoption pass that can read the
-// registry has real work to do — releases to stage, units to cycle — and
-// refusing to do it because a chown failed would turn a cosmetic problem into
-// an outage. The next pass tries again.
+// chownRegistryToService repairs old root-owned files through checked descriptors.
 func chownRegistryToService(path string) {
 	// Geteuid reports -1 on platforms without the concept (the CLI
 	// cross-compiles to windows), which takes the same early exit.
@@ -84,44 +56,39 @@ func chownRegistryToService(path string) {
 // effective uid and the service user's name — made arguments, so a test can
 // drive the root arm, and both of its failure arms, from a test binary that
 // is not root on a box that has no carlos user.
-func chownRegistryFiles(euid int, svcUser, path string) {
+func chownRegistryFiles(euid int, svcUser, path string) error {
 	if euid != 0 {
-		return
+		return nil
 	}
 	u, err := user.Lookup(svcUser)
 	if err != nil {
 		log.Printf("adopt: registry ownership: no %s user: %v", svcUser, err)
-		return
+		return err
 	}
 	uid, err := strconv.Atoi(u.Uid)
 	if err != nil {
-		return
+		return err
 	}
 	gid, err := strconv.Atoi(u.Gid)
 	if err != nil {
-		return
+		return err
 	}
+	var refused error
 	for _, p := range registryFiles(path) {
-		fi, err := os.Stat(p)
+		changed, err := ownRegistryFile(p, uid, gid)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
-			// The -wal/-shm sidecars only exist while some connection is
-			// open. Their absence is the normal state, not a problem.
+			log.Printf("adopt: ALERT: chown %s to %s: %v", p, svcUser, err)
+			refused = errors.Join(refused, err)
 			continue
 		}
-		if fuid, fgid, ok := fileOwner(fi); ok && fuid == uid && fgid == gid {
-			continue
+		if changed {
+			log.Printf("adopt: %s was not owned by %s — fixed; the edge runs as %s and could not have written it", p, svcUser, svcUser)
 		}
-		if err := os.Chown(p, uid, gid); err != nil {
-			// Logged and stepped over, never returned: the files after this
-			// one may well be fixable, and none of it is worth the pass.
-			log.Printf("adopt: chown %s to %s: %v", p, svcUser, err)
-			continue
-		}
-		// Worth a line every time it fires: on a healthy box it never does,
-		// so a run of these is the box telling you something armed root is
-		// creating the registry ahead of the edge.
-		log.Printf("adopt: %s was not owned by %s — fixed; the edge runs as %s and could not have written it", p, svcUser, svcUser)
 	}
+	return refused
 }
 
 // registryFiles is the database and the two sidecars SQLite keeps beside it

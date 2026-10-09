@@ -147,10 +147,7 @@ func openSystemStore(ctx context.Context) (release.Store, ed25519.PublicKey, err
 	return store, pub, nil
 }
 
-// openSystemRegistry is the production openRegistry: the box's registry,
-// opened as the root passes open it so any WAL files the open creates end
-// up owned by the service user, and wrapped with its path so a refusal
-// that names an open error says which file.
+// openSystemRegistry keeps root's SQLite access in the service-user child.
 func openSystemRegistry(dataDir string) (*registry.Registry, error) {
 	path := filepath.Join(dataDir, "registry.db")
 	reg, err := openServiceRegistry(path)

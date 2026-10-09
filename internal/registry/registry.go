@@ -25,8 +25,9 @@ import (
 )
 
 type Registry struct {
-	sql  *sql.DB
-	path string
+	remote *remoteClient
+	sql    *sql.DB
+	path   string
 }
 
 // Route is one host a deployment serves: an app instance the platform
@@ -492,7 +493,12 @@ func (r *Registry) Path() string { return r.path }
 // console) deliberately never call this — they hold one handle for the
 // process lifetime — but a test that rebuilds a registry file from scratch
 // must be able to let go of it first.
-func (r *Registry) Close() error { return r.sql.Close() }
+func (r *Registry) Close() error {
+	if r.remote != nil {
+		return r.remote.close()
+	}
+	return r.sql.Close()
+}
 
 // migrate is additive (CREATE TABLE IF NOT EXISTS), so deploying new code
 // over an existing registry is always safe. New columns go in the ALTER list —
@@ -734,6 +740,11 @@ type Account struct {
 // which is what makes account identity survive a registry rebuild and be
 // identical on every box in a deployment.
 func (r *Registry) PutAccount(id int64, sqid, name string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "PutAccount", IdValue: id, Sqid: sqid, Name: name}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`INSERT INTO accounts (id, sqid, name) VALUES (?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET sqid = excluded.sqid, name = excluded.name`, id, sqid, name)
 	return err
@@ -752,6 +763,11 @@ ON CONFLICT(id) DO UPDATE SET sqid = excluded.sqid, name = excluded.name`, id, s
 // runs the other way — domains imports registry — and a constant is a cheaper
 // thing to keep in step than a cycle is to break.
 func (r *Registry) DeleteAccount(sqid string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "DeleteAccount", Sqid: sqid}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`DELETE FROM accounts WHERE sqid = ? AND id != ?`, sqid, opsAccountID)
 	return err
 }
@@ -761,6 +777,11 @@ const opsAccountID = 1
 // AccountBySqid resolves an account's public identity to its id and name, or
 // (0, "", nil) when absent — "no such account" is an answer, not an error.
 func (r *Registry) AccountBySqid(sqid string) (int64, string, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "AccountBySqid", Sqid: sqid}, nil)
+		return out.Number64, out.Text, err
+	}
+
 	var id int64
 	var name string
 	err := r.sql.QueryRow(`SELECT id, name FROM accounts WHERE sqid = ?`, sqid).Scan(&id, &name)
@@ -776,6 +797,11 @@ func (r *Registry) AccountBySqid(sqid string) (int64, string, error) {
 // Accounts returns every materialized account, ordered by id (so ops is
 // always first).
 func (r *Registry) Accounts() ([]Account, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "Accounts"}, nil)
+		return out.Accounts, err
+	}
+
 	rows, err := r.sql.Query(`SELECT id, sqid, name FROM accounts ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -831,6 +857,11 @@ func scanRoute(scan func(...any) error) (Route, error) {
 // matching, never retriggers. (Observed live in titogo, 2026-07-25.) List is
 // reload-rare, so the ~1ms open cost is nothing.
 func (r *Registry) List() ([]Route, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "List"}, nil)
+		return out.Routes, err
+	}
+
 	db, err := sql.Open("sqlite", r.path)
 	if err != nil {
 		return nil, err
@@ -858,6 +889,11 @@ func (r *Registry) List() ([]Route, error) {
 
 // Get returns the route for host, or (nil, nil) if there is none.
 func (r *Registry) Get(host string) (*Route, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "Get", Host: host}, nil)
+		return out.Route, err
+	}
+
 	row := r.sql.QueryRow(`SELECT `+routeCols+` FROM routes WHERE host = ?`, host)
 	t, err := scanRoute(row.Scan)
 	if err == sql.ErrNoRows {
@@ -872,6 +908,11 @@ func (r *Registry) Get(host string) (*Route, error) {
 // Delete removes a route by host (data-safe: it stops routing the host but
 // never touches its DB).
 func (r *Registry) Delete(host string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "Delete", Host: host}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`DELETE FROM routes WHERE host = ?`, host)
 	return err
 }
@@ -1000,6 +1041,11 @@ func (r *Registry) Delete(host string) error {
 // Route53 latency records — a real incident this repo caught in review before
 // it shipped, not a hypothetical.
 func (r *Registry) Upsert(t Route) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "Upsert", TValue: t}, nil)
+		return err
+	}
+
 	if t.CreatedAt == 0 {
 		t.CreatedAt = time.Now().Unix()
 	}
@@ -1099,6 +1145,11 @@ func IsHold(status string) bool { return HoldStatuses[status] }
 // 13's rollback hold rule relies on it); SetHold itself does not, because the
 // marker lives outside this table.
 func (r *Registry) SetHold(host, status, op string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetHold", Host: host, Status: status, Op: op}, nil)
+		return err
+	}
+
 	if !IsHold(status) || op == "" {
 		return fmt.Errorf("registry: %q with op %q is not a hold", status, op)
 	}
@@ -1129,6 +1180,11 @@ func (r *Registry) SetHold(host, status, op string) error {
 // As with SetHold, every caller touches the stage-requested marker after a
 // write that landed.
 func (r *Registry) SetHoldIf(host, status, op, expectOp string) (bool, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "SetHoldIf", Host: host, Status: status, Op: op, ExpectOp: expectOp}, nil)
+		return out.Changed, err
+	}
+
 	if !IsHold(status) || op == "" {
 		return false, fmt.Errorf("registry: %q with op %q is not a hold", status, op)
 	}
@@ -1156,6 +1212,11 @@ func (r *Registry) SetHoldIf(host, status, op, expectOp string) (bool, error) {
 // wraps it under WithHostHoldLock and touches the stage-requested marker
 // after a hand-over that landed, which this package cannot reach.
 func (r *Registry) HandHold(host, status, toOp, fromOp string) (bool, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "HandHold", Host: host, Status: status, ToOp: toOp, FromOp: fromOp}, nil)
+		return out.Changed, err
+	}
+
 	if !IsHold(status) || toOp == "" || fromOp == "" || toOp == fromOp {
 		return false, fmt.Errorf("registry: hand %s from %q to %q as %q is not a hand-over between two ops' holds", host, fromOp, toOp, status)
 	}
@@ -1171,6 +1232,11 @@ func (r *Registry) HandHold(host, status, toOp, fromOp string) (bool, error) {
 // under the op that holds it. false means nothing matched (a late write from a
 // finished operation, an unheld row, or an empty op).
 func (r *Registry) ReleaseHold(host, op string) (bool, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "ReleaseHold", Host: host, Op: op}, nil)
+		return out.Changed, err
+	}
+
 	if op == "" {
 		return false, nil
 	}
@@ -1186,6 +1252,11 @@ func (r *Registry) ReleaseHold(host, op string) (bool, error) {
 // deletion at finalization (moves spec §7.9 step 3). A row held by another
 // op, or not held, is not deleted and the answer is false.
 func (r *Registry) DeleteIfHold(host, op string) (bool, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "DeleteIfHold", Host: host, Op: op}, nil)
+		return out.Changed, err
+	}
+
 	if op == "" {
 		return false, nil
 	}
@@ -1203,6 +1274,11 @@ func (r *Registry) DeleteIfHold(host, op string) (bool, error) {
 // and nothing was deleted, timers included, so a timers clear never runs
 // ahead of the row it belongs to or lands on a successor's rows.
 func (r *Registry) DeleteIfHoldWithTimers(host, op string) (bool, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "DeleteIfHoldWithTimers", Host: host, Op: op}, nil)
+		return out.Changed, err
+	}
+
 	if op == "" {
 		return false, nil
 	}
@@ -1231,6 +1307,11 @@ func (r *Registry) DeleteIfHoldWithTimers(host, op string) (bool, error) {
 // host. Over a fresh connection, like List, so a reader in another process
 // sees the latest commit.
 func (r *Registry) HoldRows() ([]Route, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "HoldRows"}, nil)
+		return out.Routes, err
+	}
+
 	db, err := sql.Open("sqlite", r.path)
 	if err != nil {
 		return nil, err
@@ -1265,6 +1346,11 @@ func (r *Registry) HoldRows() ([]Route, error) {
 // writers give up after busy_timeout. Nothing is written: the transaction is
 // rolled back. fn's error is returned.
 func (r *Registry) WithHoldsFrozen(fn func(held []Route) error) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "WithHoldsFrozen"}, func(out remoteResponse) error { return fn(out.Held) })
+		return err
+	}
+
 	ctx := context.Background()
 	conn, err := r.sql.Conn(ctx)
 	if err != nil {
@@ -1301,6 +1387,11 @@ func (r *Registry) WithHoldsFrozen(fn func(held []Route) error) error {
 // read-modify-write Upsert racing a deploy's SetVersions (or the activator's
 // SetNextDue) would clobber those columns.
 func (r *Registry) SetAccount(host, account string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetAccount", Host: host, Account: account}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`UPDATE routes SET account = ? WHERE host = ?`, account, host)
 	return err
 }
@@ -1312,6 +1403,11 @@ func (r *Registry) SetAccount(host, account string) error {
 // route` can report an unknown host rather than silently doing nothing — this
 // is the one setter a human types a hostname into directly.
 func (r *Registry) SetChannel(host, channel string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetChannel", Host: host, Channel: channel}, nil)
+		return err
+	}
+
 	res, err := r.sql.Exec(`UPDATE routes SET channel = ? WHERE host = ?`, channel, host)
 	if err != nil {
 		return err
@@ -1333,6 +1429,11 @@ func (r *Registry) SetChannel(host, channel string) error {
 // the edge's served set and the activator's managed set in one write, which
 // is what quiesces the child ahead of the final mirror round.
 func (r *Registry) SetStatus(host, status string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetStatus", Host: host, Status: status}, nil)
+		return err
+	}
+
 	res, err := r.sql.Exec(`UPDATE routes SET status = ? WHERE host = ?`, status, host)
 	if err != nil {
 		return err
@@ -1369,6 +1470,11 @@ func (r *Registry) SetStatus(host, status string) error {
 // lost race is a refusal that names the current value; the operator re-runs
 // against reality.
 func (r *Registry) SetCaps(host, from, to string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetCaps", Host: host, From: from, To: to}, nil)
+		return err
+	}
+
 	res, err := r.sql.Exec(`UPDATE routes SET caps = ? WHERE host = ? AND caps = ?`, to, host, from)
 	if err != nil {
 		return err
@@ -1420,6 +1526,11 @@ func capsOrNone(caps string) string {
 // replicator streams. A lost race is a refusal naming the current value, and
 // the next pass re-decides against reality.
 func (r *Registry) SetDBPath(host, from, to string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetDBPath", Host: host, From: from, To: to}, nil)
+		return err
+	}
+
 	res, err := r.sql.Exec(`UPDATE routes SET db_path = ? WHERE host = ? AND db_path = ?`, to, host, from)
 	if err != nil {
 		return err
@@ -1454,6 +1565,11 @@ var ErrPathsChanged = errors.New("registry: instance paths changed underneath th
 // swapped together because a row with one flat path and one nested path is
 // neither layout, and every consumer would refuse it.
 func (r *Registry) SetInstancePaths(host, fromDB, fromSock, toDB, toSock string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetInstancePaths", Host: host, FromDB: fromDB, FromSock: fromSock, ToDB: toDB, ToSock: toSock}, nil)
+		return err
+	}
+
 	res, err := r.sql.Exec(`UPDATE routes SET db_path = ?, socket = ? WHERE host = ? AND db_path = ? AND socket = ?`, toDB, toSock, host, fromDB, fromSock)
 	if err != nil {
 		return err
@@ -1495,6 +1611,11 @@ func (r *Registry) SetInstancePaths(host, fromDB, fromSock, toDB, toSock string)
 // (SetDBPath's): it is one operator, at one step of a documented migration,
 // naming the value they want.
 func (r *Registry) SetBacking(host, backing string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetBacking", Host: host, Backing: backing}, nil)
+		return err
+	}
+
 	res, err := r.sql.Exec(`UPDATE routes SET backing = ? WHERE host = ?`, backing, host)
 	if err != nil {
 		return err
@@ -1535,6 +1656,11 @@ func (r *Registry) SetBacking(host, backing string) error {
 // nothing, i.e. as the very bug this column closes. "" is accepted, because
 // clearing the binding is a legitimate write (see ValidUnitName).
 func (r *Registry) SetUnit(host, unit string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetUnit", Host: host, Unit: unit}, nil)
+		return err
+	}
+
 	if !ValidUnitName(unit) {
 		return fmt.Errorf("unit %q: want a systemd service unit name (e.g. console.service) or \"\" to clear", unit)
 	}
@@ -1568,6 +1694,11 @@ func (r *Registry) SetUnit(host, unit string) error {
 // to. It reaches here only from `carlos route --replication -`, never from
 // a full-row Upsert, which preserves the column instead.
 func (r *Registry) SetReplication(host, class string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetReplication", Host: host, Class: class}, nil)
+		return err
+	}
+
 	if !ValidReplication(class) {
 		return fmt.Errorf("replication %q: want one of %s, or \"\" for the default", class, strings.Join(ReplicationClasses(), ", "))
 	}
@@ -1619,6 +1750,11 @@ func (r *Registry) SetReplication(host, class string) error {
 // no-op on a host that does not exist would hide a reconcile pass writing to
 // the wrong row.
 func (r *Registry) SetUpstreams(host, addr, addrs, health string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetUpstreams", Host: host, Addr: addr, Addrs: addrs, Health: health}, nil)
+		return err
+	}
+
 	res, err := r.sql.Exec(`UPDATE routes SET addr = ?, addrs = ?, health = ? WHERE host = ?`,
 		addr, addrs, health, host)
 	if err != nil {
@@ -1652,6 +1788,11 @@ func (r *Registry) SetUpstreams(host, addr, addrs, health string) error {
 // reconcile pass that has just read the row must notice it vanishing
 // underneath, not silently do nothing.
 func (r *Registry) SetSteering(host, steering string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetSteering", Host: host, Steering: steering}, nil)
+		return err
+	}
+
 	res, err := r.sql.Exec(`UPDATE routes SET steering = ? WHERE host = ?`, steering, host)
 	if err != nil {
 		return err
@@ -1677,6 +1818,11 @@ func (r *Registry) SetSteering(host, steering string) error {
 // SetChannel's contract: the reconciler must notice the row vanishing
 // underneath rather than silently do nothing.
 func (r *Registry) SetReplicas(host, replicas string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetReplicas", Host: host, Replicas: replicas}, nil)
+		return err
+	}
+
 	res, err := r.sql.Exec(`UPDATE routes SET replicas = ? WHERE host = ?`, replicas, host)
 	if err != nil {
 		return err
@@ -1700,6 +1846,11 @@ func (r *Registry) SetReplicas(host, replicas string) error {
 // contract verbatim, because a reconcile pass that has just read the row
 // must notice it vanishing underneath, not silently do nothing.
 func (r *Registry) SetReplica(host string, replica bool) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetReplica", Host: host, Replica: replica}, nil)
+		return err
+	}
+
 	res, err := r.sql.Exec(`UPDATE routes SET replica = ? WHERE host = ?`, b2iDB(replica), host)
 	if err != nil {
 		return err
@@ -1728,6 +1879,11 @@ func b2iDB(b bool) int {
 // gate by design and so could not clear one). Errors on an unmatched host,
 // SetBacking's contract.
 func (r *Registry) SetGate(host, hash string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetGate", Host: host, Hash: hash}, nil)
+		return err
+	}
+
 	res, err := r.sql.Exec(`UPDATE routes SET gate = ? WHERE host = ?`, hash, host)
 	if err != nil {
 		return err
@@ -1753,6 +1909,11 @@ func (r *Registry) SetGate(host, hash string) error {
 // must never be left half-moved. Same "error on an unmatched host" contract
 // as SetChannel, but any single failure rolls the whole batch back.
 func (r *Registry) SetChannels(hosts []string, channel string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetChannels", Hosts: hosts, Channel: channel}, nil)
+		return err
+	}
+
 	if len(hosts) == 0 {
 		return nil
 	}
@@ -1796,6 +1957,11 @@ func (r *Registry) SetChannels(hosts []string, channel string) error {
 // CLI's "-environment -" sentinel resolves to that before calling here, so
 // this function itself has no notion of "clear" beyond writing "".
 func (r *Registry) SetEnvironment(host, env string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetEnvironment", Host: host, Env: env}, nil)
+		return err
+	}
+
 	res, err := r.sql.Exec(`UPDATE routes SET environment = ? WHERE host = ?`, env, host)
 	if err != nil {
 		return err
@@ -1818,6 +1984,11 @@ func (r *Registry) SetEnvironment(host, env string) error {
 // CLI's "-tunnel -" sentinel resolves to that before calling here, so this
 // function itself has no notion of "clear" beyond writing "".
 func (r *Registry) SetTunnel(host, tunnel string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetTunnel", Host: host, Tunnel: tunnel}, nil)
+		return err
+	}
+
 	res, err := r.sql.Exec(`UPDATE routes SET tunnel = ? WHERE host = ?`, tunnel, host)
 	if err != nil {
 		return err
@@ -1838,6 +2009,11 @@ func (r *Registry) SetTunnel(host, tunnel string) error {
 // placement pass's door, distinct from SetPlacement (which writes the
 // placement TARGET, not the box currently fulfilling it).
 func (r *Registry) SetFleetBox(host, label string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetFleetBox", Host: host, Label: label}, nil)
+		return err
+	}
+
 	res, err := r.sql.Exec(`UPDATE routes SET fleet_box = ? WHERE host = ?`, label, host)
 	if err != nil {
 		return err
@@ -1866,6 +2042,11 @@ func (r *Registry) SetFleetBox(host, label string) error {
 // human or a placement pass typing a hostname here should get a refusal on a
 // typo, not a silent no-op.
 func (r *Registry) SetPlacement(host, target string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetPlacement", Host: host, Target: target}, nil)
+		return err
+	}
+
 	if target != "" {
 		if _, ok := FleetPlacement(target); !ok {
 			return fmt.Errorf("invalid placement target %q (want \"\" or \"fleet/<name>\")", target)
@@ -1892,6 +2073,11 @@ func (r *Registry) SetPlacement(host, target string) error {
 // every route's existence-rail check to completion FIRST, and only once
 // every route has cleared it does it call this to write.
 func (r *Registry) SetEnvironments(hosts []string, env string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetEnvironments", Hosts: hosts, Env: env}, nil)
+		return err
+	}
+
 	if len(hosts) == 0 {
 		return nil
 	}
@@ -1936,6 +2122,11 @@ func (r *Registry) SetEnvironments(hosts []string, env string) error {
 // single-column siblings; the caller (runRoute) has already run both rails'
 // checks to completion before this is called.
 func (r *Registry) SetChannelsAndEnvironments(hosts []string, channel, env string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetChannelsAndEnvironments", Hosts: hosts, Channel: channel, Env: env}, nil)
+		return err
+	}
+
 	if len(hosts) == 0 {
 		return nil
 	}
@@ -1974,6 +2165,11 @@ func (r *Registry) SetChannelsAndEnvironments(hosts []string, channel, env strin
 // SetDNSStatus stamps a route's DNS health verdict + check time, narrowly
 // (same rationale as SetAccount; this lands every few minutes on every host).
 func (r *Registry) SetDNSStatus(host, status string, checkedAt int64) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetDNSStatus", Host: host, Status: status, CheckedAt: checkedAt}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`UPDATE routes SET dns_status = ?, dns_checked_at = ? WHERE host = ?`, status, checkedAt, host)
 	return err
 }
@@ -1981,6 +2177,11 @@ func (r *Registry) SetDNSStatus(host, status string, checkedAt int64) error {
 // SetCertExpiresAt stamps a route's cached-cert NotAfter, narrowly. 0 =
 // unknown (no cert in the cache, or one we couldn't parse).
 func (r *Registry) SetCertExpiresAt(host string, at int64) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetCertExpiresAt", Host: host, At: at}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`UPDATE routes SET cert_expires_at = ? WHERE host = ?`, at, host)
 	return err
 }
@@ -1989,6 +2190,11 @@ func (r *Registry) SetCertExpiresAt(host string, at int64) error {
 // so a slow deploy's read-modify-write can never clobber concurrent writes to
 // other columns.
 func (r *Registry) SetVersions(host, ver, prev string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetVersions", Host: host, Ver: ver, Prev: prev}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`UPDATE routes SET version = ?, prev_version = ? WHERE host = ?`, ver, prev, host)
 	return err
 }
@@ -2019,6 +2225,11 @@ func (r *Registry) SetVersions(host, ver, prev string) error {
 // naming the rung again costs one command; runRouteHibernate prints what was
 // dropped so it is a fact they are told, not one they discover.
 func (r *Registry) SetHibernate(host string, on bool) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetHibernate", Host: host, On: on}, nil)
+		return err
+	}
+
 	if !on {
 		_, err := r.sql.Exec(`UPDATE routes SET hibernate = 0, replication = '' WHERE host = ?`, host)
 		return err
@@ -2030,6 +2241,11 @@ func (r *Registry) SetHibernate(host string, on bool) error {
 // SetNextDue records the earliest server-side scheduled work for a host, so
 // the activator can wake a sleeping instance for its own schedule. 0 = none.
 func (r *Registry) SetNextDue(host string, due int64) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetNextDue", Host: host, Due: due}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`UPDATE routes SET next_due = ? WHERE host = ?`, due, host)
 	return err
 }
@@ -2054,6 +2270,11 @@ func (r *Registry) SetNextDue(host string, due int64) error {
 // next_due = ? is what keeps consumption from eating it. A row that moved
 // under us is simply left alone.
 func (r *Registry) ClearNextDueIf(host string, due int64) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "ClearNextDueIf", Host: host, Due: due}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`UPDATE routes SET next_due = 0 WHERE host = ? AND next_due = ?`, host, due)
 	return err
 }
@@ -2068,6 +2289,11 @@ func (r *Registry) ClearNextDueIf(host string, due int64) error {
 // it (host's workersToStart): only "ready", or the legacy "" some pre-status
 // rows carry — a row still provisioning, or draining, must not be spawned.
 func (r *Registry) AlwaysOnWorkers() ([]Route, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "AlwaysOnWorkers"}, nil)
+		return out.Routes, err
+	}
+
 	rows, err := r.sql.Query(`SELECT ` + routeCols + ` FROM routes
 WHERE kind = 'sidecar' AND hibernate = 0 AND (status = '' OR status = 'ready') ORDER BY host`)
 	if err != nil {
@@ -2092,6 +2318,11 @@ WHERE kind = 'sidecar' AND hibernate = 0 AND (status = '' OR status = 'ready') O
 // instance-provisioning reconcile pass re-stamps this every tick and must
 // notice a row that vanished under it rather than silently doing nothing.
 func (r *Registry) SetSeed(host, seed string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetSeed", Host: host, Seed: seed}, nil)
+		return err
+	}
+
 	res, err := r.sql.Exec(`UPDATE routes SET seed = ? WHERE host = ?`, seed, host)
 	if err != nil {
 		return err
@@ -2109,6 +2340,11 @@ func (r *Registry) SetSeed(host, seed string) error {
 // SetArgs repoints a sidecar's argv — the narrow UPDATE the sidecar
 // reconcile pass uses when the app's manifest changed.
 func (r *Registry) SetArgs(host, args string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetArgs", Host: host, Args: args}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`UPDATE routes SET args = ? WHERE host = ?`, args, host)
 	return err
 }
@@ -2118,6 +2354,11 @@ func (r *Registry) SetArgs(host, args string) error {
 // and same reason as SetArgs: the manifest is the truth, this is the copy
 // the sweeper reads on every tick.
 func (r *Registry) SetWorkerLimits(host string, idle, maxRun int) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetWorkerLimits", Host: host, Idle: idle, MaxRun: maxRun}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(
 		`UPDATE routes SET idle_seconds = ?, max_run_seconds = ? WHERE host = ?`,
 		idle, maxRun, host)
@@ -2136,6 +2377,11 @@ func (r *Registry) SetWorkerLimits(host string, idle, maxRun int) error {
 // adoption step (provision.Reconcile, design §4.2) should ever set it, and
 // it does so only after matching the row's shape against the record.
 func (r *Registry) SetProvisioned(host string, on bool) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetProvisioned", Host: host, On: on}, nil)
+		return err
+	}
+
 	v := 0
 	if on {
 		v = 1
@@ -2161,6 +2407,11 @@ func (r *Registry) SetProvisioned(host string, on bool) error {
 // reconcile pass converges this column from the instance record and must
 // notice a row that vanished under it rather than silently doing nothing.
 func (r *Registry) SetStatusNamed(host string, on bool) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetStatusNamed", Host: host, On: on}, nil)
+		return err
+	}
+
 	v := 0
 	if on {
 		v = 1
@@ -2184,6 +2435,11 @@ func (r *Registry) SetStatusNamed(host string, on bool) error {
 // are included because the due-time sweep is their ONLY timer wake source:
 // nothing can dial a sidecar, so no request will ever wake one.
 func (r *Registry) DueInstances(now int64) ([]Route, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "DueInstances", Now: now}, nil)
+		return out.Routes, err
+	}
+
 	rows, err := r.sql.Query(`SELECT `+routeCols+` FROM routes
 WHERE kind IN ('instance','sidecar') AND next_due > 0 AND next_due <= ? ORDER BY host`, now)
 	if err != nil {
@@ -2223,6 +2479,11 @@ type RouteAlias struct {
 
 // ListAliases returns every route alias, ordered by alias.
 func (r *Registry) ListAliases() ([]RouteAlias, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "ListAliases"}, nil)
+		return out.Aliases, err
+	}
+
 	rows, err := r.sql.Query(`SELECT alias, host, account, app, dns_status,
 dns_checked_at, cert_expires_at, created_at FROM route_aliases ORDER BY alias`)
 	if err != nil {
@@ -2249,6 +2510,11 @@ dns_checked_at, cert_expires_at, created_at FROM route_aliases ORDER BY alias`)
 // leaving those columns out of the SET list rather than a CASE guard, since
 // every writer of this table already knows it must not carry stamps).
 func (r *Registry) UpsertAlias(a RouteAlias) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "UpsertAlias", A: a}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`
 INSERT INTO route_aliases (alias, host, account, app, dns_status, dns_checked_at, cert_expires_at, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -2260,6 +2526,11 @@ ON CONFLICT(alias) DO UPDATE SET host=excluded.host, account=excluded.account, a
 // DeleteAlias removes an alias by its hostname. Idempotent: an alias already
 // gone is a success, same contract as Delete on routes.
 func (r *Registry) DeleteAlias(alias string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "DeleteAlias", Alias: alias}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`DELETE FROM route_aliases WHERE alias = ?`, alias)
 	return err
 }
@@ -2268,6 +2539,11 @@ func (r *Registry) DeleteAlias(alias string) error {
 // narrowly (same rationale as SetDNSStatus on routes: it lands on its own
 // cadence and must not race a concurrent UpsertAlias repoint).
 func (r *Registry) SetAliasDNSStatus(alias, status string, at int64) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetAliasDNSStatus", Alias: alias, Status: status, At: at}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`UPDATE route_aliases SET dns_status = ?, dns_checked_at = ? WHERE alias = ?`, status, at, alias)
 	return err
 }
@@ -2275,6 +2551,11 @@ func (r *Registry) SetAliasDNSStatus(alias, status string, at int64) error {
 // SetAliasCertExpiresAt stamps an alias's cached-cert NotAfter, narrowly.
 // 0 = unknown (same rationale as SetCertExpiresAt on routes).
 func (r *Registry) SetAliasCertExpiresAt(alias string, at int64) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetAliasCertExpiresAt", Alias: alias, At: at}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`UPDATE route_aliases SET cert_expires_at = ? WHERE alias = ?`, at, alias)
 	return err
 }
@@ -2293,6 +2574,11 @@ type WildcardDomain struct {
 
 // ListWildcardDomains returns every wildcard domain, ordered by host.
 func (r *Registry) ListWildcardDomains() ([]WildcardDomain, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "ListWildcardDomains"}, nil)
+		return out.Wildcards, err
+	}
+
 	rows, err := r.sql.Query(`SELECT host, account, app, created_at FROM wildcard_domains ORDER BY host`)
 	if err != nil {
 		return nil, err
@@ -2311,6 +2597,11 @@ func (r *Registry) ListWildcardDomains() ([]WildcardDomain, error) {
 
 // UpsertWildcardDomain inserts or updates a row by host.
 func (r *Registry) UpsertWildcardDomain(w WildcardDomain) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "UpsertWildcardDomain", W: w}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`
 INSERT INTO wildcard_domains (host, account, app, created_at)
 VALUES (?, ?, ?, ?)
@@ -2322,6 +2613,11 @@ ON CONFLICT(host) DO UPDATE SET account=excluded.account, app=excluded.app, crea
 // DeleteWildcardDomain removes host's row. Idempotent: a host already gone
 // is a success, same contract as DeleteAlias.
 func (r *Registry) DeleteWildcardDomain(host string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "DeleteWildcardDomain", Host: host}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`DELETE FROM wildcard_domains WHERE host = ?`, host)
 	return err
 }
@@ -2348,6 +2644,11 @@ type RoutePath struct {
 
 // ListPaths returns every path route, ordered by host then prefix.
 func (r *Registry) ListPaths() ([]RoutePath, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "ListPaths"}, nil)
+		return out.Paths, err
+	}
+
 	rows, err := r.sql.Query(`SELECT host, prefix, target, account, app
 FROM route_paths ORDER BY host, prefix`)
 	if err != nil {
@@ -2369,6 +2670,11 @@ FROM route_paths ORDER BY host, prefix`)
 // Unlike UpsertAlias there are no stamp columns to preserve — nothing on this
 // table is maintained on a separate cadence — so every column is overwritten.
 func (r *Registry) UpsertPath(p RoutePath) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "UpsertPath", P: p}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`
 INSERT INTO route_paths (host, prefix, target, account, app)
 VALUES (?, ?, ?, ?, ?)
@@ -2382,6 +2688,11 @@ ON CONFLICT(host, prefix) DO UPDATE SET
 // success, the same contract as DeleteAlias — the reconcile pass deletes
 // unconditionally from its own view of what is no longer desired.
 func (r *Registry) DeletePath(host, prefix string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "DeletePath", Host: host, Prefix: prefix}, nil)
+		return err
+	}
+
 	_, err := r.sql.Exec(`DELETE FROM route_paths WHERE host = ? AND prefix = ?`, host, prefix)
 	return err
 }
@@ -2474,6 +2785,11 @@ func (r *Registry) DeletePath(host, prefix string) error {
 // never a missed change — the failure mode worth engineering against is the
 // false NEGATIVE.
 func (r *Registry) Fingerprint() (string, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "Fingerprint"}, nil)
+		return out.Text, err
+	}
+
 	db, err := sql.Open("sqlite", r.path)
 	if err != nil {
 		return "", err
@@ -2704,6 +3020,11 @@ var snapshotClaimCols = map[string]bool{
 }
 
 func (r *Registry) SnapshotFingerprint() (string, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "SnapshotFingerprint"}, nil)
+		return out.Text, err
+	}
+
 	db, err := sql.Open("sqlite", r.path)
 	if err != nil {
 		return "", err
@@ -2838,6 +3159,11 @@ FROM fleet_boxes ORDER BY fleet, label`)
 // containing a backslash gets VACUUM INTO writing to a different on-disk
 // path than the one os.Stat just checked, silently defeating the guard.
 func (r *Registry) SnapshotTo(path string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SnapshotTo", Path: path}, nil)
+		return err
+	}
+
 	if _, err := os.Stat(path); err == nil {
 		return fmt.Errorf("registry: snapshot target already exists: %s", path)
 	} else if !os.IsNotExist(err) {
