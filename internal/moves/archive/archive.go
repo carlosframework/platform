@@ -48,7 +48,7 @@ var (
 // (errors.Is sees it), Path the file as Build names it (relative to the
 // files directory, or the env file's base name). It lets a caller say
 // which file in its own words without reading the error's text; Error() is
-// the text the sentinel's rows record (MV-N77, MV-N81, MV-N86).
+// the text the sentinel's rows record (MV-N77, MV-N80, MV-N81, MV-N86).
 type PathError struct {
 	Err  error
 	Path string
@@ -63,8 +63,28 @@ func (e *PathError) Error() string {
 }
 func (e *PathError) Unwrap() error { return e.Err }
 
-func pathError(sentinel error, path, suffix string) error {
-	return &PathError{Err: sentinel, Path: path, msg: sentinel.Error() + ": " + path + suffix}
+// The refusals that name a file, each one whole recorded sentence (copy
+// record MV-N77, MV-N80, MV-N81 and MV-N86) so the copy gate can read it.
+// Err is the sentinel errors.Is sees; the text is the sentinel's, a colon
+// and the path, as the rows say.
+func specialFileError(path string) error {
+	return &PathError{Err: ErrSpecialFile, Path: path, msg: fmt.Sprintf("archive: only regular files and directories move: %s", path)}
+}
+
+func hardLinkError(path string) error {
+	return &PathError{Err: ErrSpecialFile, Path: path, msg: fmt.Sprintf("archive: only regular files and directories move: %s is a hard link", path)}
+}
+
+func changedError(path string) error {
+	return &PathError{Err: ErrChanged, Path: path, msg: fmt.Sprintf("archive: a file changed while it was being archived: %s", path)}
+}
+
+// The row says 4096, so the sentence does; this fails to compile if
+// MaxPathLen is ever changed without the row.
+const _ = uint(MaxPathLen-4096) + uint(4096-MaxPathLen)
+
+func longPathError(path string) error {
+	return &PathError{Err: ErrBadPath, Path: path, msg: fmt.Sprintf("archive: refused path: %s is longer than 4096 bytes", path)}
 }
 
 // The limits as enforced. Variables only so tests can lower them; nothing
@@ -142,10 +162,10 @@ func walk(root *os.Root, envPath string) ([]item, error) {
 				return err
 			}
 			if !info.Mode().IsRegular() && !info.IsDir() {
-				return pathError(ErrSpecialFile, p, "")
+				return specialFileError(p)
 			}
 			if len(p) > MaxPathLen {
-				return pathError(ErrBadPath, p, fmt.Sprintf(" is longer than %d bytes", MaxPathLen))
+				return longPathError(p)
 			}
 			return add(item{name: FilesPrefix + p, rel: p, root: root, info: info})
 		})
@@ -160,7 +180,7 @@ func walk(root *os.Root, envPath string) ([]item, error) {
 		case err != nil:
 			return nil, err
 		case !info.Mode().IsRegular():
-			return nil, pathError(ErrSpecialFile, filepath.Base(envPath), "")
+			return nil, specialFileError(filepath.Base(envPath))
 		default:
 			if err := add(item{name: EnvEntry, path: envPath, info: info}); err != nil {
 				return nil, err
@@ -199,7 +219,7 @@ func openItemChecked(it item) (io.ReadCloser, error) {
 	}
 	if !got.Mode().IsRegular() || !os.SameFile(it.info, got) {
 		f.Close()
-		return nil, fmt.Errorf("%w: %s", ErrChanged, displayName(it))
+		return nil, changedError(displayName(it))
 	}
 	// Phase 1 does not carry hard links. os.Root constrains names, not
 	// inodes: a pre-existing link to a file outside the instance directory
@@ -207,7 +227,7 @@ func openItemChecked(it item) (io.ReadCloser, error) {
 	// carry the outside inode to the target. Counted on the opened file.
 	if linkCount(got) > 1 {
 		f.Close()
-		return nil, pathError(ErrSpecialFile, displayName(it), " is a hard link")
+		return nil, hardLinkError(displayName(it))
 	}
 	return f, nil
 }
@@ -262,6 +282,8 @@ func openFilesRoot(filesDir string) (*os.Root, error) {
 		return nil, err
 	}
 	if !info.IsDir() {
+		// The files root itself is not a directory: untyped, so the caller
+		// reports it as the files failing to archive, never as a <path>.
 		return nil, fmt.Errorf("%w: %s", ErrSpecialFile, filesDir)
 	}
 	root, err := os.OpenRoot(filesDir)
@@ -275,6 +297,7 @@ func openFilesRoot(filesDir string) (*os.Root, error) {
 	}
 	if !os.SameFile(info, got) {
 		root.Close()
+		// The root itself, not a file in it: untyped, as above.
 		return nil, fmt.Errorf("%w: %s", ErrChanged, filesDir)
 	}
 	return root, nil
@@ -345,7 +368,7 @@ func copyItem(tw io.Writer, it item, size int64) (Entry, error) {
 	fh := sha256.New()
 	n, err := io.CopyN(io.MultiWriter(tw, fh), rc, size)
 	if errors.Is(err, io.EOF) {
-		return Entry{}, fmt.Errorf("%w: %s", ErrChanged, displayName(it))
+		return Entry{}, changedError(displayName(it))
 	}
 	if err != nil {
 		return Entry{}, err
@@ -353,7 +376,7 @@ func copyItem(tw io.Writer, it item, size int64) (Entry, error) {
 	var one [1]byte
 	m, err := io.ReadFull(rc, one[:])
 	if m > 0 {
-		return Entry{}, fmt.Errorf("%w: %s", ErrChanged, displayName(it))
+		return Entry{}, changedError(displayName(it))
 	}
 	if err != io.EOF {
 		return Entry{}, err

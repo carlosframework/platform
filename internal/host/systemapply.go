@@ -835,8 +835,9 @@ func (a *systemApplier) armFloor(ctx context.Context) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, errFloorWrite) {
-		return fmt.Errorf("%w: moves protocol floor: %v", errSystemDeferred, err)
+	var fw *floorWriteError
+	if errors.As(err, &fw) {
+		return fmt.Errorf("%w: %s", errSystemDeferred, fmt.Sprintf("moves protocol floor: could not write it on this box: %v", fw.cause))
 	}
 	onDisk := "none"
 	if f != nil {
@@ -967,7 +968,7 @@ func (a *systemApplier) activationGuard(target, running string, fn func() error)
 		return err
 	}
 	if errors.Is(err, errFloorLockBusy) {
-		return activationDeferred{fmt.Errorf("moves protocol floor: %v; this waits for the next run", errFloorLockBusy)}
+		return activationDeferred{errors.New("moves protocol floor: another writer holds the floor lock on this box; this waits for the next run")}
 	}
 	if floorLockCannotExist(err) && !a.floorArmed() {
 		a.ops.logf("system apply: moves protocol floor lock: %v (no floor is armed, and none can be on this box; continuing)", err)
@@ -1616,9 +1617,10 @@ func (a *systemApplier) restoreFiles(ctx context.Context, j *systemJournal) (boo
 		// before any early refusal. The caller keeps the journal.
 		if !renamed {
 			if rerr := a.rearm(prior); rerr != nil {
-				err = fmt.Errorf("%w; the root passes paused for the restore could not be started again: %v", err, rerr)
 				if nerr := a.notePendingRearm(prior); nerr != nil {
-					err = fmt.Errorf("%w, and the retry could not be recorded: %v", err, nerr)
+					err = fmt.Errorf("%w; the root passes paused for the restore could not be started again: %v, and the retry could not be recorded: %v", err, rerr, nerr)
+				} else {
+					err = fmt.Errorf("%w; the root passes paused for the restore could not be started again: %v", err, rerr)
 				}
 			}
 		}

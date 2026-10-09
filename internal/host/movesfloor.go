@@ -200,6 +200,14 @@ func floorRegression(local, remote *moves.Floor) error {
 // less than what is published.
 var errFloorWrite = errors.New("could not write it on this box")
 
+// floorWriteError is errFloorWrite with what the write said. Its text is
+// what it always was ("could not write it on this box: <cause>"); armFloor
+// reads cause to say the recorded sentence whole (copy record MV-N92).
+type floorWriteError struct{ cause error }
+
+func (e *floorWriteError) Error() string        { return fmt.Sprintf("%v: %v", errFloorWrite, e.cause) }
+func (e *floorWriteError) Is(target error) bool { return target == errFloorWrite }
+
 // syncLocalFloor is the rule root's apply and the agent's refresh share:
 // read the published floor and make the local files say the same. It
 // returns the floor on disk afterwards, nil when none is armed.
@@ -250,14 +258,14 @@ func syncLocalFloor(ctx context.Context, s release.Store, dataDir string) (*move
 		}
 		if err := writeFloorFiles(d, *remote); err != nil {
 			out, _ = readLocalFloor(dataDir)
-			return fmt.Errorf("%w: %v", errFloorWrite, err)
+			return &floorWriteError{cause: err}
 		}
 		out = remote
 		return nil
 	})
 	if !ran {
 		out, _ = readLocalFloor(dataDir)
-		return out, fmt.Errorf("%w: %v", errFloorWrite, err)
+		return out, &floorWriteError{cause: err}
 	}
 	return out, err
 }

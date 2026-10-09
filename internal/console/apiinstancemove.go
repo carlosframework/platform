@@ -118,7 +118,9 @@ func phase1MoveCopy() moveCopy {
 			ambiguous: func(seg, alts string) string {
 				return fmt.Sprintf("account %q is ambiguous. pass --account-id with one of: %s", seg, alts)
 			},
-			tooMany:  func(noun string) string { return "too many " + noun + " requests. wait a minute and try again" },
+			// moveGate asks the family's gate for the noun "instance" and no
+			// other, so the recorded sentence (MV-N52) is written whole.
+			tooMany:  func(string) string { return "too many instance requests. wait a minute and try again" },
 			noBucket: "this console has no deployment bucket, so it cannot answer this",
 		},
 		kind:      func(k string) string { return "only exec-backed instances move. this route is kind " + k },

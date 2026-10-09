@@ -164,11 +164,10 @@ func (r TargetReport) Passing() (bool, string) {
 			return false, id + " was not reported"
 		}
 		if !c.OK {
-			reason := c.Reason
-			if reason == "" {
-				reason = "did not pass"
+			if c.Reason == "" {
+				return false, id + ": did not pass"
 			}
-			return false, id + ": " + reason
+			return false, id + ": " + c.Reason
 		}
 	}
 	return true, ""

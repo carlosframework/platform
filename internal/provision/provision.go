@@ -1148,6 +1148,19 @@ const (
 // re-reads.
 var ErrMoveConflict = errors.New("provision: move state conflict")
 
+// The move refusals that name no value (copy record MV-N12, MV-N14, MV-N15,
+// MV-N40, MV-N41 and, for the legacy abort, MV-N45). Each is a whole recorded
+// sentence, so the copy gate can read it; the ones that name a value (MV-N13,
+// MV-N42, MV-N43, MV-N44) are written in place as one format.
+const (
+	refusedNoMove          = "no move in flight"
+	refusedNoJournaledMove = "no journaled move in flight"
+	refusedMalformedStart  = "malformed move start"
+	refusedPastNoReturn    = "past the point of no return. the cut completes forward or moves back on its own"
+	refusedCutNotReady     = "cut is only legal from ready"
+	refusedAlreadyAborting = "already aborting"
+)
+
 // SetRecordMove applies one guarded move transition: the same narrow
 // read-CAS-write with one retry that SetRecordRegion uses (and for the same
 // reason — re-reading and re-applying a transition on a lost race changes
@@ -1206,16 +1219,16 @@ type MoveStart struct {
 func MoveStartTransition(p MoveStart) func(*Record) error {
 	return func(rec *Record) error {
 		if rec.Move != nil {
-			return fmt.Errorf("%w: a move to %s is already %s", ErrMoveConflict, rec.Move.To, rec.Move.State)
+			return fmt.Errorf("%w: %s", ErrMoveConflict, fmt.Sprintf("a move to %s is already %s", rec.Move.To, rec.Move.State))
 		}
 		if !moveIDShape.MatchString(p.ID) || len(p.Incarnation) != 64 || (p.Cut != "auto" && p.Cut != "manual") || p.Now.IsZero() {
-			return fmt.Errorf("%w: malformed move start", ErrMoveConflict)
+			return fmt.Errorf("%w: %s", ErrMoveConflict, refusedMalformedStart)
 		}
 		if rec.Region == p.To || p.From != rec.Region {
 			return fmt.Errorf("%w: the instance is already in %s", ErrMoveConflict, rec.Region)
 		}
 		if rec.Role != "" {
-			return fmt.Errorf("%w: a %s does not move. delete it and create one in the new region", ErrMoveConflict, rec.Role)
+			return fmt.Errorf("%w: %s", ErrMoveConflict, fmt.Sprintf("a %s does not move. delete it and create one in the new region", rec.Role))
 		}
 		rec.Move = &MoveState{ID: p.ID, Incarnation: p.Incarnation, From: p.From, To: p.To, Cut: p.Cut, State: MovePreparing, RequestedBy: p.By, RequestedAt: p.Now.UTC()}
 		return nil
@@ -1247,10 +1260,10 @@ type MoveGuard struct{ ID, Incarnation string }
 
 func (g MoveGuard) check(rec *Record) error {
 	if rec.Move == nil || rec.Move.Legacy() {
-		return fmt.Errorf("%w: no journaled move in flight", ErrMoveConflict)
+		return fmt.Errorf("%w: %s", ErrMoveConflict, refusedNoJournaledMove)
 	}
 	if rec.Move.ID != g.ID || rec.Move.Incarnation != g.Incarnation {
-		return fmt.Errorf("%w: the record's move is %s for incarnation %s", ErrMoveConflict, rec.Move.ID, rec.Move.Incarnation)
+		return fmt.Errorf("%w: %s", ErrMoveConflict, fmt.Sprintf("the record's move is %s for incarnation %s", rec.Move.ID, rec.Move.Incarnation))
 	}
 	return nil
 }
@@ -1279,7 +1292,7 @@ func MoveGuardedCut(g MoveGuard) func(*Record) error {
 			return err
 		}
 		if rec.Move.State != MoveReady {
-			return fmt.Errorf("%w: cut is only legal from ready", ErrMoveConflict)
+			return fmt.Errorf("%w: %s", ErrMoveConflict, refusedCutNotReady)
 		}
 		// Spec §7.4 pins at readiness: a ready move with no pinned inputs
 		// (after a back-to-ready, until the repin) has nothing for the
@@ -1332,12 +1345,12 @@ func MoveGuardedAbort(g MoveGuard) func(*Record) error {
 		case MovePreparing, MoveReady:
 		case MoveCutting:
 			if rec.Move.CutPhase != CutRequested {
-				return fmt.Errorf("%w: past the point of no return. the cut completes forward or moves back on its own", ErrMoveConflict)
+				return fmt.Errorf("%w: %s", ErrMoveConflict, refusedPastNoReturn)
 			}
 		case MoveAborting:
-			return fmt.Errorf("%w: already aborting", ErrMoveConflict)
+			return fmt.Errorf("%w: %s", ErrMoveConflict, refusedAlreadyAborting)
 		default:
-			return fmt.Errorf("%w: a move in state %q cannot be aborted", ErrMoveConflict, rec.Move.State)
+			return fmt.Errorf("%w: %s", ErrMoveConflict, fmt.Sprintf("a move in state \"%s\" cannot be aborted", quotedInner(rec.Move.State)))
 		}
 		rec.Move.State = MoveAborting
 		return nil
@@ -2383,7 +2396,7 @@ func MoveMarkCutting() func(*Record) error {
 func MoveAbort() func(*Record) error {
 	return func(rec *Record) error {
 		if rec.Move == nil {
-			return fmt.Errorf("%w: no move in flight", ErrMoveConflict)
+			return fmt.Errorf("%w: %s", ErrMoveConflict, refusedNoMove)
 		}
 		switch rec.Move.State {
 		case MovePreparing, MoveReady:
@@ -2732,4 +2745,12 @@ func PutManifestIfMatch(ctx context.Context, s release.Store, acct, app string, 
 		return claimResult0
 	})
 	return
+}
+
+// quotedInner is strconv.Quote without the surrounding quotes: the approved
+// sentence (MV-N42) carries its own quotes, and the state inside them keeps
+// %q's escaping of quotes, backslashes and control characters.
+func quotedInner(s string) string {
+	q := strconv.Quote(s)
+	return q[1 : len(q)-1]
 }
