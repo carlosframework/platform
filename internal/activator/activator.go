@@ -63,6 +63,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -233,6 +234,42 @@ type RouteLookup interface {
 	Get(host string) (*registry.Route, error)
 }
 
+// leaseReleaseBudget bounds a wake bail-out's lease release: one small S3
+// DELETE, the same five seconds lease.Replicator.Close gives its own.
+const leaseReleaseBudget = 5 * time.Second
+
+// releaseLease gives a failed wake's lease back under a budget of its own,
+// never the wake's context. A fence or Shutdown cancels that context, and
+// the real release (an S3 DeleteObject) fails at once on a dead one while
+// spending the handle anyway, which leaves the lease held for its whole TTL
+// and the host refusing wakes until then. WithoutCancel keeps the
+// context's values and drops only its cancellation and deadline.
+func releaseLease(ctx context.Context, lease Lease) error {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseBudget)
+	defer cancel()
+	return lease.Release(rctx)
+}
+
+// leaseHealth is the OPTIONAL half of Lease: a held lease that can say
+// whether it is still held (no failed renewal, not spent). execLease has it
+// (lease.Held.Err). A hold's pinned wake asks it at its exec, before the
+// lease has become a replica (final review F7).
+type leaseHealth interface {
+	Err() error
+}
+
+// leaseLost is l's liveness as an ownership refusal: errSwapLeaseLost
+// (gateNoOwnership) when l says it is no longer held, nil when it is held
+// or cannot say.
+func leaseLost(l Lease) error {
+	if h, ok := l.(leaseHealth); ok {
+		if err := h.Err(); err != nil {
+			return fmt.Errorf("%w: %v", errSwapLeaseLost, err)
+		}
+	}
+	return nil
+}
+
 // Lease is a held-but-not-yet-replicating lease (wake in progress; Eleven's
 // actLease).
 type Lease interface {
@@ -396,6 +433,9 @@ type actEntry struct {
 	// sidecarStarting is true. stop() waits on it, bounded by
 	// sidecarStopTimeout, instead of polling sidecarStarting.
 	sidecarStartDone chan struct{}
+	// sidecarGen is the generation whose build the legacy sidecar runs;
+	// written under a.mu.
+	sidecarGen uint64
 
 	// pendingStop marks a stop whose proc.Stop returned ErrStillRunning
 	// (design §6.3): termination is unproven, so stop() returned without
@@ -411,6 +451,47 @@ type actEntry struct {
 	// same cadence proc.Stop itself is bounded by.
 	stopRetrying  bool
 	stopRetriedAt time.Time
+
+	// ops is this entry's operation set (zero-downtime spec §7.4): every
+	// generation other than the current one that is spawning,
+	// health-checking or draining. Written under a.mu. Empty unless a swap
+	// has run on this entry, and swaps need plan 1's generations switch.
+	ops opSet
+	// pin is a hold swap's chosen build (zero-downtime spec §7.8). The wake
+	// that follows the hold's stop execs exactly this staged artifact rather
+	// than the live link. It is set at construction (holdWakeLocked), before
+	// the wake goroutine starts, and never written again, like the worker
+	// fields.
+	pin *Gen
+	// pinCheck is a hold's attempt checks, re-run under a.mu at the pinned
+	// exec. Set at construction (holdWakeLocked), like pin.
+	pinCheck func() error
+	// pinExec is the pinned wake's execution evidence, set (under a.mu,
+	// markPinExec) from its spawn's RESULT: a returned process, or an
+	// unproven-start sentinel (final review F10). It is set before any
+	// cleanup of the failed wake. Unset, nothing of the build ran, so the
+	// hold is abandoned, never down (spec §6.4), and its refusal is no
+	// member's event.
+	pinExec bool
+	// holdNext is a hold swap waiting for this entry's stop to finish.
+	// finishStop installs its pinned wake. Written under a.mu.
+	holdNext *holdSpec
+	// pinFailed is the pinned build a claims-on start ran and saw fail
+	// before it was ready, and pinFailReason why (zero-downtime spec §8.2).
+	// startAdmitted writes them under a.mu, only for a failure classifyStep
+	// calls the build's; plan 5 reports them. Nil when the pinned build
+	// served, or never ran.
+	pinFailed     *Gen
+	pinFailReason string
+	// settleCancel, on a hold canary's pinned entry, ends its settle
+	// observation. beginStopLocked calls it while the process has not
+	// exited, so an intentional stop is never read as a crash (spec §6.4).
+	// Written under a.mu.
+	settleCancel context.CancelFunc
+	// genReaping is true while reapCurrentGen is running for this pending
+	// stop, so finishPendingStops does not start a second one. Written
+	// under a.mu.
+	genReaping bool
 
 	// Standalone sidecar ("worker") entries. A worker is this entry's own
 	// proc, not a passenger on someone else's: the co-spawn fields above stay
@@ -464,6 +545,23 @@ type actEntry struct {
 	// not release the lease while a spawn against the same DB is in flight.
 	workerRespawning bool
 	respawnDone      chan struct{}
+	// shed is a respawn child, refused at its installation with generations
+	// off, whose exit is not proven yet (final review R2-1). With
+	// generations on the operation set holds such a child as a member. The
+	// entry keeps it, and its build pinned, until the sweep proves it
+	// exited (reapShedLocked): a terminal stop keeps the lease until then,
+	// and no respawn execs beside it.
+	shed *shedChild
+}
+
+// shedChild is a respawn child that was exec'd and then refused at its
+// installation, kept until its exit is proven (final review R2-1). Every
+// field is written under a.mu. reaping marks a re-stop or proof in flight.
+type shedChild struct {
+	proc      Proc
+	build     release.StagedIdentity
+	reaping   bool
+	retriedAt time.Time
 }
 
 // Sidecar restart pacing — Restart=always semantics without a supervisor: the
@@ -533,6 +631,117 @@ func stopDiscardedSidecar(sc Proc) {
 		defer cancel()
 		sc.Stop(ctx) //nolint:errcheck
 	}()
+}
+
+// discardSidecar is how a sidecar start that lost its entry is shed. With
+// generations off it is today's stopDiscardedSidecar, fire-and-forget. With
+// them on it is synchronous and bounded, and the caller runs it before it
+// closes the join (sidecarStartDone) a terminal stop waits on (spec §7.4).
+// A sidecar whose termination it cannot prove stays tracked
+// (trackStraySidecarLocked).
+func (a *Service) discardSidecar(rt registry.Route, sc Proc) {
+	if sc == nil {
+		return
+	}
+	if !a.gens {
+		stopDiscardedSidecar(sc)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sidecarStopTimeout)
+	err := sc.Stop(ctx)
+	cancel()
+	if !a.sidecarTerminated(rt, sc) {
+		log.Printf("activator: %s: a discarded SIDECAR is not proven gone (%v); keeping it tracked", rt.Host, err)
+		a.mu.Lock()
+		a.trackStraySidecarLocked(rt, sc)
+		a.mu.Unlock()
+	}
+}
+
+var errSidecarUnproven = errors.New("a legacy sidecar of this host is not proven gone")
+
+// sidecarKiller is the backend's legacy-sidecar kill: whatever is left in
+// the host's sidecar cgroup is killed, and it returns once that cgroup is
+// empty.
+type sidecarKiller interface {
+	KillSidecar(ctx context.Context, rt registry.Route) error
+}
+
+// sidecarTerminated is THE termination proof for a legacy sidecar (spec
+// §7.4, §7.5), as genTerminated is for a generation: its leader has exited
+// AND its sidecar cgroup is proven empty. childProc.Stop signals only the
+// leader, so its exit says nothing of a process it forked. A backend with
+// no sidecar kill (a test double), or one that answers errNoGenContainment
+// (the sidecar shares the host cgroup, flag off), has nothing more to
+// prove. A nil process never ran. Never called with a.mu held. The cgroup
+// is this host's legacy sidecar's alone: one entry per host, and the
+// interlock and the join mean no second sidecar of the host runs while one
+// is being proven.
+func (a *Service) sidecarTerminated(rt registry.Route, sc Proc) bool {
+	if sc == nil {
+		return true
+	}
+	if !sc.Exited() {
+		return false
+	}
+	k, ok := a.backend.(sidecarKiller)
+	if !ok {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), instancectl.DeadlineControl)
+	defer cancel()
+	if err := k.KillSidecar(ctx, rt); err != nil && !errors.Is(err, errNoGenContainment) {
+		log.Printf("activator: %s: the sidecar's leader exited but its cgroup is not proven empty: %v", rt.Host, err)
+		return false
+	}
+	return true
+}
+
+// trackStraySidecarLocked keeps a legacy sidecar whose termination is
+// unproven: it is never forgotten (spec §7.4). While one is tracked the host
+// takes no new wake (errWakeUnproven), starts no sidecar (startSidecar), and
+// no stop of it releases its lease (releasable); the sweep
+// (reapStraySidecarsLocked) re-stops and re-proves it. The caller holds a.mu.
+func (a *Service) trackStraySidecarLocked(rt registry.Route, sc Proc) {
+	if a.straySidecars == nil {
+		a.straySidecars = make(map[string][]*straySidecar)
+	}
+	a.straySidecars[rt.Host] = append(a.straySidecars[rt.Host], &straySidecar{proc: sc, rt: rt})
+}
+
+// reapStraySidecarsLocked re-stops each stray sidecar and re-proves it off
+// the lock (the proof is a kernel or root call), forgetting it only once
+// sidecarTerminated holds. The caller holds a.mu.
+func (a *Service) reapStraySidecarsLocked() {
+	for _, strays := range a.straySidecars {
+		for _, s := range strays {
+			if s.reaping {
+				continue
+			}
+			s.reaping = true
+			go func(s *straySidecar) {
+				ctx, cancel := context.WithTimeout(context.Background(), sidecarStopTimeout)
+				if err := s.proc.Stop(ctx); err != nil && !errors.Is(err, ErrStillRunning) {
+					log.Printf("activator: re-stop stray sidecar %s: %v", s.rt.Host, err)
+				}
+				cancel()
+				proven := a.sidecarTerminated(s.rt, s.proc)
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				s.reaping = false
+				if !proven {
+					return
+				}
+				host := s.rt.Host
+				keep := slices.DeleteFunc(a.straySidecars[host], func(x *straySidecar) bool { return x == s })
+				if len(keep) == 0 {
+					delete(a.straySidecars, host)
+				} else {
+					a.straySidecars[host] = keep
+				}
+			}(s)
+		}
+	}
 }
 
 // Build convergence: how long an awake child may serve a symlink-stale binary
@@ -673,6 +882,15 @@ type Service struct {
 	fences            map[string]uint64
 	tokenPreparations map[string]chan struct{}
 	stopHistory       map[string]*stopObservation
+	// straySidecars are legacy sidecars whose termination is unproven, per
+	// host (zero-downtime spec §7.4). Task 7 tracks into it; a stop keeps
+	// its lease while its host has one (releasable). Under a.mu.
+	straySidecars map[string][]*straySidecar
+	// unprovenWakes are failed wakes whose generation is not proven stopped
+	// (spec §7.4), per host, made lazily. Each keeps its lease and refuses
+	// the host's next wake until the sweep proves it
+	// (reapUnprovenWakesLocked). Under a.mu.
+	unprovenWakes map[string]*unprovenWake
 
 	sweepStop chan struct{}
 	sweepDone chan struct{}
@@ -726,6 +944,10 @@ type Service struct {
 	// before any wake, like OnWake.
 	GenerationsFile string
 
+	// schedMu guards schedFences, each host's schedule write fence
+	// (schedfence.go). It is never held with a.mu or a fence's own lock.
+	schedMu     sync.Mutex
+	schedFences map[string]*schedFence
 	// genMu serialises the generations file's writers (persistGenerations).
 	// It is taken BEFORE a.mu, never while holding it. genWritten (a write
 	// has succeeded) and genDirty (the last write failed; the sweep retries)
@@ -738,6 +960,23 @@ type Service struct {
 	// names them. Both under a.mu.
 	genPending    map[pendingGeneration]pendingBuild
 	genPendingSeq uint64
+	// joinWaiting, when set, is called by a terminal stop's joins as each
+	// is about to wait: what is "operation set" (the barrier, joinOps, once
+	// it has cancelled the attempts, on a non-empty set) or "sidecar start"
+	// (stop() joining an in-flight supervised sidecar start). It is a test
+	// seam: the positive signal that a stop has reached a join. Set before
+	// the stop it observes; nil in production.
+	joinWaiting func(host, what string)
+	// genHealth, when set, replaces a generation's health check. It is a
+	// test seam. Nil is waitHealthyCtx on the generation's own socket (spec
+	// §7.1: health uses the handle, never AppSocket).
+	genHealth func(ctx context.Context, g Gen) error
+	// claimSpawn, when set, replaces a claims-on successor's spawn. It is a
+	// test seam: a claims-on spawn needs a delegated cgroup tree and an open
+	// isolated launch. Nil in production (no production file assigns it,
+	// TestClaimSpawnIsATestSeam), where every claims-on launch is closed on
+	// this base and claimsSwapRefusal refuses the swap before its raise.
+	claimSpawn func(ctx context.Context, e *actEntry, rt registry.Route, work hostwrite.Work, g Gen) (Gen, Proc, error)
 }
 
 // New wires the state machine to its side-effect backend and due-time store.
@@ -991,7 +1230,7 @@ func (a *Service) wake(e *actEntry) {
 	defer cancel()
 	a.mu.Lock()
 	e.wakeCancel = cancel
-	if a.fences[e.host] != 0 {
+	if a.fences[e.host] != 0 || (a.gens && a.shuttingDown) {
 		cancel()
 	}
 	a.mu.Unlock()
@@ -1018,7 +1257,14 @@ func (a *Service) wake(e *actEntry) {
 	// the route and the whole error are in hand — the journal line below the
 	// backends already write stays exactly as it was.
 	if err != nil {
-		emitEvent(a.Logs, e.route, "error", memberSafeWakeReason(err))
+		if genStartUnproven(err) {
+			// The member's event reads as the fence (memberSafeWakeReason);
+			// the generation detail is the operator's.
+			log.Printf("activator: %s: wake failed and its generation is not proven stopped: %v", e.host, err)
+		}
+		if msg, ok := a.wakeFailureEvent(e, err); ok {
+			emitEvent(a.Logs, e.route, "error", msg)
+		}
 	} else {
 		emitEvent(a.Logs, e.route, "info", wakeEventMessage(w, e.worker))
 	}
@@ -1037,6 +1283,7 @@ func (a *Service) wake(e *actEntry) {
 		e.rep, e.proc = w.rep, w.proc
 		e.sidecar, e.sidecarWanted = w.sidecar, w.sidecarWanted
 		e.sidecarUncertain = w.sidecarUncertain
+		e.sidecarGen = w.sidecarGen
 		e.sidecarStarted = a.now()
 		e.sidecarBackoff = 0
 		e.sidecarRetryAt = time.Time{} // a wake-time spawn failure retries on the next sweep
@@ -1055,13 +1302,28 @@ func (a *Service) wake(e *actEntry) {
 		e.staleSince = time.Time{}
 		// The generation is current from here (spec §7.1). A wake the
 		// claim path ran (doClaimWake) spawned through its provider, not
-		// startGen, so it gets the canonical handle and a number of its own.
+		// startGen. With generations on and a runtime that honours
+		// StartPolicy.Gen it carries the handle the provider bound (Task
+		// 10); otherwise it gets the canonical handle and a number of its
+		// own.
 		e.gen = w.gen
 		if e.gen.N == 0 && !e.worker {
 			e.gen = canonicalGen(e.route, nextGen(), w.spawnVersion)
 		}
+		if a.gens && e.worker && e.gen.N == 0 {
+			// A worker woken some way that carried no number (doWake gives
+			// every worker spawn its own): numbered here, with the build it
+			// runs, so the barrier and the generations file see it. Worker:
+			// its termination is proven on its host cgroup (Task 11).
+			e.gen = Gen{N: nextGen(), Build: w.spawnVersion, Worker: true}
+		}
 		if e.gen.N != 0 {
 			a.noteCurrent(e.host, e.gen.N)
+		}
+		if e.sidecarGen == 0 {
+			// A wake that carried no generation number (the claim path) ran
+			// its sidecar on the live link, which is that wake's own build.
+			e.sidecarGen = e.gen.N
 		}
 		// Outside consumers of the canonical path reach the generation
 		// that just became current (spec §7.1). A failed link costs them
@@ -1071,7 +1333,7 @@ func (a *Service) wake(e *actEntry) {
 				log.Printf("activator: %s: link %s to %s: %v (processes dialling the canonical path will not reach it)", e.host, e.route.Socket, e.gen.Socket, err)
 			}
 		}
-		if a.fences[e.host] != 0 {
+		if a.fences[e.host] != 0 || (a.gens && a.shuttingDown) {
 			a.beginStopLocked(e)
 		} else if e.bounceAfterWake {
 			// A config delivery or `carlos restart` asked for while this wake
@@ -1157,9 +1419,14 @@ type wokenInstance struct {
 	proc             Proc
 	sidecar          Proc
 	sidecarWanted    bool
+	sidecarGen       uint64                 // the generation whose build the legacy sidecar runs
 	spawnVersion     string                 // live/<host> target read at exec — for build convergence
 	spawnIdentity    release.StagedIdentity // the build exec'd, as the backend captured it (workers; spec §7.9)
 	gen              Gen                    // the spawned generation's handle (instances only; zero for a worker)
+	// genUnproven: the spawn failed and its error says the generation's
+	// kill was not proven (genStartUnproven). cleanupFailedWake keeps the
+	// lease until the sweep proves it, whatever a.gens says.
+	genUnproven bool
 	// spawnTook is how long Backend.Start took: exec to the socket accepting,
 	// which is the instance's OWN boot and nothing of the platform's. wakeTook
 	// is the whole wake around it, filled in by wake() rather than here
@@ -1231,6 +1498,20 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		}
 	}
 
+	// 0.6. A failed wake whose generation is not proven stopped still holds
+	// the host's lease, and its process may still run against the database
+	// (zero-downtime spec §7.4). No new wake starts until the sweep proves
+	// it (reapUnprovenWakesLocked). A legacy sidecar of the host whose
+	// termination is unproven refuses it the same way
+	// (reapStraySidecarsLocked).
+	a.mu.Lock()
+	_, unproven := a.unprovenWakes[host]
+	unproven = unproven || len(a.straySidecars[host]) > 0
+	a.mu.Unlock()
+	if unproven {
+		return w, fmt.Errorf("%s: refusing to wake: %w", host, errWakeUnproven)
+	}
+
 	// 1. The lease first: everything after this line is done as the prefix's
 	// single writer. Contention is not retried here — on one box it means a
 	// previous incarnation hasn't released; tell the client to come back after
@@ -1239,7 +1520,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	if err != nil {
 		if lease != nil {
 			w.stopOutcome.uncertain = true
-			w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+			w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
 		}
 		var held *errLeaseHeld
 		if errors.As(err, &held) {
@@ -1250,7 +1531,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	}
 
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
-		w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+		w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
 		return w, ErrFenced
 	}
 	// 2. Restore the DB from S3 when the local copy is gone — the restore must
@@ -1264,7 +1545,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// and no marker is ever read to skip that.
 	fresh, err := a.backend.Restore(ctx, rt)
 	if err != nil {
-		w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+		w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
 		return w, fmt.Errorf("restore %s: %w", host, err)
 	}
 
@@ -1277,7 +1558,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// wake (the Start-failure precedent: release the lease, surface the
 	// error) — a half-seeded instance must not serve.
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
-		w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+		w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
 		return w, ErrFenced
 	}
 	if fresh && rt.Seed != "" {
@@ -1291,7 +1572,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 				// the same way stop() leaves ErrStillRunning.
 				log.Printf("activator: %s: %v; leaving the lease to its TTL", host, err)
 			} else {
-				w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+				w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
 			}
 			return w, fmt.Errorf("seed %s: %w", host, err)
 		}
@@ -1324,7 +1605,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		token    string
 	)
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
-		w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+		w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
 		return w, ErrFenced
 	}
 	w.stopOutcome.uncertain = true
@@ -1335,7 +1616,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		// is a wake failure like any other: release and report.
 		token, err = newWorkerToken()
 		if err != nil {
-			_ = lease.Release(ctx)
+			_ = releaseLease(ctx, lease)
 			return nil, fmt.Errorf("start %s: %w", host, err)
 		}
 		// Published onto the entry NOW, not at the awake transition: the
@@ -1359,7 +1640,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		)
 		// startWorker publishes the build before its exec (ruling R19
 		// item 3), and refuses the spawn when it cannot.
-		proc, ident, pend, err = a.startWorker(ctx, rt, workerEnv(a.agentSocket(), host, token), nil)
+		proc, ident, pend, err = a.startWorker(ctx, rt, workerEnv(a.agentSocket(), host, token), nil, nil)
 		spawnVer, w.spawnIdentity = ident.Version, ident
 		if err == nil {
 			// Installed while the entry is still waking, in place of the
@@ -1374,6 +1655,18 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 			a.mu.Unlock()
 			_ = a.persistGenerations()
 		}
+		if a.gens {
+			// The wake's generation, whether or not the worker becomes
+			// ready (zero-downtime spec §7.4): a worker binds nothing, but
+			// it is numbered and carries the build it execed, and
+			// cleanupFailedWake proves its host cgroup before the lease
+			// goes back (Worker, genChildEmpty).
+			w.gen = Gen{N: nextGen(), Build: spawnVer, Worker: true}
+		}
+	} else if e.pin != nil { // swapsim:M3
+		var g Gen
+		proc, spawnVer, g, err = a.startPinnedChecked(ctx, e, rt, *e.pin, lease)
+		w.gen = g
 	} else {
 		var g Gen
 		proc, g, err = a.startGen(ctx, rt)
@@ -1382,10 +1675,14 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	spawnTook := a.now().Sub(spawnStart)
 	w.proc = proc
 	if err != nil {
-		if proc != nil {
-			a.cleanupFailedWake(ctx, w, lease)
+		// A start whose kill was unproven may have left its generation
+		// running with no process handle (plan 2's startUnitAt). Its lease
+		// is kept, process or not (P2-13).
+		w.genUnproven = genStartUnproven(err) // swapsim:M9
+		if proc != nil || w.genUnproven {
+			a.cleanupFailedWake(ctx, rt, w, lease)
 		} else {
-			w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+			w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
 		}
 		return w, fmt.Errorf("start %s: %w", host, err)
 	}
@@ -1402,13 +1699,13 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// stopHistory blind to exactly the case it exists for.
 	if e.worker {
 		if serr := a.awaitWorkerSettle(ctx, e, proc); serr != nil {
-			a.cleanupFailedWake(ctx, w, lease)
+			a.cleanupFailedWake(ctx, rt, w, lease)
 			return w, fmt.Errorf("start %s: %w", host, serr)
 		}
 	}
 
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
-		a.cleanupFailedWake(ctx, w, lease)
+		a.cleanupFailedWake(ctx, rt, w, lease)
 		return w, ErrFenced
 	}
 	// 5. Trade the held lease for running replication, at the route's
@@ -1419,7 +1716,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	rep, err := lease.Replicate(ctx, rt.DBPath, replicationSyncInterval(rt.Replication))
 	w.rep = rep
 	if err != nil {
-		a.cleanupFailedWake(ctx, w, lease)
+		a.cleanupFailedWake(ctx, rt, w, lease)
 		return w, fmt.Errorf("replicate %s: %w", host, err)
 	}
 
@@ -1442,7 +1739,8 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	}
 	if a.backend.HasSidecar(rt) {
 		w.sidecarWanted = true
-		if sc, err := a.backend.StartSidecar(ctx, rt); err != nil {
+		w.sidecarGen = w.gen.N
+		if sc, err := a.startSidecar(ctx, e, rt, w.gen, true); err != nil {
 			w.sidecarUncertain = true
 			w.sidecar = sc
 			if sc == nil {
@@ -1469,6 +1767,12 @@ const actStopTimeout = 20 * time.Second
 // Bounce (config changed — the instance may be mid-request, but the drain
 // still gives it actStopTimeout to finish before SIGKILL).
 func (a *Service) beginStopLocked(e *actEntry) {
+	// A hold canary's settle ends with an intentional stop, before anything
+	// is stopped (zero-downtime spec §6.4). A process that already exited
+	// died of its build, and its stop must not hide that.
+	if e.settleCancel != nil && (e.proc == nil || !e.proc.Exited()) {
+		e.settleCancel()
+	}
 	e.state = actStopping
 	e.stopped = make(chan struct{})
 	go a.stop(e)
@@ -1550,6 +1854,127 @@ func (a *Service) bounceLocked(e *actEntry) bool {
 	emitEvent(a.Logs, e.route, "info", msg)
 	a.beginStopLocked(e)
 	return true
+}
+
+// startSidecar is every legacy co-spawned sidecar spawn: the wake tail,
+// late attachment and the supervisor (sweepOnce), and a swap's replacement
+// (zero-downtime spec §7.5). With swaps on and a generation whose staged
+// path is known, it execs that path. Otherwise it is today's StartSidecar,
+// live link and all.
+//
+// Immediately before the spawn it asks the gate's ownership check (spec
+// §7.4): e must still be the host's, unfenced, with no shutdown, and (awake)
+// its lease held; waking is the wake tail, whose lease is the wake's own.
+// The check runs whatever the switch says (an accepted dormancy exception,
+// recorded with the controller's rulings for Task 7): a host that does not
+// own itself gets no co-spawned sidecar. While a stray sidecar of the host
+// is tracked (its termination unproven) nothing starts beside it.
+func (a *Service) startSidecar(ctx context.Context, e *actEntry, rt registry.Route, g Gen, waking bool) (Proc, error) {
+	a.mu.Lock()
+	err := a.ownedLocked(e, waking)
+	if err == nil && len(a.straySidecars[rt.Host]) > 0 {
+		err = errSidecarUnproven
+	}
+	a.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if a.gens && g.StagedPath != "" {
+		if s, ok := a.backend.(SidecarGenStarter); ok {
+			return s.StartSidecarGen(ctx, rt, g)
+		}
+	}
+	return a.backend.StartSidecar(ctx, rt)
+}
+
+// replaceSidecar is §7.5 step 8: a legacy co-spawned sidecar is restarted,
+// stop-then-start, onto the generation just switched to. It claims the
+// supervisor's interlock (sidecarStarting, sidecarStartDone) for the whole
+// replacement. A supervised restart cannot race it, and stop() waits on it
+// exactly as it waits on a supervised restart.
+//
+// A supervised start already in flight captured the generation it read
+// when it began, which may be the one this swap just retired. Skipping the
+// replacement because of it would leave the old build's sidecar beside the
+// new server with nothing pending, so replaceSidecar joins it (its
+// sidecarStartDone, bounded by the supervisor's DeadlineControl) and then
+// replaces whatever it installed.
+func (a *Service) replaceSidecar(e *actEntry) {
+	a.mu.Lock()
+	for e.sidecarStarting && a.entries[e.host] == e && e.state == actAwake {
+		wait := e.sidecarStartDone
+		a.mu.Unlock()
+		if wait != nil {
+			<-wait
+		}
+		a.mu.Lock()
+	}
+	if a.entries[e.host] != e || e.state != actAwake || !e.sidecarWanted || len(a.straySidecars[e.host]) > 0 {
+		// A stray still unproven: the reaper proves it first, and the
+		// supervisor then starts the current generation's sidecar.
+		a.mu.Unlock()
+		return
+	}
+	if e.sidecar != nil && !e.sidecar.Exited() && e.sidecarGen == e.gen.N {
+		// Already on the current generation (the sweep's retry got here
+		// first): nothing to replace.
+		a.mu.Unlock()
+		return
+	}
+	e.sidecarStarting = true
+	done := make(chan struct{})
+	e.sidecarStartDone = done
+	old, rt, g := e.sidecar, e.route, e.gen
+	a.mu.Unlock()
+	defer close(done) // only after the old sidecar is proven gone, or retained
+	if old != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), sidecarStopTimeout)
+		if err := old.Stop(ctx); err != nil && !errors.Is(err, ErrStillRunning) {
+			log.Printf("activator: stop sidecar %s for its replacement: %v", e.host, err)
+		}
+		cancel()
+		if !a.sidecarTerminated(rt, old) {
+			// Unproven (spec §7.4, §7.5): the leader still runs, or something
+			// it forked is left in its cgroup. It becomes a tracked stray, in
+			// the same critical section that takes it off the entry, so no
+			// supervisor sees the entry without a sidecar and nothing to wait
+			// for. Nothing starts beside it, a stop keeps the lease
+			// (releasable), and the reaper proves it.
+			a.mu.Lock()
+			if a.entries[e.host] == e {
+				e.sidecar = nil
+				e.sidecarStarting, e.sidecarStartDone, e.sidecarUncertain = false, nil, true
+			}
+			a.trackStraySidecarLocked(rt, old)
+			a.mu.Unlock()
+			log.Printf("activator: SIDECAR for %s is not proven gone for its replacement; tracking it (the sweep re-proves it)", e.host)
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), instancectl.DeadlineControl)
+	sc, err := a.startSidecar(ctx, e, rt, g, false)
+	cancel()
+	var discard Proc
+	defer func() { a.discardSidecar(rt, discard) }() // after the unlock, before done closes
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.entries[e.host] != e {
+		discard = sc
+		return
+	}
+	e.sidecarStarting = false
+	e.sidecarStartDone = nil
+	if e.state != actAwake {
+		// A terminal stop is joined on this replacement (done). It stops
+		// e.sidecar after the join and proves it: install sc for it.
+		e.sidecar, e.sidecarGen = sc, g.N
+		return
+	}
+	e.sidecar, e.sidecarStarted, e.sidecarBackoff, e.sidecarGen = sc, a.now(), 0, g.N
+	if err != nil {
+		e.sidecarUncertain = true
+		log.Printf("activator: SIDECAR for %s failed to start on generation %d: %v (the sweep retries)", e.host, g.N, err)
+	}
 }
 
 // BounceAdopted is Bounce for an ADOPT pass's restart callback, with one
@@ -1936,6 +2361,11 @@ func (a *Service) convergeWorkerLocked(e *actEntry) {
 // minutes, not the entry forever.
 const workerSpawnTimeout = 2 * time.Minute
 
+// respawnJoinBound bounds a terminal stop's wait on a supervised respawn: the
+// respawn goroutine's own worst case end to end (retiring the old child, the
+// exec, and shedding a raced one). A var so tests can shrink it.
+var respawnJoinBound = actStopTimeout + workerSpawnTimeout + sidecarStopTimeout
+
 // respawnWorkerLocked replaces a worker's child on the SAME entry, keeping its
 // lease and replication: only the process is new. The caller holds a.mu.
 // stopOld is the child to retire first (nil when it is already dead).
@@ -1979,6 +2409,17 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 	e.workerRespawning = true
 	e.respawnDone = make(chan struct{})
 	done, rt, host := e.respawnDone, e.route, e.host
+	// With generations on, the respawn is a member of the operation set
+	// until it has finished with every child it made: a stop's barrier joins
+	// it, and cancelling it tears down the exec (zero-downtime plan 3,
+	// Task 11). Off, m stays nil and spawnParent is just lifeCtx's child.
+	spawnParent, cancelSpawn := context.WithCancel(a.lifeCtx)
+	var m *genMember
+	oldGen := e.gen // the retiring child's generation, for its proof
+	if a.gens {
+		m = &genMember{gen: Gen{N: nextGen(), Worker: true}, role: roleSpawning, cancel: cancelSpawn, done: make(chan struct{})}
+		a.addMemberLocked(e, m)
+	}
 	go func() {
 		// respawnDone closes LAST, once this goroutine is finished with every
 		// child it created — including one it had to SHED. That ordering is
@@ -1989,6 +2430,15 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 		// shed (as this first did) only narrowed that race; it did not close
 		// it.
 		defer close(done)
+		defer cancelSpawn()
+		shed := false // a shed child went to dropMember, which leaves the set itself
+		if m != nil {
+			defer func() { // runs before close(done): defers are LIFO
+				if !shed {
+					a.leaveSet(e, m)
+				}
+			}()
+		}
 		var (
 			proc  Proc
 			ident release.StagedIdentity
@@ -2010,24 +2460,65 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 			cancel()
 		}
 
+		// The retired child must be proven gone, its host cgroup included,
+		// before anything new execs beside its descendants (zero-downtime
+		// spec §7.4, §7.9). Unproven: nothing spawns; the entry keeps its
+		// lease, and the sweep's crash path retires it again through
+		// genTerminated. stopOld may be nil (a crash restart, a restore):
+		// the old child is gone, but what it forked lives in the host
+		// cgroup, and genTerminated proves a Worker generation there with
+		// or without a handle.
+		retired := true
+		if a.gens {
+			oldGen.Worker = true
+			retired = a.genTerminated(rt, oldGen, stopOld)
+		} else {
+			// Generations off, an earlier respawn's shed child that is not
+			// proven gone may still run beside this exec (final review
+			// R2-1): nothing execs until the sweep has proven it exited.
+			a.mu.Lock()
+			retired = e.shed == nil
+			a.mu.Unlock()
+		}
+
 		// Still wanted? Asked HERE, before anything is spawned: past this
-		// point a stop can only be raced, never prevented.
+		// point a stop can only be raced, never prevented. The gate's
+		// ownership check (spec §7.4): every exec asks it, whatever the
+		// switch says. It covers the entry still being the host's, awake
+		// and not shutting down, and adds the lease still held and no
+		// fence.
 		a.mu.Lock()
-		wanted := a.entries[host] == e && e.state == actAwake && !a.shuttingDown
+		ownErr := a.ownedLocked(e, false)
 		a.mu.Unlock()
+		owned := ownErr == nil
+		wanted := owned && retired
 
 		if wanted {
 			// Off the service lifetime, so Shutdown cancels this exec instead
 			// of blocking on it. The timeout is the slow-materialize bound;
 			// the parent is the "are we still here at all" one.
-			ctx, cancel := context.WithTimeout(a.lifeCtx, workerSpawnTimeout)
+			ctx, cancel := context.WithTimeout(spawnParent, workerSpawnTimeout)
+			// The ownership check again at the exec itself (final review
+			// F1): the config admission, the materialization and the
+			// build's publication all come between the check above and the
+			// exec, and the lease can be lost, a fence set or the entry
+			// stopped in that time. startWorker composes it into the
+			// before-exec hook, after the publication.
+			gate := func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				return a.ownedLocked(e, false)
+			}
 			if g, ok := a.backend.(configAdmitter); ok {
 				refused = g.AdmitConfig(ctx, rt)
 			}
 			if refused == nil {
 				// No registry write (spec §7.9): see doWake.
 				if tok, err = newWorkerToken(); err == nil {
-					proc, ident, pend, err = a.startWorker(ctx, rt, workerEnv(a.agentSocket(), host, tok), onto)
+					proc, ident, pend, err = a.startWorker(ctx, rt, workerEnv(a.agentSocket(), host, tok), onto, gate)
 				}
 			}
 			cancel()
@@ -2035,17 +2526,68 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 
 		a.mu.Lock()
 		e.workerRespawning = false
-		live := a.entries[host] == e && e.state == actAwake && !a.shuttingDown
+		// And once more before the child is installed: ownership lost after
+		// the exec sheds the child (final review F1). ownedLocked covers what
+		// the old liveness check did (the entry is the host's, awake, not
+		// shutting down) and adds the lease and the fences.
+		if owned {
+			ownErr = a.ownedLocked(e, false)
+		}
+		live := ownErr == nil
 		switch {
+		case owned && !retired && live:
+			a.mu.Unlock()
+			log.Printf("activator: worker %s NOT respawned (%s): an earlier child's termination is not proven (its host cgroup or a shed respawn child may still hold a process, or the proof could not run), so nothing execs beside it; the sweep retries", host, why)
 		case !wanted || !live:
 			a.mu.Unlock()
-			log.Printf("activator: worker %s stopped mid-respawn (%s) — abandoning it", host, why)
+			reason := ownErr
+			if reason == nil {
+				reason = errors.New("the old generation's termination is not proven")
+			}
+			log.Printf("activator: worker %s NOT respawned (%s): %v; abandoning it", host, why, reason)
 			if proc != nil {
 				// Spawned into a window that closed under us: shed it rather
-				// than leave a child nothing owns.
-				shedCtx, shedCancel := context.WithTimeout(context.Background(), sidecarStopTimeout)
-				_ = proc.Stop(shedCtx)
-				shedCancel()
+				// than leave a child nothing owns. With generations on it is
+				// the member's process: dropMember stops it and proves its
+				// host cgroup empty, or keeps it in the set for the reaper.
+				if m != nil {
+					// The child's build moves to the member before its
+					// pending record is dropped below: if dropMember cannot
+					// prove the child gone, the member is retained, and the
+					// generations file keeps naming its build until the
+					// reaper proves it (final review F12).
+					a.mu.Lock()
+					m.proc, m.build = proc, ident
+					a.mu.Unlock()
+					shed = true
+					a.dropMember(e, m)
+				} else {
+					// Generations off (final review R2-1): the entry takes
+					// the child, and its build moves from the pending record
+					// to it in the same critical section, BEFORE the Stop.
+					// A terminal stop that gives up waiting on this respawn
+					// still finds it, and keeps the lease; the sweep reaps it
+					// once its exit is proven (reapShedLocked).
+					s := &shedChild{proc: proc, build: ident}
+					a.mu.Lock()
+					e.shed, s.retriedAt = s, a.now()
+					a.dropPendingGenerationLocked(pend)
+					a.mu.Unlock()
+					pend = 0
+					shedCtx, shedCancel := context.WithTimeout(context.Background(), sidecarStopTimeout)
+					serr := proc.Stop(shedCtx)
+					shedCancel()
+					a.mu.Lock()
+					gone := proc.Exited()
+					if gone && e.shed == s {
+						e.shed = nil
+					}
+					a.mu.Unlock()
+					if !gone {
+						log.Printf("activator: worker %s: the shed respawn child's exit is not proven (%v); the entry keeps it and its build until the sweep proves it", host, serr)
+					}
+					_ = a.persistGenerations()
+				}
 			}
 			if pend != 0 {
 				// Its published build stays listed until the child is shed.
@@ -2063,6 +2605,13 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 			a.beginStopLocked(e)
 			a.mu.Unlock()
 			log.Printf("activator: worker %s NOT respawned (%s): %v — standing down and releasing its lease", host, why, refused)
+		case verdictOf(err) != gateProceed:
+			// The exec's own ownership check refused (startWorker's gate),
+			// and ownership came back before the install check (a fence
+			// lifted): nothing exec'd, and this is no failure of the build.
+			// The dead child stays, and the sweep's crash restart asks again.
+			a.mu.Unlock()
+			log.Printf("activator: worker %s NOT respawned (%s): refused at its exec: %v", host, why, err)
 		case err != nil:
 			// The captured build is kept whatever the failure, a refused
 			// recycle (release.ErrStagedCopyChanged) included: spec §4.2
@@ -2079,6 +2628,9 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 			e.spawnVersion = ident.Version
 			e.workerServing = ident
 			e.workerVersion = "" // the new child has not reported yet
+			if m != nil {
+				e.gen = Gen{N: m.gen.N, Build: ident.Version, Worker: true}
+			}
 			// The captured build replaces the one published before the exec.
 			a.dropPendingGenerationLocked(pend)
 			// Only an exec from the live link starts a fresh drift clock. A
@@ -2244,11 +2796,11 @@ func (a *Service) stop(e *actEntry) {
 		// The bound covers the respawn goroutine's OWN worst case end to end —
 		// retiring the old child, the exec, and shedding a raced one — so this
 		// wait can never give up on a respawn that is still making progress.
-		bound := time.NewTimer(actStopTimeout + workerSpawnTimeout + sidecarStopTimeout)
+		bound := time.NewTimer(respawnJoinBound)
 		select {
 		case <-waitRespawn:
 		case <-bound.C:
-			log.Printf("activator: %s respawn did not finish before its stop — proceeding without it", e.host)
+			log.Printf("activator: %s respawn did not finish before its stop; stopping the rest, the lease is kept until it has", e.host)
 		}
 		bound.Stop() // the common case closes in milliseconds; don't leave a 2m timer standing
 	}
@@ -2265,14 +2817,28 @@ func (a *Service) stop(e *actEntry) {
 	// finishes, however it finishes, so this waits on that signal directly
 	// rather than polling sidecarStarting on a timer.
 	a.mu.Lock()
-	startDone := e.sidecarStartDone
+	startDone, hook := e.sidecarStartDone, a.joinWaiting
 	a.mu.Unlock()
 	if startDone != nil {
-		select {
-		case <-startDone:
-		case <-time.After(sidecarStopTimeout):
+		if hook != nil {
+			hook(e.host, "sidecar start")
+		}
+		if a.gens {
+			<-startDone // the start, and every process it left, is accounted for
+		} else {
+			select {
+			case <-startDone:
+			case <-time.After(sidecarStopTimeout):
+			}
 		}
 	}
+
+	// The barrier (zero-downtime spec §7.4). Every generation in this
+	// entry's operation set is cancelled and joined before the final
+	// checkpoint and the lease release below: a spawning or health-checking
+	// successor, and a draining retiring generation. With no swap ever run
+	// on this entry the set is empty and this returns at once.
+	joined := a.joinOps(e) // swapsim:M1
 
 	// Co-stop, sidecar FIRST — before the next-due probe and the instance's
 	// own SIGTERM. Two reasons: the sidecar must never outlive its instance
@@ -2288,6 +2854,19 @@ func (a *Service) stop(e *actEntry) {
 			log.Printf("activator: stop sidecar %s: %v", e.host, err)
 		}
 		scCancel()
+		if a.gens {
+			// A sidecar is gone only when its leader exited AND its cgroup is
+			// empty (spec §7.4, §7.5). Unproven, it is tracked: the lease is
+			// kept (releasable) and the sweep re-proves it.
+			a.mu.Lock()
+			rt := e.route
+			a.mu.Unlock()
+			if !a.sidecarTerminated(rt, e.sidecar) {
+				a.mu.Lock()
+				a.trackStraySidecarLocked(rt, e.sidecar)
+				a.mu.Unlock()
+			}
+		}
 	}
 
 	// The due-time index: ask the instance for its earliest pending scheduled
@@ -2346,15 +2925,14 @@ func (a *Service) stop(e *actEntry) {
 			// the rest of what this function would have done, the moment
 			// termination is actually proven.
 			log.Printf("activator: stop %s: %v; keeping the lease until termination is proven", e.host, err)
-			a.mu.Lock()
-			e.pendingStop = true
-			e.stopOutcome = outcome
 			// The call just above is this entry's first stop attempt, and it
-			// was already bounded by actStopTimeout. Recording it here is
-			// what makes finishPendingStops' own cadence a true actStopTimeout
-			// apart from THIS attempt, rather than firing a redundant retry
-			// the moment pendingStop becomes visible to it.
-			e.stopRetriedAt = a.now()
+			// was already bounded by actStopTimeout. keepPendingLocked
+			// records it as stopRetriedAt, which is what makes
+			// finishPendingStops' own cadence a true actStopTimeout apart
+			// from THIS attempt, rather than firing a redundant retry the
+			// moment pendingStop becomes visible to it.
+			a.mu.Lock()
+			a.keepPendingLocked(e, outcome)
 			a.mu.Unlock()
 			return
 		}
@@ -2364,6 +2942,44 @@ func (a *Service) stop(e *actEntry) {
 	}
 	if err != nil {
 		log.Printf("activator: stop %s: %v", e.host, err)
+	}
+	if !joined {
+		// A generation's termination is unproven, so the lease stays held,
+		// as for ErrStillRunning above. finishPendingStops reaps the member
+		// and then finishes this stop.
+		log.Printf("activator: stop %s: a generation's termination is unproven; keeping the lease until it is", e.host)
+		a.mu.Lock()
+		a.keepPendingLocked(e, outcome)
+		a.mu.Unlock()
+		return
+	}
+	a.mu.Lock()
+	settled := a.respawnSettledLocked(e)
+	if !settled {
+		// A respawn still running past the bounded wait above, or the
+		// child it shed and could not prove gone (final review R2-1): the
+		// lease stays held, as for ErrStillRunning, and finishPendingStops
+		// finishes this stop once the respawn is done and its child proven
+		// exited.
+		a.keepPendingLocked(e, outcome)
+	}
+	a.mu.Unlock()
+	if !settled {
+		log.Printf("activator: stop %s: a respawn or the child it shed is not proven finished; keeping the lease until it is", e.host)
+		return
+	}
+	if a.gens && !a.releasable(e) { // swapsim:M8
+		// THE retain-until-proven rule (spec §7.4): unproven, the stop stays
+		// pending with the lease held, exactly as for ErrStillRunning, and
+		// the sweep retries (reapCurrentGen). That covers a leader still
+		// alive after a failed kill (a claims-on KillAndEmpty error is not
+		// ErrStillRunning, so it reaches here), a child not proven empty, a
+		// worker's host cgroup, and a stray sidecar.
+		log.Printf("activator: stop %s: not every process of the entry is proven gone; keeping the lease until it is", e.host)
+		a.mu.Lock()
+		a.keepPendingLocked(e, outcome)
+		a.mu.Unlock()
+		return
 	}
 	a.finishStop(e, outcome)
 }
@@ -2399,8 +3015,39 @@ func (a *Service) finishPendingStop(e *actEntry, outcome *stopObservation) {
 // that exits during shutdown would never get its final checkpoint. The
 // caller holds a.mu.
 func (a *Service) finishPendingStops() {
+	// Failed wakes whose generation is not proven stopped hold their lease
+	// until it is (zero-downtime spec §7.4).
+	a.reapUnprovenWakesLocked()
+	a.reapStraySidecarsLocked()
 	for _, e := range a.entries {
-		if !e.pendingStop || e.proc == nil {
+		// Members first (zero-downtime spec §7.4): a generation whose stop
+		// could not be proven is finished here once it exits.
+		a.reapMembersLocked(e)
+		// And a shed respawn child kept with generations off (final review
+		// R2-1).
+		a.reapShedLocked(e)
+		// A parent restore that failed when the last member left keeps its
+		// obligation and is retried here (final review F11).
+		a.retryParentRestoreLocked(e)
+		if !e.pendingStop || len(e.ops.members) > 0 || !a.respawnSettledLocked(e) {
+			continue
+		}
+		if a.gens && (e.proc == nil || e.proc.Exited()) {
+			// Members gone and the main process (if any) exited: the stop
+			// finishes once the retain-until-proven rule holds (releasable,
+			// in reapCurrentGen). A process still alive falls through to
+			// main's re-stop cadence below.
+			if !e.genReaping {
+				e.genReaping = true
+				go a.reapCurrentGen(e)
+			}
+			continue
+		}
+		if e.proc == nil {
+			// Not reached: only the barrier and releasable leave a stop
+			// pending without a process, and both need generations, which
+			// the arm above takes. Kept as the guard this loop always had,
+			// so a broken invariant holds the lease rather than panicking.
 			continue
 		}
 		if e.proc.Exited() {
@@ -2425,6 +3072,65 @@ func (a *Service) finishPendingStops() {
 		e.stopRetriedAt = a.now()
 		go a.retryPendingStop(e)
 	}
+}
+
+// respawnDoneLocked reports whether e has no supervised respawn in flight.
+// The caller holds a.mu.
+func respawnDoneLocked(e *actEntry) bool {
+	if e.respawnDone == nil {
+		return true
+	}
+	select {
+	case <-e.respawnDone:
+		return true
+	default:
+		return false
+	}
+}
+
+// respawnSettledLocked reports whether e's supervised respawns are done
+// with every child they made: none is in flight, and no child one shed is
+// kept unproven (final review R2-1). A terminal stop finishes, and gives
+// up the lease, only then. The caller holds a.mu.
+func (a *Service) respawnSettledLocked(e *actEntry) bool {
+	return e.shed == nil && respawnDoneLocked(e)
+}
+
+// reapShedLocked finishes a shed respawn child kept with generations off
+// (final review R2-1), once the respawn that shed it is done. An exited
+// child is forgotten and its build unpinned. One still running is stopped
+// again, bounded, every actStopTimeout, the cadence finishPendingStops
+// keeps for the main process. The caller holds a.mu.
+func (a *Service) reapShedLocked(e *actEntry) {
+	s := e.shed
+	if s == nil || s.reaping || !respawnDoneLocked(e) {
+		return
+	}
+	if !s.proc.Exited() && a.now().Sub(s.retriedAt) < actStopTimeout {
+		return
+	}
+	s.reaping, s.retriedAt = true, a.now()
+	go func() {
+		if !s.proc.Exited() {
+			ctx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
+			err := s.proc.Stop(ctx)
+			cancel()
+			if err != nil && !errors.Is(err, ErrStillRunning) {
+				log.Printf("activator: %s: retry stop of the shed respawn child: %v", e.host, err)
+			}
+		}
+		a.mu.Lock()
+		s.reaping = false
+		gone := s.proc.Exited()
+		if gone && e.shed == s {
+			e.shed = nil
+		}
+		a.mu.Unlock()
+		if gone {
+			log.Printf("activator: %s: the shed respawn child has exited", e.host)
+			_ = a.persistGenerations()
+		}
+	}()
 }
 
 // retryPendingStop re-issues proc.Stop for a pendingStop entry that is
@@ -2480,6 +3186,17 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 			log.Printf("activator: %s: remove link %s: %v", e.host, e.route.Socket, err)
 		}
 	}
+	// A hold swap (zero-downtime spec §7.8): its pinned wake is installed in
+	// the same critical section, before e.stopped closes, so a request
+	// waiting on this stop finds the pinned entry, never an empty slot it
+	// would fill with a wake of the live link.
+	var next *actEntry
+	if h := e.holdNext; h != nil {
+		e.holdNext = nil
+		var herr error
+		next, herr = a.holdWakeLocked(e, h)
+		h.woke <- holdWoke{next: next, err: herr}
+	}
 	a.mu.Unlock()
 	if e.worker {
 		// Its child is gone, so its build is no longer referenced by it.
@@ -2489,6 +3206,9 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 	// its idle connections close now, not at the transport's idle timeout).
 	a.genRetired(e.host, retired)
 	close(e.stopped)
+	if next != nil {
+		go a.wake(next)
+	}
 	log.Printf("activator: %s hibernated", e.host)
 }
 
@@ -2753,6 +3473,12 @@ func (a *Service) sweepOnce() {
 		if e.worker {
 			continue
 		}
+		if a.gens && e.state == actAwake && e.sidecarWanted && !e.sidecarStarting &&
+			e.sidecar != nil && !e.sidecar.Exited() && e.sidecarGen != e.gen.N {
+			// A legacy sidecar still on a retired generation's build: a
+			// replacement whose stop of it was unproven (spec §7.5).
+			go a.replaceSidecar(e)
+		}
 		if !e.sidecarWanted && a.backend.HasSidecar(e.route) {
 			e.sidecarWanted = true
 			log.Printf("activator: sidecar staged for awake %s — adopting", e.host)
@@ -2791,12 +3517,25 @@ func (a *Service) sweepOnce() {
 				e0 := e
 				host := e.host
 				route := e.route
+				gen := e.gen
+				prior := e.sidecar // exited, or nil
 				backoff := e.sidecarBackoff
 				go func() {
 					defer close(done)
+					if a.gens && prior != nil && !a.sidecarTerminated(route, prior) {
+						// The sidecar being restarted exited, but something it
+						// forked is left in its cgroup (spec §7.4, §7.5). It is
+						// not forgotten: it becomes a tracked stray, and the
+						// start below refuses beside it.
+						a.mu.Lock()
+						a.trackStraySidecarLocked(route, prior)
+						a.mu.Unlock()
+					}
 					ctx, cancel := context.WithTimeout(context.Background(), instancectl.DeadlineControl)
-					sc, err := a.backend.StartSidecar(ctx, route)
+					sc, err := a.startSidecar(ctx, e0, route, gen, false)
 					cancel()
+					var discard Proc
+					defer func() { a.discardSidecar(route, discard) }() // after the unlock, before done closes
 					a.mu.Lock()
 					defer a.mu.Unlock()
 					if a.entries[host] != e0 {
@@ -2807,7 +3546,7 @@ func (a *Service) sweepOnce() {
 						// on it to update; just stop whatever came back so
 						// it doesn't outlive the wake it doesn't belong to,
 						// or clobber a fresh wake's own sidecar.
-						stopDiscardedSidecar(sc)
+						discard = sc
 						return
 					}
 					// Still e0: this attempt owns its sidecarStarting flag
@@ -2822,7 +3561,33 @@ func (a *Service) sweepOnce() {
 					if e0.state != actAwake {
 						// Stopped mid-call, not yet forgotten: don't install
 						// onto a wake that's on its way out.
-						stopDiscardedSidecar(sc)
+						if a.gens {
+							// stop() is joined on this goroutine (done). It
+							// stops e.sidecar after that join, synchronously,
+							// and records whether it exited: install sc so it
+							// is that stop's to prove.
+							e0.sidecar, e0.sidecarGen = sc, gen.N
+							return
+						}
+						discard = sc
+						return
+					}
+					if a.gens && e0.gen.N != gen.N {
+						// A swap switched generations while this start was in
+						// flight, so sc runs the retired generation's build
+						// (spec §7.5). It is NOT discarded asynchronously
+						// (stopDiscardedSidecar): the swap's replaceSidecar,
+						// joined on this goroutine, would then start the new
+						// sidecar while this one still ran, and a terminal
+						// stop could pass the join over it (§7.4). It is
+						// installed, so it stays tracked: replaceSidecar stops
+						// it synchronously and starts the current generation's
+						// only once it is proven gone, and a terminal stop
+						// stops it like any sidecar.
+						e0.sidecar, e0.sidecarStarted, e0.sidecarGen = sc, a.now(), gen.N
+						if err != nil {
+							e0.sidecarUncertain = true
+						}
 						return
 					}
 					if err != nil {
@@ -2832,11 +3597,11 @@ func (a *Service) sweepOnce() {
 						} else {
 							log.Printf("activator: SIDECAR restart for %s failed: %v — retaining returned process", host, err)
 						}
-						e0.sidecar = sc
+						e0.sidecar, e0.sidecarGen = sc, gen.N
 						return
 					}
 					log.Printf("activator: sidecar for %s was down — restarted (backoff now %s)", host, backoff)
-					e0.sidecar = sc
+					e0.sidecar, e0.sidecarGen = sc, gen.N
 					e0.sidecarStarted = a.now()
 				}()
 			}
@@ -3039,6 +3804,7 @@ func (a *Service) Shutdown(ctx context.Context) {
 	// checkpoint instead of being abandoned mid-drain.
 	a.finishPendingStops()
 	var waits []chan struct{}
+	var waking []*actEntry
 	for _, e := range a.entries {
 		switch e.state {
 		case actAwake:
@@ -3047,13 +3813,33 @@ func (a *Service) Shutdown(ctx context.Context) {
 		case actStopping:
 			waits = append(waits, e.stopped)
 		case actWaking:
-			// A mid-flight wake resolves on its own; its instance will be
-			// orphaned only if it wins the race with process exit — acceptable
-			// for the rare shutdown-during-wake, and the lease TTL still
-			// bounds the damage.
+			// With swaps on, Shutdown covers waking entries too
+			// (zero-downtime spec §7.4). The wake is cancelled, and once it
+			// resolves, wake() itself stops the entry through the barrier.
+			// With swaps off, today's rule holds: a mid-flight wake resolves
+			// on its own, its instance is orphaned only if it wins the race
+			// with process exit, and the lease TTL still bounds the damage.
+			if a.gens { // swapsim:M6
+				if e.wakeCancel != nil {
+					e.wakeCancel()
+				}
+				waking = append(waking, e)
+			}
 		}
 	}
 	a.mu.Unlock()
+	for _, e := range waking {
+		select {
+		case <-e.ready:
+		case <-ctx.Done():
+			return
+		}
+		a.mu.Lock()
+		if a.entries[e.host] == e && e.state == actStopping {
+			waits = append(waits, e.stopped)
+		}
+		a.mu.Unlock()
+	}
 	poll := time.NewTicker(100 * time.Millisecond)
 	defer poll.Stop()
 	for _, w := range waits {
@@ -3068,6 +3854,44 @@ func (a *Service) Shutdown(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			}
+		}
+	}
+	// Retained failed wakes (zero-downtime spec §7.4, P2-13) have no entry
+	// for the loop above to wait on, so they get the same polling here: the
+	// reaper (reapUnprovenWakesLocked, inside finishPendingStops) retries
+	// each one's stop and proof and gives its lease back once it holds. A
+	// wake still unproven when the budget runs out keeps its lease; the
+	// lease's TTL frees it.
+	//
+	// With generations off the map fills too, so flag-off Shutdown waits
+	// here as well, bounded by ctx: from GenContainment's sentinels
+	// (genStartUnproven), and, on any box, from a failed wake whose leader
+	// survived its stop (cleanupFailedWake's leaderLives, the fail-closed
+	// exception to dormancy from the task 2 fix). That flag-off retention
+	// proves only the leader's exit, not its descendants (final review F6,
+	// deferred). With neither, the map is empty and this returns at once.
+	for {
+		a.mu.Lock()
+		left := len(a.unprovenWakes)
+		if left > 0 {
+			a.finishPendingStops()
+		}
+		a.mu.Unlock()
+		if left == 0 {
+			return
+		}
+		select {
+		case <-poll.C:
+		case <-ctx.Done():
+			a.mu.Lock()
+			var held []string
+			for host, u := range a.unprovenWakes {
+				held = append(held, fmt.Sprintf("%s (generation %d)", host, u.gen.N))
+			}
+			a.mu.Unlock()
+			slices.Sort(held)
+			log.Printf("activator: shutdown: out of time with %d failed wake(s) not proven stopped, their leases still held: %s", len(held), strings.Join(held, ", "))
+			return
 		}
 	}
 }

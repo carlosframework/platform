@@ -119,6 +119,11 @@ type ExecBackend struct {
 	// layout byte for byte: one cgroup per host and carlos-instance@. Set
 	// only by plan 5's CARLOS_SWAP wiring.
 	GenContainment bool
+	// TierOf is one named version's tier, read from that version's staged
+	// manifest (zero-downtime spec §7.3). A generation's limits are its own
+	// artifact's, never whatever the live link names at the moment. Nil
+	// falls back to Tier (tests, and every flag-off spawn).
+	TierOf func(rt registry.Route, version string) cgroup.Limit
 	// Logs, when non-nil, gets each instance and seed child's stdout/stderr
 	// teed in line-wise for `carlos logs` (spec §5) — journald keeps every
 	// byte it got before. Nil (tests, a box without the shipping loop)
@@ -175,6 +180,14 @@ type ExecBackend struct {
 	// nested run dir and log socket beneath it, so a test can exercise the
 	// nested layout without writing to /run/carlos.
 	RunDirOverride string
+	// ScheduleFence runs a schedule write made on the control socket of
+	// host's generation gen (the number the listener was bound for, 0 for
+	// a spawn that is not a generation's), unless the activator has
+	// switched away from that generation, and reports whether it ran
+	// (zero-downtime spec §7.10, final review F8). Wired to
+	// Service.ScheduleWrite by the agent. Nil (tests, a box before this
+	// wiring) refuses nothing.
+	ScheduleFence func(host string, gen uint64, write func()) bool
 	// Strict, when non-nil and true for a host, makes every spawn of that
 	// host strict (moves design §5.3): the child starts only inside a group
 	// prepareStrict prepared, which is drained (KillAndEmpty) and closed
@@ -187,6 +200,10 @@ type ExecBackend struct {
 	// and a nil Cgroups under Strict is ErrStrictRequired. Tests replace
 	// this seam, never the Cgroups field.
 	prepareStrict func(host string, limit cgroup.Limit) (strictProc, error)
+	// killGen is the spawn path's own generation kill (startChildAt's
+	// failed health wait). Nil: KillGen. Tests replace this seam, never the
+	// Cgroups field.
+	killGen func(ctx context.Context, rt registry.Route, n uint64) error
 	// strictPreflight is NextSpawnStrict's seam for PrepareStrict's runtime
 	// preflight. Nil: Cgroups.StrictPreflight, the very function
 	// PrepareStrict runs, so S2 and the spawn cannot disagree.
@@ -614,6 +631,10 @@ func (l *execLease) Replicate(ctx context.Context, dbPath string, syncInterval t
 }
 
 func (l *execLease) Release(ctx context.Context) error { return l.held.Release(ctx) }
+
+// Err is the held lease's liveness (leaseHealth): a failed renewal, a
+// spent handle or a poisoned one.
+func (l *execLease) Err() error { return l.held.Err() }
 
 func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, error) {
 	host, dbPath := rt.Host, b.pathsFor(rt).dbPath
@@ -1207,10 +1228,16 @@ func (b *ExecBackend) StartGen(ctx context.Context, rt registry.Route, n uint64,
 		}
 		proc, ver, err = b.startChildAt(ctx, rt, sock, n)
 	}
+	g := Gen{N: n, Socket: sock, Control: sock + ".control"}
 	if err != nil {
-		return proc, Gen{}, err
+		// The handle goes back with the error (P2-13): a spawn that failed
+		// may have left generation n running, and its number is what the
+		// caller proves it stopped by (KillGen). Refusals above spawned
+		// nothing and answer no handle.
+		return proc, g, err
 	}
-	return proc, Gen{N: n, Socket: sock, Control: sock + ".control", Build: ver}, nil
+	g.Build = ver
+	return proc, g, nil
 }
 
 // flatGenSocket is GenSocketPath, under RunDirOverride/g in a test.
@@ -1241,6 +1268,54 @@ func clearOwnGenSocket(sock string) error {
 // n; 0 from Start). It only places the spawn's cgroup, and only under
 // GenContainment (placeFor).
 func (b *ExecBackend) startChildAt(ctx context.Context, rt registry.Route, sock string, n uint64) (Proc, string, error) {
+	p, spawnVer, err := b.spawnChildFrom(ctx, rt, sock, n, "", cgroup.Limit{})
+	if err != nil {
+		return p, "", err
+	}
+	if err := waitHealthyCtx(ctx, sock, spawnHealthTimeout); err != nil {
+		stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
+		defer cancel()
+		_ = p.Stop(stopCtx)
+		if b.GenContainment && n != 0 {
+			// The spawn was placed in g<n>, and Stop signals only the
+			// leader: a process it forked can live on there (spec §7.3).
+			// The generation's own kill ends it and proves the child
+			// empty. Unproven, the process goes back with an error that
+			// says so, and the caller keeps the lease until the sweep
+			// proves it (P2-13, as startUnitAt does).
+			if kerr := b.killGenAfterFailedStart(ctx, rt, n); kerr != nil {
+				log.Printf("activator: %s: kill generation %d after a failed health wait: %v", rt.Host, n, kerr)
+				return p, "", fmt.Errorf("%w; %w: kill generation %d after a failed health wait: %v", err, errGenUnproven, n, kerr)
+			}
+		}
+		return nil, "", err
+	}
+	b.normalizeSocketMode(rt, sock, p)
+	return p, spawnVer, nil
+}
+
+// killGenAfterFailedStart is KillGen for a spawn path's own cleanup, on a
+// budget the caller's context cannot cancel: a wake cancelled by a fence or
+// Shutdown still proves what it started. nil is that proof.
+func (b *ExecBackend) killGenAfterFailedStart(ctx context.Context, rt registry.Route, n uint64) error {
+	kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), instancectl.DeadlineControl)
+	defer cancel()
+	if b.killGen != nil {
+		return b.killGen(kctx, rt, n)
+	}
+	return b.KillGen(kctx, rt, n)
+}
+
+// spawnChildFrom is the flat spawn with the executable and the tier named,
+// and nothing after the exec: it returns the moment the process runs. Empty
+// exe is the live link, which is every wake (startChildAt adds today's
+// health wait). A staged path is a swap's successor or a pinned wake
+// (zero-downtime spec §7.5 step 3): the bytes the attempt chose, whatever
+// root does to the live link meanwhile, with the caller owning the health
+// deadline and the termination. tier is that artifact's own tier; zero is
+// the live tier (b.tier). n is the generation number plan 2's containment
+// places the child by.
+func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, sock string, n uint64, exe string, tier cgroup.Limit) (Proc, string, error) {
 	host := rt.Host
 	paths := b.pathsFor(rt)
 	dbPath := paths.dbPath
@@ -1252,9 +1327,12 @@ func (b *ExecBackend) startChildAt(ctx context.Context, rt registry.Route, sock 
 	// Exec exactly what a systemd unit would: the per-instance live symlink
 	// (<OptDir>/live/<host> → a staged version), same --socket/--db flags,
 	// same EnvironmentFile.
-	bin := b.liveLink(host)
-	if err := b.ensureLiveLink(ctx, host); err != nil {
-		return nil, "", err
+	bin := exe
+	if bin == "" {
+		bin = b.liveLink(host)
+		if err := b.ensureLiveLink(ctx, host); err != nil {
+			return nil, "", err
+		}
 	}
 
 	// Mint the instance's admin token BEFORE the env is read for the spawn, so
@@ -1306,7 +1384,7 @@ func (b *ExecBackend) startChildAt(ctx context.Context, rt registry.Route, sock 
 	var mount func(*http.ServeMux)
 	if b.Timers != nil {
 		mount = func(mux *http.ServeMux) {
-			schedule.Mount(mux, rt.Host, b.Timers, tokenReader, time.Now)
+			schedule.MountGated(mux, rt.Host, b.Timers, tokenReader, time.Now, b.writeFence(rt.Host, n))
 		}
 	}
 	ctl, err := edge.ListenControl(controlSocket, rt.Host, b.Cache, mount)
@@ -1354,13 +1432,20 @@ func (b *ExecBackend) startChildAt(ctx context.Context, rt registry.Route, sock 
 	// the safe direction — we'd record the older version, so the sweep cycles
 	// once too often rather than never. Empty on a read error: the sweep won't
 	// cycle.
-	spawnVer, _ := b.LiveVersion(host)
+	//
+	// A staged spawn names its build from the attempt; the caller fills
+	// Gen.Build. Reading the live link here would name whatever root
+	// installed, not what this process runs.
+	spawnVer := ""
+	if exe == "" {
+		spawnVer, _ = b.LiveVersion(host)
+	}
 	// Spawned through the cgroup manager (nil-tolerant: no delegation means
 	// a plain start, exactly as before) so the child lands in
 	// carlos-exec@<host> and the sampler can account it. build may run
 	// twice — the manager's clone3-refusal fallback — so everything about
 	// the Cmd is configured inside it.
-	cmd, settle, err := b.spawnInCgroupAt(rt, child, ownTier, func() *exec.Cmd {
+	cmd, settle, err := b.spawnInCgroupAtTier(rt, child, ownTier, tier, func() *exec.Cmd {
 		cmd := exec.Command(bin, "--socket", sock, "--db", dbPath)
 		cmd.Env = childEnv(childVars)
 		// The child logs through the agent's own stderr/stdout (journald
@@ -1382,7 +1467,9 @@ func (b *ExecBackend) startChildAt(ctx context.Context, rt registry.Route, sock 
 	}
 
 	p := &childProc{cmd: cmd, done: make(chan struct{}), ctl: ctl}
-	if b.Cache != nil {
+	// A staged successor spawns while the incumbent still serves, and its
+	// purge happens at the switch (GenSwitched), not here.
+	if b.Cache != nil && exe == "" {
 		// A fresh process for this host is exactly the moment its cached
 		// content becomes suspect: a deploy/redeploy means new code and
 		// potentially new pages, and nothing else would invalidate them until
@@ -1411,14 +1498,6 @@ func (b *ExecBackend) startChildAt(ctx context.Context, rt registry.Route, sock 
 		b.cleanupHost(host)
 		close(p.done)
 	}()
-
-	if err := waitHealthyCtx(ctx, sock, spawnHealthTimeout); err != nil {
-		stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
-		defer cancel()
-		_ = p.Stop(stopCtx)
-		return nil, "", err
-	}
-	b.normalizeSocketMode(rt, sock, p)
 	return p, spawnVer, nil
 }
 
@@ -1499,16 +1578,21 @@ func (b *ExecBackend) normalizeSocketMode(rt registry.Route, sock string, proc P
 	}
 }
 
-// startUnitAt is Start's nested body (design §6): the same admin token, env
-// composition and health gate as startChild, but the process itself is
-// started by the root instance-control channel from a launch file rather
-// than exec'd directly. The agent has no privilege to enter the tenant's
-// namespace, only the control service does.
+// spawnUnitFrom is the nested spawn with the executable and the tier named,
+// and nothing after root has started the unit: it returns the moment the
+// unit runs, as spawnChildFrom does for a flat host. A nil exe is the live
+// link, which is every wake (startUnitAt adds today's health wait). A staged
+// exe is a swap's successor or a pinned wake (zero-downtime spec §7.5 step
+// 3): root validates the path and mounts it in place of the live link, so
+// whatever happens to the live link meanwhile changes nothing, and the
+// caller owns the health deadline and the termination. tier is that
+// artifact's own tier; zero is the live tier (b.tier).
 //
 // n is the generation this spawn is (StartGen's n; 0 from Start). Under
 // GenContainment it selects the carlos-instance-gen@<id>:<n> unit and its
-// generation-keyed files (unitGen); otherwise it is ignored.
-func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock string, n uint64) (Proc, string, error) {
+// generation-keyed files (unitGen); otherwise it is ignored. A failure
+// whose kill could not prove the unit empty wraps errGenUnproven.
+func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock string, n uint64, exe *instancectl.StagedExe, tier cgroup.Limit) (Proc, string, error) {
 	if err := b.nestedGate(rt); err != nil {
 		return nil, "", err
 	}
@@ -1516,8 +1600,12 @@ func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock s
 	if err != nil {
 		return nil, "", err
 	}
-	if err := b.ensureLiveLink(ctx, rt.Host); err != nil {
-		return nil, "", err
+	if exe == nil {
+		// A staged exe is mounted in place of the live link, which then
+		// need not exist (as spawnChildFrom does for a flat host).
+		if err := b.ensureLiveLink(ctx, rt.Host); err != nil {
+			return nil, "", err
+		}
 	}
 	p, ctl, logs, fileEnv, err := b.prepareAt(rt, instancectl.RoleRun, sock, gen)
 	if err != nil {
@@ -1539,7 +1627,19 @@ func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock s
 	// direction as startChild: a concurrent repoint at worst records the
 	// older version (one extra convergence cycle), never the newer.
 	spawnVer, _ := b.LiveVersion(rt.Host)
-	inv, err := b.startRole(ctx, rt, instancectl.RoleRun, gen)
+	inv, err := b.startRole(ctx, rt, instancectl.RoleRun, gen, exe, tier)
+	if errors.Is(err, instancectl.ErrStagedExe) {
+		// Root refused the staged build before it laid out or started
+		// anything, so there is nothing to kill and nothing unproven. The
+		// generation's own launch file, which this start wrote and which
+		// carries the instance's environment, goes too (final review T9).
+		// The legacy launch.run.json (gen 0) is shared with the original
+		// template and is left as it is.
+		if gen != 0 {
+			_ = os.Remove(filepath.Join(p.dataDir, instancectl.GenLaunchFileName(gen)))
+		}
+		return fail(fmt.Errorf("%s: start unit: %w", rt.Host, err))
+	}
 	if gen != 0 && (err != nil || inv == "") {
 		if err == nil {
 			err = fmt.Errorf("%s exited before it was observed", unitName(instancectl.RoleRun, rt.Host, gen))
@@ -1560,7 +1660,11 @@ func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock s
 		// running, so there is nothing to stop; the wake failed.
 		return fail(fmt.Errorf("%s: %s exited before it was observed", rt.Host, unitName(instancectl.RoleRun, rt.Host, gen)))
 	}
-	log.Printf("activator: %s: started %s memory.max=%d", rt.Host, unitName(instancectl.RoleRun, rt.Host, gen), b.tier(rt).MemoryMax)
+	started := tier
+	if started == (cgroup.Limit{}) {
+		started = b.tier(rt)
+	}
+	log.Printf("activator: %s: started %s memory.max=%d", rt.Host, unitName(instancectl.RoleRun, rt.Host, gen), started.MemoryMax)
 	up := b.newUnitProcFor(rt, instancectl.RoleRun, gen, p, inv, ctl, logs)
 	if b.Cache != nil {
 		// A fresh process for this host is exactly the moment its cached
@@ -1569,6 +1673,21 @@ func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock s
 			log.Printf("activator: purged %d cached response(s) for %s on spawn", n, rt.Host)
 		}
 	}
+	return up, spawnVer, nil
+}
+
+// startUnitAt is Start's nested body (design §6): the same admin token, env
+// composition and health gate as startChild, but the process itself is
+// started by the root instance-control channel from a launch file rather
+// than exec'd directly. The agent has no privilege to enter the tenant's
+// namespace, only the control service does. It is spawnUnitFrom on the live
+// link, then the health wait.
+func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock string, n uint64) (Proc, string, error) {
+	p, spawnVer, err := b.spawnUnitFrom(ctx, rt, sock, n, nil, cgroup.Limit{})
+	if err != nil {
+		return p, "", err
+	}
+	up := p.(*unitProc)
 	if err := waitHealthyCtx(ctx, sock, spawnHealthTimeout); err != nil {
 		// Set before the Stop call below, closing the same race Stop's own
 		// internal set leaves open by a few instructions: observe runs
@@ -1587,6 +1706,15 @@ func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock s
 			// just means it had not landed yet within actStopTimeout, not
 			// that the wake should be retried differently.
 			log.Printf("activator: %s: stop after failed health wait: %v", rt.Host, serr)
+			// The unit may still run, so its process goes back with the
+			// health error and the caller's failed-wake cleanup proves it
+			// stopped before the lease goes (P2-13). Under GenContainment
+			// the error also says so (errGenUnproven), so that cleanup
+			// asks for the proof with generations off as well.
+			if up.gen != 0 {
+				return up, "", fmt.Errorf("%w; %w: stop after failed health wait: %v", err, errGenUnproven, serr)
+			}
+			return up, "", err
 		}
 		return nil, "", err
 	}
@@ -1846,7 +1974,17 @@ func (b *ExecBackend) StartSidecar(ctx context.Context, rt registry.Route) (Proc
 //
 // This arm serves the LEGACY co-spawn only (see HasSidecar) — StartWorker is
 // the native spawn path for a standalone registry.Route.IsSidecar row.
-func (b *ExecBackend) startSidecarChild(_ context.Context, rt registry.Route) (Proc, error) {
+func (b *ExecBackend) startSidecarChild(ctx context.Context, rt registry.Route) (Proc, error) {
+	return b.startSidecarChildFrom(ctx, rt, b.liveLink(rt.Host))
+}
+
+// startSidecarChildFrom is startSidecarChild with the binary named. That is
+// the live link for today's StartSidecar, and a generation's captured
+// staged path for StartSidecarGen (zero-downtime spec §7.5). Placement is
+// plan 2's: under GenContainment the sidecar lands in role-sidecar, with no
+// limit of its own, under the generation parent's backstop (§7.3, plan 2
+// D4). The parent holds no process and keeps memory.oom.group=0.
+func (b *ExecBackend) startSidecarChildFrom(_ context.Context, rt registry.Route, bin string) (Proc, error) {
 	fileEnv, err := readEnvFile(b.pathsFor(rt).sidecarEnv)
 	if err != nil {
 		return nil, fmt.Errorf("read sidecar env: %w", err)
@@ -1859,7 +1997,7 @@ func (b *ExecBackend) startSidecarChild(_ context.Context, rt registry.Route) (P
 	// work, and attributing it elsewhere would be a lie in the other
 	// direction.
 	cmd, settle, err := b.spawnInCgroupAt(rt, child, false, func() *exec.Cmd {
-		cmd := exec.Command(b.liveLink(rt.Host), "sidecar", "run")
+		cmd := exec.Command(bin, "sidecar", "run")
 		cmd.Env = childEnv(fileEnv)
 		// Like the instance child: logs through the agent's own streams
 		// (journald under systemd), teed into the log sink when armed — a
@@ -1989,6 +2127,14 @@ func (b *ExecBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, 
 // single layer, read straight from its own file, never merged with the
 // instance's two-layer config.
 func (b *ExecBackend) startSidecarUnit(ctx context.Context, rt registry.Route) (Proc, error) {
+	return b.startSidecarUnitFrom(ctx, rt, nil, cgroup.Limit{})
+}
+
+// startSidecarUnitFrom is startSidecarUnit with the executable and the tier
+// named. A nil exe is the live link (today's start). A staged exe is the
+// serving generation's captured build (zero-downtime spec §7.5), which root
+// validates before it lays out the mount, and tier that generation's own.
+func (b *ExecBackend) startSidecarUnitFrom(ctx context.Context, rt registry.Route, exe *instancectl.StagedExe, tier cgroup.Limit) (Proc, error) {
 	if err := b.nestedGate(rt); err != nil {
 		return nil, err
 	}
@@ -2001,7 +2147,23 @@ func (b *ExecBackend) startSidecarUnit(ctx context.Context, rt registry.Route) (
 		logs.Close()
 		return nil, err
 	}
-	inv, err := b.Control.Start(ctx, rt.Host, instancectl.RoleSidecar, b.tier(rt).MemoryMax)
+	var inv string
+	if exe != nil {
+		// The serving generation's captured staged build, which root
+		// validates before it lays out the mount, at that generation's own
+		// tier, never the live link's.
+		gc, gerr := b.genControl()
+		if gerr != nil {
+			logs.Close()
+			return nil, gerr
+		}
+		if tier == (cgroup.Limit{}) {
+			tier = b.tier(rt)
+		}
+		inv, err = gc.StartSidecarExe(ctx, rt.Host, tier.MemoryMax, *exe)
+	} else {
+		inv, err = b.Control.Start(ctx, rt.Host, instancectl.RoleSidecar, b.tier(rt).MemoryMax)
+	}
 	if err != nil {
 		logs.Close()
 		return nil, fmt.Errorf("%s: start sidecar unit: %w", rt.Host, err)

@@ -24,3 +24,13 @@ func memTier(load func(registry.Route) (*release.Manifest, error)) func(registry
 		return cgroup.TierChildren
 	}
 }
+
+// memTierOf is memTier for one named version: that version's staged
+// manifest, never the live link's (zero-downtime spec §7.3: a generation's
+// limits are its own artifact's). A staged copy is immutable once anything
+// refers to it (plan 4), so the answer for a version does not move.
+func memTierOf(load func(rt registry.Route, version string) (*release.Manifest, error)) func(registry.Route, string) cgroup.Limit {
+	return func(rt registry.Route, version string) cgroup.Limit {
+		return memTier(func(rt registry.Route) (*release.Manifest, error) { return load(rt, version) })(rt)
+	}
+}

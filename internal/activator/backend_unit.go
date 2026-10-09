@@ -330,10 +330,9 @@ func (b *SplitBackend) StartGen(ctx context.Context, rt registry.Route, n uint64
 		return g.StartGen(ctx, rt, n, perGen)
 	}
 	proc, ver, err := b.pick(rt).Start(ctx, rt)
-	if err != nil {
-		return proc, Gen{}, err
-	}
-	return proc, canonicalGen(rt, n, ver), nil
+	// The handle goes back with an error too, as ExecBackend.StartGen's does
+	// (P2-13).
+	return proc, canonicalGen(rt, n, ver), err
 }
 
 // NextDueVia dispatches like NextDue; a side without generation support

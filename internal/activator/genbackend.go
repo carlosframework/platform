@@ -1,0 +1,397 @@
+package activator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+
+	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/schedule"
+)
+
+var (
+	errSwapNoGens = errors.New("swap: backend cannot run staged generations")
+	errUnitNoGens = errors.New("swap: unit-backed routes keep stop-then-start")
+	errSwapLayout = errors.New("swap: this row's layout has no generation sockets")
+)
+
+// SwapBackend is what a swap needs from a backend beyond Backend and plan
+// 1's GenBackend (spec §7.3–§7.5). ExecBackend implements it on top of plan
+// 1's generation spawn and plan 2's containment. SplitBackend forwards it
+// for exec rows and refuses unit rows, which keep stop-then-start (spec §2
+// decision 9).
+type SwapBackend interface {
+	// StartStaged spawns generation g.N of rt from g.StagedPath, never
+	// through the live link, in its own child cgroup at g.Tier, on the
+	// generation's own socket (a foreign row: its canonical socket). It
+	// returns as soon as the process runs, with g's Socket and Control
+	// filled in, and never waits for health: the caller checks health
+	// through that handle under its own deadline, and stops (or kills) a
+	// process that fails. A nil Proc means nothing ran.
+	StartStaged(ctx context.Context, rt registry.Route, g Gen) (Gen, Proc, error)
+	// GenTier is build's own tier, from its staged manifest (spec §7.3).
+	// The swap captures it into Gen.Tier at admission.
+	GenTier(rt registry.Route, build string) cgroup.Limit
+	// GenReady runs once a pinned wake's generation is healthy: it widens
+	// the socket's mode (issue #103), as the live-link spawn's health tail
+	// does. A swap's successor gets the same from GenSwitched.
+	GenReady(rt registry.Route, g Gen, p Proc)
+	// RaiseGenParent sets the host's cgroup parent to the incumbent's tier
+	// plus the successor's, before the successor spawns (spec §7.3).
+	RaiseGenParent(ctx context.Context, rt registry.Route, incumbent, successor cgroup.Limit) error
+	// RestoreGenParent sets the parent back to tier, the current
+	// generation's captured tier, once every other generation is empty.
+	RestoreGenParent(ctx context.Context, rt registry.Route, tier cgroup.Limit) error
+	// GenSwitched runs under the entry lock at the switch (spec §7.5 step
+	// 5), before the in-memory switch. It points the canonical path at the
+	// new generation's socket (rev 15), purges the host's cached responses
+	// and widens the new socket's mode. An error refuses the switch.
+	GenSwitched(rt registry.Route, g Gen, p Proc) error
+}
+
+// StartStaged is plan 1's StartGen with perGen true, except for the
+// executable, the tier and the health wait, which is the caller's. A flat
+// child execs g.StagedPath directly. A nested unit's executable mount names
+// it, which is Task 9's leg; until then a nested row is refused. A foreign
+// row keeps its canonical socket (plan 1): it gets one generation at a time
+// (a cold, pinned or hold start), and Swap never overlaps it.
+func (b *ExecBackend) StartStaged(ctx context.Context, rt registry.Route, g Gen) (Gen, Proc, error) {
+	if g.Tier == (cgroup.Limit{}) {
+		g.Tier = b.GenTier(rt, g.Build)
+	}
+	p := b.pathsFor(rt)
+	switch p.layout {
+	case LayoutFlat:
+		sock := b.flatGenSocket(rt.Host, g.N)
+		if err := clearOwnGenSocket(sock); err != nil {
+			return g, nil, fmt.Errorf("%s: generation socket: %w", rt.Host, err)
+		}
+		proc, _, err := b.spawnChildFrom(ctx, rt, sock, g.N, g.StagedPath, g.Tier)
+		if err != nil {
+			return g, proc, err
+		}
+		g.Socket, g.Control = sock, sock+".control"
+		return g, proc, nil
+	case LayoutForeign:
+		// As StartGen does for a canonical-socket spawn: a link left there
+		// by an agent that ran with generations on would fail the app's bind.
+		if err := clearLeftoverCanonicalLink(rt.Socket); err != nil {
+			return g, nil, fmt.Errorf("%s: leftover canonical link: %w", rt.Host, err)
+		}
+		proc, _, err := b.spawnChildFrom(ctx, rt, rt.Socket, g.N, g.StagedPath, g.Tier)
+		if err != nil {
+			return g, proc, err
+		}
+		g.Socket, g.Control = rt.Socket, rt.Socket+".control"
+		return g, proc, nil
+	case LayoutNested:
+		sock := nestedGenSocketIn(p.runDir, g.N)
+		// A start with no staged path (a cold wake) is on the live link, as
+		// the flat arm is.
+		var exe *instancectl.StagedExe
+		if g.StagedPath != "" {
+			exe = &instancectl.StagedExe{Path: g.StagedPath, Version: g.Build, Digest: g.Digest}
+		}
+		proc, _, err := b.spawnUnitFrom(ctx, rt, sock, g.N, exe, g.Tier)
+		if err != nil {
+			return g, proc, err
+		}
+		g.Socket, g.Control = sock, sock+".control"
+		return g, proc, nil
+	case LayoutFenced, LayoutConflict:
+		return g, nil, fmt.Errorf("%s: refusing to spawn: %s", rt.Host, p.reason)
+	}
+	return g, nil, errSwapLayout
+}
+
+// GenTier is build's own tier: TierOf when it is wired (the agent reads
+// the build's staged manifest), the live tier otherwise.
+func (b *ExecBackend) GenTier(rt registry.Route, build string) cgroup.Limit {
+	if b.TierOf != nil && build != "" {
+		return b.TierOf(rt, build)
+	}
+	return b.tier(rt)
+}
+
+// GenReady widens a healthy pinned generation's socket mode (issue #103).
+func (b *ExecBackend) GenReady(rt registry.Route, g Gen, p Proc) {
+	b.normalizeSocketMode(rt, g.Socket, p)
+}
+
+// RaiseGenParent sets the parent to the incumbent's tier plus the
+// successor's (spec §7.3, plan 2 D3), each captured from its own artifact
+// at the attempt's admission, through plan 2's ParentLimit. That keeps the
+// parent's expected-limit record in step.
+func (b *ExecBackend) RaiseGenParent(ctx context.Context, rt registry.Route, incumbent, successor cgroup.Limit) error {
+	return b.ParentLimit(ctx, rt, cgroup.OverlapLimit(incumbent, successor))
+}
+
+// RestoreGenParent puts the parent back at the current generation's tier.
+func (b *ExecBackend) RestoreGenParent(ctx context.Context, rt registry.Route, tier cgroup.Limit) error {
+	return b.ParentLimit(ctx, rt, tier)
+}
+
+// GenSwitched points the canonical socket path at g's socket first, with
+// plan 1's atomic helper. A failure refuses the switch, because outside
+// dialers (#103) would otherwise be left on a process that is about to
+// drain. Then it drops the host's cached responses (plan 1's generation tag
+// already makes them miss; this reclaims the space) and widens the new
+// socket to 0660 (issue #103).
+//
+// Lock contract (plan 1, Task 4). The caller holds a.mu, the lock under
+// which plan 1 creates and removes the link, and sets e.gen to g in the
+// same critical section. So finishStop always removes the link that names
+// the generation it retires, and one entry's stop can never delete the
+// next entry's link.
+func (b *ExecBackend) GenSwitched(rt registry.Route, g Gen, p Proc) error {
+	if !linksCanonical(rt, g) {
+		return errSwapLayout
+	}
+	if err := swapCanonicalLink(rt.Socket, g.Socket); err != nil {
+		return fmt.Errorf("%s: canonical socket link: %w", rt.Host, err)
+	}
+	if b.Cache != nil {
+		if n := b.Cache.PurgeHost(rt.Host); n > 0 {
+			log.Printf("activator: purged %d cached response(s) for %s at the switch to generation %d", n, rt.Host, g.N)
+		}
+	}
+	b.normalizeSocketMode(rt, g.Socket, p)
+	return nil
+}
+
+// genExec picks the exec half for a swap operation. Unit rows refuse, and
+// so does an exec half that cannot run staged generations.
+func (b *SplitBackend) genExec(rt registry.Route) (SwapBackend, error) {
+	if rt.Backing == registry.BackingUnit {
+		return nil, errUnitNoGens
+	}
+	g, ok := b.Exec.(SwapBackend)
+	if !ok {
+		return nil, errSwapNoGens
+	}
+	return g, nil
+}
+
+func (b *SplitBackend) StartStaged(ctx context.Context, rt registry.Route, g Gen) (Gen, Proc, error) {
+	gb, err := b.genExec(rt)
+	if err != nil {
+		return g, nil, err
+	}
+	return gb.StartStaged(ctx, rt, g)
+}
+
+func (b *SplitBackend) GenTier(rt registry.Route, build string) cgroup.Limit {
+	gb, err := b.genExec(rt)
+	if err != nil {
+		return cgroup.TierDefault
+	}
+	return gb.GenTier(rt, build)
+}
+
+func (b *SplitBackend) GenReady(rt registry.Route, g Gen, p Proc) {
+	if gb, err := b.genExec(rt); err == nil {
+		gb.GenReady(rt, g, p)
+	}
+}
+
+func (b *SplitBackend) RaiseGenParent(ctx context.Context, rt registry.Route, incumbent, successor cgroup.Limit) error {
+	gb, err := b.genExec(rt)
+	if err != nil {
+		return err
+	}
+	return gb.RaiseGenParent(ctx, rt, incumbent, successor)
+}
+
+func (b *SplitBackend) RestoreGenParent(ctx context.Context, rt registry.Route, tier cgroup.Limit) error {
+	gb, err := b.genExec(rt)
+	if err != nil {
+		return err
+	}
+	return gb.RestoreGenParent(ctx, rt, tier)
+}
+
+func (b *SplitBackend) GenSwitched(rt registry.Route, g Gen, p Proc) error {
+	gb, err := b.genExec(rt)
+	if err != nil {
+		return err
+	}
+	return gb.GenSwitched(rt, g, p)
+}
+
+var errNestedSidecarGen = errors.New("nested sidecar: the generation has no staged executable")
+
+// SidecarGenStarter starts a legacy co-spawned sidecar from a generation's
+// captured staged path (spec §7.5: "Every legacy co-spawned sidecar runs
+// its instance's serving artifact").
+type SidecarGenStarter interface {
+	StartSidecarGen(ctx context.Context, rt registry.Route, g Gen) (Proc, error)
+}
+
+// StartSidecarGen execs g.StagedPath for a flat (or foreign) host. A
+// nested host's sidecar unit binds what root lays out for it, so the agent
+// names the generation's staged executable and root validates it. A
+// generation with none (it was woken on the live link) refuses. It never
+// reads the live link to decide: a repoint can land between that read and
+// the start, and after a fallback the live link names a build the instance
+// is not serving. The supervisor retries with its backoff.
+func (b *ExecBackend) StartSidecarGen(ctx context.Context, rt registry.Route, g Gen) (Proc, error) {
+	p := b.pathsFor(rt)
+	switch p.layout {
+	case LayoutNested:
+		// The unit binds what root lays out, so root is told the
+		// generation's staged build and validates it (Task 9). Nothing here
+		// reads the live link: a fallback or a repoint cannot change what
+		// this sidecar runs.
+		if g.StagedPath == "" {
+			return nil, errNestedSidecarGen
+		}
+		exe := instancectl.StagedExe{Path: g.StagedPath, Version: g.Build, Digest: g.Digest}
+		return b.startSidecarUnitFrom(ctx, rt, &exe, g.Tier)
+	case LayoutFenced, LayoutConflict:
+		return nil, fmt.Errorf("%s: refusing to start sidecar: %s", rt.Host, p.reason)
+	}
+	return b.startSidecarChildFrom(ctx, rt, g.StagedPath)
+}
+
+// StartSidecarGen forwards to the exec half for exec rows. A unit row keeps
+// its own StartSidecar.
+func (b *SplitBackend) StartSidecarGen(ctx context.Context, rt registry.Route, g Gen) (Proc, error) {
+	if rt.Backing != registry.BackingUnit {
+		if s, ok := b.Exec.(SidecarGenStarter); ok {
+			return s.StartSidecarGen(ctx, rt, g)
+		}
+	}
+	return b.pick(rt).StartSidecar(ctx, rt)
+}
+
+// KillSidecar kills whatever is left of the host's legacy sidecar and
+// returns once its cgroup is empty (zero-downtime spec §7.4, §7.5): the
+// leader's exit says nothing of a process it forked. Flat with containment:
+// the role-sidecar child (plan 2 D4). Nested: the sidecar unit's stop, which
+// returns once systemd has emptied its cgroup (KillMode=mixed sends SIGKILL
+// to whatever SIGTERM left). Without containment the sidecar shares the
+// host cgroup with the instance, and the terminal stop's evidence on that
+// cgroup is the proof (errNoGenContainment, as KillGen answers).
+func (b *ExecBackend) KillSidecar(ctx context.Context, rt registry.Route) error {
+	switch p := b.pathsFor(rt); p.layout {
+	case LayoutNested:
+		if b.Control == nil {
+			return fmt.Errorf("%s: no instance control channel to prove the sidecar unit stopped", rt.Host)
+		}
+		return b.Control.Stop(ctx, rt.Host, instancectl.RoleSidecar)
+	case LayoutFenced, LayoutConflict:
+		return fmt.Errorf("%s: refusing to kill a sidecar: %s", rt.Host, p.reason)
+	}
+	if !b.GenContainment {
+		return errNoGenContainment
+	}
+	if b.Cgroups == nil {
+		return cgroup.ErrNoDelegation
+	}
+	c, err := b.Cgroups.OpenCleanupChild(rt.Host, cgroup.RoleChild("sidecar"))
+	if errors.Is(err, cgroup.ErrNoCgroup) {
+		return nil // removed after the leader's exit, so empty
+	}
+	if err != nil {
+		return err
+	}
+	if err := c.KillAndEmpty(ctx); err != nil {
+		_ = c.Close()
+		return err
+	}
+	return c.Close()
+}
+
+// KillSidecar forwards to the exec half for exec rows; systemd owns a unit
+// row's tree.
+func (b *SplitBackend) KillSidecar(ctx context.Context, rt registry.Route) error {
+	if rt.Backing == registry.BackingUnit {
+		return nil
+	}
+	if k, ok := b.Exec.(sidecarKiller); ok {
+		return k.KillSidecar(ctx, rt)
+	}
+	return nil
+}
+
+// writeFence is MountGated's fence for the control socket of host's
+// generation gen. It is nil when the backend has no ScheduleFence seam.
+func (b *ExecBackend) writeFence(host string, gen uint64) schedule.WriteFence {
+	if b.ScheduleFence == nil {
+		return nil
+	}
+	return func(write func()) bool { return b.ScheduleFence(host, gen, write) }
+}
+
+// genPather is a backend that can name a generation's sockets.
+type genPather interface {
+	GenPaths(rt registry.Route, n uint64) (Gen, bool)
+}
+
+// GenPaths is the generation socket pair a spawn of generation n of rt
+// binds, as plan 1 lays them out. It reports false for a row with no
+// generation path (foreign, fenced, conflict).
+func (b *ExecBackend) GenPaths(rt registry.Route, n uint64) (Gen, bool) {
+	p := b.pathsFor(rt)
+	var sock string
+	switch p.layout {
+	case LayoutFlat:
+		sock = b.flatGenSocket(rt.Host, n)
+	case LayoutNested:
+		sock = nestedGenSocketIn(p.runDir, n)
+	default:
+		return Gen{}, false
+	}
+	return Gen{N: n, Socket: sock, Control: sock + ".control"}, true
+}
+
+// GenPaths forwards to the exec half for exec rows. A unit row has no
+// generation path of its own.
+func (b *SplitBackend) GenPaths(rt registry.Route, n uint64) (Gen, bool) {
+	if rt.Backing == registry.BackingUnit {
+		return Gen{}, false
+	}
+	if gp, ok := b.Exec.(genPather); ok {
+		return gp.GenPaths(rt, n)
+	}
+	return Gen{}, false
+}
+
+// KillHost kills whatever is left in rt's own host cgroup and returns once
+// it is empty: a worker's termination proof (zero-downtime spec §7.4, §7.9).
+// It does not look at the row's layout: StartWorker spawns every worker
+// through spawnInCgroup into carlos-exec@<host>, whatever the layout says,
+// so a nested-looking worker is proven there too. An absent cgroup is
+// empty. No cgroup delegation at all is an unproven kill.
+func (b *ExecBackend) KillHost(ctx context.Context, rt registry.Route) error {
+	if b.Cgroups == nil {
+		return cgroup.ErrNoDelegation
+	}
+	c, err := b.Cgroups.OpenCleanup(rt.Host)
+	if errors.Is(err, cgroup.ErrNoCgroup) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := c.KillAndEmpty(ctx); err != nil {
+		_ = c.Close()
+		return err
+	}
+	return c.Close()
+}
+
+// KillHost dispatches like Start: a unit-backed row's one process tree is
+// systemd's, so there is no host cgroup of ours to kill.
+func (b *SplitBackend) KillHost(ctx context.Context, rt registry.Route) error {
+	if rt.Backing == registry.BackingUnit {
+		return nil // systemd owns the unit tenant's tree
+	}
+	if k, ok := b.Exec.(hostKiller); ok {
+		return k.KillHost(ctx, rt)
+	}
+	return nil
+}

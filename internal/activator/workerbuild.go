@@ -67,9 +67,21 @@ func runBeforeExec(ctx context.Context, id release.StagedIdentity) error {
 // dropped it; on success the caller drops it (dropPendingGenerationLocked)
 // under a.mu in the same critical section that installs the captured
 // identity, or after shedding the child, and then publishes again.
-func (a *Service) startWorker(ctx context.Context, rt registry.Route, env map[string]string, onto *release.StagedIdentity) (Proc, release.StagedIdentity, pendingGeneration, error) {
+//
+// gate, when set, is the caller's ownership check at the exec (final review
+// F1): composed into the before-exec hook after the publication, so it is
+// asked once the preparation (materialization, the publication) is done
+// and immediately before the exec, or, on a backend without the staged
+// capability, immediately before StartWorker. Its refusal execs nothing
+// and is returned as is.
+func (a *Service) startWorker(ctx context.Context, rt registry.Route, env map[string]string, onto *release.StagedIdentity, gate func() error) (Proc, release.StagedIdentity, pendingGeneration, error) {
 	s, ok := a.backend.(stagedWorkerStarter)
 	if !ok {
+		if gate != nil {
+			if err := gate(); err != nil {
+				return nil, release.StagedIdentity{}, 0, err
+			}
+		}
 		p, ver, err := a.backend.StartWorker(ctx, rt, env)
 		return p, release.StagedIdentity{Version: ver}, 0, err
 	}
@@ -84,6 +96,9 @@ func (a *Service) startWorker(ctx context.Context, rt registry.Route, env map[st
 		if err := a.persistGenerations(); err != nil {
 			log.Printf("activator: worker %s not spawned: the build it would exec (%s %s) could not be published first: %v", rt.Host, id.Version, id.StagedPath, err)
 			return fmt.Errorf("%w: %v", ErrBuildNotPublished, err)
+		}
+		if gate != nil {
+			return gate()
 		}
 		return nil
 	}

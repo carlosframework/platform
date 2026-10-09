@@ -342,6 +342,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			// staged manifest of the route's live version (memory-pressure
 			// spec §2.3): 512M, or 1G for a family that declares children.
 			Tier: memTier(stagedManifestOfLiveVersion(release.OptDir())),
+			// The same read for one named version, for a generation that runs
+			// a build other than the live link's (zero-downtime spec §7.3).
+			TierOf: memTierOf(func(rt registry.Route, v string) (*release.Manifest, error) {
+				return release.ReadStagedManifest(release.OptDir(), release.RouteAccount(rt), v, rt.App)
+			}),
 			// The scheduled-work verbs on every spawned instance's control
 			// socket write to the SAME registry this agent's converger and
 			// runner read (schedule spec §7.2): an app that asks for a
@@ -400,6 +405,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// where the pass reads release.GenerationsPath from. Set before
 		// Start and before any wake.
 		svc.GenerationsFile = release.GenerationsPath(dd)
+		// A retiring generation's schedule writes are refused once a swap
+		// has switched away from it, through each host's write fence, which
+		// the switch takes (zero-downtime spec §7.10). Wired before Start,
+		// like Routes. With swaps off nothing is ever retired or serialized,
+		// so every write applies as before.
+		eb.ScheduleFence = svc.ScheduleWrite
 		if fleetStore != nil {
 			// MUST be assigned before Start() below spawns the sweeper
 			// goroutine, which reads svc.OnWake on every successful wake from

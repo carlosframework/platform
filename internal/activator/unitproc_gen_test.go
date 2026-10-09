@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -144,10 +145,10 @@ func TestStartRoleDispatchesByGeneration(t *testing.T) {
 	ctl := &fakeControl{inv: "inv"}
 	b, rt := nestedBackend(t, ctl, &fakeUnit{})
 	b.Control = fakeGenControl{ctl}
-	if _, err := b.startRole(context.Background(), rt, instancectl.RoleRun, 0); err != nil {
+	if _, err := b.startRole(context.Background(), rt, instancectl.RoleRun, 0, nil, cgroup.Limit{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.startRole(context.Background(), rt, instancectl.RoleRun, 7); err != nil {
+	if _, err := b.startRole(context.Background(), rt, instancectl.RoleRun, 7, nil, cgroup.Limit{}); err != nil {
 		t.Fatal(err)
 	}
 	if want := "start h.example.com run\nstartgen h.example.com 7 536870912"; ctl.joined() != want {

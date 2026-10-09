@@ -125,8 +125,13 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 	defer s.markGenStarting(unit, false)
 	// A refusal for the disk writes nothing. An exe layout that fails
 	// half-way may have made its directory, so that failure cleans up too.
+	// A staged executable is validated before anything is laid out
+	// (zero-downtime plan 3, Task 9).
+	if s.refuseStagedExe(w, req, unit) {
+		return
+	}
 	if s.refuseStart(w, req.host, unit, func() error {
-		err := s.ensureGenExe(req.host, req.gen)
+		err := s.ensureGenExeAt(req.host, req.gen, req.exe)
 		if err != nil {
 			s.removeGenFiles(unit)
 		}

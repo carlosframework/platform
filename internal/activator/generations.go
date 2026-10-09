@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"sync/atomic"
 
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -55,6 +56,15 @@ type Gen struct {
 	StagedPath string // immutable staged executable it exec'd (spec §7.5 step 3)
 	Digest     string // sha256 of StagedPath at exec, hex
 	Demand     string // the release's own `swap` demand verified for this artifact: "hold" or "" (spec §4.2, §8.5)
+	// Tier is the generation's own artifact's tier (zero-downtime spec
+	// §7.3), captured when an attempt is admitted (plan 3). Zero for a
+	// live-link wake until a swap captures it from Build.
+	Tier cgroup.Limit
+	// Worker marks a worker's generation (zero-downtime spec §7.9): it has
+	// no generation child, and its termination proof is its host cgroup,
+	// with or without a process handle (genTerminated). Plan 3 Task 11
+	// sets it.
+	Worker bool
 }
 
 // GenSocketDir is where flat generation sockets live: /run/carlos/g.

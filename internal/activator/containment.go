@@ -57,8 +57,17 @@ func (b *ExecBackend) placeFor(kind spawnKind, n uint64) (child string, ownTier 
 	return "", false, nil
 }
 
-// spawnInCgroupAt is spawnInCgroup for a placed child. With no child it IS
-// spawnInCgroup, so a flag-off spawn is byte for byte today's.
+// spawnInCgroupAt is spawnInCgroupAtTier with the live tier: the spawn of a
+// placed child whose artifact is the one the live link names.
+func (b *ExecBackend) spawnInCgroupAt(rt registry.Route, child string, ownTier bool, build func() *exec.Cmd) (*exec.Cmd, func(), error) {
+	return b.spawnInCgroupAtTier(rt, child, ownTier, cgroup.Limit{}, build)
+}
+
+// spawnInCgroupAtTier is spawnInCgroup for a placed child, with the
+// artifact's tier named: the generation child's own limit, and the parent's
+// floor for StartChild (which never lowers a parent a swap has raised). Zero
+// tier is b.tier(rt). With no child it IS spawnInCgroup, so a flag-off spawn
+// is byte for byte today's.
 //
 // A placed spawn is never strict: strict containment of a generation layout
 // is the claim path's (PrepareStrictParent, plan 5). It still honours the
@@ -66,17 +75,20 @@ func (b *ExecBackend) placeFor(kind spawnKind, n uint64) (child string, ownTier 
 // owner's group, and a host that is strict is refused rather than started
 // outside its strict group. The returned settle is spawnInCgroup's: a no-op
 // here. A spawn that fails removes the child it may have created.
-func (b *ExecBackend) spawnInCgroupAt(rt registry.Route, child string, ownTier bool, build func() *exec.Cmd) (*exec.Cmd, func(), error) {
+func (b *ExecBackend) spawnInCgroupAtTier(rt registry.Route, child string, ownTier bool, tier cgroup.Limit, build func() *exec.Cmd) (*exec.Cmd, func(), error) {
 	if child == "" {
 		return b.spawnInCgroup(rt, build)
 	}
 	start := func() (*exec.Cmd, func(), error) {
-		tier := b.tier(rt)
+		t := tier
+		if t == (cgroup.Limit{}) {
+			t = b.tier(rt)
+		}
 		own := cgroup.Limit{}
 		if ownTier {
-			own = tier
+			own = t
 		}
-		cmd, err := b.Cgroups.StartChild(rt.Host, child, tier, own, build)
+		cmd, err := b.Cgroups.StartChild(rt.Host, child, t, own, build)
 		if err != nil {
 			b.Cgroups.RemoveChild(rt.Host, child)
 			return nil, nil, err
@@ -128,8 +140,10 @@ func (b *ExecBackend) unitGen(n uint64) (uint64, error) {
 }
 
 // startRole starts one role's unit and returns its invocation: the
-// original template through Control, a generation through GenControl.
-func (b *ExecBackend) startRole(ctx context.Context, rt registry.Route, role instancectl.Role, gen uint64) (string, error) {
+// original template through Control, a generation through GenControl. exe
+// names a staged build for a generation (nil: the live link, plan 2's
+// StartGen), and tier is the generation's own (zero: b.tier(rt)).
+func (b *ExecBackend) startRole(ctx context.Context, rt registry.Route, role instancectl.Role, gen uint64, exe *instancectl.StagedExe, tier cgroup.Limit) (string, error) {
 	if gen == 0 {
 		return b.Control.Start(ctx, rt.Host, role, b.tier(rt).MemoryMax)
 	}
@@ -137,7 +151,14 @@ func (b *ExecBackend) startRole(ctx context.Context, rt registry.Route, role ins
 	if err != nil {
 		return "", err
 	}
-	return gc.StartGen(ctx, rt.Host, gen, b.tier(rt).MemoryMax)
+	if tier == (cgroup.Limit{}) {
+		tier = b.tier(rt)
+	}
+	if exe != nil {
+		// The staged artifact's own tier, not the live link's.
+		return gc.StartGenExe(ctx, rt.Host, gen, tier.MemoryMax, *exe)
+	}
+	return gc.StartGen(ctx, rt.Host, gen, tier.MemoryMax)
 }
 
 // ParentLimit sets rt's generation parent to l: carlos-exec@<host> for a

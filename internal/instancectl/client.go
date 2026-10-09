@@ -181,11 +181,42 @@ func genValues(host string, n uint64) url.Values {
 // tier and returns the invocation id the server read after the start. A
 // failure whose cleanup could not prove the unit gone wraps ErrGenUnproven.
 func (c *Client) StartGen(ctx context.Context, host string, n uint64, memoryMax int64) (string, error) {
-	q := genValues(host, n)
+	return c.startUnitQuery(ctx, genValues(host, n), memoryMax, nil)
+}
+
+// StartGenExe is StartGen with the generation's executable named: the
+// staged build root validates and mounts in place of the live link. A 403
+// is root's refusal, reported as ErrStagedExe.
+func (c *Client) StartGenExe(ctx context.Context, host string, n uint64, memoryMax int64, x StagedExe) (string, error) {
+	return c.startUnitQuery(ctx, genValues(host, n), memoryMax, &x)
+}
+
+// StartSidecarExe is Start for the legacy sidecar role with its executable
+// named: the serving generation's staged build, which root validates and
+// mounts in place of the live link (zero-downtime spec §7.5). A 403 is
+// root's refusal, reported as ErrStagedExe.
+func (c *Client) StartSidecarExe(ctx context.Context, host string, memoryMax int64, x StagedExe) (string, error) {
+	return c.startUnitQuery(ctx, hostRole(host, RoleSidecar), memoryMax, &x)
+}
+
+// startUnitQuery is /start for a generation or the sidecar, optionally with
+// a staged executable. One place maps root's two distinct refusals: 403 is
+// ErrStagedExe (nothing was mounted), and the generation verbs' unproven
+// status is ErrGenUnproven.
+func (c *Client) startUnitQuery(ctx context.Context, q url.Values, memoryMax int64, x *StagedExe) (string, error) {
 	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
+	if x != nil {
+		q.Set("exe", x.Path)
+		q.Set("version", x.Version)
+		q.Set("digest", x.Digest)
+	}
 	var out StartResponse
-	if status, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/start", q, &out); err != nil {
-		if status == statusGenUnproven {
+	status, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/start", q, &out)
+	if err != nil {
+		switch {
+		case status == http.StatusForbidden && x != nil:
+			return "", fmt.Errorf("%w: %v", ErrStagedExe, err)
+		case status == statusGenUnproven && q.Has("gen"):
 			return "", fmt.Errorf("%w: %w", ErrGenUnproven, err)
 		}
 		return "", err

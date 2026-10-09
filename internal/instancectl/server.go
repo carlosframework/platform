@@ -57,6 +57,12 @@ type Server struct {
 	// ExeRoot is where ensureExe lays out each instance's view of its own
 	// build (#214 item 2); empty skips it, for tests of other verbs.
 	ExeRoot string
+	// OptDir is the version store's root (/opt/carlos), and HostApp reads a
+	// host's account and app from the registry. Together they are what a
+	// nested generation's staged executable is validated against
+	// (validateStagedExe). Either one unset refuses every staged start.
+	OptDir  string
+	HostApp func(host string) (acct, app string, err error)
 	// DropInDir is where generation units' runtime drop-ins go
 	// (/run/systemd/system). Empty refuses every generation start: the
 	// template alone runs nothing (zero-downtime plan 2 D1).
@@ -147,6 +153,8 @@ func runWithClaim(args []string, claim http.Handler) {
 		ProbeEvery:   5 * time.Minute,
 		Logf:         log.Printf,
 		ExeRoot:      filepath.Join(controlsock.Dir, "exe"),
+		OptDir:       "/opt/carlos",
+		HostApp:      registryHostApp(filepath.Join(dataDir(), "registry.db")),
 		DropInDir:    "/run/systemd/system",
 		ResolvConf:   "/etc/resolv.conf",
 		ResolvedConf: ResolvedConf,
@@ -282,6 +290,7 @@ type request struct {
 	tier cgroup.Limit
 	gen  uint64 // a generation of the run role (zero-downtime spec §7.6); 0 is none
 	kill bool
+	exe  StagedExe // a staged build to mount (zero-downtime plan 3); Path "" is none
 }
 
 // verbShape is what a verb's query may carry.
@@ -290,6 +299,7 @@ type verbShape struct {
 	tier  bool
 	gen   bool
 	kill  bool
+	exe   bool // a start verb: a generation's, or the legacy sidecar's, staged build
 }
 
 func parseRequest(r *http.Request, v verbShape) (request, error) {
@@ -345,6 +355,22 @@ func parseRequest(r *http.Request, v verbShape) (request, error) {
 		}
 		req.kill = true
 	}
+	if q.Has("exe") || q.Has("version") || q.Has("digest") {
+		if !v.exe {
+			return request{}, errors.New("this verb takes no staged executable")
+		}
+		if x := q.Get("exe"); x != "" {
+			// A generation start, or the legacy sidecar (zero-downtime spec
+			// §7.5: it runs its instance's serving artifact). The original
+			// template's run unit keeps the live link.
+			if req.gen == 0 && req.role != RoleSidecar {
+				return request{}, errors.New("exe is only for a generation start or a sidecar")
+			}
+			req.exe = StagedExe{Path: x, Version: q.Get("version"), Digest: q.Get("digest")}
+		} else {
+			return request{}, errors.New("version and digest need an exe")
+		}
+	}
 	return req, nil
 }
 
@@ -369,7 +395,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
-	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSidecar}, tier: true, gen: true})
+	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSidecar}, tier: true, gen: true, exe: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -380,10 +406,24 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	unit := UnitName(req.role, req.host)
-	if s.refuseStart(w, req.host, unit, func() error { return s.ensureHostExe(req.host) }) {
+	// A sidecar naming its generation's staged build is validated before
+	// anything is laid out, under the run unit's rule (validateStagedExe).
+	if s.refuseStagedExe(w, req, unit) {
 		return
 	}
-	if err := s.setTier(ctx, req.host, req.tier); err != nil {
+	if s.refuseStart(w, req.host, unit, func() error { return s.ensureHostExeAt(req.host, req.exe) }) {
+		return
+	}
+	// A sidecar start that names a staged build comes from a box with
+	// generations on, where the host slice is the generation parent (spec
+	// §7.3). A swap may have raised it to two tiers, and lowering it here
+	// would put both generations under one tier's limit. Its restore is the
+	// swap owner's, so a populated slice is left alone, exactly as startGen
+	// does; a cold slice still gets the tier. A start without exe (flag
+	// off) sets the tier as today.
+	if req.exe.Path != "" && s.slicePopulated(req.host) {
+		s.logf("instance-control: %s: slice populated, leaving its limit to the generation owner", req.host)
+	} else if err := s.setTier(ctx, req.host, req.tier); err != nil {
 		http.Error(w, "set-property: "+err.Error(), http.StatusBadGateway)
 		return
 	}

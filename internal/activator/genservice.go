@@ -25,10 +25,10 @@ func (a *Service) startGen(ctx context.Context, rt registry.Route) (Proc, Gen, e
 		return g.StartGen(ctx, rt, n, a.gens)
 	}
 	proc, ver, err := a.backend.Start(ctx, rt)
-	if err != nil {
-		return proc, Gen{}, err
-	}
-	return proc, canonicalGen(rt, n, ver), nil
+	// The handle goes back with an error too (P2-13): a failed start may
+	// have left its process running, and the failed-wake cleanup proves it
+	// stopped by the generation it names.
+	return proc, canonicalGen(rt, n, ver), err
 }
 
 // AppSocket names host's CURRENT generation's socket, for traffic: the edge

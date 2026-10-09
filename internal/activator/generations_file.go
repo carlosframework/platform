@@ -69,7 +69,10 @@ func (a *Service) dropPendingGenerationLocked(k pendingGeneration) {
 
 // generationsSnapshotLocked is what the generations file should say now: for
 // every worker entry (waking, awake, mid-respawn or stopping, since its child
-// may still run) its captured serving build, and every pending build, each
+// may still run) its captured serving build and the build of any shed child
+// its operation set (or, with generations off, the entry) retains, the build
+// of every retained failed worker wake (unprovenWakes), and every pending
+// build, each
 // listed under its host by version when the version is a valid version name,
 // and by staged path (made absolute) when it has one. A build with neither
 // names nothing root could restage or sweep. Each host's lists are sorted and
@@ -101,6 +104,21 @@ func (a *Service) generationsSnapshotLocked() release.Generations {
 		if e.worker {
 			add(host, e.workerServing)
 		}
+		// A shed respawn child retained in the operation set until its
+		// termination is proven (final review F12).
+		for _, m := range e.ops.members {
+			add(host, m.build)
+		}
+		// With generations off, the entry keeps such a child itself
+		// (final review R2-1).
+		if e.shed != nil {
+			add(host, e.shed.build)
+		}
+	}
+	// A failed worker wake retained until its termination is proven: its
+	// entry is gone, but its process may still run the build (F12).
+	for host, u := range a.unprovenWakes {
+		add(host, u.build)
 	}
 	for _, pb := range a.genPending {
 		add(pb.host, pb.id)

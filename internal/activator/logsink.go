@@ -7,6 +7,7 @@
 package activator
 
 import (
+	"errors"
 	"regexp"
 	"strings"
 
@@ -47,7 +48,24 @@ var absPathToken = regexp.MustCompile(`(^|[\s"(=])(/[\w@.\-/]+)`)
 // text itself originates in our own code (backends, materialize, lease) —
 // this is a rendering pass, not a secrecy boundary.
 func memberSafeWakeReason(err error) string {
+	if errors.Is(err, errWakeUnproven) || genStartUnproven(err) {
+		// A wake refused while the host's last failed wake is not proven
+		// stopped (zero-downtime spec §7.4), or that failed wake itself: a
+		// start whose generation kill was not proven (errGenUnproven,
+		// instancectl.ErrGenUnproven), which containment produces with
+		// generations on or off. Members get the maintenance fence's
+		// existing text, the state that is like it: the platform holds the
+		// host closed until its own work is done, and it reopens by itself.
+		// The generation detail stays in the operator log (wake).
+		err = ErrFenced
+	}
 	s := err.Error()
+	if errors.Is(err, errClaimsAdmission) {
+		// claimAdmission's wrapper is the classifier's, not the member's
+		// (zero-downtime plan 3, Task 10): the event reads exactly as its
+		// cause did, alone or joined. Every other mapping is unchanged.
+		s = strings.ReplaceAll(s, claimAdmissionPrefix, "")
+	}
 	switch {
 	case strings.Contains(s, "address already in use"):
 		// The stale-socket wake trap (#129): every later wake fails until

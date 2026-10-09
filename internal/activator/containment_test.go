@@ -24,6 +24,13 @@ func (f fakeGenControl) StartGen(_ context.Context, host string, n uint64, max i
 	}
 	return f.inv, f.startErr
 }
+func (f fakeGenControl) StartGenExe(ctx context.Context, host string, n uint64, max int64, _ instancectl.StagedExe) (string, error) {
+	return f.StartGen(ctx, host, n, max)
+}
+func (f fakeGenControl) StartSidecarExe(_ context.Context, host string, max int64, _ instancectl.StagedExe) (string, error) {
+	f.rec(fmt.Sprintf("startsidecarexe %s %d", host, max))
+	return f.inv, f.startErr
+}
 func (f fakeGenControl) StopGen(_ context.Context, host string, n uint64, kill bool) error {
 	f.rec(fmt.Sprintf("stopgen %s %d kill=%v", host, n, kill))
 	if f.stopHook != nil {

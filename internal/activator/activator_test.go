@@ -53,6 +53,9 @@ type fakeRep struct {
 	// Lease.Release calls below count it instead: the two are mutually
 	// exclusive per wake, since Replicate spends the Lease).
 	b *fakeBackend
+	// onClose, when set, runs at the start of Close: the moment the lease is
+	// given back. Task 12 checks there that no generation still runs.
+	onClose func()
 }
 
 func (r *fakeRep) Err() error {
@@ -67,6 +70,12 @@ func (r *fakeRep) setErr(err error) {
 }
 func (r *fakeRep) Close(context.Context) error {
 	r.mu.Lock()
+	hook := r.onClose
+	r.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	r.mu.Lock()
 	r.closed = true
 	r.closes++ // Close IS the lease release: exactly once, on every path
 	b := r.b
@@ -77,6 +86,12 @@ func (r *fakeRep) Close(context.Context) error {
 		b.mu.Unlock()
 	}
 	return nil
+}
+
+func (r *fakeRep) setOnClose(fn func()) {
+	r.mu.Lock()
+	r.onClose = fn
+	r.mu.Unlock()
 }
 
 func (r *fakeRep) closeCount() int {
@@ -107,14 +122,23 @@ type fakeProc struct {
 	// test can see the sweeper retrying a stop it hasn't been able to finish.
 	stuck        bool
 	stopAttempts int
+	// stopEnters counts Stop calls ENTERED, before the gate: a test waits on
+	// it to know a gated Stop is in flight.
+	stopEnters int
 	// label + rec feed the backend's order log ("instance" / "sidecar"), so
 	// the co-spawn/co-stop tests can assert interleavings.
 	label string
 	rec   *fakeBackend
+	// polls counts Exited() calls; exitAt, when > 0, makes the process exit
+	// on that call: a death a test places inside an observation (a settle
+	// window) by the observation's own polling, with no sleep.
+	polls  int
+	exitAt int
 }
 
 func (p *fakeProc) Stop(context.Context) error {
 	p.mu.Lock()
+	p.stopEnters++
 	gate := p.stopGate
 	p.mu.Unlock()
 	if gate != nil {
@@ -148,7 +172,25 @@ func (p *fakeProc) setStopGate(gate chan struct{}) {
 func (p *fakeProc) Exited() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.polls++
+	if p.exitAt > 0 && p.polls >= p.exitAt {
+		p.dead = true
+	}
 	return p.dead
+}
+
+// exitOnPoll makes the process exit on its n-th Exited() call from now.
+func (p *fakeProc) exitOnPoll(n int) {
+	p.mu.Lock()
+	p.exitAt = p.polls + n
+	p.mu.Unlock()
+}
+
+// pollCount is how many times Exited() has been asked.
+func (p *fakeProc) pollCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.polls
 }
 
 // Crashed models the exec child's own answer (backend_exec.go's childProc):
@@ -171,6 +213,11 @@ func (p *fakeProc) isStopped() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.stopped
+}
+func (p *fakeProc) stopEntered() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stopEnters
 }
 func (p *fakeProc) stopCalls() int {
 	p.mu.Lock()
@@ -200,13 +247,26 @@ func (l *fakeLease) Replicate(_ context.Context, _ string, syncInterval time.Dur
 	return l.rep, nil
 }
 
+// Err is the held lease's liveness (leaseHealth): the renewal the wake's
+// replica will inherit. A test loses the lease before Replicate by setting
+// the error on the rep this lease hands out (b.lastRep().setErr).
+func (l *fakeLease) Err() error {
+	if l.rep == nil {
+		return nil
+	}
+	return l.rep.Err()
+}
+
 // Release counts on the backend: every doWake bail-out must give the lease
 // back exactly once, and the only way to assert that from outside is to count
-// the calls the wake made.
-func (l *fakeLease) Release(context.Context) error {
+// the calls the wake made. It also records its context's error: the real
+// release is an S3 DeleteObject(ctx), which fails at once on a dead context
+// and spends the handle anyway.
+func (l *fakeLease) Release(ctx context.Context) error {
 	if l.b != nil {
 		l.b.mu.Lock()
 		l.b.releases++
+		l.b.releaseCtxErrs = append(l.b.releaseCtxErrs, ctx.Err())
 		l.b.mu.Unlock()
 	}
 	return nil
@@ -221,9 +281,15 @@ type fakeBackend struct {
 	seeds      int
 	releases   int // lease releases — the failure paths' assertion
 	acquireErr error
+	// releaseCtxErrs is ctx.Err() at each fakeLease.Release, in order.
+	releaseCtxErrs []error
 	// admitErr is what AdmitConfig answers: the config gate a retained-lease
 	// respawn must ask again (amadan #213).
 	admitErr error
+	// admitHook, when set, runs at the start of AdmitConfig, off b.mu: a
+	// test's window inside a respawn's preparation, after its first
+	// ownership check and before its exec.
+	admitHook func()
 	// restoreFresh is what Restore reports: a first boot (local DB absent AND
 	// no replica). False by default, so every pre-seed test doubles as the
 	// "a restored instance is never seeded" case.
@@ -282,6 +348,9 @@ type fakeBackend struct {
 	// from then on: its Stop blocks until the gate closes, so a test can hold
 	// a child mid-drain and watch what happens around it.
 	workerStopGate chan struct{}
+	// workerStuck makes every worker child spawned from then on a stuck
+	// fakeProc: its Stop answers ErrStillRunning until exit().
+	workerStuck bool
 	// workerStartHook, when set, runs INSIDE StartWorker (off b.mu), so a test
 	// can model what the child itself does while its wake is still resolving —
 	// notably posting its next due time over the agent socket during the
@@ -350,6 +419,12 @@ func (b *fakeBackend) Acquire(context.Context, registry.Route) (Lease, error) {
 }
 
 func (b *fakeBackend) AdmitConfig(context.Context, registry.Route) error {
+	b.mu.Lock()
+	hook := b.admitHook
+	b.mu.Unlock()
+	if hook != nil {
+		hook() // a respawn's preparation, held open by the test
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.admits++
@@ -486,7 +561,7 @@ func (b *fakeBackend) StartWorker(ctx context.Context, rt registry.Route, env ma
 	if b.workerErr != nil {
 		return nil, "", b.workerErr
 	}
-	p := &fakeProc{label: "worker", rec: b, dead: b.workerDeadOnStart, stopGate: b.workerStopGate}
+	p := &fakeProc{label: "worker", rec: b, dead: b.workerDeadOnStart, stopGate: b.workerStopGate, stuck: b.workerStuck}
 	b.workers = append(b.workers, p)
 	// Same symlink model as Start: execVerFn, when wired, is the live/<host>
 	// target this exec would have read — so a convergence test can move the
@@ -576,6 +651,13 @@ func (b *fakeBackend) releaseCount() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.releases
+}
+
+// releaseCtxErrors is ctx.Err() as each fakeLease.Release saw it.
+func (b *fakeBackend) releaseCtxErrors() []error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.releaseCtxErrs)
 }
 
 func (b *fakeBackend) lastProc() *fakeProc {

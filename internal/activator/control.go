@@ -33,6 +33,8 @@ var _ Control = (*instancectl.Client)(nil)
 // GenContainment is on.
 type GenControl interface {
 	StartGen(ctx context.Context, host string, n uint64, memoryMax int64) (string, error)
+	StartGenExe(ctx context.Context, host string, n uint64, memoryMax int64, x instancectl.StagedExe) (string, error)
+	StartSidecarExe(ctx context.Context, host string, memoryMax int64, x instancectl.StagedExe) (string, error)
 	StopGen(ctx context.Context, host string, n uint64, kill bool) error
 	ResetGen(ctx context.Context, host string, n uint64) error
 	Parent(ctx context.Context, host string, memoryMax int64) error

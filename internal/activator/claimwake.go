@@ -3,8 +3,12 @@ package activator
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log"
+	"os"
 	"os/exec"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/carlosframework/platform/internal/cgroup"
@@ -25,6 +29,34 @@ type StartPolicy struct {
 	Probe     bool
 	Prepared  *moves.InstallManifest
 	Inputs    *provision.MoveInputs
+	// Pin is a hold swap's chosen build (zero-downtime spec §7.8). Prepare
+	// must build a start that execs exactly Pin.StagedPath after checking
+	// Pin.Digest. startAdmitted refuses a ClaimStart whose Version is not
+	// Pin.Build.
+	Pin *Gen
+	// Gen is the generation the activator chose for this start: its number
+	// and the sockets the provider must bind (zero-downtime plan 3, Task
+	// 10). Zero is today's start on the canonical socket. startAdmitted
+	// refuses a ClaimStart that bound anything else (genMatches).
+	Gen Gen
+	// Fallback is a first wake's good build (zero-downtime spec §8.2), set
+	// only beside Pin, by plan 5's planner. It is honoured once the isolated
+	// launch opens; on this base the launch refuses before anything runs
+	// (stepStale), so there is nothing to fall back from.
+	Fallback *Gen
+	// HealthBy, when set, caps the pinned start's Ready window: a first
+	// wake's health check ends at the earlier of Window and HealthBy (spec
+	// §8.2: the waiters' deadline minus 25 s).
+	HealthBy time.Time
+	// Gate, when set, is the attempt gate (taking a.mu itself): a claims-on
+	// hold's pinCheck, or a planned wake's ownership check (plan 5).
+	// startAdmitted runs it in the launch's before hook, immediately before
+	// every exec, after the admission and Restore (spec §6.3, §7.4).
+	Gate func() error
+	// PinCheck, when set, is the planner's selection gate (plan 5's
+	// WakePlan.Check) for the pin about to exec. startAdmitted runs it
+	// beside Gate, at every exec.
+	PinCheck func(pin Gen) error
 }
 type startPolicy = StartPolicy
 
@@ -39,6 +71,16 @@ type ClaimRuntime struct {
 	Prerequisites   func(context.Context, registry.Route, hostclaim.Observed, startPolicy) error
 	Admit           func(context.Context, registry.Route, hostclaim.Observed, startPolicy) (hostclaim.Observed, error)
 	Prepare         func(context.Context, registry.Route, hostclaim.Observed, startPolicy) (ClaimStart, error)
+	// Pins reports that Prepare honours StartPolicy.Pin. A hold swap is
+	// refused on a claims-on box whose runtime does not, before anything
+	// stops.
+	Pins bool
+	// Generations reports that Prepare honours StartPolicy.Gen (binds its
+	// sockets and reports them in ClaimStart.Gen). Without it a claims-on
+	// box keeps one generation per entry, on the canonical socket, and
+	// every swap is refused before anything is raised, stopped or spawned
+	// (errClaimsNoGenerations).
+	Generations bool
 }
 
 // ClaimStart is one admitted session. Its closures retain the admission tuple.
@@ -70,6 +112,16 @@ type ClaimStart struct {
 	// Retain owns uncertain process or replica cleanup until it can be proved.
 	Retain  func(Proc, Rep, error)
 	Version string
+	// Gen is what the provider bound. startAdmitted refuses a start whose
+	// number, socket or control socket is not StartPolicy.Gen's.
+	Gen Gen
+}
+
+// genMatches reports whether a provider bound exactly the generation the
+// activator chose: its number, its socket and its control socket. A handle
+// that names a socket nobody serves would route requests nowhere.
+func genMatches(want, got Gen) bool {
+	return want.N == got.N && want.Socket == got.Socket && want.Control == got.Control
 }
 
 func (s ClaimStart) valid() bool {
@@ -82,6 +134,18 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 	r := a.cfg.Claims
 	if r == nil || r.Box == "" || r.Read == nil || r.StopForeign == nil {
 		return nil, hostwrite.ErrUnavailable
+	}
+	// A failed wake whose generation is not proven stopped still holds the
+	// host, and its process may still run against the database
+	// (zero-downtime spec §7.4). As doWake does, no new wake starts until
+	// the sweep proves it, and a stray legacy sidecar refuses it the same
+	// way.
+	a.mu.Lock()
+	_, unproven := a.unprovenWakes[e.host]
+	unproven = unproven || len(a.straySidecars[e.host]) > 0
+	a.mu.Unlock()
+	if unproven {
+		return nil, fmt.Errorf("%s: refusing to wake: %w", e.host, errWakeUnproven)
 	}
 	observed, err := r.Read(ctx, e.host)
 	if err != nil {
@@ -119,7 +183,25 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 		}
 		rt = *fresh
 	}
-	policy := startPolicy{MaxStarts: 5, Window: 30 * time.Second}
+	policy := startPolicy{MaxStarts: 5, Window: 30 * time.Second, Pin: e.pin}
+	if e.pin != nil && e.pinCheck != nil {
+		// A claims-on hold's pinned wake: the attempt gate before anything
+		// is admitted, and again in the launch's before hook at every exec,
+		// after the admission and Restore (spec §6.3, §7.4), as
+		// startPinnedChecked does for a claims-off one.
+		gate := func() error {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			return e.pinCheck()
+		}
+		if err := gate(); err != nil {
+			return nil, err
+		}
+		policy.Gate = gate
+	}
+	if a.gens && r.Generations {
+		policy.Gen = a.claimGenAt(rt, nextGen())
+	}
 	if err := r.Prerequisites(ctx, rt, observed, policy); err != nil {
 		return nil, err
 	}
@@ -169,6 +251,18 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 		return err
 	}
 	if !s.valid() || s.Host != e.host || (policy.Probe && s.OpenProbe == nil) {
+		return hostwrite.ErrUnavailable
+	}
+	if policy.Pin != nil && s.Version != policy.Pin.Build {
+		// A hold swap's wake must run the build its attempt chose
+		// (zero-downtime spec §7.8). A start prepared for anything else is
+		// refused before Restore touches the database.
+		return hostwrite.ErrUnavailable
+	}
+	if policy.Gen.N != 0 && !genMatches(policy.Gen, s.Gen) {
+		// The provider bound something other than the generation the
+		// activator chose: its handle would name a socket nobody serves.
+		// Refused before Restore touches the database.
 		return hostwrite.ErrUnavailable
 	}
 	if s.Live != nil {
@@ -223,8 +317,38 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 		}
 		// This hook runs after strict preparation and immediately before Start.
 		// Restore and materialization consume only the separate cut deadline.
-		beforeStart := func() error { return budget.start(ctx, s.OpenProbe) }
+		reached := false // the exec hook ran: an error before it is the admission's (claimAdmission)
+		beforeStart := func() error {
+			reached = true
+			if policy.Gate != nil {
+				// The attempt gate at the exec: a claims-on hold's pinCheck,
+				// or a planned wake's ownership check (plan 5).
+				if err := policy.Gate(); err != nil {
+					return err
+				}
+			}
+			if policy.PinCheck != nil && policy.Pin != nil {
+				// The planner's selection gate for the build about to exec
+				// (plan 5): a failure recorded since planning holds it.
+				if err := policy.PinCheck(*policy.Pin); err != nil {
+					return err
+				}
+			}
+			if err := budget.start(ctx, s.OpenProbe); err != nil {
+				return err
+			}
+			if e.pin != nil {
+				// A hold's pinned wake has reached its build's exec: from
+				// here a failure is the build's (Task 6, markPinExec).
+				a.markPinExec(e)
+			}
+			return nil
+		}
 		cmd, prepared, settled, producer, startErr := s.RoleLauncher.Start(ctx, "main", s.CurrentAttempt(), s.Build, beforeStart)
+		// A refusal that came back before the exec hook (the closed isolated
+		// launch, a claim read, an absent claim, a changed stamp) ran nothing
+		// of the build: it is the admission's, never the build's failure.
+		startErr = claimAdmission(startErr, reached)
 
 		p := newClaimProcess(cmd, prepared)
 		p.settle = settled
@@ -233,6 +357,11 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 			deadline := time.Now().Add(policy.Window)
 			if policy.Probe {
 				deadline = budget.opened.Add(policy.Window)
+			}
+			if !policy.HealthBy.IsZero() && policy.HealthBy.Before(deadline) {
+				// A first wake's pinned build: health until the waiters'
+				// deadline minus 25 s (zero-downtime spec §8.2).
+				deadline = policy.HealthBy
 			}
 			readyCtx, cancelReady := context.WithDeadline(ctx, deadline)
 			startErr = s.Ready(readyCtx, cmd)
@@ -261,7 +390,22 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 			startErr = s.Healthy(ctx, attempt, cmd)
 		}
 		if startErr == nil {
-			e.claimResult = &wokenInstance{proc: p, rep: rep, spawnVersion: s.Version, stopOutcome: &stopObservation{}}
+			a.mu.Lock()
+			if e.pinFailed != nil && policy.Pin != nil && e.pinFailed.Build == policy.Pin.Build {
+				e.pinFailed, e.pinFailReason = nil, "" // a retry of the same pin served
+			}
+			a.mu.Unlock()
+			// The generation's handle: the sockets the provider bound
+			// (genMatches, above). Zero with generations off, and wake()
+			// falls back to the canonical handle as before.
+			g := policy.Gen
+			if g.N != 0 {
+				g.Build = s.Version
+				if policy.Pin != nil {
+					g.StagedPath, g.Digest, g.Demand = policy.Pin.StagedPath, policy.Pin.Digest, policy.Pin.Demand
+				}
+			}
+			e.claimResult = &wokenInstance{proc: p, rep: rep, spawnVersion: s.Version, gen: g, stopOutcome: &stopObservation{}}
 			return nil
 		}
 		cleanup, cancelCleanup := context.WithTimeout(context.Background(), 10*time.Second)
@@ -276,6 +420,20 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 			return errors.Join(startErr, err)
 		}
 		last = startErr
+		// THE outcome classifier (Task 4): a start the wake's lifecycle ended
+		// (maintenance, Shutdown, a stop), that the attempt gate refused, or
+		// that the launch refused before its exec hook is no failure of the
+		// build and records nothing (spec §6.4, §7.4). Only a pinned build
+		// that ran (cmd) and failed before it was ready is recorded, for plan
+		// 5's events (a failed first wake, spec §8.2).
+		if policy.Pin != nil && !ready && cmd != nil && classifyStep(ctx, startErr) == stepFailed {
+			a.mu.Lock()
+			if e.pinFailed == nil {
+				failed := *policy.Pin
+				e.pinFailed, e.pinFailReason = &failed, startErr.Error()
+			}
+			a.mu.Unlock()
+		}
 		// A replication/publication failure has an uncertain remote outcome.
 		// The next process start cannot reuse that opening as another attempt.
 		if ready {
@@ -379,6 +537,44 @@ func (p *claimProcess) Stop(ctx context.Context) error {
 		p.producerFinish(nil)
 	}
 	return nil
+}
+
+// Retire is a serving claims-on generation's retirement (zero-downtime spec
+// §7.5 step 6, index P6 #4): SIGTERM to its leader, the app's own drain for
+// up to grace, then Stop, whose KillAndEmpty on the generation's own child
+// and the emptiness proof are unchanged. A candidate that never became
+// ready is not retired: its owner Stops it, which kills at once.
+func (p *claimProcess) Retire(ctx context.Context, grace time.Duration) error {
+	if p.cmd != nil && p.cmd.Process != nil && !p.Exited() {
+		err := p.cmd.Process.Signal(syscall.SIGTERM)
+		switch {
+		case err == nil, errors.Is(err, os.ErrProcessDone):
+			t := time.NewTimer(grace)
+			select {
+			case <-p.done:
+			case <-t.C:
+			case <-ctx.Done():
+			}
+			t.Stop()
+		default:
+			// No drain is possible; Stop still kills and proves it.
+			log.Printf("activator: SIGTERM to a retiring claims-on generation (pid %d): %v; stopping it without a drain", p.cmd.Process.Pid, err)
+		}
+	}
+	return p.Stop(ctx)
+}
+
+// provenStopped is a claims-on generation's termination proof (zero-downtime
+// spec §7.4): its Stop has completed, which takes KillAndEmpty on its own
+// child, the exit, the settle and the close. Stop is idempotent once
+// closed, so this retries a Stop that failed before.
+func (p *claimProcess) provenStopped(ctx context.Context) bool {
+	if err := p.Stop(ctx); err != nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
 }
 
 func sameAdmission(a, b hostclaim.Observed) bool {

@@ -100,7 +100,7 @@ func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock s
 		// handling, which at least turns the bind failure into a named
 		// error (memberSafeWakeReason).
 		_ = os.Remove(sock)
-		ctl = b.listenControl(rt, sock+".control", p.envFile)
+		ctl = b.listenControl(rt, sock+".control", p.envFile, gen)
 	}
 	logs, err := listenLogs(b.logSocketFor(rt.Host, role, gen), b.logEmitter(rt))
 	if err != nil {
@@ -128,7 +128,11 @@ func exitPrefix(role instancectl.Role, gen uint64) string {
 // reading beneath the instance directory rather than following a plain
 // path, design §3.2); a bind failure is logged and the instance runs
 // without its control verbs, as today.
-func (b *ExecBackend) listenControl(rt registry.Route, control, envPath string) *edge.ControlListener {
+//
+// gen is the generation the listener serves (0 for the original
+// templates): its schedule writes go through that generation's write fence
+// (writeFence, final review F8).
+func (b *ExecBackend) listenControl(rt registry.Route, control, envPath string, gen uint64) *edge.ControlListener {
 	tokenReader := func() (string, error) {
 		env, err := readEnvFileBeneath(filepath.Dir(envPath), filepath.Base(envPath))
 		if err != nil {
@@ -138,7 +142,9 @@ func (b *ExecBackend) listenControl(rt registry.Route, control, envPath string) 
 	}
 	var mount func(*http.ServeMux)
 	if b.Timers != nil {
-		mount = func(mux *http.ServeMux) { schedule.Mount(mux, rt.Host, b.Timers, tokenReader, time.Now) }
+		mount = func(mux *http.ServeMux) {
+			schedule.MountGated(mux, rt.Host, b.Timers, tokenReader, time.Now, b.writeFence(rt.Host, gen))
+		}
 	}
 	ctl, err := edge.ListenControl(control, rt.Host, b.Cache, mount)
 	if err != nil {

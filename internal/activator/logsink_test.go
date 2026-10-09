@@ -3,6 +3,8 @@ package activator
 import (
 	"context"
 	"errors"
+	"fmt"
+	"github.com/carlosframework/platform/internal/instancectl"
 	"strings"
 	"testing"
 	"time"
@@ -51,6 +53,33 @@ func TestMemberSafeWakeReason(t *testing.T) {
 			errors.New(`seed h: fork/exec /opt/carlos/versions/ledgerpay/1.2.3/ledgerpay: permission denied`),
 			[]string{"wake failed", "permission denied", "ledgerpay"},
 			[]string{"/opt/carlos"},
+		},
+		{
+			// A wake refused while the last failed wake's generation is
+			// unproven (zero-downtime spec §7.4) reads as the fence's
+			// existing text: the platform holds the host closed until its
+			// own work is done. No new member-facing text.
+			"a wake refused over an unproven generation",
+			fmt.Errorf("h.example.com: refusing to wake: %w", errWakeUnproven),
+			[]string{memberSafeWakeReason(ErrFenced)},
+			[]string{"generation", "proven"},
+		},
+		{
+			// The first failure itself (final review F5): a contained start
+			// that failed its health check and whose generation kill was not
+			// proven. Its sentinel's text is operator detail; the member gets
+			// the same fence text. With generations off too (containment can
+			// be on without them).
+			"a start whose generation is unproven",
+			fmt.Errorf("start h.example.com: health: no answer: %w", fmt.Errorf("kill g7: %w", errGenUnproven)),
+			[]string{memberSafeWakeReason(ErrFenced)},
+			[]string{"generation", "proven", "health"},
+		},
+		{
+			"a nested start whose generation is unproven",
+			fmt.Errorf("start h.example.com: %w", instancectl.ErrGenUnproven),
+			[]string{memberSafeWakeReason(ErrFenced)},
+			[]string{"generation", "unproven", "instance control"},
 		},
 	}
 	for _, tc := range cases {
@@ -134,5 +163,35 @@ func TestWakeOutcomesReachTheSink(t *testing.T) {
 	}
 	if !woke {
 		t.Fatalf("no woke event: %+v", sink2.events)
+	}
+}
+
+// A claims-on wake on the closed launch fails before its exec hook, and
+// startAdmitted wraps that in errClaimsAdmission so the one classifier
+// reads it as the admission's (Task 10). The wrapper is internal: the
+// member's event renders exactly as the bare cause did on main, whatever
+// the flag, alone or joined with FailedAdmission's error as doClaimWake
+// returns it. No "claims admission" text reaches a member.
+func TestMemberSafeWakeReasonHidesTheClaimsAdmissionWrapper(t *testing.T) {
+	recovery := errors.New("recovery: release the admission")
+	for _, tc := range []struct {
+		name          string
+		wrapped, bare error
+	}{
+		{"the closed launch", claimAdmission(ErrClaimIsolationUnavailable, false), ErrClaimIsolationUnavailable},
+		{"the closed launch, wrapped by the launcher", claimAdmission(fmt.Errorf("start main: %w", ErrClaimIsolationUnavailable), false),
+			fmt.Errorf("start main: %w", ErrClaimIsolationUnavailable)},
+		{"joined as doClaimWake returns it", errors.Join(claimAdmission(ErrClaimIsolationUnavailable, false), nil),
+			errors.Join(ErrClaimIsolationUnavailable, nil)},
+		{"joined with a recovery error", errors.Join(claimAdmission(ErrClaimIsolationUnavailable, false), recovery),
+			errors.Join(ErrClaimIsolationUnavailable, recovery)},
+	} {
+		got, want := memberSafeWakeReason(tc.wrapped), memberSafeWakeReason(tc.bare)
+		if got != want {
+			t.Errorf("%s: %q, want main's %q", tc.name, got, want)
+		}
+		if strings.Contains(got, "claims admission") {
+			t.Errorf("%s: the admission wrapper reached a member: %q", tc.name, got)
+		}
 	}
 }

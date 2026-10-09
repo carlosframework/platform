@@ -3,11 +3,13 @@ package activator
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"time"
 
 	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 var (
@@ -249,12 +251,49 @@ func maintenanceResponse(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
 }
 
-func (a *Service) cleanupFailedWake(ctx context.Context, w *wokenInstance, lease Lease) {
+// cleanupFailedWake stops a failed wake's process and gives its lease back,
+// recording the outcome on w.stopOutcome. rt is the route the wake spawned
+// against, which the termination proof needs.
+//
+// The lease is given back only over a generation proven terminated (spec
+// §7.4) whenever that proof is asked for: with generations on, when the
+// start's own error said its kill was unproven (w.genUnproven, which only
+// GenContainment produces and which can be on with generations off), or,
+// whatever the switch, when the process did not stop (leaderLives below).
+// Unproven, ownership and the lease are kept in unprovenWakes, the sweep
+// retries the stop and the proof (reapUnprovenWakesLocked), and no new wake
+// of the host starts until it holds.
+func (a *Service) cleanupFailedWake(ctx context.Context, rt registry.Route, w *wokenInstance, lease Lease) {
 	stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
 	defer cancel()
+	// leaderLives: the wake's process did not stop when asked (Stop answered
+	// ErrStillRunning) or is still alive. Its lease is kept whatever the
+	// switch says, with generations off too: a fail-closed exception to
+	// dormancy (zero-downtime plan 3, task 2 fix), because giving the lease
+	// back would let another box wake the host while this process still
+	// writes. Every other flag-off failed wake is unchanged.
+	leaderLives := false
 	if w.proc != nil {
 		err := w.proc.Stop(stopCtx)
 		w.stopOutcome.mainStop, w.stopOutcome.mainExited = err == nil, w.proc.Exited()
+		leaderLives = errors.Is(err, ErrStillRunning) || !w.stopOutcome.mainExited
+	}
+	if (a.gens || w.genUnproven || leaderLives) && !a.failedWakeStopped(rt, w.gen, w.proc) {
+		// Its leader did not exit (ErrStillRunning, a failed kill) or its
+		// child is not proven empty.
+		w.stopOutcome.mainExited = false
+		w.stopOutcome.uncertain = true
+		log.Printf("activator: %s: failed wake's generation %d is not proven stopped; keeping the lease until it is", rt.Host, w.gen.N)
+		a.mu.Lock()
+		if a.unprovenWakes == nil {
+			a.unprovenWakes = make(map[string]*unprovenWake)
+		}
+		// A worker's staged identity moves with it (final review F12): the
+		// failed wake's entry is about to go, and the generations file must
+		// keep naming the build its retained process may still run.
+		a.unprovenWakes[rt.Host] = &unprovenWake{rt: rt, gen: w.gen, proc: w.proc, lease: lease, rep: w.rep, build: w.spawnIdentity}
+		a.mu.Unlock()
+		return
 	}
 	// A backend failure may conceal resources beyond the returned handle.
 	// Successful cleanup of that handle does not erase the uncertainty.
@@ -265,5 +304,5 @@ func (a *Service) cleanupFailedWake(ctx context.Context, w *wokenInstance, lease
 		w.stopOutcome.leaseReleased = w.stopOutcome.replicaClosed
 		return
 	}
-	w.stopOutcome.leaseReleased = lease.Release(ctx) == nil
+	w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
 }
