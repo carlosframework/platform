@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/carlosframework/platform/internal/controlname"
+	"io"
 	"os"
 	"strings"
 )
@@ -86,6 +87,17 @@ func GetQualified(ctx context.Context, s Store, key string) (body []byte, etag s
 		return nil, "", fmt.Errorf("%w%s", err, migrationHint(key))
 	}
 	return body, etag, err
+}
+
+// OpenQualified is GetQualified for a streaming read (OpenObject): the same
+// key, the same hint on a miss. Staging reads a build this way (#269) so a
+// large one never sits in memory whole.
+func OpenQualified(ctx context.Context, s Store, key string) (io.ReadCloser, string, error) {
+	rc, etag, err := OpenObject(ctx, s, key)
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		return nil, "", fmt.Errorf("%w%s", err, migrationHint(key))
+	}
+	return rc, etag, err
 }
 
 // migrationHint turns a miss on an account-qualified APP key into the exact

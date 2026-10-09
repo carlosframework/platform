@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -48,6 +49,13 @@ func (l *legacyTripwire) tripped(what, key string) {
 func (l *legacyTripwire) Get(ctx context.Context, key string) ([]byte, string, error) {
 	l.tripped("read", key)
 	return l.Store.Get(ctx, key)
+}
+
+// Open is tripped too: staging streams the artifact (#269), and without this
+// a streamed read would reach the store under the tripwire unwatched.
+func (l *legacyTripwire) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	l.tripped("read", key)
+	return OpenObject(ctx, l.Store, key)
 }
 
 func (l *legacyTripwire) List(ctx context.Context, prefix string) ([]string, error) {

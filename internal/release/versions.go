@@ -14,7 +14,10 @@ package release
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -126,28 +129,101 @@ func WriteFileAtomic(dst string, data []byte, mode os.FileMode) error {
 // StageArtifact puts verified artifact bytes into the store under ver, so
 // hosts can be pointed at it. Idempotent: re-staging overwrites.
 func StageArtifact(optDir, acct, ver, app string, data []byte) error {
+	dst, err := stagePath(optDir, acct, ver, app)
+	if err != nil {
+		return err
+	}
+	return WriteFileAtomic(dst, data, 0o755)
+}
+
+// errArtifactMismatch is stageArtifactFrom refusing bytes that do not hash
+// to the manifest's sha256. Nothing is left behind when it is returned.
+var errArtifactMismatch = errors.New("sha256 mismatch")
+
+// stageArtifactFrom is StageArtifact for a build read from the store as a
+// stream (#269). The bytes go straight into the temp file beside the
+// destination and are hashed on the way, so memory stays flat whatever the
+// build's size: the root stage pass runs under MemoryMax=256M, and reading a
+// ~99 MB build whole peaked past it. Only bytes that hash to wantSHA are
+// moved into place. A mismatch or a failed read removes the temp file and
+// leaves whatever was staged under the name untouched, exactly as verifying
+// in memory first did.
+//
+// open is called only once the version dir is writable, so a sandboxed
+// agent fails on the mkdir (stageBlocked relays that to root) without
+// opening the build at all.
+func stageArtifactFrom(optDir, acct, ver, app, wantSHA string, open func() (io.ReadCloser, error)) error {
+	dst, err := stagePath(optDir, acct, ver, app)
+	if err != nil {
+		return err
+	}
+	in, err := open()
+	if err != nil {
+		return fmt.Errorf("download %s: %w", ver, err)
+	}
+	defer in.Close()
+	// A temp file of its own, not WriteFileAtomic's shared dst+".tmp": a
+	// download is long enough for a concurrent writer of the same version (an
+	// unserialized pass, the agent) to truncate a shared temp file between
+	// this call's hash and its rename, which would publish the other writer's
+	// partial bytes under a passing hash.
+	out, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := out.Name()
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(out, h), in); err != nil {
+		out.Close()
+		os.Remove(tmp)
+		return fmt.Errorf("download %s: %w", ver, err)
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != wantSHA {
+		os.Remove(tmp)
+		return fmt.Errorf("download %s: %w (refusing to stage)", ver, errArtifactMismatch)
+	}
+	// CreateTemp makes the file 0600; the binary must be 0755 to exec.
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// stagePath validates the names, makes the version dir traversable, and
+// returns where the build goes.
+func stagePath(optDir, acct, ver, app string) (string, error) {
 	if !ValidVersion(ver) {
-		return fmt.Errorf("invalid version %q (allowed: letters, digits, . _ -)", ver)
+		return "", fmt.Errorf("invalid version %q (allowed: letters, digits, . _ -)", ver)
 	}
 	if !ValidApp(app) {
-		return fmt.Errorf("invalid app %q", app)
+		return "", fmt.Errorf("invalid app %q", app)
 	}
 	if acct != "" && !ValidAccount(acct) {
-		return fmt.Errorf("invalid account %q", acct)
+		return "", fmt.Errorf("invalid account %q", acct)
 	}
-	dir := filepath.Dir(VersionPath(optDir, acct, ver, app))
+	dst := VersionPath(optDir, acct, ver, app)
+	dir := filepath.Dir(dst)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return "", err
 	}
 	// MkdirAll's mode is masked by the caller's umask, so a tight operator
 	// umask (e.g. 077 from a hardened shell) leaves the version dir 0700 —
 	// the sandboxed service user then can't traverse in to exec its binary
 	// (203/EXEC "Permission denied", found staging a canary on Eleven).
-	// Force it, like the write below forces the binary's +x.
+	// Force it, like the write forces the binary's +x.
 	if err := os.Chmod(dir, 0o755); err != nil {
-		return err
+		return "", err
 	}
-	return WriteFileAtomic(VersionPath(optDir, acct, ver, app), data, 0o755)
+	return dst, nil
 }
 
 // StagedManifestPath is the staged binary's SIBLING file:

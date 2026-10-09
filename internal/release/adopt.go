@@ -1854,14 +1854,13 @@ func stageFrom(ctx context.Context, s Store, optDir, acct, app, ver, host string
 		// catches up.
 		return nil, fmt.Errorf("release %s has no %s build — skipping", ver, adoptPlatform)
 	}
-	body, _, err := GetQualified(ctx, s, ArtifactKey(acct, app, ver, art.File))
+	// Streamed to disk and hashed on the way (#269): a build read whole
+	// outgrew the stage pass's memory cap.
+	err := stageArtifactFrom(optDir, acct, ver, app, art.SHA256, func() (io.ReadCloser, error) {
+		rc, _, err := OpenQualified(ctx, s, ArtifactKey(acct, app, ver, art.File))
+		return rc, err
+	})
 	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", ver, err)
-	}
-	if got := etagOf(body); got != art.SHA256 {
-		return nil, fmt.Errorf("download %s: sha256 mismatch (refusing to stage)", ver)
-	}
-	if err := StageArtifact(optDir, acct, ver, app, body); err != nil {
 		return nil, err
 	}
 	if chk.verified != nil {
