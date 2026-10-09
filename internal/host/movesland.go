@@ -202,7 +202,10 @@ func (l *landingRun) step(ctx context.Context) (bool, error) {
 		// it back; markRollback nudged the serial for it.
 		return false, nil
 	}
-	if landingBefore(m.LandingPhase, provision.LandRestored) && l.pastDeadline() {
+	// Every phase checks the landing's deadline at entry: the install's
+	// phases (P2-deadline), and restored, probing and probed (H8: the
+	// probe works to the same deadline).
+	if l.pastDeadline() {
 		return l.markRollback(ctx, provision.RollbackLandingDeadline)
 	}
 	switch m.LandingPhase {
@@ -213,14 +216,25 @@ func (l *landingRun) step(ctx context.Context) (bool, error) {
 		advanced, _, err := installGeneration(ctx, l.s, l.w, l.rec, l.installSource())
 		return advanced, err
 	case provision.LandRestored:
-		// The install is complete and the probe's (Plan 3). The one thing
-		// still this pass's is the claim half of the last CAS: a crash after
-		// the record's restored, or a mirror that failed, leaves the claim
-		// behind, and nothing later would walk it (fix round 1, item 1).
-		_, err := l.syncClaimPhase(ctx)
-		return false, err
+		// The install is complete. The claim half of the last CAS first: a
+		// crash after the record's restored, or a mirror that failed, leaves
+		// the claim behind (fix round 1, item 1). Then the probe begins,
+		// when this box has a probe wake (unarmed in production).
+		if _, err := l.syncClaimPhase(ctx); err != nil {
+			return false, err
+		}
+		if l.cfg().Probe == nil {
+			l.w.notice(l.rec.Host+"#probe", "moves: %s: landing %s waits at restored: this box has no probe wake (claim Plan 11's launcher and Plan 5 Task 9's arming are needed)", l.rec.Host, l.g.ID)
+			return false, nil
+		}
+		return l.advance(ctx, provision.LandRestored, provision.LandProbing, nil)
+	case provision.LandProbing:
+		return l.probing(ctx)
+	case provision.LandProbed:
+		// The probe passed: the commit (moveslandcommit.go).
+		return l.probed(ctx)
 	}
-	return false, nil // probing and later: the probe's (Plan 3)
+	return false, nil
 }
 
 // landingDeadlineOf is the deadline a landing before restored works to:
@@ -304,7 +318,13 @@ func (l *landingRun) mirrorPhase(ctx context.Context, from, to string) error {
 	if err != nil {
 		return err
 	}
-	_, err = hostclaim.Update(ctx, l.s, obs, hostclaim.SetMovePhase(l.g.ID, hostclaim.KindLanding, from, to))
+	step := hostclaim.SetMovePhase(l.g.ID, hostclaim.KindLanding, from, to)
+	if hostclaim.SessionPhase(hostclaim.KindLanding, from) && hostclaim.SessionPhase(hostclaim.KindLanding, to) {
+		// probing to probed (and Task 7's committed): the admitted probe
+		// session is the serving session, so the CAS must keep it (H3).
+		step = hostclaim.KeepWriterSession(l.g.ID, step)
+	}
+	_, err = hostclaim.Update(ctx, l.s, obs, step)
 	return err
 }
 

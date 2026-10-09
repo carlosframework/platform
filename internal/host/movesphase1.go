@@ -201,8 +201,14 @@ func phase1MoveRound(ctx context.Context, s release.Store, w *movesWorker, rec p
 		// admits it here. checking to restored is Task 10's (movesland.go);
 		// the probe and the commit are Plan 3's.
 		return w.landingPass(ctx, s, rec)
+	case provision.MoveCommitted:
+		// The target's committed arm (Plan 3 Task 7, H9): the claim half
+		// and the conditional open, every pass while committed.
+		if movesParticipantRecord(w.cfg, rec) == roleTarget {
+			return w.committedTarget(ctx, s, rec)
+		}
 	}
-	return nil // committed and later: Plans 3 to 5
+	return nil // later: Plans 4 and 5
 }
 
 // srcRound is what one preparing round learned for the source report.

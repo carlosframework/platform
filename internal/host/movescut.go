@@ -239,7 +239,7 @@ func (c *cutRun) requested(ctx context.Context) (bool, error) {
 	}
 	now := cfg.Now()
 	budget := target.CutBudgetS
-	return c.cutTransition(ctx, "the admission", provision.MoveAdmit(c.g, now, budget, moves.CutDeadline(now, float64(budget))))
+	return c.cutTransition(ctx, "the admission", provision.MoveAdmit(c.g, now, budget, moves.CutDeadline(now, float64(budget)), target.AttemptsAdmitted))
 }
 
 // admitted (§7.4): the pinned inputs still match the current bundle and

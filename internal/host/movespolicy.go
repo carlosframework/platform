@@ -37,13 +37,16 @@ import (
 //     at local; held-config, held-release, restore and install at
 //     configured, the phase whose work installs the database before its
 //     closing CAS writes restored (G8; the final review's finding 3), so
-//     restored, the install complete, grants none of them. These are the
-//     phases Plan 2 built (checking to restored). The probe's rights at probing (spawn, seed, writer, and the
-//     held render before every probe, §7.7) and the ordinary wake rights at
-//     committed (§19.1) are Plan 3's rows, added when the probe is built;
+//     restored, the install complete, grants none of them. probing (Plan 3
+//     Task 5) grants the held render, the held release and the spawn the
+//     probe's whole admitted sequence runs under; probed grants nothing to
+//     a fresh selection, and the probe's own spawn selection continues at
+//     probed and committed on the same session (H3). The ordinary wake
+//     rights at committed (§19.1) are Task 7's row;
 //   - the identity fits the action: a held-config write names the config
 //     and nothing else, a held-release write names the release and nothing
-//     else, and every other action carries no identity;
+//     else, the probe's spawn names the launch identity (the pinned config
+//     and release, H4), and every other action carries no identity;
 //   - a held write names the move's pinned inputs (§9.1, §9.2). Policy.Inputs
 //     is consulted for serving claims only (wakepolicy.go), so this policy
 //     reads the record itself, through the reader it is built with: the
@@ -195,9 +198,30 @@ const (
 // gates the release and installs the database; its closing CAS writes
 // restored (G8), so restored grants nothing. A phase or action not listed is
 // refused.
+//
+// probing (Plan 3 Task 5, H4) is the probe's: the held render and the held
+// release before every start (§7.7), and the spawn, which carries the launch
+// identity bound to the pins. The admitted session's restore, launch record,
+// launch and replication all run under that one spawn selection (claim Plan
+// 9 Group D), so restore, seed and writer get no row. probed grants nothing
+// to a fresh selection; committed's ordinary wake is Task 7's row.
 var movesPhaseRights = map[string]map[string]bool{
 	provision.LandLocal:      {movesActionHeldTimers: true},
 	provision.LandConfigured: {movesActionHeldConfig: true, movesActionHeldRelease: true, movesActionRestore: true, movesActionInstall: true},
+	provision.LandProbing:    {movesActionHeldConfig: true, movesActionHeldRelease: true, movesActionSpawn: true},
+}
+
+// movesSessionContinues reports whether the claim's phase may differ from
+// the selection's (H3, claim Plan 9 D1): only the admitted session's own
+// spawn selection, and only along the landing's session row
+// (hostclaim.SessionObserves: probing, probed, committed), so the probe's
+// replication and process survive the probed and committed CASes. The
+// rights stay the ones of the phase the selection was made at.
+func movesSessionContinues(c *hostclaim.Claim, s hostbox.Selection) bool {
+	if c.Op.Phase == s.Phase {
+		return true
+	}
+	return s.Action == movesActionSpawn && hostclaim.SessionObserves(c.Op.Kind, s.Phase, c.Op.Phase)
 }
 
 // movesPolicyActions is every action the policy knows. Anything else is
@@ -209,7 +233,19 @@ var movesPolicyActions = map[string]bool{
 
 // MovesClaimPolicy builds hostbox.Policy.Moves for the moves plans over a
 // record reader: see the file comment for what it grants.
+// MovesClaimPolicy is MovesClaimPolicyWithInputs with no committed input
+// check: the committed wake's spawn is refused (production, until the claim
+// binds one; H4).
 func MovesClaimPolicy(read MovesRecordReader) func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error {
+	return MovesClaimPolicyWithInputs(read, nil)
+}
+
+// MovesClaimPolicyWithInputs builds hostbox.Policy.Moves. committed is the
+// committed wake's input check (Plan 3 Task 7, H4): a fresh spawn selection
+// at landing/committed carries the ordinary launch identity, and committed
+// says whether it is the launch this host's row would run, as the serving
+// InputPolicy does for serving. Nil refuses every committed spawn.
+func MovesClaimPolicyWithInputs(read MovesRecordReader, committed func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error) func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error {
 	return func(ctx context.Context, c *hostclaim.Claim, s hostbox.Selection, id hostwrite.Identity) error {
 		refuse := func(reason string, cause error) error {
 			r := &MovesPolicyRefusal{Host: s.Host, Op: s.Op, Action: s.Action, Box: s.Box, Reason: reason, Cause: cause}
@@ -239,7 +275,7 @@ func MovesClaimPolicy(read MovesRecordReader) func(context.Context, *hostclaim.C
 		if c.Op.ID != s.Op {
 			return refuse("the claim is under another op", nil)
 		}
-		if c.Op.Kind != s.Kind || c.Op.Phase != s.Phase {
+		if c.Op.Kind != s.Kind || !movesSessionContinues(c, s) {
 			return refuse("the claim's kind or phase is not the selection's", nil)
 		}
 		if s.Captured.Stamp == 0 || c.Holder.Stamp != s.Captured.Stamp || c.Holder.Incarnation != s.Captured.Incarnation {
@@ -268,13 +304,21 @@ func MovesClaimPolicy(read MovesRecordReader) func(context.Context, *hostclaim.C
 				return refuse("this box is declared lost", nil)
 			}
 		}
-		if !movesPhaseRights[c.Op.Phase][s.Action] {
+		if s.Phase == hostclaim.PhaseLandingCommitted && s.Action == movesActionSpawn {
+			return movesCommittedSpawn(ctx, read, committed, c, s, id, refuse)
+		}
+		if !movesPhaseRights[s.Phase][s.Action] {
 			return refuse("the phase does not permit the action", nil)
 		}
-		if !movesIdentityFits(s.Action, id) {
+		probeSpawn := s.Phase == provision.LandProbing && s.Action == movesActionSpawn
+		if probeSpawn {
+			if !recoveryIdentityFits(s.Action, id) {
+				return refuse("the identity does not fit the action", nil)
+			}
+		} else if !movesIdentityFits(s.Action, id) {
 			return refuse("the identity does not fit the action", nil)
 		}
-		if s.Action != movesActionHeldConfig && s.Action != movesActionHeldRelease {
+		if s.Action != movesActionHeldConfig && s.Action != movesActionHeldRelease && !probeSpawn {
 			return nil
 		}
 		// The held config and release are the move's pinned inputs (§9.1,
@@ -289,12 +333,28 @@ func MovesClaimPolicy(read MovesRecordReader) func(context.Context, *hostclaim.C
 		if err != nil {
 			return refuse("the record cannot be read", err)
 		}
-		if rec == nil || rec.Host != c.Host || rec.Move == nil || rec.Move.ID != s.Op || rec.Move.Incarnation != c.Holder.Incarnation || rec.Move.State != provision.MoveLanding {
+		if rec == nil || rec.Host != c.Host || rec.Move == nil || rec.Move.ID != s.Op || rec.Move.Incarnation != c.Holder.Incarnation {
+			return refuse("the record is not this landing", nil)
+		}
+		switch {
+		case probeSpawn:
+			// The probe's launch is this landing's, unmarked, or the same
+			// session continuing once the record is committed (H3).
+			if (rec.Move.State != provision.MoveLanding || rec.Move.Reason != "") && rec.Move.State != provision.MoveCommitted {
+				return refuse("the record is not this landing", nil)
+			}
+		case rec.Move.State != provision.MoveLanding:
 			return refuse("the record is not this landing", nil)
 		}
 		in := rec.Move.Inputs
 		if in == nil {
 			return refuse("no pinned inputs", nil)
+		}
+		if probeSpawn {
+			if in.Release == "" || id.Config != HeldConfigIdentity(in.BundleETags, in.OverlayETag).Config || id.Release != in.Release {
+				return refuse("the launch is not the pinned one", nil)
+			}
+			return nil
 		}
 		switch s.Action {
 		case movesActionHeldRelease:
@@ -502,4 +562,30 @@ func heldTimersReplacer(writes hostwrite.Config, reg *registry.Registry) func(ct
 		}
 		return schedule.SelectedTimers{Store: reg, Work: work, Context: ctx, Host: host}.ReplaceTimers(host, rows)
 	}
+}
+
+// movesCommittedSpawn is the committed wake's spawn (Plan 3 Task 7): the
+// ordinary launch identity, over a committed record of this move, accepted by
+// the committed input check.
+func movesCommittedSpawn(ctx context.Context, read MovesRecordReader, committed func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error, c *hostclaim.Claim, s hostbox.Selection, id hostwrite.Identity, refuse func(string, error) error) error {
+	if committed == nil {
+		return refuse("the committed launch has no input check", nil)
+	}
+	if !recoveryIdentityFits(s.Action, id) {
+		return refuse("the identity does not fit the action", nil)
+	}
+	if read == nil {
+		return refuse("no record reader", nil)
+	}
+	rec, err := read(ctx, c.Holder.Account, c.Holder.App, c.Host)
+	if err != nil {
+		return refuse("the record cannot be read", err)
+	}
+	if rec == nil || rec.Host != c.Host || rec.Move == nil || rec.Move.ID != s.Op || rec.Move.Incarnation != c.Holder.Incarnation || rec.Move.State != provision.MoveCommitted {
+		return refuse("the record is not this committed move", nil)
+	}
+	if err := committed(ctx, c, s, id); err != nil {
+		return refuse("the launch is not the committed one", err)
+	}
+	return nil
 }

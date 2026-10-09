@@ -559,6 +559,23 @@ type moveCfg struct {
 	SetNextDue        func(host string, due int64) error
 	RemoveVerifyEntry func(ctx context.Context, s release.Store, host string) error
 	WriteGen          func(path, generation string) error
+	// Probe is the landing's probe wake (Plan 3 Task 6): Task 5's
+	// activator.Service.ProbeWake. Nil in production, with a standing
+	// notice, until claim Plan 11's launcher (R10) and Plan 5 Task 9's
+	// arming exist; the landing then waits at restored.
+	Probe func(ctx context.Context, cfg activator.ProbeConfig) (activator.ProbeResult, error)
+	// ProbeLive is the activator's LiveProbe: the awake probe entry for a
+	// host, its op and admitted session. Nil in production with Probe.
+	ProbeLive func(host string) (op string, res activator.ProbeResult, ok bool)
+	// MarkProbeOpen is the activator's OpenProbeEntry: the target's open
+	// marks the probe's live entry open before it releases the hold, so an
+	// edge reload in between keeps it (Plan 3 Task 7). Nil in production
+	// with Probe.
+	MarkProbeOpen func(host, op string) bool
+	// ConfirmProbeOpen is the activator's ConfirmProbeOpened: called only
+	// once the open's release of the hold is proved, ending the probe entry's
+	// idle protection (final review, ruling 3). Nil in production with Probe.
+	ConfirmProbeOpen func(host, op string) bool
 	// landFault and parkFault are test seams: the landing's crash points
 	// and the park engine's (park.Engine.After). Nil in production.
 	landFault func(point string) error

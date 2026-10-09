@@ -331,7 +331,7 @@ func TestCutGoesBackToReadyWhenInputsMove(t *testing.T) {
 	h2.ready(t)
 	h2.cut(t)
 	now := h2.clock.Now()
-	if _, err := provision.SetRecordMove(ctx, h2.s, "bab", "app", p1Host, provision.MoveAdmit(g, now, 120, moves.CutDeadline(now, 120))); err != nil {
+	if _, err := provision.SetRecordMove(ctx, h2.s, "bab", "app", p1Host, provision.MoveAdmit(g, now, 120, moves.CutDeadline(now, 120), 3)); err != nil {
 		t.Fatal(err)
 	}
 	h2.bundle["default"] = "e9"
@@ -423,7 +423,7 @@ func TestCutRefusesAScopedHolder(t *testing.T) {
 	h2.ready(t)
 	h2.cut(t)
 	now := h2.clock.Now()
-	if _, err := provision.SetRecordMove(ctx, h2.s, "bab", "app", p1Host, provision.MoveAdmit(g, now, 120, moves.CutDeadline(now, 120))); err != nil {
+	if _, err := provision.SetRecordMove(ctx, h2.s, "bab", "app", p1Host, provision.MoveAdmit(g, now, 120, moves.CutDeadline(now, 120), 3)); err != nil {
 		t.Fatal(err)
 	}
 	h2.pass(t)
@@ -985,7 +985,7 @@ func TestCutDeadlinePassedReverts(t *testing.T) {
 		h.ready(t)
 		h.cut(t)
 		now := h.clock.Now()
-		if _, err := provision.SetRecordMove(ctx, h.s, "bab", "app", p1Host, provision.MoveAdmit(g, now, 120, moves.CutDeadline(now, 120))); err != nil {
+		if _, err := provision.SetRecordMove(ctx, h.s, "bab", "app", p1Host, provision.MoveAdmit(g, now, 120, moves.CutDeadline(now, 120), 3)); err != nil {
 			t.Fatal(err)
 		}
 		h.clock.Advance(2 * time.Minute)

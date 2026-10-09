@@ -663,8 +663,9 @@ func CompleteLocalPark(opID, box string, earlierStamp uint64) func(*Claim) error
 // admission records. holder.stamp, session and generation are not touched
 // (R10-3, H3).
 //
-// Idempotent under the op: a landing already committed returns nil and queues
-// nothing. A refused commit leaves the claim as it found it.
+// It follows probed only (platform-1e m-2). Idempotent under the op: a
+// landing already committed returns nil and queues nothing. A refused commit
+// leaves the claim as it found it.
 func Commit(opID, sourceRegion, sourceBox, targetRegion string, sourceScope, stagingScope ParkScope, newID func() string) func(*Claim) error {
 	return func(c *Claim) error {
 		if err := RequireOp(opID)(c); err != nil {
@@ -676,7 +677,10 @@ func Commit(opID, sourceRegion, sourceBox, targetRegion string, sourceScope, sta
 		if c.Op.Phase == PhaseCommitted {
 			return nil
 		}
-		if c.Op.Phase != "probing" && c.Op.Phase != "probed" {
+		// The commit follows probed only (platform-1e m-2): with Group D's
+		// adjacent-step rule (probing, probed, committed) the admitted
+		// session survives it.
+		if c.Op.Phase != PhaseLandingProbed {
 			return fmt.Errorf("%w: phase %q", ErrWrongState, c.Op.Phase)
 		}
 		if len(c.Op.Participants) != 2 || c.Op.Exec != c.Op.Participants[1] {

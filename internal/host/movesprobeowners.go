@@ -1,0 +1,1512 @@
+package host
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/genselect"
+	"github.com/carlosframework/platform/internal/hostbox"
+	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/moves/archive"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// The moves owners for a landing probe (moves Phase 1 Plan 3 Task 5c; claim
+// Plan 9 Group D, D5; rulings H2, H4, H13, H14, H16, H18). The claim's
+// dispatcher (ClaimOwnerDispatch) hands this owner set only the move kinds;
+// of those it serves exactly one shape, a landing probe: the claim at
+// landing/probing with this box executing as the move's target, the policy
+// a probe, the registry row held by the move. Everything else is refused
+// with hostbox.ErrUnsupported or hostbox.ErrChanged, before any lease, stop
+// or launch: the committed wake is Task 7's, the recoveries Plan 4's.
+//
+// The claim owns the admission, the restore, the launch, readiness,
+// replication and the publication sequence (claimwakeassembly.go). This
+// owner set supplies what moves knows:
+//
+//   - Select (read-only, before admission): the landing is still
+//     admissible (its deadline, the record attempt within what T11
+//     admitted, the install the record vouches for); the launch-input pin
+//     at spawn (§7.7, round-2 finding 14): the live release and the report
+//     of the selected launch's own environment are the pinned ones, else
+//     ProbeInputsChanged
+//     with the recorded sentence "configuration changed during the move",
+//     which the landing turns into its rollback (Task 6); then the
+//     admission per §7.14. The first probe is a cold admission into the
+//     prepared generation, the move id, after PreparedCheck (.files-gen and
+//     <dbPath>.gen name it and the holder's incarnation, and the journalled
+//     install manifest is the seal's N); its baseline is the build's pin
+//     (genselect.SelectPrepared, never an earlier stay's marker, H14); it
+//     keeps the flip's stamp and claims sealed coverage when the seal was
+//     built from the stopped database. A restarted attempt, once the move
+//     id is admitted, is a cold admission into a fresh generation: no kept
+//     stamp, no coverage, its baseline the prepared pin while the move id
+//     has published nothing and the certified remote (genselect.Select)
+//     once it has (H14). The launch identity is the pinned config and
+//     release (H4), CARLOS_MOVE_PROBE=1 is in the child's environment (H18)
+//     and the readiness path is the app's moves.ready_path (H12).
+//   - AdmissionEvidence: the same decisions and the same admissibility,
+//     re-derived and compared, pin included, against a baseline selected
+//     again, immediately before the CAS.
+//   - Materialize, before every start, under the admitted spawn selection,
+//     in the order ruled for C1 (fix round 1, finding 8): the held render
+//     and the held release, each under its own claim selection, held-config
+//     and held-release, through the existing held paths
+//     (appconfig.RenderHeldUnder, release.MaterializeHeldUnder) and
+//     MovesClaimPolicy's probing rows (H13), the render's etags compared
+//     with the pins before anything is selected or written; then the
+//     verified prepared marker, published under the admitted writer's
+//     fence; then the §5.1 start check (moves.StartCheck, not weakened)
+//     against the claim after the admission's CAS; only then the spawn.
+//   - Publish: Group D's call before replication finds the prepared marker
+//     Materialize published and records it; it writes only under the fence
+//     Materialize recorded for the session. The marker names the move id
+//     with the build's pin and install.json's digest, superseding the
+//     current marker (an earlier stay's, which Plan 2 keeps) by its exact
+//     ETag, or created when there is none. PublishFenced: a restarted
+//     attempt's fresh generation, after its own first root, as serving
+//     publishes it. PublicationEvidence: this process's receipt for the
+//     admitted session, read back.
+//
+// Production: nothing registers this owner set yet. The probe is unarmed in
+// production until Plan 5 Task 9 arms the parks; the tests use fakes.
+type movesProbeOwners struct {
+	// Claims is the claim store (the deployment store in production).
+	Claims  release.Store
+	Records MovesRecordReader
+	// ReadyPath is the app manifest's moves.ready_path, or "/".
+	ReadyPath           func(ctx context.Context, account, app string) (string, error)
+	Data                genselect.Reader
+	Bucket, Region, Box string
+	// DataDir is the root of the op journals (moves.JournalDir).
+	DataDir  string
+	FilesDir func(host string) (dir, envPath string)
+	Markers  ClaimMarkerStore
+	Route    func(host string) (*registry.Route, error)
+	// Launch is the held row's launch: the live executable, its digest,
+	// arguments, environment and version (the claim's launch snapshot).
+	Launch func(context.Context, registry.Route) (ClaimServingLaunch, error)
+	// EnvKey is the env report's HMAC key (moves.ReportKeyFromSecrets). The
+	// pin is checked against moves.ReportEnv(EnvKey, env) of the selected
+	// launch's own environment, so no report can be decoupled from what
+	// runs (fix round 1, finding 3). Normalisation contract: env is the
+	// launch's K=V list, last value wins (childEnv's dedupe), with the
+	// probe-only variables (probeOnlyVars: CARLOS_MOVE_PROBE) removed,
+	// since the source never ran with them and the probe adds
+	// CARLOS_MOVE_PROBE=1 after the pin. The production Launch must
+	// therefore be the env the readiness pin was reported over
+	// (ExecBackend.LaunchEnvironment's composition; claim Plan 10's launch
+	// accessor).
+	EnvKey []byte
+	// Admitted is the number of probe attempts T11 admitted (H10).
+	Admitted func(context.Context, *provision.Record) (int, error)
+	// Works selects a held action's claim work at the admitted capture
+	// (hostbox.WorkSource.SelectAt).
+	Works   func(ctx context.Context, host, action string, captured hostguard.Captured) (hostwrite.Work, error)
+	Render  func(ctx context.Context, rt registry.Route, op string, work func(appconfig.HeldRender) (hostwrite.Work, error)) (appconfig.HeldRender, error)
+	Release func(ctx context.Context, rt registry.Route, version string, work hostwrite.Work) error
+	NewID   func() string
+	Now     func() time.Time
+
+	mu        sync.Mutex
+	published map[string]ClaimPublicationReceipt
+	// fences are the admitted spawn selections Materialize ran under, by
+	// host and session: the live fence for the session's marker writes.
+	fences map[string]hostwrite.Work
+}
+
+var (
+	_ ClaimWakeInputs        = (*movesProbeOwners)(nil)
+	_ ClaimFencedPublication = (*movesProbeOwners)(nil)
+)
+
+// ProbeInputsChanged is a probe refused because a launch input is not the
+// one pinned at readiness. Reason is the landing's recorded rollback
+// sentence (provision.RollbackConfigChanged); the landing records it.
+type ProbeInputsChanged struct{ Reason string }
+
+func (e *ProbeInputsChanged) Error() string {
+	return "host: the probe's launch inputs are not the pinned ones: " + e.Reason
+}
+
+func probeInputsChanged() error {
+	return &ProbeInputsChanged{Reason: provision.RollbackConfigChanged}
+}
+
+// owners is the owner set's ClaimKindOwners.
+func (m *movesProbeOwners) owners() ClaimKindOwners {
+	return ClaimKindOwners{Inputs: m, AdmissionEvidence: m.AdmissionEvidence, PublicationEvidence: m.PublicationEvidence}
+}
+
+// MovesOwners is ClaimMovesOwners for the probe: this owner set and ops.
+// ProbeReady stays nil, so the claim binds its own probe readiness check
+// (claimProbeSocketReady: the declared path, 2xx only, a peer in the
+// started role's cgroup; H12).
+func (m *movesProbeOwners) MovesOwners(ops OperationAttempts) ClaimMovesOwners {
+	return ClaimMovesOwners{ClaimKindOwners: m.owners(), Operations: ops}
+}
+
+func (m *movesProbeOwners) valid() bool {
+	return m != nil && m.Claims != nil && m.Records != nil && m.ReadyPath != nil && m.Data != nil && m.Bucket != "" && m.Region != "" && m.Box != "" &&
+		m.DataDir != "" && m.FilesDir != nil && m.Markers != nil && m.Route != nil && m.Launch != nil && len(m.EnvKey) != 0 && m.Admitted != nil && m.Works != nil &&
+		m.Render != nil && m.Release != nil && m.NewID != nil && m.Now != nil
+}
+
+// probeLanding is what one landing probe's checks read.
+type probeLanding struct {
+	// committed is a landing wake after the commit (Plan 3 Task 7): the
+	// claim at landing/committed, the record committed.
+	committed bool
+	op        string
+	holder    *hostclaim.Holder
+	rec       *provision.Record
+	seal      moves.Seal
+	manifest  moves.InstallManifest
+}
+
+// landing checks that o is a landing probe this box may run and reads the
+// record, the seal and the journalled install manifest.
+func (m *movesProbeOwners) landing(ctx context.Context, o hostclaim.Observed) (probeLanding, error) {
+	var v probeLanding
+	if !m.valid() {
+		return v, hostwrite.ErrUnavailable
+	}
+	if o.Absent || o.Claim == nil || o.Claim.Holder == nil || o.Claim.Op.Kind != hostclaim.KindLanding {
+		return v, hostbox.ErrUnsupported
+	}
+	c := o.Claim
+	switch c.Op.Phase {
+	case hostclaim.PhaseLandingProbing:
+	case hostclaim.PhaseLandingCommitted:
+		v.committed = true
+	default:
+		return v, hostbox.ErrChanged
+	}
+	if c.Host != o.Host || c.Op.ID == "" || c.Op.Exec != m.Box || c.Op.Intent["target"] != m.Box ||
+		c.Op.Intent["source"] == m.Box || c.Op.Intent["to"] != m.Region || len(c.Op.Participants) != 2 || c.Op.Participants[1] != m.Box {
+		return v, hostbox.ErrChanged
+	}
+	for _, lost := range c.Lost {
+		if lost == m.Box {
+			return v, hostbox.ErrChanged
+		}
+	}
+	v.op, v.holder = c.Op.ID, c.Holder
+	rec, err := m.Records(ctx, v.holder.Account, v.holder.App, o.Host)
+	if err != nil {
+		return v, err
+	}
+	if rec == nil || rec.Host != o.Host || rec.Move == nil {
+		return v, hostbox.ErrChanged
+	}
+	mv := rec.Move
+	if mv.ID != v.op || mv.Incarnation != v.holder.Incarnation || mv.To != m.Region || mv.Inputs == nil || mv.Inputs.Release == "" {
+		return v, hostbox.ErrChanged
+	}
+	if v.committed {
+		if mv.State != provision.MoveCommitted {
+			return v, hostbox.ErrChanged
+		}
+	} else if mv.State != provision.MoveLanding || mv.LandingPhase != provision.LandProbing || mv.Reason != "" {
+		return v, hostbox.ErrChanged
+	}
+	v.rec = rec
+	if v.seal, err = journalledSeal(c); err != nil {
+		return v, err
+	}
+	j, err := moves.ReadJournal(m.DataDir, o.Host, v.op)
+	if err != nil {
+		return v, err
+	}
+	raw, ok := j.Steps[landStepInstall]
+	if !ok {
+		return v, fmt.Errorf("%w: the landing journalled no install manifest", hostbox.ErrChanged)
+	}
+	if err := json.Unmarshal([]byte(raw), &v.manifest); err != nil {
+		return v, fmt.Errorf("the journalled install manifest: %w", err)
+	}
+	if v.manifest.Op != v.op || v.manifest.Host != o.Host || v.manifest.N != v.seal.N || v.manifest.N == 0 || v.manifest.SnapshotKey == "" || v.manifest.SnapshotVersion == "" {
+		return v, fmt.Errorf("%w: the install manifest is not this move's build at the seal", hostbox.ErrChanged)
+	}
+	return v, nil
+}
+
+// heldRoute is the registry row the probe runs: this host, held by the move.
+func heldRoute(rt registry.Route, host, op string) error {
+	if rt.Host != host || !registry.IsHold(rt.Status) || rt.HoldOp != op || !filepath.IsAbs(rt.DBPath) {
+		return hostbox.ErrChanged
+	}
+	return nil
+}
+
+// firstAdmission reports whether the holder's writer is still the move's
+// source: the flip leaves the source's session in place, and every
+// admission on this box makes it the writer. A first admission is the
+// prepared one; any later one is a restarted attempt into a fresh
+// generation. It reads no admission history, so trimming cannot change it.
+func firstAdmission(h *hostclaim.Holder, box string) bool {
+	return h.WriterBox != box
+}
+
+// admissible is the landing's own word that an admission may happen now
+// (fix round 1, finding 1): before the landing's deadline (the earlier of
+// cut_deadline and landing_deadline, H8), at a record attempt within what
+// T11 admitted (H10), over the install the record vouches for.
+func (m *movesProbeOwners) admissible(ctx context.Context, v probeLanding) error {
+	mv := v.rec.Move
+	d, _ := landingDeadlineOf(mv)
+	if d == nil || !m.Now().Before(*d) {
+		return fmt.Errorf("%w: the landing is past its deadline", hostbox.ErrChanged)
+	}
+	admitted, err := m.Admitted(ctx, v.rec)
+	if err != nil {
+		return err
+	}
+	if mv.Landing == nil || mv.Landing.Attempts < 1 || mv.Landing.Attempts > moves.AttemptsFor(moves.ProbeLanding, admitted) {
+		return fmt.Errorf("%w: the record's probe attempt is not one T11 admitted", hostbox.ErrChanged)
+	}
+	if mv.Landing.InstalledDBSHA256 != "sha256:"+v.manifest.DBSHA256 {
+		return fmt.Errorf("%w: the record does not vouch for this install", hostbox.ErrChanged)
+	}
+	return nil
+}
+
+// probeOnlyVars are the variables the probe adds to the launch and the
+// readiness pin never saw.
+var probeOnlyVars = map[string]bool{"CARLOS_MOVE_PROBE": true}
+
+// envDigest is the env report digest of a launch environment, normalised
+// as EnvKey's comment states.
+func envDigest(key []byte, env []string) string {
+	vars := map[string]string{}
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || probeOnlyVars[k] {
+			continue
+		}
+		vars[k] = v
+	}
+	return moves.ReportEnv(key, vars).Digest
+}
+
+// manifestDigest is install.json's digest: the build writes the manifest
+// as json.Marshal of the journalled value (moves.BuildGeneration).
+func manifestDigest(m moves.InstallManifest) (string, error) {
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func manifestPin(m moves.InstallManifest) genselect.Pin {
+	return genselect.Pin{SnapshotKey: m.SnapshotKey, SnapshotVersion: m.SnapshotVersion, SnapshotTXID: m.N, SnapshotCRC64: m.SnapshotCRC64}
+}
+
+// landingMarker reports whether the location's current marker already
+// names this landing: the move id's verified prepared marker, or a fresh
+// generation proved to descend from the move's admission (descendsFromMove).
+// Anything else (an earlier stay's, though its cold admission on this box
+// and region is still in the history; another incarnation's) is superseded
+// by the prepared one, never taken for a restart (fix round 2, finding 8).
+func (m *movesProbeOwners) landingMarker(marker *genselect.Marker, host string, v probeLanding, digest string) bool {
+	h := v.holder
+	if marker == nil || marker.Incarnation != h.Incarnation || marker.Host != host || marker.Box != m.Box {
+		return false
+	}
+	if marker.Op == v.op {
+		return marker.Pin == manifestPin(v.manifest) && marker.ManifestSHA256 == digest
+	}
+	return m.descendsFromMove(h, marker.Op, v.op)
+}
+
+// descendsFromMove is positive proof that generation g is a restart of this
+// landing: walking back from g, each step a cold admission on this box and
+// region into the current generation, its predecessor chain reaches the
+// move's prepared generation (the admission into the move id itself, which
+// names the op). A chain that leaves this box or region, loops, or is
+// trimmed before the move id is no proof.
+func (m *movesProbeOwners) descendsFromMove(h *hostclaim.Holder, g, op string) bool {
+	seen := map[string]bool{}
+	for g != "" && g != op && !seen[g] {
+		seen[g] = true
+		found := false
+		for i := len(h.Admissions) - 1; i >= 0; i-- {
+			a := h.Admissions[i]
+			if a.Generation != g || a.Mode != "cold" {
+				continue
+			}
+			if a.Box != m.Box || a.Region != m.Region {
+				return false
+			}
+			g, found = a.Predecessor, true
+			break
+		}
+		if !found {
+			return false
+		}
+	}
+	if g != op {
+		return false
+	}
+	for _, a := range h.Admissions {
+		if a.Generation == op && a.Box == m.Box && a.Region == m.Region && a.Mode == "cold" {
+			return true
+		}
+	}
+	return false
+}
+
+// predecessorRegion is AdmitWriter's predecessor region: the last
+// admission's, or the move's source region before any.
+func predecessorRegion(h *hostclaim.Holder, from string) string {
+	if n := len(h.Admissions); n > 0 {
+		return h.Admissions[n-1].Region
+	}
+	return from
+}
+
+func (m *movesProbeOwners) request(host string, h *hostclaim.Holder) genselect.Request {
+	return genselect.Request{Bucket: m.Bucket, Region: m.Region, Host: host, Holder: *h}
+}
+
+func preparedPin(v probeLanding) genselect.PreparedPin {
+	// The build's own pin, from the journalled manifest.
+	return genselect.PreparedPin{Generation: v.op, SnapshotKey: v.manifest.SnapshotKey, SnapshotVersion: v.manifest.SnapshotVersion, SnapshotTXID: v.manifest.N, SnapshotCRC64: v.manifest.SnapshotCRC64}
+}
+
+func markerKey(h *hostclaim.Holder) string {
+	return strings.TrimSuffix(h.Location, "/") + "/generation.json"
+}
+
+// currentMarker is the location's current generation.json version, or nil.
+func (m *movesProbeOwners) currentMarker(ctx context.Context, h *hostclaim.Holder) (*claimMarkerVersion, error) {
+	key := markerKey(h)
+	versions, err := m.Data.ListVersions(ctx, m.Bucket, key)
+	if err != nil {
+		return nil, err
+	}
+	var current *claimMarkerVersion
+	for _, v := range versions {
+		if v.Key == key && v.IsLatest {
+			if current != nil || v.DeleteMarker {
+				return nil, hostbox.ErrChanged
+			}
+			current = &claimMarkerVersion{ID: v.VersionID, ETag: v.ETag}
+		}
+	}
+	return current, nil
+}
+
+// baseline is the admission's baseline (H14): the build's pin for the
+// prepared generation; for a restarted attempt, the prepared pin while the
+// location's marker is not this landing's (the move id published nothing
+// beyond the build; an earlier stay's pin is never a baseline), and the
+// certified remote once it is.
+func (m *movesProbeOwners) baseline(ctx context.Context, host string, v probeLanding, prepared bool) (*genselect.Plan, error) {
+	if prepared {
+		return genselect.SelectPrepared(ctx, m.Data, m.request(host, v.holder), preparedPin(v))
+	}
+	digest, err := manifestDigest(v.manifest)
+	if err != nil {
+		return nil, err
+	}
+	marker, err := m.readMarker(ctx, v.holder)
+	if err != nil {
+		return nil, err
+	}
+	if !m.landingMarker(marker, host, v, digest) {
+		return genselect.SelectPrepared(ctx, m.Data, m.request(host, v.holder), preparedPin(v))
+	}
+	return genselect.Select(ctx, m.Data, m.request(host, v.holder))
+}
+
+// localMarkers reads .files-gen (nil when absent) and <dbPath>.gen ("" when
+// absent).
+func (m *movesProbeOwners) localMarkers(host, dbPath string) (*moves.FilesGen, string, error) {
+	dir, _ := m.FilesDir(host)
+	if !filepath.IsAbs(dir) {
+		return nil, "", hostwrite.ErrUnavailable
+	}
+	var files *moves.FilesGen
+	raw, err := os.ReadFile(filepath.Join(dir, archive.MarkerName))
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return nil, "", err
+	default:
+		var fg moves.FilesGen
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&fg); err != nil {
+			return nil, "", fmt.Errorf("%w: %v", moves.ErrStartFiles, err)
+		}
+		files = &fg
+	}
+	db, err := hostbox.ReadGenerationMarker(dbPath + ".gen")
+	if err != nil {
+		return nil, "", err
+	}
+	return files, db, nil
+}
+
+// launchIdentity is the probe's spawn identity (H4): the pinned config and
+// release, bound to the record by MovesClaimPolicy.
+func launchIdentity(in *provision.MoveInputs) hostwrite.Identity {
+	return hostwrite.Identity{Config: HeldConfigIdentity(in.BundleETags, in.OverlayETag).Config, Release: in.Release}
+}
+
+// probeEnv is the launch environment with CARLOS_MOVE_PROBE=1 (H18), the
+// one entry for that name.
+func probeEnv(env []string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, "CARLOS_MOVE_PROBE=") {
+			out = append(out, kv)
+		}
+	}
+	return append(out, "CARLOS_MOVE_PROBE=1")
+}
+
+// Select chooses the probe's launch inputs and admission. It is read-only.
+func (m *movesProbeOwners) Select(ctx context.Context, rt registry.Route, o hostclaim.Observed, p activator.StartPolicy) (ClaimLaunchInputs, error) {
+	v, err := m.landing(ctx, o)
+	if err != nil {
+		return ClaimLaunchInputs{}, err
+	}
+	if v.committed {
+		if p.Probe || p.Prepared != nil || p.Inputs != nil {
+			return ClaimLaunchInputs{}, hostbox.ErrUnsupported
+		}
+		return m.selectCommitted(ctx, rt, o, v)
+	}
+	if !p.Probe {
+		return ClaimLaunchInputs{}, hostbox.ErrUnsupported
+	}
+	pins := v.rec.Move.Inputs
+	if (p.Inputs != nil && !reflect.DeepEqual(*p.Inputs, *pins)) || (p.Prepared != nil && *p.Prepared != v.manifest) {
+		return ClaimLaunchInputs{}, hostbox.ErrChanged
+	}
+	if err := heldRoute(rt, o.Host, v.op); err != nil {
+		return ClaimLaunchInputs{}, err
+	}
+	if err := m.admissible(ctx, v); err != nil {
+		return ClaimLaunchInputs{}, err
+	}
+	h := v.holder
+	prepared := firstAdmission(h, m.Box)
+	admission := hostclaim.Admission{ObservedOpID: v.op, ObservedPhase: o.Claim.Op.Phase, ObservedSession: h.Session, ObservedGeneration: h.Generation, Box: m.Box, Mode: "cold",
+		KeepStamp: h.Stamp > h.Session, Region: m.Region, PredecessorRegion: predecessorRegion(h, v.rec.Move.From)}
+	if prepared {
+		files, db, err := m.localMarkers(o.Host, rt.DBPath)
+		if err != nil {
+			return ClaimLaunchInputs{}, err
+		}
+		if err := moves.PreparedCheck(v.op, *h, files, db); err != nil {
+			return ClaimLaunchInputs{}, err
+		}
+		admission.NewGeneration = v.op
+		if v.seal.FromDB {
+			admission.Coverage = "sealed"
+		}
+	} else {
+		admission.NewGeneration = m.NewID()
+		if admission.NewGeneration == v.op || !claimFreshGeneration(h, admission.NewGeneration) {
+			return ClaimLaunchInputs{}, hostwrite.ErrUnavailable
+		}
+	}
+	plan, err := m.baseline(ctx, o.Host, v, prepared)
+	if err != nil {
+		return ClaimLaunchInputs{}, err
+	}
+	admission.RemoteMaxTXID = plan.MaxTXID
+	ready, err := m.ReadyPath(ctx, h.Account, h.App)
+	if err != nil {
+		return ClaimLaunchInputs{}, err
+	}
+	// The launch-input pin at spawn: the authoritative check, after
+	// readiness's (Plan 2's configured), since the inputs can change between.
+	l, err := m.Launch(ctx, rt)
+	if err != nil {
+		return ClaimLaunchInputs{}, err
+	}
+	if !filepath.IsAbs(l.Executable) || !claimHexDigest(l.ExecutableSHA256) || l.Version == "" {
+		return ClaimLaunchInputs{}, hostwrite.ErrUnavailable
+	}
+	if l.Version != pins.Release {
+		return ClaimLaunchInputs{}, probeInputsChanged()
+	}
+	if pins.EnvReport == "" || envDigest(m.EnvKey, l.Env) != pins.EnvReport {
+		return ClaimLaunchInputs{}, probeInputsChanged()
+	}
+	return ClaimLaunchInputs{Roles: []string{"main"}, Identity: launchIdentity(pins), Baseline: plan, Admission: admission,
+		Executable: l.Executable, ExecutableSHA256: l.ExecutableSHA256, Args: append([]string(nil), l.Args...), Env: probeEnv(l.Env),
+		DBPath: rt.DBPath, Version: l.Version, Limit: l.Limit, Prepared: prepared, ReadyPath: ready}, nil
+}
+
+// AdmissionEvidence re-derives Select's admission against the observation
+// and a baseline selected again, immediately before the admission's CAS.
+func (m *movesProbeOwners) AdmissionEvidence(ctx context.Context, o hostclaim.Observed, in hostclaim.Admission, baseline *genselect.Plan) error {
+	v, err := m.landing(ctx, o)
+	if err != nil {
+		return err
+	}
+	if v.committed {
+		return m.committedEvidence(ctx, o, v, in, baseline)
+	}
+	if err := m.admissible(ctx, v); err != nil {
+		return err
+	}
+	h := v.holder
+	if in.ObservedOpID != v.op || in.ObservedPhase != o.Claim.Op.Phase || in.ObservedSession != h.Session || in.ObservedGeneration != h.Generation || in.Box != m.Box || in.Region != m.Region ||
+		in.Mode != "cold" || in.PredecessorCertified || in.LossID != "" || len(in.AdditionalWritesLost) != 0 || in.KeepStamp != (h.Stamp > h.Session) ||
+		in.PredecessorRegion != predecessorRegion(h, v.rec.Move.From) || baseline == nil || in.RemoteMaxTXID != baseline.MaxTXID {
+		return hostbox.ErrChanged
+	}
+	prepared := firstAdmission(h, m.Box)
+	switch {
+	case prepared:
+		coverage := ""
+		if v.seal.FromDB {
+			coverage = "sealed"
+		}
+		pin := manifestPin(v.manifest)
+		if in.NewGeneration != v.op || in.Coverage != coverage || baseline.Generation != v.op || baseline.Pin == nil || *baseline.Pin != pin ||
+			baseline.MaxTXID != v.manifest.N || v.manifest.N != v.seal.N {
+			return hostbox.ErrChanged
+		}
+		rt, err := m.route(o.Host, v.op)
+		if err != nil {
+			return err
+		}
+		files, db, err := m.localMarkers(o.Host, rt.DBPath)
+		if err != nil {
+			return err
+		}
+		if err := moves.PreparedCheck(v.op, *h, files, db); err != nil {
+			return err
+		}
+	default:
+		if in.NewGeneration == v.op || !claimFreshGeneration(h, in.NewGeneration) || in.Coverage != "" {
+			return hostbox.ErrChanged
+		}
+	}
+	fresh, err := m.baseline(ctx, o.Host, v, prepared)
+	if err != nil {
+		return err
+	}
+	if fresh.Generation != baseline.Generation || fresh.MaxTXID != baseline.MaxTXID || !reflect.DeepEqual(fresh.Files, baseline.Files) || !reflect.DeepEqual(fresh.Pin, baseline.Pin) {
+		return hostbox.ErrChanged
+	}
+	return nil
+}
+
+func (m *movesProbeOwners) route(host, op string) (registry.Route, error) {
+	rt, err := m.Route(host)
+	if err != nil {
+		return registry.Route{}, err
+	}
+	if rt == nil {
+		return registry.Route{}, hostbox.ErrChanged
+	}
+	if err := heldRoute(*rt, host, op); err != nil {
+		return registry.Route{}, err
+	}
+	return *rt, nil
+}
+
+// admittedProbe checks that o is the admitted probe session in's admission
+// made: this box writes the admission's new generation.
+func admittedProbe(o hostclaim.Observed, in ClaimLaunchInputs, box string) error {
+	h := o.Claim.Holder
+	if h.WriterBox != box || h.Generation != in.Admission.NewGeneration || h.Generation == "" {
+		return hostbox.ErrChanged
+	}
+	return nil
+}
+
+// heldIdentityWork runs its work under the held write's own identity.
+type heldIdentityWork struct {
+	Work hostwrite.Work
+	ID   hostwrite.Identity
+}
+
+func (w heldIdentityWork) With(ctx context.Context, _ hostwrite.Identity, fn func() error) error {
+	if w.Work == nil {
+		return hostwrite.ErrUnavailable
+	}
+	return w.Work.With(ctx, w.ID, fn)
+}
+
+// Materialize runs before every start of the admitted probe, in the ruled
+// order: the held render (its etags compared with the pins before anything
+// is selected or written) and the held release under their own selections,
+// the launch environment's pin again over the exact env that will run, the
+// verified prepared marker under the admitted writer's fence, then the
+// start check. The spawn follows only if all of it passed.
+func (m *movesProbeOwners) Materialize(ctx context.Context, o hostclaim.Observed, in ClaimLaunchInputs, work hostwrite.Work) error {
+	v, err := m.landing(ctx, o)
+	if err != nil {
+		return err
+	}
+	if err := admittedProbe(o, in, m.Box); err != nil {
+		return err
+	}
+	if work == nil {
+		return hostwrite.ErrUnavailable
+	}
+	if v.committed {
+		return m.materializeCommitted(ctx, o, v, in, work)
+	}
+	pins := v.rec.Move.Inputs
+	if in.Identity != launchIdentity(pins) {
+		return hostbox.ErrChanged
+	}
+	fence := writerFence(work, in.Identity)
+	// The admitted spawn selection still holds under the launch identity.
+	if err := fence(ctx); err != nil {
+		return err
+	}
+	rt, err := m.route(o.Host, v.op)
+	if err != nil {
+		return err
+	}
+	if rt.DBPath != in.DBPath {
+		return hostbox.ErrChanged
+	}
+	h := v.holder
+	captured := hostguard.Captured{Incarnation: h.Incarnation, Stamp: h.Stamp}
+	hr, err := m.Render(ctx, rt, v.op, func(pre appconfig.HeldRender) (hostwrite.Work, error) {
+		// The pin decides before any selection or write (fix round 1,
+		// finding 4): a changed configuration is the landing's rollback
+		// sentence, never the policy's refusal of the write.
+		if !sameBundle(pre.BundleETags, pins.BundleETags) || pre.OverlayETag != pins.OverlayETag {
+			return nil, probeInputsChanged()
+		}
+		w, err := m.Works(ctx, o.Host, movesActionHeldConfig, captured)
+		if err != nil {
+			return nil, err
+		}
+		return heldIdentityWork{Work: w, ID: HeldConfigIdentity(pre.BundleETags, pre.OverlayETag)}, nil
+	})
+	if err != nil {
+		return err
+	}
+	if !sameBundle(hr.BundleETags, pins.BundleETags) || hr.OverlayETag != pins.OverlayETag {
+		return probeInputsChanged()
+	}
+	released, err := m.Works(ctx, o.Host, movesActionHeldRelease, captured)
+	if err != nil {
+		return err
+	}
+	if err := m.Release(ctx, rt, pins.Release, heldIdentityWork{Work: released, ID: hostwrite.Identity{Release: pins.Release}}); err != nil {
+		return err
+	}
+	if envDigest(m.EnvKey, in.Env) != pins.EnvReport {
+		return probeInputsChanged()
+	}
+	m.recordFence(o.Host, h.Session, work)
+	receipt, err := m.preparedMarker(ctx, o.Host, v, fence)
+	if err != nil {
+		return err
+	}
+	if in.Prepared {
+		m.record(o.Host, h.Session, receipt)
+	}
+	if err := m.repairFilesGen(ctx, o, v, work, in.Identity); err != nil {
+		return err
+	}
+	return m.startCheck(ctx, o, in)
+}
+
+// writerFence is the admitted writer's live fence over its spawn selection:
+// the attempt's lease, the session, stamp and generation, and the policy,
+// checked afresh on every call (claimLeaseWork over hostbox's selection).
+func writerFence(work hostwrite.Work, id hostwrite.Identity) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return work.With(ctx, id, func() error { return nil })
+	}
+}
+
+// preparedMarker establishes the verified prepared marker under fence: the
+// install.json the build wrote is the journalled manifest, and the location's
+// generation.json names this landing (left as it is) or is superseded by the
+// move id's marker with the build's pin and that manifest's digest, by
+// If-Match on the current version or If-None-Match when there is none. The
+// store runs fence before every request attempt. It returns the receipt for
+// the move id's marker, or the zero receipt when a later landing generation's
+// marker is current.
+func (m *movesProbeOwners) preparedMarker(ctx context.Context, host string, v probeLanding, fence func(context.Context) error) (ClaimPublicationReceipt, error) {
+	h := v.holder
+	digest, err := manifestDigest(v.manifest)
+	if err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	bounded, cancel := context.WithTimeout(ctx, hostbox.RequestLimit)
+	defer cancel()
+	if err := m.verifyInstall(bounded, h, v, digest); err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	pin := manifestPin(v.manifest)
+	root := genselect.File{Key: v.manifest.SnapshotKey, VersionID: v.manifest.SnapshotVersion, Level: 9, MinTXID: 1, MaxTXID: v.manifest.N}
+	current, err := m.currentMarker(bounded, h)
+	if err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	if current != nil {
+		marker, err := m.readMarker(bounded, h)
+		if err != nil {
+			return ClaimPublicationReceipt{}, err
+		}
+		if m.landingMarker(marker, host, v, digest) {
+			if marker.Op != v.op {
+				return ClaimPublicationReceipt{}, nil
+			}
+			return ClaimPublicationReceipt{MarkerVersion: current.ID, Root: root}, nil
+		}
+	}
+	body, err := json.Marshal(genselect.Marker{Op: v.op, Incarnation: h.Incarnation, Host: host, Box: m.Box, InstalledAt: m.Now().UTC(), ManifestSHA256: digest, Pin: pin})
+	if err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	expected := ""
+	if current != nil {
+		expected = current.ETag
+	}
+	if err := fence(bounded); err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	version, err := m.Markers.PutMarker(bounded, m.Bucket, markerKey(h), body, expected, fence)
+	if err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	if version == "" {
+		return ClaimPublicationReceipt{}, hostwrite.ErrUnavailable
+	}
+	return ClaimPublicationReceipt{MarkerVersion: version, Root: root}, nil
+}
+
+// verifyInstall requires the generation's current install.json to be the
+// journalled manifest, byte for byte (its digest is the marker's).
+func (m *movesProbeOwners) verifyInstall(ctx context.Context, h *hostclaim.Holder, v probeLanding, digest string) error {
+	key := moves.InstallManifestKey(moves.GenerationPrefix(h.Location, v.op))
+	versions, err := m.Data.ListVersions(ctx, m.Bucket, key)
+	if err != nil {
+		return err
+	}
+	id := ""
+	for _, ver := range versions {
+		if ver.Key == key && ver.IsLatest && !ver.DeleteMarker {
+			id = ver.VersionID
+		}
+	}
+	if id == "" {
+		return fmt.Errorf("%w: the generation has no install.json", hostbox.ErrChanged)
+	}
+	raw, err := m.Data.GetVersion(ctx, m.Bucket, key, id)
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(raw)
+	if hex.EncodeToString(sum[:]) != digest {
+		return fmt.Errorf("%w: install.json is not the journalled manifest", hostbox.ErrChanged)
+	}
+	return nil
+}
+
+// startCheck is §5.1's check against the claim after the admission's CAS,
+// read fresh: generation.json from this region's location, .files-gen and
+// <dbPath>.gen from this box.
+func (m *movesProbeOwners) startCheck(ctx context.Context, o hostclaim.Observed, in ClaimLaunchInputs) error {
+	fresh, err := hostclaim.Read(ctx, m.Claims, o.Host)
+	if err != nil {
+		return err
+	}
+	if !claimSameWriter(o, fresh, hostclaim.SessionContinues) {
+		return hostbox.ErrChanged
+	}
+	marker, err := m.readMarker(ctx, fresh.Claim.Holder)
+	if err != nil {
+		return err
+	}
+	files, db, err := m.localMarkers(o.Host, in.DBPath)
+	if err != nil {
+		return err
+	}
+	return moves.StartCheck(fresh.Claim, marker, files, db)
+}
+
+// readMarker is the location's current generation.json, nil when absent.
+func (m *movesProbeOwners) readMarker(ctx context.Context, h *hostclaim.Holder) (*genselect.Marker, error) {
+	current, err := m.currentMarker(ctx, h)
+	if err != nil || current == nil {
+		return nil, err
+	}
+	raw, err := m.Data.GetVersion(ctx, m.Bucket, markerKey(h), current.ID)
+	if err != nil {
+		return nil, err
+	}
+	var marker genselect.Marker
+	if err := json.Unmarshal(raw, &marker); err != nil {
+		return nil, fmt.Errorf("%w: %v", moves.ErrStartMarker, err)
+	}
+	return &marker, nil
+}
+
+// EmptyAuthority: a move never admits the empty bootstrap.
+func (m *movesProbeOwners) EmptyAuthority(context.Context, hostclaim.Observed, ClaimLaunchInputs) error {
+	return hostbox.ErrUnsupported
+}
+
+// Publish is Group D's call for a prepared admission, before replication.
+// Materialize has already published the verified prepared marker; this
+// finds it and records the receipt. It writes only under the fence
+// Materialize recorded for the admitted session, and refuses without one.
+func (m *movesProbeOwners) Publish(ctx context.Context, o hostclaim.Observed, in ClaimLaunchInputs) error {
+	v, err := m.landing(ctx, o)
+	if err != nil {
+		return err
+	}
+	if err := admittedProbe(o, in, m.Box); err != nil {
+		return err
+	}
+	h := v.holder
+	if !in.Prepared || in.Admission.NewGeneration != v.op {
+		return hostbox.ErrChanged
+	}
+	m.mu.Lock()
+	work := m.fences[claimPublishedKey(o.Host, h.Session)]
+	m.mu.Unlock()
+	if work == nil {
+		return fmt.Errorf("%w: no admitted writer's fence for session %d", hostbox.ErrChanged, h.Session)
+	}
+	receipt, err := m.preparedMarker(ctx, o.Host, v, writerFence(work, in.Identity))
+	if err != nil {
+		return err
+	}
+	if receipt.MarkerVersion == "" {
+		return hostbox.ErrChanged
+	}
+	m.record(o.Host, h.Session, receipt)
+	return nil
+}
+
+// PublishFenced writes a restarted attempt's fresh generation marker after
+// the session's own first root, under the publisher's fence, as the claim's
+// serving publisher does (claimServingOwners.PublishFenced).
+func (m *movesProbeOwners) PublishFenced(ctx context.Context, o hostclaim.Observed, in ClaimLaunchInputs, pub ClaimPublication) (ClaimPublicationReceipt, error) {
+	v, err := m.landing(ctx, o)
+	if err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	if err := admittedProbe(o, in, m.Box); err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	if pub.Sync == nil || pub.Check == nil {
+		return ClaimPublicationReceipt{}, hostwrite.ErrUnavailable
+	}
+	h := v.holder
+	if in.Prepared || h.Generation == v.op {
+		return ClaimPublicationReceipt{}, hostbox.ErrChanged
+	}
+	// The admitted writer's spawn selection, recorded by Materialize: the
+	// fence the local files marker is refreshed under (fix round 1).
+	m.mu.Lock()
+	work := m.fences[claimPublishedKey(o.Host, h.Session)]
+	m.mu.Unlock()
+	if work == nil {
+		return ClaimPublicationReceipt{}, fmt.Errorf("%w: no admitted writer's fence for session %d", hostbox.ErrChanged, h.Session)
+	}
+	// The files on disk must be the landing's before anything is published,
+	// and their content is recorded as this generation's install record
+	// (fix round 3): the digest the refresh, and any later repair, compare.
+	var digest string
+	if err := work.With(ctx, in.Identity, func() error {
+		if err := m.verifyFiles(o.Host, v); err != nil {
+			return err
+		}
+		var err error
+		digest, err = m.filesDigest(o.Host)
+		return err
+	}); err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	if err := m.recordFilesDigest(o.Host, v.op, h.Generation, digest); err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	if err := pub.Sync(ctx); err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	bounded, cancel := context.WithTimeout(ctx, hostbox.RequestLimit)
+	defer cancel()
+	plan, err := genselect.Select(bounded, m.Data, m.request(o.Host, h))
+	if err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	// Only this session's bound replica client writes under the fresh
+	// generation, so its root is the session's own acknowledged upload.
+	if plan.Generation != h.Generation || plan.Root == nil || plan.Root.MinTXID != 1 || plan.Root.VersionID == "" {
+		return ClaimPublicationReceipt{}, hostbox.ErrChanged
+	}
+	root := *plan.Root
+	current, err := m.currentMarker(bounded, h)
+	if err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	if current != nil && plan.Marker != nil && plan.MarkerVersion == current.ID && plan.Marker.Op == h.Generation {
+		if plan.Marker.Box != m.Box || plan.Marker.Incarnation != h.Incarnation {
+			return ClaimPublicationReceipt{}, hostbox.ErrChanged
+		}
+		receipt := ClaimPublicationReceipt{MarkerVersion: current.ID, Root: root}
+		if err := m.refreshFilesGen(ctx, o.Host, v, work, in.Identity, digest); err != nil {
+			return ClaimPublicationReceipt{}, err
+		}
+		m.record(o.Host, h.Session, receipt)
+		return receipt, nil
+	}
+	body, err := json.Marshal(genselect.Marker{Op: h.Generation, Incarnation: h.Incarnation, Host: o.Host, Box: m.Box, InstalledAt: m.Now().UTC()})
+	if err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	expected := ""
+	if current != nil {
+		expected = current.ETag
+	}
+	if err := pub.Check(bounded); err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	version, err := m.Markers.PutMarker(bounded, m.Bucket, markerKey(h), body, expected, pub.Check)
+	if err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	if version == "" {
+		return ClaimPublicationReceipt{}, hostwrite.ErrUnavailable
+	}
+	receipt := ClaimPublicationReceipt{MarkerVersion: version, Root: root}
+	if err := m.refreshFilesGen(ctx, o.Host, v, work, in.Identity, digest); err != nil {
+		return ClaimPublicationReceipt{}, err
+	}
+	m.record(o.Host, h.Session, receipt)
+	return receipt, nil
+}
+
+// recordFence keeps the admitted spawn selection Materialize ran under, by
+// host and session: the writer's fence for that session's marker writes and
+// its files marker refresh.
+func (m *movesProbeOwners) recordFence(host string, session uint64, work hostwrite.Work) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.fences == nil {
+		m.fences = map[string]hostwrite.Work{}
+	}
+	m.fences[claimPublishedKey(host, session)] = work
+}
+
+// verifyFiles requires the files directory and <host>.env on disk to be the
+// ones the landing placed: the install receipt's identities
+// (landStepFilesPlaced). Anything else fails the publication.
+func (m *movesProbeOwners) verifyFiles(host string, v probeLanding) error {
+	j, err := moves.ReadJournal(m.DataDir, host, v.op)
+	if err != nil {
+		return err
+	}
+	placed, err := journalledStaged(j, landStepFilesPlaced)
+	if err != nil {
+		return fmt.Errorf("%w: %v", hostbox.ErrChanged, err)
+	}
+	dir, env := m.FilesDir(host)
+	if ok, err := sameIdentity(dir, placed.Files); err != nil || !ok {
+		return fmt.Errorf("%w: %s is not the files directory the landing placed (%v)", hostbox.ErrChanged, dir, err)
+	}
+	if placed.Env != "" {
+		if ok, err := sameIdentity(env, placed.Env); err != nil || !ok {
+			return fmt.Errorf("%w: %s is not the environment file the landing placed (%v)", hostbox.ErrChanged, env, err)
+		}
+	}
+	return nil
+}
+
+// refreshFilesGen points .files-gen at the published generation (fix round
+// 1, finding 1), inside the admitted writer's fence, after the files on disk
+// are proved the landing's again: the files are the same bytes the move
+// installed, and the generation that now owns them is the one just
+// published. Task 4's start check is unchanged: the next admission's cold
+// predecessor is this generation. <dbPath>.gen needs no refresh: every cold
+// restore rewrites it to the admitted generation (H11).
+func (m *movesProbeOwners) refreshFilesGen(ctx context.Context, host string, v probeLanding, work hostwrite.Work, id hostwrite.Identity, digest string) error {
+	h := v.holder
+	marker, err := json.Marshal(moves.FilesGen{Op: h.Generation, Incarnation: h.Incarnation})
+	if err != nil {
+		return err
+	}
+	dir, _ := m.FilesDir(host)
+	return work.With(ctx, id, func() error {
+		if err := m.verifyFilesContent(host, v, digest); err != nil {
+			return err
+		}
+		if err := syncPath(dir); err != nil {
+			return err
+		}
+		return writeFileAtomic(filepath.Join(dir, archive.MarkerName), marker, 0o644)
+	})
+}
+
+// filesPlainStep is the op journal step a published generation's files
+// digest is recorded under: its install record (fix round 3).
+const filesPlainStep = "files_plain_"
+
+// filesDigest is the files tree's plain digest, the landing's own measure
+// (archive.PlainDigest over the files directory and <host>.env; .files-gen
+// is not part of it). The tree is capped at 256 MiB.
+func (m *movesProbeOwners) filesDigest(host string) (string, error) {
+	dir, env := m.FilesDir(host)
+	plain, _, _, err := archivePlainDigest(dir, env)
+	if err != nil {
+		return "", err
+	}
+	if plain == "" {
+		return "", fmt.Errorf("%w: the files tree has no digest", hostbox.ErrChanged)
+	}
+	return plain, nil
+}
+
+// recordFilesDigest journals generation g's files digest, the install record
+// a later repair compares. A different digest already recorded for g is a
+// conflict.
+func (m *movesProbeOwners) recordFilesDigest(host, op, g, digest string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, err := moves.ReadJournal(m.DataDir, host, op)
+	if err != nil {
+		return err
+	}
+	if have, ok := j.Steps[filesPlainStep+g]; ok {
+		if have != digest {
+			return fmt.Errorf("%w: generation %s recorded other files", hostbox.ErrChanged, g)
+		}
+		return nil
+	}
+	j.Mark(filesPlainStep+g, digest)
+	return j.Write(m.DataDir)
+}
+
+// recordedFilesDigest is generation g's recorded files digest: the move id's
+// is the source's stopped baseline the landing installed (Move.Source.Files);
+// a later generation's is the one its publication journalled. false when
+// none is recorded.
+func (m *movesProbeOwners) recordedFilesDigest(host string, v probeLanding, g string) (string, bool) {
+	if g == v.op {
+		src := v.rec.Move.Source
+		if src == nil || src.Files == nil || src.Files.Plain == "" {
+			return "", false
+		}
+		return src.Files.Plain, true
+	}
+	j, err := moves.ReadJournal(m.DataDir, host, v.op)
+	if err != nil {
+		return "", false
+	}
+	d, ok := j.Steps[filesPlainStep+g]
+	return d, ok && d != ""
+}
+
+// verifyFilesContent requires both the landing's placement (identity) and
+// the recorded content (the plain digest): never identity alone.
+func (m *movesProbeOwners) verifyFilesContent(host string, v probeLanding, want string) error {
+	if want == "" {
+		return fmt.Errorf("%w: no recorded files digest", hostbox.ErrChanged)
+	}
+	if err := m.verifyFiles(host, v); err != nil {
+		return err
+	}
+	got, err := m.filesDigest(host)
+	if err != nil {
+		return err
+	}
+	if got != want {
+		return fmt.Errorf("%w: the files on disk are not the recorded ones", hostbox.ErrChanged)
+	}
+	return nil
+}
+
+func (m *movesProbeOwners) record(host string, session uint64, receipt ClaimPublicationReceipt) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.published == nil {
+		m.published = map[string]ClaimPublicationReceipt{}
+	}
+	m.published[claimPublishedKey(host, session)] = receipt
+}
+
+// PublicationEvidence requires this process's receipt for the admitted
+// session: the current marker is exactly the version it wrote, naming the
+// holder's generation, incarnation, host and this box (and, for the move
+// id, the build's pin), and the root it named still exists, current.
+func (m *movesProbeOwners) PublicationEvidence(ctx context.Context, o hostclaim.Observed) error {
+	v, err := m.landing(ctx, o)
+	if err != nil {
+		return err
+	}
+	h := v.holder
+	if h.WriterBox != m.Box {
+		return hostbox.ErrChanged
+	}
+	m.mu.Lock()
+	receipt, ok := m.published[claimPublishedKey(o.Host, h.Session)]
+	m.mu.Unlock()
+	prefix, err := hostbox.GenerationPrefix(*h)
+	if !ok || err != nil || receipt.MarkerVersion == "" || receipt.Root.VersionID == "" || !strings.HasPrefix(receipt.Root.Key, prefix) {
+		return hostbox.ErrChanged
+	}
+	plan, err := genselect.Select(ctx, m.Data, m.request(o.Host, h))
+	if err != nil {
+		return err
+	}
+	if plan.Generation != h.Generation || plan.Marker == nil || plan.MarkerVersion != receipt.MarkerVersion || plan.Marker.Op != h.Generation || plan.Marker.Box != m.Box || plan.Marker.Incarnation != h.Incarnation || plan.Marker.Host != o.Host {
+		return hostbox.ErrChanged
+	}
+	if h.Generation == v.op {
+		digest, err := manifestDigest(v.manifest)
+		if err != nil {
+			return err
+		}
+		if plan.Marker.Pin != manifestPin(v.manifest) || plan.Marker.ManifestSHA256 != digest {
+			return hostbox.ErrChanged
+		}
+	}
+	versions, err := m.Data.ListVersions(ctx, m.Bucket, receipt.Root.Key)
+	if err != nil {
+		return err
+	}
+	exact, current := false, false
+	for _, ver := range versions {
+		if ver.Key != receipt.Root.Key || ver.DeleteMarker {
+			continue
+		}
+		exact = exact || ver.VersionID == receipt.Root.VersionID
+		current = current || ver.IsLatest
+	}
+	if !exact || !current {
+		return hostbox.ErrChanged
+	}
+	return nil
+}
+
+// The committed wake (Plan 3 Task 7; Task 5's concern). After the commit the
+// claim stays landing/committed until the source's finalization closes the
+// move, and Group D admits a landing wake there (K6's committed row). A wake
+// happens only when no process serves the host: the probe's own entry, while
+// it lives, is the serving process and is never restarted. The wake is a
+// cold admission into a fresh generation from the certified remote (the
+// landing's published marker, genselect.Select), continuing the admitted
+// session's generation: no kept stamp, no coverage. It launches the row's
+// ordinary launch (the claim's launch snapshot, its own identity, which
+// MovesClaimPolicyWithInputs's committed check accepts), never the probe
+// variable, and the held inputs are not rendered again: after the open the
+// row is config sync's.
+
+// committedRoute is the row a committed wake runs: this host's, held by the
+// move until the open, then ready.
+func committedRoute(rt registry.Route, host, op string) error {
+	if rt.Host != host || !filepath.IsAbs(rt.DBPath) {
+		return hostbox.ErrChanged
+	}
+	if (registry.IsHold(rt.Status) && rt.HoldOp == op) || (rt.Status == "ready" && rt.HoldOp == "") {
+		return nil
+	}
+	return hostbox.ErrChanged
+}
+
+// withoutProbeVars is a launch environment with the probe-only variables
+// removed.
+func withoutProbeVars(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if k, _, _ := strings.Cut(kv, "="); !probeOnlyVars[k] {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+func (m *movesProbeOwners) committedAdmission(o hostclaim.Observed, v probeLanding, gen string, plan *genselect.Plan) hostclaim.Admission {
+	h := v.holder
+	return hostclaim.Admission{ObservedOpID: v.op, ObservedPhase: o.Claim.Op.Phase, ObservedSession: h.Session, ObservedGeneration: h.Generation, Box: m.Box, Mode: "cold",
+		NewGeneration: gen, KeepStamp: h.Stamp > h.Session, Region: m.Region, PredecessorRegion: predecessorRegion(h, v.rec.Move.From), RemoteMaxTXID: plan.MaxTXID}
+}
+
+func (m *movesProbeOwners) selectCommitted(ctx context.Context, rt registry.Route, o hostclaim.Observed, v probeLanding) (ClaimLaunchInputs, error) {
+	if err := committedRoute(rt, o.Host, v.op); err != nil {
+		return ClaimLaunchInputs{}, err
+	}
+	h := v.holder
+	if h.WriterBox != m.Box {
+		return ClaimLaunchInputs{}, hostbox.ErrChanged
+	}
+	gen := m.NewID()
+	if gen == v.op || !claimFreshGeneration(h, gen) {
+		return ClaimLaunchInputs{}, hostwrite.ErrUnavailable
+	}
+	plan, err := genselect.Select(ctx, m.Data, m.request(o.Host, h))
+	if err != nil {
+		return ClaimLaunchInputs{}, err
+	}
+	l, err := m.Launch(ctx, rt)
+	if err != nil {
+		return ClaimLaunchInputs{}, err
+	}
+	if !filepath.IsAbs(l.Executable) || !claimHexDigest(l.ExecutableSHA256) || l.Version == "" {
+		return ClaimLaunchInputs{}, hostwrite.ErrUnavailable
+	}
+	// The committed wake runs the move's pinned inputs (InputPolicy), judged
+	// on the launch itself: its environment's report and its release.
+	pins := v.rec.Move.Inputs
+	id := committedLaunchIdentity(m.EnvKey, l.Env, l.Version)
+	if pins.EnvReport == "" || id != pinnedLaunchIdentity(pins) {
+		return ClaimLaunchInputs{}, fmt.Errorf("%w: the launch is not the move's pinned inputs", hostbox.ErrChanged)
+	}
+	return ClaimLaunchInputs{Roles: []string{"main"}, Identity: id, Baseline: plan, Admission: m.committedAdmission(o, v, gen, plan),
+		Executable: l.Executable, ExecutableSHA256: l.ExecutableSHA256, Args: append([]string(nil), l.Args...), Env: withoutProbeVars(l.Env),
+		DBPath: rt.DBPath, Version: l.Version, Limit: l.Limit}, nil
+}
+
+func (m *movesProbeOwners) committedEvidence(ctx context.Context, o hostclaim.Observed, v probeLanding, in hostclaim.Admission, baseline *genselect.Plan) error {
+	h := v.holder
+	if baseline == nil || h.WriterBox != m.Box || in.NewGeneration == v.op || !claimFreshGeneration(h, in.NewGeneration) || in.PredecessorCertified || in.LossID != "" || len(in.AdditionalWritesLost) != 0 {
+		return hostbox.ErrChanged
+	}
+	if !reflect.DeepEqual(in, m.committedAdmission(o, v, in.NewGeneration, baseline)) {
+		return hostbox.ErrChanged
+	}
+	fresh, err := genselect.Select(ctx, m.Data, m.request(o.Host, h))
+	if err != nil {
+		return err
+	}
+	if fresh.Generation != baseline.Generation || fresh.MaxTXID != baseline.MaxTXID || !reflect.DeepEqual(fresh.Files, baseline.Files) || !reflect.DeepEqual(fresh.Pin, baseline.Pin) {
+		return hostbox.ErrChanged
+	}
+	return nil
+}
+
+func (m *movesProbeOwners) materializeCommitted(ctx context.Context, o hostclaim.Observed, v probeLanding, in ClaimLaunchInputs, work hostwrite.Work) error {
+	// The identity is the launch that will run (in.Env, in.Version), and it
+	// is the pins'.
+	if in.Identity != committedLaunchIdentity(m.EnvKey, in.Env, in.Version) || in.Identity != pinnedLaunchIdentity(v.rec.Move.Inputs) {
+		return hostbox.ErrChanged
+	}
+	if err := writerFence(work, in.Identity)(ctx); err != nil {
+		return err
+	}
+	m.recordFence(o.Host, v.holder.Session, work)
+	rt, err := m.Route(o.Host)
+	if err != nil {
+		return err
+	}
+	if rt == nil || rt.DBPath != in.DBPath {
+		return hostbox.ErrChanged
+	}
+	if err := committedRoute(*rt, o.Host, v.op); err != nil {
+		return err
+	}
+	if err := m.repairFilesGen(ctx, o, v, work, in.Identity); err != nil {
+		return err
+	}
+	return m.startCheck(ctx, o, in)
+}
+
+// InputPolicy is the moves owner's input policy: the entry point claim Plan
+// 10 rev 5's ClaimOwnerDispatch routes a move kind's input check to (the
+// shape of ClaimOwnerBindings.InputPolicy; a move kind never falls back to
+// serving's inputs). It answers the committed wake's spawn (Plan 3 Task 7):
+// at landing/committed the launch identity, computed by the owner from the
+// launch that will run (committedLaunchIdentity: its environment's report
+// digest and its release), must be the move's pins' (Move.Inputs.EnvReport
+// and Move.Inputs.Release), over a committed record of this move. The
+// other move-kind inputs are MovesClaimPolicy's own rows; anything else is
+// refused here.
+func (m *movesProbeOwners) InputPolicy(ctx context.Context, c *hostclaim.Claim, s hostbox.Selection, id hostwrite.Identity) error {
+	if m == nil || m.Records == nil || ctx == nil {
+		return hostwrite.ErrUnavailable
+	}
+	if c == nil || c.Holder == nil || c.Op.Kind != hostclaim.KindLanding || c.Op.Phase != hostclaim.PhaseLandingCommitted ||
+		s.Phase != hostclaim.PhaseLandingCommitted || s.Action != movesActionSpawn || s.Op != c.Op.ID || s.Host != c.Host {
+		return hostbox.ErrChanged
+	}
+	rec, err := m.Records(ctx, c.Holder.Account, c.Holder.App, c.Host)
+	if err != nil {
+		return err
+	}
+	if rec == nil || rec.Host != c.Host || rec.Move == nil || rec.Move.ID != c.Op.ID || rec.Move.Incarnation != c.Holder.Incarnation ||
+		rec.Move.State != provision.MoveCommitted || rec.Move.Inputs == nil || rec.Move.Inputs.Release == "" {
+		return hostbox.ErrChanged
+	}
+	if rec.Move.Inputs.EnvReport == "" || id != pinnedLaunchIdentity(rec.Move.Inputs) {
+		return fmt.Errorf("%w: the committed launch is not the move's pinned inputs", hostbox.ErrChanged)
+	}
+	return nil
+}
+
+// committedEnvPrefix marks a committed launch's config identity: the report
+// digest of its environment.
+const committedEnvPrefix = "launch-env:"
+
+// committedLaunchIdentity is the committed wake's identity, computed from
+// the launch that will run (fix round 2, item 2): its environment's report
+// digest under the probe's normalisation contract (envDigest: CARLOS_MOVE_PROBE
+// excluded) and its release. The input policy compares it with the pins.
+func committedLaunchIdentity(key []byte, env []string, version string) hostwrite.Identity {
+	return hostwrite.Identity{Config: committedEnvPrefix + envDigest(key, env), Release: version}
+}
+
+// pinnedLaunchIdentity is the identity a launch matching the move's pins
+// carries.
+func pinnedLaunchIdentity(in *provision.MoveInputs) hostwrite.Identity {
+	return hostwrite.Identity{Config: committedEnvPrefix + in.EnvReport, Release: in.Release}
+}
+
+// repairFilesGen brings .files-gen to the admitted generation's cold
+// predecessor T before the start check, inside the admitted writer's fence,
+// in two cases, each verified by content (the files tree's plain digest
+// against a recorded one, with the landing's placement), never by identity
+// alone:
+//
+//   - an interrupted refresh (Task 7 fix round 2): the published marker
+//     names T itself, and .files-gen names an older generation of T's
+//     ancestry; the files must match T's recorded digest.
+//   - unpublished cold admissions (final review, ruling 1): the published
+//     marker names an older generation P, and T reaches P through cold
+//     admissions on this box and region, none of which published (a
+//     publication would have superseded P's marker); .files-gen names P or
+//     one of those admissions. The files must match P's recorded digest:
+//     every admission since P restored from P's data and its files are P's.
+//
+// Anything else is left alone, for the unchanged start check to decide.
+func (m *movesProbeOwners) repairFilesGen(ctx context.Context, o hostclaim.Observed, v probeLanding, work hostwrite.Work, id hostwrite.Identity) error {
+	h := o.Claim.Holder
+	marker, err := m.readMarker(ctx, h)
+	if err != nil || marker == nil {
+		return err
+	}
+	published := marker.Op
+	if published == "" || marker.Incarnation != h.Incarnation || marker.Host != o.Host {
+		return nil
+	}
+	t, ok := coldPredecessor(h, h.Generation)
+	if !ok || t == "" {
+		return nil
+	}
+	dir, _ := m.FilesDir(o.Host)
+	files, _, err := m.localMarkers(o.Host, filepath.Join(dir, ".none"))
+	if err != nil || files == nil || files.Op == t || files.Incarnation != h.Incarnation {
+		return nil
+	}
+	var vouch string // the published generation whose recorded digest the files must match
+	switch {
+	case published == t:
+		if !ancestorOf(h, t, files.Op) {
+			return nil
+		}
+		vouch = t
+	default:
+		path, ok := m.unpublishedPath(h, t, published)
+		if !ok || !containsString(path[1:], files.Op) {
+			return nil
+		}
+		vouch = published
+	}
+	want, ok := m.recordedFilesDigest(o.Host, v, vouch)
+	if !ok {
+		return nil // nothing recorded: the start check decides
+	}
+	body, err := json.Marshal(moves.FilesGen{Op: t, Incarnation: h.Incarnation})
+	if err != nil {
+		return err
+	}
+	return work.With(ctx, id, func() error {
+		if m.verifyFilesContent(o.Host, v, want) != nil {
+			return nil // not the vouching generation's files: the start check decides
+		}
+		if err := syncPath(dir); err != nil {
+			return err
+		}
+		log.Printf("moves: %s: .files-gen repaired from %s to %s (vouched by the published %s)", o.Host, files.Op, t, vouch)
+		return writeFileAtomic(filepath.Join(dir, archive.MarkerName), body, 0o644)
+	})
+}
+
+// unpublishedPath walks from back to the published generation to through
+// cold admissions, each into the generation walked and on this box and
+// region. It returns the generations from from to to, inclusive, or false
+// when the chain leaves this box or region, breaks, loops, or never
+// reaches to.
+func (m *movesProbeOwners) unpublishedPath(h *hostclaim.Holder, from, to string) ([]string, bool) {
+	path := []string{from}
+	for g := from; g != to; {
+		if len(path) > len(h.Admissions)+1 {
+			return nil, false
+		}
+		var found *hostclaim.AdmissionRecord
+		for i := len(h.Admissions) - 1; i >= 0; i-- {
+			if a := h.Admissions[i]; a.Generation == g && a.Mode == "cold" {
+				found = &h.Admissions[i]
+				break
+			}
+		}
+		if found == nil || found.Box != m.Box || found.Region != m.Region || found.Predecessor == "" {
+			return nil, false
+		}
+		g = found.Predecessor
+		path = append(path, g)
+	}
+	return path, true
+}
+
+// coldPredecessor is the predecessor of the newest cold admission into g.
+func coldPredecessor(h *hostclaim.Holder, g string) (string, bool) {
+	for i := len(h.Admissions) - 1; i >= 0; i-- {
+		if a := h.Admissions[i]; a.Generation == g && a.Mode == "cold" {
+			return a.Predecessor, true
+		}
+	}
+	return "", false
+}
+
+// ancestorOf reports whether old is reached by walking g's cold
+// predecessors in the holder's admissions.
+func ancestorOf(h *hostclaim.Holder, g, old string) bool {
+	for steps := 0; steps <= len(h.Admissions); steps++ {
+		pred, ok := coldPredecessor(h, g)
+		if !ok || pred == "" {
+			return false
+		}
+		if pred == old {
+			return true
+		}
+		g = pred
+	}
+	return false
+}

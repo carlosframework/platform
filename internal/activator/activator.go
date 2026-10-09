@@ -375,6 +375,10 @@ const (
 
 type actEntry struct {
 	claimResult *wokenInstance
+	// probe is set for an entry ProbeWake made (moves Plan 3 Task 5): the
+	// claim path runs with the probe's policy, and the entry is held for
+	// the move while its registry row is.
+	probe *probeEntry
 	// bounceAfterWake is a Bounce that arrived while this INSTANCE was still
 	// waking. The wake had already read its config and execed its build, so
 	// the bounce's reason has not reached the child; wake() spends it the
@@ -1226,7 +1230,12 @@ func (a *Service) consumeDueTime(e *actEntry) {
 // requests still need the wake to finish even if the requester who started it
 // hangs up.
 func (a *Service) wake(e *actEntry) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	parent := context.Background()
+	if e.probe != nil && e.probe.parent != nil {
+		// A probe's wake ends with its caller (ProbeWake).
+		parent = e.probe.parent
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 	defer cancel()
 	a.mu.Lock()
 	e.wakeCancel = cancel
@@ -3364,6 +3373,12 @@ func (a *Service) sweepOnce() {
 		// An instance is never in this arm: unflagged instances don't enter
 		// the activator.
 		hibernates := !e.worker || e.route.Hibernate
+		// A held probe entry (ProbeWake) gets no traffic: the edge routes no
+		// held row. It is not idle until the target's open marks it open
+		// (OpenProbeEntry, Plan 3 Task 7).
+		if e.probe != nil && !e.probe.managed && e.probe.phase < probeOpened {
+			hibernates = false
+		}
 		idleWindow := a.cfg.Idle
 		if e.workerIdle > 0 {
 			idleWindow = e.workerIdle
@@ -3704,9 +3719,34 @@ func (a *Service) sweepOnce() {
 // a retired child are cut off as a deploy restart would cut them — the flip is
 // a deliberate operator action.
 func (a *Service) RetireExcept(keep map[string]bool) {
+	// A probe's entry (ProbeWake) is held for its move while the registry
+	// row is: the edge manages ready rows only, so it is never in keep.
+	seen, held := a.heldProbes(keep)
+	if retireBetweenLocks != nil {
+		retireBetweenLocks()
+	}
 	a.mu.Lock()
 	var waking []*actEntry
 	for _, e := range a.entries {
+		if e.probe != nil {
+			snap, covered := seen[e]
+			switch {
+			case covered && e.probe.seq != snap.seq:
+				// The probe changed since this pass's snapshot (an open, or a
+				// newer pass took it over): the registry read is older than
+				// the change and cannot judge it. Kept for this reload.
+				continue
+			case !e.probe.managed && keep[e.host] && e.probe.phase >= probeOpening:
+				// The edge manages the opened probe's ready row: from here it
+				// is an ordinary serving entry (Plan 3 Task 7). The metadata
+				// stays (ruling 2).
+				e.probe.managed = true
+				e.probe.seq++
+				continue
+			case !e.probe.managed && (!covered || held[e]):
+				continue
+			}
+		}
 		if keep[e.host] {
 			continue
 		}

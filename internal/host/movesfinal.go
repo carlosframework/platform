@@ -147,6 +147,8 @@ func (w *movesWorker) participantRound(ctx context.Context, s release.Store, rec
 	switch {
 	case role == roleSource && rec.Move.State == provision.MoveCommitted:
 		return w.finalizeSource(ctx, s, rec)
+	case role == roleTarget && rec.Move.State == provision.MoveCommitted:
+		return w.committedTarget(ctx, s, rec)
 	case role == roleTarget && rec.Move.State == provision.MoveRollingBack:
 		return w.rollbackTarget(ctx, s, rec)
 	case role == roleTarget && rec.Move.State == provision.MoveReverting:

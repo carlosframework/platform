@@ -957,9 +957,13 @@ type MoveState struct {
 	// admission (§7.3 T3, §7.4 admitted, INV-6).
 	Inputs *MoveInputs `json:"inputs,omitempty"`
 
-	CutPhase    string      `json:"cut_phase,omitempty"`
-	CutAt       *time.Time  `json:"cut_at,omitempty"`
-	CutBudgetS  int         `json:"cut_budget_s,omitempty"`
+	CutPhase   string     `json:"cut_phase,omitempty"`
+	CutAt      *time.Time `json:"cut_at,omitempty"`
+	CutBudgetS int        `json:"cut_budget_s,omitempty"`
+	// CutAttempts is the number of probe attempts the admission's T11
+	// pricing admitted (the target report's AttemptsAdmitted, H10). The
+	// landing's probe reads it; absent refuses the probe.
+	CutAttempts int         `json:"cut_attempts,omitempty"`
 	CutDeadline *time.Time  `json:"cut_deadline,omitempty"`
 	Source      *MoveSource `json:"source,omitempty"`
 
@@ -1417,12 +1421,12 @@ func MoveCutPhase(g MoveGuard, from, to string, stamp func(*MoveState)) func(*Re
 	}
 }
 
-// MoveAdmit is §7.4 requested to admitted: the budget and the absolute
-// deadline, in one write. It pins nothing: the inputs were pinned at
+// MoveAdmit is §7.4 requested to admitted: the budget, the absolute
+// deadline and the probe attempts T11 admitted (H10), in one write. It pins nothing: the inputs were pinned at
 // readiness (MoveGuardedPromoteReady, or MoveGuardedRepin after a back to
 // ready), and the source compares the current inputs with that pin before
 // this CAS. A cut with no pin is refused.
-func MoveAdmit(g MoveGuard, now time.Time, budgetS int, deadline time.Time) func(*Record) error {
+func MoveAdmit(g MoveGuard, now time.Time, budgetS int, deadline time.Time, attempts int) func(*Record) error {
 	return func(rec *Record) error {
 		if err := g.check(rec); err != nil {
 			return err
@@ -1430,9 +1434,12 @@ func MoveAdmit(g MoveGuard, now time.Time, budgetS int, deadline time.Time) func
 		if rec.Move.Inputs == nil {
 			return fmt.Errorf("%w: the move has no pinned inputs to admit against", ErrMoveConflict)
 		}
+		if attempts < 0 {
+			return fmt.Errorf("%w: a negative count of probe attempts", ErrMoveConflict)
+		}
 		return MoveCutPhase(g, CutRequested, CutAdmitted, func(m *MoveState) {
 			t, d := now.UTC(), deadline.UTC()
-			m.CutAt, m.CutBudgetS, m.CutDeadline = &t, budgetS, &d
+			m.CutAt, m.CutBudgetS, m.CutDeadline, m.CutAttempts = &t, budgetS, &d, attempts
 			// A refusal an earlier cut recorded (MoveBackToReadyRefused) is
 			// over once a cut admits.
 			m.Reason = ""
@@ -1627,6 +1634,10 @@ const (
 	// RollbackCommitDeadline: the probe passed, but the commit would have
 	// come after the cut or landing deadline (§7.9).
 	RollbackCommitDeadline = "the commit came after the deadline"
+	// RollbackProbeUnpriced: the admission recorded no probe attempts for
+	// the landing (H10: MoveAdmit's CutAttempts is absent), so the probe
+	// cannot be bounded.
+	RollbackProbeUnpriced = "the cut recorded no probe attempts for this landing"
 )
 
 // MoveMarkRollback records on a landing record why the landing stopped
@@ -1665,6 +1676,8 @@ func MoveMarkRollback(g MoveGuard, reason string) func(*Record) error {
 			rec.Move.Reason = RollbackProbeAttempts
 		case RollbackCommitDeadline:
 			rec.Move.Reason = RollbackCommitDeadline
+		case RollbackProbeUnpriced:
+			rec.Move.Reason = RollbackProbeUnpriced
 		default:
 			return fmt.Errorf("provision: rollback reason %q has no recorded sentence", reason)
 		}
@@ -1922,6 +1935,8 @@ func MoveRollBack(g MoveGuard, rbID, reason string, now time.Time) func(*Record)
 			rb.Reason = RollbackProbeAttempts
 		case RollbackCommitDeadline:
 			rb.Reason = RollbackCommitDeadline
+		case RollbackProbeUnpriced:
+			rb.Reason = RollbackProbeUnpriced
 		case RollbackDeclaredLost:
 			rb.Reason = RollbackDeclaredLost
 		default:
@@ -1941,7 +1956,7 @@ func MoveRollBack(g MoveGuard, rbID, reason string, now time.Time) func(*Record)
 func recordedRollbackReason(r string) bool {
 	switch r {
 	case RollbackConfigChanged, RollbackLandingDeadline, RollbackClaimWired, RollbackLandingLayout, RollbackInstallMismatch,
-		RollbackFilesOccupied, RollbackProbeAttempts, RollbackCommitDeadline, RollbackDeclaredLost:
+		RollbackFilesOccupied, RollbackProbeAttempts, RollbackCommitDeadline, RollbackDeclaredLost, RollbackProbeUnpriced:
 		return true
 	}
 	return false

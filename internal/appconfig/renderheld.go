@@ -52,6 +52,26 @@ func RenderHeld(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dat
 	if hostwrite.Enabled(os.Getenv) {
 		return HeldRender{}, ErrHeldClaimWired
 	}
+	return renderHeld(ctx, s, priv, dataDir, rt, op, box, func(HeldRender) (hostwrite.Work, error) { return legacyHostWork{}, nil })
+}
+
+// RenderHeldUnder is RenderHeld for a held row under the host claim (moves
+// Phase 1 Plan 3 Task 5, ruling H13): the same ownership check, merge,
+// renderer, writer and move-bound ack, with the file written through the
+// claim selection work returns instead of legacyHostWork. work is called
+// once the merged versions are known, with BundleETags and OverlayETag set
+// (the rest of the HeldRender empty), so its caller can select a held-config
+// work bound to exactly the etags this render writes; nothing is written
+// before it returns. A nil work, or a work that is nil, is refused. It does
+// not consult CARLOS_HOST_CLAIM: the selection is the authority.
+func RenderHeldUnder(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dataDir string, rt registry.Route, op string, box string, work func(HeldRender) (hostwrite.Work, error)) (HeldRender, error) {
+	if work == nil {
+		return HeldRender{}, hostwrite.ErrUnavailable
+	}
+	return renderHeld(ctx, s, priv, dataDir, rt, op, box, work)
+}
+
+func renderHeld(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dataDir string, rt registry.Route, op string, box string, work func(HeldRender) (hostwrite.Work, error)) (HeldRender, error) {
 	if err := heldRenderable(rt, op, box); err != nil {
 		return HeldRender{}, err
 	}
@@ -60,7 +80,14 @@ func RenderHeld(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dat
 	if err != nil {
 		return HeldRender{}, err
 	}
-	r, err := renderExecConfig(ctx, legacyHostWork{}, rt, m, priv, dataDir, "", v.Overlay)
+	w, err := work(HeldRender{BundleETags: map[string]string{"default": v.Default, "environment": v.Environment}, OverlayETag: v.Overlay})
+	if err != nil {
+		return HeldRender{}, err
+	}
+	if w == nil {
+		return HeldRender{}, hostwrite.ErrUnavailable
+	}
+	r, err := renderExecConfig(ctx, w, rt, m, priv, dataDir, "", v.Overlay)
 	if err != nil {
 		return HeldRender{}, err
 	}

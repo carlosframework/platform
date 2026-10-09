@@ -240,6 +240,7 @@ Columns: id, file, text, status.
 | MV-N184 | internal/moves/startcheck.go | this box holds another generation of the instance | approved |
 | MV-N185 | internal/moves/startcheck.go | the instance's files belong to another generation | approved |
 | MV-N186 | internal/moves/startcheck.go | the instance's database belongs to another generation | approved |
+| MV-N187 | internal/provision/provision.go | the cut recorded no probe attempts for this landing | pending |
 
 ## Plan 4
 

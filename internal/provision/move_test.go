@@ -275,7 +275,7 @@ func TestCutPhasesAdvanceInOrderUnderTheGuard(t *testing.T) {
 		t.Fatalf("auto cut: %v %+v", err, rec.Move)
 	}
 	deadline := now.Add(115 * time.Second)
-	if err := MoveAdmit(g, now, 120, deadline)(rec); err != nil || rec.Move.CutPhase != CutAdmitted || !rec.Move.CutDeadline.Equal(deadline) || !rec.Move.CutAt.Equal(now) || rec.Move.CutBudgetS != 120 || rec.Move.Inputs.Release != "v1" {
+	if err := MoveAdmit(g, now, 120, deadline, 3)(rec); err != nil || rec.Move.CutPhase != CutAdmitted || !rec.Move.CutDeadline.Equal(deadline) || !rec.Move.CutAt.Equal(now) || rec.Move.CutBudgetS != 120 || rec.Move.Inputs.Release != "v1" {
 		t.Fatalf("admit: %v %+v", err, rec.Move)
 	}
 	// Wrong incarnation: refused.
@@ -487,12 +487,12 @@ func TestInputsLoopPinDriftBackRepinCutAdmit(t *testing.T) {
 		t.Fatalf("repin in cutting: %v", err)
 	}
 	// Admit pins nothing: it stamps the clock fields and keeps the pin.
-	if err := MoveAdmit(g, now, 120, now.Add(time.Minute))(rec); err != nil || rec.Move.CutPhase != CutAdmitted || rec.Move.Inputs.Release != "v2" {
+	if err := MoveAdmit(g, now, 120, now.Add(time.Minute), 3)(rec); err != nil || rec.Move.CutPhase != CutAdmitted || rec.Move.Inputs.Release != "v2" {
 		t.Fatalf("admit: %v %+v", err, rec.Move)
 	}
 	// Admit on a cut with no pin is refused and writes nothing.
 	bare := &Record{Move: &MoveState{ID: g.ID, Incarnation: g.Incarnation, State: MoveCutting, CutPhase: CutRequested}}
-	if err := MoveAdmit(g, now, 120, now.Add(time.Minute))(bare); !errors.Is(err, ErrMoveConflict) || bare.Move.CutPhase != CutRequested || bare.Move.CutAt != nil || bare.Move.CutBudgetS != 0 {
+	if err := MoveAdmit(g, now, 120, now.Add(time.Minute), 3)(bare); !errors.Is(err, ErrMoveConflict) || bare.Move.CutPhase != CutRequested || bare.Move.CutAt != nil || bare.Move.CutBudgetS != 0 {
 		t.Fatalf("admit with no pin: %v %+v", err, bare.Move)
 	}
 }
@@ -539,7 +539,7 @@ func TestFlipIsOneRecordWrite(t *testing.T) {
 		MoveStartTransition(MoveStart{ID: g.ID, Incarnation: g.Incarnation, From: "ie", To: "uk", Cut: "auto", By: "ops@example.com", Now: now}),
 		MoveGuardedPromoteReady(g, now, MoveInputs{Release: "v1"}),
 		MoveGuardedCut(g),
-		MoveAdmit(g, now, 120, now.Add(115*time.Second)),
+		MoveAdmit(g, now, 120, now.Add(115*time.Second), 3),
 		MoveCutPhase(g, CutAdmitted, CutStopping, nil),
 		MoveCutPhase(g, CutStopping, CutStopped, nil),
 		MoveCutPhase(g, CutStopped, CutStaged, nil),
@@ -579,7 +579,7 @@ func TestBackToReadyRecordsARefusal(t *testing.T) {
 	}
 	rec.Move.Inputs = &MoveInputs{Release: "v1"}
 	rec.Move.State, rec.Move.CutPhase = MoveCutting, CutRequested
-	if err := MoveAdmit(g, now, 120, now)(rec); err != nil || rec.Move.Reason != "" {
+	if err := MoveAdmit(g, now, 120, now, 3)(rec); err != nil || rec.Move.Reason != "" {
 		t.Fatalf("the admission did not clear the reason: %v %+v", err, rec.Move)
 	}
 }

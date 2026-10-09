@@ -138,6 +138,40 @@ func MaterializeHeld(ctx context.Context, s Store, optDir string, rt registry.Ro
 	if err := heldStageable(rt, version); err != nil {
 		return nil, err
 	}
+	return materializeHeld(ctx, s, optDir, rt, version, proof, guard)
+}
+
+// MaterializeHeldUnder is MaterializeHeld for a held row under the host
+// claim (moves Phase 1 Plan 3 Task 5, ruling H13). As adoption does under
+// the claim, the version is staged outside the selection (the version store
+// is shared, and a download must not hold the hostguard flock), and the
+// host-specific publication, the bind, the live/<host> swap and its
+// rollback, runs inside work under the identity naming exactly version (the
+// held-release action's identity). guard, when not nil, runs inside work
+// around the publication (the caller's held-stage lock). D3's admit and bind
+// are MaterializeHeld's. A nil work is refused before anything is staged; it
+// does not consult CARLOS_HOST_CLAIM, since the selection is the authority.
+// A stage this process cannot write is ErrStageBlocked: there is no root
+// relay under the claim.
+func MaterializeHeldUnder(ctx context.Context, s Store, optDir string, rt registry.Route, version string, proof *ProofGate, work hostwrite.Work, guard func(publish func() error) error) (*Manifest, error) {
+	if err := heldShape(rt, version); err != nil {
+		return nil, err
+	}
+	if work == nil {
+		return nil, errHeldNoGuard
+	}
+	id := hostwrite.Identity{Release: version}
+	return materializeHeld(ctx, s, optDir, rt, version, proof, func(publish func() error) error {
+		return work.With(ctx, id, func() error {
+			if guard == nil {
+				return publish()
+			}
+			return guard(publish)
+		})
+	})
+}
+
+func materializeHeld(ctx context.Context, s Store, optDir string, rt registry.Route, version string, proof *ProofGate, guard func(publish func() error) error) (*Manifest, error) {
 	if guard == nil {
 		return nil, errHeldNoGuard
 	}
@@ -149,7 +183,7 @@ func MaterializeHeld(ctx context.Context, s Store, optDir string, rt registry.Ro
 	if err != nil {
 		return nil, err
 	}
-	m, err := StageHeld(ctx, s, optDir, rt, version)
+	m, err := stageHeld(ctx, s, optDir, rt, version)
 	if err != nil {
 		return nil, err
 	}
@@ -165,6 +199,13 @@ func MaterializeHeld(ctx context.Context, s Store, optDir string, rt registry.Ro
 // is ErrStageBlocked wrapping the cause.
 func StageHeld(ctx context.Context, s Store, optDir string, rt registry.Route, version string) (*Manifest, error) {
 	if err := heldStageable(rt, version); err != nil {
+		return nil, err
+	}
+	return stageHeld(ctx, s, optDir, rt, version)
+}
+
+func stageHeld(ctx context.Context, s Store, optDir string, rt registry.Route, version string) (*Manifest, error) {
+	if err := heldShape(rt, version); err != nil {
 		return nil, err
 	}
 	m, err := materializeHeldStage(ctx, s, optDir, RouteAccount(rt), rt.App, version, rt.Host)
@@ -220,7 +261,9 @@ func PublishHeld(ctx context.Context, s Store, optDir string, rt registry.Route,
 // MoveOp) in the held namespace (HeldRefusalBase), never in adoption's; a
 // publication that succeeds retires its move's earlier refusal.
 func publishHeld(optDir string, rt registry.Route, version string, proof *ProofGate, ptr *ChannelPointer, v proofVerdict, guard func(publish func() error) error) error {
-	if err := heldStageable(rt, version); err != nil {
+	// The CARLOS_HOST_CLAIM refusal is the callers' (heldStageable): the
+	// claim path reaches here only inside its selection.
+	if err := heldShape(rt, version); err != nil {
 		return err
 	}
 	if guard == nil {
@@ -386,6 +429,12 @@ func heldStageable(rt registry.Route, version string) error {
 	if hostwrite.Enabled(os.Getenv) {
 		return ErrHeldClaimWired
 	}
+	return heldShape(rt, version)
+}
+
+// heldShape is heldStageable without the CARLOS_HOST_CLAIM refusal, for the
+// claim path, which writes only inside its selection.
+func heldShape(rt registry.Route, version string) error {
 	if !controlname.ValidHostShape(rt.Host) || !ValidApp(rt.App) || !ValidVersion(version) {
 		return fmt.Errorf("release: held stage of %q/%q at %q: malformed", rt.Host, rt.App, version)
 	}

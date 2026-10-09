@@ -161,13 +161,19 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 	}
 	if observed.Claim == nil || executor != r.Box {
 		stopErr := r.StopForeign(ctx, e.host)
-		return nil, errors.Join(hostbox.ErrChanged, stopErr)
+		return nil, probeRefused(e, errors.Join(hostbox.ErrChanged, stopErr))
 	}
 	if e.route.WakeIncarnation != "" && (observed.Claim == nil || observed.Claim.Holder == nil || observed.Claim.Holder.Incarnation != e.route.WakeIncarnation) {
-		return nil, hostbox.ErrChanged
+		return nil, probeRefused(e, hostbox.ErrChanged)
 	}
-	if err := hostbox.WakePhase(observed.Claim, r.Box, false); err != nil {
-		return nil, err
+	// A probe (ProbeWake, moves Plan 3 Task 5a) is admitted only at its
+	// op's probing phase (K6's probe row) and runs under its own policy.
+	probe := e.probe
+	if err := hostbox.WakePhase(observed.Claim, r.Box, probe != nil); err != nil {
+		return nil, probeRefused(e, err)
+	}
+	if probe != nil && observed.Claim.Op.ID != probe.op {
+		return nil, probeRefused(e, errProbeOp)
 	}
 	if r.Prerequisites == nil || r.Admit == nil || r.Prepare == nil || r.FailedAdmission == nil {
 		return nil, hostwrite.ErrUnavailable
@@ -184,7 +190,13 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 		rt = *fresh
 	}
 	policy := startPolicy{MaxStarts: 5, Window: 30 * time.Second, Pin: e.pin}
-	if e.pin != nil && e.pinCheck != nil {
+	if probe != nil {
+		// K1: the row is still held by the probe's hold op.
+		if !probeHeld(rt, probe.holdOp) {
+			return nil, probeRefused(e, errProbeRow)
+		}
+		policy = probe.policy
+	} else if e.pin != nil && e.pinCheck != nil {
 		// A claims-on hold's pinned wake: the attempt gate before anything
 		// is admitted, and again in the launch's before hook at every exec,
 		// after the admission and Restore (spec §6.3, §7.4), as
@@ -216,7 +228,14 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 	if err := a.startAdmitted(ctx, e, admitted, policy); err != nil {
 		recoveryCtx, cancelRecovery := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancelRecovery()
-		return nil, errors.Join(err, r.FailedAdmission(recoveryCtx, admitted, err))
+		err = errors.Join(err, r.FailedAdmission(recoveryCtx, admitted, err))
+		if probe != nil {
+			err = errors.Join(ErrProbeFailed, err)
+		}
+		return nil, err
+	}
+	if probe != nil {
+		probe.admitted = &admitted
 	}
 	return e.claimResult, nil
 }

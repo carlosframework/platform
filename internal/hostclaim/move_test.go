@@ -1201,7 +1201,7 @@ func obligationKinds(c *Claim) map[string]int {
 
 // wCommitCoverage, wCommitReplayed, H3, H5(b).
 func TestCommitQueuesObligationsAndCoversTheSourceRegion(t *testing.T) {
-	for _, from := range []string{"probing", "probed"} {
+	for _, from := range []string{"probed"} {
 		c := probedLanding(t)
 		c.Op.Phase = from
 		// The source box holds paths of the stay the move leaves: stamp S = 3.

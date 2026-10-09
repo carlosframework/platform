@@ -99,6 +99,9 @@ func TestMovesClaimPolicyGrantsByPhase(t *testing.T) {
 	granted := map[string]map[string]bool{
 		provision.LandLocal:      {"held-timers": true},
 		provision.LandConfigured: {"held-config": true, "held-release": true, "restore": true, "install": true},
+		// The probe's rows (Plan 3 Task 5): its spawn needs the launch
+		// identity, which mpIdentity does not give it (movesprobe_policy_test).
+		provision.LandProbing: {"held-config": true, "held-release": true},
 	}
 	phases := append(provision.LandingOrder(), "committed")
 	moves, reader := mpPolicy()
@@ -128,12 +131,13 @@ func TestMovesClaimPolicyGrantsByPhase(t *testing.T) {
 			}
 		}
 	}
-	if grants != 5 {
-		t.Fatalf("%d cells granted, want 5", grants)
+	if grants != 7 {
+		t.Fatalf("%d cells granted, want 7", grants)
 	}
 	// The record is read for the held config and release only: twice per
-	// pass over the table (the direct call and Policy.Check), at configured.
-	if reader.reads != 4 || !reflect.DeepEqual(reader.args, []string{"bab", "titogo", mpHost}) {
+	// pass over the table (the direct call and Policy.Check), at configured
+	// and at probing.
+	if reader.reads != 8 || !reflect.DeepEqual(reader.args, []string{"bab", "titogo", mpHost}) {
 		t.Fatalf("record reads: %d %v", reader.reads, reader.args)
 	}
 }

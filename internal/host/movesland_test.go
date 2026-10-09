@@ -73,6 +73,23 @@ type landingHarness struct {
 	parkView  func(context.Context, hostclaim.Observed) (park.View, error)
 	landFault func(point string) error
 	store     lease.VersionedStore // when set, the target's versioned store
+	// probe, when set, is the target's probe wake (Plan 3 Task 6).
+	probe func(context.Context, activator.ProbeConfig) (activator.ProbeResult, error)
+	// probeLive, when set, is the activator's live probe entry.
+	probeLive func(string) (string, activator.ProbeResult, bool)
+	// openLog records the target's open (Plan 3 Task 7): the probe entry's
+	// mark and the hold's release, in order, with the record and claim
+	// state each saw.
+	openLog []string
+	// noRelease leaves ReleaseHeld unwired (the open unarmed).
+	noRelease bool
+	// holdProbed stops every pass at probed, before the commit (Task 6's
+	// tests, which end there).
+	holdProbed bool
+	// releaseNoop makes ReleaseHeld match nothing and change nothing.
+	releaseNoop bool
+	// releaseErr makes ReleaseHeld fail.
+	releaseErr error
 }
 
 // fakeParkLeases refuses a second acquisition of a held location.
@@ -346,8 +363,42 @@ func (h *landingHarness) landingCfg(t *testing.T) moveCfg {
 	c.SetNextDue = func(host string, due int64) error { h.nextDue = append(h.nextDue, due); return nil }
 	c.RemoveVerifyEntry = dbverify.RemoveHost
 	c.WriteGen = hostbox.WriteGenerationMarker
+	if h.probe != nil {
+		c.Probe = h.probe
+	}
+	if h.probeLive != nil {
+		c.ProbeLive = h.probeLive
+	}
+	c.ReleaseHeld = func(host, op string) (bool, error) {
+		h.openLog = append(h.openLog, "release:"+h.openState(t))
+		if h.releaseNoop {
+			return false, nil
+		}
+		if h.releaseErr != nil {
+			return false, h.releaseErr
+		}
+		if host != p1Host || !registry.IsHold(h.route.Status) || h.route.HoldOp != op {
+			return false, nil
+		}
+		h.route.Status, h.route.HoldOp = "ready", ""
+		return true, nil
+	}
+	if h.noRelease {
+		c.ReleaseHeld = nil
+	}
+	c.ConfirmProbeOpen = func(host, op string) bool {
+		h.openLog = append(h.openLog, "confirm:"+h.openState(t))
+		return host == p1Host && op == p1ID
+	}
+	c.MarkProbeOpen = func(host, op string) bool {
+		h.openLog = append(h.openLog, "mark:"+h.openState(t))
+		return host == p1Host && op == p1ID
+	}
 	c.landFault = func(point string) error {
 		h.landHits = append(h.landHits, point)
+		if h.holdProbed && point == "before-commit" {
+			return errHoldProbed
+		}
 		if h.landFault != nil {
 			if err := h.landFault(point); err != nil {
 				return err
@@ -1523,3 +1574,12 @@ func TestLandingBuildIsCancelledWhenTheLeaseIsLostMidRequest(t *testing.T) {
 	h.land(t)
 	h.installed(t)
 }
+
+// openState is the record's state, the claim's phase and the row's status
+// at a step of the open.
+func (h *landingHarness) openState(t *testing.T) string {
+	return h.read(t, p1Host).Move.State + "/" + h.claim(t).Op.Phase + "/" + h.route.Status
+}
+
+// errHoldProbed is holdProbed's stop before the commit.
+var errHoldProbed = errors.New("held at probed by the test")
