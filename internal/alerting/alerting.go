@@ -26,6 +26,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	snstypes "github.com/aws/aws-sdk-go-v2/service/sns/types"
+	"github.com/carlosframework/platform/internal/rootaws"
 )
 
 // Page levels (moves spec §13): an incident wants someone now, a warning
@@ -237,7 +238,7 @@ func ParseTopicARN(s string) (region string, err error) {
 // (a box's instance role, the console's task role), aimed at the topic's
 // own region.
 func NewSNSClient(ctx context.Context, region string) (Publisher, error) {
-	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
+	cfg, err := rootaws.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
 	if err != nil {
 		return nil, err
 	}

@@ -11,11 +11,13 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/instanceexec"
+	"github.com/carlosframework/platform/internal/rootaws"
 	"github.com/carlosframework/platform/internal/version"
 	"github.com/carlosframework/platform/internal/vet"
 )
 
 func main() {
+	rootaws.ScrubEnvironment()
 	// Failure is reported through log.Fatal everywhere in this binary, so
 	// the logger is where the "this went wrong" colour goes — once, rather
 	// than at a few hundred call sites. Off unless stderr is a terminal, so

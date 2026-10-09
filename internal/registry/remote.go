@@ -66,6 +66,7 @@ func OpenRemote(path string, input io.WriteCloser, output io.ReadCloser, wait fu
 
 // OpenRemoteReconnect reads service-controlled answers, not an authority boundary.
 // Failed or cancelled mutations are never retried; the next call reconnects.
+// Canceled does not mean not applied: cancellation can race a committed mutation.
 func OpenRemoteReconnect(path string, connect func() (io.WriteCloser, io.ReadCloser, func() error, error)) (*Registry, error) {
 	c := &remoteClient{connect: connect}
 	if err := c.reconnect(context.Background()); err != nil {

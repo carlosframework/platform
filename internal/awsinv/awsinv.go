@@ -7,11 +7,11 @@ import (
 	"strings"
 	"time"
 
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
 	"github.com/carlosframework/platform/internal/infraview"
+	"github.com/carlosframework/platform/internal/rootaws"
 )
 
 // credentialProbe is how long New waits for the credential chain to answer
@@ -49,7 +49,7 @@ type Provider struct {
 // has no inventory grant", latching the pass off rather than retrying
 // hourly forever.
 func New(ctx context.Context) (*Provider, error) {
-	cfg, err := awsconfig.LoadDefaultConfig(ctx)
+	cfg, err := rootaws.LoadDefaultConfig(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("awsinv: aws config: %w", err)
 	}

@@ -16,11 +16,15 @@ package lease
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	lss3 "github.com/benbjohnson/litestream/s3"
+	"github.com/carlosframework/platform/internal/rootaws"
 
 	"github.com/carlosframework/platform/internal/s3compat"
 )
@@ -59,7 +63,7 @@ func resolveRegion(ctx context.Context, region string) (string, error) {
 	if region != "" {
 		return region, nil // no config load needed: step 1 already decided
 	}
-	cfg, err := awsconfig.LoadDefaultConfig(ctx)
+	cfg, err := rootaws.LoadDefaultConfig(ctx)
 	if err != nil {
 		return "", fmt.Errorf("load aws config: %w", err)
 	}
@@ -101,7 +105,7 @@ func newLeaserClient(ctx context.Context, region string) (*awss3.Client, string,
 	if region != "" {
 		opts = append(opts, awsconfig.WithRegion(region))
 	}
-	cfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
+	cfg, err := rootaws.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return nil, "", fmt.Errorf("load aws config: %w", err)
 	}
@@ -117,8 +121,25 @@ func newLeaserClient(ctx context.Context, region string) (*awss3.Client, string,
 // the non-AWS default region) from a non-empty Endpoint on its own, and the
 // signed-payload and content-MD5 defaults NewReplicaClient already ships are
 // the ones every compatible in litestream's provider table wants.
-func newReplicaClient(bucket, prefix, region string) *lss3.ReplicaClient {
+func newReplicaClient(bucket, prefix, region string) (*lss3.ReplicaClient, error) {
+	return newReplicaClientForUID(bucket, prefix, region, os.Geteuid(), rootaws.OffcloudCredentials)
+}
+
+var errRootReplicaSessionToken = errors.ErrUnsupported
+
+func newReplicaClientForUID(bucket, prefix, region string, euid int, offcloud func() (aws.Credentials, error)) (*lss3.ReplicaClient, error) {
 	c := lss3.NewReplicaClient()
+	if euid == 0 {
+		creds, err := offcloud()
+		if err != nil {
+			return nil, err
+		}
+		if creds.SessionToken != "" {
+			return nil, errRootReplicaSessionToken
+		}
+		c.AccessKeyID = creds.AccessKeyID
+		c.SecretAccessKey = creds.SecretAccessKey
+	}
 	c.Bucket = bucket
 	c.Path = prefix
 	c.Region = region
@@ -126,7 +147,7 @@ func newReplicaClient(bucket, prefix, region string) *lss3.ReplicaClient {
 		c.Endpoint = ep
 		c.ForcePathStyle = true
 	}
-	return c
+	return c, nil
 }
 
 // ReadReplicaClient is newReplicaClient for READERS outside this package —
@@ -145,5 +166,5 @@ func ReadReplicaClient(ctx context.Context, bucket, prefix, region string) (*lss
 	if err != nil {
 		return nil, err
 	}
-	return newReplicaClient(bucket, prefix, region), nil
+	return newReplicaClient(bucket, prefix, region)
 }

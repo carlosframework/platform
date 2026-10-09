@@ -31,9 +31,9 @@ func TestRegistryChildDropsCredentials(t *testing.T) {
 		t.Skip("requires root to set the child uid/gid and clear supplementary groups")
 	}
 	t.Setenv("CARLOS_HOST_CLAIM", "true")
-	service, err := user.Lookup("nobody")
+	service, err := user.Lookup(serviceUser)
 	if err != nil {
-		t.Skip("requires an unprivileged nobody account")
+		t.Skip("requires the carlos service account")
 	}
 	uid, err := strconv.Atoi(service.Uid)
 	if err != nil || uid <= 0 {
@@ -155,7 +155,7 @@ func TestRegistryChildCommandEnvironment(t *testing.T) {
 	if len(cmd.Env) != 1 || cmd.Env[0] != "CARLOS_HOST_CLAIM=true" {
 		t.Fatalf("worker environment = %q", cmd.Env)
 	}
-	if cmd.Dir != "/" || cmd.SysProcAttr.Credential.Uid == 0 || cmd.SysProcAttr.Credential.NoSetGroups || len(cmd.SysProcAttr.Credential.Groups) != 0 {
+	if cmd.Dir != "/" || cmd.SysProcAttr != nil {
 		t.Fatalf("unsafe worker command: %+v", cmd)
 	}
 }

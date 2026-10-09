@@ -99,11 +99,13 @@ import (
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rootaws"
 	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/steering"
 )
 
 func main() {
+	rootaws.ScrubEnvironment()
 	log.SetFlags(0)
 	if len(os.Args) < 2 {
 		usage()

@@ -3,18 +3,118 @@
 package host
 
 import (
+	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/registry"
 	"golang.org/x/sys/unix"
 )
+
+func TestRegistryChildHardeningHelper(t *testing.T) {
+	if os.Args[len(os.Args)-1] != "--hardening-probe" {
+		return
+	}
+	if os.Geteuid() != 0 {
+		t.Fatal("child lost root before its in-process credential drop")
+	}
+	service, err := user.Lookup(serviceUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, err := strconv.Atoi(service.Uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gid, err := strconv.Atoi(service.Gid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Malformed input must still drop all credentials and disable dumpability.
+	if err := RunRegistryChild(nil); err == nil {
+		t.Fatal("invalid arguments accepted")
+	}
+	ruid, euid, suid := unix.Getresuid()
+	rgid, egid, sgid := unix.Getresgid()
+	groups, err := os.Getgroups()
+	if err != nil || ruid != uid || euid != uid || suid != uid || rgid != gid || egid != gid || sgid != gid || len(groups) != 0 {
+		t.Fatalf("child credentials = uid %d:%d:%d, gid %d:%d:%d, groups %v: %v", ruid, euid, suid, rgid, egid, sgid, groups, err)
+	}
+	dumpable, err := unix.PrctlRetInt(unix.PR_GET_DUMPABLE, 0, 0, 0, 0)
+	if err != nil || dumpable != 0 {
+		t.Fatalf("dumpable = %d, %v", dumpable, err)
+	}
+	threads, err := os.ReadDir("/proc/self/task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, thread := range threads {
+		status, err := os.ReadFile(filepath.Join("/proc/self/task", thread.Name(), "status"))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || !bytes.Contains(status, []byte("NoNewPrivs:\t1\n")) {
+			t.Fatalf("thread %s lacks no-new-privileges: %v", thread.Name(), err)
+		}
+		for _, want := range []string{
+			fmt.Sprintf("Uid:\t%d\t%d\t%d\t%d\n", uid, uid, uid, uid),
+			fmt.Sprintf("Gid:\t%d\t%d\t%d\t%d\n", gid, gid, gid, gid),
+			"Groups:\t\n",
+		} {
+			if !bytes.Contains(status, []byte(want)) {
+				t.Fatalf("thread %s lacks exact credentials %q: %s", thread.Name(), want, status)
+			}
+		}
+	}
+	if err := syscall.Setresuid(0, 0, 0); err == nil {
+		t.Fatal("child regained root uid")
+	}
+	if err := syscall.Setresgid(0, 0, 0); err == nil {
+		t.Fatal("child regained root gid")
+	}
+}
+
+func TestRegistryChildHardening(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to verify the child's in-process credential drop and dumpability")
+	}
+	if _, err := user.Lookup(serviceUser); err != nil {
+		t.Skip("requires the carlos service account")
+	}
+	// Keep this thread pinned while verifying the spawn did not change it.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	before, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(executable, "-test.run=^TestRegistryChildHardeningHelper$", "--", "--hardening-probe")
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	if err := registryChildStart(cmd); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("hardening probe: %v: %s", err, output.String())
+	}
+	after, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
+	if err != nil || after != before {
+		t.Fatalf("parent no-new-privileges changed from %d to %d: %v", before, after, err)
+	}
+}
 
 func TestRegistryChildFDHelper(t *testing.T) {
 	if len(os.Args) == 0 || os.Args[len(os.Args)-1] != "--fd-probe" {

@@ -11,9 +11,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestClaimExecutablePinsVerifiedBytes(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to create and replace a trusted executable")
+	}
 	path := filepath.Join(t.TempDir(), "binary")
 	body := []byte("approved executable bytes")
 	if err := os.WriteFile(path, body, 0555); err != nil {
@@ -38,6 +43,54 @@ func TestClaimExecutablePinsVerifiedBytes(t *testing.T) {
 	if next, err := verifiedClaimExecutable(context.Background(), exec.Command(path), path, hex.EncodeToString(digest[:])); err == nil {
 		next.Close()
 		t.Fatal("changed bytes admitted")
+	}
+}
+
+func TestClaimExecutableRefusesNonRootOwner(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "binary")
+	body := []byte("approved executable bytes")
+	if err := os.WriteFile(path, body, 0555); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() == 0 {
+		if err := os.Chown(path, 65534, 65534); err != nil {
+			t.Fatal(err)
+		}
+	}
+	digest := sha256.Sum256(body)
+	if f, err := verifiedClaimExecutable(t.Context(), exec.Command(path), path, hex.EncodeToString(digest[:])); err == nil {
+		f.Close()
+		t.Fatal("non-root-owned executable accepted")
+	}
+}
+
+func TestClaimExecutableAcceptsRootOwnedSystemBinary(t *testing.T) {
+	path, err := filepath.EvalSymlinks("/usr/bin/true")
+	if err != nil {
+		t.Skipf("requires a root-owned system executable: %v", err)
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil || st.Uid != 0 || st.Nlink != 1 || st.Mode&0022 != 0 {
+		t.Skip("requires a root-owned single-link system executable")
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(body)
+	f, err := verifiedClaimExecutable(t.Context(), exec.Command(path), path, hex.EncodeToString(digest[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	got, err := io.ReadAll(f)
+	if err != nil || string(got) != string(body) {
+		t.Fatalf("pinned system executable differs: %v", err)
+	}
+	digest[0] ^= 1
+	if f, err := verifiedClaimExecutable(t.Context(), exec.Command(path), path, hex.EncodeToString(digest[:])); err == nil {
+		f.Close()
+		t.Fatal("wrong system executable digest accepted")
 	}
 }
 func TestClaimExecutableRefusesSymlinkAndWritableArtifact(t *testing.T) {

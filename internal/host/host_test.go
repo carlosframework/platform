@@ -1167,7 +1167,7 @@ func TestBootstrapPrivilegedPlanEnrollsConsumers(t *testing.T) {
 // (issue #53 point 4): a box with no EC2 instance profile must have its scoped
 // credentials staged — and staged at 0600 — before bootstrap proceeds. This is
 // the staging-root path (no root privileges available in tests), so the
-// service-user chown below never runs; that only happens on a live root.
+// root:service ownership repair never runs; that only happens on a live root.
 func TestBootstrapOffcloudRequiresCredentialsFile(t *testing.T) {
 	root := t.TempDir()
 	if err := bootstrapOffcloud(root, nil); err == nil {
@@ -1802,14 +1802,18 @@ func TestSystemUnitsSelectPrevByTheFloor(t *testing.T) {
 				floor, verdict string // "" means no file
 				noPrev         bool
 				want           string
+				floorKind      string
 			}{
-				{"no journal", false, "", "", false, "carlos"},
-				{"no floor", true, "", "", false, "carlos.prev"},
-				{"no floor, no prev", true, "", "", true, "carlos"},
-				{"floor and a verdict naming it", true, "v0.30.0\n", "v0.30.0\n", false, "carlos.prev"},
-				{"a verdict for an older floor", true, "v0.30.0\n", "v0.29.0\n", false, "carlos"},
-				{"floor and no verdict", true, "v0.30.0\n", "", false, "carlos"},
-				{"no journal, armed and allowed", false, "v0.30.0\n", "v0.30.0\n", false, "carlos"},
+				{"no journal", false, "", "", false, "carlos", ""},
+				{"no floor", true, "", "", false, "carlos.prev", ""},
+				{"no floor, no prev", true, "", "", true, "carlos", ""},
+				{"floor and a verdict naming it", true, "v0.30.0\n", "v0.30.0\n", false, "carlos.prev", ""},
+				{"a verdict for an older floor", true, "v0.30.0\n", "v0.29.0\n", false, "carlos", ""},
+				{"floor and no verdict", true, "v0.30.0\n", "", false, "carlos", ""},
+				{"no journal, armed and allowed", false, "v0.30.0\n", "v0.30.0\n", false, "carlos", ""},
+				{"symlink floor with matching verdict", true, "v0.30.0\n", "v0.30.0\n", false, "carlos", "symlink"},
+				{"dangling symlink floor", true, "", "", false, "carlos", "dangling"},
+				{"directory floor", true, "", "", false, "carlos", "directory"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					root := t.TempDir()
@@ -1827,8 +1831,28 @@ func TestSystemUnitsSelectPrevByTheFloor(t *testing.T) {
 					if tc.journal {
 						os.WriteFile(filepath.Join(opt, "system", "router", "journal.json"), []byte("{}"), 0o600)
 					}
-					if tc.floor != "" {
-						os.WriteFile(filepath.Join(data, moves.FloorMinReleaseFile), []byte(tc.floor), 0o644)
+					floorPath := filepath.Join(data, moves.FloorMinReleaseFile)
+					switch tc.floorKind {
+					case "symlink", "dangling":
+						target := filepath.Join(root, "floor-target")
+						if tc.floorKind == "symlink" {
+							if err := os.WriteFile(target, []byte(tc.floor), 0o644); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if err := os.Symlink(target, floorPath); err != nil {
+							t.Fatal(err)
+						}
+					case "directory":
+						if err := os.Mkdir(floorPath, 0o755); err != nil {
+							t.Fatal(err)
+						}
+					default:
+						if tc.floor != "" {
+							if err := os.WriteFile(floorPath, []byte(tc.floor), 0o644); err != nil {
+								t.Fatal(err)
+							}
+						}
 					}
 					if tc.verdict != "" {
 						os.WriteFile(filepath.Join(opt, moves.PrevAllowedFile), []byte(tc.verdict), 0o644)

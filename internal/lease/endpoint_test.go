@@ -10,17 +10,21 @@ package lease
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/benbjohnson/litestream"
 	lss3 "github.com/benbjohnson/litestream/s3"
+	"github.com/carlosframework/platform/internal/rootaws"
 )
 
 // fakeS3 is just enough of S3 for the leaser's three verbs (GET/PUT/DELETE on
@@ -197,9 +201,13 @@ func TestNewLeaserClient_EndpointConfig(t *testing.T) {
 // LTX files beside lock.json. A replica client that ignored the override while
 // the leaser honoured it would split one lease across two stores.
 func TestNewReplicaClient_EndpointConfig(t *testing.T) {
+	fakeCreds(t)
 	t.Run("override", func(t *testing.T) {
 		t.Setenv("CARLOS_S3_ENDPOINT", "https://fsn1.your-objectstorage.com")
-		c := newReplicaClient("b", "p", "eu-central-1")
+		c, err := newReplicaClient("b", "p", "eu-central-1")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if c.Endpoint != "https://fsn1.your-objectstorage.com" {
 			t.Errorf("Endpoint = %q, want the override", c.Endpoint)
 		}
@@ -213,7 +221,10 @@ func TestNewReplicaClient_EndpointConfig(t *testing.T) {
 
 	t.Run("no override", func(t *testing.T) {
 		t.Setenv("CARLOS_S3_ENDPOINT", "")
-		c := newReplicaClient("b", "p", "eu-west-1")
+		c, err := newReplicaClient("b", "p", "eu-west-1")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if c.Endpoint != "" || c.ForcePathStyle {
 			t.Errorf("Endpoint/ForcePathStyle = %q/%v, want empty/false without an override", c.Endpoint, c.ForcePathStyle)
 		}
@@ -336,5 +347,125 @@ func TestReadReplicaClientResolvesAnEmptyRegionLikeRestore(t *testing.T) {
 	}
 	if c.Endpoint != "http://127.0.0.1:1" || !c.ForcePathStyle {
 		t.Errorf("Endpoint = %q ForcePathStyle = %v, want the override applied", c.Endpoint, c.ForcePathStyle)
+	}
+}
+
+func TestRootReplicaClientEnvironmentKeepsDefaultChain(t *testing.T) {
+	for _, region := range []string{"eu-west-1", ""} {
+		t.Run("region="+region, func(t *testing.T) {
+			fakeCreds(t)
+			t.Setenv("AWS_SESSION_TOKEN", "test-session-token")
+			t.Setenv("AWS_PROFILE", "")
+			t.Setenv("AWS_DEFAULT_PROFILE", "")
+			dir := t.TempDir()
+			marker := filepath.Join(dir, "executed")
+			config := filepath.Join(dir, "config")
+			if err := os.WriteFile(config, []byte("[default]\ncredential_process = touch "+marker+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AWS_CONFIG_FILE", config)
+			t.Setenv("AWS_SHARED_CREDENTIALS_FILE", config)
+			var mu sync.Mutex
+			var locations, listings int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.Contains(r.Header.Get("Authorization"), "Credential=test-key/") || r.Header.Get("X-Amz-Security-Token") != "test-session-token" {
+					t.Error("request did not carry the explicit keys and session token")
+				}
+				w.Header().Set("Content-Type", "application/xml")
+				mu.Lock()
+				defer mu.Unlock()
+				if r.URL.Query().Has("location") {
+					locations++
+					fmt.Fprint(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">eu-west-1</LocationConstraint>`)
+				} else {
+					listings++
+					fmt.Fprint(w, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>b</Name><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>`)
+				}
+			}))
+			defer srv.Close()
+			// Keep Endpoint empty to exercise Litestream's bucket-region lookup.
+			t.Setenv("CARLOS_S3_ENDPOINT", "")
+			t.Setenv("AWS_ENDPOINT_URL_S3", srv.URL)
+			c, err := newReplicaClientForUID("b", "p", region, 0, rootaws.OffcloudCredentials)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.ForcePathStyle = true
+			if c.AccessKeyID != "" || c.SecretAccessKey != "" {
+				t.Fatal("environment credentials must use the upstream default chain")
+			}
+			if _, err := c.GenerationsV3(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if listings == 0 || (region == "" && locations != 1) || (region != "" && locations != 0) {
+				t.Fatalf("locations=%d listings=%d for region %q", locations, listings, region)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatal("credential_process executed")
+			}
+		})
+	}
+}
+
+func TestNonRootReplicaClientKeepsDefaultProvider(t *testing.T) {
+	c, err := newReplicaClientForUID("b", "p", "eu-west-1", 1001, func() (aws.Credentials, error) {
+		t.Fatal("non-root read root credentials")
+		return aws.Credentials{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AccessKeyID != "" || c.SecretAccessKey != "" {
+		t.Fatal("non-root credential selection changed")
+	}
+}
+
+func TestRootReplicaClientOffcloudCredentials(t *testing.T) {
+	for _, token := range []string{"", "FILE_TOKEN"} {
+		t.Run("token="+token, func(t *testing.T) {
+			body := "[default]\naws_access_key_id=FILE_ACCESS\naws_secret_access_key=FILE_SECRET\n"
+			if token != "" {
+				body += "aws_session_token=" + token + "\n"
+			}
+			c, err := newReplicaClientForUID("b", "p", "eu-west-1", 0, func() (aws.Credentials, error) {
+				return rootaws.ParseStaticCredentials([]byte(body))
+			})
+			if token != "" {
+				if !errors.Is(err, errRootReplicaSessionToken) || c != nil {
+					t.Fatalf("token-bearing file: client=%v err=%v", c, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.AccessKeyID != "FILE_ACCESS" || c.SecretAccessKey != "FILE_SECRET" {
+				t.Fatal("off-cloud file keys were not set on the upstream client")
+			}
+		})
+	}
+}
+
+func TestRootReplicaClientWithoutOffcloudKeepsDefaultChain(t *testing.T) {
+	c, err := newReplicaClientForUID("b", "p", "eu-west-1", 0, func() (aws.Credentials, error) {
+		return aws.Credentials{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AccessKeyID != "" || c.SecretAccessKey != "" {
+		t.Fatal("instance-profile credentials must use the upstream default chain")
+	}
+}
+
+func TestRootReplicaClientRefusesUnsafeOffcloudCredentials(t *testing.T) {
+	refused := errors.New("unsafe file")
+	c, err := newReplicaClientForUID("b", "p", "eu-west-1", 0, func() (aws.Credentials, error) {
+		return aws.Credentials{}, refused
+	})
+	if !errors.Is(err, refused) || c != nil {
+		t.Fatalf("unsafe file: client=%v err=%v", c, err)
 	}
 }

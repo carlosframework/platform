@@ -302,7 +302,10 @@ func (h *Held) Replicate(ctx context.Context, dbPath string, syncInterval time.D
 	stop := context.AfterFunc(h.rn.ctx, cancel)
 	defer stop()
 	defer cancel()
-	store, db := h.newStore(dbPath, syncInterval)
+	store, db, err := h.newStore(dbPath, syncInterval)
+	if err != nil {
+		return nil, err
+	}
 	if err := store.Open(opCtx); err != nil {
 		cancel()
 		closeErr := store.Close(opCtx)
@@ -317,7 +320,7 @@ func (h *Held) Replicate(ctx context.Context, dbPath string, syncInterval time.D
 	return &Replicator{leaser: h.leaser, store: store, db: db, rn: h.rn}, nil
 }
 
-func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.Store, *litestream.DB) {
+func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.Store, *litestream.DB, error) {
 	db := litestream.NewDB(dbPath)
 	// Preserve the activator namespace: sharing the default metadata directory
 	// with another replicator corrupts shadow state even across sequential runs.
@@ -325,7 +328,11 @@ func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.
 	db.MonitorInterval = dbMonitorInterval
 	client := h.replicaClient
 	if client == nil {
-		client = newReplicaClient(h.leaser.Bucket, h.leaser.Path, h.region)
+		var err error
+		client, err = newReplicaClient(h.leaser.Bucket, h.leaser.Path, h.region)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	db.Replica = litestream.NewReplicaWithClient(db, client)
 	if syncInterval > 0 {
@@ -340,7 +347,7 @@ func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.
 		store.SetRetentionEnabled(false)
 	}
 	store.L0RetentionCheckInterval = l0RetentionCheckInterval
-	return store, db
+	return store, db, nil
 }
 
 // Replicator couples an exclusive S3 lease with a running litestream
@@ -453,7 +460,10 @@ func Restore(ctx context.Context, dbPath, bucket, prefix, region string) (bool, 
 	if err != nil {
 		return false, err
 	}
-	client := newReplicaClient(bucket, prefix, region)
+	client, err := newReplicaClient(bucket, prefix, region)
+	if err != nil {
+		return false, err
+	}
 
 	// A nested row's instance directory may not exist yet the first time it
 	// wakes: the directory is created by the spawn path (isolated-exec

@@ -39,7 +39,11 @@ func (h *Held) BindGeneration(prefix string, check func(context.Context) error) 
 	}
 	client := h.replicaClient
 	if client == nil {
-		client = newReplicaClient(h.leaser.Bucket, clean, h.region)
+		var err error
+		client, err = newReplicaClient(h.leaser.Bucket, clean, h.region)
+		if err != nil {
+			return err
+		}
 	}
 	h.replicaClient = &generationClient{client: client, check: check}
 	h.generationPrefix = clean
@@ -69,7 +73,11 @@ func (h *Held) BindRoot(check func(context.Context) error) error {
 	}
 	client := h.replicaClient
 	if client == nil {
-		client = newReplicaClient(h.leaser.Bucket, base, h.region)
+		var err error
+		client, err = newReplicaClient(h.leaser.Bucket, base, h.region)
+		if err != nil {
+			return err
+		}
 	}
 	h.replicaClient = &generationClient{client: client, check: check}
 	// The lease's own path marks the binding, so neither BindGeneration nor

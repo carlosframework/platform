@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"syscall"
 
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -65,7 +64,7 @@ func registryChildPipes(cmd *exec.Cmd, uid, gid int) (io.WriteCloser, io.ReadClo
 		cmd.Env = append(cmd.Env, "CARLOS_HOST_CLAIM="+value)
 	}
 	cmd.Dir = "/"
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), Groups: []uint32{}}}
+	cmd.SysProcAttr = nil
 	cmd.Stderr = os.Stderr
 	input, err := cmd.StdinPipe()
 	if err != nil {
@@ -76,7 +75,7 @@ func registryChildPipes(cmd *exec.Cmd, uid, gid int) (io.WriteCloser, io.ReadClo
 		input.Close()
 		return nil, nil, nil, err
 	}
-	if err = cmd.Start(); err != nil {
+	if err = registryChildStart(cmd); err != nil {
 		input.Close()
 		output.Close()
 		return nil, nil, nil, err
@@ -86,6 +85,9 @@ func registryChildPipes(cmd *exec.Cmd, uid, gid int) (io.WriteCloser, io.ReadClo
 
 // RunRegistryChild is the private re-exec entry point, before CLI dispatch.
 func RunRegistryChild(args []string) error {
+	if err := registryChildHarden(); err != nil {
+		return err
+	}
 	closeRegistryExecutable()
 	readOnly := len(args) == 4 && args[3] == "read-only"
 	if len(args) != 3 && !readOnly {

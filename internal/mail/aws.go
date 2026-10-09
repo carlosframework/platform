@@ -39,6 +39,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sesv2"
 	sesv2types "github.com/aws/aws-sdk-go-v2/service/sesv2/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/carlosframework/platform/internal/rootaws"
 )
 
 // mailFromBehaviour is REJECT_MESSAGE and must stay that way.
@@ -106,7 +107,7 @@ var _ Provisioner = (*awsProvisioner)(nil)
 // and composing it needs the account id. Resolving it once at construction
 // keeps every walk free of an extra round trip.
 func NewAWSProvisioner(ctx context.Context, region string) (Provisioner, error) {
-	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
+	cfg, err := rootaws.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
 	if err != nil {
 		return nil, fmt.Errorf("mail: load aws config: %w", err)
 	}

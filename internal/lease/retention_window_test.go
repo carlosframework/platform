@@ -16,7 +16,10 @@ func TestNewStorePinsTheRecoveryWindow(t *testing.T) {
 	l := lss3.NewLeaser()
 	l.Path = "instances/x.example/inc"
 	h := &Held{leaser: l, replicaClient: &generationFake{}}
-	store, db := h.newStore(filepath.Join(t.TempDir(), "db"), time.Second)
+	store, db, err := h.newStore(filepath.Join(t.TempDir(), "db"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if store.SnapshotRetention != SnapshotRetention || SnapshotRetention != 7*24*time.Hour {
 		t.Errorf("SnapshotRetention = %v (constant %v), want 7 days", store.SnapshotRetention, SnapshotRetention)
 	}
@@ -37,7 +40,10 @@ func TestNewStoreWindowLeavesAGenerationsRetentionOff(t *testing.T) {
 	if err := h.BindGeneration(l.Path+"/g-one/", func(context.Context) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	store, db := h.newStore(filepath.Join(t.TempDir(), "db"), time.Second)
+	store, db, err := h.newStore(filepath.Join(t.TempDir(), "db"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if store.RetentionEnabled || db.RetentionEnabled {
 		t.Fatal("a bound generation's store has retention on")
 	}

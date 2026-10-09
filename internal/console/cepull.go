@@ -27,10 +27,10 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/costexplorer"
 	cetypes "github.com/aws/aws-sdk-go-v2/service/costexplorer/types"
 	"github.com/aws/smithy-go"
+	"github.com/carlosframework/platform/internal/rootaws"
 )
 
 // resolveCECosts is billPass's entry point into the seam: the test/fake
@@ -55,7 +55,7 @@ func (s *Server) realCECosts(ctx context.Context, start, end time.Time) (map[str
 		return nil, fmt.Errorf("console: cost explorer disabled for this process")
 	}
 	s.ceClientOnce.Do(func() {
-		cfg, err := awsconfig.LoadDefaultConfig(ctx)
+		cfg, err := rootaws.LoadDefaultConfig(ctx)
 		if err != nil {
 			// The AWS config itself failed to resolve — opaque and
 			// permanent for this process: there is no "retry the SDK's

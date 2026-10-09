@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/rootaws"
 )
 
 type productionClaimMarkers struct {
@@ -18,7 +19,7 @@ type productionClaimMarkers struct {
 }
 
 func newProductionClaimMarkers(ctx context.Context, bucket, region string) (ClaimMarkerStore, error) {
-	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region), awsconfig.WithRetryMaxAttempts(1))
+	cfg, err := rootaws.LoadDefaultConfig(ctx, awsconfig.WithRegion(region), awsconfig.WithRetryMaxAttempts(1))
 	if err != nil {
 		return nil, err
 	}

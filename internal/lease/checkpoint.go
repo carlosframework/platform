@@ -26,7 +26,10 @@ func (h *Held) Checkpoint(ctx context.Context, dbPath string) (receipt Checkpoin
 	stop := context.AfterFunc(h.rn.ctx, cancel)
 	defer stop()
 	defer cancel()
-	store, db := h.newStore(dbPath, 0)
+	store, db, err := h.newStore(dbPath, 0)
+	if err != nil {
+		return receipt, err
+	}
 	// Short checkpoints need only the explicit L0 sync. Background snapshots
 	// are unnecessary and v0.5.14 closes the DB before joining those monitors.
 	db.MonitorInterval = 0

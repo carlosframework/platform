@@ -22,9 +22,9 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
+	"github.com/carlosframework/platform/internal/rootaws"
 	"github.com/carlosframework/platform/internal/safefile"
 
 	"github.com/carlosframework/platform/internal/s3compat"
@@ -671,13 +671,14 @@ type S3Store struct {
 	Bucket string
 }
 
-// NewS3Store builds a store on the standard AWS credential/region chain.
+// NewS3Store uses the standard AWS chain for non-root callers. Root never loads
+// shared profiles; rootaws admits only safe static off-cloud credentials files.
 // Everything that makes a non-AWS store work — CARLOS_S3_ENDPOINT, path-style
 // addressing, when-required checksums, and any per-provider quirk — now lives
 // in internal/s3compat, so this store and the hibernation lease cannot drift
 // apart against the same bucket. See that package for the quirk table.
 func NewS3Store(ctx context.Context, bucket string) (*S3Store, error) {
-	cfg, err := awsconfig.LoadDefaultConfig(ctx)
+	cfg, err := rootaws.LoadDefaultConfig(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("s3store: load aws config: %w", err)
 	}

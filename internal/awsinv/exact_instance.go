@@ -10,6 +10,7 @@ import (
 	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	"github.com/carlosframework/platform/internal/rootaws"
 )
 
 // ErrExactInstance marks every result that fails to prove that the exact
@@ -42,7 +43,7 @@ func NewEC2Reader(ctx context.Context, region string) (ExactEC2API, error) {
 	if strings.TrimSpace(region) == "" {
 		return nil, fmt.Errorf("%w: enrolled region is empty", ErrExactInstance)
 	}
-	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
+	cfg, err := rootaws.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
 	if err != nil {
 		return nil, fmt.Errorf("%w: AWS config: %v", ErrExactInstance, err)
 	}

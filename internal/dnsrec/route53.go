@@ -18,6 +18,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/route53"
 	r53types "github.com/aws/aws-sdk-go-v2/service/route53/types"
+	"github.com/carlosframework/platform/internal/rootaws"
 )
 
 type route53Writer struct {
@@ -33,7 +34,7 @@ func NewRoute53Writer(ctx context.Context) (Writer, error) {
 	if strings.TrimSpace(os.Getenv("AWS_REGION")) == "" && strings.TrimSpace(os.Getenv("AWS_DEFAULT_REGION")) == "" {
 		opts = append(opts, awsconfig.WithRegion("us-east-1"))
 	}
-	cfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
+	cfg, err := rootaws.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("dnsrec: load aws config: %w", err)
 	}

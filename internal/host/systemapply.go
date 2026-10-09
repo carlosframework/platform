@@ -256,6 +256,7 @@ func (a *systemApplier) file(name string) string { return filepath.Join(a.rootDi
 // journal is closed, and re-firing OnFailure= over a finished recovery
 // would only start it again with nothing left to do.
 func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
+	reapStagingWrites(a.optDir, a.dataDir, a.etcDir, a.ops.logf)
 	if err := os.MkdirAll(a.rootDir(), 0o755); err != nil {
 		return err
 	}

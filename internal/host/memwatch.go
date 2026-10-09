@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch/types"
+	"github.com/carlosframework/platform/internal/rootaws"
 )
 
 // memwatch (memory-pressure spec §2.4) publishes two CloudWatch metrics a
@@ -88,7 +88,7 @@ func memwatchLoop() {
 	// own object store (internal/lease/endpoint.go's note) would aim the
 	// CloudWatch client at nonsense, which is one more reason this duty
 	// is opt-in per box rather than on wherever credentials resolve.
-	cfg, err := awsconfig.LoadDefaultConfig(ctx)
+	cfg, err := rootaws.LoadDefaultConfig(ctx)
 	if err != nil {
 		log.Printf("agent: memwatch disabled: load aws config: %v", err)
 		return

@@ -154,7 +154,10 @@ func TestGenerationClientDisablesRemoteRetentionInRealStore(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		_, db := h.newStore(filepath.Join(t.TempDir(), "db"), time.Second)
+		_, db, err := h.newStore(filepath.Join(t.TempDir(), "db"), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if db.RetentionEnabled == bound {
 			t.Fatalf("bound=%v retention=%v", bound, db.RetentionEnabled)
 		}
@@ -169,7 +172,10 @@ func TestGenerationClientRealRetentionMonitorsDoNotDelete(t *testing.T) {
 	if err := h.BindGeneration(l.Path+"/g-one/", func(context.Context) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	store, db := h.newStore(filepath.Join(t.TempDir(), "db"), time.Second)
+	store, db, err := h.newStore(filepath.Join(t.TempDir(), "db"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if store.RetentionEnabled || db.RetentionEnabled {
 		t.Fatal("remote retention enabled")
 	}

@@ -3925,6 +3925,12 @@ func runAdopt(args []string, buildClaims ClaimFactory) {
 // runAdoptWithEnsureSystemUnits keeps the root-only unit effect injectable;
 // the rest of adopt startup, including its fatal registry diagnostics, is real.
 func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensureUnits func()) {
+	reapStagingWrites(release.OptDir(), dataDir(), "/etc", log.Printf)
+	if os.Geteuid() == 0 {
+		if err := repairOffcloudCredentials("/etc/carlos/credentials"); err != nil {
+			log.Printf("ALERT: adopt: offcloud credentials: %v", err)
+		}
+	}
 	claimCtx, err := claimEntryContext(context.Background(), os.Getenv, openDeployStore)
 	if err != nil {
 		log.Fatalf("adopt: host claims: %v", err)

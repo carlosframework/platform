@@ -15,4 +15,12 @@ func registryChildCloseExec() error {
 	return errors.New("registry: privileged child requires Linux")
 }
 
+func registryChildStart(cmd *exec.Cmd) error {
+	return errors.New("registry: privileged child requires Linux")
+}
+
+func registryChildHarden() error {
+	return errors.New("registry: privileged child requires Linux")
+}
+
 func closeRegistryExecutable() {}
