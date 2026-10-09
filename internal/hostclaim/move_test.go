@@ -147,7 +147,7 @@ func TestTouchAppendsOnceUnderTheOp(t *testing.T) {
 
 func TestReleaseMoveFromMovingNeedsNoChores(t *testing.T) {
 	now := time.Date(2026, 10, 6, 9, 0, 0, 0, time.UTC)
-	for _, phase := range []string{PhaseMoving, PhaseAborting} {
+	for _, phase := range []string{PhaseMoving} {
 		c := movingTestClaim(t)
 		if err := BeginMove(moveA, "ops", "ie-box", "uk-box", "uk", now)(c); err != nil {
 			t.Fatal(err)
@@ -175,6 +175,14 @@ func TestReleaseMoveFromMovingNeedsNoChores(t *testing.T) {
 		if err := c.Validate(); err != nil {
 			t.Fatalf("claim after release must validate: %v", err)
 		}
+	}
+	// Not from an aborting move (ruling K7: that is ReleaseAbort's, after
+	// the lane park the abort queued).
+	a := movingTestClaim(t)
+	_ = BeginMove(moveA, "ops", "ie-box", "uk-box", "uk", now)(a)
+	a.Op.Phase = PhaseAborting
+	if err := ReleaseMove(moveA, "ie-box")(a); !errors.Is(err, ErrWrongState) {
+		t.Fatalf("release from aborting: %v", err)
 	}
 	// Not from serving, and not from a sealed move.
 	s := movingTestClaim(t)
@@ -874,7 +882,7 @@ func TestLocationParkOnlyWhereTheRegionIsRetired(t *testing.T) {
 		"rolled-back target after the source":    {KindRestoring, "claimed", "uk", "uk-box", true},
 		"source before the cut":                  {KindMoving, PhaseMoving, "ie", "ie-box", false},
 		"source sealed":                          {KindMoving, PhaseSealed, "ie", "ie-box", false},
-		"source in the interim abort":            {KindMoving, PhaseAborting, "ie", "ie-box", false},
+		"source in the abort":                    {KindMoving, PhaseAborting, "ie", "ie-box", false},
 		"source while the landing checks":        {KindLanding, "checking", "ie", "ie-box", false},
 		"source while the landing probes":        {KindLanding, "probing", "ie", "ie-box", false},
 		"source while reverting":                 {KindReverting, "evidence", "ie", "ie-box", false},
@@ -1782,11 +1790,10 @@ func TestReleaseMoveWaitsForObligations(t *testing.T) {
 	states := map[string]struct {
 		kind, phase, exec string
 	}{
-		"committed landing":        {KindLanding, PhaseCommitted, "uk-box"},
-		"opened rollback":          {KindRestoring, PhaseOpened, "ie-box"},
-		"opened revert":            {KindReverting, PhaseOpened, "ie-box"},
-		"interim abort":            {KindMoving, PhaseAborting, "ie-box"},
-		"interim abort before cut": {KindMoving, PhaseMoving, "ie-box"},
+		"committed landing":         {KindLanding, PhaseCommitted, "uk-box"},
+		"opened rollback":           {KindRestoring, PhaseOpened, "ie-box"},
+		"opened revert":             {KindReverting, PhaseOpened, "ie-box"},
+		"the door, before the seal": {KindMoving, PhaseMoving, "ie-box"},
 	}
 	for name, st := range states {
 		c := targetWroteLanding(t)
@@ -1832,6 +1839,7 @@ func TestReleaseMoveWaitsForObligations(t *testing.T) {
 		"reverting probed":    {KindReverting, PhaseProbed},
 		"reverting, rev only": {KindReverting, PhaseSealed},
 		"moving sealed":       {KindMoving, PhaseSealed},
+		"moving aborting":     {KindMoving, PhaseAborting},
 	} {
 		c := targetWroteLanding(t)
 		c.Op.Kind, c.Op.Phase, c.Op.Exec = st.kind, st.phase, "ie-box"

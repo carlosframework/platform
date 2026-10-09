@@ -199,67 +199,6 @@ func TestStagingMoveJSONReplayAfterLostLedger(t *testing.T) {
 	}
 }
 
-// The interim abort (§7.11): the source deletes its own snapshots, receipts
-// and ledger, releases the claim to serving, then completes the record;
-// the staging lane is left for the target's park. A crash between the two
-// writes completes on the next round only with the release's evidence, and
-// a serving claim without it is left to the console pass.
-func TestInterimAbortReleasesTheClaim(t *testing.T) {
-	ctx := context.Background()
-	h := newPhase1Harness(t)
-	h.start(t, "manual")
-	h.pass(t)
-	h.f.put("data-ie", moves.SnapshotsPrefix(p1Host, p1ID)+"files-x.sealed", "s")
-	g := provision.MoveGuard{ID: p1ID, Incarnation: h.inc}
-	if _, err := provision.SetRecordMove(ctx, h.s, "bab", "app", p1Host, provision.MoveGuardedAbort(g)); err != nil {
-		t.Fatal(err)
-	}
-	lane := len(stagedKeys(h, moves.StagingPrefix(p1Host, p1ID)))
-	h.pass(t)
-	got := h.read(t, p1Host)
-	if got.Move != nil || got.LastMove == nil || got.LastMove.Outcome != "aborted" {
-		t.Fatalf("abort did not complete: %+v %+v", got.Move, got.LastMove)
-	}
-	if c := h.claim(t); c.Op.Kind != hostclaim.KindServing || c.Op.Exec != "ie-box" {
-		t.Fatalf("claim after the abort: %+v", c.Op)
-	}
-	for _, k := range []string{moves.ReceiptsKey(p1Host, p1ID), moves.LedgerKey(p1Host, p1ID), moves.SnapshotsPrefix(p1Host, p1ID) + "files-x.sealed"} {
-		if _, ok := h.f.buckets["data-ie"][k]; ok {
-			t.Fatalf("%s survived the abort", k)
-		}
-	}
-	if n := len(stagedKeys(h, moves.StagingPrefix(p1Host, p1ID))); n != lane || n == 0 {
-		t.Fatalf("the source touched the lane: %d keys, had %d", n, lane)
-	}
-
-	// The crash case: the claim released, the record still aborting.
-	h2 := newPhase1Harness(t)
-	h2.start(t, "manual")
-	if _, err := provision.SetRecordMove(ctx, h2.s, "bab", "app", p1Host, provision.MoveGuardedAbort(g)); err != nil {
-		t.Fatal(err)
-	}
-	obs, _ := hostclaim.Read(ctx, h2.s, p1Host)
-	if _, err := hostclaim.Update(ctx, h2.s, obs, hostclaim.ReleaseMove(p1ID, "ie-box")); err != nil {
-		t.Fatal(err)
-	}
-	h2.pass(t)
-	if got := h2.read(t, p1Host); got.Move != nil {
-		t.Fatalf("the replay did not complete the record: %+v", got.Move)
-	}
-
-	// A serving claim with no evidence of this release: left alone.
-	h3 := newPhase1Harness(t)
-	h3.start(t, "manual")
-	if _, err := provision.SetRecordMove(ctx, h3.s, "bab", "app", p1Host, provision.MoveGuardedAbort(g)); err != nil {
-		t.Fatal(err)
-	}
-	rewriteClaimOp(t, h3.s, func(op *hostclaim.Op) { *op = hostclaim.Op{Kind: hostclaim.KindServing, Exec: "ie-box"} })
-	h3.pass(t)
-	if got := h3.read(t, p1Host); got.Move == nil || got.Move.State != provision.MoveAborting {
-		t.Fatalf("a serving claim without evidence completed the record: %+v", got.Move)
-	}
-}
-
 // rewriteClaimOp edits p1Host's claim op in place, as another writer would.
 func rewriteClaimOp(t *testing.T, s release.Store, edit func(*hostclaim.Op)) {
 	t.Helper()

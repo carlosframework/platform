@@ -246,6 +246,13 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		cgm = cgroup.Setup(log.Printf)
 	}
 
+	// Alert sinks and the operator paging hook (moves spec §13), built from
+	// the sink env alone and armed here, before armMovesPass and before any
+	// loop that runs a moves pass starts, so a stuck mark never finds paging
+	// unarmed. They do not wait on the metrics store: the metrics loop is
+	// handed this same instance, and a box whose store fails still pages.
+	alerts := armAgentAlerts(agentCtx, os.Getenv, &processAlertCounters, newSNSClient)
+
 	// Log shipping (`carlos logs`): one sink for every producer in this
 	// process, armed only when there is somewhere to ship to — a nil sink
 	// leaves every producer exactly as before (no tees, no pipes, no
@@ -596,7 +603,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	go steeringLoop()
 	// The sweep reads the registry only through this closure — the stamped
 	// bespoke units to sample beside the carlos- ones, re-read each tick.
-	go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) })
+	go metricsLoop(cgm.Root(), func() []string { return stampedUnitNames(reg) }, alerts)
 	go configSyncLoop(reg, svc, dd, claims.Writes)
 	go configGenLoop(reg, svc, dd, claims.Writes)
 	go socketAdvisoryLoop(reg, svc)

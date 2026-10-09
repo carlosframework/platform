@@ -263,7 +263,12 @@ Columns: id, file, text, status.
 
 ## Plan 5
 
-(appended by Plan 5 Task 8)
+(each task's rows in the task that writes them; the rest appended by Plan 5 Task 8. Task 0's stuck page continues Plan 4's MV-N3xx block, ruling K11)
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N313 | internal/host/movesrollback.go | carlos move stuck: <host> | pending |
+| MV-N314 | internal/host/movesrollback.go | The move <id> of <host> stopped for an operator on <box>, its <role>: <reason>. Run carlos move resolve --host <host> --retry once the cause is fixed. | pending |
 
 ## Plan 6
 

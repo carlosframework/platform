@@ -139,6 +139,11 @@ func (s *Server) dbClaim(ctx context.Context, g dbRequest, rec provision.Record)
 	switch obs.Claim.Op.Kind {
 	case hostclaim.KindDeleting, hostclaim.KindParking, hostclaim.KindPurging:
 		return obs, errDBClaimClosed
+	case hostclaim.KindMoving, hostclaim.KindLanding, hostclaim.KindReverting, hostclaim.KindRestoring, hostclaim.KindRelocating:
+		// Every move kind, in every phase, landing/committed and the
+		// opened phases included (moves spec §19.1): the door reopens at
+		// the close, when the claim is serving again.
+		return obs, errDBClaimClosed
 	}
 	if h.Location == "" {
 		return obs, errDBClaimClosed

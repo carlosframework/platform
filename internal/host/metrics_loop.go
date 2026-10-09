@@ -9,17 +9,15 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -592,18 +590,7 @@ func currentAlertEtag(ctx context.Context, s release.Store, key string) (string,
 // httpPostWebhook is the production webhook post func: a 5s-timeout POST
 // with a JSON content type. Any non-2xx status is an error — the caller
 // (alertTick) only logs it, but it still needs to know delivery failed.
-func httpPostWebhook(url string, body []byte) error {
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("host: webhook: non-2xx status %s", resp.Status)
-	}
-	return nil
-}
+func httpPostWebhook(url string, body []byte) error { return alerting.PostJSON(url, body) }
 
 // realSampleProbes wires sampleProbes to the actual OS/cgroup readers in
 // metrics_probes.go and probes.go — the production seam metricsLoop uses,
@@ -758,7 +745,11 @@ func BoxLabel() string { return metricsBoxLabel(os.Getenv, readMachineID()) }
 // re-read once per tick so a freshly stamped route is picked up within a
 // minute. It is a func, not the registry handle, so this loop keeps its "no
 // state but a bucket and /proc" shape; nil = none.
-func metricsLoop(execRoot string, stampedUnits func() []string) {
+//
+// sinks are the agent's alert sinks, built and armed for paging by runAgent
+// at startup (armAgentAlerts); the loop delivers its alerts on them and
+// never builds or arms its own. nil delivers nowhere.
+func metricsLoop(execRoot string, stampedUnits func() []string, sinks *alertSinks) {
 	// This loop is always on and shares a process with the agent that serves
 	// this box's traffic, so a panic in it — an unreadable cgroup shape, a
 	// nil no one expected — must not take the box down with it. Monitoring
@@ -802,7 +793,6 @@ func metricsLoop(execRoot string, stampedUnits func() []string) {
 	st := loadAlertState(statePath, box)
 	rules := metrics.RulesFromEnv(os.Getenv)
 	logRejectedAlertOverrides(os.Getenv)
-	sinks := buildAlertSinks(ctx, os.Getenv, &processAlertCounters, newSNSClient)
 
 	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to %s", target)
 

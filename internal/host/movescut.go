@@ -52,7 +52,7 @@ const cutLandingWindow = 15 * time.Minute
 
 // cutRequestLimit is the staging park's request limit, the longest a
 // staging request runs (lease's stagingRequestTimeout).
-const cutRequestLimit = 120 * time.Second
+const cutRequestLimit = moves.ParkRequestLimit
 
 // cutMaxDeferred is how many final rounds may defer before the cut reverts
 // (§7.4 staged: three deferred rounds).
@@ -1224,7 +1224,7 @@ func (w *movesWorker) revertClaim(ctx context.Context, s release.Store, rec prov
 			return err
 		}
 	}
-	scope := hostclaim.ParkScope{Location: moves.ScopeLocation(rec.Host, id), Incarnation: obs.Claim.Holder.Incarnation, EvidenceAt: bound, RequestLimit: cutRequestLimit}
+	scope := moves.StagingScope(rec.Host, id, obs.Claim.Holder.Incarnation, bound)
 	if _, err := hostclaim.Update(ctx, s, obs, hostclaim.Revert(id, cfg.Box, rec.Move.To, &scope, obligationID)); err != nil {
 		return fmt.Errorf("revert the claim: %w", err)
 	}

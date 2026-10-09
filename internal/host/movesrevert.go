@@ -68,7 +68,7 @@ import (
 //     the claim steps to opened.
 //   - opened: the claim waits for the lane's park the revert queued in the
 //     target region (§7.11), which the target region's box runs
-//     (revertLanePark) and the park engine acknowledges after its horizon.
+//     (laneParkTarget) and the park engine acknowledges after its horizon.
 //     Then ReleaseMove to serving under this box, and MoveRevertClose:
 //     LastMove rolled_back, offline from cut_at to the reopen. The source's
 //     journal of the op is parked in the same pass; a crash before that
@@ -77,13 +77,13 @@ import (
 // A claim this move already released (RequireReleasedMove: a crash before the
 // record's close) only closes.
 //
-// The target region's half (revertLanePark). A revert never flipped, so its
+// The target region's half (laneParkTarget). A revert never flipped, so its
 // target box has neither the row nor a journal of the move; the participant
 // rule answers it as the target on the state alone, and its one piece of work
 // is the lane's park-replica the claim owes its region: the park engine over
 // its own bucket archives moves/<host>/<op>/ under
 // parked/<inc>/<host>/<ret>/moves/ and acknowledges once the horizon has
-// passed (exactly as Plan 5 Task 1 dispatches an abort's).
+// passed (laneParkTarget dispatches an abort's the same way, Plan 5 Task 1).
 //
 // Every record write goes through a provision transition (the record_seq
 // rule); every claim write through a hostclaim transition.
@@ -738,6 +738,7 @@ func (r *revertRun) stuck(ctx context.Context, reason string, why error) (bool, 
 		return false, err
 	}
 	r.w.logEvent(ctx, r.rec, "source-stuck")
+	r.w.pageStuck(ctx, r.rec, "source", reason)
 	nudgeSerial(ctx, r.s)
 	return true, nil
 }
@@ -834,28 +835,40 @@ func (w *movesWorker) sweepRevertJournal(dataDir, host, op string, j *moves.Jour
 	return parkRevertJournal(dataDir, host, op, true)
 }
 
-// revertLanePark is the target region's half of a revert (movesPass through
-// participantRound): the lane's park-replica the revert queued in this
-// region, run by the park engine over this box's own bucket until it is
-// acknowledged after its horizon. The view and the authorizer are Plan 5's
-// when wired, else the stand-ins: the source's region authoritative (a revert
-// never flipped), and only this move's reverting lane park.
-func (w *movesWorker) revertLanePark(ctx context.Context, s release.Store, rec provision.Record) error {
+// laneParkTarget is the target region's half of a move outcome that leaves
+// the move's own staging lane behind in its bucket (movesPass through
+// participantRound): the lane's park-replica the claim owes this region, run
+// by the park engine over this box's own bucket until it is acknowledged
+// after its horizon. It serves a revert (the claim reverting, any phase; the
+// park hostclaim.Revert queued) and an abort (moving/aborting; the park
+// hostclaim.Abort queued, Plan 5 Task 1); Task 3 adds the committed landing.
+// No phases means any phase of kind. The view and the authorizer are Plan
+// 5's when wired, else the stand-ins: the source's region authoritative
+// (neither outcome flipped), and only this move's lane park under kind and
+// its phases.
+func (w *movesWorker) laneParkTarget(ctx context.Context, s release.Store, rec provision.Record, kind string, phases ...string) error {
 	cfg := w.cfg
 	m := rec.Move
-	if m == nil || m.Legacy() || m.State != provision.MoveReverting || m.To != cfg.Region || m.From == cfg.Region {
+	if m == nil || m.Legacy() || m.To != cfg.Region || m.From == cfg.Region {
 		return nil
 	}
+	notice := rec.Host + "#lane-" + kind
+	if kind == hostclaim.KindReverting {
+		notice = rec.Host + "#rv-lane"
+	}
 	if !revertLaneArmed(cfg) {
-		w.notice(rec.Host+"#rv-lane", "moves: %s: the park of move %s's lane waits: this box's park engine is not armed (Plan 5's park view and the park engine's leases are needed)", rec.Host, m.ID)
+		w.notice(notice, "moves: %s: the park of move %s's lane waits: this box's park engine is not armed (Plan 5's park view and the park engine's leases are needed)", rec.Host, m.ID)
 		return nil
 	}
 	host, id := rec.Host, m.ID
+	inOp := func(op hostclaim.Op) bool {
+		return op.ID == id && op.Kind == kind && (len(phases) == 0 || containsString(phases, op.Phase))
+	}
 	obs, err := hostclaim.Read(ctx, s, host)
 	if err != nil {
 		return fmt.Errorf("read the host claim: %w", err)
 	}
-	if obs.Absent || obs.Claim.Op.ID != id || obs.Claim.Op.Kind != hostclaim.KindReverting {
+	if obs.Absent || !inOp(obs.Claim.Op) {
 		return nil // the claim half has not followed yet, or it is over
 	}
 	if h := obs.Claim.Holder; h == nil || h.Incarnation != m.Incarnation {
@@ -882,9 +895,9 @@ func (w *movesWorker) revertLanePark(ctx context.Context, s release.Store, rec p
 	if auth == nil {
 		auth = func(_ context.Context, obs hostclaim.Observed, o hostclaim.Obligation) error {
 			c := obs.Claim
-			if obs.Absent || c == nil || c.Op.ID != id || c.Op.Kind != hostclaim.KindReverting || c.Op.Exec == cfg.Box ||
+			if obs.Absent || c == nil || !inOp(c.Op) || c.Op.Exec == cfg.Box ||
 				o.Op != id || o.Kind != "park-replica" || o.Region != cfg.Region || o.Park == nil || o.Park.Location != lane {
-				return fmt.Errorf("%w: not this revert's lane park", park.ErrUnsafe)
+				return fmt.Errorf("%w: not this move's lane park", park.ErrUnsafe)
 			}
 			return nil
 		}
@@ -895,7 +908,7 @@ func (w *movesWorker) revertLanePark(ctx context.Context, s release.Store, rec p
 		err := e.Run(ctx, park.Work{Host: host, ID: o.ID, Op: id})
 		switch {
 		case errors.Is(err, park.ErrPending):
-			w.notice(host+"#rv-lane", "moves: %s: move %s's lane is archived; its park is acknowledged after its horizon", host, id)
+			w.notice(notice, "moves: %s: move %s's lane is archived; its park is acknowledged after its horizon", host, id)
 		case errors.Is(err, park.ErrChanged):
 		case err != nil:
 			return fmt.Errorf("park move %s's lane: %w", id, err)

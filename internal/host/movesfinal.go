@@ -84,12 +84,13 @@ const (
 const finalConfigAckName = "config-ack-source.json"
 
 // movesParticipantStates are the record states after the flip (and a
-// revert) in which a participant may have work for a record whose region
-// no longer names it, or whose row it has already deleted.
+// revert or an abort) in which a participant may have work for a record
+// whose region no longer names it, or whose row it has already deleted.
 var movesParticipantStates = map[string]bool{
 	provision.MoveCommitted:   true,
 	provision.MoveRollingBack: true,
 	provision.MoveReverting:   true,
+	provision.MoveAborting:    true,
 }
 
 // movesParticipantRecord is the routing rule for the states after the flip
@@ -117,10 +118,10 @@ func movesParticipantRecord(cfg moveCfg, rec provision.Record) string {
 	if cfg.OwnsRoute == nil || cfg.OwnsRoute(rec.Host) || moveJournalPresent(cfg.DataDir, rec.Host, m.ID) {
 		return role
 	}
-	// A revert never flipped: its target has neither the row nor a journal,
-	// and its one piece of work is the lane park the claim owes its region
-	// (movesrevert.go, Plan 4 Task 6).
-	if role == roleTarget && m.State == provision.MoveReverting {
+	// A revert or an abort never flipped: its target has neither the row
+	// nor a journal, and its one piece of work is the lane park the claim
+	// owes its region (laneParkTarget; Plan 4 Task 6, Plan 5 Task 1).
+	if role == roleTarget && (m.State == provision.MoveReverting || m.State == provision.MoveAborting) {
 		return role
 	}
 	return roleNone
@@ -139,8 +140,9 @@ func moveJournalPresent(dataDir, host, op string) bool {
 
 // participantRound is a post-flip participant's step for a record the
 // region rule did not admit (movesPass): the source's finalization of a
-// committed move, and the target's half of a rollback (movesrollback.go,
-// J10). The rest is Plan 4's later tasks'.
+// committed move, the target's half of a rollback (movesrollback.go, J10),
+// and the target region's lane park of a revert or an abort
+// (laneParkTarget). The rest is Plan 4's later tasks'.
 func (w *movesWorker) participantRound(ctx context.Context, s release.Store, rec provision.Record, role string) error {
 	switch {
 	case role == roleSource && rec.Move.State == provision.MoveCommitted:
@@ -148,7 +150,9 @@ func (w *movesWorker) participantRound(ctx context.Context, s release.Store, rec
 	case role == roleTarget && rec.Move.State == provision.MoveRollingBack:
 		return w.rollbackTarget(ctx, s, rec)
 	case role == roleTarget && rec.Move.State == provision.MoveReverting:
-		return w.revertLanePark(ctx, s, rec)
+		return w.laneParkTarget(ctx, s, rec, hostclaim.KindReverting)
+	case role == roleTarget && rec.Move.State == provision.MoveAborting:
+		return w.laneParkTarget(ctx, s, rec, hostclaim.KindMoving, hostclaim.PhaseAborting)
 	}
 	return nil
 }
@@ -174,8 +178,7 @@ func sourceLocationParkScope(rec provision.Record, holder hostclaim.Holder) (hos
 	if rec.Move == nil || rec.Move.FlippedAt == nil {
 		return hostclaim.ParkScope{}, errors.New("the source's location park needs the flip's time")
 	}
-	return hostclaim.ParkScope{Location: strings.TrimSuffix(holder.Location, "/"), Incarnation: holder.Incarnation,
-		EvidenceAt: rec.Move.FlippedAt.UTC(), RequestLimit: cutRequestLimit}, nil
+	return moves.SourceLocationScope(holder, *rec.Move.FlippedAt), nil
 }
 
 // errFinalChanged is the record or claim no longer being this move's commit

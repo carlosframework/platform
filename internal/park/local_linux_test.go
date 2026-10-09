@@ -28,6 +28,13 @@ type localFixture struct {
 
 func localFixtureFor(t *testing.T, paths map[string]uint64) localFixture {
 	t.Helper()
+	return localFixtureForOp(t, paths, hostclaim.Op{Kind: hostclaim.KindParking, ID: "delete", Exec: "box"})
+}
+
+// localFixtureForOp is localFixtureFor under the claim op given; the
+// park-local chore is that op's.
+func localFixtureForOp(t *testing.T, paths map[string]uint64, op hostclaim.Op) localFixture {
+	t.Helper()
 	host := "shop.bab.oncarlos.com"
 	data, locks := t.TempDir(), t.TempDir()
 	for _, name := range []string{"hostguard", ".parked"} {
@@ -43,9 +50,9 @@ func localFixtureFor(t *testing.T, paths map[string]uint64) localFixture {
 	}
 	c := &hostclaim.Claim{V: 2, Host: host, Gen: 5,
 		Holder:      &hostclaim.Holder{Family: "instance", Key: "apps/bab/jam/instances/" + host + ".json", Account: "bab", App: "jam", CreatedAt: at, Incarnation: inc, Location: "instances/" + host + "/" + inc, Stamp: 5},
-		Op:          hostclaim.Op{Kind: hostclaim.KindParking, ID: "delete", Exec: "box"},
+		Op:          op,
 		Inventory:   map[string]hostclaim.InventoryEntry{"box": {Layout: "flat", Paths: paths}},
-		Obligations: []hostclaim.Obligation{{ID: "local", Op: "delete", Kind: "park-local", Box: "box", Owner: "box:box", Retirement: "retirement"}}}
+		Obligations: []hostclaim.Obligation{{ID: "local", Op: op.ID, Kind: "park-local", Box: "box", Owner: "box:box", Retirement: "retirement"}}}
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -669,5 +676,55 @@ func TestLocalUntouchedBoxAcknowledgement(t *testing.T) {
 				t.Fatal("unsafe empty acknowledgement")
 			}
 		})
+	}
+}
+
+// TestLocalRetirementUnderAMoveOpIsFindableByOp (moves spec §6.4, D6, K20):
+// a park-local whose op is a move's id, under each move kind that queues
+// one, lands under the engine's own layout,
+// .parked/<incarnation>/<host>/<retirement>/artifacts/, and its journal names
+// the move's op. That is park.Local's own contract; how F3 selects a
+// move's local retirements by op across both receipts (this journal and
+// the moves-owned rename's) is internal/host's
+// TestMoveLocalRetirementsAreFindableByOp.
+func TestLocalRetirementUnderAMoveOpIsFindableByOp(t *testing.T) {
+	const move = "mv_abcdefghijklmnopqrstuvwxyz"
+	for _, op := range []hostclaim.Op{
+		{Kind: hostclaim.KindLanding, ID: move, Phase: hostclaim.PhaseCommitted, Exec: "box"},
+		{Kind: hostclaim.KindRestoring, ID: move, Phase: hostclaim.PhaseClaimed, Exec: "box"},
+	} {
+		for _, mode := range []string{"artifacts", "installation"} {
+			t.Run(op.Kind+"/"+mode, func(t *testing.T) {
+				f := localFixtureForOp(t, map[string]uint64{"old.db": 3, "nested/state": 3}, op)
+				for _, p := range []string{"old.db", "nested/state"} {
+					f.write(t, p, p)
+				}
+				var err error
+				if mode == "artifacts" {
+					err = f.l.RetireArtifacts(t.Context(), f.host, f.captured, "local", move, 3)
+				} else {
+					err = f.l.RetireInstallation(t.Context(), f.host, f.captured, "local", move)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, p := range []string{"old.db", "nested/state"} {
+					if b, err := os.ReadFile(f.parked(p)); err != nil || string(b) != p {
+						t.Fatalf("not under the engine's layout: %s: %q %v", p, b, err)
+					}
+				}
+				b, err := os.ReadFile(filepath.Join(f.l.DataDir, ".parked", f.captured.Incarnation, f.host, "retirement", ".journal.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var j localJournal
+				if err := json.Unmarshal(b, &j); err != nil {
+					t.Fatal(err)
+				}
+				if j.Op != move || j.Host != f.host || j.Incarnation != f.captured.Incarnation || j.Retirement != "retirement" || j.Obligation != "local" || j.Mode != mode {
+					t.Fatalf("the journal does not name the move: %+v", j)
+				}
+			})
+		}
 	}
 }

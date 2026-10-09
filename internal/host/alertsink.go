@@ -3,19 +3,14 @@ package host
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"math"
-	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws/arn"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/service/sns"
-
+	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -44,15 +39,14 @@ import (
 // write in alertTick repeats the whole transition next tick, delivery
 // included.) The count is what makes a lost send visible, through
 // status.AlertDelivery in the box snapshot.
+//
+// The delivery itself (the webhook post, the SNS publish and its timeout)
+// is internal/alerting's, shared with the console; this file formats the
+// box's alerts and counts their failures. The same sinks carry the
+// operator pages of the moves code (PageOperator, moves spec §13).
 
-// snsPublisher is the one SNS call this file makes.
-type snsPublisher interface {
-	Publish(context.Context, *sns.PublishInput, ...func(*sns.Options)) (*sns.PublishOutput, error)
-}
-
-// alertPublishTimeout bounds one SNS publish, so a black-holed endpoint
-// cannot hold the 60 second sampler tick for the SDK's own default retries.
-const alertPublishTimeout = 10 * time.Second
+// snsPublisher is the one SNS call the sinks make.
+type snsPublisher = alerting.Publisher
 
 // alertCounters counts failed sends since the process started, and holds the
 // one fact the status loop cannot derive from the env: whether the SNS client
@@ -76,13 +70,11 @@ const (
 // shared state, so this is the seam between them.
 var processAlertCounters alertCounters
 
-// alertSinks is the configured delivery for one agent.
+// alertSinks is the configured delivery for one agent: alerting's sinks,
+// counting their failures in counts.
 type alertSinks struct {
-	webhookURL string
-	post       func(url string, body []byte) error
-	topicARN   string
-	pub        snsPublisher
-	counts     *alertCounters
+	sinks  alerting.Sinks
+	counts *alertCounters
 }
 
 // newAlertSinks builds a sink set. An empty webhookURL or topicARN switches
@@ -92,7 +84,8 @@ func newAlertSinks(webhookURL string, post func(url string, body []byte) error,
 	if counts == nil {
 		counts = &processAlertCounters
 	}
-	return &alertSinks{webhookURL: webhookURL, post: post, topicARN: topicARN, pub: pub, counts: counts}
+	return &alertSinks{counts: counts, sinks: alerting.Sinks{WebhookURL: webhookURL, Post: post, TopicARN: topicARN, Pub: pub,
+		WebhookFailed: func() { counts.webhook.Add(1) }, SNSFailed: func() { counts.sns.Add(1) }}}
 }
 
 // deliver sends one transition to every configured sink. Safe on a nil
@@ -101,29 +94,57 @@ func (a *alertSinks) deliver(ctx context.Context, rules metrics.Rules, at time.T
 	if a == nil {
 		return
 	}
-	if a.webhookURL != "" && a.post != nil {
+	if a.sinks.HasWebhook() {
 		evBody, err := json.Marshal(ev)
 		if err != nil {
 			log.Printf("host: alert event %s: marshal: %v", ev.Rule, err)
-		} else if err := a.post(a.webhookURL, evBody); err != nil {
-			a.counts.webhook.Add(1)
+		} else if err := a.sinks.PostWebhook(evBody); err != nil {
 			log.Printf("host: alert webhook post (rule %s): %v", ev.Rule, err)
 		}
 	}
-	if a.topicARN != "" && a.pub != nil {
+	if a.sinks.HasSNS() {
 		subject, message := formatAlert(rules, at, ev)
-		pctx, cancel := context.WithTimeout(ctx, alertPublishTimeout)
-		defer cancel()
-		_, err := a.pub.Publish(pctx, &sns.PublishInput{
-			TopicArn: &a.topicARN,
-			Subject:  &subject,
-			Message:  &message,
-		})
-		if err != nil {
-			a.counts.sns.Add(1)
+		if err := a.sinks.PublishSNS(ctx, subject, message); err != nil {
 			log.Printf("host: alert sns publish (rule %s): %v", ev.Rule, err)
 		}
 	}
+}
+
+// PageOperator pages an operator through this agent's sinks: the same
+// webhook and SNS topic deliver uses, its failures counted with theirs
+// (alerting.Sinks.Page). Safe on a nil receiver, which means "no sinks":
+// nil, and one line in the journal.
+func (a *alertSinks) PageOperator(ctx context.Context, level, subject, body string) error {
+	if a == nil {
+		return (*alerting.Sinks)(nil).Page(ctx, level, subject, body)
+	}
+	return a.sinks.Page(ctx, level, subject, body)
+}
+
+// PageOperator pages an operator on the sinks the metrics loop armed
+// (armPaging): the moves code's paging primitive (moves spec §13). Before
+// they are armed, or with none configured, it returns nil and says so once.
+func PageOperator(ctx context.Context, level, subject, body string) error {
+	return alerting.Page(ctx, level, subject, body)
+}
+
+// armAgentAlerts builds the agent's alert sinks from the env and arms
+// paging on them (armPaging). runAgent calls it once at startup, before
+// anything that can run a moves pass, and hands the same instance to the
+// metrics loop, so arming never waits on the metrics store.
+func armAgentAlerts(ctx context.Context, getenv func(string) string, counts *alertCounters, newClient snsClientFactory) *alertSinks {
+	sinks := buildAlertSinks(ctx, getenv, counts, newClient)
+	armPaging(sinks)
+	return sinks
+}
+
+// armPaging makes a the sinks PageOperator pages on. nil means none.
+func armPaging(a *alertSinks) {
+	if a == nil {
+		alerting.Arm(nil)
+		return
+	}
+	alerting.Arm(&a.sinks)
 }
 
 // deliverRelease sends a D1 refusal to every configured sink. The webhook
@@ -132,7 +153,7 @@ func (a *alertSinks) deliverRelease(ctx context.Context, r release.Refusal) {
 	if a == nil {
 		return
 	}
-	if a.webhookURL != "" && a.post != nil {
+	if a.sinks.HasWebhook() {
 		body, err := json.Marshal(struct {
 			Kind string `json:"kind"`
 			// The record's own Kind is shadowed by the envelope's "kind"
@@ -141,18 +162,14 @@ func (a *alertSinks) deliverRelease(ctx context.Context, r release.Refusal) {
 			release.Refusal
 		}{"release_refused", r.Kind, r})
 		if err == nil {
-			if err := a.post(a.webhookURL, body); err != nil {
-				a.counts.webhook.Add(1)
+			if err := a.sinks.PostWebhook(body); err != nil {
 				log.Printf("host: alert webhook post (release refusal %s): %v", r.Host, err)
 			}
 		}
 	}
-	if a.topicARN != "" && a.pub != nil {
+	if a.sinks.HasSNS() {
 		subject, msg := formatReleaseAlert(r)
-		pctx, cancel := context.WithTimeout(ctx, alertPublishTimeout)
-		defer cancel()
-		if _, err := a.pub.Publish(pctx, &sns.PublishInput{TopicArn: &a.topicARN, Subject: &subject, Message: &msg}); err != nil {
-			a.counts.sns.Add(1)
+		if err := a.sinks.PublishSNS(ctx, subject, msg); err != nil {
 			log.Printf("host: alert sns publish (release refusal %s): %v", r.Host, err)
 		}
 	}
@@ -215,37 +232,9 @@ func recoveryError(r release.Refusal) string {
 	return "outcome not recorded"
 }
 
-// topicARNPattern is the whole shape of a standard SNS topic ARN: partition,
-// region, a 12 digit account, and a topic name that is only letters, digits,
-// hyphen and underscore. The name has no colon, so a subscription ARN
-// (topic ARN plus ":<subscription-id>") does not match, and no dot, so FIFO
-// topics (which need a message group id this sink does not send) do not
-// either.
-var topicARNPattern = regexp.MustCompile(`^arn:aws(-cn|-us-gov)?:sns:([a-z0-9-]+):[0-9]{12}:[A-Za-z0-9_-]{1,256}$`)
-
 // parseAlertTopicARN checks CARLOS_ALERT_SNS_TOPIC_ARN and returns the
-// region the topic lives in. SNS is regional and a topic is reached only
-// through its own region's endpoint, so the region is read from the ARN and
-// not from AWS_REGION (host.env pins that to the deployment bucket's region
-// on every flagship box, which would aim three of the four at the wrong
-// place).
-func parseAlertTopicARN(s string) (region string, err error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "", errors.New("empty")
-	}
-	a, err := arn.Parse(s)
-	if err != nil {
-		return "", err
-	}
-	if a.Service != "sns" {
-		return "", fmt.Errorf("service %q, want sns", a.Service)
-	}
-	if !topicARNPattern.MatchString(s) {
-		return "", errors.New("not a topic arn (want arn:aws:sns:<region>:<12 digit account>:<topic name>)")
-	}
-	return a.Region, nil
-}
+// region the topic lives in (alerting.ParseTopicARN).
+func parseAlertTopicARN(s string) (region string, err error) { return alerting.ParseTopicARN(s) }
 
 // alertDeliveryProbe is the box's answer to "do my alert rules have anywhere
 // to go". The webhook and the ARN's shape come from the same env
@@ -283,11 +272,7 @@ type snsClientFactory func(ctx context.Context, region string) (snsPublisher, er
 // newSNSClient is the production factory: the default credential chain (the
 // box's instance role), aimed at the topic's own region.
 func newSNSClient(ctx context.Context, region string) (snsPublisher, error) {
-	cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
-	if err != nil {
-		return nil, err
-	}
-	return sns.NewFromConfig(cfg), nil
+	return alerting.NewSNSClient(ctx, region)
 }
 
 // buildAlertSinks reads the sink env and builds the sinks. A bad topic ARN

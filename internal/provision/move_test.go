@@ -1621,3 +1621,22 @@ func TestRevertInputsRecordedBeforeTheRender(t *testing.T) {
 		t.Fatalf("recovery_inputs missing: %s", raw)
 	}
 }
+
+// The legacy abort completion is the legacy record's only (Plan 5 Task 1):
+// it refuses a per-op move, which completes through MoveGuardedAbortComplete
+// once the target region has parked its lane. A legacy aborting record still
+// completes, unchanged.
+func TestLegacyAbortCompleteRefusesAPerOpMove(t *testing.T) {
+	g := MoveGuard{ID: "mv_abcdefghijklmnopqrstuvwxyz", Incarnation: strings.Repeat("ab", 32)}
+	rec := &Record{Move: &MoveState{ID: g.ID, Incarnation: g.Incarnation, State: MoveAborting}}
+	if err := MoveAbortComplete()(rec); !errors.Is(err, ErrMoveConflict) || rec.Move == nil {
+		t.Fatalf("legacy completion of a per-op abort: %v %+v", err, rec.Move)
+	}
+	if err := MoveGuardedAbortComplete(g, time.Now())(rec); err != nil || rec.Move != nil {
+		t.Fatalf("guarded completion: %v %+v", err, rec.Move)
+	}
+	legacy := &Record{Move: &MoveState{To: "uk", State: MoveAborting}}
+	if err := MoveAbortComplete()(legacy); err != nil || legacy.Move != nil {
+		t.Fatalf("legacy completion of a legacy abort: %v %+v", err, legacy.Move)
+	}
+}

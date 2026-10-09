@@ -133,7 +133,13 @@ func (w *movesWorker) targetReportPass(ctx context.Context, s release.Store, rec
 		// A move into this box is live from preparing through the cut and
 		// the landing (ruling G26): the held refusal a landing's configured
 		// phase writes, and T5's verdict, stay until the move is over. The
-		// report itself is written only while preparing or ready.
+		// report itself is written only while preparing or ready. An
+		// aborting move is over for this box: it never flipped, so no
+		// landing wrote a refusal, and its record stays aborting only until
+		// the lane park is acknowledged (Plan 5 Task 1).
+		if m.State == provision.MoveAborting {
+			continue
+		}
 		live[m.ID] = true
 		if m.State != provision.MovePreparing && m.State != provision.MoveReady {
 			continue

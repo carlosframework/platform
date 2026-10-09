@@ -232,6 +232,7 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 		ReadyDelta:   readyDelta,
 		Enabled:      moves.Enabled(os.Getenv),
 		claimRecords: writes.Enabled,
+		Page:         PageOperator,
 	}
 	w := &movesWorker{mirrors: map[string]lease.MirrorStore{}}
 	if cfg.Enabled {
@@ -584,6 +585,13 @@ type moveCfg struct {
 	LogEvent func(ctx context.Context, rec provision.Record, event string)
 	rbFault  func(point string) error
 
+	// Page pages an operator (moves spec §13, K11): PageOperator in
+	// production (armMovesPass), nil in tests, where nothing pages. The box
+	// arms call it where a MoveMarkStuck lands (pageStuck): the rollback's
+	// return on the target, and the recovery, its dirty return's install
+	// and the revert on the source.
+	Page func(ctx context.Context, level, subject, body string) error
+
 	// The source's recovery after a rollback (§7.8, movesrecover.go).
 	// ReleaseHeld opens the row: registry.ReleaseHold under the op that
 	// holds it, touching the stage-requested marker when it landed
@@ -610,6 +618,12 @@ type moveCfg struct {
 	// production.
 	RestatusHold func(host, status, op string, validate func() error) (bool, error)
 	rvFault      func(point string) error
+
+	// The abort (§7.11, movesabort.go): the source uses the staging lease,
+	// Versioned and its own bucket above; the target region's lane park is
+	// laneParkTarget's, armed as the revert's (revertLaneArmed). abFault is
+	// its test seam, nil in production.
+	abFault func(point string) error
 }
 
 // defaultMoveReadyDelta is the readiness bar when

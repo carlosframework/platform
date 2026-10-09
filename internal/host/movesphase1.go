@@ -10,7 +10,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -185,7 +184,9 @@ func phase1MoveRound(ctx context.Context, s release.Store, w *movesWorker, rec p
 	case provision.MovePreparing, provision.MoveReady:
 		return w.preparingRound(ctx, s, rec, fleet)
 	case provision.MoveAborting:
-		return w.interimAbort(ctx, s, rec)
+		// The abort's source half (movesabort.go, Plan 5 Task 1): the lane
+		// is the target region's to park.
+		return w.abortSource(ctx, s, rec)
 	case provision.MoveCutting:
 		return w.runCut(ctx, s, rec, fleet)
 	case provision.MoveReverting:
@@ -954,86 +955,4 @@ func readReport(ctx context.Context, s release.Store, key string, into any) (boo
 		return false, nil
 	}
 	return true, nil
-}
-
-// interimAbort is the abort's box half until Plan 5 replaces it (§7.11):
-// the source deletes its own snapshots, receipts and ledger for the move,
-// releases the claim back to serving (K8), and then completes the record.
-// The staging lane in the target bucket is left for the target's park.
-//
-// The crash boundary between the claim release and the record write: a
-// round that finds the record aborting and the claim already serving
-// completes the record only when the serving op records this move as the
-// one it released (RequireReleasedMove). A serving claim without that
-// evidence was released by someone else (the console pass, Plan 5), and
-// the record is left to it.
-func (w *movesWorker) interimAbort(ctx context.Context, s release.Store, rec provision.Record) error {
-	cfg := w.cfg
-	id := rec.Move.ID
-	g := provision.MoveGuard{ID: id, Incarnation: rec.Move.Incarnation}
-	obs, err := hostclaim.Read(ctx, s, rec.Host)
-	if err != nil {
-		return fmt.Errorf("read the host claim: %w", err)
-	}
-	if obs.Absent {
-		w.notice(rec.Host+"#abort", "moves: %s: aborting move %s has no host claim; left for the console pass", rec.Host, id)
-		return nil
-	}
-	c := obs.Claim
-	switch {
-	case c.Op.Kind == hostclaim.KindMoving && c.Op.ID == id:
-		if err := w.deleteOwnMoveState(ctx, rec); err != nil {
-			return err
-		}
-		box := cfg.Box
-		if box == "" {
-			box = c.Op.Exec
-		}
-		if _, err := hostclaim.Update(ctx, s, obs, hostclaim.ReleaseMove(id, box)); err != nil {
-			return fmt.Errorf("release the host claim: %w", err)
-		}
-	case hostclaim.RequireReleasedMove(id)(c) == nil:
-		// The claim was released by this abort before a crash: finish.
-		if err := w.deleteOwnMoveState(ctx, rec); err != nil {
-			return err
-		}
-	default:
-		w.notice(rec.Host+"#abort", "moves: %s: aborting move %s: the claim is %s/%s and records no release of this move; left for the console pass", rec.Host, id, c.Op.Kind, c.Op.ID)
-		return nil
-	}
-	if _, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MoveGuardedAbortComplete(g, cfg.Now())); err != nil {
-		if errors.Is(err, provision.ErrMoveConflict) {
-			log.Printf("moves: %s: abort of %s: the record moved on (%v)", rec.Host, id, err)
-			return nil
-		}
-		return err
-	}
-	nudgeSerial(ctx, s)
-	log.Printf("moves: %s: move %s aborted; the instance stays in %q", rec.Host, id, rec.Region)
-	return nil
-}
-
-// deleteOwnMoveState removes the move's snapshots, receipts and ledger from
-// this box's own bucket. Idempotent.
-func (w *movesWorker) deleteOwnMoveState(ctx context.Context, rec provision.Record) error {
-	cfg := w.cfg
-	own, err := w.mirror(ctx, cfg.OwnBucketRegion)
-	if err != nil {
-		return err
-	}
-	if err := lease.DeletePrefix(ctx, own, cfg.OwnBucket, moves.SnapshotsPrefix(rec.Host, rec.Move.ID)); err != nil {
-		return fmt.Errorf("delete the move's snapshots: %w", err)
-	}
-	keys := []string{moves.ReceiptsKey(rec.Host, rec.Move.ID), moves.LedgerKey(rec.Host, rec.Move.ID)}
-	sort.Strings(keys)
-	for _, k := range keys {
-		if err := own.Delete(ctx, cfg.OwnBucket, k); err != nil && !errors.Is(err, lease.ErrMirrorNotFound) {
-			return fmt.Errorf("delete %s: %w", k, err)
-		}
-	}
-	// The move's local directory: its journal and the archive kept for it.
-	if err := os.RemoveAll(moves.JournalDir(cfg.DataDir, rec.Host, rec.Move.ID)); err != nil {
-		return fmt.Errorf("remove the move's local directory: %w", err)
-	}
-	return nil
 }

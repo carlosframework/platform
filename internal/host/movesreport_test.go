@@ -582,7 +582,13 @@ func TestArchiveVerdictsAreEvictedWhenTheMoveEnds(t *testing.T) {
 	if _, err := provision.SetRecordMove(ctx, h.s, "bab", "app", p1Host, provision.MoveGuardedAbort(g)); err != nil {
 		t.Fatal(err)
 	}
-	h.pass(t) // the abort completes; the record is at rest
+	// The source's pass begins the abort; the record stays aborting while
+	// the target region parks the lane (Plan 5 Task 1). The move is over for
+	// the target's caches already.
+	h.pass(t)
+	if m := h.read(t, p1Host).Move; m == nil || m.State != provision.MoveAborting {
+		t.Fatalf("the record during the park wait: %+v", m)
+	}
 	h.targetPass(t, h.targetCfg())
 	if len(h.worker2.archives) != 0 {
 		t.Fatalf("a verdict outlived its move: %v", h.worker2.archives)

@@ -73,6 +73,7 @@ var movesCopyIDs = []string{
 	"MV-N182", "MV-N183", "MV-N184", "MV-N185", "MV-N186",
 	"MV-N300", "MV-N301", "MV-N302", "MV-N303", "MV-N304", "MV-N305", "MV-N306",
 	"MV-N307", "MV-N308", "MV-N309", "MV-N310", "MV-N311", "MV-N312",
+	"MV-N313", "MV-N314",
 }
 
 // copyRow is one row of the record. The File cell is the file the sentence is
@@ -570,6 +571,7 @@ var movesScanFiles = []string{
 	"internal/host/movesfloor.go",
 	"internal/host/movesfloor_linux.go",
 	"internal/host/movesfloor_other.go",
+	"internal/host/movesabort.go",
 	"internal/host/movesarchive.go",
 	"internal/host/movescut.go",
 	"internal/host/movesfinal.go",
@@ -610,6 +612,7 @@ var movesScanFiles = []string{
 	"internal/lease/mirror.go",
 	"internal/lease/staging.go",
 	"internal/lease/versioned.go",
+	"internal/moves/abort.go",
 	"internal/moves/archive/archive.go",
 	"internal/moves/archive/extract.go",
 	"internal/moves/archive/limits.go",
@@ -629,6 +632,7 @@ var movesScanFiles = []string{
 	"internal/moves/journal.go",
 	"internal/moves/lease.go",
 	"internal/moves/ltxbuild.go",
+	"internal/moves/parkscope.go",
 	"internal/moves/probe.go",
 	"internal/moves/readiness.go",
 	"internal/moves/returnlane.go",
@@ -725,6 +729,7 @@ var movesReturnedSentences = map[string]map[string]bool{
 		"s1OverCap": true, "s1LongPath": true, "s1NoAnswer": true, "s1ManyBoxes": true, "oneBoxRefusal": true},
 	"internal/host/movesreport.go": {"t1Below": true, "t3Differs": true, "t3Shadowed": true, "t4Failed": true,
 		"t6NoRoom": true, "t8Count": true, "t12NotQuiet": true, "replicaReason": true},
+	"internal/host/movesrollback.go": {"stuckPage": true},
 }
 
 // movesLiteralFuncs are functions whose every string literal is a sentence

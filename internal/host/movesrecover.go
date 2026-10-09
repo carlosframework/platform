@@ -303,6 +303,7 @@ func (r *recoverRun) stuck(ctx context.Context, reason string, why error) (bool,
 		return false, fmt.Errorf("mark the recovery stuck: %w", err)
 	}
 	r.w.logEvent(ctx, r.rec, "source-stuck")
+	r.w.pageStuck(ctx, r.rec, "source", reason)
 	nudgeSerial(ctx, r.s)
 	return true, nil
 }
@@ -579,6 +580,7 @@ func (r *recoverRun) install(ctx context.Context) (bool, error) {
 	if refused != "" {
 		log.Printf("moves: %s: the return of %s stopped for an operator: %s", host, r.rb, refused)
 		r.w.logEvent(ctx, r.rec, "source-stuck")
+		r.w.pageStuck(ctx, r.rec, "source", refused)
 	}
 	return advanced, err
 }
@@ -652,8 +654,7 @@ func (r *recoverRun) probed(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		scope := hostclaim.ParkScope{Location: moves.ScopeLocation(host, r.rb), Incarnation: obs.Claim.Holder.Incarnation,
-			EvidenceAt: seal.Bound().UTC(), RequestLimit: cutRequestLimit}
+		scope := moves.ReturnLaneScope(host, r.rb, obs.Claim.Holder.Incarnation, seal.Bound())
 		lane = hostclaim.QueueReturnLanePark(id, cfg.Region, scope, obligationID)
 	}
 	switch obs.Claim.Op.Phase {

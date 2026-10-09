@@ -424,7 +424,7 @@ func (ir *installRun) parking(ctx context.Context) (bool, error) {
 	if ir.rec.Move.FlippedAt == nil {
 		return false, fmt.Errorf("move %s: the record has no flip time", id)
 	}
-	scope := hostclaim.ParkScope{Location: location, Incarnation: holder.Incarnation, EvidenceAt: ir.rec.Move.FlippedAt.UTC(), RequestLimit: landingRequestLimit}
+	scope := moves.ResidueScope(holder, *ir.rec.Move.FlippedAt)
 	if obs, err = hostclaim.Update(ctx, ir.s, obs, hostclaim.QueueResidueParks(id, cfg.Region, scope, gens, obligationID)); err != nil {
 		return false, fmt.Errorf("queue the residue parks: %w", err)
 	}

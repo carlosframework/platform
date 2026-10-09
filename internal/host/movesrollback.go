@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
@@ -92,8 +93,9 @@ import (
 // (ParkLeases), which production does not wire, so rollbackTargetArmed
 // answers false there and the pass logs a standing notice. The decision is
 // not gated (J10). The move's event log (moves.LogEvent, Plan 6) is the
-// LogEvent hook: nil in production, where the event is a log line. Nothing
-// here pages: the release deadline is the console's.
+// LogEvent hook: nil in production, where the event is a log line. The
+// stuck mark pages an operator (pageStuck, the Page hook); the release
+// deadline is the console's.
 
 // rollbackStepsPerPass bounds the phases one pass runs.
 const rollbackStepsPerPass = 8
@@ -133,6 +135,38 @@ func (w *movesWorker) logEvent(ctx context.Context, rec provision.Record, event 
 		id = rec.Move.ID
 	}
 	log.Printf("moves: %s: %s %s (the move log is Plan 6's)", rec.Host, id, event)
+}
+
+// pageStuck pages an operator once a MoveMarkStuck has landed (moves spec
+// §13: stuck is an incident; K11). role is this box's part in the move,
+// "source" or "target", and reason the recorded stuck sentence. The page
+// names the host, the move, the box and the reason, and nothing else: no
+// path, no error text, no secret. Delivery is best effort: a replay that
+// lands the same mark again pages again, and a crash between the mark and
+// the send, or a send that fails (logged, never retried), pages nothing.
+// Unwired (nil Page), nothing pages; a failed page never stops the arm.
+func (w *movesWorker) pageStuck(ctx context.Context, rec provision.Record, role, reason string) {
+	f := w.cfg.Page
+	if f == nil {
+		return
+	}
+	id := ""
+	if rec.Move != nil {
+		id = rec.Move.ID
+	}
+	subject, body := stuckPage(rec.Host, id, w.cfg.Box, role, reason)
+	if err := f(ctx, alerting.LevelIncident, subject, body); err != nil {
+		log.Printf("moves: %s: the page for the stuck mark of %s: %v", rec.Host, id, err)
+	}
+}
+
+// stuckPage is the stuck mark's page: the subject (MV-N313) and the body
+// (MV-N314).
+func stuckPage(host, id, box, role, reason string) (subject, body string) {
+	subject = fmt.Sprintf("carlos move stuck: %s", host)
+	body = fmt.Sprintf("The move %s of %s stopped for an operator on %s, its %s: %s. Run carlos move resolve --host %s --retry once the cause is fixed.",
+		id, host, box, role, reason, host)
+	return subject, body
 }
 
 // rollBackLanding is the rollback decision on the target (§7.8; J10, J11):
@@ -548,8 +582,7 @@ func (r *rollbackRun) claimReleased(ctx context.Context, evidence string) error 
 		return err
 	}
 	holder := obs.Claim.Holder
-	scope := hostclaim.ParkScope{Location: strings.TrimSuffix(holder.Location, "/"), Incarnation: holder.Incarnation,
-		EvidenceAt: report.CheckedAt.UTC(), RequestLimit: cutRequestLimit}
+	scope := moves.TargetLocationScope(*holder, report.CheckedAt)
 	if _, err := hostclaim.Update(ctx, r.s, obs, hostclaim.TargetReleased(r.g.ID, cfg.Box, cfg.Region, evidence, scope, obligationID)); err != nil {
 		return fmt.Errorf("the claim half of the release: %w", err)
 	}
@@ -862,6 +895,7 @@ func (r *rollbackRun) stuck(ctx context.Context, refused *returnRefusal) (bool, 
 		return false, fmt.Errorf("mark the return stuck: %w", err)
 	}
 	r.w.logEvent(ctx, r.rec, "target-stuck")
+	r.w.pageStuck(ctx, r.rec, "target", refused.reason)
 	nudgeSerial(ctx, r.s)
 	return true, nil
 }
@@ -1084,8 +1118,7 @@ func (r *rollbackRun) remote(ctx context.Context, obs hostclaim.Observed, j *mov
 		if err != nil {
 			return false, err
 		}
-		scope := hostclaim.ParkScope{Location: moves.ScopeLocation(host, id), Incarnation: obs.Claim.Holder.Incarnation,
-			EvidenceAt: staged.Bound().UTC(), RequestLimit: cutRequestLimit}
+		scope := moves.StagingScope(host, id, obs.Claim.Holder.Incarnation, staged.Bound())
 		if _, err := hostclaim.Update(ctx, r.s, obs, hostclaim.QueueStagingPark(id, cfg.Region, scope, obligationID)); err != nil {
 			return false, fmt.Errorf("queue the move's lane park: %w", err)
 		}

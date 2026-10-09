@@ -17,7 +17,7 @@ import (
 const (
 	PhaseMoving   = ""         // moving, before the seal
 	PhaseSealed   = "sealed"   // moving, after the cut's staged phase
-	PhaseAborting = "aborting" // moving, the interim abort has begun
+	PhaseAborting = "aborting" // moving, the abort has begun (Abort): the lane park is queued
 )
 
 // Journal keys the cut and the flip write on the claim's op (moves spec
@@ -133,22 +133,24 @@ func RequireMoveOp(opID, kind, phase string) func(*Claim) error {
 }
 
 // ReleaseMove is K8: a move hands the host back to serving. It is legal
-// from the interim abort (moving before the seal, phase "" or "aborting"),
-// and from the end of each move outcome, read from op.phase (J1, J6): a
-// committed landing, an opened rollback (restoring) and an opened revert
-// (reverting). In those three the executor named must be the one executing.
-// It is legal only once no obligation under this op remains. The serving op
-// keeps exec and records which move released it: operation-bound completion
-// evidence for the abort's crash boundary (RequireReleasedMove).
+// from moving before the seal (phase "": the request door's compensation for
+// a move whose record start failed), and from the end of each move outcome,
+// read from op.phase (J1, J6): a committed landing, an opened rollback
+// (restoring) and an opened revert (reverting). In those three the executor
+// named must be the one executing. An aborting op is ReleaseAbort's (Plan 5
+// ruling K7), never this. It is legal only once no obligation under this op
+// remains. The serving op keeps exec and records which move released it:
+// operation-bound completion evidence for the abort's crash boundary
+// (RequireReleasedMove).
 func ReleaseMove(opID, execBox string) func(*Claim) error {
 	return func(c *Claim) error {
 		if err := RequireOp(opID)(c); err != nil {
 			return err
 		}
-		abort := c.Op.Kind == KindMoving && (c.Op.Phase == PhaseMoving || c.Op.Phase == PhaseAborting)
+		door := c.Op.Kind == KindMoving && c.Op.Phase == PhaseMoving
 		ended := (c.Op.Kind == KindLanding && c.Op.Phase == PhaseCommitted) ||
 			((c.Op.Kind == KindRestoring || c.Op.Kind == KindReverting) && c.Op.Phase == PhaseOpened)
-		if !abort && !ended {
+		if !door && !ended {
 			return fmt.Errorf("%w: op is %s/%q, a release needs moving before the seal, a committed landing or an opened recovery", ErrWrongState, c.Op.Kind, c.Op.Phase)
 		}
 		if execBox == "" {
@@ -157,13 +159,90 @@ func ReleaseMove(opID, execBox string) func(*Claim) error {
 		if ended && c.Op.Exec != execBox {
 			return fmt.Errorf("%w: exec is %q, the release names %q", ErrWrongState, c.Op.Exec, execBox)
 		}
-		for _, o := range c.Obligations {
-			if o.Op == opID {
-				return fmt.Errorf("%w: %s %s%s is still owed under this move", ErrPendingChore, o.Kind, o.Region, o.Box)
-			}
+		return releaseToServing(c, opID, execBox)
+	}
+}
+
+// releaseToServing is every move release's last step: legal only once no
+// obligation under the op remains; the serving op keeps the executor and
+// records the move it released.
+func releaseToServing(c *Claim, opID, execBox string) error {
+	for _, o := range c.Obligations {
+		if o.Op == opID {
+			return fmt.Errorf("%w: %s %s%s is still owed under this move", ErrPendingChore, o.Kind, o.Region, o.Box)
 		}
-		c.Op = Op{Kind: KindServing, Exec: execBox, Journal: map[string]string{journalReleasedMove: opID}}
+	}
+	c.Op = Op{Kind: KindServing, Exec: execBox, Journal: map[string]string{journalReleasedMove: opID}}
+	return nil
+}
+
+// Abort is the claim half of a move's abort (moves spec §7.11, joint N13;
+// Plan 5 Task 1): this move's moving op before the seal, with the source
+// still executing, goes to moving/aborting, and the park of its own staging
+// lane is queued in the same write for the target region, owned by that
+// region (QueueStagingPark's chore, index D6). The source cannot read or
+// park the target's moves/*, so the lane is the target region's to retire;
+// execution stays with the source, which serves throughout.
+//
+// The scope is moves/<host>/<op> with the holder's incarnation and the
+// journalled abort bound the caller computed (moves.AbortScope, ruling K5).
+// A replay finds the op already aborting: it is a no-op when the same lane
+// park is owed, or when none is (the target already acknowledged it), and
+// is refused when a lane park with another scope is owed. It allocates no
+// ids. A cut past requested cannot abort, and neither can an op whose
+// execution was given up (that is a revert).
+func Abort(opID, targetRegion string, scope ParkScope, newID func() string) func(*Claim) error {
+	return func(c *Claim) error {
+		if err := RequireOp(opID)(c); err != nil {
+			return err
+		}
+		if c.Op.Kind != KindMoving || (c.Op.Phase != PhaseMoving && c.Op.Phase != PhaseAborting) || c.Op.Exec == "" {
+			return fmt.Errorf("%w: op is %s/%q exec %q, an abort needs moving before the seal with the source executing", ErrWrongState, c.Op.Kind, c.Op.Phase, c.Op.Exec)
+		}
+		if targetRegion == "" || c.Op.Intent["to"] != targetRegion {
+			return fmt.Errorf("%w: %q is not the move's target region", ErrWrongState, targetRegion)
+		}
+		var err error
+		if scope, err = parkQueueGuard(c, opID, targetRegion, scope, newID); err != nil {
+			return err
+		}
+		// Restates moves.ScopeLocation(host, op), as QueueStagingPark does.
+		if scope.Location != "moves/"+c.Host+"/"+opID {
+			return fmt.Errorf("%w: an abort parks this move's own lane, moves/%s/%s", ErrMalformed, c.Host, opID)
+		}
+		if c.Op.Phase == PhaseAborting {
+			for _, o := range c.Obligations {
+				if o.Op == opID && o.Kind == "park-replica" && o.Region == targetRegion && o.Park != nil && isStagingLocation(o.Park.Location) && !sameParkScope(*o.Park, scope) {
+					return fmt.Errorf("%w: %s already owes its lane park in %s with another scope", ErrWrongState, opID, targetRegion)
+				}
+			}
+			return nil
+		}
+		if _, err := queueReplicaPark(c, opID, targetRegion, scope, newID); err != nil {
+			return err
+		}
+		c.Op.Phase = PhaseAborting
 		return nil
+	}
+}
+
+// ReleaseAbort is the abort's release (ruling K7): from moving/aborting
+// only, so always after Abort queued the lane park, with the named source
+// still executing, and only once no obligation under the op remains (the
+// target region acknowledged the lane park). The serving op keeps the
+// source as its executor and records the move it released.
+func ReleaseAbort(opID, sourceBox string) func(*Claim) error {
+	return func(c *Claim) error {
+		if err := RequireMoveOp(opID, KindMoving, PhaseAborting)(c); err != nil {
+			return err
+		}
+		if sourceBox == "" {
+			return fmt.Errorf("%w: a release names the executor", ErrMalformed)
+		}
+		if c.Op.Exec != sourceBox {
+			return fmt.Errorf("%w: exec is %q, the abort's release names %q", ErrWrongState, c.Op.Exec, sourceBox)
+		}
+		return releaseToServing(c, opID, sourceBox)
 	}
 }
 
@@ -368,7 +447,10 @@ func sameParkScope(a, b ParkScope) bool {
 //
 // Each helper changes obligations only, is idempotent per its key (a replay
 // allocates no ids), and refuses a replay that names the same chore with a
-// different scope rather than overwriting it.
+// different scope rather than overwriting it. The scopes themselves come
+// from internal/moves (SourceLocationScope, StagingScope, AbortScope,
+// ReturnLaneScope), the one source for the box and the console; moves
+// imports hostclaim, so they cannot be called from here.
 
 // parkQueueGuard is the check every helper shares: the op is current, the
 // claim has its holder, the scope is valid for this host and names this

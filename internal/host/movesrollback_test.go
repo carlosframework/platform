@@ -42,6 +42,7 @@ type rollbackHarness struct {
 	tchecks int    // the target's final checkpoints
 	tpos    uint64 // the target's local position
 	events  []string
+	pages   pagesSeen // the operator pages (moveCfg.Page), the target's and the source's
 	rbAt    string
 	rbDone  bool
 	rbHits  []string
@@ -135,6 +136,7 @@ func (h *rollbackHarness) rollbackCfg(t *testing.T) moveCfg {
 		return true, nil
 	}
 	c.LogEvent = func(_ context.Context, _ provision.Record, event string) { h.events = append(h.events, event) }
+	c.Page = h.pages.hook()
 	c.rbFault = func(point string) error {
 		h.rbHits = append(h.rbHits, point)
 		if h.rbHook != nil {

@@ -3063,7 +3063,11 @@ an unreachable target never needs a human.
 Delete and prefix-scoped List on `moves/*` only), so it cannot park target
 staging. Abort therefore adds a `park-staging` obligation **owned by the
 target region's box**, not before the staging horizon of §7.3. The source
-parks its own snapshots. The claim stays `moving` until every obligation
+parks its own snapshots. (Plan 5 note, ruling K19: "parks" here means the
+source retires them from its own bucket, every version of
+`move-snapshots/<host>/<op>/` through `DeleteVersion`; that prefix is outside
+the park scope grammar, and F3's retention of snapshots covers completed
+moves only.) The claim stays `moving` until every obligation
 has acknowledged, then releases to `serving`. The model gives the source
 the target's park and records an IAM violation on every abort.
 
@@ -6328,7 +6332,7 @@ reads "cold" until #234 lands.
 | claim `op.kind` | record states | source may spawn | target may spawn |
 |---|---|---|---|
 | `moving` | `preparing`, `ready`, `cutting` | while `cut_phase` is before `stopping` (serving as usual, strict spawns) | never |
-| `reverting` | `reverting`, then `aborting` | the recovery probe and then serving, once it holds the execution right with its own evidence | never |
+| `reverting` | `reverting`, then cleared (`rolled_back`, by `MoveRevertClose`) | the recovery probe and then serving, once it holds the execution right with its own evidence | never |
 | `landing` | `landing`, `committed` | never | the probe from `landing_phase = probing`; serving from claim phase `committed` |
 | `restoring` | `rolling_back`, `stuck` | the recovery probe and then serving, from `source_phase = claimed` | never; it only releases and cleans |
 | back to `serving` | (move cleared) | if it is the execution holder named at release | likewise |

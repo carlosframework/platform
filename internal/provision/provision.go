@@ -2416,12 +2416,18 @@ func MoveAbort() func(*Record) error {
 	}
 }
 
-// MoveAbortComplete is the source box's half of an abort: staging is gone,
-// the move field clears.
+// MoveAbortComplete is the source box's half of a legacy abort: staging is
+// gone, the move field clears. It refuses a per-op move (Plan 5 Task 1): that
+// completes through MoveGuardedAbortComplete once the target region has
+// parked its lane and the claim is released, and its source never deletes
+// the target's staging.
 func MoveAbortComplete() func(*Record) error {
 	return func(rec *Record) error {
 		if rec.Move == nil || rec.Move.State != MoveAborting {
 			return fmt.Errorf("%w: abort-complete is only legal from aborting", ErrMoveConflict)
+		}
+		if !rec.Move.Legacy() {
+			return fmt.Errorf("%w: a move with an id completes its abort through the guarded transition", ErrMoveConflict)
 		}
 		rec.Move = nil
 		return nil
