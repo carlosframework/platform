@@ -136,3 +136,28 @@ func (a *systemApplier) settleUpdateBegun() {
 		a.ops.logf("system apply: %v", err)
 	}
 }
+
+// closeGuardRollback is closeGuardJournal for the backward paths: rollback
+// and backward recovery. On a floor-armed box it first records in root's
+// marker that the transaction rolled back, before the journal goes, so the
+// completion that follows is recorded for an image that is not the target
+// (Opus re-review M1-4). A marker for another transaction refuses and keeps
+// the journal. With no armed floor this is closeGuardJournal, as on main.
+func (a *systemApplier) closeGuardRollback() error {
+	active, err := a.activeFloor()
+	if err != nil {
+		return err
+	}
+	if active {
+		tx, err := a.guardTransaction()
+		if err != nil {
+			return err
+		}
+		// No marker means none was begun, and settleGuard then records no
+		// completion: the reservation stays held, which is the safe side.
+		if err := hostfloor.MarkRolledBack(a.floor.Dir, tx.ID); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return a.closeGuardJournal()
+}

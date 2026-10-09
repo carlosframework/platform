@@ -12,14 +12,22 @@ import (
 	"time"
 )
 
-func writeFence(t *testing.T, d Directory, o Observed, ref string, now time.Time, invalid bool) {
+// writeFence records ref's termination as observed by a separate regional
+// writer box. The writer sits in another pool, so no census scope requires
+// it; a box never witnesses its own termination (M1-5).
+func writeFence(t *testing.T, d Directory, o *Observed, ref string, now time.Time, invalid bool) {
 	t.Helper()
 	b := o.Roster.Boxes[ref]
+	writer := b
+	writer.BoxID, writer.Label, writer.Pool = "fence-writer", "fence-writer", "workers"
+	writer.Enrollment = strings.Repeat("9", 32)
+	writer.Cloud.InstanceID = "i-fence-writer"
+	o.Roster.Boxes["fence-writer"] = writer
 	state := "terminated"
 	if invalid {
 		state = "stopped"
 	}
-	f := map[string]any{"v": 1, "box": ref, "enrollment": b.Enrollment, "cloud": b.Cloud, "state": state, "observed_at": now, "via": "describe", "request_id": "request", "written_by": map[string]string{"box": ref, "enrollment": b.Enrollment}}
+	f := map[string]any{"v": 1, "box": ref, "enrollment": b.Enrollment, "cloud": b.Cloud, "state": state, "observed_at": now, "via": "describe", "request_id": "request", "written_by": map[string]string{"box": "fence-writer", "enrollment": writer.Enrollment}}
 	raw, _ := json.Marshal(f)
 	if err := release.CreateExact(context.Background(), d.Store, "control/box-fences/"+b.Enrollment+".json", raw); err != nil {
 		t.Fatal(err)
@@ -29,7 +37,7 @@ func TestTerminationFenceExcludesActiveBeforeRosterUpdate(t *testing.T) {
 	for _, invalid := range []bool{false, true} {
 		t.Run(map[bool]string{false: "valid", true: "invalid"}[invalid], func(t *testing.T) {
 			d, o, e, f, scope, now := censusFixture(t)
-			writeFence(t, d, o, "box", now, invalid)
+			writeFence(t, d, &o, "box", now, invalid)
 			reports, err := Census(context.Background(), o, e, d.PublicKey, f, scope, now)
 			if invalid {
 				if err == nil {
@@ -96,7 +104,7 @@ func TestConsoleFenceRequiresExactProcessMachineAndBoot(t *testing.T) {
 			if fault != "good" {
 				return
 			}
-			writeFence(t, d, o, "box", now, false)
+			writeFence(t, d, &o, "box", now, false)
 			for id, cc := range o.Roster.Consoles {
 				r := e.console
 				if id == "starter" {
@@ -179,7 +187,7 @@ func TestFenceAuthorityErrorsAndMismatchesRefuse(t *testing.T) {
 				d.Store = brokenFenceStore{d.Store}
 				e.d = d
 			} else {
-				writeFence(t, d, o, "box", now, false)
+				writeFence(t, d, &o, "box", now, false)
 				key := "control/box-fences/" + o.Roster.Boxes["box"].Enrollment + ".json"
 				raw, etag, err := d.Store.Get(context.Background(), key)
 				if err != nil {
@@ -264,7 +272,7 @@ func TestStartRevalidatesReservedActorEligibility(t *testing.T) {
 				r.Boxes["box"] = b
 				_, err = d.Replace(ctx, sg, o, r)
 			case "fenced", "console-fenced", "malformed":
-				writeFence(t, d, o, "box", time.Now(), fault == "malformed")
+				writeFence(t, d, &o, "box", time.Now(), fault == "malformed")
 			case "unreadable":
 				d.Store = brokenFenceStore{d.Store}
 			}

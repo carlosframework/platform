@@ -26,6 +26,14 @@ func (c ProducerCompletion) Valid() bool {
 // CompleteProducer atomically removes a joined producer and extends its durable
 // completion chain. The previous value permits replay after a lost commit reply.
 func (j *LaunchJournal) CompleteProducer(ctx context.Context, t hostguard.FenceTarget, id string, previous ProducerCompletion) (ProducerCompletion, error) {
+	if j == nil {
+		return previous, ErrUnsupported
+	}
+	if j.remote != nil {
+		out, err := journalCall(ctx, j.remote, JournalRequest{Op: "complete", Target: t, Producer: id, Previous: previous})
+		return out.Completion, err
+	}
+
 	if !component(id) || !previous.Valid() || previous.Count == math.MaxUint64 {
 		return previous, ErrTypedInventory
 	}
@@ -54,6 +62,15 @@ func (j *LaunchJournal) CompleteProducer(ctx context.Context, t hostguard.FenceT
 }
 
 func (j *LaunchJournal) RecordProducer(ctx context.Context, t hostguard.FenceTarget, id string) error {
+	if j == nil {
+		return ErrUnsupported
+	}
+	if j.remote != nil {
+		out, err := journalCall(ctx, j.remote, JournalRequest{Op: "producer", Target: t, Producer: id})
+		_ = out
+		return err
+	}
+
 	if !component(id) {
 		return ErrTypedInventory
 	}

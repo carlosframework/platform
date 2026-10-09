@@ -9,9 +9,8 @@ import (
 	"github.com/carlosframework/platform/internal/termfence"
 )
 
-// ClaimFenceAuthority authenticates the roster without creating the reverse
-// hostclaim -> hostactors dependency. Immutable evidence remains valid after
-// its reporter retires; enrollment/cloud binding must still be retained.
+// ClaimFenceAuthority authenticates current active, unfenced writer standing
+// against the signed roster without a reverse hostclaim dependency.
 type ClaimFenceAuthority struct {
 	Directory hostactors.Directory
 	Now       func() time.Time
@@ -27,7 +26,7 @@ func (a ClaimFenceAuthority) ValidateFence(ctx context.Context, f termfence.Reco
 	if err != nil {
 		return hostclaim.FenceBinding{}, err
 	}
-	if err := hostactors.ValidateTerminationFence(o, f.Box, f, a.Now()); err != nil {
+	if err := a.Directory.ValidateTerminationFenceAuthority(ctx, o, f.Box, f, a.Now()); err != nil {
 		return hostclaim.FenceBinding{}, err
 	}
 	return hostclaim.FenceBinding{Region: o.Roster.Boxes[f.Box].Region, RosterRevision: o.Roster.Revision, RosterETag: o.ETag}, nil

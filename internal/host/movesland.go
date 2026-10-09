@@ -46,8 +46,8 @@ import (
 //
 // The claim never leads the record. Every phase starts with syncClaimPhase:
 // equal is the common case; a claim behind the record (a crash between the
-// record CAS and the claim CAS) is walked forward along LandingOrder in one
-// claim CAS; a claim ahead is left alone and logged, and the phase's own
+// record CAS and the claim CAS) is walked forward along LandingOrder with
+// one claim CAS per adjacent step; a claim ahead is left alone and logged, and the phase's own
 // RequireMoveOp then refuses, so nothing is written over it.
 //
 // Nothing here ever serves from moves/: the lane is read by exact version
@@ -340,7 +340,7 @@ func (l *landingRun) claim(ctx context.Context) (hostclaim.Observed, error) {
 
 // syncClaimPhase is every phase's first step (§7.5): the claim's op.phase
 // follows the record's landing_phase. Behind, it is walked forward one step
-// at a time in one CAS; ahead, it is left alone and logged (the phase's own
+// at a time, each in its own CAS; ahead, it is left alone and logged (the phase's own
 // RequireMoveOp then refuses); equal is the common case. The observation
 // returned is the one the phase works from, and names this box as the
 // executor.
@@ -368,16 +368,15 @@ func (l *landingRun) syncClaimPhase(ctx context.Context) (hostclaim.Observed, er
 		log.Printf("moves: %s: the claim's landing phase %q is ahead of the record's %q; left alone", l.rec.Host, op.Phase, l.rec.Move.LandingPhase)
 		return obs, nil
 	}
-	obs, err = hostclaim.Update(ctx, l.s, obs, func(c *hostclaim.Claim) error {
-		for i := ci; i < ri; i++ {
-			if err := hostclaim.SetMovePhase(l.g.ID, hostclaim.KindLanding, order[i], order[i+1])(c); err != nil {
-				return err
-			}
+	for i := ci; i < ri; i++ {
+		step := hostclaim.SetMovePhase(l.g.ID, hostclaim.KindLanding, order[i], order[i+1])
+		if hostclaim.SessionPhase(hostclaim.KindLanding, order[i]) && hostclaim.SessionPhase(hostclaim.KindLanding, order[i+1]) {
+			step = hostclaim.KeepWriterSession(l.g.ID, step)
 		}
-		return nil
-	})
-	if err != nil {
-		return obs, fmt.Errorf("catch the claim up to %s: %w", l.rec.Move.LandingPhase, err)
+		obs, err = hostclaim.Update(ctx, l.s, obs, step)
+		if err != nil {
+			return obs, fmt.Errorf("catch the claim up to %s: %w", l.rec.Move.LandingPhase, err)
+		}
 	}
 	log.Printf("moves: %s: the claim's landing phase caught up from %q to %q", l.rec.Host, op.Phase, l.rec.Move.LandingPhase)
 	return obs, nil

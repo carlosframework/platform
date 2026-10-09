@@ -129,6 +129,18 @@ resource "aws_s3_bucket_policy" "deployment_box_records" {
         Resource  = [for p in local.box_evidence_prefixes : "${aws_s3_bucket.deployment.arn}/${p}/*"]
       },
       {
+        Sid       = "OnlyBoxRolesWriteTerminationFences"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:PutObject"
+        Resource  = "${aws_s3_bucket.deployment.arn}/control/box-fences/*"
+        Condition = {
+          ArnNotEquals = {
+            "aws:PrincipalArn" = length(var.box_fence_writer_role_arns) > 0 ? var.box_fence_writer_role_arns : ["arn:aws:iam::000000000000:role/nobody"]
+          }
+        }
+      },
+      {
         # With no operators named, the list is one ARN nobody has, so the
         # Deny covers everyone.
         Sid       = "OnlyOperatorsWriteBinds"

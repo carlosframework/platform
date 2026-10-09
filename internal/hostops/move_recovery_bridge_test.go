@@ -24,6 +24,13 @@ type c7ReplayAuthority struct {
 	region string
 }
 
+func (a c7ReplayAuthority) CheckOneBoxRegion(_ context.Context, source, region string) error {
+	if source != a.record.Box || region != a.region {
+		return hostclaim.ErrFence
+	}
+	return nil
+}
+
 func (a c7ReplayAuthority) ValidateFence(_ context.Context, f termfence.Record) (hostclaim.FenceBinding, error) {
 	if f != a.record {
 		return hostclaim.FenceBinding{}, hostclaim.ErrFence
@@ -278,7 +285,7 @@ func TestC7RecoveryThroughProductionBoundary(t *testing.T) {
 	if d := w.effects(t, "move-relocating-decision"); len(d) != 1 || d[0].State != "uncertain" || d[0].OperationID != "move" || d[0].Owner != c7Owner {
 		t.Fatalf("decision effect after the crash: %+v", d)
 	}
-	if _, err := hostclaim.ConvertMovingToRelocating(ctx, data, w.claim(t), "move", w.ref, w.authority, movingRecordDecision{store: data}); !errors.Is(err, ErrPending) {
+	if _, err := hostclaim.ConvertMovingToRelocating(ctx, data, w.claim(t), "move", w.ref, w.authority, movingRecordDecision{store: data, placement: w.authority}); !errors.Is(err, ErrPending) {
 		t.Fatalf("conversion without the registration's grant: %v", err)
 	}
 

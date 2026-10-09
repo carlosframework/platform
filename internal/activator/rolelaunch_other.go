@@ -17,3 +17,7 @@ func (l RoleLaunch) Start(context.Context, string, hostclaim.WakeRetryAttempt, f
 func (l RoleLaunch) ExactHealth(context.Context, *exec.Cmd, hostclaim.WakeRetryAttempt) error {
 	return hostwrite.ErrUnavailable
 }
+
+func (l RoleLaunch) RoleCgroup(context.Context, *exec.Cmd, hostclaim.WakeRetryAttempt) (string, error) {
+	return "", hostwrite.ErrUnavailable
+}

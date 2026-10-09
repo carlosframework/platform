@@ -79,7 +79,7 @@ func DecodeRecord(raw []byte) (Record, error) {
 // Equality preserves the projection, not permission to change a fenced record.
 // Durable guard and lifecycle checks belong to the maintenance integration.
 func protectedFieldsEqual(before, after Record) bool {
-	if before.Account != after.Account || before.App != after.App || before.Host != after.Host || !before.CreatedAt.Equal(after.CreatedAt) {
+	if before.RecordSeq != after.RecordSeq || before.Account != after.Account || before.App != after.App || before.Host != after.Host || !before.CreatedAt.Equal(after.CreatedAt) {
 		return false
 	}
 	if len(before.Maintenance) == 0 || len(after.Maintenance) == 0 {

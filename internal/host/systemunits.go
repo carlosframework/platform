@@ -117,6 +117,11 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 		return
 	}
 	for _, u := range systemUnitFiles {
+		// A host.env this pass cannot parse says nothing about the claim
+		// (6b-N2): a control unit rendered for an enabled box stays as it is.
+		if u == claimControlUnit && settingsErr != nil && bytes.Contains(installed, []byte(claimControlEnvironment)) {
+			continue
+		}
 		b, err := unitsFS.ReadFile("units/" + u)
 		if err != nil {
 			logf("adopt: system units: %v", err)

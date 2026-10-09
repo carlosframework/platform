@@ -410,32 +410,32 @@ func (s *Server) handlePurgeApp(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.cfg.HostClaim {
 		if s.cfg.ClaimPurge == nil {
-			jsonError(w, http.StatusServiceUnavailable, hostops.ErrContract.Error())
+			s.renderDoorRefusal(w, r, claimResponseRefusal(hostops.ErrContract))
 			return
 		}
 		id, err := s.cfg.ClaimPurge.Request(r.Context(), acct.Sqid, app,
 			s.cfg.ClaimPurge.Controller.NewID(), "owner", addr)
 		if err != nil && !errors.Is(err, hostops.ErrPending) {
-			jsonError(w, http.StatusConflict, err.Error())
+			s.renderDoorRefusal(w, r, claimResponseRefusal(err))
 			return
 		}
 		if id == "" {
-			jsonError(w, http.StatusConflict, hostops.ErrPending.Error())
+			s.renderDoorRefusal(w, r, claimResponseRefusal(hostops.ErrPending))
 			return
 		}
 		journal, _, readErr := hostops.ReadPurge(r.Context(), s.cfg.Releases, acct.Sqid, app)
 		if readErr == nil && journal.ID == id {
-			writeJSON(w, http.StatusAccepted, map[string]any{"operation_id": id, "phase": journal.Phase})
+			s.renderClaimAccepted(w, r, app, id, journal.Phase)
 			return
 		}
 		if errors.Is(readErr, os.ErrNotExist) {
 			// Only this call's successful final completion reaches this branch.
 			if err == nil {
-				writeJSON(w, http.StatusOK, map[string]any{"operation_id": id, "phase": "done"})
+				s.renderMessage(w, r, http.StatusOK, "Operation complete", "The app was permanently deleted.")
 				return
 			}
 		}
-		jsonError(w, http.StatusServiceUnavailable, hostops.ErrPending.Error())
+		s.renderDoorRefusal(w, r, claimResponseRefusal(hostops.ErrContract))
 		return
 	}
 

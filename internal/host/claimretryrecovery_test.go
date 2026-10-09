@@ -221,7 +221,7 @@ func (f *recoveryFixture) controller(boot, controller string, pid int, start str
 	w.PrepareState = func(ctx context.Context, _ hostclaim.Observed, work hostwrite.Work, in ClaimLaunchInputs) error {
 		return work.With(ctx, in.Identity, func() error { return os.MkdirAll(filepath.Dir(in.DBPath), 0700) })
 	}
-	w.RetireArtifacts = func(context.Context, hostclaim.Observed, string) error { return hostbox.ErrChanged }
+	w.RetireArtifacts = func(context.Context, hostclaim.Observed, ClaimLaunchInputs, string) error { return hostbox.ErrChanged }
 	w.Retain = func(hostclaim.Observed, activator.Proc, activator.Rep, error) {}
 	w.ObserveLoss = func(hostclaim.Observed, error) {}
 	w.Producers = func(_ context.Context, o hostclaim.Observed) (*ClaimProducers, error) {

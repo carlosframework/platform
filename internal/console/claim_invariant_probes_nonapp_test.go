@@ -8,6 +8,8 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"github.com/carlosframework/platform/internal/hostactors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -703,6 +705,68 @@ var claimNonAppProbes = map[string]claimProbe{
 			}
 			if got := cx.systemVersion("canary"); got != "66587fa" {
 				return `the canary pointer names "` + got + `", want 66587fa`
+			}
+			return ""
+		},
+	},
+	"route POST /api/cli/system/activation/cancel": {
+		setup: func(t *testing.T, cx *claimCase) {
+			ctx := context.Background()
+			cx.systemRelease(t, "canary", "66587fa")
+			current, _, err := release.GetSystemPointer(ctx, cx.rel, cx.pub, "router", "canary")
+			if err != nil {
+				t.Fatal(err)
+			}
+			prepared, err := release.PrepareSystemPromotion(ctx, cx.rel, release.RootSigner(cx.priv), "router", "canary", current.Current, release.SystemPromoteOptions{}, "claim-cancel-probe")
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := cx.claimFixtureDirectory()
+			o, err := d.Read(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := hostactors.Reservation{ID: prepared.ID, Publication: &prepared, RequestSHA256: strings.Repeat("a", 64), UpdateMode: "promote", FloorSHA256: o.Roster.FloorSHA256, Actors: map[string]string{}, Releases: map[string]hostactors.Report{}}
+			for ref, box := range o.Roster.Boxes {
+				h.Actors["box:"+ref] = box.Enrollment
+				h.Releases["box:"+ref] = hostactors.Report{Enrollment: box.Enrollment}
+				break
+			}
+			next := hostactors.Clone(o.Roster)
+			next.Activations[h.ID] = h
+			raw, err := release.SignRootEnvelope(release.RootSigner(cx.priv), next)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = cx.rel.Put(ctx, hostactors.Key, raw, o.ETag); err != nil {
+				t.Fatal(err)
+			}
+			raw, err = json.Marshal(prepared)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cx.vars["cancel-publication"] = string(raw)
+		},
+		do:   claimAPIReply(http.MethodPost, "/api/cli/system/activation/cancel", `{"channel":"canary","activation":"claim-cancel-probe"}`),
+		body: []string{`"activation":"claim-cancel-probe"`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			ctx := context.Background()
+			o, err := cx.claimFixtureDirectory().Read(ctx)
+			if err != nil {
+				return "cannot read roster after cancellation"
+			}
+			if _, ok := o.Roster.Activations["claim-cancel-probe"]; ok {
+				return "activation remains held"
+			}
+			var p release.SystemPublication
+			if err = json.Unmarshal([]byte(cx.vars["cancel-publication"]), &p); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = release.PublishSystemPublication(ctx, cx.rel, cx.pub, p); !errors.Is(err, release.ErrCASConflict) {
+				return "cancelled publication was not fenced"
+			}
+			if cx.systemVersion("canary") != "66587fa" {
+				return "cancellation changed the running version"
 			}
 			return ""
 		},

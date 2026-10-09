@@ -610,28 +610,29 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	// this request has not actually committed to.
 	if s.cfg.HostClaim {
 		if s.cfg.ClaimPlacement == nil {
-			return http.StatusServiceUnavailable, hostops.ErrContract.Error()
+			return http.StatusServiceUnavailable, claimResponseUnavailable
 		}
 		id, err := s.cfg.ClaimPlacement.Start(ctx, acct.Sqid, app, target, "console")
 		if err != nil && !errors.Is(err, hostops.ErrPending) {
-			return http.StatusConflict, err.Error()
+			ref := claimResponseRefusal(err)
+			return ref.Status, ref.Msg
 		}
 		if id == "" {
-			return http.StatusConflict, hostops.ErrPending.Error()
+			return http.StatusConflict, claimRetireBusyMsg
 		}
 		appID, err := s.store.ClaimAppID(acct.ID, app)
 		if err != nil {
-			return http.StatusServiceUnavailable, err.Error()
+			return http.StatusServiceUnavailable, claimResponseUnavailable
 		}
 		admission, err := hostops.ReadAdmission(ctx, s.cfg.Releases, acct.Sqid, app, appID)
 		if err != nil {
-			return http.StatusServiceUnavailable, err.Error()
+			return http.StatusServiceUnavailable, claimResponseUnavailable
 		}
 		if admission.Value.Op == nil {
 			return 0, ""
 		}
 		if admission.Value.Op.ID != id {
-			return http.StatusConflict, hostops.ErrPending.Error()
+			return http.StatusConflict, claimRetireBusyMsg
 		}
 		return http.StatusAccepted, id
 	}
@@ -782,7 +783,7 @@ func (s *Server) handleAppPlace(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	case status == http.StatusAccepted:
-		writeJSON(w, http.StatusAccepted, map[string]any{"operation_id": msg, "phase": "pending"})
+		s.renderClaimAccepted(w, r, app, msg, "pending")
 		return
 	case status != 0:
 		back("err", msg)
@@ -831,7 +832,7 @@ func (s *Server) handleFleetPlacePage(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	case status == http.StatusAccepted:
-		writeJSON(w, http.StatusAccepted, map[string]any{"operation_id": msg, "phase": "pending"})
+		s.renderClaimAccepted(w, r, app, msg, "pending")
 		return
 	case status != 0:
 		back("err", msg)

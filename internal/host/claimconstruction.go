@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/carlosframework/platform/internal/genselect"
 	"log"
 	"os"
 	"path/filepath"
@@ -19,7 +20,6 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/controlsock"
-	"github.com/carlosframework/platform/internal/genselect"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
@@ -38,22 +38,30 @@ type ClaimRuntimeResources struct {
 	DataDir, OptDir, UnitsDir string
 }
 
+// ClaimOwnerBindings are the provider's typed owners. Serving feeds the
+// claim's own serving input, admission and publication owners. Moves is the
+// moves integration's owner set for moving, landing, reverting and restoring,
+// bound only with CARLOS_MOVES_PHASE1 on (claim Plan 9 D5).
 type ClaimOwnerBindings struct {
+	cleanupEnrollment   *claimCleanupEnrollment
 	RetirementAuthority *hostops.ProductionAuthority
 	EvidenceKey         ed25519.PrivateKey
 	Identity            hostbox.IdentityProvider
 	Local               hostbox.LocalAuthority
 	Controllers         StopControllerReader
 	Data                lease.VersionedStore
+	// Legacy owners are used unchanged unless both feature flags enable Group D.
 	Inputs              ClaimWakeInputs
+	AdmissionEvidence   func(context.Context, hostclaim.Observed, hostclaim.Admission, *genselect.Plan) error
+	PublicationEvidence func(context.Context, hostclaim.Observed) error
+	Serving             ClaimServingSources
+	Moves               ClaimMovesOwners
 	InputPolicy         func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error
 	MovesPolicy         func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error
 	Evidence            hostbox.RegionalEvidence
 	LeaseSet            hostbox.LeaseSet
 	View                func(context.Context, hostclaim.Observed) (park.View, error)
 	Authorize           func(context.Context, hostclaim.Observed, hostclaim.Obligation) error
-	AdmissionEvidence   func(context.Context, hostclaim.Observed, hostclaim.Admission, *genselect.Plan) error
-	PublicationEvidence func(context.Context, hostclaim.Observed) error
 	Close               func(context.Context) error
 }
 
@@ -95,9 +103,15 @@ func ensureProductionClaimAssembly(ctx context.Context) (context.Context, error)
 	if entry.Assembly != nil {
 		return ctx, nil
 	}
+	if entry.Resources.Registry == nil || entry.Resources.Mode == "" {
+		return ctx, &ClaimDependencyError{Contracts: []string{"box registry and mode-specific runtime resources"}}
+	}
 	provider := productionClaimOwners()
 	if provider == nil {
-		return ctx, &ClaimDependencyError{Contracts: []string{"Plan 8 verified local controller/deadline adapter", "Plan 8b signed roster, floor and quarantine adapter", "moves held inputs, publication and regional evidence adapters"}}
+		if err := RegisterProductionClaimOwners(ProductionClaimOwnerProvider{}); err != nil {
+			return ctx, err
+		}
+		provider = productionClaimOwners()
 	}
 	assembly, err := OpenProductionClaimAssembly(ctx, entry.Store, entry.Resources, provider)
 	if err != nil {
@@ -123,12 +137,24 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 			resultErr = errors.Join(resultErr, owners.Close(context.WithoutCancel(ctx)))
 		}
 	}()
-	if owners.Local == nil || owners.Controllers == nil || owners.Data == nil || owners.Inputs == nil || owners.InputPolicy == nil || owners.MovesPolicy == nil || owners.Evidence == nil || owners.LeaseSet == nil || owners.View == nil || owners.Authorize == nil || owners.AdmissionEvidence == nil || owners.PublicationEvidence == nil {
+	movesC1, err := claimMovesC1(claimEntryEnv(ctx), owners.Moves)
+	if err != nil {
+		return nil, err
+	}
+	if owners.Local == nil || owners.Controllers == nil || owners.Data == nil || owners.InputPolicy == nil || owners.MovesPolicy == nil || owners.Evidence == nil || owners.LeaseSet == nil || owners.View == nil || owners.Authorize == nil {
 		return nil, hostwrite.ErrUnavailable
 	}
+	if movesC1 {
+		if owners.Serving.Launch == nil || owners.Serving.Markers == nil {
+			return nil, hostwrite.ErrUnavailable
+		}
+	} else if owners.Inputs == nil || owners.AdmissionEvidence == nil || owners.PublicationEvidence == nil {
+		return nil, hostwrite.ErrUnavailable
+	}
+	callerCtx := ctx
 	ctx, finishStartup := context.WithTimeout(ctx, 2*time.Minute)
 	defer finishStartup()
-	actor, err := owners.Identity.Verify(ctx)
+	actor, err := owners.actorForConstruction(ctx, r.Mode)
 	if err != nil {
 		return nil, err
 	}
@@ -140,39 +166,55 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 		return nil, hostwrite.ErrUnavailable
 	}
 	local := filepath.Join(r.DataDir, ".hostclaims")
-	if err = prepareClaimStateDirectory(local); err != nil {
-		return nil, err
+	if r.Mode == "agent" {
+		if err = prepareClaimStateDirectory(local); err != nil {
+			return nil, err
+		}
 	}
-	if err = prepareClaimStateDatabase(filepath.Join(local, "launches.db")); err != nil {
-		return nil, err
-	}
-	launches, err := hostbox.OpenLaunchJournal(filepath.Join(local, "launches.db"))
-	if err != nil {
-		return nil, err
+	var launches *hostbox.LaunchJournal
+	var inventory *hostbox.StopInventoryDB
+	var journals *hostbox.JournalService
+	if r.Mode != "agent" {
+		// The legacy journal check may wait on the migration lock while an
+		// operator runs the offline import (carlos system journal-migrate), so
+		// it keeps caller cancellation rather than construction's two minutes.
+		finishStartup()
+		ctx = callerCtx
+		launches, err = openClaimRootJournal()
+		if err != nil {
+			return nil, err
+		}
+		journals, err = hostbox.NewJournalService(launches)
+		if err != nil {
+			launches.Close()
+			return nil, err
+		}
+		inventory = journals.Inventory
+		if err = checkClaimJournalMigration(ctx, journals, local); err != nil {
+			launches.Close()
+			return nil, err
+		}
+		ctx, finishStartup = context.WithTimeout(callerCtx, 2*time.Minute)
+		defer finishStartup()
+		fresh, refreshErr := owners.actorForConstruction(ctx, r.Mode)
+		if refreshErr != nil || fresh.Box != actor.Box || fresh.Enrollment != actor.Enrollment || fresh.Bucket != actor.Bucket {
+			launches.Close()
+			return nil, errors.Join(refreshErr, hostwrite.ErrUnavailable)
+		}
+		actor = fresh
+		stop, err = owners.claimEvidenceCoordinator(ctx, store, r.Mode, actor)
+		if err != nil {
+			launches.Close()
+			return nil, err
+		}
+	} else {
+		launches, inventory = hostbox.RemoteJournals(rootJournalClient(controlsock.Path))
 	}
 	defer func() {
 		if resultErr != nil {
-			resultErr = errors.Join(resultErr, launches.Close())
+			resultErr = errors.Join(resultErr, inventory.Close(), launches.Close())
 		}
 	}()
-	if err = prepareClaimStateDatabase(filepath.Join(local, "inventory.db")); err != nil {
-		return nil, err
-	}
-	inventory, err := hostbox.OpenStopInventoryDB(filepath.Join(local, "inventory.db"))
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if resultErr != nil {
-			resultErr = errors.Join(resultErr, inventory.Close())
-		}
-	}()
-	if err = claimStateDatabaseOwner(filepath.Join(local, "launches.db")); err != nil {
-		return nil, err
-	}
-	if err = claimStateDatabaseOwner(filepath.Join(local, "inventory.db")); err != nil {
-		return nil, err
-	}
 	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {
 		return nil, err
@@ -198,7 +240,17 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	roots := map[string]string{"data": r.DataDir, "opt": r.OptDir, "units": r.UnitsDir}
 	guard := hostguard.Guard{DataDir: r.DataDir, Claims: hostguard.StoreReader{Store: store}}
 	producers := &ClaimProducerSet{}
-	wake := &ClaimWakeAssembly{Manager: r.Manager, Inputs: owners.Inputs, LeaseRegion: actor.Cloud.Region}
+	inputs, admissionEvidence, publicationEvidence := owners.Inputs, owners.AdmissionEvidence, owners.PublicationEvidence
+	var serving *claimServingOwners
+	var publisher ClaimFencedPublication
+	if movesC1 {
+		serving = &claimServingOwners{Data: hostbox.RequestStore{Store: owners.Data, Check: func(ctx context.Context) error { _, err := owners.Identity.Verify(ctx); return err }}, Bucket: actor.Bucket, Region: actor.Region, Box: actor.Box, NewID: newID, Now: time.Now, Sources: owners.Serving}
+		movesOwners := owners.Moves.ClaimKindOwners
+		dispatch := ClaimOwnerDispatch{Serving: serving.owners(), Moves: &movesOwners}
+		inputs, admissionEvidence, publicationEvidence = dispatch, dispatch.AdmissionEvidence, dispatch.PublicationEvidence
+		publisher = dispatch
+	}
+	wake := &ClaimWakeAssembly{Manager: r.Manager, Inputs: inputs, LeaseRegion: actor.Cloud.Region, Publication: publisher}
 	wake.Producers = func(ctx context.Context, o hostclaim.Observed) (*ClaimProducers, error) {
 		if o.Claim == nil || o.Claim.Holder == nil || controller == "" {
 			return nil, hostwrite.ErrUnavailable
@@ -208,8 +260,25 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 		return producers.Ensure(target, processStart, launches.RecordProducer, launches.CompleteProducer)
 	}
 	wake.Roles = &ClaimRoleAssembly{Manager: r.Manager, Journal: launches, Inventory: inventory, ManagedRoots: roots, Identity: owners.Identity, BootID: strings.TrimSpace(string(boot)), ControllerID: controller}
-	wake.AfterAdmission = coldAdmissionHook(guard, owners.Identity, controlsock.Path)
-	wake.RetireArtifacts = func(context.Context, hostclaim.Observed, string) error { return hostbox.ErrChanged }
+	var crossBox func(context.Context, hostclaim.Observed, hostclaim.Observed) error
+	wake.RetireArtifacts = func(context.Context, hostclaim.Observed, ClaimLaunchInputs, string) error { return hostbox.ErrChanged }
+	if movesC1 {
+		handover := claimCrossBoxHandover{Guard: guard, Evidence: store, Box: actor.Box}
+		crossBox = handover.After
+		wake.BeforeAdmission = claimPredecessorStop(wake, actor.Box, handover.Before)
+		retirement := park.Local{Authorize: func(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
+			return owners.Authorize(ctx, hostclaim.Observed{Host: c.Host, Claim: c}, o)
+		}, Guard: guard, Claims: store, DataDir: r.DataDir, Box: actor.Box}
+		wake.RetireArtifacts = claimArtifactRetirement{Local: retirement, Continue: hostclaim.SessionContinues}.Retire
+		wake.RecoverArtifacts = claimArtifactRetirement{Local: retirement, Continue: hostclaim.SessionContinues}.Recover
+		wake.Continue = claimWakeContinue
+		wake.Operations = owners.Moves.Operations
+		wake.ProbeReady = owners.Moves.ProbeReady
+		if wake.ProbeReady == nil {
+			wake.ProbeReady = claimProbeSocketReady
+		}
+	}
+	wake.AfterAdmission = claimAdmissionHandover(actor.Box, coldAdmissionHook(guard, owners.Identity, controlsock.Path), crossBox)
 	wake.Retain = wake.retainCaptured
 	wake.ObserveLoss = func(o hostclaim.Observed, err error) { log.Printf("host claim lease loss for %s: %v", o.Host, err) }
 	wake.Retries = activator.ServingRetries{Claims: store, Box: actor.Box, Enrollment: actor.Enrollment, BootID: strings.TrimSpace(string(boot)), ControllerID: controller, Now: time.Now, NewID: newID}
@@ -233,14 +302,17 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 		digest := sha256.Sum256(raw)
 		return hex.EncodeToString(digest[:]), nil
 	}
+	if movesC1 {
+		wake.Retries.Inputs = serving.launchDigest
+	}
 	// ClaimAssembly.Build binds Retries.StopAttempt to the attempt's persisted
 	// boot and controller tuple; a wake runtime cannot be wrapped without it.
-	reconcile := &hostbox.ReconcileAdapter{Registry: r.Registry, Inventory: inventory, Retirement: hostbox.TypedRetirement{JournalDir: filepath.Join(local, "retire")}}
+	reconcile := &hostbox.ReconcileAdapter{Registry: r.Registry, Inventory: inventory, Retirement: hostbox.TypedRetirement{JournalDir: claimRetireJournalDir(r.Mode, r.DataDir)}}
 	stop.Guard = guard
 	stop.Claims = hostguard.StoreReader{Store: store}
 	stop.Inventory = inventory
 	stop.NewID = newID
-	assembly := &ClaimAssembly{RetirementAuthority: owners.RetirementAuthority, SharedPaths: claimGlobalSharedPaths(r), Mode: r.Mode, Producers: producers, Launches: launches, ManagedRoots: roots, Reconcile: reconcile, RootJournal: launches, Controllers: owners.Controllers, Claims: store, Guard: guard, Identity: owners.Identity, Local: owners.Local, Policy: hostbox.Policy{Inputs: owners.InputPolicy, Moves: owners.MovesPolicy, Held: hostbox.RegistryHoldPolicy(r.Registry)}, Data: owners.Data, Wake: wake, Stop: stop, Evidence: owners.Evidence, LeaseSet: owners.LeaseSet, View: owners.View, Authorize: owners.Authorize, AdmissionEvidence: owners.AdmissionEvidence, PublicationEvidence: owners.PublicationEvidence, NewID: newID}
+	assembly := &ClaimAssembly{Journals: journals, cleanupEnrollment: owners.cleanupEnrollment, RetirementAuthority: owners.RetirementAuthority, SharedPaths: claimGlobalSharedPaths(r), Mode: r.Mode, Producers: producers, Launches: launches, ManagedRoots: roots, Reconcile: reconcile, RootJournal: launches, Controllers: owners.Controllers, Claims: store, Guard: guard, Identity: owners.Identity, Local: owners.Local, Policy: hostbox.Policy{Inputs: owners.InputPolicy, Moves: owners.MovesPolicy, Held: hostbox.RegistryHoldPolicy(r.Registry)}, Data: owners.Data, Wake: wake, Stop: stop, Evidence: owners.Evidence, LeaseSet: owners.LeaseSet, View: owners.View, Authorize: owners.Authorize, AdmissionEvidence: admissionEvidence, PublicationEvidence: publicationEvidence, NewID: newID}
 	var closeMu sync.Mutex
 	closed := false
 	assembly.Close = func(ctx context.Context) error {
@@ -257,10 +329,21 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 				return err
 			}
 		}
+		if err := owners.Close(ctx); err != nil {
+			return err
+		}
 		closed = true
-		return errors.Join(inventory.Close(), launches.Close(), owners.Close(ctx))
+		return errors.Join(inventory.Close(), launches.Close())
 	}
 	return assembly, nil
+}
+
+// claimRetireJournalDir is root's retirement and cold-handover journal
+// namespace. It never lives under the agent-owned data directory: root parks
+// only what its own journals and stop inventory name. The agent retires
+// through root's socket and never reads it.
+func claimRetireJournalDir(string, string) string {
+	return "/var/lib/carlos-claims/retire"
 }
 func claimConstructionProcessStart() (string, error) {
 	raw, err := os.ReadFile("/proc/self/stat")

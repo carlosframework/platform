@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -1202,6 +1203,11 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	// A host.env this build cannot parse says nothing about the claim
+	// (6b-N2). A control unit already rendered for an enabled box stays as
+	// it is, unrestarted, as adopt leaves it; a flag-off one is rendered as
+	// main renders it.
+	keepControl := settingsErr != nil && bytes.Contains(beforeControl, []byte(claimControlEnvironment))
 	entries, err := os.ReadDir(filepath.Join(stagedRoot, "etc", "systemd", "system"))
 	if err != nil {
 		return err
@@ -1211,6 +1217,10 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 			continue
 		}
 		if e.Name() == claimControlUnit {
+			if keepControl {
+				a.ops.logf("system apply: %s kept as installed: host.env cannot be parsed", claimControlUnit)
+				continue
+			}
 			b, err := os.ReadFile(filepath.Join(stagedRoot, "etc", "systemd", "system", e.Name()))
 			if err != nil {
 				return err
@@ -1532,11 +1542,11 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 	if err := a.gate(ctx, j.PrevBuild); err != nil {
 		err := failed("previous build failed its gate too", err)
 		// The journal finish, under activationGuard (moves floor and hold
-		// rule first), closed through closeGuardJournal (the claim release
-		// floor's completion) inside it.
+		// rule first), closed through closeGuardRollback (the claim release
+		// floor's completion of a rolled-back transaction) inside it.
 		var closeErr error
 		if gerr := a.activationGuard(restored, restored, func() error {
-			closeErr = a.closeGuardJournal()
+			closeErr = a.closeGuardRollback()
 			return nil
 		}); gerr != nil {
 			return fmt.Errorf("%v; the journal stays: %v", err, gerr)
@@ -1549,14 +1559,15 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 	if err := a.arm(plan); err != nil {
 		a.ops.logf("system apply: arm previous plan: %v", err)
 	}
-	// closeGuardJournal's own error is main's: returned as it is, not as a
-	// rollback failure (the journal is already gone by then).
+	// closeGuardRollback's own error is main's: returned as it is, not as a
+	// rollback failure (the journal is already gone by then, unless the
+	// armed floor refused to record the rollback, which keeps it).
 	var closeErr error
 	if err := a.activationGuard(restored, restored, func() error {
 		if err := a.writeResult(req, systemOutcomeRolledBack, reason); err != nil {
 			return err
 		}
-		closeErr = a.closeGuardJournal()
+		closeErr = a.closeGuardRollback()
 		return nil
 	}); err != nil {
 		return failed("finish", err) // journal kept
@@ -1802,13 +1813,13 @@ func (a *systemApplier) recoverIfNeeded(ctx context.Context) (bool, error) {
 	}
 	// The backward finish is guarded like every other: a floor raised since
 	// the restore's rename keeps the journal, and the next run judges again.
-	// closeGuardJournal's own error is main's, returned as main returns it.
+	// closeGuardRollback's own error is main's, returned as main returns it.
 	var closeErr error
 	if err := a.activationGuard(restored, restored, func() error {
 		if err := a.writeResult(req, systemOutcomeRolledBack, "interrupted at "+j.Phase); err != nil {
 			return err
 		}
-		closeErr = a.closeGuardJournal()
+		closeErr = a.closeGuardRollback()
 		return nil
 	}); err != nil {
 		return false, fmt.Errorf("system apply: recovery: %w", err) // journal kept

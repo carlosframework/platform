@@ -12,6 +12,7 @@ package host
 import (
 	"github.com/carlosframework/platform/internal/cliflag"
 
+	"bytes"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -372,15 +373,20 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 	if live {
 		hostEnv = claimBootstrapHostEnv
 	}
-	claimSettings, err := readClaimUnitSettings(hostEnv)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "bootstrap: instance-control unit settings: %v\n", err)
+	claimSettings, settingsErr := readClaimUnitSettings(hostEnv)
+	if settingsErr != nil {
+		fmt.Fprintf(os.Stderr, "bootstrap: instance-control unit settings: %v\n", settingsErr)
 		claimSettings = claimUnitSettings{}
 	}
 	beforeControl, err := os.ReadFile(filepath.Join(root, "etc", "systemd", "system", claimControlUnit))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	// A host.env this build cannot parse says nothing about the claim
+	// (6b-N2). A control unit already rendered for an enabled box stays as
+	// it is, unrestarted, as adopt leaves it; a flag-off one is rendered as
+	// main renders it.
+	keepControl := settingsErr != nil && bytes.Contains(beforeControl, []byte(claimControlEnvironment))
 	var afterControl []byte
 	out := io.Writer(os.Stdout)
 	if planJSON {
@@ -518,10 +524,15 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 		if err != nil {
 			return fmt.Errorf("read embedded unit %s: %v", name, err)
 		}
+		path := filepath.Join(unitDir, name)
 		if name == claimControlUnit {
+			if keepControl {
+				afterControl = beforeControl
+				fmt.Fprintf(out, "  kept %s (host.env cannot be parsed)\n", path)
+				continue
+			}
 			afterControl = claimUnitContent(name, content, claimSettings)
 		}
-		path := filepath.Join(unitDir, name)
 		if err := os.WriteFile(path, claimUnitContent(name, content, claimSettings), 0o644); err != nil {
 			return fmt.Errorf("write %s: %v", path, err)
 		}

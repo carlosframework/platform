@@ -2,7 +2,6 @@ package console
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -128,11 +127,7 @@ func (s *Server) finishClaimCreate(w http.ResponseWriter, q *claimCreateRequest)
 		writeJSON(w, http.StatusAccepted, map[string]string{"operation_id": fresh.Claim.Op.ID, "phase": phase, "host": fresh.Host})
 		return false
 	}
-	if errors.Is(err, hostclaim.ErrConflict) {
-		jsonError(w, http.StatusConflict, err.Error())
-	} else {
-		jsonError(w, http.StatusBadGateway, err.Error())
-	}
+	writeClaimResponseError(w, err)
 	return false
 }
 

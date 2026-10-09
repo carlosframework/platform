@@ -12,6 +12,7 @@ import (
 // Actor is the verified projection of the sole control/host-actors.json roster.
 // Roster authenticates that document and its revision before returning a row.
 type Actor struct {
+	ControlBucket             string
 	Box, Enrollment           string
 	Revision                  uint64
 	Region, Bucket, Namespace string

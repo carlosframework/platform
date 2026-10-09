@@ -162,6 +162,7 @@ var claimWriterReasons = map[string]string{
 // not raw sinks. Every write inside the function reaches a real sink method,
 // which the inventory counts. The reason is mandatory.
 var claimCoordinators = map[string]string{
+	"bucket/RunSQLIngest": "coordinator for the SQL adapter: admits one shared ingest and issues its receipt-bound effect; raw SQL is independently covered by the existing SQL door fixtures",
 	"bucket/RunAppMutation": "coordinator: registers or begins the exclusive app mutation, then runs the caller's function; " +
 		"it writes nothing raw itself (its admission and effect writes go through the typed control writer, " +
 		"and the function's own writes reach Put, Delete or DeleteIfMatch)",

@@ -215,7 +215,6 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	if err != nil {
 		log.Fatalf("agent: host claims: %v", err)
 	}
-	go runHostFencePass(agentCtx)
 	dd := dataDir()
 	regPath := peekRegistryPath(args, dd)
 	// A second handle on the same registry file the edge opens — the registry

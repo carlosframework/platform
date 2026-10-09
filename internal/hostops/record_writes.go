@@ -5,10 +5,10 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"io"
-	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -43,8 +43,7 @@ func NewConditionalRecordStore(raw release.Store, pub ed25519.PublicKey) (releas
 }
 
 func provisioningKey(key string) bool {
-	p := strings.Split(key, "/")
-	return len(p) == 5 && p[0] == "apps" && (p[3] == "instances" || p[3] == "sidecars") && strings.HasSuffix(p[4], ".json")
+	return provision.IsRecordKey(key)
 }
 
 func (s conditionalRecordStore) Get(ctx context.Context, key string) ([]byte, string, error) {
@@ -91,7 +90,7 @@ func (s conditionalRecordStore) Put(ctx context.Context, key string, body []byte
 		return s.putLifecycle(ctx, key, body, etag, permit)
 	}
 	if permit, ok := ctx.Value(effectPermitKey{}).(effectPermit); ok && (permit.Resource == key || permit.Resource == "control-object:"+key) {
-		return s.raw.Put(ctx, key, body, etag)
+		return putSequencedRecord(ctx, s.raw, key, body, etag)
 	}
 	// Not-found is never turned into create outside the record effect.
 	if etag == "" {
@@ -131,7 +130,7 @@ func (s conditionalRecordStore) Put(ctx context.Context, key string, body []byte
 	if obs.Absent || obs.Claim.Op.Kind != hostclaim.KindServing || !matches(current, obs.Claim.Holder) {
 		return "", ErrPending
 	}
-	return s.raw.Put(ctx, key, body, etag)
+	return putSequencedRecord(ctx, s.raw, key, body, etag)
 }
 
 func (s conditionalRecordStore) Delete(ctx context.Context, key string) error {

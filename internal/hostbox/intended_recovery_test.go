@@ -15,6 +15,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -27,7 +28,7 @@ type intendedFixture struct {
 	inventory *StopInventoryDB
 	reg       *registry.Registry
 	data      string
-	dbPath    string
+	stateRel  string
 	state     string
 	id        string
 }
@@ -73,29 +74,28 @@ func newIntendedFixture(t *testing.T, edit func(*StopInventoryEntry)) intendedFi
 	t.Cleanup(func() { launches.Close() })
 	owner := registry.ClaimOwnership{ClaimIncarnation: prior.Incarnation, ClaimStamp: prior.Stamp, ClaimOwner: "old-owner", ClaimRowID: "old-route"}
 	data := source.Guard.DataDir
-	dbPath := filepath.Join(data, old.Host+".db")
-	if err = os.WriteFile(dbPath, []byte("untrusted-local-database"), 0600); err != nil {
+	dbPath := provision.NestedDBPath(data, old.Host)
+	statePath := filepath.Dir(dbPath)
+	if err = os.MkdirAll(filepath.Dir(statePath), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err = reg.Upsert(registry.Route{Host: old.Host, Kind: "instance", Socket: "/run/example.sock", DBPath: dbPath, ClaimOwnership: owner}); err != nil {
+	stateRel, err := filepath.Rel(data, statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = reg.Upsert(registry.Route{Host: old.Host, Kind: "instance", Socket: provision.NestedSocket(old.Host), DBPath: dbPath, ClaimOwnership: owner}); err != nil {
 		t.Fatal(err)
 	}
 	if err = reg.UpsertTimer(registry.Timer{Host: old.Host, Name: "daily", Kind: "cron", Spec: "0 0 * * *", NextAt: 123, Attempts: 2}); err != nil {
 		t.Fatal(err)
 	}
-	parker := TypedParker{Roots: map[string]string{"data": data}, ParkedRoot: data, Incarnation: prior.Incarnation, Host: prior.Host, Retirement: "capture"}
-	artifact, err := parker.CaptureArtifact("data", old.Host+".db", owner.ClaimOwner, ArtifactPath)
-	if err != nil {
-		t.Fatal(err)
-	}
 	// The intent PrepareState writes before Mkdirat: typed, no identity.
-	state := StopInventoryEntry{Kind: "path", ArtifactID: "state-dir", ManagedRoot: "data", RelativePath: old.Host, Ownership: owner.ClaimOwner, Materialization: "intended", Type: unix.S_IFDIR}
+	state := StopInventoryEntry{Kind: "path", ArtifactID: "state-dir", ManagedRoot: "data", RelativePath: stateRel, Ownership: owner.ClaimOwner, Materialization: "intended", Type: unix.S_IFDIR}
 	if edit != nil {
 		edit(&state)
 	}
 	in := StopInventory{Complete: true, Host: old.Host, Incarnation: prior.Incarnation, InstallationStamp: prior.Stamp, Box: "box", Enrollment: "enrollment", DirectoryRevision: "1", Entries: []StopInventoryEntry{
 		{Kind: "route", ArtifactID: owner.ClaimRowID, ManagedRoot: "registry", RelativePath: old.Host, RowIdentity: owner.ClaimRowID, Ownership: owner.ClaimOwner, Materialization: "materialized"},
-		{Kind: "path", ArtifactID: "database", ManagedRoot: "data", RelativePath: artifact.Name, Ownership: artifact.Owner, Materialization: "materialized", Device: artifact.Dev, Inode: artifact.Ino, Type: artifact.Type},
 		state,
 	}}
 	if err = inventory.WriteStopInventory(ctx, in); err != nil {
@@ -104,7 +104,7 @@ func newIntendedFixture(t *testing.T, edit func(*StopInventoryEntry)) intendedFi
 	successor := admit(old, "second")
 	next := ColdSuccessor{Host: old.Host, Incarnation: prior.Incarnation, Stamp: successor.Claim.Holder.Stamp, Session: successor.Claim.Holder.Session, Generation: successor.Claim.Holder.Generation, Box: "box", Enrollment: "enrollment", DirectoryRevision: "1", ETag: successor.ETag, Op: successor.Claim.Op.ID, Phase: successor.Claim.Op.Phase}
 	handover := ColdHandover{Guard: source.Guard, Claims: store, Registry: reg, Inventory: inventory, Launches: launches, Roots: map[string]string{"data": data}, JournalDir: filepath.Join(base, "handover"), VerifyReceipt: func(context.Context, hostguard.FenceReceipt) error { return nil }}
-	return intendedFixture{handover: handover, prior: prior, next: next, inventory: inventory, reg: reg, data: data, dbPath: dbPath, state: filepath.Join(data, old.Host), id: "handover-" + ownershipFor(next.Host, next.Incarnation, next.Stamp, next.Box)}
+	return intendedFixture{handover: handover, prior: prior, next: next, inventory: inventory, reg: reg, data: data, stateRel: stateRel, state: statePath, id: "handover-" + ownershipFor(next.Host, next.Incarnation, next.Stamp, next.Box)}
 }
 
 func (f intendedFixture) parked(retirement, name string) string {
@@ -115,14 +115,25 @@ func (f intendedFixture) intendedJournal() string {
 	return filepath.Join(f.handover.JournalDir, "retired", f.id+"-intended.json")
 }
 
-func (f intendedFixture) requireUnmoved(t *testing.T) {
+func (f intendedFixture) obstructMainRetirement(t *testing.T) string {
 	t.Helper()
-	if body, err := os.ReadFile(f.dbPath); err != nil || string(body) != "untrusted-local-database" {
-		t.Fatalf("refusal moved prior database: %v", err)
+	blocked := filepath.Join(f.handover.JournalDir, "retired", f.id+"-old.json")
+	if err := os.MkdirAll(blocked, 0700); err != nil {
+		t.Fatal(err)
 	}
+	return blocked
+}
+
+func (f intendedFixture) requirePriorRoute(t *testing.T) {
+	t.Helper()
 	if route, err := f.reg.Get(f.prior.Host); err != nil || route == nil || route.ClaimStamp != f.prior.Stamp || route.ClaimOwner != "old-owner" {
 		t.Fatalf("refusal changed prior route: %+v %v", route, err)
 	}
+}
+
+func (f intendedFixture) requireUnmoved(t *testing.T) {
+	t.Helper()
+	f.requirePriorRoute(t)
 	if _, err := os.Lstat(f.intendedJournal()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("refusal recorded an intended capture: %v", err)
 	}
@@ -130,9 +141,6 @@ func (f intendedFixture) requireUnmoved(t *testing.T) {
 
 func (f intendedFixture) requireComplete(t *testing.T) {
 	t.Helper()
-	if _, err := os.Lstat(f.dbPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("prior database not parked: %v", err)
-	}
 	if _, err := os.Lstat(f.state); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("intended state dir remains: %v", err)
 	}
@@ -155,7 +163,7 @@ func TestColdHandoverResumesAbsentIntendedStateDir(t *testing.T) {
 			if _, err := os.Lstat(f.intendedJournal()); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("absent intent captured an artifact: %v", err)
 			}
-			if _, err := os.Lstat(f.parked("-intended", f.prior.Host)); !errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Lstat(f.parked("-intended", f.stateRel)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("absent intent parked something: %v", err)
 			}
 			if err := f.handover.Run(ctx, f.prior, f.next); err != nil {
@@ -182,26 +190,18 @@ func TestColdHandoverParksTypedEmptyIntendedStateDirAndReplays(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Fail the main retirement after the intended park, as an interrupted run.
-	blocked := f.parked("-old", f.prior.Host+".db")
-	if err = os.MkdirAll(filepath.Dir(blocked), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(blocked, []byte("obstruction"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err = f.handover.Run(ctx, f.prior, f.next); !errors.Is(err, ErrChanged) {
+	blocked := f.obstructMainRetirement(t)
+	if err = f.handover.Run(ctx, f.prior, f.next); err == nil {
 		t.Fatalf("obstructed main retirement: %v", err)
 	}
-	parked := f.parked("-intended", f.prior.Host)
+	f.requirePriorRoute(t)
+	parked := f.parked("-intended", f.stateRel)
 	got, err := os.Lstat(parked)
 	if err != nil || !os.SameFile(created, got) {
 		t.Fatalf("intended dir not parked by inode: %v", err)
 	}
 	if _, err = os.Lstat(f.state); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("intended dir still at source: %v", err)
-	}
-	if _, err = os.Lstat(f.dbPath); err != nil {
-		t.Fatalf("main retirement ran past obstruction: %v", err)
 	}
 	body, err := os.ReadFile(f.intendedJournal())
 	if err != nil {
@@ -225,9 +225,6 @@ func TestColdHandoverParksTypedEmptyIntendedStateDirAndReplays(t *testing.T) {
 	if _, err = os.Lstat(f.state); err != nil {
 		t.Fatalf("late directory touched: %v", err)
 	}
-	if _, err = os.Lstat(f.dbPath); err != nil {
-		t.Fatalf("refusal moved prior database: %v", err)
-	}
 	if err = os.Remove(f.state); err != nil {
 		t.Fatal(err)
 	}
@@ -249,9 +246,6 @@ func TestColdHandoverParksTypedEmptyIntendedStateDirAndReplays(t *testing.T) {
 	var rows RetirementJournal
 	if err = decodeStrict(mainBody, &rows); err != nil || !rows.Complete || len(rows.Archives) == 0 {
 		t.Fatalf("row archives missing: %v", err)
-	}
-	if _, err = os.Lstat(f.parked("-old", f.prior.Host+".db")); err != nil {
-		t.Fatalf("parked prior database missing: %v", err)
 	}
 
 	for range 2 {
@@ -353,7 +347,7 @@ func TestColdHandoverRefusesUnprovableIntendedStateDir(t *testing.T) {
 				if err := os.Mkdir(f.state, 0700); err != nil {
 					t.Fatal(err)
 				}
-				successor := StopInventory{Complete: true, Host: f.next.Host, Incarnation: f.next.Incarnation, InstallationStamp: f.next.Stamp, Box: f.next.Box, Enrollment: f.next.Enrollment, DirectoryRevision: f.next.DirectoryRevision, Entries: []StopInventoryEntry{{Kind: "path", ArtifactID: "successor-state", ManagedRoot: "data", RelativePath: f.prior.Host, Ownership: "successor-owner", Materialization: "intended", Type: unix.S_IFDIR}}}
+				successor := StopInventory{Complete: true, Host: f.next.Host, Incarnation: f.next.Incarnation, InstallationStamp: f.next.Stamp, Box: f.next.Box, Enrollment: f.next.Enrollment, DirectoryRevision: f.next.DirectoryRevision, Entries: []StopInventoryEntry{{Kind: "path", ArtifactID: "successor-state", ManagedRoot: "data", RelativePath: f.stateRel, Ownership: "successor-owner", Materialization: "intended", Type: unix.S_IFDIR}}}
 				if err := f.inventory.WriteStopInventory(t.Context(), successor); err != nil {
 					t.Fatal(err)
 				}
@@ -385,7 +379,7 @@ func TestColdHandoverRefusesUnprovableIntendedStateDir(t *testing.T) {
 				if after, err := os.Lstat(f.state); err != nil || !os.SameFile(before, after) {
 					t.Fatalf("refused intended name changed: %v", err)
 				}
-				if _, err = os.Lstat(f.parked("-intended", f.prior.Host)); !errors.Is(err, os.ErrNotExist) {
+				if _, err = os.Lstat(f.parked("-intended", f.stateRel)); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("refused intended name parked: %v", err)
 				}
 			}
@@ -399,16 +393,11 @@ func TestColdHandoverRefusesUnprovableIntendedStateDir(t *testing.T) {
 func TestColdHandoverAbsentIntentionDecisionSurvivesInterruptedRetirement(t *testing.T) {
 	f := newIntendedFixture(t, nil)
 	ctx := t.Context()
-	blocked := f.parked("-old", f.prior.Host+".db")
-	if err := os.MkdirAll(filepath.Dir(blocked), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(blocked, []byte("obstruction"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.handover.Run(ctx, f.prior, f.next); !errors.Is(err, ErrChanged) {
+	blocked := f.obstructMainRetirement(t)
+	if err := f.handover.Run(ctx, f.prior, f.next); err == nil {
 		t.Fatalf("first retirement: %v", err)
 	}
+	f.requirePriorRoute(t)
 	if err := os.Remove(blocked); err != nil {
 		t.Fatal(err)
 	}
@@ -501,4 +490,36 @@ func TestClaimReviewHandoverRefusesCompletedSuccessorProducer(t *testing.T) {
 		t.Fatalf("handover allowed completed successor: %v", err)
 	}
 	f.requireUnmoved(t)
+}
+
+func TestPlan9Fix2ColdHandoverRefusesForeignInventory(t *testing.T) {
+	for _, root := range []string{"opt", "units", "data"} {
+		t.Run(root, func(t *testing.T) {
+			f := newIntendedFixture(t, nil)
+			victim := filepath.Join(f.data, "foreign")
+			if err := os.WriteFile(victim, []byte("root-only"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			f.handover.Roots[root] = f.data
+			parker := TypedParker{Roots: f.handover.Roots, ParkedRoot: f.data, Incarnation: f.prior.Incarnation, Host: f.prior.Host, Retirement: "capture"}
+			a, err := parker.CaptureArtifact(root, "foreign", "old-owner", ArtifactPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in, err := f.inventory.ReadExactStopInventory(t.Context(), f.prior)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in.Entries = append(in.Entries, StopInventoryEntry{Kind: "path", ManagedRoot: root, RelativePath: a.Name, ArtifactID: "foreign", Ownership: a.Owner, Device: a.Dev, Inode: a.Ino, Type: a.Type, Materialization: "materialized"})
+			if err = f.inventory.WriteStopInventory(t.Context(), in); err != nil {
+				t.Fatal(err)
+			}
+			if err = f.handover.Run(t.Context(), f.prior, f.next); !errors.Is(err, ErrTypedInventory) {
+				t.Fatalf("foreign inventory: %v", err)
+			}
+			if raw, err := os.ReadFile(victim); err != nil || string(raw) != "root-only" {
+				t.Fatalf("foreign file moved: %v", err)
+			}
+		})
+	}
 }

@@ -35,6 +35,9 @@ type ClaimLaunchInputs struct {
 	Limit            cgroup.Limit
 	Empty            bool
 	Prepared         bool
+	// ReadyPath is the probe's declared readiness path (moves §7.7,
+	// moves.ready_path). Serving and committed wakes ignore it.
+	ReadyPath string
 }
 
 type ClaimWakeInputs interface {
@@ -47,19 +50,56 @@ type ClaimWakeInputs interface {
 	Publish(context.Context, hostclaim.Observed, ClaimLaunchInputs) error
 }
 
+// ClaimPublication is what the assembly hands a fenced generation publisher
+// (claim §6.2a, moves §7.14 marker row; claim Plan 9 D5).
+type ClaimPublication struct {
+	// Sync is the session's current replicator's SyncAndWait: it ships what
+	// the app has committed and waits for the remote position. The publisher
+	// runs it before selecting the generation's root.
+	Sync func(context.Context) error
+	// Check is the publisher's fence: its producer is not drained, the
+	// attempt's lease is live and the captured selection still names the
+	// admitted session. It runs immediately before every marker request.
+	Check func(context.Context) error
+}
+
+// ClaimPublicationReceipt identifies an acknowledged marker write: the
+// version it created, or found on replay, and the exact root it named.
+type ClaimPublicationReceipt struct {
+	MarkerVersion string
+	Root          genselect.File
+}
+
+// ErrClaimRootPending is a zero-position empty bootstrap before the app's
+// first transaction: the generation has no root, so no marker may name it.
+var ErrClaimRootPending = errors.New("host claims: the generation has no durable root yet")
+
+// ClaimFencedPublication writes generation.json for an admitted fresh
+// generation under a ClaimPublication and returns its receipt.
+type ClaimFencedPublication interface {
+	PublishFenced(context.Context, hostclaim.Observed, ClaimLaunchInputs, ClaimPublication) (ClaimPublicationReceipt, error)
+}
+
+// claimSyncer is the part of lease.Replicator the publisher uses.
+type claimSyncer interface {
+	SyncAndWait(context.Context) error
+}
+
 // ClaimWakeAssembly owns cold restore, lease transfer and failure cleanup.
 // Root supplies Stop and Launch; moves supplies only its input/publication API.
 type ClaimWakeAssembly struct {
-	retained        []*retainedClaimWork
-	AfterAdmission  func(context.Context, hostclaim.Observed, hostclaim.Observed) error
-	Roles           *ClaimRoleAssembly
-	LeaseRegion     string
-	Producers       func(context.Context, hostclaim.Observed) (*ClaimProducers, error)
-	Inputs          ClaimWakeInputs
-	Manager         *cgroup.Manager
-	Retries         activator.ServingRetries
-	Stop            func(context.Context, hostclaim.Observed) error
-	RetireArtifacts func(context.Context, hostclaim.Observed, string) error
+	retained         []*retainedClaimWork
+	AfterAdmission   func(context.Context, hostclaim.Observed, hostclaim.Observed) error
+	BeforeAdmission  func(context.Context, hostclaim.Observed) error
+	Roles            *ClaimRoleAssembly
+	LeaseRegion      string
+	Producers        func(context.Context, hostclaim.Observed) (*ClaimProducers, error)
+	Inputs           ClaimWakeInputs
+	Manager          *cgroup.Manager
+	Retries          activator.ServingRetries
+	Stop             func(context.Context, hostclaim.Observed) error
+	RetireArtifacts  func(context.Context, hostclaim.Observed, ClaimLaunchInputs, string) error
+	RecoverArtifacts func(context.Context, hostclaim.Observed, ClaimLaunchInputs) error
 	// Prelaunch journals the admitted session's recoverable record before
 	// restore or materialization; Launch later completes that same record.
 	PrepareState func(context.Context, hostclaim.Observed, hostwrite.Work, ClaimLaunchInputs) error
@@ -68,8 +108,19 @@ type ClaimWakeAssembly struct {
 	Ready        func(context.Context, *exec.Cmd, registry.Route, ClaimLaunchInputs) error
 	Retain       func(hostclaim.Observed, activator.Proc, activator.Rep, error)
 	ObserveLoss  func(hostclaim.Observed, error)
-	mu           sync.Mutex
-	pending      map[string]*claimWakeAttempt
+	// The moves C1 integration (claim Plan 9 Group D), nil unless both
+	// CARLOS_HOST_CLAIM and CARLOS_MOVES_PHASE1 are on. Continue is the
+	// session forward-step table (D1); nil keeps main's phase equality.
+	Continue func(kind, from, to string) bool
+	// Operations and ProbeReady admit and bind landing writers (D2, D3); nil
+	// keeps main's refusal of every probe and operation.
+	Operations OperationAttempts
+	ProbeReady ClaimProbeReadiness
+	// Publication is the fenced generation publisher (D5); nil keeps main's
+	// unfenced Inputs.Publish. Root binds it only with both flags on.
+	Publication ClaimFencedPublication
+	mu          sync.Mutex
+	pending     map[string]*claimWakeAttempt
 }
 type claimWakeAttempt struct {
 	releaseMu sync.Mutex
@@ -82,6 +133,14 @@ type claimWakeAttempt struct {
 	inputs    ClaimLaunchInputs
 	held      claimHeldLease
 	rep       *lease.Replicator
+	syncer    claimSyncer
+	// started is the attempt the latest operation start passed to Start.
+	started *hostclaim.WakeRetryAttempt
+	// publisher closes when the fenced publisher has joined; receipt and
+	// pubErr are its outcome.
+	publisher chan struct{}
+	receipt   *ClaimPublicationReceipt
+	pubErr    error
 	ctx       context.Context
 	cancel    context.CancelFunc
 	done      chan struct{}
@@ -134,8 +193,8 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		if err := w.Roles.Preflight(call, ClaimLaunchInputs{}); err != nil {
 			return err
 		}
-		if p.Probe || (o.Claim != nil && o.Claim.Op.Kind != hostclaim.KindServing) {
-			return &ClaimDependencyError{Contracts: []string{"moves C1 operation attempt journal and prepared-open adapter"}}
+		if err := w.admitsOperation(o, p, writer.Box); err != nil {
+			return err
 		}
 		if rt.Backing != "" || rt.Unit != "" || rt.IsSidecar() || rt.Tunnel != "" {
 			return hostbox.ErrUnsupported
@@ -151,7 +210,7 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 			return hostbox.ErrChanged
 		}
 		// The predecessor must be stopped before another lease or session opens.
-		if err := w.Stop(call, o); err != nil {
+		if err := w.stopPredecessor(call, o); err != nil {
 			return err
 		}
 		bounded, cancel := context.WithTimeout(call, hostbox.RequestLimit)
@@ -181,7 +240,7 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 				a.mu.Unlock()
 				close(a.done)
 				cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				err := w.Stop(cleanup, current)
+				err := w.stopAttempt(cleanup, a, current)
 				cancel()
 				w.ObserveLoss(current, errors.Join(a.leaseErr(), err))
 			case <-live.Done():
@@ -190,10 +249,26 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		}()
 		return nil
 	}
-	runtime.Admit = func(call context.Context, rt registry.Route, o hostclaim.Observed, p activator.StartPolicy) (hostclaim.Observed, error) {
+	runtime.Admit = func(call context.Context, rt registry.Route, o hostclaim.Observed, p activator.StartPolicy) (result hostclaim.Observed, resultErr error) {
 		a := w.get(rt.Host)
 		if a == nil {
 			return hostclaim.Observed{}, hostwrite.ErrUnavailable
+		}
+		// ServingRetries owns serving cleanup. Operations bypass that wrapper,
+		// so an admission error must release their pending lease here. No
+		// Prepare or app execution can have run before Admit returns. Keep the
+		// claim and all durable reservations intact, including an uncertain CAS.
+		if w.Operations != nil && o.Claim != nil && o.Claim.Op.Kind == hostclaim.KindLanding {
+			defer func() {
+				if resultErr == nil {
+					return
+				}
+				cleanup, cancel := context.WithTimeout(context.Background(), hostbox.RequestLimit)
+				defer cancel()
+				current, _ := a.snapshot()
+				stopErr := w.stopAttempt(cleanup, a, current)
+				resultErr = errors.Join(resultErr, stopErr, w.release(cleanup, rt.Host, a))
+			}()
 		}
 		if err := a.leaseErr(); err != nil {
 			return hostclaim.Observed{}, err
@@ -229,12 +304,10 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		if a == nil {
 			return activator.ClaimStart{}, hostbox.ErrChanged
 		}
-		current, _ := a.snapshot()
-		if !claimSameWriter(current, o) {
+		if !a.advance(o, w.Continue) {
 			return activator.ClaimStart{}, hostbox.ErrChanged
 		}
 		a.mu.Lock()
-		a.observed = o
 		pre := a.prelaunch
 		a.mu.Unlock()
 		// No restore or materialization runs without the pre-launch record.
@@ -247,9 +320,14 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		}
 		_, in := a.snapshot()
 		selected = claimLeaseWork{Work: selected, Alive: a.ctx, Check: a.leaseErr}
-		restore := hostbox.ColdRestore{Reader: writer.Data, Bucket: writer.Bucket, Generation: o.Claim.Holder.Generation, Work: selected, Identity: in.Identity, RetireArtifacts: func(ctx context.Context, g string) error { return w.RetireArtifacts(ctx, o, g) }}
+		restore := hostbox.ColdRestore{Reader: writer.Data, Bucket: writer.Bucket, Generation: o.Claim.Holder.Generation, Work: selected, Identity: in.Identity, RetireArtifacts: func(ctx context.Context, g string) error { return w.RetireArtifacts(ctx, o, in, g) }}
 		s := activator.ClaimStart{Live: a.ctx, Work: selected, Identity: in.Identity, Manager: w.Manager, Host: rt.Host, Limit: in.Limit, Version: in.Version}
 		s.Restore = func(call context.Context) error {
+			if w.RecoverArtifacts != nil {
+				if err := w.RecoverArtifacts(call, o, in); err != nil {
+					return err
+				}
+			}
 			if err := w.PrepareState(call, o, selected, in); err != nil {
 				return err
 			}
@@ -267,7 +345,11 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 			cmd.Env = append([]string(nil), in.Env...)
 			return cmd
 		}
-		s.Ready = func(ctx context.Context, cmd *exec.Cmd) error { return w.Ready(ctx, cmd, rt, in) }
+		ready, err := w.readiness(o, p, rt, in, a, pre)
+		if err != nil {
+			return activator.ClaimStart{}, err
+		}
+		s.Ready = ready
 		s.PrepareLaunch = func(ctx context.Context) (*activator.RoleLaunch, error) {
 			launch, err := w.Launch(ctx, o, selected, in, pre)
 			if err != nil {
@@ -318,7 +400,7 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 				return nil, err
 			}
 			a.mu.Lock()
-			a.rep = rep
+			a.rep, a.syncer = rep, rep
 			a.repDone = make(chan struct{})
 			a.mu.Unlock()
 			go func() {
@@ -335,6 +417,9 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 			return &claimOwnedRep{attempt: a, owner: w, host: rt.Host, rep: rep}, nil
 		}
 		s.Publish = func(ctx context.Context, current hostclaim.Observed) (hostclaim.Observed, error) {
+			if !in.Prepared && w.Publication != nil {
+				return w.publish(ctx, a, o, current, in, selected, read, writer.Published)
+			}
 			if !in.Prepared {
 				if err := w.Inputs.Publish(ctx, current, in); err != nil {
 					return hostclaim.Observed{}, err
@@ -343,6 +428,21 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 			return writer.Published(ctx, current)
 		}
 		s.Retain = func(p activator.Proc, r activator.Rep, err error) { w.Retain(o, p, r, err) }
+		if o.Claim.Op.Kind != hostclaim.KindServing {
+			if err := w.bindOperation(&s, OperationStart{Admitted: o, Policy: p, Inputs: in, Owner: pre.Target}); err != nil {
+				return activator.ClaimStart{}, err
+			}
+			// Probe readiness finds the role cgroup by the exact attempt this
+			// start passed to Start, never by another CurrentAttempt read.
+			current := s.CurrentAttempt
+			s.CurrentAttempt = func() hostclaim.WakeRetryAttempt {
+				attempt := current()
+				a.mu.Lock()
+				a.started = &attempt
+				a.mu.Unlock()
+				return attempt
+			}
+		}
 		return s, nil
 	}
 	runtime.FailedAdmission = func(ctx context.Context, o hostclaim.Observed, cause error) error {
@@ -351,7 +451,7 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 			return nil
 		}
 		current, _ := a.snapshot()
-		if err := w.Stop(ctx, current); err != nil {
+		if err := w.stopAttempt(ctx, a, current); err != nil {
 			return err
 		}
 		return w.release(ctx, o.Host, a)
@@ -400,6 +500,113 @@ func (w *ClaimWakeAssembly) persistPrelaunch(ctx context.Context, a *claimWakeAt
 	a.mu.Unlock()
 	return nil
 }
+
+// publish runs a fresh generation's marker publication as a producer of the
+// session's exact launch (claim §6.2a): root's fence cancels it and joins it
+// before acknowledging the drain, and its check runs before every marker
+// request. The publisher syncs the current replicator before it selects the
+// root. A zero-position empty bootstrap has no root until the app's first
+// transaction (R8-3, moves §7.14 "the writer waits"): the same producer
+// keeps waiting for it in the background, and the claim records publication
+// only from its receipt.
+func (w *ClaimWakeAssembly) publish(ctx context.Context, a *claimWakeAttempt, admitted, current hostclaim.Observed, in ClaimLaunchInputs, selected hostwrite.Work, read func(context.Context, string) (hostclaim.Observed, error), published func(context.Context, hostclaim.Observed) (hostclaim.Observed, error)) (hostclaim.Observed, error) {
+	a.mu.Lock()
+	launch, syncer, previous := a.launch, a.syncer, a.publisher
+	a.mu.Unlock()
+	if w.Publication == nil || launch == nil || syncer == nil || selected == nil || read == nil || published == nil {
+		return hostclaim.Observed{}, hostwrite.ErrUnavailable
+	}
+	if previous != nil || !a.advance(current, w.Continue) {
+		return hostclaim.Observed{}, hostbox.ErrChanged
+	}
+	producers, err := w.Producers(ctx, admitted)
+	if err != nil {
+		return hostclaim.Observed{}, err
+	}
+	producerCtx, finish, err := producers.Register(a.ctx, launch.Target, "publisher")
+	if err != nil {
+		return hostclaim.Observed{}, err
+	}
+	done := make(chan struct{})
+	a.mu.Lock()
+	a.publisher = done
+	a.mu.Unlock()
+	// Every request has returned when the publisher settles, so it is
+	// joined; its outcome is the receipt, not drain evidence.
+	settle := func(receipt ClaimPublicationReceipt, err error) {
+		a.mu.Lock()
+		if err == nil {
+			a.receipt = &receipt
+		}
+		a.pubErr = err
+		a.mu.Unlock()
+		close(done)
+		finish(nil)
+	}
+	pub := ClaimPublication{Sync: syncer.SyncAndWait, Check: func(ctx context.Context) error {
+		if err := producerCtx.Err(); err != nil {
+			return err
+		}
+		return selected.With(ctx, in.Identity, producerCtx.Err)
+	}}
+	joined, cancel := context.WithTimeout(ctx, hostbox.RequestLimit)
+	stop := context.AfterFunc(producerCtx, cancel)
+	receipt, err := w.Publication.PublishFenced(joined, current, in, pub)
+	stop()
+	cancel()
+	if in.Empty && errors.Is(err, ErrClaimRootPending) {
+		go func() {
+			settle(w.awaitRoot(producerCtx, a, admitted, in, pub, read, published))
+		}()
+		return current, nil
+	}
+	settle(receipt, err)
+	if err != nil {
+		return hostclaim.Observed{}, err
+	}
+	return published(ctx, current)
+}
+
+// awaitRoot is the zero-position publisher's wait for the first durable
+// root, with a doubling backoff from one second to thirty while the producer
+// lives. Each try reads the claim afresh and is bounded like the first. The
+// fence, a changed writer or a refused marker ends it without a receipt.
+func (w *ClaimWakeAssembly) awaitRoot(ctx context.Context, a *claimWakeAttempt, admitted hostclaim.Observed, in ClaimLaunchInputs, pub ClaimPublication, read func(context.Context, string) (hostclaim.Observed, error), published func(context.Context, hostclaim.Observed) (hostclaim.Observed, error)) (ClaimPublicationReceipt, error) {
+	delay := time.Second
+	for {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ClaimPublicationReceipt{}, ctx.Err()
+		case <-timer.C:
+		}
+		delay = min(2*delay, 30*time.Second)
+		current, err := read(ctx, admitted.Host)
+		if err == nil && !a.advance(current, w.Continue) {
+			return ClaimPublicationReceipt{}, hostbox.ErrChanged
+		}
+		if err != nil {
+			continue
+		}
+		bounded, cancel := context.WithTimeout(ctx, hostbox.RequestLimit)
+		receipt, err := w.Publication.PublishFenced(bounded, current, in, pub)
+		cancel()
+		switch {
+		case errors.Is(err, ErrClaimRootPending):
+			continue
+		case errors.Is(err, hostbox.ErrChanged) || ctx.Err() != nil:
+			return ClaimPublicationReceipt{}, errors.Join(err, ctx.Err())
+		case err != nil:
+			continue
+		}
+		// A failed claim CAS retries; the marker replay finds this receipt.
+		if _, err := published(ctx, current); err == nil {
+			return receipt, nil
+		}
+	}
+}
+
 func (w *ClaimWakeAssembly) get(host string) *claimWakeAttempt {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -413,6 +620,18 @@ func (w *ClaimWakeAssembly) release(ctx context.Context, host string, a *claimWa
 	case <-a.done:
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+	a.mu.Lock()
+	publisher := a.publisher
+	a.mu.Unlock()
+	// The publisher's producer context is the attempt's: it is cancelled
+	// above, and its last request returns before the lease is released.
+	if publisher != nil {
+		select {
+		case <-publisher:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	a.mu.Lock()
 	done := a.repDone
@@ -471,7 +690,7 @@ func (w *ClaimWakeAssembly) Close(ctx context.Context) error {
 	var errs []error
 	for h, a := range pending {
 		current, _ := a.snapshot()
-		if err := w.Stop(ctx, current); err != nil {
+		if err := w.stopAttempt(ctx, a, current); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -491,18 +710,111 @@ func (r *claimOwnedRep) Err() error { return r.rep.Err() }
 func (r *claimOwnedRep) Close(ctx context.Context) error {
 	return r.owner.release(ctx, r.host, r.attempt)
 }
-func claimSameWriter(a, b hostclaim.Observed) bool {
+
+// claimWakeContinue is the wake and selected-work checkpoint rule: an admitted
+// writer may observe a later phase of its own row after missing one (m-2). The
+// artifact retirement and the claim's own transitions keep SessionContinues.
+var claimWakeContinue = hostclaim.SessionObserves
+
+// claimSameWriter reports whether b, observed at or after a, still names a's
+// admitted writer session. continues is the session forward-step table; nil
+// requires the same phase, as main did.
+func claimSameWriter(a, b hostclaim.Observed, continues func(kind, from, to string) bool) bool {
 	if a.Claim == nil || b.Claim == nil || a.Claim.Holder == nil || b.Claim.Holder == nil {
 		return false
 	}
 	x, y := a.Claim, b.Claim
-	return a.Host == b.Host && x.Holder.Incarnation == y.Holder.Incarnation && x.Holder.Stamp == y.Holder.Stamp && x.Holder.Session == y.Holder.Session && x.Holder.Generation == y.Holder.Generation && x.Op.ID == y.Op.ID && x.Op.Phase == y.Op.Phase && x.Op.Kind == y.Op.Kind && x.Op.Exec == y.Op.Exec
+	phase := x.Op.Phase == y.Op.Phase
+	if continues != nil {
+		phase = continues(x.Op.Kind, x.Op.Phase, y.Op.Phase)
+	}
+	return a.Host == b.Host && x.Holder.Incarnation == y.Holder.Incarnation && x.Holder.Stamp == y.Holder.Stamp && x.Holder.Session == y.Holder.Session && x.Holder.Generation == y.Holder.Generation && x.Op.ID == y.Op.ID && phase && x.Op.Kind == y.Op.Kind && x.Op.Exec == y.Op.Exec
+}
+
+// admitsOperation is the probe and operation admission path (claim Plan 9
+// D2). Ordinary serving wakes keep main's path unchanged. With the moves C1
+// owners bound, exactly two shapes are admitted, by the K6 table: a landing
+// probe while the op is at probing, and a landing wake once it is committed.
+// Every other probe or operation keeps main's typed refusal, before any
+// lease, stop or reservation.
+func (w *ClaimWakeAssembly) admitsOperation(o hostclaim.Observed, p activator.StartPolicy, box string) error {
+	if !p.Probe && (o.Claim == nil || o.Claim.Op.Kind == hostclaim.KindServing) {
+		return nil
+	}
+	if w.Operations == nil || o.Claim == nil || o.Claim.Op.Kind != hostclaim.KindLanding || (p.Probe && w.ProbeReady == nil) {
+		return claimOperationRefusal()
+	}
+	return hostbox.WakePhase(o.Claim, box, p.Probe)
+}
+
+// bindOperation binds the moves attempt journal to one admitted operation
+// writer, as ServingRetries does for serving. The closures carry the exact
+// admitted observation; moves refuses once it no longer holds.
+func (w *ClaimWakeAssembly) bindOperation(s *activator.ClaimStart, start OperationStart) error {
+	ops := w.Operations
+	if ops == nil || s == nil || s.Ready == nil || start.Admitted.Claim == nil || start.Admitted.Claim.Op.Kind != hostclaim.KindLanding {
+		return claimOperationRefusal()
+	}
+	ready := s.Ready
+	if start.Policy.Probe {
+		s.OpenProbe = func(ctx context.Context, proposed time.Time) (time.Time, error) {
+			return ops.OpenProbe(ctx, start, proposed)
+		}
+	}
+	s.CurrentAttempt = func() hostclaim.WakeRetryAttempt { return ops.CurrentAttempt(start) }
+	s.Reserve = func(ctx context.Context, n int) error { return ops.Reserve(ctx, start, n) }
+	s.Failed = func(ctx context.Context, n int) error { return ops.Failed(ctx, start, n) }
+	s.Healthy = func(ctx context.Context, n int, cmd *exec.Cmd) error {
+		return ops.Healthy(ctx, start, n, cmd, func(ctx context.Context) error { return ready(ctx, cmd) })
+	}
+	return nil
+}
+
+// readiness selects the readiness check by op kind (claim Plan 9 D3).
+// Serving and a landing wake after the commit keep main's check: GET /, any
+// status below 500, the exact spawned pid. A landing probe uses the probe
+// check against the started main role's cgroup, which the role's journalled
+// reservation names: the exact attempt the start passed to Start.
+func (w *ClaimWakeAssembly) readiness(o hostclaim.Observed, p activator.StartPolicy, rt registry.Route, in ClaimLaunchInputs, a *claimWakeAttempt, pre *activator.RoleLaunch) (func(context.Context, *exec.Cmd) error, error) {
+	if !p.Probe {
+		return func(ctx context.Context, cmd *exec.Cmd) error { return w.Ready(ctx, cmd, rt, in) }, nil
+	}
+	if w.Operations == nil || w.ProbeReady == nil || o.Claim == nil || o.Claim.Op.Kind != hostclaim.KindLanding || pre == nil {
+		return nil, claimOperationRefusal()
+	}
+	return func(ctx context.Context, cmd *exec.Cmd) error {
+		a.mu.Lock()
+		launch, started := a.launch, a.started
+		a.mu.Unlock()
+		if launch == nil || started == nil {
+			return hostwrite.ErrUnavailable
+		}
+		group, err := launch.RoleCgroup(ctx, cmd, *started)
+		if err != nil {
+			return err
+		}
+		return w.ProbeReady(ctx, cmd, rt, in, group)
+	}, nil
 }
 
 func (a *claimWakeAttempt) snapshot() (hostclaim.Observed, ClaimLaunchInputs) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.observed, a.inputs
+}
+
+// advance is the attempt's session checkpoint (M9): next replaces the last
+// checked observation only if it still names the same writer one adjacent
+// forward step on at most (claimSameWriter under continues). A skipped or
+// backward step refuses and leaves the checkpoint as it was.
+func (a *claimWakeAttempt) advance(next hostclaim.Observed, continues func(kind, from, to string) bool) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !claimSameWriter(a.observed, next, continues) {
+		return false
+	}
+	a.observed = next
+	return true
 }
 func (a *claimWakeAttempt) leaseErr() error {
 	if err := a.ctx.Err(); err != nil {
@@ -548,12 +860,20 @@ func claimSocketReady(ctx context.Context, cmd *exec.Cmd, rt registry.Route, _ C
 	if cmd == nil || cmd.Process == nil || rt.Socket == "" {
 		return hostwrite.ErrUnavailable
 	}
+	pid := cmd.Process.Pid
+	return claimPollReady(ctx, rt.Socket, "http://carlos/", func(conn net.Conn) error { return claimReadyPeer(conn, pid) }, func(status int) bool { return status < 500 })
+}
+
+// claimPollReady polls target over the role's socket until accept takes the
+// response status. Every connection's peer is verified before a request is
+// written on it; redirects are answers, never followed.
+func claimPollReady(ctx context.Context, socket, target string, peer func(net.Conn) error, accept func(int) bool) error {
 	transport := &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		conn, err := (&net.Dialer{}).DialContext(ctx, "unix", rt.Socket)
+		conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
 		if err != nil {
 			return nil, err
 		}
-		if err = claimReadyPeer(conn, cmd.Process.Pid); err != nil {
+		if err = peer(conn); err != nil {
 			conn.Close()
 			return nil, err
 		}
@@ -567,14 +887,14 @@ func claimSocketReady(ctx context.Context, cmd *exec.Cmd, rt registry.Route, _ C
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://carlos/", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 		if err != nil {
 			return err
 		}
 		resp, err := client.Do(req)
 		if err == nil {
 			resp.Body.Close()
-			if resp.StatusCode < 500 {
+			if accept(resp.StatusCode) {
 				return nil
 			}
 			err = fmt.Errorf("readiness HTTP %d", resp.StatusCode)
@@ -605,4 +925,27 @@ func (w *ClaimWakeAssembly) exactHealth(ctx context.Context, cmd *exec.Cmd, atte
 		}
 	}
 	return hostbox.ErrChanged
+}
+
+// stopPredecessor uses sealed cross-box evidence only when production wired
+// that path. The ordinary local stop remains the default.
+func (w *ClaimWakeAssembly) stopPredecessor(ctx context.Context, o hostclaim.Observed) error {
+	if w.BeforeAdmission != nil {
+		return w.BeforeAdmission(ctx, o)
+	}
+	return w.Stop(ctx, o)
+}
+
+// stopAttempt never sends a predecessor on another box to the local root.
+// An operation that has not made a prelaunch record cannot have launched any
+// roles or started replication. Releasing that unused lease is not a stop
+// receipt or a refund: the claim, effect and attempt journals remain intact.
+func (w *ClaimWakeAssembly) stopAttempt(ctx context.Context, a *claimWakeAttempt, current hostclaim.Observed) error {
+	a.mu.Lock()
+	pre := a.prelaunch
+	a.mu.Unlock()
+	if w.Operations != nil && w.Continue != nil && pre == nil && current.Claim != nil && current.Claim.Op.Kind == hostclaim.KindLanding {
+		return nil
+	}
+	return w.Stop(ctx, current)
 }

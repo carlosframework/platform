@@ -36,6 +36,8 @@ import (
 // Account vs the key's segments); GetRecord and ListRecords enforce that, a
 // record that lies about identity is never guessed at (design §3.2).
 type Record struct {
+	// RecordSeq is advanced by every record writer once present; absent is legacy zero.
+	RecordSeq   uint64 `json:"record_seq,omitempty"`
 	Acquisition string `json:"acq,omitempty"`
 	// Maintenance is preserved by ordinary writers; only a future guarded
 	// maintenance transition may install, replace, or clear it.
@@ -850,7 +852,7 @@ func CreateRecord(ctx context.Context, s release.Store, rec Record) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.Put(ctx, RecordKey(rec.Account, rec.App, rec.Host), body, "")
+	_, _, err = WriteRecord(ctx, s, RecordKey(rec.Account, rec.App, rec.Host), []byte(`{}`), body, "")
 	return err
 }
 
@@ -913,9 +915,11 @@ func updateRecord(ctx context.Context, s release.Store, acct, app, host string, 
 		if err != nil {
 			return nil, err
 		}
-		if _, err := s.Put(ctx, key, body, etag); err != nil {
+		_, seq, err := WriteRecord(ctx, s, key, raw, body, etag)
+		if err != nil {
 			return nil, err
 		}
+		rec.RecordSeq = seq
 		return &rec, nil
 	}
 	rec, err := update()
@@ -2476,21 +2480,25 @@ func claimRawUpdateRecord(ctx context.Context, s release.Store, rec Record, etag
 		return fmt.Errorf("provision: update %s/%s/%s: no etag — an update must be guarded by the read it was decided from",
 			rec.Account, rec.App, rec.Host)
 	}
-	before, currentETag, err := GetRecordETag(ctx, s, rec.Account, rec.App, rec.Host)
+	prior, currentETag, err := s.Get(ctx, RecordKey(rec.Account, rec.App, rec.Host))
 	if err != nil {
 		return err
 	}
 	if currentETag != etag {
 		return release.ErrCASConflict
 	}
-	if !protectedFieldsEqual(*before, rec) {
+	before, err := DecodeRecord(prior)
+	if err != nil {
+		return fmt.Errorf("provision: record %s/%s/%s: %w", rec.Account, rec.App, rec.Host, err)
+	}
+	if !protectedFieldsEqual(before, rec) {
 		return ErrMaintenanceProjection
 	}
 	body, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
-	_, err = s.Put(ctx, RecordKey(rec.Account, rec.App, rec.Host), body, etag)
+	_, _, err = WriteRecord(ctx, s, RecordKey(rec.Account, rec.App, rec.Host), prior, body, etag)
 	return err
 }
 

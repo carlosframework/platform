@@ -27,7 +27,7 @@ func claimAuthoritySites(t *testing.T) []string {
 		"BeginPurge": true, "SavePurgeJournal": true, "RemovePurgeJournal": true,
 		"AcquireMailGate": true, "ReleaseMailGate": true, "EnrollNewApp": true,
 		"EnrollBackfillApp": true, "OpenGated": true, "WithAppMutation": true,
-		"withClaimSQL": true, "WithProjection": true,
+		"withClaimSQL": true, "withPreparedClaimSQL": true, "RegisterIngest": true, "RecoverIngest": true, "RecoverSQLTransaction": true, "BindTransaction": true, "PrepareSQLPermit": true, "FenceSQL": true, "FenceSQLOutcome": true, "WithProjection": true,
 		"BindMutationRunner": true, "claimEnrollmentContext": true,
 	}
 	fs := token.NewFileSet()

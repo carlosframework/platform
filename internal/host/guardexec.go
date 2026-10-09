@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"time"
 )
 
@@ -35,11 +36,21 @@ func RunSystemGuardExec(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if args[0] == "recover" {
+		held, err := recoverLockHeld(release.OptDir())
+		if err != nil {
+			log.Fatal(err)
+		}
+		if held {
+			log.Print("system guard-exec recover: an apply holds the lock; it recovers at its own start")
+			return
+		}
+	}
 	if policy.Mode != "unpublished" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		store, pub, e := openSystemStore(ctx)
 		if e == nil {
-			e = hostfloor.CheckRemote(ctx, store, pub, d.Bucket, local)
+			e = hostfloor.CheckRemotePolicy(ctx, store, pub, d.Bucket, policy, local)
 		}
 		cancel()
 		if e != nil && !hostfloor.Offline(e) {
@@ -77,4 +88,27 @@ func RunSystemGuardExec(args []string) {
 	if err = d.Exec(candidate, runtime.GOOS+"-"+runtime.GOARCH, args, os.Environ(), component); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// recoverLockHeld reports whether another process holds the apply lock.
+// Only root's apply, recover and guard-arm take it, and an apply recovers
+// any journal itself at its start, so guard-exec recover leaves the box to
+// the holder at once. The edge drop-in Requires= the recover unit, so every
+// edge restart inside an apply starts a recover; waiting out
+// systemRecoverLockWait there kept the restarted edge down for 30 s (Opus 8b
+// review I-2). A missing lock file is a free lock and is not created.
+func recoverLockHeld(optDir string) (bool, error) {
+	lock, err := os.OpenFile(filepath.Join(systemRootDir(optDir), systemLockFile), os.O_RDWR, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer lock.Close()
+	err = flockExclusiveNonblock(lock)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return true, nil
+	}
+	return false, err
 }

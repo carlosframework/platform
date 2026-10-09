@@ -29,13 +29,14 @@ import (
 func TestClaimSQLSeamCallers(t *testing.T) {
 	noRawSQL := map[string]bool{"claim_restore.go": true, "claim_materialize.go": true, "claim_sql_grants.go": true}
 	allowed := map[string]map[string]bool{
-		"rawPool":            {"store.go": true, "store_gate.go": true},
-		"rawBoot":            {"store.go": true, "store_gate.go": true},
-		"withClaimSQL":       {"claim_sql_grants.go": true},
-		"bootDB":             {"store_gate.go": true, "claim_app_identity.go": true},
-		"AbandonRestore":     {"claim_restore.go": true},
-		"RecoverRestore":     {"claim_restore.go": true},
-		"sqlGrant-composite": {"claim_sql_grants.go": true},
+		"rawPool":              {"store.go": true, "store_gate.go": true},
+		"rawBoot":              {"store.go": true, "store_gate.go": true, "claim_sql_receipts.go": true},
+		"withClaimSQL":         {"claim_sql_grants.go": true},
+		"withPreparedClaimSQL": {"claim_sql_grants.go": true, "store_gate.go": true},
+		"bootDB":               {"store_gate.go": true, "claim_app_identity.go": true},
+		"AbandonRestore":       {"claim_restore.go": true},
+		"RecoverRestore":       {"claim_restore.go": true},
+		"sqlGrant-composite":   {"claim_sql_grants.go": true},
 	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {

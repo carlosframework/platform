@@ -867,7 +867,7 @@ func TestLandingParkingWaitsForTheManifest(t *testing.T) {
 // Phase catch-up (§7.5, round-2 finding 11): a crash after the record's CAS
 // and before the claim's leaves the claim one step behind; the next pass
 // walks the claim forward and continues. A claim several steps behind is
-// walked step by step in one write.
+// walked step by step, with each transition written separately.
 func TestLandingPhaseCatchUp(t *testing.T) {
 	ctx := context.Background()
 	h := newLandingHarness(t)

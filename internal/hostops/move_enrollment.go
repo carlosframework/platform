@@ -126,6 +126,9 @@ func liveMoveRegistration(ctx context.Context, s release.Store, h *StartHandle, 
 // StartClaimMoveRecord journals the move on the record after BeginClaimMove,
 // as one issued effect of the same registration. The lifecycle record writer
 // binds the write to the moving claim's exact ETag and rereads admission.
+// Every record Put is If-Match on the record ETag it was decided from. When
+// one fails after it was issued, the effect is uncertain and
+// ResolveMoveStart, with this same handle, settles it.
 func StartClaimMoveRecord(ctx context.Context, s release.Store, h *StartHandle, moving hostclaim.Observed, p provision.MoveStart) (*provision.Record, error) {
 	if h == nil || h.w == nil || moving.Absent || moving.Claim == nil || moving.Claim.Holder == nil {
 		return nil, ErrIdentity
@@ -137,8 +140,12 @@ func StartClaimMoveRecord(ctx context.Context, s release.Store, h *StartHandle, 
 	}
 	var rec *provision.Record
 	var callErr error
-	_, err := runRecordEffect(ctx, h, Effect{ID: p.ID, Resource: c.Holder.Key, Action: "move-start", Inputs: map[string]string{"move_id": p.ID, "incarnation": p.Incarnation, "to": p.To}}, func(ctx context.Context) (string, error) {
-		rec, callErr = setLifecycleRecordMove(ctx, s, moving, provision.MoveStartTransition(p))
+	_, err := runRecordEffect(ctx, h, Effect{ID: p.ID, Resource: c.Holder.Key, Action: moveStartAction, Inputs: map[string]string{"move_id": p.ID, "incarnation": p.Incarnation, "to": p.To}}, func(ctx context.Context) (string, error) {
+		// The handle keeps every If-Match ETag this start's record Puts
+		// carry, so ResolveMoveStart can fence one whose answer was lost.
+		puts := &moveStartPuts{id: p.ID, incarnation: p.Incarnation, key: c.Holder.Key, holder: *c.Holder}
+		h.moveStart.puts.Store(puts)
+		rec, callErr = setLifecycleRecordMove(ctx, moveStartRecorder{s: s, puts: puts}, moving, provision.MoveStartTransition(p))
 		if callErr != nil {
 			return "", callErr
 		}

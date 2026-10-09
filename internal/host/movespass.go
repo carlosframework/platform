@@ -228,9 +228,10 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 			defer rep.Close(ctx)
 			return rep.SyncAndWait(ctx)
 		},
-		Now:        time.Now,
-		ReadyDelta: readyDelta,
-		Enabled:    moves.Enabled(os.Getenv),
+		Now:          time.Now,
+		ReadyDelta:   readyDelta,
+		Enabled:      moves.Enabled(os.Getenv),
+		claimRecords: writes.Enabled,
 	}
 	w := &movesWorker{mirrors: map[string]lease.MirrorStore{}}
 	if cfg.Enabled {
@@ -406,6 +407,7 @@ func runMovesPass(ctx context.Context, s release.Store) {
 
 // moveCfg carries what the worker needs, injectable for tests.
 type moveCfg struct {
+	claimRecords    bool   // Captured CARLOS_HOST_CLAIM, independent of the moves switch.
 	Region          string // this box's placement code, "" included (the home)
 	OwnBucket       string // CARLOS_HIBERNATE_BUCKET
 	OwnBucketRegion string // CARLOS_HIBERNATE_REGION
@@ -645,6 +647,9 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 	w.pass.Lock()
 	defer w.pass.Unlock()
 	cfg := w.cfg
+	if cfg.claimRecords {
+		ctx = provision.WithRecordSequence(ctx)
+	}
 	recs, err := provision.ListAllRecords(ctx, s)
 	if err != nil {
 		return fmt.Errorf("moves: list records: %w", err)

@@ -150,6 +150,14 @@ func ReadCanonicalAdmission(ctx context.Context, s release.Store, account, app s
 }
 
 func validAdmission(a AppAdmission) bool {
+	for id, r := range a.Registrations {
+		if r.Kind != RegistrationIngest {
+			continue
+		}
+		if id == "" || r.Host != "" || r.Claim != (SavedClaim{}) || r.AppID != a.AppID || r.Epoch != a.Epoch || !validRegistrationOwner(r.Owner) || r.Owner.Console == "" || r.Expires.IsZero() || r.Incarnation != "" || !r.CreatedAt.IsZero() {
+			return false
+		}
+	}
 	return a.V == 1 && a.AppID != "" && a.Revision != 0 && a.Epoch != 0 &&
 		(a.State == "open" || a.State == "closed") && a.Registrations != nil && a.Effects != nil &&
 		(a.Op == nil || (a.Op.ID != "" && a.Op.Kind != "" && a.Op.AppID == a.AppID))
@@ -191,8 +199,11 @@ func registerStart(a *AppAdmission, id string, r Registration, now time.Time) er
 	if id == "" || a.State != "open" || a.Op != nil || r.AppID != a.AppID || r.Epoch != a.Epoch || !validRegistrationOwner(r.Owner) || r.Kind == "" || now.IsZero() {
 		return ErrPending
 	}
-	if r.Kind == registrationPurge {
-		// A purge reservation has no host and no saved claim observation.
+	if r.Kind == registrationPurge || r.Kind == RegistrationIngest {
+		// Ingest and purge reservations have no host or saved claim.
+		if r.Kind == RegistrationIngest && (r.Owner.Console == "" || r.Incarnation != "" || !r.CreatedAt.IsZero()) {
+			return ErrIdentity
+		}
 		if r.Host != "" || r.Claim != (SavedClaim{}) {
 			return ErrIdentity
 		}

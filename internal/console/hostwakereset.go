@@ -16,6 +16,7 @@ import (
 )
 
 type WakeRetryResetDoor struct {
+	production  bool
 	Claims      release.Store
 	Authority   func(context.Context) error
 	StopAttempt func(context.Context, hostclaim.Observed, hostclaim.WakeRetryAttempt) error
@@ -54,6 +55,7 @@ func (d *WakeRetryResetDoor) reset(ctx context.Context, host, actor string, in w
 	if observed.Claim == nil || observed.Claim.Holder == nil || observed.Claim.Holder.Incarnation != in.Incarnation {
 		return hostclaim.ErrWrongState
 	}
+	audit, _ := json.Marshal(struct{ Actor, RequestID string }{actor, in.RequestID})
 	retry := observed.Claim.Holder.WakeRetry
 	if retry == nil || retry.EpisodeID != in.Episode {
 		return hostclaim.ErrWrongState
@@ -85,7 +87,7 @@ func (d *WakeRetryResetDoor) reset(ctx context.Context, host, actor string, in w
 		if err != nil {
 			return err
 		}
-		if fresh.Claim == nil || fresh.Claim.Holder == nil || fresh.Claim.Holder.Incarnation != in.Incarnation {
+		if fresh.ETag != observed.ETag || fresh.Claim == nil || fresh.Claim.Holder == nil || fresh.Claim.Holder.Incarnation != in.Incarnation {
 			return hostclaim.ErrWrongState
 		}
 		r := fresh.Claim.Holder.WakeRetry
@@ -94,7 +96,9 @@ func (d *WakeRetryResetDoor) reset(ctx context.Context, host, actor string, in w
 		}
 		observed = fresh
 	}
-	audit, _ := json.Marshal(struct{ Actor, RequestID string }{actor, in.RequestID})
+	if err := d.Authority(ctx); err != nil {
+		return err
+	}
 	_, err = hostclaim.Update(write, d.Claims, observed, hostclaim.ResetWakeRetry(hostclaim.WakeRetryReset{HolderIncarnation: in.Incarnation, ObservedEpisode: in.Episode, NewEpisodeID: d.NewID(), OperatorRequest: string(audit), AttemptSettled: true}))
 	return err
 }

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 
+	"net/url"
+	"os"
 	"path/filepath"
 
 	"github.com/carlosframework/platform/internal/hostguard"
@@ -36,7 +38,12 @@ type LaunchInventory struct {
 	NoState       bool
 	Reservations  []LaunchReservation
 }
-type LaunchJournal struct{ db *sql.DB }
+type LaunchJournal struct {
+	db       *sql.DB
+	remote   JournalCall
+	path     string
+	identity os.FileInfo
+}
 
 func OpenLaunchJournal(path string) (*LaunchJournal, error) {
 	if !filepath.IsAbs(path) {
@@ -45,7 +52,7 @@ func OpenLaunchJournal(path string) (*LaunchJournal, error) {
 	if err := checkJournalPath(path); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", "file:"+url.PathEscape(path)+"?_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)")
 	if err != nil {
 		return nil, err
 	}
@@ -56,9 +63,22 @@ func OpenLaunchJournal(path string) (*LaunchJournal, error) {
 			return nil, err
 		}
 	}
-	return &LaunchJournal{db: db}, nil
+	identity, err := os.Lstat(path)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &LaunchJournal{db: db, path: path, identity: identity}, nil
 }
-func (j *LaunchJournal) Close() error { return j.db.Close() }
+func (j *LaunchJournal) Close() error {
+	if j == nil {
+		return nil
+	}
+	if j.remote != nil {
+		return nil
+	}
+	return j.db.Close()
+}
 func launchKey(t hostguard.FenceTarget) string {
 	raw, _ := json.Marshal([]any{t.Host, t.Incarnation, t.Stamp, t.Session, t.Box, t.Enrollment, t.BootID, t.ControllerID})
 	return string(raw)
@@ -70,6 +90,18 @@ func validLaunchOwner(t hostguard.FenceTarget) bool {
 	return t.Host != "" && t.Incarnation != "" && t.Stamp > 0 && t.Session > 0 && t.Box != "" && t.Enrollment != "" && t.BootID != "" && t.ControllerID != ""
 }
 func (j *LaunchJournal) Create(ctx context.Context, in LaunchInventory) error {
+	if j == nil {
+		return ErrUnsupported
+	}
+	if j.remote != nil {
+		out, err := journalCall(ctx, j.remote, JournalRequest{Op: "create", Launch: in})
+		_ = out
+		return err
+	}
+
+	if err := journalIdentity(j.path, j.identity); err != nil {
+		return err
+	}
 	if in.Completed != (ProducerCompletion{}) || !validLaunchOwner(in.Target) || in.ControllerPID <= 0 || in.ProcessStart == "" || len(in.Groups) == 0 || (len(in.Files) == 0 && !in.NoState) || len(in.Reservations) != 0 {
 		return ErrUnsupported
 	}
@@ -77,7 +109,7 @@ func (j *LaunchJournal) Create(ctx context.Context, in LaunchInventory) error {
 	if err != nil {
 		return err
 	}
-	_, err = j.db.ExecContext(ctx, "INSERT INTO launches(identity,body) VALUES(?,?)", launchKey(in.Target), body)
+	_, err = journalExecutorFor(ctx, j.db).ExecContext(ctx, "INSERT INTO launches(identity,body) VALUES(?,?)", launchKey(in.Target), body)
 	return err
 }
 
@@ -87,6 +119,15 @@ func (j *LaunchJournal) Create(ctx context.Context, in LaunchInventory) error {
 // and producer reservations are added later. A failure or crash from here on
 // leaves the exact tuple root stops and settles.
 func (j *LaunchJournal) Prelaunch(ctx context.Context, in LaunchInventory) error {
+	if j == nil {
+		return ErrUnsupported
+	}
+	if j.remote != nil {
+		out, err := journalCall(ctx, j.remote, JournalRequest{Op: "prelaunch", Launch: in})
+		_ = out
+		return err
+	}
+
 	if len(in.Groups) != 1 || in.Groups[0].RelativePath == "" || in.Groups[0].Device == 0 || in.Groups[0].Inode == 0 || in.Groups[0].InvocationID != "" || len(in.Files) != 0 || !in.NoState || len(in.ProducerIDs) != 0 {
 		return ErrUnsupported
 	}
@@ -98,10 +139,18 @@ func (j *LaunchJournal) Prelaunch(ctx context.Context, in LaunchInventory) error
 // this box, whichever boot or controller wrote it. A restarted controller uses
 // it to name the original tuple. An empty result never proves emptiness.
 func (j *LaunchJournal) SessionLaunches(ctx context.Context, host, incarnation string, stamp, session uint64, box, enrollment string) ([]LaunchInventory, error) {
+	if j == nil {
+		return nil, ErrUnsupported
+	}
+	if j.remote != nil {
+		out, err := journalCall(ctx, j.remote, JournalRequest{Op: "session", Target: hostguard.FenceTarget{Host: host, Incarnation: incarnation, Stamp: stamp, Session: session, Box: box, Enrollment: enrollment}})
+		return out.Launches, err
+	}
+
 	if j == nil || j.db == nil || !component(host) || incarnation == "" || stamp == 0 || session == 0 || box == "" || enrollment == "" {
 		return nil, ErrUnsupported
 	}
-	rows, err := j.db.QueryContext(ctx, "SELECT identity, body FROM launches")
+	rows, err := journalExecutorFor(ctx, j.db).QueryContext(ctx, "SELECT identity, body FROM launches")
 	if err != nil {
 		return nil, err
 	}
@@ -128,12 +177,20 @@ func (j *LaunchJournal) SessionLaunches(ctx context.Context, host, incarnation s
 	return out, rows.Err()
 }
 func (j *LaunchJournal) Read(ctx context.Context, t hostguard.FenceTarget) (LaunchInventory, error) {
+	if j == nil {
+		return LaunchInventory{}, ErrUnsupported
+	}
+	if j.remote != nil {
+		out, err := journalCall(ctx, j.remote, JournalRequest{Op: "read", Target: t})
+		return out.Launch, err
+	}
+
 	var in LaunchInventory
 	var raw []byte
 	if j == nil || j.db == nil || !validLaunchOwner(t) {
 		return in, ErrUnsupported
 	}
-	if err := j.db.QueryRowContext(ctx, "SELECT body FROM launches WHERE identity=?", launchKey(t)).Scan(&raw); err != nil {
+	if err := journalExecutorFor(ctx, j.db).QueryRowContext(ctx, "SELECT body FROM launches WHERE identity=?", launchKey(t)).Scan(&raw); err != nil {
 		return in, err
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
@@ -148,11 +205,11 @@ func (j *LaunchJournal) mutate(ctx context.Context, t hostguard.FenceTarget, fn 
 	if j == nil || j.db == nil || !validLaunchOwner(t) {
 		return ErrUnsupported
 	}
-	tx, err := j.db.BeginTx(ctx, nil)
+	tx, commit, rollback, err := journalTransaction(ctx, j.db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer rollback()
 	var raw []byte
 	if err = tx.QueryRowContext(ctx, "SELECT body FROM launches WHERE identity=?", launchKey(t)).Scan(&raw); err != nil {
 		return err
@@ -182,9 +239,18 @@ func (j *LaunchJournal) mutate(ctx context.Context, t hostguard.FenceTarget, fn 
 	if n != 1 {
 		return ErrChanged
 	}
-	return tx.Commit()
+	return commit()
 }
 func (j *LaunchJournal) Reserve(ctx context.Context, r LaunchReservation) error {
+	if j == nil {
+		return ErrUnsupported
+	}
+	if j.remote != nil {
+		out, err := journalCall(ctx, j.remote, JournalRequest{Op: "reserve", Reservation: r})
+		_ = out
+		return err
+	}
+
 	if r.ID == "" || r.Role == "" || r.InvocationID == "" || r.Inputs == "" || r.Group.RelativePath == "" || r.Group.Device == 0 || r.Group.Inode == 0 || r.Executable.Device == 0 || r.Executable.Inode == 0 || r.State != "" || r.PID != 0 || r.Group.InvocationID != r.InvocationID {
 		return ErrUnsupported
 	}
@@ -215,6 +281,15 @@ func (j *LaunchJournal) Reserve(ctx context.Context, r LaunchReservation) error 
 	})
 }
 func (j *LaunchJournal) Started(ctx context.Context, r LaunchReservation, pid int, processStart string) error {
+	if j == nil {
+		return ErrUnsupported
+	}
+	if j.remote != nil {
+		out, err := journalCall(ctx, j.remote, JournalRequest{Op: "started", Reservation: r, PID: pid, ProcessStart: processStart})
+		_ = out
+		return err
+	}
+
 	if pid <= 0 || processStart == "" {
 		return ErrUnsupported
 	}
@@ -234,6 +309,15 @@ func (j *LaunchJournal) Started(ctx context.Context, r LaunchReservation, pid in
 	})
 }
 func (j *LaunchJournal) Settled(ctx context.Context, r LaunchReservation) error {
+	if j == nil {
+		return ErrUnsupported
+	}
+	if j.remote != nil {
+		out, err := journalCall(ctx, j.remote, JournalRequest{Op: "settled", Reservation: r})
+		_ = out
+		return err
+	}
+
 	return j.mutate(ctx, r.Target, func(in *LaunchInventory) error {
 		for i := range in.Reservations {
 			old := &in.Reservations[i]
@@ -250,6 +334,15 @@ func (j *LaunchJournal) Settled(ctx context.Context, r LaunchReservation) error 
 	})
 }
 func (j *LaunchJournal) RecordFile(ctx context.Context, t hostguard.FenceTarget, f LaunchFile) error {
+	if j == nil {
+		return ErrUnsupported
+	}
+	if j.remote != nil {
+		out, err := journalCall(ctx, j.remote, JournalRequest{Op: "file", Target: t, File: f})
+		_ = out
+		return err
+	}
+
 	if f.Device == 0 || f.Inode == 0 {
 		return ErrUnsupported
 	}

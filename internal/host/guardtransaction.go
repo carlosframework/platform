@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/carlosframework/platform/internal/hostactors"
+	execlease "github.com/carlosframework/platform/internal/hostexec"
 	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/release"
 	"os"
@@ -29,8 +30,15 @@ func (a *systemApplier) activeFloor() (bool, error) {
 	return p.Mode != "unpublished", err
 }
 func (a *systemApplier) guardImage(path string) error {
+	_, err := a.guardImageHash(path)
+	return err
+}
+
+// guardImageHash is guardImage, returning the verified image's SHA-256
+// ("" when no floor guards this box).
+func (a *systemApplier) guardImageHash(path string) (string, error) {
 	if !a.guarded() {
-		return nil
+		return "", nil
 	}
 	open := hostfloor.OpenProtected
 	if a.guardOpen != nil {
@@ -38,39 +46,113 @@ func (a *systemApplier) guardImage(path string) error {
 	}
 	f, err := open(path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer f.Close()
 	hash, err := a.floor.VerifyFile(f, a.platform)
 	if err != nil {
-		return err
+		return "", err
 	}
 	p, _, err := a.floor.Load()
 	if err != nil || p.Mode == "unpublished" {
-		return err
+		return hash, err
 	}
 	tx, err := a.guardTransaction()
 	if err != nil {
 		if os.IsNotExist(err) {
 			if j, e := readSystemJournal(a.optDir); e == nil && j == nil && path == systemBinaryPath(a.optDir) {
-				return nil
+				return hash, nil
 			}
 		}
-		return err
+		return "", err
 	}
 	var roster hostactors.Roster
 	if release.VerifyRootEnvelope(a.floor.PublicKey, tx.Roster, &roster) != nil || roster.Validate(a.floor.Bucket) != nil {
-		return hostfloor.ErrFloor
+		return "", hostfloor.ErrFloor
 	}
 	reservation, ok := roster.Activations[tx.ID]
 	_, floor, err := a.floor.Load()
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !ok || reservation.FloorSHA256 != floor.Digest || reservation.Actors[tx.Actor] != tx.Enrollment || !slices.Contains(reservation.Hashes[tx.Actor], hash) {
-		return hostfloor.ErrFloor
+		return "", hostfloor.ErrFloor
 	}
-	return nil
+	return hash, nil
+}
+
+// guardTarget is the transaction's target image: the middle of the three
+// hashes prepareGuard selected the reservation by, read from the signed
+// roster root persisted with the transaction.
+func (a *systemApplier) guardTarget(tx guardTransaction) (string, error) {
+	var roster hostactors.Roster
+	if release.VerifyRootEnvelope(a.floor.PublicKey, tx.Roster, &roster) != nil || roster.Validate(a.floor.Bucket) != nil {
+		return "", hostfloor.ErrFloor
+	}
+	hashes := roster.Activations[tx.ID].Hashes[tx.Actor]
+	if len(hashes) != 3 || hashes[1] == "" {
+		return "", hostfloor.ErrFloor
+	}
+	return hashes[1], nil
+}
+
+// guardFinished reports whether a transaction with no journal open has
+// finished: the verified image on disk is its target, or root's marker
+// records that it rolled back (Opus re-review M1-4). A transaction that is
+// neither never changed the box: it was refused or deferred before its
+// first destructive step, or abandoned at the rename.
+func (a *systemApplier) guardFinished(tx guardTransaction) (bool, error) {
+	hash, err := a.guardImageHash(systemBinaryPath(a.optDir))
+	if err != nil {
+		return false, err
+	}
+	begun, err := hostfloor.ReadBegun(a.floor.Dir)
+	if err == nil {
+		if begun.ID != tx.ID {
+			return false, hostfloor.ErrFloor
+		}
+		if begun.RolledBack {
+			return true, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	target, err := a.guardTarget(tx)
+	if err != nil {
+		return false, err
+	}
+	return hash == target, nil
+}
+
+// settleGuard closes a transaction with no journal open. A finished one is
+// completed, once no controller is active, as before. One that never
+// changed the box records no completion: root withdraws its own marker and
+// transaction, so neither wedges the box nor reports the old image as the
+// result, and the console's reservation stays held for the agent's retry
+// or an operator. The withdrawal does not wait for controllers: it gives up
+// only root's intent, on a box it did not change.
+func (a *systemApplier) settleGuard(tx guardTransaction, beforeCompletion func() error) error {
+	finished, err := a.guardFinished(tx)
+	if err != nil {
+		return err
+	}
+	if !finished {
+		if err := hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "update-begun.json")); err != nil {
+			return err
+		}
+		return hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "activation.json"))
+	}
+	if beforeCompletion != nil {
+		if err := beforeCompletion(); err != nil {
+			return err
+		}
+	}
+	// Completion is durable before the marker disappears. Replaying either
+	// write is harmless; readers never report completion with a marker present.
+	if err = hostfloor.Durable(filepath.Join(a.floor.Dir, "completed.json"), []byte(tx.ID), 0644); err != nil {
+		return err
+	}
+	return hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "update-begun.json"))
 }
 func (a *systemApplier) guardTransaction() (guardTransaction, error) {
 	raw, err := os.ReadFile(filepath.Join(a.floor.Dir, "activation.json"))
@@ -168,15 +250,9 @@ func (a *systemApplier) checkGuardRecovery() error {
 		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 			return readErr
 		}
-		if err := hostfloor.CheckControllersIdle(a.dataDir); err != nil {
-			return err
-		}
-		return a.endGuard()
+		return a.settleGuard(tx, a.controllersRecovered)
 	}
 	if err != nil {
-		return err
-	}
-	if err := hostfloor.CheckControllersIdle(a.dataDir); err != nil {
 		return err
 	}
 	tx, err := a.guardTransaction()
@@ -190,7 +266,10 @@ func (a *systemApplier) checkGuardRecovery() error {
 		return hostfloor.ErrFloor
 	}
 	if j == nil {
-		return a.endGuard()
+		return a.settleGuard(tx, a.controllersRecovered)
+	}
+	if err := a.controllersRecovered(); err != nil {
+		return err
 	}
 	if j.Phase == systemPhaseBackingUp {
 		return a.guardImage(systemBinaryPath(a.optDir))
@@ -214,15 +293,25 @@ func (a *systemApplier) endGuard() error {
 	} else if j != nil {
 		return hostfloor.ErrFloor
 	}
-	if err = a.guardImage(systemBinaryPath(a.optDir)); err != nil {
-		return err
+	return a.settleGuard(tx, nil)
+}
+
+func (a *systemApplier) controllersIdle() error { return hostfloor.CheckControllersIdle(a.dataDir) }
+
+var recoverPendingControllers = execlease.RecoverPending
+
+// controllersRecovered lets root recover a provably dead pending controller
+// before refusing, whether or not a journal is open; a live or unreadable one
+// still refuses.
+func (a *systemApplier) controllersRecovered() error {
+	err := a.controllersIdle()
+	if err == nil {
+		return nil
 	}
-	// Completion is durable before the marker disappears. Replaying either
-	// write is harmless; readers never report completion with a marker present.
-	if err = hostfloor.Durable(filepath.Join(a.floor.Dir, "completed.json"), []byte(tx.ID), 0644); err != nil {
-		return err
+	if recoveryErr := recoverPendingControllers(context.Background(), a.dataDir, a.floor.Dir); recoveryErr != nil {
+		return errors.Join(err, recoveryErr)
 	}
-	return hostfloor.RemoveDurable(filepath.Join(a.floor.Dir, "update-begun.json"))
+	return a.controllersIdle()
 }
 func (a *systemApplier) closeGuardJournal() error {
 	if !a.guarded() {

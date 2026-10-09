@@ -36,8 +36,8 @@ func TestEveryRenameAndFinishIsGuarded(t *testing.T) {
 		"install os.Rename",
 		"restoreFiles os.Rename",
 		"recoverIfNeeded a.finish",
-		"recoverIfNeeded a.closeGuardJournal",
-		"rollback a.closeGuardJournal",
+		"recoverIfNeeded a.closeGuardRollback",
+		"rollback a.closeGuardRollback",
 	}
 
 	fset := token.NewFileSet()
@@ -65,7 +65,7 @@ func TestEveryRenameAndFinishIsGuarded(t *testing.T) {
 				return true
 			}
 			name := callName(call)
-			if name != "os.Rename" && name != "a.finish" && name != "a.removeJournal" && name != "a.closeGuardJournal" {
+			if name != "os.Rename" && name != "a.finish" && name != "a.removeJournal" && name != "a.closeGuardJournal" && name != "a.closeGuardRollback" {
 				return true
 			}
 			site := fn.Name.Name + " " + name

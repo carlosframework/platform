@@ -1,0 +1,99 @@
+package hostguard
+
+import (
+	"context"
+	"strconv"
+	"strings"
+
+	"github.com/carlosframework/platform/internal/hostclaim"
+)
+
+// writerStopPrefix marks the obligation component of an operation stop that
+// names the operation's own admitted writer session, not a chore (claim Plan
+// 9 D4). A landing target stops its probe before a restarted probe or a cold
+// wake is admitted; no chore exists for that, and none is invented.
+const writerStopPrefix = "writer-session-"
+
+// WriterStopObligation is the obligation component with which an operation's
+// executor stops writer session s under that operation. It is deterministic,
+// so a repeated request for the same session meets the same fence and
+// receipt, and every later session gets its own.
+func WriterStopObligation(session uint64) string {
+	return writerStopPrefix + strconv.FormatUint(session, 10)
+}
+
+func writerStop(obligation string) bool {
+	return strings.HasPrefix(obligation, writerStopPrefix)
+}
+
+// LandingWriter returns the admission of the claim's current writer session
+// when that session is box's own landing writer: the op is a landing at a
+// phase of the landing's session row (probing, probed, committed; claim Plan
+// 9 D1), box executes it and is holder.writer_box, and the session was
+// admitted exactly once, cold, on box, into the held generation. A landing's
+// first probe, whose predecessor is the source's session on another box, is
+// never box's writer here.
+func LandingWriter(c *hostclaim.Claim, box string) (hostclaim.AdmissionRecord, bool) {
+	if c == nil || c.Holder == nil || box == "" || c.Holder.Session == 0 {
+		return hostclaim.AdmissionRecord{}, false
+	}
+	h := c.Holder
+	if c.Op.Kind != hostclaim.KindLanding || c.Op.ID == "" || c.Op.Exec != box || h.WriterBox != box ||
+		!hostclaim.SessionPhase(hostclaim.KindLanding, c.Op.Phase) {
+		return hostclaim.AdmissionRecord{}, false
+	}
+	var found hostclaim.AdmissionRecord
+	matched := 0
+	for _, a := range h.Admissions {
+		if a.Session == h.Session {
+			if a.Box != box || a.Mode != "cold" || a.Generation != h.Generation {
+				return hostclaim.AdmissionRecord{}, false
+			}
+			found = a
+			matched++
+		}
+	}
+	return found, matched == 1
+}
+
+// LandingWriterStop is the obligation component with which box may ask root
+// to stop the claim's current writer session as the landing's own writer:
+// LandingWriter holds, the session was admitted in region, and no chore of
+// the claim carries the same id. Any other claim has no writer stop.
+func LandingWriterStop(c *hostclaim.Claim, box, region string) (string, bool) {
+	a, ok := LandingWriter(c, box)
+	if !ok || region == "" || a.Region != region {
+		return "", false
+	}
+	id := WriterStopObligation(c.Holder.Session)
+	for _, o := range c.Obligations {
+		if o.ID == id {
+			return "", false
+		}
+	}
+	return id, true
+}
+
+// CompletedWriterStops returns every completed writer-session stop journalled
+// for exactly the captured installation, under op, on box. Fence receipts are
+// append-only, so a receipt returned here stays effective.
+func (g Guard) CompletedWriterStops(ctx context.Context, host string, captured Captured, op, box string) ([]FenceReceipt, error) {
+	if ctx == nil || captured.Incarnation == "" || captured.Stamp == 0 || op == "" || box == "" {
+		return nil, ErrInvalidInput
+	}
+	var out []FenceReceipt
+	err := g.locked(ctx, host, func(d *recordDir) error {
+		r, err := d.read(host)
+		if err != nil {
+			return err
+		}
+		for _, receipt := range r.FenceJournal {
+			t := receipt.Target
+			if t.Host == host && t.Incarnation == captured.Incarnation && t.Stamp == captured.Stamp && t.Op == op && t.Box == box && t.ObligationID == WriterStopObligation(t.Session) {
+				out = append(out, receipt)
+			}
+		}
+		return nil
+	})
+	return out, err
+}

@@ -44,7 +44,11 @@ func WithClaimRetirementEvidence(ctx context.Context, providers ClaimProviders, 
 
 func (owners ClaimOwnerBindings) claimEvidenceCoordinator(ctx context.Context, store release.Store, mode string, actor hostbox.Actor) (*ClaimStopCoordinator, error) {
 	a := owners.RetirementAuthority
-	if store == nil || a == nil || a.Store != store || a.Directory.Store != store || a.Now == nil || len(a.Directory.PublicKey) != ed25519.PublicKeySize || a.Directory.Bucket != actor.Bucket {
+	controlBucket := actor.ControlBucket
+	if controlBucket == "" {
+		return nil, ErrClaimStopUnavailable
+	}
+	if store == nil || a == nil || a.Store != store || a.Directory.Store != store || a.Now == nil || len(a.Directory.PublicKey) != ed25519.PublicKeySize || a.Directory.Bucket != controlBucket {
 		return nil, ErrClaimStopUnavailable
 	}
 	if mode != "instance-control" && ((mode != "agent" && mode != "adopt") || len(owners.EvidenceKey) != 0) {
@@ -52,7 +56,16 @@ func (owners ClaimOwnerBindings) claimEvidenceCoordinator(ctx context.Context, s
 	}
 	stop := &ClaimStopCoordinator{Evidence: store, Now: time.Now}
 	if mode == "instance-control" {
-		if err := ConfigureStopEvidence(ctx, stop, a.Directory, actor.Box, actor.Enrollment, owners.EvidenceKey); err != nil {
+		var err error
+		if owners.cleanupEnrollment != nil {
+			if owners.cleanupEnrollment.actor != actor {
+				return nil, ErrClaimStopIdentity
+			}
+			err = owners.cleanupEnrollment.configureSigner(ctx, stop, owners.EvidenceKey)
+		} else {
+			err = ConfigureStopEvidence(ctx, stop, a.Directory, actor.Box, actor.Enrollment, owners.EvidenceKey)
+		}
+		if err != nil {
 			return nil, err
 		}
 	}

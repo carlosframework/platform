@@ -217,6 +217,7 @@ route POST /api/cli/relay/rotate
 route POST /api/cli/services/{account}
 route POST /api/cli/services/{account}/{name}/revoke
 route POST /api/cli/services/{account}/{name}/rotate
+route POST /api/cli/system/activation/cancel
 route POST /api/cli/system/antivirus
 route POST /api/cli/system/layout
 route POST /api/cli/system/pointer-digests

@@ -55,5 +55,8 @@ func RunInstanceControl(args []string) {
 		log.Fatal(err)
 	}
 	finishStartup()
+	fenceDone := make(chan struct{})
+	go func() { defer close(fenceDone); runHostFencePass(ctx) }()
+	defer func() { cancel(); <-fenceDone }()
 	instancectl.RunWithClaim(args, handler)
 }

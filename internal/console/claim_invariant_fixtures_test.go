@@ -1014,6 +1014,7 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /api/cli/ops/hosts/{host}/resolve/inspect": claimRead("operator host-loss inspection: reads the claim, the record and the roster and signs a challenge; writes nothing"),
 	"route POST /api/cli/system/antivirus":                 claimNonApp("the deployment scanning switch (system/antivirus.json)"),
 	"route POST /api/cli/system/layout":                    claimNonApp("the deployment layout intent (control/layout.json)"),
+	"route POST /api/cli/system/activation/cancel":         claimNonApp("cancels an unpublished system activation"),
 	"route POST /api/cli/system/pointer-digests":           claimNonApp("operator switch: writes or removes each account's root-signed pointer digest marker (releases/<acct>/pointer-digests), classified exactly by the mutation boundary"),
 	"route POST /api/cli/system/rollback":                  claimNonApp("rolls the platform system pointer back"),
 	"route POST /api/cli/system/update":                    claimNonApp("moves the platform system pointer to a signed release"),

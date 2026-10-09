@@ -253,6 +253,13 @@ func StopAuthorityMatches(c *hostclaim.Claim, t FenceTarget) bool {
 		return false
 	}
 	if c.Op.Kind != hostclaim.KindServing {
+		// A writer-session stop names no chore, so it is only ever the
+		// landing's own current writer on this box (claim Plan 9 D4).
+		if writerStop(t.ObligationID) {
+			if id, ok := LandingWriterStop(c, t.Box, t.Region); !ok || id != t.ObligationID {
+				return false
+			}
+		}
 		return c.Op.Exec == t.Box && t.Op != "" && t.Phase != ""
 	}
 	if t.Op != "" || t.Phase != "" || t.ObligationID != "" || t.Region == "" || c.Holder.WriterBox != t.Box || (c.Op.Exec != "" && c.Op.Exec != t.Box) {

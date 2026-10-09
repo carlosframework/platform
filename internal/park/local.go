@@ -89,6 +89,114 @@ func (l Local) RetireArtifacts(ctx context.Context, host string, captured hostgu
 	return l.retire(ctx, host, captured, id, op, "artifacts", stamp)
 }
 
+// RetireSuperseded is retire-artifacts(S) of claim §6.4 for an admitted
+// writer's own superseded local generation (claim Plan 9 D4): a restarted
+// landing probe, or a cold wake after the open, over its predecessor's
+// database. No chore is read, required or completed. The authority is the
+// guard at the active installation captured, newer than stamp, together with
+// check, which runs on every fresh claim under the guard and again in the
+// inventory CAS. Exactly paths are parked, each of which the inventory must
+// tag stamp; the same CAS tags them captured.Stamp, the ownership the
+// successor records before it materializes them (§6.6 P6-D2), so its own
+// successor can retire them in turn. No stamp moves and every other path and
+// box is left as found. A replay of the same retirement resumes its journal.
+func (l Local) RetireSuperseded(ctx context.Context, host string, captured hostguard.Captured, op, retirement string, stamp uint64, paths []string, check func(*hostclaim.Claim) error) error {
+	if !localSupported() {
+		return ErrLocalUnsupported
+	}
+	if ctx == nil || check == nil || l.Claims == nil || l.Box == "" || l.DataDir == "" || l.Guard.DataDir != l.DataDir || captured.Incarnation == "" || captured.Stamp == 0 ||
+		stamp == 0 || stamp >= captured.Stamp || !localComponent(op) || !localComponent(retirement) || len(paths) == 0 {
+		return ErrLocalIdentity
+	}
+	sorted := append([]string(nil), paths...)
+	sort.Strings(sorted)
+	for i := range sorted {
+		if !localPath(sorted[i]) {
+			return ErrLocalInventory
+		}
+		for k := i + 1; k < len(sorted); k++ {
+			if sorted[k] == sorted[i] || strings.HasPrefix(sorted[k], sorted[i]+"/") {
+				return ErrLocalInventory
+			}
+		}
+	}
+	selected := func(c *hostclaim.Claim) error {
+		if c == nil || c.Holder == nil || c.Holder.Incarnation != captured.Incarnation || c.Holder.Stamp != captured.Stamp {
+			return ErrLocalIdentity
+		}
+		return check(c)
+	}
+	var j localJournal
+	guarded := func(c *hostclaim.Claim) error {
+		if err := selected(c); err != nil {
+			return err
+		}
+		entry, ok := c.Inventory[l.Box]
+		if !ok {
+			return ErrLocalInventory
+		}
+		superseded, successor := 0, 0
+		for _, p := range sorted {
+			switch entry.Paths[p] {
+			case stamp:
+				superseded++
+			case captured.Stamp:
+				successor++
+			default:
+				return ErrLocalInventory
+			}
+		}
+		if successor == len(sorted) {
+			return errLocalComplete
+		}
+		if superseded != len(sorted) {
+			return ErrLocalInventory
+		}
+		j = localJournal{V: 1, Host: host, Incarnation: captured.Incarnation, Op: op, Retirement: retirement, Mode: "superseded", Installation: captured.Stamp, ArtifactStamp: stamp}
+		for _, p := range sorted {
+			j.Items = append(j.Items, localItem{Path: p, Stamp: stamp})
+		}
+		return nil
+	}
+	work := func() error {
+		if err := l.parkLocal(ctx, &j); err != nil {
+			return err
+		}
+		fresh, err := hostclaim.Read(ctx, l.Claims, host)
+		if err != nil {
+			return err
+		}
+		if fresh.Absent {
+			return ErrLocalIdentity
+		}
+		_, err = hostclaim.Update(ctx, l.Claims, fresh, func(c *hostclaim.Claim) error {
+			if err := selected(c); err != nil {
+				return err
+			}
+			entry, ok := c.Inventory[l.Box]
+			if !ok {
+				return ErrLocalInventory
+			}
+			for _, item := range j.Items {
+				if entry.Paths[item.Path] != item.Stamp {
+					return ErrLocalInventory
+				}
+			}
+			for _, item := range j.Items {
+				entry.Paths[item.Path] = captured.Stamp
+			}
+			c.Inventory[l.Box] = entry
+			return nil
+		})
+		return err
+	}
+	err := l.Guard.With(ctx, host, captured, guarded, work)
+	if errors.Is(err, errLocalComplete) {
+		return nil
+	}
+	return err
+}
+
 func (l Local) RetireInstallation(ctx context.Context, host string, captured hostguard.Captured, id, op string) error {
 	return l.retire(ctx, host, captured, id, op, "installation", 0)
 }

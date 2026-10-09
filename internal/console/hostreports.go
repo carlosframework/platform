@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -62,7 +63,7 @@ func (s *Server) hostReport(ctx context.Context, runningImage func() (hostfloor.
 	if err != nil {
 		return hostactors.Report{}, err
 	}
-	return hostactors.Report{Compute: c.Compute, Component: "console", GeneratedAt: time.Now().UTC(), Actor: id, Enrollment: c.Enrollment, InstanceID: id, ProcessID: fmt.Sprintf("%s:%d", running.BootID, os.Getpid()), Release: version.Build, ReleaseTag: running.ReleaseTag, Platform: runtime.GOOS + "-" + runtime.GOARCH, BinarySHA256: running.Hash, MovesProtocol: running.Protocol, BootID: running.BootID, FloorSHA256: running.FloorSHA256, FloorGuardReady: running.GuardReady, HostClaimEnabled: s.cfg.HostClaim}, nil
+	return hostactors.Report{Compute: c.Compute, Component: "console", GeneratedAt: time.Now().UTC(), Actor: id, Enrollment: c.Enrollment, InstanceID: id, ProcessID: hostReportProcessID(running.BootID), Release: version.Build, ReleaseTag: running.ReleaseTag, Platform: runtime.GOOS + "-" + runtime.GOARCH, BinarySHA256: running.Hash, MovesProtocol: running.Protocol, BootID: running.BootID, FloorSHA256: running.FloorSHA256, FloorGuardReady: running.GuardReady, HostClaimEnabled: s.cfg.HostClaim}, nil
 }
 func (s *Server) StartHostReports(ctx context.Context) {
 	// Reporting before the flag is enabled is harmless and needed for arming.
@@ -71,6 +72,11 @@ func (s *Server) StartHostReports(ctx context.Context) {
 	}
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
+	s.runHostReports(ctx, ticker.C)
+}
+
+func (s *Server) runHostReports(ctx context.Context, ticks <-chan time.Time) {
+	collisionLogged := false
 	for {
 		report, err := s.localHostReport(ctx)
 		if err == nil {
@@ -78,7 +84,7 @@ func (s *Server) StartHostReports(ctx context.Context) {
 			raw, _ := json.Marshal(report)
 			err = putHostReport(ctx, s.cfg.Releases, key, raw)
 		}
-		if err == nil && len(s.cfg.Key) != 0 {
+		if len(s.cfg.Key) != 0 {
 			d := hostactors.Directory{Store: s.cfg.Releases, PublicKey: s.cfg.ReleasePub, Bucket: s.cfg.Bucket}
 			if o, e := d.Read(ctx); e == nil {
 				for id := range o.Roster.Activations {
@@ -86,23 +92,58 @@ func (s *Server) StartHostReports(ctx context.Context) {
 				}
 			}
 		}
-		if err != nil {
+		if errors.Is(err, errHostReportCollision) {
+			if !collisionLogged {
+				slog.Info("console: host census report", "collision", err)
+				collisionLogged = true
+			}
+		} else if err != nil {
 			log.Printf("console: host census report: %v", err)
+		} else {
+			collisionLogged = false
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticks:
 		}
 	}
 }
 
 // putHostReport replaces the console's report, creating it when absent.
+//
+// A fresh report refuses replacement unless its recorded process is provably
+// gone on this boot. The replacement uses the checked ETag.
 func putHostReport(ctx context.Context, store release.Store, key string, raw []byte) error {
-	_, etag, err := store.Get(ctx, key)
+	old, etag, err := store.Get(ctx, key)
 	if err != nil && !errors.Is(err, os.ErrNotExist) { // S3Store wraps it
 		return err
 	}
+	if err == nil {
+		if err := hostReportCollision(old, raw, time.Now()); err != nil {
+			return err
+		}
+	}
 	_, err = store.Put(ctx, key, raw, etag)
 	return err
+}
+
+var errHostReportCollision = errors.New("another console process is using the same CARLOS_CONSOLE_ID")
+
+func hostReportCollision(old, raw []byte, now time.Time) error {
+	var prev, next hostactors.Report
+	if json.Unmarshal(old, &prev) != nil || json.Unmarshal(raw, &next) != nil {
+		return nil
+	}
+	if prev.ProcessID == "" || prev.ProcessID == next.ProcessID || prev.GeneratedAt.IsZero() {
+		return nil
+	}
+	age := now.Sub(prev.GeneratedAt)
+	if age > 15*time.Minute || age < -5*time.Second {
+		return nil
+	}
+	if hostReportProcessGone(prev.ProcessID, next.ProcessID) {
+		return nil
+	}
+	return fmt.Errorf("console report: process %s published this console's report at %s; %w", prev.ProcessID, prev.GeneratedAt.Format(time.RFC3339), errHostReportCollision)
 }

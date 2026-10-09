@@ -96,13 +96,18 @@ func claimUnitContent(name string, content []byte, cfg claimUnitSettings) []byte
 		}
 		return strconv.Quote(strings.ReplaceAll(p, "%", "%%"))
 	}
-	roots := []string{"/run/carlos-control", "/run/carlos", cfg.data, cfg.opt, "/etc/systemd/system", "/sys/fs/cgroup", "/run/systemd/system"}
+	roots := []string{"/run/carlos-control", "/run/carlos", "/var/lib/carlos-claims", "/run/systemd/system", cfg.data, cfg.opt, "/etc/systemd/system", "/sys/fs/cgroup"}
 	for i, p := range roots {
 		roots[i] = quote(p)
 	}
-	content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\n"+claimControlEnvironment), 1)
+	content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\nStateDirectory=carlos-claims\nStateDirectoryMode=0700\n"+claimControlEnvironment), 1)
 	content = bytes.Replace(content, []byte("ReadWritePaths=/run/carlos-control /run/systemd/system\n"), []byte("ReadWritePaths="+strings.Join(roots, " ")+"\n"), 1)
-	return bytes.Replace(content, []byte("RestrictAddressFamilies=AF_UNIX\n"), []byte("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n"), 1)
+	content = bytes.Replace(content, []byte("RestrictAddressFamilies=AF_UNIX\n"), []byte("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n"), 1)
+	// Claim mode adds the root journal service, the offline legacy migration
+	// (up to 16 MiB of decoded, validated and re-marshalled rows) and the AWS
+	// fence pass to this process. 64M leaves no headroom over the Go runtime
+	// and SQLite caches; GOMEMLIMIT makes the collector work before the cap.
+	return bytes.Replace(content, []byte("MemoryMax=64M\n"), []byte("MemoryMax=256M\nEnvironment=GOMEMLIMIT=192MiB\n"), 1)
 }
 
 func claimControlChanged(before, after []byte) bool {

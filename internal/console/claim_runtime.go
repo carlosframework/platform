@@ -3,6 +3,8 @@ package console
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log"
 	"os"
 	"time"
 
@@ -86,6 +88,9 @@ func (s *Server) ConfigureClaimRuntime(ctx context.Context) error {
 	if s.cfg.WakeRetryReset != nil {
 		door := *s.cfg.WakeRetryReset
 		door.Claims = data
+		if door.production {
+			door = *productionWakeRetryReset(a)
+		}
 		s.cfg.WakeRetryReset = &door
 	}
 	s.rebindGeoipStore()
@@ -174,7 +179,7 @@ func (s *Server) SweepClaimAdmissions(ctx context.Context) error {
 	return errors.Join(all...)
 }
 
-func (s *Server) sweepOneClaimAdmission(ctx context.Context, app hostops.App) error {
+func (s *Server) sweepOneClaimAdmission(ctx context.Context, app hostops.App) (result error) {
 	c := s.cfg.HostClaimOps
 	a, err := hostops.ReadCanonicalAdmission(ctx, c.Store, app.Account, app.Name)
 	if errors.Is(err, os.ErrNotExist) {
@@ -184,6 +189,63 @@ func (s *Server) sweepOneClaimAdmission(ctx context.Context, app hostops.App) er
 		return err
 	}
 	appID := a.Value.AppID
+	// SQL errors remain visible but do not prevent unrelated registration or
+	// operation recovery. Parent operations already refuse unsettled children.
+	var sqlErrors []error
+	defer func() { result = errors.Join(result, errors.Join(sqlErrors...)) }()
+	var database string
+	var databaseErr error
+	databaseChecked := false
+	for id, e := range a.Value.Effects {
+		if e.Action != "sql-ingest" || e.State == "complete" {
+			continue
+		}
+		after, parseErr := time.Parse(time.RFC3339Nano, e.Inputs["sql_recover_after"])
+		reg, registered := a.Value.Registrations[e.OperationID]
+		if parseErr != nil {
+			if !registered || hostops.RegistrationLive(reg, c.Now()) {
+				continue
+			}
+		} else if c.Now().Before(after) {
+			continue
+		}
+		// Nothing above this point needs the local receipt database. In
+		// particular, apps with no outstanding SQL never try to open it.
+		if !databaseChecked {
+			databaseChecked = true
+			database, databaseErr = s.store.sqlDatabaseID()
+			if databaseErr != nil {
+				sqlErrors = append(sqlErrors, databaseErr)
+			}
+		}
+		// An identity error here means the file was replaced under this
+		// running console (review m-4): no effect can settle against it, so
+		// each is alerted exactly as one bound to a restored-away database.
+		replacedUnderUs := errors.Is(databaseErr, hostops.ErrIdentity)
+		if databaseErr != nil && !replacedUnderUs {
+			continue
+		}
+		if replacedUnderUs || e.Inputs["sql_database"] != database {
+			// Bound to a receipt database this console no longer has (a
+			// restore or replacement changed its identity). Never inferred:
+			// it stays unsettled, visible and alerted until an operator
+			// takes the restore runbook's break-glass path.
+			sqlErrors = append(sqlErrors, fmt.Errorf("%w: %s/%s effect %s", ErrSQLDatabaseReplaced, app.Account, app.Name, id))
+			s.alertSQLDatabaseReplaced(ctx, app.Account, app.Name, id)
+			continue
+		}
+		if err := c.Control.RecoverSQLTransaction(ctx, app.Account, app.Name, appID, id, s.store); err != nil {
+			sqlErrors = append(sqlErrors, err)
+		}
+	}
+	for id, reg := range a.Value.Registrations {
+		if reg.Kind != hostops.RegistrationIngest {
+			continue
+		}
+		if err := c.Control.SettleRegistration(ctx, app.Account, app.Name, appID, id, c.Now()); err != nil && !errors.Is(err, hostops.ErrPending) {
+			return err
+		}
+	}
 	if op := a.Value.Op; op != nil {
 		switch op.Kind {
 		case hostops.OpAppMutation:
@@ -215,4 +277,61 @@ func (s *Server) sweepOneClaimAdmission(ctx context.Context, app hostops.App) er
 		}
 	}
 	return errors.Join(all...)
+}
+
+// ErrSQLDatabaseReplaced is an SQL effect past sql_recover_after whose
+// receipt database is not this console's current one.
+var ErrSQLDatabaseReplaced = errors.New("console: SQL effect bound to a replaced receipt database")
+
+// sqlReceiptAlertBox is the alert_seen box for receipt database alerts.
+const sqlReceiptAlertBox = "claim-sql"
+
+func sqlReplacedRule(account, app, effect string) string {
+	return "replaced-database " + account + "/" + app + "/" + effect
+}
+
+// sqlAlertSendTimeout bounds all keymail sends for one effect's alert, so a
+// stalled mail service cannot hold the serial sweep for long.
+const sqlAlertSendTimeout = 15 * time.Second
+
+// alertSQLDatabaseReplaced tells operators once per effect, through the same
+// alert memory as box alerts: keymail where a grant exists, otherwise a log
+// line. Sends run under the sweep's context.
+func (s *Server) alertSQLDatabaseReplaced(ctx context.Context, account, app, effect string) {
+	rule := sqlReplacedRule(account, app, effect)
+	subject := fmt.Sprintf("[carlos] SQL effect %s on %s/%s needs the restore break-glass path", effect, account, app)
+	body := fmt.Sprintf("SQL effect %s on %s/%s is bound to a console database that has been replaced. It cannot be settled automatically.\nFollow the break-glass section of the console restore runbook.\n", effect, account, app)
+	var run *alertRun
+	if s.sendApp != nil {
+		r, err := s.alertRecipients()
+		if err != nil {
+			// Possibly transient: record nothing, so the next sweep tries
+			// again rather than filing the alert as undeliverable for good.
+			log.Printf("console: claim SQL alert: recipients: %v", err)
+			return
+		}
+		run = r
+	}
+	if run == nil || len(run.to) == 0 {
+		if s.alertDue(sqlReceiptAlertBox, rule, noMailboxAddress, true) {
+			log.Printf("console: ALERT %s", subject)
+			s.recordAlertSeen(sqlReceiptAlertBox, rule, noMailboxAddress, true)
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, sqlAlertSendTimeout)
+	defer cancel()
+	for _, op := range run.to {
+		if !s.alertDue(sqlReceiptAlertBox, rule, op.address, true) {
+			continue
+		}
+		// Only when there is something to deliver, as in alertPass.
+		run.noteMissing()
+		_, err := s.sendApp(ctx, op.token, op.address, subject, body)
+		if err != nil {
+			log.Printf("console: claim SQL alert: keymail to %s: %v", op.address, err)
+			continue
+		}
+		s.recordAlertSeen(sqlReceiptAlertBox, rule, op.address, true)
+	}
 }

@@ -27,12 +27,15 @@ func (d Directory) TerminationFence(ctx context.Context, o Observed, ref string,
 	if json.Unmarshal(raw, &f) != nil {
 		return false, ErrRoster
 	}
-	if err := ValidateTerminationFence(o, ref, f, now); err != nil {
+	if err := d.ValidateTerminationFenceAuthority(ctx, o, ref, f, now); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
+// ValidateTerminationFence checks the record against the roster alone. It
+// cannot see the writer's own fence or quarantine evidence; every consumer
+// that decides exclusion uses ValidateTerminationFenceAuthority instead.
 func ValidateTerminationFence(o Observed, ref string, f termfence.Record, now time.Time) error {
 	b, ok := o.Roster.Boxes[ref]
 	at, err := time.Parse(time.RFC3339Nano, f.ObservedAt)
@@ -42,8 +45,12 @@ func ValidateTerminationFence(o Observed, ref string, f termfence.Record, now ti
 	if (f.Via != termfence.ViaDescribe || f.RequestID == "") && (f.Via != termfence.ViaEvent || f.EventID == "") {
 		return ErrRoster
 	}
+	// A box never witnesses its own termination.
+	if f.WrittenBy.Box == ref {
+		return ErrRoster
+	}
 	writer, ok := o.Roster.Boxes[f.WrittenBy.Box]
-	if !ok || writer.Enrollment != f.WrittenBy.Enrollment || writer.Region != b.Region || writer.Cloud.Account != b.Cloud.Account {
+	if !ok || writer.State != "active" || writer.Enrollment != f.WrittenBy.Enrollment || writer.Region != b.Region || writer.Cloud.Account != b.Cloud.Account {
 		return ErrRoster
 	}
 	_, err = termfence.Verify(
@@ -54,4 +61,25 @@ func ValidateTerminationFence(o Observed, ref string, f termfence.Record, now ti
 		return ErrRoster
 	}
 	return nil
+}
+
+// ValidateTerminationFenceAuthority requires a currently active, unfenced
+// writer. A self-asserted observation time cannot establish historical authority.
+// Missing evidence is accepted only when the store proves the object absent.
+func (d Directory) ValidateTerminationFenceAuthority(ctx context.Context, o Observed, ref string, f termfence.Record, now time.Time) error {
+	if err := ValidateTerminationFence(o, ref, f, now); err != nil {
+		return err
+	}
+	if d.Store == nil {
+		return ErrRoster
+	}
+	writer := o.Roster.Boxes[f.WrittenBy.Box]
+	_, _, err := d.Store.Get(ctx, "control/box-fences/"+writer.Enrollment+".json")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return ErrRoster
 }

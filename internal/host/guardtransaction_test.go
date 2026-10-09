@@ -364,3 +364,73 @@ func TestGuardRejectsOldPointerForUnpublishedActivation(t *testing.T) {
 		t.Fatal("published activation refused", err)
 	}
 }
+
+// M8: a dead pending controller is recovered by root in the no-journal
+// branches too, not only while a journal is open. Recovery that leaves the
+// controller in place still refuses.
+func TestPlan9M8GuardRecoveryRecoversPendingWithoutJournal(t *testing.T) {
+	for _, path := range []struct {
+		name   string
+		marker bool
+	}{{"terminal-marker", true}, {"terminal-no-marker", false}} {
+		for _, recovers := range []bool{true, false} {
+			name := path.name + "-recovered"
+			if !recovers {
+				name = path.name + "-still-live"
+			}
+			t.Run(name, func(t *testing.T) {
+				f, id := guardRecoveryFixture(t)
+				a := f.a
+				if err := a.floor.Begin(id, a.dataDir); err != nil {
+					t.Fatal(err)
+				}
+				marker := filepath.Join(a.floor.Dir, "update-begun.json")
+				state := filepath.Join(a.dataDir, ".hostexec", "host.json")
+				if err := os.WriteFile(state, []byte(`{"state":"pending"}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if !path.marker {
+					if err := hostfloor.RemoveDurable(marker); err != nil {
+						t.Fatal(err)
+					}
+				}
+				calls := 0
+				old := recoverPendingControllers
+				t.Cleanup(func() { recoverPendingControllers = old })
+				recoverPendingControllers = func(_ context.Context, dataDir, guardDir string) error {
+					calls++
+					if dataDir != a.dataDir || guardDir != a.floor.Dir {
+						t.Errorf("recovery dirs %s %s", dataDir, guardDir)
+					}
+					if recovers {
+						return os.Remove(state)
+					}
+					return nil
+				}
+				err := a.Run(t.Context(), true)
+				if calls == 0 {
+					t.Fatal("root never tried to recover the pending controller")
+				}
+				completed := filepath.Join(a.floor.Dir, "completed.json")
+				if !recovers {
+					if err == nil {
+						t.Fatal("a controller that survived recovery was settled")
+					}
+					if _, statErr := os.Stat(completed); !os.IsNotExist(statErr) {
+						t.Fatal("completion written", statErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if raw, err := os.ReadFile(completed); err != nil || string(raw) != id {
+					t.Fatal("completion absent", err, string(raw))
+				}
+				if len(f.calls) != 0 {
+					t.Fatal("recovery executed a binary", f.calls)
+				}
+			})
+		}
+	}
+}

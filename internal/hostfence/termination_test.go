@@ -52,7 +52,7 @@ func terminationFixture(t *testing.T) (TerminationWorker, release.Store) {
 	if _, err := s.Put(ctx, hostactors.Key, raw, ""); err != nil {
 		t.Fatal(err)
 	}
-	return TerminationWorker{Enabled: true, Directory: hostactors.Directory{Store: s, PublicKey: pub, Bucket: "bucket"}, Self: Worker{Box: "worker", Enrollment: r.Boxes["worker"].Enrollment}, Now: func() time.Time { return now }}, s
+	return TerminationWorker{Fences: s, Enabled: true, Directory: hostactors.Directory{Store: s, PublicKey: pub, Bucket: "bucket"}, Self: Worker{Box: "worker", Enrollment: r.Boxes["worker"].Enrollment}, Now: func() time.Time { return now }}, s
 }
 func TestTerminationAloneFencesAndAbsenceNeverDoes(t *testing.T) {
 	for _, test := range []struct {

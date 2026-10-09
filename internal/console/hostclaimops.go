@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"errors"
 	"log"
 	"time"
 
@@ -63,7 +64,7 @@ func (s *Server) claimRecoveryPass(ctx context.Context) error {
 		return hostops.ErrContract
 	}
 	if a := s.cfg.ClaimAuthority; a != nil && a.Control != nil {
-		return a.Control.RecoveryPass(ctx, *s.cfg.HostClaimRecovery)
+		return errors.Join(a.Control.RecoveryPass(ctx, *s.cfg.HostClaimRecovery), a.Control.SweepWakeResets(ctx, hostops.WakeResetTransport{Store: a.Store, Directory: a.Directory, Now: a.Now}))
 	}
 	return s.cfg.HostClaimRecovery.Pass(ctx)
 }

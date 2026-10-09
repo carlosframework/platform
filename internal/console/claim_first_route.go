@@ -22,7 +22,7 @@ func (s *Server) attachClaimFirstRoute(ctx context.Context, acct *Account, app, 
 		return record, err
 	})
 	if err != nil {
-		return attachResult{}, &doorRefusal{http.StatusConflict, err.Error()}
+		return attachResult{}, claimResponseRefusal(err)
 	}
 	defer request.Close()
 	err = request.Authority.RecordEffects(request.Context, request.Observed, request.Record)
@@ -34,7 +34,7 @@ func (s *Server) attachClaimFirstRoute(ctx context.Context, acct *Account, app, 
 	if err != nil {
 		fresh, readErr := hostclaim.Read(context.WithoutCancel(ctx), s.cfg.Releases, host)
 		if readErr != nil || fresh.Absent || fresh.Claim.Holder == nil || fresh.Claim.Holder.Incarnation != h.Incarnation || fresh.Claim.Op.ID != request.Observed.Claim.Op.ID {
-			return attachResult{}, &doorRefusal{http.StatusConflict, hostops.ErrPending.Error()}
+			return attachResult{}, claimResponseRefusal(hostops.ErrPending)
 		}
 		result.OperationID = fresh.Claim.Op.ID
 		result.OperationPhase = fresh.Claim.Op.Phase

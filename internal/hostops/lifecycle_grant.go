@@ -38,13 +38,20 @@ type lifecycleGrant struct {
 	owner     RegistrationOwner
 	epoch     uint64
 	w         *ControlWriter
+	// registration and incarnation are a StartHandle's registration kind
+	// and saved holder incarnation. A reset-wake-retry grant admits only
+	// the exact ResetWakeRetry transition for that incarnation (review R2).
+	registration, incarnation string
 }
 
 // Lifecycle returns ctx carrying this registration's claim grant. The grant
 // is checked against admission on every claim write: it dies with the
 // registration.
 func (h *StartHandle) Lifecycle(ctx context.Context) context.Context {
-	return withLifecycleGrant(ctx, lifecycleGrant{kind: "app", account: h.account, app: h.app, appID: h.appID, operation: h.id, owner: h.owner, epoch: h.epoch, w: h.w})
+	if h.kind == RegistrationIngest {
+		return ctx
+	}
+	return withLifecycleGrant(ctx, lifecycleGrant{kind: "app", account: h.account, app: h.app, appID: h.appID, operation: h.id, owner: h.owner, epoch: h.epoch, w: h.w, registration: h.kind, incarnation: h.incarnation})
 }
 
 // Lifecycle returns ctx carrying this operation's claim grant. The grant is
@@ -167,7 +174,7 @@ func authorizeClaimWrite(ctx context.Context, raw release.Store, host string, t 
 		}
 		switch g.kind {
 		case "app":
-			if !appGrantAllows(g, old, next) {
+			if !appGrantAllows(g, old, next) || g.registration == RegistrationWakeRetryReset && !resetWakeRetryTransition(g.incarnation, old, next) {
 				continue
 			}
 			if live, err := grantLive(ctx, raw, g); err != nil {
@@ -215,6 +222,31 @@ func appGrantAllows(g lifecycleGrant, old, next *hostclaim.Claim) bool {
 		}
 	}
 	return sameApp(oh, g) || sameApp(nh, g) || opOf(old).ID == g.operation || opOf(next).ID == g.operation
+}
+
+// resetWakeRetryTransition reports whether old->next is exactly what
+// hostclaim.ResetWakeRetry writes for the registered holder incarnation:
+// the same claim with gen advanced and the holder's wake-retry episode
+// replaced by a fresh open episode that carries the operator request.
+func resetWakeRetryTransition(incarnation string, old, next *hostclaim.Claim) bool {
+	oh, nh := holderOf(old), holderOf(next)
+	if incarnation == "" || oh == nil || nh == nil || oh.Incarnation != incarnation || oh.WakeRetry == nil || nh.WakeRetry == nil {
+		return false
+	}
+	r := nh.WakeRetry
+	if r.EpisodeID == "" || r.EpisodeID == oh.WakeRetry.EpisodeID || r.State != "open" || r.ResetRequest == "" ||
+		r.AttemptsReserved != 0 || !r.NotBefore.IsZero() || r.Attempt != nil {
+		return false
+	}
+	want, holder := *old, *oh
+	holder.WakeRetry = r
+	want.Holder, want.Gen = &holder, next.Gen
+	a, err := json.Marshal(&want)
+	if err != nil {
+		return false
+	}
+	b, err := json.Marshal(next)
+	return err == nil && bytes.Equal(a, b)
 }
 
 func recoveryGrantAllows(ctx context.Context, raw release.Store, w *ControlWriter, host string, old, next *hostclaim.Claim) (bool, error) {

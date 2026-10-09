@@ -21,7 +21,7 @@ func setLifecycleRecordMove(ctx context.Context, s release.Store, o hostclaim.Ob
 		return nil, ErrIdentity
 	}
 	h := o.Claim.Holder
-	return provision.SetRecordMove(context.WithValue(ctx, lifecycleRecordKey{}, lifecycleRecordPermit{o}), s, h.Account, h.App, o.Host, mut)
+	return provision.SetRecordMove(context.WithValue(provision.WithRecordSequence(ctx), lifecycleRecordKey{}, lifecycleRecordPermit{o}), s, h.Account, h.App, o.Host, mut)
 }
 
 func (s conditionalRecordStore) putLifecycle(ctx context.Context, key string, body []byte, etag string, p lifecycleRecordPermit) (string, error) {
@@ -96,6 +96,10 @@ func (s conditionalRecordStore) putLifecycle(ctx context.Context, key string, bo
 			return "", ErrIdentity
 		}
 	}
+	// The provision writer owns this field; WriteRecord validates its exact
+	// base and prepared counter at the final conditional Put.
+	delete(before, "record_seq")
+	delete(next, "record_seq")
 	delete(before, "move")
 	delete(next, "move")
 	delete(before, "region")
@@ -131,7 +135,7 @@ func (s conditionalRecordStore) putLifecycle(ctx context.Context, key string, bo
 	}
 	// Accepted work drains under closed admission; expiry does not revoke it.
 	MarkAppMutationIssued(ctx)
-	return s.raw.Put(ctx, key, body, etag)
+	return putSequencedRecord(ctx, s.raw, key, body, etag)
 }
 
 func sameMoveJournal(a, b []byte) bool {

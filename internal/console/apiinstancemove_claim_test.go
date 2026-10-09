@@ -400,6 +400,14 @@ func TestMoveDoorHostClaimRefusals(t *testing.T) {
 			setup: func(t *testing.T, fx *consoleFixture, _ *claimMoveWorld) {
 				writeMoveFence(t, fx, moveRosterBox(ukBox("uk-box")), nil)
 			}},
+		// A box never witnesses its own termination: a fence the target wrote
+		// about itself is not evidence, and an unusable own fence refuses as
+		// an unreadable roster rather than passing as an absent one.
+		{name: "target-self-fenced", bind: true, admission: true, status: http.StatusServiceUnavailable, msg: "could not read the host roster. try again",
+			setup: func(t *testing.T, fx *consoleFixture, _ *claimMoveWorld) {
+				uk := moveRosterBox(ukBox("uk-box"))
+				writeMoveFence(t, fx, uk, map[string]any{"written_by": map[string]string{"box": uk.BoxID, "enrollment": uk.Enrollment}})
+			}},
 		// The door's roster observation placed both boxes; the roster changed
 		// before BeginClaimMove's own read (here: the target quarantined while
 		// the move registered). The refusal does not guess which part of the

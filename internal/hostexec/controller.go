@@ -88,14 +88,19 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 	if err != nil {
 		return nil, err
 	}
+	process, err := currentControllerProcess()
+	if err != nil {
+		return nil, err
+	}
 	cctx, cancel := context.WithCancel(ctx)
-	c := &Controller{cfg: cfg, state: State{V: 1, Binding: cfg.Binding, State: "pending", Expires: wall.Add(TTL), SafeUntil: boot + int64(TTL-Margin)}, ctx: cctx, cancel: cancel,
+	c := &Controller{cfg: cfg, state: State{Process: process, V: 1, Binding: cfg.Binding, State: "pending", Expires: wall.Add(TTL), SafeUntil: boot + int64(TTL-Margin)}, ctx: cctx, cancel: cancel,
 		ready: make(chan struct{}), lost: make(chan struct{}), done: make(chan struct{}), watchDone: make(chan struct{}), cleanupDone: make(chan struct{})}
 	// Hold the host guard across lifetime-lock acquisition and the pending
 	// write. Acquire the live lock only after pending state is durable, so
 	// orphaned active bytes cannot regain admission. Never wait for the
 	// lifetime lock while holding the guard.
 	var cleaned <-chan error
+	pendingWritten := false
 	for {
 		err = cfg.Guard.WithLocal(ctx, cfg.Binding.Host, func() error {
 			var lockErr error
@@ -118,6 +123,7 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 			if writeErr := c.write(d, c.state); writeErr != nil {
 				return writeErr
 			}
+			pendingWritten = true
 			if cfg.UpdateGuardDir != "" {
 				if err := cfg.checkUpdateIdentity(ctx); err != nil {
 					return err
@@ -145,6 +151,7 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 		err = c.authority(ctx)
 	}
 	if err != nil {
+		pending := c.state
 		c.state.State = "lost"
 		hadLive := c.unlive != nil
 		if c.unlive != nil {
@@ -158,8 +165,36 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 			if hadLive {
 				err = errors.Join(err, c.save(c.state))
 			}
+			cleanupErr := error(nil)
 			if cleaned != nil {
-				err = errors.Join(err, <-cleaned)
+				cleanupErr = <-cleaned
+				err = errors.Join(err, cleanupErr)
+			}
+			// No live lock or remote authority was issued. After positive joined
+			// cleanup, abort only this Open's exact pending tuple while retaining
+			// lifetime exclusion. Failed/uncertain cleanup retains its denial.
+			if !hadLive && pendingWritten && cleanupErr == nil {
+				err = errors.Join(err, cfg.Guard.WithLocal(context.Background(), pending.Host, func() error {
+					d, e := openLocal(cfg.Guard.DataDir)
+					if e != nil {
+						return e
+					}
+					defer d.close()
+					current, e := d.read(pending.Host)
+					if e != nil {
+						return e
+					}
+					// JSON retains the instant, not time.Time's monotonic/location
+					// metadata. Compare that field semantically, all others exactly.
+					if !current.Expires.Equal(pending.Expires) {
+						return ErrState
+					}
+					current.Expires = pending.Expires
+					if current != pending {
+						return ErrState
+					}
+					return d.remove(pending.Host)
+				}))
 			}
 			c.unlock()
 		}
@@ -517,10 +552,13 @@ func CheckLocal(dataDir string, expected Binding, clock Clock, lockDir string) e
 	}
 	// Guard.With serializes these probes with other writers and Open. A free
 	// live lock denies even if ENOSPC left a future-dated active file behind.
-	for _, probe := range []func(string, string) (func(), error){tryAcquire, tryAcquireLive} {
+	for _, probe := range []func(string, string) (func(), error){probeLifetime, probeLive} {
 		unlock, err := probe(lockDir, expected.Host)
 		if err == nil {
 			unlock()
+			return ErrLost
+		}
+		if errors.Is(err, os.ErrNotExist) {
 			return ErrLost
 		}
 		if !errors.Is(err, ErrControllerBusy) {

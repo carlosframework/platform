@@ -71,7 +71,7 @@ import (
 // deployment. A credential reaching one of these could point the whole fleet
 // at a binary of its choosing, which is not a wider version of any workload's
 // authority — it is the end of the boundary the roles are drawn inside. One
-// substring covers all seven doors, and no role may ever reach any of them.
+// substring covers all eight doors, and no role may ever reach any of them.
 var (
 	mintDoors   = []string{"/instance-token", "/door-keys", "/api/cli/services/", "/email/credentials"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
@@ -212,6 +212,10 @@ var closedDoors = []string{
 	"GET /api/cli/system/jobs/{id}",
 	"PUT /api/cli/system/upload",
 	"POST /api/cli/system/rollback",
+	// Cancelling an unpublished executable activation (claim plan 9, I-4)
+	// frees a channel for the next promote or rollback: the same subject,
+	// the same cut.
+	"POST /api/cli/system/activation/cancel",
 	// The layout door (plan 5): the fleet's instance layout is the
 	// substrate every tenant sits inside, the same cut as the five above.
 	"GET /api/cli/system/layout",
@@ -907,8 +911,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 45 {
-		t.Errorf("walked %d closed doors, want all %d (and 45 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, the layout read, seven system doors, two deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, and four store-entitlement doors)",
+	if seen != len(closedDoors) || seen != 46 {
+		t.Errorf("walked %d closed doors, want all %d (and 46 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, the layout read, the activation-cancel door, seven system doors, two deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, and four store-entitlement doors)",
 			seen, len(closedDoors))
 	}
 }

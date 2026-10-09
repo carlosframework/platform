@@ -37,8 +37,15 @@ type Binding struct {
 	ControllerID string `json:"controller_id"`
 }
 
+type ControllerProcess struct {
+	KernelBootID string `json:"kernel_boot_id"`
+	PID          int    `json:"pid"`
+	Start        string `json:"start"`
+}
+
 type State struct {
-	V int `json:"v"`
+	Process ControllerProcess `json:"process,omitzero"`
+	V       int               `json:"v"`
 	Binding
 	LeaseETag string    `json:"lease_etag"`
 	Expires   time.Time `json:"expires"`

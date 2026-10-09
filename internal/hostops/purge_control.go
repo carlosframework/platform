@@ -165,6 +165,16 @@ func (w *ControlWriter) SavePurgeJournal(ctx context.Context, next PurgeJournal,
 	if phaseIndex(next.Phase) < phaseIndex(cur.Phase) {
 		return "", ErrIdentity
 	}
+	for id, reg := range next.IngestRegistrations {
+		if !validIngestRegistration(id, reg, next.AppID, next.AdmissionEpoch) {
+			return "", ErrIdentity
+		}
+	}
+	for id, reg := range cur.IngestRegistrations {
+		if next.IngestRegistrations[id] != reg {
+			return "", ErrIdentity
+		}
+	}
 	for host := range cur.Hosts {
 		if _, ok := next.Hosts[host]; !ok {
 			return "", ErrIdentity
@@ -201,7 +211,32 @@ func (w *ControlWriter) DrainPurgeRegistrations(ctx context.Context, account, ap
 		return ErrPending
 	}
 	for regID, registration := range a.Value.Registrations {
-		if registration.Kind == registrationPurge {
+		if registration.Kind == RegistrationIngest {
+			j, tag, err := ReadPurgeJournal(ctx, w.raw, account, app, id, appID)
+			if err != nil {
+				return err
+			}
+			if j.Phase != "reserved" {
+				return ErrPending
+			}
+			if j.IngestRegistrations == nil {
+				j.IngestRegistrations = map[string]Registration{}
+			}
+			if old, ok := j.IngestRegistrations[regID]; ok && old != registration {
+				return ErrIdentity
+			}
+			j.IngestRegistrations[regID] = registration
+			if _, err = w.SavePurgeJournal(ctx, j, tag); err != nil {
+				return err
+			}
+			out, _, err := w.judgeRegistration(ctx, &a.Value, account, app, regID, registration, now, nil)
+			if err != nil {
+				return err
+			}
+			if out != drainRemove {
+				return ErrPending
+			}
+		} else if registration.Kind == registrationPurge {
 			// A different purge's reservation: drained once it lapses.
 			if !RegistrationDrained(registration, now) {
 				return ErrPending

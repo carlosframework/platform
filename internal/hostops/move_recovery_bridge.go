@@ -59,8 +59,13 @@ func moveAdmission(ctx context.Context, s release.Store, host string, c *hostcla
 
 // movingRecordDecision is the PreFlipGuard over the authoritative record's
 // durable decision (provision.MoveRelocatingDecision).
+type oneBoxRegionAuthority interface {
+	CheckOneBoxRegion(context.Context, string, string) error
+}
+
 type movingRecordDecision struct {
-	store release.Store
+	placement oneBoxRegionAuthority
+	store     release.Store
 }
 
 var _ hostclaim.PreFlipGuard = movingRecordDecision{}
@@ -128,6 +133,12 @@ func (g movingRecordDecision) CheckMovingBeforeFlip(ctx context.Context, o hostc
 	case provision.MovePreparing, provision.MoveReady, provision.MoveCutting:
 	default:
 		return "", ErrIdentity
+	}
+	if g.placement == nil {
+		return "", ErrContract
+	}
+	if err := g.placement.CheckOneBoxRegion(ctx, source, d.Region); err != nil {
+		return "", err
 	}
 	return d.Region, nil
 }
@@ -205,7 +216,11 @@ func RecoverTerminatedMovingHost(ctx context.Context, s release.Store, mh *Start
 	if err != nil {
 		return err
 	}
-	guard := movingRecordDecision{store: s}
+	placement, ok := authority.(oneBoxRegionAuthority)
+	if !ok {
+		return ErrContract
+	}
+	guard := movingRecordDecision{store: s, placement: placement}
 	if c.Op.Kind == hostclaim.KindRelocating {
 		source := c.Op.Intent["source_box"]
 		if fence.Box() != source || fence.Region() != c.Op.Intent["region"] {
@@ -230,6 +245,9 @@ func RecoverTerminatedMovingHost(ctx context.Context, s release.Store, mh *Start
 	region := rec.Region
 	if region == "" || region != fence.Region() || rec.Move == nil || rec.Move.From != region {
 		return hostclaim.ErrFence
+	}
+	if err := placement.CheckOneBoxRegion(ctx, source, region); err != nil {
+		return err
 	}
 	raw, err := json.Marshal(ref)
 	if err != nil {

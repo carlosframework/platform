@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"os/user"
-	"path/filepath"
 	"strconv"
 
 	"github.com/carlosframework/platform/internal/hostwrite"
@@ -73,14 +72,8 @@ func prepareClaimStateDirectory(path string) error {
 	if err = os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	if err = claimPrivatePathOwner(path, uid, gid, true); err != nil {
-		return err
-	}
-	retired := filepath.Join(path, "retire")
-	if err = os.Mkdir(retired, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
-	}
-	return claimPrivatePathOwner(retired, uid, gid, true)
+	// Retirement journals are root's own and live in /var/lib/carlos-claims.
+	return claimPrivatePathOwner(path, uid, gid, true)
 }
 func claimStateDatabaseOwner(path string) error {
 	uid, gid, err := claimStateOwner()

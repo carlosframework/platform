@@ -402,6 +402,9 @@ func serve() {
 	// D13): applied after the literal so a test can prove it reaches the
 	// config (applyMovesSwitch).
 	applyMovesSwitch(&cfg, os.Getenv)
+	if cfg.HostClaim {
+		cfg.WakeRetryReset = console.NewProductionWakeRetryReset()
+	}
 	srv, err := console.NewServer(cfg, st)
 	if err != nil {
 		log.Fatal(err)

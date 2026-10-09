@@ -32,7 +32,7 @@ const (
 // whatever the context carries. Malformed app shapes are refused by the
 // classifier, not here, so this stays an exact-key predicate.
 func IsControlOnlyKey(key string) bool {
-	if key == MailGateKey {
+	if key == MailGateKey || (strings.HasPrefix(key, WakeResetPrefix) || strings.HasPrefix(key, WakeResetArchivePrefix)) {
 		return true
 	}
 	p := strings.Split(key, "/")
@@ -156,9 +156,13 @@ func (w *ControlWriter) purgeAbsent(ctx context.Context, account, app string) er
 // enough to issue effects under it; the handle is.
 type StartHandle struct {
 	w                       *ControlWriter
+	moveStart               moveStartSlot
 	account, app, appID, id string
 	owner                   RegistrationOwner
 	epoch                   uint64
+	// kind and incarnation are the registration's: a reset-wake-retry
+	// grant is bound to them (review R2).
+	kind, incarnation string
 }
 
 func (h *StartHandle) ID() string               { return h.id }
@@ -167,7 +171,7 @@ func (h *StartHandle) Epoch() uint64            { return h.epoch }
 func (h *StartHandle) Owner() RegistrationOwner { return h.owner }
 
 func (w *ControlWriter) RegisterStart(ctx context.Context, account, app, appID, id string, r Registration, now time.Time) (*StartHandle, error) {
-	if r.Kind == registrationPurge {
+	if r.Kind == registrationPurge || r.Kind == RegistrationIngest {
 		return nil, ErrIdentity
 	}
 	if err := w.purgeAbsent(ctx, account, app); err != nil {
@@ -183,7 +187,7 @@ func (w *ControlWriter) RegisterStart(ctx context.Context, account, app, appID, 
 	if _, err = w.updateAdmission(ctx, before, func(a *AppAdmission) error { return registerStart(a, id, r, now) }); err != nil {
 		return nil, err
 	}
-	return &StartHandle{w: w, account: account, app: app, appID: appID, id: id, owner: r.Owner, epoch: r.Epoch}, nil
+	return &StartHandle{w: w, account: account, app: app, appID: appID, id: id, owner: r.Owner, epoch: r.Epoch, kind: r.Kind, incarnation: r.Incarnation}, nil
 }
 
 // Bind and Renew retry a lost CAS: bindStart is idempotent for the same
@@ -658,6 +662,9 @@ func (w *ControlWriter) abandonUnissuedMutation(ctx context.Context, account, ap
 }
 
 func (w *ControlWriter) recoverRestoreReceipt(ctx context.Context, account, app, appID, opID string) error {
+	if err := w.sqlChildrenSettled(ctx, account, app, appID, opID); err != nil {
+		return err
+	}
 	if err := w.completeRestore(ctx, account, app, appID, opID, true); err != nil {
 		return err
 	}
@@ -710,6 +717,9 @@ func (w *ControlWriter) recoverRestoreReceipt(ctx context.Context, account, app,
 // or reconciled. Never while the gate still holds this gate ID: ops end only
 // after the gate's release CAS.
 func (w *ControlWriter) recoverMailMutation(ctx context.Context, account, app, appID, opID, gateID string) error {
+	if err := w.sqlChildrenSettled(ctx, account, app, appID, opID); err != nil {
+		return err
+	}
 	if gateID == "" {
 		return ErrIdentity
 	}
@@ -759,6 +769,19 @@ const (
 // controller hook for a start that already owns the host.
 func (w *ControlWriter) judgeRegistration(ctx context.Context, a *AppAdmission, account, app, id string, reg Registration, now time.Time, recoverCreate func(context.Context, string) error) (drainOutcome, SavedClaim, error) {
 	if !effectsSettled(a, id) {
+		return drainKeep, SavedClaim{}, nil
+	}
+	if reg.Kind == RegistrationIngest {
+		if len(a.Effects) > 0 {
+			for _, e := range a.Effects {
+				if e.OperationID == id {
+					return drainRemove, SavedClaim{}, nil
+				}
+			}
+		}
+		if RegistrationDrained(reg, now) {
+			return drainRemove, SavedClaim{}, nil
+		}
 		return drainKeep, SavedClaim{}, nil
 	}
 	if reg.Kind == registrationPurge || reg.Kind == RegistrationWakeRetryReset {

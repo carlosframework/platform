@@ -2,7 +2,9 @@ package hostops
 
 import (
 	"context"
+	"errors"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -74,6 +76,20 @@ func (v *versionedBoundary) authorize(ctx context.Context, method, bucket, key s
 func (v *versionedBoundary) classify(ctx context.Context, bucket string, t MutationTarget) error {
 	switch {
 	case bucket == v.bucket:
+		if provisioningKey(t.Key) && t.Method != "CopyVersion:source" {
+			// Version replacement/deletion can resurrect a lower counter.
+			// Only the typed retired-record sweep may remove old versions.
+			key, _ := ctx.Value(retiredRecordSweepKey{}).(string)
+			if t.Method != "DeleteVersion" || key != t.Key {
+				return ErrContract
+			}
+			if _, _, err := v.control.Get(ctx, t.Key); !errors.Is(err, os.ErrNotExist) {
+				if err != nil {
+					return err
+				}
+				return ErrPending
+			}
+		}
 		if err := structuralRefusal(t.Key); err != nil {
 			return err
 		}
@@ -140,6 +156,11 @@ func (v *versionedBoundary) DeleteVersion(ctx context.Context, bucket, key, vers
 	}
 	if err := v.authorize(ctx, "DeleteVersion", bucket, key, v.versionBody(ctx, bucket, key, versionID), nil); err != nil {
 		return err
+	}
+	if bucket == v.bucket && provisioningKey(key) {
+		if err := retiredRecordVersion(ctx, v.control, v.raw, bucket, key, versionID); err != nil {
+			return err
+		}
 	}
 	MarkAppMutationIssued(ctx)
 	return v.raw.DeleteVersion(ctx, bucket, key, versionID)

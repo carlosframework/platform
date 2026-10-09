@@ -9,6 +9,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -99,7 +100,7 @@ func (a ProductionAuthority) RecordEffects(ctx context.Context, obs hostclaim.Ob
 		return err
 	}
 	_, err = runner.Run(ctx, Effect{ID: op.Intent["record_effect"], Resource: h.Key, Action: "record-put", Inputs: map[string]string{"body": string(r.Body)}}, func(ctx context.Context) (string, error) {
-		etag, err := a.Store.Put(ctx, h.Key, r.Body, "")
+		etag, _, err := provision.WriteRecord(provision.WithRecordSequence(ctx), a.Store, h.Key, []byte(`{}`), r.Body, "")
 		if !errors.Is(err, release.ErrCASConflict) {
 			return etag, err
 		}

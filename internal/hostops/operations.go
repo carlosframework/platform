@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -70,7 +71,7 @@ func (c Controller) Attempt(ctx context.Context, before hostclaim.Observed, r Re
 		return c.Complete(ctx, obs.Host, id)
 	}
 	// No raw record effect precedes the durable claim intent.
-	if _, err = c.Store.Put(ctx, r.Holder.Key, r.Body, ""); err != nil {
+	if _, _, err = provision.WriteRecord(provision.WithRecordSequence(ctx), c.Store, r.Holder.Key, []byte(`{}`), r.Body, ""); err != nil {
 		if !errors.Is(err, release.ErrCASConflict) {
 			return obs, err
 		}
@@ -86,7 +87,7 @@ func (c Controller) Attempt(ctx context.Context, before hostclaim.Observed, r Re
 			if !removed {
 				return obs, ErrPending
 			}
-			if _, err = c.Store.Put(ctx, r.Holder.Key, r.Body, ""); err != nil {
+			if _, _, err = provision.WriteRecord(provision.WithRecordSequence(ctx), c.Store, r.Holder.Key, []byte(`{}`), r.Body, ""); err != nil {
 				return obs, err
 			}
 		}

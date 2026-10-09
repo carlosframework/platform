@@ -481,7 +481,7 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.HostClaim {
 		pending, err := s.claimPendingViews(ctx, acct.Sqid, app, "instance")
 		if err != nil {
-			jsonError(w, http.StatusBadGateway, err.Error())
+			writeClaimResponseError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"instances": matched[start:end], "truncated": truncated, "total": total, "counts": counts, "next_cursor": next, "operations": pending})
@@ -1190,7 +1190,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			return prepared, err
 		})
 		if createErr != nil {
-			jsonError(w, http.StatusConflict, createErr.Error())
+			writeClaimResponseError(w, createErr)
 			return
 		}
 		defer claimRequest.Close()

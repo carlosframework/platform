@@ -18,7 +18,7 @@ func TestClaimEvidenceProviderConfiguresOnlyRootSigner(t *testing.T) {
 	root := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
 	private := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
 	store := release.NewDirStore(t.TempDir())
-	actor := hostbox.Actor{Box: "box", Enrollment: strings.Repeat("a", 32), Bucket: "bucket"}
+	actor := hostbox.Actor{Box: "box", Enrollment: strings.Repeat("a", 32), ControlBucket: "bucket", Bucket: "bucket"}
 	roster := hostactors.Roster{V: 1, DeploymentBucket: actor.Bucket, Revision: 3, RequestLimitNS: int64(hostbox.RequestLimit), Regions: map[string]hostactors.Region{"ie": {}}, Boxes: map[string]hostactors.Box{
 		actor.Box: {CensusPublicKey: private.Public().(ed25519.PublicKey), Enrollment: actor.Enrollment, Namespace: "platform", BoxID: actor.Box, Label: actor.Box, Region: "ie", Pool: "default", Cloud: hostactors.Cloud{Provider: "aws", Account: "123", Region: "ie", InstanceID: "i-box"}, EvidenceSHA256: strings.Repeat("c", 64), State: "active"},
 	}, Consoles: map[string]hostactors.Console{}, Holds: map[string]hostactors.Reservation{}, Activations: map[string]hostactors.Reservation{}}
@@ -79,7 +79,7 @@ func TestClaimEvidenceProviderConfiguresOnlyRootSigner(t *testing.T) {
 		t.Fatalf("wrong enrollment accepted: %v", err)
 	}
 	otherActor = actor
-	otherActor.Bucket = "other-deployment"
+	otherActor.ControlBucket = "other-deployment"
 	if _, err := owners.claimEvidenceCoordinator(t.Context(), store, "instance-control", otherActor); err == nil {
 		t.Fatal("wrong deployment accepted")
 	}

@@ -349,6 +349,9 @@ func runAccountsMigrate(args []string) {
 	// verb, so it is resolved the way the runtime resolves them and not by
 	// assuming a prefix.
 	plan, srcAcct, hadProduction := migrationPlan(ctx, store, *app, *from, *to, dst)
+	if err := validateMigrationRecords(ctx, store, plan); err != nil {
+		log.Fatal(err)
+	}
 	if len(plan) == 0 {
 		mutedf(os.Stdout, "nothing under %s — nothing to copy\n", release.AppPrefix(srcAcct, *app))
 	}
@@ -413,7 +416,7 @@ func runAccountsMigrate(args []string) {
 			}
 			continue
 		}
-		if _, err := store.Put(ctx, c.to, body, ""); err != nil {
+		if _, err := putMigrationObject(ctx, store, c.to, body); err != nil {
 			cur, _, gerr := store.Get(ctx, c.to)
 			if gerr != nil {
 				log.Fatalf("accounts migrate: write %s: %v", c.to, err)

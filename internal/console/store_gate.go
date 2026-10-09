@@ -27,8 +27,8 @@ package console
 //
 // Permits are only ever written by Store.withClaimSQL, on a connection it
 // holds exclusively, and only after the caller's check callback has accepted
-// the scope. The callback runs again before every write and before every
-// commit, so a scope that is revoked or has expired stops mutating at once.
+// the scope. Only local checks run before each write and commit; remote
+// authority is prepared before taking the connection.
 // Production code reaches withClaimSQL only through Store.WithAppMutation
 // (claim_sql_grants.go), whose grants are built from canonical admission; a
 // source census keeps it that way.
@@ -54,12 +54,14 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/hostops"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	sqlite "modernc.org/sqlite"
 )
@@ -198,19 +200,21 @@ var claimSQLTables = map[string]claimSQLTable{
 	"mail_event_deliveries": {Sqid: "account", App: "app"},
 
 	// ---- not app-scoped: each with its reason ----
-	"sessions":          {NonApp: "browser sessions, keyed by token hash and address"},
-	"users":             {NonApp: "people, keyed by address"},
-	"grants":            {NonApp: "keymail grants, keyed by address"},
-	"confirmations":     {NonApp: "sign-in confirmation links, keyed by token hash and address"},
-	"keys":              {NonApp: "the console's own signing keys"},
-	"accounts":          {NonApp: "the tenancy primitive itself; names no app"},
-	"memberships":       {NonApp: "account membership, keyed by account and address; names no app"},
-	"invites":           {NonApp: "account invites, keyed by account and address; names no app"},
-	"alert_seen":        {NonApp: "operator alert memory, keyed by box, rule and address"},
-	"edge_proof_seen":   {NonApp: "single-row edge proof marker"},
-	"cli_auth_requests": {NonApp: "device-code logins in flight, keyed by code hash"},
-	"step_ups":          {NonApp: "passkey step-up marks, keyed by session hash"},
-	"pending_actions":   {NonApp: "replay-by-token actions, keyed by token hash; carries no app column and re-enters the ordinary handlers"},
+	"sessions":           {NonApp: "browser sessions, keyed by token hash and address"},
+	"users":              {NonApp: "people, keyed by address"},
+	"grants":             {NonApp: "keymail grants, keyed by address"},
+	"confirmations":      {NonApp: "sign-in confirmation links, keyed by token hash and address"},
+	"keys":               {NonApp: "the console's own signing keys"},
+	"accounts":           {NonApp: "the tenancy primitive itself; names no app"},
+	"memberships":        {NonApp: "account membership, keyed by account and address; names no app"},
+	"invites":            {NonApp: "account invites, keyed by account and address; names no app"},
+	"alert_seen":         {NonApp: "operator alert memory, keyed by box, rule and address"},
+	"edge_proof_seen":    {NonApp: "single-row edge proof marker"},
+	"cli_auth_requests":  {NonApp: "device-code logins in flight, keyed by code hash"},
+	"step_ups":           {NonApp: "passkey step-up marks, keyed by session hash"},
+	"claim_sql_identity": {NonApp: "private receipt database identity"},
+	"claim_sql_receipts": {NonApp: "private SQL effect receipts and fences"},
+	"pending_actions":    {NonApp: "replay-by-token actions, keyed by token hash; carries no app column and re-enters the ordinary handlers"},
 }
 
 // claimSQLReservedName is the TEMP permit table. A main-schema table by that
@@ -620,14 +624,14 @@ var claimSQLFirstWords = map[string]bool{
 var claimSQLWriteWords = map[string]bool{"insert": true, "replace": true, "update": true, "delete": true}
 
 func claimBlockedWord(w string) bool {
-	return w == claimSQLReservedName || strings.HasPrefix(w, "sqlite_") || w == "pragma" || strings.HasPrefix(w, "pragma_") || w == "load_extension"
+	return w == claimSQLReservedName || strings.HasPrefix(w, "claim_sql_") || strings.HasPrefix(w, "sqlite_") || w == "pragma" || strings.HasPrefix(w, "pragma_") || w == "load_extension"
 }
 
 func claimBlockedLiteral(s string) bool {
 	l := strings.ToLower(strings.TrimSpace(s))
 	// SQLite accepts a string literal where an identifier is expected, so the
 	// permit table and sqlite_* are refused in literals too.
-	return strings.Contains(l, claimSQLReservedName) || strings.HasPrefix(l, "sqlite_")
+	return strings.Contains(l, claimSQLReservedName) || strings.Contains(l, "claim_sql_") || strings.HasPrefix(l, "sqlite_")
 }
 
 func claimWordByte(b byte) bool {
@@ -744,12 +748,18 @@ func inspectClaimSQL(q string) (claimSQLInfo, error) {
 // ---- the gate ---------------------------------------------------------------
 
 type claimGate struct {
-	d   *sqlite.Driver
-	dsn string
+	path     string
+	physical string
+	instance string
+	d        *sqlite.Driver
+	dsn      string
 
 	armed atomic.Bool
 	mu    sync.RWMutex
 	arm   claimArm
+	// viewG is the goroutine holding the bound view's connection, 0 when
+	// none (claim_sql_outer.go).
+	viewG atomic.Uint64
 }
 
 func (g *claimGate) armSnapshot() claimArm {
@@ -801,7 +811,7 @@ func (k claimConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	}
 	// Per-connection settings Open applies once to its single connection;
 	// a recycled connection must not lose them.
-	for _, p := range []string{"PRAGMA busy_timeout=5000", "PRAGMA synchronous=NORMAL"} {
+	for _, p := range []string{"PRAGMA busy_timeout=5000", "PRAGMA synchronous=FULL"} {
 		if _, err := inner.ExecContext(ctx, p, nil); err != nil {
 			inner.Close()
 			return nil, err
@@ -812,14 +822,58 @@ func (k claimConnector) Connect(ctx context.Context) (driver.Conn, error) {
 
 // claimConn wraps one sqlite connection. database/sql serializes calls into
 // it, so its fields need no lock of their own.
+//
+// sealed outlives the binding: a public operation that was already queued on
+// this connection when its scope ended is refused until the pool resets the
+// connection for its next user.
 type claimConn struct {
 	g       *claimGate
 	inner   claimInnerConn
 	trusted bool
 	armed   bool
 	bad     bool
+	sealed  bool
 	tx      *claimTx
 	bind    atomic.Pointer[claimBinding]
+	rows    map[*claimRows]struct{}
+}
+
+// usable is the public-operation gate. Every statement, prepare, begin,
+// prepared execution and row step that reaches the driver passes it under the
+// driver-connection lock, so a handle sealed before a commit can never run
+// after that commit begins.
+func (c *claimConn) usable() error {
+	if c.bad {
+		return driver.ErrBadConn
+	}
+	if c.sealed {
+		return ErrClaimSQLRevoked
+	}
+	if b := c.bind.Load(); b != nil && b.closed() {
+		return ErrClaimSQLRevoked
+	}
+	return nil
+}
+
+// trackRows wraps rows opened while a binding is attached, so the batch
+// commit and unbind can finish every statement still in progress.
+func (c *claimConn) trackRows(r driver.Rows) driver.Rows {
+	if c.bind.Load() == nil {
+		return r
+	}
+	w := &claimRows{c: c, inner: r}
+	if c.rows == nil {
+		c.rows = map[*claimRows]struct{}{}
+	}
+	c.rows[w] = struct{}{}
+	return w
+}
+
+// closeRows finishes every tracked statement. Called under the driver lock.
+func (c *claimConn) closeRows() {
+	for r := range c.rows {
+		r.closeInner()
+	}
 }
 
 func (c *claimConn) vet(q string) (claimSQLInfo, error) {
@@ -873,24 +927,34 @@ func (c *claimConn) Begin() (driver.Tx, error) {
 }
 
 func (c *claimConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	if c.bad {
-		return nil, driver.ErrBadConn
+	if err := c.usable(); err != nil {
+		return nil, err
 	}
 	if err := c.ensureArmed(ctx); err != nil {
 		return nil, err
 	}
-	inner, err := c.inner.BeginTx(ctx, opts)
+	var inner driver.Tx
+	var err error
+	if b := c.bind.Load(); b != nil && b.outer != nil {
+		if c.tx != nil {
+			return nil, ErrClaimSQLScope
+		}
+		err = c.innerExec(ctx, "SAVEPOINT claim_batch_statement")
+		inner = &claimSavepoint{c: c}
+	} else {
+		inner, err = c.inner.BeginTx(ctx, opts)
+	}
 	if err != nil {
 		return nil, err
 	}
-	t := &claimTx{c: c, inner: inner, bind: c.bind.Load()}
+	t := &claimTx{c: c, inner: inner, bind: c.bind.Load(), ctx: ctx}
 	c.tx = t
 	return t, nil
 }
 
 func (c *claimConn) PrepareContext(ctx context.Context, q string) (driver.Stmt, error) {
-	if c.bad {
-		return nil, driver.ErrBadConn
+	if err := c.usable(); err != nil {
+		return nil, err
 	}
 	info, err := c.vet(q)
 	if err != nil {
@@ -903,12 +967,13 @@ func (c *claimConn) PrepareContext(ctx context.Context, q string) (driver.Stmt, 
 	if err != nil {
 		return nil, err
 	}
-	return &claimStmt{c: c, inner: st, write: info.write}, nil
+	_, view := ctx.Value(claimViewStmt{}).(bool)
+	return &claimStmt{c: c, inner: st, write: info.write, view: view}, nil
 }
 
 func (c *claimConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
-	if c.bad {
-		return nil, driver.ErrBadConn
+	if err := c.usable(); err != nil {
+		return nil, err
 	}
 	info, err := c.vet(q)
 	if err != nil {
@@ -924,8 +989,8 @@ func (c *claimConn) ExecContext(ctx context.Context, q string, args []driver.Nam
 }
 
 func (c *claimConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
-	if c.bad {
-		return nil, driver.ErrBadConn
+	if err := c.usable(); err != nil {
+		return nil, err
 	}
 	info, err := c.vet(q)
 	if err != nil {
@@ -937,7 +1002,11 @@ func (c *claimConn) QueryContext(ctx context.Context, q string, args []driver.Na
 	if err := c.authorizeWrite(ctx, info.write); err != nil {
 		return nil, err
 	}
-	return c.inner.QueryContext(ctx, q, args)
+	rows, err := c.inner.QueryContext(ctx, q, args)
+	if err != nil {
+		return nil, err
+	}
+	return c.trackRows(rows), nil
 }
 
 // ResetSession runs when the pool hands the connection out again. A
@@ -947,6 +1016,8 @@ func (c *claimConn) ResetSession(ctx context.Context) error {
 	if c.bad || c.bind.Load() != nil {
 		return driver.ErrBadConn
 	}
+	// A new user: handles of the previous scope are closed by now.
+	c.sealed = false
 	if r, ok := c.inner.(driver.SessionResetter); ok {
 		return r.ResetSession(ctx)
 	}
@@ -1047,8 +1118,21 @@ func (c *claimConn) bindScopes(ctx context.Context, b *claimBinding, sqids []str
 // is poisoned and the pool discards it.
 func (c *claimConn) unbind(b *claimBinding) error {
 	b.revoked.Store(true)
+	c.sealed = true
+	c.closeRows()
 	if t := c.tx; t != nil {
+		// The public handle may already report ErrTxDone while its context's
+		// rollback is queued. Abandoning written driver state is still a loss.
+		if t.wrote && t.bind != nil {
+			t.bind.lost.Store(true)
+		}
 		t.abort()
+	}
+	if b.outer != nil {
+		if err := b.outer.Rollback(); err != nil {
+			c.bad = true
+		}
+		b.outer = nil
 	}
 	c.bind.Store(nil)
 	if err := c.clearPermits(); err != nil {
@@ -1100,23 +1184,67 @@ func (c *claimConn) armedState(ctx context.Context, wantTriggers int) error {
 
 // claimBinding is one withClaimSQL scope on one connection.
 type claimBinding struct {
-	ctx    context.Context
-	scopes []claimSQLScope
-	check  func(context.Context, claimSQLScope) error
+	deadline time.Time
+	batch    bool
+	receipts []hostops.SQLReceiptScope
+	outer    driver.Tx
+	ctx      context.Context
+	scopes   []claimSQLScope
+	check    func(context.Context, claimSQLScope) error
 
 	revoked atomic.Bool
-	mu      sync.Mutex
-	dead    []bool
+	// lost records a public transaction that wrote and then ended without
+	// committing other than by the callback's own rollback: its context
+	// ended (database/sql rolled it back), or in a batch its commit failed.
+	// The callback may have ignored that, so the scope fails and a batch
+	// commits nothing.
+	lost atomic.Bool
+	// sealed refuses every public handle of the scope while the internal
+	// batch commit still runs; only authorizeCommit passes it.
+	sealed atomic.Bool
+	mu     sync.Mutex
+	dead   []bool
+}
+
+func (b *claimBinding) closed() bool { return b.revoked.Load() || b.sealed.Load() }
+
+func (b *claimBinding) lostErr() error {
+	if b.lost.Load() {
+		return fmt.Errorf("%w: a transaction's writes were rolled back by its context or a failed commit", ErrClaimSQLScope)
+	}
+	return nil
 }
 
 // authorize runs the check callback for every live scope. The first refusal
 // kills that scope (its permit row goes) and refuses the statement; once every
 // scope is dead nothing is written at all.
 func (b *claimBinding) authorize(ctx context.Context, c *claimConn) error {
+	return b.admit(ctx, c, false)
+}
+
+// authorizeCommit is the batch commit's own authorization: the same checks,
+// but it runs after the public handles were sealed.
+func (b *claimBinding) authorizeCommit(ctx context.Context, c *claimConn) error {
+	return b.admit(ctx, c, true)
+}
+
+func (b *claimBinding) admit(ctx context.Context, c *claimConn, commit bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.revoked.Load() {
+	if b.revoked.Load() || (!commit && b.sealed.Load()) {
 		return ErrClaimSQLRevoked
+	}
+	if ctx == nil {
+		ctx = b.ctx
+	}
+	if err := b.ctx.Err(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !time.Now().Before(b.deadline) {
+		return context.DeadlineExceeded
 	}
 	if ctx == nil {
 		ctx = b.ctx
@@ -1157,12 +1285,29 @@ func (b *claimBinding) purge(c *claimConn) {
 
 // ---- transactions and statements -------------------------------------------
 
+// claimTx.ctx is the context database/sql began the transaction with. When it
+// ends, database/sql rolls the transaction back on its own and the callback
+// only sees ErrTxDone, so a rollback under a dead context is a loss, not a
+// choice.
 type claimTx struct {
 	c     *claimConn
 	inner driver.Tx
 	bind  *claimBinding
+	ctx   context.Context
 	wrote bool
 	done  bool
+}
+
+// lose marks the binding when a transaction that wrote ends uncommitted
+// without the callback having chosen that. A failed commit returns its error
+// to the Commit call, so outside a batch the callback owns that outcome; in a
+// batch the receipt would hide it. A context rollback may reach no call at
+// all, so it always counts.
+func (t *claimTx) lose(commit bool) {
+	if !t.wrote || t.bind == nil || (commit && !t.bind.batch) {
+		return
+	}
+	t.bind.lost.Store(true)
 }
 
 func (t *claimTx) Commit() error {
@@ -1170,12 +1315,14 @@ func (t *claimTx) Commit() error {
 		return sql.ErrTxDone
 	}
 	if b := t.bind; b != nil {
-		if b.revoked.Load() {
+		if b.closed() {
+			t.lose(true)
 			t.abortAndPurge()
 			return ErrClaimSQLRevoked
 		}
 		if t.wrote {
 			if err := b.authorize(b.ctx, t.c); err != nil {
+				t.lose(true)
 				t.abortAndPurge()
 				return err
 			}
@@ -1184,6 +1331,9 @@ func (t *claimTx) Commit() error {
 	err := t.inner.Commit()
 	t.done = true
 	t.c.tx = nil
+	if err != nil {
+		t.lose(true)
+	}
 	if t.bind != nil {
 		t.bind.purge(t.c)
 	}
@@ -1193,6 +1343,9 @@ func (t *claimTx) Commit() error {
 func (t *claimTx) Rollback() error {
 	if t.done {
 		return nil
+	}
+	if t.ctx != nil && t.ctx.Err() != nil {
+		t.lose(false)
 	}
 	t.done = true
 	err := t.inner.Rollback()
@@ -1220,11 +1373,20 @@ func (t *claimTx) abortAndPurge() {
 	}
 }
 
+// claimStmt.view marks a statement prepared on a bound view. database/sql
+// ties its rows to the caller's context alone, and finalises the statement
+// when the view closes it even while those rows are open, so a retained
+// result set would pin the connection or be stepped after finalisation. Such
+// statements may execute but never return rows.
 type claimStmt struct {
 	c     *claimConn
 	inner driver.Stmt
 	write bool
+	view  bool
 }
+
+// claimViewStmt is the prepare-context marker claimBoundDB sets.
+type claimViewStmt struct{}
 
 func (s *claimStmt) Close() error  { return s.inner.Close() }
 func (s *claimStmt) NumInput() int { return s.inner.NumInput() }
@@ -1257,6 +1419,9 @@ func (s *claimStmt) Query(args []driver.Value) (driver.Rows, error) {
 }
 
 func (s *claimStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	if err := s.c.usable(); err != nil {
+		return nil, err
+	}
 	if err := s.c.ensureArmed(ctx); err != nil {
 		return nil, err
 	}
@@ -1274,20 +1439,70 @@ func (s *claimStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (
 }
 
 func (s *claimStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	if s.view {
+		return nil, fmt.Errorf("%w: rows from a statement prepared on a claim SQL view; query the view directly", ErrClaimSQLForbidden)
+	}
+	if err := s.c.usable(); err != nil {
+		return nil, err
+	}
 	if err := s.c.ensureArmed(ctx); err != nil {
 		return nil, err
 	}
 	if err := s.c.authorizeWrite(ctx, s.write); err != nil {
 		return nil, err
 	}
+	var rows driver.Rows
+	var err error
 	if q, ok := s.inner.(driver.StmtQueryContext); ok {
-		return q.QueryContext(ctx, args)
+		rows, err = q.QueryContext(ctx, args)
+	} else {
+		vals, verr := claimNamedToValues(args)
+		if verr != nil {
+			return nil, verr
+		}
+		rows, err = s.inner.Query(vals) //nolint:staticcheck // legacy driver path
 	}
-	vals, err := claimNamedToValues(args)
 	if err != nil {
 		return nil, err
 	}
-	return s.inner.Query(vals) //nolint:staticcheck // legacy driver path
+	return s.c.trackRows(rows), nil
+}
+
+// claimRows is a result set opened under a binding. A step after the scope
+// is sealed is refused, and the commit finishes the statement first.
+type claimRows struct {
+	c      *claimConn
+	inner  driver.Rows
+	closed bool
+}
+
+func (r *claimRows) Columns() []string { return r.inner.Columns() }
+
+func (r *claimRows) Next(dest []driver.Value) error {
+	if r.closed {
+		return ErrClaimSQLRevoked
+	}
+	if err := r.c.usable(); err != nil {
+		r.closeInner()
+		return err
+	}
+	return r.inner.Next(dest)
+}
+
+func (r *claimRows) Close() error {
+	if r.closed {
+		return nil
+	}
+	return r.closeInner()
+}
+
+func (r *claimRows) closeInner() error {
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	delete(r.c.rows, r)
+	return r.inner.Close()
 }
 
 // ---- the bound view ---------------------------------------------------------
@@ -1301,9 +1516,10 @@ type claimBoundDB struct {
 	life   context.Context
 	cancel context.CancelFunc
 
-	mu    sync.Mutex
-	txs   []*sql.Tx
-	stmts []*sql.Stmt
+	mu     sync.Mutex
+	closed bool
+	txs    []*sql.Tx
+	stmts  []*sql.Stmt
 }
 
 // opCtx lets revoke cancel an operation whose result outlives the call
@@ -1320,7 +1536,7 @@ func (d *claimBoundDB) Exec(q string, args ...any) (sql.Result, error) {
 }
 
 func (d *claimBoundDB) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
-	if d.b.revoked.Load() {
+	if d.b.closed() {
 		return nil, ErrClaimSQLRevoked
 	}
 	return d.conn.ExecContext(ctx, q, args...)
@@ -1331,7 +1547,7 @@ func (d *claimBoundDB) Query(q string, args ...any) (*sql.Rows, error) {
 }
 
 func (d *claimBoundDB) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
-	if d.b.revoked.Load() {
+	if d.b.closed() {
 		return nil, ErrClaimSQLRevoked
 	}
 	return d.conn.QueryContext(d.opCtx(ctx), q, args...)
@@ -1348,14 +1564,21 @@ func (d *claimBoundDB) QueryRowContext(ctx context.Context, q string, args ...an
 func (d *claimBoundDB) Begin() (*sql.Tx, error) { return d.BeginTx(context.Background(), nil) }
 
 func (d *claimBoundDB) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
-	if d.b.revoked.Load() {
+	if d.b.closed() {
 		return nil, ErrClaimSQLRevoked
 	}
 	tx, err := d.conn.BeginTx(d.opCtx(ctx), opts)
 	if err != nil {
 		return nil, err
 	}
+	// Registration window: a handle created after closeHandles took its
+	// snapshot is never joined, so release it here.
 	d.mu.Lock()
+	if d.closed || d.b.closed() {
+		d.mu.Unlock()
+		_ = tx.Rollback()
+		return nil, ErrClaimSQLRevoked
+	}
 	d.txs = append(d.txs, tx)
 	d.mu.Unlock()
 	return tx, nil
@@ -1366,36 +1589,60 @@ func (d *claimBoundDB) Prepare(q string) (*sql.Stmt, error) {
 }
 
 func (d *claimBoundDB) PrepareContext(ctx context.Context, q string) (*sql.Stmt, error) {
-	if d.b.revoked.Load() {
+	if d.b.closed() {
 		return nil, ErrClaimSQLRevoked
 	}
-	st, err := d.conn.PrepareContext(ctx, q)
+	st, err := d.conn.PrepareContext(context.WithValue(ctx, claimViewStmt{}, true), q)
 	if err != nil {
 		return nil, err
 	}
 	d.mu.Lock()
+	if d.closed || d.b.closed() {
+		d.mu.Unlock()
+		_ = st.Close()
+		return nil, ErrClaimSQLRevoked
+	}
 	d.stmts = append(d.stmts, st)
 	d.mu.Unlock()
 	return st, nil
 }
 
-// revoke ends the scope: later commits and writes are refused, open
-// transactions are rolled back (so a retained *sql.Tx cannot pin the pool or
-// replay a permit), statements are closed, the permits are cleared and proven
-// gone, and the connection goes back to the pool.
-func (d *claimBoundDB) revoke() error {
-	d.b.revoked.Store(true)
+// closeHandles rolls back open transactions (so a retained *sql.Tx cannot
+// pin the pool or replay a permit) and closes statements. A transaction still
+// open here lost its writes to that rollback, so it is reported: the scope
+// must not succeed, and a batch must not commit its receipt. Cleanup failures
+// are reported too.
+func (d *claimBoundDB) closeHandles() error {
 	d.mu.Lock()
+	d.closed = true
 	txs, stmts := d.txs, d.stmts
 	d.txs, d.stmts = nil, nil
 	d.mu.Unlock()
+	var errs []error
 	for _, tx := range txs {
-		_ = tx.Rollback()
+		switch err := tx.Rollback(); {
+		case err == nil:
+			errs = append(errs, fmt.Errorf("%w: transaction left open when the scope ended was rolled back", ErrClaimSQLScope))
+		case !errors.Is(err, sql.ErrTxDone):
+			errs = append(errs, err)
+		}
 	}
 	for _, st := range stmts {
-		_ = st.Close()
+		if err := st.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	d.cancel()
+	return errors.Join(errs...)
+}
+
+// revoke ends the scope: later commits and writes are refused, handles are
+// closed, the permits are cleared and proven gone, and the connection goes
+// back to the pool.
+
+func (d *claimBoundDB) revoke() error {
+	d.b.revoked.Store(true)
+	herr := d.closeHandles()
 	err := d.conn.Raw(func(dc any) error {
 		c, ok := dc.(*claimConn)
 		if !ok {
@@ -1403,8 +1650,7 @@ func (d *claimBoundDB) revoke() error {
 		}
 		return c.unbind(d.b)
 	})
-	_ = d.conn.Close()
-	return err
+	return errors.Join(herr, err, d.conn.Close())
 }
 
 // ---- Store entry points -----------------------------------------------------
@@ -1433,21 +1679,28 @@ func normalizeClaimScopes(in []claimSQLScope) ([]claimSQLScope, error) {
 // withClaimSQL runs fn against a narrow view of the store that may write the
 // given scopes' app rows. On a flag-off store it is just fn(s).
 //
-// Every scope must pass check before fn starts, and check runs again before
-// every write and before every commit that wrote; a failing scope stops
-// mutating immediately. The view holds the pool's connection for the duration,
-// so fn must use only the *Store it is given (an outer store call waits for
-// that connection until its context ends), and neither fn nor check may call
-// withClaimSQL again. Transactions, statements and rows from the view die when
+// Every scope must pass the remote check before the connection is acquired.
+// Context, deadline and local capability checks guard each write and commit. The view holds the pool's connection for the duration,
+// so fn must use only the *Store it is given (an outer store call from fn's
+// goroutine is refused with errOuterStoreInView; one from a goroutine fn
+// starts waits for that connection until its context ends), and neither fn
+// nor check may call withClaimSQL again. Transactions, statements and rows from the view die when
 // fn returns.
-func (s *Store) withClaimSQL(ctx context.Context, scopes []claimSQLScope, check func(context.Context, claimSQLScope) error, fn func(*Store) error) (err error) {
+func (s *Store) withClaimSQL(ctx context.Context, scopes []claimSQLScope, check func(context.Context, claimSQLScope) error, fn func(*Store) error) error {
+	return s.withPreparedClaimSQL(ctx, scopes, check, func(ctx context.Context, _ claimSQLScope) error { return ctx.Err() }, nil, false, fn)
+}
+
+func (s *Store) withPreparedClaimSQL(ctx context.Context, scopes []claimSQLScope, check, local func(context.Context, claimSQLScope) error, receipts []hostops.SQLReceiptScope, batch bool, fn func(*Store) error) (err error) {
 	if s.gate == nil {
 		return fn(s)
 	}
 	if s.bound != nil {
 		return fmt.Errorf("%w: nested withClaimSQL", ErrClaimSQLScope)
 	}
-	if fn == nil || check == nil || len(scopes) == 0 {
+	if s.outerInsideView() {
+		return errOuterStoreInView
+	}
+	if fn == nil || check == nil || local == nil || len(scopes) == 0 {
 		return fmt.Errorf("%w: scopes, check and fn are required", ErrClaimSQLScope)
 	}
 	scopes, err = normalizeClaimScopes(scopes)
@@ -1473,7 +1726,7 @@ func (s *Store) withClaimSQL(ctx context.Context, scopes []claimSQLScope, check 
 			}
 		}
 	}
-	b := &claimBinding{ctx: ctx, scopes: scopes, check: check, dead: make([]bool, len(scopes))}
+	b := &claimBinding{ctx: ctx, scopes: scopes, check: local, deadline: time.Now().Add(hostops.SQLTransactionLifetime), batch: batch, receipts: receipts, dead: make([]bool, len(scopes))}
 	berr := conn.Raw(func(dc any) error {
 		c, ok := dc.(*claimConn)
 		if !ok {
@@ -1490,12 +1743,30 @@ func (s *Store) withClaimSQL(ctx context.Context, scopes []claimSQLScope, check 
 	vs := *s
 	vs.db = view
 	vs.bound = b
+	s.gate.viewG.Store(goroutineID())
 	defer func() {
-		if rerr := view.revoke(); rerr != nil && err == nil {
-			err = rerr
+		s.gate.viewG.Store(0)
+		err = errors.Join(err, view.revoke())
+		if !batch {
+			// A batch reports this from endBatch, before its receipt.
+			err = errors.Join(err, b.lostErr())
 		}
 	}()
-	return fn(&vs)
+	if batch {
+		if err = conn.Raw(func(dc any) error { return dc.(*claimConn).beginBatch(ctx, b) }); err != nil {
+			return err
+		}
+	}
+	err = fn(&vs)
+	if batch {
+		// Seal before joining: from here no public handle reaches the driver,
+		// whether retained, concurrent or already queued on the connection.
+		// endBatch then commits under authorizeCommit alone.
+		b.sealed.Store(true)
+		err = errors.Join(err, view.closeHandles())
+		err = errors.Join(err, conn.Raw(func(dc any) error { return dc.(*claimConn).endBatch(b, err == nil) }))
+	}
+	return err
 }
 
 // bootDB is the trusted, unvetted handle for idempotent schema checks and
@@ -1508,6 +1779,9 @@ func (s *Store) claimGated() bool { return s.gate != nil }
 
 // OpenGated opens the console DB with the structural SQL gate armed. Open is
 // unchanged and stays the flag-off path.
+// Claim-mode SQL requires FS_IOC_GETFSUUID on the console DB filesystem:
+// Linux 6.5+ with ext4, xfs or btrfs; tmpfs does not support it. Carloku's
+// console must be checked before the flag goes on.
 func OpenGated(path string) (*Store, error) {
 	return openGated(path, path, claimSQLTables, func(s *Store) error {
 		if err := s.migrate(); err != nil {
@@ -1523,7 +1797,7 @@ func openGated(path, dsn string, tables map[string]claimSQLTable, migrate func(*
 			return nil, err
 		}
 	}
-	g := &claimGate{d: &sqlite.Driver{}, dsn: dsn}
+	g := &claimGate{d: &sqlite.Driver{}, dsn: dsn, path: path}
 	g.d.RegisterConnectionHook(g.hook)
 	pool := sql.OpenDB(claimConnector{g: g})
 	boot := sql.OpenDB(claimConnector{g: g, trusted: true})
@@ -1539,11 +1813,22 @@ func openGated(path, dsn string, tables map[string]claimSQLTable, migrate func(*
 		return nil, err
 	}
 	s := newStore(pool)
+	s.db = claimOuterDB{DB: pool, g: g}
 	s.rawBoot, s.gate = boot, g
 	// Trusted boot seam: unarmed, so migrations may run DDL and seed rows.
 	if err = migrate(s); err != nil {
 		return nil, err
 	}
+	if g.physical, err = sqlPhysicalIdentity(path); err != nil {
+		return nil, err
+	}
+	if g.instance, err = sqlInstance(); err != nil {
+		return nil, err
+	}
+	if err = initSQLReceipts(boot, g.instance); err != nil {
+		return nil, err
+	}
+	tables = cloneSQLReceiptTables(tables)
 	present, err := claimSQLCensus(boot, tables)
 	if err != nil {
 		return nil, err

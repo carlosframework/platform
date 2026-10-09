@@ -1915,6 +1915,21 @@ carlos system update --channel stable --spread 10m
 carlos system rollback --channel stable
 ```
 
+#### Cancel an unpublished activation
+
+If an unpublished platform update holds its channel, an ops account owner or
+system operator can cancel that reservation:
+
+```sh
+carlos system cancel-activation --channel stable --activation ACTIVATION_ID
+```
+
+Use the activation ID from the refused update or rollback. The command confirms
+before cancelling; use `--yes` for an already reviewed automation. Cancellation
+prevents a delayed publication from taking effect. It does not change a box's
+release. A published activation stays held until its boxes complete or valid
+fencing evidence excludes them.
+
 #### Instance layout
 
 Every instance the activator runs used to live in one shared directory as one user, where it could read its neighbours' files. `layout migrate` moves them out: each instance gets its own directory and, from its next wake, its own mount and pid namespace, where it sees its own files and nothing else. An instance that is asleep is moved at once; one that is awake is left for up to an hour to go to sleep, then stopped briefly and moved. `--force` skips the hour. `--box` scopes the request to one box, so a fleet moves one box at a time with `carlos status --layout` showing each box's rows turn `nested`. Once a box's layout is `nested`, a newly provisioned instance on it starts out `nested`; it is never created in the shared directory first.
@@ -1954,6 +1969,10 @@ console executable and its `.prev` recovery image in place.
 image before starting `apply`, `recover`, `edge` or `console`. Once armed,
 the local floor remains enforced independently of `CARLOS_HOST_CLAIM`.
 The member command remains `carlos ops host resolve`.
+
+#### carlos system journal-migrate
+
+Before starting claim-enabled services on a box with legacy journals, stop the edge and agent. Run `carlos system journal-migrate` as root with `CARLOS_HOST_CLAIM=1` and the deployment environment loaded. The command imports journals only when signed root stop evidence verifies them. It leaves the original files in place. After migration, root ignores changed legacy files and logs an alert. Keep the migration marker.
 
 #### Deployment-wide object scanning
 

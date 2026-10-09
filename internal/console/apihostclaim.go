@@ -58,7 +58,7 @@ func (s *Server) handleAPIHostResolveInspect(w http.ResponseWriter, r *http.Requ
 	if in.Action == "readmit" {
 		ref, b, err := svc.Directory.Resolve(r.Context(), in.Box)
 		if err != nil {
-			jsonError(w, 409, err.Error())
+			writeClaimResponseError(w, err)
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]any{"box": ref, "enrollment": b.Enrollment, "revision": b.QuarantineRevision, "loss_ids": b.LossIDs})
@@ -70,7 +70,7 @@ func (s *Server) handleAPIHostResolveInspect(w http.ResponseWriter, r *http.Requ
 	}
 	inspected, err := svc.Inspect(r.Context(), actor, r.PathValue("host"), in.Box)
 	if err != nil {
-		jsonError(w, 409, err.Error())
+		writeClaimResponseError(w, err)
 		return
 	}
 	json.NewEncoder(w).Encode(inspected)

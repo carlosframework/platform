@@ -63,7 +63,11 @@ func (a ClaimAssembly) bindClaimWakeStop() {
 		pending := a.Wake.get(captured.Host)
 		if pending != nil {
 			current, _ := pending.snapshot()
-			if sameStopWriter(current, captured) {
+			// Root has already stopped this exact session. Its pending
+			// checkpoint may have advanced since capture; either observation
+			// order identifies the same stopped lease, never a new session.
+			reaches := a.stopReaches()
+			if sameStopWriter(current, captured, reaches) || sameStopWriter(captured, current, reaches) {
 				return a.Wake.release(ctx, captured.Host, pending)
 			}
 		}
@@ -147,7 +151,7 @@ func (a ClaimAssembly) stopRetryAttempt(ctx context.Context, o hostclaim.Observe
 	default:
 		return err
 	}
-	_, err = a.collectCapturedStop(ctx, o, local, owner)
+	_, err = a.collectCapturedStop(ctx, o, local, owner, false)
 	return err
 }
 
@@ -184,11 +188,11 @@ func (a ClaimAssembly) stopCapturedSession(ctx context.Context, captured hostcla
 	if len(launches) == 0 {
 		// Nothing is journaled. Request this controller's tuple; root refuses it
 		// unless its own records prove the stop. Absence is never emptiness.
-		_, err = a.collectCapturedStop(ctx, captured, local, claimLaunchOwner{BootID: local.BootID, ControllerID: local.ControllerID})
+		_, err = a.collectCapturedStop(ctx, captured, local, claimLaunchOwner{BootID: local.BootID, ControllerID: local.ControllerID}, true)
 		return err
 	}
 	for _, in := range launches {
-		if _, err := a.collectCapturedStop(ctx, captured, local, ownerOf(in)); err != nil {
+		if _, err := a.collectCapturedStop(ctx, captured, local, ownerOf(in), true); err != nil {
 			return err
 		}
 	}
@@ -236,7 +240,7 @@ func (a ClaimAssembly) collectRetirementStop(ctx context.Context, row registry.R
 	if len(launches) != 1 {
 		return hostguard.FenceTarget{}, hostbox.ErrChanged
 	}
-	result, err := a.collectCapturedStop(ctx, captured, local, ownerOf(launches[0]))
+	result, err := a.collectCapturedStop(ctx, captured, local, ownerOf(launches[0]), false)
 	if err != nil {
 		return hostguard.FenceTarget{}, err
 	}
@@ -246,7 +250,7 @@ func (a ClaimAssembly) collectRetirementStop(ctx context.Context, row registry.R
 	return result.Target, nil
 }
 
-func (a ClaimAssembly) collectCapturedStop(ctx context.Context, captured hostclaim.Observed, local claimStopLocal, owner claimLaunchOwner) (StopResult, error) {
+func (a ClaimAssembly) collectCapturedStop(ctx context.Context, captured hostclaim.Observed, local claimStopLocal, owner claimLaunchOwner, writerSession bool) (StopResult, error) {
 	if captured.Claim == nil || captured.Claim.Holder == nil {
 		return StopResult{}, hostbox.ErrChanged
 	}
@@ -260,13 +264,15 @@ func (a ClaimAssembly) collectCapturedStop(ctx context.Context, captured hostcla
 	if err != nil {
 		return StopResult{}, err
 	}
-	if !sameStopWriter(captured, observed) {
+	if !sameStopWriter(captured, observed, a.stopReaches()) {
 		return StopResult{}, hostbox.ErrChanged
 	}
 	actor := local.Actor
 	claim, holder := observed.Claim, observed.Claim.Holder
 	obligation := ""
-	if claim.Op.Kind != hostclaim.KindServing {
+	if id, ok := a.landingWriterStop(claim, actor); writerSession && ok {
+		obligation = id
+	} else if claim.Op.Kind != hostclaim.KindServing {
 		for _, ob := range claim.Obligations {
 			if ob.Kind == "park-local" && ob.Box == actor.Box && ob.Owner == "box:"+actor.Box && ob.Op == claim.Op.ID {
 				if obligation != "" {
@@ -309,6 +315,38 @@ func (a ClaimAssembly) collectCapturedStop(ctx context.Context, captured hostcla
 	}
 	return validateTransportStop(req, result)
 }
-func sameStopWriter(a, b hostclaim.Observed) bool {
-	return claimSameWriter(a, b) && a.Claim.Holder.WriterBox == b.Claim.Holder.WriterBox && a.Claim.Holder.Location == b.Claim.Holder.Location
+
+// sameStopWriter reports whether b, observed at or after a, names a's writer
+// session for a stop or a lease release. reaches compares the phases; nil
+// requires the same phase, as main did.
+func sameStopWriter(a, b hostclaim.Observed, reaches func(kind, from, to string) bool) bool {
+	return claimSameWriter(a, b, reaches) && a.Claim.Holder.WriterBox == b.Claim.Holder.WriterBox && a.Claim.Holder.Location == b.Claim.Holder.Location
+}
+
+// stopReaches is the teardown's phase predicate once the moves C1 session
+// table is bound (Wake.Continue). Stopping a session grants it nothing, so it
+// is not M9's adjacency: a probe admitted at probing whose op reached
+// committed unseen is still stopped and released as itself (R1). A step back
+// never matches. Write authority keeps Wake.Continue.
+func (a ClaimAssembly) stopReaches() func(kind, from, to string) bool {
+	if a.Wake == nil || a.Wake.Continue == nil {
+		return nil
+	}
+	return hostclaim.SessionReaches
+}
+
+// landingWriterStop is the stop authority for this box's own current landing
+// writer, at probing, probed or committed (claim Plan 9 D4): before a
+// restarted probe or a cold wake after the open is admitted, the predecessor
+// is that writer, and no park-local chore exists or is needed for it. The
+// request keeps the op and phase and names the writer session instead of a
+// chore; root's full stop and receipt are unchanged, and the cold handover
+// then finds that receipt for the predecessor session. Bound only with the
+// moves C1 integration (Wake.Continue: CARLOS_HOST_CLAIM and
+// CARLOS_MOVES_PHASE1); otherwise main's park-local requirement stands.
+func (a ClaimAssembly) landingWriterStop(c *hostclaim.Claim, actor hostbox.Actor) (string, bool) {
+	if a.stopReaches() == nil {
+		return "", false
+	}
+	return hostguard.LandingWriterStop(c, actor.Box, actor.Region)
 }

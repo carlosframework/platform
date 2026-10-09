@@ -30,7 +30,8 @@ func TestRegistryRowsArchivesInRetirementJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := hostguard.FenceTarget{Host: route.Host, Incarnation: "inc", Stamp: 7}
-	dir := t.TempDir()
+	// Created by the retirement itself, 0700 whatever the test umask.
+	dir := filepath.Join(t.TempDir(), "journal")
 	acks := 0
 	r := TypedRetirement{JournalDir: dir, Authority: &cleanupAuthority{}, Filesystem: noFiles{}, Rows: RegistryRows{Registry: reg, Inventory: in}, Ack: func(context.Context, RetirementJournal) error { acks++; return nil }}
 	if err = r.Run(context.Background(), target, intent); err != nil {

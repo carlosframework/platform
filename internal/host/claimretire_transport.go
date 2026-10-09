@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"time"
 
@@ -22,10 +21,12 @@ import (
 )
 
 type ClaimRootHTTP struct {
-	Launches  *hostbox.LaunchJournal
-	Stop      ClaimStopHTTP
-	Reconcile hostbox.ReconcileAdapter
-	Roots     map[string]string
+	RequireNewWork func(context.Context) error
+	Journals       *hostbox.JournalService
+	Launches       *hostbox.LaunchJournal
+	Stop           ClaimStopHTTP
+	Reconcile      hostbox.ReconcileAdapter
+	Roots          map[string]string
 }
 
 func (h ClaimRootHTTP) RecoverPending(ctx context.Context) error {
@@ -37,27 +38,11 @@ func (h ClaimRootHTTP) RecoverPending(ctx context.Context) error {
 	if err := h.Stop.RecoverPending(ctx); err != nil {
 		return err
 	}
-	entries, err := os.ReadDir(h.Reconcile.Retirement.JournalDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+	journals, err := hostbox.SavedRetirementJournals(h.Reconcile.Retirement.JournalDir)
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
-			continue
-		}
-		body, err := os.ReadFile(filepath.Join(h.Reconcile.Retirement.JournalDir, entry.Name()))
-		if err != nil {
-			return err
-		}
-		var journal hostbox.RetirementJournal
-		decoder := json.NewDecoder(bytes.NewReader(body))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&journal) != nil || decoder.Decode(new(any)) != io.EOF || journal.Target == nil || journal.ID+".json" != entry.Name() {
-			return hostbox.ErrTypedJournal
-		}
+	for _, journal := range journals {
 		if err = h.retire(ctx, *journal.Target); err != nil {
 			return err
 		}
@@ -65,7 +50,7 @@ func (h ClaimRootHTTP) RecoverPending(ctx context.Context) error {
 	return nil
 }
 func (h ClaimRootHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/claim/retire" && r.URL.Path != "/claim/handover" {
+	if r.URL.Path != "/claim/retire" && r.URL.Path != "/claim/handover" && r.URL.Path != "/claim/journal" {
 		h.Stop.ServeHTTP(w, r)
 		return
 	}
@@ -87,7 +72,17 @@ func (h ClaimRootHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "refused", http.StatusForbidden)
 		return
 	}
+	if r.URL.Path == "/claim/journal" {
+		h.serveJournal(w, r, peer)
+		return
+	}
 	if r.URL.Path == "/claim/handover" {
+		if h.RequireNewWork != nil {
+			if err := h.RequireNewWork(r.Context()); err != nil {
+				http.Error(w, "refused", http.StatusForbidden)
+				return
+			}
+		}
 		h.serveColdHandover(w, r, peer)
 		return
 	}
@@ -140,6 +135,7 @@ func (h ClaimRootHTTP) retire(ctx context.Context, target hostguard.FenceTarget)
 		return hostbox.ErrTypedInventory
 	}
 	a.RemoteRetire = nil
+	a.DataRoot = h.Roots["data"]
 	a.Box = target.Box
 	a.Reconciler.Guard = h.Stop.Coordinator.Guard
 	a.Stop = func(context.Context, registry.Route) (hostguard.FenceTarget, error) { return target, nil }

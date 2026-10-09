@@ -85,7 +85,7 @@ func (h ColdHandover) Run(ctx context.Context, prior hostguard.FenceTarget, next
 	id := "handover-" + ownershipFor(next.Host, next.Incarnation, next.Stamp, next.Box)
 	path := filepath.Join(h.JournalDir, id+".json")
 	var j coldJournal
-	body, err := os.ReadFile(path)
+	body, err := readTrustedJournal(path)
 	if err == nil {
 		if decodeStrict(body, &j) != nil || j.V != 1 || j.ID != id || j.Prior != prior || j.Successor != next || (j.Phase != "prepared" && j.Phase != "parked" && j.Phase != "complete") {
 			return ErrTypedJournal
@@ -116,7 +116,7 @@ func (h ColdHandover) Run(ctx context.Context, prior hostguard.FenceTarget, next
 		barrier.DirectoryRevision = next.DirectoryRevision
 
 		err = h.Guard.CleanupWith(ctx, prior, h.VerifyReceipt, func() error {
-			saved, loadErr := os.ReadFile(path)
+			saved, loadErr := readTrustedJournal(path)
 			if loadErr == nil {
 				var existing coldJournal
 				if decodeStrict(saved, &existing) != nil || existing.ID != id || existing.Prior != prior || existing.Successor != next {
@@ -141,6 +141,9 @@ func (h ColdHandover) Run(ctx context.Context, prior hostguard.FenceTarget, next
 			}
 			if row == nil || !row.ClaimOwnership.Valid() || row.ClaimIncarnation != prior.Incarnation || row.ClaimStamp != prior.Stamp || row.Kind != "instance" || row.Unit != "" || row.Addr != "" || row.Addrs != "" || row.Backing != "" || row.Tunnel != "" || row.Platform || row.Canary || row.Replica {
 				return ErrUnsupported
+			}
+			if err := ValidateAgentInventory(in, row, h.Roots["data"]); err != nil {
+				return err
 			}
 			timers, err := h.Registry.TimersFor(prior.Host)
 			if err != nil {
@@ -168,6 +171,9 @@ func (h ColdHandover) Run(ctx context.Context, prior hostguard.FenceTarget, next
 	}
 	if j.Phase == "complete" {
 		return h.Guard.CompleteColdHandover(ctx, j.Barrier, true, check, func() error { return nil })
+	}
+	if err := ValidateAgentInventory(j.Inventory, &j.Before.Route, h.Roots["data"]); err != nil {
+		return err
 	}
 	if h.afterIntent != nil && j.Phase == "prepared" {
 		if err := h.afterIntent(); err != nil {
@@ -237,7 +243,7 @@ func (h ColdHandover) Run(ctx context.Context, prior hostguard.FenceTarget, next
 		}
 
 		if err = h.Guard.CleanupWith(ctx, prior, h.VerifyReceipt, func() error {
-			current, err := os.ReadFile(path)
+			current, err := readTrustedJournal(path)
 			if err != nil {
 				return err
 			}
@@ -354,7 +360,7 @@ func (h ColdHandover) retireIntended(ctx context.Context, j coldJournal, intende
 	dir := filepath.Join(h.JournalDir, "retired")
 	parker := TypedParker{Roots: h.Roots, ParkedRoots: h.Roots, Incarnation: j.Prior.Incarnation, Host: j.Prior.Host, Retirement: id}
 	want := RetirementInventory{Host: j.Prior.Host, Captured: hostguard.Captured{Incarnation: j.Prior.Incarnation, Stamp: j.Prior.Stamp}, Ownership: j.Before.Route.ClaimOwner}
-	body, err := os.ReadFile(filepath.Join(dir, id+".json"))
+	body, err := readTrustedJournal(filepath.Join(dir, id+".json"))
 	resumed := err == nil
 	if resumed {
 		// The captured identities were decided once, durably, by this
@@ -426,7 +432,7 @@ func (h ColdHandover) retireIntended(ctx context.Context, j coldJournal, intende
 		// anything. Replay must not attribute a newly appearing name to prior.
 		return h.Guard.CleanupWith(ctx, j.Prior, h.VerifyReceipt, func() error {
 			path := filepath.Join(h.JournalDir, j.ID+".json")
-			body, err := os.ReadFile(path)
+			body, err := readTrustedJournal(path)
 			if err != nil {
 				return err
 			}
@@ -462,7 +468,7 @@ func (h ColdHandover) retireIntended(ctx context.Context, j coldJournal, intende
 }
 
 func writeColdJournal(path string, j coldJournal) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := checkTrustedJournalDir(filepath.Dir(path), true); err != nil {
 		return err
 	}
 	body, err := json.Marshal(j)
@@ -494,10 +500,18 @@ func writeColdJournal(path string, j coldJournal) error {
 	return dir.Sync()
 }
 func (j *LaunchJournal) HasInstallationEffects(ctx context.Context, host, incarnation string, stamp uint64) (bool, error) {
+	if j == nil {
+		return false, ErrUnsupported
+	}
+	if j.remote != nil {
+		out, err := journalCall(ctx, j.remote, JournalRequest{Op: "has-effects", Target: hostguard.FenceTarget{Host: host, Incarnation: incarnation, Stamp: stamp}})
+		return out.Found, err
+	}
+
 	if j == nil || j.db == nil {
 		return false, ErrUnsupported
 	}
-	rows, err := j.db.QueryContext(ctx, "SELECT body FROM launches")
+	rows, err := journalExecutorFor(ctx, j.db).QueryContext(ctx, "SELECT body FROM launches")
 	if err != nil {
 		return false, err
 	}
@@ -565,12 +579,12 @@ func coldNamespaceEmpty(roots map[string]string, host string, operational ...str
 }
 
 func (h ColdHandover) Recover(ctx context.Context) error {
-	entries, err := os.ReadDir(h.JournalDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+	entries, err := readTrustedJournalDir(h.JournalDir)
 	if err != nil {
 		return err
+	}
+	if len(entries) == 0 {
+		return nil
 	}
 	pending, err := h.Guard.PendingFences(ctx)
 	if err != nil {
@@ -580,7 +594,7 @@ func (h ColdHandover) Recover(ctx context.Context) error {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
 			continue
 		}
-		body, err := os.ReadFile(filepath.Join(h.JournalDir, entry.Name()))
+		body, err := readTrustedJournal(filepath.Join(h.JournalDir, entry.Name()))
 		if err != nil {
 			return err
 		}

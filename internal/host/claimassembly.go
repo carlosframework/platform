@@ -91,6 +91,8 @@ func WithClaimAssembly(ctx context.Context, a *ClaimAssembly) context.Context {
 // ClaimAssembly owns the concrete wiring. Dependencies retain their contract
 // names so a missing implementation cannot silently become permissive policy.
 type ClaimAssembly struct {
+	Journals            *hostbox.JournalService
+	cleanupEnrollment   *claimCleanupEnrollment
 	RetirementAuthority *hostops.ProductionAuthority
 	Mode                string
 	Producers           *ClaimProducerSet
@@ -150,7 +152,8 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 		return ClaimProviders{}, err
 	}
 	a.Guard.Claims = hostguard.StoreReader{Store: a.Claims}
-	source := hostbox.WorkSource{Guard: a.Guard, Box: actor.Box, Region: actor.Region, Now: time.Now, Policy: a.Policy.Check, Local: a.Identity.Local(a.Local)}
+	// Continue is the moves C1 session table, nil unless both flags are on (D1).
+	source := hostbox.WorkSource{Guard: a.Guard, Box: actor.Box, Region: actor.Region, Now: time.Now, Policy: a.Policy.Check, Local: a.Identity.Local(a.Local), Continue: a.Wake.Continue}
 	a.Reconcile.Reconciler.Claims = a.Claims
 	a.Reconcile.Reconciler.Guard = a.Guard
 	a.Reconcile.Reconciler.Writes = hostwrite.Config{Enabled: true, Selector: source}
@@ -173,6 +176,13 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 	data := hostbox.RequestStore{Store: a.Data, Check: check}
 	writer := hostbox.Writer{Claims: a.Claims, Data: data, Bucket: actor.Bucket, Region: actor.Region, Box: actor.Box, AdmissionEvidence: a.AdmissionEvidence, PublicationEvidence: a.PublicationEvidence, NewID: a.NewID}
 	a.bindClaimWakeStop()
+	if local, ok := a.Local.(*productionClaimLocal); ok {
+		if err := local.bind(ctx, &a); err != nil {
+			return ClaimProviders{}, err
+		}
+		source.Prepare = local.Prepare
+		a.Reconcile.Reconciler.Writes = hostwrite.Config{Enabled: true, Selector: source}
+	}
 	a.Wake.LeaseRegion = actor.Cloud.Region
 	wake := refusingRootWake(actor.Box, a.Claims)
 	if a.Mode == "agent" || a.Mode == "" {
@@ -197,6 +207,12 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 	}}, Enrollment: enrollment, Evidence: a.Evidence}
 	regional, err = hostops.NewClaimRegionalWorker(regional.Regional, enrollment, *a.RetirementAuthority, a.Evidence)
 	if err != nil {
+		return ClaimProviders{}, err
+	}
+	if local, ok := a.Local.(*productionClaimLocal); ok {
+		local.start(ctx)
+	}
+	if err := a.startWakeResetWorker(ctx); err != nil {
 		return ClaimProviders{}, err
 	}
 	return ClaimProviders{Delivery: ClaimTimerDelivery(a.Producers, a.NewID), Selector: source, Wake: wake, Regional: regional, Stop: a.Stop, Provision: a.Provision, Close: a.Close}, nil
@@ -268,7 +284,7 @@ func NewProductionRootClaimStop(ctx context.Context) (http.Handler, error) {
 			return nil, hostwrite.ErrUnavailable
 		}
 	}
-	actor, err := assembly.Identity.Verify(ctx)
+	actor, err := assembly.actorForRoot(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -291,5 +307,5 @@ func NewProductionRootClaimStop(ctx context.Context) (http.Handler, error) {
 	}
 	reconcile := *assembly.Reconcile
 	reconcile.Box, reconcile.Enrollment = actor.Box, actor.Enrollment
-	return ClaimRootHTTP{Launches: assembly.Launches, Stop: stop, Reconcile: reconcile, Roots: assembly.ManagedRoots}, nil
+	return ClaimRootHTTP{Journals: assembly.Journals, RequireNewWork: func(ctx context.Context) error { _, err := assembly.Identity.Verify(ctx); return err }, Launches: assembly.Launches, Stop: stop, Reconcile: reconcile, Roots: assembly.ManagedRoots}, nil
 }

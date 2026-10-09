@@ -1,0 +1,140 @@
+package host
+
+import (
+	"context"
+	"strconv"
+
+	"github.com/carlosframework/platform/internal/hostbox"
+	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// claimAdmissionHandover is the wake's AfterAdmission hook. A landing
+// target's first admission, whose predecessor writer is the move's source on
+// another box, goes to crossBox when the moves C1 integration bound one. Every
+// other admission keeps main's local cold handover, which needs this box's own
+// completed fence receipt for the predecessor session.
+func claimAdmissionHandover(box string, local, crossBox func(context.Context, hostclaim.Observed, hostclaim.Observed) error) func(context.Context, hostclaim.Observed, hostclaim.Observed) error {
+	return func(ctx context.Context, prior, admitted hostclaim.Observed) error {
+		if crossBox != nil && prior.Claim != nil && prior.Claim.Holder != nil && prior.Claim.Op.Kind == hostclaim.KindLanding &&
+			prior.Claim.Holder.WriterBox != "" && prior.Claim.Holder.WriterBox != box {
+			return crossBox(ctx, prior, admitted)
+		}
+		return local(ctx, prior, admitted)
+	}
+}
+
+// claimCrossBoxHandover authorizes a landing target's first cold admission
+// from the sealed cut and the source's stop evidence instead of a local fence
+// receipt (claim Plan 9 D2, moves ruling H2). The target never ran the
+// source's session, so it can never hold that session's fence receipt.
+//
+// Authority: op.exec moves only by a CAS citing stop evidence (claim §4,
+// §6.4a "AdmitWriter"; moves K3, K4). The flip handed op.exec to this box
+// citing stopped-source.json (moves §7.5); the cut journalled the stopped
+// session and the seal (moves §7.4, K13). The admission's coverage is sealed
+// exactly when the seal was built from the stopped database (claim §6.4a
+// "Admissions, coverage and retirement" item 2). The first probe keeps the
+// installation stamp (item 4), so the local record this box initialized for
+// the landing installation is the one the session runs under.
+type claimCrossBoxHandover struct {
+	Guard    hostguard.Guard
+	Evidence release.Store
+	Box      string
+}
+
+func (h claimCrossBoxHandover) After(ctx context.Context, prior, admitted hostclaim.Observed) error {
+	if h.Evidence == nil || h.Box == "" || prior.Claim == nil || prior.Claim.Holder == nil || admitted.Claim == nil || admitted.Claim.Holder == nil || prior.Host != admitted.Host || prior.Absent || admitted.Absent {
+		return hostbox.ErrChanged
+	}
+	seal, err := h.sourceEvidence(ctx, prior)
+	if err != nil {
+		return err
+	}
+	op, old := prior.Claim.Op, prior.Claim.Holder
+	source := op.Intent["source"]
+	next, ac := admitted.Claim.Holder, admitted.Claim
+	if ac.Op.ID != op.ID || ac.Op.Kind != op.Kind || ac.Op.Phase != op.Phase || ac.Op.Exec != h.Box ||
+		next.Incarnation != old.Incarnation || next.Stamp != old.Stamp || next.Session <= old.Session || next.WriterBox != h.Box || len(next.Admissions) == 0 {
+		return hostbox.ErrChanged
+	}
+	predecessor := hostclaim.AdmissionRecord{Session: old.Session, Box: old.WriterBox, Generation: old.Generation}
+	if len(old.Admissions) > 0 {
+		predecessor = old.Admissions[len(old.Admissions)-1]
+	}
+	entry := next.Admissions[len(next.Admissions)-1]
+	if predecessor.Session != old.Session || predecessor.Box != source || entry.Session != next.Session || entry.Box != h.Box ||
+		entry.Mode != "cold" || entry.Generation != next.Generation || entry.Predecessor != predecessor.Generation {
+		return hostbox.ErrChanged
+	}
+	if (entry.Coverage != "sealed" && entry.Coverage != "") || (entry.Coverage == "sealed") != seal.FromDB {
+		return hostbox.ErrChanged
+	}
+	// The kept stamp is this box's active landing installation, and the
+	// admitted session is still the claim's under the guard.
+	return h.Guard.With(ctx, admitted.Host, hostguard.Captured{Incarnation: next.Incarnation, Stamp: next.Stamp}, func(c *hostclaim.Claim) error {
+		if c.Holder.Session != next.Session || c.Holder.Generation != next.Generation || c.Holder.WriterBox != h.Box || c.Op.ID != op.ID || c.Op.Kind != op.Kind || c.Op.Exec != h.Box {
+			return hostbox.ErrChanged
+		}
+		return nil
+	}, func() error { return nil })
+}
+
+func (h claimCrossBoxHandover) sourceEvidence(ctx context.Context, prior hostclaim.Observed) (moves.Seal, error) {
+	if h.Evidence == nil || h.Box == "" || prior.Absent || prior.Claim == nil || prior.Claim.Holder == nil {
+		return moves.Seal{}, hostbox.ErrChanged
+	}
+	op, old := prior.Claim.Op, prior.Claim.Holder
+	source := op.Intent["source"]
+	if op.Kind != hostclaim.KindLanding || op.ID == "" || op.Phase != hostclaim.PhaseLandingProbing || op.Exec != h.Box ||
+		len(op.Participants) != 2 || op.Participants[0] != source || op.Participants[1] != h.Box || op.Intent["target"] != h.Box ||
+		source == "" || source == h.Box || old.WriterBox != source {
+		return moves.Seal{}, hostbox.ErrChanged
+	}
+	cut, err := strconv.ParseUint(op.Journal[hostclaim.JournalCutSession], 10, 64)
+	if err != nil || cut != old.Session {
+		return moves.Seal{}, hostbox.ErrChanged
+	}
+	seal, err := moves.DecodeSeal(op.Journal[hostclaim.JournalSeal])
+	if err != nil || !seal.HasFiles() {
+		return moves.Seal{}, hostbox.ErrChanged
+	}
+	key := op.Journal[hostclaim.JournalEvidenceSource]
+	if key == "" {
+		return moves.Seal{}, hostbox.ErrChanged
+	}
+	report, err := readStoppedReport(ctx, h.Evidence, key)
+	if err != nil {
+		return moves.Seal{}, err
+	}
+	if report.Role != "source" || report.Box != source || report.Host != prior.Host || report.OpID != op.ID || report.Incarnation != old.Incarnation || report.FinalTXID != seal.N {
+		return moves.Seal{}, hostbox.ErrChanged
+	}
+	return seal, nil
+}
+
+func (h claimCrossBoxHandover) Before(ctx context.Context, prior hostclaim.Observed) error {
+	if _, err := h.sourceEvidence(ctx, prior); err != nil {
+		return err
+	}
+	old := prior.Claim.Holder
+	return h.Guard.With(ctx, prior.Host, hostguard.Captured{Incarnation: old.Incarnation, Stamp: old.Stamp}, func(c *hostclaim.Claim) error {
+		if c.Op.ID != prior.Claim.Op.ID || c.Op.Kind != hostclaim.KindLanding || c.Op.Phase != hostclaim.PhaseLandingProbing || c.Op.Exec != h.Box || c.Holder.WriterBox != old.WriterBox || c.Holder.Session != old.Session || c.Holder.Generation != old.Generation {
+			return hostbox.ErrChanged
+		}
+		return nil
+	}, func() error { return nil })
+}
+
+// Cross-box source evidence never substitutes this target's controller tuple
+// for a predecessor that ran on another box. All other shapes keep Stop.
+func claimPredecessorStop(w *ClaimWakeAssembly, box string, crossBox func(context.Context, hostclaim.Observed) error) func(context.Context, hostclaim.Observed) error {
+	return func(ctx context.Context, prior hostclaim.Observed) error {
+		if crossBox != nil && prior.Claim != nil && prior.Claim.Holder != nil && prior.Claim.Op.Kind == hostclaim.KindLanding && prior.Claim.Holder.WriterBox != "" && prior.Claim.Holder.WriterBox != box {
+			return crossBox(ctx, prior)
+		}
+		return w.Stop(ctx, prior)
+	}
+}

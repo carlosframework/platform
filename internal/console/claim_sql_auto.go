@@ -15,6 +15,9 @@ func (s *Store) withAutoAppSQL(ctx context.Context, accountID int64, app, action
 	if app == "" || s.gate == nil || s.bound != nil {
 		return call(s)
 	}
+	if s.outerInsideView() {
+		return errOuterStoreInView
+	}
 	if s.claimSQLAdmit == nil || s.claimBucket == nil {
 		return hostops.ErrContract
 	}
@@ -33,21 +36,31 @@ func (s *Store) withAutoAppSQL(ctx context.Context, accountID int64, app, action
 		}
 		scope := claimSQLScope{AccountID: accountID, App: app, AppID: a.Value.AppID, Mode: claimModeEffect}
 		sqlErr = s.WithAppMutation(pctx, []sqlGrant{permitGrant(pctx, s.claimBucket, acct.Sqid, scope)}, call)
-		// All SQL work has joined here. SQL failure is a local outcome, not an
-		// ambiguous network effect, and cannot retain a deployment-wide lock.
-		return nil
+		// The bound view has released its connection before this returns.
+		// Any unproven failure remains uncertain until local SQL recovery fences it.
+		return sqlErr
 	})
+	// The admission door normally returns the callback's error itself.
+	if err != nil && errors.Is(err, sqlErr) {
+		return err
+	}
 	return errors.Join(sqlErr, err)
 }
 func (s *Store) bindClaimSQLMutations(bucket release.Store) error {
 	if s.gate == nil {
 		return hostops.ErrContract
 	}
-	runner, ok := bucket.(release.AppMutationRunner)
+	runner, ok := bucket.(hostops.SQLIngestRunner)
 	if !ok {
 		return hostops.ErrContract
 	}
 	s.claimBucket = bucket
-	s.claimSQLAdmit = runner.RunAppMutation
+	database, err := s.sqlDatabaseID()
+	if err != nil {
+		return err
+	}
+	s.claimSQLAdmit = func(ctx context.Context, account, app, action string, fn func(context.Context) error) error {
+		return runner.RunSQLIngest(ctx, account, app, action, database, fn)
+	}
 	return nil
 }

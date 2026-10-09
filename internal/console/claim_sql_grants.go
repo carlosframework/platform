@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/release"
@@ -32,9 +33,11 @@ import (
 // sqlGrant is one incarnation a WithAppMutation callback may write, and the
 // authority that must keep holding while it does.
 type sqlGrant struct {
-	scope claimSQLScope
-	kind  string
-	check func(context.Context) error
+	scope    claimSQLScope
+	kind     string
+	check    func(context.Context) error
+	local    func(context.Context) error
+	prepared **hostops.PreparedSQLPermit
 }
 
 // WithAppMutation runs fn on a view of s that may write exactly the granted
@@ -44,9 +47,16 @@ type sqlGrant struct {
 // triggers to bind, so the grants are validated once and fn runs on s. The
 // flag-off console never calls this: NewServer refuses HostClaim on an
 // ungated store, and only claim code builds grants.
-func (s *Store) WithAppMutation(ctx context.Context, grants []sqlGrant, fn func(*Store) error) error {
+func (s *Store) WithAppMutation(ctx context.Context, grants []sqlGrant, fn func(*Store) error) (err error) {
 	if fn == nil || len(grants) == 0 {
 		return fmt.Errorf("%w: grants and fn are required", ErrClaimSQLScope)
+	}
+	// Refuse nesting before any remote preparation runs.
+	if s.bound != nil {
+		return fmt.Errorf("%w: nested WithAppMutation", ErrClaimSQLScope)
+	}
+	if s.outerInsideView() {
+		return errOuterStoreInView
 	}
 	byScope := map[claimSQLScope][]sqlGrant{}
 	scopes := make([]claimSQLScope, 0, len(grants))
@@ -82,7 +92,72 @@ func (s *Store) WithAppMutation(ctx context.Context, grants []sqlGrant, fn func(
 		}
 		return fn(s)
 	}
-	return s.withClaimSQL(ctx, scopes, check, fn)
+	local := func(ctx context.Context, sc claimSQLScope) error {
+		for _, g := range byScope[sc] {
+			if g.local != nil {
+				if err := g.local(ctx); err != nil {
+					return err
+				}
+			}
+		}
+		return ctx.Err()
+	}
+	// Every prepared permit that names a receipt effect is finished on every
+	// path, including a refusal before the connection is bound: the local
+	// fence proves at once that nothing ran, so the effect does not wait out
+	// its registration.
+	var permits []*hostops.PreparedSQLPermit
+	collect := func() {
+		for _, g := range grants {
+			if g.prepared != nil && *g.prepared != nil && !slices.Contains(permits, *g.prepared) {
+				permits = append(permits, *g.prepared)
+			}
+		}
+	}
+	defer func() {
+		if value := recover(); value != nil {
+			for _, p := range permits {
+				if p.Receipt().Effect != "" {
+					_ = p.FinishTransaction(errors.New("SQL callback panicked"))
+				}
+			}
+			panic(value)
+		}
+		for i := len(permits) - 1; i >= 0; i-- {
+			if p := permits[i]; p.Receipt().Effect != "" {
+				err = errors.Join(err, s.finishPreparedSQL(ctx, p, err))
+			}
+		}
+	}()
+	// Prepare all remote checks before borrowing the SQLite connection.
+	for _, sc := range scopes {
+		if err := check(ctx, sc); err != nil {
+			collect()
+			return fmt.Errorf("%w: %w", ErrClaimSQLDenied, err)
+		}
+	}
+	collect()
+	database, err := s.sqlDatabaseID()
+	if err != nil {
+		return err
+	}
+	var receipts []hostops.SQLReceiptScope
+	for _, p := range permits {
+		if err = p.BindTransaction(database); err != nil {
+			return err
+		}
+		r := p.Receipt()
+		seen := false
+		for _, old := range receipts {
+			if old == r {
+				seen = true
+			}
+		}
+		if !seen {
+			receipts = append(receipts, r)
+		}
+	}
+	return s.withPreparedClaimSQL(ctx, scopes, func(context.Context, claimSQLScope) error { return nil }, local, receipts, true, fn)
 }
 
 // readTombstoneVersion is release.ReadAppTombstone plus the marker's exact
@@ -151,9 +226,19 @@ func scopeIn(sc claimSQLScope, mode string) claimSQLScope {
 // methods run ctx-less statements, and a request context must not be able to
 // widen or narrow the permit set mid-callback.
 func permitGrant(pctx context.Context, rd release.Store, sqid string, sc claimSQLScope) sqlGrant {
-	return sqlGrant{scope: scopeIn(sc, claimModeEffect), kind: grantEffect, check: func(context.Context) error {
-		return hostops.RequireAppMutation(pctx, rd, sqid, sc.App, sc.AppID)
-	}}
+	var prepared *hostops.PreparedSQLPermit
+	return sqlGrant{scope: scopeIn(sc, claimModeEffect), kind: grantEffect, prepared: &prepared,
+		check: func(context.Context) error {
+			var err error
+			prepared, err = hostops.PrepareSQLPermit(pctx, rd, sqid, sc.App, sc.AppID)
+			return err
+		},
+		local: func(ctx context.Context) error {
+			if prepared == nil {
+				return hostops.ErrPending
+			}
+			return prepared.Check(ctx)
+		}}
 }
 
 // restoreReceiptCurrent compares immutable incarnation and exact latest
@@ -170,12 +255,13 @@ func restoreReceiptCurrent(a hostops.AppAdmission, r hostops.RestoreMark) bool {
 // The row update also matches the receipt's deleted_at. Capture pctx because
 // contextless Store methods still have to validate the operation's permit.
 func restoreReceiptGrant(pctx context.Context, rd release.Store, sqid string, sc claimSQLScope, r hostops.RestoreMark) sqlGrant {
-	return sqlGrant{scope: scopeIn(sc, claimModeRestore), kind: grantRestore, check: func(ctx context.Context) error {
+	g := permitGrant(pctx, rd, sqid, sc)
+	return sqlGrant{scope: scopeIn(sc, claimModeRestore), kind: grantRestore, local: g.local, prepared: g.prepared, check: func(ctx context.Context) error {
 		a, err := hostops.ReadAdmission(ctx, rd, sqid, sc.App, sc.AppID)
 		if err != nil {
 			return err
 		}
-		if hostops.RequireAppMutation(pctx, rd, sqid, sc.App, sc.AppID) != nil || r.AppID != sc.AppID || !restoreReceiptCurrent(a.Value, r) {
+		if g.check(ctx) != nil || r.AppID != sc.AppID || !restoreReceiptCurrent(a.Value, r) {
 			return hostops.ErrPending
 		}
 		if err := purgeJournalAbsent(ctx, rd, sqid, sc.App); err != nil {
@@ -197,12 +283,13 @@ func restoreReceiptGrant(pctx context.Context, rd release.Store, sqid string, sc
 // columns. The held app operation excludes another console's restore or purge
 // through the entire local check and write; a local DB lock alone cannot.
 func tombstoneGrant(pctx context.Context, rd release.Store, sqid string, sc claimSQLScope, etag string) sqlGrant {
-	return sqlGrant{scope: scopeIn(sc, claimModeTrash), kind: grantTrash, check: func(ctx context.Context) error {
+	g := permitGrant(pctx, rd, sqid, sc)
+	return sqlGrant{scope: scopeIn(sc, claimModeTrash), kind: grantTrash, local: g.local, prepared: g.prepared, check: func(ctx context.Context) error {
 		_, err := hostops.ReadAdmission(ctx, rd, sqid, sc.App, sc.AppID)
 		if err != nil {
 			return err
 		}
-		if hostops.RequireAppMutation(pctx, rd, sqid, sc.App, sc.AppID) != nil {
+		if g.check(ctx) != nil {
 			return hostops.ErrPending
 		}
 		if err := purgeJournalAbsent(ctx, rd, sqid, sc.App); err != nil {

@@ -170,6 +170,11 @@ func (r TypedRetirement) Run(ctx context.Context, target hostguard.FenceTarget, 
 		canonical.StopReceipt = append([]byte(nil), intent.StopReceipt...)
 	}
 	intent = canonical
+	// Root's journal namespace is its own: no symlinked component, and no
+	// directory another principal can write.
+	if err := checkTrustedJournalDir(r.JournalDir, true); err != nil {
+		return err
+	}
 	path := filepath.Join(r.JournalDir, intent.ID+".json")
 	j, err := r.loadOrCreate(path, intent)
 	if err != nil {
@@ -240,12 +245,35 @@ func (r TypedRetirement) Run(ctx context.Context, target hostguard.FenceTarget, 
 	return r.Ack(ctx, j)
 }
 
-func (r TypedRetirement) loadOrCreate(path string, want RetirementJournal) (RetirementJournal, error) {
-	b, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		if err := os.MkdirAll(r.JournalDir, 0o700); err != nil {
-			return RetirementJournal{}, err
+// SavedRetirementJournals lists root's resumable retirement journals. They are
+// read only from a trusted directory and decode strictly; a malformed entry
+// refuses the whole listing.
+func SavedRetirementJournals(dir string) ([]RetirementJournal, error) {
+	entries, err := readTrustedJournalDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []RetirementJournal
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
+			continue
 		}
+		body, err := readTrustedJournal(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return nil, err
+		}
+		var j RetirementJournal
+		if decodeStrict(body, &j) != nil || j.Target == nil || j.ID+".json" != entry.Name() {
+			return nil, ErrTypedJournal
+		}
+		out = append(out, j)
+	}
+	return out, nil
+}
+
+func (r TypedRetirement) loadOrCreate(path string, want RetirementJournal) (RetirementJournal, error) {
+	b, err := readTrustedJournal(path)
+	if errors.Is(err, os.ErrNotExist) {
 		if err := writeJournal(path, want); err != nil {
 			return RetirementJournal{}, err
 		}
@@ -294,6 +322,9 @@ func decodeStrict(b []byte, v any) error {
 func writeJournal(path string, j RetirementJournal) error {
 	b, err := json.Marshal(j)
 	if err != nil {
+		return err
+	}
+	if err := checkTrustedJournalDir(filepath.Dir(path), false); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".retire-*")

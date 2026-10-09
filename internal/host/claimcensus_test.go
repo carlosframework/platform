@@ -25,11 +25,11 @@ import (
 )
 
 func TestClaimProductionCensusInstallsThroughReconciler(t *testing.T) {
-	for _, flag := range []string{"", "1"} {
+	for _, flag := range []string{"", "1", "0"} {
 		for _, mode := range []string{"empty", "fenced"} {
 			name := "flag-off/" + mode
 			if flag != "" {
-				name = "flag-on/" + mode
+				name = "flag-on-" + flag + "/" + mode
 			}
 			t.Run(name, func(t *testing.T) {
 				t.Setenv("CARLOS_HOST_CLAIM", flag)
@@ -192,6 +192,17 @@ func claimCensusBox(t *testing.T) ClaimRuntimeResources {
 			}
 		}
 	}
+	if hostwrite.Enabled(os.Getenv) {
+		// Rollout uses add-wants for this static service, which has no
+		// [Install] section. Model its exact boot link independently.
+		link := filepath.Join(r.UnitsDir, "multi-user.target.wants/carlos-instance-control.service")
+		if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(r.UnitsDir, "carlos-instance-control.service"), link); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, app := range []struct{ acct, ver, app string }{{"acct", "v1", "app"}, {"acct", "v2", "app"}, {"", "v1", "ops"}} {
 		if err := release.StageArtifact(r.OptDir, app.acct, app.ver, app.app, []byte("build "+app.ver)); err != nil {
 			t.Fatal(err)
@@ -297,7 +308,7 @@ func claimCensusMutations(r ClaimRuntimeResources, host string) []claimCensusMut
 			return claimCensusCreate(t, link, func() error { return release.PointLive(r.OptDir, h, "acct", "v1", "app") })
 		}
 	}
-	return []claimCensusMutation{
+	mutations := []claimCensusMutation{
 		{"unknown data file", newFile(filepath.Join(r.DataDir, "unclassified.db"), "old")},
 		{"unknown opt file", newFile(filepath.Join(r.OptDir, "unexplained"), "old")},
 		{"unknown vendor link", newLink(unit("multi-user.target.wants/ssh.service"), "/usr/lib/systemd/system/ssh.service")},
@@ -324,6 +335,25 @@ func claimCensusMutations(r ClaimRuntimeResources, host string) []claimCensusMut
 		{"foreign unit naming the platform", newFile(unit("evil.service"), "[Service]\nExecStart="+release.LiveLink(r.OptDir, "other.example")+"\n")},
 		{"foreign unit naming a managed root", newFile(unit("export.service"), "[Service]\nExecStart=/usr/bin/cp "+filepath.Join(r.DataDir, "registry.db")+" /srv\n")},
 	}
+	rootBoot := unit("multi-user.target.wants/carlos-instance-control.service")
+	rootUnit := unit("carlos-instance-control.service")
+	mutations = append(mutations,
+		claimCensusMutation{"root service under wrong target", newLink(unit("timers.target.wants/carlos-instance-control.service"), rootUnit)},
+		claimCensusMutation{"root service masked", relink(rootUnit, "/dev/null")},
+	)
+	if hostwrite.Enabled(os.Getenv) {
+		mutations = append(mutations,
+			claimCensusMutation{"root boot link to another unit", relink(rootBoot, unit("carlos-edge.service"))},
+			claimCensusMutation{"root boot link to host instance", relink(rootBoot, unit("carlos-app@"+host+".service"))},
+			claimCensusMutation{"root boot relative link", relink(rootBoot, "../carlos-instance-control.service")},
+			claimCensusMutation{"root boot regular file", func(t *testing.T) func() {
+				return claimCensusReplace(t, rootBoot, func() error { return os.WriteFile(rootBoot, []byte("unit"), 0o644) })
+			}},
+		)
+	} else {
+		mutations = append(mutations, claimCensusMutation{"root boot link while flag off", newLink(rootBoot, rootUnit)})
+	}
+	return mutations
 }
 
 func testClaimProductionCensusInstallation(t *testing.T, fenced bool) {

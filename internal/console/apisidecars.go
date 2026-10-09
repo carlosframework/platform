@@ -156,7 +156,7 @@ func (s *Server) handleAPISidecarList(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.HostClaim {
 		pending, err := s.claimPendingViews(ctx, acct.Sqid, app, "sidecar")
 		if err != nil {
-			jsonError(w, http.StatusBadGateway, err.Error())
+			writeClaimResponseError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"sidecars": out, "truncated": truncated, "operations": pending})
@@ -356,7 +356,7 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 			return prepared, err
 		})
 		if err != nil {
-			jsonError(w, http.StatusConflict, err.Error())
+			writeClaimResponseError(w, err)
 			return
 		}
 		defer request.Close()

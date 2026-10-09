@@ -3,6 +3,7 @@ package hostbox
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -21,6 +22,7 @@ type Selection struct {
 }
 
 type WorkSource struct {
+	Prepare     func(context.Context, hostclaim.Observed) error
 	Guard       hostguard.Guard
 	Box, Region string
 	Now         func() time.Time
@@ -28,11 +30,24 @@ type WorkSource struct {
 	Policy func(context.Context, *hostclaim.Claim, Selection, hostwrite.Identity) error
 	// Local checks quarantine, execution deadlines and failed cleanup under flock.
 	Local func(context.Context, *hostclaim.Claim, Selection) error
+	// Continue reports whether a selection last checked at one op phase may
+	// keep working at another (hostclaim.SessionObserves). Nil keeps main's rule:
+	// any phase change ends the selection. Only the moves C1 integration sets
+	// it, and only with CARLOS_HOST_CLAIM and CARLOS_MOVES_PHASE1 both on.
+	Continue func(kind, from, to string) bool
 }
 
 type selectedWork struct {
 	source    WorkSource
 	selection Selection
+	// checked is the op phase of the last claim a With check accepted. The
+	// selection's own Phase stays the selected one for Policy and Local.
+	checked *checkedPhase
+}
+
+type checkedPhase struct {
+	mu    sync.Mutex
+	phase string
 }
 
 func (s WorkSource) Select(ctx context.Context, host, action string) (hostwrite.Work, error) {
@@ -50,18 +65,23 @@ func (s WorkSource) Select(ctx context.Context, host, action string) (hostwrite.
 	if obs.Absent || obs.Host != host || obs.Claim == nil || obs.Claim.Holder == nil || obs.Claim.Host != host {
 		return nil, ErrChanged
 	}
+	if s.Prepare != nil {
+		if err := s.Prepare(ctx, obs); err != nil {
+			return nil, err
+		}
+	}
 	c := obs.Claim
 	if c.Holder.Incarnation != captured.Incarnation || c.Holder.Stamp != captured.Stamp || captured.Stamp == 0 {
 		return nil, ErrChanged
 	}
-	w := selectedWork{source: s, selection: Selection{Host: host, Action: action, Box: s.Box, Region: s.Region, Captured: captured, Kind: c.Op.Kind, Op: c.Op.ID, Phase: c.Op.Phase, Generation: c.Holder.Generation, Session: c.Holder.Session}}
+	w := selectedWork{source: s, selection: Selection{Host: host, Action: action, Box: s.Box, Region: s.Region, Captured: captured, Kind: c.Op.Kind, Op: c.Op.ID, Phase: c.Op.Phase, Generation: c.Holder.Generation, Session: c.Holder.Session}, checked: &checkedPhase{phase: c.Op.Phase}}
 	return w, nil
 }
 
 func (w selectedWork) With(ctx context.Context, identity hostwrite.Identity, fn func() error) error {
 	s, selected := w.source, w.selection
 	return s.Guard.With(ctx, selected.Host, selected.Captured, func(c *hostclaim.Claim) error {
-		if c.Op.Kind != selected.Kind || c.Op.ID != selected.Op || c.Op.Phase != selected.Phase || c.Holder.Stamp != selected.Captured.Stamp || c.Holder.Session != selected.Session || c.Holder.Generation != selected.Generation {
+		if c.Op.Kind != selected.Kind || c.Op.ID != selected.Op || !s.continues(selected.Kind, w.checked.get(), c.Op.Phase) || c.Holder.Stamp != selected.Captured.Stamp || c.Holder.Session != selected.Session || c.Holder.Generation != selected.Generation {
 			return ErrChanged
 		}
 		switch selected.Action {
@@ -73,8 +93,39 @@ func (w selectedWork) With(ctx context.Context, identity hostwrite.Identity, fn 
 		if err := s.Local(ctx, c, selected); err != nil {
 			return err
 		}
-		return s.Policy(ctx, c, selected, identity)
+		if err := s.Policy(ctx, c, selected, identity); err != nil {
+			return err
+		}
+		return w.checked.advance(func(from string) bool { return s.continues(selected.Kind, from, c.Op.Phase) }, c.Op.Phase)
 	}, fn)
+}
+
+func (p *checkedPhase) get() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.phase
+}
+
+// advance records phase as checked if it still continues from the last
+// checked phase. A concurrent check that already moved on refuses this one.
+func (p *checkedPhase) advance(continues func(from string) bool, phase string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !continues(p.phase) {
+		return ErrChanged
+	}
+	p.phase = phase
+	return nil
+}
+
+// continues binds the selection to op id, kind, session, stamp and generation.
+// Its phase may only take a forward step the configured table allows from the
+// last phase a check accepted, so a skipped or backward step ends it.
+func (s WorkSource) continues(kind, from, to string) bool {
+	if s.Continue == nil {
+		return from == to
+	}
+	return s.Continue(kind, from, to)
 }
 
 // Serving permits ordinary host writes only. Operations need their own policy.

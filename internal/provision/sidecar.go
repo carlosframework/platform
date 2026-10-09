@@ -69,6 +69,8 @@ type SidecarManifest struct {
 // identity is never guessed at, the same discipline GetRecord applies to
 // instances.
 type SidecarRecord struct {
+	// RecordSeq is advanced by every record writer once present; absent is legacy zero.
+	RecordSeq   uint64    `json:"record_seq,omitempty"`
 	Acquisition string    `json:"acq,omitempty"`
 	Schema      int       `json:"schema"` // 1
 	Name        string    `json:"name"`
@@ -325,7 +327,7 @@ func CreateSidecarRecord(ctx context.Context, s release.Store, rec SidecarRecord
 	if err != nil {
 		return err
 	}
-	_, err = s.Put(ctx, SidecarRecordKey(rec.Account, rec.App, rec.Name), body, "")
+	_, _, err = WriteRecord(ctx, s, SidecarRecordKey(rec.Account, rec.App, rec.Name), []byte(`{}`), body, "")
 	return err
 }
 

@@ -3,11 +3,13 @@ package host
 import (
 	"bufio"
 	"bytes"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/hostbox"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -43,7 +45,7 @@ func claimDataCensus(dataDir string) []string {
 	// census reads neither. The registry is bootstrap's file, shared by
 	// every host, plus SQLite's sidecars once something has opened it.
 	reg := claimCensusRel(dataDir, filepath.Join(dataDir, "registry.db"))
-	return []string{".hostclaims", "hostguard", hostbox.CensusFile(reg), hostbox.CensusFile(reg + "-wal"), hostbox.CensusFile(reg + "-shm")}
+	return []string{".hostclaims", ".hostexec", "hostguard", hostbox.CensusFile(reg), hostbox.CensusFile(reg + "-wal"), hostbox.CensusFile(reg + "-shm")}
 }
 
 func claimOptCensus(optDir string) []string {
@@ -107,6 +109,11 @@ func claimUnitCensus(unitsDir string) []string {
 		for _, link := range claimUnitInstallLinks(unit, body) {
 			entries = append(entries, hostbox.CensusLink(link, target))
 		}
+	}
+	if hostwrite.Enabled(os.Getenv) && slices.Contains(names, claimControlUnit) {
+		// Claim rollout uses add-wants to start the static root service at
+		// boot. Its unit has no [Install] metadata to derive this link from.
+		entries = append(entries, hostbox.CensusLink("multi-user.target.wants/"+claimControlUnit, filepath.Join(unitsDir, claimControlUnit)))
 	}
 	return entries
 }

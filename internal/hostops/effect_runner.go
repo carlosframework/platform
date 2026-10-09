@@ -128,22 +128,8 @@ func (r EffectRunner) Issue(ctx context.Context, e Effect) (context.Context, fun
 			// A transport error does not prove the server did not act.
 			state = "uncertain"
 		}
-		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-		defer cancel()
-		// The outcome is known now and only now: a lost CAS against a routine
-		// renewal or a sibling effect re-reads and re-applies (bounded), so
-		// the effect does not stay "issued" for want of one retry. Settle
-		// needs no live registration: advanceEffect checks the owner only.
-		decided := false
-		if _, saveErr := r.w.retryAdmission(saveCtx, r.account, r.app, r.appID, AdmissionObserved{}, func(v *AppAdmission) error {
-			if cur, ok := v.Effects[e.ID]; ok && cur.State == "complete" && (cur.State != state || cur.ResultReference != result) {
-				// Recovery already decided this effect (restore receipt, gate
-				// reconciliation). Its decision stands; never overwrite it.
-				decided = true
-				return errSettledElsewhere
-			}
-			return advanceEffect(v, e.ID, r.owner, state, result)
-		}); saveErr != nil && !decided {
+		decided, saveErr := r.saveSettlement(ctx, e.ID, "", state, result)
+		if saveErr != nil && !decided {
 			return errors.Join(callErr, saveErr)
 		}
 		if decided {
@@ -158,6 +144,56 @@ func (r EffectRunner) Issue(ctx context.Context, e Effect) (context.Context, fun
 		return nil
 	}
 	return issuedCtx, settle, nil
+}
+
+// saveSettlement records a settle step's outcome for effect id. The outcome
+// is known now and only now: a lost CAS against a routine renewal or a
+// sibling effect re-reads and re-applies (bounded), so the effect does not
+// stay "issued" for want of one retry. Settle needs no live registration:
+// advanceEffect checks the owner only. A non-empty from is the only state
+// the effect may leave. decided reports that recovery already recorded a
+// different complete decision, which stands.
+func (r EffectRunner) saveSettlement(ctx context.Context, id, from, state, result string) (decided bool, err error) {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	defer cancel()
+	_, err = r.w.retryAdmission(saveCtx, r.account, r.app, r.appID, AdmissionObserved{}, func(v *AppAdmission) error {
+		cur, ok := v.Effects[id]
+		if ok && cur.State == "complete" && (cur.State != state || cur.ResultReference != result) {
+			// Recovery already decided this effect (restore receipt, gate
+			// reconciliation). Its decision stands; never overwrite it.
+			decided = true
+			return errSettledElsewhere
+		}
+		if from != "" && ok && cur.State != from && cur.State != state {
+			return ErrPending
+		}
+		if cur.State == "prepared" && cur.Owner == r.owner && cur.OperationID == r.operation && cur.Action == sqlIngestAction && state == "complete" && result == "sql-fenced" {
+			// SQL's durable fence blocks a delayed issued CAS from ever reaching a
+			// write. Superseding prepared also makes that CAS refuse immediately.
+			cur.State, cur.ResultReference = state, result
+			v.Effects[id] = cur
+			return nil
+		}
+		return advanceEffect(v, id, r.owner, state, result)
+	})
+	return decided, err
+}
+
+// resolveUncertain is the settle step for a move-start effect that Issue
+// left uncertain, once ResolveMoveStart has had the bucket decide its record
+// Put: complete with the move id, or "not-applied". It is scoped to this
+// runner's own registration and to that one action. An exclusive runner,
+// another operation, owner or action refuses, and only an uncertain effect
+// (or one already holding this same decision) is written.
+func (r EffectRunner) resolveUncertain(ctx context.Context, e Effect, result string) error {
+	if r.w == nil || r.exclusive || r.operation == "" || e.Action != moveStartAction || e.OperationID != r.operation || e.AppID != r.appID || e.Owner != r.owner || result == "" {
+		return ErrContract
+	}
+	decided, err := r.saveSettlement(ctx, e.ID, "uncertain", "complete", result)
+	if decided {
+		return errSettledElsewhere
+	}
+	return err
 }
 
 // Run issues e, calls issue exactly once with the permitted context, joins

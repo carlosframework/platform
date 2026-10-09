@@ -1,0 +1,409 @@
+package host
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"time"
+
+	"crypto/ecdh"
+	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/boxid"
+	"github.com/carlosframework/platform/internal/genselect"
+	"github.com/carlosframework/platform/internal/hostactors"
+	"github.com/carlosframework/platform/internal/hostbox"
+	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostfloor"
+	"github.com/carlosframework/platform/internal/hostguard"
+	"github.com/carlosframework/platform/internal/hostops"
+	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/park"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/version"
+)
+
+// ClaimProductionMoveSources are the moves-owned C8 and regional contracts.
+// They do not grant local process or roster authority. Group D's public owner
+// and OperationAttempts signatures are unchanged.
+type ClaimProductionMoveSources interface {
+	Open(context.Context, release.Store, lease.VersionedStore, hostbox.Actor) (ClaimMovesOwners, ClaimFilesManifest, error)
+	View(context.Context, hostclaim.Observed) (park.View, error)
+	VerifyRetirement(context.Context, hostclaim.Observed, []lease.ObjectVersion) (string, time.Time, error)
+	LeaseSet(context.Context, string, string) ([]string, error)
+	Close(context.Context) error
+}
+
+var claimMoveSources struct {
+	sync.Mutex
+	Source ClaimProductionMoveSources
+}
+
+func RegisterProductionClaimMoveSources(s ClaimProductionMoveSources) error {
+	claimMoveSources.Lock()
+	defer claimMoveSources.Unlock()
+	if s == nil || claimMoveSources.Source != nil {
+		return hostwrite.ErrUnavailable
+	}
+	claimMoveSources.Source = s
+	return nil
+}
+
+// ProductionClaimOwnerProvider constructs claim-owned authority directly. Only
+// C8 and the moves regional snapshot/lease inventory come from the moves owner.
+type ProductionClaimOwnerProvider struct{}
+
+func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store release.Store, r ClaimRuntimeResources) (ClaimOwnerBindings, error) {
+	var out ClaimOwnerBindings
+	if store == nil || r.Registry == nil || (r.Mode != "agent" && r.Mode != "adopt" && r.Mode != "instance-control") {
+		return out, hostwrite.ErrUnavailable
+	}
+	pub, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
+	if err != nil {
+		return out, err
+	}
+	enrollment, err := hostfloor.ReadEnrollment("/etc/carlos/host-actor.json")
+	if err != nil {
+		return out, err
+	}
+	directory := hostactors.Directory{Store: store, PublicKey: pub, Bucket: os.Getenv("CARLOS_DEPLOYMENT_BUCKET")}
+	roster, err := directory.Read(ctx)
+	if err != nil {
+		return out, err
+	}
+	row, ok := roster.Roster.Boxes[enrollment.Box]
+	if !ok || row.Enrollment != enrollment.Enrollment || row.Cloud.InstanceID != enrollment.InstanceID {
+		return out, hostbox.ErrChanged
+	}
+	certs, err := boxid.EmbeddedCerts()
+	if err != nil {
+		return out, err
+	}
+	dataBucket := os.Getenv("CARLOS_HIBERNATE_BUCKET")
+	if dataBucket == "" {
+		return out, hostwrite.ErrUnavailable
+	}
+	authority := productionClaimRoster{Directory: directory, DataBucket: dataBucket, FloorDir: filepath.Join(r.OptDir, "system", "guard")}
+	out.Identity = hostbox.IdentityProvider{AWSRegion: row.Cloud.Region, Account: row.Cloud.Account, Box: row.BoxID, Region: row.Region, Bucket: dataBucket, Namespace: row.Namespace, Certs: certs, Roster: authority, Evidence: productionBoxEvidence{store}}
+	var actor hostbox.Actor
+	if r.Mode == "instance-control" {
+		out.cleanupEnrollment, err = verifyClaimCleanupEnrollment(ctx, out.Identity, directory)
+		if err == nil {
+			actor = out.cleanupEnrollment.actor
+		}
+	} else {
+		actor, err = out.Identity.Verify(ctx)
+	}
+	if err != nil {
+		return out, err
+	}
+	if actor.Enrollment != enrollment.Enrollment || actor.Cloud.InstanceID != enrollment.InstanceID {
+		return out, hostbox.ErrChanged
+	}
+	running, err := (hostfloor.Disk{Dir: authority.FloorDir, Bucket: directory.Bucket, PublicKey: pub}).Running(version.Build, runtime.GOOS+"-"+runtime.GOARCH)
+	if err != nil || !running.GuardReady {
+		return out, errors.Join(err, hostfloor.ErrFloor)
+	}
+	for _, dir := range []string{filepath.Join(r.DataDir, ".hostexec"), "/run/carlos/hostexec"} {
+		if err = prepareClaimParticipationDirectory(dir); err != nil {
+			return out, err
+		}
+	}
+	out.RetirementAuthority = &hostops.ProductionAuthority{Store: store, Directory: directory, Now: time.Now}
+	if r.Mode == "instance-control" {
+		out.EvidenceKey, err = readClaimEvidenceKey("/etc/carlos/host-evidence.key")
+		if err != nil {
+			return out, err
+		}
+	}
+	out.Controllers = productionStopControllers{}
+	out.Data, err = lease.NewVersionedS3(ctx, map[string]string{dataBucket: row.Cloud.Region})
+	if err != nil {
+		return out, err
+	}
+	marker, err := newProductionClaimMarkers(ctx, dataBucket, row.Cloud.Region)
+	if err != nil {
+		return out, err
+	}
+	local := &productionClaimLocal{Resources: r, Identity: out.Identity, Directory: directory, Store: store, slots: map[string]*claimParticipation{}}
+	out.Local = local
+	backend := &activator.ExecBackend{DataDir: r.DataDir, OptDir: r.OptDir, Cgroups: r.Manager}
+	// The token mint is the only write this source makes. It runs under the
+	// same guard and claim store the assembly's WorkSource uses.
+	tokens := claimAdminTokens{Guard: hostguard.Guard{DataDir: r.DataDir, Claims: hostguard.StoreReader{Store: store}}, Claims: store, Verify: out.Identity.Verify, Local: out.Identity.Local(local), Policy: hostbox.Policy{Held: hostbox.RegistryHoldPolicy(r.Registry)}.Check, Now: time.Now}
+	out.Serving.Launch = claimServingLaunchSource(backend, tokens)
+	out.Serving.Markers = marker
+	claimMoveSources.Lock()
+	external := claimMoveSources.Source
+	claimMoveSources.Unlock()
+	if external != nil {
+		out.Moves, out.Serving.Files, err = external.Open(ctx, store, out.Data, actor)
+		if err != nil {
+			return out, err
+		}
+	}
+	bindClaimLegacyOwners(&out)
+	out.InputPolicy = func(ctx context.Context, c *hostclaim.Claim, s hostbox.Selection, id hostwrite.Identity) error {
+		if c == nil || c.Holder == nil || c.Op.Kind != hostclaim.KindServing || s.Host != c.Host || s.Captured.Incarnation != c.Holder.Incarnation || s.Captured.Stamp != c.Holder.Stamp {
+			return hostbox.ErrChanged
+		}
+		rt, err := r.Registry.Get(s.Host)
+		if err != nil {
+			return err
+		}
+		if rt == nil {
+			return hostbox.ErrChanged
+		}
+		if id.Config != "" && id.Release == "" {
+			var private *ecdh.PrivateKey
+			if raw := os.Getenv("CARLOS_SECRETS_KEY"); raw != "" {
+				private, err = appconfig.ParsePrivateKey(raw, "CARLOS_SECRETS_KEY")
+				if err != nil {
+					return err
+				}
+			}
+			return appconfig.CheckRenderedIdentity(ctx, store, private, *rt, id)
+		}
+		if id.Release != "" && id.Config == "" {
+			return release.CheckRouteReleaseIdentity(ctx, store, pub, *rt, id)
+		}
+		snapshot, err := backend.SnapshotClaimLaunch(ctx, *rt)
+		if err != nil {
+			return err
+		}
+		if id != snapshot.Identity {
+			return hostbox.ErrChanged
+		}
+		return nil
+	}
+	out.MovesPolicy = MovesClaimPolicy(MovesRecordsFrom(store))
+	regional := productionClaimRegional{Identity: out.Identity, External: external, Local: local}
+	out.Evidence = regional
+	out.LeaseSet = regional.LeaseSet
+	out.View = regional.View
+	out.Authorize = regional.Authorize
+	out.Close = func(ctx context.Context) error {
+		err := local.Close(ctx)
+		if external != nil {
+			return errors.Join(err, external.Close(ctx))
+		}
+		return err
+	}
+	return out, nil
+}
+
+// bindClaimLegacyOwners fills the legacy owner fields the constructor uses
+// with either flag off. They keep main's typed refusal, before any stop, lease
+// or session. D5's serving owners are built by the constructor from
+// out.Serving, and only under movesC1 (claim Plan 9 D5 gating), so a
+// registered moves source cannot reach them with moves off.
+func bindClaimLegacyOwners(out *ClaimOwnerBindings) {
+	legacy := claimLegacyRefusal{}
+	out.Inputs = legacy
+	out.AdmissionEvidence = legacy.AdmissionEvidence
+	out.PublicationEvidence = legacy.PublicationEvidence
+}
+
+// claimLegacyRefusal is main's refusal for the held inputs, publication and
+// regional evidence adapters it never had.
+type claimLegacyRefusal struct{}
+
+func (claimLegacyRefusal) err() error {
+	return &ClaimDependencyError{Contracts: []string{"moves held inputs, publication and regional evidence adapters"}}
+}
+func (r claimLegacyRefusal) Select(context.Context, registry.Route, hostclaim.Observed, activator.StartPolicy) (ClaimLaunchInputs, error) {
+	return ClaimLaunchInputs{}, r.err()
+}
+func (r claimLegacyRefusal) Materialize(context.Context, hostclaim.Observed, ClaimLaunchInputs, hostwrite.Work) error {
+	return r.err()
+}
+func (r claimLegacyRefusal) EmptyAuthority(context.Context, hostclaim.Observed, ClaimLaunchInputs) error {
+	return r.err()
+}
+func (r claimLegacyRefusal) Publish(context.Context, hostclaim.Observed, ClaimLaunchInputs) error {
+	return r.err()
+}
+func (r claimLegacyRefusal) AdmissionEvidence(context.Context, hostclaim.Observed, hostclaim.Admission, *genselect.Plan) error {
+	return r.err()
+}
+func (r claimLegacyRefusal) PublicationEvidence(context.Context, hostclaim.Observed) error {
+	return r.err()
+}
+
+type productionBoxEvidence struct{ Store release.Store }
+
+func (e productionBoxEvidence) Load(ctx context.Context, box string) ([]byte, error) {
+	raw, _, err := e.Store.Get(ctx, boxid.Key(box))
+	return raw, err
+}
+
+type productionClaimRoster struct {
+	Directory            hostactors.Directory
+	DataBucket, FloorDir string
+}
+
+func (p productionClaimRoster) Actor(ctx context.Context, box string) (hostbox.Actor, error) {
+	var a hostbox.Actor
+	o, err := p.Directory.Read(ctx)
+	if err != nil {
+		return a, err
+	}
+	b, ok := o.Roster.Boxes[box]
+	if !ok || b.State != "active" || o.Roster.RequestLimitNS != int64(hostbox.RequestLimit) {
+		return a, hostbox.ErrChanged
+	}
+	fenced, err := p.Directory.TerminationFence(ctx, o, box, time.Now())
+	if err != nil || fenced {
+		return a, errors.Join(err, hostbox.ErrChanged)
+	}
+	disk := hostfloor.Disk{Dir: p.FloorDir, Bucket: p.Directory.Bucket, PublicKey: p.Directory.PublicKey}
+	_, local, err := disk.Load()
+	if err != nil {
+		return a, err
+	}
+	remote, err := hostfloor.Read(ctx, p.Directory.Store, p.Directory.PublicKey, p.Directory.Bucket)
+	if err != nil {
+		return a, err
+	}
+	if local.Digest != remote.Digest || o.Roster.Publication != "published" || o.Roster.FloorSHA256 != remote.Digest {
+		return a, hostfloor.ErrFloor
+	}
+	return hostbox.Actor{ControlBucket: p.Directory.Bucket, Box: box, Enrollment: b.Enrollment, Revision: o.Roster.Revision, Region: b.Region, Bucket: p.DataBucket, Namespace: b.Namespace, Eligible: true, Cloud: hostbox.CloudIdentity{Provider: b.Cloud.Provider, Account: b.Cloud.Account, Region: b.Cloud.Region, InstanceID: b.Cloud.InstanceID}}, nil
+}
+
+type productionClaimRegional struct {
+	Identity hostbox.IdentityProvider
+	External ClaimProductionMoveSources
+	Local    *productionClaimLocal
+}
+
+func (p productionClaimRegional) View(ctx context.Context, o hostclaim.Observed) (park.View, error) {
+	if p.External == nil {
+		return park.View{}, &ClaimDependencyError{Contracts: []string{"moves Plan 5 exact-version generation and files-manifest view"}}
+	}
+	if _, err := p.Identity.Verify(ctx); err != nil {
+		return park.View{}, err
+	}
+	return p.External.View(ctx, o)
+}
+func (p productionClaimRegional) LeaseSet(ctx context.Context, bucket, scope string) ([]string, error) {
+	if p.External == nil {
+		return nil, &ClaimDependencyError{Contracts: []string{"moves Plan 5 complete replica and staging lease inventory"}}
+	}
+	a, err := p.Identity.Verify(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if a.Bucket != bucket {
+		return nil, hostbox.ErrChanged
+	}
+	return p.External.LeaseSet(ctx, bucket, scope)
+}
+func (p productionClaimRegional) VerifyRetirement(ctx context.Context, o hostclaim.Observed, v []lease.ObjectVersion) (string, time.Time, error) {
+	if p.External == nil {
+		return "", time.Time{}, &ClaimDependencyError{Contracts: []string{"moves Plan 5 archived-incarnation regional evidence"}}
+	}
+	if _, err := p.Identity.Verify(ctx); err != nil {
+		return "", time.Time{}, err
+	}
+	return p.External.VerifyRetirement(ctx, o, v)
+}
+func (p productionClaimRegional) Authorize(ctx context.Context, o hostclaim.Observed, ob hostclaim.Obligation) error {
+	a, err := p.Identity.Verify(ctx)
+	if err != nil {
+		return err
+	}
+	if o.Claim == nil || ob.Op != o.Claim.Op.ID || (ob.Owner != "box:"+a.Box && ob.Owner != "region:"+a.Region) || (ob.Box != "" && ob.Box != a.Box) || (ob.Region != "" && ob.Region != a.Region) {
+		return hostbox.ErrChanged
+	}
+	found := false
+	for _, live := range o.Claim.Obligations {
+		if live.ID == ob.ID && live.Owner == ob.Owner && live.Op == ob.Op {
+			found = true
+		}
+	}
+	if !found {
+		return hostbox.ErrChanged
+	}
+	return p.Local.Prepare(ctx, o)
+}
+
+// claimAdminTokens authorizes a first wake's CARLOS_ADMIN_TOKEN mint. The
+// legacy launch preparation mints it before reading the env. The claim path
+// never runs that preparation, and SnapshotClaimLaunch refuses a missing
+// token, so selection would refuse every first wake. The mint is a host
+// write, so it runs only under the claim's current serving holder for this
+// box. The checks are the ones a selected "spawn" Work makes (hostbox
+// WorkSource): exact op, holder stamp, session and generation; quiet-after;
+// local authority; and the serving policy with a zero identity. Before
+// Admit there is no local hostguard record, so the write runs under
+// Guard.WithNoInstallation. After Admit it runs under Guard.With at the
+// holder's captured stamp. A record for any other incarnation or stamp
+// refuses the write.
+type claimAdminTokens struct {
+	Guard  hostguard.Guard
+	Claims release.Store
+	Verify func(context.Context) (hostbox.Actor, error)
+	Local  func(context.Context, *hostclaim.Claim, hostbox.Selection) error
+	Policy func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error
+	Now    func() time.Time
+}
+
+func (t claimAdminTokens) With(ctx context.Context, host string, effect func() error) error {
+	if ctx == nil || effect == nil || t.Guard.DataDir == "" || t.Guard.Claims == nil || t.Claims == nil || t.Verify == nil || t.Local == nil || t.Policy == nil || t.Now == nil {
+		return hostwrite.ErrUnavailable
+	}
+	o, err := hostclaim.Read(ctx, t.Claims, host)
+	if err != nil {
+		return err
+	}
+	if o.Absent || o.Claim == nil || o.Claim.Holder == nil || o.Claim.Host != host || o.Claim.Op.Kind != hostclaim.KindServing || o.Claim.Holder.Stamp == 0 {
+		return hostbox.ErrChanged
+	}
+	actor, err := t.Verify(ctx)
+	if err != nil {
+		return err
+	}
+	c, h := o.Claim, o.Claim.Holder
+	sel := hostbox.Selection{Host: host, Action: "spawn", Box: actor.Box, Region: actor.Region, Captured: hostguard.Captured{Incarnation: h.Incarnation, Stamp: h.Stamp}, Kind: c.Op.Kind, Op: c.Op.ID, Phase: c.Op.Phase, Generation: h.Generation, Session: h.Session}
+	check := func(c *hostclaim.Claim) error {
+		if c.Op.Kind != sel.Kind || c.Op.ID != sel.Op || c.Op.Phase != sel.Phase || c.Holder.Incarnation != sel.Captured.Incarnation || c.Holder.Stamp != sel.Captured.Stamp || c.Holder.Session != sel.Session || c.Holder.Generation != sel.Generation {
+			return hostbox.ErrChanged
+		}
+		if until, ok := c.QuietAfter[sel.Region]; ok && !t.Now().After(until) {
+			return hostbox.ErrChanged
+		}
+		if err := t.Local(ctx, c, sel); err != nil {
+			return err
+		}
+		return t.Policy(ctx, c, sel, hostwrite.Identity{})
+	}
+	captured, err := hostguard.Capture(t.Guard.DataDir, host)
+	if errors.Is(err, hostguard.ErrNoRecord) {
+		return t.Guard.WithNoInstallation(ctx, host, sel.Captured.Incarnation, check, effect)
+	}
+	if err != nil {
+		return err
+	}
+	if captured != sel.Captured {
+		return hostbox.ErrChanged
+	}
+	return t.Guard.With(ctx, host, captured, check, effect)
+}
+
+// claimServingLaunchSource is the production serving launch source: the
+// authorized token initialization, then the read-only snapshot.
+func claimServingLaunchSource(backend *activator.ExecBackend, tokens claimAdminTokens) func(context.Context, registry.Route) (ClaimServingLaunch, error) {
+	return func(ctx context.Context, rt registry.Route) (ClaimServingLaunch, error) {
+		if err := backend.EnsureClaimAdminToken(ctx, rt, func(ctx context.Context, effect func() error) error { return tokens.With(ctx, rt.Host, effect) }); err != nil {
+			return ClaimServingLaunch{}, err
+		}
+		snapshot, err := backend.SnapshotClaimLaunch(ctx, rt)
+		return ClaimServingLaunch{Identity: snapshot.Identity, Executable: snapshot.Executable, ExecutableSHA256: snapshot.SHA256, Args: snapshot.Args, Env: snapshot.Env, Version: snapshot.Version, Limit: snapshot.Limit}, err
+	}
+}

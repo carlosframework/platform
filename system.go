@@ -49,7 +49,7 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 	// untouched in rest for runSystemAntivirusVerb to read.
 	// layout is a family too: migrate|revert|status stay in rest for
 	// runSystemLayout.
-	case "guard-arm", "guard-exec", "update", "status", "rollback", "apply", "antivirus", "layout", "geoip", "help", "-h", "--help":
+	case "guard-arm", "guard-exec", "journal-migrate", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "help", "-h", "--help":
 		return args[0], args[1:], component
 	}
 	return "", args, component
@@ -62,6 +62,8 @@ func runSystem(args []string) {
 		host.RunSystemGuardArm(rest)
 	case "guard-exec":
 		host.RunSystemGuardExec(rest)
+	case "journal-migrate":
+		host.RunSystemJournalMigrate(rest)
 
 	case "apply":
 		host.RunSystemApply(rest)
@@ -71,6 +73,8 @@ func runSystem(args []string) {
 		runSystemStatus(rest)
 	case "rollback":
 		runSystemRollback(rest)
+	case "cancel-activation":
+		runSystemCancelActivation(rest)
 	case "antivirus":
 		runSystemAntivirusVerb(rest)
 	case "layout":
@@ -115,6 +119,9 @@ The platform's own binary (ops account owners and CARLOS_SYSTEM_OPERATORS):
   update    promote a platform release to a channel; every box on it rolls itself
   status    every box: platform, channel, running build, channel target, last apply outcome
   rollback  point a channel back at the release before this one
+  cancel-activation
+            release a channel's activation reservation that was never
+            published, so promote and rollback work again
   apply     (root oneshot behind carlos-system-update.service; not for operators)
   layout    migrate|revert|status: move every instance into its own directory
             and namespace, or back; see carlos system layout help

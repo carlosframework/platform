@@ -7,6 +7,7 @@ import (
 	"github.com/carlosframework/platform/internal/awsinv"
 	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostfloor"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/termfence"
 	"time"
 )
@@ -19,6 +20,7 @@ type EvidenceRef struct {
 	SHA256     string `json:"sha256"`
 }
 type TerminationWorker struct {
+	Fences    release.Store
 	Enabled   bool
 	Directory hostactors.Directory
 	Self      Worker
@@ -28,7 +30,7 @@ type TerminationWorker struct {
 
 func FenceKey(enrollment string) string { return "control/box-fences/" + enrollment + ".json" }
 func (w TerminationWorker) binding(ctx context.Context, box string) (hostactors.Box, error) {
-	if !w.Enabled || w.Now == nil {
+	if !w.Enabled || w.Now == nil || w.Fences == nil {
 		return hostactors.Box{}, ErrObservation
 	}
 	o, err := w.Directory.Read(ctx)
@@ -114,9 +116,9 @@ func (w TerminationWorker) persist(ctx context.Context, f Termination) (Evidence
 		return EvidenceRef{}, err
 	}
 	key := FenceKey(f.Enrollment)
-	_, err = w.Directory.Store.Put(ctx, key, raw, "")
+	_, err = w.Fences.Put(ctx, key, raw, "")
 	if err != nil {
-		saved, _, readErr := w.Directory.Store.Get(ctx, key)
+		saved, _, readErr := w.Fences.Get(ctx, key)
 		if readErr != nil {
 			return EvidenceRef{}, errors.Join(err, readErr)
 		}
@@ -125,7 +127,7 @@ func (w TerminationWorker) persist(ctx context.Context, f Termination) (Evidence
 		if readErr != nil {
 			return EvidenceRef{}, readErr
 		}
-		if json.Unmarshal(saved, &old) != nil || old.Enrollment != f.Enrollment || old.Cloud != f.Cloud || hostactors.ValidateTerminationFence(o, f.Box, old, w.Now()) != nil {
+		if json.Unmarshal(saved, &old) != nil || old.Enrollment != f.Enrollment || old.Cloud != f.Cloud || w.Directory.ValidateTerminationFenceAuthority(ctx, o, f.Box, old, w.Now()) != nil {
 			return EvidenceRef{}, ErrObservation
 		}
 		raw = saved

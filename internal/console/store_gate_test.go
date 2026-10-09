@@ -234,7 +234,7 @@ func TestClaimSQLAdmittedWritesPassAndAreScoped(t *testing.T) {
 	seedGateApp(t, s)
 	var calls atomic.Int64
 	check := func(context.Context, claimSQLScope) error { calls.Add(1); return nil }
-	err := s.withClaimSQL(gateCtx(t), []claimSQLScope{gateScope}, check, func(v *Store) error {
+	err := s.withPreparedClaimSQL(gateCtx(t), []claimSQLScope{gateScope}, check, check, nil, false, func(v *Store) error {
 		for _, q := range []string{
 			`UPDATE apps SET placement = 'eu' WHERE account_id = 7 AND app = 'blog'`,
 			`INSERT INTO audit (app, address, action, created_at, account_id) VALUES ('blog', 'p@x', 'edit', 2, 7)`,
@@ -318,7 +318,7 @@ func TestClaimSQLRevokedCheckStopsMutation(t *testing.T) {
 		}
 		return nil
 	}
-	err := s.withClaimSQL(gateCtx(t), []claimSQLScope{gateScope}, check, func(v *Store) error {
+	err := s.withPreparedClaimSQL(gateCtx(t), []claimSQLScope{gateScope}, check, check, nil, false, func(v *Store) error {
 		if _, err := v.db.Exec(`INSERT INTO audit (app, address, action, created_at, account_id) VALUES ('blog', 'p', 'first', 1, 7)`); err != nil {
 			t.Fatalf("first write: %v", err)
 		}
@@ -353,7 +353,7 @@ func TestClaimSQLRevokedBeforeCommitRollsBack(t *testing.T) {
 		}
 		return nil
 	}
-	err := s.withClaimSQL(gateCtx(t), []claimSQLScope{gateScope}, check, func(v *Store) error {
+	err := s.withPreparedClaimSQL(gateCtx(t), []claimSQLScope{gateScope}, check, check, nil, false, func(v *Store) error {
 		tx, err := v.db.Begin()
 		if err != nil {
 			return err
@@ -390,7 +390,7 @@ func TestClaimSQLExpiryCheckedOnEveryWrite(t *testing.T) {
 		}
 		return nil
 	}
-	err := s.withClaimSQL(gateCtx(t), []claimSQLScope{gateScope}, check, func(v *Store) error {
+	err := s.withPreparedClaimSQL(gateCtx(t), []claimSQLScope{gateScope}, check, check, nil, false, func(v *Store) error {
 		if _, err := v.db.Exec(`UPDATE apps SET placement = 'a' WHERE app = 'blog'`); err != nil {
 			t.Fatal(err)
 		}
@@ -474,8 +474,9 @@ func TestClaimSQLRetainedHandlesDieWithTheCallback(t *testing.T) {
 		}
 		return nil // tx neither committed nor rolled back, stmt and tx leaked
 	})
-	if err != nil {
-		t.Fatal(err)
+	// The forced rollback lost the tx's write, so the scope must not succeed.
+	if !errors.Is(err, ErrClaimSQLScope) {
+		t.Fatalf("open tx at scope end: %v, want ErrClaimSQLScope", err)
 	}
 	// No pool deadlock: the single connection is back.
 	short, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -531,14 +532,14 @@ func TestClaimSQLViewCannotNestOrClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// An outer-store call inside the callback waits for the held connection
-	// and gives up with its own context rather than hanging.
+	// An outer-store call inside the callback is refused at once rather than
+	// waiting for the connection the view holds (review m-5).
 	err = s.withClaimSQL(gateCtx(t), []claimSQLScope{gateScope}, allowAllClaimSQL, func(*Store) error {
 		short, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
 		_, err := s.db.ExecContext(short, `INSERT INTO users (address, created_at) VALUES ('outer@x', 1)`)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("outer call err = %v, want deadline exceeded", err)
+		if !errors.Is(err, ErrClaimSQLScope) {
+			t.Errorf("outer call err = %v, want ErrClaimSQLScope", err)
 		}
 		return nil
 	})

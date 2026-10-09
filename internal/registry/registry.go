@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"os"
@@ -20,7 +21,7 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 type Registry struct {
@@ -434,24 +435,48 @@ func ValidReplication(class string) bool {
 	return false
 }
 
-func Open(path string) (*Registry, error) {
-	d, err := sql.Open("sqlite", path)
-	if err != nil {
-		return nil, err
+// registryPragmas run on every connection the pool opens, not once on the
+// first. busy_timeout FIRST: two processes open this DB concurrently (the
+// edge starting while `carlos add` runs), and journal_mode=WAL takes a lock —
+// with no timeout set yet it fails immediately with SQLITE_BUSY. A claim
+// transaction discards its connection when ROLLBACK or the NORMAL restore
+// fails (6b-N1); the replacement must not run with SQLite's defaults
+// (busy_timeout 0, synchronous FULL).
+var registryPragmas = []string{
+	"PRAGMA busy_timeout=5000",
+	"PRAGMA journal_mode=WAL",
+	"PRAGMA synchronous=NORMAL",
+}
+
+func applyRegistryPragmas(conn sqlite.ExecQuerierContext, _ string) error {
+	for _, p := range registryPragmas {
+		if _, err := conn.ExecContext(context.Background(), p, nil); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+// registryConnector opens every pooled connection through a driver whose
+// connection hook applies registryPragmas.
+type registryConnector struct {
+	d    *sqlite.Driver
+	path string
+}
+
+func (c registryConnector) Connect(context.Context) (driver.Conn, error) { return c.d.Open(c.path) }
+func (c registryConnector) Driver() driver.Driver                        { return c.d }
+
+func Open(path string) (*Registry, error) {
+	drv := &sqlite.Driver{}
+	drv.RegisterConnectionHook(applyRegistryPragmas)
+	d := sql.OpenDB(registryConnector{d: drv, path: path})
 	// One writer at a time keeps WAL happy.
 	d.SetMaxOpenConns(1)
-	// busy_timeout FIRST: two processes open this DB concurrently (the edge
-	// starting while `carlos add` runs), and journal_mode=WAL takes a lock —
-	// with no timeout set yet it fails immediately with SQLITE_BUSY.
-	for _, p := range []string{
-		"PRAGMA busy_timeout=5000",
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA synchronous=NORMAL",
-	} {
-		if _, err := d.Exec(p); err != nil {
-			return nil, err
-		}
+	// Open the first connection now, so a pragma failure is Open's error as
+	// it was when the pragmas ran here.
+	if err := d.Ping(); err != nil {
+		return nil, err
 	}
 	r := &Registry{sql: d, path: path}
 	if err := r.migrate(); err != nil {

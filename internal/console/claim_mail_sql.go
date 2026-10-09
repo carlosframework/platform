@@ -15,10 +15,11 @@ import (
 //
 //   - Inside a context that already holds a permit for the app (a door's
 //     release.WithAppMutation / Server.claimAppMutation, or a mail
-//     admission's context), RunAppMutation joins it: one operation for the
+//     admission's context), RunSQLIngest joins it: one operation for the
 //     whole door, never one per statement.
 //   - Otherwise (the SES ingest, the push worker) it opens that app's own
-//     short app mutation around the write.
+//     shared SQL ingest registration around the write. The non-expiring
+//     mail delivery operation itself is unchanged.
 //
 // A deployment-wide statement (the retention prunes) is split per app from a
 // fresh read of the rows it would touch, so each app's rows go under that
@@ -29,6 +30,9 @@ import (
 func (s *Store) withMailAppSQL(ctx context.Context, sqid, app, action string, call func(*Store) error) error {
 	if s.gate == nil || s.bound != nil {
 		return call(s)
+	}
+	if s.outerInsideView() {
+		return errOuterStoreInView
 	}
 	if !release.ValidAccount(sqid) || !release.ValidApp(app) {
 		return hostops.ErrIdentity

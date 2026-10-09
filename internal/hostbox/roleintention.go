@@ -9,6 +9,15 @@ import (
 // IntendRole commits the empty child's exact parent and reserved name before
 // mkdir. Only Reserve can turn it into execution authority.
 func (j *LaunchJournal) IntendRole(ctx context.Context, r LaunchReservation) error {
+	if j == nil {
+		return ErrUnsupported
+	}
+	if j.remote != nil {
+		out, err := journalCall(ctx, j.remote, JournalRequest{Op: "intend", Reservation: r})
+		_ = out
+		return err
+	}
+
 	if r.ID == "" || r.Role == "" || r.InvocationID == "" || r.Inputs == "" || r.State != "" || r.PID != 0 || r.ProcessStart != "" || r.Group.Device != 0 || r.Group.Inode != 0 || r.Group.InvocationID != r.InvocationID || r.Executable.Device == 0 || r.Executable.Inode == 0 || r.Parent.Device == 0 || r.Parent.Inode == 0 || !managedName(r.Parent.RelativePath) || path.Dir(r.Group.RelativePath) != r.Parent.RelativePath || !strings.HasPrefix(path.Base(r.Group.RelativePath), "role-") || !managedName(r.Group.RelativePath) {
 		return ErrUnsupported
 	}

@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -128,10 +129,15 @@ func claimPurgeDoor(t *testing.T, cx *claimCase) int {
 	if status != http.StatusAccepted {
 		return status
 	}
-	op := claimReplyField(t, out, "operation_id")
-	if phase := claimReplyField(t, out, "phase"); phase != "reserved" {
-		t.Fatalf("purge %s accepted in phase %q, want reserved", op, phase)
+	admission, err := hostops.ReadCanonicalAdmission(context.Background(), cx.rel, "bab", "titogo")
+	if err != nil || admission.Value.Op == nil {
+		t.Fatalf("missing accepted purge: %v", err)
 	}
+	op := admission.Value.Op.ID
+	if !strings.Contains(out, op) || !strings.Contains(out, "reserved") || !strings.Contains(out, "<html") {
+		t.Fatalf("purge acceptance is not an HTML status page: %s", out)
+	}
+
 	if !cx.ownsPurge(t, "bab", "titogo", op) {
 		t.Fatalf("purge answered 202 for %s, but titogo's admission holds no operation", op)
 	}

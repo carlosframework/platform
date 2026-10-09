@@ -768,7 +768,17 @@ func (s *Server) handleAPISystemRollback(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	p, err := s.rollbackHostUpdate(r.Context(), in.Component, in.Channel, addr)
+	var held activationHeldError
 	switch {
+	case errors.Is(err, release.ErrCASConflict):
+		// M-6: the pointer moved between the read and the conditional
+		// write. No retry: a rollback pops history, so repeating it against
+		// a pointer the operator never saw could go back one release too far.
+		jsonError(w, http.StatusConflict, "the "+in.Channel+" pointer moved while this rollback was being prepared, so nothing was rolled back. Check carlos system status, then run the rollback again if it is still wanted")
+		return
+	case errors.As(err, &held):
+		jsonError(w, http.StatusConflict, held.Error())
+		return
 	case errors.Is(err, release.ErrNoSystemHistory):
 		jsonError(w, http.StatusConflict, err.Error())
 		return

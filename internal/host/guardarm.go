@@ -3,15 +3,20 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
+	"fmt"
 	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/version"
 	"log"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 )
 
 func RunSystemGuardArm(args []string) {
@@ -64,8 +69,8 @@ func RunSystemGuardArm(args []string) {
 	if err = hostfloor.CheckImage(d.PublicKey, f, identity, version.Build, platform, hash); err != nil {
 		log.Fatal(err)
 	}
-	if _, err = os.Stat(filepath.Join(systemRootDir(release.OptDir()), "journal.json")); !os.IsNotExist(err) {
-		log.Fatal(hostfloor.ErrFloor)
+	if err = guardArmIdle(d.Dir, systemRootDir(release.OptDir())); err != nil {
+		log.Fatal(err)
 	}
 	for _, path := range []string{systemBinaryPath(release.OptDir()), systemPrevPath(release.OptDir())} {
 		candidate, err := hostfloor.OpenProtected(path)
@@ -108,6 +113,9 @@ func RunSystemGuardArm(args []string) {
 		if release.VerifyRootEnvelope(pub, wire, &invitation) != nil || invitation.Bucket != d.Bucket || invitation.Reference != enrollment.Box || invitation.Enrollment != enrollment.Enrollment {
 			log.Fatal(hostfloor.ErrFloor)
 		}
+	}
+	if err = guardArmControllers(dataDir()); err != nil {
+		log.Fatal(err)
 	}
 	for _, dir := range []string{d.Dir, filepath.Join(d.Dir, "identities")} {
 		if err = os.MkdirAll(dir, 0755); err != nil {
@@ -178,4 +186,54 @@ func RunSystemGuardArm(args []string) {
 	if err = d.Persist(p, map[string][]byte{snapshot.Current.ReleaseTag: identity}); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// guardArmIdle refuses to arm while root's update state is on the box: an
+// open journal, or any update-begun.json* in the guard directory. Main's
+// region marker, its temporary file or a stale copy beside an armed policy
+// would wedge every guarded update and recovery (Opus re-review M1-3).
+// guard-arm calls it holding the apply lock, so no update writes either
+// while it looks.
+func guardArmIdle(guardDir, rootDir string) error {
+	journal := filepath.Join(rootDir, "journal.json")
+	if _, err := os.Lstat(journal); err == nil {
+		return fmt.Errorf("%w: %s is open; let the update finish or recover first", hostfloor.ErrFloor, journal)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	entries, err := os.ReadDir(guardDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), updateBegunFile) {
+			return fmt.Errorf("%w: %s is present; let the update finish or recover first", hostfloor.ErrFloor, filepath.Join(guardDir, e.Name()))
+		}
+	}
+	return nil
+}
+
+// lookupServiceUser resolves the controllers' account; a test seam.
+var lookupServiceUser = user.Lookup
+
+// guardArmControllers creates <DataDir>/.hostexec for the service account
+// before any armed state is written. The armed update path refuses while it
+// is missing (Opus re-review M1-2).
+func guardArmControllers(dataDir string) error {
+	u, err := lookupServiceUser(serviceUser)
+	if err != nil {
+		return err
+	}
+	uid, err := strconv.Atoi(u.Uid)
+	if err != nil {
+		return fmt.Errorf("%w: %s has uid %q", hostfloor.ErrFloor, serviceUser, u.Uid)
+	}
+	gid, err := strconv.Atoi(u.Gid)
+	if err != nil {
+		return fmt.Errorf("%w: %s has gid %q", hostfloor.ErrFloor, serviceUser, u.Gid)
+	}
+	return hostfloor.EnsureControllerDir(dataDir, uid, gid)
 }

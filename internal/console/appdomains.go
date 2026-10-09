@@ -79,7 +79,7 @@ func (s *Server) handleAppDomainAttach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.OperationID != "" {
-		writeJSON(w, http.StatusAccepted, map[string]string{"host": host, "operation_id": res.OperationID, "phase": res.OperationPhase})
+		s.renderClaimAccepted(w, r, host, res.OperationID, res.OperationPhase)
 		return
 	}
 	msg := "Attached " + host + " — it now aliases the app's existing route."

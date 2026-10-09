@@ -262,6 +262,7 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("POST /claim/stop", s.ClaimStop)
 		mux.Handle("POST /claim/retire", s.ClaimStop)
 		mux.Handle("POST /claim/handover", s.ClaimStop)
+		mux.Handle("POST /claim/journal", s.ClaimStop)
 	}
 	mux.HandleFunc("POST /start", s.claimAwareLegacy(s.handleStart))
 	mux.HandleFunc("POST /seed", s.claimAwareLegacy(s.handleSeed))

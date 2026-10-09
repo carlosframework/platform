@@ -10,10 +10,23 @@ import (
 	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/release"
+	"log"
+	"net/http"
 	"os"
 	"strings"
 	"time"
 )
+
+// activationHeldError names the executable activation reservation that
+// blocks a channel (I-4), so the operator learns what to wait for or
+// cancel. It is still hostactors.ErrRoster to every errors.Is check.
+type activationHeldError struct{ id, component, channel string }
+
+func (e activationHeldError) Error() string {
+	return "activation " + e.id + " is held for " + e.component + "/" + e.channel + ". It is released when every reserved box reports completion or is excluded by a termination fence or quarantine. If it was never published, cancel it with carlos system cancel-activation"
+}
+
+func (e activationHeldError) Unwrap() error { return hostactors.ErrRoster }
 
 func (s *Server) reserveHostUpdate(ctx context.Context, rel *release.SystemRelease, channel, mode string, options release.SystemPromoteOptions, expectedETag ...string) (string, error) {
 	pub := release.RootSigner(s.cfg.Key).RootPublicKey()
@@ -88,6 +101,12 @@ func (s *Server) reserveHostUpdate(ctx context.Context, rel *release.SystemRelea
 	if err != nil {
 		return "", err
 	}
+	// M-8: a floor binds host updates only through a roster published at
+	// exactly its digest. A preparing, unpublished or differently bound
+	// roster is an unfinished publication, never permission to reserve.
+	if o.Roster.Publication != "published" || o.Roster.FloorSHA256 != floor.Digest {
+		return "", hostfloor.ErrFloor
+	}
 	requestRelease := *rel
 	requestRelease.ReleasedAt = time.Time{}
 	request, err := json.Marshal(struct {
@@ -106,7 +125,7 @@ func (s *Server) reserveHostUpdate(ctx context.Context, rel *release.SystemRelea
 			continue
 		}
 		if existing.RequestSHA256 != requestID || existing.FloorSHA256 != floor.Digest {
-			return "", hostactors.ErrRoster
+			return "", activationHeldError{id: id, component: existing.Publication.Component, channel: channel}
 		}
 		if _, err := existing.Publication.Verify(pub); err != nil {
 			return "", err
@@ -201,7 +220,7 @@ func (s *Server) rollbackHostUpdate(ctx context.Context, component, channel, act
 				continue
 			}
 			if h.UpdateMode != "rollback" || h.FloorSHA256 != floor.Digest {
-				return nil, hostactors.ErrRoster
+				return nil, activationHeldError{id: id, component: component, channel: channel}
 			}
 			return d.PublishActivation(ctx, id)
 		}
@@ -224,4 +243,103 @@ func (s *Server) rollbackHostUpdate(ctx context.Context, component, channel, act
 		return release.RollbackSystem(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key), component, channel, actor, etag)
 	}
 	return d.PublishActivation(ctx, id)
+}
+
+// handleAPISystemActivationCancel is the operator's way out of an executable
+// activation reservation that was never published (I-4). Such a reservation
+// blocks rollback and every other promote of its channel, and nothing else
+// releases it: no box ever saw it, so no box can report completing it.
+//
+// It takes the update doors' gate (apiSystemRoller: a person who owns the
+// ops account or is on CARLOS_SYSTEM_OPERATORS) and the signing key. The
+// channel names the reservation, since at most one is held per channel; an
+// activation ID, when given, must be the one held. CancelActivation fences
+// the pointer at the publication's expected ETag before it removes the
+// reservation, so a delayed publication can never land afterwards, and a
+// publication that already landed answers 409: a published activation is
+// released only by completion or the D7 exclusions, never by this door.
+func (s *Server) handleAPISystemActivationCancel(w http.ResponseWriter, r *http.Request) {
+	addr, _, ok := s.apiSystemRoller(w, r)
+	if !ok {
+		return
+	}
+	if !s.systemBucket(w) {
+		return
+	}
+	if s.cfg.Key == nil {
+		jsonError(w, http.StatusServiceUnavailable, "no signing key on this host, so the console is running read-only")
+		return
+	}
+	var in struct {
+		Component  string `json:"component"`
+		Channel    string `json:"channel"`
+		Activation string `json:"activation"`
+	}
+	if !readJSONStrictLimit(w, r, &in, 1<<10) {
+		return
+	}
+	if in.Component == "" {
+		in.Component = release.SystemComponentRouter
+	}
+	if in.Component != release.SystemComponentRouter {
+		jsonError(w, http.StatusBadRequest, "unknown component "+in.Component)
+		return
+	}
+	if in.Channel != release.RungCanary && in.Channel != release.RungStable {
+		jsonError(w, http.StatusBadRequest, "channel must be canary or stable")
+		return
+	}
+	target := in.Component + "/" + in.Channel
+	s.systemMu.Lock()
+	running := s.systemRunning[target]
+	s.systemMu.Unlock()
+	if running != "" {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "a promote of " + target + " is running on this console; watch it or wait for it to finish",
+			"job":   running,
+		})
+		return
+	}
+	ctx := r.Context()
+	sg := release.RootSigner(s.cfg.Key)
+	d := hostactors.Directory{Store: s.cfg.Releases, PublicKey: sg.RootPublicKey(), Bucket: s.cfg.Bucket}
+	o, err := d.Read(ctx)
+	if errors.Is(err, os.ErrNotExist) {
+		jsonError(w, http.StatusNotFound, "no activation reservation is held for "+target)
+		return
+	}
+	if err != nil {
+		log.Printf("console: cancel activation %s: read roster: %v", target, err)
+		jsonError(w, http.StatusInternalServerError, "could not read the actor roster; see the console log")
+		return
+	}
+	id := ""
+	for key, h := range o.Roster.Activations {
+		if h.Publication != nil && h.Publication.Component == in.Component && h.Publication.Channel == in.Channel {
+			id = key
+		}
+	}
+	if id == "" {
+		jsonError(w, http.StatusNotFound, "no activation reservation is held for "+target)
+		return
+	}
+	if in.Activation != "" && in.Activation != id {
+		jsonError(w, http.StatusConflict, "the reservation held for "+target+" is "+id+", not "+in.Activation+"; nothing was cancelled")
+		return
+	}
+	err = d.CancelActivation(ctx, sg, id)
+	switch {
+	case errors.Is(err, release.ErrCASConflict):
+		jsonError(w, http.StatusConflict, "activation "+id+" was already published, or its channel pointer has moved, so it cannot be cancelled. It is released when every reserved box reports completion or is excluded by a termination fence or quarantine")
+		return
+	case errors.Is(err, hostactors.ErrRoster):
+		jsonError(w, http.StatusConflict, "activation "+id+" changed while it was being cancelled; nothing was released. Check carlos system status and try again")
+		return
+	case err != nil:
+		log.Printf("console: cancel activation %s on %s: %v", id, target, err)
+		jsonError(w, http.StatusInternalServerError, "could not cancel activation "+id+"; see the console log")
+		return
+	}
+	s.auditSystem(addr, "system-activation-cancel", "cancelled activation "+id+" on "+target)
+	writeJSON(w, http.StatusOK, map[string]string{"component": in.Component, "channel": in.Channel, "activation": id, "state": "cancelled"})
 }

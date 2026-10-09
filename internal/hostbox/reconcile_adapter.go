@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
@@ -20,6 +21,7 @@ import (
 )
 
 type ReconcileAdapter struct {
+	DataRoot                           string
 	RemoteRetire                       func(context.Context, hostguard.FenceTarget) error
 	Census                             *EmptyInstallationCensus
 	Reconciler                         Reconciler
@@ -173,31 +175,63 @@ func (a ReconcileAdapter) Retire(ctx context.Context, row registry.Route) error 
 	if !component(target.FenceID) {
 		return ErrTypedJournal
 	}
-	var inventory RetirementInventory
-	saved, loadErr := os.ReadFile(filepath.Join(a.Retirement.JournalDir, target.FenceID+".json"))
+	// Root's own stop inventory is the only authority for what this
+	// retirement may park. A saved journal is root's resumable progress in its
+	// own namespace; it can never add an artifact the inventory does not name.
+	in, err := a.Inventory.ReadExactStopInventory(ctx, target)
+	if err != nil {
+		return err
+	}
+	if !in.Complete || in.Box != target.Box || in.Enrollment != target.Enrollment || in.DirectoryRevision != target.DirectoryRevision {
+		return ErrTypedInventory
+	}
+	trustedRow, err := a.retirementRoute(row, target)
+	if err != nil {
+		return err
+	}
+	if err = ValidateAgentInventory(in, trustedRow, a.inventoryDataRoot()); err != nil {
+		return err
+	}
+	inventory := RetirementInventory{Host: row.Host, Captured: hostguard.Captured{Incarnation: row.ClaimIncarnation, Stamp: row.ClaimStamp}, Ownership: row.ClaimOwner}
+	for _, e := range in.Entries {
+		if e.Ownership != row.ClaimOwner || e.Materialization != "materialized" {
+			return ErrTypedInventory
+		}
+		inventory.Artifacts = append(inventory.Artifacts, Artifact{Kind: ArtifactKind(e.Kind), Root: e.ManagedRoot, Name: e.RelativePath, Owner: e.Ownership, RowID: e.RowIdentity, Dev: e.Device, Ino: e.Inode, Type: e.Type})
+	}
+	if err = checkTrustedJournalDir(a.Retirement.JournalDir, true); err != nil {
+		return err
+	}
+	saved, loadErr := readTrustedJournal(filepath.Join(a.Retirement.JournalDir, target.FenceID+".json"))
 	if loadErr == nil {
 		var journal RetirementJournal
-		if decodeStrict(saved, &journal) != nil || journal.ID != target.FenceID || journal.Inventory.Host != row.Host || journal.Inventory.Captured.Incarnation != row.ClaimIncarnation || journal.Inventory.Captured.Stamp != row.ClaimStamp || journal.Inventory.Ownership != row.ClaimOwner {
+		if decodeStrict(saved, &journal) != nil || journal.ID != target.FenceID || journal.Inventory.Host != row.Host || journal.Inventory.Captured != inventory.Captured || journal.Inventory.Ownership != row.ClaimOwner {
+			return ErrTypedJournal
+		}
+		// Timer rows retire in the journalled step, so the registry no longer
+		// lists them on resume. They are only ever this route's own registry
+		// rows; every other artifact must be exactly root's inventory.
+		var timers []Artifact
+		for _, x := range journal.Inventory.Artifacts {
+			if x.Kind == ArtifactTimer {
+				if x.Root != "registry" || x.Owner != row.ClaimOwner || !strings.HasPrefix(x.Name, row.Host+"/") || !managedName(strings.TrimPrefix(x.Name, row.Host+"/")) {
+					return ErrTypedJournal
+				}
+				timers = append(timers, x)
+			}
+		}
+		want, err := NewRetirementJournal(target.FenceID, RetirementInventory{Host: inventory.Host, Captured: inventory.Captured, Ownership: inventory.Ownership, Artifacts: append(append([]Artifact(nil), inventory.Artifacts...), timers...)})
+		if err != nil {
+			return ErrTypedJournal
+		}
+		got, err := NewRetirementJournal(target.FenceID, journal.Inventory)
+		if err != nil || !reflect.DeepEqual(want.Inventory, got.Inventory) {
 			return ErrTypedJournal
 		}
 		inventory = journal.Inventory
 	} else if !errors.Is(loadErr, os.ErrNotExist) {
 		return loadErr
 	} else {
-		in, err := a.Inventory.ReadExactStopInventory(ctx, target)
-		if err != nil {
-			return err
-		}
-		if !in.Complete || in.Box != target.Box || in.Enrollment != target.Enrollment || in.DirectoryRevision != target.DirectoryRevision {
-			return ErrTypedInventory
-		}
-		inventory = RetirementInventory{Host: row.Host, Captured: hostguard.Captured{Incarnation: row.ClaimIncarnation, Stamp: row.ClaimStamp}, Ownership: row.ClaimOwner}
-		for _, e := range in.Entries {
-			if e.Ownership != row.ClaimOwner || e.Materialization != "materialized" {
-				return ErrTypedInventory
-			}
-			inventory.Artifacts = append(inventory.Artifacts, Artifact{Kind: ArtifactKind(e.Kind), Root: e.ManagedRoot, Name: e.RelativePath, Owner: e.Ownership, RowID: e.RowIdentity, Dev: e.Device, Ino: e.Inode, Type: e.Type})
-		}
 		timers, err := a.Registry.TimersFor(row.Host)
 		if err != nil {
 			return err
@@ -225,4 +259,11 @@ func (a ReconcileAdapter) Retire(ctx context.Context, row registry.Route) error 
 	retirement := a.Retirement
 	retirement.Rows = RegistryRows{Registry: a.Registry, Inventory: inventory}
 	return retirement.Run(ctx, target, intent)
+}
+
+func (a ReconcileAdapter) inventoryDataRoot() string {
+	if a.DataRoot != "" {
+		return a.DataRoot
+	}
+	return a.Reconciler.Guard.DataDir
 }

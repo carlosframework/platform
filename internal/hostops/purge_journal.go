@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -47,6 +48,7 @@ type PurgeCleanup struct {
 	Admission bool       `json:"admission"`
 }
 type PurgeJournal struct {
+	IngestRegistrations map[string]Registration `json:"ingest_registrations,omitempty"`
 	Purge
 	V              int                        `json:"v"`
 	AppID          string                     `json:"app_id"`
@@ -80,6 +82,11 @@ func ReadPurgeJournal(ctx context.Context, s release.Store, account, app, id, ap
 	}
 	if j.Tombstone.Key != release.AppTombstoneKey(account, app) || j.Tombstone.ETag == "" || !json.Valid(j.Tombstone.Body) {
 		return j, "", ErrIdentity
+	}
+	for id, reg := range j.IngestRegistrations {
+		if !validIngestRegistration(id, reg, j.AppID, j.AdmissionEpoch) {
+			return j, "", ErrIdentity
+		}
 	}
 	return j, tag, nil
 }
@@ -142,6 +149,9 @@ func PreparePurgeSweep(ctx context.Context, s release.Store, w *ControlWriter, v
 	_, err = w.SavePurgeJournal(ctx, j, tag)
 	return err
 }
+
+type retiredRecordSweepKey struct{}
+
 func DeletePurgeSweep(ctx context.Context, s release.Store, w *ControlWriter, v lease.VersionedStore, bucket, account, app, id, appID string) error {
 	if v == nil {
 		return ErrContract
@@ -156,7 +166,14 @@ func DeletePurgeSweep(ctx context.Context, s release.Store, w *ControlWriter, v 
 	if j.Cleanup.Sweep.Deleted {
 		return nil
 	}
-	for _, o := range j.Cleanup.Sweep.Versions {
+	batch := append([]lease.ObjectVersion(nil), j.Cleanup.Sweep.Versions...)
+	// Replay old journals safely too: retire record data before markers.
+	sort.SliceStable(batch, func(i, k int) bool {
+		a := provisioningKey(batch[i].Key) && batch[i].DeleteMarker
+		b := provisioningKey(batch[k].Key) && batch[k].DeleteMarker
+		return !a && b
+	})
+	for _, o := range batch {
 		fresh, _, err := ReadPurgeJournal(ctx, s, account, app, id, appID)
 		if err != nil {
 			return err
@@ -167,7 +184,16 @@ func DeletePurgeSweep(ctx context.Context, s release.Store, w *ControlWriter, v 
 		if o.VersionID == "" || o.VersionID == "null" || purgeExcluded(j, o.Key) {
 			return ErrIdentity
 		}
-		if err = v.DeleteVersion(ctx, bucket, o.Key, o.VersionID); err != nil {
+		deleteCtx := ctx
+		if provisioningKey(o.Key) {
+			// Recheck after preparation, before every version deletion. The
+			// existing exclusive purge authority excludes recreation.
+			if err := retiredRecordVersion(ctx, s, v, bucket, o.Key, o.VersionID); err != nil {
+				return err
+			}
+			deleteCtx = context.WithValue(ctx, retiredRecordSweepKey{}, o.Key)
+		}
+		if err = v.DeleteVersion(deleteCtx, bucket, o.Key, o.VersionID); err != nil {
 			return err
 		}
 	}

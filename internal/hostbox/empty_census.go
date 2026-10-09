@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/carlosframework/platform/internal/hostguard"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -29,7 +31,7 @@ type EmptyInstallationCensus struct {
 }
 
 func (c EmptyInstallationCensus) CheckLocal(ctx context.Context, obs hostclaim.Observed, selected RecordSelection) error {
-	if c.Inventory == nil || c.Registry == nil || c.Launches == nil || obs.Claim == nil || obs.Claim.Holder == nil || len(c.Roots) == 0 || c.Box == "" || c.Enrollment == "" || c.DirectoryRevision == "" {
+	if c.Inventory == nil || c.Registry == nil || c.Launches == nil || obs.Claim == nil || len(c.Roots) == 0 || c.Box == "" || c.Enrollment == "" || c.DirectoryRevision == "" {
 		return ErrUnsupported
 	}
 	for _, root := range []string{"data", "opt", "units"} {
@@ -38,18 +40,31 @@ func (c EmptyInstallationCensus) CheckLocal(ctx context.Context, obs hostclaim.O
 		}
 	}
 	h := obs.Claim.Holder
-	if obs.Host != selected.Host || h.Incarnation != selected.Incarnation || h.Stamp == 0 {
+	if obs.Host != selected.Host || selected.Incarnation == "" {
 		return ErrChanged
 	}
-	in, err := c.Inventory.ReadInstallation(ctx, selected.Host, h.Incarnation, h.Stamp)
-	if err == nil {
-		if !in.Complete || in.Host != selected.Host || in.Incarnation != h.Incarnation || in.InstallationStamp != h.Stamp || in.Box != c.Box || in.Enrollment != c.Enrollment || in.DirectoryRevision != c.DirectoryRevision {
-			return ErrTypedInventory
+	cleanupOnly := h == nil || h.Incarnation != selected.Incarnation
+	if cleanupOnly {
+		// CC9 may discharge a previous controller after parking or retirement.
+		// This branch proves absence; installation metadata cannot stand in for it.
+		if obs.Absent || obs.Claim.Host != selected.Host || obs.Claim.Validate() != nil ||
+			(!obs.Claim.Free() && (h == nil || !slices.Contains(obs.Claim.RetiredIncarnations, selected.Incarnation))) {
+			return ErrChanged
 		}
-		return nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return err
+	} else {
+		if h.Stamp == 0 {
+			return ErrChanged
+		}
+		in, err := c.Inventory.ReadInstallation(ctx, selected.Host, h.Incarnation, h.Stamp)
+		if err == nil {
+			if !in.Complete || in.Host != selected.Host || in.Incarnation != h.Incarnation || in.InstallationStamp != h.Stamp || in.Box != c.Box || in.Enrollment != c.Enrollment || in.DirectoryRevision != c.DirectoryRevision {
+				return ErrTypedInventory
+			}
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 	}
 	// Existing metadata is never reassigned. New installations can initialize
 	// only from an explicitly empty census. Plan 5 owns populated backfill.
@@ -77,7 +92,7 @@ func (c EmptyInstallationCensus) CheckLocal(ctx context.Context, obs hostclaim.O
 		return ErrTypedInventory
 	}
 	old, err := c.Inventory.ReadStopInventory(ctx, selected.Host)
-	if err == nil && (old.Incarnation != h.Incarnation || old.InstallationStamp != h.Stamp) {
+	if err == nil && (old.Incarnation != selected.Incarnation || (!cleanupOnly && old.InstallationStamp != h.Stamp)) {
 		return ErrTypedInventory
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -249,6 +264,9 @@ func censusNamesHost(s, host string) bool {
 }
 
 func (c EmptyInstallationCensus) Initialize(ctx context.Context, obs hostclaim.Observed, selected RecordSelection) error {
+	if obs.Claim == nil || obs.Claim.Holder == nil || obs.Claim.Holder.Incarnation != selected.Incarnation || obs.Claim.Holder.Stamp == 0 {
+		return ErrChanged
+	}
 	if err := c.CheckLocal(ctx, obs, selected); err != nil {
 		return err
 	}
@@ -262,10 +280,18 @@ func (c EmptyInstallationCensus) Initialize(ctx context.Context, obs hostclaim.O
 	return c.Inventory.WriteStopInventory(ctx, StopInventory{Complete: true, Host: selected.Host, Incarnation: h.Incarnation, InstallationStamp: h.Stamp, Box: c.Box, Enrollment: c.Enrollment, DirectoryRevision: c.DirectoryRevision})
 }
 func (j *LaunchJournal) HasHost(ctx context.Context, host string) (bool, error) {
+	if j == nil {
+		return false, ErrUnsupported
+	}
+	if j.remote != nil {
+		out, err := journalCall(ctx, j.remote, JournalRequest{Op: "has-host", Target: hostguard.FenceTarget{Host: host}})
+		return out.Found, err
+	}
+
 	if j == nil || j.db == nil || !component(host) {
 		return false, ErrUnsupported
 	}
-	rows, err := j.db.QueryContext(ctx, "SELECT body FROM launches")
+	rows, err := journalExecutorFor(ctx, j.db).QueryContext(ctx, "SELECT body FROM launches")
 	if err != nil {
 		return false, err
 	}

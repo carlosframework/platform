@@ -750,19 +750,35 @@ func (b brokenFenceStore) Get(ctx context.Context, key string) ([]byte, string, 
 
 // writeMoveFence stores a termination fence for box, as its own regional
 // worker would have: observed terminated, for the roster's cloud identity.
+// A box never witnesses its own termination, so the fence is written by a
+// separate active peer in the same region and account, which this adds to
+// the current roster. A body key "written_by" overrides the writer.
 func writeMoveFence(t *testing.T, fx *consoleFixture, b hostactors.Box, body map[string]any) {
 	t.Helper()
-	f := map[string]any{"v": 1, "box": b.BoxID, "enrollment": b.Enrollment, "cloud": b.Cloud, "state": "terminated",
-		"observed_at": time.Now().UTC(), "via": "describe", "request_id": "request",
-		"written_by": map[string]string{"box": b.BoxID, "enrollment": b.Enrollment}}
-	for k, v := range body {
-		f[k] = v
-	}
-	raw, err := json.Marshal(f)
+	ctx := context.Background()
+	raw, _, err := fx.rel.Get(ctx, hostactors.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := release.CreateExact(context.Background(), fx.rel, "control/box-fences/"+b.Enrollment+".json", raw); err != nil {
+	var roster hostactors.Roster
+	if err := release.VerifyRootEnvelope(fx.pub, raw, &roster); err != nil {
+		t.Fatal(err)
+	}
+	writer := moveRosterBox(fleetBox{Box: "fence-writer-" + b.BoxID, Placement: b.Region, AWS: b.Cloud.Region})
+	writer.Cloud.Account = b.Cloud.Account
+	roster.Boxes[writer.BoxID] = writer
+	putMoveRoster(t, fx, roster)
+	f := map[string]any{"v": 1, "box": b.BoxID, "enrollment": b.Enrollment, "cloud": b.Cloud, "state": "terminated",
+		"observed_at": time.Now().UTC(), "via": "describe", "request_id": "request",
+		"written_by": map[string]string{"box": writer.BoxID, "enrollment": writer.Enrollment}}
+	for k, v := range body {
+		f[k] = v
+	}
+	raw, err = json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := release.CreateExact(ctx, fx.rel, "control/box-fences/"+b.Enrollment+".json", raw); err != nil {
 		t.Fatal(err)
 	}
 }

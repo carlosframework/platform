@@ -10,6 +10,9 @@ func (j *LaunchJournal) ReadStopKernelJournal(ctx context.Context, target hostgu
 	if err != nil {
 		return StopKernelJournal{}, err
 	}
+	return launchStopKernelJournal(in, target)
+}
+func launchStopKernelJournal(in LaunchInventory, target hostguard.FenceTarget) (StopKernelJournal, error) {
 	if !in.Completed.Valid() || !SameLaunchOwner(in.Target, target) || (!in.NoState && len(in.Files) == 0) {
 		return StopKernelJournal{}, ErrTypedInventory
 	}
