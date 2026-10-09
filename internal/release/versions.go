@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/safefile"
 	"github.com/carlosframework/platform/internal/unixdial"
 )
 
@@ -77,53 +78,18 @@ func ValidVersion(v string) bool {
 // never sees a half-written binary (and a crashed copy leaves the old one
 // intact).
 func CopyFileAtomic(src, dst string, mode os.FileMode) error {
-	in, err := os.Open(src)
+	in, err := safefile.OpenFile(src, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	// O_CREATE's mode is masked by umask; set it explicitly so the binary is +x.
-	if err := os.Chmod(tmp, mode); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+	return safefile.Write(dst, mode, func(out io.Writer) error { _, err := io.Copy(out, in); return err })
 }
 
 // WriteFileAtomic is CopyFileAtomic for in-memory bytes (a downloaded,
 // sha256-verified artifact).
 func WriteFileAtomic(dst string, data []byte, mode os.FileMode) error {
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp, mode); err != nil { // umask, as above
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+	return safefile.WriteFile(dst, data, mode)
 }
 
 // StageArtifact puts verified artifact bytes into the store under ver, so
@@ -162,40 +128,16 @@ func stageArtifactFrom(optDir, acct, ver, app, wantSHA string, open func() (io.R
 		return fmt.Errorf("download %s: %w", ver, err)
 	}
 	defer in.Close()
-	// A temp file of its own, not WriteFileAtomic's shared dst+".tmp": a
-	// download is long enough for a concurrent writer of the same version (an
-	// unserialized pass, the agent) to truncate a shared temp file between
-	// this call's hash and its rename, which would publish the other writer's
-	// partial bytes under a passing hash.
-	out, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmp := out.Name()
-	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(out, h), in); err != nil {
-		out.Close()
-		os.Remove(tmp)
-		return fmt.Errorf("download %s: %w", ver, err)
-	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if hex.EncodeToString(h.Sum(nil)) != wantSHA {
-		os.Remove(tmp)
-		return fmt.Errorf("download %s: %w (refusing to stage)", ver, errArtifactMismatch)
-	}
-	// CreateTemp makes the file 0600; the binary must be 0755 to exec.
-	if err := os.Chmod(tmp, 0o755); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+	return safefile.Write(dst, 0o755, func(out io.Writer) error {
+		h := sha256.New()
+		if _, err := io.Copy(io.MultiWriter(out, h), in); err != nil {
+			return fmt.Errorf("download %s: %w", ver, err)
+		}
+		if hex.EncodeToString(h.Sum(nil)) != wantSHA {
+			return fmt.Errorf("download %s: %w (refusing to stage)", ver, errArtifactMismatch)
+		}
+		return nil
+	})
 }
 
 // stagePath validates the names, makes the version dir traversable, and
@@ -212,7 +154,7 @@ func stagePath(optDir, acct, ver, app string) (string, error) {
 	}
 	dst := VersionPath(optDir, acct, ver, app)
 	dir := filepath.Dir(dst)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := safefile.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
 	// MkdirAll's mode is masked by the caller's umask, so a tight operator
@@ -277,7 +219,7 @@ func StageManifest(optDir, acct, ver, app string, raw []byte) error {
 	dir := filepath.Dir(StagedManifestPath(optDir, acct, ver, app))
 	_, statErr := os.Stat(dir)
 	dirExisted := statErr == nil
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := safefile.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	if !dirExisted {
@@ -317,7 +259,7 @@ func StageManifest(optDir, acct, ver, app string, raw []byte) error {
 // (CanonicalDemand); this sibling exists so the converge pass can read a
 // running version's capabilities without a bucket round trip on every tick.
 func ReadStagedManifest(optDir, acct, ver, app string) (*Manifest, error) {
-	raw, err := os.ReadFile(StagedManifestPath(optDir, acct, ver, app))
+	raw, err := safefile.ReadFile(StagedManifestPath(optDir, acct, ver, app))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -345,7 +287,7 @@ func PointLive(optDir, host, acct, ver, app string) error {
 	if _, err := os.Stat(target); err != nil {
 		return fmt.Errorf("version %q of %s is not staged (%s)", ver, app, target)
 	}
-	if err := os.MkdirAll(liveDir(optDir), 0o755); err != nil {
+	if err := safefile.MkdirAll(liveDir(optDir), 0o755); err != nil {
 		return err
 	}
 	link := LiveLink(optDir, host)

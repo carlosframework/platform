@@ -1070,8 +1070,8 @@ func TestEnsureStagedBackfillsASiblingForAnAlreadyStagedBinary(t *testing.T) {
 // its sibling cannot be written — a missing sibling is the safe leave-alone
 // state, and backfillManifest gets another chance at it every later pass.
 //
-// StageManifest's own write is blocked by pre-creating its ".tmp" rename
-// target AS A DIRECTORY — os.WriteFile then fails to open it, without ever
+// StageManifest's own write is blocked by pre-creating its final rename
+// target AS A DIRECTORY — rename then fails to replace it, without ever
 // touching StageArtifact's own (different) binary path.
 func TestEnsureStagedSiblingWriteFailureIsNotFatalToStagingTheBinary(t *testing.T) {
 	s := NewDirStore(t.TempDir())
@@ -1087,7 +1087,7 @@ func TestEnsureStagedSiblingWriteFailureIsNotFatalToStagingTheBinary(t *testing.
 		t.Fatalf("Ship: %v", err)
 	}
 
-	tmpBlock := StagedManifestPath(opt, "bab", "v1abc", "keymail") + ".tmp"
+	tmpBlock := StagedManifestPath(opt, "bab", "v1abc", "keymail")
 	if err := os.MkdirAll(tmpBlock, 0o755); err != nil {
 		t.Fatalf("pre-create tmp block: %v", err)
 	}
@@ -1108,8 +1108,8 @@ func TestEnsureStagedSiblingWriteFailureIsNotFatalToStagingTheBinary(t *testing.
 	if err != nil || string(body) != "relay binary" {
 		t.Fatalf("binary did not stage despite the sibling write failing: %q, %v", body, err)
 	}
-	if got, err := ReadStagedManifest(opt, "bab", "v1abc", "keymail"); err != nil || got != nil {
-		t.Fatalf("sibling = %+v, %v; want absent (the write genuinely failed)", got, err)
+	if got, err := ReadStagedManifest(opt, "bab", "v1abc", "keymail"); err == nil || got != nil {
+		t.Fatalf("sibling = %+v, %v; want blocked (the write genuinely failed)", got, err)
 	}
 }
 

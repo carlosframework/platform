@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -98,5 +99,65 @@ func TestActivationGuardLockOrder(t *testing.T) {
 	}
 	if r := f.result(); r == nil || r.Outcome != systemOutcomeApplied {
 		t.Fatalf("result = %+v", r)
+	}
+}
+
+func TestMovesDirRefusesLinkedRootAndLock(t *testing.T) {
+	root := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "data")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := openMovesDir(alias, true); err == nil {
+		d.Close()
+		t.Fatal("opened symlinked data root")
+	}
+	d, err := openMovesDir(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	victim := filepath.Join(root, "victim")
+	if err := os.WriteFile(victim, []byte("unchanged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(victim, filepath.Join(root, movesDirName, floorLockFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Lock(); err == nil {
+		t.Fatal("locked a multiply linked file")
+	}
+	body, err := os.ReadFile(victim)
+	if err != nil || string(body) != "unchanged" {
+		t.Fatalf("victim = %q, %v", body, err)
+	}
+}
+
+func TestMovesDirWritesStayWithLockedDirectory(t *testing.T) {
+	root := t.TempDir()
+	d, err := openMovesDir(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := d.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(root, "old-moves")
+	if err := os.Rename(filepath.Join(root, movesDirName), moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, movesDirName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.WriteDurable("floor.json", []byte("written"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(moved, "floor.json"))
+	if err != nil || string(body) != "written" {
+		t.Fatalf("pinned directory = %q, %v", body, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, movesDirName, "floor.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("write reached unlocked replacement: %v", err)
 	}
 }

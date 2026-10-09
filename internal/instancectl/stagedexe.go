@@ -2,13 +2,11 @@ package instancectl
 
 import (
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,8 +15,6 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
-
-	_ "modernc.org/sqlite"
 )
 
 // StagedExe is a nested generation's executable as the agent names it: the
@@ -116,44 +112,4 @@ func (s *Server) ensureHostExeAt(host string, x StagedExe) error {
 		return s.ensureHostExe(host)
 	}
 	return ensureExe(s.ExeRoot, provision.InstanceID(host), x.Path, host)
-}
-
-// dataDir is the agent's data directory: CARLOS_DATA_DIR, else /data (the
-// agent's own resolver in host/agent.go, repeated as instanceexec does).
-func dataDir() string {
-	if d := os.Getenv("CARLOS_DATA_DIR"); d != "" {
-		return d
-	}
-	return "/data"
-}
-
-// registryHostApp reads a host's account and app from the agent's registry
-// at path, read-only. Root must never leave root-owned files beside the
-// agent's WAL database, so the read is only attempted while the agent has
-// the registry open, that is, while its -wal and -shm files exist. SQLite
-// would otherwise create them (mode=ro does not stop it making the wal-index
-// of a WAL database), owned by root and unusable by the agent. With either
-// missing the lookup is refused and the start with it. A refused lookup is
-// an abandoned swap, never a failed build.
-func registryHostApp(path string) func(host string) (string, string, error) {
-	return func(host string) (string, string, error) {
-		for _, p := range []string{path, path + "-wal", path + "-shm"} {
-			fi, err := os.Lstat(p)
-			if err != nil {
-				return "", "", fmt.Errorf("registry %s is not open by the agent (%v)", path, err)
-			}
-			if !fi.Mode().IsRegular() {
-				return "", "", fmt.Errorf("registry %s: %s is not a regular file", path, p)
-			}
-		}
-		u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}
-		db, err := sql.Open("sqlite", u.String())
-		if err != nil {
-			return "", "", err
-		}
-		defer db.Close()
-		var acct, app string
-		err = db.QueryRow(`SELECT account, app FROM routes WHERE host = ?`, host).Scan(&acct, &app)
-		return acct, app, err
-	}
 }

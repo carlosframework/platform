@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 // The apply's two kernel-level needs, on the platform it actually runs on:
@@ -18,31 +20,16 @@ import (
 // The apply is a root oneshot on a Linux box and nothing else, so every
 // other OS gets systemapply_other.go's refusals and merely has to build.
 
-// openBeneath opens root/parts... one component at a time with
-// O_DIRECTORY|O_NOFOLLOW for every directory and O_NOFOLLOW for the leaf,
-// so no component under a user-owned tree can be a symlink. O_NONBLOCK is
-// on every open: it is a no-op for regular files and directories, and it is
-// what stops a FIFO planted at the leaf by the sandboxed user from parking
-// root inside open(2) forever while it holds the apply lock. The callers'
-// IsRegular() check then refuses the FIFO.
+// openBeneath refuses symlinks in root and its descendants. The leaf is
+// pinned and checked as a single-link regular file before opening it for
+// I/O, so a planted device or FIFO is never opened for reading.
 func openBeneath(root string, parts ...string) (*os.File, error) {
-	fd, err := syscall.Open(root, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", root, err)
-	}
-	for i, part := range parts {
-		flags := syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
-		if i < len(parts)-1 {
-			flags |= syscall.O_DIRECTORY
+	for _, part := range parts {
+		if !filepath.IsLocal(part) {
+			return nil, fmt.Errorf("open %s: path escapes directory", root)
 		}
-		next, err := syscall.Openat(fd, part, flags, 0)
-		syscall.Close(fd)
-		if err != nil {
-			return nil, fmt.Errorf("open %s: %w", filepath.Join(append([]string{root}, parts[:i+1]...)...), err)
-		}
-		fd = next
 	}
-	return os.NewFile(uintptr(fd), filepath.Join(append([]string{root}, parts...)...)), nil
+	return safefile.OpenFile(filepath.Join(append([]string{root}, parts...)...), os.O_RDONLY, 0)
 }
 
 // flockExclusiveNonblock refuses when another apply holds the lock, so a

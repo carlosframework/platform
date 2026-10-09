@@ -123,17 +123,20 @@ func TestRegistryChildDropsCredentials(t *testing.T) {
 	if err := r.UpsertTimer(timer); !errors.Is(err, registry.ErrClaimOwnership) {
 		t.Fatalf("worker accepted conflicting claim: %v", err)
 	}
+	for _, name := range []string{path, path + "-wal", path + "-shm"} {
+		info, err := os.Stat(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotUID, gotGID, ok := fileOwner(info)
+		if !ok || gotUID != uid || gotGID != gid {
+			t.Fatalf("%s owner = %d:%d, want %d:%d", name, gotUID, gotGID, uid, gid)
+		}
+	}
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gotUID, gotGID, ok := fileOwner(info)
-	if !ok || gotUID != uid || gotGID != gid {
-		t.Fatalf("registry owner = %d:%d, want %d:%d", gotUID, gotGID, uid, gid)
-	}
+
 }
 
 func TestRegistryChildRefusesRootCredentials(t *testing.T) {

@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"github.com/carlosframework/platform/internal/release"
 	"log"
 	"os"
 	"path/filepath"
@@ -10,6 +9,8 @@ import (
 
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 func RunInstanceControl(args []string) {
@@ -20,7 +21,7 @@ func RunInstanceControl(args []string) {
 		log.Fatal(err)
 	}
 	if !hostwrite.Enabled(claimEntryEnv(ctx)) {
-		instancectl.Run(args)
+		instancectl.RunWithRegistry(args, instanceRegistryHostApp(nil))
 		return
 	}
 	reg, err := openServiceRegistry(filepath.Join(dataDir(), "registry.db"))
@@ -58,5 +59,27 @@ func RunInstanceControl(args []string) {
 	fenceDone := make(chan struct{})
 	go func() { defer close(fenceDone); runHostFencePass(ctx) }()
 	defer func() { cancel(); <-fenceDone }()
-	instancectl.RunWithClaim(args, handler)
+	instancectl.RunWithClaim(args, handler, instanceRegistryHostApp(reg))
+}
+
+func instanceRegistryHostApp(shared *registry.Registry) func(string) (string, string, error) {
+	return func(host string) (string, string, error) {
+		reg := shared
+		if reg == nil {
+			var err error
+			reg, err = openServiceRegistryReadOnly(filepath.Join(dataDir(), "registry.db"))
+			if err != nil {
+				return "", "", err
+			}
+			defer reg.Close()
+		}
+		row, err := reg.Get(host)
+		if err != nil {
+			return "", "", err
+		}
+		if row == nil {
+			return "", "", os.ErrNotExist
+		}
+		return row.Account, row.App, nil
+	}
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/safefile"
 	"golang.org/x/sys/unix"
 )
 
@@ -143,16 +144,16 @@ func (a *ClaimRoleAssembly) Launch(ctx context.Context, o hostclaim.Observed, wo
 		files := []hostbox.LaunchFile{}
 		for _, suffix := range []string{"", "-wal", "-shm"} {
 			path := in.DBPath + suffix
-			fd, e := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+			f, e := safefile.OpenFile(path, os.O_RDONLY, 0)
 			if errors.Is(e, os.ErrNotExist) && suffix != "" {
 				continue
 			}
 			if errors.Is(e, os.ErrNotExist) && suffix == "" && in.Empty {
-				fd, e = unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+				f, e = safefile.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 				if e == nil {
-					e = unix.Fsync(fd)
+					e = f.Sync()
 					if e != nil {
-						unix.Close(fd)
+						f.Close()
 					}
 				}
 			}
@@ -160,12 +161,12 @@ func (a *ClaimRoleAssembly) Launch(ctx context.Context, o hostclaim.Observed, wo
 				return e
 			}
 			var stat unix.Stat_t
-			e = unix.Fstat(fd, &stat)
-			closeErr := unix.Close(fd)
+			e = unix.Fstat(int(f.Fd()), &stat)
+			closeErr := f.Close()
 			if e != nil || closeErr != nil {
 				return errors.Join(e, closeErr)
 			}
-			if stat.Mode&unix.S_IFMT != unix.S_IFREG {
+			if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Nlink != 1 {
 				return hostbox.ErrChanged
 			}
 			files = append(files, hostbox.LaunchFile{Device: uint64(stat.Dev), Inode: stat.Ino})
@@ -195,17 +196,17 @@ func verifiedClaimExecutable(ctx context.Context, cmd *exec.Cmd, path, digest st
 	if err != nil || len(expected) != sha256.Size {
 		return nil, hostwrite.ErrUnavailable
 	}
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	f, err := safefile.OpenFile(path, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
-	f := os.NewFile(uintptr(fd), path)
+	fd := int(f.Fd())
 	refuse := func(e error) (*os.File, error) { f.Close(); return nil, e }
 	var before unix.Stat_t
 	if err = unix.Fstat(fd, &before); err != nil {
 		return refuse(err)
 	}
-	if before.Mode&unix.S_IFMT != unix.S_IFREG || before.Mode&0111 == 0 || before.Mode&0022 != 0 {
+	if before.Mode&unix.S_IFMT != unix.S_IFREG || before.Nlink != 1 || before.Mode&0111 == 0 || before.Mode&0022 != 0 {
 		return refuse(hostbox.ErrChanged)
 	}
 	hash := sha256.New()

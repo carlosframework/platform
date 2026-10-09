@@ -38,6 +38,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 type proofRoot struct {
@@ -216,11 +217,11 @@ func (r proofRoot) markRequired(app string) {
 	if _, err := os.Stat(m); err == nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(m), 0o755); err != nil {
+	if err := safefile.MkdirAll(filepath.Dir(m), 0o755); err != nil {
 		r.logf("proof: writing the requirement marker %s: %v", m, err)
 		return
 	}
-	if err := os.WriteFile(m, nil, 0o644); err != nil {
+	if err := safefile.WriteFile(m, nil, 0o644); err != nil {
 		r.logf("proof: writing the requirement marker %s: %v", m, err)
 	}
 }
@@ -286,7 +287,7 @@ func readProvingKey(path string) (ed25519.PrivateKey, error) {
 	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
 		return nil, fmt.Errorf("proving key %s is mode %04o; it must be readable by root only (0600)", path, perm)
 	}
-	b, err := os.ReadFile(path)
+	b, err := safefile.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("proving key: %w", err)
 	}

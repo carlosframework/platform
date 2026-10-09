@@ -2,7 +2,6 @@ package instancectl
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/cgroup"
-	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -51,64 +49,10 @@ func TestGenStartRefusesAStagedExeRootCannotVouchFor(t *testing.T) {
 	}
 }
 
-// Root reads the host's account and app from the registry read-only, and
-// only while the agent has it open, so it never leaves root-owned WAL files
-// the agent cannot use.
-func TestRegistryHostAppReadsTheRow(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "registry.db")
-	// The agent's own handle stays open for the whole test, as it does in
-	// production: that is what keeps the -wal and -shm files in place.
-	reg, err := registry.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reg.Close()
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`INSERT INTO routes (host, kind, account, app, created_at) VALUES ('blog.example.com', 'instance', 'k7xq', 'blog', 1)`); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
-	acct, app, err := registryHostApp(path)("blog.example.com")
-	if err != nil || acct != "k7xq" || app != "blog" {
-		t.Fatalf("registryHostApp = %q %q %v", acct, app, err)
-	}
-	if _, _, err := registryHostApp(path)("nobody.example.com"); err == nil {
-		t.Fatal("an unknown host was answered")
-	}
-}
-
-// With the agent's registry closed there are no -wal or -shm files, and
-// opening a WAL database would create them, owned by whoever opened it (root
-// here). The lookup refuses instead and leaves the directory as it found it.
-func TestRegistryHostAppCreatesNothingBesideTheDatabase(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "registry.db")
-	reg, err := registry.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reg.Close()
-	before, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := registryHostApp(path)("blog.example.com"); err == nil {
-		t.Fatal("a registry the agent does not hold open was read")
-	}
-	after, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(after) != len(before) {
-		t.Fatalf("the lookup changed %s: %d entries before, %d after", dir, len(before), len(after))
-	}
-	if _, _, err := registryHostApp(filepath.Join(dir, "nope.db"))("blog.example.com"); err == nil {
-		t.Fatal("a missing registry was read")
-	}
-	if _, err := os.Stat(filepath.Join(dir, "nope.db")); !os.IsNotExist(err) {
-		t.Fatal("the lookup created a registry file")
+func TestStagedExeWithoutRegistryViewFailsClosed(t *testing.T) {
+	s := &Server{OptDir: t.TempDir()}
+	err := s.validateStagedExe(genHost, StagedExe{Version: "v2", Digest: strings.Repeat("0", 64)})
+	if !errors.Is(err, ErrStagedExe) {
+		t.Fatalf("validateStagedExe = %v, want ErrStagedExe", err)
 	}
 }

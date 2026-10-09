@@ -5,15 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/hostwrite"
-	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 // ErrStageBlocked is MaterializeHeld reporting that this process cannot
@@ -443,17 +445,23 @@ const heldStageRequestMax = 4096
 // Before staging it is called with a nil then.
 //
 // The directory is agent-owned and this runs as root, so every read, write
-// and removal goes through instancefs: no symlink is followed at any
-// component, and nothing but a regular file is read.
+// and removal goes through safefile: no symlink is followed at any
+// component, and only a regular file with one link is read.
 func ServeHeldStageRequests(ctx context.Context, s Store, optDir, dataDir string, proof *ProofGate, authorize func(req HeldStageRequest, then func() error) error) error {
 	reqDir := HeldStageDir(dataDir)
-	ents, err := os.ReadDir(reqDir)
+	dir, err := safefile.OpenDir(reqDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	defer dir.Close()
+	ents, err := dir.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	sort.Slice(ents, func(i, j int) bool { return ents[i].Name() < ents[j].Name() })
 	for _, e := range ents {
 		name := e.Name()
 		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
@@ -467,11 +475,11 @@ func ServeHeldStageRequests(ctx context.Context, s Store, optDir, dataDir string
 }
 
 // serveHeldStageRequest serves one request file. It returns an error only
-// when this build cannot do the work at all (instancefs unsupported).
+// when this build cannot do the work at all.
 func serveHeldStageRequest(ctx context.Context, s Store, optDir, dataDir, reqDir, name string, proof *ProofGate, authorize func(HeldStageRequest, func() error) error) error {
 	drop := func(format string, args ...any) error {
 		fmt.Printf("  held stage request %q: "+format+"; removed\n", append([]any{name}, args...)...)
-		if err := instancefs.RemoveBeneath(reqDir, name); err != nil {
+		if err := safefile.Remove(filepath.Join(reqDir, name)); err != nil {
 			if errors.Is(err, errors.ErrUnsupported) {
 				return err
 			}
@@ -479,12 +487,23 @@ func serveHeldStageRequest(ctx context.Context, s Store, optDir, dataDir, reqDir
 		}
 		return nil
 	}
-	body, err := instancefs.ReadBeneathLimit(reqDir, name, heldStageRequestMax)
+	f, err := safefile.OpenFile(filepath.Join(reqDir, name), os.O_RDONLY, 0)
 	if err != nil {
 		if errors.Is(err, errors.ErrUnsupported) {
 			return err
 		}
 		return drop("unreadable: %v", err)
+	}
+	body, err := io.ReadAll(io.LimitReader(f, heldStageRequestMax+1))
+	closeErr := f.Close()
+	if err != nil {
+		return drop("unreadable: %v", err)
+	}
+	if closeErr != nil {
+		return drop("unreadable: %v", closeErr)
+	}
+	if len(body) > heldStageRequestMax {
+		return drop("unreadable: request exceeds %d bytes", heldStageRequestMax)
 	}
 	var req HeldStageRequest
 	if err := json.Unmarshal(body, &req); err != nil {
@@ -510,17 +529,17 @@ func serveHeldStageRequest(ctx context.Context, s Store, optDir, dataDir, reqDir
 	}
 	raw, err := json.Marshal(HeldStaged{Version: req.Version, Op: req.Op, At: time.Now().UTC()})
 	if err == nil {
-		_, err = instancefs.EnsureDirBeneath(filepath.Dir(HeldStagedDir(dataDir)), filepath.Base(HeldStagedDir(dataDir)), 0o755)
+		err = safefile.MkdirAll(HeldStagedDir(dataDir), 0o755)
 	}
 	if err == nil {
-		err = instancefs.WriteAtomic(HeldStagedDir(dataDir), req.Host+".json", raw, 0o644)
+		err = safefile.WriteFile(filepath.Join(HeldStagedDir(dataDir), req.Host+".json"), raw, 0o644)
 	}
 	if err != nil {
 		fmt.Printf("  %s: held stage of %s for %s: live, but the ack was not written: %v; kept for the next pass\n", req.Host, req.Version, req.Op, err)
 		return nil
 	}
 	fmt.Printf("  %s: held stage of %s for %s: live\n", req.Host, req.Version, req.Op)
-	if err := instancefs.RemoveBeneath(reqDir, name); err != nil {
+	if err := safefile.Remove(filepath.Join(reqDir, name)); err != nil {
 		fmt.Printf("  held stage request %q: served, but not removed: %v\n", name, err)
 	}
 	return nil

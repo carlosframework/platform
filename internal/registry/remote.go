@@ -45,28 +45,79 @@ func setResponseError(out *remoteResponse, err error) {
 }
 
 type remoteClient struct {
-	mu     sync.Mutex
-	enc    *gob.Encoder
-	dec    *gob.Decoder
-	input  io.WriteCloser
-	output io.ReadCloser
-	wait   func() error
-	closed bool
+	mu      sync.Mutex
+	enc     *gob.Encoder
+	dec     *gob.Decoder
+	input   io.WriteCloser
+	output  io.ReadCloser
+	wait    func() error
+	closed  bool
+	connect func() (io.WriteCloser, io.ReadCloser, func() error, error)
 }
 
 // OpenRemote connects to an already privilege-dropped registry worker.
 func OpenRemote(path string, input io.WriteCloser, output io.ReadCloser, wait func() error) (*Registry, error) {
-	c := &remoteClient{enc: gob.NewEncoder(input), dec: gob.NewDecoder(output), input: input, output: output, wait: wait}
+	c := &remoteClient{}
+	if err := c.attach(input, output, wait); err != nil {
+		return nil, err
+	}
+	return &Registry{path: path, remote: c}, nil
+}
+
+// OpenRemoteReconnect reads service-controlled answers, not an authority boundary.
+// Failed or cancelled mutations are never retried; the next call reconnects.
+func OpenRemoteReconnect(path string, connect func() (io.WriteCloser, io.ReadCloser, func() error, error)) (*Registry, error) {
+	c := &remoteClient{connect: connect}
+	if err := c.reconnect(context.Background()); err != nil {
+		return nil, err
+	}
+	return &Registry{path: path, remote: c}, nil
+}
+
+func (c *remoteClient) reconnect(ctx context.Context) (err error) {
+	input, output, wait, err := c.connect()
+	if err != nil {
+		return err
+	}
+	finished := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { input.Close(); output.Close(); close(finished) })
+	defer func() {
+		if !stop() {
+			<-finished
+		}
+		if ctx.Err() != nil {
+			c.disconnect()
+			err = ctx.Err()
+		}
+	}()
+	return c.attach(input, output, wait)
+}
+
+func (c *remoteClient) attach(input io.WriteCloser, output io.ReadCloser, wait func() error) error {
+	c.input, c.output, c.wait = input, output, wait
+	c.enc, c.dec = gob.NewEncoder(input), gob.NewDecoder(output)
 	var ready remoteResponse
 	err := c.dec.Decode(&ready)
 	if err == nil {
 		err = responseError(ready)
 	}
 	if err != nil {
-		c.stop()
-		return nil, err
+		c.disconnect()
 	}
-	return &Registry{path: path, remote: c}, nil
+	return err
+}
+
+func (c *remoteClient) disconnect() error {
+	if c.input == nil {
+		return nil
+	}
+	c.input.Close()
+	c.output.Close()
+	c.input, c.output = nil, nil
+	if c.wait != nil {
+		return c.wait()
+	}
+	return nil
 }
 
 func (c *remoteClient) stop() error {
@@ -74,12 +125,7 @@ func (c *remoteClient) stop() error {
 		return nil
 	}
 	c.closed = true
-	c.input.Close()
-	c.output.Close()
-	if c.wait != nil {
-		return c.wait()
-	}
-	return nil
+	return c.disconnect()
 }
 
 func (c *remoteClient) close() error {
@@ -102,19 +148,30 @@ func (c *remoteClient) call(ctx context.Context, q remoteRequest, callback func(
 			q.Deadline = deadline.UnixNano()
 		}
 	}
+	if c.input == nil {
+		if c.connect == nil {
+			return out, os.ErrClosed
+		}
+		reconnectContext := ctx
+		if reconnectContext == nil {
+			reconnectContext = context.Background()
+		}
+		if err = c.reconnect(reconnectContext); err != nil {
+			return
+		}
+	}
 	// Closing the pipe cancels the worker context, including an in-flight SQL call.
 	if ctx != nil {
+		input, output := c.input, c.output
 		stopped := make(chan struct{})
-		stop := context.AfterFunc(ctx, func() { c.input.Close(); c.output.Close(); close(stopped) })
+		stop := context.AfterFunc(ctx, func() { input.Close(); output.Close(); close(stopped) })
 		defer func() {
 			if !stop() {
 				<-stopped
 			}
-		}()
-		defer func() {
 			if ctx.Err() != nil {
 				err = ctx.Err()
-				c.stop()
+				c.disconnect()
 			}
 		}()
 	}
@@ -122,7 +179,7 @@ func (c *remoteClient) call(ctx context.Context, q remoteRequest, callback func(
 	complete := false
 	defer func() {
 		if !complete {
-			c.stop()
+			c.disconnect()
 		}
 	}()
 	if err = c.enc.Encode(q); err != nil {
@@ -165,11 +222,25 @@ func (c *remoteClient) call(ctx context.Context, q remoteRequest, callback func(
 
 // ServeRemote owns SQLite in the worker. Callers must drop credentials first.
 func ServeRemote(path string, input io.Reader, output io.Writer) error {
+	return serveRemote(path, input, output, false)
+}
+
+func ServeRemoteReadOnly(path string, input io.Reader, output io.Writer) error {
+	return serveRemote(path, input, output, true)
+}
+
+func serveRemote(path string, input io.Reader, output io.Writer, readOnly bool) error {
 	if os.Geteuid() == 0 {
 		return errors.New("registry: remote worker refuses root")
 	}
 	enc, dec := gob.NewEncoder(output), gob.NewDecoder(input)
-	r, err := Open(path)
+	var r *Registry
+	var err error
+	if readOnly {
+		r, err = OpenReadOnly(path)
+	} else {
+		r, err = Open(path)
+	}
 	ready := remoteResponse{}
 	setResponseError(&ready, err)
 	if writeErr := enc.Encode(ready); writeErr != nil {
@@ -203,6 +274,14 @@ func ServeRemote(path string, input io.Reader, output io.Writer) error {
 		}
 	}()
 	for q := range requests {
+		if readOnly && q.Method != "Get" {
+			out := remoteResponse{}
+			setResponseError(&out, errRemoteMethod)
+			if err := enc.Encode(out); err != nil {
+				return err
+			}
+			continue
+		}
 		ctx := workerCtx
 		cancel := func() {}
 		if q.Deadline != 0 {

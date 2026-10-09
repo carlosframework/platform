@@ -318,16 +318,16 @@ func TestStageHeldNeverRestagesADifferingCopy(t *testing.T) {
 // Astra r3 N4, ruling R19 item 5: the opt dir is itself a symlink
 // (/opt/carlos -> /srv/carlos), and live/h2 reaches the stale v2 through two
 // relative hops: live/h2 -> ../current, current -> versions/v2/bab/myapp.
-// The hops resolve under the real dir, so no pin is spelt the way VersionPath
-// spells the copy under the opt dir's own name. The restage's membership
-// check compares the copy's real path too, and refuses.
+// The hops resolve under the real dir. The pass now refuses the symlinked
+// opt directory before writing its bake clock, preserving the staged copy.
 func TestStaleCopyTwoRelativeHopsUnderASymlinkedOptDirNameIsNotOverwritten(t *testing.T) {
 	real := t.TempDir()
 	opt := filepath.Join(t.TempDir(), "opt")
 	if err := os.Symlink(real, opt); err != nil {
 		t.Fatal(err)
 	}
-	f := newReuseFixtureAt(t, opt)
+	f := newReuseFixtureAt(t, real)
+	f.opt = opt
 	rel, err := filepath.Rel(opt, VersionPath(opt, "bab", "v2", "myapp"))
 	if err != nil {
 		t.Fatal(err)
@@ -345,5 +345,10 @@ func TestStaleCopyTwoRelativeHopsUnderASymlinkedOptDirNameIsNotOverwritten(t *te
 	if pins.Has(VersionPath(opt, "bab", "v2", "myapp")) {
 		t.Fatalf("setup: BoxPins = %v already names the copy lexically; the test would not exercise the real-path check", pins)
 	}
-	f.assertRefused(t, f.pass(t), ErrVersionReused.Error())
+	err = Pass(context.Background(), f.reg, f.s, f.pub, f.opt, func(string) error { return nil })
+	if err == nil {
+		t.Fatal("pass accepted a symlinked opt directory")
+	}
+	f.opt = real
+	f.assertRefused(t, err.Error(), "record bake clock")
 }

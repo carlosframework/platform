@@ -127,9 +127,13 @@ const (
 )
 
 // Run is `carlos instance-control`.
-func Run(args []string) { runWithClaim(args, nil) }
+func Run(args []string) { runWithClaim(args, nil, nil) }
 
-func runWithClaim(args []string, claim http.Handler) {
+func RunWithRegistry(args []string, hostApp func(string) (string, string, error)) {
+	runWithClaim(args, nil, hostApp)
+}
+
+func runWithClaim(args []string, claim http.Handler, hostApp func(string) (string, string, error)) {
 	fs := flag.NewFlagSet("instance-control", flag.ExitOnError)
 	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-control (socket-activated by carlos-instance-control.socket)")
 	_ = fs.Parse(args)
@@ -154,7 +158,7 @@ func runWithClaim(args []string, claim http.Handler) {
 		Logf:         log.Printf,
 		ExeRoot:      filepath.Join(controlsock.Dir, "exe"),
 		OptDir:       "/opt/carlos",
-		HostApp:      registryHostApp(filepath.Join(dataDir(), "registry.db")),
+		HostApp:      hostApp,
 		DropInDir:    "/run/systemd/system",
 		ResolvConf:   "/etc/resolv.conf",
 		ResolvedConf: ResolvedConf,

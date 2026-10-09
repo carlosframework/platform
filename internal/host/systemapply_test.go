@@ -1884,8 +1884,13 @@ func TestDecidePrevForgetsTheOldVerdictBeforeTheCopy(t *testing.T) {
 	os.WriteFile(systemPrevPath(f.a.optDir), []byte("#!/bin/sh\necho carlos v0.30.0\n"), 0o755)
 	writePrevVersion(f.a.optDir, "v0.30.0")
 	writeFileDurable(filepath.Join(f.a.optDir, moves.PrevAllowedFile), []byte("v0.30.0\n"), 0o644)
-	// The copy's temp file cannot be created.
-	os.Mkdir(systemPrevPath(f.a.optDir)+".tmp", 0o755)
+	// Prevent publication without depending on the writer's temporary name.
+	if err := os.Remove(systemPrevPath(f.a.optDir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(systemPrevPath(f.a.optDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := f.a.Run(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}

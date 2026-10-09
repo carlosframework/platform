@@ -9,6 +9,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 var (
@@ -69,7 +70,7 @@ func (d *DirStore) DeleteIfMatch(_ context.Context, key, etag string) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	body, err := os.ReadFile(path)
+	body, err := safefile.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -79,7 +80,7 @@ func (d *DirStore) DeleteIfMatch(_ context.Context, key, etag string) error {
 	if etagOf(body) != etag {
 		return fmt.Errorf("dirstore: %s: %w", key, ErrCASConflict)
 	}
-	return os.Remove(path)
+	return safefile.Remove(path)
 }
 
 func (s *S3Store) DeleteIfMatch(ctx context.Context, key, etag string) error {

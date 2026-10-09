@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"time"
+
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 // The on-box state of the platform self-update (spec §4, §6). Two homes:
@@ -140,40 +142,11 @@ func systemRootDir(optDir string) string    { return filepath.Join(optDir, "syst
 func systemPrevPath(optDir string) string   { return filepath.Join(optDir, "carlos.prev") }
 func systemBinaryPath(optDir string) string { return filepath.Join(optDir, "carlos") }
 
-// writeDurable is the one durable-write protocol on this box: fn fills
-// <path>.tmp, which is fsynced, renamed over path, and the directory
-// fsynced. A crash leaves the old file or the new one, never a torn one,
-// and the rename itself is on disk before the caller's next step depends
-// on it. A failure anywhere leaves the temp file behind no more than the
-// target: it is removed.
+// writeDurable publishes a file only after its contents are synced, then
+// syncs the parent directory. The shared writer pins directory descriptors
+// and keeps the temporary file in a private directory, including under /data.
 func writeDurable(path string, mode os.FileMode, fn func(io.Writer) error) (err error) {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			f.Close()
-			os.Remove(tmp)
-		}
-	}()
-	if err = fn(f); err != nil {
-		return err
-	}
-	if err = f.Chmod(mode); err != nil {
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if err = os.Rename(tmp, path); err != nil {
-		return err
-	}
-	return syncDir(filepath.Dir(path))
+	return safefile.Write(path, mode, fn)
 }
 
 func writeFileDurable(path string, data []byte, mode os.FileMode) error {
@@ -206,7 +179,7 @@ func writeJSONDurable(path string, v any, mode os.FileMode) error {
 // readJSONFile leaves os.ErrNotExist intact so callers can treat "no file"
 // as a state, not a failure.
 func readJSONFile(path string, v any) error {
-	b, err := os.ReadFile(path)
+	b, err := safefile.ReadFile(path)
 	if err != nil {
 		return err
 	}

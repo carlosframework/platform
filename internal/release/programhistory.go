@@ -6,10 +6,11 @@ package release
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 func programPath(bakeDir, host string) string {
@@ -20,7 +21,7 @@ func ReadPrograms(bakeDir, host string) []string {
 	if strings.ContainsAny(host, `/\`) {
 		return nil
 	}
-	b, err := os.ReadFile(programPath(bakeDir, host))
+	b, err := safefile.ReadFile(programPath(bakeDir, host))
 	if err != nil {
 		return nil
 	}
@@ -49,12 +50,8 @@ func RecordProgram(bakeDir, host, program string) error {
 		return err
 	}
 	p := programPath(bakeDir, host)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	if err := safefile.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, p)
+	return safefile.WriteFile(p, b, 0o644)
 }

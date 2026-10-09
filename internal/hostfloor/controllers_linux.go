@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 // EnsureControllerDir creates <dataDir>/.hostexec, the claim controllers'
@@ -23,11 +25,12 @@ func EnsureControllerDir(dataDir string, uid, gid int) error {
 	if !filepath.IsAbs(dataDir) || filepath.Clean(dataDir) != dataDir {
 		return ErrFloor
 	}
-	parent, err := unix.Open(dataDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	parentDir, err := safefile.OpenDir(dataDir)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", dataDir, err)
 	}
-	defer unix.Close(parent)
+	defer parentDir.Close()
+	parent := int(parentDir.Fd())
 	if err = unix.Mkdirat(parent, ".hostexec", 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
 		return fmt.Errorf("create %s/.hostexec: %w", dataDir, err)
 	}

@@ -144,7 +144,7 @@ func TestStageArtifactFromLeavesTheStagedCopyOnFailure(t *testing.T) {
 			if got, _ := os.ReadFile(path); string(got) != "old build" {
 				t.Errorf("staged copy is %q, want the old build untouched", got)
 			}
-			if left, _ := filepath.Glob(path + ".tmp*"); len(left) != 0 {
+			if left, _ := filepath.Glob(filepath.Join(filepath.Dir(path), ".carlos-write-*")); len(left) != 0 {
 				t.Errorf("temp files left behind: %v", left)
 			}
 		})
@@ -201,7 +201,7 @@ func TestStageArtifactFromOverlappingWriters(t *testing.T) {
 	if got, _ := os.ReadFile(path); !bytes.Equal(got, good) {
 		t.Fatalf("staged %q, want writer A's verified bytes %q", got, good)
 	}
-	if left, _ := filepath.Glob(path + ".tmp*"); len(left) != 0 {
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(path), ".carlos-write-*")); len(left) != 0 {
 		t.Errorf("temp files left behind: %v", left)
 	}
 }

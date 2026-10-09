@@ -243,7 +243,7 @@ func TestGenerationVersionsNameTheVersionDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, v := range []string{"v2", "v3"} {
-		if err := StageArtifact(opt, "kqmv", v, "km", []byte(v)); err != nil {
+		if err := StageArtifact(real, "kqmv", v, "km", []byte(v)); err != nil {
 			t.Fatal(err)
 		}
 	}

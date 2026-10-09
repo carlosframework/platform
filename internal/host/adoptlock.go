@@ -3,6 +3,8 @@ package host
 import (
 	"os"
 	"path/filepath"
+
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 // adoptPassLockFile is the lock every root adoption pass holds for its whole
@@ -51,7 +53,7 @@ func lockAdoptPass(dd string) (unlock func(), err error) {
 // the two locks cannot drift in how they are taken; the ORDER between them is
 // fixed by their callers, adopt-pass first, and there is no third holder.
 func lockExclusive(path string) (unlock func(), err error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := safefile.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, err
 	}

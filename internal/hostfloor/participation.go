@@ -7,23 +7,23 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 // CheckParticipation reads only directory entries. Floor-armed boxes require
 // the controller directory; legacy region HA boxes may not have one yet.
 func CheckParticipation(dataDir string, requireDirectory bool) error {
 	dir := filepath.Join(dataDir, ".hostexec")
-	fi, err := os.Lstat(dir)
+	f, err := safefile.OpenDir(dir)
 	if errors.Is(err, os.ErrNotExist) && !requireDirectory {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("%s cannot be read: %v", dir, err)
+		return fmt.Errorf("%s cannot be listed: %v", dir, err)
 	}
-	if !fi.IsDir() {
-		return fmt.Errorf("%s is not a directory", dir)
-	}
-	entries, err := os.ReadDir(dir)
+	defer f.Close()
+	entries, err := f.ReadDir(-1)
 	if err != nil {
 		return fmt.Errorf("%s cannot be listed: %v", dir, err)
 	}

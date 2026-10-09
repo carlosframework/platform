@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 // StagedPaths is a set of staged artifact paths (VersionPath values, held
@@ -190,7 +191,7 @@ func ReadGenerations(path string) (*Generations, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := safefile.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		if !hasIntent {
 			return nil, nil
@@ -223,7 +224,7 @@ func ReadGenerations(path string) (*Generations, error) {
 // absent, an error when it cannot be read or does not hold a sequence of 1 or
 // more.
 func readGenerationsSeq(seqPath string) (uint64, bool, error) {
-	raw, err := os.ReadFile(seqPath)
+	raw, err := safefile.ReadFile(seqPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, false, nil
 	}
@@ -246,7 +247,7 @@ func readGenerationsSeq(seqPath string) (uint64, bool, error) {
 func nextGenerationsSeq(path string) (uint64, error) {
 	var n uint64
 	seqPath := GenerationsSeqPath(path)
-	raw, err := os.ReadFile(seqPath)
+	raw, err := safefile.ReadFile(seqPath)
 	switch {
 	case err == nil:
 		if v, perr := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64); perr == nil {
@@ -255,7 +256,7 @@ func nextGenerationsSeq(path string) (uint64, error) {
 	case !errors.Is(err, os.ErrNotExist):
 		return 0, fmt.Errorf("generations intent %s: %w", seqPath, err)
 	}
-	if body, err := os.ReadFile(path); err == nil {
+	if body, err := safefile.ReadFile(path); err == nil {
 		var g Generations
 		if json.Unmarshal(body, &g) == nil && g.Seq > n {
 			n = g.Seq
@@ -281,7 +282,7 @@ func WriteGenerations(path string, g Generations) error {
 	if err := validGenerations(g); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := safefile.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
 	seq, err := nextGenerationsSeq(path)
@@ -302,27 +303,7 @@ func WriteGenerations(path string, g Generations) error {
 // writeFileAtomic replaces path with body: a temp file in path's directory,
 // written, mode 0644, fsynced, closed, then renamed over path.
 func writeFileAtomic(path string, body []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(body); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o644); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
+	return safefile.WriteFile(path, body, 0o644)
 }
 
 func validGenerations(g Generations) error {

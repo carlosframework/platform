@@ -3,8 +3,6 @@
 package host
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +11,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 // movesDir is <DataDir>/.moves, opened with O_NOFOLLOW below a data dir
@@ -22,7 +22,7 @@ import (
 type movesDir struct {
 	fd   int
 	path string
-	lock int // the flocked floor.lock fd, or -1
+	lock *os.File
 }
 
 // floorLockFile serialises every writer of the floor files (root's apply,
@@ -47,11 +47,12 @@ const floorLockPoll = 100 * time.Millisecond
 // The cost is one fsync of the data dir per write.
 func openMovesDir(root string, create bool) (*movesDir, error) {
 	name := movesDirName
-	rfd, err := syscall.Open(root, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	rootDir, err := safefile.OpenDir(root)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", root, err)
 	}
-	defer syscall.Close(rfd)
+	defer rootDir.Close()
+	rfd := int(rootDir.Fd())
 	flags := syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
 	fd, err := syscall.Openat(rfd, name, flags, 0)
 	if errors.Is(err, syscall.ENOENT) && create {
@@ -71,7 +72,7 @@ func openMovesDir(root string, create bool) (*movesDir, error) {
 			return nil, fmt.Errorf("fsync %s: %w", root, err)
 		}
 	}
-	return &movesDir{fd: fd, path: filepath.Join(root, name), lock: -1}, nil
+	return &movesDir{fd: fd, path: filepath.Join(root, name)}, nil
 }
 
 // syncParent fsyncs the data dir. A variable so a test can count the calls.
@@ -79,9 +80,9 @@ var syncParent = func(fd int) error { return syscall.Fsync(fd) }
 
 // Close releases the lock (closing its fd) and the directory.
 func (d *movesDir) Close() {
-	if d.lock >= 0 {
-		syscall.Close(d.lock)
-		d.lock = -1
+	if d.lock != nil {
+		d.lock.Close()
+		d.lock = nil
 	}
 	syscall.Close(d.fd)
 }
@@ -96,28 +97,24 @@ func (d *movesDir) Lock() error { return d.lockNamed(floorLockFile, floorLockWai
 // or a FIFO planted in its place cannot redirect or park root. The fd is
 // kept until Close, which releases the lock. One lock per movesDir.
 func (d *movesDir) lockNamed(name string, wait time.Duration, busy error) error {
-	fd, err := syscall.Openat(d.fd, name, syscall.O_RDONLY|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0o644)
+	f, err := safefile.OpenFileAt(d.fd, name, os.O_RDONLY|os.O_CREATE, 0o644)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", filepath.Join(d.path, name), err)
 	}
-	var st syscall.Stat_t
-	if err := syscall.Fstat(fd, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG {
-		syscall.Close(fd)
-		return fmt.Errorf("%s is not a regular file", filepath.Join(d.path, name))
-	}
+	fd := int(f.Fd())
 	deadline := time.Now().Add(wait)
 	for {
 		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
-			d.lock = fd
+			d.lock = f
 			return nil
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
-			syscall.Close(fd)
+			f.Close()
 			return fmt.Errorf("lock %s: %w", filepath.Join(d.path, name), err)
 		}
 		if time.Now().After(deadline) {
-			syscall.Close(fd)
+			f.Close()
 			return fmt.Errorf("lock %s: %w", filepath.Join(d.path, name), busy)
 		}
 		time.Sleep(floorLockPoll)
@@ -128,39 +125,7 @@ func (d *movesDir) lockNamed(name string, wait time.Duration, busy error) error 
 // temp file, fsync, rename, fsync of the directory), all relative to the
 // directory's fd. The temp name is random, so two writers never share one.
 func (d *movesDir) WriteDurable(name string, data []byte, mode os.FileMode) error {
-	var suffix [6]byte
-	if _, err := rand.Read(suffix[:]); err != nil {
-		return err
-	}
-	tmp := name + ".tmp." + hex.EncodeToString(suffix[:])
-	fd, err := syscall.Openat(d.fd, tmp, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, uint32(mode.Perm()))
-	if err != nil {
-		return fmt.Errorf("create %s: %w", filepath.Join(d.path, tmp), err)
-	}
-	f := os.NewFile(uintptr(fd), filepath.Join(d.path, tmp))
-	werr := func() error {
-		if _, err := f.Write(data); err != nil {
-			return err
-		}
-		if err := f.Chmod(mode.Perm()); err != nil {
-			return err
-		}
-		return f.Sync()
-	}()
-	if cerr := f.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr == nil {
-		werr = syscall.Renameat(d.fd, tmp, d.fd, name)
-	}
-	if werr != nil {
-		syscall.Unlinkat(d.fd, tmp)
-		return fmt.Errorf("write %s: %w", filepath.Join(d.path, name), werr)
-	}
-	if err := syscall.Fsync(d.fd); err != nil {
-		return fmt.Errorf("fsync %s: %w", d.path, err)
-	}
-	return nil
+	return safefile.WriteAt(d.fd, name, data, mode)
 }
 
 // fchownToService hands a directory root just created to the service user,

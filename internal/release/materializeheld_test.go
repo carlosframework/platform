@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 	"testing"
@@ -385,4 +386,40 @@ func TestHeldPublicationRechecksItsAuthority(t *testing.T) {
 func offGate(t *testing.T) *ProofGate {
 	t.Helper()
 	return NewProofGate(filepath.Join(t.TempDir(), "proof-policy.json"), t.TempDir())
+}
+
+func TestHeldStageHardlinkedRequestIsRefused(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux descriptor boundary")
+	}
+	ctx, s, opt := heldFixture(t)
+	dd := t.TempDir()
+	target := filepath.Join(t.TempDir(), "target.json")
+	raw, err := json.Marshal(goodHeldRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(HeldStageDir(dd), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	request := filepath.Join(HeldStageDir(dd), heldTestHost+".json")
+	if err := os.Link(target, request); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	if err := ServeHeldStageRequests(ctx, s, opt, dd, offGate(t), passAuth(func(HeldStageRequest) { called = true })); err != nil {
+		t.Fatal(err)
+	}
+	if called {
+		t.Fatal("hardlinked request reached authorize")
+	}
+	gone(t, request)
+	gone(t, filepath.Join(HeldStagedDir(dd), heldTestHost+".json"))
+	after, err := os.ReadFile(target)
+	if err != nil || string(after) != string(raw) {
+		t.Fatalf("hardlink target changed: %q %v", after, err)
+	}
 }

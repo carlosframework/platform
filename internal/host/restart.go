@@ -56,6 +56,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 // restartEligible widens release.Adoptable BY NAME, for this feature alone:
@@ -366,7 +367,7 @@ const restartRequestMarker = "restart-requested"
 // a request that cannot be written costs latency, not correctness, because
 // carlos-adopt.timer's hourly pass runs the same comparison underneath it.
 func requestRootRestart(dd string) error {
-	return os.WriteFile(filepath.Join(dd, restartRequestMarker),
+	return safefile.WriteFile(filepath.Join(dd, restartRequestMarker),
 		[]byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
 }
 
@@ -488,7 +489,7 @@ func newRestartMarks() *restartMarks {
 // goes missing.
 func loadRestartMarks(path string) (marks *restartMarks, known bool) {
 	m := newRestartMarks()
-	raw, err := os.ReadFile(path)
+	raw, err := safefile.ReadFile(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			log.Printf("adopt: restart marks %s unreadable (%v) — re-baselining, no restarts this pass", path, err)
@@ -530,30 +531,7 @@ func (m *restartMarks) save(path string) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	f, err := os.CreateTemp(filepath.Dir(path), "restart-marks-*.json")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	_, writeErr := f.Write(raw)
-	closeErr := f.Close()
-	if writeErr != nil {
-		os.Remove(tmp)
-		return writeErr
-	}
-	if closeErr != nil {
-		os.Remove(tmp)
-		return closeErr
-	}
-	if err := os.Chmod(tmp, 0o644); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp) // don't leave a stray temp file behind
-		return err
-	}
-	return nil
+	return safefile.WriteFile(path, raw, 0o644)
 }
 
 // seedRestartMarks writes the baseline the ROOT pass compares against, ONCE,
@@ -629,7 +607,7 @@ func seedRestartMarks(path string, mem *restartMemory) (needRootPass bool, err e
 		return false, err
 	}
 	raw = append(raw, '\n')
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := safefile.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
 			// Lost the race to the root pass; its mark is the better one — but

@@ -270,7 +270,7 @@ func TestBoxPinsRelativeLinkUnderASymlinkedOptDir(t *testing.T) {
 	if err := os.Symlink(real, opt); err != nil {
 		t.Fatal(err)
 	}
-	if err := StageArtifact(opt, "bab", "v1", "km", []byte("v1")); err != nil {
+	if err := StageArtifact(real, "bab", "v1", "km", []byte("v1")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(opt, "live"), 0o755); err != nil {
@@ -328,7 +328,7 @@ func TestStagedPathsRefersComparesTheRealPath(t *testing.T) {
 	if err := os.Symlink(real, opt); err != nil {
 		t.Fatal(err)
 	}
-	if err := StageArtifact(opt, "bab", "v1", "km", []byte("v1")); err != nil {
+	if err := StageArtifact(real, "bab", "v1", "km", []byte("v1")); err != nil {
 		t.Fatal(err)
 	}
 	pins := StagedPaths{}

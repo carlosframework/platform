@@ -21,6 +21,7 @@ import (
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 // adoptPlatform picks which manifest artifact a box installs — a var so
@@ -1909,7 +1910,7 @@ func ensureStagedDigest(ctx context.Context, s Store, optDir, acct, app, ver, ho
 // reads but is some other manifest's bytes (an older binary's re-marshal, or
 // a release since replaced under the name). Best-effort, like repairSibling.
 func syncSibling(optDir, acct, app, ver, host string, raw []byte) {
-	if cur, err := os.ReadFile(StagedManifestPath(optDir, acct, ver, app)); err == nil && bytes.Equal(cur, raw) {
+	if cur, err := safefile.ReadFile(StagedManifestPath(optDir, acct, ver, app)); err == nil && bytes.Equal(cur, raw) {
 		return
 	}
 	if err := StageManifest(optDir, acct, ver, app, raw); err != nil {

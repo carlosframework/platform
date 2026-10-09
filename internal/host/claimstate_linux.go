@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/safefile"
 	"golang.org/x/sys/unix"
 )
 
@@ -25,15 +26,18 @@ func claimStateOwner() (int, int, error) {
 	return uid, gid, err
 }
 func claimPrivatePathOwner(path string, uid, gid int, directory bool) error {
-	flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW
+	var f *os.File
+	var err error
 	if directory {
-		flags |= unix.O_DIRECTORY
+		f, err = safefile.OpenDir(path)
+	} else {
+		f, err = safefile.OpenFile(path, os.O_RDONLY, 0)
 	}
-	fd, err := unix.Open(path, flags, 0)
 	if err != nil {
 		return err
 	}
-	defer unix.Close(fd)
+	defer f.Close()
+	fd := int(f.Fd())
 	var stat unix.Stat_t
 	if err = unix.Fstat(fd, &stat); err != nil {
 		return err
@@ -44,7 +48,7 @@ func claimPrivatePathOwner(path string, uid, gid int, directory bool) error {
 		kind = unix.S_IFDIR
 		mode = 0700
 	}
-	if stat.Mode&unix.S_IFMT != kind {
+	if stat.Mode&unix.S_IFMT != kind || (!directory && stat.Nlink != 1) {
 		return hostwrite.ErrUnavailable
 	}
 	if os.Geteuid() == 0 {
@@ -69,7 +73,7 @@ func prepareClaimStateDirectory(path string) error {
 	if err != nil {
 		return err
 	}
-	if err = os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err = safefile.MkdirAll(path, 0700); err != nil {
 		return err
 	}
 	// Retirement journals are root's own and live in /var/lib/carlos-claims.
@@ -102,25 +106,26 @@ func prepareClaimStateDatabase(path string) error {
 func prepareClaimDatabaseOwner(path string, uid, gid int) error {
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		name := path + suffix
-		fd, err := unix.Open(name, unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+		f, err := safefile.OpenFile(name, os.O_RDWR, 0)
 		created := false
 		if errors.Is(err, unix.ENOENT) {
 			if suffix != "" {
 				continue
 			}
-			fd, err = unix.Open(name, unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_CREAT|unix.O_EXCL, 0600)
+			f, err = safefile.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 			created = err == nil
 		}
 		if err != nil {
 			return err
 		}
 		err = func() error {
-			defer unix.Close(fd)
+			defer f.Close()
+			fd := int(f.Fd())
 			var stat unix.Stat_t
 			if err := unix.Fstat(fd, &stat); err != nil {
 				return err
 			}
-			if stat.Mode&unix.S_IFMT != unix.S_IFREG || (!created && int(stat.Uid) != uid) {
+			if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Nlink != 1 || (!created && int(stat.Uid) != uid) {
 				return hostwrite.ErrUnavailable
 			}
 			if created && os.Geteuid() == 0 {

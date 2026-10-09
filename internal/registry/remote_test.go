@@ -16,16 +16,18 @@ func remoteTestRegistry(t *testing.T) (*Registry, string) {
 		t.Skip("in-process transport fixture must not open service files as root; credential tests use a dropped child")
 	}
 	path := filepath.Join(t.TempDir(), "registry.db")
-	requestR, requestW := io.Pipe()
-	responseR, responseW := io.Pipe()
-	done := make(chan error, 1)
-	go func() {
-		err := ServeRemote(path, requestR, responseW)
-		requestR.Close()
-		responseW.Close()
-		done <- err
-	}()
-	r, err := OpenRemote(path, requestW, responseR, func() error { return <-done })
+	r, err := OpenRemoteReconnect(path, func() (io.WriteCloser, io.ReadCloser, func() error, error) {
+		requestR, requestW := io.Pipe()
+		responseR, responseW := io.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			err := ServeRemote(path, requestR, responseW)
+			requestR.Close()
+			responseW.Close()
+			done <- err
+		}()
+		return requestW, responseR, func() error { return <-done }, nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,9 +102,9 @@ func TestRemoteHoldsFrozenKeepsWriteLock(t *testing.T) {
 }
 
 func TestRemoteRetirementArchiveAndCancellation(t *testing.T) {
-	for _, mode := range []string{"commit", "cancel", "empty-error"} {
+	for _, mode := range []string{"commit", "cancel", "deadline", "empty-error"} {
 		t.Run(mode, func(t *testing.T) {
-			cancelRequest := mode == "cancel"
+			cancelRequest := mode == "cancel" || mode == "deadline"
 			callbackError := errors.New("")
 			r, path := remoteTestRegistry(t)
 			owner := ClaimOwnership{ClaimIncarnation: "inc", ClaimStamp: 1, ClaimOwner: "owner", ClaimRowID: "row"}
@@ -117,13 +119,19 @@ func TestRemoteRetirementArchiveAndCancellation(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithCancel(t.Context())
+			if mode == "deadline" {
+				cancel()
+				ctx, cancel = context.WithTimeout(t.Context(), 100*time.Millisecond)
+			}
 			defer cancel()
 			err = r.RetireClaimRows(ctx, "journal", []ClaimRow{{Kind: "route", Host: "claim", Ownership: owner}}, func(archives []ClaimRowArchive) error {
 				if len(archives) != 1 || archives[0].Row.Ownership != owner {
 					t.Fatalf("archive = %+v", archives)
 				}
 				if cancelRequest {
-					cancel()
+					if mode != "deadline" {
+						cancel()
+					}
 					<-ctx.Done()
 				}
 				if mode == "empty-error" {
@@ -134,11 +142,17 @@ func TestRemoteRetirementArchiveAndCancellation(t *testing.T) {
 			if mode == "empty-error" && err != callbackError {
 				t.Fatalf("empty callback error = %v", err)
 			}
-			if cancelRequest && !errors.Is(err, context.Canceled) {
+			if mode == "deadline" && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("deadline = %v", err)
+			}
+			if mode == "cancel" && !errors.Is(err, context.Canceled) {
 				t.Fatalf("cancel = %v", err)
 			}
 			if mode == "commit" && err != nil {
 				t.Fatal(err)
+			}
+			if _, err := r.Get("claim"); err != nil {
+				t.Fatalf("call after %s: %v", mode, err)
 			}
 			local, err := Open(path)
 			if err != nil {
@@ -173,5 +187,53 @@ func TestRemoteCallbackPanicRollsBack(t *testing.T) {
 	defer local.Close()
 	if err := local.Upsert(Route{Host: "after-panic", Kind: "instance"}); err != nil {
 		t.Fatalf("lock remained held: %v", err)
+	}
+}
+
+func TestRemoteReconnectAfterTransportDies(t *testing.T) {
+	r, _ := remoteTestRegistry(t)
+	if err := r.Upsert(Route{Host: "survives", Kind: "instance"}); err != nil {
+		t.Fatal(err)
+	}
+	r.remote.output.Close()
+	if _, err := r.Get("survives"); err == nil {
+		t.Fatal("broken transport unexpectedly succeeded")
+	}
+	row, err := r.Get("survives")
+	if err != nil || row == nil {
+		t.Fatalf("reconnected read: %+v, %v", row, err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Get("survives"); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("closed registry reopened: %v", err)
+	}
+}
+
+func TestRemoteCancellationDuringReconnect(t *testing.T) {
+	r, _ := remoteTestRegistry(t)
+	connect := r.remote.connect
+	if err := r.remote.disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	r.remote.connect = func() (io.WriteCloser, io.ReadCloser, func() error, error) {
+		requestR, requestW := io.Pipe()
+		responseR, responseW := io.Pipe()
+		return requestW, responseR, func() error {
+			requestR.Close()
+			responseW.Close()
+			return nil
+		}, nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	err := r.SetClaimHold(ctx, "unused", ClaimOwnership{}, "", "")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("startup cancellation = %v", err)
+	}
+	r.remote.connect = connect
+	if _, err := r.Get("unused"); err != nil {
+		t.Fatalf("call after startup cancellation: %v", err)
 	}
 }

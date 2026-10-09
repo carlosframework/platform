@@ -25,6 +25,7 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
+	"github.com/carlosframework/platform/internal/safefile"
 
 	"github.com/carlosframework/platform/internal/s3compat"
 )
@@ -349,7 +350,7 @@ func (d *DirStore) path(key string) (string, error) {
 
 // hashFile is etagOf over a file, streamed.
 func hashFile(p string) (string, error) {
-	f, err := os.Open(p)
+	f, err := safefile.OpenFile(p, os.O_RDONLY, 0)
 	if err != nil {
 		return "", err
 	}
@@ -373,7 +374,7 @@ func (d *DirStore) Get(_ context.Context, key string) ([]byte, string, error) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	b, err := os.ReadFile(p)
+	b, err := safefile.ReadFile(p)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, "", fmt.Errorf("dirstore: %s: %w", key, os.ErrNotExist)
@@ -388,7 +389,7 @@ func (d *DirStore) Open(_ context.Context, key string) (io.ReadCloser, string, e
 	if err != nil {
 		return nil, "", err
 	}
-	f, err := os.Open(p)
+	f, err := safefile.OpenFile(p, os.O_RDONLY, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, "", fmt.Errorf("dirstore: %s: %w", key, os.ErrNotExist)
@@ -428,17 +429,10 @@ func (d *DirStore) Put(_ context.Context, key string, body []byte, ifMatch strin
 			return "", fmt.Errorf("dirstore: %s moved on: %w", key, ErrCASConflict)
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	if err := safefile.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return "", err
 	}
-	// Temp + rename so a crashed write never leaves a half-object a reader
-	// could mistake for the real thing.
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, body, 0o644); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		os.Remove(tmp)
+	if err := safefile.WriteFile(p, body, 0o644); err != nil {
 		return "", err
 	}
 	return etagOf(body), nil
@@ -452,24 +446,8 @@ func (d *DirStore) PutFrom(_ context.Context, key string, body io.ReadSeeker, si
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	if err := safefile.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return "", err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(p), filepath.Base(p)+".*.tmp")
-	if err != nil {
-		return "", err
-	}
-	defer os.Remove(tmp.Name())
-	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(body, size+1))
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return "", err
-	}
-	if n != size {
-		return "", fmt.Errorf("dirstore: %s: body is %d bytes, want %d", key, n, size)
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -494,10 +472,18 @@ func (d *DirStore) PutFrom(_ context.Context, key string, body io.ReadSeeker, si
 			return "", fmt.Errorf("dirstore: %s moved on: %w", key, ErrCASConflict)
 		}
 	}
-	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp.Name(), p); err != nil {
+	h := sha256.New()
+	err = safefile.Write(p, 0o644, func(w io.Writer) error {
+		n, err := io.Copy(io.MultiWriter(w, h), io.LimitReader(body, size+1))
+		if err != nil {
+			return err
+		}
+		if n != size {
+			return fmt.Errorf("dirstore: %s: body is %d bytes, want %d", key, n, size)
+		}
+		return nil
+	})
+	if err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
@@ -546,6 +532,9 @@ func (d *DirStore) ListMod(_ context.Context, prefix string) ([]KeyMod, error) {
 			}
 			return err
 		}
+		if de.IsDir() && strings.HasPrefix(de.Name(), ".carlos-write-") {
+			return filepath.SkipDir
+		}
 		if de.IsDir() || strings.HasSuffix(p, ".tmp") {
 			return nil
 		}
@@ -587,6 +576,9 @@ func (d *DirStore) ListSizes(_ context.Context, prefix string) ([]KeySize, error
 				return nil // an empty store lists empty, like an empty bucket
 			}
 			return err
+		}
+		if de.IsDir() && strings.HasPrefix(de.Name(), ".carlos-write-") {
+			return filepath.SkipDir
 		}
 		if de.IsDir() || strings.HasSuffix(p, ".tmp") {
 			return nil
@@ -644,7 +636,7 @@ func (d *DirStore) ListDirs(_ context.Context, prefix string) ([]string, error) 
 	}
 	var out []string
 	for _, e := range ents {
-		if !e.IsDir() {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".carlos-write-") {
 			continue
 		}
 		out = append(out, prefix+e.Name()+"/")
@@ -660,7 +652,7 @@ func (d *DirStore) Delete(_ context.Context, key string) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if err := os.Remove(p); err != nil {
+	if err := safefile.Remove(p); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil // idempotent: missing key is not an error
 		}

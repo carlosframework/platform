@@ -1855,8 +1855,7 @@ func (a *systemApplier) readRequest() (systemRequest, error) {
 	if err != nil {
 		return systemRequest{}, err
 	}
-	// Regular-file only: a FIFO planted here is refused, having already been
-	// opened non-blocking so the open itself could not park root.
+	// openBeneath already checked the inode; bound the request size too.
 	if !st.Mode().IsRegular() || st.Size() > systemMaxRequest {
 		return systemRequest{}, fmt.Errorf("request: not a regular file under %d bytes", systemMaxRequest)
 	}
@@ -1941,8 +1940,7 @@ func (a *systemApplier) stageCandidate(ctx context.Context, p *release.SystemPoi
 		return "", fmt.Errorf("candidate: %w", err)
 	}
 	defer src.Close()
-	// Regular-file only: a FIFO or device the sandboxed user planted at the
-	// cache path is refused here, having already been opened non-blocking.
+	// openBeneath checked the inode before opening it for I/O.
 	if st, err := src.Stat(); err != nil || !st.Mode().IsRegular() {
 		return "", errors.New("candidate: not a regular file")
 	}

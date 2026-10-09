@@ -69,3 +69,45 @@ func TestClaimReviewDatabaseOwnerCheckedBeforeSQLite(t *testing.T) {
 		t.Fatalf("touched victim: %v", err)
 	}
 }
+
+func TestClaimStateOwnersRejectHardLinksAndSymlinkParents(t *testing.T) {
+	for _, kind := range []string{"hardlink", "parent"} {
+		for _, operation := range []string{"repair", "prepare"} {
+			t.Run(kind+"/"+operation, func(t *testing.T) {
+				dir := t.TempDir()
+				victim := filepath.Join(dir, "victim")
+				if err := os.WriteFile(victim, []byte("unchanged"), 0644); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, "unsafe")
+				if kind == "hardlink" {
+					if err := os.Link(victim, path); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := os.Symlink(dir, path); err != nil {
+						t.Fatal(err)
+					}
+					path = filepath.Join(path, "victim")
+				}
+				var err error
+				if operation == "repair" {
+					err = claimPrivatePathOwner(path, os.Getuid(), os.Getgid(), false)
+				} else {
+					err = prepareClaimDatabaseOwner(path, os.Getuid(), os.Getgid())
+				}
+				if err == nil {
+					t.Fatal("unsafe claim path accepted")
+				}
+				info, err := os.Stat(victim)
+				if err != nil || info.Mode().Perm() != 0644 {
+					t.Fatalf("victim mode changed: %v %v", info, err)
+				}
+				body, err := os.ReadFile(victim)
+				if err != nil || string(body) != "unchanged" {
+					t.Fatalf("victim changed: %q %v", body, err)
+				}
+			})
+		}
+	}
+}

@@ -15,9 +15,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 const healthyMax = 50
@@ -46,7 +47,7 @@ func ReadHealthy(bakeDir, acct, app string) []HealthyBuild {
 	if err != nil {
 		return nil
 	}
-	b, err := os.ReadFile(p)
+	b, err := safefile.ReadFile(p)
 	if err != nil {
 		return nil
 	}
@@ -95,24 +96,8 @@ func RecordHealthy(bakeDir, acct, app string, b HealthyBuild) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	if err := safefile.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(p), ".healthy-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(append(body, '\n')); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o644); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), p)
+	return safefile.WriteFile(p, append(body, '\n'), 0o644)
 }

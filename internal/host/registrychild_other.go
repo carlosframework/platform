@@ -14,3 +14,7 @@ func openRegistryChild(string, int, int) (*registry.Registry, error) {
 func RunRegistryChild([]string) error {
 	return errors.New("registry: privilege-dropped workers require unix")
 }
+
+func openRegistryChildReadOnly(string, int, int) (*registry.Registry, error) {
+	return nil, errors.New("registry: privilege-dropped workers require unix")
+}

@@ -25,6 +25,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 const (
@@ -65,7 +67,7 @@ func LoadProofPolicy(path string) (*ProofPolicy, error) {
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	b, err := os.ReadFile(path)
+	b, err := safefile.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("proof policy %s: %w", path, err)
 	}

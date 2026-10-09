@@ -94,10 +94,12 @@ func TestRootRegistryRefusesPlantedFilesBeforeSQLite(t *testing.T) {
 }
 
 func TestPrivilegedRegistryEntryPointsUseServiceBoundary(t *testing.T) {
-	for _, tc := range []struct{ file, function string }{
-		{"agent.go", "runAdoptWithEnsureSystemUnits"},
-		{"systemapply.go", "openSystemRegistry"},
-		{"claimstop_run.go", "RunInstanceControl"},
+	for _, tc := range []struct{ file, function, opener string }{
+		{"agent.go", "runAdoptWithEnsureSystemUnits", "openServiceRegistry"},
+		{"systemapply.go", "openSystemRegistry", "openServiceRegistry"},
+		{"claimstop_run.go", "RunInstanceControl", "openServiceRegistry"},
+		{"claimstop_run.go", "instanceRegistryHostApp", "openServiceRegistryReadOnly"},
+		{"claimjournal_migration.go", "RunSystemJournalMigrate", "openServiceRegistry"},
 	} {
 		t.Run(tc.function, func(t *testing.T) {
 			f, err := parser.ParseFile(token.NewFileSet(), tc.file, nil, 0)
@@ -115,10 +117,10 @@ func TestPrivilegedRegistryEntryPointsUseServiceBoundary(t *testing.T) {
 					if !ok {
 						return true
 					}
-					if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "openServiceRegistry" {
+					if id, ok := call.Fun.(*ast.Ident); ok && id.Name == tc.opener {
 						found = true
 					}
-					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Open" {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Open" || sel.Sel.Name == "OpenReadOnly") {
 						if id, ok := sel.X.(*ast.Ident); ok && id.Name == "registry" {
 							t.Error("privileged caller directly opens SQLite")
 						}
@@ -130,5 +132,26 @@ func TestPrivilegedRegistryEntryPointsUseServiceBoundary(t *testing.T) {
 				t.Fatal("privileged caller does not cross the service registry boundary")
 			}
 		})
+	}
+}
+
+func TestStagedExecutableRegistryLookupCannotOpenSQLite(t *testing.T) {
+	entries, err := os.ReadDir("../instancectl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), filepath.Join("../instancectl", entry.Name()), nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imp := range f.Imports {
+			if imp.Path.Value == `"database/sql"` || strings.Contains(imp.Path.Value, "sqlite") {
+				t.Errorf("instancectl/%s imports SQLite instead of receiving the service registry view", entry.Name())
+			}
+		}
 	}
 }

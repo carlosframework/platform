@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 // RequirePointerDigestEnv is the box flag that refuses every channel pointer
@@ -160,7 +162,7 @@ func (r *DigestRatchet) note(acct, app, channel string) error {
 	if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := safefile.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		log.Printf("release: pointer digest ratchet: %v", err)
 		return fmt.Errorf("%w: %v", ErrRatchetUnpersisted, err)
 	}

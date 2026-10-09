@@ -31,6 +31,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 // DefaultHolds is the default bake window per channel; per-deployment
@@ -205,7 +207,7 @@ const clockSep = "|"
 // buys it nothing a corrupt bucket object would.
 func LoadFirstSeen(path string) *FirstSeen {
 	st := &FirstSeen{path: path}
-	if raw, err := os.ReadFile(path); err == nil {
+	if raw, err := safefile.ReadFile(path); err == nil {
 		if err := json.Unmarshal(raw, st); err != nil {
 			st.tainted = true
 		}
@@ -330,30 +332,7 @@ func (st *FirstSeen) Save() error {
 		return err
 	}
 	raw = append(raw, '\n')
-	f, err := os.CreateTemp(filepath.Dir(st.path), "channel-first-seen-*.json")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	_, writeErr := f.Write(raw)
-	closeErr := f.Close()
-	if writeErr != nil {
-		os.Remove(tmp)
-		return writeErr
-	}
-	if closeErr != nil {
-		os.Remove(tmp)
-		return closeErr
-	}
-	if err := os.Chmod(tmp, 0o644); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, st.path); err != nil {
-		os.Remove(tmp) // don't leave a stray temp file behind
-		return err
-	}
-	return nil
+	return safefile.WriteFile(st.path, raw, 0o644)
 }
 
 // EligibleAt is the moment a version first seen at a channel head may be

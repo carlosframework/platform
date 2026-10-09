@@ -477,10 +477,12 @@ func Open(path string) (*Registry, error) {
 	// Open the first connection now, so a pragma failure is Open's error as
 	// it was when the pragmas ran here.
 	if err := d.Ping(); err != nil {
+		d.Close()
 		return nil, err
 	}
 	r := &Registry{sql: d, path: path}
 	if err := r.migrate(); err != nil {
+		d.Close()
 		return nil, err
 	}
 	return r, nil
