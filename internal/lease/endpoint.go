@@ -125,7 +125,7 @@ func newReplicaClient(bucket, prefix, region string) (*lss3.ReplicaClient, error
 	return newReplicaClientForUID(bucket, prefix, region, os.Geteuid(), rootaws.OffcloudCredentials)
 }
 
-var errRootReplicaSessionToken = errors.ErrUnsupported
+var errRootReplicaSessionToken = errors.New("root Litestream cannot use a session token from /etc/carlos/credentials. set the keys in the environment instead, or use an EC2 instance profile")
 
 func newReplicaClientForUID(bucket, prefix, region string, euid int, offcloud func() (aws.Credentials, error)) (*lss3.ReplicaClient, error) {
 	c := lss3.NewReplicaClient()
