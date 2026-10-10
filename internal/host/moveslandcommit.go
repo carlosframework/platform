@@ -34,7 +34,12 @@ import (
 //     released (ReleaseHeld), so an edge reload in between keeps the entry
 //     (Task 5's open race). The entry from the probe is the serving process:
 //     it is never restarted;
-//   - MoveOpened, the first time only.
+//   - MoveOpened, the first time only;
+//   - the staging park and the close (§7.9 steps 4 and 5, Plan 5 Task 3,
+//     movesparks.go): the lane's park through laneParkTarget at
+//     landing/committed, then closeMove. A claim that already records this
+//     move's release (a crash between the close's two halves) skips the
+//     rest and only clears the record.
 //
 // Unarmed in production with the rest of the landing: landingArmed fails
 // there (ruling G17), and the open needs ReleaseHeld.
@@ -87,6 +92,15 @@ func (w *movesWorker) committedTarget(ctx context.Context, s release.Store, rec 
 		return nil
 	}
 	l := &landingRun{w: w, s: s, rec: rec, g: provision.MoveGuard{ID: m.ID, Incarnation: m.Incarnation}, guard: cfg.Guard}
+	obs, err := hostclaim.Read(ctx, s, rec.Host)
+	if err != nil {
+		return fmt.Errorf("read the host claim: %w", err)
+	}
+	if !obs.Absent && hostclaim.RequireReleasedMove(m.ID)(obs.Claim) == nil {
+		// The close released the claim and stopped before the record's
+		// half (§7.5): only that is left.
+		return w.closeMove(ctx, s, rec, l.fault)
+	}
 	if err := l.commitClaim(ctx); err != nil {
 		return err
 	}
@@ -95,17 +109,22 @@ func (w *movesWorker) committedTarget(ctx context.Context, s release.Store, rec 
 	}
 	if cfg.ReleaseHeld == nil {
 		w.notice(rec.Host+"#open", "moves: %s: the open of %s waits: this box cannot release the hold", rec.Host, m.ID)
-		return nil
+	} else {
+		stamped, err := l.open(ctx)
+		if err != nil {
+			return err
+		}
+		if stamped {
+			log.Printf("moves: %s: landing %s is open", rec.Host, m.ID)
+			nudgeSerial(ctx, s)
+		}
 	}
-	stamped, err := l.open(ctx)
-	if err != nil {
+	// §7.9 step 4: the lane's park the commit queued (movesparks.go).
+	if err := w.laneParkTarget(ctx, s, rec, hostclaim.KindLanding, hostclaim.PhaseCommitted); err != nil {
 		return err
 	}
-	if stamped {
-		log.Printf("moves: %s: landing %s is open", rec.Host, m.ID)
-		nudgeSerial(ctx, s)
-	}
-	return nil
+	// §7.9 step 5: the close, once both stamps are in and nothing is owed.
+	return w.closeMove(ctx, s, rec, l.fault)
 }
 
 // commitClaim is the claim half of the commit (§7.5): written by whoever
@@ -145,20 +164,15 @@ func (l *landingRun) commitClaim(ctx context.Context) error {
 	return nil
 }
 
-// commitScopes are the parks the commit queues, through Plan 5 Task 2's
-// scope helpers: the source region's location scoped from the flip (H7,
-// moves.SourceLocationScope), and the staging lane scoped to the seal's
-// bound (moves.StagingScope).
+// commitScopes are the parks the commit queues: moves.CommitScopes, the one
+// builder the console's pass uses too (Plan 5 Task 3, K9), so the box and
+// the console write the same obligations. The source region's location is
+// scoped from the flip (H7), the staging lane to the seal's bound.
 func (l *landingRun) commitScopes(c *hostclaim.Claim) (source, staging hostclaim.ParkScope, err error) {
-	m := l.rec.Move
-	if m == nil || m.FlippedAt == nil {
-		return source, staging, errors.New("the source's location park needs the flip's time")
+	if l.rec.Move == nil {
+		return source, staging, errors.New("the commit's parks need the record's move")
 	}
-	seal, err := journalledSeal(c)
-	if err != nil {
-		return source, staging, err
-	}
-	return moves.SourceLocationScope(*c.Holder, *m.FlippedAt), moves.StagingScope(l.rec.Host, l.g.ID, c.Holder.Incarnation, seal.Bound()), nil
+	return moves.CommitScopes(c, l.rec.Move.FlippedAt)
 }
 
 // open is the conditional open, proved (fix round 1, finding 3): under the

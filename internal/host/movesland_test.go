@@ -90,6 +90,10 @@ type landingHarness struct {
 	releaseNoop bool
 	// releaseErr makes ReleaseHeld fail.
 	releaseErr error
+	// ownAuthorize drops the park authorizer the target would inherit from
+	// the source's configuration (the finalization harness sets one), so
+	// the target's parks use their own stand-ins (Plan 5 Task 3).
+	ownAuthorize bool
 }
 
 // fakeParkLeases refuses a second acquisition of a held location.
@@ -345,6 +349,9 @@ func (h *landingHarness) landingCfg(t *testing.T) moveCfg {
 	}
 	if h.parkView == nil {
 		c.ParkView = nil
+	}
+	if h.ownAuthorize {
+		c.ParkAuthorize = nil
 	}
 	c.OwnLease = h.leases.Acquire
 	if h.store != nil {

@@ -42,7 +42,10 @@ import (
 //     into the engine's layout, .parked/<incarnation>/<host>/<retirement>/
 //     artifacts/ (parkLocalArtifacts): the retirement id and every artifact's
 //     identity are journalled before the first rename, and nothing the plan
-//     did not record is ever moved or removed;
+//     did not record is ever moved or removed. The plan and the renames run
+//     inside the host guard with the claim and the record read fresh there
+//     (parkLocal; Plan 5 Task 3, carried follow-up (d)), so a call that
+//     resumes after authority moved on renames nothing;
 //  3. the row and its timers rows go in one registry transaction, only while
 //     the move holds the row (registry.DeleteIfHoldWithTimers, H5(d)), under
 //     provision.WithHostHoldLock with the record re-read there; the journal
@@ -52,7 +55,11 @@ import (
 //     report prefix as config-ack-source.json and deleted (§6.3);
 //  4. MoveSourceParked stamps source_parked_at, and the serial is nudged.
 //     Last of all the op's own journal directory is renamed into the same
-//     retirement, so a finished source keeps nothing under .moves/.
+//     retirement, so a finished source keeps nothing under .moves/. Then the
+//     source tries the close (closeMove, movesparks.go): it closes only when
+//     the target has opened and both parks are acknowledged already, and
+//     this is the last pass that routes the record here, so otherwise the
+//     close is the target's.
 //
 // Routing (ruling H5(a)): after the flip the record's region is the target's
 // and after step 3 this box has no row, so the region-and-row rule that
@@ -270,7 +277,7 @@ func (f *sourceFinal) run(ctx context.Context) error {
 				return err
 			}
 		}
-		return f.parkJournal()
+		return f.parkJournalAndClose(ctx)
 	}
 	obs, err := hostclaim.Read(ctx, f.s, host)
 	if err != nil {
@@ -299,8 +306,7 @@ func (f *sourceFinal) run(ctx context.Context) error {
 			return err
 		}
 	}
-	if _, err := parkLocalArtifacts(ctx, j, f.mark, localArtifactPark{DataDir: cfg.DataDir, Incarnation: holder.Incarnation,
-		Host: host, Op: id, Step: finalStepLocal, Paths: sourceArtifactPaths(host), NewID: obligationID, Fault: f.fault}); err != nil {
+	if err := f.parkLocal(ctx, holder, obs.Claim); err != nil {
 		return fmt.Errorf("park the source's local artifacts: %w", err)
 	}
 	if err := f.deleteRow(ctx); err != nil {
@@ -334,7 +340,16 @@ func (f *sourceFinal) run(ctx context.Context) error {
 			return err
 		}
 	}
-	return f.parkJournal()
+	return f.parkJournalAndClose(ctx)
+}
+
+// parkJournalAndClose is step 4's end: the journal's park, then the close
+// when the target has opened and nothing is owed (closeMove).
+func (f *sourceFinal) parkJournalAndClose(ctx context.Context) error {
+	if err := f.parkJournal(); err != nil {
+		return err
+	}
+	return f.w.closeMove(ctx, f.s, f.rec, f.fault)
 }
 
 // sourceOf is the claim this finalization runs under: this move's landing,
@@ -485,6 +500,82 @@ func (f *sourceFinal) installation(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("move %s: this box's inventory lists the source's paths, and the commit queued no park-local for them", id)
 	}
 	return "unregistered", nil
+}
+
+// parkLocal is step 2's moves-owned rename (parkLocalArtifacts) of what the
+// source kept at the flat paths, its plan and its renames inside the host
+// guard (Plan 5 Task 3, carried follow-up (d); the pattern of Plan 4's
+// installer, installRun.guardedWith, and its rollback's parkLeftovers). In
+// the guard, with the claim and the record read fresh:
+//   - the claim is still this move's commit with this box its source
+//     (sourceOf), and this box does not execute the host;
+//   - no inventory entry of this box claims a path the rename would move;
+//   - the record is still this move's commit.
+//
+// The guard is the installation record's state: none (an unregistered
+// source with no record, WithNoInstallation), or the source's stamp, active
+// or retired by step 2's registered half (RetireInstallationWith, which
+// retires an active one first, so the guard refuses this box any later
+// write at it). A retirement already journalled is done and takes no guard.
+func (f *sourceFinal) parkLocal(ctx context.Context, holder hostclaim.Holder, c *hostclaim.Claim) error {
+	j := f.j
+	if _, done := j.Steps[finalStepLocal]; done {
+		return nil
+	}
+	cfg := f.cfg()
+	host, id := f.rec.Host, f.g.ID
+	paths := sourceArtifactPaths(host)
+	check := func(fresh *hostclaim.Claim) error {
+		if err := f.sourceOf(hostclaim.Observed{Host: host, Claim: fresh}); err != nil {
+			return fmt.Errorf("%w: %v", errFinalChanged, err)
+		}
+		if fresh.Op.Exec == cfg.Box {
+			return fmt.Errorf("%w: this box executes the host again", errFinalChanged)
+		}
+		for _, p := range paths {
+			if _, ok := fresh.Inventory[cfg.Box].Paths[p]; ok {
+				return fmt.Errorf("%w: the inventory claims %s", errFinalChanged, p)
+			}
+		}
+		rec, err := provision.GetRecord(ctx, f.s, f.rec.Account, f.rec.App, host)
+		if err != nil {
+			return fmt.Errorf("re-read the record: %w", err)
+		}
+		if rec == nil || rec.Move == nil || rec.Move.ID != id || rec.Move.Incarnation != f.g.Incarnation || rec.Move.State != provision.MoveCommitted {
+			return errFinalChanged
+		}
+		return nil
+	}
+	work := func() error {
+		_, err := parkLocalArtifacts(ctx, j, f.mark, localArtifactPark{DataDir: cfg.DataDir, Incarnation: holder.Incarnation,
+			Host: host, Op: id, Step: finalStepLocal, Paths: paths, NewID: obligationID, Fault: f.fault})
+		return err
+	}
+	guard := cfg.Guard
+	if guard.Claims == nil {
+		guard.Claims = hostguard.StoreReader{Store: f.s}
+	}
+	// The guard's record directory: a Phase 1 source without host claims
+	// may not have one yet (the landing makes the same two, ensureLocalDirs).
+	for _, d := range []string{"hostguard", ".parked"} {
+		if err := os.MkdirAll(filepath.Join(guard.DataDir, d), 0o770); err != nil {
+			return err
+		}
+	}
+	captured, err := hostguard.Capture(guard.DataDir, host)
+	switch {
+	case errors.Is(err, hostguard.ErrNoRecord):
+		return guard.WithNoInstallation(ctx, host, f.g.Incarnation, check, work)
+	case err != nil:
+		return fmt.Errorf("the source's installation record: %w", err)
+	}
+	stamp := captured.Stamp
+	if stamp == 0 {
+		if stamp, err = strconv.ParseUint(c.Op.Journal[hostclaim.JournalSourceStamp], 10, 64); err != nil || stamp == 0 {
+			return fmt.Errorf("move %s: the claim journals no source stamp", id)
+		}
+	}
+	return guard.RetireInstallationWith(ctx, host, hostguard.Captured{Incarnation: f.g.Incarnation, Stamp: stamp}, check, work)
 }
 
 // sourceArtifactPaths are the source's artifacts at the flat paths (G11),

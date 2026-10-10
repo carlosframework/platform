@@ -589,6 +589,7 @@ var movesScanFiles = []string{
 	"internal/host/movesmeasure.go",
 	"internal/host/movesmeasure_linux.go",
 	"internal/host/movesmeasure_other.go",
+	"internal/host/movesparks.go",
 	"internal/host/movespass.go",
 	"internal/host/movesphase1.go",
 	"internal/host/movespolicy.go",

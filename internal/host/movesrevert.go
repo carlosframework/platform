@@ -840,12 +840,15 @@ func (w *movesWorker) sweepRevertJournal(dataDir, host, op string, j *moves.Jour
 // participantRound): the lane's park-replica the claim owes this region, run
 // by the park engine over this box's own bucket until it is acknowledged
 // after its horizon. It serves a revert (the claim reverting, any phase; the
-// park hostclaim.Revert queued) and an abort (moving/aborting; the park
-// hostclaim.Abort queued, Plan 5 Task 1); Task 3 adds the committed landing.
-// No phases means any phase of kind. The view and the authorizer are Plan
-// 5's when wired, else the stand-ins: the source's region authoritative
-// (neither outcome flipped), and only this move's lane park under kind and
-// its phases.
+// park hostclaim.Revert queued), an abort (moving/aborting; the park
+// hostclaim.Abort queued, Plan 5 Task 1) and a committed landing
+// (landing/committed; the park hostclaim.Commit queued, Plan 5 Task 3, §7.9
+// step 4, called from the committed arm). No phases means any phase of
+// kind. The view and the authorizer are Plan 5's when wired, else the
+// stand-ins: the source's region authoritative (see the view below), and
+// only this move's lane park under kind and its phases, with this box not
+// executing the host unless the landing is committed (the target serves it
+// then).
 func (w *movesWorker) laneParkTarget(ctx context.Context, s release.Store, rec provision.Record, kind string, phases ...string) error {
 	cfg := w.cfg
 	m := rec.Move
@@ -888,14 +891,21 @@ func (w *movesWorker) laneParkTarget(ctx context.Context, s release.Store, rec p
 	if err != nil {
 		return err
 	}
+	committed := kind == hostclaim.KindLanding
 	view, auth := cfg.ParkView, cfg.ParkAuthorize
 	if view == nil {
+		// The stand-in names From authoritative, after a commit too. For a
+		// lane, which is never the holder's location, the engine reads the
+		// authoritative region only to decide whether it must protect the
+		// location's live generations (park.protected), and a stand-in has
+		// no marker to protect them with. Plan 5's view (Task 9) answers
+		// the target's region after the commit, with its marker.
 		view = standInView(cfg.Region, roleTarget, m)
 	}
 	if auth == nil {
 		auth = func(_ context.Context, obs hostclaim.Observed, o hostclaim.Obligation) error {
 			c := obs.Claim
-			if obs.Absent || c == nil || !inOp(c.Op) || c.Op.Exec == cfg.Box ||
+			if obs.Absent || c == nil || !inOp(c.Op) || (!committed && c.Op.Exec == cfg.Box) ||
 				o.Op != id || o.Kind != "park-replica" || o.Region != cfg.Region || o.Park == nil || o.Park.Location != lane {
 				return fmt.Errorf("%w: not this move's lane park", park.ErrUnsafe)
 			}

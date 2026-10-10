@@ -56,3 +56,49 @@ func TestScopeHelpersUseTheGenuineBound(t *testing.T) {
 		t.Fatal("a zero bound made a valid scope; the helper must not fill one in")
 	}
 }
+
+// CommitScopes (Plan 5 Task 3, K9) is the one builder of a commit's two
+// parks, for the box and the console alike: the source's location from the
+// flip (SourceLocationScope) and the move's lane to the seal's bound
+// (StagingScope), read from the claim and the record's FlippedAt only. It
+// refuses without the flip's time, without a holder, and without a seal.
+func TestCommitScopes(t *testing.T) {
+	const host = "shop.bab.example.com"
+	inc := strings.Repeat("ab", 32)
+	seal := sealForTest()
+	flipped := seal.SealedAt.Add(40 * time.Second)
+	c := &hostclaim.Claim{Host: host,
+		Holder: &hostclaim.Holder{Location: "instances/" + host + "/" + inc + "/", Incarnation: inc},
+		Op:     hostclaim.Op{ID: "move-1", Kind: hostclaim.KindLanding, Journal: map[string]string{hostclaim.JournalSeal: seal.Encode()}}}
+	source, staging, err := CommitScopes(c, &flipped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := SourceLocationScope(*c.Holder, flipped); source != want {
+		t.Fatalf("source %+v, want %+v", source, want)
+	}
+	if want := StagingScope(host, "move-1", inc, seal.Bound()); staging != want {
+		t.Fatalf("staging %+v, want %+v", staging, want)
+	}
+	for name, edit := range map[string]func(c *hostclaim.Claim) *time.Time{
+		"no flip":   func(*hostclaim.Claim) *time.Time { return nil },
+		"no holder": func(c *hostclaim.Claim) *time.Time { c.Holder = nil; return &flipped },
+		"no seal":   func(c *hostclaim.Claim) *time.Time { delete(c.Op.Journal, hostclaim.JournalSeal); return &flipped },
+		"no claim":  nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cc := *c
+			cc.Op.Journal = map[string]string{hostclaim.JournalSeal: seal.Encode()}
+			if edit == nil {
+				if _, _, err := CommitScopes(nil, &flipped); err == nil {
+					t.Fatal("scopes without a claim")
+				}
+				return
+			}
+			at := edit(&cc)
+			if _, _, err := CommitScopes(&cc, at); err == nil {
+				t.Fatal("scopes built")
+			}
+		})
+	}
+}

@@ -1,6 +1,8 @@
 package moves
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -71,4 +73,31 @@ func ReturnLaneScope(host, rbID, inc string, returnSealBound time.Time) hostclai
 
 func laneScope(host, lane, inc string, bound time.Time) hostclaim.ParkScope {
 	return hostclaim.ParkScope{Location: ScopeLocation(host, lane), Incarnation: inc, EvidenceAt: bound.UTC(), RequestLimit: ParkRequestLimit}
+}
+
+// CommitScopes are the two parks a commit queues (hostclaim.Commit), built
+// from the claim and the record's flip time alone (Plan 5 Task 3, ruling
+// K9): the source region's location from the flip (SourceLocationScope,
+// ruling H7) and the move's own lane to the seal the claim journals
+// (StagingScope with the seal's bound). The target box and the console's
+// pass (Task 7a) both call it, so whichever commits first writes the
+// obligations the other's replay finds; a scope built any other way would
+// be refused as "another scope" by the queue helpers. It refuses without
+// the flip's time, the holder or the journalled seal.
+func CommitScopes(c *hostclaim.Claim, flippedAt *time.Time) (source, staging hostclaim.ParkScope, err error) {
+	if c == nil || c.Holder == nil {
+		return source, staging, errors.New("a commit's parks need the claim's holder")
+	}
+	if flippedAt == nil || flippedAt.IsZero() {
+		return source, staging, errors.New("the source's location park needs the flip's time")
+	}
+	raw, ok := c.Op.Journal[hostclaim.JournalSeal]
+	if !ok {
+		return source, staging, fmt.Errorf("%w: the claim carries no seal", ErrBadSeal)
+	}
+	seal, err := DecodeSeal(raw)
+	if err != nil {
+		return source, staging, err
+	}
+	return SourceLocationScope(*c.Holder, *flippedAt), StagingScope(c.Host, c.Op.ID, c.Holder.Incarnation, seal.Bound()), nil
 }
