@@ -613,9 +613,25 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 			m = applyInstanceOverlay(k.app, m, inst)
 		}
 		hostCallbacks := callbacks
+		// With Managed set (the release scheduler is armed or refusing,
+		// final review F7), the scheduler's own routes and the rest part
+		// here. A socket route it does not manage is restarted as it is
+		// with the flag off, by Unmanaged, and its delivery is none of the
+		// scheduler's business. A native sidecar it manages keeps Delivered
+		// below though config sync has no restart for it: the scheduler's
+		// config attempt is how its new file reaches a running worker.
+		managed := callbacks.Managed != nil && callbacks.Managed(rt)
+		if callbacks.Managed != nil && hostBounce != nil && !managed {
+			hostBounce = callbacks.Unmanaged
+			hostCallbacks.Restart = callbacks.Unmanaged
+			hostCallbacks.Delivered = nil
+		}
 		if hostBounce == nil {
 			hostCallbacks.Restart = nil
 			hostCallbacks.SelectedRestart = nil
+			if !sidecarShape || !managed {
+				hostCallbacks.Delivered = nil
+			}
 		}
 		if err := syncExecHostClaimed(ctx, selected[rt.Host], rt, m, Key(k.acct, k.app), priv, dataDir, hostBounce, header, instETag, ack, hostCallbacks); err != nil && hostWrites.Enabled {
 			return err
@@ -1218,9 +1234,15 @@ func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.R
 		if err := guarded(ctx, work, id, func() error { return nil }); err != nil {
 			return err
 		}
+		if callbacks.Delivered != nil {
+			callbacks.Delivered(rt.Host, id.Config)
+		}
 		if bounce != nil || callbacks.SelectedRestart != nil {
 			if callbacks.enabled {
-				return callbacks.restart(ctx, hostwrite.Selection{Host: rt.Host, Work: work, Identity: id})
+				if err := callbacks.restart(ctx, hostwrite.Selection{Host: rt.Host, Work: work, Identity: id}); !errors.Is(err, ErrDeliveredOnWake) {
+					return err
+				}
+				return nil
 			}
 			bounceLogged(rt.Host, bounce)
 		}
@@ -1237,11 +1259,14 @@ func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.R
 	if err := guarded(ctx, work, id, func() error { return nil }); err != nil {
 		return err
 	}
+	if callbacks.Delivered != nil {
+		callbacks.Delivered(rt.Host, id.Config)
+	}
 	var bounceErr error
 	if bounce != nil || callbacks.SelectedRestart != nil {
 		if callbacks.enabled {
 			bounceErr = callbacks.restart(ctx, hostwrite.Selection{Host: rt.Host, Work: work, Identity: id})
-			if bounceErr != nil {
+			if bounceErr != nil && !errors.Is(bounceErr, ErrDeliveredOnWake) {
 				return bounceErr
 			}
 		} else {
@@ -1262,10 +1287,15 @@ func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.R
 		// route's cutover is the ack "since the platform restarted it"),
 		// so the ack has to carry what bounceLogged actually returned
 		// rather than assume success the way the removal branch above may.
+		// A sleeper's restart answers ErrDeliveredOnWake: nothing ran and
+		// nothing failed, so the ack carries the unit pass's marker.
 		if bounce != nil {
-			if bounceErr != nil {
+			switch {
+			case errors.Is(bounceErr, ErrDeliveredOnWake):
+				a.Hibernating = true
+			case bounceErr != nil:
 				a.RestartError = bounceErr.Error()
-			} else {
+			default:
 				a.Restarted = true
 			}
 		}
@@ -1395,6 +1425,10 @@ func bounceLogged(host string, bounce func(host string) error) error {
 		return nil
 	}
 	if err := bounce(host); err != nil {
+		if errors.Is(err, ErrDeliveredOnWake) {
+			fmt.Printf("  %s: config updated, asleep: delivered on wake\n", host)
+			return err
+		}
 		fmt.Printf("  %s: bounce after config change: %v\n", host, err)
 		return err
 	}

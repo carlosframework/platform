@@ -48,7 +48,16 @@ var absPathToken = regexp.MustCompile(`(^|[\s"(=])(/[\w@.\-/]+)`)
 // text itself originates in our own code (backends, materialize, lease) —
 // this is a rendering pass, not a secrecy boundary.
 func memberSafeWakeReason(err error) string {
-	if errors.Is(err, errWakeUnproven) || genStartUnproven(err) {
+	if errors.Is(err, errStagedBuildNotPublished) {
+		// A staged instance wake refused because its build could not be
+		// published first (final review F9, flag on only). The platform
+		// holds the host closed until its own write succeeds (the sweep
+		// retries it) and then it reopens by itself, which is the
+		// maintenance fence's existing wording; the write error is the
+		// operator's (persistGenerations logs it).
+		err = ErrFenced
+	}
+	if errors.Is(err, errWakeUnproven) || genStartUnproven(err) || errors.Is(err, errOutcomeUndelivered) {
 		// A wake refused while the host's last failed wake is not proven
 		// stopped (zero-downtime spec §7.4), or that failed wake itself: a
 		// start whose generation kill was not proven (errGenUnproven,
@@ -56,7 +65,10 @@ func memberSafeWakeReason(err error) string {
 		// generations on or off. Members get the maintenance fence's
 		// existing text, the state that is like it: the platform holds the
 		// host closed until its own work is done, and it reopens by itself.
-		// The generation detail stays in the operator log (wake).
+		// The generation detail stays in the operator log (wake). The same
+		// for a wake refused while an earlier planned wake's outcome is
+		// still being delivered (errOutcomeUndelivered, final review wave 2
+		// N1).
 		err = ErrFenced
 	}
 	s := err.Error()

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -2478,5 +2479,170 @@ func TestSyncExecWritesConfigAckForTCPExecFileRoute(t *testing.T) {
 	}
 	if got.RelaySuffixes["eu-west-1"] != wantSuffixes["eu-west-1"] {
 		t.Fatalf("ack.RelaySuffixes[eu-west-1] = %q, want %q", got.RelaySuffixes["eu-west-1"], wantSuffixes["eu-west-1"])
+	}
+}
+
+// With overlap swaps armed, config sync reports each delivered revision to
+// the scheduler before its (no-op) restart, and never for a shape the
+// platform does not restart (zero-downtime spec §8.1).
+func TestSyncExecReportsTheDeliveredRevision(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []registry.Route{
+		{Host: "inst.example.com", Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/inst.sock"},
+		{Host: "bot.eleven.bab.sidecar.internal", Kind: "sidecar", App: "eleven", Account: "bab", Status: "ready"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var order, revs []string
+	cb := Callbacks{
+		Restart:   func(h string) error { order = append(order, "restart:"+h); return nil },
+		Delivered: func(h, rev string) { order = append(order, "delivered:"+h); revs = append(revs, rev) },
+	}
+	if err := SyncExecWithCallbacks(ctx, reg, s, pk, dd, "", cb); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"delivered:inst.example.com", "restart:inst.example.com"}
+	if !slices.Equal(order, want) {
+		t.Fatalf("order = %v, want %v (no report for the sidecar)", order, want)
+	}
+	if !strings.HasPrefix(revs[0], "sha256:") {
+		t.Fatalf("rev = %q, want the rendered identity", revs[0])
+	}
+	order = nil
+	if err := SyncExecWithCallbacks(ctx, reg, s, pk, dd, "", cb); err != nil {
+		t.Fatal(err)
+	}
+	if len(order) != 0 {
+		t.Fatalf("an unchanged file reported %v", order)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "info"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SyncExecWithCallbacks(ctx, reg, s, pk, dd, "", cb); err != nil {
+		t.Fatal(err)
+	}
+	if len(revs) != 2 || revs[1] == revs[0] {
+		t.Fatalf("revs = %v, want a new revision for new content", revs)
+	}
+}
+
+// Final review F7 (1) and (2): with Managed set, the pass splits as the
+// scheduler does. A managed socket route gets Restart and is reported to
+// Delivered. A socket route Managed says no to is restarted by Unmanaged,
+// as config sync restarts it with the flag off, is not reported, and its
+// ack says it was restarted. A managed native sidecar is reported though
+// nothing here restarts it (the scheduler's config attempt does); an
+// unmanaged one is neither reported nor restarted, as before.
+func TestSyncExecSplitsDeliveryByManagement(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		mInst = "m.example.com"
+		uInst = "u.example.com"
+		mBot  = "bot.eleven.bab.sidecar.internal"
+		uBot  = "bot2.eleven.bab.sidecar.internal"
+	)
+	for _, rt := range []registry.Route{
+		{Host: mInst, Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/m.sock"},
+		{Host: uInst, Kind: "instance", App: "eleven", Account: "bab", Status: "ready", Socket: "/run/carlos/u.sock"},
+		{Host: mBot, Kind: "sidecar", App: "eleven", Account: "bab", Status: "ready"},
+		{Host: uBot, Kind: "sidecar", App: "eleven", Account: "bab", Status: "ready"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := map[string][]string{}
+	acks := map[string]ConfigAck{}
+	cb := Callbacks{
+		Restart:   func(h string) error { calls[h] = append(calls[h], "restart"); return nil },
+		Unmanaged: func(h string) error { calls[h] = append(calls[h], "unmanaged"); return nil },
+		Delivered: func(h, _ string) { calls[h] = append(calls[h], "delivered") },
+		Ack:       func(a ConfigAck) { acks[a.Host] = a },
+		Managed:   func(rt registry.Route) bool { return rt.Host == mInst || rt.Host == mBot },
+	}
+	if err := SyncExecWithCallbacks(ctx, reg, s, pk, dd, "", cb); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{
+		mInst: {"delivered", "restart"},
+		uInst: {"unmanaged"},
+		mBot:  {"delivered"},
+	}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("calls = %v, want %v", calls, want)
+	}
+	if a := acks[uInst]; !a.Restarted || a.RestartError != "" {
+		t.Fatalf("unmanaged ack = %+v, want today's: restarted", a)
+	}
+	if a := acks[mBot]; a.Restarted || a.RestartError != "" {
+		t.Fatalf("managed sidecar ack = %+v: nothing here restarted it", a)
+	}
+
+	// Managed nil: every socket route gets Restart and Delivered, and no
+	// sidecar is reported, exactly as before.
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "info"}); err != nil {
+		t.Fatal(err)
+	}
+	calls = map[string][]string{}
+	cb.Managed = nil
+	if err := SyncExecWithCallbacks(ctx, reg, s, pk, dd, "", cb); err != nil {
+		t.Fatal(err)
+	}
+	want = map[string][]string{
+		mInst: {"delivered", "restart"},
+		uInst: {"delivered", "restart"},
+	}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("with Managed nil, calls = %v, want %v", calls, want)
+	}
+}
+
+// Final review F7 (3): a restart that answers ErrDeliveredOnWake acks the
+// revision as delivered on wake (Hibernating), the unit pass's marker, with
+// no restart claimed and no error, on both the write and the removal paths.
+func TestSyncExecAcksDeliveredOnWake(t *testing.T) {
+	ctx, s, reg, dd, priv, _ := execKit(t)
+	pk, err := ParsePrivateKey(priv, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SetEnv(ctx, s, "bab", "eleven", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
+		t.Fatal(err)
+	}
+	host := "asleep.example.com"
+	if err := reg.Upsert(registry.Route{Host: host, Kind: "instance", App: "eleven", Account: "bab", Status: "ready",
+		Socket: "/run/carlos/asleep.sock", Hibernate: true}); err != nil {
+		t.Fatal(err)
+	}
+	var acks []ConfigAck
+	restarts := 0
+	cb := Callbacks{
+		Restart: func(string) error { restarts++; return ErrDeliveredOnWake },
+		Ack:     func(a ConfigAck) { acks = append(acks, a) },
+	}
+	if err := SyncExecWithCallbacks(ctx, reg, s, pk, dd, "", cb); err != nil {
+		t.Fatal(err)
+	}
+	if restarts != 1 || len(acks) != 1 {
+		t.Fatalf("restarts %d, acks %+v", restarts, acks)
+	}
+	if a := acks[0]; !a.Hibernating || a.Restarted || a.RestartError != "" {
+		t.Fatalf("ack = %+v, want delivered on wake: Hibernating, not restarted, no error", a)
 	}
 }

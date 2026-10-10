@@ -132,6 +132,14 @@ const dryRunProofWaitHost = "proof-wait.internal"
 
 var dryRunProofWaitNeedles = []string{dryRunProofWaitHost}
 
+// dryRunRolloutHost is the rollout report needle: Box.Metrics.Rollout names
+// the instances the rollout scheduler manages (hosts, failure records), so
+// the same scope split applies. REQUIRED in status/boxes/*.json and BANNED in
+// every other published object.
+const dryRunRolloutHost = "rollout-host.internal"
+
+var dryRunRolloutNeedles = []string{dryRunRolloutHost}
+
 // ScanForLeaks reports which of banned's strings appear anywhere in j. It is
 // the single implementation both DryRun's self-check and
 // contract_test.go's scanForLeaks test helper run — the test package can't
@@ -226,6 +234,17 @@ func dryRunFixtures() ([]registry.Route, Probes) {
 		// One host held for a dev proof (D3), for the same scope check.
 		ProofWaits: []ProofWait{
 			{Host: dryRunProofWaitHost, Version: "v-dryrun", SHA256: "dryrunproofsha", Prover: "dev", Reason: "no proof from dev", Since: time.Now()},
+		},
+		// One held instance and its failure record, for the rollout scope check.
+		Rollout: &RolloutReport{
+			Hosts: map[string]HostRollout{
+				dryRunRolloutHost: {Account: "dryrun", App: "app", Installed: "v-dryrun", Serving: "v-old", Good: "v-old", Awake: true,
+					Attempt: AttemptFailed, AttemptBuild: "v-dryrun", HeldBy: "v-dryrun", Reason: ReasonHealth},
+			},
+			Apps: map[string]AppRollout{"dryrun/app": {Queued: 1}},
+			Failures: []RolloutFailure{
+				{Account: "dryrun", App: "app", Build: "v-dryrun", Host: dryRunRolloutHost, Mode: "overlap", Reason: ReasonHealth, PromotedAt: time.Now(), At: time.Now()},
+			},
 		},
 		// The probe table, keyed by a route host and carrying a backend
 		// address — see dryRunUpstreamNeedles. One up and one down upstream,
@@ -388,6 +407,9 @@ func DryRun(dir string, out io.Writer) error {
 	// proofWaitKeySeen is the same positive half for D3's proof wait list
 	// (dryRunProofWaitNeedles).
 	proofWaitKeySeen := false
+	// rolloutKeySeen is the same positive half for the rollout report
+	// (dryRunRolloutNeedles).
+	rolloutKeySeen := false
 
 	for _, key := range keys {
 		body, _, err := s.Get(ctx, key)
@@ -480,6 +502,17 @@ func DryRun(dir string, out io.Writer) error {
 			return fmt.Errorf("dry run: %s leaked a proof_waits fixture %v — ProofWaits must never reach the public feed", key, leaks)
 		}
 
+		// dryRunRolloutNeedles: the seventh scope split, on the same
+		// pattern. The rollout report names the managed instances.
+		if strings.HasPrefix(key, "status/boxes/") {
+			if leaks := ScanForLeaks(body, dryRunRolloutNeedles); len(leaks) == 0 {
+				return fmt.Errorf("dry run: %s: expected rollout fixtures %v, found none — Rollout not attached?", key, dryRunRolloutNeedles)
+			}
+			rolloutKeySeen = true
+		} else if leaks := ScanForLeaks(body, dryRunRolloutNeedles); len(leaks) > 0 {
+			return fmt.Errorf("dry run: %s leaked a rollout fixture %v — Rollout must never reach the public feed", key, leaks)
+		}
+
 		// Page assets (index.html, status.css) aren't JSON and simply fail
 		// to decode here — silently skipped, since the band-digit check
 		// only means anything for objects that actually carry Load/Capacity
@@ -512,6 +545,9 @@ func DryRun(dir string, out io.Writer) error {
 	}
 	if !proofWaitKeySeen {
 		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — proof_waits scope check never ran")
+	}
+	if !rolloutKeySeen {
+		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — rollout scope check never ran")
 	}
 
 	fmt.Fprintln(out, "dry-run: no leaks")

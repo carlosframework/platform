@@ -23,7 +23,25 @@ import (
 // (when it has one). It does so whatever CARLOS_SWAP says; this
 // flag-independent writer is the one plan 5 extends.
 //
-// The file is written before the first worker spawn (so it exists, even
+// Plan 5 (Task 12) adds every live or pending INSTANCE generation (spec
+// §8.5: current, successor, retiring, spawning): the current generation, a
+// hold's pinned one, a planned wake's build and its fallback, every
+// operation-set member, a failed wake retained until its end is proven, and
+// a socketless attempt's builds. With generations off an instance runs from
+// the live link, which root pins already, so an instance generation is
+// listed only with generations on or when it was exec'd from a staged path
+// (genIdentity); a flag-off file says exactly what plan 4's said.
+//
+// Every staged instance spawn (a planned wake and its fallback, a hold's
+// pinned wake, an overlap successor) publishes the entry state that names
+// its build BEFORE the exec, and does not exec when that write fails
+// (errStagedBuildNotPublished): doWake and doClaimWake before the lease, checkPlan
+// for a replanned build, swapOverlap before its Step 3a. The entry state is
+// set first (e.plan, e.pin, the operation set) and then written, rather than
+// recorded as a pending build: that state already lives as long as the
+// spawn's process may, so nothing has to be dropped when the spawn installs.
+//
+// The file is written at Start, and before the first worker spawn (so it exists, even
 // empty, before any worker runs), before every staged spawn's exec, naming
 // the build about to run (startWorker's before-exec hook, ruling R19 item 3),
 // after every spawn or respawn installs its captured identity in place of
@@ -68,11 +86,9 @@ func (a *Service) dropPendingGenerationLocked(k pendingGeneration) {
 }
 
 // generationsSnapshotLocked is what the generations file should say now: for
-// every worker entry (waking, awake, mid-respawn or stopping, since its child
-// may still run) its captured serving build and the build of any shed child
-// its operation set (or, with generations off, the entry) retains, the build
-// of every retained failed worker wake (unprovenWakes), and every pending
-// build, each
+// every entry (waking, awake, mid-swap, mid-respawn or stopping, since its
+// processes may still run) what entryGenerationsLocked names, the build of
+// every retained failed wake (unprovenWakes), and every pending build, each
 // listed under its host by version when the version is a valid version name,
 // and by staged path (made absolute) when it has one. A build with neither
 // names nothing root could restage or sweep. Each host's lists are sorted and
@@ -101,29 +117,109 @@ func (a *Service) generationsSnapshotLocked() release.Generations {
 		}
 	}
 	for host, e := range a.entries {
-		if e.worker {
-			add(host, e.workerServing)
-		}
-		// A shed respawn child retained in the operation set until its
-		// termination is proven (final review F12).
-		for _, m := range e.ops.members {
-			add(host, m.build)
-		}
-		// With generations off, the entry keeps such a child itself
-		// (final review R2-1).
-		if e.shed != nil {
-			add(host, e.shed.build)
-		}
+		a.entryGenerationsLocked(e, func(id release.StagedIdentity) { add(host, id) })
 	}
-	// A failed worker wake retained until its termination is proven: its
-	// entry is gone, but its process may still run the build (F12).
+	// A failed wake retained until its termination is proven: its entry is
+	// gone, but its process may still run the build (F12; spec §4.2, §8.5).
+	// A worker's is its captured identity, an instance's its generation.
 	for host, u := range a.unprovenWakes {
 		add(host, u.build)
+		if id, ok := a.genIdentity(u.gen); ok {
+			add(host, id)
+		}
 	}
 	for _, pb := range a.genPending {
 		add(pb.host, pb.id)
 	}
 	return release.Generations{Hosts: sortedLists(hosts), Paths: sortedLists(paths)}
+}
+
+// entryGenerationsLocked calls add with every build e's processes run or may
+// be about to run (spec §8.5):
+//   - a worker's captured serving build;
+//   - the current generation, and every operation-set member's (successor,
+//     retiring, spawning), and the build of a shed worker child the set (or,
+//     with generations off, the entry) retains (final review F12, R2-1);
+//   - a hold's pinned generation, from the moment its waking entry exists;
+//   - a planned wake's build and its fallback, from the moment the plan is
+//     stored, so both are on disk before either execs;
+//   - a socketless attempt's build and fallback (Task 11).
+//
+// The plan's builds stay listed while the entry lives, as e.plan does
+// (afterWake reads it after the wake): a few more pins than the processes
+// strictly need, never fewer. The caller holds a.mu.
+func (a *Service) entryGenerationsLocked(e *actEntry, add func(release.StagedIdentity)) {
+	gen := func(g Gen) {
+		if id, ok := a.genIdentity(g); ok {
+			add(id)
+		}
+	}
+	if e.worker {
+		add(e.workerServing)
+	}
+	gen(e.gen)
+	if e.pin != nil {
+		gen(*e.pin)
+	}
+	if e.plan.planned() {
+		add(e.plan.Boot)
+		if e.plan.Fallback != nil {
+			add(*e.plan.Fallback)
+		}
+	}
+	for _, m := range e.ops.members {
+		add(m.build)
+		gen(m.gen)
+	}
+	if e.shed != nil {
+		add(e.shed.build)
+	}
+	for _, v := range e.attemptBuilds {
+		add(release.StagedIdentity{Version: v})
+	}
+}
+
+// genIdentity is g as the generations file names it, and whether it is
+// listed at all. A generation exec'd from a staged path is listed whatever
+// the switch says. Otherwise it is listed only with generations on: with
+// them off an instance's generation is the live link's build, which root
+// pins as the row's Version already, and plan 4's flag-off file never
+// named it.
+func (a *Service) genIdentity(g Gen) (release.StagedIdentity, bool) {
+	if g.StagedPath == "" && (!a.gens || g.Build == "") {
+		return release.StagedIdentity{}, false
+	}
+	return release.StagedIdentity{Version: g.Build, StagedPath: g.StagedPath}, true
+}
+
+// publishesLocked reports whether e names anything in the generations file,
+// so a change that removes e must rewrite it. The caller holds a.mu.
+func (a *Service) publishesLocked(e *actEntry) bool {
+	named := false
+	a.entryGenerationsLocked(e, func(id release.StagedIdentity) {
+		if id.StagedPath != "" || release.ValidVersion(id.Version) {
+			named = true
+		}
+	})
+	return named
+}
+
+// publishBeforeExec writes the generations file before a staged instance
+// spawn's exec (spec §4.2, §8.5; the index's generations-file contract).
+// The caller has already put the build about to run on its entry (e.plan,
+// e.pin, the operation set), so the snapshot names it. When the write fails
+// the caller does not exec: root reads only what the file names, and could
+// sweep or restage a build it does not name under the process. The refusal
+// is errStagedBuildNotPublished, which classifyStep reads as abandonment,
+// never a failure of the build. The write error itself goes to the operator
+// log (persistGenerations), not into the returned error, which may reach a
+// member's wake event (as the fence's wording, memberSafeWakeReason). Never
+// call it with a.mu held.
+func (a *Service) publishBeforeExec() error {
+	if err := a.persistGenerations(); err != nil {
+		return errStagedBuildNotPublished
+	}
+	return nil
 }
 
 func sortedLists(m map[string]map[string]bool) map[string][]string {
@@ -161,7 +257,7 @@ func (a *Service) persistGenerationsGenLocked() error {
 	a.mu.Unlock()
 	if err := release.WriteGenerations(a.GenerationsFile, g); err != nil {
 		a.genDirty = true
-		log.Printf("activator: publish worker generations to %s: %v; the sweep retries", a.GenerationsFile, err)
+		log.Printf("activator: publish generations to %s: %v; the sweep retries", a.GenerationsFile, err)
 		return err
 	}
 	a.genWritten = true

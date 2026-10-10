@@ -30,7 +30,17 @@ type SwapBackend interface {
 	// returns as soon as the process runs, with g's Socket and Control
 	// filled in, and never waits for health: the caller checks health
 	// through that handle under its own deadline, and stops (or kills) a
-	// process that fails. A nil Proc means nothing ran.
+	// process that fails. A nil Proc means nothing ran, unless the error
+	// says otherwise (startMayHaveRun; final review wave 2, N4): a start
+	// whose kill is unproven (errGenUnproven), or one handed to root whose
+	// outcome is uncertain (startUncertain).
+	//
+	// ctx may carry the caller's exec gate (withExecGate; final review F1).
+	// An implementation asks it (runExecGate) at its final launch point,
+	// after all of its preparation and immediately before the process or
+	// unit is started, and when it refuses starts nothing, cleans up what
+	// its preparation made, and returns the gate's error as it is with a
+	// nil Proc.
 	StartStaged(ctx context.Context, rt registry.Route, g Gen) (Gen, Proc, error)
 	// GenTier is build's own tier, from its staged manifest (spec §7.3).
 	// The swap captures it into Gen.Tier at admission.
@@ -50,6 +60,58 @@ type SwapBackend interface {
 	// new generation's socket (rev 15), purges the host's cached responses
 	// and widens the new socket's mode. An error refuses the switch.
 	GenSwitched(rt registry.Route, g Gen, p Proc) error
+}
+
+// execGateKey carries a staged instance spawn's exec gate on its context
+// (withExecGate).
+type execGateKey struct{}
+
+// withExecGate returns ctx carrying gate, the caller's composed ownership
+// and attempt checks for a staged instance spawn (final review F1): a
+// planned wake's B or its fallback, a hold's pinned build, an overlap
+// successor. The backend asks it at the very end of its preparation, right
+// before the exec (flat) or the root start call (nested), so a lease lost,
+// a fence set or an attempt superseded while the backend read config,
+// bound sockets or wrote launch files execs nothing. It rides on the
+// context, as withBeforeExec does for workers, so StartStaged's signature
+// and every forwarding backend (SplitBackend) stay as they are.
+func withExecGate(ctx context.Context, gate func() error) context.Context {
+	if gate == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, execGateKey{}, gate)
+}
+
+// runExecGate asks ctx's exec gate, if it carries one. A spawn with a gate
+// also honours its context there: one that has ended starts nothing. With
+// no gate (every live-link spawn, the flag off) it is a no-op, so those
+// spawns are exactly as they were.
+func runExecGate(ctx context.Context) error {
+	gate, ok := ctx.Value(execGateKey{}).(func() error)
+	if !ok || gate == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return gate()
+}
+
+// launchGate is a flat staged spawn's before-start hook for the cgroup
+// manager (final review F1): launchHook (the test seam), then ctx's exec
+// gate, asked immediately before each start attempt, after the cgroup's
+// preparation. Nil when ctx carries no gate and no test seam is set, so a
+// live-link spawn hands the manager no hook and starts exactly as it did.
+func (b *ExecBackend) launchGate(ctx context.Context, host string) func() error {
+	if _, ok := ctx.Value(execGateKey{}).(func() error); !ok && b.launchHook == nil {
+		return nil
+	}
+	return func() error {
+		if b.launchHook != nil {
+			b.launchHook(host)
+		}
+		return runExecGate(ctx)
+	}
 }
 
 // StartStaged is plan 1's StartGen with perGen true, except for the

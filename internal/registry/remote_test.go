@@ -67,6 +67,32 @@ func TestRemoteRegistryRoundTrip(t *testing.T) {
 	}
 }
 
+// The zero-downtime good-build and serving writers (plan 5) go through the
+// service-user child like every other write a root pass makes: without the
+// remote branch they would reach a nil *sql.DB. A lost expected-current
+// condition keeps its sentinel across the transport.
+func TestRemoteGoodBuildAndServingVersion(t *testing.T) {
+	r, _ := remoteTestRegistry(t)
+	host := "remote.example.com"
+	if err := r.Upsert(Route{Host: host, Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	next := GoodBuild{Version: "v2", Digest: "d2", Demand: "overlap"}
+	if err := r.SetGoodBuild(host, GoodBuild{}, next); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetGoodBuild(host, GoodBuild{}, next); !errors.Is(err, ErrGoodBuildChanged) {
+		t.Fatalf("stale expect = %v, want ErrGoodBuildChanged", err)
+	}
+	if err := r.SetServingVersion(host, "v2"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.Get(host)
+	if err != nil || got == nil || got.Good() != next || got.ServingVersion != "v2" {
+		t.Fatalf("route = %+v, %v", got, err)
+	}
+}
+
 func TestRemoteHoldsFrozenKeepsWriteLock(t *testing.T) {
 	r, path := remoteTestRegistry(t)
 	if err := r.Upsert(Route{Host: "held", Kind: "instance"}); err != nil {

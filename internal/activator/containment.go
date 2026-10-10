@@ -21,6 +21,38 @@ var (
 	errGenUnproven = errors.New("activator: generation start failed and its termination is unproven")
 )
 
+// startUncertain marks a start's error when the start was handed to
+// something that may have run it before failing (final review wave 2, N4):
+// root's instance-control start call answered an error other than
+// instancectl.ErrStagedExe, or no invocation. Root may have started the
+// unit, and the build may have run, whatever became of it after. The
+// wrapper changes neither the text nor errors.Is, so every existing
+// classification and member text is the same; only startMayHaveRun reads
+// it.
+type startUncertain struct{ err error }
+
+func (e startUncertain) Error() string { return e.err.Error() }
+func (e startUncertain) Unwrap() error { return e.err }
+
+// markStartUncertain wraps err as startUncertain.
+func markStartUncertain(err error) error { return startUncertain{err: err} }
+
+// startMayHaveRun is a spawn's execution evidence, tri-state collapsed to
+// what an attempt may rely on (final review wave 2, N4): false only when it
+// is PROVEN that nothing of the build ran (no process came back, and the
+// error neither says the start's kill is unproven nor that the start was
+// handed off with an uncertain outcome); true when it ran or may have. A
+// flat start that failed is proven: the exec never happened. Every refusal
+// before the start (a gate, a preparation step, root's ErrStagedExe) is
+// proven too.
+func startMayHaveRun(proc Proc, err error) bool {
+	if proc != nil || genStartUnproven(err) {
+		return true
+	}
+	var u startUncertain
+	return errors.As(err, &u)
+}
+
 // spawnKind is which child shape a spawn is, for placeFor.
 type spawnKind int
 
@@ -60,7 +92,7 @@ func (b *ExecBackend) placeFor(kind spawnKind, n uint64) (child string, ownTier 
 // spawnInCgroupAt is spawnInCgroupAtTier with the live tier: the spawn of a
 // placed child whose artifact is the one the live link names.
 func (b *ExecBackend) spawnInCgroupAt(rt registry.Route, child string, ownTier bool, build func() *exec.Cmd) (*exec.Cmd, func(), error) {
-	return b.spawnInCgroupAtTier(rt, child, ownTier, cgroup.Limit{}, build)
+	return b.spawnInCgroupAtTier(rt, child, ownTier, cgroup.Limit{}, build, nil)
 }
 
 // spawnInCgroupAtTier is spawnInCgroup for a placed child, with the
@@ -75,9 +107,15 @@ func (b *ExecBackend) spawnInCgroupAt(rt registry.Route, child string, ownTier b
 // owner's group, and a host that is strict is refused rather than started
 // outside its strict group. The returned settle is spawnInCgroup's: a no-op
 // here. A spawn that fails removes the child it may have created.
-func (b *ExecBackend) spawnInCgroupAtTier(rt registry.Route, child string, ownTier bool, tier cgroup.Limit, build func() *exec.Cmd) (*exec.Cmd, func(), error) {
+//
+// before, when set, is the cgroup manager's before-start hook (final review
+// F1): asked immediately before each start attempt, after the parent and
+// child are prepared, and on the PID-move retry too. A refusal starts
+// nothing, is cleaned up as a failed start is, and comes back as before's
+// own error. Nil is the spawn exactly as it was.
+func (b *ExecBackend) spawnInCgroupAtTier(rt registry.Route, child string, ownTier bool, tier cgroup.Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, func(), error) {
 	if child == "" {
-		return b.spawnInCgroup(rt, build)
+		return b.spawnInCgroupGated(rt, build, before)
 	}
 	start := func() (*exec.Cmd, func(), error) {
 		t := tier
@@ -88,7 +126,7 @@ func (b *ExecBackend) spawnInCgroupAtTier(rt registry.Route, child string, ownTi
 		if ownTier {
 			own = t
 		}
-		cmd, err := b.Cgroups.StartChild(rt.Host, child, t, own, build)
+		cmd, err := b.Cgroups.StartChildGated(rt.Host, child, t, own, build, before)
 		if err != nil {
 			b.Cgroups.RemoveChild(rt.Host, child)
 			return nil, nil, err

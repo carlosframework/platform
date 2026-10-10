@@ -329,7 +329,7 @@ func (a *Service) leaveSet(e *actEntry, m *genMember) {
 	}
 	a.mu.Unlock()
 	close(m.done)
-	if m.build != (release.StagedIdentity{}) {
+	if _, listed := a.genIdentity(m.gen); listed || m.build != (release.StagedIdentity{}) {
 		// Its child is proven gone: its build is no longer referenced.
 		_ = a.persistGenerations()
 	}
@@ -622,7 +622,7 @@ func (a *Service) reapUnprovenWake(host string, u *unprovenWake) {
 	}
 	u.busy = false
 	a.mu.Unlock()
-	if u.build != (release.StagedIdentity{}) {
+	if _, listed := a.genIdentity(u.gen); listed || u.build != (release.StagedIdentity{}) {
 		// Proven gone: its build is no longer referenced.
 		_ = a.persistGenerations()
 	}

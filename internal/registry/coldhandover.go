@@ -14,6 +14,22 @@ type ColdRows struct {
 	Timers []Timer
 }
 
+// canonicalJSON decodes stored bytes into a T and encodes them again with
+// this binary. Bytes written by an older binary lack any field added since,
+// so they decode with those fields empty and re-encode in today's shape: an
+// unchanged row then compares equal to a fresh encoding, while a row whose
+// newer fields have since been set still differs. This is the only
+// normalisation applied before the ownership comparisons below. An
+// undecodable body returns an error, and the caller keeps its fail-closed
+// ErrClaimOwnership.
+func canonicalJSON[T any](stored []byte) ([]byte, error) {
+	var v T
+	if err := json.Unmarshal(stored, &v); err != nil {
+		return nil, err
+	}
+	return json.Marshal(v)
+}
+
 func (r *Registry) RestoreClaimRows(ctx context.Context, id, retirement string, old ColdRows, next ColdRows) error {
 	if r.remote != nil {
 		_, err := r.remote.call(ctx, remoteRequest{Method: "RestoreClaimRows", Id: id, Retirement: retirement, Old: old, NextValue: next}, nil)
@@ -52,7 +68,11 @@ func (r *Registry) RestoreClaimRows(ctx context.Context, id, retirement string, 
 	var saved []byte
 	err = tx.QueryRowContext(ctx, `SELECT body FROM cold_handovers WHERE id=?`, id).Scan(&saved)
 	if err == nil {
-		if !bytes.Equal(saved, encoded) {
+		// A body saved by a binary without today's Route fields is
+		// re-encoded first, or a handover started before an upgrade could
+		// never be replayed after it.
+		canonical, e := canonicalJSON[ColdRows](saved)
+		if e != nil || !bytes.Equal(canonical, encoded) {
 			return ErrClaimOwnership
 		}
 		current, e := scanRoute(tx.QueryRowContext(ctx, `SELECT `+routeCols+` FROM routes WHERE host=?`, next.Route.Host).Scan)
@@ -83,7 +103,15 @@ func (r *Registry) RestoreClaimRows(ctx context.Context, id, retirement string, 
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(contents, archive.Contents) {
+		stored := []byte(archive.Contents)
+		if kind == "route" {
+			// An archive retired by a binary without today's Route
+			// fields is re-encoded before the comparison (see canonicalJSON).
+			if stored, err = canonicalJSON[Route](stored); err != nil {
+				return ErrClaimOwnership
+			}
+		}
+		if !bytes.Equal(contents, stored) {
 			return ErrClaimOwnership
 		}
 		return nil
@@ -107,7 +135,7 @@ func (r *Registry) RestoreClaimRows(ctx context.Context, id, retirement string, 
 		return ErrClaimOwnership
 	}
 	t := next.Route
-	values := []any{t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError, t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel, b2iDB(t.Hibernate), b2iDB(t.Canary), t.Replication, t.NextDue, t.Backing, b2iDB(t.StatusNamed), b2iDB(t.Platform), t.DNSStatus, t.DNSCheckedAt, t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel, b2iDB(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health, t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds, t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp}
+	values := []any{t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError, t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel, b2iDB(t.Hibernate), b2iDB(t.Canary), t.Replication, t.NextDue, t.Backing, b2iDB(t.StatusNamed), b2iDB(t.Platform), t.DNSStatus, t.DNSCheckedAt, t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel, b2iDB(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health, t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds, t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp, t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO routes (`+routeCols+`) VALUES (`+strings.TrimSuffix(strings.Repeat("?,", len(values)), ",")+`)`, values...); err != nil {
 		return err
 	}

@@ -157,3 +157,14 @@ func TestCollectBoxCarriesGeoIP(t *testing.T) {
 		t.Fatal("no GeoIP and nothing else known must still mean no metrics block")
 	}
 }
+
+func TestTheRolloutReportRidesThePrivateMetrics(t *testing.T) {
+	r := &RolloutReport{Hosts: map[string]HostRollout{"a.example.com": {App: "blog", Installed: "v2", Serving: "v1", Attempt: AttemptFailed, HeldBy: "v2", Reason: ReasonHealth}}}
+	box := CollectBox(nil, Probes{Rollout: r}, time.Now())
+	if box.Metrics == nil || box.Metrics.Rollout == nil || box.Metrics.Rollout.Hosts["a.example.com"].HeldBy != "v2" {
+		t.Fatalf("metrics = %+v", box.Metrics)
+	}
+	if b := CollectBox(nil, Probes{}, time.Now()); b.Metrics != nil {
+		t.Fatal("the flag off publishes no rollout block and no Metrics because of it")
+	}
+}

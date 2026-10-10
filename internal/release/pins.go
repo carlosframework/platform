@@ -86,7 +86,8 @@ func (f PinSourceFunc) StagedPins(ctx context.Context, optDir string) (StagedPat
 // relative hop pinned at the real path the OS reaches, and at its lexical
 // join too when the two differ), plus the fully resolved real path of the
 // chain's end when it exists (StagedPaths.addReal), and the staged path of
-// every row's Version and PrevVersion. routes is every registry row, unfiltered: a hibernating route,
+// every row's Version, PrevVersion and GoodVersion (the good build a failed
+// first wake falls back to, spec §8.5). routes is every registry row, unfiltered: a hibernating route,
 // an expired canary and a mid-provision row all still refer to their builds.
 //
 // An entry that cannot be read is an error, never a skipped entry: a pin set
@@ -120,7 +121,7 @@ func BoxPins(optDir string, routes []registry.Route) (StagedPaths, error) {
 		if rt.App == "" {
 			continue
 		}
-		for _, v := range []string{rt.Version, rt.PrevVersion} {
+		for _, v := range []string{rt.Version, rt.PrevVersion, rt.GoodVersion} {
 			if ValidVersion(v) {
 				pins.add(VersionPath(optDir, RouteAccount(rt), v, rt.App))
 			}

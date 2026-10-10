@@ -340,3 +340,20 @@ func TestStagedPathsRefersComparesTheRealPath(t *testing.T) {
 		t.Fatalf("Refers(a missing copy) = %v, %v; want false, nil", ok, err)
 	}
 }
+
+// Spec §8.5: the good build is a pin. It is what a failed first wake falls
+// back to and what a hold's recovery boots, long after the row's Version and
+// PrevVersion have moved past it.
+func TestBoxPinsNamesTheGoodBuild(t *testing.T) {
+	opt := t.TempDir()
+	if err := StageArtifact(opt, "bab", "v0", "km", []byte("v0")); err != nil {
+		t.Fatal(err)
+	}
+	pins, err := BoxPins(opt, []registry.Route{{Host: "b.example.com", Kind: "instance", App: "km", Account: "bab", Version: "v2", PrevVersion: "v1", GoodVersion: "v0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pins.Has(VersionPath(opt, "bab", "v0", "km")) {
+		t.Fatal("GoodVersion is not a pin (spec §8.5)")
+	}
+}

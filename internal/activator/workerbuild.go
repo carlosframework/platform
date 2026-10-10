@@ -31,7 +31,22 @@ var (
 // about to exec could not be written to the generations file first (ruling
 // R19 item 3): root could not see that build as referenced, so it is not
 // run. The failed-spawn handling applies, and the sweep retries the write.
+// It is never a failure of the build (classifyStep). Its text is main's
+// (final review F9): it reaches a member through a worker wake's failure
+// event with the flag off, which must read as it always did. Plan 5's
+// staged publication has its own sentinel, errStagedBuildNotPublished.
 var ErrBuildNotPublished = errors.New("worker build not published before its exec")
+
+// errStagedBuildNotPublished is ErrBuildNotPublished for plan 5's staged
+// publication (Task 12, publishBeforeExec): the instance spawns (a planned
+// or pinned wake, a replanned build, an overlap successor) and a planned
+// wake's step 0.8, which a planned worker wake passes too before its lease.
+// A worker's own exec-time publication (startWorker's hook) keeps
+// ErrBuildNotPublished. Abandonment as well (classifyStep), and only
+// reachable with the flag on. A member's wake event never shows its text:
+// memberSafeWakeReason maps it to the maintenance fence's wording (final
+// review F9).
+var errStagedBuildNotPublished = errors.New("staged build not published before its exec")
 
 // beforeExecKey carries the activator's before-exec hook on a spawn's
 // context (withBeforeExec).

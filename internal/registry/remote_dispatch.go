@@ -85,6 +85,8 @@ type remoteRequest struct {
 	Alive          map[string]bool
 	DoneBefore     int64
 	Keep           map[string]bool
+	ExpectGood     GoodBuild
+	NextGood       GoodBuild
 }
 
 type remoteResponse struct {
@@ -233,6 +235,10 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.SetCertExpiresAt(q.Host, q.At)
 	case "SetVersions":
 		err = r.SetVersions(q.Host, q.Ver, q.Prev)
+	case "SetGoodBuild":
+		err = r.SetGoodBuild(q.Host, q.ExpectGood, q.NextGood)
+	case "SetServingVersion":
+		err = r.SetServingVersion(q.Host, q.Ver)
 	case "SetHibernate":
 		err = r.SetHibernate(q.Host, q.On)
 	case "SetNextDue":

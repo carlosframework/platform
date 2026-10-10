@@ -600,6 +600,11 @@ func (b *simBackend) StartStaged(ctx context.Context, rt registry.Route, g Gen) 
 	if err := ctx.Err(); err != nil {
 		return g, nil, err
 	}
+	// The caller's exec gate at the launch point, after the preparation
+	// the jitter stands for (final review F1).
+	if err := runExecGate(ctx); err != nil {
+		return g, nil, err
+	}
 	g.Socket = filepath.Join(b.dir, fmt.Sprintf("%s.%d.sock", rt.Host, g.N))
 	g.Control = g.Socket + ".control"
 	p, err := b.startOutcome(rt.Host, g.Build, g.N)

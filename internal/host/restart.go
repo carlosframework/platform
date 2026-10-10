@@ -852,8 +852,24 @@ func restartRequestLeg(ctx context.Context, routes []registry.Route, store relea
 	if len(moved) == 0 && len(scoped) == 0 {
 		return false
 	}
-	bounceExecRoutes(routes, moved, bounce)
-	cycleWorkers(routes, moved, bounce, wake)
+	// CARLOS_SWAP=overlap: each exec restart is the scheduler's attempt,
+	// paced and identified by its request (spec §10). While managed starts
+	// are refused (refuseManaged), no exec restart is made: the wake after
+	// the stop would be refused, and the box's status names why. A box that
+	// declined the flag (swapArming) bounces as today, except an instance a
+	// failure record from an armed run holds (final review F6): its wake
+	// would be refused, so it keeps running.
+	m := armedRollout()
+	legacy := m == nil && rolloutUnavailable() == ""
+	if h := heldHolds(); legacy && h != nil {
+		bounce = h.skipRoutes(routes, bounce)
+	}
+	if m != nil {
+		feedRestarts(routes, moved, scoped, mem.gen, m.Restart)
+	} else if legacy {
+		bounceExecRoutes(routes, moved, bounce)
+		cycleWorkers(routes, moved, bounce, wake)
+	}
 	// The narrowed half reaches no sidecar at all: scopedHosts gates on
 	// release.Adoptable, which is Kind=="instance" and stays that way (design
 	// §9.3 — widening it centrally would enrol sidecars in adopt bookkeeping
@@ -864,7 +880,9 @@ func restartRequestLeg(ctx context.Context, routes []registry.Route, store relea
 	// design made: narrowed restarts landed on main after this branch was
 	// written. Reaching a sidecar by name wants its own selector, and is a
 	// follow-up rather than something to widen here by accident.
-	bounceScopedRoutes(routes, scoped, bounce)
+	if legacy {
+		bounceScopedRoutes(routes, scoped, bounce)
+	}
 	if err := requestRootRestart(dd); err != nil {
 		log.Printf("agent: request root restart pass: %v", err)
 		return false

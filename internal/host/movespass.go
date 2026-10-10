@@ -362,7 +362,7 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 		// its miss cache holds between passes; its bake directory is the
 		// healthy history adoption reads.
 		cfg.ReleaseReady = heldReleaseReady(reg, cfg.OptDir, dataDir, cfg.Box,
-			release.NewProofGate(release.ProofPolicyPath, dataDir), stageRequester(dataDir))
+			release.NewProofGate(release.ProofPolicyPath, dataDir), stageMarkerRequester(dataDir))
 		if svc != nil {
 			// S1 asks the instance itself, woken through the activator.
 			cfg.ReadyProbe = func(ctx context.Context, host, path string) moves.Check {

@@ -159,6 +159,39 @@ func TestProbeWakeRunsTheClaimPathWithTheProbePolicy(t *testing.T) {
 	}
 }
 
+// A probe is never planned (merge of the zero-downtime scheduler, plan 5):
+// with the scheduler armed, ProbeWake still runs the landing's prepared
+// build under its own policy. The planner is not asked, nothing is pinned,
+// published or fenced for a plan, and no plan gate, selection check or
+// fallback reaches the probe's starts.
+func TestProbeWakeIsNeverPlanned(t *testing.T) {
+	stop := errors.New("materialize failed")
+	r := &pwRuntime{observed: pwFlip(), stop: stop}
+	a, _ := pwService(t, r)
+	planned := 0
+	a.Planner = func(context.Context, registry.Route) WakePlan {
+		planned++
+		return WakePlan{Refuse: "planner consulted for a probe"}
+	}
+	cfg := pwConfig()
+	_, err := a.ProbeWake(t.Context(), cfg)
+	if !errors.Is(err, ErrProbeFailed) || !errors.Is(err, stop) {
+		t.Fatalf("err = %v", err)
+	}
+	if planned != 0 {
+		t.Fatalf("the planner was consulted %d times for a probe", planned)
+	}
+	want := startPolicy{MaxStarts: 5, Window: 30 * time.Second, Deadline: cfg.Deadline, Probe: true, Prepared: cfg.Prepared, Inputs: cfg.Inputs}
+	for i, p := range r.policies {
+		if p.Gate != nil || p.PinCheck != nil || p.Fallback != nil || p.Pin != nil || !p.HealthBy.IsZero() {
+			t.Fatalf("%s ran a probe under a plan's policy: %+v", r.calls[i], p)
+		}
+		if !reflect.DeepEqual(p, want) {
+			t.Fatalf("%s ran under %+v", r.calls[i], p)
+		}
+	}
+}
+
 // TestProbeWakeRefusesUnheldRowOrForeignExec (the activator's half; the
 // owners' is TestProbeRefusesUnheldRowOrForeignExec in internal/host): the
 // row must be held with hold_op == HoldOp and the claim must name this box

@@ -465,7 +465,9 @@ type actEntry struct {
 	// that follows the hold's stop execs exactly this staged artifact rather
 	// than the live link. It is set at construction (holdWakeLocked), before
 	// the wake goroutine starts, and never written again, like the worker
-	// fields.
+	// fields. The one exception is a claims-on planned wake (plan 5,
+	// doClaimWake), whose own wake goroutine sets it under a.mu before its
+	// start policy is built; every reader is that goroutine or holds a.mu.
 	pin *Gen
 	// pinCheck is a hold's attempt checks, re-run under a.mu at the pinned
 	// exec. Set at construction (holdWakeLocked), like pin.
@@ -496,6 +498,28 @@ type actEntry struct {
 	// stop, so finishPendingStops does not start a second one. Written
 	// under a.mu.
 	genReaping bool
+
+	// The rollout scheduler's view of this entry (zero-downtime plan 5).
+	// plan is set by the wake goroutine before the spawn (doWake,
+	// doClaimWake, checkPlan's replan) under a.mu, and read without it only
+	// by that goroutine. firstWake is begin()'s cue to wait out the
+	// first-wake budget; wakeStart (real time, set at the wake's start)
+	// anchors B's health window. unexpectedExit marks a stop that began
+	// because the child died on its own. firstWatch cancels a first wake's
+	// observation when an intentional stop begins, and firstWatchCtx is
+	// that observation's context, both registered in the awake transition
+	// (armFirstWatchLocked) and read by watchFirstWake's goroutine. All but
+	// plan are written under a.mu.
+	plan           WakePlan
+	firstWake      bool
+	wakeStart      time.Time
+	unexpectedExit bool
+	firstWatch     context.CancelFunc
+	firstWatchCtx  context.Context
+	// firstWatchRelease releases the host's outcome fence the observation
+	// took when it was armed (final review F3), once its terminal event has
+	// been delivered. Under a.mu.
+	firstWatchRelease func()
 
 	// Standalone sidecar ("worker") entries. A worker is this entry's own
 	// proc, not a passenger on someone else's: the co-spawn fields above stay
@@ -549,6 +573,42 @@ type actEntry struct {
 	// not release the lease while a spawn against the same DB is in flight.
 	workerRespawning bool
 	respawnDone      chan struct{}
+
+	// The socketless attempt's state (zero-downtime plan 5 Task 11,
+	// ReplaceWorker). attemptBuilds names the builds an attempt in flight may
+	// exec (its own and its fallback), so the generations file pins them
+	// before anything execs them (Task 12); startWorker's pending generation
+	// already publishes the exact build about to exec, so this is for the
+	// fallback above all. retireTook is how long the last respawn took to
+	// retire its old child: the "swapped" event's drain time for a worker
+	// (spec §9.4).
+	//
+	// attemptGate is an attempt's §7.4 checks (swapChecksLocked with the
+	// attempt's revision), and holdServing marks a ReplaceWorker fallback
+	// whose publication waits for the scheduler's failure record (spec
+	// §8.1). Both arm the NEXT respawnWorkerLocked only: it takes them when
+	// it is called, so a later respawn (a restore, a fallback, a crash
+	// restart) never inherits them, and a ReplaceWorker that stops waiting
+	// cannot disarm a respawn still running. attemptVeto is that respawn's
+	// answer when the gate refused, read and cleared by ReplaceWorker, and
+	// attemptExec its execution evidence (final review F2): the respawn
+	// started a process of the attempt's build, whether or not it was then
+	// installed or shed. A supersession restores the replaced build only
+	// when it is false.
+	// heldServing is the publication holdServing kept back, delivered by
+	// PublishHeldServing. workerInc is the worker child's incarnation,
+	// bumped at every install (a wake, a respawn): an attempt counts only if
+	// it moved, and a publication is delivered only for the latest. All
+	// written under a.mu.
+	attemptBuilds []string
+	retireTook    time.Duration
+	attemptGate   func() error
+	attemptVeto   error
+	attemptExec   bool
+	holdServing   bool
+	heldServing   *heldServing
+	workerInc     uint64
+
 	// shed is a respawn child, refused at its installation with generations
 	// off, whose exit is not proven yet (final review R2-1). With
 	// generations on the operation set holds such a child as a member. The
@@ -895,6 +955,13 @@ type Service struct {
 	// the host's next wake until the sweep proves it
 	// (reapUnprovenWakesLocked). Under a.mu.
 	unprovenWakes map[string]*unprovenWake
+	// outcomeFences are planned-wake outcomes taken but not yet delivered
+	// to OnGen, per host, made lazily (final review F3): a failed or
+	// fallen-back first wake's, from before its entry goes until afterWake's
+	// OnGen has returned, and a first wake's observation's, from its arming
+	// until its terminal event has been delivered. A new wake of the host
+	// waits for them (bounded) before it plans. Under a.mu.
+	outcomeFences map[string]*outcomeFence
 
 	sweepStop chan struct{}
 	sweepDone chan struct{}
@@ -931,6 +998,19 @@ type Service struct {
 	// and fail OPEN, since a read error must not stop legitimate bindings.
 	OnWake func(rt registry.Route)
 
+	// Planner, when set, says which build each wake boots (zero-downtime
+	// spec §8.2). The rollout manager sets it with CARLOS_SWAP=overlap; nil
+	// keeps today's wake from the live link. It is called without a.mu held.
+	Planner func(ctx context.Context, rt registry.Route) WakePlan
+	// OnGen, when set, hears every planned wake's outcome. It is never
+	// called with a.mu held: it reaches the scheduler's goodMu, which calls
+	// back into Current (emitGen).
+	OnGen func(GenEvent)
+	// OnDrift, when set, replaces the sweep's convergence stop: with the flag
+	// on, the scheduler owns every move onto a new build (spec §10). It runs
+	// on its own goroutine, never under a.mu.
+	OnDrift func(host string)
+
 	// CoalesceRecycle, when set, is asked before a worker is recycled for a
 	// crash or max_run (spec §7.9). True means an attempt for that host (a
 	// queued release attempt admissible now, or one already running) will
@@ -941,11 +1021,26 @@ type Service struct {
 	// Service. Set before Start, like OnWake. Plan 5's scheduler fills it.
 	CoalesceRecycle func(host string) bool
 
+	// OnWorkerServing, when set, hears a worker's captured serving identity
+	// each time a wake or a respawn installs a child (zero-downtime spec
+	// §7.9), an empty version included. It runs with no lock held, through
+	// publishWorkerServing, which delivers only the entry's latest
+	// incarnation. The agent sets it whatever CARLOS_SWAP says, so a
+	// flag-off box keeps `carlos sidecars ls`'s running version right
+	// (registry ServingVersion). Set before Start, like OnWake.
+	OnWorkerServing func(host string, id release.StagedIdentity)
+	// servingMu orders OnWorkerServing deliveries: the incarnation check and
+	// the delivery happen under it, so an older publication can never land
+	// after a newer one. Taken BEFORE a.mu, never while holding it.
+	servingMu sync.Mutex
+
 	// GenerationsFile, when set, is where the activator publishes every
-	// worker's captured serving build for root's pin set
-	// (release.GenerationsPath of the data dir root's passes use as BakeDir;
-	// see generations.go). Empty publishes nothing. Set before Start and
-	// before any wake, like OnWake.
+	// worker's captured serving build and every live or pending instance
+	// generation's build for root's pin set (release.GenerationsPath of the
+	// data dir root's passes use as BakeDir; see generations_file.go). A
+	// staged spawn whose build cannot be written there first is refused.
+	// Empty publishes nothing. Set before Start and before any wake, like
+	// OnWake.
 	GenerationsFile string
 
 	// schedMu guards schedFences, each host's schedule write fence
@@ -1027,6 +1122,8 @@ func New(cfg Config, backend Backend, due DueStore) *Service {
 func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool) (release func(), err error) {
 	deadline := time.NewTimer(wakeWaitBound)
 	defer deadline.Stop()
+	arrival := time.Now()
+	extended := false
 	for {
 		a.mu.Lock()
 		if a.fences[rt.Host] != 0 {
@@ -1063,6 +1160,9 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool) (rel
 					log.Printf("activator: LEASE LOST for %s (%v) — standing down", e.host, repErr)
 				} else {
 					log.Printf("activator: instance %s exited unexpectedly — recycling", e.host)
+					// Not an intentional stop: a first wake's observation
+					// reads it as the build's failure (spec §6.4).
+					e.unexpectedExit = true
 				}
 				a.beginStopLocked(e)
 				a.mu.Unlock()
@@ -1087,6 +1187,18 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool) (rel
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-deadline.C:
+				// A first wake onto a new build gives its waiters arrival +
+				// 55 s (zero-downtime spec §8.2): enough for B's health
+				// window, B's kill and the good build's boot. Only that kind
+				// of wake; firstWake is set only by a planner (flag on).
+				a.mu.Lock()
+				fw := e.firstWake
+				a.mu.Unlock()
+				if fw && !extended {
+					extended = true
+					deadline.Reset(time.Until(arrival.Add(firstWakeBudget)))
+					continue
+				}
 				return nil, errWakeTimeout
 			}
 
@@ -1148,6 +1260,7 @@ func (a *Service) BeginSidecarRequest(ctx context.Context, rt registry.Route) er
 					log.Printf("activator: LEASE LOST for %s (%v) — standing down", e.host, repErr)
 				} else {
 					log.Printf("activator: instance %s exited unexpectedly — recycling", e.host)
+					e.unexpectedExit = true // the build's failure inside a first wake's observation (spec §6.4)
 				}
 				a.beginStopLocked(e)
 				a.mu.Unlock()
@@ -1239,6 +1352,9 @@ func (a *Service) wake(e *actEntry) {
 	defer cancel()
 	a.mu.Lock()
 	e.wakeCancel = cancel
+	// Real time, not a.now: it anchors a first wake's real health deadline
+	// (spawnPlanned, doClaimWake).
+	e.wakeStart = time.Now()
 	if a.fences[e.host] != 0 || (a.gens && a.shuttingDown) {
 		cancel()
 	}
@@ -1278,8 +1394,34 @@ func (a *Service) wake(e *actEntry) {
 		emitEvent(a.Logs, e.route, "info", wakeEventMessage(w, e.worker))
 	}
 
+	var (
+		servingID      release.StagedIdentity
+		servingInc     uint64
+		publishServing bool
+		republish      bool
+		releaseOutcome func()
+	)
 	a.mu.Lock()
+	if a.outcomeOwedLocked(e, w, err) {
+		// A failed or fallen-back first wake (final review F3; spec §8.1,
+		// O7), or a hold first wake that ran and was ended with no verdict
+		// (final review wave 2, N2): its failure or hold-ran marker is
+		// recorded only by afterWake's OnGen, after this
+		// critical section and after e.ready closes. The host's outcome
+		// fence is taken here, before the entry goes and before anyone
+		// waiting is released, so a new wake of the host does not plan
+		// until that record exists. Released once OnGen has returned.
+		releaseOutcome = a.holdOutcomeLocked(e.host)
+	}
 	if err != nil {
+		// The failed wake's entry goes, and with it everything it published
+		// (a worker's captured build, a plan's builds, a pinned build); a
+		// generation retained as an unproven wake is listed from there.
+		republish = e.worker || a.publishesLocked(e)
+		if u := a.unprovenWakes[e.host]; u != nil {
+			_, listed := a.genIdentity(u.gen)
+			republish = republish || listed
+		}
 		e.err = err
 		outcome := &stopObservation{uncertain: true}
 		if w != nil && w.stopOutcome != nil {
@@ -1308,6 +1450,12 @@ func (a *Service) wake(e *actEntry) {
 		// cycle. Fresh wake, so it can't be stale yet.
 		e.spawnVersion = w.spawnVersion
 		e.workerServing = w.spawnIdentity
+		if e.worker {
+			// A new worker incarnation (spec §7.9): its identity is published
+			// once the wake's outcome has been reported (below).
+			e.workerInc++
+			servingID, servingInc, publishServing = e.workerServing, e.workerInc, true
+		}
 		e.staleSince = time.Time{}
 		// The generation is current from here (spec §7.1). A wake the
 		// claim path ran (doClaimWake) spawned through its provider, not
@@ -1329,6 +1477,9 @@ func (a *Service) wake(e *actEntry) {
 		if e.gen.N != 0 {
 			a.noteCurrent(e.host, e.gen.N)
 		}
+		// An instance's current generation is in the generations file from
+		// here (spec §8.5). A worker's build was published at its install.
+		republish = !e.worker && a.publishesLocked(e)
 		if e.sidecarGen == 0 {
 			// A wake that carried no generation number (the claim path) ran
 			// its sidecar on the live link, which is that wake's own build.
@@ -1342,6 +1493,12 @@ func (a *Service) wake(e *actEntry) {
 				log.Printf("activator: %s: link %s to %s: %v (processes dialling the canonical path will not reach it)", e.host, e.route.Socket, e.gen.Socket, err)
 			}
 		}
+		// A first wake's observation is registered here, after e.gen is the
+		// new generation and before e.ready closes, in this critical
+		// section (zero-downtime spec §6.4), not once the generation is
+		// already reachable. The fence and bounce checks below come after
+		// it, so a stop they begin cancels it.
+		a.armFirstWatchLocked(e, w)
 		if a.fences[e.host] != 0 || (a.gens && a.shuttingDown) {
 			a.beginStopLocked(e)
 		} else if e.bounceAfterWake {
@@ -1365,9 +1522,23 @@ func (a *Service) wake(e *actEntry) {
 	}
 	a.mu.Unlock()
 	close(e.ready)
-	if err != nil && e.worker {
-		// The failed wake's entry is gone, and with it any build its spawn
-		// published (generations.go).
+	// A planned wake's outcome, for the scheduler: off a.mu, since OnGen
+	// reaches its goodMu, which calls back into Current.
+	a.afterWake(e, w, err)
+	if releaseOutcome != nil {
+		releaseOutcome()
+	}
+	if publishServing {
+		// A worker's identity, after afterWake and never before it (spec
+		// §8.1; P5 review finding 7): for a fallback wake, afterWake's
+		// GenFellBack has the scheduler record B's failure synchronously,
+		// so B is held before the fallback's identity is published, and a
+		// publication that blocks cannot hold that record up.
+		a.publishWorkerServing(e, servingID, servingInc)
+	}
+	if republish {
+		// After a change, the write only logs: the file it failed to
+		// replace pins at least as much, and the sweep retries it.
 		_ = a.persistGenerations()
 	}
 }
@@ -1448,6 +1619,23 @@ type wokenInstance struct {
 	// `carlos logs` already carries the line.
 	spawnTook time.Duration
 	wakeTook  time.Duration
+
+	// planned is the generation a planned wake left serving; failed and
+	// failReason name a first wake's build that failed; fellBack says the
+	// good build replaced it (zero-downtime spec §8.2). untried says a
+	// first wake's B was never exec'd because too little of its health
+	// window was left (firstWakeMinVerdict), so the good build was booted
+	// in its place as an ordinary wake.
+	planned Gen
+	// bootRan: the plan's own build (Boot) ran, or may have (a process came
+	// back, or startMayHaveRun says its start is unproven or uncertain).
+	// afterWake reads it for a hold first wake that ended with no verdict
+	// (holdRanUnjudged; final review wave 2, N2).
+	bootRan    bool
+	failed     *release.StagedIdentity
+	failReason string
+	fellBack   bool
+	untried    bool
 }
 
 // doWake runs the side effects of one wake. It takes the ENTRY, not the bare
@@ -1519,6 +1707,38 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	a.mu.Unlock()
 	if unproven {
 		return w, fmt.Errorf("%s: refusing to wake: %w", host, errWakeUnproven)
+	}
+
+	// 0.7. Which build this wake boots (zero-downtime spec §8.2). A hold
+	// swap's pinned wake (e.pin) already knows; everything else asks the
+	// planner, off a.mu, before the lease: a refused plan takes no lease.
+	var plan WakePlan
+	if a.Planner != nil && e.pin == nil {
+		// An earlier planned wake's outcome still on its way to the
+		// scheduler is waited for, bounded (final review F3): planning
+		// before its failure record exists would pick the failed build. A
+		// wait that ends first refuses the wake before the planner and the
+		// lease (final review wave 2, N1): nothing is planned or launched.
+		if err := a.awaitOutcomes(ctx, host); err != nil {
+			return w, fmt.Errorf("%s: refusing to wake: %w", host, err)
+		}
+		plan = a.Planner(ctx, rt)
+		if plan.Refuse != "" {
+			return w, fmt.Errorf("%s: refusing to wake: %s", host, plan.Refuse)
+		}
+		a.mu.Lock()
+		e.plan, e.firstWake = plan, plan.FirstWake
+		a.mu.Unlock()
+	}
+	// 0.8. A staged build, planned or pinned, is published before anything
+	// execs it (spec §4.2, §8.5): the entry now names it (and a plan's
+	// fallback), so the write puts both in root's pin set. A failed write
+	// refuses the wake here, before the lease: nothing is taken, nothing
+	// runs, and no build is blamed (errStagedBuildNotPublished).
+	if plan.planned() || e.pin != nil {
+		if err := a.publishBeforeExec(); err != nil {
+			return w, fmt.Errorf("%s: refusing to wake: %w", host, err)
+		}
 	}
 
 	// 1. The lease first: everything after this line is done as the prefix's
@@ -1647,11 +1867,23 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 			ident release.StagedIdentity
 			pend  pendingGeneration
 		)
-		// startWorker publishes the build before its exec (ruling R19
-		// item 3), and refuses the spawn when it cannot.
-		proc, ident, pend, err = a.startWorker(ctx, rt, workerEnv(a.agentSocket(), host, token), nil, nil)
+		env := workerEnv(a.agentSocket(), host, token)
+		if plan.planned() {
+			// A planned worker (zero-downtime spec §6.5): the named build,
+			// behind planGate at each exec, with startWorker's publication
+			// and the installation of the captured identity done inside
+			// (PF8), and its readiness settled there too.
+			proc, ident, err = a.spawnPlannedWorker(ctx, e, rt, plan, env, w, lease)
+			if err == nil {
+				w.planned = workerGenOf(ident)
+			}
+		} else {
+			// startWorker publishes the build before its exec (ruling R19
+			// item 3), and refuses the spawn when it cannot.
+			proc, ident, pend, err = a.startWorker(ctx, rt, env, nil, nil)
+		}
 		spawnVer, w.spawnIdentity = ident.Version, ident
-		if err == nil {
+		if err == nil && !plan.planned() {
 			// Installed while the entry is still waking, in place of the
 			// pending build, in one critical section, so no snapshot sees
 			// neither: the child is running these bytes from this moment,
@@ -1672,6 +1904,14 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 			// goes back (Worker, genChildEmpty).
 			w.gen = Gen{N: nextGen(), Build: spawnVer, Worker: true}
 		}
+	} else if plan.planned() {
+		// A planned instance wake (zero-downtime spec §8.2): the plan's
+		// staged build, every exec behind planGate, with the first-wake
+		// budget and fallback. w.gen carries the booted staged identity, so
+		// the legacy sidecar below binds to it (startSidecar).
+		var g Gen
+		proc, spawnVer, g, err = a.spawnPlanned(ctx, e, rt, plan, w, lease)
+		w.gen, w.planned = g, g
 	} else if e.pin != nil { // swapsim:M3
 		var g Gen
 		proc, spawnVer, g, err = a.startPinnedChecked(ctx, e, rt, *e.pin, lease)
@@ -1706,7 +1946,9 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// helper is what records the stop's OUTCOME on w.stopOutcome, and a wake
 	// that tore its own child down without recording it would leave the
 	// stopHistory blind to exactly the case it exists for.
-	if e.worker {
+	// A planned worker's readiness already ran inside spawnPlannedWorker
+	// (plannedWorkerReady, spec §6.5).
+	if e.worker && !plan.planned() {
 		if serr := a.awaitWorkerSettle(ctx, e, proc); serr != nil {
 			a.cleanupFailedWake(ctx, rt, w, lease)
 			return w, fmt.Errorf("start %s: %w", host, serr)
@@ -1781,6 +2023,13 @@ func (a *Service) beginStopLocked(e *actEntry) {
 	// died of its build, and its stop must not hide that.
 	if e.settleCancel != nil && (e.proc == nil || !e.proc.Exited()) {
 		e.settleCancel()
+	}
+	// The same for a planned first wake's observation (spec §6.4): an
+	// intentional stop ends it and records nothing. A stop that began
+	// because the child died on its own (unexpectedExit), or of a process
+	// that has already exited, leaves it to read the exit as the build's.
+	if e.firstWatch != nil && !e.unexpectedExit && (e.proc == nil || !e.proc.Exited()) {
+		e.firstWatch()
 	}
 	e.state = actStopping
 	e.stopped = make(chan struct{})
@@ -2249,6 +2498,7 @@ func (a *Service) WakeWorker(rt registry.Route) error {
 						log.Printf("activator: LEASE LOST for %s (%v) — standing down", e.host, repErr)
 					} else {
 						log.Printf("activator: worker %s exited — recycling", e.host)
+						e.unexpectedExit = true // not an intentional stop (spec §6.4)
 					}
 					a.beginStopLocked(e)
 					a.mu.Unlock()
@@ -2418,6 +2668,26 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 	e.workerRespawning = true
 	e.respawnDone = make(chan struct{})
 	done, rt, host := e.respawnDone, e.route, e.host
+	// A socketless attempt's checks and a fallback's held publication arm
+	// this respawn only (ReplaceWorker sets them just before the call): taken
+	// here, under the caller's a.mu, so no later respawn inherits them.
+	attemptGate, hold := e.attemptGate, e.holdServing
+	e.attemptGate, e.holdServing = nil, false
+	// check is the ownership check every exec asks, whatever the flag (spec
+	// §7.4), ANDed with an attempt's own checks when this respawn execs an
+	// attempt's build (spec §6.3, §8.1): a newer release, or a halted
+	// cohort, whose halt bumps the revision, that lands while the old child
+	// drains or the build is prepared means the attempt's build must not
+	// run. The caller holds a.mu.
+	check := func() error {
+		if err := a.ownedLocked(e, false); err != nil {
+			return err
+		}
+		if attemptGate != nil {
+			return attemptGate()
+		}
+		return nil
+	}
 	// With generations on, the respawn is a member of the operation set
 	// until it has finished with every child it made: a stop's barrier joins
 	// it, and cancelling it tears down the exec (zero-downtime plan 3,
@@ -2461,12 +2731,17 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 			// lease from a sibling that could run it.
 			refused error
 		)
+		// The old child's stop, timed on the wall clock: a socketless
+		// attempt reports it as its drain (spec §9.4).
+		var retireTook time.Duration
 		if stopOld != nil {
+			retireStart := time.Now()
 			stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
 			if serr := stopOld.Stop(stopCtx); serr != nil {
 				log.Printf("activator: worker %s respawn: retiring the old child: %v", host, serr)
 			}
 			cancel()
+			retireTook = time.Since(retireStart)
 		}
 
 		// The retired child must be proven gone, its host cgroup included,
@@ -2495,9 +2770,11 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 		// ownership check (spec §7.4): every exec asks it, whatever the
 		// switch says. It covers the entry still being the host's, awake
 		// and not shutting down, and adds the lease still held and no
-		// fence.
+		// fence. An attempt's own checks are ANDed in (check), and plan 3's
+		// termination proof (retired) is kept beside both: nothing execs
+		// beside an old child that is not proven gone.
 		a.mu.Lock()
-		ownErr := a.ownedLocked(e, false)
+		ownErr := check()
 		a.mu.Unlock()
 		owned := ownErr == nil
 		wanted := owned && retired
@@ -2512,14 +2789,16 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 			// build's publication all come between the check above and the
 			// exec, and the lease can be lost, a fence set or the entry
 			// stopped in that time. startWorker composes it into the
-			// before-exec hook, after the publication.
+			// before-exec hook, after the publication. An attempt's checks
+			// ride on it (check): a supersession in that time refuses the
+			// exec too.
 			gate := func() error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
 				a.mu.Lock()
 				defer a.mu.Unlock()
-				return a.ownedLocked(e, false)
+				return check()
 			}
 			if g, ok := a.backend.(configAdmitter); ok {
 				refused = g.AdmitConfig(ctx, rt)
@@ -2538,11 +2817,31 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 		// And once more before the child is installed: ownership lost after
 		// the exec sheds the child (final review F1). ownedLocked covers what
 		// the old liveness check did (the entry is the host's, awake, not
-		// shutting down) and adds the lease and the fences.
+		// shutting down) and adds the lease and the fences; an attempt's
+		// checks ride on it (check), so an attempt superseded during its exec
+		// sheds its child rather than install it.
 		if owned {
-			ownErr = a.ownedLocked(e, false)
+			ownErr = check()
 		}
 		live := ownErr == nil
+		if attemptGate != nil {
+			// The attempt's answer for ReplaceWorker: which gate refused, at
+			// the first check, at the exec, or before the install. Nil when
+			// nothing refused (an unproven old child, a failed exec, a
+			// config refusal or an install), which ReplaceWorker reads from
+			// the incarnation instead.
+			switch {
+			case ownErr != nil:
+				e.attemptVeto = ownErr
+			case refused == nil && verdictOf(err) != gateProceed:
+				e.attemptVeto = err
+			}
+			// The execution evidence (final review F2): a process of the
+			// attempt's build was started, installed below or shed, or the
+			// start's error says it may have been (startMayHaveRun; final
+			// review wave 2, N4). Without it, nothing of the build ran.
+			e.attemptExec = startMayHaveRun(proc, err)
+		}
 		switch {
 		case owned && !retired && live:
 			a.mu.Unlock()
@@ -2617,8 +2916,10 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 		case verdictOf(err) != gateProceed:
 			// The exec's own ownership check refused (startWorker's gate),
 			// and ownership came back before the install check (a fence
-			// lifted): nothing exec'd, and this is no failure of the build.
-			// The dead child stays, and the sweep's crash restart asks again.
+			// lifted), or an attempt's checks refused there: nothing exec'd,
+			// and this is no failure of the build. The dead child stays, and
+			// the sweep's crash restart asks again (an attempt's restore is
+			// ReplaceWorker's, from attemptVeto).
 			a.mu.Unlock()
 			log.Printf("activator: worker %s NOT respawned (%s): refused at its exec: %v", host, why, err)
 		case err != nil:
@@ -2637,6 +2938,16 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 			e.spawnVersion = ident.Version
 			e.workerServing = ident
 			e.workerVersion = "" // the new child has not reported yet
+			e.retireTook = retireTook
+			// A new incarnation, published below (spec §7.9), unless this is
+			// a ReplaceWorker fallback: its publication is held until the
+			// scheduler has recorded the failure it falls back from (spec
+			// §8.1), and PublishHeldServing delivers it.
+			e.workerInc++
+			inc := e.workerInc
+			if hold {
+				e.heldServing = &heldServing{id: ident, inc: inc}
+			}
 			if m != nil {
 				e.gen = Gen{N: m.gen.N, Build: ident.Version, Worker: true}
 			}
@@ -2655,6 +2966,9 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 			a.mu.Unlock()
 			// The captured build may have changed (a converge): publish it.
 			_ = a.persistGenerations()
+			if !hold {
+				a.publishWorkerServing(e, ident, inc)
+			}
 			log.Printf("activator: worker %s respawned (%s), now running %s", host, why, ident.Version)
 			emitEvent(a.Logs, rt, "info", "sidecar restarted")
 		}
@@ -3185,6 +3499,7 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 	outcome.uncertain = !outcome.complete()
 	e.stopOutcome = outcome
 	a.rememberStopLocked(e.host, outcome)
+	republish := e.worker || a.publishesLocked(e)
 	delete(a.entries, e.host)
 	retired := e.gen
 	// The canonical link goes with the last generation (spec §7.1). Under
@@ -3207,8 +3522,9 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 		h.woke <- holdWoke{next: next, err: herr}
 	}
 	a.mu.Unlock()
-	if e.worker {
-		// Its child is gone, so its build is no longer referenced by it.
+	if republish {
+		// Its processes are gone, so its builds are no longer referenced by
+		// them.
 		_ = a.persistGenerations()
 	}
 	// The generation stopped being current when its entry went (spec §7.2:
@@ -3224,6 +3540,14 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 // Start launches the background sweeper that puts idle instances to sleep and
 // stands down lost leases/dead children between requests.
 func (a *Service) Start() {
+	// The generations file is written before anything spawns, whatever
+	// CARLOS_SWAP says (the index contract): a file left by a previous
+	// incarnation is stale, and one a crash cut short reads to root as an
+	// incomplete pin set, so root would neither restage nor sweep until this
+	// process changes it. The write is off a.mu, and a failure is logged and
+	// marks the publication dirty for the sweep to retry; it never fails or
+	// blocks Start.
+	_ = a.persistGenerations()
 	a.sweepStop = make(chan struct{})
 	a.sweepDone = make(chan struct{})
 	// Sweep well inside the idle window so a sleep happens promptly after it
@@ -3313,6 +3637,9 @@ func (a *Service) sweepOnce() {
 			continue
 		}
 		if e.proc.Exited() {
+			// Whatever follows, the child died on its own: a first wake's
+			// observation reads it as the build's failure (spec §6.4).
+			e.unexpectedExit = true
 			// A worker's exit is read by STATUS, which is the only thing that
 			// can tell "my work is done" from "I fell over":
 			//
@@ -3445,6 +3772,16 @@ func (a *Service) sweepOnce() {
 		cur, readErr := a.liveVer(e.host)
 		cycle, next := ConvergeDecision(cur, readErr, e.spawnVersion, e.staleSince, now, ConvergeGrace)
 		e.staleSince = next
+		if cycle && a.OnDrift != nil {
+			// CARLOS_SWAP=overlap: the scheduler owns every move onto a new
+			// build, paced (spec §10). The sweep only tells it to look, on
+			// its own goroutine and so off a.mu (the scheduler calls back
+			// into Current), and carries on with this entry's sidecar
+			// supervision below. No converge budget is spent.
+			host := e.host
+			go a.OnDrift(host)
+			cycle = false
+		}
 		if cycle && a.convergeBudget > 0 {
 			// An always-on worker converges as one MOVE, not as a cycle: the
 			// cycle's second half is "something wakes it back up", and a

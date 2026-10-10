@@ -78,6 +78,20 @@ type SwapResult struct {
 	// hold (spec §2.9): the scheduler records a failure under this mode, so
 	// a failed hold is held down (spec §6.4, §8.3). Swap sets it.
 	Mode SwapMode
+	// Executed is the attempt's execution evidence (final review F8), one
+	// side of a tri-state (final review wave 2, N4): false means it is
+	// PROVEN that nothing of the attempt's build ran; true means it ran OR
+	// it is not known whether it ran. True once a process of the build
+	// started, whatever happened to it after (an overlap successor, a
+	// hold's pinned wake, a worker's respawn child, installed or shed), and
+	// also when a start was handed off and failed with its outcome
+	// uncertain (startMayHaveRun) or when ReplaceWorker could not learn
+	// what its respawn did. Only false lets an abandoned attempt count as
+	// having spent nothing of what it was granted: the scheduler re-arms a
+	// `carlos instances retry` allowance on it. Swap and ReplaceWorker set
+	// it; every other result leaves it false, and each of those returns
+	// before anything of the build could start.
+	Executed bool
 }
 
 var (
@@ -120,6 +134,14 @@ func classifyStep(lifecycle context.Context, err error) stepOutcome {
 		// The attempt gate's own refusal, wherever it surfaced: at Step 3a,
 		// or as a claims validation inside the work at the exec. Nothing of
 		// the build ran because of it (spec §7.4).
+		return stepStale
+	case errors.Is(err, ErrBuildNotPublished), errors.Is(err, errStagedBuildNotPublished):
+		// A spawn refused because its build could not be published before
+		// the exec (ruling R19 item 3; the worker and the staged instance
+		// sentinels, final review F9): nothing of the build ran, so it is
+		// abandonment, never a failure of the build. Classified here and not
+		// in verdictOf, which main's flag-off respawn reads; every caller of
+		// classifyStep is flag-on (swaps, holds, planned wakes).
 		return stepStale
 	}
 	return stepFailed
@@ -290,7 +312,9 @@ func (a *Service) genHealthy(ctx context.Context, g Gen) error {
 //
 // gate is the attempt gate (memberCurrentLocked, taking a.mu itself). It
 // runs immediately before every exec: claims off, right before
-// StartStaged. Claims on, it belongs after the runtime's Read and Prepare
+// StartStaged, and again inside it at the backend's final launch point,
+// after the backend's preparation (withExecGate; final review F1). Claims
+// on, it belongs after the runtime's Read and Prepare
 // and again inside the selected work at the exec, as the spawn's before
 // hook (plan 3 Task 10).
 //
@@ -306,7 +330,7 @@ func (a *Service) spawnSuccessor(ctx context.Context, gb SwapBackend, e *actEntr
 		if err := gate(); err != nil {
 			return g, nil, err
 		}
-		return gb.StartStaged(ctx, rt, g)
+		return gb.StartStaged(withExecGate(ctx, gate), rt, g)
 	}
 	if a.claimSpawn != nil {
 		return a.claimSpawn(ctx, e, rt, work, g)
@@ -323,7 +347,12 @@ func (a *Service) spawnSuccessor(ctx context.Context, gb SwapBackend, e *actEntr
 // leaveSet restores a raised parent when the last member leaves. Nothing
 // here blocks under a.mu except GenSwitched, which plan 1's lock contract
 // puts in the same critical section as e.gen.
-func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, newest func(string) uint64) SwapResult {
+func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, newest func(string) uint64) (out SwapResult) {
+	// The execution evidence (SwapResult.Executed): the backend returned a
+	// successor process, or its error says the build may have run
+	// (startMayHaveRun), whatever ends the attempt after that.
+	var executed bool
+	defer func() { out.Executed = executed }()
 	// The bytes first. An artifact that is not what the attempt chose never
 	// reaches admission, let alone exec (spec §4.2, §7.5 step 3).
 	if err := verifyStaged(at.StagedPath, at.Digest); err != nil {
@@ -429,8 +458,17 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 		return abandon(fmt.Errorf("raise parent limit: %w", err))
 	}
 
+	// The successor's build is published before its exec (spec §4.2, §8.5):
+	// it has been in the operation set since admission, so this write names
+	// it. A failed write abandons the attempt; nothing of it ran, so it is
+	// never a failure of the build.
+	if err := a.publishBeforeExec(); err != nil {
+		a.dropMember(e, m) // restores the raised parent (leaveSet)
+		return abandon(err)
+	}
+
 	// Step 3a: the §7.4 checks again, at the exec (spec §6.3, §7.4). The
-	// raise (and plan 5's pin publication, just above this step) took time:
+	// raise (and the pin publication just above this step) took time:
 	// a newer attempt, a halted cohort, a lost lease or a fence since
 	// admission means nothing execs. Claims on, this runs inside the
 	// selected work as the admission did.
@@ -447,6 +485,7 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 	// Step 3: exec the attempt's staged build by path. The backend reports
 	// what it ran, and anything but the attempt's choice is refused.
 	g, proc, spawnErr := a.spawnSuccessor(mctx, gb, e, rt, work, m.gen, gate)
+	executed = startMayHaveRun(proc, spawnErr)
 	if spawnErr == nil && (g.N != m.gen.N || g.Build != m.gen.Build || g.StagedPath != m.gen.StagedPath) {
 		spawnErr = fmt.Errorf("backend ran generation %d of %s from %q; the attempt chose %d of %s from %q",
 			g.N, g.Build, g.StagedPath, m.gen.N, m.gen.Build, m.gen.StagedPath)

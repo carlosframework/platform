@@ -172,6 +172,9 @@ type Probes struct {
 	// ProofWaits is the hosts held on their current build waiting for a dev
 	// proof (D3). Private Metrics only: they name hosts.
 	ProofWaits []ProofWait
+	// Rollout is the rollout scheduler's report (zero-downtime spec §8.4,
+	// §9.1); nil with CARLOS_SWAP off. Private Metrics only: it names hosts.
+	Rollout *RolloutReport
 	// ConfigGuard is "" in the normal mode and a words-only note when the
 	// config guard's explicit bypass is in effect on this box (amadan #213).
 	ConfigGuard string
@@ -245,6 +248,91 @@ type ReleaseRefusal struct {
 	// record's Recovered is false): why. "" is a recovered rollback.
 	RecoveryError string `json:"recovery_error,omitempty"`
 }
+
+// RolloutReport is this box's rollout scheduler state (zero-downtime spec
+// §8.4, §9.1), published only with CARLOS_SWAP=overlap. It names hosts, so
+// it lives in the private Metrics block alone.
+type RolloutReport struct {
+	Hosts    map[string]HostRollout `json:"hosts,omitempty"`
+	Apps     map[string]AppRollout  `json:"apps,omitempty"` // keyed "<acct>/<app>"
+	Failures []RolloutFailure       `json:"failures,omitempty"`
+	// Unavailable, when set, is a reason code (not member-facing text) for
+	// why CARLOS_SWAP=overlap is on but the scheduler could not arm. Either
+	// the box cannot contain generations ("no-cgroup-delegation",
+	// "no-generation-control", "generations-off"), and stays on today's
+	// paths, or its required state is unavailable ("no-deploy-store",
+	// "no-release-key", "failure-book-unreadable"), and every managed start
+	// is refused meanwhile (Task 14, internal/host's swapArming and
+	// refuseManaged). The rest of the report is then empty. Plan 6 words it.
+	Unavailable string `json:"unavailable,omitempty"`
+	// FailureBook is set only beside one of the first three codes: what a
+	// box that cannot contain generations does with the failure records an
+	// earlier armed run left (final review F6). "honoured": a managed wake,
+	// or a bounce, onto a build they hold for that instance is refused.
+	// "failure-book-unreadable": every managed start is refused and the
+	// bounce legs stand down. Empty: there are no records, and the box is on
+	// today's paths. A code, like Unavailable.
+	FailureBook string `json:"failure_book,omitempty"`
+}
+
+// HostRollout is one managed instance. Attempt and Reason are the closed
+// words below; plan 6 renders them.
+type HostRollout struct {
+	Account       string `json:"account"`
+	App           string `json:"app"`
+	Installed     string `json:"installed"`
+	Serving       string `json:"serving,omitempty"`
+	Good          string `json:"good,omitempty"`
+	Awake         bool   `json:"awake"`
+	Attempt       string `json:"attempt,omitempty"`
+	AttemptBuild  string `json:"attempt_build,omitempty"`
+	HeldBy        string `json:"held_by,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	ConfigPending bool   `json:"config_pending,omitempty"`
+	// ConfigError is a reason word (Reason*), never raw error text.
+	ConfigError string `json:"config_error,omitempty"`
+}
+
+// AppRollout counts one app's attempts. Settling is canary settles and
+// first-wake observations under way.
+type AppRollout struct {
+	Queued   int `json:"queued"`
+	Running  int `json:"running"`
+	Settling int `json:"settling"`
+}
+
+// RolloutFailure is one failure record (spec §8.4). Reason is a reason word.
+type RolloutFailure struct {
+	Account    string    `json:"account"`
+	App        string    `json:"app"`
+	Build      string    `json:"build"`
+	Host       string    `json:"host"`
+	Mode       string    `json:"mode,omitempty"`
+	Reason     string    `json:"reason"`
+	PromotedAt time.Time `json:"promoted_at"`
+	At         time.Time `json:"at"`
+	HeldDown   []string  `json:"held_down,omitempty"`
+}
+
+// The attempt words.
+const (
+	AttemptQueued   = "queued"
+	AttemptRunning  = "running"
+	AttemptSettling = "settling"
+	AttemptFailed   = "failed"
+	AttemptDown     = "down"
+)
+
+// The reason words: the closed vocabulary a member-facing event or status
+// line may give for a failure. internal/rollout maps every diagnostic text
+// onto one of them (reasonWord).
+const (
+	ReasonHealth  = "health"
+	ReasonSettle  = "settle"
+	ReasonExit    = "exit"
+	ReasonStaging = "staging"
+	ReasonReused  = "reused"
+)
 
 // ProofWait is a host this box is holding on its current build because its
 // channel head has no dev proof yet (D3, release.ProofGate), or because the
@@ -425,6 +513,10 @@ type BoxMetrics struct {
 	// until a dev proof for the new head arrives (D3). Hostname-bearing, so
 	// it lives in this private block only. Omitted when empty.
 	ProofWaits []ProofWait `json:"proof_waits,omitempty"`
+	// Rollout is the rollout scheduler's report (zero-downtime spec §8.4,
+	// §9.1). Hostname-bearing, so it lives in this private block only.
+	// Omitted when the scheduler is off.
+	Rollout *RolloutReport `json:"rollout,omitempty"`
 	// ConfigGuard says the box's admission guard is bypassed, e.g.
 	// "bypassed (CARLOS_NO_SEALED_CONFIG)": it admits placed exec instances
 	// without checking their sealed config. Omitted in the normal mode, so an
@@ -823,7 +915,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" ||
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
 		len(routeVersions) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 ||
-		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.ConfigGuard != "" ||
+		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil {
 		box.Metrics = &BoxMetrics{
 			ConsoleProcesses: p.ConsoleProcesses,
@@ -859,6 +951,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			ConfigRefusalsTotal: p.ConfigRefusalsTotal,
 			ReleaseRefusals:     append([]ReleaseRefusal(nil), p.ReleaseRefusals...),
 			ProofWaits:          append([]ProofWait(nil), p.ProofWaits...),
+			Rollout:             p.Rollout,
 			ConfigGuard:         p.ConfigGuard,
 		}
 	}

@@ -150,15 +150,23 @@ func (m *Manager) ensureParent(host string, tier Limit) {
 // limit alone. parent is the tier the parent takes when this spawn finds
 // nothing alive under it. Nil-safe and best-effort like Start.
 func (m *Manager) StartChild(host, child string, parent, own Limit, build func() *exec.Cmd) (*exec.Cmd, error) {
+	return m.StartChildGated(host, child, parent, own, build, nil)
+}
+
+// StartChildGated is StartChild with StartGated's before-start hook: asked
+// immediately before each start attempt, after the parent and the child
+// are prepared. A refusal starts nothing, leaves the child removed (if
+// empty) and the parent as a failed start leaves it, and comes back as
+// before's own error. A nil before is StartChild exactly.
+func (m *Manager) StartChildGated(host, child string, parent, own Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, error) {
 	if !isChildName(child) {
 		return nil, fmt.Errorf("cgroup: %s: %q is not a child cgroup name", host, child)
 	}
 	if m == nil {
-		cmd := build()
-		return cmd, startCmd(cmd)
+		return startPlain(build, before)
 	}
 	m.ensureParent(host, parent)
-	return m.startIn(host, filepath.Join(m.hostDir(host), child), own, build)
+	return m.startIn(host, filepath.Join(m.hostDir(host), child), own, build, before)
 }
 
 // SetParentLimit writes l onto host's parent: memory.max, memory.high

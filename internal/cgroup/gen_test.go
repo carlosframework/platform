@@ -1,6 +1,7 @@
 package cgroup
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -273,5 +274,56 @@ func TestStartKeepsTheSingleLevelLayout(t *testing.T) {
 		if e.IsDir() {
 			t.Errorf("flag-off Start made a child cgroup %s", e.Name())
 		}
+	}
+}
+
+// Zero-downtime final review wave 2 (F1 completion): StartChildGated's
+// before-start hook is asked after the whole preparation, the parent's tier
+// and the generation child's limits both written, and a refusal starts
+// nothing and comes back as the hook's own error. A hook that agrees
+// starts exactly once, as StartChild does.
+func TestStartChildGatedAsksAfterThePreparation(t *testing.T) {
+	const host = "h.example.com"
+	m, parent := genManager(t, host)
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	refused := errors.New("the attempt was superseded")
+	var prepared bool
+	cmd, err := m.StartChildGated(host, GenChild(1), TierDefault, TierDefault, buildTrue, func() error {
+		_, perr := os.Stat(filepath.Join(parent, "memory.max"))
+		_, cerr := os.Stat(filepath.Join(parent, "g1", "memory.max"))
+		prepared = perr == nil && cerr == nil
+		return refused
+	})
+	if err != refused || cmd != nil {
+		t.Fatalf("StartChildGated = %v, %v: want the hook's own error and no command", cmd, err)
+	}
+	if !prepared {
+		t.Fatal("the hook was asked before the parent's tier and the child's limits were written")
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("started %d times after the hook refused, want none", len(*calls))
+	}
+	if _, err := m.StartChildGated(host, GenChild(2), TierDefault, TierDefault, buildTrue, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("started %d times with an agreeing hook, want 1", len(*calls))
+	}
+}
+
+// With no manager (no delegation) the hook still guards the one plain
+// start.
+func TestStartGatedWithNoManagerAsksBeforeThePlainStart(t *testing.T) {
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	refused := errors.New("lease lost")
+	var m *Manager
+	if cmd, err := m.StartGated("h.example.com", TierDefault, buildTrue, func() error { return refused }); err != refused || cmd != nil {
+		t.Fatalf("StartGated = %v, %v: want the hook's own error and no command", cmd, err)
+	}
+	if cmd, err := m.StartChildGated("h.example.com", GenChild(1), TierDefault, TierDefault, buildTrue, func() error { return refused }); err != refused || cmd != nil {
+		t.Fatalf("StartChildGated = %v, %v: want the hook's own error and no command", cmd, err)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("started %d times after the hook refused, want none", len(*calls))
 	}
 }

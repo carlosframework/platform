@@ -91,6 +91,11 @@ func (g *fakeSwapBackend) StartStaged(ctx context.Context, _ registry.Route, gen
 	if err != nil {
 		return gen, nil, err
 	}
+	// The caller's exec gate at the launch point (final review F1), after
+	// the preparation genGate stands for, as the real backend asks it.
+	if err := runExecGate(ctx); err != nil {
+		return gen, nil, err
+	}
 	g.gmu.Lock()
 	hold := g.genHold
 	g.gmu.Unlock()

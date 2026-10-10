@@ -293,39 +293,83 @@ func (m *Manager) hostDir(host string) string { return filepath.Join(m.root, Exe
 // the child process itself — any grandchildren it has already forked by
 // then stay charged to the agent's cgroup, not the child's.
 func (m *Manager) Start(host string, limit Limit, build func() *exec.Cmd) (*exec.Cmd, error) {
+	return m.StartGated(host, limit, build, nil)
+}
+
+// StartGated is Start with a before-start hook. before, when set, is asked
+// immediately before EACH start attempt, the clone3 one and the PID-move
+// retry alike, so after the cgroup is made and its limits are written
+// (zero-downtime deploys final review F1: the caller's ownership can change
+// during that preparation). A refusal starts nothing, undoes that attempt's
+// preparation as a failed start does (the cgroup dir this spawn would have
+// used is removed if empty), and comes back as before's own error, never
+// joined with an earlier start's. A nil before is Start exactly.
+func (m *Manager) StartGated(host string, limit Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, error) {
 	if m == nil {
-		cmd := build()
-		return cmd, startCmd(cmd)
+		return startPlain(build, before)
 	}
-	return m.startIn(host, m.hostDir(host), limit, build)
+	return m.startIn(host, m.hostDir(host), limit, build, before)
+}
+
+// startGated starts cmd once before, when set, has agreed. refused reports
+// that before said no: nothing was started, and err is before's own error.
+func startGated(cmd *exec.Cmd, before func() error) (refused bool, err error) {
+	if before != nil {
+		if err := before(); err != nil {
+			return true, err
+		}
+	}
+	return false, startCmd(cmd)
+}
+
+// startPlain is the unaccounted start (no manager, or no cgroup dir): one
+// start behind before. With before nil it is today's `cmd, startCmd(cmd)`.
+func startPlain(build func() *exec.Cmd, before func() error) (*exec.Cmd, error) {
+	cmd := build()
+	refused, err := startGated(cmd, before)
+	if refused {
+		return nil, err
+	}
+	return cmd, err
 }
 
 // startIn is Start against an explicit cgroup directory: the host's own
 // (Start) or one of its children (StartChild). The clone3 attempt, the
-// fallback and its latch are Start's, unchanged.
-func (m *Manager) startIn(host, dir string, limit Limit, build func() *exec.Cmd) (*exec.Cmd, error) {
+// fallback and its latch are Start's, unchanged; before is StartGated's.
+func (m *Manager) startIn(host, dir string, limit Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		m.logf("cgroup: %s: create cgroup: %v — spawning unaccounted", host, err)
-		cmd := build()
-		return cmd, startCmd(cmd)
+		return startPlain(build, before)
 	}
 	m.applyLimit(host, dir, limit)
 	if intoCgroupSupported && !m.fallback.Load() {
 		f, err := os.Open(dir)
 		if err != nil {
 			m.logf("cgroup: %s: open cgroup dir: %v — using PID-move fallback for this spawn", host, err)
-			return m.startAndMoveIn(host, dir, build)
+			cmd, _, err := m.startAndMoveIn(host, dir, build, before)
+			return cmd, err
 		}
 		cmd := build()
 		setInto(cmd, int(f.Fd()))
-		err = startCmd(cmd)
+		refused, err := startGated(cmd, before)
 		f.Close()
+		if refused {
+			// Nothing started, and no retry: the dir goes as it does after a
+			// spawn that never happened (startAndMoveIn).
+			_ = os.Remove(dir)
+			return nil, err
+		}
 		if err == nil {
 			m.biasOOM(host, cmd)
 			return cmd, nil
 		}
 		firstErr := err
-		retried, retryErr := m.startAndMoveIn(host, dir, build)
+		retried, refused, retryErr := m.startAndMoveIn(host, dir, build, before)
+		if refused {
+			// The hook said no between the failed clone3 start and its
+			// retry: its own answer, not a spawn failure to join.
+			return nil, retryErr
+		}
 		if retryErr != nil {
 			// startAndMoveIn already dropped the ghost dir on its own
 			// failure; join both errors so the operator can see a clone3
@@ -340,7 +384,8 @@ func (m *Manager) startIn(host, dir string, limit Limit, build func() *exec.Cmd)
 		}
 		return retried, nil
 	}
-	return m.startAndMoveIn(host, dir, build)
+	cmd, _, err := m.startAndMoveIn(host, dir, build, before)
+	return cmd, err
 }
 
 // applyLimit writes limit into dir. Best-effort in the package's usual
@@ -385,33 +430,36 @@ func (m *Manager) applyLimit(host, dir string, limit Limit) {
 }
 
 func (m *Manager) startAndMove(host string, build func() *exec.Cmd) (*exec.Cmd, error) {
-	return m.startAndMoveIn(host, m.hostDir(host), build)
+	cmd, _, err := m.startAndMoveIn(host, m.hostDir(host), build, nil)
+	return cmd, err
 }
 
-// startAndMoveIn is startAndMove into an explicit cgroup directory.
-func (m *Manager) startAndMoveIn(host, dir string, build func() *exec.Cmd) (*exec.Cmd, error) {
+// startAndMoveIn is startAndMove into an explicit cgroup directory, behind
+// StartGated's before. refused reports that before said no (err is its
+// own error).
+func (m *Manager) startAndMoveIn(host, dir string, build func() *exec.Cmd, before func() error) (*exec.Cmd, bool, error) {
 	cmd := build()
-	if err := startCmd(cmd); err != nil {
+	if refused, err := startGated(cmd, before); err != nil {
 		// The spawn never happened: drop the now-ownerless dir so a failed
 		// wake doesn't leave the sampler reporting permanent zeros for a
 		// host with nothing running. rmdir-safe: os.Remove refuses a
 		// non-empty dir, so this can never take a live sibling's dir.
 		_ = os.Remove(dir)
-		return nil, err
+		return nil, refused, err
 	}
 	if cmd.Process == nil {
 		// A broken startCmd seam reporting success with no process: this
 		// package must never panic the agent over it. Log and skip the
 		// move; the child, if any, simply stays unaccounted.
 		m.logf("cgroup: %s: start reported success with no process — skipping pid move", host)
-		return cmd, nil
+		return cmd, false, nil
 	}
 	procs := filepath.Join(dir, "cgroup.procs")
 	if err := os.WriteFile(procs, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644); err != nil {
 		m.logf("cgroup: %s: move pid %d: %v — child stays unaccounted", host, cmd.Process.Pid, err)
 	}
 	m.biasOOM(host, cmd)
-	return cmd, nil
+	return cmd, false, nil
 }
 
 // biasOOM writes ExecOOMScoreAdj for a just-started child. Best-effort: a

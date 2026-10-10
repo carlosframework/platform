@@ -216,6 +216,14 @@ type ExecBackend struct {
 	// strictHook, when set, is called at named points of the strict
 	// cleanup path. Test-only: it makes interleavings deterministic.
 	strictHook func(point string)
+	// launchHook, when set, is called by a staged spawn once its
+	// preparation is done, immediately before its exec gate (runExecGate):
+	// flat, inside the cgroup manager's before-start hook, so once per
+	// start attempt (a PID-move retry asks again); nested, before root's
+	// start call. Test-only: it lands a lease loss, a fence or a
+	// supersession after the preparation and before the launch (final
+	// review F1).
+	launchHook func(host string)
 }
 
 // hostGate serialises everything that touches one host's group once Strict
@@ -352,8 +360,17 @@ func (b *ExecBackend) tier(rt registry.Route) cgroup.Limit {
 // for the host in between. With Strict nil (a box with no moves wiring)
 // none of this runs and no lock is taken: the spawn is main's exactly.
 func (b *ExecBackend) spawnInCgroup(rt registry.Route, build func() *exec.Cmd) (*exec.Cmd, func(), error) {
+	return b.spawnInCgroupGated(rt, build, nil)
+}
+
+// spawnInCgroupGated is spawnInCgroup with a before-start hook (final review
+// F1), asked immediately before each start attempt: the cgroup manager's
+// (StartGated), or, strict, after the strict group is prepared. A refusal
+// starts nothing and is cleaned up as a failed start is. A nil before is
+// spawnInCgroup exactly.
+func (b *ExecBackend) spawnInCgroupGated(rt registry.Route, build func() *exec.Cmd, before func() error) (*exec.Cmd, func(), error) {
 	if b.Strict == nil {
-		cmd, err := b.Cgroups.Start(rt.Host, b.tier(rt), build)
+		cmd, err := b.Cgroups.StartGated(rt.Host, b.tier(rt), build, before)
 		return cmd, func() {}, err
 	}
 	strict := b.Strict(rt.Host)
@@ -372,7 +389,7 @@ func (b *ExecBackend) spawnInCgroup(rt registry.Route, build func() *exec.Cmd) (
 		return nil, nil, fmt.Errorf("%s: %w", rt.Host, cause)
 	}
 	if !strict {
-		cmd, err := b.Cgroups.Start(rt.Host, b.tier(rt), build)
+		cmd, err := b.Cgroups.StartGated(rt.Host, b.tier(rt), build, before)
 		g.mu.Unlock()
 		return cmd, func() {}, err
 	}
@@ -386,6 +403,13 @@ func (b *ExecBackend) spawnInCgroup(rt registry.Route, build func() *exec.Cmd) (
 	}
 	o.sp = sp
 	cmd := build()
+	if before != nil {
+		if err := before(); err != nil {
+			// Nothing started: the strict group goes as after a failed start.
+			b.settleStrict(rt.Host, o)
+			return nil, nil, err
+		}
+	}
 	if err := sp.Start(cmd); err != nil {
 		b.settleStrict(rt.Host, o)
 		return nil, nil, fmt.Errorf("%s: %w: %v", rt.Host, ErrStrictRequired, err)
@@ -1445,6 +1469,16 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 	// carlos-exec@<host> and the sampler can account it. build may run
 	// twice — the manager's clone3-refusal fallback — so everything about
 	// the Cmd is configured inside it.
+	//
+	// The caller's exec gate (final review F1) is the manager's before-start
+	// hook (launchGate): asked after every step above (the token, the config
+	// read, the control socket's bind) AND the cgroup preparation (the
+	// parent, the child, its limits), immediately before each start attempt,
+	// the PID-move retry included. The lease, a fence or the attempt can
+	// change during any of it. A refusal starts nothing; the manager drops
+	// the child cgroup and the error path below unbinds the listener, as for
+	// a failed spawn. With no gate on ctx (every live-link spawn) there is no
+	// hook and the spawn is exactly as it was.
 	cmd, settle, err := b.spawnInCgroupAtTier(rt, child, ownTier, tier, func() *exec.Cmd {
 		cmd := exec.Command(bin, "--socket", sock, "--db", dbPath)
 		cmd.Env = childEnv(childVars)
@@ -1455,7 +1489,7 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 		// that piping entails.
 		b.teeStd(cmd, rt)
 		return cmd
-	})
+	}, b.launchGate(ctx, host))
 	if err != nil {
 		// The listener was bound before the spawn; nothing will ever answer on
 		// it now, so unbind it rather than leaving a live socket for a process
@@ -1627,7 +1661,26 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 	// direction as startChild: a concurrent repoint at worst records the
 	// older version (one extra convergence cycle), never the newer.
 	spawnVer, _ := b.LiveVersion(rt.Host)
+	// The caller's exec gate (final review F1), right before root is asked
+	// to start the unit: the config read, the listeners and the launch file
+	// above all take time. A refusal starts nothing; the generation's own
+	// launch file (it carries the instance's environment) goes, and the
+	// listeners close, as after root's own refusal (ErrStagedExe below).
+	// With no gate on ctx (every live-link spawn) this does nothing.
+	if b.launchHook != nil {
+		b.launchHook(rt.Host)
+	}
+	if err := runExecGate(ctx); err != nil {
+		if gen != 0 {
+			_ = os.Remove(filepath.Join(p.dataDir, instancectl.GenLaunchFileName(gen)))
+		}
+		return fail(err)
+	}
 	inv, err := b.startRole(ctx, rt, instancectl.RoleRun, gen, exe, tier)
+	// Past this call root may have started the unit: every failure below
+	// but ErrStagedExe (root's refusal before it laid out or started
+	// anything) is marked startUncertain, since the build may have run
+	// before it failed or exited (final review wave 2, N4).
 	if errors.Is(err, instancectl.ErrStagedExe) {
 		// Root refused the staged build before it laid out or started
 		// anything, so there is nothing to kill and nothing unproven. The
@@ -1646,19 +1699,19 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 		}
 		if kerr := b.killFailedGen(ctx, rt, gen); kerr != nil {
 			// Nothing is released: the generation may still be running.
-			return nil, "", fmt.Errorf("%s: start unit: %w; %w: %v", rt.Host, err, errGenUnproven, kerr)
+			return nil, "", markStartUncertain(fmt.Errorf("%s: start unit: %w; %w: %v", rt.Host, err, errGenUnproven, kerr))
 		}
 		_ = os.Remove(filepath.Join(p.dataDir, instancectl.GenLaunchFileName(gen)))
-		return fail(fmt.Errorf("%s: start unit: %w", rt.Host, err))
+		return fail(markStartUncertain(fmt.Errorf("%s: start unit: %w", rt.Host, err)))
 	}
 	if err != nil {
-		return fail(fmt.Errorf("%s: start unit: %w", rt.Host, err))
+		return fail(markStartUncertain(fmt.Errorf("%s: start unit: %w", rt.Host, err)))
 	}
 	if inv == "" {
 		// The server read the invocation after the start and found none:
 		// the unit already exited (plan 2 final review). Nothing is
 		// running, so there is nothing to stop; the wake failed.
-		return fail(fmt.Errorf("%s: %s exited before it was observed", rt.Host, unitName(instancectl.RoleRun, rt.Host, gen)))
+		return fail(markStartUncertain(fmt.Errorf("%s: %s exited before it was observed", rt.Host, unitName(instancectl.RoleRun, rt.Host, gen))))
 	}
 	started := tier
 	if started == (cgroup.Limit{}) {

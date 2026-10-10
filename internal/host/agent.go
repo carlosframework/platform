@@ -390,6 +390,16 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			log.Printf("agent: %v (nested wakes and the layout pass refuse until the unit is fixed)", err)
 		}
 		eb.NestedOK = nestedGate(selfCheck, instancefs.MountNoSymfollow, eb.Control.Ready)
+		// CARLOS_SWAP=overlap turns on generations (plan 1), and with them
+		// plan 3's Swap, before the Service exists, which reads the switch
+		// once in New. Plan 2's per-generation containment goes on with
+		// them: an overlap needs each generation in its own child. A box
+		// that cannot contain generations refuses the flag here and stays
+		// on today's paths (swapArming), so all three stay off.
+		swapOn := swapArming(os.Getenv, eb)
+		activator.SetGenerations(swapOn)
+		eb.GenContainment = swapOn
+		rolloutMaterialize = eb.Materialize
 		svc = activator.New(*cfg, &activator.SplitBackend{
 			Exec: eb,
 			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
@@ -420,6 +430,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		if logSink != nil {
 			svc.Logs = logSink
 		}
+		armAlways(svc, reg, dd) // flag on or off
+		var rolloutSink activator.EventSink
+		if logSink != nil { // a typed nil in the interface would not be nil
+			rolloutSink = logSink
+		}
+		armRolloutAndRelay(agentCtx, os.Getenv, svc, reg, dd, rolloutSink, openDeployStore)
 		// The residence-move machinery (issue #331), armed with the
 		// activator: the staging-fallback restore needs a same-region
 		// mirror client, and the move worker needs the service's quiesce
@@ -1109,6 +1125,12 @@ func syncExecSerialized(ctx context.Context, reg *registry.Registry, store relea
 	for _, cfg := range writes {
 		opts = append(opts, appconfig.WithHostWrite(cfg))
 	}
+	// CARLOS_SWAP=overlap: the scheduler restarts, paced, and acknowledges a
+	// revision once it is active; refusing: no restart. configSyncMu above
+	// is what makes ConfigDelivered serial per host.
+	if cb, ok := rolloutConfigCallbacks(ctx, store, configLegs{awake: managedAwake(svc, reg), restart: bounce(svc)}); ok {
+		return appconfig.SyncExecWithCallbacks(ctx, reg, store, priv, dd, os.Getenv("PLATFORM_APPS_DOMAIN"), cb, opts...)
+	}
 	return appconfig.SyncExec(ctx, reg, store, priv, dd, bounce(svc), os.Getenv("PLATFORM_APPS_DOMAIN"), configAckFunc(ctx, store, "agent"), opts...)
 }
 
@@ -1408,6 +1430,24 @@ const stageRequestEvery = 15 * time.Second
 // cannot be written costs latency, never correctness, because
 // carlos-adopt.timer remains the floor underneath it.
 func stageRequester(dd string) func(host, ver string, err error) {
+	ask := stageMarkerRequester(dd)
+	return func(host, ver string, err error) {
+		ask(host, ver, err)
+		// The stage relay (stagerelay.go) learns the head here and not in
+		// markerRequester, which mintRequester shares: a proof-mint request
+		// is not a head that failed to stage.
+		if r := armedStageRelay.Load(); r != nil {
+			r.note(host, ver)
+		}
+	}
+}
+
+// stageMarkerRequester is stageRequester without the relay: the same marker,
+// throttle and log lines, and nothing remembered. The moves worker uses it
+// (movespass.go): its version is a move's held version, not a channel head,
+// and a held stage neither moves the installed Version nor leaves a refusal,
+// so the relay would have no way to know the request was answered.
+func stageMarkerRequester(dd string) func(host, ver string, err error) {
 	return markerRequester(dd, func(host, ver string, err error) {
 		if err != nil {
 			log.Printf("agent: cannot request root stage for %s %s: %v", host, ver, err)
@@ -1963,13 +2003,20 @@ const adoptedCyclesPerTick = 1
 const adoptedConvergeEvery = 2 * time.Second
 
 // convergeLegFor builds the converge leg over the box's activator. nil for a
-// box with none armed: there are no exec children to cycle.
+// box with none armed: there are no exec children to cycle. On a box that
+// declined CARLOS_SWAP=overlap but honours failure records (heldHolds), a
+// host whose installed build a record holds for it is passed by: cycling it
+// would stop it into a wake its Planner refuses (final review F6).
 func convergeLegFor(svc *activator.Service, reg *registry.Registry) func() {
 	if svc == nil {
 		return nil
 	}
+	get := reg.Get
+	if h := heldHolds(); h != nil {
+		get = h.skipGet(reg.Get)
+	}
 	return func() {
-		convergeAdopted(svc.Drifted, reg.Get, svc.ConvergeAdopted, adoptedCyclesPerTick)
+		convergeAdopted(svc.Drifted, get, svc.ConvergeAdopted, adoptedCyclesPerTick)
 	}
 }
 
@@ -2259,7 +2306,9 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	}
 	d.restart = restart
 	d.passOpts = opts
-	if leg := convergeLegFor(svc, reg); leg != nil {
+	// The scheduler's pass with CARLOS_SWAP=overlap armed, nothing while
+	// managed starts are refused, today's convergeAdopted otherwise.
+	if leg := fastConvergeLeg(svc, reg); leg != nil {
 		go runConvergeLoop(leg, adoptedConvergeEvery, nil)
 	}
 	// The serial-triggered full pass set, in spec order: mint routes
@@ -3203,7 +3252,13 @@ func statusLoop(reg *registry.Registry, svc *activator.Service) {
 	// otherwise.
 	delay := time.Minute
 	for {
-		time.Sleep(delay)
+		select {
+		case <-time.After(delay):
+		case <-statusNudge:
+			// A rollout transition (flag on only): publish within seconds,
+			// at most every two, so a busy rollout cannot hammer the bucket.
+			time.Sleep(2 * time.Second)
+		}
 		delay = status.SnapshotPeriod + rand.N(time.Minute)
 
 		// Routes are listed here (not left to statusTick's own reg.List())
@@ -3294,6 +3349,9 @@ func statusLoop(reg *registry.Registry, svc *activator.Service) {
 		// Builds the root pass rolled back (D1), as the metrics loop's
 		// refusal watch last read them. Private Metrics only: hosts.
 		p.ReleaseRefusals = releaseRefusalProbe()
+		// The rollout scheduler's report (zero-downtime spec §8.4): nil
+		// with CARLOS_SWAP off. Private Metrics only.
+		p.Rollout = rolloutStatusProbe()
 		// Hosts held for a dev proof (D3): private Metrics only.
 		p.ProofWaits = proofWaitProbe()
 
@@ -3724,6 +3782,17 @@ func bounceFn(svc *activator.Service) func(host string) bool {
 func adoptBounceFn(svc *activator.Service) func(host string) bool {
 	if svc == nil {
 		return nil
+	}
+	if m := armedRollout(); m != nil {
+		return m.Adopted
+	}
+	if rolloutUnavailable() != "" {
+		return nil // no adopt bounce while managed starts are refused
+	}
+	if h := heldHolds(); h != nil {
+		// Declined with failure records: a host a record holds keeps
+		// running rather than stop into a refused wake (final review F6).
+		return h.skipHost("adopt bounce", svc.BounceAdopted)
 	}
 	return svc.BounceAdopted
 }

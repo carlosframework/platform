@@ -58,7 +58,10 @@ type recordingGenExec struct {
 	started int
 }
 
-func (r *recordingGenExec) StartStaged(_ context.Context, _ registry.Route, g Gen) (Gen, Proc, error) {
+func (r *recordingGenExec) StartStaged(ctx context.Context, _ registry.Route, g Gen) (Gen, Proc, error) {
+	if err := runExecGate(ctx); err != nil {
+		return g, nil, err
+	}
 	r.started++
 	return g, &fakeProc{}, nil
 }
@@ -260,7 +263,7 @@ func TestExecBackendUsesEachArtifactsTier(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(parent, "memory.max")); err != nil || string(got) != "1610612736" {
 		t.Fatalf("overlap parent memory.max = %q, %v; want 1 GiB + 512 MiB", got, err)
 	}
-	cmd, settle, err := b.spawnInCgroupAtTier(rt, "g9", true, cgroup.TierChildren, func() *exec.Cmd { return exec.Command("/bin/true") })
+	cmd, settle, err := b.spawnInCgroupAtTier(rt, "g9", true, cgroup.TierChildren, func() *exec.Cmd { return exec.Command("/bin/true") }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

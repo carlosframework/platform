@@ -189,6 +189,45 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 		}
 		rt = *fresh
 	}
+	// Claimed wakes run plan 3's pinned start (StartPolicy.Pin) and get the
+	// same first-wake budget and fallback as an unclaimed wake (zero-downtime
+	// spec §8.2): firstWake extends the waiters' deadline in begin, and the
+	// policy below carries the health cap and the good build. The planner
+	// is called off a.mu. On this base every claims-on launch refuses
+	// before its exec hook (RoleLaunch.Start), so none of it runs a build.
+	// A moves probe (ProbeWake) is never planned: it runs the landing's
+	// prepared build under its own policy, and a plan's outcome must not be
+	// recorded against a build it did not boot.
+	if a.Planner != nil && e.pin == nil && probe == nil {
+		// As doWake: an earlier planned wake's outcome is delivered before
+		// this one plans (final review F3), and a wait that ends first
+		// refuses the wake (final review wave 2, N1).
+		if err := a.awaitOutcomes(ctx, rt.Host); err != nil {
+			return nil, fmt.Errorf("%s: refusing to wake: %w", rt.Host, err)
+		}
+		plan := a.Planner(ctx, rt)
+		if plan.Refuse != "" {
+			return nil, fmt.Errorf("%s: refusing to wake: %s", rt.Host, plan.Refuse)
+		}
+		if plan.planned() {
+			pin := genOf(plan.Boot)
+			a.mu.Lock()
+			e.pin, e.plan, e.firstWake = &pin, plan, plan.FirstWake
+			a.mu.Unlock()
+		}
+	}
+	// A pinned or planned build is published before the admission, as
+	// doWake does before its lease (spec §4.2, §8.5): claimed wakes never
+	// reach doWake's publication. A failed write refuses the wake with
+	// nothing admitted and no build blamed.
+	a.mu.Lock()
+	staged := e.pin != nil || e.plan.planned()
+	a.mu.Unlock()
+	if staged {
+		if err := a.publishBeforeExec(); err != nil {
+			return nil, fmt.Errorf("%s: refusing to wake: %w", rt.Host, err)
+		}
+	}
 	policy := startPolicy{MaxStarts: 5, Window: 30 * time.Second, Pin: e.pin}
 	if probe != nil {
 		// K1: the row is still held by the probe's hold op.
@@ -214,6 +253,39 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 	if a.gens && r.Generations {
 		policy.Gen = a.claimGenAt(rt, nextGen())
 	}
+	if p := e.plan; p.planned() && p.FirstWake && p.Mode == ModeOverlap && p.Fallback != nil {
+		// The same budget as spawnPlanned: B's health until the waiters'
+		// deadline minus 25 s, then the good build in its place. Fallback is
+		// declared on StartPolicy but honoured only once the isolated launch
+		// opens (startAdmitted does not run it on this base).
+		fb := genOf(*p.Fallback)
+		policy.Fallback = &fb
+		policy.HealthBy = e.wakeStart.Add(firstWakeBudget - firstWakeKillReserve)
+	}
+	if p := e.plan; p.planned() {
+		// At every claimed planned exec, B and its fallback alike, inside
+		// the work after the admission and Restore (startAdmitted's
+		// beforeStart): the ownership check (spec §7.4), and the planner's
+		// selection gate for the pin about to exec (§8.1–8.4; P5 review
+		// finding 3). A refusal there records nothing and starts nothing;
+		// the wake fails and the next one is planned afresh. Both run off
+		// a.mu (the gate takes it itself).
+		if policy.Gate == nil {
+			policy.Gate = func() error {
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				return a.ownedLocked(e, true)
+			}
+		}
+		if p.Check != nil {
+			policy.PinCheck = func(pin Gen) error {
+				if err := p.Check(pin.Build); err != nil {
+					return fmt.Errorf("%w: %v", errPlanStale, err)
+				}
+				return nil
+			}
+		}
+	}
 	if err := r.Prerequisites(ctx, rt, observed, policy); err != nil {
 		return nil, err
 	}
@@ -232,12 +304,16 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 		if probe != nil {
 			err = errors.Join(ErrProbeFailed, err)
 		}
-		return nil, err
+		// claimedPlanResult carries a planned wake's outcome to afterWake: a
+		// non-nil result with an error carries no stopOutcome, so wake()
+		// records the uncertain stop it records today. A probe is never
+		// planned, so its result stays nil as on main.
+		return a.claimedPlanResult(e, nil), err
 	}
 	if probe != nil {
 		probe.admitted = &admitted
 	}
-	return e.claimResult, nil
+	return a.claimedPlanResult(e, e.claimResult), nil
 }
 
 func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostclaim.Observed, policy startPolicy) (result error) {

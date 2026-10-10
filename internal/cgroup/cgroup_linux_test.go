@@ -183,3 +183,62 @@ func TestStartJoinsBothErrorsOnTotalFailure(t *testing.T) {
 		t.Errorf("ghost host dir survived total spawn failure: %v", statErr)
 	}
 }
+
+// Zero-downtime final review wave 2 (F1 completion): the before-start hook
+// is asked again before the PID-move retry that follows a failed clone3
+// start. A refusal there starts nothing more, comes back as the hook's own
+// error (not joined with the clone3 failure), latches nothing, and drops
+// the host dir as a failed spawn does.
+func TestStartGatedAsksAgainBeforeTheRetry(t *testing.T) {
+	root := newDelegatedRoot(t)
+	m, err := SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := fakeStart(t, func(cmd *exec.Cmd) error {
+		if cmd.SysProcAttr != nil && cmd.SysProcAttr.UseCgroupFD {
+			return syscall.EPERM
+		}
+		return nil
+	})
+	refused := errors.New("the attempt was superseded")
+	var asked int
+	cmd, err := m.StartGated("h.example.com", Limit{}, buildTrue, func() error {
+		if asked++; asked == 2 {
+			return refused
+		}
+		return nil
+	})
+	if err != refused || cmd != nil {
+		t.Fatalf("StartGated = %v, %v: want the hook's own error, unjoined, and no command", cmd, err)
+	}
+	if asked != 2 || len(*calls) != 1 {
+		t.Fatalf("hook asked %d times, %d starts: want 2 asks and only the clone3 start", asked, len(*calls))
+	}
+	if m.fallback.Load() {
+		t.Fatal("a refused retry latched the PID-move fallback")
+	}
+	if _, err := os.Stat(filepath.Join(root, ExecName("h.example.com"))); !os.IsNotExist(err) {
+		t.Fatalf("host dir after a refused start: %v, want it removed", err)
+	}
+}
+
+// A refusal before the clone3 start itself: nothing starts, no retry.
+func TestStartGatedRefusedBeforeTheFirstStart(t *testing.T) {
+	root := newDelegatedRoot(t)
+	m, err := SetupAt(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	refused := errors.New("lease lost")
+	if cmd, err := m.StartGated("h.example.com", Limit{}, buildTrue, func() error { return refused }); err != refused || cmd != nil {
+		t.Fatalf("StartGated = %v, %v: want the hook's own error and no command", cmd, err)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("started %d times after the hook refused, want none", len(*calls))
+	}
+	if _, err := os.Stat(filepath.Join(root, ExecName("h.example.com"))); !os.IsNotExist(err) {
+		t.Fatalf("host dir after a refused start: %v, want it removed", err)
+	}
+}

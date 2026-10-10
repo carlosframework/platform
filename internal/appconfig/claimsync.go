@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 var errHostWriteOptions = errors.New("appconfig: more than one hostwrite configuration")
@@ -48,8 +49,35 @@ type Callbacks struct {
 	Ack             func(ConfigAck)
 	SelectedRestart hostwrite.Callback
 	SelectedAck     func(context.Context, hostwrite.Selection, ConfigAck) error
-	enabled         bool
+	// Delivered, when set, is told the revision of a route's config file
+	// each time this pass writes or removes it, before the restart callback
+	// runs: the zero-downtime scheduler's "delivered" revision (spec §8.1).
+	// It is never called for a shape whose process the platform does not
+	// restart (the TCP-addr shape), for a sidecar Managed does not name, or
+	// for a socket route Managed says no to. Nil keeps today's behaviour.
+	Delivered func(host, rev string)
+	// Managed, when set, names the routes the release scheduler moves itself
+	// (rollout.Managed, handed in because this package sits below the
+	// scheduler). It splits the pass the way the scheduler does (final
+	// review F7): a socket route it does not manage is restarted by
+	// Unmanaged, as config sync restarts it with the flag off, and is not
+	// reported to Delivered; a native sidecar it manages is reported to
+	// Delivered though config sync never restarts a sidecar, because the
+	// scheduler's config attempt is that sidecar's restart. Nil: Restart and
+	// Delivered serve every route, as before.
+	Managed func(rt registry.Route) bool
+	// Unmanaged is the restart a socket route outside Managed gets in
+	// Restart's place. Ignored while Managed is nil.
+	Unmanaged func(host string) error
+	enabled   bool
 }
+
+// ErrDeliveredOnWake is a restart callback's answer for an instance that is
+// asleep and reads the new file when it next wakes: nothing was restarted
+// and nothing failed. Its ack carries Hibernating (delivered on wake), the
+// marker the unit pass sets for a hibernated unit (sync.go), with Restarted
+// false and no RestartError.
+var ErrDeliveredOnWake = errors.New("asleep: config delivered on wake")
 
 func (c Callbacks) restart(ctx context.Context, selected hostwrite.Selection) error {
 	if c.enabled {

@@ -253,3 +253,20 @@ func TestAdoptAndRestartLocksAreDistinct(t *testing.T) {
 	}
 	inner()
 }
+
+// Spec §8.5: the good build is a pin, with no grace, like PrevVersion: it is
+// the fallback a failed first wake boots, however long ago it last served.
+func TestSweepStagedVersionsKeepsTheGoodBuild(t *testing.T) {
+	opt := t.TempDir()
+	for _, v := range []string{"good", "gone"} {
+		stageSweepVersion(t, opt, "acct1", v, "km", 48*time.Hour)
+	}
+	reg := fakeLister{routes: []registry.Route{{Host: "a.example.com", Kind: "instance", App: "km", Account: "acct1", Version: "x", GoodVersion: "good"}}}
+	sweepStagedVersions(reg, opt, noGenerations(t), 6*time.Hour, time.Now())
+	if !staged(t, opt, "good") {
+		t.Error("the good build was removed")
+	}
+	if staged(t, opt, "gone") {
+		t.Error("gone survived; nothing names it and it is older than the grace")
+	}
+}

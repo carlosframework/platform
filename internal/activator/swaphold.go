@@ -179,8 +179,14 @@ func (a *Service) withdrawOrTake(e *actEntry, h *holdSpec, why error) (holdWoke,
 	return <-h.woke, nil
 }
 
-// holdResult follows a hold's pinned wake to its outcome.
-func (a *Service) holdResult(sctx context.Context, at Attempt, newest func(string) uint64, hw holdWoke, drain time.Duration) SwapResult {
+// holdResult follows a hold's pinned wake to its outcome. Its execution
+// evidence is the pinned wake's (pinExec, set from the spawn's result), and
+// a wake that came up healthy ran the build: SwapResult.Executed (final
+// review F8). A pinned start handed to root whose outcome is uncertain
+// (startUncertain) is executed-or-unknown too (final review wave 2, N4),
+// though without a process or an unproven kill it is still abandoned
+// rather than read as the build's failure.
+func (a *Service) holdResult(sctx context.Context, at Attempt, newest func(string) uint64, hw holdWoke, drain time.Duration) (out SwapResult) {
 	if hw.err != nil {
 		return abandon(hw.err)
 	}
@@ -188,12 +194,15 @@ func (a *Service) holdResult(sctx context.Context, at Attempt, newest func(strin
 	a.mu.Lock()
 	g, werr, proc, execed := hw.next.gen, hw.next.err, hw.next.proc, hw.next.pinExec
 	a.mu.Unlock()
+	defer func() { out.Executed = execed || werr == nil || startMayHaveRun(nil, werr) }()
 	switch {
 	case werr != nil && !execed:
 		// The pinned wake failed before its build's exec: the lease, the
 		// restore, the row, the staged bytes, the claims admission. Nothing
 		// of the build ran, so this is no failure of it and nothing is held
-		// down (spec §6.4, §8.3; index P5/P6). The attempt is abandoned.
+		// down (spec §6.4, §8.3; index P5/P6). The attempt is abandoned. (A
+		// nested start root answered with an uncertain outcome lands here
+		// too, reported Executed: see above.)
 		return abandon(werr)
 	case werr == nil:
 		if at.Canary {
@@ -280,7 +289,7 @@ func (a *Service) startPinnedChecked(ctx context.Context, e *actEntry, rt regist
 	if err := gate(); err != nil {
 		return nil, "", pin, err
 	}
-	proc, ver, g, err := a.startPinnedAt(ctx, rt, pin, gate)
+	proc, ver, g, err := a.startPinnedAt(ctx, rt, pin, gate, time.Time{})
 	if proc != nil || genStartUnproven(err) {
 		a.markPinExec(e)
 	}
@@ -331,13 +340,24 @@ func (a *Service) wakeFailureEvent(e *actEntry, err error) (string, bool) {
 // records the outcome, and a caller that reads a nil proc as "nothing ran"
 // is right to.
 func (a *Service) startPinned(ctx context.Context, rt registry.Route, pin Gen) (Proc, string, Gen, error) {
-	return a.startPinnedAt(ctx, rt, pin, nil)
+	return a.startPinnedAt(ctx, rt, pin, nil, time.Time{})
 }
 
 // startPinnedAt is startPinned with gate, when set, asked immediately
 // before StartStaged: a refusal there returns no process, with nothing of
-// the build run.
-func (a *Service) startPinnedAt(ctx context.Context, rt registry.Route, pin Gen, gate func() error) (Proc, string, Gen, error) {
+// the build run. The same gate rides into StartStaged on its context
+// (withExecGate; final review F1) and is asked again at the backend's final
+// launch point, after the backend's own preparation (the config read, the
+// sockets, a nested row's launch file). A refusal there is the same: no
+// process, so no execution evidence (startPinnedChecked, spawnPlanned).
+//
+// healthBy, when set, caps the health check (zero-downtime spec §8.2): a
+// first wake's B is checked until the earlier of healthBy (the waiters'
+// deadline minus 25 s) and spawnHealthTimeout, which genHealthy applies
+// itself. StartStaged returns the process at once, so this is the only
+// health bound, and a B that misses it comes back with its process for the
+// caller to record and kill. Zero leaves the check as it was.
+func (a *Service) startPinnedAt(ctx context.Context, rt registry.Route, pin Gen, gate func() error, healthBy time.Time) (Proc, string, Gen, error) {
 	gb, ok := a.backend.(SwapBackend)
 	if !ok {
 		return nil, "", pin, errSwapNoGens
@@ -354,14 +374,20 @@ func (a *Service) startPinnedAt(ctx context.Context, rt registry.Route, pin Gen,
 			return nil, "", pin, err
 		}
 	}
-	g, proc, err := gb.StartStaged(ctx, rt, pin)
+	g, proc, err := gb.StartStaged(withExecGate(ctx, gate), rt, pin)
 	if err != nil {
 		return proc, "", pin, err
 	}
 	if g.N != pin.N || g.Build != pin.Build || g.StagedPath != pin.StagedPath {
 		return proc, "", pin, fmt.Errorf("%w: generation %d of %s from %q; the hold chose %s from %q", errPinMismatch, g.N, g.Build, g.StagedPath, pin.Build, pin.StagedPath)
 	}
-	if err := a.genHealthy(ctx, g); err != nil {
+	hctx := ctx
+	if !healthBy.IsZero() {
+		var cancel context.CancelFunc
+		hctx, cancel = context.WithDeadline(ctx, healthBy)
+		defer cancel()
+	}
+	if err := a.genHealthy(hctx, g); err != nil {
 		return proc, "", g, err
 	}
 	gb.GenReady(rt, g, proc)

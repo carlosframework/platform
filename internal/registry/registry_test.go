@@ -77,10 +77,12 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		Environment: "demo", Caps: "host-role,port:25",
 		Hibernate: true, Canary: true, Replication: "batched",
 		NextDue: 4200, Backing: BackingUnit, Unit: "console.service",
-		Steering:  "latency",
-		Replicas:  "ie,uk,us",
-		Gate:      "$2a$10$distinct",
-		CreatedAt: 1700000000,
+		Steering:    "latency",
+		Replicas:    "ie,uk,us",
+		Gate:        "$2a$10$distinct",
+		CreatedAt:   1700000000,
+		GoodVersion: "good789", GoodDigest: "sha256:good", GoodDemand: "swap-demand",
+		ServingVersion: "serve012",
 	}
 	if err := reg.Upsert(want); err != nil {
 		t.Fatal(err)
@@ -2829,5 +2831,117 @@ func TestSetInstancePathsIsACompareAndSwapOnBothColumns(t *testing.T) {
 	}
 	if err := r.SetInstancePaths("absent.example.com", "a", "b", "c", "d"); err == nil || strings.Contains(err.Error(), "changed") {
 		t.Fatalf("absent host = %v, want a no-route error", err)
+	}
+}
+
+// The good build (zero-downtime spec §8.5) has exactly one writer, the agent,
+// and every write states what it expects to replace. A full-row Upsert from a
+// caller that knows nothing about rollouts (carlos add, a re-mint) must never
+// clear it: a lost good build is an instance with nothing to fall back to.
+func TestGoodBuildIsWrittenOnlyByItsOwnDoor(t *testing.T) {
+	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const host = "a.example.com"
+	if err := reg.Upsert(Route{Host: host, Kind: "instance", App: "blog", Version: "v1"}); err != nil {
+		t.Fatal(err)
+	}
+	g1 := GoodBuild{Version: "v1", Digest: "aa11"}
+	if err := reg.SetGoodBuild(host, GoodBuild{}, g1); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	err = reg.SetGoodBuild(host, GoodBuild{}, GoodBuild{Version: "v2", Digest: "bb22"})
+	if !errors.Is(err, ErrGoodBuildChanged) {
+		t.Fatalf("stale expectation: err = %v, want ErrGoodBuildChanged", err)
+	}
+	if err := reg.Upsert(Route{Host: host, Kind: "instance", App: "blog", Version: "v2"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get(host)
+	if err != nil || got == nil {
+		t.Fatalf("Get: %v, %v", got, err)
+	}
+	if got.Good() != g1 {
+		t.Fatalf("Upsert changed the good build to %+v, want %+v", got.Good(), g1)
+	}
+	if got.Version != "v2" {
+		t.Fatalf("Version = %q, want v2", got.Version)
+	}
+	g2 := GoodBuild{Version: "v2", Digest: "bb22", Demand: "hold"}
+	if err := reg.SetGoodBuild(host, g1, g2); err != nil {
+		t.Fatal(err)
+	}
+	routes, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if routes[0].Good() != g2 {
+		t.Fatalf("List reads %+v, want %+v", routes[0].Good(), g2)
+	}
+	err = reg.SetGoodBuild("nope.example.com", GoodBuild{}, g1)
+	if err == nil {
+		t.Fatal("a missing row must be an error, not a silent no-op")
+	}
+	if errors.Is(err, ErrGoodBuildChanged) {
+		t.Fatalf("a missing row is not a stale expectation: %v", err)
+	}
+}
+
+// serving_version moves on every wake and swap, with no operator change
+// behind it, so it must not trigger a registry snapshot (#207's rule).
+func TestServingVersionIsChurnForTheSnapshotGate(t *testing.T) {
+	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const host = "a.example.com"
+	if err := reg.Upsert(Route{Host: host, Kind: "instance", App: "blog"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetServingVersion(host, "v9"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before != after {
+		t.Fatal("SetServingVersion moved the snapshot fingerprint")
+	}
+	got, _ := reg.Get(host)
+	if got.ServingVersion != "v9" {
+		t.Fatalf("ServingVersion = %q, want v9", got.ServingVersion)
+	}
+}
+
+// The good build is restore state, so a change to it must move the snapshot
+// fingerprint, even though a registry that never set one hashes as before.
+func TestGoodBuildMovesTheSnapshotFingerprint(t *testing.T) {
+	reg, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const host = "a.example.com"
+	if err := reg.Upsert(Route{Host: host, Kind: "instance", App: "blog"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetGoodBuild(host, GoodBuild{}, GoodBuild{Version: "v1", Digest: "aa11"}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reg.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == after {
+		t.Fatal("a new good build did not move the snapshot fingerprint")
 	}
 }

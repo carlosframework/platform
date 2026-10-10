@@ -73,6 +73,19 @@ type Manifest struct {
 	// The environment binding is one door onto a scope that already exists,
 	// and is the same axis the secrets themselves are scoped on.
 	ExecDelivery string `json:"exec_delivery,omitempty"`
+
+	// Swap and SwapConcurrency are the app's swap policy (zero-downtime spec
+	// §4.1): how an awake instance moves to a new generation ("overlap", the
+	// default, or "hold"), and how many swaps of this app may run at once on
+	// one box after a cohort's canary (0 means the default, 1). App-level:
+	// boxes read them from the DEFAULT bundle only, never from a named
+	// environment. Additive to schema 1, like ExecDelivery: absent from every
+	// manifest written before them and omitted when zero, so a manifest with
+	// no policy marshals byte for byte as before. Written by plan 6's doors,
+	// which refuse values ValidSwap and ValidSwapConcurrency reject; a box
+	// that reads a value it does not know runs in hold (spec §4.2).
+	Swap            string `json:"swap,omitempty"`
+	SwapConcurrency int    `json:"swap_concurrency,omitempty"`
 }
 
 // ExecDeliveryFile is the only non-empty value ValidExecDelivery accepts
@@ -87,6 +100,20 @@ const ExecDeliveryFile = "file"
 func ValidExecDelivery(v string) bool {
 	return v == "" || v == ExecDeliveryFile
 }
+
+// The two swap policies of zero-downtime spec §4.1.
+const (
+	SwapOverlap = "overlap"
+	SwapHold    = "hold"
+)
+
+// ValidSwap reports whether v is a swap policy this binary understands: unset,
+// overlap or hold.
+func ValidSwap(v string) bool { return v == "" || v == SwapOverlap || v == SwapHold }
+
+// ValidSwapConcurrency reports whether n is a storable swap_concurrency: 0
+// (unset, meaning 1) or any positive count.
+func ValidSwapConcurrency(n int) bool { return n >= 0 }
 
 // Var is one config var or secret. Kind selects which of Value/Envelope is
 // populated: "env" vars are plaintext (Value); "secret" vars are sealed

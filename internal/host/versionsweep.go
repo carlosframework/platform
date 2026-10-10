@@ -68,6 +68,11 @@ func sweepStagedVersions(reg routeLister, optDir, genPath string, grace time.Dur
 		if r.PrevVersion != "" {
 			pinned[r.PrevVersion] = true
 		}
+		// GoodVersion likewise (spec §8.5): it is what a failed first wake
+		// falls back to, however long ago it last served.
+		if r.GoodVersion != "" {
+			pinned[r.GoodVersion] = true
+		}
 	}
 	// Every live or pending generation the agent published (spec §8.5,
 	// ruling R19 item 1): a worker's captured build stays pinned after the
