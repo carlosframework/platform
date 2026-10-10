@@ -48,7 +48,9 @@ import (
 // The two system units choose carlos.prev for a recovery only when the
 // floor line is absent, or equal byte for byte to the verdict. The version
 // comparison happens once, here in Go (moves.ReleaseAtOrAbove, which fails
-// closed); the shell only compares two files.
+// closed); the units only compare two files, through carlos.prev's floor
+// gate (movesfloorgate.go), which never follows a symlink or waits on a
+// FIFO the agent planted.
 //
 // What this is not: a defence against a compromised agent. The agent owns
 // /data and can remove the floor files there. The floor protects the

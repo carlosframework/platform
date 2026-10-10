@@ -12,7 +12,14 @@
 # floor is armed (/data/.moves/floor.min-release is there and not empty),
 # carlos.prev runs only when its verdict file (/opt/carlos/carlos.prev.allowed,
 # written by root after comparing versions in Go) names that same floor,
-# byte for byte.
+# byte for byte. A floor path that is a symlink or anything but a regular
+# file (a dangling link, a FIFO, a directory) never reads as "no floor":
+# the current binary runs (#267). carlos.prev's own floor gate (carlos
+# system floor-allows-prev) makes the comparison: it opens each file once,
+# without following a symlink or waiting on a FIFO, refuses anything but a
+# small single-link regular file with the expected owner, and exits 0 only
+# for a match. Not cmp: the agent owns /data and could swap the floor file
+# between the shell's tests and cmp's open.
 # Otherwise the current binary runs, and its own check refuses to restore a
 # carlos.prev below the floor. No floor file: the choice is exactly as
 # before. The line carries no percent sign and no dollar sign, both of which
@@ -26,7 +33,7 @@ DefaultDependencies=yes
 Type=oneshot
 TimeoutStartSec=10min
 EnvironmentFile=-/etc/carlos/host.env
-ExecStart=/bin/sh -c 'if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ] && [ ! -L /data/.moves/floor.min-release ] && { [ ! -e /data/.moves/floor.min-release ] || [ -f /data/.moves/floor.min-release ]; } && { ! [ -s /data/.moves/floor.min-release ] || cmp -s /data/.moves/floor.min-release /opt/carlos/carlos.prev.allowed; }; then exec /opt/carlos/carlos.prev system apply --recover; fi; exec /opt/carlos/carlos system apply --recover'
+ExecStart=/bin/sh -c 'if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ] && [ ! -L /data/.moves/floor.min-release ] && { [ ! -e /data/.moves/floor.min-release ] || [ -f /data/.moves/floor.min-release ]; } && { ! [ -s /data/.moves/floor.min-release ] || /opt/carlos/carlos.prev system floor-allows-prev /data/.moves/floor.min-release /opt/carlos/carlos.prev.allowed; }; then exec /opt/carlos/carlos.prev system apply --recover; fi; exec /opt/carlos/carlos system apply --recover'
 
 ProtectHome=yes
 PrivateTmp=yes

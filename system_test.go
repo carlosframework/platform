@@ -17,6 +17,8 @@ func TestSystemVerbAcceptsTheComponentForm(t *testing.T) {
 		{[]string{"router", "update"}, "update", "router", 0},
 		{[]string{"router", "status"}, "status", "router", 0},
 		{[]string{"apply", "--recover"}, "apply", "router", 1},
+		// The system units' floor gate: both file paths stay in rest.
+		{[]string{"floor-allows-prev", "/data/.moves/floor.min-release", "/opt/carlos/carlos.prev.allowed"}, "floor-allows-prev", "router", 2},
 		// antivirus is a family: its sub-verb stays in rest untouched.
 		{[]string{"antivirus", "status"}, "antivirus", "router", 1},
 		{[]string{"antivirus", "enable", "--console", "x"}, "antivirus", "router", 3},

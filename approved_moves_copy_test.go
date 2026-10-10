@@ -74,6 +74,7 @@ var movesCopyIDs = []string{
 	"MV-N300", "MV-N301", "MV-N302", "MV-N303", "MV-N304", "MV-N305", "MV-N306",
 	"MV-N307", "MV-N308", "MV-N309", "MV-N310", "MV-N311", "MV-N312",
 	"MV-N313", "MV-N314",
+	"MV-N315", "MV-N316", "MV-N317", "MV-N318",
 }
 
 // copyRow is one row of the record. The File cell is the file the sentence is
@@ -572,6 +573,9 @@ var movesScanFiles = []string{
 	"internal/host/movesfloor.go",
 	"internal/host/movesfloor_linux.go",
 	"internal/host/movesfloor_other.go",
+	"internal/host/movesfloorgate.go",
+	"internal/host/movesfloorgate_linux.go",
+	"internal/host/movesfloorgate_other.go",
 	"internal/host/movesabort.go",
 	"internal/host/movesarchive.go",
 	"internal/host/movescut.go",

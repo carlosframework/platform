@@ -49,7 +49,7 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 	// untouched in rest for runSystemAntivirusVerb to read.
 	// layout is a family too: migrate|revert|status stay in rest for
 	// runSystemLayout.
-	case "guard-arm", "guard-exec", "journal-migrate", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "help", "-h", "--help":
+	case "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "help", "-h", "--help":
 		return args[0], args[1:], component
 	}
 	return "", args, component
@@ -64,6 +64,9 @@ func runSystem(args []string) {
 		host.RunSystemGuardExec(rest)
 	case "journal-migrate":
 		host.RunSystemJournalMigrate(rest)
+	case "floor-allows-prev":
+		// Root's floor gate for the system units; not for operators.
+		host.RunSystemFloorAllowsPrev(rest)
 
 	case "apply":
 		host.RunSystemApply(rest)

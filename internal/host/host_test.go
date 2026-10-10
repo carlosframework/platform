@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1320,10 +1321,13 @@ func TestSystemUnitsAreShapedLikeTheStageRelay(t *testing.T) {
 	u := read("carlos-system-update.service")
 	for _, want := range []string{"Type=oneshot", "StartLimitIntervalSec=0", "TimeoutStartSec=15min", "OnFailure=carlos-system-recover.service",
 		"EnvironmentFile=-/etc/carlos/host.env", "system apply", "carlos.prev", "MemoryMax=256M",
-		"floor.min-release", "carlos.prev.allowed", "cmp -s"} {
+		"floor.min-release", "carlos.prev.allowed", floorGateCall} {
 		if !strings.Contains(u, want) {
 			t.Errorf("update unit lacks %q", want)
 		}
+	}
+	if strings.Contains(u, "cmp ") {
+		t.Errorf("update unit still compares the floor file with cmp, which follows a symlink and blocks on a FIFO")
 	}
 	for _, never := range []string{"ProtectSystem", "User="} {
 		if strings.Contains(u, never) {
@@ -1332,10 +1336,13 @@ func TestSystemUnitsAreShapedLikeTheStageRelay(t *testing.T) {
 	}
 	r := read("carlos-system-recover.service")
 	for _, want := range []string{"Type=oneshot", "Before=carlos-edge.service", "WantedBy=multi-user.target", "TimeoutStartSec=10min", "system apply --recover", "carlos.prev",
-		"floor.min-release", "carlos.prev.allowed", "cmp -s"} {
+		"floor.min-release", "carlos.prev.allowed", floorGateCall} {
 		if !strings.Contains(r, want) {
 			t.Errorf("recover unit lacks %q", want)
 		}
+	}
+	if strings.Contains(r, "cmp ") {
+		t.Errorf("recover unit still compares the floor file with cmp, which follows a symlink and blocks on a FIFO")
 	}
 }
 
@@ -1767,12 +1774,48 @@ func TestPlanCarriesArmedList(t *testing.T) {
 	}
 }
 
+// floorGateCall is how both system units ask whether carlos.prev may run
+// against an armed floor: carlos.prev's own floor gate (root's trusted
+// path, never a PATH lookup), with both files named in the unit.
+const floorGateCall = "/opt/carlos/carlos.prev system floor-allows-prev /data/.moves/floor.min-release /opt/carlos/carlos.prev.allowed"
+
+// floorGateHelperEnv makes this test binary act as the floor gate for the
+// unit stubs in TestSystemUnitsSelectPrevByTheFloor.
+const floorGateHelperEnv = "CARLOS_TEST_FLOOR_GATE_HELPER"
+
+// TestFloorGateHelperProcess is not a test: run with floorGateHelperEnv
+// set, it is `carlos system floor-allows-prev` with the test's own uid as
+// the expected owner of both files (a test cannot make root's or the
+// service account's files).
+func TestFloorGateHelperProcess(t *testing.T) {
+	if os.Getenv(floorGateHelperEnv) != "1" {
+		return
+	}
+	args := os.Args
+	for i, a := range args {
+		if a == "--" {
+			args = args[i+1:]
+			break
+		}
+	}
+	uid := []uint32{uint32(os.Getuid())}
+	os.Exit(floorGateMain(args, uid, uid, os.Stderr))
+}
+
 // TestSystemUnitsSelectPrevByTheFloor runs each system unit's ExecStart
 // shell (moves spec §11, round-6 finding 4) against a fake /opt/carlos and
 // /data, with stub binaries that record which one ran. Without a floor file
 // the selection is main's exactly; with one, carlos.prev runs only when its
-// verdict names the floor on disk, byte for byte.
+// verdict names the floor on disk, byte for byte, as carlos.prev's floor
+// gate reads them (the stubs hand the gate verb to the real Go code).
 func TestSystemUnitsSelectPrevByTheFloor(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the floor gate refuses off Linux")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, unit := range []string{"carlos-system-recover.service", "carlos-system-update.service"} {
 		t.Run(unit, func(t *testing.T) {
 			b, err := unitsFS.ReadFile("units/" + unit)
@@ -1805,29 +1848,56 @@ func TestSystemUnitsSelectPrevByTheFloor(t *testing.T) {
 				name           string
 				journal        bool
 				floor, verdict string // "" means no file
+				floorKind      string // "" a regular file; or symlink, dangling, directory, fifo
 				noPrev         bool
 				want           string
-				floorKind      string
+				gate           string // which binary ran the floor gate, "" for none
+				prevNoVerb     bool   // carlos.prev predates the gate and rejects its verb
 			}{
-				{"no journal", false, "", "", false, "carlos", ""},
-				{"no floor", true, "", "", false, "carlos.prev", ""},
-				{"no floor, no prev", true, "", "", true, "carlos", ""},
-				{"floor and a verdict naming it", true, "v0.30.0\n", "v0.30.0\n", false, "carlos.prev", ""},
-				{"a verdict for an older floor", true, "v0.30.0\n", "v0.29.0\n", false, "carlos", ""},
-				{"floor and no verdict", true, "v0.30.0\n", "", false, "carlos", ""},
-				{"no journal, armed and allowed", false, "v0.30.0\n", "v0.30.0\n", false, "carlos", ""},
-				{"symlink floor with matching verdict", true, "v0.30.0\n", "v0.30.0\n", false, "carlos", "symlink"},
-				{"dangling symlink floor", true, "", "", false, "carlos", "dangling"},
-				{"directory floor", true, "", "", false, "carlos", "directory"},
+				{"no journal", false, "", "", "", false, "carlos", "", false},
+				{"no floor", true, "", "", "", false, "carlos.prev", "", false},
+				{"no floor, no prev", true, "", "", "", true, "carlos", "", false},
+				{"floor and a verdict naming it", true, "v0.30.0\n", "v0.30.0\n", "", false, "carlos.prev", "carlos.prev", false},
+				{"a verdict for an older floor", true, "v0.30.0\n", "v0.29.0\n", "", false, "carlos", "carlos.prev", false},
+				{"floor and no verdict", true, "v0.30.0\n", "", "", false, "carlos", "carlos.prev", false},
+				{"no journal, armed and allowed", false, "v0.30.0\n", "v0.30.0\n", "", false, "carlos", "", false},
+				{"armed, no prev", true, "v0.30.0\n", "v0.30.0\n", "", true, "carlos", "", false},
+				// The agent owns /data: anything but a regular file at the
+				// floor path is refused before the gate runs (#267), and the
+				// gate refuses one swapped in after that test (it never
+				// follows a symlink or opens a FIFO for a blocking read).
+				// [ -s ] is false for a dangling symlink and a FIFO, so
+				// without the shell's test both would read as "no floor".
+				{"symlink floor with matching verdict", true, "v0.30.0\n", "v0.30.0\n", "symlink", false, "carlos", "", false},
+				{"dangling symlink floor", true, "", "", "dangling", false, "carlos", "", false},
+				{"directory floor", true, "", "", "directory", false, "carlos", "", false},
+				{"fifo floor", true, "", "v0.30.0\n", "fifo", false, "carlos", "", false},
+				// A carlos.prev older than the gate answers its verb with
+				// an unknown-verb exit: a mismatch, so carlos runs.
+				{"a carlos.prev without the gate verb", true, "v0.30.0\n", "v0.30.0\n", "", false, "carlos", "carlos.prev", true},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					root := t.TempDir()
 					opt, data := filepath.Join(root, "opt"), filepath.Join(root, "data")
-					ran := filepath.Join(root, "ran")
+					ran, gate := filepath.Join(root, "ran"), filepath.Join(root, "gate")
 					os.MkdirAll(filepath.Join(opt, "system", "router"), 0o755)
 					os.MkdirAll(filepath.Join(data, ".moves"), 0o755)
+					// Each stub answers the gate verb by handing it to this
+					// test binary (TestFloorGateHelperProcess), noting which
+					// stub was asked; anything else records the stub as run.
 					stub := func(name string) {
-						os.WriteFile(filepath.Join(opt, name), []byte("#!/bin/sh\necho "+name+" > "+ran+"\n"), 0o755)
+						answer := "  shift 2\n" +
+							"  exec " + self + " -test.run='^TestFloorGateHelperProcess$' -- \"$@\"\n"
+						if name == "carlos.prev" && tc.prevNoVerb {
+							answer = "  echo 'system: unknown verb \"floor-allows-prev\"' >&2\n  exit 2\n"
+						}
+						sh := "#!/bin/sh\n" +
+							"if [ \"$1\" = system ] && [ \"$2\" = floor-allows-prev ]; then\n" +
+							"  echo " + name + " >> " + gate + "\n" +
+							answer +
+							"fi\n" +
+							"echo " + name + " > " + ran + "\n"
+						os.WriteFile(filepath.Join(opt, name), []byte(sh), 0o755)
 					}
 					stub("carlos")
 					if !tc.noPrev {
@@ -1852,6 +1922,10 @@ func TestSystemUnitsSelectPrevByTheFloor(t *testing.T) {
 						if err := os.Mkdir(floorPath, 0o755); err != nil {
 							t.Fatal(err)
 						}
+					case "fifo":
+						if out, err := exec.Command("mkfifo", floorPath).CombinedOutput(); err != nil {
+							t.Fatalf("mkfifo: %v: %s", err, out)
+						}
 					default:
 						if tc.floor != "" {
 							if err := os.WriteFile(floorPath, []byte(tc.floor), 0o644); err != nil {
@@ -1864,12 +1938,18 @@ func TestSystemUnitsSelectPrevByTheFloor(t *testing.T) {
 					}
 					script := strings.ReplaceAll(body, "/data/", data+"/")
 					script = strings.ReplaceAll(script, "/opt/carlos/", opt+"/")
-					if out, err := exec.Command("/bin/sh", "-c", script).CombinedOutput(); err != nil {
+					cmd := exec.Command("/bin/sh", "-c", script)
+					cmd.Env = append(os.Environ(), floorGateHelperEnv+"=1")
+					if out, err := cmd.CombinedOutput(); err != nil {
 						t.Fatalf("%v: %s", err, out)
 					}
 					got, _ := os.ReadFile(ran)
 					if strings.TrimSpace(string(got)) != tc.want {
 						t.Fatalf("ran %q, want %s", strings.TrimSpace(string(got)), tc.want)
+					}
+					asked, _ := os.ReadFile(gate)
+					if strings.TrimSpace(string(asked)) != tc.gate {
+						t.Fatalf("the floor gate ran from %q, want %q", strings.TrimSpace(string(asked)), tc.gate)
 					}
 				})
 			}

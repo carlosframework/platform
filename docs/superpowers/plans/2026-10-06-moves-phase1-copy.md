@@ -271,6 +271,17 @@ Columns: id, file, text, status.
 | MV-N313 | internal/host/movesrollback.go | carlos move stuck: <host> | pending |
 | MV-N314 | internal/host/movesrollback.go | The move <id> of <host> stopped for an operator on <box>, its <role>: <reason>. Run carlos move resolve --host <host> --retry once the cause is fixed. | pending |
 
+## Floor gate fix (#267 review)
+
+(root's floor gate for the system units, `carlos system floor-allows-prev`; its stderr reaches the unit's journal)
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N315 | internal/host/movesfloorgate.go | moves protocol floor: carlos.prev may not run: <error> | pending |
+| MV-N316 | internal/host/movesfloorgate.go | the verdict on carlos.prev does not name the floor on this box | pending |
+| MV-N317 | internal/host/movesfloorgate.go | <path> is not a regular file with one link, at most 256 bytes, owned by an expected account | pending |
+| MV-N318 | internal/host/movesfloorgate.go | floor-allows-prev takes two absolute paths: the floor file and the verdict file | pending |
+
 ## Plan 6
 
 (completed by Plan 6 Task 7)
