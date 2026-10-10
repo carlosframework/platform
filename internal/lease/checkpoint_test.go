@@ -340,7 +340,10 @@ func TestBlockedRenewalDeadlinePrecedesTakeover(t *testing.T) {
 		}
 		return nil
 	}}
-	ttl := 900 * time.Millisecond
+	// marginForTTL gives short test TTLs a margin of ttl/10. At 900ms that
+	// was 90ms, less than a loaded CI runner's scheduling delay (#268); 3s
+	// gives 300ms and checks the same property. Production's margin is 5s.
+	ttl := 3 * time.Second
 	h := localHeld(t, backend, ttl)
 	until, e := h.SafeUntil()
 	if e != nil {
