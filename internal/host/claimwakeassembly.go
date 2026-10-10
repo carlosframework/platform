@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/stopevidence"
 )
 
 // ClaimLaunchInputs is an in-process adapter result, never a new persisted
@@ -145,6 +147,24 @@ type claimWakeAttempt struct {
 	cancel    context.CancelFunc
 	done      chan struct{}
 	mu        sync.Mutex
+	// owner is the assembly that admitted the attempt (StopWriters reads its
+	// producers).
+	owner *ClaimWakeAssembly
+	// The writers-only stop (claim Plan 11, R2). writersMu serialises
+	// StopWriters; writersClosed refuses new writer work once it began;
+	// writers is its witness once it succeeded. The journal and containment
+	// are the session's launch record's.
+	writersMu      sync.Mutex
+	writersClosed  bool
+	writers        *ClaimWritersDrained
+	writersJournal claimWritersJournal
+	writersCgroup  claimWritersCgroup
+	// replicatorFDs are the replicator's descriptors as this process saw
+	// them open (R3's agent half): root's narrowing hint, never evidence.
+	// replicatorFDsErr is why they could not be taken; root then exempts
+	// nothing and the observation fails closed.
+	replicatorFDs    []stopevidence.DescriptorHint
+	replicatorFDsErr error
 }
 
 func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource, writer hostbox.Writer) (*activator.ClaimRuntime, error) {
@@ -193,10 +213,16 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		if err := w.Roles.Preflight(call, ClaimLaunchInputs{}); err != nil {
 			return err
 		}
+		if o.Claim == nil {
+			return hostbox.ErrChanged
+		}
+		if err := w.Roles.PreflightKind(call, o.Claim.Op.Kind); err != nil {
+			return err
+		}
 		if err := w.admitsOperation(o, p, writer.Box); err != nil {
 			return err
 		}
-		if rt.Backing != "" || rt.Unit != "" || rt.IsSidecar() || rt.Tunnel != "" {
+		if rt.Seed != "" || rt.Backing != "" || rt.Unit != "" || rt.IsSidecar() || rt.Tunnel != "" {
 			return hostbox.ErrUnsupported
 		}
 		in, err := w.Inputs.Select(call, rt, o, p)
@@ -209,6 +235,9 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		if o.Claim == nil || o.Claim.Holder == nil {
 			return hostbox.ErrChanged
 		}
+		if err := w.Roles.PreflightLaunch(rt.Host, in); err != nil {
+			return err
+		}
 		// The predecessor must be stopped before another lease or session opens.
 		if err := w.stopPredecessor(call, o); err != nil {
 			return err
@@ -220,7 +249,7 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 			return err
 		}
 		live, stop := context.WithCancel(ctx)
-		a := &claimWakeAttempt{observed: o, inputs: in, held: held, ctx: live, cancel: stop, done: make(chan struct{})}
+		a := &claimWakeAttempt{owner: w, observed: o, inputs: in, held: held, ctx: live, cancel: stop, done: make(chan struct{})}
 		w.mu.Lock()
 		previous := w.pending[rt.Host]
 		if previous == nil {
@@ -258,7 +287,7 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		// so an admission error must release their pending lease here. No
 		// Prepare or app execution can have run before Admit returns. Keep the
 		// claim and all durable reservations intact, including an uncertain CAS.
-		if w.Operations != nil && o.Claim != nil && o.Claim.Op.Kind == hostclaim.KindLanding {
+		if w.operationKind(o) {
 			defer func() {
 				if resultErr == nil {
 					return
@@ -304,6 +333,9 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		if a == nil {
 			return activator.ClaimStart{}, hostbox.ErrChanged
 		}
+		if err := a.admitsWriters(); err != nil {
+			return activator.ClaimStart{}, err
+		}
 		if !a.advance(o, w.Continue) {
 			return activator.ClaimStart{}, hostbox.ErrChanged
 		}
@@ -314,7 +346,7 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		if pre == nil || pre.Target.Host != o.Host || pre.Target.Incarnation != o.Claim.Holder.Incarnation || pre.Target.Stamp != o.Claim.Holder.Stamp || pre.Target.Session != o.Claim.Holder.Session {
 			return activator.ClaimStart{}, hostbox.ErrChanged
 		}
-		selected, err := source.SelectAt(call, rt.Host, "spawn", hostguard.Captured{Incarnation: o.Claim.Holder.Incarnation, Stamp: o.Claim.Holder.Stamp})
+		selected, err := source.SelectAt(call, rt.Host, claimSpawnAction(o.Claim), hostguard.Captured{Incarnation: o.Claim.Holder.Incarnation, Stamp: o.Claim.Holder.Stamp})
 		if err != nil {
 			return activator.ClaimStart{}, err
 		}
@@ -323,6 +355,9 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		restore := hostbox.ColdRestore{Reader: writer.Data, Bucket: writer.Bucket, Generation: o.Claim.Holder.Generation, Work: selected, Identity: in.Identity, RetireArtifacts: func(ctx context.Context, g string) error { return w.RetireArtifacts(ctx, o, in, g) }}
 		s := activator.ClaimStart{Live: a.ctx, Work: selected, Identity: in.Identity, Manager: w.Manager, Host: rt.Host, Limit: in.Limit, Version: in.Version}
 		s.Restore = func(call context.Context) error {
+			if err := a.admitsWriters(); err != nil {
+				return err
+			}
 			if w.RecoverArtifacts != nil {
 				if err := w.RecoverArtifacts(call, o, in); err != nil {
 					return err
@@ -351,6 +386,9 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		}
 		s.Ready = ready
 		s.PrepareLaunch = func(ctx context.Context) (*activator.RoleLaunch, error) {
+			if err := a.admitsWriters(); err != nil {
+				return nil, err
+			}
 			launch, err := w.Launch(ctx, o, selected, in, pre)
 			if err != nil {
 				return nil, err
@@ -372,6 +410,7 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 			a.mu.Lock()
 			a.launch = launch
 			a.mu.Unlock()
+			a.bindWriters(launch)
 			return launch, nil
 		}
 		s.Replicate = func(call context.Context, prefix string) (activator.Rep, error) {
@@ -390,16 +429,22 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 			if err != nil {
 				return nil, err
 			}
-			producerCtx, finished, err := producers.Register(a.ctx, a.launch.Target, "replicator")
+			producerCtx, finished, err := producers.Register(a.ctx, a.launch.Target, ClaimProducerReplicator)
 			if err != nil {
 				return nil, err
 			}
-			rep, err := a.held.Replicate(producerCtx, in.DBPath, 0)
-			if err != nil {
-				finished(err)
-				return nil, err
+			var rep *lease.Replicator
+			hints, hintErr := recordReplicatorHints(call, "/proc", os.Getpid(), in.DBPath, func() error {
+				var err error
+				rep, err = a.held.Replicate(producerCtx, in.DBPath, 0)
+				return err
+			})
+			if rep == nil {
+				finished(hintErr)
+				return nil, hintErr
 			}
 			a.mu.Lock()
+			a.replicatorFDs, a.replicatorFDsErr = hints, hintErr
 			a.rep, a.syncer = rep, rep
 			a.repDone = make(chan struct{})
 			a.mu.Unlock()
@@ -481,7 +526,7 @@ func (w *ClaimWakeAssembly) persistPrelaunch(ctx context.Context, a *claimWakeAt
 		return hostbox.ErrChanged
 	}
 	h := admitted.Claim.Holder
-	selected, err := source.SelectAt(ctx, admitted.Host, "spawn", hostguard.Captured{Incarnation: h.Incarnation, Stamp: h.Stamp})
+	selected, err := source.SelectAt(ctx, admitted.Host, claimSpawnAction(admitted.Claim), hostguard.Captured{Incarnation: h.Incarnation, Stamp: h.Stamp})
 	if err != nil {
 		return err
 	}
@@ -498,7 +543,19 @@ func (w *ClaimWakeAssembly) persistPrelaunch(ctx context.Context, a *claimWakeAt
 	a.mu.Lock()
 	a.prelaunch = pre
 	a.mu.Unlock()
+	a.bindWriters(pre)
 	return nil
+}
+
+// bindWriters records the launch record's journal and containment for
+// StopWriters. A record without either leaves the binding unchanged.
+func (a *claimWakeAttempt) bindWriters(l *activator.RoleLaunch) {
+	if l == nil || l.Journal == nil || l.Parent == nil {
+		return
+	}
+	a.mu.Lock()
+	a.writersJournal, a.writersCgroup = l.Journal, l.Parent
+	a.mu.Unlock()
 }
 
 // publish runs a fresh generation's marker publication as a producer of the
@@ -523,7 +580,7 @@ func (w *ClaimWakeAssembly) publish(ctx context.Context, a *claimWakeAttempt, ad
 	if err != nil {
 		return hostclaim.Observed{}, err
 	}
-	producerCtx, finish, err := producers.Register(a.ctx, launch.Target, "publisher")
+	producerCtx, finish, err := producers.Register(a.ctx, launch.Target, ClaimProducerPublisher)
 	if err != nil {
 		return hostclaim.Observed{}, err
 	}
@@ -707,7 +764,18 @@ type claimOwnedRep struct {
 }
 
 func (r *claimOwnedRep) Err() error { return r.rep.Err() }
+
+// Close is the activator's stop of the replica. Once StopWriters has begun,
+// the replicator belongs to the writers-stopped release: root's stop drains
+// it with the other producers and Wake.Stop then releases the lease, so the
+// activator's close leaves it running (claim Plan 11, R2).
 func (r *claimOwnedRep) Close(ctx context.Context) error {
+	r.attempt.mu.Lock()
+	stopped := r.attempt.writersClosed
+	r.attempt.mu.Unlock()
+	if stopped {
+		return nil
+	}
 	return r.owner.release(ctx, r.host, r.attempt)
 }
 
@@ -732,16 +800,19 @@ func claimSameWriter(a, b hostclaim.Observed, continues func(kind, from, to stri
 }
 
 // admitsOperation is the probe and operation admission path (claim Plan 9
-// D2). Ordinary serving wakes keep main's path unchanged. With the moves C1
-// owners bound, exactly two shapes are admitted, by the K6 table: a landing
-// probe while the op is at probing, and a landing wake once it is committed.
+// D2, claim Plan 11 R1). Ordinary serving wakes keep main's path unchanged.
+// With the moves C1 owners bound, the K6 table admits a landing probe while
+// the op is at probing and a landing wake once it is committed; with region
+// HA's relocation owners also bound, it admits a relocation target's probe
+// at probing where op.exec is this box, and no ordinary relocating wake.
 // Every other probe or operation keeps main's typed refusal, before any
 // lease, stop or reservation.
 func (w *ClaimWakeAssembly) admitsOperation(o hostclaim.Observed, p activator.StartPolicy, box string) error {
 	if !p.Probe && (o.Claim == nil || o.Claim.Op.Kind == hostclaim.KindServing) {
 		return nil
 	}
-	if w.Operations == nil || o.Claim == nil || o.Claim.Op.Kind != hostclaim.KindLanding || (p.Probe && w.ProbeReady == nil) {
+	ops, ready := w.operationOwner(o)
+	if ops == nil || (p.Probe && ready == nil) {
 		return claimOperationRefusal()
 	}
 	return hostbox.WakePhase(o.Claim, box, p.Probe)
@@ -751,8 +822,8 @@ func (w *ClaimWakeAssembly) admitsOperation(o hostclaim.Observed, p activator.St
 // writer, as ServingRetries does for serving. The closures carry the exact
 // admitted observation; moves refuses once it no longer holds.
 func (w *ClaimWakeAssembly) bindOperation(s *activator.ClaimStart, start OperationStart) error {
-	ops := w.Operations
-	if ops == nil || s == nil || s.Ready == nil || start.Admitted.Claim == nil || start.Admitted.Claim.Op.Kind != hostclaim.KindLanding {
+	ops, _ := w.operationOwner(start.Admitted)
+	if ops == nil || s == nil || s.Ready == nil {
 		return claimOperationRefusal()
 	}
 	ready := s.Ready
@@ -777,9 +848,18 @@ func (w *ClaimWakeAssembly) bindOperation(s *activator.ClaimStart, start Operati
 // reservation names: the exact attempt the start passed to Start.
 func (w *ClaimWakeAssembly) readiness(o hostclaim.Observed, p activator.StartPolicy, rt registry.Route, in ClaimLaunchInputs, a *claimWakeAttempt, pre *activator.RoleLaunch) (func(context.Context, *exec.Cmd) error, error) {
 	if !p.Probe {
-		return func(ctx context.Context, cmd *exec.Cmd) error { return w.Ready(ctx, cmd, rt, in) }, nil
+		return func(ctx context.Context, cmd *exec.Cmd) error {
+			a.mu.Lock()
+			launch := a.launch
+			a.mu.Unlock()
+			if launch != nil && launch.Root != nil {
+				return claimPollReady(ctx, rt.Socket, "http://carlos/", func(conn net.Conn) error { return launch.PeerInRole(ctx, conn, cmd) }, func(status int) bool { return status < 500 })
+			}
+			return w.Ready(ctx, cmd, rt, in)
+		}, nil
 	}
-	if w.Operations == nil || w.ProbeReady == nil || o.Claim == nil || o.Claim.Op.Kind != hostclaim.KindLanding || pre == nil {
+	ops, probeReady := w.operationOwner(o)
+	if ops == nil || probeReady == nil || pre == nil {
 		return nil, claimOperationRefusal()
 	}
 	return func(ctx context.Context, cmd *exec.Cmd) error {
@@ -793,7 +873,7 @@ func (w *ClaimWakeAssembly) readiness(o hostclaim.Observed, p activator.StartPol
 		if err != nil {
 			return err
 		}
-		return w.ProbeReady(ctx, cmd, rt, in, group)
+		return probeReady(ctx, cmd, rt, in, group)
 	}, nil
 }
 
@@ -944,7 +1024,11 @@ func (w *ClaimWakeAssembly) stopAttempt(ctx context.Context, a *claimWakeAttempt
 	a.mu.Lock()
 	pre := a.prelaunch
 	a.mu.Unlock()
-	if w.Operations != nil && w.Continue != nil && pre == nil && current.Claim != nil && current.Claim.Op.Kind == hostclaim.KindLanding {
+	if w.Continue != nil && pre == nil && w.operationKind(current) {
+		return nil
+	}
+	// Session zero admitted no writer; the predecessor witness already ran.
+	if pre == nil && current.Claim != nil && current.Claim.Holder != nil && current.Claim.Holder.Session == 0 {
 		return nil
 	}
 	return w.Stop(ctx, current)

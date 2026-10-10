@@ -1,0 +1,101 @@
+package host
+
+import (
+	"context"
+	"net/http"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/carlosframework/platform/internal/controlsock"
+	"github.com/carlosframework/platform/internal/hostbox"
+	execlease "github.com/carlosframework/platform/internal/hostexec"
+	"github.com/carlosframework/platform/internal/instancectl"
+)
+
+// ClaimRootWithLaunch is the claim-mode root handler with the isolated
+// launch route beside the existing claim verbs.
+type ClaimRootWithLaunch struct {
+	Root   ClaimRootHTTP
+	Launch *ClaimLaunchRoot
+}
+
+func (h ClaimRootWithLaunch) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/claim/launch" {
+		h.Root.ServeHTTP(w, r)
+		return
+	}
+	if h.Launch == nil {
+		http.Error(w, "refused", http.StatusServiceUnavailable)
+		return
+	}
+	h.Launch.ServeHTTP(w, r)
+}
+
+func (h ClaimRootWithLaunch) RecoverPending(ctx context.Context) error {
+	return h.Root.RecoverPending(ctx)
+}
+
+// WithProductionClaimLaunch adds the reservation-bearing isolated launch to
+// the production claim root handler (NewProductionRootClaimStop's). It
+// reuses that handler's peer authentication, guard and root launch journal,
+// and the assembly's roster identity and release root; it also puts the
+// isolated units in the root stop's evidence.
+func WithProductionClaimLaunch(ctx context.Context, handler http.Handler) (http.Handler, error) {
+	root, ok := handler.(ClaimRootHTTP)
+	if !ok {
+		return nil, ErrClaimStopUnavailable
+	}
+	entry, _ := ctx.Value(claimEntryKey{}).(claimEntry)
+	if entry.Assembly == nil {
+		return nil, &ClaimDependencyError{Contracts: []string{"claim Plan 11 isolated root launch: production claim assembly"}}
+	}
+	a := entry.Assembly
+	wrapped, err := claimLaunchFor(root, a.Identity.Verify, a.ManagedRoots)
+	if err != nil {
+		return nil, err
+	}
+	if a.Local == nil {
+		return nil, ErrClaimLaunchUnavailable
+	}
+	wrapped.Launch.Local = a.Local
+	return wrapped, nil
+}
+
+func claimLaunchFor(root ClaimRootHTTP, actor func(context.Context) (hostbox.Actor, error), roots map[string]string) (ClaimRootWithLaunch, error) {
+	coordinator := root.Stop.Coordinator
+	if root.Launches == nil || root.Stop.Authenticate == nil || coordinator.Kernel == nil || coordinator.Guard.DataDir == "" || coordinator.Guard.Claims == nil || actor == nil ||
+		!claimLaunchAbs(roots["opt"]) || roots["data"] != "/data" {
+		return ClaimRootWithLaunch{}, ErrClaimStopUnavailable
+	}
+	units := instancectl.ClaimUnits{
+		Systemctl: func(ctx context.Context, args ...string) (string, error) {
+			out, err := exec.CommandContext(ctx, "systemctl", args...).CombinedOutput()
+			return string(out), err
+		},
+		CgroupRoot: "/sys/fs/cgroup",
+		UnitRoot:   "/run/systemd/system", DataRoot: roots["data"],
+		ExeRoot: filepath.Join(controlsock.Dir, "exe"),
+		Room:    instancectl.DiskRoom(filepath.Join(roots["data"], "instances")),
+	}
+	launch := &ClaimLaunchRoot{ValidateExecutable: claimStagedExecutable(&instancectl.Server{OptDir: roots["opt"], HostApp: instanceRegistryHostApp(nil)}), DataRoot: roots["data"], Clock: execlease.SystemClock{}, Authenticate: root.Stop.Authenticate, Guard: coordinator.Guard, Actor: actor, Journal: root.Launches, Units: units,
+		Kernel: linuxClaimLaunchKernel{OptRoot: roots["opt"], CgroupRoot: "/sys/fs/cgroup", ProcRoot: "/proc"}}
+	root.Stop.Coordinator.Kernel = claimUnitStopKernel{Inner: coordinator.Kernel, Journal: root.Launches, Units: units}
+	return ClaimRootWithLaunch{Root: root, Launch: launch}, nil
+}
+
+func claimLaunchAbs(p string) bool { return filepath.IsAbs(p) && filepath.Clean(p) == p }
+
+func claimStagedExecutable(server *instancectl.Server) func(string, string, string) error {
+	return func(host, path, digest string) error {
+		rel, err := filepath.Rel(filepath.Join(server.OptDir, "versions"), path)
+		if err != nil || !filepath.IsLocal(rel) {
+			return instancectl.ErrStagedExe
+		}
+		version, _, ok := strings.Cut(rel, string(filepath.Separator))
+		if !ok {
+			return instancectl.ErrStagedExe
+		}
+		return server.ValidateStagedExe(host, instancectl.StagedExe{Path: path, Version: version, Digest: digest})
+	}
+}

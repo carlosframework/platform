@@ -85,7 +85,7 @@ func (w selectedWork) With(ctx context.Context, identity hostwrite.Identity, fn 
 			return ErrChanged
 		}
 		switch selected.Action {
-		case "install", "restore", "spawn", "seed", "writer":
+		case "install", "restore", "spawn", "seed", "writer", "probe":
 			if until, ok := c.QuietAfter[s.Region]; ok && !s.Now().After(until) {
 				return ErrChanged
 			}

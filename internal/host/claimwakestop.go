@@ -171,15 +171,19 @@ func (a ClaimAssembly) stopCapturedSession(ctx context.Context, captured hostcla
 		return hostbox.ErrChanged
 	}
 	h := captured.Claim.Holder
-	if h.Session == 0 {
-		return &ClaimDependencyError{Contracts: []string{"Plan 5 positive complete no-process witness for an installation with writer_session=0"}}
-	}
-	if a.Launches == nil {
-		return hostwrite.ErrUnavailable
-	}
 	local, err := a.localStopIdentity(ctx)
 	if err != nil {
 		return err
+	}
+	if h.Session == 0 {
+		// No writer was ever admitted, so nothing was launched or journaled.
+		// Root's positive no-process witness (R4) is the stop: this
+		// controller's tuple, no drain.
+		_, err = a.collectCapturedStop(ctx, captured, local, claimLaunchOwner{BootID: local.BootID, ControllerID: local.ControllerID}, false)
+		return err
+	}
+	if a.Launches == nil {
+		return hostwrite.ErrUnavailable
 	}
 	launches, err := a.Launches.SessionLaunches(ctx, captured.Host, h.Incarnation, h.Stamp, h.Session, local.Actor.Box, local.Actor.Enrollment)
 	if err != nil {
@@ -254,8 +258,10 @@ func (a ClaimAssembly) collectCapturedStop(ctx context.Context, captured hostcla
 	if captured.Claim == nil || captured.Claim.Holder == nil {
 		return StopResult{}, hostbox.ErrChanged
 	}
-	if captured.Claim.Holder.Session == 0 {
-		return StopResult{}, &ClaimDependencyError{Contracts: []string{"Plan 5 positive complete no-process witness for an installation with writer_session=0"}}
+	zero := captured.Claim.Holder.Session == 0
+	if zero && !owner.local(local) {
+		// A session-zero witness is only ever this controller's own request.
+		return StopResult{}, ErrClaimStopIdentity
 	}
 	if owner.BootID == "" || owner.ControllerID == "" {
 		return StopResult{}, hostwrite.ErrUnavailable
@@ -270,11 +276,13 @@ func (a ClaimAssembly) collectCapturedStop(ctx context.Context, captured hostcla
 	actor := local.Actor
 	claim, holder := observed.Claim, observed.Claim.Holder
 	obligation := ""
-	if id, ok := a.landingWriterStop(claim, actor); writerSession && ok {
+	if id, ok := a.operationWriterStop(claim, actor); writerSession && ok {
 		obligation = id
 	} else if claim.Op.Kind != hostclaim.KindServing {
 		for _, ob := range claim.Obligations {
-			if ob.Kind == "park-local" && ob.Box == actor.Box && ob.Owner == "box:"+actor.Box && ob.Op == claim.Op.ID {
+			park := ob.Kind == "park-local" && ob.Owner == "box:"+actor.Box
+			release := ob.Kind == "relocation-release" && ob.ID == "relocation-release" && ob.Park == nil && ob.Region == actor.Region && ob.Owner == "region:"+actor.Region
+			if (park || release) && ob.Box == actor.Box && ob.Op == claim.Op.ID {
 				if obligation != "" {
 					return StopResult{}, hostbox.ErrChanged
 				}
@@ -293,11 +301,17 @@ func (a ClaimAssembly) collectCapturedStop(ctx context.Context, captured hostcla
 	}
 	req := StopRequest{Region: actor.Region, Recover: recovering, Host: observed.Host, Incarnation: holder.Incarnation, InstallationStamp: holder.Stamp, WriterSession: holder.Session, OperationID: claim.Op.ID, Phase: claim.Op.Phase, ObligationID: obligation, Box: actor.Box, Enrollment: actor.Enrollment, BootID: owner.BootID, ControllerID: owner.ControllerID, ExpectedClaimETag: observed.ETag, ExpectedDirectoryRevision: directoryRevision}
 	target := hostguard.FenceTarget{Region: req.Region, Host: req.Host, Incarnation: req.Incarnation, Stamp: req.InstallationStamp, Session: req.WriterSession, Op: req.OperationID, Phase: req.Phase, ObligationID: req.ObligationID, Box: req.Box}
-	if !hostguard.StopAuthorityMatches(claim, target) {
+	if zero && claim.Op.Kind == hostclaim.KindServing {
+		// A created incarnation names no writer box or admission; its
+		// authority is the executor, and root checks the never-admitted holder.
+		if claim.Op.Exec != actor.Box || holder.WriterBox != "" || len(holder.Admissions) != 0 {
+			return StopResult{}, hostbox.ErrChanged
+		}
+	} else if !hostguard.StopAuthorityMatches(claim, target) {
 		return StopResult{}, hostbox.ErrChanged
 	}
 	var drain StopDrainer = recoveryStopDrain{}
-	if !recovering {
+	if !recovering && !zero {
 		producers, err := a.Wake.Producers(ctx, observed)
 		if err != nil {
 			return StopResult{}, err
@@ -335,7 +349,7 @@ func (a ClaimAssembly) stopReaches() func(kind, from, to string) bool {
 	return hostclaim.SessionReaches
 }
 
-// landingWriterStop is the stop authority for this box's own current landing
+// operationWriterStop is the stop authority for this box's admitted operation
 // writer, at probing, probed or committed (claim Plan 9 D4): before a
 // restarted probe or a cold wake after the open is admitted, the predecessor
 // is that writer, and no park-local chore exists or is needed for it. The
@@ -344,9 +358,12 @@ func (a ClaimAssembly) stopReaches() func(kind, from, to string) bool {
 // then finds that receipt for the predecessor session. Bound only with the
 // moves C1 integration (Wake.Continue: CARLOS_HOST_CLAIM and
 // CARLOS_MOVES_PHASE1); otherwise main's park-local requirement stands.
-func (a ClaimAssembly) landingWriterStop(c *hostclaim.Claim, actor hostbox.Actor) (string, bool) {
+func (a ClaimAssembly) operationWriterStop(c *hostclaim.Claim, actor hostbox.Actor) (string, bool) {
 	if a.stopReaches() == nil {
 		return "", false
+	}
+	if c != nil && c.Op.Kind == hostclaim.KindRelocating {
+		return hostguard.RelocationWriterStop(c, actor.Box, actor.Region)
 	}
 	return hostguard.LandingWriterStop(c, actor.Box, actor.Region)
 }

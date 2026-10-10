@@ -275,6 +275,8 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("POST /claim/retire", s.ClaimStop)
 		mux.Handle("POST /claim/handover", s.ClaimStop)
 		mux.Handle("POST /claim/journal", s.ClaimStop)
+		mux.Handle("POST /claim/writers-stopped", s.ClaimStop)
+		mux.Handle("POST /claim/launch", s.ClaimStop)
 	}
 	mux.HandleFunc("POST /start", s.claimAwareLegacy(s.handleStart))
 	mux.HandleFunc("POST /seed", s.claimAwareLegacy(s.handleSeed))
@@ -382,10 +384,15 @@ func parseRequest(r *http.Request, v verbShape) (request, error) {
 // memory caps, and the CPU and IO shares that follow from the same tier
 // (#214 item 1). Seed, instance and sidecar share all of it.
 func (s *Server) setTier(ctx context.Context, host string, tier cgroup.Limit) error {
+	return sliceTier(ctx, s.Systemctl, host, tier)
+}
+
+// sliceTier is setTier's one systemctl call, shared with the claim launch.
+func sliceTier(ctx context.Context, systemctl func(context.Context, ...string) (string, error), host string, tier cgroup.Limit) error {
 	max := strconv.FormatInt(tier.MemoryMax, 10)
 	high := strconv.FormatInt(cgroup.HighOf(tier.MemoryMax), 10)
 	sh := cgroup.SharesOf(tier)
-	_, err := s.Systemctl(ctx, "set-property", "--runtime", SliceName(host),
+	_, err := systemctl(ctx, "set-property", "--runtime", SliceName(host),
 		"MemoryMax="+max, "MemoryHigh="+high, "MemorySwapMax="+max,
 		"CPUWeight="+strconv.Itoa(sh.CPUWeight), "CPUQuota="+strconv.Itoa(sh.CPUQuotaPercent)+"%",
 		"IOWeight="+strconv.Itoa(sh.IOWeight))
@@ -414,6 +421,12 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	// anything is laid out, under the run unit's rule (validateStagedExe).
 	if s.refuseStagedExe(w, req, unit) {
 		return
+	}
+	if req.role == RoleRun {
+		if err := s.clearLegacyClaimLaunch(ctx, req.host); err != nil {
+			http.Error(w, "start: "+err.Error(), http.StatusBadGateway)
+			return
+		}
 	}
 	if s.refuseStart(w, req.host, unit, func() error { return s.ensureHostExeAt(req.host, req.exe) }) {
 		return
@@ -573,6 +586,12 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 	if out, err := s.Systemctl(r.Context(), "stop", UnitName(req.role, req.host)); err != nil {
 		http.Error(w, "stop: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
 		return
+	}
+	if req.role == RoleRun {
+		if err := s.clearLegacyClaimLaunch(r.Context(), req.host); err != nil {
+			http.Error(w, "stop: "+err.Error(), http.StatusBadGateway)
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -114,3 +114,24 @@ func TestSelectedWorkNeedsLocalRecordAndProviders(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A relocation probe is an execution action: the region's quiet-after
+// window refuses it like spawn (claim Plan 11).
+func TestPlan11QuietAfterRefusesTheProbeAction(t *testing.T) {
+	source, store, obs := workFixture(t)
+	ctx := context.Background()
+	work, err := source.Select(ctx, "shop.example", "probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hostclaim.Update(ctx, store, obs, func(c *hostclaim.Claim) error {
+		c.QuietAfter = map[string]time.Time{"ie": time.Unix(200, 0)}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ran := false
+	if err := work.With(ctx, hostwrite.Identity{}, func() error { ran = true; return nil }); !errors.Is(err, ErrChanged) || ran {
+		t.Fatalf("probe ran inside quiet-after: %v %v", err, ran)
+	}
+}

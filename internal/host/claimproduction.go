@@ -147,6 +147,11 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 			return out, err
 		}
 	}
+	// Region HA's relocation owners (claim Plan 11), with CARLOS_REGION_HA on.
+	closeRelocation, err := openClaimRelocationOwners(ctx, os.Getenv, productionClaimRelocationSource(), store, out.Data, actor, &out)
+	if err != nil {
+		return out, err
+	}
 	bindClaimLegacyOwners(&out)
 	out.InputPolicy = func(ctx context.Context, c *hostclaim.Claim, s hostbox.Selection, id hostwrite.Identity) error {
 		if c == nil || c.Holder == nil || c.Op.Kind != hostclaim.KindServing || s.Host != c.Host || s.Captured.Incarnation != c.Holder.Incarnation || s.Captured.Stamp != c.Holder.Stamp {
@@ -189,6 +194,9 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 	out.Authorize = regional.Authorize
 	out.Close = func(ctx context.Context) error {
 		err := local.Close(ctx)
+		if closeRelocation != nil {
+			err = errors.Join(err, closeRelocation(ctx))
+		}
 		if external != nil {
 			return errors.Join(err, external.Close(ctx))
 		}
@@ -404,6 +412,6 @@ func claimServingLaunchSource(backend *activator.ExecBackend, tokens claimAdminT
 			return ClaimServingLaunch{}, err
 		}
 		snapshot, err := backend.SnapshotClaimLaunch(ctx, rt)
-		return ClaimServingLaunch{Identity: snapshot.Identity, Executable: snapshot.Executable, ExecutableSHA256: snapshot.SHA256, Args: snapshot.Args, Env: snapshot.Env, Version: snapshot.Version, Limit: snapshot.Limit}, err
+		return ClaimServingLaunch{Identity: snapshot.Identity, Executable: snapshot.Executable, ExecutableSHA256: snapshot.SHA256, Args: snapshot.Args, Env: snapshot.Env, Roles: snapshot.Roles, Version: snapshot.Version, Limit: snapshot.Limit}, err
 	}
 }

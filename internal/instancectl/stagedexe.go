@@ -77,6 +77,11 @@ func (s *Server) validateStagedExe(host string, x StagedExe) error {
 	return nil
 }
 
+// ValidateStagedExe applies the same host-app check to root claim launches.
+func (s *Server) ValidateStagedExe(host string, x StagedExe) error {
+	return s.validateStagedExe(host, x)
+}
+
 // refuseStagedExe answers 403 for a start whose staged executable root
 // cannot vouch for, and reports whether it did. A request that names none
 // is not refused here. It is the one place both start paths (a generation's

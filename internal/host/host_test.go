@@ -70,7 +70,12 @@ var expectedUnits = []string{
 // serving loops), matching the pattern used across the repo.
 func requireUnixSockets(t *testing.T) {
 	t.Helper()
-	l, err := net.Listen("unix", filepath.Join(t.TempDir(), "probe.sock"))
+	dir, err := os.MkdirTemp("", "unix-probe-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	l, err := net.Listen("unix", filepath.Join(dir, "probe.sock"))
 	if err != nil {
 		if strings.Contains(err.Error(), "operation not permitted") {
 			t.Skipf("sandbox forbids unix sockets: %v", err)

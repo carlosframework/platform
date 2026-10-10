@@ -62,6 +62,10 @@ func scopedInit(argv0 string, argv, env []string) error {
 }
 
 func runInit(argv0 string, argv, env []string, scope func() error) error {
+	return runInitChecked(argv0, argv, env, scope, nil)
+}
+
+func runInitChecked(argv0 string, argv, env []string, scope, check func() error) error {
 	// Before anything can start the tenant: a stop that arrives early is
 	// queued and forwarded, not dropped by PID 1's missing defaults.
 	sigs := make(chan os.Signal, 32)
@@ -83,6 +87,11 @@ func runInit(argv0 string, argv, env []string, scope func() error) error {
 	// stdio pass as they did there: anything not close-on-exec stays
 	// open across fork and exec. Setsid gives the tenant the session of
 	// its own that systemd gave the main process.
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
+	}
 	tenant, err := syscall.ForkExec(argv0, argv, &syscall.ProcAttr{
 		Env:   env,
 		Files: []uintptr{0, 1, 2},

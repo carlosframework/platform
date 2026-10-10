@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync"
 
 	"github.com/carlosframework/platform/internal/hostbox"
@@ -17,14 +18,18 @@ type claimProducer struct {
 type completeClaimProducer func(context.Context, hostguard.FenceTarget, string, hostbox.ProducerCompletion) (hostbox.ProducerCompletion, error)
 
 type ClaimProducers struct {
+	closeWriters func(context.Context, hostguard.FenceTarget) error
 	completed    hostbox.ProducerCompletion
 	complete     completeClaimProducer
 	mu           sync.Mutex
 	target       hostguard.FenceTarget
 	processStart string
 	fence        string
-	workers      map[string]*claimProducer
-	Record       func(context.Context, hostguard.FenceTarget, string) error
+	// writersStopped closes admission to every producer but the retained
+	// ones (StopWriters); the full drain still cancels those.
+	writersStopped bool
+	workers        map[string]*claimProducer
+	Record         func(context.Context, hostguard.FenceTarget, string) error
 }
 
 func NewClaimProducers(target hostguard.FenceTarget, start string, record func(context.Context, hostguard.FenceTarget, string) error, complete ...completeClaimProducer) (*ClaimProducers, error) {
@@ -45,6 +50,9 @@ func (p *ClaimProducers) Launch(ctx context.Context, target hostguard.FenceTarge
 	defer p.mu.Unlock()
 	if p.fence != "" || !hostbox.SameLaunchOwner(p.target, target) {
 		return ErrClaimStopIdentity
+	}
+	if p.writersStopped && !claimRetainedProducer(id) {
+		return ErrClaimWritersStopped
 	}
 	if err := p.compact(ctx); err != nil {
 		return err
@@ -71,6 +79,12 @@ func (p *ClaimProducers) DrainClaim(ctx context.Context, r StopRequest, fence st
 		return DrainAcknowledgement{}, ErrClaimStopIdentity
 	}
 	p.fence = fence
+	if p.closeWriters != nil {
+		if err := p.closeWriters(ctx, p.target); err != nil {
+			p.mu.Unlock()
+			return DrainAcknowledgement{}, err
+		}
+	}
 	workers := map[string]*claimProducer{}
 	for id, w := range p.workers {
 		workers[id] = w
@@ -108,6 +122,9 @@ func (p *ClaimProducers) Register(ctx context.Context, target hostguard.FenceTar
 	if p.fence != "" || !hostbox.SameLaunchOwner(p.target, target) {
 		return nil, nil, ErrClaimStopIdentity
 	}
+	if p.writersStopped && !claimRetainedProducer(id) {
+		return nil, nil, ErrClaimWritersStopped
+	}
 	if err := p.compact(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -125,9 +142,77 @@ func (p *ClaimProducers) Register(ctx context.Context, target hostguard.FenceTar
 	return child, finish, nil
 }
 
+// StopWriters is the writers-only drain (claim Plan 11, R2): it closes
+// admission to every producer but the retained ones, cancels the rest (the
+// role launch's producers and the schedule runner's timer deliveries) and
+// joins them. The replicator, the generation publisher and the files
+// publisher keep running; DrainClaim, root's full drain, still ends them.
+// It returns the ids it joined, sorted. Repeating it is safe.
+func (p *ClaimProducers) StopWriters(ctx context.Context, target hostguard.FenceTarget) ([]string, error) {
+	if p == nil || ctx == nil {
+		return nil, ErrClaimStopUnavailable
+	}
+	p.mu.Lock()
+	if p.fence != "" || !hostbox.SameLaunchOwner(p.target, target) {
+		p.mu.Unlock()
+		return nil, ErrClaimStopIdentity
+	}
+	p.writersStopped = true
+	if p.closeWriters != nil {
+		if err := p.closeWriters(ctx, p.target); err != nil {
+			p.mu.Unlock()
+			return nil, err
+		}
+	}
+	workers := map[string]*claimProducer{}
+	for id, w := range p.workers {
+		if !claimRetainedProducer(id) {
+			workers[id] = w
+			w.cancel()
+		}
+	}
+	p.mu.Unlock()
+	ids := make([]string, 0, len(workers))
+	for id, w := range workers {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-w.joined:
+		}
+		if w.err != nil && !errors.Is(w.err, context.Canceled) {
+			return nil, w.err
+		}
+		ids = append(ids, id)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.compact(ctx); err != nil {
+		return nil, err
+	}
+	sort.Strings(ids)
+	return ids, nil
+}
+
+// Running reports the producers that have not finished, sorted.
+func (p *ClaimProducers) Running() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ids := make([]string, 0, len(p.workers))
+	for id, w := range p.workers {
+		select {
+		case <-w.joined:
+		default:
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
 type ClaimProducerSet struct {
-	mu    sync.Mutex
-	items []*ClaimProducers
+	CloseWriters func(context.Context, hostguard.FenceTarget) error
+	mu           sync.Mutex
+	items        []*ClaimProducers
 }
 
 func (s *ClaimProducerSet) Add(p *ClaimProducers) error {
@@ -178,6 +263,7 @@ func (s *ClaimProducerSet) Ensure(target hostguard.FenceTarget, start string, re
 	if err != nil {
 		return nil, err
 	}
+	p.closeWriters = s.CloseWriters
 	s.items = append(s.items, p)
 	return p, nil
 }

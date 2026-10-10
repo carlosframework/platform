@@ -17,6 +17,7 @@ import (
 )
 
 func TestHostConsoleAdmissionAfterFloorPublication(t *testing.T) {
+	t.Setenv("CARLOS_HOST_CLAIM", "1")
 	build := version.Build
 	version.Build = "build123"
 	t.Cleanup(func() { version.Build = build })
@@ -123,6 +124,7 @@ func TestHostConsoleAdmissionAfterFloorPublication(t *testing.T) {
 			if err := release.CreateExact(ctx, d.Store, "status/consoles/"+c.InstanceID+".json", raw); err != nil {
 				t.Fatal(err)
 			}
+			admittedAt := time.Now()
 			after, err := d.Replace(ctx, signer, before, next)
 			if fault != "none" {
 				if err == nil {
@@ -130,8 +132,16 @@ func TestHostConsoleAdmissionAfterFloorPublication(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || !reflect.DeepEqual(after.Roster.Consoles[c.InstanceID], c) {
+			if err != nil {
 				t.Fatal("admission after reporting failed", err)
+			}
+			enrolled := after.Roster.Consoles[c.InstanceID]
+			if enrolled.EnrolledAt.Before(admittedAt) || enrolled.EnrolledAt.After(time.Now()) {
+				t.Fatal("admission did not assign enrollment time", enrolled.EnrolledAt)
+			}
+			c.EnrolledAt = enrolled.EnrolledAt
+			if !reflect.DeepEqual(enrolled, c) {
+				t.Fatal("admission changed the invited identity", enrolled)
 			}
 			if err := d.Store.Delete(ctx, "control/host-console-invitations/"+c.InstanceID+".json"); err != nil {
 				t.Fatal(err)

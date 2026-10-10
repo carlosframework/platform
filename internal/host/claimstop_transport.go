@@ -73,6 +73,10 @@ func (h ClaimStopHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	if r.URL.Path == "/claim/writers-stopped" {
+		h.serveWritersStopped(w, r, peer)
+		return
+	}
 	rc := http.NewResponseController(w)
 	if err := rc.EnableFullDuplex(); err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)

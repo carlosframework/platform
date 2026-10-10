@@ -42,6 +42,7 @@ func dataDir() string {
 func RunExec(args []string) {
 	fs := flag.NewFlagSet("instance-exec", flag.ExitOnError)
 	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exec <run|seed|sidecar> <instance-id>")
+	claimSnapshot := fs.String("claim-reservation", "", "root launch reservation")
 	_ = fs.Parse(args)
 	if fs.NArg() != 2 {
 		fs.Usage()
@@ -53,7 +54,14 @@ func RunExec(args []string) {
 	}
 	// The tenant is scoped (#178, see ScopeAbstractUnix) and runs under
 	// the trampoline as its init (#126, see init_linux.go).
-	if err := execLaunch(dataDir(), role, fs.Arg(1), scopedInit); err != nil {
+	launch := scopedInit
+	if *claimSnapshot != "" {
+		if *claimSnapshot != instancectl.ClaimExecSnapshot || role != instancectl.RoleRun || strings.Contains(fs.Arg(1), ":") {
+			log.Fatal("instance-exec: claim boundary refused")
+		}
+		launch = func(argv0 string, argv, env []string) error { return scopedClaimInit(argv0, argv, env, *claimSnapshot) }
+	}
+	if err := execLaunch(dataDir(), role, fs.Arg(1), launch); err != nil {
 		log.Fatalf("instance-exec: %v", err)
 	}
 }

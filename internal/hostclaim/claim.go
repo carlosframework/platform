@@ -155,6 +155,7 @@ type CancelledCreate struct {
 }
 
 type Claim struct {
+	EvidenceRefs        []AutomaticLoss           `json:"evidence_refs,omitempty"`
 	V                   int                       `json:"v"`
 	Host                string                    `json:"host"`
 	Gen                 uint64                    `json:"gen"`
@@ -293,6 +294,9 @@ func (c *Claim) Validate() error {
 		}
 		seenLossRefs[id] = true
 	}
+	if err := validateAutomaticLosses(c, seenLossRefs); err != nil {
+		return err
+	}
 	if len(c.RetiredIncarnations) > retiredCap {
 		return fmt.Errorf("%w: retired_incarnations over cap", ErrMalformed)
 	}
@@ -311,6 +315,10 @@ func (c *Claim) Validate() error {
 		}
 		seen[o.ID] = true
 		switch o.Kind {
+		case "relocation-release":
+			if o.Region == "" || !validBoxReference(o.Box) || o.Box == "none" || o.Generation != "" || o.ParkTarget != "" || o.Owner != "region:"+o.Region {
+				return fmt.Errorf("%w: relocation-release identity", ErrMalformed)
+			}
 		case "park-generation":
 			if o.Region == "" || o.Generation == "" || o.Box != "" || !validRegionalOwner(o.Owner, o.Region) {
 				return fmt.Errorf("%w: park-generation %q location/generation/owner", ErrMalformed, o.ID)

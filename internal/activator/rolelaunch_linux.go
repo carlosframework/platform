@@ -20,11 +20,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Start cannot execute tenant code in the agent's namespace. Main's nested
-// path uses root-owned isolated units; its protocol has no reservation field.
-// Keep every shape refused until that protocol and its final root guard exist.
-func (l RoleLaunch) Start(context.Context, string, hostclaim.WakeRetryAttempt, func() *exec.Cmd, func() error) (*exec.Cmd, *cgroup.Prepared, func(context.Context) error, RoleProducer, error) {
-	return nil, nil, nil, RoleProducer{}, ErrClaimIsolationUnavailable
+// Start never executes tenant code in the agent's namespace. With the
+// isolated root protocol it asks root to run the reserved role in main's
+// isolated unit; without it every shape stays refused.
+func (l RoleLaunch) Start(ctx context.Context, role string, attempt hostclaim.WakeRetryAttempt, build func() *exec.Cmd, before func() error) (*exec.Cmd, *cgroup.Prepared, func(context.Context) error, RoleProducer, error) {
+	if l.Root == nil {
+		return nil, nil, nil, RoleProducer{}, ErrClaimIsolationUnavailable
+	}
+	return l.startIsolated(ctx, role, attempt, build, before)
 }
 
 // prepareRoleReservation preserves the recoverable reservation primitive for
@@ -123,8 +126,13 @@ func (l RoleLaunch) RoleCgroup(ctx context.Context, cmd *exec.Cmd, a hostclaim.W
 	if err != nil {
 		return "", err
 	}
+	started := "started"
+	if l.Root != nil {
+		// A root-launched role is only ever a unit reservation root wrote.
+		started = hostbox.UnitStarted
+	}
 	for _, r := range inventory.Reservations {
-		if r.ID != a.ID+":main" || r.State != "started" || r.InvocationID != a.InvocationID || r.Inputs != a.LaunchInputs || r.PID != cmd.Process.Pid || r.Target.Session != a.Session {
+		if r.ID != a.ID+":main" || r.State != started || r.InvocationID != a.InvocationID || r.Inputs != a.LaunchInputs || r.PID != cmd.Process.Pid || r.Target.Session != a.Session {
 			continue
 		}
 		start, err := roleProcessStart(r.PID)

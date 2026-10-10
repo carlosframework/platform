@@ -252,11 +252,26 @@ func StopAuthorityMatches(c *hostclaim.Claim, t FenceTarget) bool {
 	if !t.matchesAuthority(c, Captured{Incarnation: t.Incarnation, Stamp: t.Stamp}) {
 		return false
 	}
+	if t.ObligationID == "relocation-release" {
+		if c.Op.Kind != hostclaim.KindRelocating || c.Op.Phase != "releasing" || c.Op.Exec != t.Box || c.Op.Intent["source_box"] != t.Box || c.Op.Intent["region"] != t.Region {
+			return false
+		}
+		for _, ob := range c.Obligations {
+			if ob.ID == t.ObligationID && ob.Op == t.Op && ob.Kind == "relocation-release" && ob.Park == nil && ob.Box == t.Box && ob.Region == t.Region && ob.Owner == "region:"+t.Region {
+				return true
+			}
+		}
+		return false
+	}
 	if c.Op.Kind != hostclaim.KindServing {
 		// A writer-session stop names no chore, so it is only ever the
 		// landing's own current writer on this box (claim Plan 9 D4).
 		if writerStop(t.ObligationID) {
-			if id, ok := LandingWriterStop(c, t.Box, t.Region); !ok || id != t.ObligationID {
+			id, ok := LandingWriterStop(c, t.Box, t.Region)
+			if c.Op.Kind == hostclaim.KindRelocating {
+				id, ok = RelocationWriterStop(c, t.Box, t.Region)
+			}
+			if !ok || id != t.ObligationID {
 				return false
 			}
 		}

@@ -92,6 +92,9 @@ func CompleteObligation(obligationOp, obligationID string) func(*Claim) error {
 		if idx < 0 {
 			return fmt.Errorf("%w: no obligation %q of op %q", ErrWrongState, obligationID, obligationOp)
 		}
+		if c.Obligations[idx].Kind == "relocation-release" {
+			return ErrWrongState
+		}
 		c.Obligations = append(c.Obligations[:idx], c.Obligations[idx+1:]...)
 		if c.Touched.DiscoveryOp != "" && c.Touched.DiscoveryOp == obligationOp {
 			for _, o := range c.Obligations {

@@ -155,21 +155,44 @@ func stopDigest(s string) bool {
 }
 
 func (c ClaimStopCoordinator) validateRequest(r StopRequest) error {
+	if r.WriterSession == 0 {
+		return ErrClaimStopUnavailable
+	}
+	return c.validateShape(r)
+}
+
+// validateShape is validateRequest without the session: the no-process
+// witness takes writer session 0.
+func (c ClaimStopCoordinator) validateShape(r StopRequest) error {
 	if len(c.EvidenceSigner) != ed25519.PrivateKeySize || c.RequestLimit != hostbox.RequestLimit {
 		return ErrClaimStopUnavailable
 	}
 	if c.CarlosUID == 0 || c.Peers == nil || c.Claims == nil || c.Inventory == nil || c.Drainer == nil || c.Kernel == nil || c.Evidence == nil || c.NewID == nil || c.Now == nil ||
 		!stopComponent(r.Host) || !stopOperationTuple(r.OperationID, r.Phase, r.ObligationID) || !stopComponent(r.Box) ||
-		!stopComponent(r.Enrollment) || r.Incarnation == "" || r.InstallationStamp == 0 || r.WriterSession == 0 ||
+		!stopComponent(r.Enrollment) || r.Incarnation == "" || r.InstallationStamp == 0 ||
 		r.BootID == "" || r.ControllerID == "" || r.ExpectedClaimETag == "" || r.ExpectedDirectoryRevision == "" {
 		return ErrClaimStopUnavailable
 	}
 	return nil
 }
 
+// The receipt kinds: a stopped writer session, and the no-process witness
+// for an installation whose holder never admitted a writer (R4).
+const (
+	StopReceiptStopped   = "stopped"
+	StopReceiptNoProcess = "no-process"
+)
+
+// stopNoProcessKernel is root's kernel half of the session-zero witness: no
+// launch journal entry for the host, its host containment empty or absent,
+// and no process holding any of the installation's files.
+type stopNoProcessKernel interface {
+	VerifyNoProcess(context.Context, hostguard.FenceTarget, StopInventory) (StopKernelEvidence, error)
+}
+
 func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest) (StopResult, error) {
 	if req.WriterSession == 0 {
-		return StopResult{}, &ClaimDependencyError{Contracts: []string{"Plan 5 positive complete no-process witness for an installation with writer_session=0"}}
+		return c.witnessNoProcess(ctx, req)
 	}
 	if ctx == nil || c.validateRequest(req) != nil || (req.Cleanup && req.Recover) {
 		return StopResult{}, ErrClaimStopUnavailable
@@ -301,7 +324,7 @@ func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest)
 		InstallationStamp: req.InstallationStamp, WriterSession: req.WriterSession, OperationID: req.OperationID,
 		Phase: req.Phase, ObligationID: req.ObligationID, Box: req.Box, Enrollment: req.Enrollment,
 		BootID: req.BootID, ControllerID: req.ControllerID, ClaimGen: target.ClaimGen,
-		DirectoryRevision: req.ExpectedDirectoryRevision, Kind: "stopped", EvidenceAt: evidenceAt, FenceID: fenceID,
+		DirectoryRevision: req.ExpectedDirectoryRevision, Kind: StopReceiptStopped, EvidenceAt: evidenceAt, FenceID: fenceID,
 		InventorySHA256: kernel.InventorySHA256, LocalJournalSHA256: kernel.LocalJournalSHA256,
 		ProducerDrainDigest: ack.Digest, CgroupIdentities: append([]string(nil), kernel.CgroupIdentities...),
 		UnitInvocationIDs: append([]string(nil), kernel.UnitInvocationIDs...)}
@@ -325,6 +348,91 @@ func (c ClaimStopCoordinator) FenceAndStop(ctx context.Context, req StopRequest)
 		if err := c.Publish(ctx, result); err != nil {
 			return result, err
 		}
+	}
+	return result, nil
+}
+
+// witnessNoProcess is the positive no-process witness for writer session 0
+// (claim Plan 11, R4): the holder never admitted a writer, root's launch
+// journal has no entry for the host, the host's containment is empty or
+// absent, and root's descriptor scan finds no holder of the installation's
+// files. No session ever ran, so there is no fence and no producer drain:
+// the receipt binds the claim's ETag, which any admission changes, and root
+// re-reads the claim after its observation. The receipt is published like
+// any stop receipt.
+func (c ClaimStopCoordinator) witnessNoProcess(ctx context.Context, req StopRequest) (StopResult, error) {
+	if ctx == nil || req.WriterSession != 0 || req.Cleanup || req.Recover || c.validateShape(req) != nil {
+		return StopResult{}, ErrClaimStopUnavailable
+	}
+	kernel, ok := c.Kernel.(stopNoProcessKernel)
+	if !ok {
+		return StopResult{}, ErrClaimStopUnavailable
+	}
+	peer, err := c.Peers.AuthenticatedPeer(ctx)
+	if err != nil {
+		return StopResult{}, err
+	}
+	if peer.UID != c.CarlosUID || peer.PID <= 0 || peer.ProcessStart == "" || peer.BootID != req.BootID || peer.ControllerID != req.ControllerID {
+		return StopResult{}, ErrClaimStopIdentity
+	}
+	observed, err := c.Claims.Read(ctx, req.Host)
+	if err != nil {
+		return StopResult{}, err
+	}
+	if observed.Absent || observed.Claim == nil || observed.Claim.Holder == nil || observed.ETag != req.ExpectedClaimETag || observed.Claim.Host != req.Host {
+		return StopResult{}, ErrClaimStopIdentity
+	}
+	claim, holder := observed.Claim, observed.Claim.Holder
+	if holder.Incarnation != req.Incarnation || holder.Stamp != req.InstallationStamp || holder.Session != 0 || holder.WriterBox != "" || holder.Generation != "" || len(holder.Admissions) != 0 {
+		return StopResult{}, ErrClaimStopIdentity
+	}
+	target := hostguard.FenceTarget{Region: req.Region, ClaimGen: claim.Gen, ObligationID: req.ObligationID, Host: req.Host, Incarnation: req.Incarnation, Stamp: req.InstallationStamp,
+		Op: req.OperationID, Phase: req.Phase, Box: req.Box, Enrollment: req.Enrollment, BootID: req.BootID, ControllerID: req.ControllerID,
+		ClaimETag: req.ExpectedClaimETag, DirectoryRevision: req.ExpectedDirectoryRevision}
+	if claim.Op.Kind == hostclaim.KindServing {
+		if req.OperationID != "" || req.Region == "" || claim.Op.Exec != req.Box {
+			return StopResult{}, ErrClaimStopIdentity
+		}
+	} else if !hostguard.StopAuthorityMatches(claim, target) {
+		return StopResult{}, ErrClaimStopIdentity
+	}
+	inv, err := c.Inventory.ReadStopInventory(ctx, req.Host)
+	if err != nil {
+		return StopResult{}, err
+	}
+	if inv.Host != req.Host || inv.Incarnation != req.Incarnation || inv.InstallationStamp != req.InstallationStamp ||
+		inv.Box != req.Box || inv.Enrollment != req.Enrollment || inv.DirectoryRevision != req.ExpectedDirectoryRevision {
+		return StopResult{}, ErrClaimStopInventory
+	}
+	kernelEvidence, err := kernel.VerifyNoProcess(ctx, target, inv)
+	if err != nil {
+		return StopResult{}, err
+	}
+	again, err := c.Claims.Read(ctx, req.Host)
+	if err != nil {
+		return StopResult{}, err
+	}
+	if again.ETag != req.ExpectedClaimETag {
+		return StopResult{}, ErrClaimStopIdentity
+	}
+	evidenceAt := c.Now().UTC()
+	receiptID := c.NewID()
+	if evidenceAt.IsZero() || !stopComponent(receiptID) || !stopDigest(kernelEvidence.InventorySHA256) || !stopDigest(kernelEvidence.LocalJournalSHA256) || len(kernelEvidence.CgroupIdentities) == 0 {
+		return StopResult{}, ErrClaimStopReceipt
+	}
+	receipt := StopReceipt{RequestLimitNS: int64(c.RequestLimit), Region: req.Region, ClaimETag: req.ExpectedClaimETag, ObservedBootID: kernelEvidence.ObservedBootID, V: 1, ID: receiptID, Host: req.Host,
+		Incarnation: req.Incarnation, InstallationStamp: req.InstallationStamp, OperationID: req.OperationID, Phase: req.Phase, ObligationID: req.ObligationID,
+		Box: req.Box, Enrollment: req.Enrollment, BootID: req.BootID, ControllerID: req.ControllerID, ClaimGen: claim.Gen, DirectoryRevision: req.ExpectedDirectoryRevision,
+		Kind: StopReceiptNoProcess, EvidenceAt: evidenceAt, InventorySHA256: kernelEvidence.InventorySHA256, LocalJournalSHA256: kernelEvidence.LocalJournalSHA256,
+		CgroupIdentities: append([]string(nil), kernelEvidence.CgroupIdentities...), UnitInvocationIDs: append([]string{}, kernelEvidence.UnitInvocationIDs...)}
+	body, err := json.Marshal(receipt)
+	if err != nil {
+		return StopResult{}, err
+	}
+	sum := sha256.Sum256(body)
+	result := StopResult{Target: target, Key: stopEvidenceKey(req.Host, req.OperationID, req.Box, receiptID), Digest: hex.EncodeToString(sum[:]), Bytes: body, EvidenceAt: evidenceAt}
+	if err := c.Publish(ctx, result); err != nil {
+		return result, err
 	}
 	return result, nil
 }

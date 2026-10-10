@@ -204,8 +204,13 @@ func TestPlan9Fix4MigrationRetryAfterCommitRecoversOwnedMask(t *testing.T) {
 			if err = journal.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if raw, err := os.ReadFile(owner); err != nil || string(raw) != plan9Fix2Boot(t) {
-				t.Fatalf("commit lost crash mask: %q %v", raw, err)
+			raw, err := os.ReadFile(owner)
+			record, recorded := decodeClaimEdgeMaskRecord(raw, plan9Fix2Boot(t))
+			if err != nil || !recorded {
+				t.Fatalf("commit lost crash mask identity: %q %v", raw, err)
+			}
+			if ours, identityErr := claimEdgeMaskStillOwned(record); identityErr != nil || !ours {
+				t.Fatalf("commit changed crash mask identity: %v %v", ours, identityErr)
 			}
 			if removeLegacy {
 				if err = os.RemoveAll(legacy); err != nil {
@@ -277,9 +282,7 @@ func TestPlan9Fix4CompletedMigrationRetainsRecordOnUnmaskFailure(t *testing.T) {
 	if err := migrateClaimJournals(t.Context(), store, resources, owners); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(owner, []byte(plan9Fix2Boot(t)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	record := plan11Rev4WriteOwnedMask(t, owner)
 	systemctl := claimSystemctl
 	claimSystemctl = func(ctx context.Context, args ...string) ([]byte, error) {
 		if args[0] == "unmask" {
@@ -290,8 +293,10 @@ func TestPlan9Fix4CompletedMigrationRetainsRecordOnUnmaskFailure(t *testing.T) {
 	if err := migrateClaimJournals(t.Context(), store, resources, owners); err == nil {
 		t.Fatal("unmask failure reported success")
 	}
-	if raw, err := os.ReadFile(owner); err != nil || string(raw) != plan9Fix2Boot(t) {
+	if raw, err := os.ReadFile(owner); err != nil {
 		t.Fatalf("failed recovery discarded mask ownership: %q %v", raw, err)
+	} else if got, ok := decodeClaimEdgeMaskRecord(raw, plan9Fix2Boot(t)); !ok || got != record {
+		t.Fatalf("failed recovery changed mask ownership: %q", raw)
 	}
 	claimSystemctl = systemctl
 	if err := migrateClaimJournals(t.Context(), store, resources, owners); err != nil {

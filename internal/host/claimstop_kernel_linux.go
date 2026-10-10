@@ -24,6 +24,9 @@ type LinuxStopKernel struct {
 	Journal              hostbox.StopKernelJournalReader
 	ManagedRoots         map[string]string
 	CgroupRoot, ProcRoot string
+	// AgentCgroup returns the agent unit's delegated cgroup directory, for
+	// the session-zero witness (VerifyNoProcess). Nil refuses the witness.
+	AgentCgroup func(context.Context) (string, error)
 }
 
 func sameStopSession(a, b hostguard.FenceTarget) bool {
@@ -36,7 +39,7 @@ func (k LinuxStopKernel) VerifyStopped(ctx context.Context, t hostguard.FenceTar
 	if err := verifyStopKernelMounts(k.CgroupRoot, k.ProcRoot); err != nil {
 		return StopKernelEvidence{}, err
 	}
-	j, err := k.Journal.ReadStopKernelJournal(ctx, t)
+	j, err := k.readContainedJournal(ctx, t)
 	if err != nil {
 		return StopKernelEvidence{}, err
 	}
@@ -50,7 +53,7 @@ func (k LinuxStopKernel) VerifyStopped(ctx context.Context, t hostguard.FenceTar
 		if err := k.resolveRoleIntentions(ctx, t, false); err != nil {
 			return StopKernelEvidence{}, err
 		}
-		j, err = k.Journal.ReadStopKernelJournal(ctx, t)
+		j, err = k.readContainedJournal(ctx, t)
 		if err != nil {
 			return StopKernelEvidence{}, err
 		}
@@ -269,7 +272,7 @@ func scanStopDescriptors(ctx context.Context, proc string, files []hostbox.StopF
 }
 
 func newProductionStopKernel(j hostbox.StopKernelJournalReader, roots map[string]string) StopKernelVerifier {
-	return LinuxStopKernel{Journal: j, ManagedRoots: roots, CgroupRoot: "/sys/fs/cgroup", ProcRoot: "/proc"}
+	return LinuxStopKernel{Journal: j, ManagedRoots: roots, CgroupRoot: "/sys/fs/cgroup", ProcRoot: "/proc", AgentCgroup: agentUnitCgroup}
 }
 
 func (k LinuxStopKernel) RecoverStopped(ctx context.Context, t hostguard.FenceTarget, in StopInventory) (StopKernelEvidence, DrainAcknowledgement, error) {
@@ -288,45 +291,25 @@ func (k LinuxStopKernel) RecoverStopped(ctx context.Context, t hostguard.FenceTa
 	if !ok {
 		return refuse(ErrClaimStopUnavailable)
 	}
-	j, err := k.Journal.ReadStopKernelJournal(ctx, t)
+	j, err := k.readContainedJournal(ctx, t)
 	if err != nil {
 		return refuse(err)
 	}
 	if j.ControllerPID <= 0 || j.ProcessStart == "" || !sameStopSession(j.Target, t) {
 		return refuse(ErrClaimStopIdentity)
 	}
-	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	observedBoot, err := recoveryControllerAt(k.ProcRoot, t, j)
 	if err != nil {
 		return refuse(err)
 	}
-	observedBoot := strings.TrimSpace(string(boot))
-	if observedBoot == "" {
-		return refuse(ErrClaimStopIdentity)
-	}
 	if observedBoot != t.BootID {
 		return k.recoverAfterReboot(ctx, t, in, j, observedBoot, journal)
-	}
-	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", j.ControllerPID))
-	if err == nil {
-		i := strings.LastIndexByte(string(b), ')')
-		if i < 0 {
-			return refuse(ErrClaimStopIdentity)
-		}
-		f := strings.Fields(string(b[i+1:]))
-		if len(f) <= 19 {
-			return refuse(ErrClaimStopIdentity)
-		}
-		if f[19] == j.ProcessStart {
-			return refuse(ErrClaimStopControllerAlive)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return refuse(err)
 	}
 	if j.PendingRoles {
 		if err := k.resolveRoleIntentions(ctx, t, false); err != nil {
 			return refuse(err)
 		}
-		j, err = k.Journal.ReadStopKernelJournal(ctx, t)
+		j, err = k.readContainedJournal(ctx, t)
 		if err != nil {
 			return refuse(err)
 		}
@@ -398,6 +381,9 @@ func (k LinuxStopKernel) recoverAfterReboot(ctx context.Context, t hostguard.Fen
 	if observedBoot == "" || t.BootID == "" || observedBoot == t.BootID || !sameStopSession(t, j.Target) || j.ControllerPID <= 0 || j.ProcessStart == "" || j.V != 1 {
 		return refuse(ErrClaimStopIdentity)
 	}
+	if err := k.validateContainment(ctx, t, j); err != nil {
+		return refuse(err)
+	}
 	bootPath := filepath.Join(k.ProcRoot, "sys/kernel/random/boot_id")
 	checkBoot := func() error {
 		b, err := os.ReadFile(bootPath)
@@ -417,7 +403,7 @@ func (k LinuxStopKernel) recoverAfterReboot(ctx context.Context, t hostguard.Fen
 			return refuse(err)
 		}
 		var err error
-		j, err = k.Journal.ReadStopKernelJournal(ctx, t)
+		j, err = k.readContainedJournal(ctx, t)
 		if err != nil {
 			return refuse(err)
 		}
@@ -436,7 +422,7 @@ func (k LinuxStopKernel) recoverAfterReboot(ctx context.Context, t hostguard.Fen
 	if err := journal.SettleRecovered(ctx, t); err != nil {
 		return refuse(err)
 	}
-	fresh, err := k.Journal.ReadStopKernelJournal(ctx, t)
+	fresh, err := k.readContainedJournal(ctx, t)
 	if err != nil {
 		return refuse(err)
 	}
@@ -518,6 +504,9 @@ func verifyStopKernelMounts(cgroupRoot, procRoot string) error {
 }
 
 func (k LinuxStopKernel) resolveRoleIntentions(ctx context.Context, t hostguard.FenceTarget, reboot bool) error {
+	if _, err := k.readContainedJournal(ctx, t); err != nil {
+		return err
+	}
 	resolver, ok := k.Journal.(interface {
 		ResolveRoleIntentions(context.Context, hostguard.FenceTarget, string, bool) error
 	})
@@ -525,4 +514,98 @@ func (k LinuxStopKernel) resolveRoleIntentions(ctx context.Context, t hostguard.
 		return ErrClaimStopUnavailable
 	}
 	return resolver.ResolveRoleIntentions(ctx, t, k.CgroupRoot, reboot)
+}
+
+func (k LinuxStopKernel) validateContainment(ctx context.Context, t hostguard.FenceTarget, j hostbox.StopKernelJournal) error {
+	if !sameStopSession(j.Target, t) || k.AgentCgroup == nil {
+		return ErrClaimStopInventory
+	}
+	agent, err := k.AgentCgroup(ctx)
+	if err != nil {
+		return err
+	}
+	return validateStopClaimGroups(t, j, agent)
+}
+
+func (k LinuxStopKernel) readContainedJournal(ctx context.Context, t hostguard.FenceTarget) (hostbox.StopKernelJournal, error) {
+	j, err := k.Journal.ReadStopKernelJournal(ctx, t)
+	if err != nil {
+		return j, err
+	}
+	if err = k.validateContainment(ctx, t, j); err != nil {
+		return hostbox.StopKernelJournal{}, err
+	}
+	// Intentions are persisted separately from the concrete groups and must be
+	// checked before their resolver opens any privileged recovery target.
+	if raw, ok := k.Journal.(interface {
+		Read(context.Context, hostguard.FenceTarget) (hostbox.LaunchInventory, error)
+	}); ok {
+		in, e := raw.Read(ctx, t)
+		if e != nil {
+			return hostbox.StopKernelJournal{}, e
+		}
+		agent, e := k.AgentCgroup(ctx)
+		if e != nil {
+			return hostbox.StopKernelJournal{}, e
+		}
+		parent, e := claimContainmentParent(agent, t)
+		if e != nil {
+			return hostbox.StopKernelJournal{}, e
+		}
+		if e = validateClaimContainment(in, parent); e != nil {
+			return hostbox.StopKernelJournal{}, e
+		}
+	} else if j.PendingRoles {
+		return hostbox.StopKernelJournal{}, ErrClaimStopInventory
+	}
+	return j, nil
+}
+
+// CheckRecoveryController lets root restart while the live edge finishes its fence.
+func (k LinuxStopKernel) CheckRecoveryController(ctx context.Context, t hostguard.FenceTarget) error {
+	if _, err := k.realRoots(); err != nil {
+		return err
+	}
+	j, err := k.readContainedJournal(ctx, t)
+	if err != nil {
+		return err
+	}
+	_, err = recoveryControllerAt(k.ProcRoot, t, j)
+	return err
+}
+
+func recoveryControllerAt(proc string, t hostguard.FenceTarget, j hostbox.StopKernelJournal) (string, error) {
+	if j.ControllerPID <= 0 || j.ProcessStart == "" || !sameStopSession(j.Target, t) {
+		return "", ErrClaimStopIdentity
+	}
+	boot, err := os.ReadFile(filepath.Join(proc, "sys/kernel/random/boot_id"))
+	if err != nil {
+		return "", err
+	}
+	observed := strings.TrimSpace(string(boot))
+	if observed == "" {
+		return "", ErrClaimStopIdentity
+	}
+	if observed != t.BootID {
+		return observed, nil
+	}
+	raw, err := os.ReadFile(filepath.Join(proc, fmt.Sprint(j.ControllerPID), "stat"))
+	if errors.Is(err, os.ErrNotExist) {
+		return observed, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	i := strings.LastIndexByte(string(raw), ')')
+	if i < 0 {
+		return "", ErrClaimStopIdentity
+	}
+	fields := strings.Fields(string(raw)[i+1:])
+	if len(fields) <= 19 {
+		return "", ErrClaimStopIdentity
+	}
+	if fields[19] == j.ProcessStart {
+		return "", ErrClaimStopControllerAlive
+	}
+	return observed, nil
 }

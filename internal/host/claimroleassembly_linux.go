@@ -136,6 +136,7 @@ func (a *ClaimRoleAssembly) Launch(ctx context.Context, o hostclaim.Observed, wo
 		return nil, hostwrite.ErrUnavailable
 	}
 	launch := *pre
+	launch.Spec = &hostbox.LaunchSpec{Identity: in.Identity, Executable: in.Executable, Digest: in.ExecutableSHA256, Args: append([]string(nil), in.Args...), Env: append([]string(nil), in.Env...)}
 	launch.Target, launch.Work, launch.Identity = target, work, in.Identity
 	var mu sync.Mutex
 	launch.Initialize = func(ctx context.Context) error {
@@ -184,6 +185,26 @@ func (a *ClaimRoleAssembly) Launch(ctx context.Context, o hostclaim.Observed, wo
 	}
 	launch.Executable = func(ctx context.Context, cmd *exec.Cmd) (*os.File, error) {
 		return verifiedClaimExecutable(ctx, cmd, in.Executable, in.ExecutableSHA256)
+	}
+	if a.Root != nil {
+		paths, err := claimIsolatedPaths(a.ManagedRoots, target.Host, in)
+		if err != nil {
+			return nil, err
+		}
+		// Root runs the unit on the build behind the host's live link. The
+		// agent pins that resolved file after verifying its digest; root
+		// verifies the same identity again and binds exactly that path.
+		resolved, err := filepath.EvalSymlinks(in.Executable)
+		if err != nil {
+			return nil, err
+		}
+		launch.Root, launch.LaunchDir, launch.RunDir, launch.LogSocket, launch.MemoryMax = a.Root, paths.LaunchDir, paths.RunDir, paths.LogSocket, paths.MemoryMax
+		launch.Executable = func(ctx context.Context, cmd *exec.Cmd) (*os.File, error) {
+			if cmd == nil || cmd.Path != in.Executable {
+				return nil, hostwrite.ErrUnavailable
+			}
+			return verifiedClaimExecutable(ctx, exec.Command(resolved), resolved, in.ExecutableSHA256)
+		}
 	}
 	return &launch, nil
 }
@@ -263,13 +284,6 @@ func claimReadyPeer(conn net.Conn, pid int) error {
 		return hostbox.ErrChanged
 	}
 	return nil
-}
-
-// Preflight refuses before retry reservation, admission or state preparation.
-// Nested exec uses main's systemd-backed isolated launcher. Neither that door
-// nor flat exec can carry a claim reservation yet.
-func (a *ClaimRoleAssembly) Preflight(context.Context, ClaimLaunchInputs) error {
-	return activator.ErrClaimIsolationUnavailable
 }
 
 func (a *ClaimRoleAssembly) PrepareState(ctx context.Context, o hostclaim.Observed, work hostwrite.Work, in ClaimLaunchInputs) error {

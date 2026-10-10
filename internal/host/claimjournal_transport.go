@@ -147,7 +147,7 @@ func (h ClaimRootHTTP) serveJournal(w http.ResponseWriter, r *http.Request, peer
 		// Completion can drain already issued work after admission or the claim
 		// changes. It still needs this live controller and an exact stored item;
 		// none of these operations creates a reservation or producer.
-		settlement := q.Op == "complete" || q.Op == "settled" || q.Op == "started"
+		settlement := q.Op == "close-writers" || q.Op == "complete" || q.Op == "settled" || q.Op == "started"
 		if !settlement {
 			current, err := hostclaim.Read(r.Context(), h.Stop.Coordinator.Evidence, target.Host)
 			if err != nil {
@@ -166,6 +166,10 @@ func (h ClaimRootHTTP) serveJournal(w http.ResponseWriter, r *http.Request, peer
 			}
 		}
 	}
+	if err := validateClaimJournalContainment(r.Context(), q, h.Journals.Launches); err != nil {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	if q.Op == "inventory-write" {
 		if h.Reconcile.Registry == nil {
 			w.WriteHeader(http.StatusForbidden)
@@ -181,7 +185,14 @@ func (h ClaimRootHTTP) serveJournal(w http.ResponseWriter, r *http.Request, peer
 			return
 		}
 	}
-	out, err := h.Journals.Execute(r.Context(), owner, q)
+	var out hostbox.JournalResponse
+	var err error
+	execute := func() error { var e error; out, e = h.Journals.Execute(r.Context(), owner, q); return e }
+	if q.Op == "close-writers" {
+		err = h.Stop.Coordinator.Guard.WithLocal(r.Context(), target.Host, execute)
+	} else {
+		err = execute()
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, sql.ErrNoRows):

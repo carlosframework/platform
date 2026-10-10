@@ -57,7 +57,8 @@ func TestClaimStopServingRefusesDifferentHolderScope(t *testing.T) {
 	}
 	c, req := servingStopFixture(t)
 	req.WriterSession = 0
-	if _, err := c.FenceAndStop(t.Context(), req); err == nil || !strings.Contains(err.Error(), "Plan 5 positive complete no-process witness") {
-		t.Fatalf("session-zero missing witness = %v", err)
+	// A holder past session zero never takes the no-process witness (R4).
+	if _, err := c.FenceAndStop(t.Context(), req); err == nil {
+		t.Fatal("a session-zero request stopped a holder at session 13")
 	}
 }

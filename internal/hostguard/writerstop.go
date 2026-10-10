@@ -34,12 +34,16 @@ func writerStop(obligation string) bool {
 // first probe, whose predecessor is the source's session on another box, is
 // never box's writer here.
 func LandingWriter(c *hostclaim.Claim, box string) (hostclaim.AdmissionRecord, bool) {
+	return operationWriter(c, box, hostclaim.KindLanding)
+}
+
+func operationWriter(c *hostclaim.Claim, box, kind string) (hostclaim.AdmissionRecord, bool) {
 	if c == nil || c.Holder == nil || box == "" || c.Holder.Session == 0 {
 		return hostclaim.AdmissionRecord{}, false
 	}
 	h := c.Holder
-	if c.Op.Kind != hostclaim.KindLanding || c.Op.ID == "" || c.Op.Exec != box || h.WriterBox != box ||
-		!hostclaim.SessionPhase(hostclaim.KindLanding, c.Op.Phase) {
+	if c.Op.Kind != kind || c.Op.ID == "" || c.Op.Exec != box || h.WriterBox != box ||
+		!hostclaim.SessionPhase(kind, c.Op.Phase) {
 		return hostclaim.AdmissionRecord{}, false
 	}
 	var found hostclaim.AdmissionRecord
@@ -61,7 +65,16 @@ func LandingWriter(c *hostclaim.Claim, box string) (hostclaim.AdmissionRecord, b
 // LandingWriter holds, the session was admitted in region, and no chore of
 // the claim carries the same id. Any other claim has no writer stop.
 func LandingWriterStop(c *hostclaim.Claim, box, region string) (string, bool) {
-	a, ok := LandingWriter(c, box)
+	return operationWriterStop(c, box, region, hostclaim.KindLanding)
+}
+
+// RelocationWriterStop authorizes only this box's admitted relocation writer.
+func RelocationWriterStop(c *hostclaim.Claim, box, region string) (string, bool) {
+	return operationWriterStop(c, box, region, hostclaim.KindRelocating)
+}
+
+func operationWriterStop(c *hostclaim.Claim, box, region, kind string) (string, bool) {
+	a, ok := operationWriter(c, box, kind)
 	if !ok || region == "" || a.Region != region {
 		return "", false
 	}

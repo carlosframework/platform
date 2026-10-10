@@ -47,6 +47,52 @@ func (m ClaimMovesOwners) zero() bool {
 	return m.Inputs == nil && m.AdmissionEvidence == nil && m.PublicationEvidence == nil && m.Operations == nil && m.ProbeReady == nil
 }
 
+// ClaimRelocationOwners is region HA's owner set for the relocating kind
+// (claim Plan 11 R1, R8). Inputs is region HA's host.RelocationWakeInputs;
+// with the admission and publication evidence it is one ClaimKindOwners
+// family, exactly as the moves owners are. Operations is the relocation's
+// attempt journal for relocating/probing (D2's OperationAttempts contract).
+// ProbeReady replaces the claim's probe readiness check when set. Policy is
+// the typed hostbox.Policy.Relocation owner: it runs only after the claim's
+// own relocating gate passed, so it can only refuse. The dispatcher hands
+// these owners only relocating observations at a phase of the relocating
+// session row, and only with CARLOS_HOST_CLAIM, CARLOS_MOVES_PHASE1 and
+// CARLOS_REGION_HA all on.
+type ClaimRelocationOwners struct {
+	// These hooks verify relocation's source release and target installation.
+	BeforeAdmission func(context.Context, hostclaim.Observed) error
+	AfterAdmission  func(context.Context, hostclaim.Observed, hostclaim.Observed) error
+	ClaimKindOwners
+	Operations OperationAttempts
+	ProbeReady ClaimProbeReadiness
+	Policy     func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error
+}
+
+func (r ClaimRelocationOwners) zero() bool {
+	return r.BeforeAdmission == nil && r.AfterAdmission == nil && r.Inputs == nil && r.AdmissionEvidence == nil && r.PublicationEvidence == nil && r.Operations == nil && r.ProbeReady == nil && r.Policy == nil
+}
+
+// claimRelocationRefusal is the typed refusal for a relocating observation
+// whose owner set is bound but incomplete.
+func claimRelocationRefusal() error {
+	return &ClaimDependencyError{Contracts: []string{"region HA relocation wake inputs, attempt journal and policy"}}
+}
+
+// claimRelocationC1 decides whether region HA's relocation owners are bound.
+// They need the moves C1 integration (Group D: the session table, the fenced
+// publisher and the operation path) and CARLOS_REGION_HA on. Either off, or
+// no relocation owners, leaves relocating exactly as Plan 9 left it: refused.
+// A partial owner set refuses the whole assembly rather than half-wiring it.
+func claimRelocationC1(getenv func(string) string, movesC1 bool, r ClaimRelocationOwners) (bool, error) {
+	if !movesC1 || getenv == nil || !regionHAEnabled(getenv) || r.zero() {
+		return false, nil
+	}
+	if !r.complete() || r.Operations == nil || r.Policy == nil || r.BeforeAdmission == nil || r.AfterAdmission == nil {
+		return false, hostwrite.ErrUnavailable
+	}
+	return true, nil
+}
+
 // ClaimServingLaunch is the exact launch the serving exec path would run for
 // a route: the live executable and its digest, its arguments and composed
 // environment, the cgroup limit, the live version, and the config and
@@ -58,6 +104,9 @@ type ClaimServingLaunch struct {
 	Args, Env        []string
 	Version          string
 	Limit            cgroup.Limit
+	// Roles are the processes the real start spawns: "main", plus "seed"
+	// and "sidecar" when the route carries them. Nil means main alone.
+	Roles []string
 }
 
 // ClaimMarkerStore writes generation.json conditionally (moves §5.1, claim
@@ -129,11 +178,16 @@ func claimMovesKind(kind string) bool {
 
 // ClaimOwnerDispatch routes every owner call by the observed claim's op kind:
 // serving to the claim's own serving owners, the four move kinds to the
-// moves owners. Moves nil keeps every move kind refused; any other kind is
-// refused as unsupported.
+// moves owners, relocating to region HA's typed Relocation entry (claim Plan
+// 11 R1). Moves nil keeps every move kind refused. Relocation nil keeps
+// relocating unsupported, as before Plan 11; bound, it receives relocating
+// observations only at a phase of the relocating session row (probing, and
+// the passed probe's session serving), and every other relocating phase is
+// refused before any owner runs. Any other kind is refused as unsupported.
 type ClaimOwnerDispatch struct {
-	Serving ClaimKindOwners
-	Moves   *ClaimKindOwners
+	Serving    ClaimKindOwners
+	Moves      *ClaimKindOwners
+	Relocation *ClaimKindOwners
 }
 
 func (d ClaimOwnerDispatch) owners(o hostclaim.Observed) (ClaimKindOwners, error) {
@@ -151,6 +205,14 @@ func (d ClaimOwnerDispatch) owners(o hostclaim.Observed) (ClaimKindOwners, error
 			return ClaimKindOwners{}, claimOperationRefusal()
 		}
 		return *d.Moves, nil
+	case kind == hostclaim.KindRelocating && d.Relocation != nil:
+		if !d.Relocation.complete() {
+			return ClaimKindOwners{}, claimRelocationRefusal()
+		}
+		if !hostclaim.SessionPhase(hostclaim.KindRelocating, o.Claim.Op.Phase) {
+			return ClaimKindOwners{}, hostbox.ErrChanged
+		}
+		return *d.Relocation, nil
 	}
 	return ClaimKindOwners{}, hostbox.ErrUnsupported
 }
@@ -329,7 +391,11 @@ func (s *claimServingOwners) Select(ctx context.Context, rt registry.Route, o ho
 	if !claimFreshGeneration(h, generation) {
 		return ClaimLaunchInputs{}, hostwrite.ErrUnavailable
 	}
-	in := ClaimLaunchInputs{Roles: []string{"main"}, Identity: l.Identity, Executable: l.Executable, ExecutableSHA256: l.ExecutableSHA256, Args: append([]string(nil), l.Args...), Env: append([]string(nil), l.Env...), DBPath: rt.DBPath, Version: l.Version, Limit: l.Limit,
+	roles := append([]string(nil), l.Roles...)
+	if len(roles) == 0 {
+		roles = []string{"main"}
+	}
+	in := ClaimLaunchInputs{Roles: roles, Identity: l.Identity, Executable: l.Executable, ExecutableSHA256: l.ExecutableSHA256, Args: append([]string(nil), l.Args...), Env: append([]string(nil), l.Env...), DBPath: rt.DBPath, Version: l.Version, Limit: l.Limit,
 		Admission: hostclaim.Admission{ObservedSession: h.Session, ObservedGeneration: h.Generation, Box: s.Box, Mode: "cold", NewGeneration: generation, Region: s.Region}}
 	if claimEmptyBootstrap(h) {
 		in.Empty = true

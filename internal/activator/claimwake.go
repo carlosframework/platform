@@ -369,7 +369,7 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 		// of the build: it is the admission's, never the build's failure.
 		startErr = claimAdmission(startErr, reached)
 
-		p := newClaimProcess(cmd, prepared)
+		p := newClaimProcessFor(cmd, prepared, s.RoleLauncher.Root != nil)
 		p.settle = settled
 		p.bindProducer(producer)
 		if startErr == nil {
@@ -492,8 +492,12 @@ type claimProcess struct {
 	done            chan struct{}
 	mu              sync.Mutex
 	drained, closed bool
-	settle          func(context.Context) error
-	producerFinish  func(error)
+	// root marks a role root launched in an isolated unit: the agent holds
+	// no containment, settle is root's stop of the reservation, and done
+	// follows the unit's main process through a pidfd.
+	root           bool
+	settle         func(context.Context) error
+	producerFinish func(error)
 }
 
 func newClaimProcess(cmd *exec.Cmd, p *cgroup.Prepared) *claimProcess {
@@ -521,6 +525,9 @@ func (p *claimProcess) Stop(ctx context.Context) error {
 	defer p.mu.Unlock()
 	if p.closed {
 		return nil
+	}
+	if p.root {
+		return p.stopRoot(ctx)
 	}
 	if p.prepared == nil {
 		if p.cmd != nil && p.cmd.Process != nil {

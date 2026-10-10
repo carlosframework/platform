@@ -48,6 +48,10 @@ func RunInstanceControl(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	handler, err = WithProductionClaimLaunch(startup, handler)
+	if err != nil {
+		log.Fatal(err)
+	}
 	recovery, ok := handler.(interface{ RecoverPending(context.Context) error })
 	if !ok {
 		log.Fatal(ErrClaimStopUnavailable)

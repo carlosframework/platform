@@ -18,8 +18,7 @@ import (
 // completed fence receipt for the predecessor session.
 func claimAdmissionHandover(box string, local, crossBox func(context.Context, hostclaim.Observed, hostclaim.Observed) error) func(context.Context, hostclaim.Observed, hostclaim.Observed) error {
 	return func(ctx context.Context, prior, admitted hostclaim.Observed) error {
-		if crossBox != nil && prior.Claim != nil && prior.Claim.Holder != nil && prior.Claim.Op.Kind == hostclaim.KindLanding &&
-			prior.Claim.Holder.WriterBox != "" && prior.Claim.Holder.WriterBox != box {
+		if crossBox != nil && claimRemotePredecessor(prior, box) {
 			return crossBox(ctx, prior, admitted)
 		}
 		return local(ctx, prior, admitted)
@@ -132,9 +131,45 @@ func (h claimCrossBoxHandover) Before(ctx context.Context, prior hostclaim.Obser
 // for a predecessor that ran on another box. All other shapes keep Stop.
 func claimPredecessorStop(w *ClaimWakeAssembly, box string, crossBox func(context.Context, hostclaim.Observed) error) func(context.Context, hostclaim.Observed) error {
 	return func(ctx context.Context, prior hostclaim.Observed) error {
-		if crossBox != nil && prior.Claim != nil && prior.Claim.Holder != nil && prior.Claim.Op.Kind == hostclaim.KindLanding && prior.Claim.Holder.WriterBox != "" && prior.Claim.Holder.WriterBox != box {
+		if crossBox != nil && claimRemotePredecessor(prior, box) {
 			return crossBox(ctx, prior)
 		}
 		return w.Stop(ctx, prior)
 	}
+}
+
+// wireClaimAdmission routes the source proof to its operation owner before
+// lease acquisition and checks the target installation after admission.
+func wireClaimAdmission(w *ClaimWakeAssembly, box string, local func(context.Context, hostclaim.Observed, hostclaim.Observed) error, landing claimCrossBoxHandover, relocation *ClaimRelocationOwners) {
+	before := landing.Before
+	after := landing.After
+	if relocation != nil {
+		before = func(ctx context.Context, prior hostclaim.Observed) error {
+			if prior.Claim.Op.Kind != hostclaim.KindRelocating {
+				return landing.Before(ctx, prior)
+			}
+			if relocation.BeforeAdmission == nil || prior.Claim.Op.Exec != box || prior.Claim.Op.Phase != "probing" {
+				return hostbox.ErrChanged
+			}
+			return relocation.BeforeAdmission(ctx, prior)
+		}
+		after = func(ctx context.Context, prior, admitted hostclaim.Observed) error {
+			if prior.Claim.Op.Kind != hostclaim.KindRelocating {
+				return landing.After(ctx, prior, admitted)
+			}
+			if relocation.AfterAdmission == nil || prior.Claim.Op.Exec != box || prior.Claim.Op.Phase != "probing" {
+				return hostbox.ErrChanged
+			}
+			return relocation.AfterAdmission(ctx, prior, admitted)
+		}
+	}
+	w.BeforeAdmission = claimPredecessorStop(w, box, before)
+	w.AfterAdmission = claimAdmissionHandover(box, local, after)
+}
+
+func claimRemotePredecessor(prior hostclaim.Observed, box string) bool {
+	if prior.Claim == nil || prior.Claim.Holder == nil || prior.Claim.Holder.WriterBox == box {
+		return false
+	}
+	return prior.Claim.Op.Kind == hostclaim.KindRelocating || (prior.Claim.Op.Kind == hostclaim.KindLanding && prior.Claim.Holder.WriterBox != "")
 }

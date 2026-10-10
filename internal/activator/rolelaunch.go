@@ -21,15 +21,33 @@ type RoleProducer struct {
 	Finish  func(error)
 }
 
+// RootRoleLauncher is the agent's client of the reservation-bearing
+// isolated root launch protocol (claim Plan 11, R10). Root, not the agent,
+// executes the role, in main's isolated instance unit.
+type RootRoleLauncher interface {
+	Capability(context.Context) (string, error)
+	Launch(context.Context, hostbox.RoleLaunchRequest) (hostbox.RoleLaunchGrant, error)
+	Stop(context.Context, hostbox.RoleLaunchRequest) error
+}
+
 type RoleLaunch struct {
-	RegisterProducer func(context.Context, string) (RoleProducer, error)
-	Initialize       func(context.Context) error
-	Parent           *cgroup.Prepared
-	ParentPath       string
-	CgroupRoot       string
-	Target           hostguard.FenceTarget
-	Work             hostwrite.Work
-	Identity         hostwrite.Identity
-	Journal          *hostbox.LaunchJournal
-	Executable       func(context.Context, *exec.Cmd) (*os.File, error)
+	Spec *hostbox.LaunchSpec
+	// Root carries a reservation to root's isolated launcher. Nil keeps
+	// every claimed launch refused.
+	Root RootRoleLauncher
+	// LaunchDir is the instance directory the isolated unit binds and runs
+	// in; RunDir holds the app socket; LogSocket is the unit's stdout
+	// socket; MemoryMax is the host slice tier.
+	LaunchDir, RunDir, LogSocket string
+	MemoryMax                    int64
+	RegisterProducer             func(context.Context, string) (RoleProducer, error)
+	Initialize                   func(context.Context) error
+	Parent                       *cgroup.Prepared
+	ParentPath                   string
+	CgroupRoot                   string
+	Target                       hostguard.FenceTarget
+	Work                         hostwrite.Work
+	Identity                     hostwrite.Identity
+	Journal                      *hostbox.LaunchJournal
+	Executable                   func(context.Context, *exec.Cmd) (*os.File, error)
 }

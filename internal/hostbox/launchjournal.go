@@ -28,6 +28,7 @@ type LaunchReservation struct {
 	PID                                                 int
 }
 type LaunchInventory struct {
+	WritersClosed bool               `json:"writers_closed,omitempty"`
 	Completed     ProducerCompletion `json:",omitzero"`
 	ControllerPID int
 	ProcessStart  string
@@ -102,7 +103,7 @@ func (j *LaunchJournal) Create(ctx context.Context, in LaunchInventory) error {
 	if err := journalIdentity(j.path, j.identity); err != nil {
 		return err
 	}
-	if in.Completed != (ProducerCompletion{}) || !validLaunchOwner(in.Target) || in.ControllerPID <= 0 || in.ProcessStart == "" || len(in.Groups) == 0 || (len(in.Files) == 0 && !in.NoState) || len(in.Reservations) != 0 {
+	if in.WritersClosed || in.Completed != (ProducerCompletion{}) || !validLaunchOwner(in.Target) || in.ControllerPID <= 0 || in.ProcessStart == "" || len(in.Groups) == 0 || (len(in.Files) == 0 && !in.NoState) || len(in.Reservations) != 0 {
 		return ErrUnsupported
 	}
 	body, err := json.Marshal(in)

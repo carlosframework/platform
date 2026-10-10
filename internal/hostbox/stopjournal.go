@@ -12,16 +12,18 @@ type StopCgroupIdentity struct {
 	InvocationID  string
 }
 type StopKernelJournal struct {
-	Completed     ProducerCompletion `json:",omitzero"`
-	ControllerPID int
-	ProcessStart  string
-	V             int
-	Target        hostguard.FenceTarget
-	Settled       bool
-	PendingRoles  bool
-	Cgroups       []StopCgroupIdentity
-	Files         []StopFileIdentity
-	ProducerIDs   []string
+	WritersClosed      bool
+	UnitReservationIDs []string
+	Completed          ProducerCompletion `json:",omitzero"`
+	ControllerPID      int
+	ProcessStart       string
+	V                  int
+	Target             hostguard.FenceTarget
+	Settled            bool
+	PendingRoles       bool
+	Cgroups            []StopCgroupIdentity
+	Files              []StopFileIdentity
+	ProducerIDs        []string
 }
 type StopKernelJournalReader interface {
 	ReadStopKernelJournal(context.Context, hostguard.FenceTarget) (StopKernelJournal, error)

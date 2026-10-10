@@ -11,6 +11,13 @@ const (
 	PhaseLandingCommitted = PhaseCommitted
 )
 
+// The relocating phases an admitted writer session lives through (claim §4,
+// region HA §5.8): the target's probe in probing, then serving.
+const (
+	PhaseRelocatingProbing = "probing"
+	PhaseRelocatingServing = "serving"
+)
+
 // sessionSteps is the forward-step table for an admitted writer session
 // (claim Plan 9 D1, the moves ruling H3 option A). The session's selection
 // binds op id, kind, session, stamp and generation, not phase. A phase change
@@ -22,8 +29,14 @@ const (
 // commit and the open (moves §7.9 step 2: "the target serves on the session
 // its probe was admitted with"; §7.14's rows "landing: probing, probed" and
 // "landing, committed, not yet finalized" share the flip's op.exec handover).
+//
+// relocating: the target's cold probe is admitted in probing and, once the
+// probe passes, serves on that same session in the op's serving phase (claim
+// §4's relocating phase table, claim Plan 11 R1). probe-failed is not on the
+// row: a failed probe's session ends.
 var sessionSteps = map[string][]string{
-	KindLanding: {PhaseLandingProbing, PhaseLandingProbed, PhaseLandingCommitted},
+	KindLanding:    {PhaseLandingProbing, PhaseLandingProbed, PhaseLandingCommitted},
+	KindRelocating: {PhaseRelocatingProbing, PhaseRelocatingServing},
 }
 
 // SessionContinues reports whether a writer session last checked while the op

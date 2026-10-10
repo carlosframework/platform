@@ -43,6 +43,10 @@ func AdmitWriter(in Admission) func(*Claim) error {
 		switch c.Op.Kind {
 		case KindCreating, KindDeleting, KindParking, KindPurging, KindPlacing:
 			return fmt.Errorf("%w: op kind %q cannot admit a writer", ErrWrongState, c.Op.Kind)
+		case KindRelocating:
+			if err := relocatingAdmission(c, in); err != nil {
+				return err
+			}
 		}
 		h := c.Holder
 		if in.LossID != "" && !in.lossVerified {
@@ -160,6 +164,12 @@ func PublishGeneration(observedOpID, observedPhase string, observedSession uint6
 		switch c.Op.Kind {
 		case KindCreating, KindDeleting, KindParking, KindPurging, KindPlacing:
 			return ErrWrongState
+		case KindRelocating:
+			// §6.4a item 5: recognizing the kind grants nothing; only a
+			// phase where a relocating writer session lives may publish.
+			if !SessionPhase(KindRelocating, c.Op.Phase) {
+				return ErrWrongState
+			}
 		}
 		h := c.Holder
 		admitted := false
@@ -260,4 +270,23 @@ func CoverParkedPredecessors(observedOpID, observedPhase string, region string, 
 		}
 		return nil
 	}
+}
+
+// relocatingAdmission is §4's relocating phase table for a writer admission,
+// as claim Plan 11 accepted it (R1): only op.exec's cold probe, in probing,
+// of an operation that is not stuck. Every other phase admits no writer.
+// The source's admission in starting or releasing needs its admission-fence
+// authority, which no claim code supplies yet, so it stays refused; this
+// check only ever adds refusals to AdmitWriter's own.
+func relocatingAdmission(c *Claim, in Admission) error {
+	if c.Op.Journal["stuck"] != "" {
+		return fmt.Errorf("%w: relocation is stuck", ErrWrongState)
+	}
+	if c.Op.Phase != PhaseRelocatingProbing {
+		return fmt.Errorf("%w: relocating/%s admits no writer", ErrWrongState, c.Op.Phase)
+	}
+	if in.Mode != "cold" || in.Box != c.Op.Exec || in.Coverage != "" {
+		return fmt.Errorf("%w: a relocation probe is op.exec's cold admission", ErrWrongState)
+	}
+	return nil
 }

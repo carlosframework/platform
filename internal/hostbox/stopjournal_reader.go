@@ -16,8 +16,11 @@ func launchStopKernelJournal(in LaunchInventory, target hostguard.FenceTarget) (
 	if !in.Completed.Valid() || !SameLaunchOwner(in.Target, target) || (!in.NoState && len(in.Files) == 0) {
 		return StopKernelJournal{}, ErrTypedInventory
 	}
-	out := StopKernelJournal{Completed: in.Completed, ControllerPID: in.ControllerPID, ProcessStart: in.ProcessStart, V: 1, Target: in.Target, Settled: true, ProducerIDs: append([]string{}, in.ProducerIDs...)}
+	out := StopKernelJournal{WritersClosed: in.WritersClosed, Completed: in.Completed, ControllerPID: in.ControllerPID, ProcessStart: in.ProcessStart, V: 1, Target: in.Target, Settled: true, ProducerIDs: append([]string{}, in.ProducerIDs...)}
 	for _, r := range in.Reservations {
+		if IsUnitReservation(r) {
+			out.UnitReservationIDs = append(out.UnitReservationIDs, r.ID)
+		}
 		if r.State == "intended" {
 			out.PendingRoles = true
 		}
@@ -37,7 +40,7 @@ func launchStopKernelJournal(in LaunchInventory, target hostguard.FenceTarget) (
 func (j *LaunchJournal) SettleRecovered(ctx context.Context, target hostguard.FenceTarget) error {
 	return j.mutate(ctx, target, func(in *LaunchInventory) error {
 		for _, r := range in.Reservations {
-			if r.State == "intended" {
+			if r.State == "intended" || r.State == UnitIntended || r.State == UnitStarted {
 				return ErrTypedInventory
 			}
 		}

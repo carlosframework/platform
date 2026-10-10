@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"os"
 	"reflect"
 	"regexp"
 	"slices"
@@ -24,6 +25,7 @@ var token = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 type Cloud = boxid.Cloud
 type Box struct {
+	EnrolledAt         time.Time         `json:"enrolled_at,omitzero"`
 	CensusPublicKey    ed25519.PublicKey `json:"census_public_key,omitempty"`
 	Enrollment         string            `json:"enrollment"`
 	Namespace          string            `json:"namespace"`
@@ -38,6 +40,7 @@ type Box struct {
 	LossIDs            []string          `json:"loss_ids"`
 }
 type Console struct {
+	EnrolledAt       time.Time       `json:"enrolled_at,omitzero"`
 	Compute          *ComputeBinding `json:"compute,omitempty"`
 	Enrollment       string          `json:"enrollment"`
 	InstanceID       string          `json:"instance_id"`
@@ -187,6 +190,35 @@ func (d Directory) Lookup(ctx context.Context, box string) (hostquarantine.Actor
 func (d Directory) Replace(ctx context.Context, sg release.Signer, before Observed, next Roster) (Observed, error) {
 	if before.ETag == "" || before.Roster.Revision == math.MaxUint64 {
 		return Observed{}, ErrRoster
+	}
+	// Assign new enrollment times inside the signed roster CAS. Older entries
+	// keep an unknown time; replacing it with today's time would fabricate evidence.
+	next = Clone(next)
+	var now time.Time
+	if strings.TrimSpace(os.Getenv("CARLOS_HOST_CLAIM")) != "" {
+		now = time.Now().UTC()
+	}
+	for ref, b := range next.Boxes {
+		if _, exists := before.Roster.Boxes[ref]; !exists {
+			if !b.EnrolledAt.IsZero() {
+				return Observed{}, ErrRoster
+			}
+			b.EnrolledAt = now
+			next.Boxes[ref] = b
+		}
+	}
+	for id, c := range next.Consoles {
+		if old, exists := before.Roster.Consoles[id]; exists && old.Enrollment == c.Enrollment {
+			if !old.EnrolledAt.Equal(c.EnrolledAt) {
+				return Observed{}, ErrRoster
+			}
+		} else {
+			if !c.EnrolledAt.IsZero() {
+				return Observed{}, ErrRoster
+			}
+			c.EnrolledAt = now
+			next.Consoles[id] = c
+		}
 	}
 	if err := d.checkMembership(ctx, before.Roster, next); err != nil {
 		return Observed{}, err

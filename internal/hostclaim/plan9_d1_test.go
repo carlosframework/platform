@@ -29,7 +29,8 @@ func TestPlan9D1SessionStepsAreForwardOnlyAndPerKind(t *testing.T) {
 		{KindServing, "", "probed", false},
 		{KindRestoring, "probing", "probed", false},
 		{KindReverting, "probing", "probed", false},
-		{KindRelocating, "probing", "serving", false},
+		{KindRelocating, "probing", "serving", true}, // claim Plan 11's relocating row
+		{KindRelocating, "probing", "probe-failed", false},
 	} {
 		if got := SessionContinues(tc.kind, tc.from, tc.to); got != tc.want {
 			t.Errorf("SessionContinues(%s, %q, %q) = %v, want %v", tc.kind, tc.from, tc.to, got, tc.want)

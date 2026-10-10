@@ -155,7 +155,7 @@ func journalSend(ctx context.Context, call JournalCall, req JournalRequest, repl
 // JournalReadOrSettle identifies read-only operations and positive completion
 // of already issued work. It never includes creating a new producer or role.
 func JournalReadOrSettle(op string) bool {
-	return journalRead(op) || op == "started" || op == "settled" || op == "complete"
+	return journalRead(op) || op == "close-writers" || op == "started" || op == "settled" || op == "complete"
 }
 
 func journalRead(op string) bool {
@@ -217,6 +217,10 @@ func journalRequestDigest(req JournalRequest) string {
 	return hex.EncodeToString(sum[:])
 }
 func validateJournalRequest(q JournalRequest) error {
+	// The frozen request hash does not carry this root-only response field.
+	if q.Launch.WritersClosed {
+		return ErrTypedJournal
+	}
 	id, err := hex.DecodeString(q.ID)
 	if err != nil || len(id) != 16 {
 		return ErrTypedJournal
@@ -440,6 +444,8 @@ func (s *JournalService) Execute(ctx context.Context, peer string, q JournalRequ
 	ctx = context.WithValue(ctx, journalTransactionKey{}, tx)
 	ctx = context.WithValue(ctx, journalRequestKey{}, q.ID)
 	switch q.Op {
+	case "close-writers":
+		err = s.Launches.CloseWriters(ctx, q.Target)
 	case "create":
 		err = s.Launches.Create(ctx, q.Launch)
 	case "prelaunch":

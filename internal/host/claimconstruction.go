@@ -63,6 +63,15 @@ type ClaimOwnerBindings struct {
 	View                func(context.Context, hostclaim.Observed) (park.View, error)
 	Authorize           func(context.Context, hostclaim.Observed, hostclaim.Obligation) error
 	Close               func(context.Context) error
+
+	// Relocation is region HA's typed owner set for relocating, bound only
+	// with CARLOS_REGION_HA and the moves C1 integration on (claim Plan 11).
+	Relocation ClaimRelocationOwners
+	// PolicyRefusals are append-only policy checks (claim Plan 11, R8 as
+	// accepted): each runs after the whole base policy passed and can only
+	// refuse. They are fixed here, before the box identity is verified, and
+	// nothing later can remove or replace one.
+	PolicyRefusals []hostbox.PolicyRefusal
 }
 
 type ClaimOwnerProvider interface {
@@ -239,14 +248,18 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	}
 	roots := map[string]string{"data": r.DataDir, "opt": r.OptDir, "units": r.UnitsDir}
 	guard := hostguard.Guard{DataDir: r.DataDir, Claims: hostguard.StoreReader{Store: store}}
-	producers := &ClaimProducerSet{}
+	producers := &ClaimProducerSet{CloseWriters: launches.CloseWriters}
 	inputs, admissionEvidence, publicationEvidence := owners.Inputs, owners.AdmissionEvidence, owners.PublicationEvidence
 	var serving *claimServingOwners
 	var publisher ClaimFencedPublication
+	var groupD claimGroupD
 	if movesC1 {
 		serving = &claimServingOwners{Data: hostbox.RequestStore{Store: owners.Data, Check: func(ctx context.Context) error { _, err := owners.Identity.Verify(ctx); return err }}, Bucket: actor.Bucket, Region: actor.Region, Box: actor.Box, NewID: newID, Now: time.Now, Sources: owners.Serving}
-		movesOwners := owners.Moves.ClaimKindOwners
-		dispatch := ClaimOwnerDispatch{Serving: serving.owners(), Moves: &movesOwners}
+		groupD, err = claimGroupDWiring(claimEntryEnv(ctx), serving.owners(), owners.Moves, owners.Relocation)
+		if err != nil {
+			return nil, err
+		}
+		dispatch := groupD.Dispatch
 		inputs, admissionEvidence, publicationEvidence = dispatch, dispatch.AdmissionEvidence, dispatch.PublicationEvidence
 		publisher = dispatch
 	}
@@ -260,25 +273,27 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 		return producers.Ensure(target, processStart, launches.RecordProducer, launches.CompleteProducer)
 	}
 	wake.Roles = &ClaimRoleAssembly{Manager: r.Manager, Journal: launches, Inventory: inventory, ManagedRoots: roots, Identity: owners.Identity, BootID: strings.TrimSpace(string(boot)), ControllerID: controller}
-	var crossBox func(context.Context, hostclaim.Observed, hostclaim.Observed) error
+	if r.Mode == "agent" {
+		wake.Roles.Root = NewClaimRoleRootClient(controlsock.Path)
+	}
+	wake.AfterAdmission = coldAdmissionHook(guard, owners.Identity, controlsock.Path)
 	wake.RetireArtifacts = func(context.Context, hostclaim.Observed, ClaimLaunchInputs, string) error { return hostbox.ErrChanged }
 	if movesC1 {
 		handover := claimCrossBoxHandover{Guard: guard, Evidence: store, Box: actor.Box}
-		crossBox = handover.After
-		wake.BeforeAdmission = claimPredecessorStop(wake, actor.Box, handover.Before)
+		var relocation *ClaimRelocationOwners
+		if groupD.Dispatch.Relocation != nil {
+			relocation = &owners.Relocation
+		}
+		wireClaimAdmission(wake, actor.Box, wake.AfterAdmission, handover, relocation)
 		retirement := park.Local{Authorize: func(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
 			return owners.Authorize(ctx, hostclaim.Observed{Host: c.Host, Claim: c}, o)
 		}, Guard: guard, Claims: store, DataDir: r.DataDir, Box: actor.Box}
 		wake.RetireArtifacts = claimArtifactRetirement{Local: retirement, Continue: hostclaim.SessionContinues}.Retire
 		wake.RecoverArtifacts = claimArtifactRetirement{Local: retirement, Continue: hostclaim.SessionContinues}.Recover
 		wake.Continue = claimWakeContinue
-		wake.Operations = owners.Moves.Operations
-		wake.ProbeReady = owners.Moves.ProbeReady
-		if wake.ProbeReady == nil {
-			wake.ProbeReady = claimProbeSocketReady
-		}
+		wake.Operations = groupD.Operations
+		wake.ProbeReady = groupD.ProbeReady
 	}
-	wake.AfterAdmission = claimAdmissionHandover(actor.Box, coldAdmissionHook(guard, owners.Identity, controlsock.Path), crossBox)
 	wake.Retain = wake.retainCaptured
 	wake.ObserveLoss = func(o hostclaim.Observed, err error) { log.Printf("host claim lease loss for %s: %v", o.Host, err) }
 	wake.Retries = activator.ServingRetries{Claims: store, Box: actor.Box, Enrollment: actor.Enrollment, BootID: strings.TrimSpace(string(boot)), ControllerID: controller, Now: time.Now, NewID: newID}
@@ -312,7 +327,7 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	stop.Claims = hostguard.StoreReader{Store: store}
 	stop.Inventory = inventory
 	stop.NewID = newID
-	assembly := &ClaimAssembly{Journals: journals, cleanupEnrollment: owners.cleanupEnrollment, RetirementAuthority: owners.RetirementAuthority, SharedPaths: claimGlobalSharedPaths(r), Mode: r.Mode, Producers: producers, Launches: launches, ManagedRoots: roots, Reconcile: reconcile, RootJournal: launches, Controllers: owners.Controllers, Claims: store, Guard: guard, Identity: owners.Identity, Local: owners.Local, Policy: hostbox.Policy{Inputs: owners.InputPolicy, Moves: owners.MovesPolicy, Held: hostbox.RegistryHoldPolicy(r.Registry)}, Data: owners.Data, Wake: wake, Stop: stop, Evidence: owners.Evidence, LeaseSet: owners.LeaseSet, View: owners.View, Authorize: owners.Authorize, AdmissionEvidence: admissionEvidence, PublicationEvidence: publicationEvidence, NewID: newID}
+	assembly := &ClaimAssembly{Journals: journals, cleanupEnrollment: owners.cleanupEnrollment, RetirementAuthority: owners.RetirementAuthority, SharedPaths: claimGlobalSharedPaths(r), Mode: r.Mode, Producers: producers, Launches: launches, ManagedRoots: roots, Reconcile: reconcile, RootJournal: launches, Controllers: owners.Controllers, Claims: store, Guard: guard, Identity: owners.Identity, Local: owners.Local, Policy: hostbox.Policy{Inputs: owners.InputPolicy, Moves: owners.MovesPolicy, Relocation: groupD.Relocation, Held: hostbox.RegistryHoldPolicy(r.Registry)}.WithRefusals(owners.PolicyRefusals...), Data: owners.Data, Wake: wake, Stop: stop, Evidence: owners.Evidence, LeaseSet: owners.LeaseSet, View: owners.View, Authorize: owners.Authorize, AdmissionEvidence: admissionEvidence, PublicationEvidence: publicationEvidence, NewID: newID}
 	var closeMu sync.Mutex
 	closed := false
 	assembly.Close = func(ctx context.Context) error {
@@ -336,6 +351,46 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 		return errors.Join(inventory.Close(), launches.Close())
 	}
 	return assembly, nil
+}
+
+// claimGroupD is the moves C1 (claim Plan 9 Group D) owner wiring, with
+// region HA's relocation entry when it is bound (claim Plan 11).
+type claimGroupD struct {
+	Dispatch   ClaimOwnerDispatch
+	Operations OperationAttempts
+	ProbeReady ClaimProbeReadiness
+	Relocation func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error
+}
+
+// claimGroupDWiring builds the Group D owners once moves C1 is on. With the
+// relocation owners unbound it is exactly Plan 9's wiring: the moves owner
+// set, the moves attempt journal and probe check, and no relocation policy.
+// Bound, the dispatcher gains the typed Relocation entry, a router sends
+// landing attempts to moves and relocating attempts to region HA, and the
+// relocation policy owner is set.
+func claimGroupDWiring(getenv func(string) string, serving ClaimKindOwners, moves ClaimMovesOwners, relocation ClaimRelocationOwners) (claimGroupD, error) {
+	movesOwners := moves.ClaimKindOwners
+	movesReady := moves.ProbeReady
+	if movesReady == nil {
+		movesReady = claimProbeSocketReady
+	}
+	out := claimGroupD{Dispatch: ClaimOwnerDispatch{Serving: serving, Moves: &movesOwners}, Operations: moves.Operations, ProbeReady: movesReady}
+	bound, err := claimRelocationC1(getenv, true, relocation)
+	if err != nil || !bound {
+		return out, err
+	}
+	relocationOwners := relocation.ClaimKindOwners
+	relocationReady := relocation.ProbeReady
+	if relocationReady == nil {
+		relocationReady = claimProbeSocketReady
+	}
+	out.Dispatch.Relocation = &relocationOwners
+	out.Operations = claimOperationRouter{
+		hostclaim.KindLanding:    {Attempts: moves.Operations, ProbeReady: movesReady},
+		hostclaim.KindRelocating: {Attempts: relocation.Operations, ProbeReady: relocationReady},
+	}
+	out.Relocation = relocation.Policy
+	return out, nil
 }
 
 // claimRetireJournalDir is root's retirement and cold-handover journal

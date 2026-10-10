@@ -1,0 +1,129 @@
+package instancectl
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/carlosframework/platform/internal/safefile"
+)
+
+// ClaimExecPermit is root's one-launch reservation. SafeUntil is CLOCK_BOOTTIME
+// nanoseconds on BootID; the trampoline compares it immediately before ForkExec.
+type ClaimExecPermit struct {
+	Reservation, Inputs, BootID string
+	SafeUntil                   int64
+}
+
+func (p ClaimExecPermit) Valid() bool {
+	return p.Reservation != "" && p.Inputs != "" && p.BootID != "" && p.SafeUntil > 0
+}
+
+const ClaimExecSocket = "/run/carlos/claim-exec.sock"
+const ClaimExecSnapshot = "/run/carlos/claim-exec.json"
+const ClaimExecBootID = "/run/carlos/claim-boot-id"
+
+func (u ClaimUnits) StartReserved(ctx context.Context, in ClaimUnit, l Launch, p ClaimExecPermit, check func() error) (ClaimUnitStarted, error) {
+	if !p.Valid() || check == nil {
+		return ClaimUnitStarted{}, ErrClaimUnit
+	}
+	return u.start(ctx, in, &l, check, &p)
+}
+
+type claimExecGate struct {
+	listener *net.UnixListener
+	path     string
+	permit   ClaimExecPermit
+}
+
+// Keep the closed socket inode for ExecStopPost namespace setup. clearLaunch
+// removes it only after the unit has stopped and its cgroup is empty.
+func (g *claimExecGate) close() { g.listener.Close() }
+func (u ClaimUnits) prepareExecGate(ctx context.Context, host string, p ClaimExecPermit) (*claimExecGate, error) {
+	source, dropin, err := u.launchPaths(host)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	if err = safefile.WriteFile(filepath.Join(source, "permit.json"), raw, 0444); err != nil {
+		return nil, err
+	}
+	socket := filepath.Join(source, "exec.sock")
+	// An old socket is removed only after start proved the old unit stopped.
+	if err = safefile.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	ln, err := claimListenExecSocket(source)
+	if err != nil {
+		return nil, err
+	}
+	ln.SetUnlinkOnClose(false)
+	gate := &claimExecGate{ln, socket, p}
+	fail := func(e error) (*claimExecGate, error) { gate.close(); return nil, e }
+	// Host ancestry remains root-private; inside the namespace peer identity is
+	// checked against the pinned unit MainPID, never against a supplied PID.
+	body, err := safefile.ReadFile(filepath.Join(dropin, "60-claim-launch.conf"))
+	if err != nil {
+		return fail(err)
+	}
+	body = append(body, []byte("BindReadOnlyPaths="+socket+":"+ClaimExecSocket+"\nBindReadOnlyPaths="+filepath.Join(source, "permit.json")+":"+ClaimExecSnapshot+"\nBindReadOnlyPaths=/proc/sys/kernel/random/boot_id:"+ClaimExecBootID+"\nExecStart=\nExecStart="+SystemBinary+" instance-exec -claim-reservation="+ClaimExecSnapshot+" run %I\n")...)
+	if err = safefile.WriteFile(filepath.Join(dropin, "60-claim-launch.conf"), body, 0644); err != nil {
+		return fail(err)
+	}
+	if _, err = u.Systemctl(ctx, "daemon-reload"); err != nil {
+		return fail(err)
+	}
+	return gate, nil
+}
+
+func (g *claimExecGate) authorize(ctx context.Context, u ClaimUnits, s ClaimUnitStarted, check func() error) error {
+	deadline := time.Now().Add(u.budget())
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if err := g.listener.SetDeadline(deadline); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { g.listener.Close() })
+	defer stop()
+	conn, err := g.listener.AcceptUnix()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	closeOnCancel := context.AfterFunc(ctx, func() { conn.Close() })
+	defer closeOnCancel()
+	if err = conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+	if err = claimExecPeer(conn, s.MainPID); err != nil {
+		return err
+	}
+	if err = u.Same(ctx, s); err != nil {
+		return err
+	}
+	var asked ClaimExecPermit
+	dec := json.NewDecoder(io.LimitReader(conn, 4096))
+	if err = dec.Decode(&asked); err != nil {
+		return err
+	}
+	if asked != g.permit {
+		return ErrClaimUnit
+	}
+	if err = check(); err != nil {
+		return err
+	}
+	if err = u.Same(ctx, s); err != nil {
+		return err
+	}
+	// One connection, one permit. Closing/restarting root cannot replay it.
+	return json.NewEncoder(conn).Encode(g.permit)
+}

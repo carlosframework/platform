@@ -20,6 +20,7 @@ type ClaimLaunchSnapshot struct {
 	Identity                    hostwrite.Identity
 	Executable, SHA256, Version string
 	Args, Env                   []string
+	Roles                       []string
 	Limit                       cgroup.Limit
 }
 
@@ -42,6 +43,9 @@ func (b *ExecBackend) EnsureClaimAdminToken(ctx context.Context, rt registry.Rou
 	}
 	if !claimLaunchRoute(rt) {
 		return hostwrite.ErrUnavailable
+	}
+	if err := b.claimLaunchShape(rt); err != nil {
+		return err
 	}
 	vars, err := b.instanceEnv(rt)
 	if err != nil {
@@ -69,6 +73,9 @@ func (b *ExecBackend) SnapshotClaimLaunch(ctx context.Context, rt registry.Route
 	}
 	if !claimLaunchRoute(rt) {
 		return out, hostwrite.ErrUnavailable
+	}
+	if err := b.claimLaunchShape(rt); err != nil {
+		return out, err
 	}
 	vars, err := b.instanceEnv(rt)
 	if err != nil {
@@ -100,6 +107,10 @@ func (b *ExecBackend) SnapshotClaimLaunch(ctx context.Context, rt registry.Route
 	out.Version, err = b.LiveVersion(rt.Host)
 	if err != nil || out.Version == "" {
 		return out, hostwrite.ErrUnavailable
+	}
+	out.Roles, err = b.ClaimLaunchRoles(rt)
+	if err != nil {
+		return out, err
 	}
 	out.Args = []string{"--socket", rt.Socket, "--db", rt.DBPath}
 	out.Env = childEnv(b.agentOwnedVars(rt, "", vars, false))

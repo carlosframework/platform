@@ -101,8 +101,12 @@ func TestClaimKernelPositiveRebootReconstructsEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := hostguard.FenceTarget{Host: "shop.example", Incarnation: "inc", Stamp: 11, Session: 13, Box: "box", Enrollment: "enroll", BootID: "old-boot", ControllerID: "old-controller", FenceID: "fence"}
-	journal := &rebootJournalFixture{j: hostbox.StopKernelJournal{V: 1, Target: target, ControllerPID: 42, ProcessStart: "old-start", Cgroups: []hostbox.StopCgroupIdentity{{RelativePath: "host", Device: 1, Inode: 2}, {RelativePath: "host/main", Device: 1, Inode: 3}}}}
-	kernel := LinuxStopKernel{Journal: journal, CgroupRoot: root, ProcRoot: proc, ManagedRoots: map[string]string{"data": t.TempDir()}}
+	parent, err := claimContainmentParent("/sys/fs/cgroup/system.slice/carlos-edge.service", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := &rebootJournalFixture{j: hostbox.StopKernelJournal{V: 1, Target: target, ControllerPID: 42, ProcessStart: "old-start", Cgroups: []hostbox.StopCgroupIdentity{{RelativePath: parent, Device: 1, Inode: 2}, {RelativePath: parent + "/role-main", Device: 1, Inode: 3, InvocationID: "main"}}}}
+	kernel := LinuxStopKernel{AgentCgroup: func(context.Context) (string, error) { return "/sys/fs/cgroup/system.slice/carlos-edge.service", nil }, Journal: journal, CgroupRoot: root, ProcRoot: proc, ManagedRoots: map[string]string{"data": t.TempDir()}}
 	inventory := StopInventory{Complete: true, Host: target.Host, Incarnation: target.Incarnation, InstallationStamp: target.Stamp}
 	evidence, ack, err := kernel.recoverAfterReboot(t.Context(), target, inventory, journal.j, "new-boot", journal)
 	if err != nil {
@@ -117,7 +121,7 @@ func TestClaimKernelPositiveRebootReconstructsEvidence(t *testing.T) {
 	if _, err := scanStopCgroups(t.Context(), root, journal.j.Cgroups); err == nil {
 		t.Fatal("same-boot missing containment accepted")
 	}
-	if err := os.Mkdir(filepath.Join(root, "host"), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, parent), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := kernel.recoverAfterReboot(t.Context(), target, inventory, journal.j, "new-boot", journal); err == nil {
