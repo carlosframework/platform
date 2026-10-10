@@ -281,6 +281,13 @@ func restoreLTXFixture(t *testing.T, value string, level int, min, max ltx.TXID)
 	if err = db.Close(); err != nil {
 		t.Fatal(err)
 	}
+	return ltxFromDBFile(t, path, level, min, max)
+}
+
+// ltxFromDBFile cuts the database file at path into one LTX object and
+// returns its key, bytes and file checksum.
+func ltxFromDBFile(t *testing.T, path string, level int, min, max ltx.TXID) (string, []byte, uint64) {
+	t.Helper()
 	raw := mustRead(t, path)
 	pageSize := int(binary.BigEndian.Uint16(raw[16:18]))
 	if pageSize == 1 {

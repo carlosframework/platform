@@ -93,7 +93,12 @@ func (r ColdRestore) Install(ctx context.Context, dbPath string, plan *genselect
 			return err
 		}
 		_ = os.Remove(tmpPath) // Litestream requires an absent output.
-		defer os.Remove(tmpPath)
+		// The check below opens the temp database read-only; a restored database
+		// is in WAL mode, so that open attaches a -wal and a -shm it cannot
+		// delete on close. Remove exactly the names derived from this restore's
+		// own temp path, never a glob: another restore's .restore-* files may be
+		// in flight beside it.
+		defer removeRestoreTemp(tmpPath)
 		client := &pinnedClient{files: files}
 		replica := litestream.NewReplicaWithClient(nil, client)
 		opt := litestream.NewRestoreOptions()
@@ -126,6 +131,9 @@ func (r ColdRestore) Install(ctx context.Context, dbPath string, plan *genselect
 		if err := lease.CheckDBContext(ctx, tmpPath); err != nil {
 			return fmt.Errorf("check restored database: %w", err)
 		}
+		// The check may attach a WAL and a shared-memory file; neither is part
+		// of the restore's result and neither may follow the rename.
+		removeRestoreSidecars(tmpPath)
 		if err := syncFile(tmpPath); err != nil {
 			return err
 		}
@@ -185,6 +193,22 @@ func (r ColdRestore) InstallEmpty(ctx context.Context, dbPath string, authority 
 
 func safeGeneration(s string) bool {
 	return s != "" && s != "." && s != ".." && !strings.ContainsAny(s, "/\\\x00\r\n")
+}
+
+// removeRestoreSidecars removes the -wal and -shm files a check of the temp
+// database at tmpPath may have attached. Best effort, as in
+// moves.BuildGeneration: a name that is already absent is the normal case.
+func removeRestoreSidecars(tmpPath string) {
+	for _, p := range []string{tmpPath + "-wal", tmpPath + "-shm"} {
+		_ = os.Remove(p)
+	}
+}
+
+// removeRestoreTemp is the failure-path cleanup: the temp database and its
+// sidecars, by the names this restore derived and no others.
+func removeRestoreTemp(tmpPath string) {
+	_ = os.Remove(tmpPath)
+	removeRestoreSidecars(tmpPath)
 }
 
 func purgeDB(path string) error {
