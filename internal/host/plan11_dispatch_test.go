@@ -166,6 +166,11 @@ func TestPlan11GroupDWiringIsPlan9sWithRelocationUnbound(t *testing.T) {
 	if router[hostclaim.KindRelocating].ProbeReady == nil || router[hostclaim.KindLanding].ProbeReady == nil {
 		t.Fatal("probe readiness defaults to the socket check")
 	}
+	for _, kind := range []string{hostclaim.KindReverting, hostclaim.KindRestoring} {
+		if router[kind].Attempts != OperationAttempts(movesAttempts) || router[kind].ProbeReady == nil {
+			t.Fatalf("recovery owner missing with relocation enabled: %s", kind)
+		}
+	}
 	if _, err := claimGroupDWiring(plan11Env("1", "1"), serving, moves, ClaimRelocationOwners{Operations: reloc.Operations}); !errors.Is(err, hostwrite.ErrUnavailable) {
 		t.Fatalf("partial relocation set: %v", err)
 	}
@@ -221,7 +226,7 @@ func TestPlan11WakeOperationOwnerAndProbeAction(t *testing.T) {
 	if ops, r := w.operationOwner(plan9D5Kind(hostclaim.KindLanding)); ops != OperationAttempts(moves) || r == nil {
 		t.Fatal("plan 9 landing owner")
 	}
-	for _, o := range []hostclaim.Observed{plan11Relocating("probing"), plan9D5Kind(hostclaim.KindRestoring), plan9D5Kind(hostclaim.KindServing), {}} {
+	for _, o := range []hostclaim.Observed{plan11Relocating("probing"), plan9D5Kind(hostclaim.KindServing), {}} {
 		if ops, r := w.operationOwner(o); ops != nil || r != nil {
 			t.Fatalf("%+v has an owner without the router", o.Claim)
 		}

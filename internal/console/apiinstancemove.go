@@ -17,11 +17,14 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostfence"
 	"github.com/carlosframework/platform/internal/hostops"
+	"github.com/carlosframework/platform/internal/hostresolve"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/svcrole"
 )
 
@@ -820,6 +823,10 @@ func (s *Server) handleAPIInstanceMoveCut(w http.ResponseWriter, r *http.Request
 		jsonError(w, http.StatusConflict, "this move was started by an older console and has no id. abort it and request it again")
 		return
 	}
+	if s.cfg.HostClaim {
+		s.claimConsoleMove(w, r, acct, app, host, rec, hostops.ConsoleMoveCut)
+		return
+	}
 	s.moveTransitionP1(w, r, acct, app, host, provision.MoveGuardedCut(moveGuardOf(rec)), http.StatusAccepted)
 }
 
@@ -842,6 +849,10 @@ func (s *Server) handleAPIInstanceMoveAbort(w http.ResponseWriter, r *http.Reque
 		s.moveTransitionP1(w, r, acct, app, host, legacyAbortOf(*rec.Move), http.StatusAccepted)
 		return
 	}
+	if s.cfg.HostClaim {
+		s.claimConsoleMove(w, r, acct, app, host, rec, hostops.ConsoleMoveAbort)
+		return
+	}
 	s.moveTransitionP1(w, r, acct, app, host, provision.MoveGuardedAbort(moveGuardOf(rec)), http.StatusAccepted)
 }
 
@@ -861,8 +872,12 @@ func (s *Server) handleAPIInstanceMoveResolve(w http.ResponseWriter, r *http.Req
 		http.NotFound(w, r)
 		return
 	}
-	acct, app, host, rec, _, ok := s.moveOperatorGate(w, r)
+	acct, app, host, rec, addr, ok := s.moveOperatorGate(w, r)
 	if !ok {
+		return
+	}
+	if s.cfg.HostClaim {
+		s.claimMoveResolve(w, r, acct, app, host, rec, addr)
 		return
 	}
 	var req struct {
@@ -875,11 +890,140 @@ func (s *Server) handleAPIInstanceMoveResolve(w http.ResponseWriter, r *http.Req
 		jsonError(w, http.StatusConflict, "nothing to resolve yet")
 		return
 	}
-	// The record write is a console move write, so on a host-claim console
-	// moveTransitionSaying refuses it with HC5-N1 before any write (ruling
-	// J17). Claim Plan 10's console move grant (platform-1e accepted J17)
-	// covers resolve --retry and lifts that refusal.
 	s.moveTransitionP1(w, r, acct, app, host, provision.MoveRetry(moveGuardOf(rec)), http.StatusAccepted)
+}
+
+// claimMoveResolve is the resolve door on a host-claim console (claim Plan
+// 10, rulings J17 and J4). Its body is exactly one of
+//
+//	{"retry": true}                              the typed retry (claimConsoleMove)
+//	{"declare_lost": "<box>"}                    the signed challenge for the target's loss
+//	{"declare_lost": "<box>", "submission": {…}} the declaration of that challenge
+//
+// decoded strictly: an unknown field, or retry beside a declaration, is
+// refused before anything is read. An empty body is still "nothing to
+// resolve yet". Without its claim runtime the console keeps HC5-N1.
+func (s *Server) claimMoveResolve(w http.ResponseWriter, r *http.Request, acct *Account, app, host string, rec *provision.Record, actor string) {
+	var req struct {
+		Retry       bool                  `json:"retry"`
+		DeclareLost string                `json:"declare_lost"`
+		Submission  *hostfence.Submission `json:"submission"`
+	}
+	if !readJSONStrictLimit(w, r, &req, 1<<20) {
+		return
+	}
+	switch {
+	case req.Retry && (req.DeclareLost != "" || req.Submission != nil), req.DeclareLost == "" && req.Submission != nil:
+		jsonError(w, http.StatusBadRequest, "invalid resolution request")
+	case req.Retry:
+		s.claimConsoleMove(w, r, acct, app, host, rec, hostops.ConsoleMoveRetry)
+	case req.DeclareLost != "":
+		s.claimMoveLoss(w, r, acct, app, host, actor, req.DeclareLost, req.Submission)
+	default:
+		jsonError(w, http.StatusConflict, "nothing to resolve yet")
+	}
+}
+
+// claimMoveLoss inspects (no submission) or declares (a submission) the
+// loss of a move's target through the configured ClaimAuthority, never an
+// authority, writer or store of its own. A declaration answers the move's
+// flat view, like retry.
+func (s *Server) claimMoveLoss(w http.ResponseWriter, r *http.Request, acct *Account, app, host, actor, box string, sub *hostfence.Submission) {
+	a := s.cfg.ClaimAuthority
+	if a == nil || a.Control == nil {
+		jsonError(w, http.StatusConflict, claimMoveUnsupportedMsg)
+		return
+	}
+	ctx := r.Context()
+	if sub == nil {
+		in, err := a.InspectMoveLoss(ctx, actor, acct.Sqid, app, host, box)
+		if err != nil {
+			claimMoveLossFailed(w, acct, app, host, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, in)
+		return
+	}
+	if err := a.DeclareMoveLoss(ctx, actor, acct.Sqid, app, host, box, *sub); err != nil {
+		claimMoveLossFailed(w, acct, app, host, err)
+		return
+	}
+	s.bumpSerial(ctx)
+	got, err := provision.GetRecord(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	if err != nil {
+		log.Printf("console: api instance move %s/%s/%s: declared loss: record reread: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not read the instance")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, s.moveViewOf(got))
+}
+
+// claimMoveLossFailed answers a refused inspection or declaration: a
+// recorded refusal is its sentence, a stale or refused binding is
+// moveChangedSentence, anything else the fixed failure. Errors are logged.
+func claimMoveLossFailed(w http.ResponseWriter, acct *Account, app, host string, err error) {
+	switch {
+	case errors.Is(err, provision.ErrMoveConflict):
+		jsonError(w, http.StatusConflict, phase1Conflict(err))
+	case errors.Is(err, hostresolve.ErrResolve), errors.Is(err, hostfence.ErrChallenge), errors.Is(err, hostfence.ErrObservation), errors.Is(err, hostactors.ErrRoster),
+		errors.Is(err, hostclaim.ErrLossRecord), errors.Is(err, hostclaim.ErrStaleOp), errors.Is(err, hostclaim.ErrLossOwnerRequired):
+		log.Printf("console: api instance move %s/%s/%s: declared loss refused: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusConflict, moveChangedSentence)
+	default:
+		claimConsoleMoveFailed(w, acct, app, host, err)
+	}
+}
+
+// claimConsoleMove is the cut, abort and retry doors on a host-claim console
+// (claim Plan 10, ruling J17): the configured ControlWriter's typed
+// transition, bound to the claim and record observed here. It never builds
+// an authority, a writer or a store. A console without its claim runtime,
+// and a move journal with no id, keep HC5-N1. Every refusal is a recorded
+// sentence; anything else is logged and answers the fixed failure.
+func (s *Server) claimConsoleMove(w http.ResponseWriter, r *http.Request, acct *Account, app, host string, rec *provision.Record, action hostops.ConsoleMoveAction) {
+	a := s.cfg.ClaimAuthority
+	if a == nil || a.Control == nil || rec.Move.Legacy() {
+		jsonError(w, http.StatusConflict, claimMoveUnsupportedMsg)
+		return
+	}
+	if rec.Move == nil {
+		jsonError(w, http.StatusConflict, "no journaled move in flight")
+		return
+	}
+	ctx := r.Context()
+	o, err := hostops.ObserveConsoleMove(ctx, s.cfg.Releases, acct.Sqid, app, host)
+	var got *provision.Record
+	if err == nil && (o.OpID != rec.Move.ID || o.Incarnation != rec.Move.Incarnation || o.RecordSeq != rec.RecordSeq) {
+		// The gate read a different move, incarnation or record than the
+		// claim and record observed now: something replaced it in between.
+		err = hostops.ErrIdentity
+	}
+	if err == nil {
+		got, err = a.Control.ConsoleMove(ctx, o, action)
+	}
+	if err != nil {
+		claimConsoleMoveFailed(w, acct, app, host, err)
+		return
+	}
+	s.bumpSerial(ctx)
+	writeJSON(w, http.StatusAccepted, s.moveViewOf(got))
+}
+
+// claimConsoleMoveFailed answers a refused typed move write. A provision
+// refusal is its recorded sentence; a changed claim, record or registration
+// is moveChangedSentence; the error itself is only logged.
+func claimConsoleMoveFailed(w http.ResponseWriter, acct *Account, app, host string, err error) {
+	switch {
+	case errors.Is(err, provision.ErrMoveConflict):
+		jsonError(w, http.StatusConflict, phase1Conflict(err))
+	case errors.Is(err, hostops.ErrIdentity), errors.Is(err, hostops.ErrPending), errors.Is(err, hostclaim.ErrConflict),
+		errors.Is(err, hostclaim.ErrWrongState), errors.Is(err, release.ErrCASConflict), errors.Is(err, os.ErrNotExist):
+		log.Printf("console: api instance move %s/%s/%s: typed move write refused: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusConflict, moveChangedSentence)
+	default:
+		log.Printf("console: api instance move %s/%s/%s: typed move write: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not write the move. try again")
+	}
 }
 
 // registerMovesPhase1Routes adds the routes that exist only with the switch

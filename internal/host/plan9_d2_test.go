@@ -113,7 +113,7 @@ func TestPlan9D2OperationAdmissionPath(t *testing.T) {
 		return hostclaim.Observed{Host: recoveryHost, Claim: &hostclaim.Claim{Holder: &hostclaim.Holder{}, Op: hostclaim.Op{Kind: hostclaim.KindLanding, ID: "m1", Phase: phase, Exec: exec}}}
 	}
 	serving := hostclaim.Observed{Host: recoveryHost, Claim: &hostclaim.Claim{Holder: &hostclaim.Holder{}, Op: hostclaim.Op{Kind: hostclaim.KindServing, Exec: "box-1"}}}
-	restoring := hostclaim.Observed{Host: recoveryHost, Claim: &hostclaim.Claim{Holder: &hostclaim.Holder{}, Op: hostclaim.Op{Kind: hostclaim.KindRestoring, ID: "m1", Phase: "probing", Exec: "box-1"}}}
+	moving := hostclaim.Observed{Host: recoveryHost, Claim: &hostclaim.Claim{Holder: &hostclaim.Holder{}, Op: hostclaim.Op{Kind: hostclaim.KindMoving, ID: "m1", Phase: "probing", Exec: "box-1"}}}
 	probe, wake := activator.StartPolicy{Probe: true}, activator.StartPolicy{}
 	var refusal *ClaimDependencyError
 	// Without the moves C1 owners (either flag off), main's refusal stands.
@@ -146,7 +146,7 @@ func TestPlan9D2OperationAdmissionPath(t *testing.T) {
 		"probe-at-probed":    {landing("probed", "box-1"), probe, hostbox.ErrChanged},
 		"other-executor":     {landing("probing", "box-2"), probe, hostbox.ErrChanged},
 		"serving-probe":      {serving, probe, hostwrite.ErrUnavailable},
-		"restoring-probe":    {restoring, probe, hostwrite.ErrUnavailable},
+		"moving-probe":       {moving, probe, hostwrite.ErrUnavailable},
 	} {
 		if err := bound.admitsOperation(tc.o, tc.p, "box-1"); !errors.Is(err, tc.want) {
 			t.Fatalf("bound %s: %v, want %v", name, err, tc.want)

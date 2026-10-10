@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostactors"
+	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostfence"
 	"github.com/carlosframework/platform/internal/hostfloor"
+	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/hostresolve"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -53,6 +55,17 @@ func (s *Server) handleAPIHostResolveInspect(w http.ResponseWriter, r *http.Requ
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in) != nil {
 		jsonError(w, 400, "invalid resolution request")
 		return
+	}
+	if in.Action == "declare-lost" {
+		if account, app, ok := s.claimMoveLossHolder(r, r.PathValue("host")); ok {
+			inspected, err := s.cfg.ClaimAuthority.InspectMoveLoss(r.Context(), actor, account, app, r.PathValue("host"), in.Box)
+			if err != nil {
+				writeClaimResponseError(w, err)
+				return
+			}
+			json.NewEncoder(w).Encode(inspected)
+			return
+		}
 	}
 	svc := s.hostResolver()
 	if in.Action == "readmit" {
@@ -102,9 +115,23 @@ func (s *Server) handleAPIHostResolve(w http.ResponseWriter, r *http.Request) {
 		s.handleHostWakeRetryReset(w, r, actor, raw)
 		return
 	}
+	// A move's target loss is the moves owner's, under the typed
+	// ControlWriter's scoped declaration (claim Plan 10, J4 and J17). The box
+	// is the signed challenge's.
+	if in.Action == "declare-lost" {
+		if account, app, ok := s.claimMoveLossHolder(r, r.PathValue("host")); ok {
+			if err := s.cfg.ClaimAuthority.DeclareMoveLoss(r.Context(), actor, account, app, r.PathValue("host"), s.claimChallengeBox(in.Submission), in.Submission); err != nil {
+				writeClaimResponseError(w, err)
+				return
+			}
+			s.bumpSerial(r.Context())
+			json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+			return
+		}
+	}
 	// This service changes claim roots; an ordinary app permit is not its
-	// authority. Refuse before acceptance or quarantine until the owning
-	// lifecycle protocol supplies a scoped writer.
+	// authority. Every other resolution is refused before acceptance or
+	// quarantine until its owning lifecycle protocol supplies a scoped writer.
 	if s.cfg.HostClaim {
 		jsonError(w, http.StatusConflict, claimHostResolveUnsupportedMsg)
 		return
@@ -125,4 +152,30 @@ func (s *Server) handleAPIHostResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+}
+
+// claimMoveLossHolder answers the holder's account and app when host's claim
+// is under a move kind the moves owner resolves, on a console with the moves
+// switch and its claim runtime. Every other host keeps the existing path.
+func (s *Server) claimMoveLossHolder(r *http.Request, host string) (string, string, bool) {
+	a := s.cfg.ClaimAuthority
+	if !s.cfg.HostClaim || !s.cfg.MovesEnabled || a == nil || a.Control == nil {
+		return "", "", false
+	}
+	o, err := hostclaim.Read(r.Context(), s.cfg.Releases, host)
+	if err != nil || o.Absent || o.Claim == nil || o.Claim.Holder == nil || !hostops.MoveLossKind(o.Claim.Op.Kind) {
+		return "", "", false
+	}
+	return o.Claim.Holder.Account, o.Claim.Holder.App, true
+}
+
+// claimChallengeBox is the box reference the submission's signed challenge
+// names, or "" when it does not verify. DeclareMoveLoss verifies and
+// compares it again.
+func (s *Server) claimChallengeBox(in hostfence.Submission) string {
+	var c hostfence.Challenge
+	if release.VerifyRootEnvelope(s.cfg.ClaimAuthority.Directory.PublicKey, in.Challenge, &c) != nil {
+		return ""
+	}
+	return c.Box
 }

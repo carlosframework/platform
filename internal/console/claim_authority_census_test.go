@@ -24,6 +24,8 @@ func claimAuthoritySites(t *testing.T) []string {
 		"NewS3Store": true, "NewVersionedS3": true, "NewAWSProvisioner": true,
 		"NewClamAVScanner": true, "NewRoute53Writer": true, "BeginExclusive": true,
 		"ResumeExclusive": true, "RegisterStart": true, "FinishWakeRetryReset": true, "ReservePurge": true,
+		"ConsoleMove": true, "InspectMoveLoss": true, "DeclareMoveLoss": true,
+		"RunRecovery": true, "runMoveRecovery": true, "captureMoveStartBase": true, "resolveUncertain": true, "ConvertMovingToRelocating": true,
 		"BeginPurge": true, "SavePurgeJournal": true, "RemovePurgeJournal": true,
 		"AcquireMailGate": true, "ReleaseMailGate": true, "EnrollNewApp": true,
 		"EnrollBackfillApp": true, "OpenGated": true, "WithAppMutation": true,
@@ -88,6 +90,7 @@ func TestClaimAuthoritySourceCensus(t *testing.T) {
 	slices.Sort(want)
 	got := claimAuthoritySites(t)
 	if !slices.Equal(got, want) {
+		t.Errorf("authority census differs: got %d calls, want %d", len(got), len(want))
 		for _, s := range got {
 			if !slices.Contains(want, s) {
 				t.Errorf("unreviewed authority use: %s", s)

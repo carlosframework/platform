@@ -19,7 +19,7 @@ import (
 )
 
 // movesProbeAttempts is the moves OperationAttempts implementation for a
-// landing probe (moves Phase 1 Plan 3 Task 5b; claim Plan 9 Group D, D2;
+// landing or recovery probe (moves Phase 1 Plan 3 Task 5b; claim Plan 9 Group D, D2;
 // rulings H2, H10). The claim binds its methods into the admitted probe's
 // activator.ClaimStart; this type journals, counts and settles the probe's
 // starts in the box-local op journal (moves.Journal, <DataDir>/.moves/<host>/
@@ -76,6 +76,7 @@ type movesProbeAttempts struct {
 // session is bound to.
 type boundAttempt struct {
 	k       int
+	key     string
 	attempt hostclaim.WakeRetryAttempt
 }
 
@@ -104,51 +105,55 @@ func (p *movesProbeAttempts) valid() bool {
 	return p != nil && p.Claims != nil && p.Records != nil && p.DataDir != "" && p.Admitted != nil && p.NewID != nil && p.Now != nil
 }
 
-// bound is every method's check: it returns the record's attempt index k for
-// the admitted probe s, or 0 for a committed wake (Plan 3 Task 7), or a
-// refusal.
-func (p *movesProbeAttempts) bound(ctx context.Context, s OperationStart) (int, error) {
+// bound returns the landing record attempt, zero for a committed wake,
+// or -1 for a recovery probe. Every case validates the admitted writer.
+// Recovery also returns the budget key from the same record read.
+func (p *movesProbeAttempts) bound(ctx context.Context, s OperationStart) (int, string, error) {
 	if !p.valid() {
-		return 0, hostwrite.ErrUnavailable
+		return 0, "", hostwrite.ErrUnavailable
 	}
 	a := s.Admitted
+	if a.Claim != nil && claimRecoveryKind(a.Claim.Op.Kind) {
+		key, err := p.boundRecovery(ctx, s)
+		return -1, key, err
+	}
 	if a.Claim == nil || a.Claim.Holder == nil || a.Claim.Op.Kind != hostclaim.KindLanding {
-		return 0, hostbox.ErrUnsupported
+		return 0, "", hostbox.ErrUnsupported
 	}
 	if !s.Policy.Probe {
-		return 0, p.boundCommitted(ctx, s)
+		return 0, "", p.boundCommitted(ctx, s)
 	}
 	h := a.Claim.Holder
 	if s.Owner.Host != a.Host || s.Owner.Session != h.Session || s.Owner.Stamp != h.Stamp || s.Owner.Incarnation != h.Incarnation {
-		return 0, hostbox.ErrChanged
+		return 0, "", hostbox.ErrChanged
 	}
 	fresh, err := hostclaim.Read(ctx, p.Claims, a.Host)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	if !claimSameWriter(a, fresh, hostclaim.SessionContinues) || fresh.Claim.Op.Phase != hostclaim.PhaseLandingProbing {
-		return 0, hostbox.ErrChanged
+		return 0, "", hostbox.ErrChanged
 	}
 	rec, err := p.Records(ctx, h.Account, h.App, a.Host)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	if rec == nil || rec.Host != a.Host || rec.Move == nil {
-		return 0, hostbox.ErrChanged
+		return 0, "", hostbox.ErrChanged
 	}
 	m := rec.Move
 	if m.ID != a.Claim.Op.ID || m.Incarnation != h.Incarnation || m.State != provision.MoveLanding || m.LandingPhase != provision.LandProbing || m.Reason != "" || m.Landing == nil {
-		return 0, hostbox.ErrChanged
+		return 0, "", hostbox.ErrChanged
 	}
 	admitted, err := p.Admitted(ctx, rec)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	k := m.Landing.Attempts
 	if k < 1 || k > moves.AttemptsFor(moves.ProbeLanding, admitted) {
-		return 0, hostbox.ErrChanged
+		return 0, "", hostbox.ErrChanged
 	}
-	return k, nil
+	return k, "", nil
 }
 
 // boundCommitted is bound for a committed wake: the claim still names the
@@ -178,8 +183,12 @@ func (p *movesProbeAttempts) boundCommitted(ctx context.Context, s OperationStar
 }
 
 // startKey names a start's journal step: the record attempt k for a probe,
-// the admitted session for a committed wake (k 0).
-func startKey(s OperationStart, k int) string {
+// the admitted session for a committed wake (k 0), or the recovery and
+// admitted session for a recovery probe (k -1).
+func startKey(s OperationStart, k int, recoveryKey string) string {
+	if k < 0 {
+		return recoveryKey + "-" + strconv.FormatUint(s.Owner.Session, 10)
+	}
 	if k == 0 {
 		return "committed-" + strconv.FormatUint(s.Owner.Session, 10)
 	}
@@ -198,8 +207,8 @@ func probeKey(s OperationStart) string {
 // Absent, it is written into j when write is set (the caller writes j) and
 // refused otherwise.
 func bindSession(j *moves.Journal, s OperationStart, k int, write bool) error {
-	if k == 0 {
-		return nil // a committed wake has no record attempt
+	if k <= 0 {
+		return nil // committed wakes and recoveries have no landing record attempt
 	}
 	step := probeStepSession + strconv.FormatUint(s.Owner.Session, 10)
 	raw, ok := j.Steps[step]
@@ -217,7 +226,7 @@ func bindSession(j *moves.Journal, s OperationStart, k int, write bool) error {
 
 // OpenProbe journals the attempt's first start time, once.
 func (p *movesProbeAttempts) OpenProbe(ctx context.Context, s OperationStart, proposed time.Time) (time.Time, error) {
-	k, err := p.bound(ctx, s)
+	k, recoveryKey, err := p.bound(ctx, s)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -236,7 +245,7 @@ func (p *movesProbeAttempts) OpenProbe(ctx context.Context, s OperationStart, pr
 	if err := bindSession(j, s, k, true); err != nil {
 		return time.Time{}, err
 	}
-	step := probeStepOpened + strconv.Itoa(k)
+	step := probeStepOpened + startKey(s, k, recoveryKey)
 	if raw, ok := j.Steps[step]; ok {
 		if err := j.Write(p.DataDir); err != nil {
 			return time.Time{}, err
@@ -288,7 +297,7 @@ func sameStartOwner(a hostclaim.WakeRetryAttempt, s OperationStart, digest strin
 // reserved by the first Reserve(0) of the admission and validated by every
 // later one; start n > 0 only after start n-1 was settled failed.
 func (p *movesProbeAttempts) Reserve(ctx context.Context, s OperationStart, n int) error {
-	k, err := p.bound(ctx, s)
+	k, recoveryKey, err := p.bound(ctx, s)
 	if err != nil {
 		return err
 	}
@@ -305,7 +314,7 @@ func (p *movesProbeAttempts) Reserve(ctx context.Context, s OperationStart, n in
 	if err := bindSession(j, s, k, n == 0); err != nil {
 		return err
 	}
-	st, ok, err := readStart(j, startKey(s, k))
+	st, ok, err := readStart(j, startKey(s, k, recoveryKey))
 	if err != nil {
 		return err
 	}
@@ -335,19 +344,29 @@ func (p *movesProbeAttempts) Reserve(ctx context.Context, s OperationStart, n in
 		}
 	}
 	if st.Attempt.ID == "" {
+		if k < 0 {
+			count, err := recoveryAttemptCount(j, recoveryKey)
+			if err != nil {
+				return err
+			}
+			if count >= recoveryProbeAttempts {
+				return ErrRecoveryProbeExhausted
+			}
+			j.Mark(recoveryKey, strconv.Itoa(count+1))
+		}
 		o := s.Owner
 		st.Attempt = hostclaim.WakeRetryAttempt{ID: p.NewID(), Box: o.Box, Enrollment: o.Enrollment, BootID: o.BootID, ControllerID: o.ControllerID, Session: o.Session, InvocationID: p.NewID(), LaunchInputs: digest}
 		if st.Attempt.ID == "" || st.Attempt.InvocationID == "" || st.Attempt.ID == st.Attempt.InvocationID {
 			return hostwrite.ErrUnavailable
 		}
-		if err := writeStart(p.DataDir, j, startKey(s, k), st); err != nil {
+		if err := writeStart(p.DataDir, j, startKey(s, k, recoveryKey), st); err != nil {
 			return err
 		}
 	}
 	if p.current == nil {
 		p.current = map[string]boundAttempt{}
 	}
-	p.current[probeKey(s)] = boundAttempt{k: k, attempt: st.Attempt}
+	p.current[probeKey(s)] = boundAttempt{k: k, key: startKey(s, k, recoveryKey), attempt: st.Attempt}
 	return nil
 }
 
@@ -368,7 +387,7 @@ func (p *movesProbeAttempts) CurrentAttempt(s OperationStart) hostclaim.WakeRetr
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if k, err := p.bound(ctx, s); err != nil || k != cur.k {
+	if k, recoveryKey, err := p.bound(ctx, s); err != nil || k != cur.k || startKey(s, k, recoveryKey) != cur.key {
 		return hostclaim.WakeRetryAttempt{}
 	}
 	return cur.attempt
@@ -382,7 +401,7 @@ func (p *movesProbeAttempts) Failed(ctx context.Context, s OperationStart, n int
 }
 
 func (p *movesProbeAttempts) settle(ctx context.Context, s OperationStart, n int, state string) error {
-	k, err := p.bound(ctx, s)
+	k, recoveryKey, err := p.bound(ctx, s)
 	if err != nil {
 		return err
 	}
@@ -395,7 +414,7 @@ func (p *movesProbeAttempts) settle(ctx context.Context, s OperationStart, n int
 	if err := bindSession(j, s, k, false); err != nil {
 		return err
 	}
-	st, ok, err := readStart(j, startKey(s, k))
+	st, ok, err := readStart(j, startKey(s, k, recoveryKey))
 	if err != nil {
 		return err
 	}
@@ -404,7 +423,19 @@ func (p *movesProbeAttempts) settle(ctx context.Context, s OperationStart, n int
 		return hostbox.ErrChanged
 	}
 	st.State = state
-	return writeStart(p.DataDir, j, startKey(s, k), st)
+	if err := writeStart(p.DataDir, j, startKey(s, k, recoveryKey), st); err != nil {
+		return err
+	}
+	if k < 0 && state == probeFailed {
+		count, err := recoveryAttemptCount(j, recoveryKey)
+		if err != nil {
+			return err
+		}
+		if count >= recoveryProbeAttempts {
+			return ErrRecoveryProbeExhausted
+		}
+	}
+	return nil
 }
 
 // Healthy accepts start n after readiness, replication and publication:
@@ -412,7 +443,7 @@ func (p *movesProbeAttempts) settle(ctx context.Context, s OperationStart, n int
 // check again (again, the claim's ClaimProbeReadiness against the started
 // role), with the process still alive after it (moves §7.7).
 func (p *movesProbeAttempts) Healthy(ctx context.Context, s OperationStart, n int, cmd *exec.Cmd, again func(context.Context) error) error {
-	k, err := p.bound(ctx, s)
+	k, _, err := p.bound(ctx, s)
 	if err != nil {
 		return err
 	}
@@ -467,4 +498,70 @@ func (p *movesProbeAttempts) Healthy(ctx context.Context, s OperationStart, n in
 // reaped the process it reports os.ErrProcessDone.
 func probeAlive(cmd *exec.Cmd) bool {
 	return cmd != nil && cmd.Process != nil && cmd.Process.Signal(syscall.Signal(0)) == nil
+}
+
+// RecoveryProbeAttemptsReady is checked before the adapter records inputs.
+func (p *movesProbeAttempts) RecoveryProbeAttemptsReady() bool { return p.valid() }
+
+func (p *movesProbeAttempts) boundRecovery(ctx context.Context, s OperationStart) (string, error) {
+	a := s.Admitted
+	if a.Claim.Holder == nil || !s.Policy.Probe {
+		return "", hostbox.ErrChanged
+	}
+	h := a.Claim.Holder
+	if s.Owner.Host != a.Host || s.Owner.Incarnation != h.Incarnation || s.Owner.Stamp != h.Stamp || s.Owner.Session != h.Session || s.Owner.Box != a.Claim.Op.Exec {
+		return "", hostbox.ErrChanged
+	}
+	fresh, err := hostclaim.Read(ctx, p.Claims, a.Host)
+	if err != nil {
+		return "", err
+	}
+	if !claimSameWriter(a, fresh, hostclaim.SessionContinues) || fresh.Claim.Op.Phase != hostclaim.PhaseProbing || fresh.Claim.Op.Exec != s.Owner.Box {
+		return "", hostbox.ErrChanged
+	}
+	rec, err := p.Records(ctx, h.Account, h.App, a.Host)
+	if err != nil {
+		return "", err
+	}
+	if rec == nil || rec.Host != a.Host || rec.Move == nil || rec.Move.ID != a.Claim.Op.ID || rec.Move.Incarnation != h.Incarnation {
+		return "", hostbox.ErrChanged
+	}
+	m := rec.Move
+	if a.Claim.Op.Kind == hostclaim.KindReverting {
+		if m.State != provision.MoveReverting || m.ReopenedAt != nil || fresh.Claim.Op.Journal[hostclaim.JournalRevPhase] != hostclaim.PhaseProbing {
+			return "", hostbox.ErrChanged
+		}
+	} else if m.State != provision.MoveRollingBack || m.Rollback == nil || m.Rollback.ID == "" || m.Rollback.ID != a.Claim.Op.Intent["rollback"] || m.Rollback.ID != fresh.Claim.Op.Intent["rollback"] || m.Rollback.SourcePhase != provision.RbSourceProbing {
+		return "", hostbox.ErrChanged
+	}
+	return recoveryAttemptKey(s, m.RecoveryRetryEpoch), nil
+}
+
+// The move has its own journal directory. JSON preserves the rollback and
+// incarnation boundaries; sessions share this counter across controller restarts.
+func recoveryAttemptKey(s OperationStart, retryEpoch uint64) string {
+	c := s.Admitted.Claim
+	rollback := c.Op.ID
+	if c.Op.Kind == hostclaim.KindRestoring {
+		rollback = c.Op.Intent["rollback"]
+	}
+	parts := []string{c.Op.ID, rollback, c.Holder.Incarnation}
+	// Keep epoch zero's key so an upgrade preserves existing counts.
+	if retryEpoch != 0 {
+		parts = append(parts, strconv.FormatUint(retryEpoch, 10))
+	}
+	raw, _ := json.Marshal(parts)
+	return "recovery_attempts_" + string(raw)
+}
+
+func recoveryAttemptCount(j *moves.Journal, key string) (int, error) {
+	raw, ok := j.Steps[key]
+	if !ok {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || n > recoveryProbeAttempts {
+		return 0, hostbox.ErrChanged
+	}
+	return n, nil
 }

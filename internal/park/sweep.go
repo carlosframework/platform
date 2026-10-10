@@ -242,7 +242,9 @@ func parkedGenerations(c *hostclaim.Claim, v View, chores []hostclaim.Obligation
 
 // Sweep queues every decision in one claim CAS; Run is the common executor.
 // EvidenceAt is genuine prior stop/fence evidence for the residue. A sweep
-// must not substitute now for evidence, even on a free host.
+// uses listing-time evidence for moves/<host> only after VerifyMovesSweep
+// proves that the newest retired move was fenced or released before listing.
+// Other namespaces still require their original stop/fence evidence.
 func (e Engine) Sweep(ctx context.Context, host, legacyIncarnation string, evidenceAt time.Time, requestLimit time.Duration) (Decision, error) {
 	return e.sweep(ctx, hostclaim.Observed{Host: host}, nil, legacyIncarnation, evidenceAt, requestLimit, false)
 }
@@ -286,7 +288,7 @@ func sameCensus(a, b []lease.ObjectVersion) bool {
 
 func (e Engine) sweep(ctx context.Context, expected hostclaim.Observed, expectedVersions []lease.ObjectVersion, legacyIncarnation string, evidenceAt time.Time, requestLimit time.Duration, bound bool) (Decision, error) {
 	var empty Decision
-	if e.View == nil || e.NewID == nil || e.Authorize == nil {
+	if e.View == nil || e.NewID == nil || e.Authorize == nil || e.Now == nil {
 		return empty, ErrUnsafe
 	}
 	host := expected.Host
@@ -301,7 +303,9 @@ func (e Engine) sweep(ctx context.Context, expected hostclaim.Observed, expected
 	if err != nil {
 		return empty, err
 	}
+	listingStarted := e.Now()
 	vs, err := e.Discover(ctx, host)
+	listedAt := e.Now()
 	if err != nil {
 		return empty, err
 	}
@@ -311,6 +315,29 @@ func (e Engine) sweep(ctx context.Context, expected hostclaim.Observed, expected
 	d, err := Decide(obs, v, vs, legacyIncarnation)
 	if err != nil || len(d.Candidates) == 0 {
 		return d, err
+	}
+	var movesEvidence time.Time
+	candidates := d.Candidates[:0]
+	for _, candidate := range d.Candidates {
+		if candidate.Location == "moves/"+host {
+			if e.VerifyMovesSweep == nil || listedAt.Before(listingStarted) {
+				continue
+			}
+			detached, copyErr := moveSweepObservation(obs)
+			if copyErr != nil {
+				return d, copyErr
+			}
+			proof, verifyErr := e.VerifyMovesSweep(ctx, detached, append([]lease.ObjectVersion(nil), vs...))
+			if verifyErr != nil || proof.Check(obs, candidate.Incarnation, listingStarted) != nil {
+				continue
+			}
+			movesEvidence = listedAt
+		}
+		candidates = append(candidates, candidate)
+	}
+	d.Candidates = candidates
+	if len(d.Candidates) == 0 {
+		return d, nil
 	}
 	var op string
 	if obs.Claim.Holder != nil {
@@ -325,7 +352,11 @@ func (e Engine) sweep(ctx context.Context, expected hostclaim.Observed, expected
 	}
 	chores := make([]hostclaim.Obligation, 0, len(d.Candidates))
 	for _, x := range d.Candidates {
-		o := hostclaim.Obligation{ID: e.NewID(), Op: op, Kind: "park-replica", Region: e.Region, Generation: x.Generation, Retirement: e.NewID(), Owner: "region:" + e.Region, Park: &hostclaim.ParkScope{Location: x.Location, Incarnation: x.Incarnation, EvidenceAt: evidenceAt, RequestLimit: requestLimit}}
+		boundAt := evidenceAt
+		if x.Location == "moves/"+host {
+			boundAt = movesEvidence
+		}
+		o := hostclaim.Obligation{ID: e.NewID(), Op: op, Kind: "park-replica", Region: e.Region, Generation: x.Generation, Retirement: e.NewID(), Owner: "region:" + e.Region, Park: &hostclaim.ParkScope{Location: x.Location, Incarnation: x.Incarnation, EvidenceAt: boundAt, RequestLimit: requestLimit}}
 		if x.Generation != "" {
 			o.Kind = "park-generation"
 		}

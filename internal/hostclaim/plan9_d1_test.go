@@ -27,8 +27,7 @@ func TestPlan9D1SessionStepsAreForwardOnlyAndPerKind(t *testing.T) {
 		{KindLanding, "probing", "checking", false},
 		{KindServing, "", "", true},
 		{KindServing, "", "probed", false},
-		{KindRestoring, "probing", "probed", false},
-		{KindReverting, "probing", "probed", false},
+		{KindMoving, "probing", "probed", false},
 		{KindRelocating, "probing", "serving", true}, // claim Plan 11's relocating row
 		{KindRelocating, "probing", "probe-failed", false},
 	} {
@@ -94,7 +93,7 @@ func TestPlan9M9KeepWriterSessionRefusesASkippedStep(t *testing.T) {
 		{KindLanding, "restored", "probing", false},
 		{KindServing, "", "", true},
 		{KindServing, "", "probed", false},
-		{KindRestoring, "probing", "probed", false},
+		{KindMoving, "probing", "probed", false},
 	} {
 		if got := SessionContinues(tc.kind, tc.from, tc.to); got != tc.want {
 			t.Errorf("SessionContinues(%s, %q, %q) = %v, want %v", tc.kind, tc.from, tc.to, got, tc.want)

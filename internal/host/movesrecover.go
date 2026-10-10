@@ -64,7 +64,9 @@ import (
 //     into the return generation (dirty, coverage sealed) or a fresh one
 //     restored from src_gen (clean, coverage clean-return; J14: both
 //     returns are cold and never keep S). The probe records the inputs it
-//     renders before it renders them (MoveRecordRecoveryInputs). Once the
+//     renders before it renders them (MoveRecordRecoveryInputs, at
+//     probing: recoveryProbeAdapter, movesrecoveryprobe.go, claim Plan 10
+//     J2; a clean return records only here). Once the
 //     record says probing nothing earlier runs again: a restarted probe
 //     restarts only the probe (INV-2, INV-7). Nine failed attempts stop
 //     for an operator at probing.
@@ -93,7 +95,9 @@ import (
 // it needs the park engine's leases (ParkLeases, for the dirty return's
 // residue parks), which production does not wire, so recoverySourceArmed
 // answers false there and the pass logs a standing notice. The probe hook is
-// nil in production too, until Task 9; probing then logs and waits. LogEvent
+// the recovery probe adapter (armRecoveryProbe) with CARLOS_HOST_CLAIM on,
+// bound to the activator's Group D entry. Without the claim switch the
+// legacy nil hook still waits, recording nothing. LogEvent
 // is nil in production, where the event is a log line.
 
 // recoverStepsPerPass bounds the phases one pass runs: the dirty path from
@@ -625,6 +629,13 @@ func (r *recoverRun) probing(ctx context.Context) (bool, error) {
 		req.Coverage = recoveryCoverageClean
 	}
 	out, err := cfg.recoveryProbe(ctx, r.s, r.rec, req)
+	var missing *ClaimDependencyError
+	if errors.As(err, &missing) {
+		// The adapter refused before recording or waking (Plan 10 J2):
+		// probing waits, as it did with no hook.
+		r.w.notice(host+"#rc-probe", "moves: %s: the recovery probe of rollback %s waits: %v", host, r.rb, err)
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("the recovery probe: %w", err)
 	}

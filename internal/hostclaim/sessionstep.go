@@ -18,6 +18,9 @@ const (
 	PhaseRelocatingServing = "serving"
 )
 
+// recoverySessionRow retains the admitted recovery writer through opening.
+var recoverySessionRow = []string{PhaseProbing, PhaseProbed, PhaseOpened}
+
 // sessionSteps is the forward-step table for an admitted writer session
 // (claim Plan 9 D1, the moves ruling H3 option A). The session's selection
 // binds op id, kind, session, stamp and generation, not phase. A phase change
@@ -37,6 +40,8 @@ const (
 var sessionSteps = map[string][]string{
 	KindLanding:    {PhaseLandingProbing, PhaseLandingProbed, PhaseLandingCommitted},
 	KindRelocating: {PhaseRelocatingProbing, PhaseRelocatingServing},
+	KindReverting:  recoverySessionRow,
+	KindRestoring:  recoverySessionRow,
 }
 
 // SessionContinues reports whether a writer session last checked while the op

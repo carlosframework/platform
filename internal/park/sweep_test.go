@@ -56,6 +56,7 @@ func sweepFixture(t *testing.T) (*fixture, hostclaim.Observed, View, []lease.Obj
 
 func TestSweepMovesNamespaceIsSeparateFromLiveInstance(t *testing.T) {
 	f := newFixture(t)
+	allowFixtureMoveSweep(f)
 	obs, err := hostclaim.Read(t.Context(), f.e.Claims, f.w.Host)
 	if err != nil {
 		t.Fatal(err)

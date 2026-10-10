@@ -39,7 +39,7 @@ const movesCopyRecordPath = "docs/superpowers/plans/2026-10-06-moves-phase1-copy
 // "Gate and copy" task appends its ids here as it appends its rows to the
 // record. The record and this literal must agree both ways.
 var movesCopyIDs = []string{
-	"HC5-N1",
+	"HC5-N1", "HC5-N2", "HC5-N3",
 	"M-C1", "M-C2", "M-C3", "M-C4", "M-C5", "M-C6", "M-C7", "M-C8", "M-C9",
 	"M-C10", "M-C11", "M-C12", "M-C13", "M-C14", "M-C15", "M-C16", "M-C17",
 	"M-C18", "M-C19", "M-C20", "M-C21", "M-C22", "MV-N1", "MV-N2", "MV-N3",
@@ -543,6 +543,12 @@ func TestMovesTextAppliedPlaceholders(t *testing.T) {
 // copy" task appends the files it touched; TestMovesScanFilesCoverTheDiff
 // fails when the list falls behind.
 var movesScanFiles = []string{
+	"internal/hostops/move_recovery_grant.go",
+	"internal/hostops/move_loss_owner.go",
+	"internal/host/movesrecoveryprobe.go",
+	"internal/host/claimproduction.go",
+	"internal/host/claimowners.go",
+	"internal/host/claimmoveaccess.go",
 	"cmd/console/main.go",
 	"internal/activator/backend_exec.go",
 	"internal/activator/claimwake.go",

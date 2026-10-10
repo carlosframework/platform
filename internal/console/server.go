@@ -472,6 +472,7 @@ const (
 type Config struct {
 	HostClaimOps      *hostops.Controller
 	HostClaimRecovery *hostops.Recovery
+	ClaimMoveRecovery func(context.Context, *hostops.MoveRecoveryGrant) error
 	ClaimAuthority    *hostops.ProductionAuthority
 	ClaimPurge        *ClaimPurgeCoordinator
 	ClaimPlacement    *ClaimPlacementCoordinator

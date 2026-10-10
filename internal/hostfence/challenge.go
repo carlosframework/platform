@@ -123,7 +123,9 @@ func validateChallenge(c Challenge) error {
 		return fmt.Errorf("%w: incomplete or incorrectly timed challenge", ErrChallenge)
 	}
 	if c.Op.Kind == hostclaim.KindServing || c.Consequences.Transition == "destroyed-local-only" {
-		if c.Op.Kind != hostclaim.KindServing || c.Op.ID != "" || c.Op.Phase != "" ||
+		serving := c.Op.Kind == hostclaim.KindServing
+		move := c.Op.Kind == hostclaim.KindMoving || c.Op.Kind == hostclaim.KindLanding || c.Op.Kind == hostclaim.KindReverting || c.Op.Kind == hostclaim.KindRestoring
+		if (!serving && !move) || (serving && (c.Op.ID != "" || c.Op.Phase != "")) || (move && c.Op.ID == "") ||
 			c.Consequences.Transition != "destroyed-local-only" || c.Consequences.PossibleWriteLoss ||
 			c.Consequences.PossibleTimerLoss || len(c.Consequences.Chores) != 0 ||
 			len(c.Consequences.DischargeLocal) == 0 ||

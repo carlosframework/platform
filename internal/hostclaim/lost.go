@@ -255,8 +255,11 @@ func declareLostTransition(in LostDeclaration, owner LossOperationOwner) func(*C
 			return err
 		}
 
-		if c.Op.Kind == KindServing {
-			if in.OpID != "" || in.OpPhase != "" || !destroyedLocalOnly(in.Consequences) {
+		if c.Op.Kind == KindServing || destroyedLocalOnly(in.Consequences) {
+			if c.Op.Kind != KindServing && c.Op.Exec == in.Box {
+				return ErrWrongState
+			}
+			if (c.Op.Kind == KindServing && (in.OpID != "" || in.OpPhase != "")) || !destroyedLocalOnly(in.Consequences) {
 				return ErrLossRecord
 			}
 			// No operation journal, authority, regional reassignment or holder

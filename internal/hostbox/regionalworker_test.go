@@ -79,6 +79,12 @@ func TestRegionalWorkerRealEngineCensusSweepAndBound(t *testing.T) {
 			return nil
 		},
 	}
+	engine.VerifyMovesSweep = func(_ context.Context, o hostclaim.Observed, versions []lease.ObjectVersion) (park.MoveSweepProof, error) {
+		if len(versions) == 0 {
+			t.Fatal("missing census")
+		}
+		return park.MoveSweepProof{Host: o.Host, ClaimETag: o.ETag, MoveID: "retired", Incarnation: inc, RetiredAt: evidenceAt}, nil
+	}
 	worker := RegionalWorker{
 		Regional: Regional{Engine: engine, Owner: func(context.Context, hostclaim.Observed) error { return nil }},
 		Enrollment: enrollmentFunc(func(_ context.Context, region, gotBucket string, limit time.Duration) error {
@@ -97,8 +103,8 @@ func TestRegionalWorkerRealEngineCensusSweepAndBound(t *testing.T) {
 			return inc, evidenceAt, nil
 		}),
 	}
-	if err := worker.Run(ctx); err != nil {
-		t.Fatal(err)
+	if err := worker.Run(ctx); !errors.Is(err, park.ErrPending) {
+		t.Fatalf("new moves sweep must wait from listing time: %v", err)
 	}
 	if len(limits) == 0 {
 		t.Fatal("authorization did not see a scoped chore")

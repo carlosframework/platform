@@ -65,6 +65,8 @@ type Engine struct {
 	// Authorize checks phase-specific stop evidence/fences and chore ownership.
 	// It must not manufacture stop evidence from a stopped parent alone.
 	Authorize func(context.Context, hostclaim.Observed, hostclaim.Obligation) error
+	// VerifyMovesSweep supplies the precondition for listing-time moves evidence.
+	VerifyMovesSweep func(context.Context, hostclaim.Observed, []lease.ObjectVersion) (MoveSweepProof, error)
 	// After is a test crash point, called after durable effects. Nil in callers.
 	After func(string) error
 }

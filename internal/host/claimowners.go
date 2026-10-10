@@ -24,6 +24,7 @@ import (
 // ClaimKindOwners is one family of op kinds' input, admission and
 // publication owners (claim Plan 9 D5, moves ruling H16).
 type ClaimKindOwners struct {
+	InputPolicy         func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error
 	Inputs              ClaimWakeInputs
 	AdmissionEvidence   func(context.Context, hostclaim.Observed, hostclaim.Admission, *genselect.Plan) error
 	PublicationEvidence func(context.Context, hostclaim.Observed) error

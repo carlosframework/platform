@@ -145,7 +145,7 @@ func StartClaimMoveRecord(ctx context.Context, s release.Store, h *StartHandle, 
 		// carry, so ResolveMoveStart can fence one whose answer was lost.
 		puts := &moveStartPuts{id: p.ID, incarnation: p.Incarnation, key: c.Holder.Key, holder: *c.Holder}
 		h.moveStart.puts.Store(puts)
-		rec, callErr = setLifecycleRecordMove(ctx, moveStartRecorder{s: s, puts: puts}, moving, provision.MoveStartTransition(p))
+		rec, callErr = setLifecycleRecordMove(ctx, moveStartRecorder{s: s, puts: puts, capture: func(ctx context.Context, seq uint64) error { return h.captureMoveStartBase(ctx, seq) }}, moving, provision.MoveStartTransition(p))
 		if callErr != nil {
 			return "", callErr
 		}

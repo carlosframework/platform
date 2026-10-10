@@ -214,14 +214,18 @@ func TestMoveDoorAdmitsTheMoveUnderTheHostClaim(t *testing.T) {
 	if e := a.Value.Effects[id]; e.State != "complete" || e.OperationID != id {
 		t.Fatalf("record start effect = %+v", e)
 	}
+	// Claim Plan 10 (J17): cut and abort are the typed console move
+	// transitions now. A cut of a preparing move is the transition's own
+	// refusal; the abort is written. Neither writes the claim.
 	claim := claimBytes(t, fx, "acme.go.tito.io")
-	for _, c := range []struct{ method, path string }{{http.MethodPost, moveURL + "/cut"}, {http.MethodDelete, moveURL}} {
-		if code, _, out := rawReq(t, c.method, c.path, token, ""); code != http.StatusConflict || errorText(out) != claimMoveUnsupportedMsg {
-			t.Fatalf("%s %s under the host claim = %d %s", c.method, c.path, code, out)
-		}
+	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/cut", token, ""); code != http.StatusConflict || errorText(out) != "cut is only legal from ready" {
+		t.Fatalf("cut of a preparing move under the host claim = %d %s", code, out)
+	}
+	if code, _, out := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusAccepted {
+		t.Fatalf("abort under the host claim = %d %s", code, out)
 	}
 	if claimBytes(t, fx, "acme.go.tito.io") != claim {
-		t.Fatal("a refused cut or abort wrote the claim")
+		t.Fatal("a cut or abort wrote the claim")
 	}
 }
 

@@ -1127,6 +1127,59 @@ func TestRollbackSourcePhasesCleanAndDirty(t *testing.T) {
 	}
 }
 
+func TestMoveRetryEpochRefusals(t *testing.T) {
+	for _, rollback := range []bool{false, true} {
+		for _, epoch := range []uint64{0, 7, ^uint64(0)} {
+			g := cutTestGuard()
+			rec := &Record{Move: &MoveState{ID: g.ID, Incarnation: g.Incarnation,
+				State: MoveStuck, StuckReason: StuckRecoveryProbeAttempts, RecoveryRetryEpoch: epoch}}
+			if rollback {
+				rec.Move.Rollback = &MoveRollback{ID: rbTestID, StuckAt: RbSourceProbing}
+			}
+			before, _ := json.Marshal(rec)
+			err := MoveRetryRecovery(g)(rec)
+			if epoch == ^uint64(0) {
+				after, _ := json.Marshal(rec)
+				if !errors.Is(err, ErrMoveConflict) || string(before) != string(after) {
+					t.Fatalf("epoch overflow mutated record: %v %+v", err, rec.Move)
+				}
+				continue
+			}
+			if err != nil || rec.Move.RecoveryRetryEpoch != epoch+1 {
+				t.Fatalf("retry epoch: %v %+v", err, rec.Move)
+			}
+			before, _ = json.Marshal(rec)
+			err = MoveRetryRecovery(g)(rec)
+			after, _ := json.Marshal(rec)
+			if !errors.Is(err, ErrMoveConflict) || string(before) != string(after) {
+				t.Fatalf("retry replay mutated record: %v %+v", err, rec.Move)
+			}
+		}
+	}
+}
+
+// The legacy retry (flag off) must write the same bytes it always did: it
+// never touches the recovery epoch, set or not.
+func TestLegacyMoveRetryLeavesTheEpochAlone(t *testing.T) {
+	for _, rollback := range []bool{false, true} {
+		for _, epoch := range []uint64{0, 7, ^uint64(0)} {
+			g := cutTestGuard()
+			rec := &Record{Move: &MoveState{ID: g.ID, Incarnation: g.Incarnation,
+				State: MoveStuck, StuckReason: StuckRecoveryProbeAttempts, RecoveryRetryEpoch: epoch}}
+			if rollback {
+				rec.Move.Rollback = &MoveRollback{ID: rbTestID, StuckAt: RbSourceProbing}
+			}
+			if err := MoveRetry(g)(rec); err != nil || rec.Move.RecoveryRetryEpoch != epoch {
+				t.Fatalf("legacy retry: %v epoch %d, want %d", err, rec.Move.RecoveryRetryEpoch, epoch)
+			}
+			raw, _ := json.Marshal(rec.Move)
+			if epoch == 0 && strings.Contains(string(raw), "recovery_retry_epoch") {
+				t.Fatalf("legacy retry wrote the epoch: %s", raw)
+			}
+		}
+	}
+}
+
 func TestStuckAndRetryReturnToThePhase(t *testing.T) {
 	g := cutTestGuard()
 	now := time.Date(2026, 10, 6, 9, 0, 0, 0, time.UTC)

@@ -19,6 +19,7 @@ type RegionalLoop interface {
 }
 
 type ClaimProviders struct {
+	moveParks *claimMoveParks
 	Delivery  schedule.DeliveryAdmission
 	Selector  hostwrite.Selector
 	Wake      *activator.ClaimRuntime

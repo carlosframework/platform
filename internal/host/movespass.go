@@ -392,6 +392,11 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 		eb.Strict = w.strictHost
 		eb.Phase1 = true
 	}
+	// Recovery uses the same admitted Group D start path as other claim
+	// writers. Preserve the legacy nil hook with the claim switch off.
+	if cfg.claimRecords && svc != nil {
+		armRecoveryProbe(cfg, w, svc.RecoveryProbe, svc.RecoveryProbeReady)
+	}
 }
 
 // runMovesPass is the loops' call: inert until armed (no activator = no
@@ -616,8 +621,9 @@ type moveCfg struct {
 	// recovery also uses HandHold, LogEvent, the landing's hooks (the dirty
 	// return's install) and Timers above; ParkLeases nil leaves it unarmed
 	// in production (recoverySourceArmed). recoveryProbe is the recovery's
-	// probe (Task 9, BLOCKED-ON-CLAIM C1, rulings J2 and J18): nil in
-	// production, where probing logs and waits, and faked in the tests.
+	// probe (Task 9, rulings J2 and J18; claim Plan 10 J2): in production
+	// armRecoveryProbe binds the activator's Group D entry when host claims
+	// are enabled. Missing runtime wiring waits before recording inputs.
 	// rcFault is the recovery's test seam, nil in production.
 	ReleaseHeld   func(host, op string) (bool, error)
 	recoveryProbe func(ctx context.Context, s release.Store, rec provision.Record, req recoveryProbeRequest) (recoveryProbeOutcome, error)

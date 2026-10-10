@@ -169,7 +169,7 @@ func (w *ClaimWakeAssembly) operationOwner(o hostclaim.Observed) (OperationAttem
 		}
 		return owner.Attempts, owner.ProbeReady
 	}
-	if kind != hostclaim.KindLanding {
+	if kind != hostclaim.KindLanding && !claimRecoveryKind(kind) {
 		return nil, nil
 	}
 	return w.Operations, w.ProbeReady
@@ -192,4 +192,15 @@ func claimSpawnAction(c *hostclaim.Claim) string {
 		return "probe"
 	}
 	return "spawn"
+}
+
+func (w *ClaimWakeAssembly) recoveryAttemptsReady() bool {
+	for _, kind := range []string{hostclaim.KindRestoring, hostclaim.KindReverting} {
+		ops, ready := w.operationOwner(hostclaim.Observed{Claim: &hostclaim.Claim{Op: hostclaim.Op{Kind: kind}}})
+		provider, ok := ops.(interface{ RecoveryProbeAttemptsReady() bool })
+		if !ok || !provider.RecoveryProbeAttemptsReady() || ready == nil {
+			return false
+		}
+	}
+	return true
 }

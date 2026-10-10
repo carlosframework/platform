@@ -70,6 +70,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
@@ -379,6 +380,18 @@ type actEntry struct {
 	// claim path runs with the probe's policy, and the entry is held for
 	// the move while its registry row is.
 	probe *probeEntry
+	// RecoveryProbe retains its separate recovery policy. recoveryPolicy is the
+	// caller's probe policy, set at construction and never written again;
+	// nil for every other entry, whose wake is main's. probeAdmitted is the
+	// admission the probe started under, written by the wake before the
+	// awake transition. probeHeld keeps requests, bounces and the idle clock
+	// off the entry until the claim says the source opened on that session.
+	recoveryPolicy *StartPolicy
+	probeAdmitted  hostclaim.Observed
+	probeHeld      bool
+	probeReviewing bool
+	probeObsolete  bool
+	probeFence     uint64
 	// bounceAfterWake is a Bounce that arrived while this INSTANCE was still
 	// waking. The wake had already read its config and execed its build, so
 	// the bounce's reason has not reached the child; wake() spends it the
@@ -1148,6 +1161,11 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool) (rel
 			a.entries[rt.Host] = e
 			go a.wake(e)
 		}
+		// A held recovery probe serves nothing until the source opens.
+		if e.probeHeld {
+			a.mu.Unlock()
+			return nil, ErrFenced
+		}
 
 		switch e.state {
 		case actAwake:
@@ -1248,6 +1266,10 @@ func (a *Service) BeginSidecarRequest(ctx context.Context, rt registry.Route) er
 		if e == nil {
 			a.mu.Unlock()
 			return errSidecarAsleep
+		}
+		if e.probeHeld {
+			a.mu.Unlock()
+			return ErrFenced
 		}
 		switch e.state {
 		case actAwake:
@@ -2086,6 +2108,11 @@ func (a *Service) Bounce(host string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	e := a.entries[host]
+	if e != nil && e.probeHeld {
+		// A held recovery probe runs the moves-held inputs, not delivered
+		// config: the recovery owns its process until the source opens.
+		return false
+	}
 	if e != nil && e.state == actWaking && !e.worker {
 		// Not dropped: held for the end of the wake (bounceAfterWake). Still
 		// reported as no stop, because none has happened — the callers that
@@ -2105,6 +2132,10 @@ func (a *Service) Bounce(host string) bool {
 // bounceLocked is Bounce's stop for an entry the caller has found awake,
 // under a.mu.
 func (a *Service) bounceLocked(e *actEntry) bool {
+	// Both Bounce and BounceAdopted must preserve the admitted recovery.
+	if e.probeHeld {
+		return false
+	}
 	msg := "instance restarting (carlos restart)"
 	if e.worker {
 		msg = "sidecar restarting (carlos restart)"
@@ -2334,7 +2365,7 @@ func (a *Service) ConvergeAdopted(host, ver string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	e := a.entries[host]
-	if e == nil || e.worker || e.state != actAwake || a.fences[host] != 0 {
+	if e == nil || e.worker || e.probeHeld || e.state != actAwake || a.fences[host] != 0 {
 		return false
 	}
 	if ver == "" || e.spawnVersion == "" || e.spawnVersion == ver {
@@ -3619,6 +3650,18 @@ func (a *Service) sweepOnce() {
 	// with the recycles below that converge instead (recycleWorkerLocked).
 	a.convergeBudget = maxConvergeCyclesPerSweep
 	for _, e := range a.entries {
+		// Recovery retains its cut fence. Supervise its process and lease
+		// before the ordinary fenced-host skip; only the claim can open it.
+		if e.probeHeld && e.state == actAwake {
+			if a.retireRecoveryProbeLocked(e) {
+				continue
+			}
+			if !e.probeReviewing {
+				e.probeReviewing = true
+				go a.reviewRecoveryHold(e)
+			}
+			continue
+		}
 		if a.fences[e.host] != 0 {
 			continue
 		}
@@ -4094,7 +4137,9 @@ func (a *Service) RetireExcept(keep map[string]bool) {
 		// change at all) would stop every running standalone sidecar. A
 		// sidecar's removal authority belongs to the sidecar reconcile pass,
 		// not to the edge's route map.
-		if e.worker {
+		// A held recovery belongs to its claim operation, not the edge's
+		// serving set. Explicit fences and claim/session review still stop it.
+		if e.worker || e.probeHeld {
 			continue
 		}
 		switch e.state {

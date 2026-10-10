@@ -10,6 +10,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostfence"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -109,8 +110,10 @@ func (s *Server) ConfigureClaimRuntime(ctx context.Context) error {
 	s.claimOwner = owner
 	s.claimRuntimeConfigured = true
 	s.cfg.HostClaimRecovery = &hostops.Recovery{
-		Controller:   c,
-		SweepRecords: func(ctx context.Context) error { return c.SweepAllRecords(ctx) },
+		Moves:              s.cfg.ClaimMoveRecovery,
+		MoveFenceAuthority: hostfence.ClaimFenceAuthority{Directory: a.Directory, Now: c.Now},
+		Controller:         c,
+		SweepRecords:       func(ctx context.Context) error { return c.SweepAllRecords(ctx) },
 		SweepPurges: func(ctx context.Context) error {
 			scanErr := hostops.SweepAllPurges(ctx, c.Store, func(ctx context.Context, app hostops.App, p hostops.Purge) error {
 				adm, err := hostops.ReadCanonicalAdmission(ctx, c.Store, app.Account, app.Name)

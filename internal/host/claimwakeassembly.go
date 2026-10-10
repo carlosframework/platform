@@ -201,7 +201,7 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 	read := func(ctx context.Context, h string) (hostclaim.Observed, error) {
 		return hostclaim.Read(ctx, writer.Claims, h)
 	}
-	runtime := &activator.ClaimRuntime{Box: writer.Box, Read: read}
+	runtime := &activator.ClaimRuntime{Box: writer.Box, Read: read, RecoveryAttemptsReady: w.recoveryAttemptsReady}
 	runtime.StopForeign = func(ctx context.Context, h string) error {
 		o, err := read(ctx, h)
 		if err != nil {
@@ -812,7 +812,7 @@ func (w *ClaimWakeAssembly) admitsOperation(o hostclaim.Observed, p activator.St
 		return nil
 	}
 	ops, ready := w.operationOwner(o)
-	if ops == nil || (p.Probe && ready == nil) {
+	if ops == nil || (p.Probe && ready == nil) || (!p.Probe && o.Claim != nil && claimRecoveryKind(o.Claim.Op.Kind)) {
 		return claimOperationRefusal()
 	}
 	return hostbox.WakePhase(o.Claim, box, p.Probe)
@@ -1032,4 +1032,9 @@ func (w *ClaimWakeAssembly) stopAttempt(ctx context.Context, a *claimWakeAttempt
 		return nil
 	}
 	return w.Stop(ctx, current)
+}
+
+// claimRecoveryKind identifies the source recovery operations.
+func claimRecoveryKind(kind string) bool {
+	return kind == hostclaim.KindReverting || kind == hostclaim.KindRestoring
 }

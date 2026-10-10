@@ -994,6 +994,9 @@ type MoveState struct {
 	// revert's, a landing's mark) and Rollback.Reason the rollback's
 	// through a stuck and a retry.
 	StuckReason string `json:"stuck_reason,omitempty"`
+	// RecoveryRetryEpoch advances only on an operator retry. Recovery
+	// probe budgets use it so restarts and replays keep their spent starts.
+	RecoveryRetryEpoch uint64 `json:"recovery_retry_epoch,omitempty"`
 
 	// Relocation is the durable pre-flip conversion decision
 	// (move_relocation.go). It never installs anything.
@@ -2182,9 +2185,22 @@ func MoveMarkStuck(g MoveGuard, reason string) func(*Record) error {
 // recovery it stopped. A rollback returns to rolling_back with the source
 // at the phase StuckAt names, so a mismatch verifies again and a probe
 // probes again; a revert (no Rollback) returns to reverting. It clears
-// Move.StuckReason and StuckAt only: the move's cause (Move.Reason) and the
-// rollback's (Rollback.Reason) stay.
+// Move.StuckReason and StuckAt: the move's cause (Move.Reason) and the
+// rollback's (Rollback.Reason) stay. It leaves RecoveryRetryEpoch alone, so
+// the legacy (flag-off) retry writes the same bytes it always did; the
+// claim-backed retry is MoveRetryRecovery.
 func MoveRetry(g MoveGuard) func(*Record) error {
+	return moveRetry(g, false)
+}
+
+// MoveRetryRecovery is MoveRetry for the claim-backed retry: in the same
+// transition it advances RecoveryRetryEpoch, which grants the recovery probe
+// a fresh durable start budget.
+func MoveRetryRecovery(g MoveGuard) func(*Record) error {
+	return moveRetry(g, true)
+}
+
+func moveRetry(g MoveGuard, advanceEpoch bool) func(*Record) error {
 	return func(rec *Record) error {
 		if err := g.check(rec); err != nil {
 			return err
@@ -2192,6 +2208,9 @@ func MoveRetry(g MoveGuard) func(*Record) error {
 		m := rec.Move
 		if m.State != MoveStuck {
 			return fmt.Errorf("%w: %s", ErrMoveConflict, RefusedNotStuck)
+		}
+		if advanceEpoch && m.RecoveryRetryEpoch == ^uint64(0) {
+			return ErrMoveConflict
 		}
 		if rb := m.Rollback; rb != nil {
 			if rb.StuckAt == "" {
@@ -2202,6 +2221,9 @@ func MoveRetry(g MoveGuard) func(*Record) error {
 			m.State = MoveReverting
 		}
 		m.StuckReason = ""
+		if advanceEpoch {
+			m.RecoveryRetryEpoch++
+		}
 		return nil
 	}
 }

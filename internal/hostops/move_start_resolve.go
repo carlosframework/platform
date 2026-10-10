@@ -67,8 +67,9 @@ type moveStartSlot struct{ puts atomic.Pointer[moveStartPuts] }
 // record store, raw bucket) either refuses the Put or issues it with that
 // same ETag, so the noted set covers every Put that could still land.
 type moveStartRecorder struct {
-	s    release.Store
-	puts *moveStartPuts
+	s       release.Store
+	puts    *moveStartPuts
+	capture func(context.Context, uint64) error
 }
 
 var _ release.Store = moveStartRecorder{}
@@ -103,6 +104,11 @@ func (r moveStartRecorder) Put(ctx context.Context, key string, body []byte, eta
 		r.puts.mu.Unlock()
 		if !ok || etag == "" {
 			return "", ErrIdentity
+		}
+		if r.capture != nil {
+			if err := r.capture(ctx, seq); err != nil {
+				return "", err
+			}
 		}
 	}
 	return r.s.Put(ctx, key, body, etag)

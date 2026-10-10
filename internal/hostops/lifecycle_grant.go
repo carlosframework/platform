@@ -102,6 +102,10 @@ func (w *ControlWriter) RunRecovery(ctx context.Context, body func(context.Conte
 	if body == nil {
 		return ErrContract
 	}
+	scope := &moveRecoveryPassScope{}
+	scope.live.Store(true)
+	defer scope.live.Store(false)
+	ctx = context.WithValue(ctx, moveRecoveryPassKey{}, scope)
 	return body(withLifecycleGrant(ctx, lifecycleGrant{kind: "recovery", w: w}))
 }
 
@@ -252,6 +256,9 @@ func resetWakeRetryTransition(incarnation string, old, next *hostclaim.Claim) bo
 func recoveryGrantAllows(ctx context.Context, raw release.Store, w *ControlWriter, host string, old, next *hostclaim.Claim) (bool, error) {
 	oh, nh := holderOf(old), holderOf(next)
 	if old != nil {
+		if moveRecoveryKind(old.Op.Kind) {
+			return false, nil
+		}
 		op := old.Op
 		stale := op.Kind == hostclaim.KindParking && len(old.Obligations) == 0 ||
 			op.Kind != "" && op.Kind != hostclaim.KindServing && !op.StartedAt.IsZero() && w.now().After(op.StartedAt.Add(5*time.Minute))

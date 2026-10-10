@@ -22,6 +22,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -32,7 +33,7 @@ import (
 // They do not grant local process or roster authority. Group D's public owner
 // and OperationAttempts signatures are unchanged.
 type ClaimProductionMoveSources interface {
-	Open(context.Context, release.Store, lease.VersionedStore, hostbox.Actor) (ClaimMovesOwners, ClaimFilesManifest, error)
+	Open(context.Context, release.Store, lease.VersionedStore, hostbox.Actor, ClaimMoveReadAccess) (ClaimMovesOwners, ClaimFilesManifest, error)
 	View(context.Context, hostclaim.Observed) (park.View, error)
 	VerifyRetirement(context.Context, hostclaim.Observed, []lease.ObjectVersion) (string, time.Time, error)
 	LeaseSet(context.Context, string, string) ([]string, error)
@@ -42,6 +43,7 @@ type ClaimProductionMoveSources interface {
 var claimMoveSources struct {
 	sync.Mutex
 	Source ClaimProductionMoveSources
+	Parks  *claimMoveParkSources
 }
 
 func RegisterProductionClaimMoveSources(s ClaimProductionMoveSources) error {
@@ -49,6 +51,9 @@ func RegisterProductionClaimMoveSources(s ClaimProductionMoveSources) error {
 	defer claimMoveSources.Unlock()
 	if s == nil || claimMoveSources.Source != nil {
 		return hostwrite.ErrUnavailable
+	}
+	if claimMoveSources.Parks == nil {
+		claimMoveSources.Parks = &claimMoveParkSources{View: s.View, Evidence: s, Leases: s.LeaseSet}
 	}
 	claimMoveSources.Source = s
 	return nil
@@ -138,11 +143,17 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 	tokens := claimAdminTokens{Guard: hostguard.Guard{DataDir: r.DataDir, Claims: hostguard.StoreReader{Store: store}}, Claims: store, Verify: out.Identity.Verify, Local: out.Identity.Local(local), Policy: hostbox.Policy{Held: hostbox.RegistryHoldPolicy(r.Registry)}.Check, Now: time.Now}
 	out.Serving.Launch = claimServingLaunchSource(backend, tokens)
 	out.Serving.Markers = marker
+	if hostwrite.Enabled(claimEntryEnv(ctx)) && moves.Enabled(claimEntryEnv(ctx)) {
+		out.moveRead = &claimMoveReadAccess{check: claimBoundIdentity(out.Identity.Verify, actor), actor: actor, route: r.Registry.Get, launch: claimMoveLaunchSource(backend)}
+	}
 	claimMoveSources.Lock()
 	external := claimMoveSources.Source
+	parks := claimMoveSources.Parks
 	claimMoveSources.Unlock()
-	if external != nil {
-		out.Moves, out.Serving.Files, err = external.Open(ctx, store, out.Data, actor)
+	if hostwrite.Enabled(claimEntryEnv(ctx)) && moves.Enabled(claimEntryEnv(ctx)) {
+		openProductionClaimMoveWake(ctx, store, actor, external, &out)
+	} else if external != nil {
+		out.Moves, out.Serving.Files, err = external.Open(ctx, store, out.Data, actor, out.moveRead)
 		if err != nil {
 			return out, err
 		}
@@ -187,7 +198,8 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 		return nil
 	}
 	out.MovesPolicy = MovesClaimPolicy(MovesRecordsFrom(store))
-	regional := productionClaimRegional{Identity: out.Identity, External: external, Local: local}
+	bindProductionClaimInputPolicy(claimEntryEnv(ctx), &out, MovesRecordsFrom(store))
+	regional := productionClaimRegional{Identity: out.Identity, Parks: parks, Local: local}
 	out.Evidence = regional
 	out.LeaseSet = regional.LeaseSet
 	out.View = regional.View
@@ -286,21 +298,21 @@ func (p productionClaimRoster) Actor(ctx context.Context, box string) (hostbox.A
 
 type productionClaimRegional struct {
 	Identity hostbox.IdentityProvider
-	External ClaimProductionMoveSources
+	Parks    *claimMoveParkSources
 	Local    *productionClaimLocal
 }
 
 func (p productionClaimRegional) View(ctx context.Context, o hostclaim.Observed) (park.View, error) {
-	if p.External == nil {
+	if p.Parks == nil || p.Parks.View == nil {
 		return park.View{}, &ClaimDependencyError{Contracts: []string{"moves Plan 5 exact-version generation and files-manifest view"}}
 	}
 	if _, err := p.Identity.Verify(ctx); err != nil {
 		return park.View{}, err
 	}
-	return p.External.View(ctx, o)
+	return p.Parks.View(ctx, o)
 }
 func (p productionClaimRegional) LeaseSet(ctx context.Context, bucket, scope string) ([]string, error) {
-	if p.External == nil {
+	if p.Parks == nil || p.Parks.Leases == nil {
 		return nil, &ClaimDependencyError{Contracts: []string{"moves Plan 5 complete replica and staging lease inventory"}}
 	}
 	a, err := p.Identity.Verify(ctx)
@@ -310,16 +322,16 @@ func (p productionClaimRegional) LeaseSet(ctx context.Context, bucket, scope str
 	if a.Bucket != bucket {
 		return nil, hostbox.ErrChanged
 	}
-	return p.External.LeaseSet(ctx, bucket, scope)
+	return p.Parks.Leases(ctx, bucket, scope)
 }
 func (p productionClaimRegional) VerifyRetirement(ctx context.Context, o hostclaim.Observed, v []lease.ObjectVersion) (string, time.Time, error) {
-	if p.External == nil {
+	if p.Parks == nil || p.Parks.Evidence == nil {
 		return "", time.Time{}, &ClaimDependencyError{Contracts: []string{"moves Plan 5 archived-incarnation regional evidence"}}
 	}
 	if _, err := p.Identity.Verify(ctx); err != nil {
 		return "", time.Time{}, err
 	}
-	return p.External.VerifyRetirement(ctx, o, v)
+	return p.Parks.Evidence.VerifyRetirement(ctx, o, v)
 }
 func (p productionClaimRegional) Authorize(ctx context.Context, o hostclaim.Observed, ob hostclaim.Obligation) error {
 	a, err := p.Identity.Verify(ctx)

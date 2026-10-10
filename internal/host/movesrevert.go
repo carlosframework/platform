@@ -572,6 +572,10 @@ func (r *revertRun) probing(ctx context.Context, obs hostclaim.Observed) (bool, 
 			return err
 		}}
 	out, err := cfg.recoveryProbe(ctx, r.s, r.rec, req)
+	var missing *ClaimDependencyError
+	if errors.As(err, &missing) {
+		return false, nil
+	}
 	if err != nil {
 		log.Printf("moves: %s: the revert's probe of %s: %v", host, id, err)
 		out = recoveryProbeWaiting
@@ -609,6 +613,11 @@ func (r *revertRun) probing(ctx context.Context, obs hostclaim.Observed) (bool, 
 	}
 	r.rec = *fresh
 	body, err := json.Marshal(probeExhaustion{Reason: reason, UpdatedAt: fresh.Move.UpdatedAt})
+	if err != nil {
+		return false, err
+	}
+	// The probe wrote its attempt count into the same journal.
+	j, err = moves.ReadJournal(cfg.DataDir, host, id)
 	if err != nil {
 		return false, err
 	}

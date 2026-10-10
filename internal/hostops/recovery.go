@@ -36,8 +36,10 @@ func ListClaims(ctx context.Context, s release.Store) ([]string, error) {
 }
 
 type Recovery struct {
-	SweepAdmissions func(context.Context) error
-	Controller      Controller
+	MoveFenceAuthority hostclaim.FenceAuthority
+	Moves              func(context.Context, *MoveRecoveryGrant) error
+	SweepAdmissions    func(context.Context) error
+	Controller         Controller
 	// These are required integrations, not no-op defaults.
 	Purge        func(context.Context, hostclaim.Observed) error
 	Placement    func(context.Context, hostclaim.Observed) error
@@ -73,7 +75,12 @@ func (r Recovery) Pass(ctx context.Context) error {
 		op := obs.Claim.Op
 		// Zero time is unknown age, never old enough. Freeing empty parking is safe
 		// independently of age; this includes Plan 4's holderless sweep retries.
-		if op.Kind == hostclaim.KindParking && len(obs.Claim.Obligations) == 0 {
+		if moveRecoveryKind(op.Kind) {
+			if r.Moves == nil {
+				continue
+			}
+			err = runMoveRecovery(ctx, obs, r.Moves, r.MoveFenceAuthority)
+		} else if op.Kind == hostclaim.KindParking && len(obs.Claim.Obligations) == 0 {
 			err = c.Free(ctx, host, op.ID)
 		} else if op.Kind != "" && op.Kind != hostclaim.KindServing && !op.StartedAt.IsZero() && c.Now().After(op.StartedAt.Add(5*time.Minute)) {
 			switch op.Kind {

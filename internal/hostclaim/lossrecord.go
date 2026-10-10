@@ -161,6 +161,13 @@ func (r LossRecord) Validate() error {
 	} else if r.OpID == "" {
 		return ErrLossRecord
 	}
+	intent, intentErr := canonicalRaw(r.ConfirmedConsequences.RecoveryIntent)
+	if intentErr == nil && intent == `{"kind":"destroyed-local-only"}` && !destroyedLocalOnly(r.ConfirmedConsequences) {
+		return ErrLossRecord
+	}
+	if destroyedLocalOnly(r.ConfirmedConsequences) && (len(r.WriteSources) != 0 || len(r.ArchivedAdmissionLosses) != 0) {
+		return ErrLossRecord
+	}
 	if _, err := Key(r.Host); err != nil {
 		return ErrLossRecord
 	}
@@ -331,7 +338,7 @@ func CreateLossRecord(ctx context.Context, s release.Store, sg release.Signer, r
 // proving that the accepted evidence and consequences prepared earlier are
 // byte-for-byte unchanged.
 func ReplaceLossRecord(ctx context.Context, s release.Store, sg release.Signer, before ObservedLossRecord, next LossRecord) (ObservedLossRecord, error) {
-	if before.ETag == "" || before.Record.Validate() != nil || next.Validate() != nil || !immutableLossFieldsEqual(before.Record, next) || !validLossProgression(before.Record, next) {
+	if err := ValidateLossRecordReplacement(before, next); err != nil {
 		return ObservedLossRecord{}, ErrLossRecord
 	}
 	key, _ := LossRecordKey(next.ID)
@@ -372,4 +379,17 @@ func validLossProgression(before, next LossRecord) bool {
 		return next.State == "conflicted" && next.ResultClaimGen == before.ResultClaimGen
 	}
 	return false
+}
+
+// IsDestroyedLocalOnly reports the complete attested consequence shape, not
+// merely its intent marker. Owners and durable records use the same predicate.
+func IsDestroyedLocalOnly(c LossConsequences) bool { return destroyedLocalOnly(c) }
+
+// ValidateLossRecordReplacement also guards scoped transports that receive
+// signed bytes directly, without passing through ReplaceLossRecord.
+func ValidateLossRecordReplacement(before ObservedLossRecord, next LossRecord) error {
+	if before.ETag == "" || before.Record.Validate() != nil || next.Validate() != nil || !immutableLossFieldsEqual(before.Record, next) || !validLossProgression(before.Record, next) {
+		return ErrLossRecord
+	}
+	return nil
 }

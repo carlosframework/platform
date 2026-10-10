@@ -91,6 +91,8 @@ func WithClaimAssembly(ctx context.Context, a *ClaimAssembly) context.Context {
 // ClaimAssembly owns the concrete wiring. Dependencies retain their contract
 // names so a missing implementation cannot silently become permissive policy.
 type ClaimAssembly struct {
+	moveRead            *claimMoveReadAccess
+	wakeUnavailable     error
 	Journals            *hostbox.JournalService
 	cleanupEnrollment   *claimCleanupEnrollment
 	RetirementAuthority *hostops.ProductionAuthority
@@ -172,7 +174,7 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 		return RetireClaimOverSocket(ctx, controlsock.Path, target)
 	}
 	a.Provision = a.Reconcile.Configure
-	check := func(ctx context.Context) error { _, err := a.Identity.Verify(ctx); return err }
+	check := claimBoundIdentity(a.Identity.Verify, actor)
 	data := hostbox.RequestStore{Store: a.Data, Check: check}
 	writer := hostbox.Writer{Claims: a.Claims, Data: data, Bucket: actor.Bucket, Region: actor.Region, Box: actor.Box, AdmissionEvidence: a.AdmissionEvidence, PublicationEvidence: a.PublicationEvidence, NewID: a.NewID}
 	a.bindClaimWakeStop()
@@ -183,10 +185,18 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 		source.Prepare = local.Prepare
 		a.Reconcile.Reconciler.Writes = hostwrite.Config{Enabled: true, Selector: source}
 	}
+	if a.moveRead != nil {
+		if err := a.moveRead.bind(ctx, source); err != nil {
+			return ClaimProviders{}, err
+		}
+	}
 	a.Wake.LeaseRegion = actor.Cloud.Region
 	wake := refusingRootWake(actor.Box, a.Claims)
-	if a.Mode == "agent" || a.Mode == "" {
+	if (a.Mode == "agent" || a.Mode == "") && a.wakeUnavailable == nil {
 		wake, err = a.Wake.Build(ctx, source, writer)
+	}
+	if a.wakeUnavailable != nil && (a.Mode == "agent" || a.Mode == "") {
+		wake = refusingClaimMoveWake(actor.Box, a.Claims, a.wakeUnavailable)
 	}
 	if err != nil {
 		return ClaimProviders{}, err
@@ -194,14 +204,39 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 	if wake == nil || wake.Read == nil || wake.Prerequisites == nil || wake.Admit == nil || wake.Prepare == nil || wake.StopForeign == nil || wake.FailedAdmission == nil {
 		return ClaimProviders{}, hostwrite.ErrUnavailable
 	}
-	enrollment := claimRegionalEnrollment{identity: a.Identity}
+	enrollment := claimRegionalEnrollment{identity: a.Identity, actor: actor}
 	authorize := func(ctx context.Context, o hostclaim.Observed, ob hostclaim.Obligation) error {
 		if err := enrollment.VerifyRegional(ctx, actor.Region, actor.Bucket, hostbox.RequestLimit); err != nil {
 			return err
 		}
 		return a.Authorize(ctx, o, ob)
 	}
-	engine := park.Engine{Store: data, Claims: a.Claims, Bucket: actor.Bucket, Region: actor.Region, Leases: hostbox.AggregateLeases{Leases: hostbox.RenewingLeases{Region: actor.Cloud.Region}, Resolve: a.LeaseSet}, Now: time.Now, NewID: a.NewID, View: a.View, Authorize: authorize}
+	leases := hostbox.LeaseSet(func(ctx context.Context, bucket, scope string) ([]string, error) {
+		if err := check(ctx); err != nil {
+			return nil, err
+		}
+		if bucket != actor.Bucket {
+			return nil, hostbox.ErrChanged
+		}
+		return a.LeaseSet(ctx, bucket, scope)
+	})
+	view := func(ctx context.Context, o hostclaim.Observed) (park.View, error) {
+		if err := check(ctx); err != nil {
+			return park.View{}, err
+		}
+		return a.View(ctx, o)
+	}
+	engine := park.Engine{Store: data, Claims: a.Claims, Bucket: actor.Bucket, Region: actor.Region, Leases: hostbox.AggregateLeases{Leases: hostbox.RenewingLeases{Region: actor.Cloud.Region}, Resolve: leases}, Now: time.Now, NewID: a.NewID, View: view, Authorize: authorize}
+	engine.VerifyMovesSweep = func(ctx context.Context, o hostclaim.Observed, versions []lease.ObjectVersion) (park.MoveSweepProof, error) {
+		if err := check(ctx); err != nil {
+			return park.MoveSweepProof{}, err
+		}
+		verifier, ok := a.Evidence.(park.MoveSweepVerifier)
+		if !ok {
+			return park.MoveSweepProof{}, &ClaimDependencyError{Contracts: []string{"moves Plan 5 newest retired move fence or release evidence"}}
+		}
+		return verifier.VerifyMovesSweep(ctx, o, versions)
+	}
 	regional := hostbox.RegionalWorker{Regional: hostbox.Regional{Engine: engine, Owner: func(ctx context.Context, _ hostclaim.Observed) error {
 		return enrollment.VerifyRegional(ctx, actor.Region, actor.Bucket, hostbox.RequestLimit)
 	}}, Enrollment: enrollment, Evidence: a.Evidence}
@@ -215,10 +250,13 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 	if err := a.startWakeResetWorker(ctx); err != nil {
 		return ClaimProviders{}, err
 	}
-	return ClaimProviders{Delivery: ClaimTimerDelivery(a.Producers, a.NewID), Selector: source, Wake: wake, Regional: regional, Stop: a.Stop, Provision: a.Provision, Close: a.Close}, nil
+	return ClaimProviders{moveParks: &claimMoveParks{engine: regional.Regional.Engine, leases: leases, check: check}, Delivery: ClaimTimerDelivery(a.Producers, a.NewID), Selector: source, Wake: wake, Regional: regional, Stop: a.Stop, Provision: a.Provision, Close: a.Close}, nil
 }
 
-type claimRegionalEnrollment struct{ identity hostbox.IdentityProvider }
+type claimRegionalEnrollment struct {
+	identity hostbox.IdentityProvider
+	actor    hostbox.Actor
+}
 
 func (e claimRegionalEnrollment) VerifyRegional(ctx context.Context, region, bucket string, limit time.Duration) error {
 	if limit != hostbox.RequestLimit {
@@ -228,7 +266,7 @@ func (e claimRegionalEnrollment) VerifyRegional(ctx context.Context, region, buc
 	if err != nil {
 		return err
 	}
-	if a.Region != region || a.Bucket != bucket {
+	if a != e.actor || a.Region != region || a.Bucket != bucket {
 		return hostbox.ErrChanged
 	}
 	return nil

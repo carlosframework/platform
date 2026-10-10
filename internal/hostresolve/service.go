@@ -23,6 +23,7 @@ type Service struct {
 	Directory hostactors.Directory
 	Signer    release.Signer
 	Now       func() time.Time
+	Owners    map[string]OperationOwner
 }
 type Inspection struct {
 	Challenge json.RawMessage     `json:"challenge"`
@@ -108,11 +109,15 @@ func (s Service) Inspect(ctx context.Context, actor, host, name string) (Inspect
 	if o.Absent || o.Claim.Holder == nil {
 		return Inspection{}, ErrResolve
 	}
-	shown, _, err := effects(o.Claim, ref)
+	policy, err := s.operationOwner(o.Claim.Op.Kind)
 	if err != nil {
 		return Inspection{}, err
 	}
 	record, err := s.record(ctx, o.Claim)
+	if err != nil {
+		return Inspection{}, err
+	}
+	shown, _, err := inspectOwner(ctx, policy, o, record, ref)
 	if err != nil {
 		return Inspection{}, err
 	}
@@ -199,7 +204,11 @@ func (s Service) Declare(ctx context.Context, actor, host string, in hostfence.S
 	if err != nil || record != c.Record {
 		return hostclaim.Observed{}, ErrResolve
 	}
-	shown, actual, err := effects(observed.Claim, c.Box)
+	policy, err := s.operationOwner(observed.Claim.Op.Kind)
+	if err != nil {
+		return hostclaim.Observed{}, err
+	}
+	shown, actual, err := inspectOwner(ctx, policy, observed, record, c.Box)
 	if err != nil || !reflect.DeepEqual(shown, c.Consequences) {
 		return hostclaim.Observed{}, ErrResolve
 	}
@@ -207,8 +216,15 @@ func (s Service) Declare(ctx context.Context, actor, host string, in hostfence.S
 		return hostclaim.Observed{}, ErrResolve
 	}
 	loss := hostclaim.LossRecord{V: 1, ID: c.ID, State: "prepared", Actor: actor, AcceptedAt: now, Host: host, HolderIncarnation: c.HolderIncarnation, HolderStamp: c.HolderStamp, HolderSession: c.HolderSession, ExpectedClaimGen: c.ClaimGen, ExpectedClaimETag: c.ClaimETag, OpID: c.Op.ID, OpKind: c.Op.Kind, OpPhase: c.Op.Phase, Box: c.Box, Enrollment: c.Enrollment, QuarantineRevision: b.QuarantineRevision + 1, FencedAt: now, ConfirmedConsequences: actual, Timers: hostclaim.TimerLoss{Knowledge: hostclaim.TimersUnknown}}
+	loss.WriteSources, err = ownerSources(ctx, policy, observed, actual)
+	if err != nil {
+		return hostclaim.Observed{}, err
+	}
 	loss.CloudObservation = hostclaim.LossCloudObservation{ObservedAt: in.Observation.ObservedAt, Account: in.Observation.Account, Region: in.Observation.Region, InstanceID: in.Observation.InstanceID, State: in.Observation.State, RequestID: in.Observation.RequestID}
 	loss.OperatorAttestation = hostclaim.LossOperatorAttestation{MaintainComputeFence: true, ColdQuarantineStartOnly: true, DestroyedStorage: in.Attestation.Disks}
+	if err := loss.Validate(); err != nil {
+		return hostclaim.Observed{}, err
+	}
 	acceptance = lossAcceptance{V: 1, Bucket: s.Directory.Bucket, RosterETag: roster.ETag, Loss: loss}
 	wire, err := release.SignRootEnvelope(s.Signer, acceptance)
 	if err != nil {
@@ -253,6 +269,9 @@ func (s Service) readAcceptance(ctx context.Context, id string) (lossAcceptance,
 	return a, nil
 }
 func (s Service) accept(ctx context.Context, a lossAcceptance) (hostclaim.Observed, error) {
+	if _, err := s.operationOwner(a.Loss.OpKind); err != nil {
+		return hostclaim.Observed{}, err
+	}
 	roster, err := s.Directory.Read(ctx)
 	if err != nil {
 		return hostclaim.Observed{}, err
@@ -286,6 +305,10 @@ func (s Service) accept(ctx context.Context, a lossAcceptance) (hostclaim.Observ
 }
 
 func (s Service) finish(ctx context.Context, loss hostclaim.ObservedLossRecord) (hostclaim.Observed, error) {
+	policy, err := s.operationOwner(loss.Record.OpKind)
+	if err != nil {
+		return hostclaim.Observed{}, err
+	}
 	observed, err := hostclaim.Read(ctx, s.Directory.Store, loss.Record.Host)
 	if err != nil {
 		return hostclaim.Observed{}, err
@@ -303,16 +326,24 @@ func (s Service) finish(ctx context.Context, loss hostclaim.ObservedLossRecord) 
 		}
 		return hostclaim.Observed{}, hostclaim.ErrConflict
 	}
-	next, err := hostclaim.DeclareLost(ctx, s.Directory.Store, s.Directory.PublicKey, observed, loss.Record.ID, owner{})
+	if loss.Record.State == "prepared" && !slices.Contains(observed.Claim.LossRefs, loss.Record.ID) {
+		if err := ownerHook(ctx, policy, observed, loss.Record, false); err != nil {
+			return hostclaim.Observed{}, err
+		}
+	}
+	next, err := hostclaim.DeclareLost(ctx, s.Directory.Store, s.Directory.PublicKey, observed, loss.Record.ID, policy)
 	if err != nil {
 		return hostclaim.Observed{}, err
 	}
 	if loss.Record.State == "committed" {
-		return next, nil
+		return next, ownerHook(ctx, policy, next, loss.Record, true)
 	}
 	r := loss.Record
 	r.State = "committed"
 	r.ResultClaimGen = next.Claim.Gen
 	_, err = hostclaim.ReplaceLossRecord(ctx, s.Directory.Store, s.Signer, loss, r)
-	return next, err
+	if err != nil {
+		return next, err
+	}
+	return next, ownerHook(ctx, policy, next, r, true)
 }

@@ -23,12 +23,14 @@ import (
 var ErrAttemptOver = moves.ErrAttemptOver
 
 type StartPolicy struct {
-	MaxStarts int
-	Window    time.Duration
-	Deadline  time.Time
-	Probe     bool
-	Prepared  *moves.InstallManifest
-	Inputs    *provision.MoveInputs
+	// RecoveryFence is the owning move cut generation, supplied by its adapter.
+	RecoveryFence uint64
+	MaxStarts     int
+	Window        time.Duration
+	Deadline      time.Time
+	Probe         bool
+	Prepared      *moves.InstallManifest
+	Inputs        *provision.MoveInputs
 	// Pin is a hold swap's chosen build (zero-downtime spec §7.8). Prepare
 	// must build a start that execs exactly Pin.StagedPath after checking
 	// Pin.Digest. startAdmitted refuses a ClaimStart whose Version is not
@@ -64,13 +66,14 @@ type startPolicy = StartPolicy
 // Admit reserves the first serving attempt and binds its resulting cold session.
 // Prepared probes instead consume the moves owner's single-use admission.
 type ClaimRuntime struct {
-	FailedAdmission func(context.Context, hostclaim.Observed, error) error
-	Box             string
-	Read            func(context.Context, string) (hostclaim.Observed, error)
-	StopForeign     func(context.Context, string) error
-	Prerequisites   func(context.Context, registry.Route, hostclaim.Observed, startPolicy) error
-	Admit           func(context.Context, registry.Route, hostclaim.Observed, startPolicy) (hostclaim.Observed, error)
-	Prepare         func(context.Context, registry.Route, hostclaim.Observed, startPolicy) (ClaimStart, error)
+	RecoveryAttemptsReady func() bool
+	FailedAdmission       func(context.Context, hostclaim.Observed, error) error
+	Box                   string
+	Read                  func(context.Context, string) (hostclaim.Observed, error)
+	StopForeign           func(context.Context, string) error
+	Prerequisites         func(context.Context, registry.Route, hostclaim.Observed, startPolicy) error
+	Admit                 func(context.Context, registry.Route, hostclaim.Observed, startPolicy) (hostclaim.Observed, error)
+	Prepare               func(context.Context, registry.Route, hostclaim.Observed, startPolicy) (ClaimStart, error)
 	// Pins reports that Prepare honours StartPolicy.Pin. A hold swap is
 	// refused on a claims-on box whose runtime does not, before anything
 	// stops.
@@ -169,11 +172,14 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 	// A probe (ProbeWake, moves Plan 3 Task 5a) is admitted only at its
 	// op's probing phase (K6's probe row) and runs under its own policy.
 	probe := e.probe
-	if err := hostbox.WakePhase(observed.Claim, r.Box, probe != nil); err != nil {
+	if err := hostbox.WakePhase(observed.Claim, r.Box, probe != nil || e.recoveryPolicy != nil); err != nil {
 		return nil, probeRefused(e, err)
 	}
 	if probe != nil && observed.Claim.Op.ID != probe.op {
 		return nil, probeRefused(e, errProbeOp)
+	}
+	if e.recoveryPolicy != nil && (!e.recoveryPolicy.Probe || !recoveryProbeKind(observed.Claim.Op.Kind)) {
+		return nil, hostbox.ErrChanged
 	}
 	if r.Prerequisites == nil || r.Admit == nil || r.Prepare == nil || r.FailedAdmission == nil {
 		return nil, hostwrite.ErrUnavailable
@@ -229,7 +235,9 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 		}
 	}
 	policy := startPolicy{MaxStarts: 5, Window: 30 * time.Second, Pin: e.pin}
-	if probe != nil {
+	if e.recoveryPolicy != nil {
+		policy = *e.recoveryPolicy
+	} else if probe != nil {
 		// K1: the row is still held by the probe's hold op.
 		if !probeHeld(rt, probe.holdOp) {
 			return nil, probeRefused(e, errProbeRow)
@@ -297,6 +305,9 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 		return nil, hostbox.ErrChanged
 	}
 	e.route = rt
+	if e.recoveryPolicy != nil {
+		e.probeAdmitted = admitted
+	}
 	if err := a.startAdmitted(ctx, e, admitted, policy); err != nil {
 		recoveryCtx, cancelRecovery := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancelRecovery()

@@ -43,6 +43,8 @@ type ClaimRuntimeResources struct {
 // moves integration's owner set for moving, landing, reverting and restoring,
 // bound only with CARLOS_MOVES_PHASE1 on (claim Plan 9 D5).
 type ClaimOwnerBindings struct {
+	moveRead            *claimMoveReadAccess
+	wakeUnavailable     error
 	cleanupEnrollment   *claimCleanupEnrollment
 	RetirementAuthority *hostops.ProductionAuthority
 	EvidenceKey         ed25519.PrivateKey
@@ -148,7 +150,8 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	}()
 	movesC1, err := claimMovesC1(claimEntryEnv(ctx), owners.Moves)
 	if err != nil {
-		return nil, err
+		owners.wakeUnavailable = errors.Join(owners.wakeUnavailable, &ClaimDependencyError{Contracts: []string{"moves wake owners and operation attempts"}}, err)
+		movesC1 = false
 	}
 	if owners.Local == nil || owners.Controllers == nil || owners.Data == nil || owners.InputPolicy == nil || owners.MovesPolicy == nil || owners.Evidence == nil || owners.LeaseSet == nil || owners.View == nil || owners.Authorize == nil {
 		return nil, hostwrite.ErrUnavailable
@@ -327,7 +330,7 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	stop.Claims = hostguard.StoreReader{Store: store}
 	stop.Inventory = inventory
 	stop.NewID = newID
-	assembly := &ClaimAssembly{Journals: journals, cleanupEnrollment: owners.cleanupEnrollment, RetirementAuthority: owners.RetirementAuthority, SharedPaths: claimGlobalSharedPaths(r), Mode: r.Mode, Producers: producers, Launches: launches, ManagedRoots: roots, Reconcile: reconcile, RootJournal: launches, Controllers: owners.Controllers, Claims: store, Guard: guard, Identity: owners.Identity, Local: owners.Local, Policy: hostbox.Policy{Inputs: owners.InputPolicy, Moves: owners.MovesPolicy, Relocation: groupD.Relocation, Held: hostbox.RegistryHoldPolicy(r.Registry)}.WithRefusals(owners.PolicyRefusals...), Data: owners.Data, Wake: wake, Stop: stop, Evidence: owners.Evidence, LeaseSet: owners.LeaseSet, View: owners.View, Authorize: owners.Authorize, AdmissionEvidence: admissionEvidence, PublicationEvidence: publicationEvidence, NewID: newID}
+	assembly := &ClaimAssembly{moveRead: owners.moveRead, wakeUnavailable: owners.wakeUnavailable, Journals: journals, cleanupEnrollment: owners.cleanupEnrollment, RetirementAuthority: owners.RetirementAuthority, SharedPaths: claimGlobalSharedPaths(r), Mode: r.Mode, Producers: producers, Launches: launches, ManagedRoots: roots, Reconcile: reconcile, RootJournal: launches, Controllers: owners.Controllers, Claims: store, Guard: guard, Identity: owners.Identity, Local: owners.Local, Policy: hostbox.Policy{Inputs: owners.InputPolicy, Moves: owners.MovesPolicy, Relocation: groupD.Relocation, Held: hostbox.RegistryHoldPolicy(r.Registry)}.WithRefusals(owners.PolicyRefusals...), Data: owners.Data, Wake: wake, Stop: stop, Evidence: owners.Evidence, LeaseSet: owners.LeaseSet, View: owners.View, Authorize: owners.Authorize, AdmissionEvidence: admissionEvidence, PublicationEvidence: publicationEvidence, NewID: newID}
 	var closeMu sync.Mutex
 	closed := false
 	assembly.Close = func(ctx context.Context) error {
@@ -387,6 +390,8 @@ func claimGroupDWiring(getenv func(string) string, serving ClaimKindOwners, move
 	out.Dispatch.Relocation = &relocationOwners
 	out.Operations = claimOperationRouter{
 		hostclaim.KindLanding:    {Attempts: moves.Operations, ProbeReady: movesReady},
+		hostclaim.KindReverting:  {Attempts: moves.Operations, ProbeReady: movesReady},
+		hostclaim.KindRestoring:  {Attempts: moves.Operations, ProbeReady: movesReady},
 		hostclaim.KindRelocating: {Attempts: relocation.Operations, ProbeReady: relocationReady},
 	}
 	out.Relocation = relocation.Policy

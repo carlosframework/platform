@@ -16,6 +16,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -370,5 +371,266 @@ func TestMovesProbeAttemptsCommittedWake(t *testing.T) {
 	f.rec.Move.State = provision.MoveLanding
 	if err := f.ops.Reserve(ctx, s, 0); err == nil {
 		t.Fatal("a committed wake's start over a landing record")
+	}
+}
+
+func recoveryPAFixture(t *testing.T, kind string) *paFixture {
+	t.Helper()
+	f := newPAFixture(t)
+	c := f.read().Claim
+	c.Op.Kind, c.Op.Phase = kind, hostclaim.PhaseProbing
+	c.Op.Exec, c.Holder.WriterBox = "ie-box", "ie-box"
+	c.Op.Journal = map[string]string{hostclaim.JournalRevPhase: hostclaim.PhaseProbing}
+	f.rec.Move.State = provision.MoveReverting
+	if kind == hostclaim.KindRestoring {
+		c.Op.Intent["rollback"] = plan10J2Rollback
+		f.rec.Move.State = provision.MoveRollingBack
+		f.rec.Move.Rollback = &provision.MoveRollback{ID: plan10J2Rollback, SourcePhase: provision.RbSourceProbing}
+	}
+	f.putClaim(c)
+	f.start.Admitted = f.read()
+	f.start.Owner.Box = "ie-box"
+	f.start.Owner.Phase = hostclaim.PhaseProbing
+	return f
+}
+
+func TestRecoveryProbeAttemptsDurableBudget(t *testing.T) {
+	for _, kind := range []string{hostclaim.KindRestoring, hostclaim.KindReverting} {
+		t.Run(kind, func(t *testing.T) {
+			f := recoveryPAFixture(t, kind)
+			for n := 0; n < 9; n++ {
+				// Three starts per wake, then a new admitted session and provider.
+				local := n % 3
+				if local == 0 && n > 0 {
+					c := f.read().Claim
+					c.Gen++
+					c.Holder.Session = c.Gen
+					f.putClaim(c)
+					f.start.Admitted = f.read()
+					f.start.Owner.Session = c.Gen
+					f.ops = f.attempts()
+				}
+				if _, err := f.ops.OpenProbe(t.Context(), f.start, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.ops.Reserve(t.Context(), f.start, local); err != nil {
+					t.Fatalf("start %d: %v", n+1, err)
+				}
+				if f.ops.CurrentAttempt(f.start).ID == "" {
+					t.Fatal("no launch reservation")
+				}
+				if local == 0 {
+					if err := f.ops.Reserve(t.Context(), f.start, 0); err != nil {
+						t.Fatal("idempotent reservation", err)
+					}
+				}
+				err := f.ops.Failed(t.Context(), f.start, local)
+				if n == 8 {
+					if !errors.Is(err, ErrRecoveryProbeExhausted) {
+						t.Fatalf("ninth failure: %v", err)
+					}
+				} else if err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.ops = f.attempts()
+			if err := f.ops.Reserve(t.Context(), f.start, 3); !errors.Is(err, ErrRecoveryProbeExhausted) {
+				t.Fatalf("restart lost count: %v", err)
+			}
+		})
+	}
+}
+
+func TestRecoveryProbeAttemptsOperatorRetryBudget(t *testing.T) {
+	for _, kind := range []string{hostclaim.KindRestoring, hostclaim.KindReverting} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := t.Context()
+			f := recoveryPAFixture(t, kind)
+			f.rec.Schema, f.rec.Slug, f.rec.Channel = 1, "shop", "stable"
+			f.rec.CreatedAt = f.start.Admitted.Claim.Holder.CreatedAt
+			if err := provision.CreateRecord(ctx, f.claims, *f.rec); err != nil {
+				t.Fatal(err)
+			}
+			restart := func() {
+				f.ops = f.attempts()
+				f.ops.Records = func(ctx context.Context, account, app, host string) (*provision.Record, error) {
+					return provision.GetRecord(ctx, f.claims, account, app, host)
+				}
+			}
+			restart()
+			g := provision.MoveGuard{ID: f.rec.Move.ID, Incarnation: f.rec.Move.Incarnation}
+			transition := func(mut func(*provision.Record) error) error {
+				_, err := provision.SetRecordMove(ctx, f.claims, f.rec.Account, f.rec.App, paHost, mut)
+				return err
+			}
+			newSession := func() {
+				c := f.read().Claim
+				c.Gen++
+				c.Holder.Session = c.Gen
+				f.putClaim(c)
+				f.start.Admitted = f.read()
+				f.start.Owner.Session = c.Gen
+				restart()
+			}
+			var previous hostclaim.WakeRetryAttempt
+			for budget := 0; budget < 3; budget++ {
+				if budget > 0 {
+					if err := transition(provision.MoveMarkStuck(g, provision.StuckRecoveryProbeAttempts)); err != nil {
+						t.Fatal(err)
+					}
+					if err := transition(provision.MoveRetryRecovery(g)); err != nil {
+						t.Fatal(err)
+					}
+					if got := f.ops.CurrentAttempt(f.start); got.ID != "" {
+						t.Fatal("old reservation survived retry", got)
+					}
+					if err := f.ops.Failed(ctx, f.start, 2); !errors.Is(err, hostbox.ErrChanged) {
+						t.Fatalf("old failure settled after retry: %v", err)
+					}
+				}
+				rec, err := provision.GetRecord(ctx, f.claims, f.rec.Account, f.rec.App, paHost)
+				if err != nil || rec.Move.RecoveryRetryEpoch != uint64(budget) {
+					t.Fatalf("retry epoch not persisted: record=%+v err=%v", rec, err)
+				}
+				for n := 0; n < 9; n++ {
+					local := n % 3
+					if local == 0 && n > 0 {
+						newSession()
+					}
+					if err := f.ops.Reserve(ctx, f.start, local); err != nil {
+						t.Fatalf("budget %d start %d: %v", budget, n+1, err)
+					}
+					attempt := f.ops.CurrentAttempt(f.start)
+					if attempt.ID == "" || attempt.ID == previous.ID {
+						t.Fatalf("start has no fresh reservation: %+v", attempt)
+					}
+					previous = attempt
+					if local == 0 {
+						restart()
+						if err := f.ops.Reserve(ctx, f.start, 0); err != nil || f.ops.CurrentAttempt(f.start) != attempt {
+							t.Fatalf("reservation replay after restart: %v", err)
+						}
+					}
+					if budget > 0 {
+						if err := transition(provision.MoveRetryRecovery(g)); !errors.Is(err, provision.ErrMoveConflict) {
+							t.Fatalf("retry replay: %v", err)
+						}
+					}
+					err := f.ops.Failed(ctx, f.start, local)
+					if n == 8 {
+						if !errors.Is(err, ErrRecoveryProbeExhausted) {
+							t.Fatalf("budget %d ninth failure: %v", budget, err)
+						}
+					} else if err != nil {
+						t.Fatal(err)
+					}
+				}
+				previousProvider := f.ops
+				restart()
+				if err := f.ops.Reserve(ctx, f.start, 3); !errors.Is(err, ErrRecoveryProbeExhausted) {
+					t.Fatalf("budget %d restart lost exhaustion: %v", budget, err)
+				}
+				f.ops = previousProvider
+			}
+			newSession()
+			if err := transition(provision.MoveRetryRecovery(g)); !errors.Is(err, provision.ErrMoveConflict) {
+				t.Fatalf("exhausted retry replay: %v", err)
+			}
+			if err := f.ops.Reserve(ctx, f.start, 0); !errors.Is(err, ErrRecoveryProbeExhausted) {
+				t.Fatalf("retry replay or fresh session granted extra starts: %v", err)
+			}
+		})
+	}
+}
+
+func TestRecoveryProbeAttemptsLegacyBudget(t *testing.T) {
+	for _, kind := range []string{hostclaim.KindRestoring, hostclaim.KindReverting} {
+		t.Run(kind, func(t *testing.T) {
+			f := recoveryPAFixture(t, kind)
+			rollback := paOp
+			if kind == hostclaim.KindRestoring {
+				rollback = plan10J2Rollback
+			}
+			raw, err := json.Marshal([]string{paOp, rollback, f.rec.Move.Incarnation})
+			if err != nil {
+				t.Fatal(err)
+			}
+			j, err := moves.ReadJournal(f.dataDir, paHost, paOp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			j.Mark("recovery_attempts_"+string(raw), "9")
+			if err := j.Write(f.dataDir); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.ops.Reserve(t.Context(), f.start, 0); !errors.Is(err, ErrRecoveryProbeExhausted) {
+				t.Fatalf("legacy exhaustion lost: %v", err)
+			}
+		})
+	}
+}
+
+func TestRecoveryProbeAttemptsReadinessAndBinding(t *testing.T) {
+	f := recoveryPAFixture(t, hostclaim.KindRestoring)
+	w := &ClaimWakeAssembly{Operations: &plan9D2Attempts{}, ProbeReady: func(context.Context, *exec.Cmd, registry.Route, ClaimLaunchInputs, string) error { return nil }}
+	if w.recoveryAttemptsReady() {
+		t.Fatal("landing-only provider admitted recovery")
+	}
+	w.Operations = f.ops
+	if !w.recoveryAttemptsReady() {
+		t.Fatal("recovery provider not ready")
+	}
+	w.Operations = claimOperationRouter{hostclaim.KindRestoring: {Attempts: f.ops, ProbeReady: w.ProbeReady}}
+	if w.recoveryAttemptsReady() {
+		t.Fatal("missing revert provider admitted")
+	}
+	if err := f.ops.Reserve(t.Context(), f.start, 0); err != nil {
+		t.Fatal(err)
+	}
+	oldKey := recoveryAttemptKey(f.start, 0)
+	c := f.read().Claim
+	c.Op.Intent["rollback"] = "rb_zzzzzzzzzzzzzzzzzzzzzzzzzz"
+	f.putClaim(c)
+	f.start.Admitted = f.read()
+	f.rec.Move.Rollback.ID = c.Op.Intent["rollback"]
+	if recoveryAttemptKey(f.start, 0) == oldKey {
+		t.Fatal("rollback not bound")
+	}
+	if got := f.ops.CurrentAttempt(f.start); got.ID != "" {
+		t.Fatal("reservation escaped its rollback")
+	}
+	if err := f.ops.Reserve(t.Context(), f.start, 0); err != nil {
+		t.Fatal(err)
+	}
+	j, err := moves.ReadJournal(f.dataDir, paHost, paOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.Steps[oldKey] != "1" || j.Steps[recoveryAttemptKey(f.start, 0)] != "1" {
+		t.Fatal("rollback budgets combined")
+	}
+	for _, mutate := range []func(*OperationStart){
+		func(s *OperationStart) { s.Admitted.Claim.Holder.Incarnation = "other" },
+		func(s *OperationStart) { s.Admitted.Claim.Op.ID = "other" },
+	} {
+		copied := f.start
+		raw, _ := json.Marshal(f.start.Admitted.Claim)
+		var claim hostclaim.Claim
+		_ = json.Unmarshal(raw, &claim)
+		copied.Admitted.Claim = &claim
+		mutate(&copied)
+		if recoveryAttemptKey(copied, 0) == recoveryAttemptKey(f.start, 0) {
+			t.Fatal("budget key omitted identity")
+		}
+	}
+}
+
+func TestRecoveryProbeAttemptsRefuseChangedRollback(t *testing.T) {
+	f := recoveryPAFixture(t, hostclaim.KindRestoring)
+	c := f.read().Claim
+	c.Op.Intent["rollback"] = "rb_zzzzzzzzzzzzzzzzzzzzzzzzzz"
+	f.putClaim(c)
+	if err := f.ops.Reserve(t.Context(), f.start, 0); !errors.Is(err, hostbox.ErrChanged) {
+		t.Fatalf("changed rollback admitted: %v", err)
 	}
 }

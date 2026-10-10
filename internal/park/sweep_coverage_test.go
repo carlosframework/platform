@@ -13,6 +13,7 @@ import (
 func coverageFixture(t *testing.T, foreign bool) *fixture {
 	t.Helper()
 	f := newFixture(t)
+	allowFixtureMoveSweep(f)
 	obs, err := hostclaim.Read(t.Context(), f.e.Claims, f.w.Host)
 	if err != nil {
 		t.Fatal(err)
