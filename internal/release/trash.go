@@ -286,6 +286,14 @@ func purgeApp(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app str
 		return fmt.Errorf("release: list %s: %w", LedgerAppPrefix(acct, app), err)
 	}
 	keys = append(keys, ledgerKeys...)
+	// The app's promotion records (settings spec §4.1) live outside its
+	// prefix too, for the same reason as the ledgers: a new app of this name
+	// must not find them.
+	promoted, err := s.List(ctx, PromotedPrefix(acct, app))
+	if err != nil {
+		return fmt.Errorf("release: list %s: %w", PromotedPrefix(acct, app), err)
+	}
+	keys = append(keys, promoted...)
 	for _, key := range keys {
 		if key == marker {
 			continue // last, below

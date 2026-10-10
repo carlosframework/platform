@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -11,7 +12,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -258,23 +258,19 @@ func TestPreparingRelaysHeldStageOnAHardenedBox(t *testing.T) {
 	ctx := context.Background()
 	h := newPhase1Harness(t)
 	h.start(t, "manual")
-	plat := runtime.GOOS + "-" + runtime.GOARCH
-	if err := release.Ship(ctx, h.s, "bab", release.Manifest{App: "app", Version: "v7", Kind: "binary", Artifacts: map[string]release.Artifact{plat: {}}},
-		map[string][]byte{plat: []byte("pinned")}); err != nil {
-		t.Fatal(err)
-	}
+	shipPinnedV7(t, h.s)
 	h.pass(t) // the source report names Release v7
 
 	reg := testRegistry(t)
 	targetData, targetOpt := t.TempDir(), t.TempDir()
 	prev := heldMaterialize
 	t.Cleanup(func() { heldMaterialize = prev })
-	heldMaterialize = func(context.Context, release.Store, string, registry.Route, string, *release.ProofGate, func(func() error) error) (*release.Manifest, error) {
+	heldMaterialize = func(context.Context, release.Store, ed25519.PublicKey, *release.DigestRatchet, string, registry.Route, string, *release.ProofGate, func(func() error) error) (*release.Manifest, error) {
 		return nil, fmt.Errorf("%w: %w", release.ErrStageBlocked, &os.PathError{Op: "mkdir", Path: "/opt/carlos/versions", Err: syscall.EROFS})
 	}
 	tc := h.targetCfg()
 	tc.DataDir = targetData
-	tc.ReleaseReady = heldReleaseReady(reg, targetOpt, targetData, "uk-box", offProofGate(t), stageRequester(targetData))
+	tc.ReleaseReady = heldReleaseReady(reg, targetOpt, targetData, "uk-box", hsPub, hsRatchet(t), offProofGate(t), stageRequester(targetData))
 	h.targetPass(t, tc)
 	if f := failing(h.targetReport(t)); f[moves.CheckRelease] != t7Waiting {
 		t.Fatalf("T7 = %q, want %q", f[moves.CheckRelease], t7Waiting)
@@ -293,7 +289,7 @@ func TestPreparingRelaysHeldStageOnAHardenedBox(t *testing.T) {
 
 	// The root pass, with the relay's own authority, materializes it.
 	heldMaterialize = prev
-	if err := release.ServeHeldStageRequests(ctx, h.s, targetOpt, targetData, offProofGate(t), heldStageAuthority(reg, h.s, "uk-box", targetData)); err != nil {
+	if err := release.ServeHeldStageRequests(ctx, h.s, hsPub, hsRatchet(t), targetOpt, targetData, offProofGate(t), heldStageAuthority(reg, h.s, "uk-box", targetData)); err != nil {
 		t.Fatal(err)
 	}
 	if v, err := release.LiveVersion(targetOpt, p1Host); err != nil || v != "v7" {
@@ -313,7 +309,7 @@ func TestPreparingRelaysHeldStageOnAHardenedBox(t *testing.T) {
 		if err := writeHeldStageRequest(targetData, bad); err != nil {
 			t.Fatal(err)
 		}
-		if err := release.ServeHeldStageRequests(ctx, h.s, opt, targetData, offProofGate(t), heldStageAuthority(reg, h.s, "uk-box", targetData)); err != nil {
+		if err := release.ServeHeldStageRequests(ctx, h.s, hsPub, hsRatchet(t), opt, targetData, offProofGate(t), heldStageAuthority(reg, h.s, "uk-box", targetData)); err != nil {
 			t.Fatal(err)
 		}
 		if v, _ := release.LiveVersion(opt, p1Host); v != "" {
@@ -412,15 +408,11 @@ func TestHeldReleaseReadyOnAWritableBox(t *testing.T) {
 	ctx := context.Background()
 	h := newPhase1Harness(t)
 	rec := h.start(t, "manual")
-	plat := runtime.GOOS + "-" + runtime.GOARCH
-	if err := release.Ship(ctx, h.s, "bab", release.Manifest{App: "app", Version: "v7", Kind: "binary", Artifacts: map[string]release.Artifact{plat: {}}},
-		map[string][]byte{plat: []byte("pinned")}); err != nil {
-		t.Fatal(err)
-	}
+	shipPinnedV7(t, h.s)
 	h.pass(t)
 	reg := testRegistry(t)
 	data, opt := t.TempDir(), t.TempDir()
-	ready := heldReleaseReady(reg, opt, data, "uk-box", offProofGate(t), nil)
+	ready := heldReleaseReady(reg, opt, data, "uk-box", hsPub, hsRatchet(t), offProofGate(t), nil)
 	if c := ready(ctx, h.s, rec, "v7"); !c.OK {
 		t.Fatalf("T7 = %+v", c)
 	}
@@ -431,12 +423,12 @@ func TestHeldReleaseReadyOnAWritableBox(t *testing.T) {
 	// publication's authority refuses, nothing is published.
 	prev := heldMaterialize
 	t.Cleanup(func() { heldMaterialize = prev })
-	heldMaterialize = func(ctx context.Context, s release.Store, optDir string, rt registry.Route, v string, proof *release.ProofGate, guard func(func() error) error) (*release.Manifest, error) {
+	heldMaterialize = func(ctx context.Context, s release.Store, pub ed25519.PublicKey, r *release.DigestRatchet, optDir string, rt registry.Route, v string, proof *release.ProofGate, guard func(func() error) error) (*release.Manifest, error) {
 		rewriteClaimOp(t, h.s, func(op *hostclaim.Op) { op.ID = p1ID2 })
-		return prev(ctx, s, optDir, rt, v, proof, guard)
+		return prev(ctx, s, pub, r, optDir, rt, v, proof, guard)
 	}
 	opt2 := t.TempDir()
-	if c := heldReleaseReady(reg, opt2, data, "uk-box", offProofGate(t), nil)(ctx, h.s, rec, "v7"); c.OK || c.Reason != t7Failed {
+	if c := heldReleaseReady(reg, opt2, data, "uk-box", hsPub, hsRatchet(t), offProofGate(t), nil)(ctx, h.s, rec, "v7"); c.OK || c.Reason != t7Failed {
 		t.Fatalf("T7 when the op changed during staging = %+v", c)
 	}
 	if v, _ := release.LiveVersion(opt2, p1Host); v != "" {
@@ -445,7 +437,7 @@ func TestHeldReleaseReadyOnAWritableBox(t *testing.T) {
 	// Under another op from the start: refused before anything is staged.
 	heldMaterialize = prev
 	opt3 := t.TempDir()
-	if c := heldReleaseReady(reg, opt3, data, "uk-box", offProofGate(t), nil)(ctx, h.s, rec, "v7"); c.OK || c.Reason != t7Failed {
+	if c := heldReleaseReady(reg, opt3, data, "uk-box", hsPub, hsRatchet(t), offProofGate(t), nil)(ctx, h.s, rec, "v7"); c.OK || c.Reason != t7Failed {
 		t.Fatalf("T7 under another op = %+v", c)
 	}
 	if _, err := os.Stat(filepath.Join(opt3, "versions")); !errors.Is(err, os.ErrNotExist) {

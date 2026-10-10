@@ -176,6 +176,11 @@ func TestAuthorizeSeesAPipelineInstalledBeforeTheAuthoritativeRead(t *testing.T)
 	if got := edgeVersion(t, ctx, inner, pub); got != "" {
 		t.Fatalf("edge = %q after a refusal", got)
 	}
+	// Astra I1 #1: the authoritative callback refused, so nothing may vouch
+	// for v1 either.
+	if _, err := ReadPromotionRecord(ctx, inner, pub, "bab", "myapp", "v1"); !errors.Is(err, ErrNoPromotionRecord) {
+		t.Fatalf("a refused promotion left a record: %v", err)
+	}
 }
 
 // Astra's round 2 counterexample: an owner promotes under a new pipeline

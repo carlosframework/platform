@@ -2,12 +2,14 @@ package release
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -44,14 +46,108 @@ var ErrHeldClaimWired = errors.New("release: held rows are not staged while CARL
 // Returned before anything is published, so live/<host> is untouched.
 var ErrHeldNotProven = errors.New("release: the held release is not proven for this box")
 
+// ErrHeldNotAuthorized is a held stage of a build §4.1 does not authorize:
+// no promotion record, and no verified pointer of the app names it (settings
+// spec rev 11 §4.3a). The request is dropped, never retried, so it is
+// returned only when every pointer of the app was read and judged.
+var ErrHeldNotAuthorized = errors.New("release: the held release is not authorized: no promotion record and no signed pointer names it")
+
+// HeldAuthorized is §4.1 for a move's held stage. want is the digest staging
+// must bind: the record's, else a naming pointer entry's, preferring one that
+// signs a digest ("" only when every admitted naming entry comes from a
+// pointer whose channel carries no digests at all, today's pointer trust).
+//
+// Every pointer that verifies goes through the box's ratchet, whether or not
+// it names the version: §4.6 remembers a channel from the moment the box has
+// verified digests for it, so a digestless replay later is refused (ruling
+// R15). That observation never changes this answer; only a naming pointer's
+// ratchet outcome does.
+//
+// A pointer that is gone, fails verification, does not name the version, or
+// that the box's ratchet refuses is not evidence and is skipped. So is a
+// naming entry with no digest on a pointer whose channel carries digests: a
+// legacy build is never a target once its channel has any digest (§4.6,
+// ruling R16). A read that fails any other way, or a ratchet that cannot
+// tell about a naming pointer (the mark could not be persisted or read), is
+// returned as is: the answer is unknown, not no, so the root relay keeps the
+// request for the next pass.
+func HeldAuthorized(ctx context.Context, s Store, pub ed25519.PublicKey, r *DigestRatchet, acct, app, version string) (string, error) {
+	rec, err := ReadPromotionRecord(ctx, s, pub, acct, app, version)
+	if err == nil {
+		return rec.ManifestDigest, nil
+	}
+	if !errors.Is(err, ErrNoPromotionRecord) {
+		return "", err
+	}
+	prefix := ChannelsPrefix(acct, app)
+	keys, err := s.List(ctx, prefix)
+	if err != nil {
+		return "", err
+	}
+	named := false // some admitted pointer of a digestless channel names the version
+	for _, k := range keys {
+		name, ok := strings.CutSuffix(strings.TrimPrefix(k, prefix), ".json")
+		if !ok || name == "" {
+			continue
+		}
+		raw, _, err := GetQualified(ctx, s, ChannelKey(acct, app, name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // gone since the list
+		}
+		if err != nil {
+			return "", fmt.Errorf("release: held stage of %s/%s at %s: reading channel %s: %w", acct, app, version, name, err)
+		}
+		p, err := verifyPointer(pub, raw, acct, app, name)
+		if err != nil {
+			continue // a pointer that does not verify is not evidence
+		}
+		// Observed first, so a verified pointer with digests marks its channel
+		// whatever it names (§4.6 "once verified"). On a pointer that does not
+		// name the version the outcome is dropped: a refusal or an unpersisted
+		// mark there is no evidence either way, and the ratchet's in-memory
+		// mark keeps that channel refusing digestless pointers regardless.
+		rerr := r.Admit(acct, p)
+		if p.Version != version && !slices.Contains(p.History, version) {
+			continue
+		}
+		// The box's ratchet and CARLOS_REQUIRE_POINTER_DIGEST apply here as
+		// they do to adoption (§4.6): a pointer the ratchet refuses is not
+		// evidence. A nil ratchet would admit everything, so it is refused.
+		if r == nil {
+			return "", fmt.Errorf("%w: no pointer digest ratchet", ErrHeldNotAuthorized)
+		}
+		if rerr != nil {
+			if errors.Is(rerr, ErrPointerWithoutDigests) && !errors.Is(rerr, errRatchetMarkUnreadable) {
+				continue // the ratchet's verdict: this pointer is refused
+			}
+			return "", fmt.Errorf("release: held stage of %s/%s at %s: channel %s: %w", acct, app, version, name, rerr)
+		}
+		if d := p.DigestOf(version); d != "" {
+			return d, nil
+		}
+		if p.ChannelHasDigests() {
+			continue // a digestless entry on a digested channel is not evidence
+		}
+		named = true
+	}
+	if named {
+		return "", nil
+	}
+	return "", fmt.Errorf("%w: %s/%s at %s", ErrHeldNotAuthorized, acct, app, version)
+}
+
 var (
 	errHeldNoGuard     = errors.New("release: a held publication needs its authority")
 	errHeldNoProofGate = errors.New("release: a held stage needs its proof gate")
 )
 
-// materializeHeldStage is MaterializeHeld's staging step, ensureStaged, as
-// a variable so a test can make it fail the way a read-only mount does.
-var materializeHeldStage = ensureStaged
+// materializeHeldStage is MaterializeHeld's staging step, ensureStagedDigest
+// bound to the digest HeldAuthorized returned (want "" is ensureStaged
+// exactly), as a variable so a test can make it fail the way a read-only
+// mount does.
+var materializeHeldStage = func(ctx context.Context, s Store, optDir, acct, app, ver, host, want string) (*Manifest, error) {
+	return ensureStagedDigest(ctx, s, optDir, acct, app, ver, host, want, stageCheck{})
+}
 
 // heldBeforeSwap runs inside the publication between bind and the link
 // swap. A test seam: the window a replaced staged file lands in.
@@ -134,11 +230,15 @@ func VerifyHeldLive(ctx context.Context, s Store, optDir string, rt registry.Rou
 // downloaded nor relayed to a root pass, and bind before publishing. A
 // refusal is ErrHeldNotProven and live/<host> is untouched. A nil proof is
 // refused, as a nil guard is.
-func MaterializeHeld(ctx context.Context, s Store, optDir string, rt registry.Route, version string, proof *ProofGate, guard func(publish func() error) error) (*Manifest, error) {
+//
+// pub and r are §4.1's evidence for the stage (StageHeld): a build no
+// signed promotion record and no ratchet-admitted pointer of the app
+// authorizes is ErrHeldNotAuthorized, before anything is downloaded.
+func MaterializeHeld(ctx context.Context, s Store, pub ed25519.PublicKey, r *DigestRatchet, optDir string, rt registry.Route, version string, proof *ProofGate, guard func(publish func() error) error) (*Manifest, error) {
 	if err := heldStageable(rt, version); err != nil {
 		return nil, err
 	}
-	return materializeHeld(ctx, s, optDir, rt, version, proof, guard)
+	return materializeHeld(ctx, s, pub, r, optDir, rt, version, proof, guard)
 }
 
 // MaterializeHeldUnder is MaterializeHeld for a held row under the host
@@ -153,7 +253,13 @@ func MaterializeHeld(ctx context.Context, s Store, optDir string, rt registry.Ro
 // does not consult CARLOS_HOST_CLAIM, since the selection is the authority.
 // A stage this process cannot write is ErrStageBlocked: there is no root
 // relay under the claim.
-func MaterializeHeldUnder(ctx context.Context, s Store, optDir string, rt registry.Route, version string, proof *ProofGate, work hostwrite.Work, guard func(publish func() error) error) (*Manifest, error) {
+//
+// pub and r are §4.1's evidence, as for MaterializeHeld: the stage
+// (stageHeld) runs HeldAuthorized first and binds its digest, so a build no
+// signed promotion record and no ratchet-admitted pointer of the app
+// authorizes is ErrHeldNotAuthorized, before anything is downloaded. The
+// claim's selection authorizes the write, not the build.
+func MaterializeHeldUnder(ctx context.Context, s Store, pub ed25519.PublicKey, r *DigestRatchet, optDir string, rt registry.Route, version string, proof *ProofGate, work hostwrite.Work, guard func(publish func() error) error) (*Manifest, error) {
 	if err := heldShape(rt, version); err != nil {
 		return nil, err
 	}
@@ -161,7 +267,7 @@ func MaterializeHeldUnder(ctx context.Context, s Store, optDir string, rt regist
 		return nil, errHeldNoGuard
 	}
 	id := hostwrite.Identity{Release: version}
-	return materializeHeld(ctx, s, optDir, rt, version, proof, func(publish func() error) error {
+	return materializeHeld(ctx, s, pub, r, optDir, rt, version, proof, func(publish func() error) error {
 		return work.With(ctx, id, func() error {
 			if guard == nil {
 				return publish()
@@ -171,7 +277,9 @@ func MaterializeHeldUnder(ctx context.Context, s Store, optDir string, rt regist
 	})
 }
 
-func materializeHeld(ctx context.Context, s Store, optDir string, rt registry.Route, version string, proof *ProofGate, guard func(publish func() error) error) (*Manifest, error) {
+// materializeHeld is MaterializeHeld and MaterializeHeldUnder after their
+// admissions: D3's admit, the authorized stage (stageHeld), then publication.
+func materializeHeld(ctx context.Context, s Store, pub ed25519.PublicKey, r *DigestRatchet, optDir string, rt registry.Route, version string, proof *ProofGate, guard func(publish func() error) error) (*Manifest, error) {
 	if guard == nil {
 		return nil, errHeldNoGuard
 	}
@@ -183,7 +291,7 @@ func materializeHeld(ctx context.Context, s Store, optDir string, rt registry.Ro
 	if err != nil {
 		return nil, err
 	}
-	m, err := stageHeld(ctx, s, optDir, rt, version)
+	m, err := stageHeld(ctx, s, pub, r, optDir, rt, version)
 	if err != nil {
 		return nil, err
 	}
@@ -197,18 +305,33 @@ func materializeHeld(ctx context.Context, s Store, optDir string, rt registry.Ro
 // published: the version lands in the version store and live/<host> is
 // left alone. It refuses while CARLOS_HOST_CLAIM is on, and a refused write
 // is ErrStageBlocked wrapping the cause.
-func StageHeld(ctx context.Context, s Store, optDir string, rt registry.Route, version string) (*Manifest, error) {
+//
+// It stages only a build §4.1 authorizes (settings spec rev 11 §4.3a):
+// HeldAuthorized, under pub and the box's ratchet r, answers first, and the
+// staging binds the digest it returns. A build nothing authorizes is
+// ErrHeldNotAuthorized, and nothing is downloaded.
+func StageHeld(ctx context.Context, s Store, pub ed25519.PublicKey, r *DigestRatchet, optDir string, rt registry.Route, version string) (*Manifest, error) {
 	if err := heldStageable(rt, version); err != nil {
 		return nil, err
 	}
-	return stageHeld(ctx, s, optDir, rt, version)
+	return stageHeld(ctx, s, pub, r, optDir, rt, version)
 }
 
-func stageHeld(ctx context.Context, s Store, optDir string, rt registry.Route, version string) (*Manifest, error) {
+// stageHeld is every held stage's one staging step (StageHeld, and
+// materializeHeld for MaterializeHeld and MaterializeHeldUnder): §4.1 first
+// (HeldAuthorized, under pub and the box's ratchet r), then the stage bound
+// to the digest it returned, whose manifest is checked before any artifact
+// byte is written (ensureStagedDigest). Authorization lives here, below
+// every entry point, so no held path stages a build it has not authorized.
+func stageHeld(ctx context.Context, s Store, pub ed25519.PublicKey, r *DigestRatchet, optDir string, rt registry.Route, version string) (*Manifest, error) {
 	if err := heldShape(rt, version); err != nil {
 		return nil, err
 	}
-	m, err := materializeHeldStage(ctx, s, optDir, RouteAccount(rt), rt.App, version, rt.Host)
+	want, err := HeldAuthorized(ctx, s, pub, r, RouteAccount(rt), rt.App, version)
+	if err != nil {
+		return nil, err
+	}
+	m, err := materializeHeldStage(ctx, s, optDir, RouteAccount(rt), rt.App, version, rt.Host, want)
 	if err != nil {
 		if StageBlocked(err) {
 			return nil, fmt.Errorf("%w: %w", ErrStageBlocked, err)
@@ -483,8 +606,10 @@ const heldStageRequestMax = 4096
 // non-empty op and box), asks authorize, stages, asks authorize again with
 // the publication as its then, writes the HeldStaged ack and removes the
 // request. A request that fails validation, that authorize refuses at
-// either point with ErrStaleHeldStage, or that D3 refuses (proof, as
-// MaterializeHeld applies it: ErrHeldNotProven) is removed with a log line,
+// either point with ErrStaleHeldStage, that D3 refuses (proof, as
+// MaterializeHeld applies it: ErrHeldNotProven), or that §4.1 does not
+// authorize (ErrHeldNotAuthorized, or a build that does not hash to its
+// authorizing digest: ErrManifestDigest) is removed with a log line,
 // and live/<host> is never repointed for it. A request whose staging, ack or
 // publication fails any other way is kept for the next pass. With no
 // request directory it reads nothing and creates nothing.
@@ -496,7 +621,7 @@ const heldStageRequestMax = 4096
 // The directory is agent-owned and this runs as root, so every read, write
 // and removal goes through safefile: no symlink is followed at any
 // component, and only a regular file with one link is read.
-func ServeHeldStageRequests(ctx context.Context, s Store, optDir, dataDir string, proof *ProofGate, authorize func(req HeldStageRequest, then func() error) error) error {
+func ServeHeldStageRequests(ctx context.Context, s Store, pub ed25519.PublicKey, r *DigestRatchet, optDir, dataDir string, proof *ProofGate, authorize func(req HeldStageRequest, then func() error) error) error {
 	reqDir := HeldStageDir(dataDir)
 	dir, err := safefile.OpenDir(reqDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -516,7 +641,7 @@ func ServeHeldStageRequests(ctx context.Context, s Store, optDir, dataDir string
 		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
 			continue // a writer's temp file, or not a request
 		}
-		if err := serveHeldStageRequest(ctx, s, optDir, dataDir, reqDir, name, proof, authorize); err != nil {
+		if err := serveHeldStageRequest(ctx, s, pub, r, optDir, dataDir, reqDir, name, proof, authorize); err != nil {
 			return err
 		}
 	}
@@ -525,7 +650,7 @@ func ServeHeldStageRequests(ctx context.Context, s Store, optDir, dataDir string
 
 // serveHeldStageRequest serves one request file. It returns an error only
 // when this build cannot do the work at all.
-func serveHeldStageRequest(ctx context.Context, s Store, optDir, dataDir, reqDir, name string, proof *ProofGate, authorize func(HeldStageRequest, func() error) error) error {
+func serveHeldStageRequest(ctx context.Context, s Store, pub ed25519.PublicKey, r *DigestRatchet, optDir, dataDir, reqDir, name string, proof *ProofGate, authorize func(HeldStageRequest, func() error) error) error {
 	drop := func(format string, args ...any) error {
 		fmt.Printf("  held stage request %q: "+format+"; removed\n", append([]any{name}, args...)...)
 		if err := safefile.Remove(filepath.Join(reqDir, name)); err != nil {
@@ -566,11 +691,11 @@ func serveHeldStageRequest(ctx context.Context, s Store, optDir, dataDir, reqDir
 	}
 	rt := registry.Route{Host: req.Host, Account: req.Account, App: req.App, HoldOp: req.Op}
 	guard := func(publish func() error) error { return authorize(req, publish) }
-	if _, err := MaterializeHeld(ctx, s, optDir, rt, req.Version, proof, guard); err != nil {
+	if _, err := MaterializeHeld(ctx, s, pub, r, optDir, rt, req.Version, proof, guard); err != nil {
 		if errors.Is(err, ErrStaleHeldStage) {
 			return drop("refused at publication: %v", err)
 		}
-		if errors.Is(err, ErrHeldNotProven) {
+		if errors.Is(err, ErrHeldNotProven) || errors.Is(err, ErrHeldNotAuthorized) || errors.Is(err, ErrManifestDigest) {
 			return drop("refused: %v", err)
 		}
 		fmt.Printf("  %s: held stage of %s for %s: %v; kept for the next pass\n", req.Host, req.Version, req.Op, err)

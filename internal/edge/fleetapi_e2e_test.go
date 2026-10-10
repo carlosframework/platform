@@ -619,3 +619,67 @@ func TestFleetBoxCatchallYieldsToAnotherTenantsClaim(t *testing.T) {
 		t.Fatalf("aliases = %+v, want acme.%s derived for the unclaimed name", aliases, parent)
 	}
 }
+
+// Settings spec §4.1, ruling R17: a fleet box reads its own account's
+// promotion records through the store door, so a build authorized by record
+// alone (no pointer names it) stages on a fleet box, and a manifest that does
+// not hash to the record's digest is refused. Another account's record and a
+// listing of the records stay out of reach, and a box cannot write one.
+func TestFleetBoxReadsItsOwnPromotionRecords(t *testing.T) {
+	ctx := context.Background()
+	w := newFleetDoorWorld(t)
+	const version = "v7"
+	for _, acct := range []string{w.sqid, w.other} {
+		if err := release.Ship(ctx, w.store, acct, release.Manifest{
+			App: fapiApp, Version: version, Kind: "binary",
+			Artifacts: map[string]release.Artifact{fapiPlatform: {}},
+		}, map[string][]byte{fapiPlatform: []byte("authorized bytes")}); err != nil {
+			t.Fatalf("Ship(%s): %v", acct, err)
+		}
+		_, raw, err := release.GetManifestRaw(ctx, w.store, acct, fapiApp, version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := release.RootSigner(w.priv).WritePromotionRecord(ctx, w.store, release.PromotionRecord{
+			Account: acct, App: fapiApp, Version: version, ManifestDigest: release.ManifestDigest(raw), Authorized: true,
+		}); err != nil {
+			t.Fatalf("WritePromotionRecord(%s): %v", acct, err)
+		}
+	}
+	_, raw, err := release.GetManifestRaw(ctx, w.store, w.sqid, fapiApp, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec, err := release.ReadPromotionRecord(ctx, w.boxA, w.pub, w.sqid, fapiApp, version)
+	if err != nil || rec.ManifestDigest != release.ManifestDigest(raw) {
+		t.Fatalf("ReadPromotionRecord through the door = %+v, %v; want the record signing %s", rec, err, release.ManifestDigest(raw))
+	}
+	if m, err := release.AuthorizedManifest(ctx, w.boxA, w.pub, w.sqid, fapiApp, version); err != nil || m.Version != version {
+		t.Fatalf("AuthorizedManifest through the door = %+v, %v; want the record-only authorized %s", m, err, version)
+	}
+
+	if _, err := release.ReadPromotionRecord(ctx, w.boxA, w.pub, w.other, fapiApp, version); err == nil {
+		t.Fatal("a fleet box read another account's promotion record through the door")
+	}
+	keys, _ := w.boxA.List(ctx, "releases/"+w.sqid+"/")
+	for _, k := range keys {
+		if strings.HasPrefix(k, "releases/") {
+			t.Fatalf("a fleet box listed promotion records through the door: %v", keys)
+		}
+	}
+	if _, err := w.boxA.Put(ctx, release.PromotionRecordKey(w.sqid, fapiApp, "v8"), []byte("{}"), ""); err == nil {
+		t.Fatal("a fleet box wrote a promotion record through the door")
+	}
+
+	_, etag, err := w.store.Get(ctx, release.ManifestKey(w.sqid, fapiApp, version))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.store.Put(ctx, release.ManifestKey(w.sqid, fapiApp, version), append(raw, '\n'), etag); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := release.AuthorizedManifest(ctx, w.boxA, w.pub, w.sqid, fapiApp, version); !errors.Is(err, release.ErrManifestDigest) {
+		t.Fatalf("AuthorizedManifest over a replaced manifest = %v; want ErrManifestDigest", err)
+	}
+}

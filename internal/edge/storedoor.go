@@ -380,6 +380,9 @@ func canonicalPrefix(raw string) (string, bool) {
 //	                      the box (knownAccounts -> ParseRecordKey)
 //	apps/<sqid>/**        its owning account's whole app estate
 //	fleets/<fleet>/**     its own corner
+//	releases/<sqid>/<app>/promoted/<version>
+//	                      a promotion record of its owning account's
+//	                      build — see promotionRecordRead
 //
 // domains/ is NOT here, and is served by its own two paths instead
 // (serveClaim, serveClaimListing): a box can list every claimed hostname,
@@ -411,6 +414,20 @@ func canonicalPrefix(raw string) (string, bool) {
 // NAMES are claimed at all, whoever by, so the listing stays whole
 // (serveClaimListing). Write stays console-only: aclWrite never answers true
 // for a domains/ key.
+//
+// A promotion record (settings spec §4.1, release.PromotionRecordKey) is
+// granted because a box needs it and it holds nothing secret: it is the
+// root-signed digest of one of the account's own builds, readable by anyone
+// holding the public key it verifies under. HeldAuthorized reads it before
+// staging a held release, and AuthorizedManifest before any install the
+// settings add. Without the grant every record reads as absent through the
+// door, so a build authorized by record alone could never stage on a fleet
+// box, and one a legacy pointer still names would fall back to that
+// pointer's weaker word. The grant is one object shape, not the prefix the
+// records sit under: releases/ also holds the account's pointer digest
+// marker, which a box has no use for. Listing is not granted (aclDir and
+// aclListScope are unchanged), and write stays console-only: aclWrite never
+// answers true for a releases/ key.
 func aclRead(sqid, fleet, key string) bool {
 	if sqid == "" || fleet == "" {
 		return false
@@ -419,12 +436,22 @@ func aclRead(sqid, fleet, key string) bool {
 	case "control/serial", "bootstrap/carlos", release.LayoutIntentKey():
 		return true
 	}
-	if systemReadKey(key) {
+	if systemReadKey(key) || promotionRecordRead(sqid, key) {
 		return true
 	}
 	return strings.HasPrefix(key, "accounts/"+sqid+"/") ||
 		strings.HasPrefix(key, "apps/"+sqid+"/") ||
 		strings.HasPrefix(key, "fleets/"+fleet+"/")
+}
+
+// promotionRecordRead is the one releases/ shape aclRead grants: exactly
+// releases/<sqid>/<app>/promoted/<version>, five segments, the box's own
+// account, and a valid app and version name (release.PromotionRecordKey's
+// inputs). canonicalKey has already refused any "." or ".." segment.
+func promotionRecordRead(sqid, key string) bool {
+	seg := strings.Split(key, "/")
+	return len(seg) == 5 && seg[0] == "releases" && seg[1] == sqid &&
+		release.ValidApp(seg[2]) && seg[3] == "promoted" && release.ValidVersion(seg[4])
 }
 
 // systemReadKey is the two shapes the system-update spec (§3) grants every

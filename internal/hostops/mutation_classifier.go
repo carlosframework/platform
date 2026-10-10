@@ -148,6 +148,8 @@ func ClassifyMutation(ctx context.Context, raw release.Store, w *ControlWriter, 
 		return classifyGeoip(t)
 	case strings.HasPrefix(t.Key, "store/entitlements/") && len(p) == 3:
 		return Classification{Family: "store-entitlement", NonApp: "operator-set account entitlement; no app state"}, nil
+	case p[0] == "releases" && len(p) == 5 && p[3] == "promoted":
+		return classifyPromotionRecord(t, p)
 	case p[0] == "releases":
 		return classifyPointerDigestMarker(t, p)
 	}
@@ -177,6 +179,20 @@ func classifyPointerDigestMarker(t MutationTarget, p []string) (Classification, 
 	}
 	return Classification{Family: "pointer-digest-marker",
 		NonApp: "root-signed account switch for pointer digest emission; no app state"}, nil
+}
+
+// classifyPromotionRecord admits a build's signed promotion record,
+// releases/<acct>/<app>/promoted/<version> (settings plan 2, spec §4.1),
+// written when a version is promoted or authorized and deleted when the app
+// is purged. It is app state, scoped to exactly that app. Anything else
+// under releases/<acct>/<app>/ stays unreviewed.
+func classifyPromotionRecord(t MutationTarget, p []string) (Classification, error) {
+	if len(p) != 5 || p[3] != "promoted" || !controlname.ValidAccount(p[1]) || !controlname.ValidApp(p[2]) ||
+		!release.ValidVersion(p[4]) || p[4] == "dev" || t.Key != release.PromotionRecordKey(p[1], p[2], p[4]) ||
+		(t.Method != "Put" && t.Method != "Delete") {
+		return Classification{}, fmt.Errorf("%w: %s", ErrUnclassified, t.Key)
+	}
+	return appScoped("promotion-record", p[1], p[2])
 }
 
 func appScoped(family, account, app string) (Classification, error) {

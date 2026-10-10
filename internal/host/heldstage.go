@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -194,9 +195,14 @@ func heldStageClaim(obs hostclaim.Observed, req release.HeldStageRequest) error 
 // D3-held: each request passes D3 as adoption would, through a fresh gate
 // (this is a fresh root process, as for the adoption pass before it) whose
 // bake directory is the healthy history that pass reads.
-func heldStagePass(ctx context.Context, dataDir, optDir string, reg *registry.Registry, store release.Store, box string) {
+//
+// Settings spec rev 11 §4.3a: each request stages only a build §4.1
+// authorizes, a signed promotion record or a pointer of the app verified
+// under pub and admitted by r, root's pointer digest ratchet (the one
+// adoption uses). Anything else is dropped before a byte is downloaded.
+func heldStagePass(ctx context.Context, dataDir, optDir string, pub ed25519.PublicKey, r *release.DigestRatchet, reg *registry.Registry, store release.Store, box string) {
 	proof := release.NewProofGate(release.ProofPolicyPath, dataDir)
-	if err := release.ServeHeldStageRequests(ctx, store, optDir, dataDir, proof, heldStageAuthority(reg, store, box, dataDir)); err != nil {
+	if err := release.ServeHeldStageRequests(ctx, store, pub, r, optDir, dataDir, proof, heldStageAuthority(reg, store, box, dataDir)); err != nil {
 		log.Printf("adopt: held stage requests: %v", err)
 	}
 	retireEndedHeldRefusals(ctx, store, dataDir, box)

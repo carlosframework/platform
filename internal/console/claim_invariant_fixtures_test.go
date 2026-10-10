@@ -21,6 +21,7 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -236,6 +237,22 @@ func (cx *claimCase) resignPlan(t *testing.T, channel string) {
 		t.Fatal(err)
 	}
 	cx.vars["digest"], cx.vars["history_digests"] = plan.Digest, string(hd)
+}
+
+// authorizePlan deletes the promotion record kass's v1 promotion wrote and
+// keeps the authorize plan's digest in vars, as `carlos releases authorize`
+// shows it before the person confirms.
+func (cx *claimCase) authorizePlan(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	if err := cx.rel.Delete(ctx, release.PromotionRecordKey("bab", "kass", "v1")); err != nil {
+		t.Fatalf("clear kass v1's promotion record: %v", err)
+	}
+	plan, err := release.PlanAuthorize(ctx, cx.rel, "bab", "kass", "v1")
+	if err != nil {
+		t.Fatalf("stage an authorize plan: %v", err)
+	}
+	cx.vars["manifest_digest"] = plan.ManifestDigest
 }
 
 func (cx *claimCase) trash(t *testing.T, app string) {
@@ -682,44 +699,46 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/apps/{account}/{app}/regions":               claimRead("reads armed regions"),
 	"route GET /api/cli/apps/{account}/{app}/relay":                 claimRead("reads relay status and heartbeats"),
 	"route GET /api/cli/apps/{account}/{app}/releases":              claimRead("lists releases"),
-	"route GET /api/cli/apps/{account}/{app}/retention":             claimRead("reads the retention policy"),
-	"route GET /api/cli/apps/{account}/{app}/routes":                claimRead("lists registry routes"),
-	"route GET /api/cli/apps/{account}/{app}/schedules":             claimRead("lists schedules and their box status"),
-	"route GET /api/cli/apps/{account}/{app}/sidecars":              claimRead("lists sidecar records"),
-	"route GET /api/cli/apps/{account}/{app}/sidecars/{name}":       claimRead("reads one sidecar record"),
-	"route GET /api/cli/apps/{account}/{app}/store":                 claimRead("reads the store record (never a secret)"),
-	"route GET /api/cli/apps/{account}/{app}/store/scan":            claimRead("reads scanning status"),
-	"route GET /api/cli/apps/{account}/{app}/tags":                  claimRead("lists release tags"),
-	"route GET /api/cli/apps/{account}/{app}/tags/{version}":        claimRead("reads one tag"),
-	"route GET /api/cli/apps/{account}/{app}/version-target":        claimRead("reads the version target"),
-	"route GET /api/cli/fleets/{account}":                           claimRead("lists an account's fleets"),
-	"route GET /api/cli/services/{account}":                         claimRead("lists service credentials"),
-	"route GET /api/cli/status/instances":                           claimRead("operator live tenancy view"),
-	"route GET /api/cli/status/layout":                              claimRead("operator layout view"),
-	"route GET /api/cli/store/approvals":                            claimRead("operator entitlement queue"),
-	"route GET /api/cli/system/antivirus":                           claimRead("reads the deployment scanning setting"),
-	"route GET /api/cli/system/geoip":                               claimRead("operator view of the GeoIP pointer, box heartbeats and feed status (control/geoip/, status/, edge files); writes nothing"),
-	"route GET /api/cli/system/jobs/{id}":                           claimRead("reads a system update job"),
-	"route GET /api/cli/system/layout":                              claimRead("reads the deployment layout intent"),
-	"route GET /api/cli/system/pointer-digests":                     claimRead("operator report of each account's pointer digest marker and the channels whose head has no digest; writes nothing"),
-	"route GET /api/cli/system/status":                              claimRead("reads platform release status"),
-	"route GET /apps":                                               claimRead("legacy redirect into the account"),
-	"route GET /apps/{app}":                                         claimRead("legacy redirect into the account"),
-	"route GET /auth/callback":                                      claimNonApp("completes sign-in: session, user and possibly a person's first account"),
-	"route GET /auth/cli":                                           claimRead("renders the device-code approval page"),
-	"route GET /auth/cli/tokens":                                    claimRead("redirects to /settings"),
-	"route GET /auth/cli/whoami":                                    claimRead("names the bearer's principal"),
-	"route GET /auth/confirm":                                       claimNonApp("consumes a sign-in confirmation link: confirmations and sessions"),
-	"route GET /auth/signin":                                        claimNonApp("starts an OAuth flow: the auth cookie and its PKCE state"),
-	"route GET /fleet":                                              claimRead("operator fleet view"),
-	"route GET /fleet/economics":                                    claimRead("operator economics view"),
-	"route GET /fleet/economics/accounts":                           claimRead("operator per-account economics table"),
-	"route GET /fleet/metrics":                                      claimRead("operator box metrics"),
-	"route GET /fleet/store":                                        claimRead("operator entitlement queue page"),
-	"route GET /healthz":                                            claimRead("answers ok and the build"),
-	"route GET /invite/{token}":                                     claimRead("shows an invitation; joining is the POST"),
-	"route GET /settings":                                           claimRead("personal settings: the caller's own tokens"),
-	"route GET /{$}":                                                claimRead("the front door: redirects or renders sign-in"),
+	"route GET /api/cli/apps/{account}/{app}/releases/{version}/authorize": claimRead(
+		"reads one build's manifest digests"),
+	"route GET /api/cli/apps/{account}/{app}/retention":       claimRead("reads the retention policy"),
+	"route GET /api/cli/apps/{account}/{app}/routes":          claimRead("lists registry routes"),
+	"route GET /api/cli/apps/{account}/{app}/schedules":       claimRead("lists schedules and their box status"),
+	"route GET /api/cli/apps/{account}/{app}/sidecars":        claimRead("lists sidecar records"),
+	"route GET /api/cli/apps/{account}/{app}/sidecars/{name}": claimRead("reads one sidecar record"),
+	"route GET /api/cli/apps/{account}/{app}/store":           claimRead("reads the store record (never a secret)"),
+	"route GET /api/cli/apps/{account}/{app}/store/scan":      claimRead("reads scanning status"),
+	"route GET /api/cli/apps/{account}/{app}/tags":            claimRead("lists release tags"),
+	"route GET /api/cli/apps/{account}/{app}/tags/{version}":  claimRead("reads one tag"),
+	"route GET /api/cli/apps/{account}/{app}/version-target":  claimRead("reads the version target"),
+	"route GET /api/cli/fleets/{account}":                     claimRead("lists an account's fleets"),
+	"route GET /api/cli/services/{account}":                   claimRead("lists service credentials"),
+	"route GET /api/cli/status/instances":                     claimRead("operator live tenancy view"),
+	"route GET /api/cli/status/layout":                        claimRead("operator layout view"),
+	"route GET /api/cli/store/approvals":                      claimRead("operator entitlement queue"),
+	"route GET /api/cli/system/antivirus":                     claimRead("reads the deployment scanning setting"),
+	"route GET /api/cli/system/geoip":                         claimRead("operator view of the GeoIP pointer, box heartbeats and feed status (control/geoip/, status/, edge files); writes nothing"),
+	"route GET /api/cli/system/jobs/{id}":                     claimRead("reads a system update job"),
+	"route GET /api/cli/system/layout":                        claimRead("reads the deployment layout intent"),
+	"route GET /api/cli/system/pointer-digests":               claimRead("operator report of each account's pointer digest marker and the channels whose head has no digest; writes nothing"),
+	"route GET /api/cli/system/status":                        claimRead("reads platform release status"),
+	"route GET /apps":                                         claimRead("legacy redirect into the account"),
+	"route GET /apps/{app}":                                   claimRead("legacy redirect into the account"),
+	"route GET /auth/callback":                                claimNonApp("completes sign-in: session, user and possibly a person's first account"),
+	"route GET /auth/cli":                                     claimRead("renders the device-code approval page"),
+	"route GET /auth/cli/tokens":                              claimRead("redirects to /settings"),
+	"route GET /auth/cli/whoami":                              claimRead("names the bearer's principal"),
+	"route GET /auth/confirm":                                 claimNonApp("consumes a sign-in confirmation link: confirmations and sessions"),
+	"route GET /auth/signin":                                  claimNonApp("starts an OAuth flow: the auth cookie and its PKCE state"),
+	"route GET /fleet":                                        claimRead("operator fleet view"),
+	"route GET /fleet/economics":                              claimRead("operator economics view"),
+	"route GET /fleet/economics/accounts":                     claimRead("operator per-account economics table"),
+	"route GET /fleet/metrics":                                claimRead("operator box metrics"),
+	"route GET /fleet/store":                                  claimRead("operator entitlement queue page"),
+	"route GET /healthz":                                      claimRead("answers ok and the build"),
+	"route GET /invite/{token}":                               claimRead("shows an invitation; joining is the POST"),
+	"route GET /settings":                                     claimRead("personal settings: the caller's own tokens"),
+	"route GET /{$}":                                          claimRead("the front door: redirects or renders sign-in"),
 
 	// GET that writes: a replica file download streams versioned objects (reads
 	// only) but audits every successful GET as an activity row of the app
@@ -1291,6 +1310,26 @@ var claimFixtures = map[string]claimFixture{
 				return "canary/x was not re-signed with the confirmed digest"
 			case !open && p.Digest != "":
 				return "canary/x was re-signed while kass was foreign-owned"
+			}
+			return ""
+		},
+	}},
+	"route POST /api/cli/apps/{account}/{app}/releases/{version}/authorize": {door: &claimDoor{
+		apps:  claimRefs("bab/kass"),
+		setup: func(t *testing.T, cx *claimCase) { cx.authorizePlan(t) },
+		do: claimAPIVar(http.MethodPost, "/api/cli/apps/bab/kass/releases/v1/authorize",
+			`{"manifest_digest":"<manifest_digest>"}`),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			rec, err := release.ReadPromotionRecord(context.Background(), cx.rel, cx.pub, "bab", "kass", "v1")
+			switch {
+			case !open && errors.Is(err, release.ErrNoPromotionRecord):
+				return ""
+			case !open && err == nil:
+				return "kass v1's promotion record was written while kass was foreign-owned"
+			case err != nil:
+				return err.Error()
+			case !rec.Authorized || rec.ManifestDigest != cx.vars["manifest_digest"]:
+				return "kass v1's promotion record is not an authorization of the confirmed digest"
 			}
 			return ""
 		},

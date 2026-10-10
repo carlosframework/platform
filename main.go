@@ -120,11 +120,16 @@ func main() {
 	case "skills":
 		runSkills(args)
 	case "releases":
-		// One sub-verb, `retention` — the `carlos version target` judgment
-		// call: flags-only verbs stay flat until a word genuinely names a
-		// different action, and a policy write is not a listing.
+		// Two sub-verbs, `retention` and `authorize` — the `carlos version
+		// target` judgment call: flags-only verbs stay flat until a word
+		// genuinely names a different action, and a policy write or a
+		// signature is not a listing.
 		if len(args) > 0 && args[0] == "retention" {
 			runReleasesRetention(args[1:])
+			return
+		}
+		if len(args) > 0 && args[0] == "authorize" {
+			runReleasesAuthorize(args[1:])
 			return
 		}
 		runReleases(args)

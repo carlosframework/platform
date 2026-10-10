@@ -528,6 +528,11 @@ func (s *Server) registerCLIRoutes() {
 	// manifest digests the console then signs into the channel's pointer, so
 	// no credential reaches it.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/channels/resign", svcrole.Set{}, s.handleAPIChannelResign)
+	// `carlos releases authorize` (settings spec §4.1): GET shows a build's
+	// digests, POST signs a promotion record for the digest a person
+	// confirmed. A credential the app holds never vouches for a build.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/releases/{version}/authorize", svcrole.Set{}, s.handleAPIAuthorize)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/releases/{version}/authorize", svcrole.Set{}, s.handleAPIAuthorize)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/releases", svcrole.Allow(svcrole.Publish, svcrole.Deploy), s.handleAPIShip)
 	// `carlos restart` (issue #113): a member's "cycle this app's processes"
 	// with no version and no config to push — the same write-door class as

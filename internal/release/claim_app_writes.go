@@ -60,3 +60,16 @@ func (sg Signer) ResignAuthorized(ctx context.Context, s Store, plan *ResignPlan
 		return sg.claimRawResign(ctx, s, plan, actor, authorize)
 	})
 }
+
+// Authorize is claimRawAuthorize under one app mutation.
+func (sg Signer) Authorize(ctx context.Context, s Store, plan *AuthorizePlan, actor string) (already bool, err error) {
+	if plan == nil {
+		return false, errors.New("authorize: no plan to sign")
+	}
+	err = WithAppMutation(ctx, s, plan.Account, plan.App, "release.Authorize", func(ctx context.Context) error {
+		var err error
+		already, err = sg.claimRawAuthorize(ctx, s, plan, actor)
+		return err
+	})
+	return already, err
+}

@@ -876,6 +876,24 @@ func (sg Signer) claimRawPromote(ctx context.Context, s Store, acct, app, channe
 			return &AuthorizationError{Err: aerr}
 		}
 	}
+	// The durable record of this promotion (spec §4.1), from the bytes the
+	// publisher shipped: after every check that can refuse the write (the
+	// retry guard, the authoritative authorize callback), and BEFORE the
+	// pointer moves, so a refused promotion leaves nothing behind and a
+	// published head never lacks one. Only a NEW head is recorded: a renewal
+	// (--retry) keeps the head it found, and signing that head's current
+	// bytes here would be the automatic backfill §4.1 forbids. A legacy head
+	// is authorized only by `carlos releases authorize`.
+	if old.Version != version {
+		actor := ""
+		if len(rec) > 0 {
+			actor = rec[0].Actor
+		}
+		if err := sg.WritePromotionRecord(ctx, s, PromotionRecord{Account: acct, App: app, Version: version,
+			ManifestDigest: ManifestDigest(shippedRaw), Channel: channel, Actor: actor}); err != nil {
+			return fmt.Errorf("promote: write the promotion record for %s: %w", version, err)
+		}
+	}
 	next := &ChannelPointer{Account: acct, App: app, Channel: channel, Version: version,
 		History: old.History, Audit: old.Audit}
 	if old.Version != "" && old.Version != version {

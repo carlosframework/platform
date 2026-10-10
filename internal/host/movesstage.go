@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"log"
@@ -44,7 +45,14 @@ var heldMaterialize = release.MaterializeHeld
 // never agentProofGate: a wait it records for a held host would sit on the
 // adoption waiting list, which the fast loop sweeps, for a host adoption
 // never visits.
-func heldReleaseReady(reg *registry.Registry, optDir, dataDir, box string, proof *release.ProofGate, requestStage func(host, ver string, err error)) func(context.Context, release.Store, provision.Record, string) moves.Check {
+//
+// pub and r are §4.1's evidence (settings spec rev 11 §4.3a): the stage
+// installs only a build a promotion record or a pointer of the app,
+// verified under pub and admitted by r (the agent's pointer digest
+// ratchet), authorizes. Anything else is release.ErrHeldNotAuthorized,
+// before anything is downloaded or relayed, and T7 fails (t7Failed). A nil
+// pub verifies nothing, so every held stage is refused.
+func heldReleaseReady(reg *registry.Registry, optDir, dataDir, box string, pub ed25519.PublicKey, r *release.DigestRatchet, proof *release.ProofGate, requestStage func(host, ver string, err error)) func(context.Context, release.Store, provision.Record, string) moves.Check {
 	return func(ctx context.Context, s release.Store, rec provision.Record, version string) moves.Check {
 		req := release.HeldStageRequest{Account: rec.Account, App: rec.App, Host: rec.Host, Version: version, Op: rec.Move.ID, Box: box}
 		auth := heldStageAuthority(reg, s, box, dataDir)
@@ -72,7 +80,7 @@ func heldReleaseReady(reg *registry.Registry, optDir, dataDir, box string, proof
 		if c, done := verified(); done {
 			return c
 		}
-		_, err := heldMaterialize(ctx, s, optDir, rt, version, proof, func(publish func() error) error { return auth(req, publish) })
+		_, err := heldMaterialize(ctx, s, pub, r, optDir, rt, version, proof, func(publish func() error) error { return auth(req, publish) })
 		switch {
 		case errors.Is(err, release.ErrHeldNotProven):
 			logMoveStage(rec.Host, version, err)

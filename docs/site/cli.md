@@ -568,12 +568,14 @@ to run".
 carlos releases --app hello
 ```
 
-There is one sub-verb. `carlos releases retention --keep 20` sets an ambient
+There are two sub-verbs. `carlos releases retention --keep 20` sets an ambient
 prune policy, and `--dry-run` shows you what it would remove before you commit
 to it. The safety list always wins over the number: channel pointers,
 rollback history, tagged releases, anything inside the bake window, and each
 box's own adopted versions are never pruned, so nothing promoted or recent
 disappears by policy. `--off` goes back to keeping everything.
+
+`carlos releases authorize <app> <version>` is for operators. It shows a build's manifest and file digests and, when you type yes, signs a promotion record for exactly those bytes. Every promotion writes one; this is for a build promoted before records existed, so an instance can be pinned to it or recovered onto it on a box that does not already have it.
 
 ### carlos version
 

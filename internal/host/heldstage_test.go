@@ -1,7 +1,9 @@
 package host
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"os"
@@ -25,6 +27,28 @@ const (
 	hsOther = "mv_bcdefghijklmnopqrstuvwxyza"
 	hsBox   = "uk-box"
 )
+
+// hsPriv signs the held-stage tests' pointers and promotion records, and
+// hsPub verifies them: the release key a held stage is handed.
+var (
+	hsPriv = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, ed25519.SeedSize))
+	hsPub  = hsPriv.Public().(ed25519.PublicKey)
+)
+
+// hsRatchet is a fresh, unarmed pointer digest ratchet: today's admission.
+func hsRatchet(t *testing.T) *release.DigestRatchet {
+	return release.NewDigestRatchet(t.TempDir(), nil, false)
+}
+
+// promoteHeld promotes bab/app's version to canary/x with hsPriv, writing
+// its signed promotion record: a held stage installs only a build §4.1
+// authorizes (settings spec rev 11 §4.3a).
+func promoteHeld(t *testing.T, s release.Store, app, version string) {
+	t.Helper()
+	if err := release.Promote(context.Background(), s, hsPriv, "bab", app, "canary/x", version); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // hsClaim writes host's claim: held by bab/titogo, op as given.
 func hsClaim(t *testing.T, s release.Store, op hostclaim.Op) {
@@ -239,7 +263,7 @@ func (c *hsCountingStore) Put(ctx context.Context, key string, body []byte, ifMa
 func TestHeldStagePassIsANoOpWithoutRequests(t *testing.T) {
 	dd, opt := t.TempDir(), t.TempDir()
 	s := &hsCountingStore{Store: release.NewDirStore(t.TempDir())}
-	heldStagePass(context.Background(), dd, opt, testRegistry(t), s, hsBox)
+	heldStagePass(context.Background(), dd, opt, hsPub, hsRatchet(t), testRegistry(t), s, hsBox)
 	if s.n != 0 {
 		t.Fatalf("the pass made %d store calls", s.n)
 	}
@@ -257,10 +281,7 @@ func TestHeldStagePassServesAnAuthorizedRequest(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	hsClaim(t, s, movingOp())
 	hsReport(t, s, hsOp, "v7")
-	m := release.Manifest{App: "titogo", Version: "v7", Kind: "binary", Artifacts: map[string]release.Artifact{runtime.GOOS + "-" + runtime.GOARCH: {}}}
-	if err := release.Ship(ctx, s, "bab", m, map[string][]byte{runtime.GOOS + "-" + runtime.GOARCH: []byte("pinned")}); err != nil {
-		t.Fatal(err)
-	}
+	shipV7(t, s)
 	dd, opt := t.TempDir(), t.TempDir()
 	reqDir := release.HeldStageDir(dd)
 	if err := os.MkdirAll(reqDir, 0o755); err != nil {
@@ -277,7 +298,7 @@ func TestHeldStagePassServesAnAuthorizedRequest(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(reqDir, stale.Host+".json"), raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	heldStagePass(ctx, dd, opt, testRegistry(t), s, hsBox)
+	heldStagePass(ctx, dd, opt, hsPub, hsRatchet(t), testRegistry(t), s, hsBox)
 	if got, err := release.LiveVersion(opt, hsHost); err != nil || got != "v7" {
 		t.Fatalf("LiveVersion = %q, %v", got, err)
 	}
@@ -293,7 +314,8 @@ func TestHeldStagePassServesAnAuthorizedRequest(t *testing.T) {
 	}
 }
 
-// shipV7 ships bab/titogo v7 for this platform.
+// shipV7 ships bab/titogo v7 for this platform and promotes it to
+// canary/x, so a held stage of it is authorized.
 func shipV7(t *testing.T, s release.Store) {
 	t.Helper()
 	plat := runtime.GOOS + "-" + runtime.GOARCH
@@ -301,6 +323,7 @@ func shipV7(t *testing.T, s release.Store) {
 	if err := release.Ship(context.Background(), s, "bab", m, map[string][]byte{plat: []byte("pinned")}); err != nil {
 		t.Fatal(err)
 	}
+	promoteHeld(t, s, "titogo", "v7")
 }
 
 // TestHeldPublicationIsGuardedByTheAuthority: the authority that admitted a
@@ -356,7 +379,7 @@ func TestHeldPublicationIsGuardedByTheAuthority(t *testing.T) {
 				t.Fatalf("authority before staging: %v", err)
 			}
 			rt := registry.Route{Host: req.Host, Account: req.Account, App: req.App, HoldOp: req.Op}
-			if _, err := release.StageHeld(ctx, s, opt, rt, req.Version); err != nil {
+			if _, err := release.StageHeld(ctx, s, hsPub, hsRatchet(t), opt, rt, req.Version); err != nil {
 				t.Fatalf("StageHeld: %v", err)
 			}
 			tc.during(t, reg, s)
@@ -452,4 +475,85 @@ func TestHeldPublicationRechecksInsideTheFreeze(t *testing.T) {
 			t.Fatal("the ReleaseHold never ran after the freeze")
 		}
 	})
+}
+
+// shipUnpromoted ships bab/app's version for this platform and promotes it
+// nowhere: no promotion record and no pointer authorizes it.
+func shipUnpromoted(t *testing.T, s release.Store, app, version string) {
+	t.Helper()
+	plat := runtime.GOOS + "-" + runtime.GOARCH
+	m := release.Manifest{App: app, Version: version, Kind: "binary", Artifacts: map[string]release.Artifact{plat: {}}}
+	if err := release.Ship(context.Background(), s, "bab", m, map[string][]byte{plat: []byte("pinned")}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Settings spec rev 11 §4.3a, root's side: a request the move's authority
+// accepts, for a build no promotion record and no pointer authorizes, is
+// dropped before anything is downloaded, and live/<host> is never written.
+func TestHeldStagePassDropsAnUnauthorizedBuild(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	hsClaim(t, s, movingOp())
+	hsReport(t, s, hsOp, "v7")
+	shipUnpromoted(t, s, "titogo", "v7")
+	dd, opt := t.TempDir(), t.TempDir()
+	reqDir := release.HeldStageDir(dd)
+	if err := os.MkdirAll(reqDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(hsRequest())
+	if err := os.WriteFile(filepath.Join(reqDir, hsHost+".json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	heldStagePass(ctx, dd, opt, hsPub, hsRatchet(t), testRegistry(t), s, hsBox)
+	if got, _ := release.LiveVersion(opt, hsHost); got != "" {
+		t.Fatalf("an unauthorized build went live: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(opt, "versions")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an unauthorized build was staged: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(reqDir, hsHost+".json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the refused request was kept for a retry: %v", err)
+	}
+}
+
+// Settings spec rev 11 §4.3a, the agent's own path (ruling R5): T7 stages
+// only a build §4.1 authorizes. A shipped, never-promoted build, or any
+// build when the release key did not parse (a nil pub), fails T7 with
+// nothing staged and nothing relayed to the root pass.
+func TestHeldReleaseReadyRefusesAnUnauthorizedBuild(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		promote bool
+		pub     ed25519.PublicKey
+	}{
+		"never promoted": {false, hsPub},
+		"no release key": {true, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newPhase1Harness(t)
+			rec := h.start(t, "manual")
+			shipUnpromoted(t, h.s, "app", "v7")
+			if tc.promote {
+				promoteHeld(t, h.s, "app", "v7")
+			}
+			h.pass(t)
+			data, opt := t.TempDir(), t.TempDir()
+			relayed := false
+			ready := heldReleaseReady(testRegistry(t), opt, data, "uk-box", tc.pub, hsRatchet(t), offProofGate(t), func(string, string, error) { relayed = true })
+			if c := ready(ctx, h.s, rec, "v7"); c.OK || c.Reason != t7Failed {
+				t.Fatalf("T7 = %+v, want %q", c, t7Failed)
+			}
+			if _, err := os.Stat(filepath.Join(opt, "versions")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("an unauthorized build was staged: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(release.HeldStageDir(data), p1Host+".json")); !errors.Is(err, os.ErrNotExist) || relayed {
+				t.Fatalf("an unauthorized build was relayed to the root pass (%v, %v)", err, relayed)
+			}
+			if v, _ := release.LiveVersion(opt, p1Host); v != "" {
+				t.Fatalf("live = %q, want no live link", v)
+			}
+		})
+	}
 }

@@ -4294,7 +4294,7 @@ func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensu
 	// release adoption, on -stage-only and on the hourly pass (its floor).
 	// Reads nothing and writes nothing unless a request exists, and none
 	// exist while CARLOS_MOVES_PHASE1 is off.
-	heldStagePass(ctx, dataDir(), release.OptDir(), reg, store, BoxLabel())
+	heldStagePass(ctx, dataDir(), release.OptDir(), pub, pointerRatchet(true, release.OptDir(), dataDir(), os.Getenv), reg, store, BoxLabel())
 
 	// Step 4: the advisories. The two capability advisories that fall out of
 	// READING manifests (declared-but-ungranted, and capabilities on an

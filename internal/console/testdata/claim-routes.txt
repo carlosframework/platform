@@ -65,6 +65,7 @@ route GET /api/cli/apps/{account}/{app}/pipeline
 route GET /api/cli/apps/{account}/{app}/regions
 route GET /api/cli/apps/{account}/{app}/relay
 route GET /api/cli/apps/{account}/{app}/releases
+route GET /api/cli/apps/{account}/{app}/releases/{version}/authorize
 route GET /api/cli/apps/{account}/{app}/retention
 route GET /api/cli/apps/{account}/{app}/routes
 route GET /api/cli/apps/{account}/{app}/schedules
@@ -185,6 +186,7 @@ route POST /api/cli/apps/{account}/{app}/relay
 route POST /api/cli/apps/{account}/{app}/relay/adopted
 route POST /api/cli/apps/{account}/{app}/relay/disable
 route POST /api/cli/apps/{account}/{app}/releases
+route POST /api/cli/apps/{account}/{app}/releases/{version}/authorize
 route POST /api/cli/apps/{account}/{app}/restart
 route POST /api/cli/apps/{account}/{app}/restart/scope
 route POST /api/cli/apps/{account}/{app}/restore

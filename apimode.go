@@ -40,7 +40,9 @@ import (
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/schedule"
+	"github.com/carlosframework/platform/internal/updatewords"
 )
 
 // serviceSessionLabel stands in for the address in "using X as Y" lines
@@ -4752,4 +4754,43 @@ func (s *apiSession) revokeService(ctx context.Context, a apiAcct, name string) 
 		return false, fmt.Errorf("services revoke: unreadable response: %w", err)
 	}
 	return res.Matched, nil
+}
+
+type apiAuthorizePlan struct {
+	Version        string                      `json:"version"`
+	ManifestDigest string                      `json:"manifest_digest"`
+	Artifacts      map[string]release.Artifact `json:"artifacts"`
+}
+
+func (s *apiSession) authorizePlan(ctx context.Context, a apiAcct, app, version string) (apiAuthorizePlan, error) {
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/releases/"+version+"/authorize"))
+	if err != nil {
+		return apiAuthorizePlan{}, err
+	}
+	if status != http.StatusOK {
+		return apiAuthorizePlan{}, apiErrorFromBody(status, body)
+	}
+	var p apiAuthorizePlan
+	if err := json.Unmarshal(body, &p); err != nil || p.ManifestDigest == "" {
+		return apiAuthorizePlan{}, fmt.Errorf("authorize: unreadable response")
+	}
+	return p, nil
+}
+
+func (s *apiSession) authorizeSign(ctx context.Context, a apiAcct, app, version, digest string) (already bool, err error) {
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/releases/"+version+"/authorize"), map[string]string{"manifest_digest": digest})
+	if err != nil {
+		return false, err
+	}
+	if status == http.StatusConflict {
+		return false, errors.New(fmt.Sprintf(updatewords.Text("settings.authorize.changed"), version))
+	}
+	if status != http.StatusOK {
+		return false, apiErrorFromBody(status, body)
+	}
+	var res struct {
+		Result string `json:"result"`
+	}
+	_ = json.Unmarshal(body, &res)
+	return res.Result == "already", nil
 }

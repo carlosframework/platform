@@ -13,6 +13,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 )
@@ -136,6 +137,11 @@ func claimRawDeleteVersion(ctx context.Context, s Store, acct, app, version stri
 		if err := s.Delete(ctx, k); err != nil {
 			return err
 		}
+	}
+	// The version's promotion record goes with it (spec §4.4 keeps only a
+	// protected build's record). Idempotent like every delete here.
+	if err := s.Delete(ctx, PromotionRecordKey(acct, app, version)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	return nil
 }

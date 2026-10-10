@@ -302,7 +302,7 @@ func TestStageHeldNeverRestagesADifferingCopy(t *testing.T) {
 	if err := StageArtifact(opt, "bab", "v1", "console", []byte("old v1")); err != nil {
 		t.Fatal(err)
 	}
-	m, err := StageHeld(ctx, s, opt, heldRoute(), "v1")
+	m, err := StageHeld(ctx, s, heldPub, nr(t), opt, heldRoute(), "v1")
 	if err == nil || m != nil {
 		t.Fatalf("StageHeld = %+v, %v; want a refusal", m, err)
 	}

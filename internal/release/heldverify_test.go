@@ -83,7 +83,7 @@ func TestVerifyHeldLiveWaitsOutAFailedPublication(t *testing.T) {
 			during = nil
 		}
 	}
-	_, err := MaterializeHeld(e.ctx, e.store, e.opt, heldRoute(), "v1", e.gate, lock.guard)
+	_, err := MaterializeHeld(e.ctx, e.store, heldPub, nr(t), e.opt, heldRoute(), "v1", e.gate, lock.guard)
 	if !errors.Is(err, ErrHeldNotProven) || e.live() != "v0" {
 		t.Fatalf("the publication: %v, live %q; want ErrHeldNotProven and v0", err, e.live())
 	}
@@ -116,7 +116,7 @@ func TestVerifyHeldLiveRefusesTheSwappedBytes(t *testing.T) {
 		}
 		during = VerifyHeldLive(e.ctx, e.store, e.opt, heldRoute(), "v1", agent, passLock)
 	}
-	if _, err := MaterializeHeld(e.ctx, e.store, e.opt, heldRoute(), "v1", e.gate, openGuard); !errors.Is(err, ErrHeldNotProven) {
+	if _, err := MaterializeHeld(e.ctx, e.store, heldPub, nr(t), e.opt, heldRoute(), "v1", e.gate, openGuard); !errors.Is(err, ErrHeldNotProven) {
 		t.Fatalf("the publication: %v", err)
 	}
 	if !errors.Is(during, ErrHeldNotProven) {
@@ -132,7 +132,7 @@ func TestVerifyHeldLiveRechecksAnExistingLink(t *testing.T) {
 	e := newHeldProofEnv(t)
 	e.require(t, "console")
 	e.prove(t, e.pinnedSHA)
-	if _, err := MaterializeHeld(e.ctx, e.store, e.opt, heldRoute(), "v1", e.gate, openGuard); err != nil || e.live() != "v1" {
+	if _, err := MaterializeHeld(e.ctx, e.store, heldPub, nr(t), e.opt, heldRoute(), "v1", e.gate, openGuard); err != nil || e.live() != "v1" {
 		t.Fatalf("publish v1: %v, live %q", err, e.live())
 	}
 	verify := func() error {

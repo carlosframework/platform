@@ -361,7 +361,18 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 		// D3-held: the held path's own gate, for the life of the worker, so
 		// its miss cache holds between passes; its bake directory is the
 		// healthy history adoption reads.
-		cfg.ReleaseReady = heldReleaseReady(reg, cfg.OptDir, dataDir, cfg.Box,
+		//
+		// Settings spec rev 11 §4.3a: the held stage installs only a build a
+		// promotion record or a pointer verified under the release key, and
+		// admitted by the agent's pointer digest ratchet, authorizes. A key
+		// that does not parse leaves pub nil, and every held stage is
+		// refused: fail closed.
+		pub, perr := release.ParsePublicKey(getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
+		if perr != nil {
+			log.Printf("moves: held stages are refused: %v", perr)
+			pub = nil
+		}
+		cfg.ReleaseReady = heldReleaseReady(reg, cfg.OptDir, dataDir, cfg.Box, pub, pointerRatchet(false, cfg.OptDir, dataDir, getenv),
 			release.NewProofGate(release.ProofPolicyPath, dataDir), stageMarkerRequester(dataDir))
 		if svc != nil {
 			// S1 asks the instance itself, woken through the activator.

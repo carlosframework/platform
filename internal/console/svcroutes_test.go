@@ -228,6 +228,11 @@ var closedDoors = []string{
 	// `carlos channels resign`: the console signs digests a person has
 	// confirmed. A credential never confirms on a person's behalf.
 	"POST /api/cli/apps/{account}/{app}/channels/resign",
+	// `carlos releases authorize`: the console signs a promotion record for
+	// the digest a person confirmed. The GET is closed with it, as the
+	// pointer-digests read is: a credential has no plan to confirm.
+	"GET /api/cli/apps/{account}/{app}/releases/{version}/authorize",
+	"POST /api/cli/apps/{account}/{app}/releases/{version}/authorize",
 }
 
 // TestEveryCLIDoorNamesItsRoles is the default-deny guarantee for the
@@ -894,6 +899,7 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 			"{id}", "deadbeefdeadbeef",
 			"{level}", "0",
 			"{span}", "1-1",
+			"{version}", "v1",
 		).Replace(path)
 		if strings.Contains(u, "{") {
 			t.Fatalf("closedDoors entry %q has a wildcard this test does not fill", pattern)
@@ -911,8 +917,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 46 {
-		t.Errorf("walked %d closed doors, want all %d (and 46 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, the layout read, the activation-cancel door, seven system doors, two deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, and four store-entitlement doors)",
+	if seen != len(closedDoors) || seen != 48 {
+		t.Errorf("walked %d closed doors, want all %d (and 48 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, the layout read, the activation-cancel door, seven system doors, two deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, and four store-entitlement doors)",
 			seen, len(closedDoors))
 	}
 }

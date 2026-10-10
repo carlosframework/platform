@@ -30,6 +30,19 @@ var ErrPointerWithoutDigests = errors.New("release: pointer carries no digests")
 // durable, because a restart would otherwise forget the channel (Astra I1 #4).
 var ErrRatchetUnpersisted = errors.New("release: the pointer digest mark could not be persisted")
 
+// errRatchetMarkUnreadable marks Admit's refusal of a pointer without
+// digests because the channel's mark could not be read: unlike the flag or
+// a mark that is there, it is not a verdict, so a caller that can retry
+// (the held stage) does. markUnreadable carries it without changing the
+// error's text.
+var errRatchetMarkUnreadable = errors.New("release: the pointer digest mark could not be read")
+
+type markUnreadable struct{ err error }
+
+func (e markUnreadable) Error() string      { return e.err.Error() }
+func (e markUnreadable) Unwrap() error      { return e.err }
+func (markUnreadable) Is(target error) bool { return target == errRatchetMarkUnreadable }
+
 // RequirePointerDigest reads the flag: 1, true, on or yes in any case.
 func RequirePointerDigest(getenv func(string) string) bool {
 	switch strings.ToLower(strings.TrimSpace(getenv(RequirePointerDigestEnv))) {
@@ -102,7 +115,7 @@ func (r *DigestRatchet) Admit(acct string, p *ChannelPointer) error {
 	marked, err := r.marked(acct, p.App, p.Channel)
 	if err != nil {
 		return fmt.Errorf("%w: %s/%s/%s, and this box cannot tell whether it has already verified one with digests for that channel: %w",
-			ErrPointerWithoutDigests, acct, p.App, p.Channel, err)
+			ErrPointerWithoutDigests, acct, p.App, p.Channel, markUnreadable{err})
 	}
 	if marked {
 		return fmt.Errorf("%w: %s/%s/%s, and this box has already verified one with digests for that channel",

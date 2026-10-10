@@ -72,6 +72,8 @@ func (b *heldProofBox) prove(t *testing.T, s release.Store, app string, body []b
 	}
 }
 
+// shipPinnedV7 ships bab/app v7 for this platform and promotes it to
+// canary/x, so a held stage of it is authorized.
 func shipPinnedV7(t *testing.T, s release.Store) {
 	t.Helper()
 	plat := runtime.GOOS + "-" + runtime.GOARCH
@@ -79,6 +81,7 @@ func shipPinnedV7(t *testing.T, s release.Store) {
 		map[string][]byte{plat: []byte("pinned")}); err != nil {
 		t.Fatal(err)
 	}
+	promoteHeld(t, s, "app", "v7")
 }
 
 // D3-held, through the target's report: on a box whose policy lists the
@@ -99,7 +102,7 @@ func TestHeldReleaseReadyAppliesTheProofGate(t *testing.T) {
 		data, opt := t.TempDir(), t.TempDir()
 		tc := h.targetCfg()
 		tc.DataDir = data
-		tc.ReleaseReady = heldReleaseReady(testRegistry(t), opt, data, "uk-box", box.gate(), stageRequester(data))
+		tc.ReleaseReady = heldReleaseReady(testRegistry(t), opt, data, "uk-box", hsPub, hsRatchet(t), box.gate(), stageRequester(data))
 		h.targetPass(t, tc)
 		if f := failing(h.targetReport(t)); f[moves.CheckRelease] != t7NotProven {
 			t.Fatalf("T7 = %q, want %q", f[moves.CheckRelease], t7NotProven)
@@ -124,7 +127,7 @@ func TestHeldReleaseReadyAppliesTheProofGate(t *testing.T) {
 		box.require(t, "app")
 		box.prove(t, h.s, "app", []byte("pinned"))
 		opt := t.TempDir()
-		if c := heldReleaseReady(testRegistry(t), opt, t.TempDir(), "uk-box", box.gate(), nil)(ctx, h.s, rec, "v7"); !c.OK {
+		if c := heldReleaseReady(testRegistry(t), opt, t.TempDir(), "uk-box", hsPub, hsRatchet(t), box.gate(), nil)(ctx, h.s, rec, "v7"); !c.OK {
 			t.Fatalf("T7 = %+v", c)
 		}
 		if v, _ := release.LiveVersion(opt, p1Host); v != "v7" {
@@ -140,7 +143,7 @@ func TestHeldReleaseReadyAppliesTheProofGate(t *testing.T) {
 		box := newHeldProofBox(t)
 		box.require(t, "other")
 		opt := t.TempDir()
-		if c := heldReleaseReady(testRegistry(t), opt, t.TempDir(), "uk-box", box.gate(), nil)(ctx, h.s, rec, "v7"); !c.OK {
+		if c := heldReleaseReady(testRegistry(t), opt, t.TempDir(), "uk-box", hsPub, hsRatchet(t), box.gate(), nil)(ctx, h.s, rec, "v7"); !c.OK {
 			t.Fatalf("T7 = %+v", c)
 		}
 		if v, _ := release.LiveVersion(opt, p1Host); v != "v7" {
@@ -265,7 +268,7 @@ func TestT7RechecksAnExistingLink(t *testing.T) {
 	box.prove(t, h.s, "app", []byte("pinned"))
 	reg, data, opt := testRegistry(t), t.TempDir(), t.TempDir()
 	t7 := func() moves.Check {
-		return heldReleaseReady(reg, opt, data, "uk-box", box.gate(), nil)(ctx, h.s, rec, "v7")
+		return heldReleaseReady(reg, opt, data, "uk-box", hsPub, hsRatchet(t), box.gate(), nil)(ctx, h.s, rec, "v7")
 	}
 	if c := t7(); !c.OK {
 		t.Fatalf("T7 = %+v", c)
@@ -323,7 +326,7 @@ func TestT7WaitsOutAPublicationsRollback(t *testing.T) {
 	}
 	prev := heldMaterialize
 	t.Cleanup(func() { heldMaterialize = prev })
-	heldMaterialize = func(context.Context, release.Store, string, registry.Route, string, *release.ProofGate, func(func() error) error) (*release.Manifest, error) {
+	heldMaterialize = func(context.Context, release.Store, ed25519.PublicKey, *release.DigestRatchet, string, registry.Route, string, *release.ProofGate, func(func() error) error) (*release.Manifest, error) {
 		return nil, fmt.Errorf("%w: read-only", release.ErrStageBlocked)
 	}
 	swapped, rolledBack := make(chan struct{}), make(chan time.Time, 1)
@@ -343,7 +346,7 @@ func TestT7WaitsOutAPublicationsRollback(t *testing.T) {
 		}
 	}()
 	<-swapped
-	c := heldReleaseReady(reg, opt, data, "uk-box", box.gate(), stageRequester(data))(ctx, h.s, rec, "v7")
+	c := heldReleaseReady(reg, opt, data, "uk-box", hsPub, hsRatchet(t), box.gate(), stageRequester(data))(ctx, h.s, rec, "v7")
 	answered := time.Now()
 	if c.OK {
 		t.Fatalf("T7 passed on a link the publication rolled back: %+v", c)

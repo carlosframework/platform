@@ -178,6 +178,24 @@ func TestStoreDoorACLMatrix(t *testing.T) {
 		{"apps/ab12/web/channels/errors/stable.json", opWrite, false, "\"errors\" deeper in the key grants nothing"},
 		{"apps/ab12/web/errorsx/box-a/x.jsonl.gz", opWrite, false, "the segment is errors/, not a prefix of a longer name"},
 
+		// --- own account's promotion records (settings spec §4.1, ruling R17) ---
+		// Signed digests of the account's own builds, which HeldAuthorized
+		// reads on a fleet box. One shape, exactly five segments; nothing else
+		// under releases/ and never a write.
+		{"releases/ab12/web/promoted/v1.2.3", opRead, true, "own account's promotion record"},
+		{"releases/zz99/web/promoted/v1.2.3", opRead, false, "another account's promotion record"},
+		{"releases/ab12x/web/promoted/v1.2.3", opRead, false, "sqid must match exactly, not as a prefix"},
+		{"releases/ab12/web/promoted/v1.2.3/x", opRead, false, "a sixth segment"},
+		{"releases/ab12/web/promoted", opRead, false, "a missing version"},
+		{"releases/ab12/web/promoted/", opRead, false, "an empty version"},
+		{"releases/ab12/pointer-digests", opRead, false, "the account's digest marker is not granted"},
+		{"releases/ab12/web/other/v1.2.3", opRead, false, "segment 3 is exactly promoted"},
+		{"releases/ab12/Web!/promoted/v1.2.3", opRead, false, "an invalid app"},
+		{"releases/ab12/web/promoted/v1~bad", opRead, false, "an invalid version"},
+		{"releases/ab12/web/promoted/v1.2.3", opWrite, false, "a box never writes a promotion record"},
+		{"releases/ab12/web/promoted/v1.2.3", opDelete, false, "nor deletes one"},
+		{"releases/ab12/web/promoted/../../zz99/web/promoted/v1", opRead, false, "traversal out of own account"},
+
 		// --- other tenants ---
 		{"apps/zz99/web/channels/stable.json", opRead, false, "another account's app"},
 		{"apps/ab12x/web/channels/stable.json", opRead, false, "sqid prefix must not match a longer sqid"},
@@ -374,6 +392,31 @@ func TestACLDirIsPerTenant(t *testing.T) {
 		if got := aclDir(testSqid, testFleet, dir); got != want {
 			t.Errorf("aclDir(%q) = %v, want %v", dir, got, want)
 		}
+	}
+}
+
+// The promotion-record grant (ruling R17) is a read of one exact object
+// shape: no prefix under releases/ maps to a listing scope or shows as a
+// directory, the box's own account's included.
+func TestPromotionRecordsAreNotListable(t *testing.T) {
+	for _, prefix := range []string{
+		"releases/",
+		"releases",
+		"releases/" + testSqid + "/",
+		"releases/" + testSqid + "/web/",
+		"releases/" + testSqid + "/web/promoted/",
+		"releases/" + testSqid + "/web/promoted",
+	} {
+		if got, ok := aclListScope(testSqid, testFleet, prefix); ok {
+			t.Errorf("aclListScope(%q) = (%q, true), want refused", prefix, got)
+		}
+		if aclDir(testSqid, testFleet, strings.TrimSuffix(prefix, "/")+"/") {
+			t.Errorf("aclDir(%q) = true, want false", prefix)
+		}
+	}
+	key := "releases/" + testSqid + "/web/promoted/v1"
+	if aclRead("", testFleet, key) || aclRead(testSqid, "", key) {
+		t.Errorf("aclRead(%q) without both identities = true, want false", key)
 	}
 }
 

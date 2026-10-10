@@ -78,6 +78,22 @@ func (e *heldProofEnv) prove(t *testing.T, sha string) {
 	}
 }
 
+// staleCopyDown is stageStaleCopyKept for v1: a copy of other bytes staged
+// while v1's canonical manifest cannot be read, so only D3's bind can catch
+// it. A held stage reaches bind on such a copy only on pointer trust (want
+// "", a build promoted before records, settings spec §4.1): under v1's
+// promotion record the stage binds the record's digest and refuses the copy
+// before bind (TestHeldStageRecordRefusesAStaleCopyItCannotCheck). So v1's
+// record is removed first, and the digestless canary/x pointer is the
+// stage's evidence.
+func (e *heldProofEnv) staleCopyDown(t *testing.T, stale []byte) Store {
+	t.Helper()
+	if err := e.store.Delete(e.ctx, PromotionRecordKey("bab", "console", "v1")); err != nil {
+		t.Fatal(err)
+	}
+	return stageStaleCopyKept(t, e.ctx, e.store, e.opt, "bab", "console", "v1", stale)
+}
+
 func (e *heldProofEnv) live() string { v, _ := LiveVersion(e.opt, heldTestHost); return v }
 
 // materialize runs MaterializeHeld with a guard that records whether it
@@ -91,7 +107,7 @@ func (e *heldProofEnv) materialize(t *testing.T, s Store) (error, bool, string) 
 		out     bytes.Buffer
 	)
 	withCapturedStdout(t, &out, func() {
-		_, err = MaterializeHeld(e.ctx, s, e.opt, heldRoute(), "v1", e.gate, func(publish func() error) error {
+		_, err = MaterializeHeld(e.ctx, s, heldPub, nr(t), e.opt, heldRoute(), "v1", e.gate, func(publish func() error) error {
 			guarded = true
 			return publish()
 		})
@@ -215,7 +231,7 @@ func TestHeldStageProofBindingRefusesOtherStagedBytes(t *testing.T) {
 	e.require(t, "console")
 	e.prove(t, e.pinnedSHA)
 	stale := []byte("not the shipped bytes")
-	down := stageStaleCopyKept(t, e.ctx, e.store, e.opt, "bab", "console", "v1", stale)
+	down := e.staleCopyDown(t, stale)
 	// bind runs inside the publication (fix round 1), so the guard is asked
 	// and the refusal comes from within it.
 	err, _, out := e.materialize(t, down)
@@ -234,7 +250,7 @@ func TestHeldStageProofBindingRefusesOtherStagedBytes(t *testing.T) {
 // PublishHeld called on its own (after StageHeld) runs the same check.
 func TestHeldStageProofPublishHeldChecksToo(t *testing.T) {
 	e := newHeldProofEnv(t)
-	if _, err := StageHeld(e.ctx, e.store, e.opt, heldRoute(), "v1"); err != nil {
+	if _, err := StageHeld(e.ctx, e.store, heldPub, nr(t), e.opt, heldRoute(), "v1"); err != nil {
 		t.Fatal(err)
 	}
 	e.require(t, "console")
@@ -251,7 +267,7 @@ func TestHeldStageProofPublishHeldChecksToo(t *testing.T) {
 // A held stage with no gate cannot publish: D3 is not optional here.
 func TestHeldStageProofNeedsAGate(t *testing.T) {
 	e := newHeldProofEnv(t)
-	if _, err := MaterializeHeld(e.ctx, e.store, e.opt, heldRoute(), "v1", nil, openGuard); err == nil {
+	if _, err := MaterializeHeld(e.ctx, e.store, heldPub, nr(t), e.opt, heldRoute(), "v1", nil, openGuard); err == nil {
 		t.Fatal("MaterializeHeld published with no proof gate")
 	}
 	if err := PublishHeld(e.ctx, e.store, e.opt, heldRoute(), "v1", nil, openGuard); err == nil {
@@ -274,7 +290,7 @@ func TestServeHeldStageRequestsAppliesTheProofGate(t *testing.T) {
 	path := writeHeldRequest(t, dd, heldTestHost+".json", goodHeldRequest())
 	var out bytes.Buffer
 	withCapturedStdout(t, &out, func() {
-		if err := ServeHeldStageRequests(e.ctx, e.store, e.opt, dd, e.gate, passAuth(nil)); err != nil {
+		if err := ServeHeldStageRequests(e.ctx, e.store, heldPub, nr(t), e.opt, dd, e.gate, passAuth(nil)); err != nil {
 			t.Fatalf("ServeHeldStageRequests: %v", err)
 		}
 	})
@@ -291,7 +307,7 @@ func TestServeHeldStageRequestsAppliesTheProofGate(t *testing.T) {
 	e.gate = NewProofGate(e.policy, e.bake) // a fresh root pass: no cached miss
 	writeHeldRequest(t, dd, heldTestHost+".json", goodHeldRequest())
 	withCapturedStdout(t, &out, func() {
-		if err := ServeHeldStageRequests(e.ctx, e.store, e.opt, dd, e.gate, passAuth(nil)); err != nil {
+		if err := ServeHeldStageRequests(e.ctx, e.store, heldPub, nr(t), e.opt, dd, e.gate, passAuth(nil)); err != nil {
 			t.Fatalf("ServeHeldStageRequests: %v", err)
 		}
 	})
@@ -308,7 +324,7 @@ func (e *heldProofEnv) materializeWith(t *testing.T, guard func(publish func() e
 		out bytes.Buffer
 	)
 	withCapturedStdout(t, &out, func() {
-		_, err = MaterializeHeld(e.ctx, e.store, e.opt, heldRoute(), "v1", e.gate, guard)
+		_, err = MaterializeHeld(e.ctx, e.store, heldPub, nr(t), e.opt, heldRoute(), "v1", e.gate, guard)
 	})
 	return err, out.String()
 }
@@ -376,7 +392,7 @@ func TestHeldStageProofRefusalCarriesTheMove(t *testing.T) {
 	e := newHeldProofEnv(t)
 	e.require(t, "console")
 	e.prove(t, e.pinnedSHA)
-	down := stageStaleCopyKept(t, e.ctx, e.store, e.opt, "bab", "console", "v1", []byte("not the shipped bytes"))
+	down := e.staleCopyDown(t, []byte("not the shipped bytes"))
 	e.materialize(t, down)
 	r, _ := ReadRefusal(HeldRefusalBase(e.bake), heldTestHost)
 	if r == nil || r.MoveOp != heldTestOp || r.Kind != RefusalNotProven {
@@ -401,7 +417,7 @@ func TestHeldStageProofLeavesAnAdoptionRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := os.ReadFile(filepath.Join(RefusalDir(e.bake), heldTestHost+".json"))
-	down := stageStaleCopyKept(t, e.ctx, e.store, e.opt, "bab", "console", "v1", []byte("not the shipped bytes"))
+	down := e.staleCopyDown(t, []byte("not the shipped bytes"))
 	err, _, _ := e.materialize(t, down)
 	if !errors.Is(err, ErrHeldNotProven) {
 		t.Fatalf("MaterializeHeld: %v, want ErrHeldNotProven", err)
@@ -421,7 +437,7 @@ func TestHeldStageProofSuccessRetiresTheMovesRefusal(t *testing.T) {
 	e := newHeldProofEnv(t)
 	e.require(t, "console")
 	e.prove(t, e.pinnedSHA)
-	down := stageStaleCopyKept(t, e.ctx, e.store, e.opt, "bab", "console", "v1", []byte("not the shipped bytes"))
+	down := e.staleCopyDown(t, []byte("not the shipped bytes"))
 	e.materialize(t, down)
 	if r, _ := ReadRefusal(HeldRefusalBase(e.bake), heldTestHost); r == nil {
 		t.Fatal("no refusal to retire")

@@ -1,7 +1,9 @@
 package release
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,16 +22,27 @@ const (
 	heldTestOp   = "mv_abcdefghijklmnopqrstuvwxyz"
 )
 
+// heldPriv signs every held fixture's pointers and promotion records, and
+// heldPub verifies them: the release key a held stage is handed.
+var (
+	heldPriv = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize))
+	heldPub  = heldPriv.Public().(ed25519.PublicKey)
+)
+
 // heldFixture ships two builds of bab/console and moves the stable channel
 // to the newer one: the pinned release (v1) is deliberately NOT the head.
+// v1 was promoted to canary/x before that, so it has a promotion record and
+// a held stage of it is §4.1-authorized (settings spec rev 11 §4.3a).
 func heldFixture(t *testing.T) (context.Context, Store, string) {
 	t.Helper()
 	ctx := context.Background()
 	s := NewDirStore(t.TempDir())
-	priv, _ := testKeys(t)
 	shipRelease(t, s, "bab", "console", "v1", adoptPlatform, []byte("pinned build"))
 	shipRelease(t, s, "bab", "console", "v2", adoptPlatform, []byte("channel head"))
-	if err := Promote(ctx, s, priv, "bab", "console", "stable", "v2"); err != nil {
+	if err := Promote(ctx, s, heldPriv, "bab", "console", "canary/x", "v1"); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if err := Promote(ctx, s, heldPriv, "bab", "console", "stable", "v2"); err != nil {
 		t.Fatalf("Promote: %v", err)
 	}
 	return ctx, s, t.TempDir()
@@ -43,7 +56,7 @@ func heldRoute() registry.Route {
 // pinned release, never the channel head, and LiveVersion reads it back.
 func TestMaterializeHeldStagesThePinnedVersion(t *testing.T) {
 	ctx, s, opt := heldFixture(t)
-	m, err := MaterializeHeld(ctx, s, opt, heldRoute(), "v1", offGate(t), openGuard)
+	m, err := MaterializeHeld(ctx, s, heldPub, nr(t), opt, heldRoute(), "v1", offGate(t), openGuard)
 	if err != nil {
 		t.Fatalf("MaterializeHeld: %v", err)
 	}
@@ -68,10 +81,10 @@ func TestMaterializeHeldStageBlocked(t *testing.T) {
 			ctx, s, opt := heldFixture(t)
 			orig := materializeHeldStage
 			t.Cleanup(func() { materializeHeldStage = orig })
-			materializeHeldStage = func(context.Context, Store, string, string, string, string, string) (*Manifest, error) {
+			materializeHeldStage = func(context.Context, Store, string, string, string, string, string, string) (*Manifest, error) {
 				return nil, &os.PathError{Op: "mkdir", Path: filepath.Join(opt, "versions"), Err: errno}
 			}
-			_, err := MaterializeHeld(ctx, s, opt, heldRoute(), "v1", offGate(t), openGuard)
+			_, err := MaterializeHeld(ctx, s, heldPub, nr(t), opt, heldRoute(), "v1", offGate(t), openGuard)
 			if !errors.Is(err, ErrStageBlocked) || !errors.Is(err, errno) {
 				t.Fatalf("MaterializeHeld: %v, want ErrStageBlocked wrapping %v", err, errno)
 			}
@@ -92,7 +105,7 @@ func TestMaterializeHeldStageBlocked(t *testing.T) {
 func TestMaterializeHeldRefusesWhileHostClaimIsWired(t *testing.T) {
 	ctx, s, opt := heldFixture(t)
 	t.Setenv("CARLOS_HOST_CLAIM", "1")
-	if _, err := MaterializeHeld(ctx, s, opt, heldRoute(), "v1", offGate(t), openGuard); !errors.Is(err, ErrHeldClaimWired) {
+	if _, err := MaterializeHeld(ctx, s, heldPub, nr(t), opt, heldRoute(), "v1", offGate(t), openGuard); !errors.Is(err, ErrHeldClaimWired) {
 		t.Fatalf("MaterializeHeld: %v, want ErrHeldClaimWired", err)
 	}
 	if ents, _ := os.ReadDir(opt); len(ents) != 0 {
@@ -155,7 +168,7 @@ func TestServeHeldStageRequestsRefusesStaleAndTraversal(t *testing.T) {
 		rec := &heldRecordingStore{Store: s}
 		dd := t.TempDir()
 		called := false
-		if err := ServeHeldStageRequests(ctx, rec, opt, dd, offGate(t), passAuth(func(HeldStageRequest) { called = true })); err != nil {
+		if err := ServeHeldStageRequests(ctx, rec, heldPub, nr(t), opt, dd, offGate(t), passAuth(func(HeldStageRequest) { called = true })); err != nil {
 			t.Fatalf("ServeHeldStageRequests: %v", err)
 		}
 		if called || len(rec.calls) != 0 {
@@ -181,7 +194,7 @@ func TestServeHeldStageRequestsRefusesStaleAndTraversal(t *testing.T) {
 			}
 			return runThen(then)
 		}
-		if err := ServeHeldStageRequests(ctx, s, opt, dd, offGate(t), authorize); err != nil {
+		if err := ServeHeldStageRequests(ctx, s, heldPub, nr(t), opt, dd, offGate(t), authorize); err != nil {
 			t.Fatalf("ServeHeldStageRequests: %v", err)
 		}
 		gone(t, path)
@@ -210,7 +223,7 @@ func TestServeHeldStageRequestsRefusesStaleAndTraversal(t *testing.T) {
 			tc.mutate(&req)
 			path := writeHeldRequest(t, dd, tc.file, req)
 			called := false
-			if err := ServeHeldStageRequests(ctx, rec, opt, dd, offGate(t), passAuth(func(HeldStageRequest) { called = true })); err != nil {
+			if err := ServeHeldStageRequests(ctx, rec, heldPub, nr(t), opt, dd, offGate(t), passAuth(func(HeldStageRequest) { called = true })); err != nil {
 				t.Fatalf("ServeHeldStageRequests: %v", err)
 			}
 			gone(t, path)
@@ -233,7 +246,7 @@ func TestServeHeldStageRequestsRefusesStaleAndTraversal(t *testing.T) {
 		if err := os.WriteFile(path, []byte("{not json"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := ServeHeldStageRequests(ctx, s, opt, dd, offGate(t), passAuth(nil)); err != nil {
+		if err := ServeHeldStageRequests(ctx, s, heldPub, nr(t), opt, dd, offGate(t), passAuth(nil)); err != nil {
 			t.Fatal(err)
 		}
 		gone(t, path)
@@ -255,7 +268,7 @@ func TestServeHeldStageRequestsRefusesStaleAndTraversal(t *testing.T) {
 			t.Fatal(err)
 		}
 		called := false
-		if err := ServeHeldStageRequests(ctx, s, opt, dd, offGate(t), passAuth(func(HeldStageRequest) { called = true })); err != nil {
+		if err := ServeHeldStageRequests(ctx, s, heldPub, nr(t), opt, dd, offGate(t), passAuth(func(HeldStageRequest) { called = true })); err != nil {
 			t.Fatal(err)
 		}
 		gone(t, link)
@@ -272,8 +285,15 @@ func TestServeHeldStageRequestsRefusesStaleAndTraversal(t *testing.T) {
 		dd := t.TempDir()
 		req := goodHeldRequest()
 		req.Version = "v9" // never shipped
+		// ...but authorized (a signed record), so the stage fails after
+		// §4.1 lets it through, not at it: an unauthorized build is
+		// dropped (TestServeHeldStageRequestsDropsUnauthorizedBuilds).
+		if err := RootSigner(heldPriv).WritePromotionRecord(ctx, s, PromotionRecord{Account: "bab", App: "console", Version: "v9",
+			ManifestDigest: ManifestDigest([]byte("v9")), Channel: "canary/x"}); err != nil {
+			t.Fatal(err)
+		}
 		path := writeHeldRequest(t, dd, req.Host+".json", req)
-		if err := ServeHeldStageRequests(ctx, s, opt, dd, offGate(t), passAuth(nil)); err != nil {
+		if err := ServeHeldStageRequests(ctx, s, heldPub, nr(t), opt, dd, offGate(t), passAuth(nil)); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := os.Stat(path); err != nil {
@@ -288,7 +308,7 @@ func TestServeHeldStageRequestsRefusesStaleAndTraversal(t *testing.T) {
 		req := goodHeldRequest()
 		path := writeHeldRequest(t, dd, req.Host+".json", req)
 		var seen []HeldStageRequest
-		if err := ServeHeldStageRequests(ctx, s, opt, dd, offGate(t), passAuth(func(r HeldStageRequest) { seen = append(seen, r) })); err != nil {
+		if err := ServeHeldStageRequests(ctx, s, heldPub, nr(t), opt, dd, offGate(t), passAuth(func(r HeldStageRequest) { seen = append(seen, r) })); err != nil {
 			t.Fatalf("ServeHeldStageRequests: %v", err)
 		}
 		if len(seen) != 2 || seen[0] != req || seen[1] != req {
@@ -335,7 +355,7 @@ func passAuth(note func(HeldStageRequest)) func(HeldStageRequest, func() error) 
 // refused after staging and before anything is published.
 func TestMaterializeHeldNeedsAGuard(t *testing.T) {
 	ctx, s, opt := heldFixture(t)
-	if _, err := MaterializeHeld(ctx, s, opt, heldRoute(), "v1", offGate(t), nil); err == nil {
+	if _, err := MaterializeHeld(ctx, s, heldPub, nr(t), opt, heldRoute(), "v1", offGate(t), nil); err == nil {
 		t.Fatal("MaterializeHeld published with no guard")
 	}
 	gone(t, LiveLink(opt, heldTestHost))
@@ -350,8 +370,8 @@ func TestHeldPublicationRechecksItsAuthority(t *testing.T) {
 	orig := materializeHeldStage
 	t.Cleanup(func() { materializeHeldStage = orig })
 	staged := false
-	materializeHeldStage = func(ctx context.Context, s Store, optDir, acct, app, ver, host string) (*Manifest, error) {
-		m, err := orig(ctx, s, optDir, acct, app, ver, host)
+	materializeHeldStage = func(ctx context.Context, s Store, optDir, acct, app, ver, host, want string) (*Manifest, error) {
+		m, err := orig(ctx, s, optDir, acct, app, ver, host, want)
 		staged = true // the move is replaced while this runs
 		return m, err
 	}
@@ -362,7 +382,7 @@ func TestHeldPublicationRechecksItsAuthority(t *testing.T) {
 		}
 		return runThen(then)
 	}
-	_, err := MaterializeHeld(ctx, s, opt, heldRoute(), "v1", offGate(t), func(publish func() error) error {
+	_, err := MaterializeHeld(ctx, s, heldPub, nr(t), opt, heldRoute(), "v1", offGate(t), func(publish func() error) error {
 		return authorize(goodHeldRequest(), func() error { published = true; return publish() })
 	})
 	if !errors.Is(err, ErrStaleHeldStage) || published {
@@ -373,7 +393,7 @@ func TestHeldPublicationRechecksItsAuthority(t *testing.T) {
 	staged = false
 	dd := t.TempDir()
 	path := writeHeldRequest(t, dd, heldTestHost+".json", goodHeldRequest())
-	if err := ServeHeldStageRequests(ctx, s, opt, dd, offGate(t), authorize); err != nil {
+	if err := ServeHeldStageRequests(ctx, s, heldPub, nr(t), opt, dd, offGate(t), authorize); err != nil {
 		t.Fatal(err)
 	}
 	gone(t, path)
@@ -410,7 +430,7 @@ func TestHeldStageHardlinkedRequestIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	called := false
-	if err := ServeHeldStageRequests(ctx, s, opt, dd, offGate(t), passAuth(func(HeldStageRequest) { called = true })); err != nil {
+	if err := ServeHeldStageRequests(ctx, s, heldPub, nr(t), opt, dd, offGate(t), passAuth(func(HeldStageRequest) { called = true })); err != nil {
 		t.Fatal(err)
 	}
 	if called {
