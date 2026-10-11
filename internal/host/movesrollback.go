@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -125,44 +124,7 @@ func (w *movesWorker) now() time.Time {
 	return time.Now()
 }
 
-// logEvent records a move event: the LogEvent hook when wired (Plan 6's
-// moves.LogEvent), else a log line.
-func (w *movesWorker) logEvent(ctx context.Context, rec provision.Record, event string) {
-	if f := w.cfg.LogEvent; f != nil {
-		f(ctx, rec, event)
-		return
-	}
-	id := ""
-	if rec.Move != nil {
-		id = rec.Move.ID
-	}
-	log.Printf("moves: %s: %s %s (the move log is Plan 6's)", rec.Host, id, event)
-}
-
-// pageStuck pages an operator once a MoveMarkStuck has landed (moves spec
-// §13: stuck is an incident; K11). role is this box's part in the move,
-// "source" or "target", and reason the recorded stuck sentence. The page
-// names the host, the move, the box and the reason, and nothing else: no
-// path, no error text, no secret. Delivery is best effort: a replay that
-// lands the same mark again pages again, and a crash between the mark and
-// the send, or a send that fails (logged, never retried), pages nothing.
-// Unwired (nil Page), nothing pages; a failed page never stops the arm.
-func (w *movesWorker) pageStuck(ctx context.Context, rec provision.Record, role, reason string) {
-	f := w.cfg.Page
-	if f == nil {
-		return
-	}
-	id := ""
-	if rec.Move != nil {
-		id = rec.Move.ID
-	}
-	subject, body := stuckPage(rec.Host, id, w.cfg.Box, role, reason)
-	if err := f(ctx, alerting.LevelIncident, subject, body); err != nil {
-		log.Printf("moves: %s: the page for the stuck mark of %s: %v", rec.Host, id, err)
-	}
-}
-
-// stuckPage is the stuck mark's page: the subject (MV-N313) and the body
+// stuckPage is the stuck mark's page (pageStuck, movespaging.go): the subject (MV-N313) and the body
 // (MV-N314).
 func stuckPage(host, id, box, role, reason string) (subject, body string) {
 	subject = fmt.Sprintf("carlos move stuck: %s", host)
@@ -195,7 +157,8 @@ func (w *movesWorker) rollBackLanding(ctx context.Context, s release.Store, rec 
 		return true, err
 	}
 	g := provision.MoveGuard{ID: m.ID, Incarnation: m.Incarnation}
-	fresh, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MoveRollBack(g, rbID, reason, w.now()))
+	var pre provision.Record
+	fresh, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, observedMove(&pre, provision.MoveRollBack(g, rbID, reason, w.now())))
 	if errors.Is(err, provision.ErrMoveConflict) {
 		// A commit that won (the open is the commit's path), or another
 		// writer's rollback (the participant pass follows it).
@@ -206,7 +169,7 @@ func (w *movesWorker) rollBackLanding(ctx context.Context, s release.Store, rec 
 		return true, fmt.Errorf("roll the landing back: %w", err)
 	}
 	log.Printf("moves: %s: landing %s rolls back as %s: %s", rec.Host, m.ID, rbID, fresh.Move.Rollback.Reason)
-	w.logEvent(ctx, *fresh, "rollback")
+	w.logTransition(ctx, s, pre, *fresh)
 	if _, err := w.rollbackClaim(ctx, s, *fresh); err != nil {
 		log.Printf("moves: %s: the claim half of rollback %s waits for the next pass: %v", rec.Host, rbID, err)
 	}
@@ -334,11 +297,14 @@ func (r *rollbackRun) step(ctx context.Context) (bool, error) {
 	return false, nil // lost: the declared loss's (Task 10)
 }
 
-// phase writes one target phase step, then logs the event, if any, and
+// phase writes one target phase step, logs it (movesevents.go names it from
+// the record; the last argument, the step's old event name, is unused) and
 // passes the step's fault point. A conflict is someone else's decision.
-func (r *rollbackRun) phase(ctx context.Context, from, to string, stamp func(*provision.MoveRollback), event string) (bool, error) {
+func (r *rollbackRun) phase(ctx context.Context, from, to string, stamp func(*provision.MoveRollback), _ string) (bool, error) {
 	host := r.rec.Host
-	if _, err := provision.SetRecordMove(ctx, r.s, r.rec.Account, r.rec.App, host, provision.MoveRollbackTargetPhase(r.g, from, to, stamp)); err != nil {
+	var pre provision.Record
+	after, err := provision.SetRecordMove(ctx, r.s, r.rec.Account, r.rec.App, host, observedMove(&pre, provision.MoveRollbackTargetPhase(r.g, from, to, stamp)))
+	if err != nil {
 		if errors.Is(err, provision.ErrMoveConflict) {
 			log.Printf("moves: %s: the target's rollback %s to %s refused (%v); the record moved on", host, from, to, err)
 			return false, nil
@@ -346,9 +312,7 @@ func (r *rollbackRun) phase(ctx context.Context, from, to string, stamp func(*pr
 		return false, fmt.Errorf("the target's rollback %s to %s: %w", from, to, err)
 	}
 	log.Printf("moves: %s: the target of rollback %s is %s", host, r.rb, to)
-	if event != "" {
-		r.w.logEvent(ctx, r.rec, event)
-	}
+	r.w.logTransition(ctx, r.s, pre, *after)
 	if err := r.fault("after-record-" + to); err != nil {
 		return true, err
 	}
@@ -905,14 +869,16 @@ func databaseGone(err error) bool {
 func (r *rollbackRun) stuck(ctx context.Context, refused *returnRefusal) (bool, error) {
 	host := r.rec.Host
 	log.Printf("moves: %s: the target's half of %s cannot go on (%v); it stops for an operator: %s", host, r.rb, refused.err, refused.reason)
-	if _, err := provision.SetRecordMove(ctx, r.s, r.rec.Account, r.rec.App, host, provision.MoveMarkStuck(r.g, refused.reason)); err != nil {
+	var pre provision.Record
+	after, err := provision.SetRecordMove(ctx, r.s, r.rec.Account, r.rec.App, host, observedMove(&pre, provision.MoveMarkStuck(r.g, refused.reason)))
+	if err != nil {
 		if errors.Is(err, provision.ErrMoveConflict) {
 			log.Printf("moves: %s: the stuck mark of %s refused (%v); the record moved on", host, r.rb, err)
 			return false, nil
 		}
 		return false, fmt.Errorf("mark the return stuck: %w", err)
 	}
-	r.w.logEvent(ctx, r.rec, "target-stuck")
+	r.w.logTransition(ctx, r.s, pre, *after)
 	r.w.pageStuck(ctx, r.rec, "target", refused.reason)
 	nudgeSerial(ctx, r.s)
 	return true, nil
@@ -1061,7 +1027,7 @@ func (r *rollbackRun) cleaning(ctx context.Context) (bool, error) {
 	}
 	mark := func(step, value string) error {
 		j.Mark(step, value)
-		if err := j.Write(cfg.DataDir); err != nil {
+		if err := j.Commit(cfg.DataDir); err != nil {
 			return err
 		}
 		return r.fault("after-" + step)
@@ -1623,7 +1589,7 @@ func (r *rollbackRun) deleteRow(ctx context.Context, j *moves.Journal, mark func
 		}
 		if j.Steps[rbStepRowDeleted] != "pending" {
 			j.Mark(rbStepRowDeleted, "pending")
-			if err = j.Write(cfg.DataDir); err != nil {
+			if err = j.Commit(cfg.DataDir); err != nil {
 				return
 			}
 			if err = r.fault("after-rb-row-pending"); err != nil {
@@ -1660,7 +1626,7 @@ func (r *rollbackRun) cleaned() error {
 	}
 	if j.Steps[rbStepCleaned] != "done" {
 		j.Mark(rbStepCleaned, "done")
-		if err := j.Write(cfg.DataDir); err != nil {
+		if err := j.Commit(cfg.DataDir); err != nil {
 			return err
 		}
 	}
@@ -1716,7 +1682,7 @@ func (w *movesWorker) sweepRollbackJournal(dataDir, host, op string, j *moves.Jo
 			}
 		}
 		j.Mark(rbStepCleaned, "done")
-		if err := j.Write(dataDir); err != nil {
+		if err := j.Commit(dataDir); err != nil {
 			return err
 		}
 	}

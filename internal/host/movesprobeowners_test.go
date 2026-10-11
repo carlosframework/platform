@@ -132,7 +132,7 @@ func newPOFixture(t *testing.T) *poFixture {
 	}
 	placed, _ := json.Marshal(stagedFiles{Files: filesID, Env: envID})
 	j.Mark(landStepFilesPlaced, string(placed))
-	if err := j.Write(f.dataDir); err != nil {
+	if err := j.Commit(f.dataDir); err != nil {
 		t.Fatal(err)
 	}
 	f.route = registry.Route{Host: poHost, Kind: "instance", App: "jam", Account: "bab", Status: "landing", HoldOp: poOp, Socket: filepath.Join(f.dataDir, poHost+".sock"), DBPath: filepath.Join(f.dataDir, poHost+".db")}
@@ -423,12 +423,12 @@ func TestMovesProbeOwnersValidateThePreparedInputs(t *testing.T) {
 			j, _ := moves.ReadJournal(f.dataDir, poHost, poOp)
 			body, _ := json.Marshal(f.manifest)
 			j.Mark(landStepInstall, string(body))
-			j.Write(f.dataDir)
+			j.Commit(f.dataDir)
 		}, hostbox.ErrChanged},
 		"no manifest": {func(f *poFixture) {
 			j, _ := moves.ReadJournal(f.dataDir, poHost, poOp)
-			delete(j.Steps, landStepInstall)
-			j.Write(f.dataDir)
+			j.Unmark(landStepInstall)
+			j.Commit(f.dataDir)
 		}, hostbox.ErrChanged},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -657,7 +657,7 @@ func TestMovesProbeOwnersThroughTheClaimRuntime(t *testing.T) {
 	j, _ := moves.ReadJournal(journalDir, recoveryHost, poOp)
 	body, _ := json.Marshal(manifest)
 	j.Mark(landStepInstall, string(body))
-	if err := j.Write(journalDir); err != nil {
+	if err := j.Commit(journalDir); err != nil {
 		t.Fatal(err)
 	}
 	route := registry.Route{Host: recoveryHost, Kind: "instance", App: "jam", Account: "bab", Status: "landing", HoldOp: poOp, Socket: filepath.Join(f.guard.DataDir, "app.sock"), DBPath: filepath.Join(f.guard.DataDir, "state", "data.db")}

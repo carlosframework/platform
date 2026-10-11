@@ -4,6 +4,7 @@ package host
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -383,5 +384,18 @@ func TestFloorGateMainExitCodes(t *testing.T) {
 		if code := run(args...); code != codeMismatch {
 			t.Errorf("%s exited %d, want the mismatch's %d", name, code, codeMismatch)
 		}
+	}
+}
+
+// MV-N317 is said whole by floorGateUnsafe, and says exactly what the old
+// fmt.Errorf("%s %w", path, errFloorGateUnsafe) said, with errors.Is intact.
+func TestFloorGateUnsafeSaysTheSameSentence(t *testing.T) {
+	const path = "/opt/carlos/moves-floor"
+	err := floorGateUnsafe(path)
+	if got, want := err.Error(), fmt.Errorf("%s %w", path, errFloorGateUnsafe).Error(); got != want {
+		t.Errorf("err = %q, want %q", got, want)
+	}
+	if !errors.Is(err, errFloorGateUnsafe) {
+		t.Error("errors.Is(floorGateUnsafe(path), errFloorGateUnsafe) = false")
 	}
 }

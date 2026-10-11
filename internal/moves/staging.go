@@ -1,7 +1,5 @@
 package moves
 
-import "fmt"
-
 // The staging layout (§7.3): one prefix per operation in the target
 // bucket, one subprefix per artifact class, so MirrorPrefix on replica/
 // can never delete an archive, a snapshot or move.json.
@@ -44,8 +42,11 @@ func ReportPrefix(acct, app, host, opID string) string {
 func SourceReportKey(prefix string) string  { return prefix + "source.json" }
 func TargetReportKey(prefix string) string  { return prefix + "target.json" }
 func StoppedKey(prefix, role string) string { return prefix + "stopped-" + role + ".json" }
-func LogKey(prefix string, seq int, event string) string {
-	return fmt.Sprintf("%slog/%07d-%s.json", prefix, seq, event)
+
+// LogKeyFor is the move log object of one transition: its key is the
+// transition's identity (log.go), never a counter.
+func LogKeyFor(prefix, identity string) string {
+	return prefix + "log/" + identity + ".json"
 }
 
 // ProbeKey is where a target box measures regional S3 by putting and

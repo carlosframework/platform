@@ -151,7 +151,12 @@ func (w *movesWorker) abortSource(ctx context.Context, s release.Store, rec prov
 		return nil
 	}
 	g := provision.MoveGuard{ID: id, Incarnation: rec.Move.Incarnation}
-	if _, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MoveGuardedAbortComplete(g, cfg.Now())); err != nil {
+	var pre provision.Record
+	after, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, observedMove(&pre, provision.MoveGuardedAbortComplete(g, cfg.Now())))
+	if err == nil {
+		w.logTransition(ctx, s, pre, *after)
+	}
+	if err != nil {
 		if errors.Is(err, provision.ErrMoveConflict) {
 			log.Printf("moves: %s: abort of %s: the record moved on (%v)", rec.Host, id, err)
 			return nil
@@ -221,7 +226,7 @@ func (w *movesWorker) abortClaim(ctx context.Context, s release.Store, rec provi
 			bound = seal.Bound().UTC()
 		}
 		j.Mark(abortStepBound, bound.Format(time.RFC3339Nano))
-		if err := j.Write(cfg.DataDir); err != nil {
+		if err := j.Commit(cfg.DataDir); err != nil {
 			return false, err
 		}
 		if err := w.abFault("after-abort-bound"); err != nil {

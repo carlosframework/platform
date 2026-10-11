@@ -837,9 +837,17 @@ type Server struct {
 	// conditional record store, bound by ConfigureClaimRuntime with the
 	// moves switch on; nil otherwise.
 	stampLostMoveTarget func(ctx context.Context, host string, now time.Time) error
-	dbHandleKey         []byte
-	cfg                 Config
-	store               *Store
+	// moveReleaseFault, when set, fails the pass's claim release just before
+	// it is made (a TEST SEAM: a release that fails after its log entry is
+	// queued, movesrecovery.go).
+	moveReleaseFault func() error
+	// moveLogSettleHook, when set, runs as the drainer settles an
+	// unconfirmed declared_lost row, after it read the claim (a TEST SEAM:
+	// a declaration that commits in between, movesrecovery.go).
+	moveLogSettleHook func()
+	dbHandleKey       []byte
+	cfg               Config
+	store             *Store
 	// appRegionOf and beforeClaimInsert are TEST SEAMS (nil in
 	// production): a store failure on the app-region read (C20), and a
 	// competing insert landing after the region was resolved.

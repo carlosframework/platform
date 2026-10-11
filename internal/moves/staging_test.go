@@ -20,7 +20,7 @@ func TestStagingKeysAreScopedPerOperation(t *testing.T) {
 		t.Fatal("source-bucket keys")
 	}
 	p := ReportPrefix("bab", "app", host, op)
-	if p != "moves/bab/app/a.go.example.com/mv_abcdefghijklmnopqrstuvwxyz/" || StoppedKey(p, "source") != p+"stopped-source.json" || TargetReportKey(p) != p+"target.json" || SourceReportKey(p) != p+"source.json" || LogKey(p, 7, "flipped") != p+"log/0000007-flipped.json" {
+	if p != "moves/bab/app/a.go.example.com/mv_abcdefghijklmnopqrstuvwxyz/" || StoppedKey(p, "source") != p+"stopped-source.json" || TargetReportKey(p) != p+"target.json" || SourceReportKey(p) != p+"source.json" || LogKeyFor(p, "cutting-flipped") != p+"log/cutting-flipped.json" {
 		t.Fatal("deployment-bucket keys")
 	}
 	// The park scope grammar has no trailing slash (claim rev 6.23 §2).

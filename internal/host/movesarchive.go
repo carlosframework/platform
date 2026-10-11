@@ -150,7 +150,7 @@ func (c *cutRun) cutArchive(ctx context.Context, plain string) (builtArchive, []
 			return builtArchive{}, nil, "", err
 		}
 		j.Mark(cutStepArchive, string(body))
-		if err := j.Write(cfg.DataDir); err != nil {
+		if err := j.Commit(cfg.DataDir); err != nil {
 			return builtArchive{}, nil, "", err
 		}
 		if err := c.fault("archive-journaled"); err != nil {

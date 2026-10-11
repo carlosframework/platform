@@ -468,7 +468,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		} else {
 			eb.Mirror = m
 		}
-		armMovesPass(*cfg, dd, reg, svc, eb, claims.Writes, claims.Providers)
+		armMovesPass(*cfg, dd, reg, svc, eb, claims.Writes, claims.Providers, rolloutSink)
 		// The startup sweep (design §6.7): a leftover instance unit from a
 		// previous agent process, one this box's registry no longer holds
 		// a live wake for, is stopped before this process starts spawning

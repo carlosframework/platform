@@ -1051,7 +1051,8 @@ func TestAPIInstanceMoveVerbsPhase1(t *testing.T) {
 		t.Fatalf("abort from cutting/requested = %d %s, want 202", code, out)
 	}
 	releaseMove(g2)
-	// Past the admission: abort is refused, the cut completes forward.
+	// Past the admission: abort is refused with M-C13 (preflight L5), the
+	// cut completes forward or moves back on its own.
 	if code, _, out := rawReq(t, http.MethodPost, moveURL, token, `{"region":"uk"}`); code != http.StatusAccepted {
 		t.Fatalf("third request = %d %s", code, out)
 	}
@@ -1062,7 +1063,7 @@ func TestAPIInstanceMoveVerbsPhase1(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if code, _, out := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusConflict || errorText(out) != "past the point of no return. the cut completes forward or moves back on its own" {
+	if code, _, out := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusConflict || errorText(out) != "This move has started its cut. It will finish or move back on its own." {
 		t.Fatalf("abort after admission = %d %s, want 409", code, out)
 	}
 	_ = g3
@@ -1623,7 +1624,7 @@ func TestResolveRetryFromStuckOnly(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &view); err != nil {
 			t.Fatal(err)
 		}
-		if len(view) != 3 || view["state"] != provision.MoveRollingBack || view["target"] != "uk" || view["updated_at"] == nil {
+		if len(view) != 6 || view["state"] != provision.MoveRollingBack || view["target"] != "uk" || view["updated_at"] == nil || view["id"] != "mv_abcdefghijklmnopqrstuvwxyz" || view["protocol"] != "phase1" || view["phase"] != provision.RbTargetCleaned+"/"+c.at {
 			t.Fatalf("retry after %s answered %s, want the flat view in rolling_back", c.name, out)
 		}
 		got := read().Move
@@ -1659,5 +1660,565 @@ func TestResolveRetryFromStuckOnly(t *testing.T) {
 	}
 	if got := read().Move; got.State != provision.MoveReverting || got.StuckReason != "" || got.Reason != provision.RevertCutDeadline || got.Rollback != nil {
 		t.Fatalf("a retried revert %+v", got)
+	}
+}
+
+// ---- Plan 6 Task 2: the status door's shape and GET …/move?detail=1 ----
+
+// moveAnswer is a move door's answer as a CLI reads it: the flat view
+// (preflight L2: id and last; L4: the Phase 1 marker) and, for an operator's
+// detail=1, the detail object.
+type moveAnswer struct {
+	State     string                 `json:"state"`
+	Target    string                 `json:"target"`
+	UpdatedAt int64                  `json:"updated_at"`
+	ID        string                 `json:"id"`
+	Last      *provision.MoveOutcome `json:"last"`
+	Protocol  string                 `json:"protocol"`
+	Detail    *struct {
+		Move  *provision.MoveState `json:"move"`
+		Claim *struct {
+			Kind         string   `json:"kind"`
+			Phase        string   `json:"phase"`
+			Exec         string   `json:"exec"`
+			Participants []string `json:"participants"`
+			Target       string   `json:"target"`
+		} `json:"claim"`
+		TargetReport *moves.TargetReport `json:"target_report"`
+		SourceReport *struct {
+			Box    string      `json:"box"`
+			MoveID string      `json:"move_id"`
+			S1     moves.Check `json:"s1"`
+			S2     moves.Check `json:"s2"`
+			Env    []struct {
+				Name string `json:"name"`
+				Kind string `json:"kind"`
+			} `json:"env"`
+		} `json:"source_report"`
+		Evidence struct {
+			Source string `json:"source"`
+			Target string `json:"target"`
+		} `json:"evidence"`
+		Log           []string           `json:"log"`
+		Timings       map[string]float64 `json:"timings"`
+		WaitingForBox string             `json:"waiting_for_box"`
+		From          string             `json:"from"`
+		Region        string             `json:"region"`
+	} `json:"detail"`
+}
+
+func readMoveAnswer(t *testing.T, method, u, token, body string, wantCode int) (moveAnswer, string) {
+	t.Helper()
+	code, _, out := rawReq(t, method, u, token, body)
+	if code != wantCode {
+		t.Fatalf("%s %s = %d %s, want %d", method, u, code, out, wantCode)
+	}
+	var a moveAnswer
+	if err := json.Unmarshal([]byte(out), &a); err != nil {
+		t.Fatalf("%s %s: %v in %s", method, u, err, out)
+	}
+	return a, out
+}
+
+// setMove writes the record's move through the record writer, as a test
+// fixture (never a direct Put of the record).
+func setMove(t *testing.T, fx *consoleFixture, mut func(*provision.Record)) {
+	t.Helper()
+	if _, err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", func(rec *provision.Record) error {
+		mut(rec)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func recordMove(t *testing.T, fx *consoleFixture) *provision.MoveState {
+	t.Helper()
+	rec, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io")
+	if err != nil || rec.Move == nil {
+		t.Fatalf("record move: %v", err)
+	}
+	return rec.Move
+}
+
+// Preflight L2 and L4: with the switch on every move answer carries the
+// move id and the Phase 1 marker, and after a close the flat view carries
+// the outcome (D11's last), for every caller of the flat view, the
+// Instance-role token included.
+func TestMoveViewCarriesTheIDAndTheOutcome(t *testing.T) {
+	fx, token, moveURL := moveDoorWithClaim(t, "code-inst-move-view")
+	router := serviceToken(t, fx.st, OpsAccountID, "router", "titogo", svcrole.Instance)
+	a, out := readMoveAnswer(t, http.MethodGet, moveURL, token, "", http.StatusOK)
+	if a.State != "none" || a.Protocol != "phase1" || a.ID != "" || a.Last != nil || strings.Contains(out, `"detail"`) {
+		t.Fatalf("status before any move = %s", out)
+	}
+	a, out = readMoveAnswer(t, http.MethodPost, moveURL, token, `{"region":"uk","cut":"manual"}`, http.StatusAccepted)
+	id := recordMove(t, fx).ID
+	if a.ID != id || !provision.ValidMoveID(id) || a.Protocol != "phase1" || a.State != provision.MovePreparing {
+		t.Fatalf("request answered %s, want id %s and the marker", out, id)
+	}
+	for _, who := range []string{token, router} {
+		if a, out := readMoveAnswer(t, http.MethodGet, moveURL, who, "", http.StatusOK); a.ID != id || a.Protocol != "phase1" || a.Last != nil {
+			t.Fatalf("status in flight = %s", out)
+		}
+	}
+	if a, out := readMoveAnswer(t, http.MethodDelete, moveURL, token, "", http.StatusAccepted); a.ID != id || a.State != provision.MoveAborting || a.Protocol != "phase1" {
+		t.Fatalf("abort answered %s", out)
+	}
+	at := time.Now().UTC().Truncate(time.Second)
+	if _, err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io",
+		provision.MoveGuardedAbortComplete(provision.MoveGuard{ID: id, Incarnation: recordMove(t, fx).Incarnation}, at)); err != nil {
+		t.Fatal(err)
+	}
+	for _, who := range []string{token, router} {
+		a, out := readMoveAnswer(t, http.MethodGet, moveURL, who, "", http.StatusOK)
+		if a.State != "none" || a.ID != "" || a.Last == nil || a.Last.ID != id || a.Last.Outcome != "aborted" || !a.Last.At.Equal(at) || a.Protocol != "phase1" {
+			t.Fatalf("status after the close = %s", out)
+		}
+	}
+}
+
+// With the switch off the status door is main's, byte for byte: no id, no
+// last, no marker, and detail=1 is not read.
+func TestMoveViewSwitchOffIsMainsShape(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-move-view-off")
+	if err := fx.st.SetOperator("alice@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	m := titoManifest()
+	m.Regions = nil
+	m.Pool = ""
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+	if c, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); c != http.StatusCreated {
+		t.Fatalf("create = %d %s", c, out)
+	}
+	moveURL := u + "/acme.go.tito.io/move"
+	g := provision.MoveGuard{ID: "mv_abcdefghijklmnopqrstuvwxyz", Incarnation: strings.Repeat("ab", 32)}
+	setMove(t, fx, func(rec *provision.Record) {
+		rec.Move = &provision.MoveState{ID: g.ID, Incarnation: g.Incarnation, From: "ie", To: "uk", State: provision.MoveAborting, RequestedAt: time.Now().UTC()}
+	})
+	if _, err := provision.SetRecordMove(context.Background(), fx.rel, "bab", "titogo", "acme.go.tito.io", provision.MoveGuardedAbortComplete(g, time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"", "?detail=1"} {
+		code, _, out := rawReq(t, http.MethodGet, moveURL+q, token, "")
+		if code != http.StatusOK || strings.TrimSpace(out) != `{"state":"none"}` {
+			t.Fatalf("switch-off status%s = %d %q, want main's bytes", q, code, out)
+		}
+	}
+}
+
+// M18 (Task 2 rulings): detail=1 is the operator's. A member's token and
+// the Instance-role token get the flat view, with no detail and no error.
+func TestMoveDetailIsOperatorOnly(t *testing.T) {
+	fx, token, moveURL := moveDoorWithClaim(t, "code-inst-move-dop")
+	router := serviceToken(t, fx.st, OpsAccountID, "router", "titogo", svcrole.Instance)
+	readMoveAnswer(t, http.MethodPost, moveURL, token, `{"region":"uk","cut":"manual"}`, http.StatusAccepted)
+	id := recordMove(t, fx).ID
+	a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", token, "", http.StatusOK)
+	if a.Detail == nil || a.Detail.Move == nil || a.Detail.Move.ID != id || a.Detail.Claim == nil || a.Detail.Claim.Kind != hostclaim.KindMoving ||
+		a.Detail.Claim.Exec != "ie-box" || a.Detail.Claim.Target != "uk-box" || a.Protocol != "phase1" || a.ID != id {
+		t.Fatalf("an operator's detail = %s", out)
+	}
+	// The CLI's sentences name the regions as the caller does (Task 1a):
+	// the move's origin and the record's region now.
+	if a.Detail.From != "ie" || a.Detail.Region != "ie" {
+		t.Fatalf("detail from %q region %q, want ie and ie: %s", a.Detail.From, a.Detail.Region, out)
+	}
+	flat, _ := readMoveAnswer(t, http.MethodGet, moveURL, token, "", http.StatusOK)
+	if err := fx.st.SetOperator("alice@keymail.dev", false); err != nil {
+		t.Fatal(err)
+	}
+	for _, who := range []struct{ name, token string }{{"a member", token}, {"an instance token", router}} {
+		a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", who.token, "", http.StatusOK)
+		if a.Detail != nil || strings.Contains(out, `"detail"`) {
+			t.Fatalf("detail=1 as %s = %s, want the flat view", who.name, out)
+		}
+		if a.State != flat.State || a.ID != flat.ID || a.Target != flat.Target || a.Protocol != flat.Protocol || a.UpdatedAt != flat.UpdatedAt {
+			t.Fatalf("detail=1 as %s = %s, want the flat view %+v", who.name, out, flat)
+		}
+	}
+}
+
+// Review Focus 2: the detail answer carries the reports' check ids, the
+// evidence keys and the log keys, and never a launch environment value, an
+// evidence or log body, a CARLOS_ value or a secret.
+func TestMoveDetailLeaksNothing(t *testing.T) {
+	fx, token, moveURL := moveDoorWithClaim(t, "code-inst-move-leak")
+	ctx := context.Background()
+	readMoveAnswer(t, http.MethodPost, moveURL, token, `{"region":"uk","cut":"manual"}`, http.StatusAccepted)
+	mv := recordMove(t, fx)
+	prefix := moves.ReportPrefix("bab", "titogo", "acme.go.tito.io", mv.ID)
+	srcKey, dstKey := moves.StoppedKey(prefix, "source"), moves.StoppedKey(prefix, "target")
+	const rb = "rb_abcdefghijklmnopqrstuvwxyz"
+	setMove(t, fx, func(rec *provision.Record) {
+		rec.Move.State, rec.Move.CutPhase = provision.MoveRollingBack, provision.CutArchived
+		rec.Move.Source = &provision.MoveSource{FinalTXID: 7, DBSHA256: strings.Repeat("d", 64), Evidence: srcKey}
+		rec.Move.Rollback = &provision.MoveRollback{ID: rb, Reason: provision.RollbackLandingDeadline, TargetPhase: provision.RbTargetReleased, Evidence: dstKey}
+	})
+
+	secretsKey := strings.Repeat("A", 43) + "="
+	env := map[string]string{
+		"DATABASE_URL":       "postgres://app:hunter2-db-canary@db.internal/app",
+		"STRIPE_SECRET_KEY":  "sk_live_stripe_canary_value",
+		"CARLOS_SECRETS_KEY": secretsKey,
+		"CARLOS_APP_TOKEN":   "carlos-app-token-canary",
+	}
+	hk, err := moves.ReportKeyFromSecrets(secretsKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := moves.SourceReport{V: 1, Box: "ie-box", MoveID: mv.ID, At: time.Now().UTC(), Env: moves.ReportEnv(hk, env),
+		S1: moves.Check{OK: true}, S2: moves.Check{OK: true}, Release: "v0.25.0"}
+	// Malformed reports: raw values under a name, one of them a secret that
+	// is 64 hex characters (the shape of an HMAC), a digest that is a raw
+	// secret, and a target report whose env input is one. The console can
+	// tell none of them from an HMAC, so it passes no env value at all.
+	const hexSecret = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+	const hexDigestSecret = "sha256:60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"
+	const hexTargetSecret = "fd61a03af4f77d870fc21e05e7e80678095c92d808cfb3b5c279ee04c74aca13"
+	src.Env.Vars["PLAIN_LEAK"] = "raw-env-value-canary"
+	src.Env.Vars["HEX_API_SECRET"] = hexSecret
+	malformed := src
+	malformed.Env.Digest = hexDigestSecret
+	dst := moves.TargetReport{V: 1, Box: "uk-box", Region: "uk", MoveID: mv.ID, At: time.Now().UTC(), Checks: map[string]moves.Check{
+		moves.CheckProtocol: {OK: true}, moves.CheckEnv: {OK: false, Reason: "the launch environment differs"},
+	}, Inputs: provision.MoveInputs{EnvReport: hexTargetSecret, Release: "v0.25.0"}}
+	putJSON := func(key string, v any) {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fx.rel.Put(ctx, key, b, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putJSON(moves.SourceReportKey(prefix), malformed)
+	putJSON(moves.TargetReportKey(prefix), dst)
+	putJSON(srcKey, map[string]any{"v": 1, "role": "source", "note": "evidence-body-canary-source", "env": env["DATABASE_URL"]})
+	putJSON(dstKey, map[string]any{"v": 1, "role": "target", "note": "evidence-body-canary-target"})
+	logKeys := []string{moves.LogKeyFor(prefix, "requested"), moves.LogKeyFor(prefix, "rolling_back")}
+	for _, k := range logKeys {
+		putJSON(k, map[string]any{"event": "x", "note": "log-body-canary", "actor": "alice@keymail.dev"})
+	}
+
+	a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", token, "", http.StatusOK)
+	if a.Detail == nil || a.Detail.TargetReport == nil || a.Detail.SourceReport == nil {
+		t.Fatalf("detail = %s, want both reports", out)
+	}
+	leaks := []string{
+		env["DATABASE_URL"], "hunter2-db-canary", env["STRIPE_SECRET_KEY"], secretsKey, env["CARLOS_APP_TOKEN"],
+		"evidence-body-canary", "log-body-canary", token, hexDigestSecret, hexTargetSecret,
+		strings.TrimPrefix(hexDigestSecret, "sha256:"), src.Env.Digest,
+	}
+	// No value of either report's env section: every one of the source's
+	// (the HMACs, the raw canary, the hex secret) and the target's input.
+	for _, v := range malformed.Env.Vars {
+		leaks = append(leaks, v)
+	}
+	for _, leak := range leaks {
+		if strings.Contains(out, leak) {
+			t.Errorf("the detail answer holds %q:\n%s", leak, out)
+		}
+	}
+	for _, want := range []string{moves.CheckProtocol, moves.CheckEnv, `"s1"`, `"s2"`, srcKey, dstKey, "v0.25.0"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the detail answer lacks %q:\n%s", want, out)
+		}
+	}
+	// Each env entry is its name and its kind, nothing else.
+	got := map[string]string{}
+	for _, e := range a.Detail.SourceReport.Env {
+		got[e.Name] = e.Kind
+	}
+	want := map[string]string{}
+	for name := range malformed.Env.Vars {
+		want[name] = moves.Class(name)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("source env = %v, want the names and kinds %v", got, want)
+	}
+	var raw struct {
+		Detail struct {
+			SourceReport map[string]json.RawMessage `json:"source_report"`
+		} `json:"detail"`
+	}
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		t.Fatal(err)
+	}
+	var entries []map[string]any
+	if err := json.Unmarshal(raw.Detail.SourceReport["env"], &entries); err != nil {
+		t.Fatalf("source env is not a list of entries: %v in %s", err, raw.Detail.SourceReport["env"])
+	}
+	for _, e := range entries {
+		if len(e) != 2 {
+			t.Errorf("an env entry carries more than its name and kind: %v", e)
+		}
+	}
+	if a.Detail.Evidence.Source != srcKey || a.Detail.Evidence.Target != dstKey {
+		t.Errorf("evidence = %+v, want the two keys", a.Detail.Evidence)
+	}
+	if !reflect.DeepEqual(a.Detail.Log, logKeys) {
+		t.Errorf("log = %v, want %v", a.Detail.Log, logKeys)
+	}
+}
+
+// Plan 6 Task 4: once a move has closed done or rolled_back, detail=1 shows
+// its timings, read from the terminal log event's Fields: the box or the
+// console wrote them from the record's own journal times when it built the
+// entry (moves.Timings), and the door never works them out a second way.
+// Only the timing fields are shown, never the rest of the event; a move with
+// no terminal event logged yet, or one still in flight, shows none; a log
+// read that fails answers the reports' fixed sentence.
+func TestMoveDetailShowsTheTimings(t *testing.T) {
+	fx, token, moveURL := moveDoorWithClaim(t, "code-inst-move-timings")
+	ctx := context.Background()
+	readMoveAnswer(t, http.MethodPost, moveURL, token, `{"region":"uk","cut":"manual"}`, http.StatusAccepted)
+	mv := recordMove(t, fx)
+	if a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", token, "", http.StatusOK); a.Detail == nil || a.Detail.Timings != nil {
+		t.Fatalf("a move in flight shows timings: %s", out)
+	}
+	prefix := moves.ReportPrefix("bab", "titogo", "acme.go.tito.io", mv.ID)
+	setMove(t, fx, func(rec *provision.Record) {
+		rec.Move, rec.LastMove = nil, &provision.MoveOutcome{ID: mv.ID, Outcome: "done", At: time.Now().UTC(), OfflineS: 70.5}
+	})
+	if a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", token, "", http.StatusOK); a.Detail == nil || a.Detail.Timings != nil {
+		t.Fatalf("timings before the terminal event is logged: %s", out)
+	}
+	const digest = "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00"
+	ev := moves.LogEvent{V: 1, Op: mv.ID, Host: "acme.go.tito.io", Event: "done", Identity: "done", Actor: "uk-box", At: time.Now().UTC(),
+		Fields: map[string]string{"from": "ie", "to": "uk", "db_sha256": digest, "prepare_s": "300", "cut_s": "40", "cut_budget_s": "95",
+			"land_s": "30.5", "land_budget_s": "50", "offline_s": "70.5"}}
+	if _, err := moves.WriteLog(ctx, fx.rel, prefix, ev); err != nil {
+		t.Fatal(err)
+	}
+	a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", token, "", http.StatusOK)
+	want := map[string]float64{"prepare_s": 300, "cut_s": 40, "cut_budget_s": 95, "land_s": 30.5, "land_budget_s": 50, "offline_s": 70.5}
+	if a.Detail == nil || !reflect.DeepEqual(a.Detail.Timings, want) {
+		t.Fatalf("detail timings = %s, want %v", out, want)
+	}
+	if strings.Contains(out, digest) {
+		t.Fatalf("the detail shows the event's other fields: %s", out)
+	}
+	// A rolled_back close reads its own event, not the done one.
+	setMove(t, fx, func(rec *provision.Record) { rec.LastMove.Outcome = "rolled_back" })
+	if a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", token, "", http.StatusOK); a.Detail == nil || a.Detail.Timings != nil {
+		t.Fatalf("a rolled_back close shows the done event's timings: %s", out)
+	}
+	rb := ev
+	rb.Event, rb.Identity, rb.Fields = "rolled_back", "rolled_back", map[string]string{"offline_s": "210", "rollback_s": "135", "release_budget_s": "900"}
+	if _, err := moves.WriteLog(ctx, fx.rel, prefix, rb); err != nil {
+		t.Fatal(err)
+	}
+	if a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", token, "", http.StatusOK); a.Detail == nil ||
+		!reflect.DeepEqual(a.Detail.Timings, map[string]float64{"offline_s": 210, "rollback_s": 135, "release_budget_s": 900}) {
+		t.Fatalf("rolled_back timings = %s", out)
+	}
+}
+
+// Relocating (spec rev 7.20 §7.10, D16) and Paul's J3 (preflight L18): a
+// move whose claim is relocating/pinning with exec "none" in a region with
+// no live enrolled box reports waiting_for_box = that region: the source's
+// before the flip, the target's after a committed landing was converted. A
+// converted committed landing answers state relocating, in the flat view
+// too. "Live enrolled" is boxchoice.Eligible over the live edges snapshot,
+// with the roster read through hostactors.Directory: an active entry with
+// an enrollment and no termination fence.
+// waitingFor is the detail's waiting_for_box, or a marker when the answer
+// has no detail at all.
+func waitingFor(a moveAnswer) string {
+	if a.Detail == nil {
+		return "<no detail>"
+	}
+	return a.Detail.WaitingForBox
+}
+
+func TestMoveDetailShowsWaitingForBox(t *testing.T) {
+	relocate := func(region, box string) func(*hostclaim.Claim) {
+		return func(c *hostclaim.Claim) {
+			c.Op.Kind, c.Op.Phase, c.Op.Exec, c.Op.Participants = hostclaim.KindRelocating, "pinning", "none", nil
+			c.Op.Intent = map[string]string{"region": region, "source_box": box}
+		}
+	}
+	// Every phase hostclaim lets run on no box (validateRelocating).
+	noBoxPhases := []string{"starting", "releasing", "pinning"}
+	inPhase := func(phase string) func(*hostclaim.Claim) {
+		return func(c *hostclaim.Claim) { c.Op.Phase, c.Op.Exec = phase, "none" }
+	}
+	t.Run("before the flip", func(t *testing.T) {
+		fx, token, moveURL := moveDoorWithClaim(t, "code-inst-move-wait-src")
+		readMoveAnswer(t, http.MethodPost, moveURL, token, `{"region":"uk","cut":"manual"}`, http.StatusAccepted)
+		mv := recordMove(t, fx)
+		setMove(t, fx, func(rec *provision.Record) {
+			rec.Move.Relocation = &provision.MoveRelocationDecision{SourceBox: "ie-box", Region: "ie", PreviousState: rec.Move.State, DecidedAt: time.Now().UTC()}
+			rec.Move.State = provision.MoveRelocating
+		})
+		rewriteClaim(t, fx, "acme.go.tito.io", relocate("ie", "ie-box"))
+		// ie-box was terminated: its fence is verified, so ie has no live
+		// enrolled box even though its edges file is fresh.
+		writeMoveFence(t, fx, moveRosterBox(ieBox("ie-box")), nil)
+		router := serviceToken(t, fx.st, OpsAccountID, "router", "titogo", svcrole.Instance)
+		if a, out := readMoveAnswer(t, http.MethodGet, moveURL, router, "", http.StatusOK); a.State != provision.MoveRelocating || a.ID != mv.ID {
+			t.Fatalf("flat view = %s", out)
+		}
+		for _, phase := range noBoxPhases {
+			rewriteClaim(t, fx, "acme.go.tito.io", inPhase(phase))
+			a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", token, "", http.StatusOK)
+			if a.State != provision.MoveRelocating || waitingFor(a) != "ie" {
+				t.Fatalf("detail in %s/none with no box in ie = %s, want waiting_for_box ie", phase, out)
+			}
+		}
+		// A live enrolled box joins ie: nothing is waiting.
+		armMoveFleet(t, fx, ieBox("ie-box2"))
+		putMoveRoster(t, fx, hostactors.Roster{Boxes: map[string]hostactors.Box{"ie-box2": moveRosterBox(ieBox("ie-box2")), "uk-box": moveRosterBox(ukBox("uk-box"))}})
+		if a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", token, "", http.StatusOK); a.State != provision.MoveRelocating || waitingFor(a) != "" {
+			t.Fatalf("detail with a live box in ie = %s", out)
+		}
+		// The same box, live but not enrolled in the roster, is not one.
+		putMoveRoster(t, fx, hostactors.Roster{Boxes: map[string]hostactors.Box{"uk-box": moveRosterBox(ukBox("uk-box"))}})
+		if a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", token, "", http.StatusOK); waitingFor(a) != "ie" {
+			t.Fatalf("detail with an unenrolled box in ie = %s, want waiting_for_box ie", out)
+		}
+	})
+	t.Run("after the commit (J3)", func(t *testing.T) {
+		fx, token, moveURL := moveDoorWithClaim(t, "code-inst-move-wait-dst")
+		readMoveAnswer(t, http.MethodPost, moveURL, token, `{"region":"uk","cut":"manual"}`, http.StatusAccepted)
+		now := time.Now().UTC()
+		setMove(t, fx, func(rec *provision.Record) {
+			rec.Region = "uk"
+			rec.Move.State, rec.Move.CutPhase, rec.Move.FlippedAt, rec.Move.CommittedAt = provision.MoveCommitted, provision.CutFlipped, &now, &now
+		})
+		// Not converted: the record's own state.
+		if a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", token, "", http.StatusOK); a.State != provision.MoveCommitted || waitingFor(a) != "" {
+			t.Fatalf("a committed landing = %s", out)
+		}
+		rewriteClaim(t, fx, "acme.go.tito.io", relocate("uk", "uk-box"))
+		writeMoveFence(t, fx, moveRosterBox(ukBox("uk-box")), nil)
+		router := serviceToken(t, fx.st, OpsAccountID, "router", "titogo", svcrole.Instance)
+		if a, out := readMoveAnswer(t, http.MethodGet, moveURL, router, "", http.StatusOK); a.State != provision.MoveRelocating {
+			t.Fatalf("flat view of a converted landing = %s, want relocating", out)
+		}
+		for _, phase := range noBoxPhases {
+			rewriteClaim(t, fx, "acme.go.tito.io", inPhase(phase))
+			a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", token, "", http.StatusOK)
+			if a.State != provision.MoveRelocating || waitingFor(a) != "uk" || (a.Detail != nil && a.Detail.Move.State != provision.MoveCommitted) {
+				t.Fatalf("detail of a converted landing in %s/none with no box in uk = %s, want waiting_for_box uk", phase, out)
+			}
+		}
+		// A live enrolled box joins uk: still relocating, nothing waiting.
+		armMoveFleet(t, fx, ukBox("uk-box2"))
+		putMoveRoster(t, fx, hostactors.Roster{Boxes: map[string]hostactors.Box{"ie-box": moveRosterBox(ieBox("ie-box")), "uk-box2": moveRosterBox(ukBox("uk-box2"))}})
+		if a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", token, "", http.StatusOK); a.State != provision.MoveRelocating || waitingFor(a) != "" {
+			t.Fatalf("detail with a live box in uk = %s", out)
+		}
+		// A phase that runs on a box is not waiting for one.
+		putMoveRoster(t, fx, hostactors.Roster{Boxes: map[string]hostactors.Box{"ie-box": moveRosterBox(ieBox("ie-box"))}})
+		rewriteClaim(t, fx, "acme.go.tito.io", func(c *hostclaim.Claim) {
+			c.Op.Phase, c.Op.Exec, c.Op.Intent["target_box"] = "installing", "uk-box2", "uk-box2"
+		})
+		if a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", token, "", http.StatusOK); a.State != provision.MoveRelocating || waitingFor(a) != "" {
+			t.Fatalf("detail of a relocation that is installing = %s", out)
+		}
+		rewriteClaim(t, fx, "acme.go.tito.io", func(c *hostclaim.Claim) {
+			c.Op.Phase, c.Op.Exec = "releasing", "uk-box"
+			delete(c.Op.Intent, "target_box")
+		})
+		if a, out := readMoveAnswer(t, http.MethodGet, moveURL+"?detail=1", token, "", http.StatusOK); a.State != provision.MoveRelocating || waitingFor(a) != "" {
+			t.Fatalf("detail of a relocation releasing on its source box = %s", out)
+		}
+	})
+}
+
+// Preflight L5 (claim-off half): once the cut has started (cutting past
+// requested, landing, committed, rolling back, reverting) the abort door
+// answers M-C13 and writes nothing. Before it, abort is the guarded
+// transition; a stuck move keeps provision's own refusal.
+func TestMoveAbortAfterTheCutStartedSaysSo(t *testing.T) {
+	const mc13 = "This move has started its cut. It will finish or move back on its own."
+	fx, token, moveURL := moveDoorWithClaim(t, "code-inst-move-mc13")
+	readMoveAnswer(t, http.MethodPost, moveURL, token, `{"region":"uk","cut":"manual"}`, http.StatusAccepted)
+	for _, c := range []struct {
+		name string
+		mut  func(*provision.MoveState)
+	}{
+		{"cutting/admitted", func(m *provision.MoveState) { m.State, m.CutPhase = provision.MoveCutting, provision.CutAdmitted }},
+		{"cutting/flipped", func(m *provision.MoveState) { m.State, m.CutPhase = provision.MoveCutting, provision.CutFlipped }},
+		{"landing", func(m *provision.MoveState) { m.State = provision.MoveLanding }},
+		{"committed", func(m *provision.MoveState) { m.State = provision.MoveCommitted }},
+		{"rolling back", func(m *provision.MoveState) { m.State = provision.MoveRollingBack }},
+		{"reverting", func(m *provision.MoveState) { m.State = provision.MoveReverting }},
+	} {
+		setMove(t, fx, func(rec *provision.Record) { c.mut(rec.Move) })
+		before, _ := json.Marshal(recordMove(t, fx))
+		if code, _, out := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusConflict || errorText(out) != mc13 {
+			t.Fatalf("abort in %s = %d %s, want M-C13", c.name, code, out)
+		}
+		if after, _ := json.Marshal(recordMove(t, fx)); string(after) != string(before) {
+			t.Fatalf("a refused abort in %s wrote", c.name)
+		}
+	}
+	setMove(t, fx, func(rec *provision.Record) {
+		rec.Move.State, rec.Move.CutPhase, rec.Move.StuckReason = provision.MoveStuck, provision.CutArchived, provision.StuckBaselineMismatch
+	})
+	if code, _, out := rawReq(t, http.MethodDelete, moveURL, token, ""); code != http.StatusConflict || errorText(out) == mc13 {
+		t.Fatalf("abort of a stuck move = %d %s, want provision's refusal", code, out)
+	}
+	setMove(t, fx, func(rec *provision.Record) {
+		rec.Move.State, rec.Move.CutPhase, rec.Move.StuckReason = provision.MoveCutting, provision.CutRequested, ""
+	})
+	if a, out := readMoveAnswer(t, http.MethodDelete, moveURL, token, "", http.StatusAccepted); a.State != provision.MoveAborting {
+		t.Fatalf("abort from cutting/requested = %s", out)
+	}
+}
+
+// Task 1a fix round 1 (L19): with the switch on the flat view carries the
+// move's phase, so a poller reads detail=1 only when the state or the phase
+// changes.
+func TestMoveViewCarriesThePhase(t *testing.T) {
+	fx, token, moveURL := moveDoorWithClaim(t, "code-inst-move-phase")
+	readMoveAnswer(t, http.MethodPost, moveURL, token, `{"region":"uk","cut":"manual"}`, http.StatusAccepted)
+	const rb = "rb_abcdefghijklmnopqrstuvwxyz"
+	for _, c := range []struct {
+		mut  func(*provision.MoveState)
+		want string
+	}{
+		{func(m *provision.MoveState) { m.State = provision.MovePreparing }, ""},
+		{func(m *provision.MoveState) { m.State, m.CutPhase = provision.MoveCutting, provision.CutAdmitted }, provision.CutAdmitted},
+		{func(m *provision.MoveState) { m.State, m.LandingPhase = provision.MoveLanding, provision.LandProbing }, provision.LandProbing},
+		{func(m *provision.MoveState) {
+			m.State, m.Rollback = provision.MoveRollingBack, &provision.MoveRollback{ID: rb, TargetPhase: provision.RbTargetReleasing, SourcePhase: provision.RbSourceVerified}
+		}, provision.RbTargetReleasing + "/" + provision.RbSourceVerified},
+	} {
+		setMove(t, fx, func(rec *provision.Record) { c.mut(rec.Move) })
+		code, _, out := rawReq(t, http.MethodGet, moveURL, token, "")
+		var v map[string]any
+		if code != http.StatusOK || json.Unmarshal([]byte(out), &v) != nil {
+			t.Fatalf("status = %d %s", code, out)
+		}
+		got, has := v["phase"]
+		if (c.want == "" && has) || (c.want != "" && got != c.want) {
+			t.Fatalf("phase = %v (present %v), want %q: %s", got, has, c.want, out)
+		}
+	}
+}
+
+// Task 1b (preflight L7, MV-N11): a console without the host claim cannot run
+// the claim's loss protocol, so the resolve door answers a declare-lost with
+// MV-N11 and writes nothing; a retry is unchanged.
+func TestResolveDeclareLostWithoutTheClaim(t *testing.T) {
+	fx, token, moveURL := moveDoorWithClaim(t, "code-inst-move-dl-off")
+	readMoveAnswer(t, http.MethodPost, moveURL, token, `{"region":"uk","cut":"manual"}`, http.StatusAccepted)
+	before, _ := json.Marshal(recordMove(t, fx))
+	code, _, out := rawReq(t, http.MethodPost, moveURL+"/resolve", token, `{"declare_lost":"uk-box"}`)
+	if code != http.StatusConflict || errorText(out) != "declare-lost is not enabled in this deployment yet" {
+		t.Fatalf("declare-lost without the claim = %d %s", code, out)
+	}
+	if after, _ := json.Marshal(recordMove(t, fx)); string(after) != string(before) {
+		t.Fatal("a refused declare-lost wrote")
+	}
+	if code, _, out := rawReq(t, http.MethodPost, moveURL+"/resolve", token, `{"retry":true}`); code != http.StatusConflict || errorText(out) != provision.RefusedNotStuck {
+		t.Fatalf("retry = %d %s", code, out)
 	}
 }

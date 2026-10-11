@@ -38,8 +38,12 @@ func ListClaims(ctx context.Context, s release.Store) ([]string, error) {
 type Recovery struct {
 	MoveFenceAuthority hostclaim.FenceAuthority
 	Moves              func(context.Context, *MoveRecoveryGrant) error
-	SweepAdmissions    func(context.Context) error
-	Controller         Controller
+	// MoveLogs, when set, runs once a pass, after every claim: the console's
+	// delivery of the move log entries its move pass queued, through the
+	// pass's MoveLogWriter (move_log_writer.go).
+	MoveLogs        func(context.Context, *MoveLogWriter) error
+	SweepAdmissions func(context.Context) error
+	Controller      Controller
 	// These are required integrations, not no-op defaults.
 	Purge        func(context.Context, hostclaim.Observed) error
 	Placement    func(context.Context, hostclaim.Observed) error
@@ -95,6 +99,11 @@ func (r Recovery) Pass(ctx context.Context) error {
 			}
 		}
 		if err != nil && !errors.Is(err, ErrPending) {
+			all = append(all, err)
+		}
+	}
+	if r.MoveLogs != nil {
+		if err := runMoveLogDrain(ctx, r.MoveLogs); err != nil && !errors.Is(err, ErrPending) {
 			all = append(all, err)
 		}
 	}

@@ -124,6 +124,12 @@ func (s *Server) retireClaimHostRecord(ctx context.Context, ref provision.Retire
 	if err = s.advanceClaimRetire(ctx, c, h, ref, key); err != nil {
 		return err
 	}
+	// The claim is free: the incarnation is retired, and its move log
+	// outbox rows go with it (Plan 6 Task 3; the drainer's drop of a row
+	// whose claim is gone is the backstop).
+	if err = s.store.PurgeMoveLogIncarnation(ref.Host, ref.Incarnation); err != nil {
+		return claimRetireWaiting(h, "releasing", ref.Host, err)
+	}
 	if err = s.releaseClaimRetireMarkers(ctx, h, ref, appID, op.Intent["acquisition"]); err != nil {
 		return claimRetireWaiting(h, "releasing", ref.Host, err)
 	}

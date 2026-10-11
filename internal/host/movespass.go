@@ -90,7 +90,13 @@ type movesWorker struct {
 	archives map[string]verifiedArchive
 	measured moves.Measurements
 	notices  sync.Map // key → time.Time of the last line
-	strict   atomic.Pointer[map[string]bool]
+	// logged is the move log identities this worker has handed off
+	// (movesevents.go): host/op/identity, bounded.
+	logged moveLogMemo
+	// pageWarned is the host/op/rule pages this worker has warned are not
+	// sent because no pager is wired (movespaging.go).
+	pageWarned sync.Map
+	strict     atomic.Pointer[map[string]bool]
 	// holds is what reconcile and the schedule halves ask about this
 	// box's running moves (moveshold.go), rebuilt every pass. Nil with the
 	// switch off.
@@ -187,8 +193,11 @@ func (w *movesWorker) mirror(ctx context.Context, dstRegion string) (lease.Mirro
 // it off eb.Strict stays nil, so every spawn is main's. providers is the
 // claim wiring's (newClaimWiring builds it before this): with both switches
 // on, the park arms take their engine from its MoveParks (armMovesParks,
-// Plan 5 Task 9a), behind the claim Plan 12 guard.
-func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config, providers ClaimProviders) {
+// Plan 5 Task 9a), behind the claim Plan 12 guard. events is the agent's
+// rollout sink, which the move log tells the app's members through (Plan 6
+// Task 3).
+func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config, providers ClaimProviders, events activator.EventSink) {
+	dataDir = movesDataDir(dataDir)
 	readyDelta, ok := moveReadyDeltaFromEnv(os.Getenv)
 	if !ok {
 		log.Printf("agent: %s=%q ignored: want a whole number of bytes, 0 or more — keeping the built-in default of %d", moveReadyDeltaEnv, os.Getenv(moveReadyDeltaEnv), defaultMoveReadyDelta)
@@ -236,6 +245,9 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 		Enabled:      moves.Enabled(os.Getenv),
 		claimRecords: writes.Enabled,
 		Page:         PageOperator,
+		// The move log and the member stream (Plan 6 Task 3, preflight L9).
+		Events:   events,
+		LogEvent: moveLogWriter(events),
 	}
 	w := &movesWorker{mirrors: map[string]lease.MirrorStore{}}
 	if cfg.Enabled {
@@ -252,6 +264,23 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 	}
 	w.cfg = cfg
 	armedMovesWorker.Store(w)
+}
+
+// movesDataDir is the data directory the moves worker is built with,
+// resolved once to an absolute, cleaned path (final re-review 1, I2): the
+// outboxes under it sync every directory from an entry's own up to it, and
+// that walk ends only at an absolute root. A CARLOS_DATA_DIR of "." or any
+// relative path names the same directory as before. If the working
+// directory cannot be read the path is kept as given and logged; the
+// outboxes then refuse every write (outboxCreate), so nothing is
+// acknowledged that is not durable.
+func movesDataDir(dd string) string {
+	abs, err := filepath.Abs(dd)
+	if err != nil {
+		log.Printf("agent: moves: the data directory %q cannot be made absolute, so the moves outboxes keep nothing: %v", dd, err)
+		return dd
+	}
+	return abs
 }
 
 // armPhase1 wires the Phase 1 hooks (moves design §7.3). Only with the
@@ -630,20 +659,25 @@ type moveCfg struct {
 
 	// The rollback on the target (§7.8, movesrollback.go). HandHold hands
 	// the row's hold from the move to its rollback (handHold, ruling J3).
-	// LogEvent records a move event (moves.LogEvent, Plan 6): nil in
-	// production, where the event is a log line (ruling J18). The target's
+	// LogEvent records a move event (moves.LogEvent, Plan 6 Task 3): in
+	// production moveLogWriter, the move log's create-only object and, when
+	// this writer created it, the member event through Events (the agent's
+	// rollout sink). Nil, the event is a log line. The target's
 	// half also uses the cut's stop hooks, the landing's park hooks and
 	// DeleteHeld above; ParkLeases nil leaves it unarmed in production
 	// (rollbackTargetArmed). rbFault is its test seam, nil in production.
 	HandHold func(host, status, toOp, fromOp string, validate func() error) (bool, error)
-	LogEvent func(ctx context.Context, rec provision.Record, event string)
+	LogEvent func(ctx context.Context, s release.Store, rec provision.Record, ev moves.LogEvent) error
+	Events   activator.EventSink
 	rbFault  func(point string) error
 
 	// Page pages an operator (moves spec §13, K11): PageOperator in
 	// production (armMovesPass), nil in tests, where nothing pages. The box
-	// arms call it where a MoveMarkStuck lands (pageStuck): the rollback's
-	// return on the target, and the recovery, its dirty return's install
-	// and the revert on the source.
+	// arms call it once per rule through the op journal (movespaging.go):
+	// where a MoveMarkStuck lands (pageStuck: the rollback's return on the
+	// target, and the recovery, its dirty return's install and the revert
+	// on the source), where this box closes a rollback or a revert, and
+	// where the cut's stop evidence finds a stray process.
 	Page func(ctx context.Context, level, subject, body string) error
 
 	// The source's recovery after a rollback (§7.8, movesrecover.go).
@@ -719,6 +753,16 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 	if cfg.claimRecords {
 		ctx = provision.WithRecordSequence(ctx)
 	}
+	if cfg.Enabled {
+		// The pages the outbox and the index keep undelivered are sent again
+		// first, before any record or fleet read (movespaging.go, fix round
+		// 3). The move log's kept entries are retried next, whatever their
+		// moves now are (moveslogoutbox.go). With the switch off neither
+		// outbox is touched: what they keep waits on disk until it is on
+		// again (final review I1).
+		w.flushPageOutbox(ctx)
+		w.flushLogOutbox(ctx, s)
+	}
 	recs, err := provision.ListAllRecords(ctx, s)
 	if err != nil {
 		return fmt.Errorf("moves: list records: %w", err)
@@ -743,6 +787,13 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 		}
 	}
 	for _, rec := range recs {
+		// A move closed or replaced by another writer is forgotten by the
+		// move log's memory (movesevents.go). With the switch off the pass
+		// touches no outbox, index or memory of the move log at all (final
+		// re-review 1, I1).
+		if cfg.Enabled {
+			w.retireMoves(rec)
+		}
 		if rec.Move != nil && !rec.Move.Legacy() {
 			// A Phase 1 record. With the switch off it is never touched
 			// (none exists unless the switch was on somewhere).
@@ -757,6 +808,10 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 				// Plan 4 Task 5): the record's region is the source's again,
 				// and this box is the move's source by the post-flip
 				// participant rule (J10), whether or not it still has the row.
+				// The transitions another writer made (an operator's retry,
+				// a declared loss) are logged first: this branch never
+				// reaches phase1MoveRound (final review I3).
+				w.observeMove(ctx, s, rec)
 				if err := w.recoverSource(ctx, s, rec); err != nil {
 					w.logTrouble(rec.Host, err)
 					continue
@@ -769,7 +824,9 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 				// the record never flipped, and this box is the move's
 				// source by the same participant rule (J10). Its entry
 				// gives up execution through the cut, which reads the
-				// fleet; the rest does not need it.
+				// fleet; the rest does not need it. An operator's retry is
+				// logged first, as for the recovery above (final review I3).
+				w.observeMove(ctx, s, rec)
 				var f *moveFleet
 				if loadFleet() {
 					f = fleet
@@ -859,6 +916,12 @@ func movesPass(ctx context.Context, s release.Store, w *movesWorker) error {
 		// The source's op journals that reached the stamp, whoever's record
 		// no longer routes here (movesfinal.go, fix round 1).
 		w.sweepFinalJournals(recs)
+	}
+	if cfg.Enabled {
+		// Delivered pages of moves retired on this box are removed, now that
+		// every record is listed (movespaging.go). With the switch off the
+		// outbox is left as it is (final review I1).
+		w.retirePageTombstones(recs)
 	}
 	w.liftFences(recs)
 	return nil

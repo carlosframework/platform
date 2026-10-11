@@ -20,6 +20,16 @@ import (
 type deletableStore struct {
 	release.Store
 	root string
+	// putHook, when set, runs before each Put reaches the store: a test's
+	// concurrent writer.
+	putHook func(ctx context.Context, key string)
+}
+
+func (d *deletableStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	if h := d.putHook; h != nil {
+		h(ctx, key)
+	}
+	return d.Store.Put(ctx, key, body, ifMatch)
 }
 
 // DeleteIfMatch passes the conditional delete through to the wrapped store,

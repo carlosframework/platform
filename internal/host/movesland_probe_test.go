@@ -84,7 +84,7 @@ func (p *probeLog) wake(ctx context.Context, cfg activator.ProbeConfig) (activat
 	if p.openWindow {
 		j.Mark(probeStepOpened+strconv.Itoa(k), p.h.clock.Now().UTC().Format(time.RFC3339Nano))
 	}
-	if err := j.Write(p.h.tdir); err != nil {
+	if err := j.Commit(p.h.tdir); err != nil {
 		return activator.ProbeResult{}, err
 	}
 	p.last = activator.ProbeResult{Session: ah.Session, Stamp: ah.Stamp, Generation: ah.Generation}
@@ -317,7 +317,7 @@ func TestLandingProbeCrashRestartsOnlyTheProbe(t *testing.T) {
 	h2.crashLand(t)
 	j2 := h2.landJournal(t)
 	j2.Mark("probe_opened_1", h2.clock.Now().Add(-31*time.Second).UTC().Format(time.RFC3339Nano))
-	if err := j2.Write(h2.tdir); err != nil {
+	if err := j2.Commit(h2.tdir); err != nil {
 		t.Fatal(err)
 	}
 	h2.freshTarget()

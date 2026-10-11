@@ -286,13 +286,16 @@ func (ir *installRun) seal(c *hostclaim.Claim) (moves.Seal, error) {
 // decision (a rollback, a stuck mark, a console write): logged, and the call
 // ends without error.
 func (ir *installRun) transition(ctx context.Context, what string, mut func(*provision.Record) error) (bool, error) {
-	if _, err := provision.SetRecordMove(ctx, ir.s, ir.rec.Account, ir.rec.App, ir.rec.Host, mut); err != nil {
+	var pre provision.Record
+	after, err := provision.SetRecordMove(ctx, ir.s, ir.rec.Account, ir.rec.App, ir.rec.Host, observedMove(&pre, mut))
+	if err != nil {
 		if errors.Is(err, provision.ErrMoveConflict) {
 			log.Printf("moves: %s: %s of %s refused (%v); the record moved on", ir.rec.Host, what, ir.g.ID, err)
 			return false, nil
 		}
 		return false, fmt.Errorf("%s: %w", what, err)
 	}
+	ir.w.logTransition(ctx, ir.s, pre, *after)
 	return true, nil
 }
 
@@ -411,7 +414,7 @@ func (ir *installRun) parking(ctx context.Context) (bool, error) {
 		j.Phase = phase
 		j.Mark(landStepResidue, "[]")
 		j.Mark(installStepResidueKept, why)
-		if err := j.Write(cfg.DataDir); err != nil {
+		if err := j.Commit(cfg.DataDir); err != nil {
 			return false, err
 		}
 		log.Printf("moves: %s: the %s parks nothing: %s", host, ir.src.Name, why)
@@ -456,7 +459,7 @@ func (ir *installRun) parking(ctx context.Context) (bool, error) {
 		}
 		j.Phase = phase
 		j.Mark(landStepResidue, string(body))
-		if err := j.Write(cfg.DataDir); err != nil {
+		if err := j.Commit(cfg.DataDir); err != nil {
 			return false, err
 		}
 	}
@@ -590,7 +593,7 @@ func (ir *installRun) building(ctx context.Context) (bool, error) {
 	}
 	j.Phase = phase
 	j.Mark(landStepInstall, string(body))
-	if err := j.Write(cfg.DataDir); err != nil {
+	if err := j.Commit(cfg.DataDir); err != nil {
 		return false, err
 	}
 	if err := ir.fault("after-build"); err != nil {
@@ -618,7 +621,7 @@ func (ir *installRun) published(ctx context.Context) (bool, error) {
 	}
 	j.Phase = phase
 	j.Mark(landStepPublished, ir.cfg().Now().UTC().Format(time.RFC3339Nano))
-	if err := j.Write(ir.cfg().DataDir); err != nil {
+	if err := j.Commit(ir.cfg().DataDir); err != nil {
 		return false, err
 	}
 	ok, err := ir.advance(ctx, phase, next, installStamp{})
@@ -673,7 +676,7 @@ func (ir *installRun) local_(ctx context.Context) (bool, error) {
 	j.Phase = phase
 	mark := func(step, value string) error {
 		j.Mark(step, value)
-		if err := j.Write(cfg.DataDir); err != nil {
+		if err := j.Commit(cfg.DataDir); err != nil {
 			return err
 		}
 		return ir.fault("after-" + step)
@@ -1107,7 +1110,7 @@ func (ir *installRun) registerDatabase(ctx context.Context, obs hostclaim.Observ
 	}
 	j.Phase = phase
 	j.Mark(landStepInventoryDB, "")
-	if err := j.Write(ir.cfg().DataDir); err != nil {
+	if err := j.Commit(ir.cfg().DataDir); err != nil {
 		return err
 	}
 	return ir.fault("after-" + landStepInventoryDB)
@@ -1191,7 +1194,7 @@ func (ir *installRun) notePreRender(sha string) error {
 		return err
 	}
 	j.Mark(landStepPreRender, string(body))
-	if err := j.Write(ir.cfg().DataDir); err != nil {
+	if err := j.Commit(ir.cfg().DataDir); err != nil {
 		return err
 	}
 	return ir.fault("after-" + landStepPreRender)
@@ -1209,7 +1212,7 @@ func (ir *installRun) noteRendered(sha string) error {
 		return nil
 	}
 	j.Mark(landStepRendered, want)
-	if err := j.Write(ir.cfg().DataDir); err != nil {
+	if err := j.Commit(ir.cfg().DataDir); err != nil {
 		return err
 	}
 	return ir.fault("after-" + landStepRendered)
@@ -1306,13 +1309,16 @@ func recoveryInstallSource(w *movesWorker, s release.Store, rec provision.Record
 			default:
 				return false, "", fmt.Errorf("move %s: a return's install has no refusal %d", g.ID, why)
 			}
-			if _, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, host, provision.MoveMarkStuck(g, reason)); err != nil {
+			var pre provision.Record
+			after, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, host, observedMove(&pre, provision.MoveMarkStuck(g, reason)))
+			if err != nil {
 				if errors.Is(err, provision.ErrMoveConflict) {
 					log.Printf("moves: %s: the stuck mark of %s refused (%v); the record moved on", host, rb, err)
 					return false, "", nil
 				}
 				return false, "", fmt.Errorf("mark the return stuck: %w", err)
 			}
+			w.logTransition(ctx, s, pre, *after)
 			log.Printf("moves: %s: the return %s stops for an operator: %s", host, rb, reason)
 			nudgeSerial(ctx, s)
 			return true, reason, nil

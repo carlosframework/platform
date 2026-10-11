@@ -2115,6 +2115,48 @@ would linger.
 
 Ops account owners and `CARLOS_SYSTEM_OPERATORS`.
 
+### carlos move
+
+Moves one instance to another region. The instance keeps serving while its
+data is copied, then goes offline for the cut. If the new region cannot start
+it, the move takes it back to where it was, on its own.
+
+Moves are off unless the console runs with `CARLOS_MOVES_PHASE1` on. Against
+any other console, `carlos move` sends nothing. Run it as yourself, not as
+root.
+
+```sh
+carlos move --host <host> --to <region> [--manual-cut] [--no-wait]
+carlos move status  --host <host> [--wait]
+carlos move cut     --host <host>
+carlos move abort   --host <host>
+carlos move resolve --host <host> --retry
+carlos move resolve --host <host> --declare-lost <box>
+```
+
+`carlos move`, `cut`, `abort` and `resolve` wait until the move ends unless
+you pass `--no-wait`. `carlos move status` reads the move once; with `--wait`
+it waits too, which picks a wait back up after a disconnect. `--manual-cut`
+stops once the move is ready, and `carlos move cut` starts the cut.
+`--app` and `--account` name the instance's app and account, as for
+`carlos instances`.
+
+`--declare-lost <box>` declares the move's target box lost, for a box that
+will not come back. It needs the console's host claim. It reads the box
+through your own AWS credentials and refuses unless AWS shows it stopped or
+terminated. It says what the declaration loses, and you type the host name
+to confirm.
+
+| exit code | meaning |
+|---|---|
+| `0` | the move finished, the console accepted a command given `--no-wait`, or `status` found the move still under way |
+| `3` | the move rolled back or was aborted |
+| `4` | the move needs an operator: it is stuck, waiting for a box, or ready for a manual cut, or its outcome was not recorded |
+| `5` | refused, by the console or before anything was sent |
+| `1` | the console could not be reached, or answered with an error |
+
+Operators who are members of the instance's account.
+
 ## On the host
 
 These are what systemd starts. You will rarely type them, but knowing what

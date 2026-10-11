@@ -57,7 +57,11 @@ func (l *landingRun) probed(ctx context.Context) (bool, error) {
 	if err := l.fault("before-commit"); err != nil {
 		return false, err
 	}
-	fresh, err := provision.SetRecordMove(ctx, l.s, l.rec.Account, l.rec.App, l.rec.Host, provision.MoveCommit(l.g, l.cfg().Now()))
+	var pre provision.Record
+	fresh, err := provision.SetRecordMove(ctx, l.s, l.rec.Account, l.rec.App, l.rec.Host, observedMove(&pre, provision.MoveCommit(l.g, l.cfg().Now())))
+	if err == nil {
+		l.w.logTransition(ctx, l.s, pre, *fresh)
+	}
 	switch {
 	case errors.Is(err, provision.ErrCutDeadline):
 		log.Printf("moves: %s: the commit of landing %s came after its deadline", l.rec.Host, l.g.ID)
@@ -244,10 +248,13 @@ func (l *landingRun) open(ctx context.Context) (stamped bool, err error) {
 			cfg.ConfirmProbeOpen(host, id)
 		}
 		if fresh.Move.OpenedAt == nil {
-			if _, err = provision.SetRecordMove(ctx, l.s, l.rec.Account, l.rec.App, host, provision.MoveOpened(l.g, cfg.Now())); err != nil {
+			var pre provision.Record
+			var opened *provision.Record
+			if opened, err = provision.SetRecordMove(ctx, l.s, l.rec.Account, l.rec.App, host, observedMove(&pre, provision.MoveOpened(l.g, cfg.Now()))); err != nil {
 				err = fmt.Errorf("the record's opened_at: %w", err)
 				return
 			}
+			l.w.logTransition(ctx, l.s, pre, *opened)
 			stamped = true
 		}
 	})

@@ -251,19 +251,11 @@ func (l *landingRun) step(ctx context.Context) (bool, error) {
 }
 
 // landingDeadlineOf is the deadline a landing before restored works to:
-// the earlier of the cut's absolute deadline and landing_deadline. Spec
-// §7.4 has every pre-commit phase on both participants check the absolute
-// deadline; the flip's landing_deadline is a second, separate bound, never
-// an extension of it (final review, finding 3). which names the one that
-// applies, for the log.
+// provision.LandingDeadlineOf, the earlier of the cut's absolute deadline
+// and landing_deadline, which the move's timings share (Plan 6 preflight
+// L20). which names the one that applies, for the log.
 func landingDeadlineOf(m *provision.MoveState) (d *time.Time, which string) {
-	if m.CutDeadline != nil {
-		d, which = m.CutDeadline, "cut_deadline"
-	}
-	if m.LandingDeadline != nil && (d == nil || m.LandingDeadline.Before(*d)) {
-		d, which = m.LandingDeadline, "landing_deadline"
-	}
-	return d, which
+	return provision.LandingDeadlineOf(m)
 }
 
 // pastDeadline reports whether the landing's deadline (landingDeadlineOf)
@@ -298,13 +290,16 @@ func landingIndex(order []string, phase string) int {
 // else's decision (a rollback, a console write): logged, and the pass ends
 // without error.
 func (l *landingRun) transition(ctx context.Context, what string, mut func(*provision.Record) error) (bool, error) {
-	if _, err := provision.SetRecordMove(ctx, l.s, l.rec.Account, l.rec.App, l.rec.Host, mut); err != nil {
+	var pre provision.Record
+	after, err := provision.SetRecordMove(ctx, l.s, l.rec.Account, l.rec.App, l.rec.Host, observedMove(&pre, mut))
+	if err != nil {
 		if errors.Is(err, provision.ErrMoveConflict) {
 			log.Printf("moves: %s: %s of %s refused (%v); the record moved on", l.rec.Host, what, l.g.ID, err)
 			return false, nil
 		}
 		return false, fmt.Errorf("%s: %w", what, err)
 	}
+	l.w.logTransition(ctx, l.s, pre, *after)
 	return true, nil
 }
 
@@ -581,7 +576,7 @@ func (l *landingRun) checking(ctx context.Context) (bool, error) {
 	case !j.Done(landStepPrevious) && captured.Stamp != 0 && captured.Stamp != holder.Stamp && hostclaim.InventoryHasStamp(obs.Claim, cfg.Box, captured.Stamp):
 		j.Phase = provision.LandChecking
 		j.Mark(landStepPrevious, strconv.FormatUint(captured.Stamp, 10))
-		if err := j.Write(cfg.DataDir); err != nil {
+		if err := j.Commit(cfg.DataDir); err != nil {
 			return false, err
 		}
 		log.Printf("moves: %s: an earlier stay at stamp %d will be retired by local", host, captured.Stamp)

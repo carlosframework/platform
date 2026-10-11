@@ -22,6 +22,7 @@ import (
 	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/superfly/ltx"
 )
 
@@ -135,7 +136,10 @@ func (h *rollbackHarness) rollbackCfg(t *testing.T) moveCfg {
 		h.rowGone = true
 		return true, nil
 	}
-	c.LogEvent = func(_ context.Context, _ provision.Record, event string) { h.events = append(h.events, event) }
+	c.LogEvent = func(_ context.Context, _ release.Store, _ provision.Record, ev moves.LogEvent) error {
+		h.events = append(h.events, ev.Event)
+		return nil
+	}
 	c.Page = h.pages.hook()
 	c.rbFault = func(point string) error {
 		h.rbHits = append(h.rbHits, point)
@@ -289,7 +293,7 @@ func TestRollbackDecisionConvertsTheMark(t *testing.T) {
 			cl.Op.Exec != "uk-box" || cl.Op.Journal[hostclaim.JournalTargetStamp] != strconv.FormatUint(f, 10) {
 			t.Fatalf("claim: %+v", cl.Op)
 		}
-		if len(h.events) != 1 || h.events[0] != "rollback" {
+		if len(h.events) != 1 || h.events[0] != "rolling_back" {
 			t.Fatalf("events %v", h.events)
 		}
 	})
@@ -431,7 +435,7 @@ func TestReleaseIsCleanWhenNothingChanged(t *testing.T) {
 	if got := h.rb(t); got.TargetPhase != provision.RbTargetReleased {
 		t.Fatalf("a clean release moved on before the source recovered: %+v", got)
 	}
-	if strings.Join(h.events, " ") != "rollback target-released" {
+	if strings.Join(h.events, " ") != "rolling_back released" {
 		t.Fatalf("events %v", h.events)
 	}
 }
@@ -525,7 +529,7 @@ func TestReleaseIsDirtyWithoutSrcCovered(t *testing.T) {
 	if h.lease.acquired == 0 || h.lease.acquired != h.lease.released {
 		t.Fatalf("the staging lease: acquired %d released %d", h.lease.acquired, h.lease.released)
 	}
-	if strings.Join(h.events, " ") != "rollback target-released target-returned" {
+	if strings.Join(h.events, " ") != "rolling_back released returning returned" {
 		t.Fatalf("events %v", h.events)
 	}
 }
@@ -869,7 +873,7 @@ func TestTargetCleaningLeavesNoLiveCopy(t *testing.T) {
 	if role := movesParticipantRecord(h.rollbackCfg(t), h.read(t, p1Host)); role != roleNone {
 		t.Fatalf("a cleaned target still routes as %s", role)
 	}
-	if !strings.HasSuffix(strings.Join(h.events, " "), "target-cleaned") {
+	if !strings.HasSuffix(strings.Join(h.events, " "), "cleaning cleaned") {
 		t.Fatalf("events %v", h.events)
 	}
 }
@@ -1027,7 +1031,10 @@ func (h *rollbackHarness) stuckAtReturning(t *testing.T, reason string) {
 func (h *rollbackHarness) retry(t *testing.T) {
 	t.Helper()
 	g := provision.MoveGuard{ID: p1ID, Incarnation: h.inc}
-	if _, err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", p1Host, provision.MoveRetry(g)); err != nil {
+	// The claim-backed retry (claim Plan 10): it advances the recovery retry
+	// epoch, so the move log keys the next stuck as a new entry (Plan 6
+	// Task 3, preflight L11).
+	if _, err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", p1Host, provision.MoveRetryRecovery(g)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1053,7 +1060,7 @@ func TestDirtyReturnGoesStuck(t *testing.T) {
 		h.retry(t)
 		h.rollbackPass(t)
 		h.stuckAtReturning(t, provision.StuckReturnTargetDatabase)
-		if got := strings.Join(h.events[before:], " "); got != "target-stuck" {
+		if got := strings.Join(h.events[before:], " "); got != "stuck" {
 			t.Fatalf("the retry did not run the return: events %q", got)
 		}
 	})

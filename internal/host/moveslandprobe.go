@@ -184,7 +184,7 @@ func (l *landingRun) journalPassed(k int, res activator.ProbeResult) error {
 		return err
 	}
 	j.Mark(probeStepPassed+strconv.Itoa(k), string(raw))
-	return j.Write(l.cfg().DataDir)
+	return j.Commit(l.cfg().DataDir)
 }
 
 // failAttempt journals attempt k over.
@@ -197,7 +197,7 @@ func (l *landingRun) failAttempt(k int) error {
 		return nil
 	}
 	j.Mark(probeStepFailed+strconv.Itoa(k), l.cfg().Now().UTC().Format(time.RFC3339Nano))
-	return j.Write(l.cfg().DataDir)
+	return j.Commit(l.cfg().DataDir)
 }
 
 // passed writes the phase steps of a passing attempt: record, then claim.
@@ -313,12 +313,13 @@ func (l *landingRun) probing(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if j, err = l.journal(); err != nil {
-			return false, err
-		}
-		j.Phase, j.Attempt = provision.LandProbing, k
-		j.Mark(probeStepAdmitting+strconv.Itoa(k), string(admitting))
-		if err := j.Write(cfg.DataDir); err != nil {
+		// Under the journal's one lock (moves.UpdateJournal): the probe
+		// owners and the paging rules write this journal too.
+		if err := moves.UpdateJournal(cfg.DataDir, l.rec.Host, l.g.ID, func(j *moves.Journal) error {
+			j.Phase, j.Attempt = provision.LandProbing, k
+			j.Mark(probeStepAdmitting+strconv.Itoa(k), string(admitting))
+			return nil
+		}); err != nil {
 			return false, err
 		}
 		if err := l.fault("before-probe-" + strconv.Itoa(k)); err != nil {

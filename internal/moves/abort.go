@@ -31,9 +31,18 @@ func AbortDue(rec provision.Record, now time.Time) bool {
 	if m == nil || m.Legacy() || m.State != provision.MovePreparing || m.RequestedAt.IsZero() {
 		return false
 	}
+	return !now.Before(PreparingSince(m).Add(AbortAfter))
+}
+
+// PreparingSince is where a preparing move's clocks run from: the later of
+// its RequestedAt and its ReadyAt (ruling K18). The six-hour abort (AbortDue)
+// and the console's 60-minute page (§13) both measure from it, so the two
+// can never disagree about how long a move has prepared (Plan 6 preflight
+// L29).
+func PreparingSince(m *provision.MoveState) time.Time {
 	from := m.RequestedAt
 	if m.ReadyAt != nil && m.ReadyAt.After(from) {
 		from = *m.ReadyAt
 	}
-	return !now.Before(from.Add(AbortAfter))
+	return from
 }

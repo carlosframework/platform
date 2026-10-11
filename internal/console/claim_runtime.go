@@ -124,8 +124,15 @@ func (s *Server) ConfigureClaimRuntime(ctx context.Context) error {
 			return hostops.StampLostMoveTargetParked(ctx, records, host, now)
 		}
 	}
+	var moveLogs func(context.Context, *hostops.MoveLogWriter) error
+	if s.cfg.MovesEnabled {
+		// The delivery of the move pass's log entries (Plan 6 Task 3), once
+		// a pass and independent of any move's state or grant.
+		moveLogs = s.drainMoveLog
+	}
 	s.cfg.HostClaimRecovery = &hostops.Recovery{
 		Moves:              s.cfg.ClaimMoveRecovery,
+		MoveLogs:           moveLogs,
 		MoveFenceAuthority: hostfence.ClaimFenceAuthority{Directory: a.Directory, Now: c.Now},
 		Controller:         c,
 		SweepRecords:       func(ctx context.Context) error { return c.SweepAllRecords(ctx) },

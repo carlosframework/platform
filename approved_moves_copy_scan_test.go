@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1134,6 +1135,28 @@ func (c *evalCtx) evalIdent(id *ast.Ident, depth int) ([]string, []problem) {
 // any struct of the scanned files (a keyed or positional composite literal, or
 // an assignment), is. The text of each write is checked where it is written,
 // so the read is forwarded.
+// fieldWriteAlts is the sentences written to the field e reads, in the struct
+// type it reads (every write, when the type is unknown). A write that is
+// itself forwarded keeps its mark: it is checked where it is made.
+func (c *evalCtx) fieldWriteAlts(e *ast.SelectorExpr) []string {
+	f := e.Sel.Name
+	rt := lastName(baseTypeName(c.typeExprOf(e.X, 0)))
+	var alts []string
+	for _, w := range c.u.fieldWrites[f] {
+		wc := c.u.newCtx(w.file, w.fd, c.noCalls)
+		wt := lastName(w.ctype)
+		if w.recv != nil {
+			wt = lastName(baseTypeName(wc.typeExprOf(w.recv, 0)))
+		}
+		if rt != "" && wt != "" && wt != rt {
+			continue
+		}
+		x, _ := wc.eval(w.expr, 0)
+		alts = append(alts, x...)
+	}
+	return dedupe(alts)
+}
+
 func (c *evalCtx) fieldRead(e *ast.SelectorExpr) ([]string, []problem) {
 	f := e.Sel.Name
 	types := c.u.fieldTypes[f]
@@ -1311,6 +1334,12 @@ func (c *evalCtx) resolveCallees(e *ast.CallExpr) ([]*ast.FuncDecl, *problem) {
 			// Hard: an error's text is never a placeholder either.
 			return nil, &problem{fmt.Sprintf("%s forwards an error's text", render(e)), true}
 		}
+		if d, ok, prob := c.importedCallee(fn); ok {
+			if prob != nil {
+				return nil, prob
+			}
+			return []*ast.FuncDecl{d}, nil
+		}
 		if x, ok := fn.X.(*ast.Ident); ok && c.fd != nil && declCount(c.fd, x.Name) > 1 {
 			// The gate types a receiver by its first declaration. A receiver
 			// declared again (if m := supplied; ...) may be another type.
@@ -1336,6 +1365,86 @@ func (c *evalCtx) resolveCallees(e *ast.CallExpr) ([]*ast.FuncDecl, *problem) {
 		return out, nil
 	}
 	return bad("%s is not a call the gate can read", render(e))
+}
+
+// movesModule is the module path a cross-package call must stay inside.
+const movesModule = "github.com/carlosframework/platform/"
+
+// movesImportCache holds each scanned file's imports, name to path.
+var movesImportCache = map[string]map[string]string{}
+
+// fileImports reads file's imports: each one's name (its alias, or its
+// path's last element) to its path.
+func (c *evalCtx) fileImports() map[string]string {
+	path := c.u.at(c.file)
+	if m, ok := movesImportCache[path]; ok {
+		return m
+	}
+	m := map[string]string{}
+	movesImportCache[path] = m
+	f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
+	if err != nil {
+		c.u.t.Fatal(err)
+	}
+	for _, im := range f.Imports {
+		p := strings.Trim(im.Path.Value, `"`)
+		name := p[strings.LastIndex(p, "/")+1:]
+		if im.Name != nil {
+			name = im.Name.Name
+		}
+		m[name] = p
+	}
+	return m
+}
+
+// importedCallee resolves pkg.Func, a call into another package of this
+// module (Task 3 fix round 1: the shared templates of
+// internal/moves/operatorcopy.go). ok is false when fn is not such a call:
+// its X names something this function or package declares, or no import.
+// The callee's file must itself be scanned, so its sentences answer to the
+// record like any other; a callee anywhere else is refused, as a call out of
+// the package always was; so is one the record does not register as
+// returning sentences (movesReturnedSentences), so a call into the module's
+// other code stays out of the package. The callee is read in its own package's context
+// (callDecl's newCtx), with this call's arguments bound.
+func (c *evalCtx) importedCallee(fn *ast.SelectorExpr) (d *ast.FuncDecl, ok bool, prob *problem) {
+	x, isIdent := fn.X.(*ast.Ident)
+	if !isIdent {
+		return nil, false, nil
+	}
+	if _, local := c.locals[x.Name]; local || (c.fd != nil && declCount(c.fd, x.Name) > 0) {
+		return nil, false, nil
+	}
+	if _, v := c.pkg.vars[x.Name]; v {
+		return nil, false, nil
+	}
+	path, imported := c.fileImports()[x.Name]
+	if !imported || !strings.HasPrefix(path, movesModule) {
+		return nil, false, nil
+	}
+	dir := strings.TrimPrefix(path, movesModule)
+	registered := false
+	for f, fns := range movesReturnedSentences {
+		if filepath.Dir(f) == dir && fns[fn.Sel.Name] {
+			registered = true
+		}
+	}
+	if !registered {
+		return nil, false, nil
+	}
+	if _, err := os.Stat(c.u.at(dir)); err != nil {
+		return nil, false, nil
+	}
+	pkg := loadMovesPkg(c.u.t, c.u.at(dir))
+	d, found := pkg.funcs[fn.Sel.Name]
+	if !found {
+		return nil, false, nil
+	}
+	dfile := strings.TrimPrefix(movesFset.Position(d.Pos()).Filename, c.u.root+"/")
+	if !slices.Contains(c.u.files, dfile) || !movesReturnedSentences[dfile][fn.Sel.Name] {
+		return nil, false, nil
+	}
+	return d, true, nil
 }
 
 // declCount counts the declarations of name in fd: its receiver, parameters
@@ -1543,9 +1652,17 @@ func (c *evalCtx) callDecl(d *ast.FuncDecl, call *ast.CallExpr, pos, depth int) 
 	var probs []problem
 	for i, p := range params {
 		if i < len(call.Args) {
-			a, pr := c.operand(call.Args[i], depth+1)
-			hc.bind[p] = a
-			probs = append(probs, pr...)
+			if onlyFormatArg(d, p) {
+				// A parameter the helper only passes to a format call as an
+				// argument is a placeholder there, read as a direct format
+				// call reads its arguments: for an error's text (below), not
+				// as a sentence.
+				hc.bind[p] = []string{wild}
+			} else {
+				a, pr := c.operand(call.Args[i], depth+1)
+				hc.bind[p] = a
+				probs = append(probs, pr...)
+			}
 			// An argument that is an error's text may still only select among
 			// sentences; it is refused where the helper puts it in one.
 			if why := dataWhy(c.errorText(call.Args[i], 0)); why != "" {
@@ -1587,6 +1704,30 @@ func (c *evalCtx) callDecl(d *ast.FuncDecl, call *ast.CallExpr, pos, depth int) 
 		return true
 	})
 	return alts, probs
+}
+
+// onlyFormatArg is true when every use of the parameter p in d's body is an
+// argument, not the format, of a format call (operatorcopy.go's templates).
+func onlyFormatArg(d *ast.FuncDecl, p string) bool {
+	uses, asArg := 0, 0
+	ast.Inspect(d.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.Ident:
+			if n.Name == p {
+				uses++
+			}
+		case *ast.CallExpr:
+			if isFormatCall(n) {
+				for _, a := range n.Args[1:] {
+					if id, ok := a.(*ast.Ident); ok && id.Name == p {
+						asArg++
+					}
+				}
+			}
+		}
+		return true
+	})
+	return uses > 0 && uses == asArg && declCount(d, p) == 1
 }
 
 // ---- guarded echo (a mapping helper) ----
@@ -1717,6 +1858,7 @@ type movesEmission struct {
 	pattern   string
 	fragment  bool // a piece of a sentence, matched by containment
 	underived bool // the gate could not derive a sentence: it matches no row
+	fromParam bool // the value is made from a string or error parameter of fn
 }
 
 func (e movesEmission) String() string {
@@ -1826,6 +1968,14 @@ func scanMovesFileIn(t *testing.T, u *movesUniverse, root, file string, noCalls 
 		line := fset.Position(pos).Line
 		end := fset.Position(e.End()).Line
 		alts, probs := ctx.eval(e, 0)
+		// A sentence field read whole at a sink speaks what was written to it:
+		// each write's sentence needs its row here (fix round 2 of Plan 6
+		// Task 1a: a StuckReason written with a literal was otherwise passed
+		// as checked where it is made, which only checked it was a sentence).
+		if sel, ok := e.(*ast.SelectorExpr); ok && movesSentenceFields[sel.Sel.Name] && len(probs) == 0 {
+			alts = ctx.fieldWriteAlts(sel)
+		}
+		fromParam := false
 		if ctx.fd != nil {
 			params := map[string]bool{}
 			if ctx.fd.Type.Params != nil {
@@ -1841,6 +1991,7 @@ func scanMovesFileIn(t *testing.T, u *movesUniverse, root, file string, noCalls 
 			mentions(e, ctx.locals, params, hit, 0)
 			if len(hit) > 0 {
 				u.paramSinks[ctx.fd.Name.Name] = true
+				fromParam = true
 			}
 		}
 		underived := len(probs) > 0
@@ -1853,7 +2004,7 @@ func scanMovesFileIn(t *testing.T, u *movesUniverse, root, file string, noCalls 
 			case strings.Contains(a, fwdMark) && !informative(a):
 				// forwarded text with no sentence of its own around it: checked where it is made
 			case informative(a):
-				out = append(out, movesEmission{file, line, end, fn, kind, strings.ReplaceAll(a, fwdMark, wild), fragment, false})
+				out = append(out, movesEmission{file, line, end, fn, kind, strings.ReplaceAll(a, fwdMark, wild), fragment, false, fromParam})
 			default:
 				underived = true
 				if !fragment {
@@ -1862,7 +2013,7 @@ func scanMovesFileIn(t *testing.T, u *movesUniverse, root, file string, noCalls 
 			}
 		}
 		if underived && !fragment {
-			out = append(out, movesEmission{file, line, end, fn, kind, "", false, true})
+			out = append(out, movesEmission{file, line, end, fn, kind, "", false, true, fromParam})
 		}
 	}
 	isCheck := func(x ast.Expr) bool {
@@ -1996,6 +2147,175 @@ func scanMovesFileIn(t *testing.T, u *movesUniverse, root, file string, noCalls 
 		})
 	}
 	return out, vios
+}
+
+// movesServerTextSpec names a file's server text: the type that carries text
+// the console wrote, its one field, the one function that makes it (Maker,
+// which must read the body of a response the HTTP client returned), and the
+// one sink that says it (Sink, which takes the type). Nothing else in the
+// package may make the type, write its field or read it.
+type movesServerTextSpec struct{ Type, Field, Maker, Sink string }
+
+type serverTextProblem struct{ fn, msg string }
+
+func (p serverTextProblem) String() string { return p.fn + ": " + p.msg }
+
+// checkServerText holds a server text type to its spec, across every non-test
+// Go file of file's package directory.
+func checkServerText(t *testing.T, file string, spec movesServerTextSpec) []serverTextProblem {
+	t.Helper()
+	dir := filepath.Dir(file)
+	names, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []serverTextProblem
+	maker, sink := false, false
+	var files []*ast.File
+	consts := map[string]bool{} // the package's named constants
+	for _, name := range names {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
+		for _, d := range f.Decls {
+			if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.CONST {
+				for _, sp := range g.Specs {
+					for _, n := range sp.(*ast.ValueSpec).Names {
+						consts[n.Name] = true
+					}
+				}
+			}
+		}
+	}
+	mentions := func(n ast.Node) bool {
+		found := false
+		ast.Inspect(n, func(x ast.Node) bool {
+			if id, ok := x.(*ast.Ident); ok && id.Name == spec.Type {
+				found = true
+			}
+			return !found
+		})
+		return found
+	}
+	for _, f := range files {
+		for _, d := range f.Decls {
+			// Server text is never a package-level value: a var or const whose
+			// type is or holds the type, or a composite literal of it outside
+			// a function body (fix round 3, hole 1).
+			if g, ok := d.(*ast.GenDecl); ok && (g.Tok == token.VAR || g.Tok == token.CONST) {
+				for _, sp := range g.Specs {
+					if vs := sp.(*ast.ValueSpec); mentions(vs) {
+						for _, n := range vs.Names {
+							out = append(out, serverTextProblem{"<package>", fmt.Sprintf("declares %s, a package-level %s", n.Name, spec.Type)})
+						}
+					}
+				}
+				continue
+			}
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			fn := fd.Name.Name
+			if fd.Recv != nil {
+				fn = recvBase(fd) + "." + fn
+			}
+			writes := map[ast.Node]bool{}
+			readsBody, callsDo := false, false
+			localConsts := map[string]bool{}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				if g, ok := n.(*ast.GenDecl); ok && g.Tok == token.CONST {
+					for _, sp := range g.Specs {
+						for _, nm := range sp.(*ast.ValueSpec).Names {
+							localConsts[nm.Name] = true
+						}
+					}
+				}
+				return true
+			})
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.AssignStmt:
+					for _, l := range n.Lhs {
+						if s, ok := l.(*ast.SelectorExpr); ok && s.Sel.Name == spec.Field {
+							writes[s] = true
+							if fn != spec.Maker {
+								out = append(out, serverTextProblem{fd.Name.Name, fmt.Sprintf("writes %s.%s outside %s", spec.Type, spec.Field, spec.Maker)})
+							}
+						}
+					}
+				case *ast.CompositeLit:
+					id, ok := n.Type.(*ast.Ident)
+					if !ok || id.Name != spec.Type {
+						break
+					}
+					if fn != spec.Maker {
+						out = append(out, serverTextProblem{fd.Name.Name, fmt.Sprintf("makes a %s outside %s", spec.Type, spec.Maker)})
+						break
+					}
+					// In the maker the text is a value read from the decoded
+					// response: never a string literal or a named constant
+					// (fix round 3, hole 2).
+					for _, el := range n.Elts {
+						v := el
+						if kv, ok := el.(*ast.KeyValueExpr); ok {
+							v = kv.Value
+						}
+						for p, ok := v.(*ast.ParenExpr); ok; p, ok = v.(*ast.ParenExpr) {
+							v = p.X
+						}
+						what := ""
+						switch v := v.(type) {
+						case *ast.BasicLit:
+							what = v.Value
+						case *ast.Ident:
+							if consts[v.Name] || localConsts[v.Name] {
+								what = v.Name
+							}
+						}
+						if what != "" {
+							out = append(out, serverTextProblem{fd.Name.Name, fmt.Sprintf("makes a %s from %s, not a value read from the response", spec.Type, what)})
+						}
+					}
+				case *ast.SelectorExpr:
+					switch {
+					case n.Sel.Name == "Body":
+						readsBody = true
+					case n.Sel.Name == "Do":
+						callsDo = true
+					case n.Sel.Name == spec.Field && !writes[n] && fn != spec.Maker && fn != spec.Sink:
+						out = append(out, serverTextProblem{fd.Name.Name, fmt.Sprintf("reads %s.%s outside %s", spec.Type, spec.Field, spec.Sink)})
+					}
+				}
+				return true
+			})
+			if fn == spec.Maker {
+				maker = true
+				if !readsBody || !callsDo {
+					out = append(out, serverTextProblem{fn, "makes server text but reads no body of a response the HTTP client returned"})
+				}
+			}
+			if fn == spec.Sink {
+				for _, fld := range fd.Type.Params.List {
+					if id, ok := fld.Type.(*ast.Ident); ok && id.Name == spec.Type {
+						sink = true
+					}
+				}
+			}
+		}
+	}
+	if !maker && !strings.Contains(dir, "testdata") {
+		out = append(out, serverTextProblem{spec.Maker, "the maker is not declared"})
+	}
+	if !sink {
+		out = append(out, serverTextProblem{spec.Sink, "the sink does not take " + spec.Type})
+	}
+	return out
 }
 
 // checkFuncArg checks the function a call hands to a sentence-function

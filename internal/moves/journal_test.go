@@ -50,7 +50,7 @@ func TestJournalRoundTripAndDone(t *testing.T) {
 	if !j.Done("seal") || !j.Done("flip") || j.Done("land") {
 		t.Fatalf("Done does not reflect Mark: %+v", j.Steps)
 	}
-	if err := j.Write(dir); err != nil {
+	if err := j.Commit(dir); err != nil {
 		t.Fatal(err)
 	}
 	if j.UpdatedAt.IsZero() || time.Since(j.UpdatedAt) > time.Minute {
@@ -77,7 +77,7 @@ func TestJournalWriteLeavesOnlyTheJournal(t *testing.T) {
 	j.Mark("a", "1")
 	for i := 0; i < 3; i++ {
 		j.Attempt = i
-		if err := j.Write(dir); err != nil {
+		if err := j.Commit(dir); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -132,7 +132,7 @@ func TestJournalRejectsUnsafeNames(t *testing.T) {
 			t.Errorf("ReadJournal(%q,%q) accepted", c[0], c[1])
 		}
 		j := &Journal{V: 1, Host: c[0], Op: c[1]}
-		if err := j.Write(dir); err == nil {
+		if err := j.Commit(dir); err == nil {
 			t.Errorf("Write(%q,%q) accepted", c[0], c[1])
 		}
 	}
@@ -181,7 +181,7 @@ func TestJournalWriteCreatesTheChainAndReadsBack(t *testing.T) {
 			t.Fatal(err)
 		}
 		j.Mark("a", op)
-		if err := j.Write(dir); err != nil {
+		if err := j.Commit(dir); err != nil {
 			t.Fatalf("Write %s: %v", op, err)
 		}
 		back, err := ReadJournal(dir, "h", op)
@@ -204,7 +204,7 @@ func TestJournalWriteUnwritableParentErrorsCleanly(t *testing.T) {
 	}
 	defer os.Chmod(filepath.Join(dir, ".moves"), 0o700)
 	j := &Journal{Host: "h", Op: "op"}
-	if err := j.Write(dir); err == nil {
+	if err := j.Commit(dir); err == nil {
 		t.Fatal("Write under an unwritable parent succeeded")
 	}
 	if _, err := os.Stat(JournalDir(dir, "h", "op")); err == nil {

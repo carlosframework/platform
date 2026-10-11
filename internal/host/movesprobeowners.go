@@ -127,6 +127,12 @@ type movesProbeOwners struct {
 	Release func(ctx context.Context, rt registry.Route, version string, work hostwrite.Work) error
 	NewID   func() string
 	Now     func() time.Time
+	// Page pages an operator for a refused start check, once per op
+	// (movespaging.go, §13): PageOperator once claim Plan 10 registers this
+	// owner set; nil, nothing pages.
+	Page func(ctx context.Context, level, subject, body string) error
+	// pageWarned is the pages warned unsent for want of a pager.
+	pageWarned sync.Map
 
 	mu        sync.Mutex
 	published map[string]ClaimPublicationReceipt
@@ -857,7 +863,14 @@ func (m *movesProbeOwners) startCheck(ctx context.Context, o hostclaim.Observed,
 	if err != nil {
 		return err
 	}
-	return moves.StartCheck(fresh.Claim, marker, files, db)
+	if err := moves.StartCheck(fresh.Claim, marker, files, db); err != nil {
+		// A refused start check pages an operator once per op (§13,
+		// movespaging.go), and the agent's log says what became of the page.
+		op := fresh.Claim.Op.ID
+		pagingLogf("moves: %s: %s refused to start %s for %s (%s): %v", o.Host, m.Box, o.Host, op, m.pageStartRefused(ctx, o.Host, op), err)
+		return err
+	}
+	return nil
 }
 
 // readMarker is the location's current generation.json, nil when absent.
@@ -1100,19 +1113,27 @@ func (m *movesProbeOwners) filesDigest(host string) (string, error) {
 func (m *movesProbeOwners) recordFilesDigest(host, op, g, digest string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	j, err := moves.ReadJournal(m.DataDir, host, op)
-	if err != nil {
-		return err
-	}
-	if have, ok := j.Steps[filesPlainStep+g]; ok {
-		if have != digest {
-			return fmt.Errorf("%w: generation %s recorded other files", hostbox.ErrChanged, g)
+	// Under the journal's one lock (moves.UpdateJournal): the landing's pass
+	// and the paging rules write this journal too.
+	err := moves.UpdateJournal(m.DataDir, host, op, func(j *moves.Journal) error {
+		if have, ok := j.Steps[filesPlainStep+g]; ok {
+			if have != digest {
+				return fmt.Errorf("%w: generation %s recorded other files", hostbox.ErrChanged, g)
+			}
+			return errJournalUnchanged
 		}
+		j.Mark(filesPlainStep+g, digest)
+		return nil
+	})
+	if errors.Is(err, errJournalUnchanged) {
 		return nil
 	}
-	j.Mark(filesPlainStep+g, digest)
-	return j.Write(m.DataDir)
+	return err
 }
+
+// errJournalUnchanged ends a moves.UpdateJournal that has nothing to write;
+// its caller treats it as success.
+var errJournalUnchanged = errors.New("moves journal: nothing to write")
 
 // recordedFilesDigest is generation g's recorded files digest: the move id's
 // is the source's stopped baseline the landing installed (Move.Source.Files);

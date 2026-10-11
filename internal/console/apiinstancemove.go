@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -147,21 +148,68 @@ const moveScopedHolder = "the instance keeps its data under a per-incarnation pa
 // move in flight answers 200 {"state":"none"} so a poller needs no 404
 // branch. Target carries the same NAME the caller used — the home code is
 // un-normalized on the way out (see homeRegionOut).
+//
+// With CARLOS_MOVES_PHASE1 on (Plan 6 Task 2, preflight L2 and L4) the view
+// also carries the in-flight move's id, the outcome the last close left on
+// the record (D11's last), and the Phase 1 marker, so a CLI can bind its
+// wait to the move it requested and can tell a Phase 1 console from a
+// legacy one before it sends anything. None of the three reveals anything
+// the state did not, so every caller of the flat view sees them, the
+// Instance-role token included (M18). With the switch off they are absent
+// and the bytes are main's.
 type moveView struct {
-	State     string `json:"state"`
-	Target    string `json:"target,omitempty"`
-	UpdatedAt int64  `json:"updated_at,omitempty"`
+	State     string                 `json:"state"`
+	Target    string                 `json:"target,omitempty"`
+	UpdatedAt int64                  `json:"updated_at,omitempty"`
+	ID        string                 `json:"id,omitempty"`
+	Last      *provision.MoveOutcome `json:"last,omitempty"`
+	Protocol  string                 `json:"protocol,omitempty"`
+	// Phase is the step within the state (movePhase), so a poller reads
+	// detail=1 only when the state or the phase changes (preflight L19).
+	Phase string `json:"phase,omitempty"`
 }
 
+// movePhase is a move's phase as the flat view shows it: the cut's phase
+// while cutting, the landing's while landing, and the rollback's target and
+// source phases while rolling back. Other states have none.
+func movePhase(m *provision.MoveState) string {
+	switch m.State {
+	case provision.MoveCutting:
+		return m.CutPhase
+	case provision.MoveLanding:
+		return m.LandingPhase
+	case provision.MoveRollingBack:
+		if m.Rollback != nil {
+			return m.Rollback.TargetPhase + "/" + m.Rollback.SourcePhase
+		}
+	}
+	return ""
+}
+
+// moveProtocolPhase1 is the Phase 1 marker every move answer carries with
+// the switch on (preflight L4). The CLI refuses to send a mutation to a
+// console whose answer lacks it.
+const moveProtocolPhase1 = "phase1"
+
 func (s *Server) moveViewOf(rec *provision.Record) moveView {
-	if rec == nil || rec.Move == nil {
-		return moveView{State: "none"}
+	v := moveView{State: "none"}
+	if rec != nil && rec.Move != nil {
+		v = moveView{
+			State:     rec.Move.State,
+			Target:    s.homeRegionOut(rec.Move.To),
+			UpdatedAt: rec.Move.UpdatedAt.Unix(),
+		}
 	}
-	return moveView{
-		State:     rec.Move.State,
-		Target:    s.homeRegionOut(rec.Move.To),
-		UpdatedAt: rec.Move.UpdatedAt.Unix(),
+	if s.cfg.MovesEnabled {
+		v.Protocol = moveProtocolPhase1
+		if rec != nil {
+			if rec.Move != nil {
+				v.ID, v.Phase = rec.Move.ID, movePhase(rec.Move)
+			}
+			v.Last = rec.LastMove
+		}
 	}
+	return v
 }
 
 // armedCodes renders the armed half of an armedPlacements answer as the
@@ -254,12 +302,38 @@ func (s *Server) moveTransitionSaying(w http.ResponseWriter, r *http.Request, ac
 
 // handleAPIInstanceMoveStatus answers the poll: the flat view, "none" when
 // quiet — the tenant's freeze loop lives on this door.
+//
+// With the switch on (Plan 6 Task 2), an operator's GET with detail=1 gets
+// the detail answer (moveDetail); anyone else's gets the flat view, with no
+// error (M18). A committed landing whose claim has been converted to a
+// relocation (Paul's J3) answers state relocating in both, so the flat view
+// reads the claim while the record says committed, and only then. If that
+// read fails the flat view says what the record says; the poll goes on.
 func (s *Server) handleAPIInstanceMoveStatus(w http.ResponseWriter, r *http.Request) {
-	_, _, _, rec, ok := s.moveGate(w, r)
+	acct, app, host, rec, ok := s.moveGate(w, r)
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, s.moveViewOf(rec))
+	view := s.moveViewOf(rec)
+	if !s.cfg.MovesEnabled {
+		writeJSON(w, http.StatusOK, view)
+		return
+	}
+	if r.URL.Query().Get("detail") == "1" {
+		if _, isOp := s.moveOperator(r); isOp {
+			s.writeMoveDetail(w, r, acct, app, host, rec, view)
+			return
+		}
+	}
+	if rec.Move != nil && rec.Move.State == provision.MoveCommitted {
+		obs, err := hostclaim.Read(r.Context(), s.cfg.Releases, host)
+		if err != nil {
+			log.Printf("console: api instance move %s/%s/%s: status: claim read: %v", acct.Sqid, app, host, err)
+		} else if moveConvertedAfterCommit(rec, obs) {
+			view.State = provision.MoveRelocating
+		}
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) legacyHandleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Request) {
@@ -364,20 +438,30 @@ func (s *Server) moveOperatorGate(w http.ResponseWriter, r *http.Request) (acct 
 	if !gok {
 		return nil, "", "", nil, "", false
 	}
-	addr, ok = s.store.CLITokenAddress(bearer(r), time.Now())
+	addr, ok = s.moveOperator(r)
 	if !ok {
 		http.NotFound(w, r)
 		return nil, "", "", nil, "", false
+	}
+	return acct, app, host, rec, addr, true
+}
+
+// moveOperator reports whether the request presents an operator's own CLI
+// token, and whose. A service token, a member's token and an error reading
+// the operator flag are all "no" (the error is logged).
+func (s *Server) moveOperator(r *http.Request) (addr string, ok bool) {
+	addr, ok = s.store.CLITokenAddress(bearer(r), time.Now())
+	if !ok {
+		return "", false
 	}
 	isOp, err := s.store.IsOperator(addr)
 	if err != nil {
 		log.Printf("console: api instance move: is-operator %s: %v", addr, err)
 	}
 	if err != nil || !isOp {
-		http.NotFound(w, r)
-		return nil, "", "", nil, "", false
+		return "", false
 	}
-	return acct, app, host, rec, addr, true
+	return addr, true
 }
 
 // moveGuardOf is the guard a door derives from the record it read. A record
@@ -835,7 +919,12 @@ func (s *Server) handleAPIInstanceMoveCut(w http.ResponseWriter, r *http.Request
 // claim-side effect: the claim stays moving until the source's interim
 // abort deletes staging and releases it (hostclaim.ReleaseMove, Task 14).
 // A Legacy() record takes the legacy MoveAbort (F7(a)), the one transition
-// that accepts it.
+// that accepts it. Once the cut has started the answer is M-C13 (preflight
+// L5) on either console: without the host claim abortBeforeTheCut decides
+// it under the record's CAS; a host-claim console decides it from the record
+// the operator gate read, before claim Plan 10's typed grant
+// (claimConsoleMove), which after the seal would refuse with "the move
+// changed" (final review I5). A stuck move keeps the grant's own answer.
 func (s *Server) handleAPIInstanceMoveAbort(w http.ResponseWriter, r *http.Request) {
 	if !s.cfg.MovesEnabled {
 		s.legacyHandleAPIInstanceMoveAbort(w, r)
@@ -850,10 +939,50 @@ func (s *Server) handleAPIInstanceMoveAbort(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if s.cfg.HostClaim {
+		// A console without its claim runtime keeps HC5-N1 for every move
+		// (claimConsoleMove), and a record with no move keeps its refusal.
+		if a := s.cfg.ClaimAuthority; a != nil && a.Control != nil && rec.Move != nil && moveCutStarted(rec.Move) {
+			jsonError(w, http.StatusConflict, moveCutStartedSentence)
+			return
+		}
 		s.claimConsoleMove(w, r, acct, app, host, rec, hostops.ConsoleMoveAbort)
 		return
 	}
-	s.moveTransitionP1(w, r, acct, app, host, provision.MoveGuardedAbort(moveGuardOf(rec)), http.StatusAccepted)
+	s.moveTransitionP1(w, r, acct, app, host, abortBeforeTheCut(moveGuardOf(rec)), http.StatusAccepted)
+}
+
+// moveCutStartedSentence is M-C13, the abort door's answer once the cut has
+// started (preflight L5): the move then finishes forward or moves back by
+// itself, and an abort could only confuse the operator about which.
+const moveCutStartedSentence = "This move has started its cut. It will finish or move back on its own."
+
+// moveCutStarted is "past cutting/requested and not stuck": a cut past its
+// request (MoveGuardedAbort's own bar), a landing, a committed move, a
+// rollback or a revert. A stuck move keeps provision's refusal, and
+// relocating and aborting keep theirs.
+func moveCutStarted(m *provision.MoveState) bool {
+	switch m.State {
+	case provision.MoveCutting:
+		return m.CutPhase != provision.CutRequested
+	case provision.MoveLanding, provision.MoveCommitted, provision.MoveRollingBack, provision.MoveReverting:
+		return true
+	}
+	return false
+}
+
+// abortBeforeTheCut is MoveGuardedAbort that refuses with M-C13 when the
+// journal it is about to abort, this guard's move, has started its cut. It
+// decides on the record SetRecordMove reads under its CAS, not on the
+// door's earlier read, so a cut that advances in between is still M-C13.
+// Anything else is MoveGuardedAbort's own answer.
+func abortBeforeTheCut(g provision.MoveGuard) func(*provision.Record) error {
+	abort := provision.MoveGuardedAbort(g)
+	return func(rec *provision.Record) error {
+		if m := rec.Move; m != nil && m.ID == g.ID && m.Incarnation == g.Incarnation && moveCutStarted(m) {
+			return fmt.Errorf("%w: %s", provision.ErrMoveConflict, moveCutStartedSentence)
+		}
+		return abort(rec)
+	}
 }
 
 // handleAPIInstanceMoveResolve is the operator's door out of a stuck move
@@ -881,9 +1010,17 @@ func (s *Server) handleAPIInstanceMoveResolve(w http.ResponseWriter, r *http.Req
 		return
 	}
 	var req struct {
-		Retry bool `json:"retry"`
+		Retry       bool   `json:"retry"`
+		DeclareLost string `json:"declare_lost"`
 	}
 	if !readJSON(w, r, &req) {
+		return
+	}
+	// A console without the host claim cannot run the claim's loss protocol
+	// (claim Plan 10's inspect and declare): MV-N11, nothing written
+	// (preflight L7).
+	if req.DeclareLost != "" {
+		jsonError(w, http.StatusConflict, "declare-lost is not enabled in this deployment yet")
 		return
 	}
 	if !req.Retry {
@@ -944,7 +1081,9 @@ func (s *Server) claimMoveLoss(w http.ResponseWriter, r *http.Request, acct *Acc
 		writeJSON(w, http.StatusOK, in)
 		return
 	}
-	if err := a.DeclareMoveLoss(ctx, actor, acct.Sqid, app, host, box, *sub); err != nil {
+	if err := s.declareMoveLossLogged(ctx, acct.Sqid, app, host, *sub, func() error {
+		return a.DeclareMoveLoss(ctx, actor, acct.Sqid, app, host, box, *sub)
+	}); err != nil {
 		claimMoveLossFailed(w, acct, app, host, err)
 		return
 	}
@@ -1076,6 +1215,7 @@ func phase1Conflict(err error) string {
 		msg == "already aborting",
 		msg == "no move in flight",
 		msg == moveChangedSentence,
+		msg == moveCutStartedSentence,
 		// provision.RefusedCommitted, RefusedNotStuck and
 		// RefusedNothingToDeclare (TestPhase1ConflictPassesPlan4Refusals
 		// holds the literals to the constants).
@@ -1130,4 +1270,343 @@ func sourceEnrollment(r hostactors.Roster, box string) (string, bool) {
 		return "", false
 	}
 	return b.Enrollment, true
+}
+
+// ---- GET …/move?detail=1 (Plan 6 Task 2, spec §12) ----
+
+// moveDetail is the operator's detail answer: the flat view, unchanged, and
+// beside it the detail object. Everything in it is a record field, a claim
+// field, a report the boxes published for the CLI, or an object key: never
+// an evidence or log body, and never a launch environment value. The
+// console cannot tell an HMAC from a raw value of the same shape in a
+// malformed report, so neither report's env section passes any value: the
+// source's environment is names and kinds (moveSourceReport), and the
+// target's env input is blanked.
+type moveDetail struct {
+	moveView
+	Detail moveDetailBody `json:"detail"`
+}
+
+type moveDetailBody struct {
+	// Move is the record's journal as read; nil when no move is in flight.
+	Move *provision.MoveState `json:"move,omitempty"`
+	// Claim is the host claim's operation; nil when the host has no claim.
+	Claim *moveClaimView `json:"claim,omitempty"`
+	// TargetReport and SourceReport are the reports under the move's report
+	// prefix, nil when absent or unreadable as a report.
+	TargetReport *moves.TargetReport `json:"target_report,omitempty"`
+	SourceReport *moveSourceReport   `json:"source_report,omitempty"`
+	// Evidence names the stop evidence the record points at, by key.
+	Evidence moveEvidenceKeys `json:"evidence"`
+	// Log is every key under the move's log/ prefix, sorted (preflight L26:
+	// a move writes a few dozen; the CLI reads bodies only on demand).
+	Log []string `json:"log"`
+	// Timings are a closed move's timings against their budgets (Plan 6
+	// Task 4, moves.Timings), in seconds: the timing fields of its done or
+	// rolled_back log entry and nothing else of it, as the entry's writer
+	// worked them out from the record's journal. Absent until that entry
+	// is logged.
+	Timings map[string]float64 `json:"timings,omitempty"`
+	// WaitingForBox is the region a relocating move waits on for a live
+	// enrolled box (M-C22), empty otherwise and when it cannot be told.
+	WaitingForBox string `json:"waiting_for_box,omitempty"`
+	// From is the move's origin and Region the record's region now, each
+	// named as the caller names it (homeRegionOut), so the CLI's sentences
+	// (M-C1, M-C7, M-C9) never print the record's "" for the home.
+	From   string `json:"from,omitempty"`
+	Region string `json:"region"`
+}
+
+// moveSourceReport is the source report with its environment replaced by
+// one entry per variable: the name and its T3 kind (moves.Class). The
+// report's Env (per-name HMACs and their digest) is shadowed by this Env
+// and never encoded.
+type moveSourceReport struct {
+	moves.SourceReport
+	Env []moveEnvEntry `json:"env"`
+}
+
+// moveEnvEntry is a launch environment variable as the detail shows it. The
+// reports compare values only by HMAC and record no per-name result, so
+// the kind is all there is to say beside the name.
+type moveEnvEntry struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+}
+
+// sourceReportWithoutValues is the source report as the detail shows it.
+func sourceReportWithoutValues(r moves.SourceReport) *moveSourceReport {
+	names := make([]string, 0, len(r.Env.Vars))
+	for name := range r.Env.Vars {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	out := &moveSourceReport{Env: make([]moveEnvEntry, 0, len(names))}
+	for _, name := range names {
+		out.Env = append(out.Env, moveEnvEntry{Name: name, Kind: moves.Class(name)})
+	}
+	r.Env = moves.EnvReport{}
+	out.SourceReport = r
+	return out
+}
+
+// moveClaimView is the claim operation's shape and nothing else (no journal,
+// no holder). Target is the move's target box, Intent["target"], which M-C10
+// names (preflight L28).
+type moveClaimView struct {
+	Kind         string   `json:"kind"`
+	Phase        string   `json:"phase,omitempty"`
+	Exec         string   `json:"exec,omitempty"`
+	Participants []string `json:"participants,omitempty"`
+	Target       string   `json:"target,omitempty"`
+}
+
+// moveEvidenceKeys are the stop evidence keys the record carries: the
+// source's (Move.Source.Evidence, written at stopped) and the target's
+// (Move.Rollback.Evidence, written when a rollback released it).
+type moveEvidenceKeys struct {
+	Source string `json:"source,omitempty"`
+	Target string `json:"target,omitempty"`
+}
+
+// moveRelocationRegion is the region of a relocating claim operation that
+// belongs to this record's move (the same holder incarnation), and whether
+// there is one.
+func moveRelocationRegion(rec *provision.Record, obs hostclaim.Observed) (string, bool) {
+	if rec == nil || rec.Move == nil || obs.Absent || obs.Claim == nil || obs.Claim.Holder == nil {
+		return "", false
+	}
+	c := obs.Claim
+	if c.Op.Kind != hostclaim.KindRelocating || c.Holder.Incarnation != rec.Move.Incarnation || c.Op.Intent["region"] == "" {
+		return "", false
+	}
+	return c.Op.Intent["region"], true
+}
+
+// moveConvertedAfterCommit is Paul's J3 as the status door sees it: the
+// record says committed and the claim is relocating this incarnation in the
+// move's target region, because the target was terminated after the commit.
+// The door answers relocating for it.
+func moveConvertedAfterCommit(rec *provision.Record, obs hostclaim.Observed) bool {
+	region, ok := moveRelocationRegion(rec, obs)
+	return ok && rec.Move.State == provision.MoveCommitted && region == rec.Move.To
+}
+
+// writeMoveDetail answers an operator's detail=1. The claim read and the
+// report and log reads fail closed with a fixed sentence; a report that does
+// not parse is left out, as the boxes treat it (no report). The region
+// check behind waiting_for_box never fails the answer: when it cannot tell,
+// the field is left out and the state still says relocating.
+func (s *Server) writeMoveDetail(w http.ResponseWriter, r *http.Request, acct *Account, app, host string, rec *provision.Record, view moveView) {
+	ctx := r.Context()
+	obs, err := hostclaim.Read(ctx, s.cfg.Releases, host)
+	if err != nil {
+		log.Printf("console: api instance move %s/%s/%s: detail: claim read: %v", acct.Sqid, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not read the host claim")
+		return
+	}
+	out := moveDetail{moveView: view, Detail: moveDetailBody{Move: rec.Move, Log: []string{}, Region: s.homeRegionOut(rec.Region)}}
+	if rec.Move != nil {
+		out.Detail.From = s.homeRegionOut(rec.Move.From)
+	}
+	if !obs.Absent && obs.Claim != nil {
+		op := obs.Claim.Op
+		out.Detail.Claim = &moveClaimView{Kind: op.Kind, Phase: op.Phase, Exec: op.Exec, Participants: op.Participants, Target: op.Intent["target"]}
+	}
+	if m := rec.Move; m != nil {
+		if m.Source != nil {
+			out.Detail.Evidence.Source = m.Source.Evidence
+		}
+		if m.Rollback != nil {
+			out.Detail.Evidence.Target = m.Rollback.Evidence
+		}
+	}
+	// The reports and the log of the move in flight, or of the last one to
+	// close. A legacy journal has no id and so no report prefix.
+	opID := ""
+	if rec.Move != nil {
+		opID = rec.Move.ID
+	} else if rec.LastMove != nil {
+		opID = rec.LastMove.ID
+	}
+	if provision.ValidMoveID(opID) {
+		prefix := moves.ReportPrefix(rec.Account, rec.App, rec.Host, opID)
+		var target moves.TargetReport
+		var source moves.SourceReport
+		tok, terr := s.readMoveReport(ctx, moves.TargetReportKey(prefix), &target)
+		sok, serr := s.readMoveReport(ctx, moves.SourceReportKey(prefix), &source)
+		keys, lerr := s.cfg.Releases.List(ctx, prefix+"log/")
+		if err := errors.Join(terr, serr, lerr); err != nil {
+			log.Printf("console: api instance move %s/%s/%s: detail: reports of %s: %v", acct.Sqid, app, host, opID, err)
+			jsonError(w, http.StatusBadGateway, "could not read the move's reports. try again")
+			return
+		}
+		if tok {
+			target.Inputs.EnvReport = ""
+			out.Detail.TargetReport = &target
+		}
+		if sok {
+			out.Detail.SourceReport = sourceReportWithoutValues(source)
+		}
+		slices.Sort(keys)
+		out.Detail.Log = append(out.Detail.Log, keys...)
+		if rec.Move == nil && rec.LastMove != nil {
+			timings, err := s.readMoveTimings(ctx, prefix, rec.LastMove.Outcome)
+			if err != nil {
+				log.Printf("console: api instance move %s/%s/%s: detail: timings of %s: %v", acct.Sqid, app, host, opID, err)
+				jsonError(w, http.StatusBadGateway, "could not read the move's reports. try again")
+				return
+			}
+			out.Detail.Timings = timings
+		}
+	}
+	if (rec.Move != nil && rec.Move.State == provision.MoveRelocating) || moveConvertedAfterCommit(rec, obs) {
+		out.State = provision.MoveRelocating
+		// Any phase that runs on no box (starting, releasing and pinning
+		// today, hostclaim's validateRelocating) is waiting for one.
+		if region, ok := moveRelocationRegion(rec, obs); ok && obs.Claim.Op.Exec == "none" {
+			live, known := s.regionHasLiveBox(ctx, region)
+			if known && !live {
+				out.Detail.WaitingForBox = s.homeRegionOut(region)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// readMoveTimings is the timings a closed move's terminal log entry carries
+// (moves.TimingsOf over its Fields): nil for an outcome that carries none
+// (aborted), for an entry not logged yet, and for one that does not parse
+// (logged); an error when the read failed.
+func (s *Server) readMoveTimings(ctx context.Context, prefix, outcome string) (map[string]float64, error) {
+	if outcome != "done" && outcome != "rolled_back" {
+		return nil, nil
+	}
+	var ev moves.LogEvent
+	ok, err := s.readMoveReport(ctx, moves.LogKeyFor(prefix, outcome), &ev)
+	if !ok || err != nil {
+		return nil, err
+	}
+	if t := moves.TimingsOf(ev.Fields); len(t) > 0 {
+		return t, nil
+	}
+	return nil, nil
+}
+
+// readMoveReport reads one report: (false, nil) when it is absent or does
+// not parse (logged), an error when the read failed.
+func (s *Server) readMoveReport(ctx context.Context, key string, into any) (bool, error) {
+	body, _, err := s.cfg.Releases.Get(ctx, key)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", key, err)
+	}
+	if err := json.Unmarshal(body, into); err != nil {
+		log.Printf("console: move report %s does not parse: %v", key, err)
+		return false, nil
+	}
+	return true, nil
+}
+
+// regionHasLiveBox reports whether the region (record vocabulary) has a live
+// enrolled box, through the region HA contracts (Task 2 rulings, L18):
+// boxchoice.Eligible (eligibleBoxes) over the live edges snapshot, with the
+// roster read through hostactors.Directory, never directly. A roster entry
+// counts when it is active, has an enrollment, is in the region, and has no
+// termination fence; its placement and cloud are the roster's. The AWS
+// region is the one the code's eligible boxes publish (regionCands), as the
+// move door selects. known is false when the snapshot is incomplete or the
+// roster or a fence cannot be read or trusted: then nothing is concluded.
+func (s *Server) regionHasLiveBox(ctx context.Context, region string) (live, known bool) {
+	snap, err := s.liveEdges(ctx)
+	if err != nil || !snap.complete() {
+		log.Printf("console: move detail: the edges snapshot of %s is incomplete (%v)", region, err)
+		return false, false
+	}
+	dir := hostactors.Directory{Store: s.cfg.Releases, PublicKey: s.cfg.ReleasePub, Bucket: s.cfg.Bucket}
+	o, err := dir.Read(ctx)
+	if err != nil {
+		log.Printf("console: move detail: host roster: %v", err)
+		return false, false
+	}
+	now := time.Now()
+	roster := map[string]rosterBox{}
+	for ref, b := range o.Roster.Boxes {
+		if b.State != "active" || b.Enrollment == "" || s.homeRegionIn(b.Region) != region {
+			continue
+		}
+		fenced, err := dir.TerminationFence(ctx, o, ref, now)
+		if err != nil {
+			log.Printf("console: move detail: termination fence of %s: %v", ref, err)
+			return false, false
+		}
+		if !fenced {
+			roster[ref] = rosterBox{Placement: b.Region, Cloud: b.Cloud}
+		}
+	}
+	aws := ""
+	for _, c := range s.regionCands(snap) {
+		if c.Code == region {
+			aws = c.AWSRegion
+		}
+	}
+	return len(eligibleBoxes(snap, roster, region, aws, s.cfg.HomeRegion, s.expectedSecretsFP(), nil)) > 0, true
+}
+
+// ---- the delete door during a move (Plan 6 Task 2b, preflight L6) ----
+
+// moveDeleteRefusal is M-C19, what the delete door says for a host that is
+// being moved.
+func moveDeleteRefusal(host string) string {
+	return host + " is being moved. Delete it after the move finishes, or abort the move first."
+}
+
+// moveClaimKinds are the claim operations a move runs under. A relocating
+// operation is a move's only when the record still journals the move (a
+// region HA relocation of its own is not one).
+var moveClaimKinds = map[string]bool{hostclaim.KindMoving: true, hostclaim.KindLanding: true, hostclaim.KindReverting: true, hostclaim.KindRestoring: true}
+
+// refuseDeleteDuringMove is the delete door's move check, with the switch
+// on: before any retire effect, a host that is being moved answers 409
+// M-C19 and nothing is written. On a console without the host claim that is
+// a record carrying a move (any state, legacy included); on a host-claim
+// console it is a claim whose operation is a move's. The claim would refuse
+// the retire anyway; this check only says why, before the retire registers
+// anything. A record that is not there is main's idempotent delete. A read
+// that fails is a 502 (HC5-N3), never a pass. It reports whether it
+// answered.
+func (s *Server) refuseDeleteDuringMove(ctx context.Context, w http.ResponseWriter, acct, app, host string) bool {
+	if !s.cfg.MovesEnabled {
+		return false
+	}
+	rec, err := provision.GetRecord(ctx, s.cfg.Releases, acct, app, host)
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if err != nil {
+		log.Printf("console: api instances delete %s/%s/%s: move check: record: %v", acct, app, host, err)
+		jsonError(w, http.StatusBadGateway, "could not read the instance")
+		return true
+	}
+	moving := rec.Move != nil
+	if s.cfg.HostClaim {
+		obs, err := hostclaim.Read(ctx, s.cfg.Releases, host)
+		if err != nil {
+			log.Printf("console: api instances delete %s/%s/%s: move check: claim: %v", acct, app, host, err)
+			jsonError(w, http.StatusBadGateway, "could not read the instance")
+			return true
+		}
+		kind := ""
+		if !obs.Absent && obs.Claim != nil {
+			kind = obs.Claim.Op.Kind
+		}
+		moving = moveClaimKinds[kind] || (kind == hostclaim.KindRelocating && rec.Move != nil)
+	}
+	if !moving {
+		return false
+	}
+	jsonError(w, http.StatusConflict, moveDeleteRefusal(host))
+	return true
 }

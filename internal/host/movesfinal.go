@@ -242,7 +242,7 @@ func (f *sourceFinal) fault(point string) error {
 // mark journals a step durably, then passes its fault point.
 func (f *sourceFinal) mark(step, value string) error {
 	f.j.Mark(step, value)
-	if err := f.j.Write(f.cfg().DataDir); err != nil {
+	if err := f.j.Commit(f.cfg().DataDir); err != nil {
 		return err
 	}
 	return f.fault("after-" + step)
@@ -326,7 +326,7 @@ func (f *sourceFinal) run(ctx context.Context) error {
 		// (sweepFinalJournals).
 		if j.Steps[finalStepParked] != "pending" {
 			j.Mark(finalStepParked, "pending")
-			if err := j.Write(cfg.DataDir); err != nil {
+			if err := j.Commit(cfg.DataDir); err != nil {
 				return err
 			}
 			if err := f.fault("after-source-parked-pending"); err != nil {
@@ -628,7 +628,7 @@ func (f *sourceFinal) deleteRow(ctx context.Context) error {
 		}
 		if f.j.Steps[finalStepRowDeleted] != "pending" {
 			f.j.Mark(finalStepRowDeleted, "pending")
-			if err = f.j.Write(cfg.DataDir); err != nil {
+			if err = f.j.Commit(cfg.DataDir); err != nil {
 				return
 			}
 			if err = f.fault("after-row-pending"); err != nil {
@@ -698,7 +698,11 @@ func (f *sourceFinal) configAck(ctx context.Context) error {
 // close needs it; this commit without the stamp is an error.
 func (f *sourceFinal) stampParked(ctx context.Context) error {
 	host := f.rec.Host
-	_, err := provision.SetRecordMove(ctx, f.s, f.rec.Account, f.rec.App, host, provision.MoveSourceParked(f.g, f.now()))
+	var pre provision.Record
+	after, err := provision.SetRecordMove(ctx, f.s, f.rec.Account, f.rec.App, host, observedMove(&pre, provision.MoveSourceParked(f.g, f.now())))
+	if err == nil {
+		f.w.logTransition(ctx, f.s, pre, *after)
+	}
 	if errors.Is(err, provision.ErrMoveConflict) {
 		fresh, gerr := provision.GetRecord(ctx, f.s, f.rec.Account, f.rec.App, host)
 		if gerr != nil {
@@ -845,7 +849,7 @@ func (w *movesWorker) sweepFinalJournal(dataDir, host, op string, recs []provisi
 	}
 	mark := func(step, value string) error {
 		j.Mark(step, value)
-		if err := j.Write(dataDir); err != nil {
+		if err := j.Commit(dataDir); err != nil {
 			return err
 		}
 		if fn := w.cfg.finalFault; fn != nil {

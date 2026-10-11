@@ -2,8 +2,10 @@ package console
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -177,7 +179,7 @@ func decideMoveRecovery(in moveRecoveryInput) moveRecoveryDecision {
 	if m.State == provision.MoveRollingBack && rb != nil && rb.ReleaseDeadline != nil && in.Now.After(*rb.ReleaseDeadline) && rb.TargetPhase == provision.RbTargetReleasing {
 		d.Pages = append(d.Pages, movePageReleaseDeadline)
 	}
-	if m.State == provision.MovePreparing && !m.RequestedAt.IsZero() && !in.Now.Before(preparingSince(m).Add(movePreparingPage)) {
+	if m.State == provision.MovePreparing && !m.RequestedAt.IsZero() && !in.Now.Before(moves.PreparingSince(m).Add(movePreparingPage)) {
 		d.Pages = append(d.Pages, movePagePreparing)
 	}
 	owed := owedUnderOp(c, op.ID, nil)
@@ -215,23 +217,11 @@ func decideMoveRecovery(in moveRecoveryInput) moveRecoveryDecision {
 	return d
 }
 
-// preparingSince is where a preparing move's clocks run from: the later of
-// its request and its readiness (moves.AbortDue's base, K18).
-func preparingSince(m *provision.MoveState) time.Time {
-	from := m.RequestedAt
-	if m.ReadyAt != nil && m.ReadyAt.After(from) {
-		from = *m.ReadyAt
-	}
-	return from
-}
-
 // moveDeadlinePassed is the grant's deadline rule: the earlier of the cut and
-// landing deadlines (J11) is behind now.
+// landing deadlines (J11, provision.LandingDeadlineOf, the box's own rule) is
+// behind now.
 func moveDeadlinePassed(m *provision.MoveState, now time.Time) bool {
-	deadline := m.CutDeadline
-	if l := m.LandingDeadline; l != nil && (deadline == nil || l.Before(*deadline)) {
-		deadline = l
-	}
+	deadline, _ := provision.LandingDeadlineOf(m)
 	return deadline != nil && now.After(*deadline)
 }
 
@@ -327,11 +317,43 @@ func (s *Server) movesRecovery(ctx context.Context, g *hostops.MoveRecoveryGrant
 			return err
 		}
 		log.Printf("console: moves: %s: move %s is still preparing after %s; aborted", o.Host, o.OpID, moves.AbortAfter)
+		if t, ok := abortTransition(rec); ok {
+			s.queueMoveLog(o, t, now)
+		}
 		return nil
 	case moveActClaim:
-		return g.Claim(ctx, d.Claim)
+		if d.Claim == hostops.RecoveryMoveRelease {
+			// claim_released is published only from a release that
+			// happened: queued unconfirmed now, confirmed once the release
+			// succeeds (a crash between the two is settled by the drainer,
+			// from the claim).
+			s.queueMoveLogAs(o, claimTransition(o, rec, "claim_released", "claim-released"), now, false)
+			if f := s.moveReleaseFault; f != nil {
+				if err := f(); err != nil {
+					return err
+				}
+			}
+		}
+		if err := g.Claim(ctx, d.Claim); err != nil {
+			return err
+		}
+		switch d.Claim {
+		case hostops.RecoveryMoveRelease:
+			if err := s.store.ConfirmMoveLog(o.Host, o.OpID, "claim-released"); err != nil {
+				log.Printf("console: moves: %s: the release of move %s is not confirmed in its log outbox (the drainer settles it from the claim): %v", o.Host, o.OpID, err)
+			}
+		case hostops.RecoveryMoveRollback:
+			s.queueMoveLog(o, claimTransition(o, rec, "claim_rollback", "claim-rollback"), now)
+		}
+		return nil
 	case moveActRecord:
-		return g.Record(ctx, d.Record)
+		if err := g.Record(ctx, d.Record); err != nil {
+			return err
+		}
+		if t, ok := g.Transition(); ok {
+			s.queueMoveLog(o, t, now)
+		}
+		return nil
 	case moveActStampLost:
 		if s.stampLostMoveTarget == nil {
 			return hostops.ErrContract
@@ -345,6 +367,9 @@ func (s *Server) movesRecovery(ctx context.Context, g *hostops.MoveRecoveryGrant
 			return err
 		}
 		log.Printf("console: moves: %s: move %s closed by the console (%s); the release follows", o.Host, o.OpID, d.Record)
+		if t, ok := g.Transition(); ok {
+			s.queueMoveLog(o, t, now)
+		}
 		s.pageMove(ctx, movePageCloseOverdue, o, c, rec, now)
 		return nil
 	case moveActAbortOverdue:
@@ -513,4 +538,327 @@ func moveAbortOverduePage(host, id, to, box string) (subject, body string) {
 	body = fmt.Sprintf("The abort of the move %s of %s has nothing left to park in %s, and %s has not closed it. %s closes it once it has removed the move's snapshots from its own bucket. Check %s.",
 		id, host, to, box, box, box)
 	return subject, body
+}
+
+// The move log of the console's own move writes (Plan 6 Task 3; fix round 3,
+// ruling 1): the closes, the landing deadline's rollback, the six-hour abort,
+// and the claim's rollback and release. Each entry is named as a box's write
+// of the same transition would be (moves.TransitionOf), from the write's own
+// evidence (the grant's Transition, or the record the pass acted on), and
+// carries the console as its actor; the console has no member sink.
+//
+// The release's own entry (claim_released) is published only from a release
+// that happened (ruling 2): queued unconfirmed before g.Claim and confirmed
+// after it succeeds; the drainer settles a row left unconfirmed (a failed
+// release, or a crash before the confirm) from the claim. A declared loss of
+// a move's target (declared_lost) is the console's too, from either door
+// that performs the declaration, in the same two phases (final review I4,
+// declareMoveLossLogged); the drainer settles its unconfirmed row from the
+// loss the claim records (settleDeclaredLost).
+//
+// An entry is queued in the console's outbox (move_log_outbox) with its
+// exact bytes and its report prefix, and the recovery pass's drainer
+// (drainMoveLog) delivers it, once a pass, whatever its move has done since:
+// independent of any grant (spent by the time the entry exists) and of the
+// claim's release, which never waits for the log. A row whose write fails
+// is retried with backoff, indefinitely, and warned of once in the journal
+// when it is an hour old. A confirmed row the writer refuses outright is
+// held, never deleted: kept, not retried and warned of once, until its
+// incarnation is retired or purged (PurgeMoveLogIncarnation). A release of a start never applied is not logged:
+// the record never named that move.
+
+// moveLogWarnAfter is the age at which an undelivered entry is warned of.
+const moveLogWarnAfter = time.Hour
+
+// moveLogDrainBatch bounds one pass's deliveries.
+const moveLogDrainBatch = 256
+
+// moveLogBackoff is the wait after a row's attempts-th failure: 30 seconds,
+// doubling, at most an hour.
+func moveLogBackoff(attempts int) time.Duration {
+	d := 30 * time.Second
+	for i := 1; i < attempts && d < time.Hour; i++ {
+		d *= 2
+	}
+	return min(d, time.Hour)
+}
+
+// moveLogEntry is the console's entry for t.
+func moveLogEntry(o hostops.ConsoleMoveObservation, t moves.Transition, now time.Time) ([]byte, error) {
+	return json.Marshal(moves.LogEvent{V: 1, Op: t.Op, Host: o.Host, Event: t.Event, Identity: t.Identity, Actor: "console", At: now.UTC(), Fields: t.Fields})
+}
+
+// queueMoveLog queues the entry for t, for the drainer.
+func (s *Server) queueMoveLog(o hostops.ConsoleMoveObservation, t moves.Transition, now time.Time) {
+	s.queueMoveLogAs(o, t, now, true)
+}
+
+// queueMoveLogAs queues the entry for t, confirmed or not: the drainer
+// delivers a confirmed entry, and settles an unconfirmed one from the claim
+// (settleUnconfirmed). The row is bound to the incarnation t's evidence
+// carried, which must be the grant's move and instance.
+func (s *Server) queueMoveLogAs(o hostops.ConsoleMoveObservation, t moves.Transition, now time.Time, confirmed bool) {
+	if err := s.queueMoveLogErr(o, t, now, confirmed); err != nil {
+		log.Printf("console: moves: %s: the log of move %s at %s is lost: %v", o.Host, o.OpID, t.Identity, err)
+	}
+}
+
+// queueMoveLogErr is queueMoveLogAs, answering whether the row is queued:
+// for a caller that must not act unless it is (declareMoveLossLogged).
+func (s *Server) queueMoveLogErr(o hostops.ConsoleMoveObservation, t moves.Transition, now time.Time, confirmed bool) error {
+	if t.Op != o.OpID || t.Incarnation != o.Incarnation {
+		return fmt.Errorf("the entry names move %s of incarnation %q, not move %s of %q", t.Op, t.Incarnation, o.OpID, o.Incarnation)
+	}
+	body, err := moveLogEntry(o, t, now)
+	if err != nil {
+		return err
+	}
+	return s.store.QueueMoveLog(o.Host, o.OpID, t.Identity, t.Incarnation, body, confirmed, now)
+}
+
+// claimRootKey is the root public key the claim runtime signs with, which
+// the move loss challenges and records verify under; nil without the
+// runtime.
+func (s *Server) claimRootKey() ed25519.PublicKey {
+	if a := s.cfg.ClaimAuthority; a != nil {
+		return a.Signer.RootPublicKey()
+	}
+	return nil
+}
+
+// confirmMoveLog confirms t's entry once the write it names succeeded. The
+// row is queued again, confirmed, in case a pass dropped the unconfirmed one
+// in between (settleDeclaredLost drops a row whose loss is not committed
+// yet), and then marked confirmed if it was there already.
+func (s *Server) confirmMoveLog(o hostops.ConsoleMoveObservation, t moves.Transition, now time.Time) {
+	s.queueMoveLogAs(o, t, now, true)
+	if err := s.store.ConfirmMoveLog(o.Host, o.OpID, t.Identity); err != nil {
+		log.Printf("console: moves: %s: the log of move %s at %s is not confirmed in its log outbox (the drainer settles it): %v", o.Host, o.OpID, t.Identity, err)
+	}
+}
+
+// declareMoveLossLogged runs one declaration of a move's lost target
+// (declare, the configured authority's DeclareMoveLoss) with its move log
+// entry, declared_lost (final review I4): queued unconfirmed before the
+// declaration, from the record as the door reads it, and confirmed once the
+// declaration succeeds. The declaration moves the target on from lost to
+// released within the request, so the box's pass may never see it lost; the
+// console that performed it is the entry's producer. A record that cannot be
+// read, or a row that cannot be queued, refuses the declaration: an
+// operator's action fails closed rather than leave no retry for its entry
+// (final re-review 1, I4).
+func (s *Server) declareMoveLossLogged(ctx context.Context, account, app, host string, sub hostfence.Submission, declare func() error) error {
+	var (
+		o      hostops.ConsoleMoveObservation
+		t      moves.Transition
+		logged bool
+	)
+	rec, err := provision.GetRecord(ctx, s.cfg.Releases, account, app, host)
+	if err != nil {
+		// Fail closed (final re-review 1, I4): a declaration whose entry
+		// cannot be queued is not made.
+		return fmt.Errorf("moves: the declared loss cannot be queued in the move log: the record cannot be read: %w", err)
+	}
+	// Only a declaration whose signed consequence is the loss of this move's
+	// target is declared_lost; a destroyed-local-only one changes no move
+	// state and logs nothing (final re-review 1, N1).
+	if op, inc, ok := hostops.DeclaresMoveTargetLoss(s.claimRootKey(), sub); ok && rec.Move != nil && op == rec.Move.ID && inc == rec.Move.Incarnation {
+		if t, logged = moves.DeclaredLost(rec.Move); logged {
+			o = hostops.ConsoleMoveObservation{Host: host, OpID: rec.Move.ID, Incarnation: rec.Move.Incarnation}
+			if err := s.queueMoveLogErr(o, t, s.movesNow(), false); err != nil {
+				return fmt.Errorf("moves: the declared loss cannot be queued in the move log: %w", err)
+			}
+		}
+	}
+	if err := declare(); err != nil {
+		return err
+	}
+	if logged {
+		s.confirmMoveLog(o, t, s.movesNow())
+	}
+	return nil
+}
+
+// drainMoveLog is the Recovery.MoveLogs hook: every due row of the outbox,
+// delivered through the pass's writer.
+func (s *Server) drainMoveLog(ctx context.Context, lw *hostops.MoveLogWriter) error {
+	now := s.movesNow()
+	rows, err := s.store.MoveLogDue(now, moveLogDrainBatch)
+	if err != nil {
+		return fmt.Errorf("moves: the log outbox: %w", err)
+	}
+	for _, r := range rows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !r.Confirmed {
+			deliver, wait := s.settleUnconfirmed(ctx, r)
+			if wait != nil {
+				s.retryMoveLog(r, now, wait)
+			}
+			if !deliver {
+				continue
+			}
+		}
+		s.deliverMoveLog(ctx, lw, r, now)
+	}
+	return nil
+}
+
+// settleUnconfirmed settles a row queued for a release that was not yet
+// confirmed, from the host's claim: released for the row's move, it is
+// confirmed (deliver); still the move's, or the claim unreadable, it waits
+// (wait says why, and it takes a failed delivery's backoff and warning, so
+// it rotates out of the batch); anything else, it is dropped with a journal
+// line.
+func (s *Server) settleUnconfirmed(ctx context.Context, r MoveLogPendingEntry) (deliver bool, wait error) {
+	if r.Name == moves.DeclaredLostIdentity {
+		return s.settleDeclaredLost(ctx, r)
+	}
+	o, err := hostclaim.Read(ctx, s.cfg.Releases, r.Host)
+	if err != nil {
+		return false, fmt.Errorf("unconfirmed, and the claim cannot be read: %w", err)
+	}
+	switch {
+	case !o.Absent && o.Claim != nil && hostclaim.RequireReleasedMove(r.Op)(o.Claim) == nil:
+		if err := s.store.ConfirmMoveLog(r.Host, r.Op, r.Name); err != nil {
+			return false, fmt.Errorf("unconfirmed: %w", err)
+		}
+		return true, nil
+	case !o.Absent && o.Claim != nil && o.Claim.Op.ID == r.Op:
+		return false, errors.New("unconfirmed: the claim still holds the move")
+	}
+	log.Printf("console: moves: %s: the log of move %s at %s was never confirmed and the claim no longer holds the move; dropped", r.Host, r.Op, r.Name)
+	if err := s.store.SettleMoveLog(r.Host, r.Op, r.Name); err != nil {
+		log.Printf("console: moves: %s: the log outbox of move %s: %v", r.Host, r.Op, err)
+	}
+	return false, nil
+}
+
+// settleDeclaredLost settles an unconfirmed declared_lost row (final review
+// I4; final re-review 1) from the claim. A committed loss of the move's
+// target, in the claim's loss_refs (which the declaration's claim CAS writes
+// as it commits, and nothing removes), confirms the row (deliver). While the
+// move can still be declared lost (the claim's op is still the move, not
+// released to serving) the row is kept, however long, with the failed
+// delivery's backoff and its one warning. It is dropped only once the claim
+// shows the move closed or released with no such loss, or the instance's
+// incarnation gone (no claim, or another holder); the incarnation's purge
+// deletes it too (PurgeMoveLogIncarnation). The drop deletes only a row
+// still unconfirmed, so a declaration that confirmed its row after the claim
+// was read here keeps it. A claim or loss record that cannot be read waits.
+func (s *Server) settleDeclaredLost(ctx context.Context, r MoveLogPendingEntry) (deliver bool, wait error) {
+	o, err := hostclaim.Read(ctx, s.cfg.Releases, r.Host)
+	if err != nil {
+		return false, fmt.Errorf("unconfirmed, and the claim cannot be read: %w", err)
+	}
+	if f := s.moveLogSettleHook; f != nil {
+		f()
+	}
+	drop := func(why string) (bool, error) {
+		log.Printf("console: moves: %s: the log of move %s at %s was never confirmed and %s; dropped", r.Host, r.Op, r.Name, why)
+		if err := s.store.DropUnconfirmedMoveLog(r.Host, r.Op, r.Name); err != nil {
+			log.Printf("console: moves: %s: the log outbox of move %s: %v", r.Host, r.Op, err)
+		}
+		return false, nil
+	}
+	if o.Absent || o.Claim == nil || o.Claim.Holder == nil || o.Claim.Holder.Incarnation != r.Incarnation {
+		return drop("the claim no longer holds the instance it was queued for")
+	}
+	if len(o.Claim.LossRefs) > 0 {
+		pub := s.claimRootKey()
+		if len(pub) != ed25519.PublicKeySize {
+			return false, errors.New("unconfirmed, and there is no key to read the claim's loss records")
+		}
+		for _, id := range o.Claim.LossRefs {
+			l, err := hostclaim.ReadLossRecord(ctx, s.cfg.Releases, pub, id)
+			if errors.Is(err, hostclaim.ErrLossRecordAbsent) || errors.Is(err, hostclaim.ErrLossRecord) {
+				continue
+			}
+			if err != nil {
+				return false, fmt.Errorf("unconfirmed, and a loss record cannot be read: %w", err)
+			}
+			// Only a loss of the move's target, signed as such, is the
+			// row's evidence: a destroyed-local-only loss of the same op is
+			// not (final re-review 1, N1).
+			op, inc, target := hostops.MoveTargetLossOf(l.Record)
+			if !target || op != r.Op || inc != r.Incarnation || l.Record.Host != r.Host || l.Record.OpID != r.Op {
+				continue
+			}
+			if err := s.store.ConfirmMoveLog(r.Host, r.Op, r.Name); err != nil {
+				return false, fmt.Errorf("unconfirmed: %w", err)
+			}
+			return true, nil
+		}
+	}
+	if o.Claim.Op.ID == r.Op && o.Claim.Op.Kind != hostclaim.KindServing {
+		return false, errors.New("unconfirmed: no loss of the move's target has committed, and the move can still be declared lost")
+	}
+	return drop("the claim shows the move closed or released with no loss of its target")
+}
+
+// retryMoveLog moves a row's next attempt on after one that did not settle
+// it (why), and warns of it once in the journal when it is an hour old.
+func (s *Server) retryMoveLog(r MoveLogPendingEntry, now time.Time, why error) {
+	attempts, warned := r.Attempts+1, r.Warned
+	if !warned && now.Sub(r.QueuedAt) >= moveLogWarnAfter {
+		log.Printf("console: moves: warning: %s: the log of move %s at %s has been unwritten for over an hour: %v", r.Host, r.Op, r.Name, why)
+		warned = true
+	}
+	if err := s.store.RetryMoveLog(r.Host, r.Op, r.Name, attempts, now.Add(moveLogBackoff(attempts)), warned); err != nil {
+		log.Printf("console: moves: %s: the log outbox of move %s: %v", r.Host, r.Op, err)
+	}
+}
+
+// deliverMoveLog writes one row, and settles it or schedules its retry.
+func (s *Server) deliverMoveLog(ctx context.Context, lw *hostops.MoveLogWriter, r MoveLogPendingEntry, now time.Time) {
+	settle := func() {
+		if err := s.store.SettleMoveLog(r.Host, r.Op, r.Name); err != nil {
+			log.Printf("console: moves: %s: the log outbox of move %s: %v", r.Host, r.Op, err)
+		}
+	}
+	_, err := lw.WriteMoveLog(ctx, hostops.MoveLogEntry{Host: r.Host, Op: r.Op, Incarnation: r.Incarnation, Name: r.Name, Body: r.Body})
+	switch {
+	case err == nil:
+		settle()
+	case errors.Is(err, hostops.ErrMoveLogTaken):
+		log.Printf("console: moves: %s: the log of move %s at %s was written by another writer first", r.Host, r.Op, r.Name)
+		settle()
+	case errors.Is(err, hostops.ErrIdentity):
+		// The writer refuses it (its claim's incarnation or record no
+		// longer vouches for it: a later move's close, a recreation, a
+		// retirement outside the console's door). The row is never deleted
+		// for that: it is held, its bytes kept and no longer retried, until
+		// its incarnation's purge (final fix, ruling 1).
+		log.Printf("console: moves: warning: %s: the log of move %s at %s is held: the writer refuses it (%v); its entry is kept until its incarnation is purged", r.Host, r.Op, r.Name, err)
+		if herr := s.store.HoldMoveLog(r.Host, r.Op, r.Name); herr != nil {
+			log.Printf("console: moves: %s: the log outbox of move %s: %v", r.Host, r.Op, herr)
+		}
+	default:
+		s.retryMoveLog(r, now, err)
+	}
+}
+
+// abortTransition is the six-hour abort's entry: the record the pass acted
+// on, as the abort leaves it (aborting).
+func abortTransition(rec provision.Record) (moves.Transition, bool) {
+	if rec.Move == nil {
+		return moves.Transition{}, false
+	}
+	after, m := rec, *rec.Move
+	m.State = provision.MoveAborting
+	after.Move = &m
+	return moves.TransitionOf(rec, after)
+}
+
+// claimTransition is the entry for a claim write of the console's: the move's
+// regions and incarnation from the record the pass acted on (a closed
+// move's, from the grant's observation of the same instance).
+func claimTransition(o hostops.ConsoleMoveObservation, rec provision.Record, event, identity string) moves.Transition {
+	t := moves.Transition{Op: o.OpID, Event: event, Identity: identity, Incarnation: o.Incarnation}
+	if m := rec.Move; m != nil {
+		t.Incarnation = m.Incarnation
+		t.Fields = map[string]string{"from": m.From, "to": m.To}
+	}
+	return t
 }

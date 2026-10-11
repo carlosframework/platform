@@ -67,6 +67,11 @@ type movesProbeAttempts struct {
 	// moves.SettleSeconds. Ready bounds that request; zero is
 	// moves.ProbeSeconds.
 	Settle, Ready time.Duration
+	// RecoveryAttempt, when set, is told of each recovery probe start this
+	// journal counts: the record, its recovery retry epoch and the start's
+	// number (the move log's probe_attempt-<epoch>-<n>, Plan 6 Task 3;
+	// movesWorker.recoveryAttemptLogger, set by movesWorker.probeAttempts).
+	RecoveryAttempt func(ctx context.Context, rec provision.Record, epoch uint64, n int)
 
 	mu      sync.Mutex
 	current map[string]boundAttempt
@@ -109,14 +114,28 @@ func (p *movesProbeAttempts) valid() bool {
 // or -1 for a recovery probe. Every case validates the admitted writer.
 // Recovery also returns the budget key from the same record read.
 func (p *movesProbeAttempts) bound(ctx context.Context, s OperationStart) (int, string, error) {
+	k, key, _, err := p.boundRecord(ctx, s)
+	return k, key, err
+}
+
+// boundRecord is bound, with the record a recovery probe was bound against
+// (nil otherwise): Reserve logs a recovery start from it.
+func (p *movesProbeAttempts) boundRecord(ctx context.Context, s OperationStart) (int, string, *provision.Record, error) {
 	if !p.valid() {
-		return 0, "", hostwrite.ErrUnavailable
+		return 0, "", nil, hostwrite.ErrUnavailable
 	}
 	a := s.Admitted
 	if a.Claim != nil && claimRecoveryKind(a.Claim.Op.Kind) {
-		key, err := p.boundRecovery(ctx, s)
-		return -1, key, err
+		key, rec, err := p.boundRecovery(ctx, s)
+		return -1, key, rec, err
 	}
+	k, key, err := p.boundLanding(ctx, s)
+	return k, key, nil, err
+}
+
+// boundLanding is bound for a landing's (or a committed wake's) probe.
+func (p *movesProbeAttempts) boundLanding(ctx context.Context, s OperationStart) (int, string, error) {
+	a := s.Admitted
 	if a.Claim == nil || a.Claim.Holder == nil || a.Claim.Op.Kind != hostclaim.KindLanding {
 		return 0, "", hostbox.ErrUnsupported
 	}
@@ -247,7 +266,7 @@ func (p *movesProbeAttempts) OpenProbe(ctx context.Context, s OperationStart, pr
 	}
 	step := probeStepOpened + startKey(s, k, recoveryKey)
 	if raw, ok := j.Steps[step]; ok {
-		if err := j.Write(p.DataDir); err != nil {
+		if err := j.Commit(p.DataDir); err != nil {
 			return time.Time{}, err
 		}
 		opened, err := time.Parse(time.RFC3339Nano, raw)
@@ -258,7 +277,7 @@ func (p *movesProbeAttempts) OpenProbe(ctx context.Context, s OperationStart, pr
 	}
 	opened := proposed.UTC()
 	j.Mark(step, opened.Format(time.RFC3339Nano))
-	if err := j.Write(p.DataDir); err != nil {
+	if err := j.Commit(p.DataDir); err != nil {
 		return time.Time{}, err
 	}
 	return opened, nil
@@ -283,7 +302,7 @@ func writeStart(dataDir string, j *moves.Journal, key string, st probeStart) err
 		return err
 	}
 	j.Mark(probeStepStart+key, string(raw))
-	return j.Write(dataDir)
+	return j.Commit(dataDir)
 }
 
 // sameStartOwner reports whether a journalled reservation is the one this
@@ -296,8 +315,8 @@ func sameStartOwner(a hostclaim.WakeRetryAttempt, s OperationStart, digest strin
 // Reserve journals start n of this admission before it runs. Start 0 is
 // reserved by the first Reserve(0) of the admission and validated by every
 // later one; start n > 0 only after start n-1 was settled failed.
-func (p *movesProbeAttempts) Reserve(ctx context.Context, s OperationStart, n int) error {
-	k, recoveryKey, err := p.bound(ctx, s)
+func (p *movesProbeAttempts) Reserve(ctx context.Context, s OperationStart, n int) (retErr error) {
+	k, recoveryKey, bindRec, err := p.boundRecord(ctx, s)
 	if err != nil {
 		return err
 	}
@@ -339,11 +358,12 @@ func (p *movesProbeAttempts) Reserve(ctx context.Context, s OperationStart, n in
 	if _, bound := j.Steps[probeStepSession+strconv.FormatUint(s.Owner.Session, 10)]; bound && st.Attempt.ID != "" {
 		// Reserve(0) validated an existing reservation; the binding it may
 		// have just written is made durable.
-		if err := j.Write(p.DataDir); err != nil {
+		if err := j.Commit(p.DataDir); err != nil {
 			return err
 		}
 	}
 	if st.Attempt.ID == "" {
+		counted := 0
 		if k < 0 {
 			count, err := recoveryAttemptCount(j, recoveryKey)
 			if err != nil {
@@ -352,8 +372,14 @@ func (p *movesProbeAttempts) Reserve(ctx context.Context, s OperationStart, n in
 			if count >= recoveryProbeAttempts {
 				return ErrRecoveryProbeExhausted
 			}
-			j.Mark(recoveryKey, strconv.Itoa(count+1))
+			counted = count + 1
+			j.Mark(recoveryKey, strconv.Itoa(counted))
 		}
+		defer func() {
+			if counted > 0 && retErr == nil {
+				p.recoveryAttempted(ctx, bindRec, counted)
+			}
+		}()
 		o := s.Owner
 		st.Attempt = hostclaim.WakeRetryAttempt{ID: p.NewID(), Box: o.Box, Enrollment: o.Enrollment, BootID: o.BootID, ControllerID: o.ControllerID, Session: o.Session, InvocationID: p.NewID(), LaunchInputs: digest}
 		if st.Attempt.ID == "" || st.Attempt.InvocationID == "" || st.Attempt.ID == st.Attempt.InvocationID {
@@ -503,38 +529,38 @@ func probeAlive(cmd *exec.Cmd) bool {
 // RecoveryProbeAttemptsReady is checked before the adapter records inputs.
 func (p *movesProbeAttempts) RecoveryProbeAttemptsReady() bool { return p.valid() }
 
-func (p *movesProbeAttempts) boundRecovery(ctx context.Context, s OperationStart) (string, error) {
+func (p *movesProbeAttempts) boundRecovery(ctx context.Context, s OperationStart) (string, *provision.Record, error) {
 	a := s.Admitted
 	if a.Claim.Holder == nil || !s.Policy.Probe {
-		return "", hostbox.ErrChanged
+		return "", nil, hostbox.ErrChanged
 	}
 	h := a.Claim.Holder
 	if s.Owner.Host != a.Host || s.Owner.Incarnation != h.Incarnation || s.Owner.Stamp != h.Stamp || s.Owner.Session != h.Session || s.Owner.Box != a.Claim.Op.Exec {
-		return "", hostbox.ErrChanged
+		return "", nil, hostbox.ErrChanged
 	}
 	fresh, err := hostclaim.Read(ctx, p.Claims, a.Host)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if !claimSameWriter(a, fresh, hostclaim.SessionContinues) || fresh.Claim.Op.Phase != hostclaim.PhaseProbing || fresh.Claim.Op.Exec != s.Owner.Box {
-		return "", hostbox.ErrChanged
+		return "", nil, hostbox.ErrChanged
 	}
 	rec, err := p.Records(ctx, h.Account, h.App, a.Host)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if rec == nil || rec.Host != a.Host || rec.Move == nil || rec.Move.ID != a.Claim.Op.ID || rec.Move.Incarnation != h.Incarnation {
-		return "", hostbox.ErrChanged
+		return "", nil, hostbox.ErrChanged
 	}
 	m := rec.Move
 	if a.Claim.Op.Kind == hostclaim.KindReverting {
 		if m.State != provision.MoveReverting || m.ReopenedAt != nil || fresh.Claim.Op.Journal[hostclaim.JournalRevPhase] != hostclaim.PhaseProbing {
-			return "", hostbox.ErrChanged
+			return "", nil, hostbox.ErrChanged
 		}
 	} else if m.State != provision.MoveRollingBack || m.Rollback == nil || m.Rollback.ID == "" || m.Rollback.ID != a.Claim.Op.Intent["rollback"] || m.Rollback.ID != fresh.Claim.Op.Intent["rollback"] || m.Rollback.SourcePhase != provision.RbSourceProbing {
-		return "", hostbox.ErrChanged
+		return "", nil, hostbox.ErrChanged
 	}
-	return recoveryAttemptKey(s, m.RecoveryRetryEpoch), nil
+	return recoveryAttemptKey(s, m.RecoveryRetryEpoch), rec, nil
 }
 
 // The move has its own journal directory. JSON preserves the rollback and
@@ -564,4 +590,26 @@ func recoveryAttemptCount(j *moves.Journal, key string) (int, error) {
 		return 0, hostbox.ErrChanged
 	}
 	return n, nil
+}
+
+// recoveryAttempted tells RecoveryAttempt of start n of a recovery probe,
+// with the record the start was bound against (its retry epoch): the read
+// the binding already made, so a counted start is never lost to a second
+// read. The hook's own failed write goes to the outbox.
+func (p *movesProbeAttempts) recoveryAttempted(ctx context.Context, rec *provision.Record, n int) {
+	if p.RecoveryAttempt == nil || rec == nil || rec.Move == nil {
+		return
+	}
+	p.RecoveryAttempt(ctx, *rec, rec.Move.RecoveryRetryEpoch, n)
+}
+
+// probeAttempts is the attempt journal a box builds for its probe wakes
+// (Plan 3 Task 5), over the deployment store s, its records and newID, with
+// this worker's data directory and clock. Its RecoveryAttempt is the
+// worker's move log hook (recoveryAttemptLogger), so every recovery probe
+// start it counts is logged (fix round 2, ruling 2). Production builds the
+// journal here once Plan 9b registers the wake source.
+func (w *movesWorker) probeAttempts(s release.Store, records MovesRecordReader, newID func() string) *movesProbeAttempts {
+	return &movesProbeAttempts{Claims: s, Records: records, DataDir: w.cfg.DataDir, Admitted: MovesRecordAdmittedAttempts,
+		NewID: newID, Now: w.cfg.Now, RecoveryAttempt: w.recoveryAttemptLogger(s)}
 }

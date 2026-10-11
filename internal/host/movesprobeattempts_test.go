@@ -560,7 +560,7 @@ func TestRecoveryProbeAttemptsLegacyBudget(t *testing.T) {
 				t.Fatal(err)
 			}
 			j.Mark("recovery_attempts_"+string(raw), "9")
-			if err := j.Write(f.dataDir); err != nil {
+			if err := j.Commit(f.dataDir); err != nil {
 				t.Fatal(err)
 			}
 			if err := f.ops.Reserve(t.Context(), f.start, 0); !errors.Is(err, ErrRecoveryProbeExhausted) {

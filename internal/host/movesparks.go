@@ -101,16 +101,18 @@ func (w *movesWorker) closeMove(ctx context.Context, s release.Store, rec provis
 			return nil
 		}
 		target = c.Op.Participants[1]
-		w.logEvent(ctx, *fresh, "done")
 	}
 	g := provision.MoveGuard{ID: id, Incarnation: inc}
-	if _, err := provision.SetRecordMove(ctx, s, fresh.Account, fresh.App, host, provision.MoveClose(g, w.now())); err != nil {
+	var pre provision.Record
+	closed, err := provision.SetRecordMove(ctx, s, fresh.Account, fresh.App, host, observedMove(&pre, provision.MoveClose(g, w.now())))
+	if err != nil {
 		if errors.Is(err, provision.ErrMoveConflict) {
 			log.Printf("moves: %s: the close of move %s refused (%v); the record moved on", host, id, err)
 			return nil
 		}
 		return fmt.Errorf("close the move: %w", err)
 	}
+	w.logTransition(ctx, s, pre, *closed)
 	log.Printf("moves: %s: move %s is done; the instance is in %s", host, id, m.To)
 	nudgeSerial(ctx, s)
 	if released {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"strings"
 
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/host"
@@ -161,6 +162,8 @@ func main() {
 		runOps(args)
 	case "system":
 		runSystem(args)
+	case "move":
+		runMove(args)
 	case "status":
 		RunStatus(args)
 	case "agent":
@@ -200,6 +203,14 @@ func main() {
 // usage (bare, or with -h), and that is where the detail belongs. A flat
 // alphabetical list of every verb with every caveat inline was the previous
 // shape, and it read as a wall rather than as an offer of what to do next.
+// moveUsageLine is the move verb's line of the usage (MV-N363), one literal
+// so the copy gate reads it whole. It prints wrapped like its neighbours.
+const moveUsageLine = "move an instance to another region: status | cut | abort | resolve --retry (operators; off unless the console enables it)"
+
+func moveUsageWrapped() string {
+	return strings.Replace(moveUsageLine, "abort | ", "abort |\n                   ", 1)
+}
+
 func usage(w io.Writer) {
 	fmt.Fprintln(w, `usage: carlos <command> [flags]
 
@@ -293,6 +304,7 @@ Your deployment — stand up and administer boxes, routes and accounts
   economics       bill: record the month's AWS bill; backhaul: what region
                    edges cost us this period
   status          --live: what every box last reported; --dry-run: leak check
+  move            `+moveUsageWrapped()+`
 
 On the host — what systemd runs; rarely typed by hand
   edge            the mesh front door (router)

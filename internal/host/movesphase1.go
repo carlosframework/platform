@@ -180,6 +180,9 @@ func writeMoveLedger(ctx context.Context, m lease.MirrorStore, bucket, key strin
 // phase1MoveRound is the Phase 1 worker's step for one id'd record this box
 // is the source of.
 func phase1MoveRound(ctx context.Context, s release.Store, w *movesWorker, rec provision.Record, fleet moveFleet) error {
+	// The transitions another writer made (the console's doors, a declared
+	// loss) are logged by the box that sees them (movesevents.go).
+	w.observeMove(ctx, s, rec)
 	switch rec.Move.State {
 	case provision.MovePreparing, provision.MoveReady:
 		return w.preparingRound(ctx, s, rec, fleet)
@@ -899,13 +902,16 @@ func (w *movesWorker) decideReady(ctx context.Context, s release.Store, rec prov
 		if repin {
 			mut = provision.MoveGuardedRepin(g, in)
 		}
-		if _, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, mut); err != nil {
+		var pre provision.Record
+		after, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, observedMove(&pre, mut))
+		if err != nil {
 			if errors.Is(err, provision.ErrMoveConflict) {
 				log.Printf("moves: %s: the record no longer holds move %s as %s without a pin (%v); this round ends", rec.Host, g.ID, state, err)
 				return nil
 			}
 			return err
 		}
+		w.logTransition(ctx, s, pre, *after)
 		nudgeSerial(ctx, s)
 		if repin {
 			log.Printf("moves: %s: move %s pinned its inputs again", rec.Host, g.ID)
@@ -915,13 +921,16 @@ func (w *movesWorker) decideReady(ctx context.Context, s release.Store, rec prov
 		state = provision.MoveReady
 	}
 	if state == provision.MoveReady && rec.Move.Cut == "auto" && layoutErr == nil {
-		if _, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, provision.MoveGuardedCut(g)); err != nil {
+		var pre provision.Record
+		after, err := provision.SetRecordMove(ctx, s, rec.Account, rec.App, rec.Host, observedMove(&pre, provision.MoveGuardedCut(g)))
+		if err != nil {
 			if errors.Is(err, provision.ErrMoveConflict) {
 				log.Printf("moves: %s: the automatic cut of %s was refused (%v)", rec.Host, g.ID, err)
 				return nil
 			}
 			return err
 		}
+		w.logTransition(ctx, s, pre, *after)
 		nudgeSerial(ctx, s)
 		log.Printf("moves: %s: move %s cut requested automatically", rec.Host, g.ID)
 	}

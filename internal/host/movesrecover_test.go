@@ -46,10 +46,12 @@ type recoverHarness struct {
 	// and answers.
 	probe  func(req recoveryProbeRequest) (recoveryProbeOutcome, error)
 	probes []recoveryProbeRequest
-	rcAt   string
-	rcDone bool
-	rcHits []string
-	rcHook func(point string)
+	// srcPage, when set, is the source's pager instead of pages.hook().
+	srcPage pageFunc
+	rcAt    string
+	rcDone  bool
+	rcHits  []string
+	rcHook  func(point string)
 }
 
 // newRecoverHarness builds the fixture up to the rollback decision's
@@ -154,8 +156,14 @@ func (h *recoverHarness) sourceCfg(t *testing.T) moveCfg {
 		h.srcRoute.Status, h.srcRoute.HoldOp = "ready", ""
 		return true, nil
 	}
-	c.LogEvent = func(_ context.Context, _ provision.Record, event string) { h.sEvents = append(h.sEvents, event) }
+	c.LogEvent = func(_ context.Context, _ release.Store, _ provision.Record, ev moves.LogEvent) error {
+		h.sEvents = append(h.sEvents, ev.Event)
+		return nil
+	}
 	c.Page = h.pages.hook()
+	if h.srcPage != nil {
+		c.Page = h.srcPage
+	}
 	c.recoveryProbe = func(ctx context.Context, _ release.Store, rec provision.Record, req recoveryProbeRequest) (recoveryProbeOutcome, error) {
 		h.probes = append(h.probes, req)
 		if h.probe != nil {
@@ -371,7 +379,7 @@ func TestCleanReturnVerifiesAndOpens(t *testing.T) {
 			t.Fatalf("a clean return queued %+v", o)
 		}
 	}
-	if !strings.Contains(strings.Join(h.sEvents, " "), "source-recovered source-opened") {
+	if !strings.Contains(strings.Join(h.sEvents, " "), "recovered opened") {
 		t.Fatalf("events %v", h.sEvents)
 	}
 	// The record waits for the target's cleaning: a second pass changes
@@ -546,7 +554,7 @@ func TestVerifyMismatchIsStuck(t *testing.T) {
 			h.retry(t)
 			h.srcPass(t)
 			h.opened(t)
-			if !strings.Contains(strings.Join(h.sEvents, " "), "source-stuck") {
+			if !strings.Contains(strings.Join(h.sEvents, " "), "stuck") {
 				t.Fatalf("events %v", h.sEvents)
 			}
 		})

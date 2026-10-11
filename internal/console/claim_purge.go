@@ -383,11 +383,31 @@ func (p *ClaimPurgeCoordinator) Resume(ctx context.Context, account, app, id, ap
 			return err
 		}
 	}
+	// The purge retired its instances' incarnations (retire-hosts); their
+	// move log outbox rows go with them, before the purge is done.
+	if err = s.purgeMoveLogOfPurgedHosts(j); err != nil {
+		return err
+	}
 	j.Phase = "done"
 	if _, err = w.SavePurgeJournal(ctx, j, tag); err != nil {
 		return err
 	}
 	return p.Controller.CompletePurgeFences(ctx, h)
+}
+
+// purgeMoveLogOfPurgedHosts drops the move log outbox rows of every instance
+// incarnation the purge journal records (Plan 6 Task 3). It is local and
+// idempotent, so a replayed stage repeats it harmlessly.
+func (s *Server) purgeMoveLogOfPurgedHosts(j hostops.PurgeJournal) error {
+	for host, ph := range j.Hosts {
+		if ph.Holder == nil || ph.Holder.Incarnation == "" {
+			continue
+		}
+		if err := s.store.PurgeMoveLogIncarnation(host, ph.Holder.Incarnation); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (p *ClaimPurgeCoordinator) SweepRequests(ctx context.Context) error {

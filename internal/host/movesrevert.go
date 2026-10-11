@@ -280,22 +280,27 @@ func (r *revertRun) stillReverting(ctx context.Context) error {
 
 // update writes one claim transition over obs.
 func (r *revertRun) update(ctx context.Context, obs hostclaim.Observed, what string, step func(*hostclaim.Claim) error) error {
-	if _, err := hostclaim.Update(ctx, r.s, obs, step); err != nil {
+	after, err := hostclaim.Update(ctx, r.s, obs, step)
+	if err != nil {
 		return fmt.Errorf("%s: %w", what, err)
 	}
+	r.w.logRevPhase(ctx, r.s, r.rec, obs, after)
 	return nil
 }
 
 // record writes one record transition. A conflict is someone else's
 // decision: logged, and the pass ends without error.
 func (r *revertRun) record(ctx context.Context, what string, mut func(*provision.Record) error) (bool, error) {
-	if _, err := provision.SetRecordMove(ctx, r.s, r.rec.Account, r.rec.App, r.rec.Host, mut); err != nil {
+	var pre provision.Record
+	after, err := provision.SetRecordMove(ctx, r.s, r.rec.Account, r.rec.App, r.rec.Host, observedMove(&pre, mut))
+	if err != nil {
 		if errors.Is(err, provision.ErrMoveConflict) {
 			log.Printf("moves: %s: %s of %s refused (%v); the record moved on", r.rec.Host, what, r.g.ID, err)
 			return false, nil
 		}
 		return false, fmt.Errorf("%s: %w", what, err)
 	}
+	r.w.logTransition(ctx, r.s, pre, *after)
 	return true, nil
 }
 
@@ -418,7 +423,7 @@ func (r *revertRun) evidence(ctx context.Context, obs hostclaim.Observed) (bool,
 			return false, err
 		}
 		j.Mark(cutStepEvidence, string(body))
-		if err := j.Write(cfg.DataDir); err != nil {
+		if err := j.Commit(cfg.DataDir); err != nil {
 			return false, err
 		}
 		if err := r.fault("after-revert-evidence"); err != nil {
@@ -551,9 +556,9 @@ func (r *revertRun) probing(ctx context.Context, obs hostclaim.Observed) (bool, 
 			return r.stuck(ctx, ex.Reason, errors.New("the probe's window ended before this pass"))
 		}
 		// Marked stuck and retried since: a new window.
-		delete(j.Steps, rvStepProbeExhausted)
-		delete(j.Steps, rvStepProbeSince)
-		if err := j.Write(cfg.DataDir); err != nil {
+		j.Unmark(rvStepProbeExhausted)
+		j.Unmark(rvStepProbeSince)
+		if err := j.Commit(cfg.DataDir); err != nil {
 			return false, err
 		}
 		log.Printf("moves: %s: the revert of %s was retried; its probe has a new window", host, id)
@@ -562,7 +567,7 @@ func (r *revertRun) probing(ctx context.Context, obs hostclaim.Observed) (bool, 
 	if perr != nil {
 		since = r.now().UTC()
 		j.Mark(rvStepProbeSince, since.Format(time.RFC3339Nano))
-		if err := j.Write(cfg.DataDir); err != nil {
+		if err := j.Commit(cfg.DataDir); err != nil {
 			return false, err
 		}
 	}
@@ -626,7 +631,7 @@ func (r *revertRun) probing(ctx context.Context, obs hostclaim.Observed) (bool, 
 		return false, err
 	}
 	j.Mark(rvStepProbeExhausted, string(body))
-	if err := j.Write(cfg.DataDir); err != nil {
+	if err := j.Commit(cfg.DataDir); err != nil {
 		return false, err
 	}
 	if err := r.fault("after-probe-exhausted"); err != nil {
@@ -683,7 +688,6 @@ func (r *revertRun) probed(ctx context.Context, obs hostclaim.Observed) (bool, e
 		return false, err
 	}
 	log.Printf("moves: %s: the source serves again; the revert of %s waits for its lane's park", host, id)
-	r.w.logEvent(ctx, r.rec, "source-opened")
 	nudgeSerial(ctx, r.s)
 	if err := r.fault("after-rev-opened"); err != nil {
 		return false, err
@@ -705,7 +709,6 @@ func (r *revertRun) opened(ctx context.Context, obs hostclaim.Observed) (bool, e
 		r.w.notice(host+"#rv-opened", "moves: %s: the revert of %s waits for %d chore(s) of the move, its lane's park, to be acknowledged", host, id, owed)
 		return false, nil
 	}
-	r.w.logEvent(ctx, r.rec, "rolled_back")
 	return r.close(ctx, true)
 }
 
@@ -723,6 +726,7 @@ func (r *revertRun) close(ctx context.Context, releaseClaim bool) (bool, error) 
 		return false, err
 	}
 	log.Printf("moves: %s: move %s is reverted and closed", host, id)
+	r.w.pageRolledBack(ctx, r.rec)
 	nudgeSerial(ctx, r.s)
 	if releaseClaim {
 		if err := r.fault("after-close-record"); err != nil {
@@ -754,7 +758,6 @@ func (r *revertRun) stuck(ctx context.Context, reason string, why error) (bool, 
 	if !ok {
 		return false, err
 	}
-	r.w.logEvent(ctx, r.rec, "source-stuck")
 	r.w.pageStuck(ctx, r.rec, "source", reason)
 	nudgeSerial(ctx, r.s)
 	return true, nil
@@ -776,7 +779,7 @@ func (r *revertRun) markJournal() error {
 		return err
 	}
 	j.Mark(rvStepSource, string(body))
-	return j.Write(dd)
+	return j.Commit(dd)
 }
 
 // parkRevertJournal parks the source's journal of a closed revert: closed
@@ -803,7 +806,7 @@ func parkRevertJournal(dataDir, host, op string, closed bool) error {
 	}
 	write := func(step, value string) error {
 		j.Mark(step, value)
-		return j.Write(dataDir)
+		return j.Commit(dataDir)
 	}
 	if closed && j.Steps[rvStepClosed] != "done" {
 		if err := write(rvStepClosed, "done"); err != nil {

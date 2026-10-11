@@ -1,10 +1,18 @@
 # Moves Phase 1: copy record (pending Paul's review)
 
 Every operator-facing string the Phase 1 plans introduce, with the id the
-copy gate (`approved_copy_test.go`, Plan 6 Task 7) checks. Rows are
-`pending` until Paul approves them; a `pending` string may not be wired to
-a user-facing call site. Spec §20 ids (M-C1 to M-C20) keep their text as
-drafted there until the review changes it. No em dashes anywhere.
+copy gate (`approved_moves_copy_test.go`, Plan 1 Task 15, completed by Plan
+6 Task 7) checks. Rows are `pending` until Paul approves them. A `pending`
+string may be wired while `moves.DefaultEnabled` is false (D13), and the
+gate keeps the default off while any row is pending. Spec §20 ids (M-C1 to
+M-C22) keep their text as drafted there until the review changes it. No em
+dashes anywhere.
+
+The Text cell is the sentence and nothing else. A note goes in the File
+cell, in parentheses after the path. A row whose text ends in
+`<element>, ...` is a list the code builds at run time; the gate's notation
+for it, and for `%q`, is in the Review of 2026-10-09 below (Paul,
+2026-10-10).
 
 Each plan's Task "Gate and copy" appends its rows under its heading.
 Columns: id, file, text, status.
@@ -13,28 +21,28 @@ Columns: id, file, text, status.
 
 | id | file | text | status |
 |---|---|---|---|
-| M-C1 | move.go | Moving <host> from <from> to <to>. | pending |
-| M-C2 | move.go | Copying data. <host> keeps serving while this runs. | pending |
-| M-C3 | move.go | Checking that <to> can run <host>. | pending |
-| M-C4 | move.go | <to> cannot take this move yet: <check>. | pending |
-| M-C5 | move.go | <to> is ready. Starting the cut. <host> will be offline for about <estimate>. | pending |
-| M-C6 | move.go | Stopped in <from>. Starting in <to>. | pending |
-| M-C7 | move.go | Moved. <host> is served from <to>. It was offline for <seconds> seconds. | pending |
-| M-C8 | move.go | <to> could not start <host>: <reason>. Moving it back to <from>. | pending |
-| M-C9 | move.go | <host> is back in <from> and serving. Nothing was lost. | pending |
-| M-C10 | move.go | Waiting for <box> in <to> to confirm it has stopped <host>. <host> is offline. | pending |
-| M-C11 | move.go | <host> could not start in <to> or in <from>. It is offline. Run carlos move resolve --host <host> --retry once the cause is fixed. | pending |
-| M-C12 | move.go | Ready to cut. Run carlos move cut --host <host> when you are ready. | pending |
-| M-C13 | internal/console/apiinstancemove.go | This move has started its cut. It will finish or move back on its own. | pending |
+| M-C1 | internal/moves/operatorcopy.go | Moving <host> from <from> to <to>. | approved |
+| M-C2 | move.go | Copying data. <host> keeps serving while this runs. | approved |
+| M-C3 | move.go | Checking that <to> can run <host>. | approved |
+| M-C4 | move.go | <to> cannot take this move yet: <check>. | approved |
+| M-C5 | internal/moves/operatorcopy.go | <to> is ready. Starting the cut. <host> will be offline for about <estimate>. | approved |
+| M-C6 | internal/moves/operatorcopy.go | Stopped in <from>. Starting in <to>. | approved |
+| M-C7 | internal/moves/operatorcopy.go | Moved. <host> is served from <to>. It was offline for <seconds> seconds. | approved |
+| M-C8 | internal/moves/operatorcopy.go | <to> could not start <host>: <reason>. Moving it back to <from>. | approved |
+| M-C9 | internal/moves/operatorcopy.go | <host> is back in <from> and serving. Nothing was lost. | approved |
+| M-C10 | move.go | Waiting for <box> in <to> to confirm it has stopped <host>. <host> is offline. | approved |
+| M-C11 | move.go | <host> could not start in <to> or in <from>. It is offline. Run carlos move resolve --host <host> --retry once the cause is fixed. | approved |
+| M-C12 | move.go | Ready to cut. Run carlos move cut --host <host> when you are ready. | approved |
+| M-C13 | internal/console/apiinstancemove.go | This move has started its cut. It will finish or move back on its own. | approved |
 | M-C14 | internal/host/movesphase1.go | <host> keeps a file this move cannot copy: <path>. Only regular files and folders move. | approved |
 | M-C15 | internal/host/movesphase1.go | <host> keeps more than 256 MiB of files beside its database. Keep large files in object storage. | approved |
 | M-C16 | internal/host/movesphase1.go | <host> does not answer its readiness path. Declare moves.ready_path for this app. | approved |
 | M-C17 | internal/console/apiinstancemove.go | <host> uses private storage. Instances with private storage cannot move yet. | approved |
-| M-C18 | move.go | This declares <box> lost. Anything <host> wrote on <box> after <time> is lost. Type the host name to confirm. | pending |
-| M-C19 | internal/console/apiinstances.go | <host> is being moved. Delete it after the move finishes, or abort the move first. | pending |
-| M-C20 | internal/host/movespaging.go | <box> is running a process for <host> that this move cannot account for. An operator has been paged. | pending |
+| M-C18 | move.go | This declares <box> lost. Anything <host> wrote on <box> after <time> is lost. Type the host name to confirm. | approved |
+| M-C19 | internal/console/apiinstancemove.go | <host> is being moved. Delete it after the move finishes, or abort the move first. | approved |
+| M-C20 | internal/host/movespaging.go | <box> is running a process for <host> that this move cannot account for. An operator has been paged. | approved |
 | M-C21 | internal/console/apiinstancemove.go | <region> has more than one box. Moves between regions with several boxes are not supported yet. | approved |
-| M-C22 | move.go | <host> is waiting for a box in <region>. Its last box was terminated before the move finished. Its data up to the last completed upload is kept in <region>. It will start when a box joins the region, and any writes after that upload will be reported then. | pending |
+| M-C22 | move.go | <host> is waiting for a box in <region>. Its last box was terminated before the move finished. Its data up to the last completed upload is kept in <region>. It will start when a box joins the region, and any writes after that upload will be reported then. | approved |
 
 ## Plan 1
 
@@ -50,7 +58,7 @@ Columns: id, file, text, status.
 | MV-N8 | internal/console/apiinstancemove.go | the fleet's edges files could not all be read. try again | approved |
 | MV-N9 | internal/host/movesreport.go | the staging lane holds another move's move.json | approved |
 | MV-N10 | internal/host/systemapply.go | moves protocol floor: <version> is below <min_release> | approved |
-| MV-N11 | internal/console/apiinstancemove.go | declare-lost is not enabled in this deployment yet | pending |
+| MV-N11 | internal/console/apiinstancemove.go | declare-lost is not enabled in this deployment yet | approved |
 | MV-N12 | internal/provision/provision.go | no journaled move in flight | approved |
 | MV-N13 | internal/provision/provision.go | the record's move is <id> for incarnation <incarnation> | approved |
 | MV-N14 | internal/provision/provision.go | malformed move start | approved |
@@ -93,7 +101,7 @@ Columns: id, file, text, status.
 | MV-N51 | internal/console/apiinstancemove.go | a non-hibernating instance runs outside the activator. nothing manages its data, so nothing can move it | approved |
 | MV-N52 | internal/console/apiinstancemove.go | too many instance requests. wait a minute and try again | approved |
 | MV-N53 | internal/console/apiinstancemove.go | this console has no deployment bucket, so it cannot answer this | approved |
-| MV-N54 | internal/console/apiinstancemove.go | account "<segment>" is ambiguous. pass --account-id with one of: <sqid> ("<name>"), ... | pending |
+| MV-N54 | internal/console/apiinstancemove.go | account "<segment>" is ambiguous. pass --account-id with one of: <sqid> ("<name>"), ... | approved |
 | MV-N55 | internal/moves/readiness.go | the last round moved <bytes> bytes and the bar is <bytes> | approved |
 | MV-N56 | internal/moves/readiness.go | the target has not published a readiness report yet | approved |
 | MV-N57 | internal/moves/readiness.go | the target's readiness report is stale | approved |
@@ -168,7 +176,7 @@ Columns: id, file, text, status.
 | MV-N126 | internal/host/movesreport.go | this box has no secrets key | approved |
 | MV-N127 | internal/host/movesreport.go | this box's secrets key is not the console's | approved |
 | MV-N128 | internal/host/movesreport.go | this box could not compose the launch environment of the held row | approved |
-| MV-N129 | internal/host/movesreport.go | the launch environment differs from the source's: <NAME (kind)>, ... | pending |
+| MV-N129 | internal/host/movesreport.go | the launch environment differs from the source's: <NAME (kind)>, ... | approved |
 | MV-N130 | internal/host/movesreport.go (a T3 note, not a failure) | <NAME> in the carried .env overrides the rendered configuration | approved |
 | MV-N131 | internal/host/movesreport.go (a T3 note for an advisory variable) | <NAME> (<kind>) | approved |
 | MV-N132 | internal/host/movesreport.go | the store bound as <PREFIX> did not answer the probe from this box | approved |
@@ -185,7 +193,7 @@ Columns: id, file, text, status.
 | MV-N143 | internal/host/movesreport.go | this box cannot write the return lane in the source's bucket | approved |
 | MV-N144 | internal/host/movesreport.go | no replica has been staged yet | approved |
 | MV-N145 | internal/host/movesreport.go | the instance left <region> recently and can move back after <RFC 3339 time> | approved |
-| MV-N146 | internal/moves/readiness.go | no fresh rate measurement for the disk's per-file sync (MV-N68 with a new <which>) | pending |
+| MV-N146 | internal/moves/readiness.go (the <which> of MV-N68) | the disk's per-file sync | approved |
 | MV-N147 | internal/console/apiinstancemove.go | invalid region | approved |
 | MV-N148 | internal/host/movesphase1.go | the app's readiness path could not be read | approved |
 | MV-N149 | internal/moves/readiness.go | the target has not checked a release yet | approved |
@@ -310,9 +318,60 @@ The anomaly page (Task 9a's quiet refusals, `internal/host/movesrefusals.go`): a
 | MV-N317 | internal/host/movesfloorgate.go | <path> is not a regular file with one link, at most 256 bytes, owned by an expected account | pending |
 | MV-N318 | internal/host/movesfloorgate.go | floor-allows-prev takes two absolute paths: the floor file and the verdict file | pending |
 
+Plan 6 Task 7's audit: MV-N317 used to be said in two parts, the path from `movesfloorgate_linux.go` in front of a sentinel error in `movesfloorgate.go`. It is now one format in `movesfloorgate.go` (`floorGateUnsafe`), which still wraps the sentinel for `errors.Is` and prints the same text, so the gate can pass it once it is approved.
+
 ## Plan 6
 
-(completed by Plan 6 Task 7)
+Completed by Plan 6 Task 7.
+
+- Task 2 took MV-N319 to MV-N324 and used MV-N319. It made the abort door speak M-C13 on a console without the host claim, so M-C13 is approved verbatim. Task 2b made the delete door speak M-C19 through moveDeleteRefusal in internal/console/apiinstancemove.go, so its File cell moved there (preflight L6) and it is approved verbatim.
+- Task 1a took MV-N350 to MV-N371 for `carlos move` (move.go, and its usage line in main.go, MV-N363). It speaks M-C1 to M-C12 and M-C22 verbatim, so those rows are approved. Task 1b took MV-N372 to MV-N379; it speaks M-C18 verbatim from move.go and MV-N11 from the resolve door of a console without the host claim, so both are approved.
+- Task 3 took MV-N380 (the member line for stuck, preflight L9) and MV-N381 (the name a member line gives the home region, which a box knows only as the record's empty region; fix round 1, ruling 4). Its fix round 1 (ruling 6, preflight L12) moved M-C1 and M-C5 to M-C9 into shared templates in internal/moves/operatorcopy.go, which both move.go and the member stream (internal/host/movesevents.go) call, so their File cells, and MV-N380's, name that file. Their text is unchanged.
+- Task 4 adds no sentence: the detail answer's timings reuse MV-N319 when their read fails.
+- Task 5 took MV-N385 to MV-N390, the box's pages (internal/host/movespaging.go, preflight L8), and speaks M-C20 verbatim from movespaging.go when the cut's stop evidence finds a stray process, so M-C20 is approved. Its fix round 1 (ruling 1) keeps M-C20 to operators, as the stray page's body and the agent's log line, never the app's members, so MV-N388, the body it replaced, is withdrawn.
+- MV-N382 to MV-N384 and MV-N391 to MV-N399 were never used. Plan 5 owns MV-N325 to MV-N349.
+- Task 7's audit: MV-N363 is the `move` line of the usage. It is now one literal in main.go (`moveUsageLine`), still printed wrapped after `abort |`, so the gate can pass it once it is approved.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N319 | internal/console/apiinstancemove.go | could not read the move's reports. try again | pending |
+| MV-N350 | move.go | Moves are not enabled on this console. | pending |
+| MV-N351 | move.go | carlos move needs --app: name the app the instance belongs to. | pending |
+| MV-N352 | move.go | Run carlos move as yourself, not as root. It uses your own credentials. | pending |
+| MV-N353 | move.go | carlos move works through a console. Unset CARLOS_DEPLOYMENT_BUCKET and CARLOS_DEPLOYMENT_DIR and run carlos auth login. | pending |
+| MV-N354 | move.go | This move's outcome is not recorded. | pending |
+| MV-N355 | move.go | The console is limiting requests. Checking every 10 seconds. | pending |
+| MV-N356 | move.go | carlos move needs --host <host>. | pending |
+| MV-N357 | move.go | carlos move needs --to <region>. | pending |
+| MV-N358 | move.go | carlos move resolve needs --retry or --declare-lost <box>. | pending |
+| MV-N359 | move.go | No move is in flight for <host>. | pending |
+| MV-N360 | move.go | Move <id> of <host> is <state>. | pending |
+| MV-N361 | move.go | The move was aborted. <host> stays in <from>. | pending |
+| MV-N362 | move.go | <host> is relocating after its box was terminated. This move will not finish. | pending |
+| MV-N363 | main.go | move an instance to another region: status | cut | abort | resolve --retry (operators; off unless the console enables it) | pending |
+| MV-N364 | move.go (M-C10's <box> when the claim names none) | the target box | pending |
+| MV-N365 | move.go | Could not reach the console. Check the connection and try again. | pending |
+| MV-N366 | move.go | The console's answer could not be read. | pending |
+| MV-N367 | move.go | Not found. Check --account and --app, and that you are a member of the instance's account. | pending |
+| MV-N368 | move.go | The console answered <status> and gave no reason. | pending |
+| MV-N369 | move.go | carlos move could not sign in to a console. Run carlos auth login, or check --console, CARLOS_CONSOLE and CARLOS_SERVICE_TOKEN. | pending |
+| MV-N370 | move.go | This console has moved to <url>. Run carlos auth login --console <url>, then run the command again. | pending |
+| MV-N371 | move.go | Stopped waiting. | pending |
+| MV-N372 | move.go | This records that <box> is gone with its disks. <host> keeps nothing there that it still needs. Type the host name to confirm. | pending |
+| MV-N373 | move.go | That is not <host>. Nothing was declared. | pending |
+| MV-N374 | move.go | declare-lost needs your AWS credentials to confirm the box is stopped or terminated. | pending |
+| MV-N375 | move.go | AWS does not show <box> stopped or terminated, so it cannot be declared lost. | pending |
+| MV-N376 | move.go | The move's flip time could not be read, so its target cannot be declared lost from here. | pending |
+| MV-N377 | move.go | The console asks to confirm a loss carlos move does not know. Use carlos ops host resolve. | pending |
+| MV-N378 | move.go | carlos move resolve takes --retry or --declare-lost, not both. | pending |
+| MV-N379 | move.go | The move changed since it was read. Nothing was declared. Run the command again. | pending |
+| MV-N380 | internal/moves/operatorcopy.go | <host> could not start in <to> or in <from>. It is offline. An operator has been paged. | pending |
+| MV-N381 | internal/moves/operatorcopy.go | the home region | pending |
+| MV-N385 | internal/host/movespaging.go | carlos move rolled back: <host> | pending |
+| MV-N386 | internal/host/movespaging.go | The move <id> of <host> rolled back, and <host> is serving on <box> again. | pending |
+| MV-N387 | internal/host/movespaging.go | carlos move stray process: <host> | pending |
+| MV-N389 | internal/host/movespaging.go | carlos move start refused: <host> | pending |
+| MV-N390 | internal/host/movespaging.go | <box> refused to start <host> for the move <id>: what it holds of <host> is not the generation the host claim names. Nothing was started. | pending |
 
 ## Review of 2026-10-09
 
@@ -322,17 +381,17 @@ The other 45 were `pending` only because the copy gate requires an approved row'
 
 21 stay `pending`. Each flips to approved, verbatim, in the commit that makes its file speak it.
 
-Not built yet (18):
+Not built yet (18), all approved since: Plan 6 built every one and flipped it verbatim (Tasks 1a, 1b, 2, 2b and 5):
 
 - M-C1 to M-C12, M-C18 and M-C22 (14 rows, `move.go`): the `carlos move` CLI is Plan 6, and no `move.go` exists.
 - M-C13 and M-C19 (`internal/console/apiinstancemove.go`, `internal/console/apiinstances.go`): the abort refusal after the cut started and the delete door's refusal during a move. Plan 5 Task 8 lists both as Plan 6 copy; no code says either.
 - M-C20 (`internal/host/movespaging.go`): the paging sentence is Plan 5, and no `movespaging.go` exists.
 - MV-N11 (`internal/console/apiinstancemove.go`): the declare-lost door is Plan 4 Task 10. `resolve` answers "nothing to resolve yet" to anything but a retry.
 
-Built, but the gate cannot read the row (3), so the row stays pending until Paul rules on how it is gated:
+Built, but the gate could not read the row (3). Paul adopted three notation rules for them on 2026-10-10 (preflight L14), and Plan 6 Task 7 put the rules in the gate and flipped all three to approved, verbatim:
 
-- MV-N54: the row ends in a list template, `<sqid> ("<name>"), ...`. The code builds that list at run time (`apicli.go`) and joins it into the sentence, so the sentence is never one literal ending in `, ...`. Making it so would print a literal `...`.
-- MV-N129: the same, `<NAME (kind)>, ...`; `t3Differs` in `internal/host/movesreport.go` joins the names it found.
-- MV-N146: the row's text carries a note, `(MV-N68 with a new <which>)`. The code says `no fresh rate measurement for the disk's per-file sync` through MV-N68's `NoFreshRate`, which is correct; the note is not a part of any sentence the code could say.
+- MV-N54: the row ends in a list template, `<sqid> ("<name>"), ...`. The code builds that list at run time (`apicli.go`) and joins it into the sentence. Rule: a final `<element>, ...` is one runtime list placeholder. The gate checks the head with the list as the code's own fill-in, and checks the element where the code builds it (`movesListElementFiles` names `apicli.go`). Rule: `%q` prints quotes, so the gate reads it as a quoted fill-in and the row's `"<segment>"` matches.
+- MV-N129: the same list rule, `<NAME (kind)>, ...`; `t3Differs` in `internal/host/movesreport.go` joins the names it found. Its element is one placeholder, so only the head and the join are checked.
+- MV-N146: the note moved from the Text cell to the File cell (`internal/moves/readiness.go (the <which> of MV-N68)`), and the text is the fill-in `the disk's per-file sync`, which `readiness.go` says as one literal.
 
 The 16 rows added after that review (MV-N184 to MV-N186, MV-N300 to MV-N312) were approved by Paul on 2026-10-09 with no edits.

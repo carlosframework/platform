@@ -158,13 +158,16 @@ func (c *cutRun) step(ctx context.Context) (bool, error) {
 // someone else's decision (an abort, a console write): logged, and the
 // pass ends without error.
 func (c *cutRun) cutTransition(ctx context.Context, what string, mut func(*provision.Record) error) (bool, error) {
-	if _, err := provision.SetRecordMove(ctx, c.s, c.rec.Account, c.rec.App, c.rec.Host, mut); err != nil {
+	var pre provision.Record
+	after, err := provision.SetRecordMove(ctx, c.s, c.rec.Account, c.rec.App, c.rec.Host, observedMove(&pre, mut))
+	if err != nil {
 		if errors.Is(err, provision.ErrMoveConflict) {
 			log.Printf("moves: %s: %s of %s refused (%v); the record moved on", c.rec.Host, what, c.g.ID, err)
 			return false, nil
 		}
 		return false, fmt.Errorf("%s: %w", what, err)
 	}
+	c.w.logTransition(ctx, c.s, pre, *after)
 	return true, nil
 }
 
@@ -419,6 +422,9 @@ func (c *cutRun) stopping(ctx context.Context) (bool, error) {
 	}
 	if !rep.TreeStopped() {
 		c.w.notice(host+"#evidence", "moves: %s: the instance is not proven stopped yet (%s); retrying until the cut's deadline", host, failedSteps(rep))
+		if strayRefused(rep) {
+			c.w.pageStray(ctx, c.rec)
+		}
 		return false, nil
 	}
 	j, err := c.journal()
@@ -431,7 +437,7 @@ func (c *cutRun) stopping(ctx context.Context) (bool, error) {
 	}
 	j.Phase = provision.CutStopping
 	j.Mark(cutStepEvidence, string(body))
-	if err := j.Write(cfg.DataDir); err != nil {
+	if err := j.Commit(cfg.DataDir); err != nil {
 		return false, err
 	}
 	if err := c.fault("after-evidence"); err != nil {
@@ -587,7 +593,7 @@ func (c *cutRun) giveUpExecution(ctx context.Context, obs hostclaim.Observed, st
 			return moves.StoppedReport{}, err
 		}
 		j.Mark(cutStepCoverage, string(body))
-		if err := j.Write(cfg.DataDir); err != nil {
+		if err := j.Commit(cfg.DataDir); err != nil {
 			return moves.StoppedReport{}, err
 		}
 	}
@@ -1220,7 +1226,7 @@ func (w *movesWorker) revertClaim(ctx context.Context, s release.Store, rec prov
 			bound = seal.Bound().UTC()
 		}
 		j.Mark(cutStepRevertBound, bound.Format(time.RFC3339Nano))
-		if err := j.Write(cfg.DataDir); err != nil {
+		if err := j.Commit(cfg.DataDir); err != nil {
 			return err
 		}
 	}

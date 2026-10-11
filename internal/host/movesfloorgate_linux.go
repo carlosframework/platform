@@ -4,7 +4,6 @@ package host
 
 import (
 	"bytes"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -71,7 +70,7 @@ func readFloorGateFile(path string, owners []uint32, pinDirs bool) ([]byte, erro
 		return nil, &os.PathError{Op: "fstat", Path: path, Err: err}
 	}
 	if err := checkFloorGateStat(floorGateStat{mode: st.Mode, uid: st.Uid, nlink: uint64(st.Nlink), size: st.Size}, owners); err != nil {
-		return nil, fmt.Errorf("%s %w", path, err)
+		return nil, floorGateUnsafe(path)
 	}
 	floorGateAfterStat(path)
 	// Read one byte past the limit, so a file that grew after the fstat is
@@ -81,7 +80,7 @@ func readFloorGateFile(path string, owners []uint32, pinDirs bool) ([]byte, erro
 		return nil, &os.PathError{Op: "read", Path: path, Err: err}
 	}
 	if len(b) > floorGateMaxBytes {
-		return nil, fmt.Errorf("%s %w", path, errFloorGateUnsafe)
+		return nil, floorGateUnsafe(path)
 	}
 	return b, nil
 }

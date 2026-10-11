@@ -359,6 +359,29 @@ func (s *Store) migrate() error {
   rule         TEXT PRIMARY KEY,
   attempted_at INTEGER NOT NULL
 );`,
+		// The move pass's outbox (movesrecovery.go, Plan 6 Task 3): move log
+		// entries the pass owes and has not yet written, with their exact
+		// bytes and the instance incarnation their move's evidence carried,
+		// until the recovery pass's drainer writes them, finds them written,
+		// or finds the incarnation gone. An unconfirmed row waits for the
+		// write it records to be confirmed; next_at is the earliest next
+		// attempt, and warned marks the one journal warning an hour-old row
+		// gets. This is the table's only definition: it exists only on this
+		// unmerged branch, so no console database has an older shape.
+		`CREATE TABLE IF NOT EXISTS move_log_outbox (
+  host        TEXT NOT NULL,
+  op          TEXT NOT NULL,
+  name        TEXT NOT NULL,
+  incarnation TEXT NOT NULL,
+  body        BLOB NOT NULL,
+  queued_at   INTEGER NOT NULL,
+  confirmed   INTEGER NOT NULL,
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  next_at     INTEGER NOT NULL DEFAULT 0,
+  warned      INTEGER NOT NULL DEFAULT 0,
+  held        INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (host, op, name)
+);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
@@ -2210,6 +2233,105 @@ func (s *Store) MovePageAttempt(rule string) (time.Time, bool, error) {
 func (s *Store) SetMovePageAttempt(rule string, at time.Time) error {
 	_, err := s.db.Exec(`INSERT INTO move_pages (rule, attempted_at) VALUES (?, ?)
 ON CONFLICT(rule) DO UPDATE SET attempted_at = excluded.attempted_at`, rule, at.Unix())
+	return err
+}
+
+// MoveLogPendingEntry is one move log entry the move pass owes.
+type MoveLogPendingEntry struct {
+	Host, Op, Name, Incarnation string
+	Body                        []byte
+	QueuedAt                    time.Time
+	Confirmed, Warned, Held     bool
+	Attempts                    int
+}
+
+// QueueMoveLog keeps an entry for the drainer. An entry already queued under
+// the name is kept as it was. An unconfirmed entry is not delivered until
+// ConfirmMoveLog.
+func (s *Store) QueueMoveLog(host, op, name, incarnation string, body []byte, confirmed bool, at time.Time) error {
+	_, err := s.db.Exec(`INSERT INTO move_log_outbox (host, op, name, incarnation, body, queued_at, confirmed) VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(host, op, name) DO NOTHING`, host, op, name, incarnation, body, at.Unix(), confirmed)
+	return err
+}
+
+// ConfirmMoveLog marks a queued entry deliverable, due at once.
+func (s *Store) ConfirmMoveLog(host, op, name string) error {
+	_, err := s.db.Exec(`UPDATE move_log_outbox SET confirmed = 1, next_at = 0 WHERE host = ? AND op = ? AND name = ?`, host, op, name)
+	return err
+}
+
+func scanMoveLogRows(rows *sql.Rows) ([]MoveLogPendingEntry, error) {
+	defer rows.Close()
+	var out []MoveLogPendingEntry
+	for rows.Next() {
+		var e MoveLogPendingEntry
+		var at int64
+		if err := rows.Scan(&e.Host, &e.Op, &e.Name, &e.Incarnation, &e.Body, &at, &e.Confirmed, &e.Attempts, &e.Warned, &e.Held); err != nil {
+			return nil, err
+		}
+		e.QueuedAt = time.Unix(at, 0).UTC()
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+const moveLogColumns = `host, op, name, incarnation, body, queued_at, confirmed, attempts, warned, held`
+
+// MoveLogPending is one move's queued entries, oldest first.
+func (s *Store) MoveLogPending(host, op string) ([]MoveLogPendingEntry, error) {
+	rows, err := s.db.Query(`SELECT `+moveLogColumns+` FROM move_log_outbox WHERE host = ? AND op = ? ORDER BY rowid`, host, op)
+	if err != nil {
+		return nil, err
+	}
+	return scanMoveLogRows(rows)
+}
+
+// MoveLogDue is up to limit queued entries whose next attempt is due at now,
+// the longest due first: every attempt that does not settle a row moves its
+// next attempt on, so due rows rotate through the batch.
+func (s *Store) MoveLogDue(now time.Time, limit int) ([]MoveLogPendingEntry, error) {
+	rows, err := s.db.Query(`SELECT `+moveLogColumns+` FROM move_log_outbox WHERE held = 0 AND next_at <= ? ORDER BY next_at, rowid LIMIT ?`, now.Unix(), limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanMoveLogRows(rows)
+}
+
+// RetryMoveLog records a failed attempt: the attempt count, the next
+// attempt's time and whether the row's warning has been given.
+func (s *Store) RetryMoveLog(host, op, name string, attempts int, next time.Time, warned bool) error {
+	_, err := s.db.Exec(`UPDATE move_log_outbox SET attempts = ?, next_at = ?, warned = ? WHERE host = ? AND op = ? AND name = ?`,
+		attempts, next.Unix(), warned, host, op, name)
+	return err
+}
+
+// HoldMoveLog stops a row's delivery for good, keeping its bytes: the writer
+// refused it (it can never be written as it stands), and only its
+// incarnation's purge removes it. Its warning has been given.
+func (s *Store) HoldMoveLog(host, op, name string) error {
+	_, err := s.db.Exec(`UPDATE move_log_outbox SET held = 1, warned = 1 WHERE host = ? AND op = ? AND name = ?`, host, op, name)
+	return err
+}
+
+// PurgeMoveLogIncarnation drops every row of one instance incarnation: the
+// incarnation is retired or purged, so none of them can ever be written.
+func (s *Store) PurgeMoveLogIncarnation(host, incarnation string) error {
+	_, err := s.db.Exec(`DELETE FROM move_log_outbox WHERE host = ? AND incarnation = ?`, host, incarnation)
+	return err
+}
+
+// SettleMoveLog drops an entry once it is written, found written, or can
+// never be.
+func (s *Store) SettleMoveLog(host, op, name string) error {
+	_, err := s.db.Exec(`DELETE FROM move_log_outbox WHERE host = ? AND op = ? AND name = ?`, host, op, name)
+	return err
+}
+
+// DropUnconfirmedMoveLog deletes a queued entry only while it is still
+// unconfirmed: a confirmation that landed since the caller read the row
+// keeps it.
+func (s *Store) DropUnconfirmedMoveLog(host, op, name string) error {
+	_, err := s.db.Exec(`DELETE FROM move_log_outbox WHERE host = ? AND op = ? AND name = ? AND confirmed = 0`, host, op, name)
 	return err
 }
 

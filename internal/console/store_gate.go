@@ -210,6 +210,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"invites":            {NonApp: "account invites, keyed by account and address; names no app"},
 	"alert_seen":         {NonApp: "operator alert memory, keyed by box, rule and address"},
 	"move_pages":         {NonApp: "the move pass's last page attempt per finding (rule names the host and the move); no app column"},
+	"move_log_outbox":    {NonApp: "a moves audit outbox that stores no app name: rows are keyed by host, move and entry and bound to an instance incarnation, verified against the host's claim and record at every write, written only by the moves recovery and log passes, and purged with the incarnation"},
 	"edge_proof_seen":    {NonApp: "single-row edge proof marker"},
 	"cli_auth_requests":  {NonApp: "device-code logins in flight, keyed by code hash"},
 	"step_ups":           {NonApp: "passkey step-up marks, keyed by session hash"},

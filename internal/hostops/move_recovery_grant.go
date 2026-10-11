@@ -27,6 +27,9 @@ type MoveRecoveryGrant struct {
 	o         ConsoleMoveObservation
 	authority hostclaim.FenceAuthority
 	scope     *moveRecoveryPassScope
+	// wrote is what the grant's record write did (Transition), once it has
+	// made one.
+	wrote *moves.Transition
 }
 
 type moveRecoveryGrantState struct {
@@ -122,6 +125,17 @@ func (g *MoveRecoveryGrant) current(ctx context.Context) (hostclaim.Observed, Re
 	return o, r, rec, err
 }
 
+// Transition is what the grant's record write did, named as the move log
+// names it (moves.TransitionOf over the record before and after the write),
+// once Record has written. It is a value, never authority: the caller's log
+// entry is built from the write's own evidence, not from a later read.
+func (g *MoveRecoveryGrant) Transition() (moves.Transition, bool) {
+	if g == nil || g.wrote == nil {
+		return moves.Transition{}, false
+	}
+	return *g.wrote, true
+}
+
 // Observation contains values, never authority.
 func (g *MoveRecoveryGrant) Observation() ConsoleMoveObservation { return g.o }
 
@@ -206,8 +220,15 @@ func (g *MoveRecoveryGrant) Record(ctx context.Context, action MoveRecoveryRecor
 	if err != nil {
 		return err
 	}
-	_, _, err = provision.WriteRecord(provision.WithRecordSequence(ctx), g.w.raw, r.Holder.Key, r.Body, body, r.ETag)
-	return err
+	if _, _, err = provision.WriteRecord(provision.WithRecordSequence(ctx), g.w.raw, r.Holder.Key, r.Body, body, r.ETag); err != nil {
+		return err
+	}
+	if before, err := provision.DecodeRecord(r.Body); err == nil {
+		if t, ok := moves.TransitionOf(before, rec); ok {
+			g.wrote = &t
+		}
+	}
+	return nil
 }
 
 func (g *MoveRecoveryGrant) prepareRecord(ctx context.Context, rec provision.Record) ([]byte, error) {

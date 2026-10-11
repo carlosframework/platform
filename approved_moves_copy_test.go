@@ -75,8 +75,15 @@ var movesCopyIDs = []string{
 	"MV-N307", "MV-N308", "MV-N309", "MV-N310", "MV-N311", "MV-N312",
 	"MV-N313", "MV-N314",
 	"MV-N315", "MV-N316", "MV-N317", "MV-N318",
+	"MV-N319",
 	"MV-N325", "MV-N326", "MV-N327", "MV-N328", "MV-N329", "MV-N330", "MV-N331", "MV-N332", "MV-N333", "MV-N334",
 	"MV-N335", "MV-N336", "MV-N337",
+	"MV-N350", "MV-N351", "MV-N352", "MV-N353", "MV-N354", "MV-N355", "MV-N356",
+	"MV-N357", "MV-N358", "MV-N359", "MV-N360", "MV-N361", "MV-N362", "MV-N363", "MV-N364",
+	"MV-N365", "MV-N366", "MV-N367", "MV-N368", "MV-N369", "MV-N370", "MV-N371",
+	"MV-N372", "MV-N373", "MV-N374", "MV-N375", "MV-N376", "MV-N377", "MV-N378", "MV-N379",
+	"MV-N380", "MV-N381",
+	"MV-N385", "MV-N386", "MV-N387", "MV-N389", "MV-N390",
 }
 
 // copyRow is one row of the record. The File cell is the file the sentence is
@@ -207,6 +214,12 @@ var copyPlaceholder = regexp.MustCompile(`<[^<>]*>`)
 // short fixed text must be a whole literal, as in copyApplied) or raw in any
 // other file.
 func checkMovesApplied(rows []copyRow, root string) []string {
+	return checkMovesAppliedWith(rows, root, movesListElementFiles)
+}
+
+// checkMovesAppliedWith is checkMovesApplied with the map of where each list
+// template's element is built (movesListElementFiles for the real record).
+func checkMovesAppliedWith(rows []copyRow, root string, elementFiles map[string]string) []string {
 	var out []string
 	for _, r := range rows {
 		if r.Status != "approved" {
@@ -217,11 +230,426 @@ func checkMovesApplied(rows []copyRow, root string) []string {
 			out = append(out, fmt.Sprintf("%s: %v", r.ID, err))
 			continue
 		}
+		if strings.HasSuffix(r.Path(), ".go") {
+			if _, _, list, _ := movesListTemplate(r.Text); list {
+				out = append(out, checkMovesListApplied(r, root, body, elementFiles)...)
+				continue
+			}
+		}
 		if !movesTextApplied(r.Path(), r.Text, body) {
 			out = append(out, fmt.Sprintf("%s: %s does not contain the approved text %q", r.ID, r.Path(), r.Text))
 		}
 	}
 	return out
+}
+
+// ---- list templates (preflight L14, adopted by Paul 2026-10-10) ----
+//
+// A row whose text ends in `<element>, ...` describes a list the code builds
+// at run time: "pass --account-id with one of: <sqid> ("<name>"), ...". No
+// literal in the code ends in ", ...", so the gate reads the template as two
+// things and checks each where the code makes it:
+//
+//   - the head, the row's text with the whole list as one placeholder, is
+//     spoken by one expression of the row's file, whose final part is the
+//     code's own fill-in (the list is never fixed text);
+//   - the element is built where the code builds it (the row's file, or the
+//     file movesListElementFiles names);
+//   - the list's own join, traced from the head's fill-in (listProducers),
+//     is strings.Join with ", ", which is what the row's ", ..." shows. Any
+//     other join in the file is another list's and does not count.
+//
+// The list follows the head's last ": ", as both template rows do; a row
+// that ends in ", ..." with no such colon, or whose element does not start
+// with a placeholder, cannot be read and is refused. An element that is one
+// placeholder (MV-N129's <NAME (kind)>) has no fixed text to check: only its
+// join is.
+
+// movesListTail is how a row's text ends when its last part is a list.
+const movesListTail = ", ..."
+
+// movesListElementFiles names, per row, the file that builds the element of
+// its list when that is not the row's own file. MV-N54's sentence is the move
+// door's (apiinstancemove.go), and its alternatives are built and joined by
+// the account gate it shares with every CLI door (apicli.go, main's own).
+var movesListElementFiles = map[string]string{
+	"MV-N54": "internal/console/apicli.go",
+}
+
+// movesListTemplate splits a row's text that ends in a list template into
+// its head (through the colon that introduces the list) and its element.
+// list reports whether the text ends in one at all; err says why one cannot
+// be read.
+func movesListTemplate(text string) (head, element string, list bool, err error) {
+	if !strings.HasSuffix(text, movesListTail) {
+		return "", "", false, nil
+	}
+	body := strings.TrimSuffix(text, movesListTail)
+	i := strings.LastIndex(body, ": ")
+	if i < 0 {
+		return "", "", true, fmt.Errorf("no \": \" introduces the list")
+	}
+	head, element = body[:i+2], body[i+2:]
+	if !strings.HasPrefix(element, "<") {
+		return "", "", true, fmt.Errorf("the element %q does not start with a placeholder", element)
+	}
+	return head, element, true, nil
+}
+
+// checkMovesListApplied checks a list-template row: its head in its own
+// file, and its element and join where the element is built.
+func checkMovesListApplied(r copyRow, root string, body []byte, elementFiles map[string]string) []string {
+	head, element, _, err := movesListTemplate(r.Text)
+	if err != nil {
+		return []string{fmt.Sprintf("%s: the gate cannot read the list template in %q: %v", r.ID, r.Text, err)}
+	}
+	var out []string
+	var heads []textExpr
+	for _, te := range goTextExprs(r.Path(), body) {
+		if informative(te.pattern) && strings.HasSuffix(te.pattern, wild) && movesRowSpoken(head+"<list>", te.pattern) {
+			heads = append(heads, te)
+		}
+	}
+	if len(heads) == 0 {
+		out = append(out, fmt.Sprintf("%s: %s does not say %q with the list as its final fill-in", r.ID, r.Path(), head+"<list>"))
+	}
+	elemFile := r.Path()
+	if f, ok := elementFiles[r.ID]; ok {
+		elemFile = f
+	}
+	elemBody, err := os.ReadFile(filepath.Join(root, elemFile))
+	if err != nil {
+		return append(out, fmt.Sprintf("%s: the list's element file: %v", r.ID, err))
+	}
+	if copyPlaceholder.ReplaceAllString(element, "") != "" {
+		built := false
+		for _, p := range goTextPatterns(elemFile, elemBody) {
+			if movesRowSpoken(element, p) {
+				built = true
+				break
+			}
+		}
+		if !built {
+			out = append(out, fmt.Sprintf("%s: %s does not build the list's element %q", r.ID, elemFile, element))
+		}
+	}
+	// Every expression that says the head must make its list with a comma
+	// join; the callers a parameter hop reaches are looked for in the head's
+	// file and the element file.
+	callFiles := []goFile{{r.Path(), body}}
+	if elemFile != r.Path() {
+		callFiles = append(callFiles, goFile{elemFile, elemBody})
+	}
+	seen := map[string]bool{}
+	for _, h := range heads {
+		for _, p := range listProducers(h, r.Path(), callFiles) {
+			var msg string
+			switch {
+			case p.why != "":
+				msg = fmt.Sprintf("%s: the gate cannot find the strings.Join that makes the list in %s: %s", r.ID, p.file, p.why)
+			case p.sep != ", ":
+				msg = fmt.Sprintf("%s: %s does not join the list with \", \" (it joins with %q)", r.ID, p.file, p.sep)
+			}
+			if msg != "" && !seen[msg] {
+				seen[msg] = true
+				out = append(out, msg)
+			}
+		}
+	}
+	return out
+}
+
+// goFile is a Go file's name and body.
+type goFile struct {
+	name string
+	body []byte
+}
+
+// funcScope is a function as far as the list trace needs it: the name its
+// callers use (a declaration's name, or the field or variable a function
+// literal is bound to), its parameter names in order, and its body.
+type funcScope struct {
+	name   string
+	params []string
+	body   *ast.BlockStmt
+}
+
+// textExpr is one expression that could hold a sentence, with its pattern and
+// the innermost function it sits in (nil at package level).
+type textExpr struct {
+	pattern string
+	expr    ast.Expr
+	scope   *funcScope
+}
+
+// listProducer is one join that makes a list: its separator, or why it cannot
+// be found.
+type listProducer struct {
+	file, sep, why string
+}
+
+// listProducers traces the list in a head expression to the joins that make
+// it. The list is the head's final fill-in: the last operand of a
+// concatenation, or the last argument of a format call. That must be a call
+// to strings.Join with a literal separator, directly or through one local
+// variable assigned once. A parameter of the enclosing function is followed
+// to its callers in files (the call's argument at the parameter's place,
+// traced the same way, with no further parameter hop), and there must be at
+// least one. Anything else is a producer the gate cannot find, and refused.
+// A drift lint, not a dataflow engine.
+func listProducers(h textExpr, headFile string, files []goFile) []listProducer {
+	fill, why := listFill(h.expr)
+	if why != "" {
+		return []listProducer{{file: headFile, why: why}}
+	}
+	sep, param, why := joinOf(fill, h.scope, true)
+	switch {
+	case why != "":
+		return []listProducer{{file: headFile, why: why}}
+	case param < 0:
+		return []listProducer{{file: headFile, sep: sep}}
+	}
+	var out []listProducer
+	for _, f := range files {
+		for _, c := range callsTo(f, h.scope.name) {
+			if param >= len(c.call.Args) {
+				out = append(out, listProducer{file: f.name, why: fmt.Sprintf("a call to %s has no argument for its parameter %s", h.scope.name, h.scope.params[param])})
+				continue
+			}
+			sep, _, why := joinOf(c.call.Args[param], c.scope, false)
+			out = append(out, listProducer{file: f.name, sep: sep, why: why})
+		}
+	}
+	if len(out) == 0 {
+		return []listProducer{{file: headFile, why: fmt.Sprintf("the list is %s's parameter %s, and nothing calls %s", h.scope.name, h.scope.params[param], h.scope.name)}}
+	}
+	return out
+}
+
+// listFill is the expression that fills a head's final placeholder.
+func listFill(e ast.Expr) (ast.Expr, string) {
+	switch e := e.(type) {
+	case *ast.ParenExpr:
+		return listFill(e.X)
+	case *ast.BinaryExpr:
+		return e.Y, ""
+	case *ast.CallExpr:
+		lit, ok := e.Args[0].(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return nil, "the head's format is not a literal"
+		}
+		f, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			return nil, "the head's format is not a literal"
+		}
+		verbs := 0
+		for _, v := range formatVerb.FindAllString(f, -1) {
+			if strings.Contains(v, "*") || strings.Contains(v, "[") {
+				return nil, "the head's format takes a width or an index argument"
+			}
+			if v != "%%" {
+				verbs++
+			}
+		}
+		if verbs != len(e.Args)-1 {
+			return nil, "the head's format has a different number of verbs than arguments"
+		}
+		return e.Args[len(e.Args)-1], ""
+	}
+	return nil, "the head is not a concatenation or a format call"
+}
+
+// joinOf reads e as a strings.Join call and returns its separator. An
+// identifier assigned once in scope is followed one hop. With params, an
+// identifier that is one of scope's parameters returns its index (param >= 0)
+// for the caller to follow; otherwise param is -1. why says what could not be
+// read.
+func joinOf(e ast.Expr, scope *funcScope, params bool) (sep string, param int, why string) {
+	for hop := 0; ; hop++ {
+		for p, ok := e.(*ast.ParenExpr); ok; p, ok = e.(*ast.ParenExpr) {
+			e = p.X
+		}
+		if c, ok := e.(*ast.CallExpr); ok && isStringsJoin(c) {
+			lit, ok := c.Args[1].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return "", -1, "the separator of its strings.Join is not a literal"
+			}
+			v, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				return "", -1, "the separator of its strings.Join is not a literal"
+			}
+			return v, -1, ""
+		}
+		id, ok := e.(*ast.Ident)
+		if !ok {
+			return "", -1, fmt.Sprintf("the list is %s, not a strings.Join", render(e))
+		}
+		if scope == nil {
+			return "", -1, fmt.Sprintf("the list is %s, outside any function", id.Name)
+		}
+		vals := assignmentsTo(scope.body, id.Name)
+		pi := -1
+		for i, p := range scope.params {
+			if p == id.Name {
+				pi = i
+			}
+		}
+		switch {
+		case pi >= 0 && len(vals) == 0 && params:
+			return "", pi, ""
+		case pi >= 0 && len(vals) == 0:
+			return "", -1, fmt.Sprintf("the list is %s, a parameter of the caller's own function (one hop only)", id.Name)
+		case len(vals) != 1 || pi >= 0:
+			return "", -1, fmt.Sprintf("the list is %s, which is not assigned exactly once", id.Name)
+		case hop > 0:
+			return "", -1, fmt.Sprintf("the list is %s, more than one local variable away from its join", id.Name)
+		}
+		e = vals[0]
+	}
+}
+
+func isStringsJoin(c *ast.CallExpr) bool {
+	sel, ok := c.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Join" || len(c.Args) != 2 {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == "strings"
+}
+
+// assignmentsTo returns the values a function body assigns to name with =,
+// := or var.
+func assignmentsTo(body *ast.BlockStmt, name string) []ast.Expr {
+	var out []ast.Expr
+	if body == nil {
+		return nil
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			for i, l := range n.Lhs {
+				if id, ok := l.(*ast.Ident); ok && id.Name == name {
+					if len(n.Lhs) == len(n.Rhs) {
+						out = append(out, n.Rhs[i])
+					} else {
+						out = append(out, nil, nil) // a multi-value assignment: not read
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for i, nm := range n.Names {
+				if nm.Name == name && i < len(n.Values) {
+					out = append(out, n.Values[i])
+				}
+			}
+		}
+		return true
+	})
+	return out
+}
+
+// scopedCall is a call and the function it sits in.
+type scopedCall struct {
+	call  *ast.CallExpr
+	scope *funcScope
+}
+
+// callsTo returns the calls in f to a function or field called name.
+func callsTo(f goFile, name string) []scopedCall {
+	var out []scopedCall
+	walkScoped(f, func(n ast.Node, scope *funcScope) {
+		c, ok := n.(*ast.CallExpr)
+		if !ok {
+			return
+		}
+		switch fn := c.Fun.(type) {
+		case *ast.Ident:
+			if fn.Name == name {
+				out = append(out, scopedCall{c, scope})
+			}
+		case *ast.SelectorExpr:
+			if fn.Sel.Name == name {
+				out = append(out, scopedCall{c, scope})
+			}
+		}
+	})
+	return out
+}
+
+// walkScoped visits every node of a Go file with the innermost function it
+// sits in. A function literal takes the name of the field or variable it is
+// bound to.
+func walkScoped(f goFile, visit func(n ast.Node, scope *funcScope)) {
+	file, err := parser.ParseFile(token.NewFileSet(), f.name, f.body, 0)
+	if err != nil {
+		return
+	}
+	litNames := map[*ast.FuncLit]string{}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.KeyValueExpr:
+			if k, ok := n.Key.(*ast.Ident); ok {
+				if fl, ok := n.Value.(*ast.FuncLit); ok {
+					litNames[fl] = k.Name
+				}
+			}
+		case *ast.AssignStmt:
+			for i, l := range n.Lhs {
+				if id, ok := l.(*ast.Ident); ok && i < len(n.Rhs) {
+					if fl, ok := n.Rhs[i].(*ast.FuncLit); ok {
+						litNames[fl] = id.Name
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for i, nm := range n.Names {
+				if i < len(n.Values) {
+					if fl, ok := n.Values[i].(*ast.FuncLit); ok {
+						litNames[fl] = nm.Name
+					}
+				}
+			}
+		}
+		return true
+	})
+	paramsOf := func(ft *ast.FuncType) []string {
+		var ps []string
+		for _, fld := range ft.Params.List {
+			if len(fld.Names) == 0 {
+				ps = append(ps, "_")
+			}
+			for _, nm := range fld.Names {
+				ps = append(ps, nm.Name)
+			}
+		}
+		return ps
+	}
+	var nodes []ast.Node
+	var scopes []*funcScope
+	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			last := nodes[len(nodes)-1]
+			nodes = nodes[:len(nodes)-1]
+			switch last.(type) {
+			case *ast.FuncDecl, *ast.FuncLit:
+				scopes = scopes[:len(scopes)-1]
+			}
+			return true
+		}
+		nodes = append(nodes, n)
+		switch n := n.(type) {
+		case *ast.FuncDecl:
+			scopes = append(scopes, &funcScope{name: n.Name.Name, params: paramsOf(n.Type), body: n.Body})
+		case *ast.FuncLit:
+			scopes = append(scopes, &funcScope{name: litNames[n], params: paramsOf(n.Type), body: n.Body})
+		}
+		var scope *funcScope
+		if len(scopes) > 0 {
+			scope = scopes[len(scopes)-1]
+		}
+		visit(n, scope)
+		return true
+	})
 }
 
 // movesTextApplied reports whether file's body speaks the row's text. In a Go
@@ -242,9 +670,31 @@ func movesTextApplied(file, text string, body []byte) bool {
 		}
 		return true
 	}
+	for _, p := range goTextPatterns(file, body) {
+		if informative(p) && movesRowSpoken(text, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// goTextPatterns returns the pattern of every expression in a Go file that
+// could hold a sentence whole: a string literal, a concatenation, or one
+// Sprintf or errors.New format, with the file's consts and vars read in
+// place. A file that does not parse has none.
+func goTextPatterns(file string, body []byte) []string {
+	var out []string
+	for _, te := range goTextExprs(file, body) {
+		out = append(out, te.pattern)
+	}
+	return out
+}
+
+// goTextExprs is goTextPatterns with each pattern's expression and function.
+func goTextExprs(file string, body []byte) []textExpr {
 	f, err := parser.ParseFile(token.NewFileSet(), file, body, 0)
 	if err != nil {
-		return false
+		return nil
 	}
 	vars := map[string]ast.Expr{}
 	for _, d := range f.Decls {
@@ -258,11 +708,8 @@ func movesTextApplied(file, text string, body []byte) bool {
 			}
 		}
 	}
-	found := false
-	ast.Inspect(f, func(n ast.Node) bool {
-		if found {
-			return false
-		}
+	var out []textExpr
+	walkScoped(goFile{file, body}, func(n ast.Node, scope *funcScope) {
 		var e ast.Expr
 		switch n := n.(type) {
 		case *ast.BasicLit:
@@ -278,17 +725,13 @@ func movesTextApplied(file, text string, body []byte) bool {
 				e = n
 			}
 		}
-		if e == nil {
-			return true
-		}
-		for _, p := range literalPatterns(e, vars, 0) {
-			if informative(p) && movesRowSpoken(text, p) {
-				found = true
+		if e != nil {
+			for _, p := range literalPatterns(e, vars, 0) {
+				out = append(out, textExpr{p, e, scope})
 			}
 		}
-		return !found
 	})
-	return found
+	return out
 }
 
 // checkPendingKeepsSwitchOff is D13: a pending row means the compiled default
@@ -514,6 +957,168 @@ func TestMovesCopyGateRefusesTheNegativeFixtures(t *testing.T) {
 			t.Errorf("problems = %q, want exactly MV-N2", got)
 		}
 	})
+
+	// The three notation rules Paul adopted for the list templates
+	// (preflight L14, 2026-10-10). Each fixture holds a row the rule lets
+	// through and rows it must refuse, each refused for its own reason.
+	t.Run("list templates: the head with the list as its fill-in, the element where it is built", func(t *testing.T) {
+		root := filepath.Join(dir, "list-template")
+		rows, err := parseMovesCopyRecord(filepath.Join(root, "record.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := checkMovesAppliedWith(rows, root, map[string]string{"MV-N2": "elem.go", "MV-N3": "elem.go"})
+		sort.Strings(got)
+		want := []struct{ id, why string }{
+			{"MV-N3", "does not build the list's element \"<id> [<zone>]\""},
+			{"MV-N4", "with the list as its final fill-in"},
+			{"MV-N5", "cannot read the list template"},
+			{"MV-N6", "with the list as its final fill-in"},
+		}
+		if len(got) != len(want) {
+			t.Fatalf("problems = %q, want exactly MV-N3 to MV-N6 (MV-N1 and MV-N2 are spoken)", got)
+		}
+		for i, w := range want {
+			if !strings.HasPrefix(got[i], w.id+":") || !strings.Contains(got[i], w.why) {
+				t.Errorf("problem %d = %q, want %s refused because it %s", i, got[i], w.id, w.why)
+			}
+		}
+	})
+
+	t.Run("a list template joined with anything but a comma", func(t *testing.T) {
+		root := filepath.Join(dir, "list-join")
+		rows, err := parseMovesCopyRecord(filepath.Join(root, "record.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := checkMovesAppliedWith(rows, root, nil)
+		if len(got) != 1 || !strings.HasPrefix(got[0], "MV-N1:") || !strings.Contains(got[0], `does not join the list with ", "`) {
+			t.Errorf("problems = %q, want exactly MV-N1, for its join", got)
+		}
+	})
+
+	// Fix round 1: the join is the list's own, traced from the head's fill-in,
+	// never any join in the file.
+	t.Run("an unrelated comma join does not answer for the list's own join", func(t *testing.T) {
+		root := filepath.Join(dir, "list-join-two")
+		rows, err := parseMovesCopyRecord(filepath.Join(root, "record.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := checkMovesAppliedWith(rows, root, nil)
+		if len(got) != 1 || !strings.HasPrefix(got[0], "MV-N1:") || !strings.Contains(got[0], `does not join the list with ", " (it joins with " and ")`) {
+			t.Errorf("problems = %q, want exactly MV-N1, for its own join (MV-N2's comma join is another list's)", got)
+		}
+	})
+
+	t.Run("the join that makes the list must be found", func(t *testing.T) {
+		root := filepath.Join(dir, "list-producer")
+		rows, err := parseMovesCopyRecord(filepath.Join(root, "record.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := checkMovesAppliedWith(rows, root, nil)
+		sort.Strings(got)
+		want := []struct{ id, why string }{
+			{"MV-N1", "cannot find the strings.Join that makes the list"},
+			{"MV-N2", "cannot find the strings.Join that makes the list"},
+			{"MV-N4", `does not join the list with ", " (it joins with " or ")`},
+		}
+		if len(got) != len(want) {
+			t.Fatalf("problems = %q, want exactly MV-N1, MV-N2 and MV-N4 (MV-N3 is spoken)", got)
+		}
+		for i, w := range want {
+			if !strings.HasPrefix(got[i], w.id+":") || !strings.Contains(got[i], w.why) {
+				t.Errorf("problem %d = %q, want %s refused because it %s", i, got[i], w.id, w.why)
+			}
+		}
+	})
+
+	t.Run("%q prints quotes, so a row shows them and a %s does not satisfy them", func(t *testing.T) {
+		root := filepath.Join(dir, "quoted-verb")
+		rows, err := parseMovesCopyRecord(filepath.Join(root, "record.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := checkMovesApplied(rows, root)
+		if len(got) != 1 || !strings.HasPrefix(got[0], "MV-N2:") {
+			t.Errorf("problems = %q, want exactly MV-N2 (its row shows quotes the code's %%s does not print)", got)
+		}
+	})
+
+	t.Run("a note belongs in the File cell, never the Text cell", func(t *testing.T) {
+		root := filepath.Join(dir, "file-note")
+		rows, err := parseMovesCopyRecord(filepath.Join(root, "record.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := checkMovesApplied(rows, root)
+		if len(got) != 1 || !strings.HasPrefix(got[0], "MV-N1:") || !strings.Contains(got[0], "does not contain the approved text") {
+			t.Errorf("problems = %q, want exactly MV-N1 (its note is in the Text cell)", got)
+		}
+	})
+}
+
+func TestMovesFormatPatternQuotesQ(t *testing.T) {
+	cases := map[string]string{
+		"account %q is ambiguous": `account "` + wild + `" is ambiguous`,
+		"%s (%q)":                 wild + ` ("` + wild + `")`,
+		"%-10q left":              `"` + wild + `" left`,
+		"took %d of %d":           "took " + wild + " of " + wild,
+		"85%% full":               "85% full",
+		"%v and %s":               wild + " and " + wild,
+	}
+	for in, want := range cases {
+		if got := formatPattern(in); got != want {
+			t.Errorf("formatPattern(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestMovesListTemplate(t *testing.T) {
+	cases := []struct {
+		text, head, element string
+		list, readable      bool
+	}{
+		{`account "<segment>" is ambiguous. pass --account-id with one of: <sqid> ("<name>"), ...`,
+			`account "<segment>" is ambiguous. pass --account-id with one of: `, `<sqid> ("<name>")`, true, true},
+		{"the launch environment differs from the source's: <NAME (kind)>, ...",
+			"the launch environment differs from the source's: ", "<NAME (kind)>", true, true},
+		{"no list here", "", "", false, true},
+		{"a list without a colon <a>, ...", "", "", true, false},
+		{"a colon then words: the <a>, ...", "", "", true, false},
+		{"an empty element: , ...", "", "", true, false},
+	}
+	for _, c := range cases {
+		head, element, list, err := movesListTemplate(c.text)
+		if list != c.list || (err == nil) != c.readable || head != c.head || element != c.element {
+			t.Errorf("movesListTemplate(%q) = %q, %q, %v, %v; want %q, %q, list %v, readable %v",
+				c.text, head, element, list, err, c.head, c.element, c.list, c.readable)
+		}
+	}
+}
+
+// Every entry of movesListElementFiles is a list-template row of the real
+// record whose element file exists, so the map never names a row that has no
+// element to check.
+func TestMovesListElementFilesAreHonest(t *testing.T) {
+	byID := map[string]copyRow{}
+	for _, r := range mustParseMovesRecord(t) {
+		byID[r.ID] = r
+	}
+	for id, file := range movesListElementFiles {
+		r, ok := byID[id]
+		if !ok {
+			t.Errorf("movesListElementFiles names %s, which the record has no row for", id)
+			continue
+		}
+		if _, _, list, err := movesListTemplate(r.Text); !list || err != nil {
+			t.Errorf("movesListElementFiles names %s, whose text %q is not a readable list template", id, r.Text)
+		}
+		if _, err := os.Stat(file); err != nil {
+			t.Errorf("movesListElementFiles: %s's element file: %v", id, err)
+		}
+	}
 }
 
 func TestMovesTextAppliedPlaceholders(t *testing.T) {
@@ -550,6 +1155,7 @@ var movesScanFiles = []string{
 	"internal/console/movesrecovery.go",
 	"internal/console/claim_runtime.go",
 	"internal/alerting/alerting.go",
+	"internal/hostops/move_log_writer.go",
 	"internal/hostops/move_recovery_grant.go",
 	"internal/hostops/move_loss_owner.go",
 	"internal/host/movesrecoveryprobe.go",
@@ -589,6 +1195,8 @@ var movesScanFiles = []string{
 	"internal/host/movesfloorgate.go",
 	"internal/host/movesfloorgate_linux.go",
 	"internal/host/movesfloorgate_other.go",
+	"internal/host/movesevents.go",
+	"internal/host/moveslogoutbox.go",
 	"internal/host/movesabort.go",
 	"internal/host/movesarchive.go",
 	"internal/host/movescut.go",
@@ -607,6 +1215,7 @@ var movesScanFiles = []string{
 	"internal/host/movesmeasure_linux.go",
 	"internal/host/movesmeasure_other.go",
 	"internal/host/movesparks.go",
+	"internal/host/movespaging.go",
 	"internal/host/movespass.go",
 	"internal/host/movesphase1.go",
 	"internal/host/movespolicy.go",
@@ -654,7 +1263,9 @@ var movesScanFiles = []string{
 	"internal/moves/ids.go",
 	"internal/moves/journal.go",
 	"internal/moves/lease.go",
+	"internal/moves/log.go",
 	"internal/moves/ltxbuild.go",
+	"internal/moves/operatorcopy.go",
 	"internal/moves/parkscope.go",
 	"internal/moves/probe.go",
 	"internal/moves/readiness.go",
@@ -666,6 +1277,7 @@ var movesScanFiles = []string{
 	"internal/moves/startcheck.go",
 	"internal/moves/switch.go",
 	"internal/moves/timers.go",
+	"internal/moves/transition.go",
 	"internal/provision/provision.go",
 	"internal/provision/reconcile.go",
 	"internal/registry/registry.go",
@@ -679,6 +1291,8 @@ var movesScanFiles = []string{
 	"internal/stopevidence/reconstruct.go",
 	"internal/stopevidence/reconstruct_linux.go",
 	"internal/stopevidence/reconstruct_other.go",
+	"main.go",
+	"move.go",
 }
 
 // The scan's base is the main commit moves-phase1 last merged: the diff from
@@ -737,6 +1351,12 @@ var movesLocalSinks = map[string]map[string]int{
 	"internal/moves/readiness.go":         {"fail": 0, "reasonOr": 1},
 	"internal/host/movesreport.go":        {"fail": 0},
 	"internal/console/apiinstancemove.go": {"moveTransitionSaying": 8},
+	// Every operator sentence of `carlos move` goes through moveSay, L13's
+	// say (named so because the scan resolves helpers by name, and
+	// internal/release has a say of its own).
+	// Text the console wrote goes through saySpoken instead, which is no
+	// sink here: it takes only serverText (movesServerText).
+	"move.go": {"moveSay": 1},
 }
 
 var movesCopyTables = map[string][]string{
@@ -753,8 +1373,22 @@ var movesReturnedSentences = map[string]map[string]bool{
 	"internal/host/movesreport.go": {"t1Below": true, "t3Differs": true, "t3Shadowed": true, "t4Failed": true,
 		"t6NoRoom": true, "t8Count": true, "t12NotQuiet": true, "replicaReason": true},
 	"internal/host/movesrollback.go": {"stuckPage": true},
+	// memberLine is what an app's members read for a move event (Plan 6
+	// Task 3, preflight L9), each from a shared template below.
+	"internal/host/movesevents.go": {"memberLine": true},
+	// The operator sentences `carlos move` and the member stream share
+	// (preflight L12, Task 3 fix round 1): one template each, which the
+	// copy record names. The gate reads a call to one from either package
+	// (resolveCallees' cross-package rule).
+	"internal/moves/operatorcopy.go": {"MoveStartingLine": true, "CutStartingLine": true, "FlippedLine": true,
+		"MovedLine": true, "MovingBackLine": true, "MovedBackLine": true, "StuckMemberLine": true},
+	// moveDeleteRefusal is M-C19, which the delete door answers (Task 2b).
+	"internal/console/apiinstancemove.go": {"moveDeleteRefusal": true},
 	// The moves evidence's anomaly page (Plan 5 Task 9a, MV-N336 and MV-N337).
 	"internal/host/movesrefusals.go": {"movesAnomalyPage": true},
+	// The box's move pages (Plan 6 Task 5, MV-N385 to MV-N390) and M-C20,
+	// the operators' sentence for a stray process (the stray page's body).
+	"internal/host/movespaging.go": {"rolledBackPage": true, "strayPage": true, "strayLine": true, "startRefusedPage": true},
 	// The console's move pass pages (Plan 5 Task 7, MV-N325 to MV-N334).
 	"internal/console/movesrecovery.go": {"moveWaitingPage": true, "movePreparingPageText": true, "moveOrphanPage": true, "moveCloseOverduePage": true, "moveAbortOverduePage": true},
 }
@@ -794,11 +1428,17 @@ const wild = "\x00"
 
 var formatVerb = regexp.MustCompile(`%[-+# 0-9.*]*[a-zA-Z%]`)
 
-// splitVerbs turns a format string into a pattern.
+// formatPattern turns a format string into a pattern. A verb is the code's
+// fill-in, except that %q prints its quotes, so it is a quoted fill-in and a
+// row shows the quotes ("<segment>"), preflight L14 as Paul adopted it on
+// 2026-10-10. %#q may print backquotes instead, so it stays a bare fill-in.
 func formatPattern(f string) string {
 	return formatVerb.ReplaceAllStringFunc(f, func(v string) string {
-		if v == "%%" {
+		switch {
+		case v == "%%":
 			return "%"
+		case strings.HasSuffix(v, "q") && !strings.Contains(v, "#"):
+			return `"` + wild + `"`
 		}
 		return wild
 	})
@@ -817,7 +1457,21 @@ var movesFuncSinks = map[string]map[string]int{
 // An entry is only for a value that never reaches an operator, and says why.
 // A value that does reach an operator is mapped to a recorded sentence in the
 // code instead. TestMovesSinkAllowListIsHonest holds the list to this.
-var movesSinkAllow = map[string]map[string]string{}
+var movesSinkAllow = map[string]map[string]string{
+	"move.go": {
+		"moveFlagHelp": "the flag help: the flag package's error for a bad flag and its rendering of the usage strings parseMoveArgs declares; they go to copy review with the CLI page (preflight L13, L16), and no row can carry the flag package's layout",
+	},
+}
+
+// movesServerText names, per file, the type that carries text the console
+// wrote (fix round 2 of Plan 6 Task 1a, ruling 1). It is made in one function
+// that reads an HTTP response body, and said through one sink; the gate
+// exempts that sink by its type (the scan never sees it: it is no local
+// sink), and TestMovesServerTextHasOneMaker holds the rest. Every other value
+// at a sink is traced to a copy row.
+var movesServerText = map[string]movesServerTextSpec{
+	"move.go": {Type: "serverText", Field: "spoken", Maker: "mover.roundTrip", Sink: "saySpoken"},
+}
 
 // movesMappingHelpers are functions that map a refusal from another package
 // onto the sentence an operator sees, echoing the refusal's own text only in a
@@ -894,11 +1548,19 @@ func movesLegacy(e movesEmission) bool {
 	return ok
 }
 
-// findUnrecorded returns the emissions no row covers.
+// findUnrecorded returns the emissions no row covers. A value the gate cannot
+// derive, inside a function movesSinkAllow lists, made from none of its string
+// or error parameters, is that entry's (flag help): its reason says whose it
+// is, so no row could carry it. A value made from a parameter is never
+// skipped (a forwarding helper's text is traced where it is called, not
+// exempted), and a sentence the gate can derive still needs its row.
 func findUnrecorded(ems []movesEmission, rows []copyRow) []movesEmission {
 	var out []movesEmission
 	for _, e := range ems {
 		if movesLegacy(e) {
+			continue
+		}
+		if _, allowed := movesSinkAllow[e.file][e.fn]; allowed && e.underived && !e.fromParam {
 			continue
 		}
 		found := false
@@ -1515,6 +2177,21 @@ func TestMovesSinkAllowListIsHonest(t *testing.T) {
 	if got := checkSinkAllow(map[string]map[string]string{"a.go": {"f": "this value is only ever logged"}}, vios); len(got) != 0 {
 		t.Errorf("a good entry: %q", got)
 	}
+
+	// An allow-listed function's underivable value needs no row; its
+	// derivable sentences still do, and another function's value does.
+	saved := movesSinkAllow
+	defer func() { movesSinkAllow = saved }()
+	movesSinkAllow = map[string]map[string]string{"a.go": {"f": "passes on a sentence recorded elsewhere"}}
+	ems := []movesEmission{
+		{file: "a.go", fn: "f", kind: "say", underived: true},
+		{file: "a.go", fn: "f", kind: "say", pattern: "an unrecorded sentence of f"},
+		{file: "a.go", fn: "f", kind: "say", underived: true, fromParam: true},
+		{file: "a.go", fn: "g", kind: "say", underived: true},
+	}
+	if un := findUnrecorded(ems, nil); len(un) != 3 || un[0].fn != "f" || un[0].underived || !un[1].fromParam || un[2].fn != "g" {
+		t.Errorf("unrecorded = %v, want f's derived sentence, f's value made from a parameter, and g's value", un)
+	}
 }
 
 // "valid region" is not "invalid region", though the record's text contains it.
@@ -1645,4 +2322,88 @@ func checkFuncValueAllow(allow map[string]map[string]string, refs []funcRef) []s
 	}
 	sort.Strings(out)
 	return out
+}
+
+// Fix round 2 of Plan 6 Task 1a, ruling 1: text the console wrote reaches an
+// operator only as serverText, made in one function that reads an HTTP
+// response body and said only through its one sink. Every other value at a
+// sink is traced to a copy row. The re-review's three ways round that, and a
+// forged serverText, each fail the gate.
+func TestMovesProvenanceBypassesFail(t *testing.T) {
+	file := filepath.Join("testdata", "moves-copy", "sinks", "provenance", "emit.go")
+	saved := movesLocalSinks[file]
+	movesLocalSinks[file] = map[string]int{"moveSay": 1, "sayError": 1, "sayRecorded": 1}
+	defer func() {
+		if saved == nil {
+			delete(movesLocalSinks, file)
+		} else {
+			movesLocalSinks[file] = saved
+		}
+	}()
+	u := newUniverse(t, ".", []string{file})
+	ems, vios := scanMovesFileIn(t, u, ".", file, false)
+	failed := map[string]bool{}
+	for _, e := range findUnrecorded(ems, nil) {
+		failed[e.fn] = true
+	}
+	for _, v := range vios {
+		failed[v.fn] = true
+	}
+	spec := movesServerTextSpec{Type: "serverText", Field: "spoken", Maker: "roundTrip", Sink: "saySpoken"}
+	for _, p := range checkServerText(t, file, spec) {
+		failed[p.fn] = true
+	}
+	for _, fn := range []string{"literalJSON", "forgedStuck", "sayRecorded", "forgedServer", "leaked"} {
+		if !failed[fn] {
+			t.Errorf("%s gets round the gate", fn)
+		}
+	}
+}
+
+// move.go's serverText has one maker, roundTrip, which reads the body of a
+// response it got from the HTTP client, and one sink, saySpoken.
+func TestMovesServerTextHasOneMaker(t *testing.T) {
+	for file, spec := range movesServerText {
+		for _, p := range checkServerText(t, file, spec) {
+			t.Errorf("%s: %s", file, p)
+		}
+	}
+	if _, ok := movesServerText["move.go"]; !ok {
+		t.Fatal("move.go declares no serverText")
+	}
+}
+
+// Fix round 3 of Plan 6 Task 1a: two cheap holes in server text's provenance.
+// Server text may not be a package-level value (a var or const of a type that
+// is or holds serverText, or a composite literal outside a function body), and
+// inside its one maker its field is a value read from the decoded response,
+// never a string literal or a named constant.
+func TestMovesServerTextRefusesForgedValues(t *testing.T) {
+	spec := movesServerTextSpec{Type: "serverText", Field: "spoken", Maker: "mover.roundTrip", Sink: "saySpoken"}
+	for _, c := range []struct {
+		dir  string
+		want []string
+	}{
+		{"server-text-var", []string{
+			"<package>: declares forged, a package-level serverText",
+			"<package>: declares forgedList, a package-level serverText",
+		}},
+		{"server-text-maker", []string{
+			`roundTrip: makes a serverText from "unreviewed literal in the maker", not a value read from the response`,
+			"roundTrip: makes a serverText from unreviewed, not a value read from the response",
+			"roundTrip: makes a serverText from local, not a value read from the response",
+		}},
+	} {
+		file := filepath.Join("testdata", "moves-copy", "sinks", c.dir, "emit.go")
+		var got []string
+		for _, p := range checkServerText(t, file, spec) {
+			got = append(got, p.String())
+		}
+		sort.Strings(got)
+		want := append([]string(nil), c.want...)
+		sort.Strings(want)
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Errorf("%s:\n got %q\nwant %q", c.dir, got, want)
+		}
+	}
 }

@@ -1806,12 +1806,58 @@ func MoveSourceParked(g MoveGuard, now time.Time) func(*Record) error {
 	return committedStamp(g, now, func(m *MoveState) **time.Time { return &m.SourceParkedAt })
 }
 
+// LandingDeadlineOf is the deadline a landing before restored works to:
+// the earlier of the cut's absolute deadline and landing_deadline. Spec
+// §7.4 has every pre-commit phase on both participants check the absolute
+// deadline; the flip's landing_deadline is a second, separate bound, never
+// an extension of it (final review, finding 3). which names the one that
+// applies, for the log. The box's landing and rollback decisions (host's
+// landingDeadlineOf) and the move's timings (moves.Timings) share it
+// (Plan 6 preflight L20).
+func LandingDeadlineOf(m *MoveState) (d *time.Time, which string) {
+	if m.CutDeadline != nil {
+		d, which = m.CutDeadline, "cut_deadline"
+	}
+	if m.LandingDeadline != nil && (d == nil || m.LandingDeadline.Before(*d)) {
+		d, which = m.LandingDeadline, "landing_deadline"
+	}
+	return d, which
+}
+
+// MoveOfflineS is a move's offline time as its close records it (index D11):
+// from cut_at to the open that ends the move. That is a committed move's
+// opened_at (MoveClose), a rollback's source reopen, rollback.opened_at
+// (MoveRolledBackClose), or a revert's reopened_at (MoveRevertClose). ok is
+// false while either end is unstamped. The three closes and the move's
+// timings (moves.Timings) share it (Plan 6 preflight L20).
+func MoveOfflineS(m *MoveState) (seconds float64, ok bool) {
+	if m == nil || m.CutAt == nil {
+		return 0, false
+	}
+	var end *time.Time
+	switch m.State {
+	case MoveCommitted:
+		end = m.OpenedAt
+	case MoveRollingBack:
+		if m.Rollback != nil {
+			end = m.Rollback.OpenedAt
+		}
+	case MoveReverting:
+		end = m.ReopenedAt
+	}
+	if end == nil {
+		return 0, false
+	}
+	return end.Sub(*m.CutAt).Seconds(), true
+}
+
 // MoveClose is the close (§7.9 step 5, index D11): a committed move with
 // both obligations stamped clears Move and leaves the outcome in LastMove,
 // in the same write. The region is already the target's from the flip; a
 // record whose region is not is refused rather than closed on a lie. The
-// offline time is opened_at minus cut_at, zero when cut_at was never
-// stamped. Plan 5 calls it once no obligation under the move remains.
+// offline time is opened_at minus cut_at (MoveOfflineS), zero when cut_at
+// was never stamped. Plan 5 calls it once no obligation under the move
+// remains.
 func MoveClose(g MoveGuard, now time.Time) func(*Record) error {
 	return func(rec *Record) error {
 		if err := g.check(rec); err != nil {
@@ -1825,8 +1871,8 @@ func MoveClose(g MoveGuard, now time.Time) func(*Record) error {
 			return fmt.Errorf("%w: the record's region is not the target's", ErrMoveConflict)
 		}
 		out := &MoveOutcome{ID: g.ID, Outcome: "done", At: now.UTC()}
-		if m.CutAt != nil {
-			out.OfflineS = m.OpenedAt.Sub(*m.CutAt).Seconds()
+		if s, ok := MoveOfflineS(m); ok {
+			out.OfflineS = s
 		}
 		rec.LastMove, rec.Move = out, nil
 		return nil
@@ -2321,7 +2367,7 @@ func MoveRollbackLossCommitted(g MoveGuard) func(*Record) error {
 // target has parked clears Move and leaves the outcome in LastMove, in the
 // same write. The region is already From (MoveRollBack); a record whose
 // region is not is refused. The offline time is the rollback's OpenedAt
-// minus CutAt, zero when CutAt was never stamped.
+// minus CutAt (MoveOfflineS), zero when CutAt was never stamped.
 func MoveRolledBackClose(g MoveGuard, now time.Time) func(*Record) error {
 	return func(rec *Record) error {
 		rb, err := rollingBack(g, rec)
@@ -2336,8 +2382,8 @@ func MoveRolledBackClose(g MoveGuard, now time.Time) func(*Record) error {
 			return fmt.Errorf("%w: the record's region is not the source's", ErrMoveConflict)
 		}
 		out := &MoveOutcome{ID: g.ID, Outcome: "rolled_back", At: now.UTC()}
-		if m.CutAt != nil {
-			out.OfflineS = rb.OpenedAt.Sub(*m.CutAt).Seconds()
+		if s, ok := MoveOfflineS(m); ok {
+			out.OfflineS = s
 		}
 		rec.LastMove, rec.Move = out, nil
 		return nil
@@ -2395,8 +2441,8 @@ func MoveRecordRevertInputs(g MoveGuard, in MoveInputs) func(*Record) error {
 // MoveRevertClose is a revert's close (§7.4 reverting, index D11): the
 // caller has seen the claim's rev_phase at opened; the record needs its
 // ReopenedAt. Move is cleared and LastMove says rolled_back, the offline
-// time counted from CutAt to the reopen. A revert never flipped, so the
-// region is From; a record whose region is not is refused.
+// time counted from CutAt to the reopen (MoveOfflineS). A revert never
+// flipped, so the region is From; a record whose region is not is refused.
 func MoveRevertClose(g MoveGuard, now time.Time) func(*Record) error {
 	return func(rec *Record) error {
 		if err := g.check(rec); err != nil {
@@ -2410,8 +2456,8 @@ func MoveRevertClose(g MoveGuard, now time.Time) func(*Record) error {
 			return fmt.Errorf("%w: the record's region is not the source's", ErrMoveConflict)
 		}
 		out := &MoveOutcome{ID: g.ID, Outcome: "rolled_back", At: now.UTC()}
-		if m.CutAt != nil {
-			out.OfflineS = m.ReopenedAt.Sub(*m.CutAt).Seconds()
+		if s, ok := MoveOfflineS(m); ok {
+			out.OfflineS = s
 		}
 		rec.LastMove, rec.Move = out, nil
 		return nil

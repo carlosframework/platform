@@ -276,11 +276,14 @@ func (r *recoverRun) step(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-// phase writes one source phase step, then logs the event, if any, and
+// phase writes one source phase step, logs it (movesevents.go names it from
+// the record; the last argument, the step's old event name, is unused) and
 // passes the step's fault point. A conflict is someone else's decision.
-func (r *recoverRun) phase(ctx context.Context, from, to string, stamp func(*provision.MoveRollback), event string) (bool, error) {
+func (r *recoverRun) phase(ctx context.Context, from, to string, stamp func(*provision.MoveRollback), _ string) (bool, error) {
 	host := r.rec.Host
-	if _, err := provision.SetRecordMove(ctx, r.s, r.rec.Account, r.rec.App, host, provision.MoveRollbackSourcePhase(r.g, from, to, stamp)); err != nil {
+	var pre provision.Record
+	after, err := provision.SetRecordMove(ctx, r.s, r.rec.Account, r.rec.App, host, observedMove(&pre, provision.MoveRollbackSourcePhase(r.g, from, to, stamp)))
+	if err != nil {
 		if errors.Is(err, provision.ErrMoveConflict) {
 			log.Printf("moves: %s: the source's recovery %s to %s refused (%v); the record moved on", host, from, to, err)
 			return false, nil
@@ -288,9 +291,7 @@ func (r *recoverRun) phase(ctx context.Context, from, to string, stamp func(*pro
 		return false, fmt.Errorf("the source's recovery %s to %s: %w", from, to, err)
 	}
 	log.Printf("moves: %s: the source of rollback %s is %s", host, r.rb, to)
-	if event != "" {
-		r.w.logEvent(ctx, r.rec, event)
-	}
+	r.w.logTransition(ctx, r.s, pre, *after)
 	if err := r.fault("after-record-" + to); err != nil {
 		return true, err
 	}
@@ -302,14 +303,16 @@ func (r *recoverRun) phase(ctx context.Context, from, to string, stamp func(*pro
 func (r *recoverRun) stuck(ctx context.Context, reason string, why error) (bool, error) {
 	host := r.rec.Host
 	log.Printf("moves: %s: the recovery of %s stops for an operator (%v): %s", host, r.rb, why, reason)
-	if _, err := provision.SetRecordMove(ctx, r.s, r.rec.Account, r.rec.App, host, provision.MoveMarkStuck(r.g, reason)); err != nil {
+	var pre provision.Record
+	after, err := provision.SetRecordMove(ctx, r.s, r.rec.Account, r.rec.App, host, observedMove(&pre, provision.MoveMarkStuck(r.g, reason)))
+	if err != nil {
 		if errors.Is(err, provision.ErrMoveConflict) {
 			log.Printf("moves: %s: the stuck mark of %s refused (%v); the record moved on", host, r.rb, err)
 			return false, nil
 		}
 		return false, fmt.Errorf("mark the recovery stuck: %w", err)
 	}
-	r.w.logEvent(ctx, r.rec, "source-stuck")
+	r.w.logTransition(ctx, r.s, pre, *after)
 	r.w.pageStuck(ctx, r.rec, "source", reason)
 	nudgeSerial(ctx, r.s)
 	return true, nil
@@ -586,7 +589,7 @@ func (r *recoverRun) install(ctx context.Context) (bool, error) {
 	advanced, refused, err := installGeneration(ctx, r.s, r.w, r.rec, src)
 	if refused != "" {
 		log.Printf("moves: %s: the return of %s stopped for an operator: %s", host, r.rb, refused)
-		r.w.logEvent(ctx, r.rec, "source-stuck")
+		// The stuck mark is installGeneration's write, logged there.
 		r.w.pageStuck(ctx, r.rec, "source", refused)
 	}
 	return advanced, err
@@ -805,16 +808,19 @@ func (r *recoverRun) finalize(ctx context.Context) (bool, error) {
 			r.w.notice(host+"#rc-final", "moves: %s: rollback %s waits for %d chore(s) of the move to be acknowledged before it closes", host, r.rb, owed)
 			return false, nil
 		}
-		r.w.logEvent(ctx, r.rec, "rolled_back")
 	}
-	if _, err := provision.SetRecordMove(ctx, r.s, r.rec.Account, r.rec.App, host, provision.MoveRolledBackClose(r.g, r.now())); err != nil {
+	var pre provision.Record
+	closed, err := provision.SetRecordMove(ctx, r.s, r.rec.Account, r.rec.App, host, observedMove(&pre, provision.MoveRolledBackClose(r.g, r.now())))
+	if err != nil {
 		if errors.Is(err, provision.ErrMoveConflict) {
 			log.Printf("moves: %s: the close of rollback %s refused (%v); the record moved on", host, r.rb, err)
 			return false, nil
 		}
 		return false, fmt.Errorf("close the rolled-back move: %w", err)
 	}
+	r.w.logTransition(ctx, r.s, pre, *closed)
 	log.Printf("moves: %s: move %s is rolled back and closed", host, id)
+	r.w.pageRolledBack(ctx, r.rec)
 	nudgeSerial(ctx, r.s)
 	if !released {
 		if err := r.fault("after-close-record"); err != nil {
@@ -885,7 +891,7 @@ func (r *recoverRun) markJournals() error {
 			continue
 		}
 		j.Mark(rcStepSource, string(body))
-		if err := j.Write(dd); err != nil {
+		if err := j.Commit(dd); err != nil {
 			return err
 		}
 	}
@@ -916,7 +922,7 @@ func parkRecoveryJournal(dataDir, host, op string, closed bool) error {
 	}
 	write := func(step, value string) error {
 		j.Mark(step, value)
-		return j.Write(dataDir)
+		return j.Commit(dataDir)
 	}
 	if closed && j.Steps[rcStepClosed] != "done" {
 		if err := write(rcStepClosed, "done"); err != nil {

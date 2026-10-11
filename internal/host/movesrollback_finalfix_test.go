@@ -495,8 +495,8 @@ func TestRollbackCleaningOwnsDatabaseSiblingsOnlyWhenRecordedAbsent(t *testing.T
 		if _, ok := j.Steps[landStepPreInstall]; !ok {
 			t.Fatalf("the install journalled no %s step: %v", landStepPreInstall, j.Steps)
 		}
-		delete(j.Steps, landStepPreInstall)
-		if err := j.Write(h.tdir); err != nil {
+		j.Unmark(landStepPreInstall)
+		if err := j.Commit(h.tdir); err != nil {
 			t.Fatal(err)
 		}
 		made := plantSiblings(t, h.tdir, "unrecorded")

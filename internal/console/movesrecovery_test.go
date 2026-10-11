@@ -4,6 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -11,9 +16,13 @@ import (
 
 	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostfence"
+	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/svcrole"
 )
 
 // The console's move pass (moves Plan 5 Task 7; claim Plan 10's
@@ -227,12 +236,23 @@ func (w *movePassWorld) pass(t *testing.T) {
 	a := w.fx.srv.cfg.ClaimAuthority
 	nop := func(context.Context) error { return nil }
 	nopObs := func(context.Context, hostclaim.Observed) error { return nil }
-	r := hostops.Recovery{Moves: w.fx.srv.movesRecovery, MoveFenceAuthority: w.auth,
+	r := hostops.Recovery{Moves: w.fx.srv.movesRecovery, MoveLogs: w.fx.srv.drainMoveLog, MoveFenceAuthority: w.auth,
 		Controller: hostops.Controller{Store: w.fx.srv.cfg.Releases, Control: a.Control, Authority: a, Now: time.Now, NewID: claimOperationID},
 		Purge:      nopObs, Placement: nopObs, SweepRecords: nop, SweepPurges: nop, SweepAdmissions: nop}
 	if err := a.Control.RecoveryPass(context.Background(), r); err != nil {
 		t.Fatalf("the recovery pass: %v", err)
 	}
+}
+
+// passErr is one recovery pass, returning its error.
+func (w *movePassWorld) passErr() error {
+	a := w.fx.srv.cfg.ClaimAuthority
+	nop := func(context.Context) error { return nil }
+	nopObs := func(context.Context, hostclaim.Observed) error { return nil }
+	r := hostops.Recovery{Moves: w.fx.srv.movesRecovery, MoveLogs: w.fx.srv.drainMoveLog, MoveFenceAuthority: w.auth,
+		Controller: hostops.Controller{Store: w.fx.srv.cfg.Releases, Control: a.Control, Authority: a, Now: time.Now, NewID: claimOperationID},
+		Purge:      nopObs, Placement: nopObs, SweepRecords: nop, SweepPurges: nop, SweepAdmissions: nop}
+	return a.Control.RecoveryPass(context.Background(), r)
 }
 
 func (w *movePassWorld) claim(t *testing.T) *hostclaim.Claim {
@@ -602,6 +622,37 @@ func TestRecordFirstCloseCrashIsFinishedByThePass(t *testing.T) {
 // TestRecoveryPassAbortsAfterSixHours (K18): a move still preparing
 // moves.AbortAfter after its request is aborted through ConsoleMove; before
 // that the pass pages once at an hour and writes nothing.
+// Preflight L29: the 60-minute preparing page and the six-hour abort run
+// from one start, moves.PreparingSince (the later of the request and the
+// readiness), so the two can never disagree about how long a move prepared.
+func TestPreparingPageRunsFromPreparingSince(t *testing.T) {
+	ready := mvAt(30 * time.Minute)
+	for name, c := range map[string]struct {
+		ready *time.Time
+		at    time.Duration
+		want  bool
+	}{
+		"an hour after the request":           {nil, time.Hour, true},
+		"short of it":                         {nil, time.Hour - time.Second, false},
+		"an hour after the request, ready 30": {ready, time.Hour, false},
+		"an hour after the readiness":         {ready, 90 * time.Minute, true},
+	} {
+		rec := mvRecord(provision.MovePreparing, func(r *provision.Record) { r.Move.ReadyAt = c.ready })
+		now := mvT0.Add(c.at)
+		d := decideMoveRecovery(moveRecoveryInput{Now: now, Claim: mvClaim(hostclaim.KindMoving, hostclaim.PhaseMoving), Rec: rec})
+		paged := false
+		for _, k := range d.Pages {
+			paged = paged || k == movePagePreparing
+		}
+		if paged != c.want {
+			t.Errorf("%s: preparing page %v, want %v (pages %v)", name, paged, c.want, d.Pages)
+		}
+		if since := moves.PreparingSince(rec.Move); paged != !now.Before(since.Add(movePreparingPage)) {
+			t.Errorf("%s: the page does not run from moves.PreparingSince (%v)", name, since)
+		}
+	}
+}
+
 func TestRecoveryPassAbortsAfterSixHours(t *testing.T) {
 	w := startedMovePass(t, "code-mvpass-abort")
 	claim := claimBytes(t, w.fx, "acme.go.tito.io")
@@ -717,5 +768,719 @@ func TestConsolePagesThroughAlerting(t *testing.T) {
 	w.pass(t)
 	if len(w.paged(t)) != 2 {
 		t.Fatalf("not paged again a full hour after the last attempt: %+v", w.paged(t))
+	}
+}
+
+// moveLogOf is the move's log as written to the deployment bucket.
+func moveLogOf(t *testing.T, w *movePassWorld) map[string]moves.LogEvent {
+	t.Helper()
+	got, err := moves.ReadLog(context.Background(), w.fx.rel, moves.ReportPrefix("bab", "titogo", "acme.go.tito.io", w.id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]moves.LogEvent{}
+	for _, ev := range got {
+		out[ev.Identity] = ev
+	}
+	return out
+}
+
+// Plan 6 Task 3 fix round 1, ruling 3, and fix round 3: the console's move
+// pass logs the transitions it makes: the close and the claim's release after
+// it, the landing deadline's rollback, and the six-hour abort. Each entry is
+// the console's, under the identity the box would give it, queued in the
+// console's outbox and delivered by the pass's drainer (drainMoveLog).
+func TestRecoveryPassWritesTheMoveLog(t *testing.T) {
+	t.Run("close and release", func(t *testing.T) {
+		w := landingMovePass(t, "code-mvpass-log-close")
+		committedAndOpened(t, w)
+		w.pass(t) // the close's grace runs from the pass's first sighting
+		w.advance(moveCloseGrace + time.Minute)
+		w.pass(t) // the close
+		w.pass(t) // the claim's release
+		log := moveLogOf(t, w)
+		done, released := log["done"], log["claim-released"]
+		if done.Event != "done" || done.Actor != "console" || done.Op != w.id || released.Event != "claim_released" || released.Actor != "console" {
+			t.Fatalf("log %+v", log)
+		}
+		if done.Fields["offline_s"] == "" || done.Fields["from"] != "ie" {
+			t.Fatalf("the close's entry lacks its evidence: %+v", done.Fields)
+		}
+		noPendingLog(t, w)
+	})
+	t.Run("deadline rollback", func(t *testing.T) {
+		w := landingMovePass(t, "code-mvpass-log-deadline")
+		past := time.Now().UTC().Add(-time.Minute)
+		j17SetRecord(t, w.fx, func(r *provision.Record) { r.Move.LandingDeadline = &past })
+		w.pass(t)
+		if ev := moveLogOf(t, w)["rolling_back"]; ev.Event != "rolling_back" || ev.Actor != "console" || ev.Fields["reason"] == "" {
+			t.Fatalf("log %+v", moveLogOf(t, w))
+		}
+	})
+	t.Run("six-hour abort", func(t *testing.T) {
+		w := startedMovePass(t, "code-mvpass-log-abort")
+		requested := w.record(t).Move.RequestedAt
+		w.mu.Lock()
+		w.clock = requested.Add(moves.AbortAfter + time.Minute)
+		w.mu.Unlock()
+		w.pass(t)
+		if ev := moveLogOf(t, w)["aborting"]; ev.Event != "aborting" || ev.Actor != "console" {
+			t.Fatalf("log %+v", moveLogOf(t, w))
+		}
+	})
+}
+
+// blockMoveLog makes every write under the move's log fail (a file where
+// its directory goes) until the returned func is called.
+func blockMoveLog(t *testing.T, w *movePassWorld) func() {
+	t.Helper()
+	root := w.fx.rel.(*deletableStore).root
+	p := filepath.Join(root, filepath.FromSlash(moves.ReportPrefix("bab", "titogo", "acme.go.tito.io", w.id)+"log"))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// blockMoveLogEntry makes the write of one entry fail (a directory where its
+// object goes) until the returned func is called.
+func blockMoveLogEntry(t *testing.T, w *movePassWorld, name string) func() {
+	t.Helper()
+	root := w.fx.rel.(*deletableStore).root
+	p := filepath.Join(root, filepath.FromSlash(moves.LogKeyFor(moves.ReportPrefix("bab", "titogo", "acme.go.tito.io", w.id), name)))
+	if err := os.MkdirAll(p, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func pendingLog(t *testing.T, w *movePassWorld) []string {
+	t.Helper()
+	got, err := w.fx.st.MoveLogPending("acme.go.tito.io", w.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range got {
+		n := e.Name
+		if !e.Confirmed {
+			n += "(unconfirmed)"
+		}
+		if e.Held {
+			n += "(held)"
+		}
+		names = append(names, n)
+	}
+	return names
+}
+
+func noPendingLog(t *testing.T, w *movePassWorld) {
+	t.Helper()
+	if p := pendingLog(t, w); len(p) != 0 {
+		t.Fatalf("entries still pending: %v", p)
+	}
+}
+
+// Fix round 3, ruling 1: the console's log delivery is the pass's drainer,
+// independent of any move's state or grant, and no release waits for it. A
+// row whose write fails is retried with backoff, indefinitely, and warned of
+// once in the journal when it is an hour old; it is still delivered after
+// the claim's release.
+func TestRecoveryPassLogOutboxRetries(t *testing.T) {
+	journal := captureLog(t)
+	w := landingMovePass(t, "code-mvpass-outbox-close")
+	committedAndOpened(t, w)
+	w.pass(t)
+	w.advance(moveCloseGrace + time.Minute)
+	unblock := blockMoveLog(t, w)
+	w.pass(t) // the close; its entry is queued and its delivery fails
+	if rec := w.record(t); rec.Move != nil {
+		t.Fatalf("not closed: %+v", rec.Move)
+	}
+	w.pass(t) // the release does not wait for the log
+	if c := w.claim(t); c.Op.Kind != hostclaim.KindServing {
+		t.Fatalf("the release waited for the log: %+v", c.Op)
+	}
+	if p := pendingLog(t, w); strings.Join(p, " ") != "done claim-released" {
+		t.Fatalf("pending %v, want the close's and the release's entries", p)
+	}
+	for i := 0; i < 8; i++ { // over an hour of failing passes
+		w.advance(10 * time.Minute)
+		w.pass(t)
+	}
+	for i := 0; i < 6; i++ { // and more failed attempts after the warning
+		w.advance(30 * time.Minute)
+		w.pass(t)
+	}
+	if n := strings.Count(journal.String(), "unwritten for over an hour"); n != 2 {
+		t.Fatalf("%d hour-old warnings, want one per row:\n%s", n, journal.String())
+	}
+	unblock()
+	w.advance(2 * time.Hour) // past any backoff
+	w.pass(t)
+	log := moveLogOf(t, w)
+	if log["done"].Actor != "console" || log["claim-released"].Event != "claim_released" {
+		t.Fatalf("log %+v", log)
+	}
+	noPendingLog(t, w)
+}
+
+// Fix round 3, ruling 2: claim_released is published only from a successful
+// release. The pass queues it unconfirmed before the release and confirms it
+// after; the drainer delivers confirmed rows only, and settles an unconfirmed
+// one by the claim.
+func TestClaimReleasedIsPublishedOnlyAfterTheRelease(t *testing.T) {
+	closed := func(t *testing.T, code string) *movePassWorld {
+		w := landingMovePass(t, code)
+		committedAndOpened(t, w)
+		w.pass(t)
+		w.advance(moveCloseGrace + time.Minute)
+		w.pass(t) // the close
+		return w
+	}
+	t.Run("a release that fails publishes nothing", func(t *testing.T) {
+		w := closed(t, "code-mvpass-release-fails")
+		w.fx.srv.moveReleaseFault = func() error { return hostops.ErrPending }
+		w.pass(t)
+		if c := w.claim(t); c.Op.Kind == hostclaim.KindServing {
+			t.Fatal("released despite the fault")
+		}
+		if _, ok := moveLogOf(t, w)["claim-released"]; ok {
+			t.Fatal("claim_released published for a release that failed")
+		}
+		if p := pendingLog(t, w); strings.Join(p, " ") != "claim-released(unconfirmed)" {
+			t.Fatalf("pending %v", p)
+		}
+		w.pass(t) // the claim is still held: the row is left for the release
+		if _, ok := moveLogOf(t, w)["claim-released"]; ok {
+			t.Fatal("claim_released published while the claim is held")
+		}
+		w.fx.srv.moveReleaseFault = nil
+		w.pass(t)
+		if ev := moveLogOf(t, w)["claim-released"]; ev.Event != "claim_released" {
+			t.Fatalf("not published after the release: %+v", moveLogOf(t, w))
+		}
+		noPendingLog(t, w)
+	})
+	t.Run("a crash between the release and its confirmation", func(t *testing.T) {
+		w := closed(t, "code-mvpass-release-crash")
+		unblock := blockMoveLogEntry(t, w, "claim-released")
+		w.pass(t) // the release; its entry is confirmed, its delivery fails
+		if c := w.claim(t); c.Op.Kind != hostclaim.KindServing {
+			t.Fatalf("not released: %+v", c.Op)
+		}
+		// As if the console stopped after the release and before the confirm.
+		if _, err := w.fx.st.db.Exec(`UPDATE move_log_outbox SET confirmed = 0 WHERE op = ? AND name = 'claim-released'`, w.id); err != nil {
+			t.Fatal(err)
+		}
+		unblock()
+		w.advance(2 * time.Hour)
+		w.pass(t)
+		if ev := moveLogOf(t, w)["claim-released"]; ev.Event != "claim_released" {
+			t.Fatalf("the released claim's entry was not confirmed and published: %+v", moveLogOf(t, w))
+		}
+		noPendingLog(t, w)
+	})
+	t.Run("an unconfirmed row whose claim another move holds", func(t *testing.T) {
+		journal := captureLog(t)
+		w := closed(t, "code-mvpass-release-other")
+		body := []byte(`{"v":1}`)
+		if err := w.fx.st.QueueMoveLog("acme.go.tito.io", "mv_another", "claim-released", w.claim(t).Holder.Incarnation, body, false, w.clock); err != nil {
+			t.Fatal(err)
+		}
+		w.pass(t)
+		got, err := w.fx.st.MoveLogPending("acme.go.tito.io", "mv_another")
+		if err != nil || len(got) != 0 {
+			t.Fatalf("pending %+v %v", got, err)
+		}
+		if !strings.Contains(journal.String(), "mv_another") {
+			t.Fatalf("no journal line for the dropped row:\n%s", journal.String())
+		}
+	})
+}
+
+// Fix round 4, ruling 2: a row the drainer cannot settle yet (unconfirmed,
+// its claim still the move's) takes the same backoff and one-hour warning as
+// a failed delivery, and the batch picks rows by their next attempt, so a
+// full batch of them never starves a confirmed row.
+func TestUnresolvedMoveLogRowsDoNotStarveTheBatch(t *testing.T) {
+	journal := captureLog(t)
+	w := landingMovePass(t, "code-mvpass-starve")
+	body := func(name string) []byte {
+		b, err := json.Marshal(moves.LogEvent{V: 1, Op: w.id, Host: "acme.go.tito.io", Event: "x", Identity: name, Actor: "console", At: w.clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	inc := w.claim(t).Holder.Incarnation
+	for i := 0; i < moveLogDrainBatch; i++ {
+		name := fmt.Sprintf("held-%03d", i)
+		if err := w.fx.st.QueueMoveLog("acme.go.tito.io", w.id, name, inc, body(name), false, w.clock); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.fx.st.QueueMoveLog("acme.go.tito.io", w.id, "late", inc, body("late"), true, w.clock); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2 && moveLogOf(t, w)["late"].Identity == ""; i++ {
+		w.pass(t)
+	}
+	if moveLogOf(t, w)["late"].Identity != "late" {
+		t.Fatal("the confirmed row was starved by a full batch of unresolved rows")
+	}
+	// The unresolved rows are warned of once, an hour on.
+	for i := 0; i < 10; i++ {
+		w.advance(30 * time.Minute)
+		w.pass(t)
+	}
+	if n := strings.Count(journal.String(), "unwritten for over an hour"); n != moveLogDrainBatch {
+		t.Fatalf("%d hour-old warnings, want one per unresolved row (%d)", n, moveLogDrainBatch)
+	}
+}
+
+// Fix round 4, ruling (b): a real CAS conflict inside g.Claim. Another writer
+// updates the claim between the grant's observation and the release's CAS,
+// so the release fails: nothing is published, the row stays unconfirmed,
+// and a later pass releases, confirms and publishes it.
+func TestReleaseCASConflictPublishesNothing(t *testing.T) {
+	w := landingMovePass(t, "code-mvpass-release-cas")
+	committedAndOpened(t, w)
+	w.pass(t)
+	w.advance(moveCloseGrace + time.Minute)
+	w.pass(t) // the close
+	d := w.fx.rel.(*deletableStore)
+	claimKey, err := hostclaim.Key("acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflicts := 0
+	d.putHook = func(ctx context.Context, key string) {
+		if key != claimKey || conflicts > 0 {
+			return
+		}
+		conflicts++
+		body, etag, err := d.Store.Get(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The concurrent writer: the same claim, rewritten, so its version
+		// moves on under the release's CAS.
+		if _, err := d.Store.Put(ctx, key, append(body, '\n'), etag); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err = w.passErr()
+	d.putHook = nil
+	if conflicts != 1 || !errors.Is(err, release.ErrCASConflict) {
+		t.Fatalf("the release's claim CAS: conflicts=%d err=%v, want a CAS conflict", conflicts, err)
+	}
+	if c := w.claim(t); c.Op.Kind == hostclaim.KindServing {
+		t.Fatal("released despite the conflict")
+	}
+	if _, ok := moveLogOf(t, w)["claim-released"]; ok {
+		t.Fatal("claim_released published for a release that lost its CAS")
+	}
+	if p := pendingLog(t, w); strings.Join(p, " ") != "claim-released(unconfirmed)" {
+		t.Fatalf("pending %v", p)
+	}
+	w.advance(2 * time.Hour) // past the unresolved row's backoff
+	w.pass(t)
+	if c := w.claim(t); c.Op.Kind != hostclaim.KindServing {
+		t.Fatalf("not released on the next pass: %+v", c.Op)
+	}
+	if ev := moveLogOf(t, w)["claim-released"]; ev.Event != "claim_released" {
+		t.Fatalf("not published after the release: %+v", moveLogOf(t, w))
+	}
+	noPendingLog(t, w)
+}
+
+// Fix round 4, ruling 3: a row is bound to the instance incarnation its
+// move's evidence carried, and the writer takes the account and app from the
+// host's claim only when its holder is that incarnation, for a move its
+// record names. A row for another app's host, a row whose instance was
+// recreated under the same names, and the rows of a retired instance are
+// never written, and are dropped.
+func TestMoveLogRowsAreBoundToTheirIncarnation(t *testing.T) {
+	w := landingMovePass(t, "code-mvpass-tenancy")
+	inc := w.claim(t).Holder.Incarnation
+	entry := func(host, op, name string) []byte {
+		b, err := json.Marshal(moves.LogEvent{V: 1, Op: op, Host: host, Event: "x", Identity: name, Actor: "console", At: w.clock})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	queue := func(host, op, name, inc string) {
+		t.Helper()
+		if err := w.fx.st.QueueMoveLog(host, op, name, inc, entry(host, op, name), true, w.clock); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Another app's host (the fixture's kass instance, which has no claim
+	// here), under this instance's incarnation.
+	queue("kass.carlosapp.dev", w.id, "elsewhere", inc)
+	// This host, after a recreation under the same names: another incarnation.
+	queue("acme.go.tito.io", w.id, "stale", strings.Repeat("ef", 32))
+	// This host and incarnation, but a move its record never named.
+	queue("acme.go.tito.io", "mv_forged", "forged", inc)
+	// The instance's own row, written.
+	queue("acme.go.tito.io", w.id, "genuine", inc)
+	w.pass(t)
+	log := moveLogOf(t, w)
+	if log["genuine"].Identity != "genuine" || log["stale"].Identity != "" {
+		t.Fatalf("log %+v", log)
+	}
+	if forged, err := moves.ReadLog(context.Background(), w.fx.rel, moves.ReportPrefix("bab", "titogo", "acme.go.tito.io", "mv_forged")); err != nil || len(forged) != 0 {
+		t.Fatalf("a move the record never named was logged: %+v %v", forged, err)
+	}
+	// Final fix, ruling 1: a confirmed row the writer refuses is never
+	// deleted; it is held, with its bytes, until its incarnation's purge.
+	held := func(host, op string) []string {
+		t.Helper()
+		got, err := w.fx.st.MoveLogPending(host, op)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, e := range got {
+			if !e.Held {
+				t.Fatalf("%s %s %s refused but not held: %+v", host, op, e.Name, e)
+			}
+			names = append(names, e.Name)
+		}
+		return names
+	}
+	if h := held("acme.go.tito.io", w.id); strings.Join(h, " ") != "stale" {
+		t.Fatalf("held %v, want the stale incarnation's row", h)
+	}
+	if h := held("acme.go.tito.io", "mv_forged"); strings.Join(h, " ") != "forged" {
+		t.Fatalf("held %v, want the forged move's row", h)
+	}
+	if h := held("kass.carlosapp.dev", w.id); strings.Join(h, " ") != "elsewhere" {
+		t.Fatalf("held %v, want the other app's host's row", h)
+	}
+	// A claim gone (retired outside the console's door): the instance's own
+	// row is held too, never written.
+	queue("acme.go.tito.io", w.id, "retired", inc)
+	claimKey, err := hostclaim.Key("acme.go.tito.io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.fx.rel.Delete(context.Background(), claimKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.passErr(); err != nil {
+		t.Fatal(err)
+	}
+	if h := held("acme.go.tito.io", w.id); strings.Join(h, " ") != "stale retired" {
+		t.Fatalf("held %v", h)
+	}
+	if moveLogOf(t, w)["retired"].Identity != "" {
+		t.Fatal("a row whose claim is gone was written")
+	}
+}
+
+// Final fix, ruling 1: a confirmed row whose delivery failed, and whose move
+// a later move then replaced as the record's last, is refused by the writer
+// (the record names neither) and held: never written, never retried, warned
+// of once, its bytes kept until its incarnation's purge.
+func TestARefusedConfirmedRowIsHeldNotDeleted(t *testing.T) {
+	journal := captureLog(t)
+	w := landingMovePass(t, "code-mvpass-held")
+	committedAndOpened(t, w)
+	w.pass(t)
+	w.advance(moveCloseGrace + time.Minute)
+	unblock := blockMoveLog(t, w)
+	w.pass(t) // the close; its entry's delivery fails
+	w.pass(t) // the release
+	inc := w.claim(t).Holder.Incarnation
+	j17SetRecord(t, w.fx, func(r *provision.Record) {
+		r.LastMove = &provision.MoveOutcome{ID: "mv_later", Outcome: "done", At: time.Now().UTC()}
+	})
+	unblock()
+	for i := 0; i < 3; i++ {
+		w.advance(2 * time.Hour)
+		w.pass(t)
+	}
+	if _, ok := moveLogOf(t, w)["done"]; ok {
+		t.Fatal("a row whose move the record no longer names was written")
+	}
+	got, err := w.fx.st.MoveLogPending("acme.go.tito.io", w.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var done *MoveLogPendingEntry
+	for i := range got {
+		if got[i].Name == "done" {
+			done = &got[i]
+		}
+	}
+	if done == nil || !done.Held || !done.Confirmed || len(done.Body) == 0 {
+		t.Fatalf("the refused row was not kept and held: %+v", got)
+	}
+	if n := strings.Count(journal.String(), "the log of move "+w.id+" at done is held"); n != 1 {
+		t.Fatalf("%d held warnings, want one:\n%s", n, journal.String())
+	}
+	if err := w.fx.st.PurgeMoveLogIncarnation("acme.go.tito.io", inc); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := w.fx.st.MoveLogPending("acme.go.tito.io", w.id); len(got) != 0 {
+		t.Fatalf("the incarnation's purge left %+v", got)
+	}
+}
+
+// declaredLostEntries counts the move's log objects named
+// rolling_back-target-lost.
+func declaredLostEntries(t *testing.T, w *movePassWorld) int {
+	t.Helper()
+	got, err := moves.ReadLog(context.Background(), w.fx.rel, moves.ReportPrefix("bab", "titogo", "acme.go.tito.io", w.id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, ev := range got {
+		if ev.Identity == "rolling_back-target-lost" {
+			n++
+		}
+	}
+	return n
+}
+
+// Final review I4: declared_lost is logged by the console that performs the
+// declaration, as claim_released is: queued unconfirmed before the
+// declaration, confirmed once it succeeds, and a row left unconfirmed is
+// settled by a later pass from the loss the claim records. The declaration
+// moves the target on to released within the request, so no box pass ever
+// sees it lost; the event is still logged, once.
+func TestDeclaredLostIsLoggedByTheConsole(t *testing.T) {
+	declare := func(t *testing.T, code string) (*movePassWorld, string, string, hostfence.Submission) {
+		t.Helper()
+		fx, token, moveURL := j4LandingMove(t, code)
+		w := newMovePassWorld(t, fx, j17MoveState(t, fx).ID)
+		c, _, out := rawReq(t, http.MethodPost, moveURL+"/resolve", token, `{"declare_lost":"uk-box"}`)
+		if c != http.StatusOK {
+			t.Fatalf("inspect = %d %s", c, out)
+		}
+		return w, token, moveURL, j4Submission(t, fx, out)
+	}
+	t.Run("the declaration completes before any box pass", func(t *testing.T) {
+		w, token, moveURL, sub := declare(t, "code-mvlog-declared")
+		body := j4Body(t, map[string]any{"declare_lost": "uk-box", "submission": sub})
+		if c, _, out := rawReq(t, http.MethodPost, moveURL+"/resolve", token, body); c != http.StatusAccepted {
+			t.Fatalf("declare = %d %s", c, out)
+		}
+		if rb := w.record(t).Move.Rollback; rb == nil || rb.TargetPhase != provision.RbTargetReleased {
+			t.Fatalf("the declaration did not move the target on: %+v", rb)
+		}
+		w.pass(t)
+		ev := moveLogOf(t, w)["rolling_back-target-lost"]
+		if ev.Event != "declared_lost" || ev.Actor != "console" || ev.Op != w.id || ev.Fields["from"] != "ie" || ev.Fields["to"] != "uk" {
+			t.Fatalf("declared_lost %+v in %+v", ev, moveLogOf(t, w))
+		}
+		// A replay of the same declaration, and more passes, log nothing more.
+		if c, _, out := rawReq(t, http.MethodPost, moveURL+"/resolve", token, body); c != http.StatusAccepted {
+			t.Fatalf("replay = %d %s", c, out)
+		}
+		w.pass(t)
+		w.pass(t)
+		if n := declaredLostEntries(t, w); n != 1 {
+			t.Fatalf("%d declared_lost entries, want one", n)
+		}
+		noPendingLog(t, w)
+	})
+	t.Run("a crash between the declaration and its confirmation", func(t *testing.T) {
+		w, token, moveURL, sub := declare(t, "code-mvlog-declared-crash")
+		if c, _, out := rawReq(t, http.MethodPost, moveURL+"/resolve", token, j4Body(t, map[string]any{"declare_lost": "uk-box", "submission": sub})); c != http.StatusAccepted {
+			t.Fatalf("declare = %d %s", c, out)
+		}
+		// As if the console stopped after the declaration and before the
+		// confirm.
+		res, err := w.fx.st.db.Exec(`UPDATE move_log_outbox SET confirmed = 0 WHERE op = ? AND name = 'rolling_back-target-lost'`, w.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			t.Fatalf("the declaration queued %d rows, want one", n)
+		}
+		w.pass(t)
+		if ev := moveLogOf(t, w)["rolling_back-target-lost"]; ev.Event != "declared_lost" {
+			t.Fatalf("the committed loss's entry was not settled and published: %+v", moveLogOf(t, w))
+		}
+		noPendingLog(t, w)
+	})
+	t.Run("a declaration that is refused publishes nothing", func(t *testing.T) {
+		w, token, moveURL, sub := declare(t, "code-mvlog-declared-stale")
+		j17SetRecord(t, w.fx, func(r *provision.Record) { r.Move.LandingPhase = provision.LandProbed })
+		if c, _, out := rawReq(t, http.MethodPost, moveURL+"/resolve", token, j4Body(t, map[string]any{"declare_lost": "uk-box", "submission": sub})); c != http.StatusConflict {
+			t.Fatalf("stale = %d %s", c, out)
+		}
+		if p := pendingLog(t, w); strings.Join(p, " ") != "rolling_back-target-lost(unconfirmed)" {
+			t.Fatalf("pending %v, want the declaration's row unconfirmed", p)
+		}
+		// Final re-review 1, I4: the move can still be declared lost, so the
+		// row is kept, unpublished, however many passes run.
+		w.pass(t)
+		w.advance(2 * time.Hour)
+		w.pass(t)
+		if n := declaredLostEntries(t, w); n != 0 {
+			t.Fatalf("a refused declaration published %d entries", n)
+		}
+		if p := pendingLog(t, w); strings.Join(p, " ") != "rolling_back-target-lost(unconfirmed)" {
+			t.Fatalf("pending %v, want the row kept while the move can still be declared lost", p)
+		}
+		// The claim gone (the incarnation retired): the row is dropped.
+		key, err := hostclaim.Key("acme.go.tito.io")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.fx.rel.Delete(context.Background(), key); err != nil {
+			t.Fatal(err)
+		}
+		w.advance(2 * time.Hour)
+		w.pass(t)
+		noPendingLog(t, w)
+	})
+	// Final re-review 1, I4: the drainer reads the claim with no loss in it;
+	// the declaration then commits and confirms its row; the drainer, going on
+	// from its earlier read, must not drop the row. It survives and is
+	// published once.
+	t.Run("a declaration that commits while the drainer settles its row", func(t *testing.T) {
+		w, token, moveURL, sub := declare(t, "code-mvlog-declared-race")
+		rec := w.record(t)
+		e, ok := moves.DeclaredLost(rec.Move)
+		if !ok {
+			t.Fatal("no entry for the fixture's move")
+		}
+		// A declaration in flight: its row queued, its claim CAS not yet.
+		o := hostops.ConsoleMoveObservation{Host: rec.Host, OpID: rec.Move.ID, Incarnation: rec.Move.Incarnation}
+		w.fx.srv.queueMoveLogAs(o, e, w.fx.srv.movesNow(), false)
+		declared := false
+		w.fx.srv.moveLogSettleHook = func() {
+			if declared {
+				return
+			}
+			declared = true
+			if c, _, out := rawReq(t, http.MethodPost, moveURL+"/resolve", token, j4Body(t, map[string]any{"declare_lost": "uk-box", "submission": sub})); c != http.StatusAccepted {
+				t.Errorf("declare = %d %s", c, out)
+			}
+		}
+		w.pass(t)
+		if !declared {
+			t.Fatal("the drainer never settled the row")
+		}
+		if p := pendingLog(t, w); strings.Join(p, " ") != "rolling_back-target-lost" {
+			t.Fatalf("pending %v: the row the declaration confirmed was dropped", p)
+		}
+		w.advance(2 * time.Hour)
+		w.pass(t)
+		w.pass(t)
+		if n := declaredLostEntries(t, w); n != 1 {
+			t.Fatalf("%d declared_lost entries, want one", n)
+		}
+		noPendingLog(t, w)
+	})
+	// Final re-review 1, I4: a declaration whose row cannot be queued is
+	// refused, through either door, and nothing is declared.
+	t.Run("a row that cannot be queued refuses the declaration", func(t *testing.T) {
+		for _, door := range []string{"move", "host"} {
+			t.Run(door, func(t *testing.T) {
+				w, token, moveURL, sub := declare(t, "code-mvlog-declared-noqueue-"+door)
+				url, body := moveURL+"/resolve", j4Body(t, map[string]any{"declare_lost": "uk-box", "submission": sub})
+				if door == "host" {
+					url, body = j4HostDoor(t, w.fx), j4Body(t, map[string]any{"action": "declare-lost", "submission": sub})
+				}
+				before := j4World(t, w.fx)
+				if _, err := w.fx.st.db.Exec(`DROP TABLE move_log_outbox`); err != nil {
+					t.Fatal(err)
+				}
+				if c, _, out := rawReq(t, http.MethodPost, url, token, body); c == http.StatusAccepted || c == http.StatusOK {
+					t.Fatalf("declare with no outbox = %d %s, want a refusal", c, out)
+				}
+				if j4World(t, w.fx) != before {
+					t.Fatal("a declaration whose log row could not be queued wrote")
+				}
+			})
+		}
+	})
+}
+
+// j4HostDoor registers the host operator door on fx (NewServer registers it
+// only with the host claim on at build) and returns its resolve URL for the
+// j4 host.
+func j4HostDoor(t *testing.T, fx *consoleFixture) string {
+	t.Helper()
+	fx.srv.cfg.Bucket = moveTestBucket
+	fx.srv.cliRoute("POST /api/cli/ops/hosts/{host}/resolve/inspect", svcrole.Set{}, fx.srv.handleAPIHostResolveInspect)
+	fx.srv.cliRoute("POST /api/cli/ops/hosts/{host}/resolve", svcrole.Set{}, fx.srv.handleAPIHostResolve)
+	if err := hostfloor.Publish(context.Background(), fx.rel, release.RootSigner(fx.priv), moveTestBucket, hostfloor.Floor{Min: 1, MinRelease: "v1.0.0"}); err != nil {
+		t.Fatal(err)
+	}
+	return fx.ts.URL + "/api/cli/ops/hosts/" + j4Host + "/resolve"
+}
+
+// Final re-review 1, N1: only a declaration whose signed consequence is the
+// loss of the move's target (the rollback path, move-target-lost) is
+// declared_lost. A destroyed-local-only declaration, here for a committed
+// move's retired source, changes no move state and logs no move event,
+// through either door.
+func TestDestroyedLocalOnlyLogsNoMoveEvent(t *testing.T) {
+	for _, door := range []string{"move", "host"} {
+		t.Run(door, func(t *testing.T) {
+			ctx := context.Background()
+			fx, token, moveURL := j4LandingMove(t, "code-mvlog-localonly-"+door)
+			w := newMovePassWorld(t, fx, j17MoveState(t, fx).ID)
+			obs, err := hostclaim.Read(ctx, fx.rel, j4Host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := hostclaim.Update(ctx, fx.rel, obs, func(c *hostclaim.Claim) error {
+				c.Op.Phase = hostclaim.PhaseCommitted
+				c.Obligations = append(c.Obligations, hostclaim.Obligation{ID: "local", Op: w.id, Kind: "park-local", Box: "ie-box", Retirement: "ret-local", Owner: "box:ie-box"})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			committed := time.Now().UTC()
+			j17SetRecord(t, fx, func(r *provision.Record) { r.Move.State, r.Move.CommittedAt = provision.MoveCommitted, &committed })
+			inspectURL, inspectBody, declURL := moveURL+"/resolve", `{"declare_lost":"ie-box"}`, moveURL+"/resolve"
+			if door == "host" {
+				base := j4HostDoor(t, fx)
+				inspectURL, inspectBody, declURL = base+"/inspect", `{"action":"declare-lost","box":"ie-box"}`, base
+			}
+			c, _, out := rawReq(t, http.MethodPost, inspectURL, token, inspectBody)
+			if c != http.StatusOK || !strings.Contains(out, "destroyed-local-only") {
+				t.Fatalf("inspect = %d %s, want a destroyed-local-only challenge", c, out)
+			}
+			sub := j4Submission(t, fx, out)
+			body := j4Body(t, map[string]any{"declare_lost": "ie-box", "submission": sub})
+			if door == "host" {
+				body = j4Body(t, map[string]any{"action": "declare-lost", "submission": sub})
+			}
+			if c, _, out := rawReq(t, http.MethodPost, declURL, token, body); c != http.StatusAccepted && c != http.StatusOK {
+				t.Fatalf("declare = %d %s", c, out)
+			}
+			if m := w.record(t).Move; m.State != provision.MoveCommitted {
+				t.Fatalf("a local-only declaration changed the move: %+v", m)
+			}
+			if p := pendingLog(t, w); len(p) != 0 {
+				t.Fatalf("a local-only declaration queued %v", p)
+			}
+			w.pass(t)
+			if n := declaredLostEntries(t, w); n != 0 {
+				t.Fatalf("a local-only declaration logged %d declared_lost entries", n)
+			}
+		})
 	}
 }

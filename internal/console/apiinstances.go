@@ -2001,6 +2001,11 @@ func (s *Server) handleAPIInstanceDelete(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadRequest, "invalid host")
 		return
 	}
+	// With CARLOS_MOVES_PHASE1 on, a host being moved is not deleted
+	// (M-C19, apiinstancemove.go); with it off this is main's door.
+	if s.refuseDeleteDuringMove(ctx, w, acct.Sqid, app, host) {
+		return
+	}
 	if err := s.retireInstanceRecord(ctx, acct.Sqid, app, host, principal, ""); err != nil {
 		// An accepted delete is this principal's durable request: audit it
 		// and announce it before answering 202 with the operation.

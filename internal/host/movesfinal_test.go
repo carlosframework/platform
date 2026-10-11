@@ -734,7 +734,7 @@ func TestMovesParticipantRecord(t *testing.T) {
 	}
 	owns = false
 	j := &moves.Journal{Host: p1Host, Op: p1ID}
-	if err := j.Write(dd); err != nil {
+	if err := j.Commit(dd); err != nil {
 		t.Fatal(err)
 	}
 	if got := movesParticipantRecord(cfg, rec(provision.MoveCommitted, "ie", "uk")); got != roleSource {
@@ -836,7 +836,7 @@ func TestParkLocalArtifactsRefusals(t *testing.T) {
 	}
 	// Another plan under the same step is refused.
 	p.Paths = []string{"b"}
-	delete(j.Steps, "s")
+	j.Unmark("s")
 	if _, err := parkLocalArtifacts(context.Background(), j, mark, p); err == nil {
 		t.Fatal("a plan for other paths was accepted")
 	}
@@ -937,8 +937,14 @@ func TestSourceParkSweepLeavesUnstampedJournals(t *testing.T) {
 		t.Fatal(err)
 	}
 	otherSteps := map[string]string{finalStepLocal + "-plan": string(plan), finalStepLocal: "r0", finalStepRowDeleted: "done"}
-	other := &moves.Journal{Host: p1Host, Op: p1ID2, Steps: otherSteps}
-	if err := other.Write(h.cfg.DataDir); err != nil {
+	other, err := moves.ReadJournal(h.cfg.DataDir, p1Host, p1ID2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range otherSteps {
+		other.Mark(k, v)
+	}
+	if err := other.Commit(h.cfg.DataDir); err != nil {
 		t.Fatal(err)
 	}
 	h.finalAt = "after-source-parked-pending"

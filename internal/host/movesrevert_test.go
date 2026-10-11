@@ -132,7 +132,10 @@ func (h *revertHarness) arm(t *testing.T) {
 		h.route.Status, h.route.HoldOp = "ready", ""
 		return true, nil
 	}
-	h.cfg.LogEvent = func(_ context.Context, _ provision.Record, event string) { h.events = append(h.events, event) }
+	h.cfg.LogEvent = func(_ context.Context, _ release.Store, _ provision.Record, ev moves.LogEvent) error {
+		h.events = append(h.events, ev.Event)
+		return nil
+	}
 	h.cfg.recoveryProbe = func(ctx context.Context, _ release.Store, _ provision.Record, req recoveryProbeRequest) (recoveryProbeOutcome, error) {
 		h.probes = append(h.probes, req)
 		if h.probe != nil {

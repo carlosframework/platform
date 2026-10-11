@@ -42,6 +42,20 @@ var (
 	errFloorGateUsage    = errors.New("floor-allows-prev takes two absolute paths: the floor file and the verdict file")
 )
 
+// floorGateUnsafe is the refusal of a file the gate will not read (MV-N317),
+// said whole in one format so the copy gate can read it. It wraps
+// errFloorGateUnsafe for errors.Is, and its text is the sentence alone.
+func floorGateUnsafe(path string) error {
+	return &floorGateUnsafeError{
+		msg: fmt.Sprintf("%s is not a regular file with one link, at most 256 bytes, owned by an expected account", path),
+	}
+}
+
+type floorGateUnsafeError struct{ msg string }
+
+func (e *floorGateUnsafeError) Error() string { return e.msg }
+func (e *floorGateUnsafeError) Unwrap() error { return errFloorGateUnsafe }
+
 // RunSystemFloorAllowsPrev is the verb's entry point. The floor file may be
 // owned by root (root's apply writes it) or by the service account (the
 // agent's refresh writes it); the verdict only by root.

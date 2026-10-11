@@ -670,7 +670,7 @@ func (ir *installRun) notePreInstall() error {
 		return nil
 	}
 	j.Mark(landStepPreInstall, string(body))
-	if err := j.Write(ir.cfg().DataDir); err != nil {
+	if err := j.Commit(ir.cfg().DataDir); err != nil {
 		return err
 	}
 	return ir.fault("after-" + landStepPreInstall)
@@ -740,7 +740,7 @@ func (ir *installRun) rebuild(ctx context.Context, obs hostclaim.Observed) (move
 		return m, false, err
 	}
 	j.Mark(landStepInstall, string(body))
-	return m, false, j.Write(cfg.DataDir)
+	return m, false, j.Commit(cfg.DataDir)
 }
 
 // writeFileAtomic writes body to path through a temporary file in the same

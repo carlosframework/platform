@@ -120,7 +120,9 @@ func (s *Server) handleAPIHostResolve(w http.ResponseWriter, r *http.Request) {
 	// is the signed challenge's.
 	if in.Action == "declare-lost" {
 		if account, app, ok := s.claimMoveLossHolder(r, r.PathValue("host")); ok {
-			if err := s.cfg.ClaimAuthority.DeclareMoveLoss(r.Context(), actor, account, app, r.PathValue("host"), s.claimChallengeBox(in.Submission), in.Submission); err != nil {
+			if err := s.declareMoveLossLogged(r.Context(), account, app, r.PathValue("host"), in.Submission, func() error {
+				return s.cfg.ClaimAuthority.DeclareMoveLoss(r.Context(), actor, account, app, r.PathValue("host"), s.claimChallengeBox(in.Submission), in.Submission)
+			}); err != nil {
 				writeClaimResponseError(w, err)
 				return
 			}

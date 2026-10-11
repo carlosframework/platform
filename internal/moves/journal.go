@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,6 +32,93 @@ type Journal struct {
 	Steps     map[string]string `json:"steps,omitempty"`
 	Attempt   int               `json:"attempt,omitempty"`
 	UpdatedAt time.Time         `json:"updated_at"`
+
+	// changes are what this value changed since it was read or last
+	// committed (Mark, Unmark), in order, and loadedPhase and loadedAttempt
+	// the Phase and Attempt it was read with: what Commit applies.
+	changes       []journalChange
+	loadedPhase   string
+	loadedAttempt int
+}
+
+// journalChange is one Mark (del false) or Unmark of a step.
+type journalChange struct {
+	step, value string
+	del         bool
+}
+
+// A move's journal has more than one writer on a box: the pass that runs the
+// phase, the probe owners and attempts (Plan 6 fix round 1, ruling 3). Every
+// read-modify-write of one journal goes through UpdateJournal, which holds
+// that journal's lock, the one lock every writer in this process shares
+// (journalLock), across the read, the change and the write (fix round 2,
+// ruling 2). There is no plain write: a writer that read the journal earlier
+// commits its own changes (Commit), which UpdateJournal applies to the
+// journal as it is then, so nothing the writer read and did not change is
+// ever written back over another writer's.
+var journalLocks sync.Map // the journal's directory -> *sync.Mutex
+
+// journalLock is the lock of the journal of (host, op) under dataDir.
+func journalLock(dataDir, host, op string) *sync.Mutex {
+	l, _ := journalLocks.LoadOrStore(filepath.Clean(JournalDir(dataDir, host, op)), &sync.Mutex{})
+	return l.(*sync.Mutex)
+}
+
+// UpdateJournal reads the journal of (host, op), calls fn with it and writes
+// it, all under the journal's lock. It makes the journal when there is none.
+// An error from fn writes nothing and is returned. fn must not call Commit.
+func UpdateJournal(dataDir, host, op string, fn func(*Journal) error) error {
+	if err := journalNames(host, op); err != nil {
+		return err
+	}
+	l := journalLock(dataDir, host, op)
+	l.Lock()
+	defer l.Unlock()
+	j, err := ReadJournal(dataDir, host, op)
+	if err != nil {
+		return err
+	}
+	if err := fn(j); err != nil {
+		return err
+	}
+	return j.write(dataDir)
+}
+
+// Commit makes j's own changes durable: through UpdateJournal, on the
+// journal as it is on disk now, it applies what j changed since it was read
+// or last committed (its Marks and Unmarks in order, and Phase and Attempt
+// if j changed them) and nothing else, and j becomes the journal as written.
+// A step another writer advanced or deleted after j was read stays as that
+// writer left it unless j itself marks it.
+func (j *Journal) Commit(dataDir string) error {
+	var now *Journal
+	err := UpdateJournal(dataDir, j.Host, j.Op, func(d *Journal) error {
+		for _, c := range j.changes {
+			if c.del {
+				delete(d.Steps, c.step)
+			} else {
+				d.Steps[c.step] = c.value
+			}
+		}
+		if j.Phase != j.loadedPhase {
+			d.Phase = j.Phase
+		}
+		if j.Attempt != j.loadedAttempt {
+			d.Attempt = j.Attempt
+		}
+		now = d
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	j.V, j.Phase, j.Attempt, j.UpdatedAt = now.V, now.Phase, now.Attempt, now.UpdatedAt
+	j.Steps = make(map[string]string, len(now.Steps))
+	for k, v := range now.Steps {
+		j.Steps[k] = v
+	}
+	j.changes, j.loadedPhase, j.loadedAttempt = nil, j.Phase, j.Attempt
+	return nil
 }
 
 // JournalDir is where one operation's journal lives on the box:
@@ -89,13 +177,16 @@ func ReadJournal(dataDir, host, op string) (*Journal, error) {
 	if j.Steps == nil {
 		j.Steps = map[string]string{}
 	}
+	j.loadedPhase, j.loadedAttempt = j.Phase, j.Attempt
 	return &j, nil
 }
 
-// Write stamps UpdatedAt and saves the journal: a temp file in the same
-// directory, fsync, rename over the old file, then fsync of the directory,
-// so a crash leaves either the old journal or the new one.
-func (j *Journal) Write(dataDir string) error {
+// write stamps UpdatedAt and saves the journal whole: a temp file in the
+// same directory, fsync, rename over the old file, then fsync of the
+// directory, so a crash leaves either the old journal or the new one. Only
+// UpdateJournal calls it, with the journal's lock held since its read
+// (TestJournalHasNoPlainWrite).
+func (j *Journal) write(dataDir string) error {
 	if err := journalNames(j.Host, j.Op); err != nil {
 		return err
 	}
@@ -188,10 +279,18 @@ func (j *Journal) Done(step string) bool {
 }
 
 // Mark records step as done with value. It changes the in-memory journal
-// only; Write makes it durable.
+// only; Commit makes it durable.
 func (j *Journal) Mark(step, value string) {
 	if j.Steps == nil {
 		j.Steps = map[string]string{}
 	}
 	j.Steps[step] = value
+	j.changes = append(j.changes, journalChange{step: step, value: value})
+}
+
+// Unmark removes step. It changes the in-memory journal only; Commit makes
+// it durable.
+func (j *Journal) Unmark(step string) {
+	delete(j.Steps, step)
+	j.changes = append(j.changes, journalChange{step: step, del: true})
 }
