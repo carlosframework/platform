@@ -94,8 +94,8 @@ import (
 // unarmed in production until Plan 5: the recovery probe is nil there until
 // Task 9 (claim Plan 10's recovery admission), so revertSourceArmed answers
 // false and the source only writes the claim half, as Plan 2's arm did; and
-// the target's lane park needs the park engine's leases (ParkLeases), which
-// production does not wire (revertLaneArmed). LogEvent is nil in production,
+// the target's lane park needs the claim's park leases, view and authorizer,
+// which armMovesParks sets only once claim Plan 12 lands (revertLaneArmed). LogEvent is nil in production,
 // where an event is a log line.
 
 // revertStepsPerPass bounds the steps one pass runs: evidence to the close is
@@ -158,10 +158,11 @@ func revertSourceArmed(cfg moveCfg) bool {
 }
 
 // revertLaneArmed reports whether this box can run the target region's lane
-// park: the park engine's leases and this box's own bucket. In production
-// ParkLeases is not wired (ruling G17), so this answers false there.
+// park: the claim's park leases, view and authorizer, and this box's own
+// bucket. In production armMovesParks sets the three only with claim Plan
+// 12, so this answers false there until it lands.
 func revertLaneArmed(cfg moveCfg) bool {
-	return cfg.Box != "" && cfg.Region != "" && cfg.OwnBucket != "" && cfg.ParkLeases != nil && cfg.Versioned != nil
+	return cfg.Box != "" && cfg.Region != "" && cfg.OwnBucket != "" && parkHooksArmed(cfg) && cfg.Versioned != nil
 }
 
 // restatusHold is moveCfg.RestatusHold in production: an op's own hold
@@ -860,11 +861,10 @@ func (w *movesWorker) sweepRevertJournal(dataDir, host, op string, j *moves.Jour
 // hostclaim.Abort queued, Plan 5 Task 1) and a committed landing
 // (landing/committed; the park hostclaim.Commit queued, Plan 5 Task 3, §7.9
 // step 4, called from the committed arm). No phases means any phase of
-// kind. The view and the authorizer are Plan 5's when wired, else the
-// stand-ins: the source's region authoritative (see the view below), and
-// only this move's lane park under kind and its phases, with this box not
-// executing the host unless the landing is committed (the target serves it
-// then).
+// kind. The view and the authorizer are the claim's (MoveParks), the
+// authorizer behind this lane's own check: only this move's lane park under
+// kind and its phases, with this box not executing the host unless the
+// landing is committed (the target serves it then).
 func (w *movesWorker) laneParkTarget(ctx context.Context, s release.Store, rec provision.Record, kind string, phases ...string) error {
 	cfg := w.cfg
 	m := rec.Move
@@ -876,7 +876,7 @@ func (w *movesWorker) laneParkTarget(ctx context.Context, s release.Store, rec p
 		notice = rec.Host + "#rv-lane"
 	}
 	if !revertLaneArmed(cfg) {
-		w.notice(notice, "moves: %s: the park of move %s's lane waits: this box's park engine is not armed (Plan 5's park view and the park engine's leases are needed)", rec.Host, m.ID)
+		w.notice(notice, "moves: %s: the park of move %s's lane waits: this box's park engine is not armed (the claim's park hooks, set from MoveParks once claim Plan 12 lands, are needed)", rec.Host, m.ID)
 		return nil
 	}
 	host, id := rec.Host, m.ID
@@ -908,28 +908,19 @@ func (w *movesWorker) laneParkTarget(ctx context.Context, s release.Store, rec p
 		return err
 	}
 	committed := kind == hostclaim.KindLanding
-	view, auth := cfg.ParkView, cfg.ParkAuthorize
-	if view == nil {
-		// The stand-in names From authoritative, after a commit too. For a
-		// lane, which is never the holder's location, the engine reads the
-		// authoritative region only to decide whether it must protect the
-		// location's live generations (park.protected), and a stand-in has
-		// no marker to protect them with. Plan 5's view (Task 9) answers
-		// the target's region after the commit, with its marker.
-		view = standInView(cfg.Region, roleTarget, m)
-	}
-	if auth == nil {
-		auth = func(_ context.Context, obs hostclaim.Observed, o hostclaim.Obligation) error {
-			c := obs.Claim
-			if obs.Absent || c == nil || !inOp(c.Op) || (!committed && c.Op.Exec == cfg.Box) ||
-				o.Op != id || o.Kind != "park-replica" || o.Region != cfg.Region || o.Park == nil || o.Park.Location != lane {
-				return fmt.Errorf("%w: not this move's lane park", park.ErrUnsafe)
-			}
-			return nil
+	// The claim's view (movesParkView) names the target's region
+	// authoritative after the commit, with its marker, and the source's
+	// before it; the claim's authorizer runs behind this lane's own check.
+	own := func(_ context.Context, obs hostclaim.Observed, o hostclaim.Obligation) error {
+		c := obs.Claim
+		if obs.Absent || c == nil || !inOp(c.Op) || (!committed && c.Op.Exec == cfg.Box) ||
+			o.Op != id || o.Kind != "park-replica" || o.Region != cfg.Region || o.Park == nil || o.Park.Location != lane {
+			return fmt.Errorf("%w: not this move's lane park", park.ErrUnsafe)
 		}
+		return nil
 	}
 	e := park.Engine{Store: vs, Claims: s, Bucket: cfg.OwnBucket, Region: cfg.Region, Leases: cfg.ParkLeases,
-		Now: w.now, NewID: obligationID, View: view, Authorize: auth, After: cfg.parkFault}
+		Now: w.now, NewID: obligationID, View: cfg.ParkView, Authorize: movesArmAuthorize(cfg.ParkAuthorize, own), After: cfg.parkFault}
 	for _, o := range chores {
 		err := e.Run(ctx, park.Work{Host: host, ID: o.ID, Op: id})
 		switch {

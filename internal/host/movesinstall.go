@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -53,19 +54,25 @@ import (
 //     of every pre-move artifact still at the flat paths, inside the host
 //     guard. placeStaged and restore then find nothing there, and refuse
 //     anything that appears;
-//   - the stand-in park view's authoritative region (J24): the source's for
-//     a landing, the target's for a return, each the other side of the move
-//     before this side's probe is admitted.
+//   - the authoritative region the claim's view names for its parks (J24,
+//     §5.1): the source's for a landing, the target's for a return, each the
+//     other side of the move before this side's probe is admitted.
 //
 // The phase-name convention is Plan 2's (G8): restored is written by the CAS
 // that ends configured, after the database is installed and its markers
 // written. Every record write goes through a provision transition (the
 // record_seq rule). The installer is unarmed in production, as the landing
-// is (ruling G17): only the landing's pass and the tests call it.
+// is (Plan 5 Task 9a: until claim Plan 12 lands): only the landing's pass,
+// the recovery and the tests call it.
 
 // installStepPreMove is the moves-owned rename of a return's pre-move
 // artifacts (parkLocalArtifacts' step: the retirement id).
 const installStepPreMove = "pre_move_parked"
+
+// installStepResidueKept is a dirty return's no-op parking (Task 9a fix
+// round 3, ruling (a)): the sentence saying the target never admitted the
+// move, so the pre-move generation stays the source's live state.
+const installStepResidueKept = "residue_kept"
 
 // installStamp is what a phase step records besides the phase: at the CAS
 // that ends configured, the installed database's digest (a landing records
@@ -215,7 +222,22 @@ func newInstallRun(s release.Store, w *movesWorker, rec provision.Record, src in
 		ir.local.Box = cfg.Box
 	}
 	if ir.local.Authorize == nil {
-		ir.local.Authorize = ir.authorizeChore
+		// park.Local's authorizer: claim Plan 12's local authorizer
+		// (ParkLocalAuthorize) behind this install's own check; the claim's
+		// engine authorizer refuses a park-local (M9). Until claim Plan 12
+		// lands this install's own rule stands alone: a named exception, the
+		// first of the two. claim Plan 12 F: drop the fallback once
+		// ParkLocalAuthorize is always wired.
+		plan12 := cfg.ParkLocalAuthorize
+		ir.local.Authorize = func(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
+			if err := ir.authorizeChore(ctx, c, o); err != nil {
+				return err
+			}
+			if plan12 != nil {
+				return plan12(ctx, c, o)
+			}
+			return nil
+		}
 	}
 	return ir
 }
@@ -347,10 +369,12 @@ func (ir *installRun) versioned(ctx context.Context) (lease.VersionedStore, erro
 // @root), scoped to the location with the flip's time as the evidence
 // horizon. On the target that is an earlier stay's residue; on the source
 // of a dirty return it is the pre-move generations (§7.8, D6). Each chore is
-// run once per pass through the park engine, which takes the location's
-// lease itself (ErrPending is the expected answer: the acknowledgement waits
-// for the horizon, and is C4's runner's); the phase advances once every
-// chore's manifest exists and its deletion set is gone (Engine.Parked).
+// run once per pass through the park engine. The location's lease is the
+// install's own, held from here (a landing's from checking) through
+// published, and each chore runs under it through claim Plan 12's RunHeld
+// (M5). ErrPending is the expected answer: the acknowledgement waits for
+// the horizon, and is C4's runner's. The phase advances once every chore's
+// manifest exists and its deletion set is gone (Engine.Parked).
 // Per-generation chores are what let the acknowledgement finish after the
 // probe makes the new generation live here.
 //
@@ -374,6 +398,24 @@ func (ir *installRun) parking(ctx context.Context) (bool, error) {
 	j, err := ir.journal()
 	if err != nil {
 		return false, err
+	}
+	_, listed := j.Steps[landStepResidue]
+	if !listed && ir.src.Role == roleSource && !targetAdmitted(ir.rec.Move, obs.Claim) {
+		// A dirty return whose target never admitted this move (ruling
+		// (a), fix round 3): holder.generation is still the pre-move one,
+		// the source's live state, so there is no residue to park. This
+		// is decided from the claim's recorded admissions only (fix round
+		// 4: not the landing phase), never from a park view's
+		// refusal, which can be transient.
+		why := fmt.Sprintf("the target never admitted move %s: the claim holds no admission of its generation; the pre-move generation stays the source's live state", id)
+		j.Phase = phase
+		j.Mark(landStepResidue, "[]")
+		j.Mark(installStepResidueKept, why)
+		if err := j.Write(cfg.DataDir); err != nil {
+			return false, err
+		}
+		log.Printf("moves: %s: the %s parks nothing: %s", host, ir.src.Name, why)
+		return ir.advance(ctx, phase, next, installStamp{})
 	}
 	var gens []string
 	if raw, ok := j.Steps[landStepResidue]; ok {
@@ -424,6 +466,15 @@ func (ir *installRun) parking(ctx context.Context) (bool, error) {
 	if ir.rec.Move.FlippedAt == nil {
 		return false, fmt.Errorf("move %s: the record has no flip time", id)
 	}
+	// The parks run under the build's own lease on the location, which the
+	// install holds from here (a landing from checking) through published:
+	// the residue scope's lease set is that lock (M6), so Engine.Run would
+	// wait on the install itself. claim Plan 12's RunHeld runs each chore
+	// under the held lease instead (M5).
+	held, waiting, err := ir.lease(ctx, holder)
+	if waiting || err != nil {
+		return false, err
+	}
 	scope := moves.ResidueScope(holder, *ir.rec.Move.FlippedAt)
 	if obs, err = hostclaim.Update(ctx, ir.s, obs, hostclaim.QueueResidueParks(id, cfg.Region, scope, gens, obligationID)); err != nil {
 		return false, fmt.Errorf("queue the residue parks: %w", err)
@@ -438,7 +489,10 @@ func (ir *installRun) parking(ctx context.Context) (bool, error) {
 			continue
 		}
 		w := park.Work{Host: host, ID: o.ID, Op: id}
-		if err := eng.Run(ctx, w); err != nil && !errors.Is(err, park.ErrPending) {
+		if cfg.ParkRunHeld == nil {
+			return false, fmt.Errorf("move %s: %w", id, &ClaimDependencyError{Contracts: movesPlan12Contracts[:1]})
+		}
+		if err := cfg.ParkRunHeld(ctx, eng, w, held); err != nil && !errors.Is(err, park.ErrPending) {
 			return false, fmt.Errorf("park generation %s: %w", o.Generation, err)
 		}
 		parked, err := eng.Parked(ctx, w)
@@ -457,6 +511,24 @@ func (ir *installRun) parking(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	return ir.advance(ctx, phase, next, installStamp{})
+}
+
+// targetAdmitted reports whether the claim carries evidence that the
+// move's target admitted a writer: the holder's admissions include the
+// move's prepared generation (an admission appends its record atomically,
+// and ReturnToSource keeps them). The record's landing phase is not
+// evidence: it enters probing before the probe runs (fix round 4), so a
+// landing that stopped at probing before its admission never admitted.
+func targetAdmitted(m *provision.MoveState, c *hostclaim.Claim) bool {
+	if m == nil || c == nil || c.Holder == nil {
+		return false
+	}
+	for _, a := range c.Holder.Admissions {
+		if a.Generation == m.ID {
+			return true
+		}
+	}
+	return false
 }
 
 // building (§7.6, §5.1 step 2): the generation built from the seal's pinned
@@ -661,7 +733,14 @@ func (ir *installRun) local_(ctx context.Context) (bool, error) {
 		}
 	}
 	if !j.Done(landStepInventory) {
-		paths := []string{host + ".db", host + ".db.gen", host, host + ".env"}
+		// Only what this install has placed (carry (b)): the files directory
+		// and <host>.env, which installFiles moved into place when nothing
+		// it did not write was there. The database and its marker are
+		// registered by configured, once the install proves the database at
+		// DBPath is this build (registerDatabase): registered here, before
+		// the install, a rollback's retirement of F would park whatever
+		// database stands at DBPath, a foreign one included.
+		paths := []string{host, host + ".env"}
 		if err := ir.local.RecordInventory(ctx, host, captured, "flat", paths, ir.src.ClaimCheck(phase)); err != nil {
 			return false, fmt.Errorf("record the inventory: %w", err)
 		}
@@ -939,7 +1018,19 @@ func (ir *installRun) configured(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	hr, err := cfg.RenderHeld(ctx, ir.s, rt, ir.src.HoldOp)
+	// The render's ownership is journalled before its write (carry (c),
+	// fix round 1, I1): the hook runs once the rendered bytes are known and
+	// before they are placed, and journals their sha256 with the file's
+	// state before the render (pre_render). The rendered sha256 is journalled
+	// again as soon as the render answers, even when its config ack failed.
+	// A rollback's cleaning parks <host>.config.env only when its content is
+	// one this op rendered (rollbackOwnership).
+	hr, err := cfg.RenderHeld(ctx, ir.s, rt, ir.src.HoldOp, ir.notePreRender)
+	if hr.SHA256 != "" {
+		if jerr := ir.noteRendered(hr.SHA256); jerr != nil {
+			return false, errors.Join(err, jerr)
+		}
+	}
 	if err != nil {
 		return false, fmt.Errorf("render the held row: %w", err)
 	}
@@ -985,10 +1076,143 @@ func (ir *installRun) configured(ctx context.Context) (bool, error) {
 	case restoreMarked:
 		return true, nil // the record changed: the refusal, not an install
 	}
+	if err := ir.registerDatabase(ctx, obs, phase); err != nil {
+		return false, err
+	}
 	if ir.pastDeadline() {
 		return ir.refuse(ctx, refuseDeadline)
 	}
 	return ir.advance(ctx, phase, next, installStamp{InstalledDBSHA256: sha, RecoveryInputs: recovery})
+}
+
+// registerDatabase registers the installed database and its marker under F
+// (carry (b)), once restore has proved the database at DBPath is this
+// install's build: renamed into place inside the guard, or found there
+// with the build's sha256. Journalled, so a replay registers once.
+func (ir *installRun) registerDatabase(ctx context.Context, obs hostclaim.Observed, phase string) error {
+	j, err := ir.journal()
+	if err != nil {
+		return err
+	}
+	if j.Done(landStepInventoryDB) {
+		return nil
+	}
+	captured, err := ir.capture(*obs.Claim.Holder)
+	if err != nil {
+		return err
+	}
+	host := ir.rec.Host
+	if err := ir.local.RecordInventory(ctx, host, captured, "flat", []string{host + ".db", host + ".db.gen"}, ir.src.ClaimCheck(phase)); err != nil {
+		return fmt.Errorf("register the installed database: %w", err)
+	}
+	j.Phase = phase
+	j.Mark(landStepInventoryDB, "")
+	if err := j.Write(ir.cfg().DataDir); err != nil {
+		return err
+	}
+	return ir.fault("after-" + landStepInventoryDB)
+}
+
+// configEnvPath is the held render's file, <DataDir>/<host>.config.env.
+func (ir *installRun) configEnvPath() string {
+	return filepath.Join(ir.cfg().DataDir, ir.rec.Host+".config.env")
+}
+
+// preRender is the landStepPreRender record: <host>.config.env's state
+// before the first held render ("absent", "sha256:<hex>" of a regular file,
+// or "other"), and the intended set: the sha256 of each content a render of
+// this op may have placed, journalled before its write. The set is pruned
+// to the file on disk (fix round 4): before each attempt it keeps the hash
+// of the content now on disk, only when it is already one of the set's, and
+// adds the new content's. So it never holds more than two hashes, and every
+// content this op placed that can still be on disk stays named.
+type preRender struct {
+	Before   string   `json:"before"`
+	Intended []string `json:"intended"`
+}
+
+// notePreRender is the held render's before-write hook. It hashes the file
+// now on disk (Lstat'ed, never followed) and journals the intended set as
+// {that hash, if the set already names it} plus {the new content's hash},
+// before the write. A file whose content the set does not name (the earlier
+// state, or foreign content) contributes nothing, and the earlier-state
+// record is kept as first seen. The renderer replaces the file by an atomic
+// rename (appconfig's renderExecConfigBefore), so the file on disk is always
+// one whole content: a hash pruned here is never on disk again unless this
+// op renders it again, when it is journalled again first.
+func (ir *installRun) notePreRender(sha string) error {
+	if sha == "" {
+		return errors.New("moves: the held render names no content")
+	}
+	j, err := ir.journal()
+	if err != nil {
+		return err
+	}
+	path := ir.configEnvPath()
+	disk := ""
+	fi, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return err
+	case fi.Mode().IsRegular():
+		if disk, err = fileSHA256(path); err != nil {
+			return err
+		}
+	}
+	var pre preRender
+	if raw, ok := j.Steps[landStepPreRender]; ok {
+		if err := json.Unmarshal([]byte(raw), &pre); err != nil {
+			return fmt.Errorf("the journal's %s step: %w", landStepPreRender, err)
+		}
+	} else {
+		pre.Before = "other"
+		switch {
+		case errors.Is(err, os.ErrNotExist) || fi == nil:
+			pre.Before = "absent"
+		case disk != "":
+			pre.Before = disk
+		}
+	}
+	want := "sha256:" + sha
+	var next []string
+	if disk != "" && containsString(pre.Intended, disk) {
+		next = append(next, disk)
+	}
+	if want != disk || len(next) == 0 {
+		next = append(next, want)
+	}
+	if strings.Join(next, " ") == strings.Join(pre.Intended, " ") {
+		return nil
+	}
+	pre.Intended = next
+	body, err := json.Marshal(pre)
+	if err != nil {
+		return err
+	}
+	j.Mark(landStepPreRender, string(body))
+	if err := j.Write(ir.cfg().DataDir); err != nil {
+		return err
+	}
+	return ir.fault("after-" + landStepPreRender)
+}
+
+// noteRendered journals the sha256 (hex) of the file the held render wrote,
+// as "sha256:<hex>": the latest render's, which is what the file holds.
+func (ir *installRun) noteRendered(sha string) error {
+	j, err := ir.journal()
+	if err != nil {
+		return err
+	}
+	want := "sha256:" + sha
+	if j.Steps[landStepRendered] == want {
+		return nil
+	}
+	j.Mark(landStepRendered, want)
+	if err := j.Write(ir.cfg().DataDir); err != nil {
+		return err
+	}
+	return ir.fault("after-" + landStepRendered)
 }
 
 // recoveryInstallSource binds the installer to a dirty return on the source

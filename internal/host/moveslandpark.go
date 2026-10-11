@@ -15,17 +15,39 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 )
 
-// The installer's park and lease adapters (moves spec §6.4, §7.6; ruling
-// G17), shared by the landing and the dirty return: the park engine over
-// this box's own bucket for the residue parks, the stand-in view and
-// authorizer the tests use until Plan 5's providers, the generation
-// classifier they share, and the own-location lease the build holds. The
-// phases are in movesinstall.go, the landing's pass in movesland.go.
+// The installer's park and lease adapters (moves spec §6.4, §7.6), shared by
+// the landing and the dirty return: the park engine over this box's own
+// bucket for the residue parks, with the claim's view and authorizer
+// (MoveParks, armMovesParks), the generation classifier the view shares, and
+// the own-location lease the build holds from checking through published.
+// The phases are in movesinstall.go, the landing's pass in movesland.go.
+//
+// Nothing stands in for the claim's view or authorizer (Plan 5 Task 9a): an
+// arm without ParkView and ParkAuthorize is not armed, and the tests inject
+// fakes. Each arm keeps its own operation check around the claim's
+// authorizer (M17, movesArmAuthorize). The one exception is park.Local's
+// authorizer for the install's own local chores (M9): until claim Plan 12's
+// local authorizer is wired as ParkLocalAuthorize, the install keeps its own
+// rule (installRun.authorizeChore).
 
-// authorizeMoveChore is park.Local.Authorize's and park.Engine.Authorize's
-// stand-in rule until Plan 5: a chore is run only when it is the op's own
-// and the claim still names the op, at the install's kind, with this box
-// executing.
+// movesArmAuthorize is an arm's park authorizer (M17): the arm's own
+// operation check, then the claim's authorizer, ParkAuthorize from the
+// claim's MoveParks. A missing claim authorizer refuses; nothing stands in.
+func movesArmAuthorize(claim, own func(context.Context, hostclaim.Observed, hostclaim.Obligation) error) func(context.Context, hostclaim.Observed, hostclaim.Obligation) error {
+	return func(ctx context.Context, obs hostclaim.Observed, o hostclaim.Obligation) error {
+		if claim == nil || own == nil {
+			return fmt.Errorf("%w: no park authorizer", park.ErrUnsafe)
+		}
+		if err := own(ctx, obs, o); err != nil {
+			return err
+		}
+		return claim(ctx, obs, o)
+	}
+}
+
+// authorizeMoveChore is an install's own operation check: a chore is run
+// only when it is the op's own and the claim still names the op, at the
+// install's kind, with this box executing.
 func authorizeMoveChore(c *hostclaim.Claim, o hostclaim.Obligation, opID, kind, box string) error {
 	if c == nil || o.Op != opID || c.Op.ID != opID || c.Op.Kind != kind || c.Op.Exec != box {
 		return fmt.Errorf("%w: not this install's chore", park.ErrUnsafe)
@@ -33,13 +55,17 @@ func authorizeMoveChore(c *hostclaim.Claim, o hostclaim.Obligation, opID, kind, 
 	return nil
 }
 
-// authorizeChore is park.Local.Authorize's stand-in for this install.
+// authorizeChore is park.Local.Authorize for this install's own local
+// chores while claim Plan 12's local authorizer is missing: a named
+// exception (M9), the only park stand-in left in production.
+// claim Plan 12 F: replace it with ParkLocalAuthorize once the MoveParks
+// capability carries the local authorizer.
 func (ir *installRun) authorizeChore(_ context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
 	return authorizeMoveChore(c, o, ir.g.ID, ir.src.kind(), ir.cfg().Box)
 }
 
-// authorizeObligation is park.Engine.Authorize's stand-in (ruling G17): the
-// same rule over an observation.
+// authorizeObligation is the install's own operation check over an
+// observation, which the engine's authorizer runs before the claim's.
 func (ir *installRun) authorizeObligation(_ context.Context, obs hostclaim.Observed, o hostclaim.Obligation) error {
 	if obs.Absent {
 		return park.ErrUnsafe
@@ -47,41 +73,13 @@ func (ir *installRun) authorizeObligation(_ context.Context, obs hostclaim.Obser
 	return authorizeMoveChore(obs.Claim, o, ir.g.ID, ir.src.kind(), ir.cfg().Box)
 }
 
-// authorizeObligation is the landing's engine stand-in, the installer's rule
-// for a landing.
+// authorizeObligation is the landing's own operation check, the installer's
+// rule for a landing.
 func (l *landingRun) authorizeObligation(_ context.Context, obs hostclaim.Observed, o hostclaim.Obligation) error {
 	if obs.Absent {
 		return park.ErrUnsafe
 	}
 	return authorizeMoveChore(obs.Claim, o, l.g.ID, hostclaim.KindLanding, l.cfg().Box)
-}
-
-// standInView is park.Engine.View's stand-in (ruling G17): the location's
-// objects classified by key, seen from region, and the other side of the
-// move authoritative, which §5.1's table says it is before this side's
-// probe is admitted (every install phase). role names this side (ruling
-// J24): a landing (roleTarget) works while the source's region, From, is
-// authoritative; a dirty return (roleSource) while the target's, To, is.
-// Plan 5's provider replaces it; a test may set cfg.ParkView to the view a
-// later state has.
-func standInView(region, role string, m *provision.MoveState) func(context.Context, hostclaim.Observed) (park.View, error) {
-	return func(_ context.Context, obs hostclaim.Observed) (park.View, error) {
-		if obs.Absent || obs.Claim == nil || obs.Claim.Holder == nil || m == nil {
-			return park.View{}, park.ErrUnsafe
-		}
-		var authoritative string
-		switch role {
-		case roleTarget:
-			authoritative = m.From
-		case roleSource:
-			authoritative = m.To
-		default:
-			return park.View{}, park.ErrUnsafe
-		}
-		location := strings.TrimSuffix(obs.Claim.Holder.Location, "/")
-		return park.View{ClaimETag: obs.ETag, Region: region, AuthoritativeRegion: authoritative,
-			GenerationOf: func(r park.Ref) (string, bool) { return landingGenerationOf(location, r.Key) }}, nil
-	}
 }
 
 // landingMarkerGeneration is what landingGenerationOf answers for the
@@ -132,35 +130,37 @@ func isHexString(s string) bool {
 	return s != ""
 }
 
-// engine is the park engine over this box's own bucket: the wired leases,
-// and the view and authorizer Plan 5 supplies, or the stand-ins.
+// engine is the park engine over this box's own bucket with the claim's
+// leases and view, and the claim's authorizer behind this install's own
+// check (the arming requires all three).
 func (ir *installRun) engine(vs lease.VersionedStore) park.Engine {
 	cfg := ir.cfg()
-	view, auth := cfg.ParkView, cfg.ParkAuthorize
-	if view == nil {
-		view = standInView(cfg.Region, ir.src.Role, ir.rec.Move)
-	}
-	if auth == nil {
-		auth = ir.authorizeObligation
-	}
 	return park.Engine{Store: vs, Claims: ir.s, Bucket: cfg.OwnBucket, Region: cfg.Region, Leases: cfg.ParkLeases,
-		Now: cfg.Now, NewID: obligationID, View: view, Authorize: auth, After: cfg.parkFault}
+		Now: cfg.Now, NewID: obligationID, View: cfg.ParkView, Authorize: movesArmAuthorize(cfg.ParkAuthorize, ir.authorizeObligation), After: cfg.parkFault}
 }
 
 // lease is the own-location lease the build holds (§7.6 checking: "hold it
 // through published"), kept in the worker's per-host map across passes and
 // re-acquired after a restart. waiting is true when another holder has it.
 func (ir *installRun) lease(ctx context.Context, holder hostclaim.Holder) (held park.HeldLease, waiting bool, err error) {
-	cfg := ir.cfg()
-	host := ir.rec.Host
-	ir.w.mu.Lock()
-	held = ir.w.landLeases[host]
-	ir.w.mu.Unlock()
+	return acquireOwnLease(ctx, ir.w, ir.rec.Host, holder)
+}
+
+// acquireOwnLease takes host's own-location lease in this box's own bucket,
+// or answers the one w already holds while it still checks. A landing takes
+// it at checking (spec §7.6) and keeps it through published; its residue
+// parks run under it (ParkRunHeld, M5). waiting is true when another holder
+// has it.
+func acquireOwnLease(ctx context.Context, w *movesWorker, host string, holder hostclaim.Holder) (held park.HeldLease, waiting bool, err error) {
+	cfg := w.cfg
+	w.mu.Lock()
+	held = w.landLeases[host]
+	w.mu.Unlock()
 	if held != nil {
 		if err := held.Check(ctx); err == nil {
 			return held, false, nil
 		}
-		ir.releaseLease()
+		releaseOwnLease(w, host)
 	}
 	held, err = cfg.OwnLease(ctx, cfg.OwnBucket, strings.TrimSuffix(holder.Location, "/"))
 	if err != nil {
@@ -171,12 +171,12 @@ func (ir *installRun) lease(ctx context.Context, holder hostclaim.Holder) (held 
 		}
 		return nil, false, fmt.Errorf("the location's lease: %w", err)
 	}
-	ir.w.mu.Lock()
-	if ir.w.landLeases == nil {
-		ir.w.landLeases = map[string]park.HeldLease{}
+	w.mu.Lock()
+	if w.landLeases == nil {
+		w.landLeases = map[string]park.HeldLease{}
 	}
-	ir.w.landLeases[host] = held
-	ir.w.mu.Unlock()
+	w.landLeases[host] = held
+	w.mu.Unlock()
 	return held, false, nil
 }
 

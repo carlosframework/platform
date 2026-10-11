@@ -1865,6 +1865,13 @@ const (
 	// archived (a special file, over the cap, too many entries, a path too
 	// long).
 	StuckReturnTargetFiles = "the target's files cannot be archived"
+	// StuckReleaseTargetFiles (Plan 5 Task 9a): the target that served
+	// stopped, and its files directory cannot be archived when it is
+	// digested for its stopped report (a special file, over the cap, too
+	// many entries, a path too long). A rollback whose target is at
+	// releasing, the source still waiting; the target keeps its phase and
+	// everything it holds, and a retry runs the release again.
+	StuckReleaseTargetFiles = "the target's files cannot be archived now that it has stopped"
 )
 
 // The refusals of this section that reach an operator through a door
@@ -2107,6 +2114,9 @@ func MoveRecordRecoveryInputs(g MoveGuard, rbID string, in MoveInputs) func(*Rec
 //     StuckReturnTargetFiles: a dirty rollback whose target is at returning
 //     (the source still waiting for it); the target phase is kept, so a
 //     retry runs the return again;
+//   - StuckReleaseTargetFiles: a rollback whose target is at releasing,
+//     the source still waiting (Plan 5 Task 9a); the target phase is kept,
+//     so a retry runs the release again;
 //   - StuckRevertProbeBudget: a revert;
 //   - StuckRecoveryProbeAttempts: a revert too, whose probe has the recovery
 //     probe's nine attempts as well as its fifteen minutes (§7.7; Plan 4
@@ -2143,6 +2153,8 @@ func MoveMarkStuck(g MoveGuard, reason string) func(*Record) error {
 			why = StuckReturnTargetChanged
 		case StuckReturnTargetFiles:
 			why = StuckReturnTargetFiles
+		case StuckReleaseTargetFiles:
+			why = StuckReleaseTargetFiles
 		default:
 			return fmt.Errorf("provision: stuck reason %q has no recorded sentence", reason)
 		}
@@ -2164,6 +2176,8 @@ func MoveMarkStuck(g MoveGuard, reason string) func(*Record) error {
 					ok = rb.Dirty && rb.SourcePhase == RbSourceConfigured
 				case StuckReturnTargetDatabase, StuckReturnTargetChanged, StuckReturnTargetFiles:
 					ok = rb.Dirty && rb.TargetPhase == RbTargetReturning && rb.SourcePhase == RbSourceWaiting
+				case StuckReleaseTargetFiles:
+					ok = rb.TargetPhase == RbTargetReleasing && rb.SourcePhase == RbSourceWaiting
 				}
 			}
 		case MoveReverting:

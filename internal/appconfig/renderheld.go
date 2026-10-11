@@ -52,7 +52,23 @@ func RenderHeld(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dat
 	if hostwrite.Enabled(os.Getenv) {
 		return HeldRender{}, ErrHeldClaimWired
 	}
-	return renderHeld(ctx, s, priv, dataDir, rt, op, box, func(HeldRender) (hostwrite.Work, error) { return legacyHostWork{}, nil })
+	return renderHeld(ctx, s, priv, dataDir, rt, op, box, func(HeldRender) (hostwrite.Work, error) { return legacyHostWork{}, nil }, nil)
+}
+
+// RenderHeldBefore is RenderHeld with before called once the rendered bytes
+// are known and before anything is written: before receives the hex sha256
+// of exactly the bytes the render then places (or finds already in place),
+// so a caller can make its ownership of the file durable first (moves Plan 5
+// Task 9a, carry (c)). An error from before ends the render: nothing is
+// written and no ack is sent. The write itself is RenderHeld's, unchanged.
+func RenderHeldBefore(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dataDir string, rt registry.Route, op string, box string, before func(sha256hex string) error) (HeldRender, error) {
+	if before == nil {
+		return HeldRender{}, hostwrite.ErrUnavailable
+	}
+	if hostwrite.Enabled(os.Getenv) {
+		return HeldRender{}, ErrHeldClaimWired
+	}
+	return renderHeld(ctx, s, priv, dataDir, rt, op, box, func(HeldRender) (hostwrite.Work, error) { return legacyHostWork{}, nil }, before)
 }
 
 // RenderHeldUnder is RenderHeld for a held row under the host claim (moves
@@ -68,10 +84,10 @@ func RenderHeldUnder(ctx context.Context, s release.Store, priv *ecdh.PrivateKey
 	if work == nil {
 		return HeldRender{}, hostwrite.ErrUnavailable
 	}
-	return renderHeld(ctx, s, priv, dataDir, rt, op, box, work)
+	return renderHeld(ctx, s, priv, dataDir, rt, op, box, work, nil)
 }
 
-func renderHeld(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dataDir string, rt registry.Route, op string, box string, work func(HeldRender) (hostwrite.Work, error)) (HeldRender, error) {
+func renderHeld(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dataDir string, rt registry.Route, op string, box string, work func(HeldRender) (hostwrite.Work, error), before func(string) error) (HeldRender, error) {
 	if err := heldRenderable(rt, op, box); err != nil {
 		return HeldRender{}, err
 	}
@@ -87,7 +103,7 @@ func renderHeld(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dat
 	if w == nil {
 		return HeldRender{}, hostwrite.ErrUnavailable
 	}
-	r, err := renderExecConfig(ctx, w, rt, m, priv, dataDir, "", v.Overlay)
+	r, err := renderExecConfigBefore(ctx, w, rt, m, priv, dataDir, "", v.Overlay, before)
 	if err != nil {
 		return HeldRender{}, err
 	}

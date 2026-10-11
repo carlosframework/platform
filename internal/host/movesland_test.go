@@ -46,33 +46,38 @@ import (
 //
 // fakeParkLeases is one lease table for the landing's own-location lease
 // and the park engine's: a second acquisition of a held location is
-// refused, so a lease the landing still held while a residue park ran
-// would fail the test (round-2 finding 9).
+// refused. The landing holds its lease from checking through published
+// (spec §7.6), so its residue parks run under it through claim Plan 12's
+// RunHeld (testRunHeld, M5); an Engine.Run that took the lock again would
+// fail the test.
 
 type landingHarness struct {
 	*cutHarness
-	tdir      string // the target's data directory
-	leases    *fakeParkLeases
-	lw        *movesWorker
-	lcfg      moveCfg
-	route     registry.Route
-	rows      int // rows the source database holds
-	n         uint64
-	replaced  [][]registry.Timer
-	repl      []string
-	nextDue   []int64
-	renders   int
-	render    func() (appconfig.HeldRender, error)
-	release   moves.Check
-	landAt    string
-	landHits  []string
-	landDone  bool
-	parkAt    string
-	parkHits  []string
-	parkDone  bool
-	parkView  func(context.Context, hostclaim.Observed) (park.View, error)
-	landFault func(point string) error
-	store     lease.VersionedStore // when set, the target's versioned store
+	tdir     string // the target's data directory
+	leases   *fakeParkLeases
+	lw       *movesWorker
+	lcfg     moveCfg
+	route    registry.Route
+	rows     int // rows the source database holds
+	n        uint64
+	replaced [][]registry.Timer
+	repl     []string
+	nextDue  []int64
+	renders  int
+	render   func() (appconfig.HeldRender, error)
+	// renderHook, when set, is the whole held render: it gets the
+	// before-write callback the installer passes (fix round 1, I1).
+	renderHook func(before func(string) error) (appconfig.HeldRender, error)
+	release    moves.Check
+	landAt     string
+	landHits   []string
+	landDone   bool
+	parkAt     string
+	parkHits   []string
+	parkDone   bool
+	parkView   func(context.Context, hostclaim.Observed) (park.View, error)
+	landFault  func(point string) error
+	store      lease.VersionedStore // when set, the target's versioned store
 	// probe, when set, is the target's probe wake (Plan 3 Task 6).
 	probe func(context.Context, activator.ProbeConfig) (activator.ProbeResult, error)
 	// probeLive, when set, is the activator's live probe entry.
@@ -92,8 +97,13 @@ type landingHarness struct {
 	releaseErr error
 	// ownAuthorize drops the park authorizer the target would inherit from
 	// the source's configuration (the finalization harness sets one), so
-	// the target's parks use their own stand-ins (Plan 5 Task 3).
+	// the target's parks use the allowing fake behind their own checks
+	// (Plan 5 Task 3).
 	ownAuthorize bool
+	// parkLeases and runHeld, when set, replace the park fakes' leases and
+	// claim Plan 12's RunHeld (Plan 5 Task 9a, M5).
+	parkLeases park.Leases
+	runHeld    func(ctx context.Context, e park.Engine, w park.Work, held park.HeldLease) error
 }
 
 // fakeParkLeases refuses a second acquisition of a held location.
@@ -340,26 +350,36 @@ func (h *landingHarness) landingCfg(t *testing.T) moveCfg {
 	}
 	c.Guard = hostguard.Guard{DataDir: h.tdir, LockDir: t.TempDir()}
 	c.Local = park.Local{DataDir: h.tdir, Box: "uk-box"}
-	c.ParkLeases = h.leases
-	c.ParkView = func(ctx context.Context, obs hostclaim.Observed) (park.View, error) {
-		if h.parkView == nil {
-			return park.View{}, errors.New("no view override")
-		}
-		return h.parkView(ctx, obs)
+	inherited := c.ParkAuthorize
+	armParkFakes(&c, h.s, h.leases, c.Region, roleTarget)
+	if h.parkView != nil {
+		c.ParkView = func(ctx context.Context, obs hostclaim.Observed) (park.View, error) { return h.parkView(ctx, obs) }
 	}
-	if h.parkView == nil {
-		c.ParkView = nil
+	if inherited != nil && !h.ownAuthorize {
+		c.ParkAuthorize = inherited
 	}
-	if h.ownAuthorize {
-		c.ParkAuthorize = nil
+	if h.parkLeases != nil {
+		c.ParkLeases = h.parkLeases
+	}
+	if h.runHeld != nil {
+		c.ParkRunHeld = h.runHeld
 	}
 	c.OwnLease = h.leases.Acquire
 	if h.store != nil {
 		c.Versioned = func(context.Context, string, string) (lease.VersionedStore, error) { return h.store, nil }
 	}
-	c.RenderHeld = func(context.Context, release.Store, registry.Route, string) (appconfig.HeldRender, error) {
+	c.RenderHeld = func(_ context.Context, _ release.Store, _ registry.Route, _ string, before func(string) error) (appconfig.HeldRender, error) {
 		h.renders++
-		return h.render()
+		if h.renderHook != nil {
+			return h.renderHook(before)
+		}
+		hr, err := h.render()
+		if hr.SHA256 != "" {
+			if berr := before(hr.SHA256); berr != nil {
+				return appconfig.HeldRender{}, berr
+			}
+		}
+		return hr, err
 	}
 	c.ReleaseReady = func(context.Context, release.Store, provision.Record, string) moves.Check { return h.release }
 	c.ReplaceTimers = func(_ context.Context, host string, rows []registry.Timer) error {
@@ -719,8 +739,14 @@ func TestLandingCheckingRequiresClaimEvidenceAndTouch(t *testing.T) {
 		if err != nil || captured.Stamp != c.Holder.Stamp || captured.Incarnation != h.inc {
 			t.Fatalf("active_stamp %+v %v, want F %d", captured, err, c.Holder.Stamp)
 		}
-		if len(h.leases.acquired) != 0 {
-			t.Fatalf("checking took a lease: %v", h.leases.acquired)
+		// Spec §7.6 checking (Plan 5 Task 9a, M5): the location's lease in
+		// the target's own bucket, taken once and held into parking.
+		want := "data-uk/" + strings.TrimSuffix(c.Holder.Location, "/")
+		if len(h.leases.acquired) != 1 || h.leases.acquired[0] != want {
+			t.Fatalf("checking took %v, want the location's lease %s", h.leases.acquired, want)
+		}
+		if held := h.leases.holding(); len(held) != 1 || held[0] != want {
+			t.Fatalf("after checking the landing holds %v", held)
 		}
 	})
 	t.Run("a nested row is refused for a rollback", func(t *testing.T) {

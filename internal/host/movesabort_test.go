@@ -67,7 +67,7 @@ func (h *abortHarness) abort(t *testing.T) {
 func (h *abortHarness) laneCfg() moveCfg {
 	c := h.targetCfg()
 	c.DataDir = h.tdir
-	c.ParkLeases = h.tleases
+	armParkFakes(&c, h.s, h.tleases, c.Region, roleTarget)
 	return c
 }
 
@@ -357,15 +357,30 @@ func TestAbortWaitsForAnUnreachableTargetRegion(t *testing.T) {
 	if err := hostclaim.StartGuard(c, []string{"ie"}, []string{"ie-box"}); err == nil {
 		t.Fatal("a new operation could start over the waiting abort")
 	}
-	// An unarmed target box (production until Task 9) parks nothing either.
-	unarmed := h.laneCfg()
-	unarmed.ParkLeases = nil
-	w := &movesWorker{cfg: unarmed, mirrors: map[string]lease.MirrorStore{}}
-	if err := movesPass(context.Background(), h.s, w); err != nil {
-		t.Fatal(err)
-	}
-	if h.laneChore(t) == nil || len(h.laneKeys()) == 0 {
-		t.Fatal("an unarmed target box parked the lane")
+	// An unarmed target box parks nothing either: the abort's lane park goes
+	// through laneParkTarget (movesfinal.go's dispatch for an aborting
+	// target), whose arming is the shared lane predicate, revertLaneArmed,
+	// which requires all three of the claim's park hooks (Plan 5 Task 9a,
+	// M17). Each one missing leaves the arm unarmed, with its standing
+	// notice, and the lane untouched.
+	for name, unarm := range map[string]func(*moveCfg){
+		"no park leases":     func(c *moveCfg) { c.ParkLeases = nil },
+		"no park view":       func(c *moveCfg) { c.ParkView = nil },
+		"no park authorizer": func(c *moveCfg) { c.ParkAuthorize = nil },
+	} {
+		unarmed := h.laneCfg()
+		unarm(&unarmed)
+		logs := captureLog(t)
+		w := &movesWorker{cfg: unarmed, mirrors: map[string]lease.MirrorStore{}}
+		if err := movesPass(context.Background(), h.s, w); err != nil {
+			t.Fatal(err)
+		}
+		if h.laneChore(t) == nil || len(h.laneKeys()) == 0 {
+			t.Fatalf("%s: an unarmed target box parked the lane", name)
+		}
+		if !strings.Contains(logs(), "this box's park engine is not armed") {
+			t.Fatalf("%s: the abort's lane park was tried by an unarmed box:\n%s", name, logs())
+		}
 	}
 	// Once the region returns, the abort completes.
 	h.tPass(t)

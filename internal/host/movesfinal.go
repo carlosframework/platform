@@ -69,11 +69,11 @@ import (
 // still has the row or the op's journal. Plan 4's rollback visits reuse it.
 //
 // Arming. Every hook that exists on main is wired (the guard, park.Local, the
-// registry's delete, the versioned store), but the park engine's leases and
-// Plan 5's view and authorizer are not (ruling G17, as for the landing), so
-// sourceFinalArmed answers false in production and the pass only logs. The
-// tests arm it with fakes and the stand-ins below. No production record
-// reaches committed before Task 7 and Group D anyway.
+// registry's delete, the versioned store). The claim's park leases, view and
+// authorizer come from its MoveParks (armMovesParks, Plan 5 Task 9a), and
+// park.Local's authorizer is claim Plan 12's (M9); armMovesParks sets them
+// only with claim Plan 12, so sourceFinalArmed answers false in production
+// and the pass only logs until it lands. The tests arm it with fakes.
 
 // The finalization's op journal steps (moves.Journal, the source's own
 // journal of this op, which the cut began).
@@ -167,13 +167,13 @@ func (w *movesWorker) participantRound(ctx context.Context, s release.Store, rec
 }
 
 // sourceFinalArmed reports whether this box can run the finalization: every
-// hook it calls is wired, the park engine's leases and Plan 5's view and
-// authorizer included. Nothing stands in for a missing owner in production
-// (fix round 1): the tests inject their own. In production none of the
-// three is wired yet (ruling G17).
+// hook it calls is wired, the claim's three park hooks and claim Plan 12's
+// local authorizer (M9) included. Nothing stands in for a missing owner:
+// the tests inject their own. In production armMovesParks sets them only
+// with claim Plan 12, so this answers false there until it lands.
 func sourceFinalArmed(cfg moveCfg) bool {
 	return cfg.Box != "" && cfg.DataDir != "" && cfg.Guard.DataDir != "" && cfg.Local.DataDir != "" &&
-		cfg.ParkLeases != nil && cfg.ParkView != nil && cfg.ParkAuthorize != nil &&
+		parkHooksArmed(cfg) && cfg.ParkLocalAuthorize != nil &&
 		cfg.Versioned != nil && cfg.Route != nil && cfg.DeleteHeld != nil
 }
 
@@ -215,7 +215,7 @@ func (w *movesWorker) finalizeSource(ctx context.Context, s release.Store, rec p
 		return nil
 	}
 	if !sourceFinalArmed(cfg) {
-		w.notice(rec.Host+"#final", "moves: %s: the source's finalization of %s waits: this box's finalization is not armed (Plan 5's park view and the park engine's leases are needed)", rec.Host, m.ID)
+		w.notice(rec.Host+"#final", "moves: %s: the source's finalization of %s waits: this box's finalization is not armed (the claim's park hooks, set from MoveParks once claim Plan 12 lands, are needed)", rec.Host, m.ID)
 		return nil
 	}
 	f := &sourceFinal{w: w, s: s, rec: rec, g: provision.MoveGuard{ID: m.ID, Incarnation: m.Incarnation}}
@@ -376,12 +376,24 @@ func (f *sourceFinal) sourceOf(obs hostclaim.Observed) error {
 	return nil
 }
 
-// engine is the park engine over this box's own bucket, with the wired
-// leases, view and authorizer (sourceFinalArmed requires all three).
+// engine is the park engine over this box's own bucket, with the claim's
+// leases and view, and the claim's authorizer behind the finalization's own
+// check (sourceFinalArmed requires all three): the claim is still this
+// move's commit with this box its source, and the chore is this op's in
+// this region.
 func (f *sourceFinal) engine(vs lease.VersionedStore) park.Engine {
 	cfg := f.cfg()
+	own := func(_ context.Context, obs hostclaim.Observed, o hostclaim.Obligation) error {
+		if err := f.sourceOf(obs); err != nil {
+			return err
+		}
+		if o.Op != f.g.ID || o.Region != cfg.Region {
+			return fmt.Errorf("%w: not this finalization's chore", park.ErrUnsafe)
+		}
+		return nil
+	}
 	return park.Engine{Store: vs, Claims: f.s, Bucket: cfg.OwnBucket, Region: cfg.Region, Leases: cfg.ParkLeases,
-		Now: f.now, NewID: obligationID, View: cfg.ParkView, Authorize: cfg.ParkAuthorize, After: cfg.parkFault}
+		Now: f.now, NewID: obligationID, View: cfg.ParkView, Authorize: movesArmAuthorize(cfg.ParkAuthorize, own), After: cfg.parkFault}
 }
 
 // remote is step 1. done is true once the source region's location park has
@@ -479,11 +491,19 @@ func (f *sourceFinal) installation(ctx context.Context) (string, error) {
 			local.Box = cfg.Box
 		}
 		if local.Authorize == nil {
-			// park.Local asks the same owner the engine does, over the claim
-			// it read under the guard.
-			authorize := cfg.ParkAuthorize
+			// park.Local asks claim Plan 12's local authorizer (M9), behind
+			// the finalization's own check over the claim it read under the
+			// guard. The claim's engine authorizer refuses a park-local, and
+			// nothing stands in: sourceFinalArmed requires it.
+			authorize := cfg.ParkLocalAuthorize
 			local.Authorize = func(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
-				return authorize(ctx, hostclaim.Observed{Host: host, Claim: c}, o)
+				if err := f.sourceOf(hostclaim.Observed{Host: host, Claim: c}); err != nil {
+					return err
+				}
+				if o.Op != id || o.Kind != "park-local" || o.Box != cfg.Box {
+					return fmt.Errorf("%w: not this finalization's local chore", park.ErrUnsafe)
+				}
+				return authorize(ctx, c, o)
 			}
 		}
 		if err := local.RetireInstallation(ctx, host, hostguard.Captured{Incarnation: captured.Incarnation, Stamp: stamp}, chore.ID, id); err != nil {

@@ -162,7 +162,7 @@ func revertRendered() provision.MoveInputs {
 func (h *revertHarness) laneCfg() moveCfg {
 	c := h.target()
 	c.DataDir = h.tdir
-	c.ParkLeases = h.tleases
+	armParkFakes(&c, h.s, h.tleases, c.Region, roleTarget)
 	return c
 }
 

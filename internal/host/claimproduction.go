@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"crypto/ecdh"
+	"crypto/ed25519"
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/boxid"
@@ -59,6 +60,42 @@ func RegisterProductionClaimMoveSources(s ClaimProductionMoveSources) error {
 	return nil
 }
 
+// productionRosterRow is this box's verified roster row and what read it:
+// the release key, the box's host-actor enrollment, the signed directory,
+// and the directory's row for the box, whose enrollment and cloud instance
+// are the enrollment's.
+type productionRosterRow struct {
+	pub        ed25519.PublicKey
+	enrollment hostfloor.Enrollment
+	directory  hostactors.Directory
+	row        hostactors.Box
+}
+
+// readProductionRosterRow is OpenClaimOwners' roster read, shared with the
+// moves park view's region (productionRosterRegion, Plan 5 Task 9a fix
+// round 1) so the two cannot disagree.
+func readProductionRosterRow(ctx context.Context, store release.Store, getenv func(string) string) (productionRosterRow, error) {
+	var rr productionRosterRow
+	pub, err := release.ParsePublicKey(getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
+	if err != nil {
+		return rr, err
+	}
+	enrollment, err := hostfloor.ReadEnrollment("/etc/carlos/host-actor.json")
+	if err != nil {
+		return rr, err
+	}
+	directory := hostactors.Directory{Store: store, PublicKey: pub, Bucket: getenv("CARLOS_DEPLOYMENT_BUCKET")}
+	roster, err := directory.Read(ctx)
+	if err != nil {
+		return rr, err
+	}
+	row, ok := roster.Roster.Boxes[enrollment.Box]
+	if !ok || row.Enrollment != enrollment.Enrollment || row.Cloud.InstanceID != enrollment.InstanceID {
+		return rr, hostbox.ErrChanged
+	}
+	return productionRosterRow{pub: pub, enrollment: enrollment, directory: directory, row: row}, nil
+}
+
 // ProductionClaimOwnerProvider constructs claim-owned authority directly. Only
 // C8 and the moves regional snapshot/lease inventory come from the moves owner.
 type ProductionClaimOwnerProvider struct{}
@@ -68,23 +105,11 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 	if store == nil || r.Registry == nil || (r.Mode != "agent" && r.Mode != "adopt" && r.Mode != "instance-control") {
 		return out, hostwrite.ErrUnavailable
 	}
-	pub, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
+	rr, err := readProductionRosterRow(ctx, store, os.Getenv)
 	if err != nil {
 		return out, err
 	}
-	enrollment, err := hostfloor.ReadEnrollment("/etc/carlos/host-actor.json")
-	if err != nil {
-		return out, err
-	}
-	directory := hostactors.Directory{Store: store, PublicKey: pub, Bucket: os.Getenv("CARLOS_DEPLOYMENT_BUCKET")}
-	roster, err := directory.Read(ctx)
-	if err != nil {
-		return out, err
-	}
-	row, ok := roster.Roster.Boxes[enrollment.Box]
-	if !ok || row.Enrollment != enrollment.Enrollment || row.Cloud.InstanceID != enrollment.InstanceID {
-		return out, hostbox.ErrChanged
-	}
+	pub, enrollment, directory, row := rr.pub, rr.enrollment, rr.directory, rr.row
 	certs, err := boxid.EmbeddedCerts()
 	if err != nil {
 		return out, err

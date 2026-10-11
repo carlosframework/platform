@@ -106,6 +106,20 @@ func protected(c *hostclaim.Claim, v View, location string) (map[string]bool, er
 	return nil, ErrUnsafe
 }
 
+// LiveGenerations is the region-qualified live generation set the engine
+// protects at location: the holder's generation, the marker's, every
+// generation the pinned versions belong to, and the unfinished cold
+// admission chain walked back to the marker in the authoritative region.
+// It is protected itself, exported so a view that needs the live set (the
+// moves files live set) enumerates the same generations rather than a
+// parallel walk. An error is protected's refusal.
+func LiveGenerations(c *hostclaim.Claim, v View, location string) (map[string]bool, error) {
+	if c == nil {
+		return nil, ErrUnsafe
+	}
+	return protected(c, v, location)
+}
+
 // Decide uses a complete namespace version listing supplied by Discover.
 // LegacyIncarnation is a caller-supplied, evidenced archive label only. It is
 // never used to discover locations, and its absence refuses legacy cleanup.

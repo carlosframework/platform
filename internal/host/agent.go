@@ -187,6 +187,7 @@ import (
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -276,6 +277,15 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		log.Fatalf("agent: %v", err)
 	}
 	claimCtx = withClaimRuntimeResources(claimCtx, ClaimRuntimeResources{Mode: "agent", Registry: reg, Manager: cgm, DataDir: dd, OptDir: release.OptDir(), UnitsDir: "/etc/systemd/system"})
+	// The moves park providers (Plan 5 Task 9a) register before the claim
+	// assembly reads them; only with both switches on, and behind the claim
+	// Plan 12 guard, so the parks still refuse by name until it lands.
+	// Task 5's expected refusals are quiet in the regional worker's log and
+	// its anomalies page once (movesrefusals.go), with both switches on.
+	movesRefusalLog := newMovesRefusals(metricsBoxLabel(os.Getenv, readMachineID()), PageOperator, log.Printf, time.Now)
+	if err := registerProductionMovesParks(claimCtx, claimEntryEnv(claimCtx), claimStore(claimCtx), *cfg, productionRosterRegion(claimStore(claimCtx), os.Getenv), movesRefusalLog); err != nil {
+		log.Printf("agent: moves: the park providers are not registered: %v", err)
+	}
 	claims, err := newClaimWiring(claimCtx, claimEntryEnv(claimCtx), buildClaims)
 	if err != nil {
 		log.Fatalf("agent: host claims: %v", err)
@@ -447,7 +457,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		} else {
 			eb.Mirror = m
 		}
-		armMovesPass(*cfg, dd, reg, svc, eb, claims.Writes)
+		armMovesPass(*cfg, dd, reg, svc, eb, claims.Writes, claims.Providers)
 		// The startup sweep (design §6.7): a leftover instance unit from a
 		// previous agent process, one this box's registry no longer holds
 		// a live wake for, is stopped before this process starts spawning
@@ -578,7 +588,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		sd.runner.Start(context.Background()) // runs until the process ends, like every loop below
 	}
 	serialClaims := make(chan struct{}, 1)
-	if err := claims.startRegional(agentCtx, serialClaims, func(err error) { log.Printf("agent: regional claims: %v", err) }); err != nil {
+	regionalReport := func(err error) { log.Printf("agent: regional claims: %v", err) }
+	if hostwrite.Enabled(claimEntryEnv(claimCtx)) && moves.Enabled(os.Getenv) {
+		regionalReport = movesRefusalLog.report
+	}
+	if err := claims.startRegional(agentCtx, serialClaims, regionalReport); err != nil {
 		log.Fatalf("agent: regional claims: %v", err)
 	}
 	defer func() {

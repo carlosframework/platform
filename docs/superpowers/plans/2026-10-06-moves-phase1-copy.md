@@ -286,6 +286,19 @@ Task 7's pages, the console's move pass (`internal/console/movesrecovery.go`, §
 | MV-N333 | internal/console/movesrecovery.go | carlos move abort not closed: <host> | pending |
 | MV-N334 | internal/console/movesrecovery.go | The abort of the move <id> of <host> has nothing left to park in <to>, and <box> has not closed it. <box> closes it once it has removed the move's snapshots from its own bucket. Check <box>. | pending |
 
+Task 9a's rows (the production park wiring). MV-N335 is the stuck reason a rollback records when the target's files cannot be archived at its release; it reaches `carlos move status` through Move.StuckReason and the stuck page (MV-N314).
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N335 | internal/provision/provision.go | the target's files cannot be archived now that it has stopped | pending |
+
+The anomaly page (Task 9a's quiet refusals, `internal/host/movesrefusals.go`): a box pages once when the moves evidence for a host's at-rest cleanup contradicts itself. A warning; the reason stays in the agent's log.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N336 | internal/host/movesrefusals.go | carlos move cleanup refused: <host> | pending |
+| MV-N337 | internal/host/movesrefusals.go | The cleanup of <host> on <box> stopped: its move history does not add up, or something wrote where no move could. Nothing of <host> is cleaned up in this region until an operator checks the agent's log on <box>. | pending |
+
 ## Floor gate fix (#267 review)
 
 (root's floor gate for the system units, `carlos system floor-allows-prev`; its stderr reaches the unit's journal)

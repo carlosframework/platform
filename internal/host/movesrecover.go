@@ -91,11 +91,12 @@ import (
 // Every record write goes through a provision transition (the record_seq
 // rule); every claim write through a hostclaim transition.
 //
-// Arming (rulings J18, G17). Like the landing and the target's half of the
-// rollback, the source's recovery is unarmed in production until Plan 5:
-// it needs the park engine's leases (ParkLeases, for the dirty return's
-// residue parks), which production does not wire, so recoverySourceArmed
-// answers false there and the pass logs a standing notice. The probe hook is
+// Arming (rulings J18, G17; Plan 5 Task 9a). Like the landing and the
+// target's half of the rollback, the source's recovery needs the claim's
+// park hooks and claim Plan 12's RunHeld (for the dirty return's residue
+// parks), which armMovesParks sets only once claim Plan 12 lands, so
+// recoverySourceArmed answers false in production and the pass logs a
+// standing notice. The probe hook is
 // the recovery probe adapter (armRecoveryProbe) with CARLOS_HOST_CLAIM on,
 // bound to the activator's Group D entry. Without the claim switch the
 // legacy nil hook still waits, recording nothing. LogEvent
@@ -154,8 +155,9 @@ type recoveryProbeRequest struct {
 
 // recoverySourceArmed reports whether this box can run the source's
 // recovery: every hook a dirty return's install and the open call is wired,
-// the park engine's leases included. In production ParkLeases is not
-// (ruling G17), so this answers false there (J18).
+// the claim's park hooks and claim Plan 12's RunHeld included (landingArmed).
+// In production armMovesParks sets those only with claim Plan 12, so this
+// answers false there until it lands (J18).
 func recoverySourceArmed(cfg moveCfg) bool {
 	return landingArmed(cfg) && cfg.DataDir != "" && cfg.HandHold != nil && cfg.ReleaseHeld != nil && cfg.Timers != nil
 }
@@ -192,7 +194,7 @@ func (w *movesWorker) recoverSource(ctx context.Context, s release.Store, rec pr
 		return nil
 	}
 	if !recoverySourceArmed(cfg) {
-		w.notice(rec.Host+"#recover", "moves: %s: the source's recovery of rollback %s waits: this box's recovery is not armed (Plan 5's park view and the park engine's leases are needed)", rec.Host, m.Rollback.ID)
+		w.notice(rec.Host+"#recover", "moves: %s: the source's recovery of rollback %s waits: this box's recovery is not armed (the claim's park hooks, set from MoveParks once claim Plan 12 lands, are needed)", rec.Host, m.Rollback.ID)
 		return nil
 	}
 	r := &recoverRun{w: w, s: s, rec: rec, g: provision.MoveGuard{ID: m.ID, Incarnation: m.Incarnation}, rb: m.Rollback.ID}

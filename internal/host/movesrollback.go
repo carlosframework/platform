@@ -16,10 +16,12 @@ import (
 
 	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/moves/archive"
 	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -88,10 +90,10 @@ import (
 //     transaction under the host's hold lock (J12); the record says cleaned
 //     with target_parked_at, and the op's journal is parked last.
 //
-// Arming (ruling J18). Like the landing, the rollback's target half is
-// unarmed in production until Plan 5: it needs the park engine's leases
-// (ParkLeases), which production does not wire, so rollbackTargetArmed
-// answers false there and the pass logs a standing notice. The decision is
+// Arming (ruling J18; Plan 5 Task 9a). Like the landing, the rollback's
+// target half needs the claim's park leases, view and authorizer, which
+// armMovesParks sets only once claim Plan 12 lands, so rollbackTargetArmed
+// answers false in production and the pass logs a standing notice. The decision is
 // not gated (J10). The move's event log (moves.LogEvent, Plan 6) is the
 // LogEvent hook: nil in production, where the event is a log line. The
 // stuck mark pages an operator (pageStuck, the Page hook); the release
@@ -244,11 +246,11 @@ func (w *movesWorker) rollbackClaim(ctx context.Context, s release.Store, rec pr
 }
 
 // rollbackTargetArmed reports whether this box can run the target's half of
-// a rollback: every hook it calls is wired, the park engine's leases
-// included. In production ParkLeases is not (ruling G17), so this answers
-// false there (J18).
+// a rollback: every hook it calls is wired, the claim's three park hooks
+// included. In production armMovesParks sets them only once claim Plan 12
+// lands, so this answers false there (J18).
 func rollbackTargetArmed(cfg moveCfg) bool {
-	return cfg.Box != "" && cfg.DataDir != "" && cfg.Guard.DataDir != "" && cfg.Local.DataDir != "" && cfg.ParkLeases != nil &&
+	return cfg.Box != "" && cfg.DataDir != "" && cfg.Guard.DataDir != "" && cfg.Local.DataDir != "" && parkHooksArmed(cfg) &&
 		cfg.HandHold != nil && cfg.Fence != nil && cfg.TimersDrained != nil && cfg.Evidence != nil && cfg.FinalCheckpoint != nil &&
 		cfg.LocalPosition != nil && cfg.Timers != nil && cfg.FilesDir != nil && cfg.Route != nil && cfg.Versioned != nil &&
 		cfg.StagingLease != nil && cfg.Staging != nil && cfg.DeleteHeld != nil && cfg.SecretsPub != nil
@@ -278,7 +280,7 @@ func (w *movesWorker) rollbackTarget(ctx context.Context, s release.Store, rec p
 	// nothing held is nothing to release.
 	releaseOwnLease(w, rec.Host)
 	if !rollbackTargetArmed(cfg) {
-		w.notice(rec.Host+"#rollback", "moves: %s: the target's half of rollback %s waits: this box's rollback is not armed (Plan 5's park view and the park engine's leases are needed)", rec.Host, m.Rollback.ID)
+		w.notice(rec.Host+"#rollback", "moves: %s: the target's half of rollback %s waits: this box's rollback is not armed (the claim's park hooks, set from MoveParks once claim Plan 12 lands, are needed)", rec.Host, m.Rollback.ID)
 		return nil
 	}
 	r := &rollbackRun{w: w, s: s, rec: rec, g: provision.MoveGuard{ID: m.ID, Incarnation: m.Incarnation}, rb: m.Rollback.ID}
@@ -512,6 +514,13 @@ func (r *rollbackRun) releasing(ctx context.Context) (bool, error) {
 	dir, envPath := cfg.FilesDir(host)
 	plain, _, _, err := archivePlainDigest(dir, envPath)
 	if err != nil {
+		if reached && archiveRefused(err) {
+			// Files the archive can never carry: no retry by itself can
+			// help, so the release stops for an operator (Plan 5 Task 9a),
+			// keeping its phase and everything the target holds.
+			return r.stuck(ctx, &returnRefusal{reason: provision.StuckReleaseTargetFiles,
+				err: fmt.Errorf("move %s: the target's stopped files cannot be archived: %w", id, err)})
+		}
 		if reached {
 			return false, fmt.Errorf("digest the stopped files: %w", err)
 		}
@@ -870,6 +879,15 @@ func (e *returnRefusal) Unwrap() error { return e.err }
 
 func refuseReturn(reason string, err error) error { return &returnRefusal{reason: reason, err: err} }
 
+// archiveRefused reports whether err is one the archive gives for files it
+// can never carry (a special file, over the cap, too many entries, a path
+// too long), as opposed to a change under the walk or the disk's error,
+// which a retry may get past.
+func archiveRefused(err error) bool {
+	return errors.Is(err, archive.ErrSpecialFile) || errors.Is(err, archive.ErrOverCap) ||
+		errors.Is(err, archive.ErrTooManyEntries) || errors.Is(err, archive.ErrBadPath)
+}
+
 // databaseGone reports whether err says the database's data is not there to
 // read (absent, short, or not a database), as opposed to a read that failed:
 // an *os.PathError other than "does not exist" is the disk's, and transient.
@@ -882,11 +900,11 @@ func databaseGone(err error) bool {
 }
 
 // stuck stops the record for an operator (MoveMarkStuck) at the target's
-// returning: the phase, the row and everything the target holds are kept,
-// and move --retry runs the return again.
+// releasing or returning: the phase, the row and everything the target
+// holds are kept, and move --retry runs that phase again.
 func (r *rollbackRun) stuck(ctx context.Context, refused *returnRefusal) (bool, error) {
 	host := r.rec.Host
-	log.Printf("moves: %s: the return of %s cannot be built (%v); it stops for an operator: %s", host, r.rb, refused.err, refused.reason)
+	log.Printf("moves: %s: the target's half of %s cannot go on (%v); it stops for an operator: %s", host, r.rb, refused.err, refused.reason)
 	if _, err := provision.SetRecordMove(ctx, r.s, r.rec.Account, r.rec.App, host, provision.MoveMarkStuck(r.g, refused.reason)); err != nil {
 		if errors.Is(err, provision.ErrMoveConflict) {
 			log.Printf("moves: %s: the stuck mark of %s refused (%v); the record moved on", host, r.rb, err)
@@ -1163,30 +1181,26 @@ func (r *rollbackRun) remote(ctx context.Context, obs hostclaim.Observed, j *mov
 	return true, nil
 }
 
-// engine is the park engine over this box's own bucket: the wired leases, and
-// the view and authorizer Plan 5 supplies, or the stand-ins (the view with
-// the source's region authoritative, which it is again after the rollback).
+// engine is the park engine over this box's own bucket with the claim's
+// leases and view, and the claim's authorizer behind this rollback's own
+// check (rollbackTargetArmed requires all three; nothing stands in).
 func (r *rollbackRun) engine(vs lease.VersionedStore) park.Engine {
 	cfg := r.cfg()
-	view, auth := cfg.ParkView, cfg.ParkAuthorize
-	if view == nil {
-		view = standInView(cfg.Region, roleTarget, r.rec.Move)
-	}
-	if auth == nil {
-		auth = func(_ context.Context, obs hostclaim.Observed, o hostclaim.Obligation) error {
-			if obs.Absent {
-				return park.ErrUnsafe
-			}
-			return r.authorizeChore(obs.Claim, o)
+	own := func(_ context.Context, obs hostclaim.Observed, o hostclaim.Obligation) error {
+		if obs.Absent {
+			return park.ErrUnsafe
 		}
+		return r.authorizeChore(obs.Claim, o)
 	}
 	return park.Engine{Store: vs, Claims: r.s, Bucket: cfg.OwnBucket, Region: cfg.Region, Leases: cfg.ParkLeases,
-		Now: r.now, NewID: obligationID, View: view, Authorize: auth, After: cfg.parkFault}
+		Now: r.now, NewID: obligationID, View: cfg.ParkView, Authorize: movesArmAuthorize(cfg.ParkAuthorize, own), After: cfg.parkFault}
 }
 
-// authorizeChore is the stand-in rule until Plan 5 (ruling G17): a chore is
+// authorizeChore is this rollback's own operation check (M17): a chore is
 // run only when it is this op's, the claim is still this rollback's with this
-// box no longer executing, and the chore is this region's or this box's.
+// box no longer executing, and the chore is this region's or this box's. The
+// engine runs it before the claim's authorizer; park.Local runs it alone
+// while claim Plan 12's local authorizer is missing (installation).
 func (r *rollbackRun) authorizeChore(c *hostclaim.Claim, o hostclaim.Obligation) error {
 	cfg := r.cfg()
 	if r.ours(c) != nil || o.Op != r.g.ID || c.Op.Exec == cfg.Box {
@@ -1263,11 +1277,22 @@ func (r *rollbackRun) installation(ctx context.Context, ours bool) (string, erro
 			local.Box = cfg.Box
 		}
 		if local.Authorize == nil {
+			// park.Local's authorizer: claim Plan 12's local authorizer
+			// (ParkLocalAuthorize) behind this rollback's own check. The
+			// claim's engine authorizer refuses a park-local (M9), so it is
+			// never asked here. Until claim Plan 12 lands this rollback's own
+			// rule stands alone: a named exception, the second of the two.
+			// claim Plan 12 F: drop the fallback once ParkLocalAuthorize is
+			// always wired.
+			plan12 := cfg.ParkLocalAuthorize
 			local.Authorize = func(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error {
-				if auth := cfg.ParkAuthorize; auth != nil {
-					return auth(ctx, hostclaim.Observed{Host: host, Claim: c}, o)
+				if err := r.authorizeChore(c, o); err != nil {
+					return err
 				}
-				return r.authorizeChore(c, o)
+				if plan12 != nil {
+					return plan12(ctx, c, o)
+				}
+				return nil
 			}
 		}
 		if err := r.fault("before-rb-local-retire"); err != nil {
@@ -1346,6 +1371,11 @@ func (r *rollbackRun) parkLeftovers(ctx context.Context, j *moves.Journal, mark 
 		if incarnation != r.g.Incarnation {
 			return fmt.Errorf("move %s: the claim names another incarnation", id)
 		}
+		if _, rendered := j.Steps[landStepPreRender]; rendered {
+			if err := removeRenderTemp(cfg.DataDir, host); err != nil {
+				return err
+			}
+		}
 		_, err := parkLocalArtifacts(ctx, j, mark, localArtifactPark{DataDir: cfg.DataDir, Incarnation: incarnation, Host: host,
 			Op: id, Step: rbStepLocal, Paths: paths, NewID: obligationID, Fault: r.fault, Owns: owns})
 		return err
@@ -1368,6 +1398,35 @@ func (r *rollbackRun) parkLeftovers(ctx context.Context, j *moves.Journal, mark 
 	return g.RetireInstallationWith(ctx, host, hostguard.Captured{Incarnation: r.g.Incarnation, Stamp: f}, check, work)
 }
 
+// removeRenderTemp removes the held renderer's temp sibling of
+// <host>.config.env (Task 9a fix round 5). The flat renderer writes the
+// rendered bytes to <path>.tmp and renames them over the path (appconfig
+// renderExecConfigBefore), so a crash between the two leaves the temp
+// holding the rendered secrets: never live config, only an unfinished write
+// of this op's, whose render the journal records (pre_render). It is
+// removed, never parked. Only a regular file is removed (Lstat'ed, never
+// followed); anything else at the name is logged and left. A moved row is
+// always flat (the landing refuses a nested row at checking), so the nested
+// renderer's temp (instancefs.WriteAtomic) never holds a held render.
+func removeRenderTemp(dataDir, host string) error {
+	tmp := filepath.Join(dataDir, host+".config.env.tmp")
+	fi, err := os.Lstat(tmp)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case !fi.Mode().IsRegular():
+		log.Printf("moves: %s: %s is not a regular file (%s); it is not the renderer's temp, and is left", host, tmp, fi.Mode())
+		return nil
+	}
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove the held render's temp: %w", err)
+	}
+	log.Printf("moves: %s: the held render's unfinished write %s is removed", host, tmp)
+	return syncPath(dataDir)
+}
+
 // rollbackOwnership is the record that this op created a path the target's
 // cleaning may park (the final review's finding 1). The registered
 // installation, the paths the landing listed under F, is park.Local's and is
@@ -1381,21 +1440,30 @@ func (r *rollbackRun) parkLeftovers(ctx context.Context, j *moves.Journal, mark 
 //     its database, as the record says (landing.installed_db_sha256, stamped
 //     by the CAS that ends configured); the install refused a WAL or shared
 //     memory beside an absent database, so what sits beside it since is the
-//     op's instance's;
+//     op's instance's. Before that stamp, the database and its marker are
+//     the op's only when they are the build itself: the database's sha256
+//     is the journalled install manifest's, and the marker names the op's
+//     generation (a crash between the install and its stamp; carry (b));
 //   - the quarantine and the litestream shadow, which the install does not
 //     refuse: the database installed as above, and the install's journal
 //     records the path absent just before it put the database in place
 //     (pre_install, notePreInstall). Present then, or no record, is never
 //     the op's (the final re-review's residual);
-//   - the rendered config, <host>.config.env: the held render's ack on this
-//     box names this op, and the file's sha256 is the one the ack recorded;
+//   - the rendered config, <host>.config.env: the file's sha256 is one this
+//     op rendered, as the held render's ack on this box records it (the ack
+//     names this op), or as the landing's journal records it: pre_render's
+//     intended hash, journalled before the render wrote, or rendered,
+//     journalled as soon as the render answered (carry (c); fix round 1,
+//     I1). Any other content is not the op's;
 //   - the sidecar's env: never, since a moved host has no sidecar.
 type rollbackOwnership struct {
 	host, dataDir string
 	placed        stagedFiles // the landing's receipt, or its staged identities
 	installed     bool
+	builtSHA256   string          // the journalled install manifest's database, "sha256:<hex>", or ""
+	generation    string          // the generation the install names (the op id)
 	absentBefore  map[string]bool // the siblings pre_install recorded absent
-	configSHA256  string          // the held render's ack, "sha256:<hex>", or ""
+	configSHA256  []string        // what this op rendered, "sha256:<hex>": the ack's and the journal's
 }
 
 // ownership reads the evidence: the landing's journal, the record and the
@@ -1418,6 +1486,31 @@ func (r *rollbackRun) ownership(ctx context.Context, j *moves.Journal) (rollback
 	if l := r.rec.Move.Landing; l != nil && l.InstalledDBSHA256 != "" {
 		ev.installed = true
 	}
+	ev.generation = id
+	if raw, ok := j.Steps[landStepInstall]; ok {
+		var m moves.InstallManifest
+		if err := json.Unmarshal([]byte(raw), &m); err == nil && m.Op == id && m.Host == host && m.DBSHA256 != "" {
+			ev.builtSHA256 = "sha256:" + m.DBSHA256
+		}
+	}
+	if rendered := j.Steps[landStepRendered]; strings.HasPrefix(rendered, "sha256:") {
+		ev.configSHA256 = append(ev.configSHA256, rendered)
+	}
+	if raw, ok := j.Steps[landStepPreRender]; ok {
+		// The hash the render journalled before it wrote (fix round 1, I1):
+		// a crash after the write and before either the ack or the
+		// rendered record still leaves the file the op's by content.
+		var pre preRender
+		if err := json.Unmarshal([]byte(raw), &pre); err != nil {
+			log.Printf("moves: %s: the journal's %s step is unreadable (%v); it vouches for no rendered config", host, landStepPreRender, err)
+		} else {
+			for _, h := range pre.Intended {
+				if strings.HasPrefix(h, "sha256:") {
+					ev.configSHA256 = append(ev.configSHA256, h)
+				}
+			}
+		}
+	}
 	if raw, ok := j.Steps[landStepPreInstall]; ok {
 		var pre preInstall
 		if err := json.Unmarshal([]byte(raw), &pre); err != nil {
@@ -1439,7 +1532,7 @@ func (r *rollbackRun) ownership(ctx context.Context, j *moves.Journal) (rollback
 		if err := json.Unmarshal(body, &a); err != nil {
 			log.Printf("moves: %s: the config ack is unreadable (%v); the rendered config is not counted as %s's", host, err, id)
 		} else if a.MoveOp == id && a.Box == cfg.Box && a.Host == host && a.FileSHA256 != "" {
-			ev.configSHA256 = "sha256:" + a.FileSHA256
+			ev.configSHA256 = append(ev.configSHA256, "sha256:"+a.FileSHA256)
 		}
 	}
 	return ev, nil
@@ -1454,7 +1547,7 @@ func (ev rollbackOwnership) owns(path, identity string) (bool, error) {
 	case ev.host + ".env":
 		return ev.placed.Env != "" && identity == ev.placed.Env, nil
 	case ev.host + ".config.env":
-		if ev.configSHA256 == "" {
+		if len(ev.configSHA256) == 0 {
 			return false, nil
 		}
 		full := filepath.Join(ev.dataDir, path)
@@ -1465,13 +1558,44 @@ func (ev rollbackOwnership) owns(path, identity string) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		return got == ev.configSHA256, nil
-	case db, db + ".gen", db + "-wal", db + "-shm":
+		return containsString(ev.configSHA256, got), nil
+	case db, db + ".gen":
+		if ev.installed {
+			return true, nil
+		}
+		return ev.isBuild(path)
+	case db + "-wal", db + "-shm":
 		return ev.installed, nil
 	case db + ".corrupt", ".activator-" + db + "-litestream":
 		return ev.installed && ev.absentBefore[path], nil
 	}
 	return false, nil
+}
+
+// isBuild reports whether path, the database or its marker at the flat
+// paths, is this op's build before the record stamped it installed: the
+// database's sha256 is the journalled build's, and the marker names the
+// op's generation. A link or anything else is not.
+func (ev rollbackOwnership) isBuild(path string) (bool, error) {
+	if ev.builtSHA256 == "" {
+		return false, nil
+	}
+	full := filepath.Join(ev.dataDir, path)
+	if fi, err := os.Lstat(full); err != nil || !fi.Mode().IsRegular() {
+		return false, nil
+	}
+	if strings.HasSuffix(path, ".gen") {
+		gen, err := hostbox.ReadGenerationMarker(full)
+		if err != nil {
+			return false, nil
+		}
+		return gen == ev.generation, nil
+	}
+	got, err := fileSHA256(full)
+	if err != nil {
+		return false, err
+	}
+	return got == ev.builtSHA256, nil
 }
 
 // deleteRow deletes the row and its timers rows in one registry transaction

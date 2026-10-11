@@ -1415,6 +1415,50 @@ func TestStuckReturnTargetReasons(t *testing.T) {
 	}
 }
 
+// TestStuckReleaseTargetFiles (Plan 5 Task 9a): the target's release finds
+// files it can never archive. The reason belongs to the target's releasing,
+// with the source still waiting, dirty decided or not; the target phase
+// stays releasing, the source's waiting is StuckAt, and a retry runs the
+// release again. Anywhere else it is a conflict.
+func TestStuckReleaseTargetFiles(t *testing.T) {
+	g := cutTestGuard()
+	now := time.Date(2026, 10, 6, 9, 0, 0, 0, time.UTC)
+	at := func(target string, dirty bool) *Record {
+		rec := rollingBackRecord(t, g, now)
+		rec.Move.Rollback.TargetPhase, rec.Move.Rollback.Dirty = target, dirty
+		return rec
+	}
+	for _, dirty := range []bool{false, true} {
+		rec := at(RbTargetReleasing, dirty)
+		if err := MoveMarkStuck(g, StuckReleaseTargetFiles)(rec); err != nil {
+			t.Fatalf("dirty %v: %v", dirty, err)
+		}
+		m, rb := rec.Move, rec.Move.Rollback
+		if m.State != MoveStuck || m.StuckReason != StuckReleaseTargetFiles || rb.StuckAt != RbSourceWaiting || rb.TargetPhase != RbTargetReleasing {
+			t.Fatalf("dirty %v: %+v %+v", dirty, m, rb)
+		}
+		if err := MoveMarkStuck(g, StuckReleaseTargetFiles)(rec); err != nil {
+			t.Fatalf("replay: %v", err)
+		}
+		if err := MoveRetry(g)(rec); err != nil || m.State != MoveRollingBack || rb.SourcePhase != RbSourceWaiting || rb.TargetPhase != RbTargetReleasing || m.StuckReason != "" {
+			t.Fatalf("retry: %v %+v %+v", err, m, rb)
+		}
+	}
+	for _, target := range []string{RbTargetReleased, RbTargetReturning, RbTargetReturned, RbTargetCleaning} {
+		if err := MoveMarkStuck(g, StuckReleaseTargetFiles)(at(target, true)); !errors.Is(err, ErrMoveConflict) {
+			t.Fatalf("at %s: %v", target, err)
+		}
+	}
+	rec := at(RbTargetReleasing, false)
+	rec.Move.Rollback.SourcePhase = RbSourceClaimed
+	if err := MoveMarkStuck(g, StuckReleaseTargetFiles)(rec); !errors.Is(err, ErrMoveConflict) {
+		t.Fatalf("with the source claimed: %v", err)
+	}
+	if StuckReleaseTargetFiles == StuckReturnTargetFiles {
+		t.Fatal("the release's reason must differ from the return's")
+	}
+}
+
 func TestRolledBackCloseNeedsAllThreeStamps(t *testing.T) {
 	g := cutTestGuard()
 	now := time.Date(2026, 10, 6, 9, 0, 0, 0, time.UTC)

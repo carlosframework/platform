@@ -354,8 +354,8 @@ func (p *policyProbe) wrap(c *moveCfg) {
 		p.check(movesActionHeldTimers, hostwrite.Identity{})
 		return timers(ctx, host, rows)
 	}
-	c.RenderHeld = func(ctx context.Context, s release.Store, rt registry.Route, op string) (appconfig.HeldRender, error) {
-		hr, err := render(ctx, s, rt, op)
+	c.RenderHeld = func(ctx context.Context, s release.Store, rt registry.Route, op string, before func(string) error) (appconfig.HeldRender, error) {
+		hr, err := render(ctx, s, rt, op, before)
 		if err == nil {
 			p.check(movesActionHeldConfig, HeldConfigIdentity(hr.BundleETags, hr.OverlayETag))
 		}

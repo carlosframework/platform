@@ -37,6 +37,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -1325,6 +1327,14 @@ type execRender struct {
 // them. The bare-hostname check stays with each caller, before any path is
 // derived.
 func renderExecConfig(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, dataDir, header, instETag string) (execRender, error) {
+	return renderExecConfigBefore(ctx, work, rt, m, priv, dataDir, header, instETag, nil)
+}
+
+// renderExecConfigBefore is renderExecConfig with before, when not nil,
+// called with the hex sha256 of the rendered bytes once they are known and
+// before the file is written or found up to date (RenderHeldBefore). An
+// error from it ends the render with nothing written.
+func renderExecConfigBefore(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, dataDir, header, instETag string, before func(string) error) (execRender, error) {
 	path := ConfigEnvPath(dataDir, rt)
 	// A nested row's current file lives on tenant-owned ground, so its read
 	// goes through instancefs the same way its write below does: a plain
@@ -1378,6 +1388,12 @@ func renderExecConfig(ctx context.Context, work hostwrite.Work, rt registry.Rout
 		rendered = append([]byte(header), rendered...)
 	}
 	out := execRender{path: path, rendered: rendered}
+	if before != nil {
+		sum := sha256.Sum256(rendered)
+		if err := before(hex.EncodeToString(sum[:])); err != nil {
+			return execRender{}, err
+		}
+	}
 	if existed && bytes.Equal(cur, rendered) {
 		return out, nil // up to date — stay quiet on the periodic tick
 	}

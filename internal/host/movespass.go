@@ -184,8 +184,11 @@ func (w *movesWorker) mirror(ctx context.Context, dstRegion string) (lease.Mirro
 // service that answers whether a child is down, and the exec backend (the
 // Phase 1 launch environment and S2). Called once, before svc.Start: with
 // the Phase 1 switch on it sets eb.Strict, which the spawn path reads; with
-// it off eb.Strict stays nil, so every spawn is main's.
-func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config) {
+// it off eb.Strict stays nil, so every spawn is main's. providers is the
+// claim wiring's (newClaimWiring builds it before this): with both switches
+// on, the park arms take their engine from its MoveParks (armMovesParks,
+// Plan 5 Task 9a), behind the claim Plan 12 guard.
+func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config, providers ClaimProviders) {
 	readyDelta, ok := moveReadyDeltaFromEnv(os.Getenv)
 	if !ok {
 		log.Printf("agent: %s=%q ignored: want a whole number of bytes, 0 or more — keeping the built-in default of %d", moveReadyDeltaEnv, os.Getenv(moveReadyDeltaEnv), defaultMoveReadyDelta)
@@ -239,6 +242,13 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 		armPhase1(&cfg, w, hib, dataDir, reg, svc, eb, writes, os.Getenv)
 		w.holds = newMovesHoldView(cfg.Box, cfg.Region, hostclaim.Read, holdStageRequester(dataDir))
 		cfg.TimersDrained = w.holds.drainTimers
+		if cfg.claimRecords {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			if err := armMovesParks(ctx, &cfg, providers, movesPlan12Parks); err != nil {
+				log.Printf("agent: moves: the park arms stay unarmed: %v", err)
+			}
+			cancel()
+		}
 	}
 	w.cfg = cfg
 	armedMovesWorker.Store(w)
@@ -293,11 +303,12 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 		cfg.HoldMoving = holdMoving(reg, holdStageRequester(dataDir))
 		cfg.Timers = reg.TimersFor
 	}
-	// The landing (movesland.go). Everything that exists on main is wired;
-	// ParkLeases, ParkView and ParkAuthorize are not (ruling G17: the
-	// residue parks need claim Plan 6b's regional runner for their
-	// acknowledgement and Plan 5's view and authorizer), so landingArmed is
-	// false in production and the landing pass only logs. The held timers
+	// The landing (movesland.go). Everything that exists on main is wired
+	// here; ParkLeases, ParkView and ParkAuthorize come from the claim's
+	// MoveParks (armMovesParks, Plan 5 Task 9a, in armMovesPass), with claim
+	// Plan 12's RunHeld and local authorizer, and are set only once claim
+	// Plan 12 lands, so landingArmed is false in production and the landing
+	// pass only logs. The held timers
 	// write goes through schedule.SelectedTimers with a held-timers Work
 	// selected from writes (ruling G16, heldTimersReplacer): with
 	// CARLOS_HOST_CLAIM off that is the registry's own ReplaceTimers, as
@@ -308,8 +319,8 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 	cfg.Guard = hostguard.Guard{DataDir: dataDir}
 	cfg.Local = park.Local{DataDir: dataDir, Box: cfg.Box}
 	cfg.OwnLease = hostbox.RenewingLeases{Region: hib.Region}.Acquire
-	cfg.RenderHeld = func(ctx context.Context, s release.Store, rt registry.Route, op string) (appconfig.HeldRender, error) {
-		return appconfig.RenderHeld(ctx, s, cfg.SecretsPriv, dataDir, rt, op, cfg.Box)
+	cfg.RenderHeld = func(ctx context.Context, s release.Store, rt registry.Route, op string, before func(string) error) (appconfig.HeldRender, error) {
+		return appconfig.RenderHeldBefore(ctx, s, cfg.SecretsPriv, dataDir, rt, op, cfg.Box, before)
 	}
 	cfg.RemoveVerifyEntry = dbverify.RemoveHost
 	cfg.WriteGen = hostbox.WriteGenerationMarker
@@ -550,31 +561,41 @@ type moveCfg struct {
 	// over this box's data directory (its Claims are set per pass from the
 	// pass's store when nil); Local is park.Local over the same directory
 	// (its Guard, Claims and, when nil, Authorize are set per pass).
-	// ParkLeases, ParkView and ParkAuthorize are the park engine's over the
-	// own bucket for the residue parks: nil in production until claim Plan
-	// 6b's regional runner and Plan 5's providers (ruling G17), which is
-	// what leaves the landing unarmed there (landingArmed); a nil View or
-	// Authorize with ParkLeases set gets the landing's stand-ins. OwnLease
+	// ParkLeases, ParkView and ParkAuthorize are the claim's park engine's
+	// (MoveParks, armMovesParks): its leases, view and authorizer over the
+	// own bucket. Every arm requires all three (parkHooksArmed) and runs its
+	// own check before the authorizer (movesArmAuthorize); nothing stands
+	// in. In production they are set only once claim Plan 12 lands, which
+	// leaves every arm unarmed there. OwnLease
 	// takes the location's lease in the own bucket for the build
 	// (hostbox.RenewingLeases over lease.Acquire). RenderHeld is
-	// appconfig.RenderHeld for the held row; ReplaceTimers is the
+	// appconfig.RenderHeldBefore for the held row (before journals the
+	// render's ownership ahead of its write, carry (c)); ReplaceTimers is the
 	// registry's through schedule.SelectedTimers with a held-timers Work
 	// (heldTimersReplacer); SetReplication and SetNextDue are the
 	// registry's; RemoveVerifyEntry is
 	// dbverify.RemoveHost; WriteGen is hostbox.WriteGenerationMarker, the
 	// one <dbPath>.gen writer (ruling G2).
-	Guard             hostguard.Guard
-	Local             park.Local
-	ParkLeases        park.Leases
-	ParkView          func(context.Context, hostclaim.Observed) (park.View, error)
-	ParkAuthorize     func(context.Context, hostclaim.Observed, hostclaim.Obligation) error
-	OwnLease          func(ctx context.Context, bucket, location string) (park.HeldLease, error)
-	RenderHeld        func(ctx context.Context, s release.Store, rt registry.Route, op string) (appconfig.HeldRender, error)
-	ReplaceTimers     func(ctx context.Context, host string, rows []registry.Timer) error
-	SetReplication    func(host, class string) error
-	SetNextDue        func(host string, due int64) error
-	RemoveVerifyEntry func(ctx context.Context, s release.Store, host string) error
-	WriteGen          func(path, generation string) error
+	Guard         hostguard.Guard
+	Local         park.Local
+	ParkLeases    park.Leases
+	ParkView      func(context.Context, hostclaim.Observed) (park.View, error)
+	ParkAuthorize func(context.Context, hostclaim.Observed, hostclaim.Obligation) error
+	// ParkRunHeld and ParkLocalAuthorize are claim Plan 12's pieces of the
+	// MoveParks capability (movesClaimPlan12, movessources.go): RunHeld runs
+	// a chore under a lease the caller holds (M5: the landing's residue park
+	// under its own-location lease), AuthorizeLocal is the owner authorizer
+	// for this box's park.Local chores (M9). Nil in production until claim
+	// Plan 12 lands; armMovesParks sets all five or none.
+	ParkRunHeld        func(ctx context.Context, e park.Engine, w park.Work, held park.HeldLease) error
+	ParkLocalAuthorize func(ctx context.Context, c *hostclaim.Claim, o hostclaim.Obligation) error
+	OwnLease           func(ctx context.Context, bucket, location string) (park.HeldLease, error)
+	RenderHeld         func(ctx context.Context, s release.Store, rt registry.Route, op string, before func(sha256hex string) error) (appconfig.HeldRender, error)
+	ReplaceTimers      func(ctx context.Context, host string, rows []registry.Timer) error
+	SetReplication     func(host, class string) error
+	SetNextDue         func(host string, due int64) error
+	RemoveVerifyEntry  func(ctx context.Context, s release.Store, host string) error
+	WriteGen           func(path, generation string) error
 	// Probe is the landing's probe wake (Plan 3 Task 6): Task 5's
 	// activator.Service.ProbeWake. Nil in production, with a standing
 	// notice, until claim Plan 11's launcher (R10) and Plan 5 Task 9's

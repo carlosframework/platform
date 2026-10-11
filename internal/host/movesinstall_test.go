@@ -57,9 +57,31 @@ type returnHarness struct {
 // Task 5's claimed does when the inventory lists them (J13).
 func newReturnHarness(t *testing.T, registered bool) *returnHarness {
 	t.Helper()
+	return newReturnHarnessWith(t, registered, true)
+}
+
+// returnJournal is the return's own op journal on the source.
+func (h *returnHarness) returnJournal(t *testing.T) *moves.Journal {
+	t.Helper()
+	j, err := moves.ReadJournal(h.sdir, p1Host, p1RB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+
+// newReturnHarnessWith is newReturnHarness with the target's admission
+// recorded or not (fix round 3): admitted, the claim holds the target's
+// probe admission of the move's prepared generation, the evidence a dirty
+// return needs before it parks the pre-move generations.
+func newReturnHarnessWith(t *testing.T, registered, admitted bool) *returnHarness {
+	t.Helper()
 	ctx := context.Background()
 	h := &returnHarness{landingHarness: newLandingHarness(t)}
 	h.flip(t)
+	if admitted {
+		admitTarget(t, h.landingHarness)
+	}
 	h.sdir = h.cfg.DataDir
 	rec := h.read(t, p1Host)
 	h.baseline = *rec.Move.Source
@@ -187,8 +209,15 @@ func (h *returnHarness) sourceCfg(t *testing.T) moveCfg {
 	}
 	c.Guard = hostguard.Guard{DataDir: h.sdir, LockDir: t.TempDir()}
 	c.Local = park.Local{DataDir: h.sdir, Box: "ie-box"}
-	c.RenderHeld = func(_ context.Context, _ release.Store, rt registry.Route, op string) (appconfig.HeldRender, error) {
+	c.ParkView = recordView(h.s, "ie", roleSource)
+	c.RenderHeld = func(_ context.Context, _ release.Store, rt registry.Route, op string, before func(string) error) (appconfig.HeldRender, error) {
 		h.renders++
+		if h.renderHook != nil {
+			return h.renderHook(before)
+		}
+		if err := before(h.render.SHA256); err != nil {
+			return appconfig.HeldRender{}, err
+		}
 		if op != p1RB || rt.HoldOp != p1RB {
 			t.Errorf("rendered for %q over a row held by %q, want the rollback %s", op, rt.HoldOp, p1RB)
 		}

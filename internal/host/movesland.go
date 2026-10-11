@@ -70,14 +70,15 @@ import (
 // paths: the archive is extracted into the op's own staging and moved into
 // place only when nothing it did not write is there.
 //
-// Arming (ruling G17). armPhase1 wires the hooks that exist on main (the
-// guard, park.Local, the own-location lease, RenderHeld, the registry
-// setters, the restore-verification record, the marker writer), and leaves
-// ParkLeases, ParkView and ParkAuthorize nil: the production park engine
-// needs claim Plan 6b's regional runner for the acknowledgement half and
-// Plan 5's view and authorizer. landingArmed therefore answers false in
-// production and the pass logs a standing notice instead of landing; the
-// tests arm everything with fakes and the stand-ins below. Under
+// Arming (ruling G17; Plan 5 Task 9a). armPhase1 wires the hooks that exist
+// on main (the guard, park.Local, the own-location lease, RenderHeld, the
+// registry setters, the restore-verification record, the marker writer).
+// ParkLeases, ParkView and ParkAuthorize are the claim's (MoveParks), and
+// ParkRunHeld claim Plan 12's (M5), all set by armMovesParks only once claim
+// Plan 12 lands; nothing stands in for them. landingArmed therefore answers
+// false in production and the pass logs a standing notice instead of
+// landing; the tests arm everything with fakes (movesparkfakes_test.go).
+// Under
 // CARLOS_HOST_CLAIM the landing refuses at checking with a recorded reason
 // (ruling G16). The policy its held writes need, hostbox.Policy.Moves, is
 // MovesClaimPolicy (movespolicy.go) and the timers import already selects
@@ -106,13 +107,16 @@ const (
 	landStepStaged        = "staged"         // the archive is extracted into <JournalDir>/extract/ (JSON stagedFiles)
 	landStepFilesPlaced   = "files_placed"   // the install receipt: the staged tree is at the live paths (JSON stagedFiles)
 	landStepExtracted     = "extracted"      // the archive is in the files directory and <host>.env
-	landStepInventory     = "inventory"      // the new paths are registered under F
+	landStepInventory     = "inventory"      // the placed files and env are registered under F
 	landStepTimers        = "timers"         // the timers table is the sealed snapshot
 	landStepColumns       = "columns"        // replication and next_due carried over
 	landStepVerify        = "verify"         // the restore-verification entry is gone
 	landStepFilesManifest = "files_manifest" // the prepared files manifest (C8; skipped until it exists)
 	landStepFilesGen      = "files_gen"      // .files-gen written
 	landStepPreInstall    = "pre_install"    // the database's siblings absent before its install (JSON preInstall)
+	landStepInventoryDB   = "inventory_db"   // the installed database and its marker are registered under F (carry (b))
+	landStepPreRender     = "pre_render"     // the held render's ownership before its write (JSON preRender, carry (c))
+	landStepRendered      = "rendered"       // the held render's file, "sha256:<hex>", journalled even when its ack failed (carry (c))
 )
 
 // landingFilesManifestSkipped is what the files_manifest step records while
@@ -128,11 +132,20 @@ type landingRun struct {
 	guard hostguard.Guard
 }
 
+// parkHooksArmed reports whether the claim's three park hooks are wired:
+// the leases, the view and the authorizer (M17). Every moves arm requires
+// all three; nothing stands in for a missing one.
+func parkHooksArmed(cfg moveCfg) bool {
+	return cfg.ParkLeases != nil && cfg.ParkView != nil && cfg.ParkAuthorize != nil
+}
+
 // landingArmed reports whether this box can run the landing: every hook
-// the phases call is wired. In production ParkLeases, ParkView and
-// ParkAuthorize are not (ruling G17), so this answers false there.
+// the phases call is wired, the claim's three park hooks and claim Plan 12's
+// RunHeld (M5: the residue parks run under the landing's own lease) among
+// them. In production armMovesParks sets those only with claim Plan 12, so
+// this answers false there until it lands.
 func landingArmed(cfg moveCfg) bool {
-	return cfg.Box != "" && cfg.Guard.DataDir != "" && cfg.Local.DataDir != "" && cfg.ParkLeases != nil &&
+	return cfg.Box != "" && cfg.Guard.DataDir != "" && cfg.Local.DataDir != "" && parkHooksArmed(cfg) && cfg.ParkRunHeld != nil &&
 		cfg.OwnLease != nil && cfg.RenderHeld != nil && cfg.ReplaceTimers != nil && cfg.SetReplication != nil &&
 		cfg.SetNextDue != nil && cfg.RemoveVerifyEntry != nil && cfg.WriteGen != nil && cfg.Route != nil &&
 		cfg.FilesDir != nil && cfg.Versioned != nil && cfg.ReleaseReady != nil && cfg.SecretsPriv != nil
@@ -154,7 +167,7 @@ func (w *movesWorker) landingPass(ctx context.Context, s release.Store, rec prov
 		return err
 	}
 	if !landingArmed(cfg) {
-		w.notice(rec.Host+"#landing", "moves: %s: the landing of %s waits: this box's landing is not armed (claim Plan 6b's regional runner and Plan 5's park view are needed)", rec.Host, rec.Move.ID)
+		w.notice(rec.Host+"#landing", "moves: %s: the landing of %s waits: this box's landing is not armed (the claim's park hooks, set from MoveParks once claim Plan 12 lands, are needed)", rec.Host, rec.Move.ID)
 		return nil
 	}
 	l := &landingRun{w: w, s: s, rec: rec, g: provision.MoveGuard{ID: rec.Move.ID, Incarnation: rec.Move.Incarnation}}
@@ -589,6 +602,12 @@ func (l *landingRun) checking(ctx context.Context) (bool, error) {
 		if _, err := hostclaim.Update(ctx, l.s, obs, hostclaim.QueueLocalPark(id, cfg.Box, obligationID)); err != nil {
 			return false, fmt.Errorf("queue the local park: %w", err)
 		}
+	}
+	// Spec §7.6 checking: the lease on the location in this box's own
+	// bucket, held through published (M5). The residue parks run under it
+	// (ParkRunHeld), so the landing never waits on its own lock.
+	if _, waiting, err := acquireOwnLease(ctx, l.w, host, holder); waiting || err != nil {
+		return false, err
 	}
 	return l.advance(ctx, provision.LandChecking, provision.LandParking, nil)
 }
