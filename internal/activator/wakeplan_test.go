@@ -22,6 +22,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rolloutwords"
 )
 
 // planGenBackend is plan 3's SwapBackend (startPinnedAt's staged spawn) plus
@@ -1000,18 +1001,23 @@ func TestErrBuildNotPublishedIsAbandonment(t *testing.T) {
 	}
 }
 
-// Final review F9: the worker path keeps main's sentinel with main's text
-// (origin/main a3bf7d6c), so a worker wake whose publication fails with the
-// flag off reads to the member exactly as it did. The staged instance path
-// has a sentinel of its own: abandonment too, and its member event reads as
-// the maintenance fence's existing wording, never the raw text.
+// Final review F9: the worker path keeps main's sentinel text (origin/main
+// a3bf7d6c). Zero-downtime plan 6 (Task 14b) gives a worker wake whose
+// publication fails a member-safe event of its own, whatever the flag: the
+// draft below (zdd.wake.not-published), never the wrapped detail. The staged
+// instance path has a sentinel of its own: abandonment too, and its member
+// event reads as the maintenance fence's existing wording, never the raw text.
 func TestTheWorkerPublicationSentinelKeepsMainsText(t *testing.T) {
 	if got, want := ErrBuildNotPublished.Error(), "worker build not published before its exec"; got != want {
 		t.Fatalf("ErrBuildNotPublished = %q, want main's %q", got, want)
 	}
 	worker := fmt.Errorf("start bot.x.internal: %w", fmt.Errorf("%w: disk full", ErrBuildNotPublished))
-	if got, want := memberSafeWakeReason(worker), "wake failed: start bot.x.internal: worker build not published before its exec: disk full"; got != want {
-		t.Fatalf("worker member text = %q, want main's passthrough %q", got, want)
+	const draft = "wake failed: the box could not record which build this instance runs, so it did not start it. the next request tries again"
+	if got := memberSafeWakeReason(worker); got != draft {
+		t.Fatalf("worker member text = %q, want the draft %q", got, draft)
+	}
+	if got := memberSafeWakeReason(fmt.Errorf("%w: disk full", ErrBuildNotPublished)); got != draft || strings.Contains(got, "disk full") {
+		t.Fatalf("wrapped member text = %q, want the draft alone", got)
 	}
 	inst := fmt.Errorf("one.example.com: refusing to wake: %w", errStagedBuildNotPublished)
 	if errors.Is(inst, ErrBuildNotPublished) || errors.Is(worker, errStagedBuildNotPublished) {
@@ -1182,8 +1188,28 @@ func TestBounceForNamesTheCause(t *testing.T) {
 	}
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
-	if len(sink.msgs) != 1 || sink.msgs[0] != "instance restarting (config)" {
-		t.Fatalf("events = %v", sink.msgs)
+	want := fmt.Sprintf(rolloutwords.EventBounceInstance, rolloutwords.Cause(string(CauseConfig)))
+	if len(sink.msgs) != 1 || sink.msgs[0] != want {
+		t.Fatalf("events = %v, want %q", sink.msgs, want)
+	}
+}
+
+// bounceText words both nouns through rolloutwords, and restart's cause
+// phrase leaves the flag-off literals in bounceLocked unchanged.
+func TestBounceTextIsTheApprovedWording(t *testing.T) {
+	for _, cause := range []Cause{CauseRelease, CauseConfig, CauseRestart} {
+		if got, want := bounceText(false, cause), fmt.Sprintf(rolloutwords.EventBounceInstance, rolloutwords.Cause(string(cause))); got != want {
+			t.Errorf("instance, %s: %q, want %q", cause, got, want)
+		}
+		if got, want := bounceText(true, cause), fmt.Sprintf(rolloutwords.EventBounceSidecar, rolloutwords.Cause(string(cause))); got != want {
+			t.Errorf("sidecar, %s: %q, want %q", cause, got, want)
+		}
+	}
+	if got := bounceText(false, CauseRestart); got != "instance restarting (carlos restart)" {
+		t.Errorf("restart bounce %q drifted from the flag-off literal", got)
+	}
+	if got := bounceText(true, CauseRestart); got != "sidecar restarting (carlos restart)" {
+		t.Errorf("restart sidecar bounce %q drifted from the flag-off literal", got)
 	}
 }
 

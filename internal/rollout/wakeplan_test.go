@@ -12,6 +12,7 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 func wakeRoute(installed, good string) registry.Route {
@@ -31,7 +32,7 @@ func TestDecideWake(t *testing.T) {
 	down := &FailureBook{}
 	down.Record(FailureRecord{Account: "bab", App: "blog", Build: "v2", Host: "a", HeldDown: []string{"a"}, At: t0})
 
-	if p, _ := decideWake(inputs(wakeRoute("", ""), &FailureBook{}, overlap)); p.Boot.StagedPath != "" || p.Refuse == "" {
+	if p, _ := decideWake(inputs(wakeRoute("", ""), &FailureBook{}, overlap)); p.Boot.StagedPath != "" || p.Refuse != "no build is installed for this instance yet" {
 		t.Fatal("nothing stamped: today's wake, unplanned")
 	}
 	p, _ := decideWake(inputs(wakeRoute("v1", "v1"), &FailureBook{}, overlap))
@@ -111,7 +112,7 @@ func TestAFellBackWakeRecordsTheFailureAndKeepsTheGoodBuild(t *testing.T) {
 	if r := h.rows.get("a"); r.GoodVersion != "v1" || r.ServingVersion != "v1" {
 		t.Fatalf("row = %+v", r)
 	}
-	if !h.events.has("served build v1 instead") {
+	if !h.events.has(textFallback("v2", "v1")) {
 		t.Fatal("no fallback event")
 	}
 }
@@ -249,7 +250,7 @@ func TestAFailedHoldFirstWakeHoldsTheInstanceDown(t *testing.T) {
 	if rec, ok := h.book.Lookup("bab", "blog", "v2"); !ok || !rec.PromotedAt.Equal(t0) || !rec.At.Equal(t0) {
 		t.Fatalf("record %+v %v: want PromotedAt = At = the failure's time", rec, ok)
 	}
-	if !h.events.has("rollout of build v2 halted on box box-1: health") {
+	if !h.events.has(textCohortHalted("v2", "box-1", status.ReasonHealth)) {
 		t.Fatal("no cohort-halted event with the reason word")
 	}
 }
@@ -428,7 +429,7 @@ func TestAPlannedWakeReadsTheDemandAsAnAttemptDoes(t *testing.T) {
 	if p.FirstWake || p.Boot.Version != "v1" {
 		t.Fatalf("plan %+v: a mis-staged v2 must boot the good v1", p)
 	}
-	if h.touched.Load() != 1 || !h.events.has("build v2 is not staged correctly on this box") {
+	if h.touched.Load() != 1 || !h.events.has(textStagingRefused("v2")) {
 		t.Fatal("a staging refusal must ask root to stage again and say so")
 	}
 }
@@ -450,8 +451,13 @@ func TestAPlansCheckRefusesABuildHeldSinceThePlan(t *testing.T) {
 	if _, err := h.book.Record(FailureRecord{Account: "bab", App: "blog", Build: "v2", Host: "b", At: t0}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Check("v2"); err == nil {
+	err := p.Check("v2")
+	if err == nil {
 		t.Fatal("v2 failed on a sibling after the plan, and the check still let it boot")
+	}
+	// Approved wording (zdd.refuse.held-since-plan).
+	if want := "build v2 failed on this box while this instance was starting, so it was not started"; err.Error() != want {
+		t.Fatalf("refusal %q, want the draft %q", err, want)
 	}
 	if err := p.Check("v1"); err != nil {
 		t.Fatalf("the good build was refused: %v", err)
@@ -502,13 +508,15 @@ func TestAForeignRowsFailedHoldIsHeldDown(t *testing.T) {
 	h.install("v2", "a")
 	h.pass()
 	waitFor(t, "the attempt to start", func() bool { _, started, _ := h.act.snapshot(); return len(started) == 1 })
-	if p := h.m.Plan(context.Background(), h.rows.get("a")); p.Refuse == "" {
+	// Approved wording (zdd.refuse.attempt-running, zdd.refuse.held-down).
+	if p := h.m.Plan(context.Background(), h.rows.get("a")); p.Refuse != "this instance is still moving to another build" {
 		t.Fatalf("a wake was planned while the instance's attempt ran: %+v", p)
 	}
 	close(gate)
 	waitFor(t, "the hold-down record", func() bool { return h.book.HeldDown("bab", "blog", "v2", "a") })
-	if p := h.m.Plan(context.Background(), h.rows.get("a")); p.Refuse == "" || p.Boot.StagedPath != "" {
-		t.Fatalf("after the hold went down the wake planned %+v, want refused (held down)", p)
+	wantDown := "build v2 failed in hold mode on this instance, so it stays down until you roll back or retry the build"
+	if p := h.m.Plan(context.Background(), h.rows.get("a")); p.Refuse != wantDown || p.Boot.StagedPath != "" {
+		t.Fatalf("after the hold went down the wake planned %+v, want refused %q (held down)", p, wantDown)
 	}
 }
 

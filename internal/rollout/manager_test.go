@@ -11,6 +11,7 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rolloutwords"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -32,7 +33,7 @@ func TestAReleaseRollsOutCanaryFirstThenPaced(t *testing.T) {
 			t.Fatalf("%s row = %+v, want good and serving v2", host, r)
 		}
 	}
-	if !h.events.has("swapped to build v2") {
+	if !h.events.has(textHead(textSwapped("v2", time.Hour), time.Hour.String())) {
 		t.Fatal("no swapped event")
 	}
 }
@@ -87,7 +88,7 @@ func TestAFailedCanaryHaltsTheCohort(t *testing.T) {
 	if r := h.rows.get("a"); r.GoodVersion != "v1" {
 		t.Fatalf("good build moved to %q on a failure", r.GoodVersion)
 	}
-	if !h.events.has("rollout of build v2 halted") {
+	if !h.events.has(textHead(textCohortHalted("v2", "\x00", status.ReasonHealth), "\x00")) {
 		t.Fatal("no cohort-halted event")
 	}
 }
@@ -277,7 +278,7 @@ func TestStagingRefusalWritesNoFailureRecord(t *testing.T) {
 	if g, _ := h.act.Current("a"); g.Build != "v1" {
 		t.Fatal("the instance left its serving build")
 	}
-	if !h.events.has("not staged correctly") {
+	if !h.events.has(textStagingRefused("v2")) {
 		t.Fatal("no staging event")
 	}
 }
@@ -416,7 +417,7 @@ func TestAFailedConfigAttemptRetriesWithBackoff(t *testing.T) {
 	h.pass()
 	h.m.ConfigDelivered("a", "sha256:c1")
 	waitFor(t, "the first config attempt", func() bool { calls, _, _ := h.act.snapshot(); return len(calls) == 1 })
-	waitFor(t, "the pending event", func() bool { return h.events.has("config delivered, not active") })
+	waitFor(t, "the pending event", func() bool { return h.events.has(configPendingHead) })
 	h.advance(59 * time.Second)
 	h.pass()
 	time.Sleep(50 * time.Millisecond)
@@ -628,7 +629,7 @@ func TestAFailedHoldIsHeldDownBeforeItsSlotFrees(t *testing.T) {
 	h.install("v2", "a")
 	h.pass()
 	waitFor(t, "the held-down record", func() bool { return h.book.HeldDown("bab", "blog", "v2", "a") })
-	waitFor(t, "the down event", func() bool { return h.events.has("failed in hold mode") })
+	waitFor(t, "the down event", func() bool { return h.events.has(textSwapDown("v2")) })
 	if bad.Load() != 0 || seen.Load() == 0 {
 		t.Fatalf("%d of %d look(s) with the slot free found the host not held down", bad.Load(), seen.Load())
 	}
@@ -767,7 +768,7 @@ func TestAnOlderActivationKeepsTheConfigFailureCount(t *testing.T) {
 	}
 	h.pass()
 	h.m.ConfigDelivered("a", "sha256:c2")
-	waitFor(t, "the pending event", func() bool { return h.events.has("config delivered, not active") })
+	waitFor(t, "the pending event", func() bool { return h.events.has(configPendingHead) })
 	h.m.configActivated("a", "sha256:c1")
 	h.m.mu.Lock()
 	fails := h.m.cfg["a"].fails
@@ -800,7 +801,7 @@ func TestASleepersPendingConfigIsNoAttemptAfterItWakes(t *testing.T) {
 	})
 	h.m.ConfigDelivered("a", "sha256:c1")
 	ack(appconfig.ConfigAck{Host: "a", Restarted: true})
-	waitFor(t, "the failed config attempt", func() bool { return h.events.has("config delivered, not active") })
+	waitFor(t, "the failed config attempt", func() bool { return h.events.has(configPendingHead) })
 	h.act.mu.Lock()
 	delete(h.act.gens, "a") // hibernated inside its backoff
 	h.act.mu.Unlock()
@@ -835,7 +836,7 @@ func TestAConfigDeliveredToASleeperClearsTheOlderPendingAttempt(t *testing.T) {
 	}
 	h.pass()
 	h.m.ConfigDelivered("a", "sha256:c1")
-	waitFor(t, "the failed c1 attempt", func() bool { return h.events.has("config delivered, not active") })
+	waitFor(t, "the failed c1 attempt", func() bool { return h.events.has(configPendingHead) })
 	s := h.m.schedulerOf("a")
 	waitFor(t, "the slot to free with c1 pending", func() bool {
 		s.mu.Lock()
@@ -919,15 +920,17 @@ func TestMemberEventsCarryOnlyTheReasonWord(t *testing.T) {
 	h.act.outcome = func(activator.Attempt) activator.SwapOutcome { return activator.SwapFailed }
 	h.install("v2", "a")
 	h.pass()
-	waitFor(t, "the halt event", func() bool { return h.events.has("rollout of build v2 halted") })
-	waitFor(t, "the failed event", func() bool { return h.events.has("swap to build v2 failed") })
+	waitFor(t, "the halt event", func() bool {
+		return h.events.has(textHead(textCohortHalted("v2", "\x00", status.ReasonHealth), "\x00"))
+	})
+	waitFor(t, "the failed event", func() bool { return h.events.has(textHead(textSwapFailed("v2", "\x00", status.ReasonHealth), "\x00")) })
 	for _, raw := range []string{"permission denied", "fork/exec", "blog:"} {
 		if h.events.has(raw) {
 			t.Fatalf("a member event carries the raw reason %q", raw)
 		}
 	}
-	if !h.events.has("swap to build v2 failed: health. still serving build v1") ||
-		!h.events.has("halted on box box-1: health") {
+	if !h.events.has(textSwapFailed("v2", "v1", status.ReasonHealth)) ||
+		!h.events.has(textCohortHalted("v2", "box-1", status.ReasonHealth)) {
 		t.Fatal("the events do not carry the reason word")
 	}
 }
@@ -947,3 +950,7 @@ func TestReasonWords(t *testing.T) {
 		}
 	}
 }
+
+// configPendingHead is the config-pending event up to its reason: the tests
+// that wait for it do not know the reason or the backoff.
+var configPendingHead = textHead(rolloutwords.EventConfigPending, "%s")

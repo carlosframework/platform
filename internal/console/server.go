@@ -1357,6 +1357,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("GET /a/{sqid}/apps/{app}/instances/{host}", s.handleAppInstance)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/restart", s.handleAppRestart)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/instances/{host}/restart", s.handleInstanceRestart)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/instances/{host}/retry", s.handleInstanceRetry)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/logs/data", s.handleAppLogsData)
 	// The Errors tab and its two setting doors (errorsview.go): the tab is
@@ -1402,6 +1403,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// The password-gate form (appsettings.go's handleAppGate): member-gated,
 	// unlike the owner-only writes above it.
 	s.registerRoute("POST /a/{sqid}/apps/{app}/gate", s.handleAppGate)
+	// The Deploys card's form (appswap.go): member-gated, like the gate.
+	s.registerRoute("POST /a/{sqid}/apps/{app}/swap", s.handleAppSwap)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/keep", s.handleAppKeep)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
@@ -1870,6 +1873,12 @@ type page struct {
 	// defaults as if they were the setting.
 	AnalyticsSetting telemetry.Resolved
 	AnalyticsUnread  bool
+
+	// SwapPolicy is the app's swap policy for the settings page's Deploys
+	// card (zero-downtime spec §4.1, §9.2). SwapUnread says the read failed,
+	// and the card then offers no form, for ErrLevelUnread's reason.
+	SwapPolicy appconfig.SwapPolicy
+	SwapUnread bool
 
 	// App Analytics (analyticsview.go's tab, apianalytics.go's sibling): the
 	// assembled window plus the range the form re-renders with. A zero
@@ -3662,6 +3671,7 @@ func (s *Server) populateAppSettings(r *http.Request, p *page, acct *Account) {
 	// The analytics switch is the OTHER half of that same resolved object —
 	// one settings file, one read — under the name its own section uses.
 	p.AnalyticsSetting, p.AnalyticsUnread = p.ErrLevelSetting, p.ErrLevelUnread
+	s.loadSwapPolicy(r.Context(), p, acct)
 }
 
 func (s *Server) renderAppSettingsForm(w http.ResponseWriter, r *http.Request, status int, section, msg string, drafts map[string]string) {

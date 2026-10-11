@@ -14,6 +14,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -21,9 +22,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 func TestE2EInstancesThroughConsole(t *testing.T) {
@@ -274,6 +277,39 @@ func TestE2EInstancesThroughConsole(t *testing.T) {
 	// at this client's own layer (TestInstanceSetSteeringSurfacesRefusalVerbatim,
 	// apimode_test.go), which is where the request/response round trip is
 	// actually observable.
+
+	// --- apps set (zero-downtime plan 6, Task 5), in the spec's order --------
+	buf.Reset()
+	runAppsSet([]string{"titogo", "--swap", "hold", "-account", "ops"})
+	if want := fmt.Sprintf(appsSetDone, "titogo", "hold", 1); !strings.Contains(buf.String(), want) {
+		t.Fatalf("apps set stdout = %q, want %q", buf.String(), want)
+	}
+	policy, err := appconfig.GetSwapPolicy(context.Background(), relStore, release.OpsAccount, "titogo")
+	if err != nil || policy.Swap != appconfig.SwapHold {
+		t.Fatalf("stored policy = %+v, %v", policy, err)
+	}
+
+	// --- instances retry (Task 11): host first, as the spec writes it --------
+	box := status.CollectBox(nil, status.Probes{MachineID: "e2e-box"}, time.Now())
+	box.Metrics = &status.BoxMetrics{Rollout: &status.RolloutReport{Hosts: map[string]status.HostRollout{
+		haHost: {Account: release.OpsAccount, App: "titogo", Installed: "v2", Serving: "v1", Good: "v1",
+			Awake: true, HeldBy: "v2", Reason: status.ReasonHealth},
+	}}}
+	if err := status.WriteBox(context.Background(), relStore, box); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	runInstancesRetry([]string{haHost, "-app", "titogo", "-account", "ops"})
+	if want := fmt.Sprintf(instancesRetryDone, haHost, "v2"); !strings.Contains(buf.String(), want) {
+		t.Fatalf("instances retry stdout = %q, want %q", buf.String(), want)
+	}
+	scopes, found, err := release.LoadRestartScopes(context.Background(), relStore, release.OpsAccount, "titogo")
+	if err != nil || !found || len(scopes.Requests) == 0 {
+		t.Fatalf("restart scopes = %+v, %v, %v", scopes, found, err)
+	}
+	if last := scopes.Requests[len(scopes.Requests)-1]; last.Scope.Kind != release.RestartScopeRetry || last.Scope.Value != haHost {
+		t.Fatalf("last request = %+v", last)
+	}
 
 	// The whole flow ran through the console: nothing here may have touched
 	// a local registry.

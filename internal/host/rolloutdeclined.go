@@ -22,7 +22,7 @@ const rolloutBookHonoured = "honoured"
 // refuseNoSwaps is the wake refusal for a managed instance whose build needs
 // the scheduler this box cannot run: refuseManaged's text for a reason it has
 // no words for, and a declined box's for a build a failure record holds.
-const refuseNoSwaps = "overlap swaps are on but this box cannot run them"
+const refuseNoSwaps = "this box cannot run two builds side by side, which this instance's build needs"
 
 // failureHolds is the failure book a box that declined CARLOS_SWAP=overlap
 // still honours (final review F6, which replaced PF15's "today's paths"). An

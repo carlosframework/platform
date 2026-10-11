@@ -3,11 +3,14 @@ package console
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
+	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/rolloutwords"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -21,6 +24,58 @@ type instanceDetail struct {
 	// reason, which can carry a path (R10). The approved fallback text
 	// when no box's report names this host.
 	Layout string
+	// Rollout is this host's rollout as its box last reported it (spec
+	// §9.2); nil when no fresh box reports one, and the page is as before.
+	// App and Channel name the `promote --retry` the hold suggests.
+	Rollout      *rolloutView
+	App, Channel string
+}
+
+// HoldText is the Failure hold row (spec §9.2), or "" when nothing holds
+// this host back (and always for a box that could not arm its scheduler,
+// whose view carries no hold). A hold-mode failure that left the instance
+// down (attempt down) has nothing serving it, so its row says so rather
+// than naming a build it "stays on" (Astra plan 6 R1 #8).
+func (d *instanceDetail) HoldText() string {
+	r := d.Rollout
+	if r == nil || r.Unavailable != "" || r.HeldBy == "" {
+		return ""
+	}
+	if r.Attempt == status.AttemptDown {
+		return fmt.Sprintf(swapCopy.HoldDownText, r.HeldBy)
+	}
+	stays := r.Serving
+	if stays == "" {
+		stays = r.Good
+	}
+	return fmt.Sprintf(swapCopy.HoldText, r.HeldBy, rolloutwords.Reason(r.Reason), stays)
+}
+
+// PromoteRetryText names the app-wide retry (spec rev 14 §8.4) beside the
+// one-instance Retry button.
+func (d *instanceDetail) PromoteRetryText() string {
+	if d.HoldText() == "" {
+		return ""
+	}
+	return fmt.Sprintf(swapCopy.PromoteRetry, d.App, d.Rollout.HeldBy, d.Channel)
+}
+
+// RolloutNote explains a serving build that differs from the installed one
+// when no failure holds it: rolling out, or asleep until the next request.
+// Plan 5 reports Serving "" for an asleep instance, so asleep compares the
+// installed build with Good, the build it last ran. A box that could not arm
+// its scheduler reports neither, so it gets no note.
+func (d *instanceDetail) RolloutNote() string {
+	r := d.Rollout
+	switch {
+	case r == nil || r.Unavailable != "" || r.HeldBy != "":
+		return ""
+	case !r.Awake && r.Installed != r.Good:
+		return fmt.Sprintf(swapCopy.Asleep, r.Installed)
+	case r.Awake && r.Installed != r.Serving:
+		return fmt.Sprintf(swapCopy.Rolling, r.Installed, r.Serving)
+	}
+	return ""
 }
 
 // layoutUnknownCopy is console.instance.layout.unknown (approved copy):
@@ -178,10 +233,16 @@ func (s *Server) handleAppInstance(w http.ResponseWriter, r *http.Request) {
 	// helper the console's other box readers use) — nil Releases or a read
 	// error both leave the approved unknown text already set above, the
 	// same soft-degrade the alias lookup just below gives a broken registry.
+	detail.App, detail.Channel = p.AppName, selected.Channel
 	if s.cfg.Releases != nil {
 		if boxes, _, err := s.systemBoxes(r.Context(), false); err == nil {
 			detail.Layout = layoutWordFor(boxes, host)
 		}
+		// The rollout view comes from the join the list and the retry door
+		// read (loadRolloutJoin: platform boxes and this account's fleets),
+		// not from systemBoxes, which reads every account's fleets.
+		join, _ := s.loadRolloutJoin(r.Context(), acct.Sqid, time.Now(), nil)
+		detail.Rollout = join.rollout(host, acct.Sqid, p.AppName)
 	}
 	if reg, err := openRegistry(s.cfg.Registry); err == nil {
 		if aliases, err := reg.ListAliases(); err == nil {

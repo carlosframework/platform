@@ -849,6 +849,18 @@ func restartRequestLeg(ctx context.Context, routes []registry.Route, store relea
 		// the first error the cause — they are the same cause in practice.
 		log.Printf("agent: restart check: %d apps unreadable: %v", len(readErrs), readErrs[0])
 	}
+	for _, host := range retryRequests(routes, scoped) {
+		if mem.retryHost == nil {
+			log.Printf("agent: retry requested for %s, dropped: rollout manager not armed on this box, so nothing is held to clear", host)
+			continue
+		}
+		if mem.retryHost(host) {
+			log.Printf("agent: retry requested for %s: its failure hold is cleared and its next attempt runs as a canary", host)
+		} else {
+			log.Printf("agent: retry for %s: nothing held to clear", host)
+		}
+	}
+	scoped = withoutRetries(scoped)
 	if len(moved) == 0 && len(scoped) == 0 {
 		return false
 	}

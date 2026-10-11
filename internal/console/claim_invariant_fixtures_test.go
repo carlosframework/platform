@@ -39,6 +39,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/relay"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // ---- table helpers ----------------------------------------------------------
@@ -275,6 +276,22 @@ func (cx *claimCase) fleet(t *testing.T) {
 func (cx *claimCase) instanceWorld(t *testing.T) {
 	t.Helper()
 	enableInstances(t, cx.consoleFixture, "titogo", titoManifest())
+}
+
+// heldInstance is the host-retry door's world: one instance whose box reports
+// it held back by a failed build.
+func (cx *claimCase) heldInstance(t *testing.T, host string) {
+	t.Helper()
+	cx.instanceWorld(t)
+	cx.instance(t, `{"host":"`+host+`","region":"ie","channel":"edge"}`)
+	box := status.CollectBox(nil, status.Probes{MachineID: "claim-box"}, time.Now())
+	box.Metrics = &status.BoxMetrics{Rollout: &status.RolloutReport{Hosts: map[string]status.HostRollout{
+		host: {Account: "bab", App: "titogo", Installed: "v2", Serving: "v1", Good: "v1", Awake: true,
+			HeldBy: "v2", Reason: status.ReasonHealth},
+	}}}
+	if err := status.WriteBox(context.Background(), cx.rel, box); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (cx *claimCase) instance(t *testing.T, body string) {
@@ -917,6 +934,30 @@ var claimFixtures = map[string]claimFixture{
 		apps: claimRefs("bab/kass"),
 		do:   claimForm("/a/bab/apps/kass/instances/kass.carlosapp.dev/restart", "confirmed", "1"),
 	}},
+	"route POST /a/{sqid}/apps/{app}/instances/{host}/retry": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) { cx.heldInstance(t, "web.go.tito.io") },
+		do:    claimForm("/a/bab/apps/titogo/instances/web.go.tito.io/retry", "confirmed", "1"),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			g, found, err := release.LoadRestartScopes(context.Background(), cx.rel, "bab", "titogo")
+			if err != nil {
+				return err.Error()
+			}
+			asked := false
+			if found {
+				for _, r := range g.Requests {
+					asked = asked || (r.Scope.Kind == release.RestartScopeRetry && r.Scope.Value == "web.go.tito.io")
+				}
+			}
+			switch {
+			case open && !asked:
+				return "the retry request was not written: the handler never reached the narrowed log"
+			case !open && asked:
+				return "a retry request was written while the app was closed under a foreign exclusive operation"
+			}
+			return ""
+		},
+	}},
 	"route POST /a/{sqid}/apps/{app}/keep": {door: &claimDoor{
 		apps:  claimRefs("bab/tmp-claim-keep"),
 		setup: func(t *testing.T, cx *claimCase) { cx.temporary(t, "tmp-claim-keep") },
@@ -989,6 +1030,10 @@ var claimFixtures = map[string]claimFixture{
 			cx.vars["bucket"] = rec.Provisioned.Bucket
 		},
 		do: claimForm("/a/bab/apps/titogo/store/destroy", "confirm", "<bucket>"),
+	}},
+	"route POST /a/{sqid}/apps/{app}/swap": {door: &claimDoor{
+		apps: claimRefs("bab/kass"),
+		do:   claimForm("/a/bab/apps/kass/swap", "swap", "hold", "swap_concurrency", "2"),
 	}},
 
 	// ---- POST: unauthenticated, signed ----
@@ -1211,6 +1256,30 @@ var claimFixtures = map[string]claimFixture{
 		do:     claimRefusedAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/move/cut", ""),
 		status: http.StatusConflict,
 		msg:    claimMoveUnsupportedMsg,
+	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/retry": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) { cx.heldInstance(t, "web.go.tito.io") },
+		do:    claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/web.go.tito.io/retry", `{}`),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			g, found, err := release.LoadRestartScopes(context.Background(), cx.rel, "bab", "titogo")
+			if err != nil {
+				return err.Error()
+			}
+			asked := false
+			if found {
+				for _, r := range g.Requests {
+					asked = asked || (r.Scope.Kind == release.RestartScopeRetry && r.Scope.Value == "web.go.tito.io")
+				}
+			}
+			switch {
+			case open && !asked:
+				return "the retry request was not written: the handler never reached the narrowed log"
+			case !open && asked:
+				return "a retry request was written while the app was closed under a foreign exclusive operation"
+			}
+			return ""
+		},
 	}},
 	"route POST /api/cli/apps/{account}/{app}/instances/{host}/updates/install": {door: &claimDoor{
 		apps:  claimRefs("bab/titogo"),
@@ -1472,6 +1541,10 @@ var claimFixtures = map[string]claimFixture{
 	"route PUT /api/cli/apps/{account}/{app}/sidecars-manifest": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/sidecars-manifest", `{}`),
+	}},
+	"route PUT /api/cli/apps/{account}/{app}/swap": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		do:   claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/swap", `{"swap":"hold"}`),
 	}},
 	"route PUT /api/cli/apps/{account}/{app}/telemetry": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),

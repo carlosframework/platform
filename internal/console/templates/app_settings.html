@@ -361,6 +361,27 @@ JavaScript, no cookie, no stored IP. A visitor is a salted hash that changes eve
 joined across days. Whether that needs consent where your visitors are is your call, which is why it
 is off until you turn it on.</p>
 
+<h2>{{.SwapCopy.Heading}}</h2>
+{{if .SwapUnread}}
+<p class="small">{{.SwapCopy.Unread}}</p>
+{{else}}
+<p class="small">{{.SwapCopy.Intro}}</p>
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/swap" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>{{.SwapCopy.SwapLabel}}
+    <select name="swap">
+      <option value="overlap"{{if eq .SwapPolicy.Swap "overlap"}} selected{{end}}>{{.SwapCopy.OverlapOption}}</option>
+      <option value="hold"{{if eq .SwapPolicy.Swap "hold"}} selected{{end}}>{{.SwapCopy.HoldOption}}</option>
+    </select>
+  </label>
+  <label>{{.SwapCopy.ConcurrencyLabel}}
+    <input type="number" name="swap_concurrency" min="1" step="1" value="{{.SwapPolicy.Concurrency}}" required>
+  </label>
+  <button type="submit" class="btn-sm">Save</button>
+</form>
+<p class="small">{{.SwapCopy.MigrationsNote}}</p>
+{{end}}
+
 {{end}}
 {{if eq .SettingsSection "features"}}
 {{if .Settings.NoBucket}}<p class="banner error">no deployment bucket on this host — this console cannot read features</p>{{end}}

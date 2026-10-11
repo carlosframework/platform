@@ -698,16 +698,19 @@ func TestAPISidecarListAndGet(t *testing.T) {
 		}
 	}
 
-	// A fresh box reporting alpha's version, and a STALE one reporting
-	// beta's, which must drop out of the join rather than answer as current.
+	// A fresh box reporting alpha's serving version and gamma's installed
+	// version, and a stale box reporting beta's serving version.
 	fresh := status.CollectBox(nil, status.Probes{MachineID: "box1"}, time.Now())
-	fresh.Metrics = &status.BoxMetrics{RouteVersions: map[string]string{
-		"alpha.titogo.bab.sidecar.internal": "abc1234"}}
+	fresh.Metrics = &status.BoxMetrics{
+		RouteServing: map[string]string{"alpha.titogo.bab.sidecar.internal": "abc1234"},
+		// gamma is installed but not started: root's stamp is not a running build.
+		RouteVersions: map[string]string{"gamma.titogo.bab.sidecar.internal": "f00d123"},
+	}
 	if err := status.WriteBox(context.Background(), fx.rel, fresh); err != nil {
 		t.Fatal(err)
 	}
 	stale := status.CollectBox(nil, status.Probes{MachineID: "box2"}, time.Now().Add(-time.Hour))
-	stale.Metrics = &status.BoxMetrics{RouteVersions: map[string]string{
+	stale.Metrics = &status.BoxMetrics{RouteServing: map[string]string{
 		"beta.titogo.bab.sidecar.internal": "deadbeef"}}
 	if err := status.WriteBox(context.Background(), fx.rel, stale); err != nil {
 		t.Fatal(err)
@@ -752,7 +755,7 @@ func TestAPISidecarListAndGet(t *testing.T) {
 		t.Errorf("beta running_version = %q, want empty — its only reporting box is stale", got["beta"])
 	}
 	if got["gamma"] != "" {
-		t.Errorf("gamma running_version = %q, want empty — no box has reported it", got["gamma"])
+		t.Errorf("gamma running_version = %q, want empty — an install stamp is not a running build", got["gamma"])
 	}
 
 	// GET one.

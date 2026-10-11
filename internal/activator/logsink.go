@@ -71,6 +71,14 @@ func memberSafeWakeReason(err error) string {
 		// N1).
 		err = ErrFenced
 	}
+	if errors.Is(err, ErrBuildNotPublished) {
+		// A worker wake refused because its build could not be published
+		// before the exec (plan 4's ErrBuildNotPublished, flag on or off).
+		// The member gets a reason in their terms; the write error is the
+		// operator's (the sweep retries the write). errStagedBuildNotPublished
+		// is a distinct sentinel and was mapped to the fence above.
+		return "wake failed: the box could not record which build this instance runs, so it did not start it. the next request tries again"
+	}
 	s := err.Error()
 	if errors.Is(err, errClaimsAdmission) {
 		// claimAdmission's wrapper is the classifier's, not the member's

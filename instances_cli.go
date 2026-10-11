@@ -23,16 +23,20 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rolloutwords"
 )
 
 const instancesEnableUsage = `usage: carlos instances enable --app <a> [flags]
@@ -214,6 +218,7 @@ const instancesRecordsUsage = `usage: carlos instances create --app <a> --host <
                                          [--health-path <p>] [--health-status <n>]
        carlos instances set-channel     --app <a> --host <h> --channel <c>
        carlos instances set-environment --app <a> --host <h> --environment <e>
+       carlos instances retry           --app <a> <host>
 
 Signed-in only (carlos auth login): instance records are console-authorized
 writes — the console checks the host against the app's manifest and the
@@ -231,6 +236,10 @@ lives in the instance record, which the box converges the route from every
 pass — so this is the verb that changes it, not "carlos route --channel",
 which edits a row the next reconcile overwrites. A move that the app's
 pipeline gates is proposed and finished in the console, like a promote.
+
+retry clears the failure hold on one instance: the build that failed on its
+box is tried again there, as a canary. "carlos promote --retry <version>
+<channel>" does the same on every box.
 
 --environment binds a route to one of the app's named config bundles
 ("carlos env environments" lists them; "carlos env --environment <e>" writes
@@ -417,6 +426,62 @@ func upstreamsCell(ups []apiUpstreamState) string {
 	return fmt.Sprintf("%d/%d", up, len(ups))
 }
 
+const (
+	instancesListHeader    = "HOST\tREGION\tCHANNEL\tPOOL\tINSTALLED\tSERVING\tHEALTH\tUPSTREAMS\tDB\tCREATED\tBY\tREASON"
+	instancesListRetryHint = "a build that failed is tried again on every box with carlos promote --app %s --retry <version> <channel>, or on one instance with carlos instances retry --app %s <host>"
+)
+
+// installedCell is the build the instance's box has installed: the rollout
+// report's when there is one, else the staged version VERSION always showed.
+func installedCell(r apiInstanceRecord) string {
+	if r.Rollout != nil && r.Rollout.Installed != "" {
+		return r.Rollout.Installed
+	}
+	return r.StagedVersion
+}
+
+// servingCell is the build answering requests, or a dash where no box
+// reports one: an older console, a box with CARLOS_SWAP off, or a box whose
+// report is unavailable.
+func servingCell(r apiInstanceRecord) string {
+	if r.Rollout == nil || r.Rollout.Unavailable != "" || r.Rollout.Serving == "" {
+		return "—"
+	}
+	return r.Rollout.Serving
+}
+
+// rolloutReason is the REASON cell (spec §9.1): why the serving build is not
+// the installed one, or that new config waits for a process (§8.1). A box that
+// cannot arm its scheduler says why first: its other fields are meaningless.
+// An asleep instance serves nothing (plan 5 reports Serving "" for it), so its
+// installed build is compared with Good, the build it last ran.
+func rolloutReason(r *apiRollout) string {
+	switch {
+	case r == nil:
+		return ""
+	case r.Unavailable != "":
+		return rolloutwords.Unavailable(r.Unavailable)
+	case r.HeldBy != "":
+		return fmt.Sprintf(rolloutwords.StateHeld, r.HeldBy)
+	case !r.Awake && r.Installed != r.Good:
+		return fmt.Sprintf(rolloutwords.StateAsleep, r.Installed)
+	case r.Awake && r.Installed != r.Serving:
+		return rolloutwords.StateRollingOut
+	case r.ConfigPending:
+		return rolloutwords.StateConfigPending
+	}
+	return ""
+}
+
+func anyHeld(recs []apiInstanceRecord) bool {
+	for _, r := range recs {
+		if r.Rollout != nil && r.Rollout.HeldBy != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func runInstancesList(args []string) {
 	fs := flag.NewFlagSet("instances list", flag.ExitOnError)
 	app := appFlag(fs, "app whose instance records to list")
@@ -435,15 +500,23 @@ func runInstancesList(args []string) {
 		log.Fatalf("instances list: %v", err)
 	}
 	w := newTable(stdout)
-	fmt.Fprintln(w, "HOST\tREGION\tCHANNEL\tPOOL\tVERSION\tHEALTH\tUPSTREAMS\tDB\tCREATED\tBY")
+	fmt.Fprintln(w, instancesListHeader)
 	for _, r := range recs {
 		rowHealth := r.Health
 		if rowHealth == "" {
 			rowHealth = "—" // an old console: the field predates it, not "unhealthy"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, r.Region, r.Channel, r.Pool, r.StagedVersion, rowHealth, upstreamsCell(r.Upstreams), humanBytes(r.DBBytes), r.CreatedAt, r.CreatedBy)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, r.Region, r.Channel, r.Pool,
+			installedCell(r), servingCell(r), rowHealth, upstreamsCell(r.Upstreams), humanBytes(r.DBBytes),
+			r.CreatedAt, r.CreatedBy, rolloutReason(r.Rollout))
 	}
 	w.Flush()
+	// Spec §8.4: a held build is retried everywhere by `promote --retry`, or
+	// on one instance by `instances retry`. Said once, under the table, only
+	// when something is held.
+	if anyHeld(recs) {
+		mutedf(stdout, instancesListRetryHint, app2, app2)
+	}
 	if truncated {
 		mutedf(stdout, "(truncated at 500 records)")
 	}
@@ -827,4 +900,75 @@ func runInstancesSetEnvironment(args []string) {
 	// it up when it is next started. Saying so is the difference between
 	// "it didn't work" and "it needs a restart".
 	mutedf(stdout, "  the binding lands within seconds; restart the instance to pick the new values up: carlos restart --app %s\n", app2)
+}
+
+const (
+	instancesRetryDone       = "retry requested for %s: its next attempt at %s runs as a canary"
+	instancesRetryOldConsole = "not found: either %s has no instance %s, or this console predates carlos instances retry (deploy a console built from current main)"
+)
+
+type apiRetryResult struct {
+	ID      string `json:"id"`
+	Version string `json:"version"`
+	Host    string `json:"host"`
+}
+
+// instanceRetry is `carlos instances retry`'s request. A bare 404 is "not
+// yours" or a console from before the door; the message names both.
+func (s *apiSession) instanceRetry(ctx context.Context, a apiAcct, app, host string, messages ...string) (apiRetryResult, error) {
+	in := struct {
+		Message string `json:"message,omitempty"`
+	}{firstMutationMessage(messages)}
+	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)+"/retry"), in)
+	if err != nil {
+		return apiRetryResult{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound && !hasJSONError(body) {
+			return apiRetryResult{}, fmt.Errorf(instancesRetryOldConsole, app, host)
+		}
+		return apiRetryResult{}, apiErrorFromBody(status, body)
+	}
+	var out apiRetryResult
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiRetryResult{}, fmt.Errorf("instances retry: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
+// runInstancesRetry is `carlos instances retry <host>` (spec §8.4, §9.1).
+// The host may come first, as the spec writes it, or after the flags.
+func runInstancesRetry(args []string) {
+	host, args := leadingArg(args)
+	fs := flag.NewFlagSet("instances retry", flag.ExitOnError)
+	messageFlags := addMutationMessageFlags(fs)
+	app := appFlag(fs, "app the instance belongs to")
+	consoleFlag := consoleOption(fs, "console to act through (default: the only logged-in one)")
+	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	fs.Usage = flagUsage(fs, instancesRecordsUsage)
+	fs.Parse(args)
+	switch {
+	case host == "" && fs.NArg() == 1:
+		host = strings.TrimSpace(fs.Arg(0))
+	case fs.NArg() != 0:
+		log.Fatal(instancesRecordsUsage)
+	}
+	if host == "" {
+		log.Fatal(instancesRecordsUsage)
+	}
+	host = strings.ToLower(host)
+	sess := requireAPISession("retry", *consoleFlag)
+	printUsing(stdout, sess)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
+	message, err := resolveMutationMessage(fs, messageFlags)
+	if err != nil {
+		log.Fatalf("instances retry: %v", err)
+	}
+	res, err := sess.instanceRetry(context.Background(), acct, app2, host, message)
+	if err != nil {
+		log.Fatalf("instances retry: %v", err)
+	}
+	fmt.Fprintf(stdout, instancesRetryDone+"\n", host, res.Version)
 }

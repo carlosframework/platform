@@ -702,6 +702,9 @@ func (s *Server) registerCLIRoutes() {
 		s.registerMovesPhase1Routes()
 	}
 	s.cliRoute("DELETE /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceDelete)
+	// `carlos instances retry <host>` (apiretry.go): the operate family's, as
+	// restart is. The {host} wildcard and the 404 are the instance family's.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/retry", svcrole.Allow(svcrole.Operate), s.handleAPIInstanceRetry)
 	// The `carlos db` replica door (apidb.go; spec 2026-09-02 §6): an
 	// instance's replicated LTX files, by coordinate, for a member to
 	// restore on their own machine. The zero Set, deliberately: the payload
@@ -866,6 +869,10 @@ func (s *Server) registerCLIRoutes() {
 	// success over a process that never restarted — which is the exact bug
 	// the probe exists to prevent, handed to the wrong caller.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/build-probe", svcrole.Set{}, s.handleAPIBuildProbe)
+	// The swap policy (zero-downtime spec §4.1, apiswap.go). The ZERO Set:
+	// §11 says only app members change it, and a credential the app holds
+	// must not choose what its own migrations run beside.
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/swap", svcrole.Set{}, s.handleAPISwapPut)
 	// The object-storage API (apistore.go, issue #55) — declare a store, read
 	// what became of it, and drive the walks that make it real. Beside the
 	// config routes on purpose: a store's credentials are DELIVERED as config,

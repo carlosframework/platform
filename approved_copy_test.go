@@ -62,11 +62,13 @@ func TestApprovedCopyIsApplied(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkApprovedCopy(t, raw, ".")
+	checkApprovedCopy(t, raw, ".", approvedCopyIDs, approvedCopyFragments)
 }
 
-// checkApprovedCopy checks a record against the files under root.
-func checkApprovedCopy(t *testing.T, raw []byte, root string) {
+// checkApprovedCopy checks a record against the files under root. ids is the
+// pinned inventory the record must name; fragments are the entries that sit
+// inside a longer literal.
+func checkApprovedCopy(t *testing.T, raw []byte, root string, ids []string, fragments map[string]bool) {
 	t.Helper()
 	var rec struct {
 		ApprovedBy string `json:"approved_by"`
@@ -85,7 +87,7 @@ func checkApprovedCopy(t *testing.T, raw []byte, root string) {
 		seen[e.ID]++
 	}
 	want := map[string]bool{}
-	for _, id := range approvedCopyIDs {
+	for _, id := range ids {
 		want[id] = true
 		if seen[id] == 0 {
 			t.Errorf("the record has no entry %s, which the plan's copy inventory names", id)
@@ -102,7 +104,7 @@ func checkApprovedCopy(t *testing.T, raw []byte, root string) {
 	}
 	sort.Strings(extra)
 	for _, id := range extra {
-		t.Errorf("the record has entry %s, which the pinned inventory does not name (add it to approvedCopyIDs)", id)
+		t.Errorf("the record has entry %s, which the pinned inventory does not name (add it to the pinned inventory)", id)
 	}
 
 	for _, e := range rec.Entries {
@@ -115,7 +117,7 @@ func checkApprovedCopy(t *testing.T, raw []byte, root string) {
 			t.Errorf("%s: %v", e.ID, err)
 			continue
 		}
-		if !copyApplied(e.ID, e.File, e.Text, body) {
+		if !copyAppliedWith(fragments, e.ID, e.File, e.Text, body) {
 			t.Errorf("%s: %s does not contain the approved text %q", e.ID, e.File, e.Text)
 		}
 	}
@@ -126,17 +128,22 @@ func checkApprovedCopy(t *testing.T, raw []byte, root string) {
 // value of a string literal token, so a word cannot pass by appearing in a
 // comment, an identifier or a longer literal. U1 to U3 are pieces of a larger
 // literal, so they need only be inside some literal's decoded value.
-func copyApplied(id, file, text string, body []byte) bool {
+func copyAppliedWith(fragments map[string]bool, id, file, text string, body []byte) bool {
 	if !strings.HasSuffix(file, ".go") {
 		return bytes.Contains(body, []byte(text))
 	}
-	if approvedCopyFragments[id] {
+	if fragments[id] {
 		return goLiteralMatches(body, func(v string) bool { return strings.Contains(v, text) })
 	}
 	if len(text) >= shortCopyBytes {
 		return bytes.Contains(body, []byte(text))
 	}
 	return goLiteralMatches(body, func(v string) bool { return v == text })
+}
+
+// copyApplied is the nearest-region record's check, kept for its own test.
+func copyApplied(id, file, text string, body []byte) bool {
+	return copyAppliedWith(approvedCopyFragments, id, file, text, body)
 }
 
 // goLiteralMatches reports whether the decoded value of any string literal in

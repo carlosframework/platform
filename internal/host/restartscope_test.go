@@ -6,12 +6,15 @@ package host
 // the narrowing, and that a selector this build cannot read cycles NOTHING.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -573,5 +576,128 @@ func saveMarks(t *testing.T, path string, m *restartMarks) {
 	}
 	if err := os.WriteFile(path, raw, 0o644); err != nil {
 		t.Fatalf("write marks: %v", err)
+	}
+}
+
+// A retry request clears one host's hold through the rollout manager, cycles
+// nothing, and asks root for no restart pass.
+func TestRestartLegHandsARetryToTheRolloutManager(t *testing.T) {
+	ctx, s := genKit(t)
+	dd := t.TempDir()
+	routes := []registry.Route{execRoute("a.example.com", "bab", "eleven"), execRoute("b.example.com", "bab", "eleven")}
+	mem := newRestartMemory()
+	var retried []string
+	mem.retryHost = func(h string) bool { retried = append(retried, h); return true }
+	bounce := func(h string) bool { t.Errorf("%s was bounced for a retry", h); return true }
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); asked {
+		t.Fatal("the baselining leg asked for a root pass")
+	}
+	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeRetry, "b.example.com")
+	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeRetry, "elsewhere.example.com")
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); asked {
+		t.Fatal("a retry-only move asked for a root restart pass")
+	}
+	if !slices.Equal(retried, []string{"b.example.com"}) {
+		t.Fatalf("retried %v, want only this box's b.example.com", retried)
+	}
+}
+
+// With no manager armed (flag off, or a box that declined or refused it)
+// nothing is held: the request is consumed, logged, and cycles nothing.
+func TestRestartLegDropsARetryWithNoManager(t *testing.T) {
+	ctx, s := genKit(t)
+	dd := t.TempDir()
+	routes := []registry.Route{execRoute("a.example.com", "bab", "eleven")}
+	mem := newRestartMemory()
+	bounce := func(h string) bool { t.Errorf("%s was bounced", h); return true }
+	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
+	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeRetry, "a.example.com")
+
+	var logbuf bytes.Buffer
+	log.SetOutput(&logbuf)
+	defer log.SetOutput(os.Stderr)
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); asked {
+		t.Fatal("a retry with no manager asked for a root pass")
+	}
+	if got := logbuf.String(); !strings.Contains(got, "retry requested for a.example.com") || !strings.Contains(got, "rollout manager not armed") {
+		t.Fatalf("log = %q, want the dropped retry named", got)
+	}
+	// Consumed: the next pass does not see it again.
+	logbuf.Reset()
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); asked {
+		t.Fatal("the second pass asked for a root pass")
+	}
+	if got := logbuf.String(); strings.Contains(got, "retry requested") {
+		t.Fatalf("the retry was seen again on the next pass: %q", got)
+	}
+}
+
+// A retry names a host but is not a restart: the narrowing that resolves hosts
+// must never address one for it, on the agent's half or the root pass's.
+func TestScopedHostsAndRootPassStepOverARetry(t *testing.T) {
+	routes := titogoRoutes()
+	var logbuf bytes.Buffer
+	log.SetOutput(&logbuf)
+	defer log.SetOutput(os.Stderr)
+	got := scopedHosts(routes, [2]string{"bab", "titogo"}, []release.RestartRequest{
+		{ID: "1", Scope: release.RestartScope{Kind: release.RestartScopeRetry, Value: "bill.example.com"}},
+	}, func(registry.Route) bool { return true })
+	if len(got) != 0 {
+		t.Fatalf("a retry addressed %v for a restart", got)
+	}
+	if strings.Contains(logbuf.String(), "does not understand") {
+		t.Fatalf("a retry was logged as an unknown selector: %q", logbuf.String())
+	}
+
+	ctx, s := genKit(t)
+	marks := restartMarksPath(t.TempDir())
+	restartPass(ctx, routes, s, marks, (&recordingRestart{}).fn) // baseline
+	askScoped(t, ctx, s, "bab", "titogo", release.RestartScopeRetry, "bill.example.com")
+	rec := &recordingRestart{}
+	restartPass(ctx, routes, s, marks, rec.fn)
+	if len(rec.hosts) != 0 {
+		t.Fatalf("the root pass cycled %v for a retry", rec.hosts)
+	}
+}
+
+// A retry and a real narrowed restart in one poll window: the retry goes to
+// the manager, only the restart cycles, and root is asked for its pass.
+func TestRestartLegSeparatesARetryFromARestartInOneWindow(t *testing.T) {
+	ctx, s := genKit(t)
+	dd := t.TempDir()
+	routes := []registry.Route{execRoute("a.example.com", "bab", "eleven"), execRoute("b.example.com", "bab", "eleven")}
+	mem := newRestartMemory()
+	var retried, bounced []string
+	mem.retryHost = func(h string) bool { retried = append(retried, h); return true }
+	bounce := func(h string) bool { bounced = append(bounced, h); return true }
+	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem) // baseline
+	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeRetry, "a.example.com")
+	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeHost, "b.example.com")
+	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); !asked {
+		t.Fatal("the restart in the window did not ask for a root pass")
+	}
+	if !slices.Equal(retried, []string{"a.example.com"}) || !slices.Equal(bounced, []string{"b.example.com"}) {
+		t.Fatalf("retried %v, bounced %v; want the retry to a.example.com and the bounce of b.example.com only", retried, bounced)
+	}
+}
+
+// A retry for a host the manager holds nothing for is logged as such, not
+// as a hold cleared.
+func TestRestartLegLogsARetryWithNothingHeld(t *testing.T) {
+	ctx, s := genKit(t)
+	dd := t.TempDir()
+	routes := []registry.Route{execRoute("a.example.com", "bab", "eleven")}
+	mem := newRestartMemory()
+	mem.retryHost = func(string) bool { return false }
+	bounce := func(h string) bool { t.Errorf("%s was bounced", h); return true }
+	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
+	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeRetry, "a.example.com")
+	var logbuf bytes.Buffer
+	log.SetOutput(&logbuf)
+	defer log.SetOutput(os.Stderr)
+	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
+	got := logbuf.String()
+	if !strings.Contains(got, "retry for a.example.com: nothing held to clear") || strings.Contains(got, "hold is cleared") {
+		t.Fatalf("log = %q", got)
 	}
 }

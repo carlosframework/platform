@@ -15,6 +15,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rolloutwords"
 )
 
 // WakePlan is the scheduler's answer to "which build does this wake boot"
@@ -271,15 +272,16 @@ func (a *Service) BounceFor(host string, cause Cause) bool {
 	return true
 }
 
-// bounceText is the one place BounceFor words its event. Draft wording:
-// plan 6 rewrites it through copy review. The flag-off literal in
-// bounceLocked is never edited.
+// bounceText is the one place BounceFor words its event. The words are
+// internal/rolloutwords, approved copy. The flag-off literal in
+// bounceLocked is never edited; restart's cause phrase keeps the two
+// identical.
 func bounceText(worker bool, cause Cause) string {
-	noun := "instance"
+	format := rolloutwords.EventBounceInstance
 	if worker {
-		noun = "sidecar"
+		format = rolloutwords.EventBounceSidecar
 	}
-	return noun + " restarting (" + string(cause) + ")"
+	return fmt.Sprintf(format, rolloutwords.Cause(string(cause)))
 }
 
 // killFailed ends a failed first-wake build outright (spec §8.2 step 1),

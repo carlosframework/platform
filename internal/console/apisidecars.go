@@ -119,16 +119,14 @@ func (s *Server) sidecarManifest(ctx context.Context, w http.ResponseWriter, acc
 // meant to touch.
 type sidecarListRecord struct {
 	provision.SidecarRecord
-	// RunningVersion is what the sidecar's WORKER last reported, read from
-	// whichever box carries its route via that box's own
-	// status/boxes/<label>.json (loadBoxJoin, which drops a box that has gone
-	// stale rather than letting it answer as current). For a sidecar this is
-	// specifically the version stamped by the worker's own /v1/ready call
-	// (activator's SetVersions) — the adopt pass never stamps a sidecar row,
-	// because release.Adoptable excludes them — so a sidecar that has never
-	// reported reads EMPTY here and must be rendered "unknown", never as the
-	// channel's desired version. A stamp that overclaims is worse than an
-	// absent one.
+	// RunningVersion is the build the agent last started for the sidecar
+	// (registry ServingVersion, zero-downtime plan 5), read from whichever
+	// box carries its route via status/boxes/<label>.json's RouteServing,
+	// under loadBoxJoin's staleness rule. NOT RouteVersions: since plan 4
+	// that is root's install stamp, which can name a build nothing runs yet,
+	// and the worker's own /v1/ready report is display metadata only. A
+	// sidecar that has not started anywhere reads EMPTY and is rendered
+	// "unknown", never as the channel's desired version.
 	RunningVersion string `json:"running_version"`
 }
 
@@ -151,7 +149,7 @@ func (s *Server) handleAPISidecarList(w http.ResponseWriter, r *http.Request) {
 	join := loadBoxJoin(ctx, s.cfg.Releases, time.Now())
 	out := make([]sidecarListRecord, 0, len(recs))
 	for _, rec := range recs {
-		out = append(out, sidecarListRecord{SidecarRecord: rec, RunningVersion: join.versions[rec.Host]})
+		out = append(out, sidecarListRecord{SidecarRecord: rec, RunningVersion: join.serving[rec.Host]})
 	}
 	if s.cfg.HostClaim {
 		pending, err := s.claimPendingViews(ctx, acct.Sqid, app, "sidecar")

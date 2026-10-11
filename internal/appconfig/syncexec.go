@@ -1250,7 +1250,9 @@ func syncExecHostClaimed(ctx context.Context, work hostwrite.Work, rt registry.R
 		}
 		return nil
 	}
-	r, err := renderExecConfig(ctx, work, rt, m, priv, dataDir, header, instETag)
+	// keepAbsent: no instance overlay. A bundle that renders nothing for a
+	// route whose file is absent leaves it absent (renderExecConfig).
+	r, err := renderExecConfig(ctx, work, rt, m, priv, dataDir, header, instETag, instETag == "")
 	if err != nil {
 		return err
 	}
@@ -1326,15 +1328,35 @@ type execRender struct {
 // reader, renderer and writer SyncExec does, rather than a second copy of
 // them. The bare-hostname check stays with each caller, before any path is
 // derived.
-func renderExecConfig(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, dataDir, header, instETag string) (execRender, error) {
-	return renderExecConfigBefore(ctx, work, rt, m, priv, dataDir, header, instETag, nil)
+//
+// keepAbsent (config sync's pass, for a route with no instance overlay):
+// when the file is absent and the render is empty, nothing is written and
+// the render counts as up to date. An absent file and an empty one give a
+// spawn the same environment (the activator reads a missing config env as
+// none), and an absent file is what every never-configured app's instances
+// already have. Writing the empty file would be a config change for every
+// running instance: a restart, a delivered revision and an ack, for a
+// bundle that only gained settings boxes read from the bucket, such as the
+// swap policy (Astra plan 6 R1 #1, plan Q3). The held render (RenderHeld)
+// passes false: a move's ack hashes the file it wrote.
+func renderExecConfig(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, dataDir, header, instETag string, keepAbsent bool) (execRender, error) {
+	return renderExecConfigBefore(ctx, work, rt, m, priv, dataDir, header, instETag, nil, keepAbsent)
 }
 
 // renderExecConfigBefore is renderExecConfig with before, when not nil,
 // called with the hex sha256 of the rendered bytes once they are known and
 // before the file is written or found up to date (RenderHeldBefore). An
 // error from it ends the render with nothing written.
-func renderExecConfigBefore(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, dataDir, header, instETag string, before func(string) error) (execRender, error) {
+//
+// before and keepAbsent are independent. before runs as soon as the bytes
+// are rendered, ahead of both the up-to-date check and the keepAbsent skip,
+// so it sees every render whatever becomes of the write: it is a witness of
+// what the render holds, not of what was written. Its only callers are held
+// renders (RenderHeldBefore), which pass keepAbsent=false and so never skip;
+// config sync passes before=nil and keepAbsent per its overlay. A caller
+// that someday passes both gets before called with the hash of an empty
+// render that was then deliberately not written.
+func renderExecConfigBefore(ctx context.Context, work hostwrite.Work, rt registry.Route, m *Manifest, priv *ecdh.PrivateKey, dataDir, header, instETag string, before func(string) error, keepAbsent bool) (execRender, error) {
 	path := ConfigEnvPath(dataDir, rt)
 	// A nested row's current file lives on tenant-owned ground, so its read
 	// goes through instancefs the same way its write below does: a plain
@@ -1396,6 +1418,9 @@ func renderExecConfigBefore(ctx context.Context, work hostwrite.Work, rt registr
 	}
 	if existed && bytes.Equal(cur, rendered) {
 		return out, nil // up to date — stay quiet on the periodic tick
+	}
+	if keepAbsent && !existed && len(rendered) == 0 {
+		return out, nil // absent, and nothing to put in it: as an unconfigured app's
 	}
 	id := renderedIdentity(rendered, true, rt.Environment != "", instETag != "")
 	out.id = id

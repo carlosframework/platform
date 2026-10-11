@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -166,5 +167,25 @@ func TestTheRolloutReportRidesThePrivateMetrics(t *testing.T) {
 	}
 	if b := CollectBox(nil, Probes{}, time.Now()); b.Metrics != nil {
 		t.Fatal("the flag off publishes no rollout block and no Metrics because of it")
+	}
+}
+
+// RouteServing is the build the agent started for each route (plan 5's
+// ServingVersion), carried beside RouteVersions, root's install stamp.
+func TestCollectBoxCarriesTheServingBuild(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "side.titogo.bab.sidecar.internal", Kind: "sidecar", Version: "v2", ServingVersion: "v1"},
+		{Host: "never.titogo.bab.sidecar.internal", Kind: "sidecar", Version: "v2"},
+		{Host: "alias.example.com", Platform: true, ServingVersion: "v9"},
+	}
+	b := CollectBox(routes, Probes{MachineID: "m"}, time.Now())
+	if b.Metrics == nil || b.Metrics.RouteServing["side.titogo.bab.sidecar.internal"] != "v1" {
+		t.Fatalf("RouteServing = %+v", b.Metrics)
+	}
+	if _, ok := b.Metrics.RouteServing["never.titogo.bab.sidecar.internal"]; ok {
+		t.Error("a route that never started has a serving build")
+	}
+	if _, ok := b.Metrics.RouteServing["alias.example.com"]; ok {
+		t.Error("a platform alias carries a serving build")
 	}
 }

@@ -34,7 +34,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-const appsUsage = `usage: carlos apps <create|place|build-probe|delete|restore|ttl|keep|list> [flags] <app>
+const appsUsage = `usage: carlos apps <create|place|build-probe|set|delete|restore|ttl|keep|list> [flags] <app>
 
   create --app <name> [flags]   claim a new app name in an account, through
                   the console API — the same claim the console's New app
@@ -82,6 +82,9 @@ const appsUsage = `usage: carlos apps <create|place|build-probe|delete|restore|t
                   deploy can print "live" over an old binary. Settable only
                   at claim time until now, which meant the fix was out of
                   reach of every app that already had the problem.
+
+  set <app> [--swap overlap|hold] [--swap-concurrency <n>]   how the app's
+                  running instances take a new build: see carlos apps set -h.
 
   delete [flags] <app>    move an app to the Trash: every route drops
                   (custom domains included), its name stays reserved, and it
@@ -148,6 +151,8 @@ func RunApps(args []string) {
 		runAppsPlace(args[1:])
 	case "build-probe":
 		runAppsBuildProbe(args[1:])
+	case "set":
+		runAppsSet(args[1:])
 	case "delete":
 		runAppsDelete(args[1:])
 	case "restore":

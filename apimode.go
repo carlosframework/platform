@@ -79,6 +79,10 @@ type apiSession struct {
 	// chooser): set by zero-arg deploy, whose ONE combined offer at the end
 	// of first-run resolution covers everything (spec: one save offer).
 	deferSaves bool
+	// shipSwap is the release's own swap demand for ship ("hold" or ""),
+	// set from --swap by runShip and runDeploy. A field for deferSaves'
+	// reason: ship has many callers and only those two take the flag.
+	shipSwap string
 }
 
 // resolveMode decides which mode the CLI is in. (nil, nil) means direct mode
@@ -405,6 +409,9 @@ type apiPromoteResult struct {
 	// yet), so deploy needs this fact on the no-op path too, not only on a
 	// fresh promotion.
 	Held bool `json:"held"`
+	// HeldUntil is when a held promotion lifts, RFC 3339, from a console
+	// that knows; "" from an older one.
+	HeldUntil string `json:"held_until"`
 }
 
 type apiShipResult struct {
@@ -971,13 +978,14 @@ func (s *apiSession) promote(ctx context.Context, a apiAcct, app, version, chann
 	}
 	if status == http.StatusOK {
 		var res struct {
-			Result string `json:"result"`
-			Held   bool   `json:"held"`
+			Result    string `json:"result"`
+			Held      bool   `json:"held"`
+			HeldUntil string `json:"held_until"`
 		}
 		if err := json.Unmarshal(body, &res); err != nil {
 			return apiPromoteResult{}, fmt.Errorf("promote: unreadable response: %w", err)
 		}
-		return apiPromoteResult{NoOp: res.Result == "noop", Held: res.Held}, nil
+		return apiPromoteResult{NoOp: res.Result == "noop", Held: res.Held, HeldUntil: res.HeldUntil}, nil
 	}
 	if status == http.StatusAccepted {
 		return apiPromoteResult{}, proposedFromBody(body)
@@ -3294,6 +3302,30 @@ type apiInstanceRecord struct {
 	// them, and then the CLI prints today's line.
 	RegionName string `json:"region_name,omitempty"`
 	RegionFrom string `json:"region_from,omitempty"`
+	// Rollout is the instance's rollout state from its box (zero-downtime
+	// spec §9.1; the console's rollout join). nil from an older console, and
+	// for a host whose box reports none (CARLOS_SWAP off, or a dark box):
+	// the deploy watch then watches the URL as it always did.
+	Rollout *apiRollout `json:"rollout"`
+}
+
+// apiRollout mirrors the console's rolloutView (internal/console/apiinstances.go).
+type apiRollout struct {
+	Box           string `json:"box"`
+	Installed     string `json:"installed"`
+	Serving       string `json:"serving"`
+	Good          string `json:"good"`
+	Awake         bool   `json:"awake"`
+	Attempt       string `json:"attempt"`
+	AttemptBuild  string `json:"attempt_build"`
+	HeldBy        string `json:"held_by"`
+	Reason        string `json:"reason"`
+	ConfigPending bool   `json:"config_pending"`
+	SchedulerIdle bool   `json:"scheduler_idle"`
+	// Unavailable is the box's reason code for being unable to arm its
+	// rollout scheduler. When set the box reports no per-host state: awake
+	// and scheduler_idle are meaningless false.
+	Unavailable string `json:"unavailable,omitempty"`
 }
 
 // apiUpstreamState mirrors status.UpstreamState's wire shape (internal/status)
@@ -4285,7 +4317,8 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 			Message       string          `json:"message,omitempty"`
 			Capabilities  json.RawMessage `json:"capabilities,omitempty"`
 			ProgramChange bool            `json:"program_change,omitempty"`
-		}{version, kind, label, notes, message, capsRaw, programChange})
+			Swap          string          `json:"swap,omitempty"`
+		}{version, kind, label, notes, message, capsRaw, programChange, s.shipSwap})
 		if err != nil {
 			return err
 		}
@@ -4313,6 +4346,9 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 	switch status {
 	case http.StatusCreated, http.StatusOK:
 		if err := checkCapabilitiesEcho(capsSet, body); err != nil {
+			return apiShipResult{}, err
+		}
+		if err := checkSwapEcho(s.shipSwap, body); err != nil {
 			return apiShipResult{}, err
 		}
 		// Decoded from the response, not echoed back from the version this
@@ -4379,6 +4415,24 @@ func checkCapabilitiesEcho(sent *caps.Set, body []byte) error {
 		return fmt.Errorf("ship: the console stored a capability block that differs from the one this command sent — sent %s, stored %s. "+
 			"The stored block is what boxes converge onto, so the release must not be promoted; update the console binary and ship again under a new version",
 			want, have)
+	}
+	return nil
+}
+
+const shipSwapNoEcho = "ship: this console predates --swap and stored the release without it, so it would swap in overlap mode. Nothing was promoted. Upgrade the console, then ship under a new version"
+
+// checkSwapEcho is checkCapabilitiesEcho's twin for the swap demand: a
+// console from before the field accepts the ship and drops the demand, and a
+// release stored without it swaps in overlap. Checked only when one was sent.
+func checkSwapEcho(sent string, body []byte) error {
+	if sent == "" {
+		return nil
+	}
+	var echo struct {
+		Swap string `json:"swap"`
+	}
+	if err := json.Unmarshal(body, &echo); err != nil || echo.Swap != sent {
+		return errors.New(shipSwapNoEcho)
 	}
 	return nil
 }

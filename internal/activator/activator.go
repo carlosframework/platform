@@ -2962,7 +2962,7 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 			// on its own terms, moves the worker onto another build.
 			a.mu.Unlock()
 			log.Printf("activator: WORKER %s failed to respawn (%s): %v — the sweep's crash restart takes it from here", host, why, err)
-			emitEvent(a.Logs, rt, "error", "sidecar could not be restarted — retrying")
+			emitEvent(a.Logs, rt, "error", "sidecar could not be restarted. retrying")
 		default:
 			e.proc = proc
 			e.workerToken = tok

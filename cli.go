@@ -391,6 +391,9 @@ func runInstances(args []string) {
 		case "set-environment":
 			runInstancesSetEnvironment(args[1:])
 			return
+		case "retry":
+			runInstancesRetry(args[1:])
+			return
 		}
 	}
 	fs := flag.NewFlagSet("instances", flag.ExitOnError)
@@ -2124,6 +2127,21 @@ func publicKey() ed25519.PublicKey {
 // stored manifest, BuiltAt included, so a test of the re-ship path pins it.
 var shipNow = time.Now
 
+const (
+	shipSwapFlagHelp = "hold: this release stops each instance before starting it, for a migration the previous build cannot share the database with"
+	shipBadSwap      = "--swap takes hold, or leave it off (%q is not a swap demand)"
+	shipHoldNote     = "  this release swaps in hold mode: each instance stops before the new build starts"
+)
+
+// validSwapFlag is --swap's client-side gate on ship and deploy (spec §4.2):
+// a release may demand hold, or nothing.
+func validSwapFlag(s string) error {
+	if s == "" || s == release.DemandHold {
+		return nil
+	}
+	return fmt.Errorf(shipBadSwap, s)
+}
+
 func runShip(args []string) {
 	fs := flag.NewFlagSet("ship", flag.ExitOnError)
 	messageFlags := addMutationMessageFlags(fs)
@@ -2137,6 +2155,7 @@ func runShip(args []string) {
 	label := fs.String("label", "", "one-line human label for this release (\"fixing modals\")")
 	notes := fs.String("notes", "", "changelog fragment for this release")
 	notesFile := fs.String("notes-file", "", "file holding the changelog fragment (mutually exclusive with --notes)")
+	swap := fs.String("swap", "", shipSwapFlagHelp)
 	programChange := fs.Bool("program-change", false, "accept that this release's Go main package differs from the app's previous release (recorded in the manifest)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
@@ -2145,7 +2164,7 @@ func runShip(args []string) {
 	// the target (release versioning spec, 2026-08-08). Everything else about
 	// this check is unchanged — an app and at least one file are still the
 	// minimum a ship can mean.
-	usage := "usage: carlos ship --app <a> [--version <sha>] [--label <one line>] [--notes <text> | --notes-file <file>] [--kind binary|static] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--capabilities <file.json>] [--program-change] <files-or-site-dir>"
+	usage := "usage: carlos ship --app <a> [--version <sha>] [--label <one line>] [--notes <text> | --notes-file <file>] [--kind binary|static] [--account <sqid-or-name>] [--account-id <sqid>] [--console <origin>] [--capabilities <file.json>] [--program-change] [--swap hold] <files-or-site-dir>"
 	if fs.NArg() == 0 {
 		log.Fatal(usage)
 	}
@@ -2170,6 +2189,9 @@ func runShip(args []string) {
 	// inside release.Ship, API mode again in the console, but neither of
 	// those is where a human is standing.
 	if err := release.ValidateLabelNotes(*label, noteText); err != nil {
+		log.Fatal(err)
+	}
+	if err := validSwapFlag(*swap); err != nil {
 		log.Fatal(err)
 	}
 
@@ -2223,6 +2245,7 @@ func runShip(args []string) {
 				log.Fatal(err)
 			}
 		}
+		sess.shipSwap = *swap
 		if _, err := runShipAPI(sess, acct, fs, app2, *ver, *kind, *target, *label, noteText, capsSet, false, *programChange, message); err != nil {
 			log.Fatal(err)
 		}
@@ -2308,6 +2331,8 @@ func runShip(args []string) {
 		// nil when --capabilities was not given: omitempty then keeps the
 		// manifest bytes byte-identical to what this verb wrote yesterday.
 		Capabilities: capsSet,
+		// "" when --swap was not given: omitempty keeps the bytes as before.
+		Swap: *swap,
 	}
 	// The wrong-program rule, shared with the console's API door: refuse a
 	// release whose Go main package differs from the app's previous release
@@ -2328,6 +2353,9 @@ func runShip(args []string) {
 		log.Fatal(err)
 	}
 	fmt.Fprintf(stdout, "%s %s %s (%d artifacts)\n", colorFor(stdout).ok("shipped"), *app, shipVersion, len(files))
+	if *swap == release.DemandHold {
+		mutedf(stdout, shipHoldNote)
+	}
 }
 
 // readCapabilities is the ship-time declaration surface: a file holding
@@ -2471,6 +2499,9 @@ func runShipAPI(sess *apiSession, acct apiAcct, fs *flag.FlagSet, app, ver, kind
 		mutedf(stdout, "already shipped %s %s — identical content, nothing to do\n", app, res.Version)
 	} else {
 		fmt.Fprintf(stdout, "%s %s %s\n", colorFor(stdout).ok("shipped"), app, res.Version)
+	}
+	if sess.shipSwap == release.DemandHold {
+		mutedf(stdout, shipHoldNote)
 	}
 	// res carries more than the print above needs: BuildProbe is the app's
 	// build-report path, which `carlos deploy` turns into its watch's exit

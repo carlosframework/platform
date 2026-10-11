@@ -40,9 +40,9 @@ const (
 // a member through the activator's "wake failed:" event, so it names the
 // missing fact and never the raw error, which goes to the agent's log.
 var refuseTexts = map[string]string{
-	rolloutNoStore:        "overlap swaps are on but the deploy store is unavailable",
-	rolloutNoReleaseKey:   "overlap swaps are on but the release key is unavailable",
-	rolloutBookUnreadable: "overlap swaps are on but the failure book is unreadable",
+	rolloutNoStore:        "this box cannot start instances right now: the deploy store is unavailable",
+	rolloutNoReleaseKey:   "this box cannot start instances right now: the release key is unavailable",
+	rolloutBookUnreadable: "this box cannot start instances right now: its record of failed builds cannot be read",
 }
 
 var rolloutMgr atomic.Pointer[rollout.Manager]
@@ -500,7 +500,7 @@ func rolloutStatusProbe() *status.RolloutReport {
 // rolloutRestartRefused is the RestartError an awake managed host's config
 // ack carries while managed starts are refused. It is fixed text: the cause
 // goes to the agent's log, never to the member (plan 6 words it).
-const rolloutRestartRefused = "restart refused: rolling restarts are unavailable on this box"
+const rolloutRestartRefused = "restart refused: this box cannot restart instances right now"
 
 // managedAwake reports whether host is a managed exec instance the activator
 // has a live entry for (waking, awake or stopping, as Owns counts them), so

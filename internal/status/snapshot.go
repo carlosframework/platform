@@ -460,6 +460,12 @@ type BoxMetrics struct {
 	// no versioned route, same "absent, not empty" rule as the rest of this
 	// block.
 	RouteVersions map[string]string `json:"route_versions,omitempty"`
+	// RouteServing is host -> the build the agent last started for that
+	// route (registry ServingVersion, zero-downtime plan 5), for this box's
+	// own non-platform routes that have one. RouteVersions is root's install
+	// stamp and can name a build nothing runs yet; this is what runs. Private
+	// and omitted when empty, for RouteVersions' reasons.
+	RouteServing map[string]string `json:"route_serving,omitempty"`
 	// Upstreams is the box's per-upstream probe table, route host -> the
 	// UpstreamState of each addr behind it (multi-upstream routes only; a
 	// single-addr route with no health config is never probed and never
@@ -775,6 +781,10 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	// box's Metrics attachment check below sees exactly "nothing to report"
 	// rather than a present-but-empty map.
 	var routeVersions map[string]string
+	// routeServing is plan 5's ServingVersion: host -> the build the agent
+	// last started, for this box's own non-platform routes that have one.
+	// Same nil-until-first-entry convention as routeVersions.
+	var routeServing map[string]string
 	// aliasReadings is issue #151's Metrics.Aliases source. Declared here,
 	// above the route loop, so the route loop below (a first-route claim's
 	// ROUTE readings) and the p.Aliases loop after it (genuine alias rows)
@@ -802,6 +812,12 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 				routeVersions = map[string]string{}
 			}
 			routeVersions[r.Host] = r.Version
+		}
+		if r.ServingVersion != "" {
+			if routeServing == nil {
+				routeServing = map[string]string{}
+			}
+			routeServing[r.Host] = r.ServingVersion
 		}
 		if r.Kind != "static" && r.DBPath != "" && p.DBBytes != nil {
 			if n := p.DBBytes(r.DBPath); n != nil {
@@ -924,7 +940,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	if p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
 		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" ||
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
-		len(routeVersions) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 ||
+		len(routeVersions) > 0 || len(routeServing) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 ||
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil {
 		box.Metrics = &BoxMetrics{
@@ -947,6 +963,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			InstanceID:    p.InstanceID,
 			Alerts:        p.Alerts,
 			RouteVersions: routeVersions,
+			RouteServing:  routeServing,
 			Aliases:       aliasReadings,
 			// Carried through as the prober handed it over: proberSet.State
 			// already returns a fresh copy per call, so there is nothing here

@@ -1006,9 +1006,10 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		// sends the client off to watch for an adopt that is a day away —
 		// exactly the false failure this field exists to prevent. Nothing is
 		// announced here (no bump): the pointer did not move.
-		writeJSON(w, http.StatusOK, map[string]any{
-			"result": "noop", "held": s.channelHeld(ctx, pipe, acct.Sqid, app, channel),
-		})
+		heldNow := s.channelHeld(ctx, pipe, acct.Sqid, app, channel)
+		out := map[string]any{"result": "noop", "held": heldNow}
+		s.addHeldUntil(ctx, out, heldNow, pipe, acct.Sqid, app, channel)
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
 	s.auditActivity(acct, app, addr, Activity{
@@ -1016,10 +1017,26 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		Detail: "promoted " + version + " to " + channel + " (cli)",
 	})
 	s.bumpSerial(ctx)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"result": "promoted", "from": res.From, "to": res.To, "noop": false,
-		"held": s.channelHeld(ctx, pipe, acct.Sqid, app, channel),
-	})
+	heldNow := s.channelHeld(ctx, pipe, acct.Sqid, app, channel)
+	out := map[string]any{"result": "promoted", "from": res.From, "to": res.To, "noop": false, "held": heldNow}
+	s.addHeldUntil(ctx, out, heldNow, pipe, acct.Sqid, app, channel)
+	writeJSON(w, http.StatusOK, out)
+}
+
+// addHeldUntil says when a held promotion lifts (spec §9.1: "held: a bake
+// hold, with the time it lifts"): the pointer's promotion time plus the
+// channel's window. A box starts its window when it first sees the build, a
+// few seconds later, so the CLI says "about". Omitted when nothing is held or
+// the pointer will not read; the CLI then prints its old line.
+func (s *Server) addHeldUntil(ctx context.Context, out map[string]any, held bool, p *release.Pipeline, acct, app, channel string) {
+	if !held {
+		return
+	}
+	cur, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct, app, channel)
+	if err != nil {
+		return
+	}
+	out["held_until"] = cur.PromotedAt.Add(holdWindow(p, channel)).UTC().Format(time.RFC3339)
 }
 
 // channelHeld answers the CLI's next question without a second round trip: is
@@ -1889,6 +1906,9 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		// the app's previous release. Absent from every request a CLI shipped
 		// before the flag existed, which then meets the refusal below.
 		ProgramChange bool `json:"program_change,omitempty"`
+		// Swap is the release's own demand (zero-downtime spec §4.2): "hold"
+		// or absent. ADDITIVE: absent from every request without --swap.
+		Swap string `json:"swap,omitempty"`
 	}
 	// The budget is release.MaxNotesLen — the biggest single field the meta
 	// part now carries — plus 8KiB of headroom for everything else in it:
@@ -1974,6 +1994,9 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusBadRequest, capsRefusal(err))
 			return
 		}
+	}
+	if refuseBadSwap(w, meta.Swap) {
+		return
 	}
 	maxParts := apiShipMaxPartsBinary
 	if meta.Kind == "static" {
@@ -2137,6 +2160,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		Capabilities: declared, // nil when the meta part carried no key
 		Label:        meta.Label,
 		Notes:        meta.Notes,
+		Swap:         meta.Swap,
 	}
 	// Longer than the other CLI doors' 15-20s: this one moves real bytes —
 	// up to apiShipMaxBytes of them — into the bucket, not a handful of
@@ -2180,6 +2204,9 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 				"version "+ver+" was already shipped with different capabilities — versions are immutable; ship under a new version")
 			return
 		}
+		if refuseSwapConflict(w, existing.Swap, meta.Swap, ver) {
+			return
+		}
 		// Identical content already shipped: answer success without
 		// writing anything — calling release.Ship again would only
 		// rediscover this the slow way, and would in fact trip its OWN
@@ -2195,6 +2222,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		// above, and echoing what is ON RECORD is the honest answer to "what
 		// did this version end up declaring".
 		addCapabilitiesEcho(body, existing.Capabilities)
+		addSwapEcho(body, existing.Swap)
 		addBuildProbe(body, probe)
 		writeJSON(w, http.StatusOK, body)
 		return
@@ -2249,6 +2277,7 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	}
 	body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
 	addCapabilitiesEcho(body, m.Capabilities)
+	addSwapEcho(body, m.Swap)
 	addBuildProbe(body, probe)
 	writeJSON(w, http.StatusCreated, body)
 }

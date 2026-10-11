@@ -366,13 +366,12 @@ func runSidecarsCreate(args []string) {
 	mutedf(stdout, "  an always-on one (hibernate: false in the app's sidecar settings) starts as soon as the row lands")
 }
 
-// sidecarVersionCell renders `ls`'s VERSION column: the raw running version
-// when the sidecar has reported one via /v1/ready, or the literal
-// "unknown" when it never has — the honesty rule this branch was built
-// around (design §9.2, binding on this task): a stamp that overclaims is
-// worse than an absent one, so this must NEVER render the record's own
-// Channel (the desired version) as a stand-in for a version nobody has
-// confirmed is actually running.
+// sidecarVersionCell renders `ls`'s VERSION column: the build the agent
+// last started for the sidecar, or the literal "unknown" when it never has
+// — the honesty rule this branch was built around (design §9.2, binding on
+// this task): a stamp that overclaims is worse than an absent one, so this
+// must NEVER render the record's own Channel (the desired version) as a
+// stand-in for a version nobody has confirmed is actually running.
 func sidecarVersionCell(running string) string {
 	if running == "" {
 		return "unknown"

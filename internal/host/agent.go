@@ -2298,6 +2298,11 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// GET per tick. See restartSeed for why the baseline cannot wait for the
 	// first request to establish itself.
 	restartMem := newRestartMemory()
+	// `carlos instances retry` (zero-downtime spec §8.4) reaches the rollout
+	// manager through the narrowed-restart log; nil while it is not armed.
+	if m := armedRollout(); m != nil {
+		restartMem.retryHost = m.RetryHost
+	}
 	restartSeed(ctx, reg, store, dd, restartMem)
 	restartBounce := bounceFn(svc)
 	restartWake := wakeFn(svc)

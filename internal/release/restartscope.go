@@ -71,6 +71,13 @@ const (
 	RestartScopeHost        = "host"
 	RestartScopeEnvironment = "environment"
 	RestartScopeApp         = "app"
+
+	// RestartScopeRetry is `carlos instances retry <host>` (zero-downtime spec
+	// §8.4): Value is the host whose failure hold to clear. It is NOT a
+	// restart. Selects does not understand it, so a box built before it
+	// steps over it, and a box built after it hands it to the rollout manager
+	// instead of cycling anything (internal/host/restartscope.go).
+	RestartScopeRetry = "retry"
 )
 
 // restartScopeKeep bounds the log. Entries older than the last few dozen are
@@ -153,7 +160,7 @@ func (sc RestartScope) Selects(rt registry.Route) (selected, understood bool) {
 // answered a typo with what exists.
 func ValidRestartScope(sc RestartScope) error {
 	switch sc.Kind {
-	case RestartScopeHost, RestartScopeEnvironment:
+	case RestartScopeHost, RestartScopeEnvironment, RestartScopeRetry:
 	default:
 		return fmt.Errorf("restart scope: unknown kind %q", sc.Kind)
 	}

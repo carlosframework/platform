@@ -44,7 +44,7 @@ type wakeInputs struct {
 // so it names the build only. A box that declined CARLOS_SWAP=overlap but
 // honours the failure records refuses with the same words (internal/host).
 func HeldDownRefusal(build string) string {
-	return "build " + build + " failed in hold mode on this instance; recovery is explicit"
+	return fmt.Sprintf("build %s failed in hold mode on this instance, so it stays down until you roll back or retry the build", build)
 }
 
 // decideWake is spec §8.2's "when the wake picks a build", as a pure
@@ -96,7 +96,7 @@ func decideWake(in wakeInputs) (activator.WakePlan, error) {
 		if hasGood {
 			return recovery, err
 		}
-		return activator.WakePlan{Refuse: "build " + installed + " is not staged correctly on this box"}, err
+		return activator.WakePlan{Refuse: fmt.Sprintf("build %s is not staged correctly on this box", installed)}, err
 	}
 	mode := AttemptMode(in.Policy, demand)
 	plan := activator.WakePlan{Boot: release.StagedIdentity{Version: installed, StagedPath: path, Digest: digest, Demand: demand},
@@ -141,7 +141,7 @@ func decideHoldRan(in wakeInputs, mark HoldRan, hasGood bool, recovery activator
 	if err != nil {
 		// A staging refusal cannot boot the good build instead here, as it
 		// does for an instance with no marker: that would be the fallback.
-		return activator.WakePlan{Refuse: "build " + installed + " is not staged correctly on this box"}, err
+		return activator.WakePlan{Refuse: fmt.Sprintf("build %s is not staged correctly on this box", installed)}, err
 	}
 	mode := AttemptMode(in.Policy, demand)
 	if installed == mark.Build {
@@ -197,7 +197,7 @@ func (m *Manager) Plan(ctx context.Context, rt registry.Route) (plan activator.W
 		// hold that went down, or a swap whose entry stopped under it, is
 		// recorded by done() before anything wakes the instance, so no wake
 		// can boot the good build ahead of a hold-down record.
-		return activator.WakePlan{Refuse: "an attempt is still running for this instance"}
+		return activator.WakePlan{Refuse: "this instance is still moving to another build"}
 	}
 	if rt.Version == "" {
 		// A cold managed host (spec §6.4, §8.4): its build is installed and
@@ -302,9 +302,9 @@ func (m *Manager) planCheck(rt registry.Route, plan activator.WakePlan) func(bui
 	boot := plan.Boot.Version
 	hasGood := rt.GoodVersion != "" && rt.GoodDigest != ""
 	// The texts reach the member's "wake failed" event (memberSafeWakeReason
-	// passes a planned wake's error through), so they are existing words.
+	// passes a planned wake's error through).
 	held := func(build string) error {
-		return fmt.Errorf("build %s is held by a failure recorded since the wake was planned", build)
+		return fmt.Errorf("build %s failed on this box while this instance was starting, so it was not started", build)
 	}
 	return func(build string) error {
 		if mark, ok := holdRanFor(m.d.Book, acct, app, host); ok {

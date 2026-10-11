@@ -15,7 +15,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -87,11 +86,12 @@ func runDeploy(args []string) {
 	temporary := fs.Bool("temporary", false, "create a new temporary app for this static site: named tmp-..., it moves to the Trash after --ttl and is purged 3 days later") // C11.21
 	ttlFlag := fs.String("ttl", "", "how long a temporary app lives, 1h to 30d (default 7d); implies --temporary")                                                           // C11.22
 	regionFlag := fs.String("region", "", flagRegionDeploy)
+	swap := fs.String("swap", "", shipSwapFlagHelp)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	usage := "usage: carlos deploy --app <a> [--version <sha>] [--kind binary|static] [--target linux-arm64] " +
 		"[--account <sqid-or-name>] [--account-id <sqid>] [--console <origin> | -d <destination>] [--capabilities <file.json>] " +
-		"[--channel <ch>] [--host <host>] [--region <code>] [--label <text>] [--notes <text>] [--temporary] [--ttl 7d] [--timeout 120s] <files-or-site-dir>\n" + // C11.23
+		"[--channel <ch>] [--host <host>] [--region <code>] [--label <text>] [--notes <text>] [--swap hold] [--temporary] [--ttl 7d] [--timeout 120s] <files-or-site-dir>\n" + // C11.23
 		"or, in a project with saved defaults (or at a terminal, to create them): carlos deploy [-d <destination>]"
 	temp, ttl, terr := temporaryDeployFlags(*temporary, flagWasSet(fs, "ttl"), *ttlFlag, *hostFlag, flagWasSet(fs, "kind"), *kind, fs.NArg())
 	if terr != nil {
@@ -110,6 +110,9 @@ func runDeploy(args []string) {
 	if err := deployPreflight(".", flagWasSet(fs, "version")); err != nil {
 		log.Fatal(err)
 	}
+	if err := validSwapFlag(*swap); err != nil {
+		log.Fatal(err)
+	}
 	// A bad capability file is still refused before anything ships — but the
 	// app name may be left to resolution now, so with an omitted --app the
 	// read happens again once the name is known (ship's rule).
@@ -124,6 +127,7 @@ func runDeploy(args []string) {
 	sess := requireDeployAPISession(*consoleFlag) // API-mode only: member verb
 	sess.deferSaves = true                        // deploy makes ONE combined save offer, below
 	printUsing(stdout, sess)                      // printed HERE, once: runShipAPI's own banner is suppressed below
+	sess.shipSwap = *swap
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	ctx := context.Background()
 
@@ -357,7 +361,7 @@ func runDeploy(args []string) {
 	}
 	fmt.Fprintf(stdout, "%s %s %s -> %s\n", colorFor(stdout).ok("promoted"), *app, *ver, channel)
 	if res.Held {
-		mutedf(stdout, "%s is a production app: the %s bake window applies — the fleet adopts when it expires; console fast-track if this is an emergency\n", *app, channel)
+		mutedf(stdout, "%s\n", deployHeldLine(*app, channel, res.HeldUntil, time.Now()))
 		return // exit 0: the writes succeeded, the hold is policy (spec §6.6)
 	}
 	if len(hosts) == 0 {
@@ -404,54 +408,41 @@ func runDeploy(args []string) {
 			probe = ""
 		}
 	}
-	if probe != "" {
-		mutedf(stdout, "watching %s for the build %s reports itself\n", probe, *app)
-	} else {
-		// Said out loud, every time, because the silence is what the bug was
-		// made of (discussion #13). With no probe this watch can only ask
-		// the ROUTER what release was adopted; it cannot ask the process
-		// what it is running. A deploy that goes green here has proved that
-		// adoption happened, not that anything restarted — and an app whose
-		// instance failed to cycle looks identical. It is a one-line fix
-		// per app, so the line names it rather than describing the problem
-		// and leaving the reader to find the verb.
-		mutedf(stdout, "watching the X-Carlos-Version header: it reports the release ADOPTED, not the build running\n")
-		// The advisory below assumes a process to probe. A static route has
-		// none — no /api/version, no exec child to cycle — so the suggested
-		// command would only teach the operator to configure a probe that
-		// 404s, which then fails and times out every future `carlos deploy`
-		// for that site. Static deploys get the line above (still true: the
-		// header reports adoption, not a running build) and stop there.
-		if !staticDeploy {
-			mutedf(stdout, "  a probe proves the process actually cycled — carlos apps build-probe --app %s /api/version\n", *app)
+	if staticDeploy {
+		// A static route has no box rollout to follow (no process, no
+		// scheduler), so it keeps the URL watch and its DNS guidance
+		// exactly as before.
+		printWatchNote(probe, true, *app)
+		targets := make([]watchTarget, 0, len(hosts))
+		for _, h := range hosts {
+			targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Probe: probe})
 		}
-	}
-	targets := make([]watchTarget, 0, len(hosts))
-	for _, h := range hosts {
-		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Probe: probe})
-	}
-	diag := &watchDiagnostics{
-		// A timed-out host's wake reason, from the platform log stream —
-		// scoped tight (one host, errors only, the watch's own recent past)
-		// so a diagnosis this may print was caused by THIS deploy, not an
-		// incident from earlier in the day.
-		wakeReason: func(host string) string {
-			q := url.Values{"stream": {"platform"}, "level": {"error"},
-				"host": {host}, "since": {"15m"}, "limit": {"1"}}
-			res, err := sess.logsGet(ctx, acct, *app, q)
-			if err != nil || len(res.Records) == 0 {
-				return ""
+		if err := watchVersion(stdout, targets, *ver, *timeout, 2*time.Second, deployDiagnostics(ctx, sess, acct, *app)); err != nil {
+			if *hostFlag != "" && isConnectionClassFailure(err) {
+				failDeployDNSGuidance(ctx, sess, acct, *app, *hostFlag)
 			}
-			return res.Records[len(res.Records)-1].Msg
-		},
-		logsHint: fmt.Sprintf("carlos logs --app %s --account %s --stream platform", *app, acct.Seg),
-	}
-	if err := watchVersion(stdout, targets, *ver, *timeout, 2*time.Second, diag); err != nil {
-		if staticDeploy && *hostFlag != "" && isConnectionClassFailure(err) {
-			failDeployDNSGuidance(ctx, sess, acct, *app, *hostFlag)
+			log.Fatalf("deploy: %v", err)
 		}
+		return
+	}
+	// An instance deploy follows each box's rollout of the build (spec §9.1,
+	// deploywatch.go), and is today's URL watch when no box reports one.
+	if err := watchDeployed(ctx, sess, acct, *app, *ver, channel, hosts, probe, *timeout); err != nil {
 		log.Fatalf("deploy: %v", err)
 	}
+}
+
+const deployHeldUntil = "%s is held by the %s bake window until about %s, then the fleet installs it. Fast-track it in the console if this is an emergency"
+
+// deployHeldLine is what `carlos deploy` says when the promote it made is
+// held by the channel's bake window (spec §6.6). The console's held_until,
+// when present and still ahead of now, is named in the operator's own zone
+// (R9); otherwise the line is today's, byte for byte.
+func deployHeldLine(app, channel, heldUntil string, now time.Time) string {
+	if t, err := time.Parse(time.RFC3339, heldUntil); err == nil && t.After(now) {
+		return fmt.Sprintf(deployHeldUntil, app, channel, t.Local().Format("Mon 2 Jan 15:04 MST"))
+	}
+	return fmt.Sprintf("%s is a production app: the %s bake window applies — the fleet adopts when it expires; console fast-track if this is an emergency", app, channel)
 }
 
 // defaultDeployTimeout is how long --timeout watches a URL before failing,
@@ -1490,93 +1481,8 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 			wg.Add(1)
 			go func(i int, t watchTarget) {
 				defer wg.Done()
-				n := attempt.Add(1)
-				// The cache-buster rides BOTH legs. The edge caches a proxied
-				// 2xx — body included — for up to 5 minutes, longer than this
-				// function's own default timeout, so an un-busted probe poll
-				// could sit on one stale hit for the whole watch and report a
-				// healthy deploy as failed.
-				path := "/"
-				if t.Probe != "" {
-					path = t.Probe
-				}
-				url := fmt.Sprintf("%s%s?carlos-deploy-probe=%d", t.Origin, path, n)
-				resp, err := client.Get(url)
-				if err != nil {
-					results[i] = result{diag: "unreachable: " + err.Error()}
-					return
-				}
-				if t.Probe != "" {
-					// The app's own process answers here, so the body IS the
-					// truth — no header/route-row disagreement to reconcile
-					// the way the header path has to. Read a bounded amount:
-					// this is a health endpoint, and a target that answers
-					// with a stream is misconfigured, not something to buffer.
-					b, rerr := io.ReadAll(io.LimitReader(resp.Body, 4096))
-					resp.Body.Close()
-					if rerr != nil {
-						results[i] = result{diag: "probe unreadable: " + rerr.Error()}
-						return
-					}
-					got := strings.TrimSpace(string(b))
-					if resp.StatusCode/100 != 2 {
-						// Same rule as the header leg's 502 case: the right
-						// build in a crash loop is not a live deploy.
-						results[i] = result{diag: fmt.Sprintf("%s answered HTTP %d: %q", path, resp.StatusCode, got)}
-						return
-					}
-					// Whole-token, never substring: abc123 must not satisfy a
-					// watch for abc1234, and short git shas collide like that
-					// in practice.
-					for _, f := range strings.Fields(got) {
-						if f == ver {
-							results[i] = result{live: true}
-							return
-						}
-					}
-					// Naming the body is what makes the ldflags trap
-					// self-diagnosing: a binary linked without
-					// -X …/internal/version.Build reports "dev" forever, so a
-					// perfectly healthy roll fails its watch — and "timed out"
-					// would send the operator hunting the wrong thing, while
-					// `reports "ok dev", waiting for abc1234` says what to fix.
-					results[i] = result{diag: fmt.Sprintf("%s reports %q, waiting for %s", path, got, ver)}
-					return
-				}
-				io.CopyN(io.Discard, resp.Body, 4096)
-				resp.Body.Close()
-				got := resp.Header.Get("X-Carlos-Version")
-				switch {
-				case got == ver && resp.StatusCode/100 == 2:
-					results[i] = result{live: true}
-				case got == ver:
-					// The edge stamps X-Carlos-Version before proxying to the
-					// origin, so a tenant that dies on boot can still answer
-					// with the new version header attached to a non-2xx (a 502,
-					// most commonly). That is the new build in a crash loop, not
-					// a live deploy, so the success arm has to gate on status
-					// too — matching the header alone let a dead tenant exit 0.
-					results[i] = result{diag: fmt.Sprintf("serving %s but HTTP %d — the app is failing", ver, resp.StatusCode)}
-				case got == "" && resp.StatusCode/100 != 2:
-					// A non-2xx with no header is not an old edge — it is an edge
-					// that answered and had nothing good to serve: an activator
-					// 503 because the wake failed or timed out, or a 404 because
-					// the route has not been minted yet. (A 502 from a tenant
-					// that died on boot carries the version header — the edge
-					// stamps it before proxying — so that shape lands in the
-					// case above, not here.) Reporting those as "edge predates
-					// this feature — the hourly pass will adopt it" sends the
-					// operator off to wait for a pass that will not help (review
-					// finding 2): the status code is the diagnostic, so print it.
-					results[i] = result{diag: fmt.Sprintf("not serving (HTTP %d) — instance failing to wake, or route not live yet", resp.StatusCode)}
-				case got == "":
-					// 2xx and no header: something IS being served here, it just
-					// isn't stamped — the only shape that really is an edge from
-					// before X-Carlos-Version existed.
-					results[i] = result{diag: "no X-Carlos-Version header (edge predates this feature — the hourly pass will adopt it)"}
-				default:
-					results[i] = result{diag: "still serving " + got}
-				}
+				live, d := checkTarget(client, t, ver, attempt.Add(1))
+				results[i] = result{live: live, diag: d}
 			}(i, t)
 		}
 		wg.Wait()
@@ -1620,6 +1526,94 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 			return errors.New(b.String())
 		}
 		time.Sleep(interval)
+	}
+}
+
+// checkTarget is one poll of one target: watchVersion's per-target body,
+// lifted out so the rollout watch (deploywatch.go) polls a host its box does
+// not report on exactly as this watch always has. n is the poll's
+// cache-buster, distinct for every poll of the watch.
+func checkTarget(client *http.Client, t watchTarget, ver string, n int64) (live bool, diag string) {
+	// The cache-buster rides BOTH legs. The edge caches a proxied
+	// 2xx — body included — for up to 5 minutes, longer than this
+	// function's own default timeout, so an un-busted probe poll
+	// could sit on one stale hit for the whole watch and report a
+	// healthy deploy as failed.
+	path := "/"
+	if t.Probe != "" {
+		path = t.Probe
+	}
+	url := fmt.Sprintf("%s%s?carlos-deploy-probe=%d", t.Origin, path, n)
+	resp, err := client.Get(url)
+	if err != nil {
+		return false, "unreachable: " + err.Error()
+	}
+	if t.Probe != "" {
+		// The app's own process answers here, so the body IS the
+		// truth — no header/route-row disagreement to reconcile
+		// the way the header path has to. Read a bounded amount:
+		// this is a health endpoint, and a target that answers
+		// with a stream is misconfigured, not something to buffer.
+		b, rerr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		if rerr != nil {
+			return false, "probe unreadable: " + rerr.Error()
+		}
+		got := strings.TrimSpace(string(b))
+		if resp.StatusCode/100 != 2 {
+			// Same rule as the header leg's 502 case: the right
+			// build in a crash loop is not a live deploy.
+			return false, fmt.Sprintf("%s answered HTTP %d: %q", path, resp.StatusCode, got)
+		}
+		// Whole-token, never substring: abc123 must not satisfy a
+		// watch for abc1234, and short git shas collide like that
+		// in practice.
+		for _, f := range strings.Fields(got) {
+			if f == ver {
+				return true, ""
+			}
+		}
+		// Naming the body is what makes the ldflags trap
+		// self-diagnosing: a binary linked without
+		// -X …/internal/version.Build reports "dev" forever, so a
+		// perfectly healthy roll fails its watch — and "timed out"
+		// would send the operator hunting the wrong thing, while
+		// `reports "ok dev", waiting for abc1234` says what to fix.
+		return false, fmt.Sprintf("%s reports %q, waiting for %s", path, got, ver)
+	}
+	io.CopyN(io.Discard, resp.Body, 4096)
+	resp.Body.Close()
+	got := resp.Header.Get("X-Carlos-Version")
+	switch {
+	case got == ver && resp.StatusCode/100 == 2:
+		return true, ""
+	case got == ver:
+		// The edge stamps X-Carlos-Version before proxying to the
+		// origin, so a tenant that dies on boot can still answer
+		// with the new version header attached to a non-2xx (a 502,
+		// most commonly). That is the new build in a crash loop, not
+		// a live deploy, so the success arm has to gate on status
+		// too — matching the header alone let a dead tenant exit 0.
+		return false, fmt.Sprintf("serving %s but HTTP %d — the app is failing", ver, resp.StatusCode)
+	case got == "" && resp.StatusCode/100 != 2:
+		// A non-2xx with no header is not an old edge — it is an edge
+		// that answered and had nothing good to serve: an activator
+		// 503 because the wake failed or timed out, or a 404 because
+		// the route has not been minted yet. (A 502 from a tenant
+		// that died on boot carries the version header — the edge
+		// stamps it before proxying — so that shape lands in the
+		// case above, not here.) Reporting those as "edge predates
+		// this feature — the hourly pass will adopt it" sends the
+		// operator off to wait for a pass that will not help (review
+		// finding 2): the status code is the diagnostic, so print it.
+		return false, fmt.Sprintf("not serving (HTTP %d) — instance failing to wake, or route not live yet", resp.StatusCode)
+	case got == "":
+		// 2xx and no header: something IS being served here, it just
+		// isn't stamped — the only shape that really is an edge from
+		// before X-Carlos-Version existed.
+		return false, "no X-Carlos-Version header (edge predates this feature — the hourly pass will adopt it)"
+	default:
+		return false, "still serving " + got
 	}
 }
 

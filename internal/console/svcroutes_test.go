@@ -78,7 +78,7 @@ import (
 var (
 	mintDoors   = []string{"/instance-token", "/door-keys", "/api/cli/services/", "/email/credentials"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
-	policyDoors = []string{"/instances-manifest", "/{app}/updates", "/{app}/routes", "/email/pause", "/build-probe"}
+	policyDoors = []string{"/instances-manifest", "/{app}/updates", "/{app}/routes", "/email/pause", "/build-probe", "/{app}/swap"}
 	systemDoors = []string{"/api/cli/system/"}
 )
 
@@ -211,6 +211,11 @@ var closedDoors = []string{
 	// over a process that never cycled, which is the precise failure the
 	// probe exists to prevent. Setting it is a person's one-time act.
 	"POST /api/cli/apps/{account}/{app}/build-probe",
+	// The swap policy (zero-downtime spec §4.1, §11): whether a release runs
+	// beside the previous build on the instance's database. "Changed only by
+	// app members": a credential the app holds must not choose what its own
+	// migrations run beside.
+	"PUT /api/cli/apps/{account}/{app}/swap",
 	// The sidecar manifest, shut for the instances manifest's reason and one
 	// of its own. It is standing policy — which domain, pool, regions and
 	// channel a sidecar may ever come up on — and it also carries `args`,
@@ -935,8 +940,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 52 {
-		t.Errorf("walked %d closed doors, want all %d (and 52 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, the layout read, the activation-cancel door, seven system doors, two deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, and four store-entitlement doors)",
+	if seen != len(closedDoors) || seen != 53 {
+		t.Errorf("walked %d closed doors, want all %d (and 53 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, the live tenancy read, the layout read, the activation-cancel door, seven system doors, two deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, and four store-entitlement doors)",
 			seen, len(closedDoors))
 	}
 }

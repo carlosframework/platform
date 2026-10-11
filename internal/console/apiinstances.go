@@ -195,6 +195,11 @@ type instanceListRecord struct {
 	// box has sized it: not minted yet, no database file yet, or a route
 	// whose database lives somewhere the platform does not know about.
 	DBBytes *int64 `json:"db_bytes,omitempty"`
+	// Rollout is this host's rollout as its box last reported it
+	// (zero-downtime spec §9.1), joined under StagedVersion's staleness rule.
+	// Absent when no fresh box reports one: a box from before plan 5, one
+	// with CARLOS_SWAP off, or one gone dark. The deploy watch reads it.
+	Rollout *rolloutView `json:"rollout,omitempty"`
 }
 
 // instanceHealth computes each record host's health word the same way the
@@ -331,8 +336,48 @@ func (s *Server) healthByHost(ctx context.Context, routeFor map[string]registry.
 // disagreement no reader could diagnose.
 type boxJoin struct {
 	versions  map[string]string
+	serving   map[string]string
 	upstreams map[string][]status.UpstreamState
 	dbBytes   map[string]int64
+	rollouts  map[string]rolloutView
+}
+
+// rolloutView is one host's rollout as a member sees it. account and app are
+// the report's own, kept so the join can refuse to cross tenants (rollout).
+type rolloutView struct {
+	Box           string `json:"box"`
+	Installed     string `json:"installed"`
+	Serving       string `json:"serving,omitempty"`
+	Good          string `json:"good,omitempty"`
+	Awake         bool   `json:"awake"`
+	Attempt       string `json:"attempt,omitempty"`
+	AttemptBuild  string `json:"attempt_build,omitempty"`
+	HeldBy        string `json:"held_by,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	ConfigPending bool   `json:"config_pending,omitempty"`
+	// SchedulerIdle is the box's scheduler for this app: nothing queued,
+	// running or settling, first-wake observations included (spec §9.1's
+	// "a box is done" half).
+	SchedulerIdle bool `json:"scheduler_idle"`
+	// Unavailable is the reason code a box gives for being unable to arm its
+	// rollout scheduler (RolloutReport.Unavailable). When set, the view is
+	// only Box, Installed and this: the box reports no per-host state.
+	Unavailable  string `json:"unavailable,omitempty"`
+	account, app string
+	// refused marks a view built from an Unavailable box, which has no
+	// account or app to check (hosts are unique; the caller filtered by app).
+	refused bool
+}
+
+// rollout is the join's answer for host, or nil unless the report is this
+// account's and this app's: a report is the box's word about a route, and a
+// route stamped to another app is not this record's (instanceHealth's rule).
+func (j boxJoin) rollout(host, acct, app string) *rolloutView {
+	v, ok := j.rollouts[host]
+	if !ok || (!v.refused && (v.account != acct || v.app != app)) {
+		return nil
+	}
+	return &v
 }
 
 // dbSize is the join's database size for host, nil when no fresh box
@@ -371,16 +416,115 @@ func (j boxJoin) dbSize(host string) *int64 {
 // runs — but the nil check is kept here too so this helper degrades safely
 // for any future caller that reaches it before that gate.
 func loadBoxJoin(ctx context.Context, s release.Store, now time.Time) boxJoin {
+	j, _ := loadBoxJoinComplete(ctx, s, now)
+	return j
+}
+
+// loadBoxJoinComplete is loadBoxJoin that also says whether every box's
+// snapshot was read (status.LoadBoxesComplete): false when the listing
+// failed, was capped, or skipped an object it could not read. The join is
+// still best-effort; completeness is what lets a reader tell "no box reports
+// this host" from "the report may be the one that was not read" (Astra plan
+// 6 R1 #4: the deploy watch must not URL-poll on the second).
+func loadBoxJoinComplete(ctx context.Context, s release.Store, now time.Time) (boxJoin, bool) {
 	if s == nil {
-		return boxJoin{}
+		return boxJoin{}, false
 	}
-	boxes, err := status.LoadBoxes(ctx, s)
+	boxes, complete, err := status.LoadBoxesComplete(ctx, s)
 	if err != nil {
 		log.Printf("console: api instances: could not load status boxes for the list join: %v", err)
-		return boxJoin{}
+		return boxJoin{}, false
 	}
-	j := boxJoin{versions: map[string]string{}, upstreams: map[string][]status.UpstreamState{},
-		dbBytes: map[string]int64{}}
+	return joinBoxes(boxes, now), complete
+}
+
+// loadRolloutJoin is the box join the instance list, the instance page and
+// the host-retry door share (Astra plan 6 R1 #6), so the three never
+// disagree about a host's rollout: the platform's boxes (status/boxes/),
+// then the rollout reports of the customer-fleet boxes of THIS account's
+// fleets (fleets/<name>/status/boxes/, the prefix systemBoxes reads). A
+// fleet another account owns is never read: fleet names are one flat
+// namespace across accounts, and its boxes are written by machines this
+// account does not control. boxJoin.rollout still checks the report's own
+// account and app.
+//
+// Hosts are assumed unique to one box. When two boxes name the same host (a
+// move in flight, a report not yet stale), the last platform box read wins,
+// as loadBoxJoin always did, and a platform box wins over any fleet box,
+// then the first fleet box read wins: the operator's boxes are the ones this
+// console trusts most.
+//
+// complete is false when a read failed on a source that could hold the
+// reports in question: any platform box snapshot, and the fleets relevant
+// names (Astra plan 6 R2: an unreadable snapshot on a fleet none of the
+// app's instances is placed on says nothing about the app, and must not
+// block its deploy watch's fallback). relevant nil counts every fleet of the
+// account. A registry that cannot be read counts only when relevant names
+// some fleet. A console with no route registry, or none yet, has no fleets
+// and is complete on its platform boxes alone. Every fleet of the account is
+// still READ, whatever relevant says: completeness is scoped, the join's
+// content is not.
+func (s *Server) loadRolloutJoin(ctx context.Context, acct string, now time.Time, relevant map[string]bool) (boxJoin, bool) {
+	j, complete := loadBoxJoinComplete(ctx, s.cfg.Releases, now)
+	if s.cfg.Releases == nil || s.cfg.Registry == "" {
+		return j, complete
+	}
+	counts := func(fleet string) bool { return relevant == nil || relevant[fleet] }
+	unreadable := relevant == nil || len(relevant) > 0
+	reg, err := s.openPassRegistry()
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return j, complete // no registry file yet: no fleets
+	case err != nil:
+		log.Printf("console: rollout join %s: open registry: %v", acct, err)
+		return j, complete && !unreadable
+	}
+	fleets, err := reg.ListFleets()
+	if err != nil {
+		log.Printf("console: rollout join %s: list fleets: %v", acct, err)
+		return j, complete && !unreadable
+	}
+	for _, f := range fleets {
+		if f.Account != acct {
+			continue
+		}
+		boxes, fleetComplete, err := status.LoadBoxesComplete(ctx, release.NewPrefixStore(s.cfg.Releases, "fleets/"+f.Name+"/"))
+		if err != nil {
+			log.Printf("console: rollout join %s: fleet %s boxes: %v", acct, f.Name, err)
+			complete = complete && !counts(f.Name)
+			continue
+		}
+		complete = complete && (fleetComplete || !counts(f.Name))
+		j.joinFleetRollouts(boxes, now)
+	}
+	return j, complete
+}
+
+// recordFleets is the set of customer fleets that could hold reports for
+// recs: the fleet each record is placed on (its Region, "fleet/<name>"),
+// and either end of a move in flight. Never nil, so an app with no
+// fleet-placed record counts no fleet at all.
+func recordFleets(recs []provision.Record) map[string]bool {
+	out := map[string]bool{}
+	for _, rec := range recs {
+		places := []string{rec.Region}
+		if rec.Move != nil {
+			places = append(places, rec.Move.From, rec.Move.To)
+		}
+		for _, p := range places {
+			if f, ok := registry.FleetPlacement(p); ok {
+				out[f] = true
+			}
+		}
+	}
+	return out
+}
+
+// joinBoxes is loadBoxJoin's fold over snapshots already read, so a page that
+// has its boxes reads them once.
+func joinBoxes(boxes []status.Box, now time.Time) boxJoin {
+	j := boxJoin{versions: map[string]string{}, serving: map[string]string{}, upstreams: map[string][]status.UpstreamState{},
+		dbBytes: map[string]int64{}, rollouts: map[string]rolloutView{}}
 	for _, b := range boxes {
 		if b.Metrics == nil || status.BoxStale(b, now, status.SnapshotPeriod) {
 			continue
@@ -388,14 +532,79 @@ func loadBoxJoin(ctx context.Context, s release.Store, now time.Time) boxJoin {
 		for host, v := range b.Metrics.RouteVersions {
 			j.versions[host] = v
 		}
+		for host, v := range b.Metrics.RouteServing {
+			j.serving[host] = v
+		}
 		for host, ups := range b.Metrics.Upstreams {
 			j.upstreams[host] = ups
 		}
 		for host, n := range b.Metrics.RouteDBBytes {
 			j.dbBytes[host] = n
 		}
+		j.foldRollout(b, true)
 	}
 	return j
+}
+
+// foldRollout adds box b's rollout report to the join. override false keeps
+// a host the join already has: the caller folds platform boxes first, and a
+// fleet box's word about a host never replaces a platform box's.
+func (j *boxJoin) foldRollout(b status.Box, override bool) {
+	ro := b.Metrics.Rollout
+	if ro == nil {
+		return
+	}
+	if j.rollouts == nil {
+		j.rollouts = map[string]rolloutView{}
+	}
+	put := func(host string, v rolloutView) {
+		if _, had := j.rollouts[host]; had && !override {
+			return
+		}
+		j.rollouts[host] = v
+	}
+	if ro.Unavailable != "" {
+		// The scheduler could not arm, so Hosts is empty. Say so for every
+		// host this box serves, from the version it reports for it.
+		for host, v := range b.Metrics.RouteVersions {
+			put(host, rolloutView{Box: b.Label, Installed: v, Unavailable: ro.Unavailable, refused: true})
+		}
+		return
+	}
+	// Plan 5 marks every host a failure record holds as failed. The
+	// record's own Host is the one the build failed on; the rest are held
+	// by it (spec §9.1), so their attempt is cleared and HeldBy kept. A
+	// hold-mode host left down (AttemptDown) stays as it is.
+	failedOn := map[[4]string]bool{}
+	for _, f := range ro.Failures {
+		failedOn[[4]string{f.Account, f.App, f.Build, f.Host}] = true
+	}
+	for host, hr := range ro.Hosts {
+		if hr.Attempt == status.AttemptFailed && !failedOn[[4]string{hr.Account, hr.App, hr.AttemptBuild, host}] {
+			hr.Attempt, hr.AttemptBuild = "", ""
+		}
+		a := ro.Apps[hr.Account+"/"+hr.App]
+		put(host, rolloutView{
+			Box: b.Label, Installed: hr.Installed, Serving: hr.Serving, Good: hr.Good, Awake: hr.Awake,
+			Attempt: hr.Attempt, AttemptBuild: hr.AttemptBuild, HeldBy: hr.HeldBy, Reason: hr.Reason,
+			ConfigPending: hr.ConfigPending, SchedulerIdle: a.Queued == 0 && a.Running == 0 && a.Settling == 0,
+			account: hr.Account, app: hr.App,
+		})
+	}
+}
+
+// joinFleetRollouts folds customer-fleet boxes into the join: their rollout
+// reports only, and never over a host a platform box already reported. Their
+// route versions, upstreams and database sizes stay out, so the list's other
+// columns are the platform join's, as before. Staleness is the platform's
+// rule (status.BoxStale).
+func (j *boxJoin) joinFleetRollouts(boxes []status.Box, now time.Time) {
+	for _, b := range boxes {
+		if b.Metrics == nil || status.BoxStale(b, now, status.SnapshotPeriod) {
+			continue
+		}
+		j.foldRollout(b, false)
+	}
 }
 
 // handleAPIInstanceList answers `carlos instances list`: this app's records,
@@ -424,7 +633,7 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not list instances")
 		return
 	}
-	join := loadBoxJoin(ctx, s.cfg.Releases, time.Now())
+	join, joinComplete := s.loadRolloutJoin(ctx, acct.Sqid, time.Now(), recordFleets(recs))
 	served := loadEdgesJoin(ctx, s.cfg.Releases)
 	params := r.URL.Query()
 	q := parseInstanceQuery(params)
@@ -455,7 +664,8 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		}
 		matched = append(matched, instanceListRecord{Record: rec,
 			StagedVersion: join.versions[rec.Host], Health: h, Upstreams: join.upstreams[rec.Host],
-			ServedBy: served[rec.Host], Gated: rec.Gate != "", DBBytes: join.dbSize(rec.Host)})
+			ServedBy: served[rec.Host], Gated: rec.Gate != "", DBBytes: join.dbSize(rec.Host),
+			Rollout: join.rollout(rec.Host, acct.Sqid, app)})
 	}
 	total := len(matched)
 	// provision.ListRecords returns records host-sorted and nothing above
@@ -478,19 +688,25 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 	} else {
 		end = total
 	}
+	answer := map[string]any{
+		"instances": matched[start:end], "truncated": truncated,
+		"total": total, "counts": counts, "next_cursor": next,
+	}
+	// Additive and only when true, so a complete join's answer is the bytes
+	// it always was: the box join behind the rollout views could not read
+	// every box's report, so a record with no rollout may yet have one.
+	if !joinComplete {
+		answer["rollout_incomplete"] = true
+	}
 	if s.cfg.HostClaim {
 		pending, err := s.claimPendingViews(ctx, acct.Sqid, app, "instance")
 		if err != nil {
 			writeClaimResponseError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"instances": matched[start:end], "truncated": truncated, "total": total, "counts": counts, "next_cursor": next, "operations": pending})
-		return
+		answer["operations"] = pending
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"instances": matched[start:end], "truncated": truncated,
-		"total": total, "counts": counts, "next_cursor": next,
-	})
+	writeJSON(w, http.StatusOK, answer)
 }
 
 // handleAPIInstanceGet answers one record. A host with no record is the

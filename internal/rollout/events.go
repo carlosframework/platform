@@ -1,17 +1,18 @@
 package rollout
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/rolloutwords"
 	"github.com/carlosframework/platform/internal/status"
 )
 
 // EventCode is a rollout event's stable internal name (spec §9.4). The codes
 // are what the journal and tests key on. The member-facing texts below are
-// DRAFTS: plan 6 rewrites every one of them through copy review, and the
-// CARLOS_SWAP flag stays off outside dev until it has.
+// worded by internal/rolloutwords, and are approved copy.
 type EventCode string
 
 const (
@@ -48,38 +49,42 @@ func reasonWord(text string) string {
 }
 
 func textSwapping(build string, cause activator.Cause) string {
-	return "swapping to build " + build + " (" + string(cause) + ")"
+	return fmt.Sprintf(rolloutwords.EventSwapping, build, rolloutwords.Cause(string(cause)))
 }
 
-// textSwapped carries the retiring generation's drain time (spec §9.4).
+// textSwapped carries the retiring generation's drain time (spec §9.4),
+// printed to a tenth of a second.
 func textSwapped(build string, drain time.Duration) string {
-	return "swapped to build " + build + ". the previous build drained in " + drain.Round(100*time.Millisecond).String()
+	return fmt.Sprintf(rolloutwords.EventSwapped, build, drain.Round(100*time.Millisecond).String())
 }
 
-// textSwapFailed's reason is a reason word (reasonWord), never raw text.
+// textSwapFailed's reason is a reason word (reasonWord at the emit site),
+// never raw text. It is worded as it is given: mapping it again would fold
+// the closed words into one another (reasonWord("exit") is a health
+// failure).
 func textSwapFailed(build, serving, reason string) string {
-	return "swap to build " + build + " failed: " + reason + ". still serving build " + serving
+	return fmt.Sprintf(rolloutwords.EventSwapFailed, build, rolloutwords.Reason(reason), serving)
 }
 
 func textSwapDown(build string) string {
-	return "build " + build + " failed in hold mode. the instance stays down until it is rolled back with carlos rollback"
+	return fmt.Sprintf(rolloutwords.EventHoldDown, build)
 }
 
 // textCohortHalted names the box (spec §9.4); the event sink already
 // carries the account, the app and the host. reason is a reason word.
 func textCohortHalted(build, box, reason string) string {
-	return "rollout of build " + build + " halted on box " + box + ": " + reason
+	return fmt.Sprintf(rolloutwords.EventCohortHalted, build, box, rolloutwords.Reason(reason))
 }
 
 func textFallback(failed, good string) string {
-	return "build " + failed + " failed to start. served build " + good + " instead"
+	return fmt.Sprintf(rolloutwords.EventFallbackServed, failed, good)
 }
 
 // textConfigPending's reason is a reason word.
 func textConfigPending(reason string, wait time.Duration) string {
-	return "config delivered, not active: " + reason + ". trying again in " + wait.String()
+	return fmt.Sprintf(rolloutwords.EventConfigPending, rolloutwords.Reason(reason), wait.String())
 }
 
 func textStagingRefused(build string) string {
-	return "build " + build + " is not staged correctly on this box. asked for it to be staged again"
+	return fmt.Sprintf(rolloutwords.EventStagingRefused, build)
 }

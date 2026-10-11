@@ -103,7 +103,7 @@ func renderHeld(ctx context.Context, s release.Store, priv *ecdh.PrivateKey, dat
 	if w == nil {
 		return HeldRender{}, hostwrite.ErrUnavailable
 	}
-	r, err := renderExecConfigBefore(ctx, w, rt, m, priv, dataDir, "", v.Overlay, before)
+	r, err := renderExecConfigBefore(ctx, w, rt, m, priv, dataDir, "", v.Overlay, before, false)
 	if err != nil {
 		return HeldRender{}, err
 	}

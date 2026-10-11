@@ -50,6 +50,11 @@ import (
 type restartMemory struct {
 	gen   map[[2]string]string // app -> restart-gen.json etag, or genAbsent
 	scope map[[2]string]string // app -> last applied request id, or release.RestartScopeNone
+
+	// retryHost clears one host's failure hold (rollout.Manager.RetryHost),
+	// for a RestartScopeRetry request. nil while the rollout manager is not
+	// armed: there is no hold to clear, and the request is dropped.
+	retryHost func(host string) bool
 }
 
 func newRestartMemory() *restartMemory {
@@ -139,6 +144,12 @@ func scopedHosts(routes []registry.Route, app [2]string, requests []release.Rest
 	seen := map[string]bool{}
 	var out []string
 	for _, req := range requests {
+		// A retry is not a restart: it is handled by retryRequests, and must
+		// neither cycle anything nor be logged as a selector this build does
+		// not understand.
+		if req.Scope.Kind == release.RestartScopeRetry {
+			continue
+		}
 		// Asked of the KIND alone, once, before any route is considered: an
 		// app with no routes on this box must not look like an app whose
 		// selector we failed to understand.
@@ -159,6 +170,48 @@ func scopedHosts(routes []registry.Route, app [2]string, requests []release.Rest
 		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+// retryRequests is the host-retry half of the narrowed log: the hosts of
+// this box's routes, in the requesting app, that outstanding retry requests
+// name. A host on another box names nothing here.
+func retryRequests(routes []registry.Route, work []scopedRestart) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, w := range work {
+		for _, req := range w.requests {
+			if req.Scope.Kind != release.RestartScopeRetry || seen[req.Scope.Value] {
+				continue
+			}
+			for _, rt := range routes {
+				if rt.Host == req.Scope.Value && rt.App == w.app[1] && release.RouteAccount(rt) == w.app[0] {
+					seen[rt.Host] = true
+					out = append(out, rt.Host)
+					break
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// withoutRetries drops retry requests, and apps left with none, so a serial
+// move that carried only retries asks root for no restart pass.
+func withoutRetries(work []scopedRestart) []scopedRestart {
+	var out []scopedRestart
+	for _, w := range work {
+		var keep []release.RestartRequest
+		for _, req := range w.requests {
+			if req.Scope.Kind != release.RestartScopeRetry {
+				keep = append(keep, req)
+			}
+		}
+		if len(keep) > 0 {
+			out = append(out, scopedRestart{app: w.app, requests: keep})
+		}
+	}
 	return out
 }
 
