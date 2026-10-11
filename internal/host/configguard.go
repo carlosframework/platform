@@ -106,10 +106,7 @@ func newConfigGuard(getenv func(string) string, openStore func(context.Context) 
 		verdicts:  map[string]guardVerdict{},
 		refused:   map[string]*guardRefusal{},
 	}
-	switch strings.ToLower(strings.TrimSpace(getenv("CARLOS_NO_SEALED_CONFIG"))) {
-	case "1", "true":
-		g.noSealedConfig = true
-	}
+	g.noSealedConfig = noSealedConfigFlag(getenv)
 	raw := strings.TrimSpace(getenv("CARLOS_SECRETS_KEY"))
 	switch {
 	case raw == "":
@@ -124,6 +121,16 @@ func newConfigGuard(getenv func(string) string, openStore func(context.Context) 
 		}
 	}
 	return g
+}
+
+// noSealedConfigFlag is the operator's CARLOS_NO_SEALED_CONFIG, read the
+// one way the guard and the instance key's configuration reader share.
+func noSealedConfigFlag(getenv func(string) string) bool {
+	switch strings.ToLower(strings.TrimSpace(getenv("CARLOS_NO_SEALED_CONFIG"))) {
+	case "1", "true":
+		return true
+	}
+	return false
 }
 
 // needsBoxConfig reports whether a route is one this box would spawn with a

@@ -374,6 +374,13 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		if logSink != nil { // a typed-nil in the interface would NOT be nil
 			eb.Logs = logSink
 		}
+		// The verified home keys of this box's replica rows (L21 rulings 26
+		// and 30), read again at every replica launch until O8 reads them
+		// from each home's published env item, and the bucket's
+		// configuration, read fresh before a mint (ruling 5) and at each
+		// replica launch whose key is configured (ruling 27). The claim
+		// path's backend gets the same pair (claimExecBackend).
+		productionInstanceKeyReaders().wire(eb)
 		// The root instance-control channel (design §5.3) and the box facts
 		// a nested wake needs beyond the row (design §8.1, Task 6): the
 		// journal check and the peer list both read this SAME registry
@@ -469,33 +476,32 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// channel that never answers logs and moves on, and the box is no
 		// worse off than before this existed (a leftover unit that keeps
 		// running is exactly what an agent restart left before this pass).
-		if claims.Writes.Enabled {
-			svc.Start()
-		} else {
-			//
-			// Then layout recovery (design §8.2, "Recovery is the journal"):
-			// every journal a previous agent left is completed, and the host
-			// converged to the fleet's intent, before Start can wake anything.
-			// The pass is published only after that, so the serial leg never
-			// runs beside recovery.
-			startActivator(context.Background(),
-				func(ctx context.Context) error {
-					sw, err := eb.Control.Sweep(ctx)
-					if err != nil {
-						log.Printf("agent: instance sweep: %v (nested wakes refuse until the channel answers)", err)
-					} else if len(sw.Units) > 0 {
-						log.Printf("agent: swept %d instance unit(s) left from a previous agent: %v", len(sw.Units), sw.Units)
-					}
-					return err
-				},
-				func(ctx context.Context, swept bool) {
-					pass := newLayoutPass(reg, svc, dd, eb.NestedOK, swept)
-					intent := startupRecoveryIntent(ctx, dd, openDeployStore, metricsBoxLabel(os.Getenv, readMachineID()))
-					recoverLayoutAtStart(ctx, pass, intent)
-					armedLayoutPass.Store(pass)
-				},
-				svc.Start)
-		}
+		//
+		// Then, on a legacy box, layout recovery and the instance-key
+		// backfill, before Start can wake anything; on a claim box, Start
+		// alone. The order and the branch are activatorStart's.
+		activatorStart{
+			Claims: claims.Writes.Enabled,
+			Sweep: func(ctx context.Context) error {
+				sw, err := eb.Control.Sweep(ctx)
+				if err != nil {
+					log.Printf("agent: instance sweep: %v (nested wakes refuse until the channel answers)", err)
+				} else if len(sw.Units) > 0 {
+					log.Printf("agent: swept %d instance unit(s) left from a previous agent: %v", len(sw.Units), sw.Units)
+				}
+				return err
+			},
+			Recover: func(ctx context.Context, swept bool) *layout.Pass {
+				pass := newLayoutPass(reg, svc, dd, eb.NestedOK, swept)
+				intent := startupRecoveryIntent(ctx, dd, openDeployStore, metricsBoxLabel(os.Getenv, readMachineID()))
+				recoverLayoutAtStart(ctx, pass, intent)
+				return pass
+			},
+			Routes:  reg.List,
+			Keys:    eb,
+			Publish: armedLayoutPass.Store,
+			Start:   svc.Start,
+		}.Run(context.Background())
 		act = svc
 		log.Printf("agent: hibernation activator armed (bucket %s, idle %s)", cfg.Bucket, cfg.Idle)
 

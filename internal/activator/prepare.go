@@ -6,6 +6,7 @@
 package activator
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
+	"github.com/carlosframework/platform/internal/instancekey"
 	"github.com/carlosframework/platform/internal/instanceupdates"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -54,6 +56,7 @@ func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock s
 		return p, nil, nil, nil, err
 	}
 	var env map[string]string
+	var keyLayer instancekey.Layer // the layer env's key came from, read with it (ruling 29)
 	if role == instancectl.RoleRun || role == instancectl.RoleSeed {
 		// p.dataDir is the instance directory here, tenant-writable ground
 		// (design §3.2), so the token file is minted and read through
@@ -61,8 +64,11 @@ func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock s
 		if err := EnsureAdminTokenBeneath(p.dataDir, rt.Host+".env"); err != nil {
 			return p, nil, nil, nil, fmt.Errorf("admin token for %s: %w", rt.Host, err)
 		}
+		if _, err := b.ensureInstanceKeyFor(context.Background(), rt, p); err != nil { // prepareAt has no ctx to bound the mint's bucket read; configReadTimeout does
+			return p, nil, nil, nil, fmt.Errorf("instance key for %s: %w", rt.Host, err)
+		}
 		var err error
-		env, err = b.instanceEnv(rt)
+		env, keyLayer, err = b.instanceEnvLayer(rt)
 		if err != nil {
 			return p, nil, nil, nil, err
 		}
@@ -72,6 +78,7 @@ func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock s
 		if err != nil {
 			return p, nil, nil, nil, err
 		}
+		keyLayer = sidecarKeyLayer(env)
 	}
 	// Stale exit records from earlier invocations of this role: a start
 	// that reads one would mis-word the very first exit line this
@@ -102,6 +109,16 @@ func (b *ExecBackend) prepareAt(rt registry.Route, role instancectl.Role, sock s
 		// error (memberSafeWakeReason).
 		_ = os.Remove(sock)
 		ctl = b.listenControl(rt, sock+".control", p.envFile, gen)
+	}
+	// A replica's roles are gated like a flat launch (ruling 26): the seed
+	// and the sidecar have no control socket, the run role has the one just
+	// bound or none. The sidecar's key, if its own file holds one, is
+	// checked as the flat sidecar's is (sidecarKeyLayer).
+	if err := b.replicaKeyGate(rt, env, keyLayer, ctl != nil); err != nil {
+		if ctl != nil {
+			ctl.Close()
+		}
+		return p, nil, nil, nil, err
 	}
 	logs, err := listenLogs(b.logSocketFor(rt.Host, role, gen), b.logEmitter(rt))
 	if err != nil {

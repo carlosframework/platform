@@ -2,6 +2,8 @@ package host
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/ed25519"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,8 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"crypto/ecdh"
-	"crypto/ed25519"
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/boxid"
@@ -162,7 +162,7 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 	}
 	local := &productionClaimLocal{Resources: r, Identity: out.Identity, Directory: directory, Store: store, slots: map[string]*claimParticipation{}}
 	out.Local = local
-	backend := &activator.ExecBackend{DataDir: r.DataDir, OptDir: r.OptDir, Cgroups: r.Manager}
+	backend := claimExecBackend(r, productionInstanceKeyReaders())
 	// The token mint is the only write this source makes. It runs under the
 	// same guard and claim store the assembly's WorkSource uses.
 	tokens := claimAdminTokens{Guard: hostguard.Guard{DataDir: r.DataDir, Claims: hostguard.StoreReader{Store: store}}, Claims: store, Verify: out.Identity.Verify, Local: out.Identity.Local(local), Policy: hostbox.Policy{Held: hostbox.RegistryHoldPolicy(r.Registry)}.Check, Now: time.Now}
@@ -189,11 +189,53 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 		return out, err
 	}
 	bindClaimLegacyOwners(&out)
-	out.InputPolicy = func(ctx context.Context, c *hostclaim.Claim, s hostbox.Selection, id hostwrite.Identity) error {
+	out.InputPolicy = claimInputPolicy(r.Registry.Get, store, pub, backend)
+	out.MovesPolicy = MovesClaimPolicy(MovesRecordsFrom(store))
+	bindProductionClaimInputPolicy(claimEntryEnv(ctx), &out, MovesRecordsFrom(store))
+	regional := productionClaimRegional{Identity: out.Identity, Parks: parks, Local: local}
+	out.Evidence = regional
+	out.LeaseSet = regional.LeaseSet
+	out.View = regional.View
+	out.Authorize = regional.Authorize
+	out.Close = func(ctx context.Context) error {
+		err := local.Close(ctx)
+		if closeRelocation != nil {
+			err = errors.Join(err, closeRelocation(ctx))
+		}
+		if external != nil {
+			return errors.Join(err, external.Close(ctx))
+		}
+		return err
+	}
+	return out, nil
+}
+
+// claimExecBackend is the claim path's launch backend: the box's
+// directories and cgroups, and the instance-key readers every launching
+// backend needs (final review I1). Without them a claim launch refused
+// every keyed replica ("cannot be checked against its home's key") and
+// could mint before the configuration was delivered; the agent's backend
+// is wired from the same pair.
+func claimExecBackend(r ClaimRuntimeResources, keys instanceKeyReaders) *activator.ExecBackend {
+	eb := &activator.ExecBackend{DataDir: r.DataDir, OptDir: r.OptDir, Cgroups: r.Manager}
+	keys.wire(eb)
+	return eb
+}
+
+// claimInputPolicy is the serving claim's input policy: does a Work's
+// identity still name this host's inputs? A config-only identity is checked
+// against the bucket's rendered config, a release-only one against the
+// route's release, and a full one against the launch snapshot's identity.
+// The snapshot is the gateless read (SnapshotClaimLaunch): nothing is
+// launched here, so the replica gate does not run, no bucket is read for a
+// configured key, and the answer is hostbox.ErrChanged or nil, never a
+// launch refusal (final review I4).
+func claimInputPolicy(route func(string) (*registry.Route, error), store release.Store, pub ed25519.PublicKey, backend *activator.ExecBackend) func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error {
+	return func(ctx context.Context, c *hostclaim.Claim, s hostbox.Selection, id hostwrite.Identity) error {
 		if c == nil || c.Holder == nil || c.Op.Kind != hostclaim.KindServing || s.Host != c.Host || s.Captured.Incarnation != c.Holder.Incarnation || s.Captured.Stamp != c.Holder.Stamp {
 			return hostbox.ErrChanged
 		}
-		rt, err := r.Registry.Get(s.Host)
+		rt, err := route(s.Host)
 		if err != nil {
 			return err
 		}
@@ -222,24 +264,6 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 		}
 		return nil
 	}
-	out.MovesPolicy = MovesClaimPolicy(MovesRecordsFrom(store))
-	bindProductionClaimInputPolicy(claimEntryEnv(ctx), &out, MovesRecordsFrom(store))
-	regional := productionClaimRegional{Identity: out.Identity, Parks: parks, Local: local}
-	out.Evidence = regional
-	out.LeaseSet = regional.LeaseSet
-	out.View = regional.View
-	out.Authorize = regional.Authorize
-	out.Close = func(ctx context.Context) error {
-		err := local.Close(ctx)
-		if closeRelocation != nil {
-			err = errors.Join(err, closeRelocation(ctx))
-		}
-		if external != nil {
-			return errors.Join(err, external.Close(ctx))
-		}
-		return err
-	}
-	return out, nil
 }
 
 // bindClaimLegacyOwners fills the legacy owner fields the constructor uses
@@ -442,13 +466,18 @@ func (t claimAdminTokens) With(ctx context.Context, host string, effect func() e
 }
 
 // claimServingLaunchSource is the production serving launch source: the
-// authorized token initialization, then the read-only snapshot.
+// authorized token initialization, then the read-only snapshot with the
+// replica gate (SelectClaimLaunch).
 func claimServingLaunchSource(backend *activator.ExecBackend, tokens claimAdminTokens) func(context.Context, registry.Route) (ClaimServingLaunch, error) {
 	return func(ctx context.Context, rt registry.Route) (ClaimServingLaunch, error) {
 		if err := backend.EnsureClaimAdminToken(ctx, rt, func(ctx context.Context, effect func() error) error { return tokens.With(ctx, rt.Host, effect) }); err != nil {
 			return ClaimServingLaunch{}, err
 		}
-		snapshot, err := backend.SnapshotClaimLaunch(ctx, rt)
+		snapshot, err := backend.SelectClaimLaunch(ctx, rt)
+		// snapshot.InstanceKeySHA256 and InstanceKeySource are dropped here
+		// until O6 threads them to the launch's adoption verb (plan ruling
+		// 23; O6's obligation): a claim launch binds no control socket yet,
+		// so nothing can report against them.
 		return ClaimServingLaunch{Identity: snapshot.Identity, Executable: snapshot.Executable, ExecutableSHA256: snapshot.SHA256, Args: snapshot.Args, Env: snapshot.Env, Roles: snapshot.Roles, Version: snapshot.Version, Limit: snapshot.Limit}, err
 	}
 }

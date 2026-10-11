@@ -28,11 +28,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/instancefs"
+	"github.com/carlosframework/platform/internal/instancekey"
 )
 
 // adminTokenMu serializes minting across the process. Two callers can find
@@ -58,17 +58,34 @@ var adminTokenMu sync.Mutex
 // enough that a condition which comes back is heard again.
 var adminTokenLogged = map[string]time.Time{}
 
+// adminTokenLogMu guards adminTokenLogged: logPerFile is called under
+// adminTokenMu by the mints and outside it by the replica gate.
+var adminTokenLogMu sync.Mutex
+
 // adminTokenLogRepeat is how long one (condition, file) complaint stays
 // deduplicated before it is said again.
 const adminTokenLogRepeat = time.Hour
 
+// ensureAdminTokenAt is EnsureAdminToken on p's layout: through instancefs
+// for a nested row's tenant-writable directory, by path otherwise. The
+// legacy launch bodies each know their layout and call one or the other;
+// the claim path, which serves both, calls this.
+func ensureAdminTokenAt(p instancePaths, name string) error {
+	if p.layout == LayoutNested {
+		return EnsureAdminTokenBeneath(p.dataDir, name)
+	}
+	return EnsureAdminToken(filepath.Join(p.dataDir, name))
+}
+
 // logPerFile emits msg unless this (kind, path) pair has already said it
 // within adminTokenLogRepeat. Keyed by kind as well as path so a file that
 // is both un-tightenable AND holding a malformed token still reports both —
-// one condition must not swallow the other's only line. Caller holds
-// adminTokenMu.
+// one condition must not swallow the other's only line. The replica gate
+// keys it by host instead of path, to the same end.
 func logPerFile(kind, path, msg string) {
 	key := kind + "\x00" + path
+	adminTokenLogMu.Lock()
+	defer adminTokenLogMu.Unlock()
 	if last, seen := adminTokenLogged[key]; seen && time.Since(last) < adminTokenLogRepeat {
 		return
 	}
@@ -243,15 +260,5 @@ func ensureAdminToken(dir, name string, beneath bool) error {
 // set" and "does the file end in a newline" from ONE read of the file — two
 // reads could disagree, and the second one decides where the token lands.
 func parseEnvBytes(raw []byte) map[string]string {
-	m := map[string]string{}
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if k, v, ok := strings.Cut(line, "="); ok {
-			m[strings.TrimSpace(k)] = strings.TrimSpace(v)
-		}
-	}
-	return m
+	return instancekey.ParseEnv(raw)
 }

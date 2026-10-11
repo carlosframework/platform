@@ -157,8 +157,9 @@ func (a *claimMoveReadAccess) Launch(ctx context.Context, host string) (ClaimSer
 
 func claimMoveLaunchSource(backend *activator.ExecBackend) func(context.Context, registry.Route) (ClaimServingLaunch, moves.EnvReport, error) {
 	return func(ctx context.Context, rt registry.Route) (ClaimServingLaunch, moves.EnvReport, error) {
-		// Snapshot refuses a missing token. This path must never mint one.
-		snapshot, err := backend.SnapshotClaimLaunch(ctx, rt)
+		// The selection refuses a missing token, and gates a replica. This
+		// path must never mint one.
+		snapshot, err := backend.SelectClaimLaunch(ctx, rt)
 		if err != nil {
 			return ClaimServingLaunch{}, moves.EnvReport{}, err
 		}

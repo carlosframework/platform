@@ -343,6 +343,49 @@ func startActivator(ctx context.Context, sweep func(context.Context) error, reco
 	start()
 }
 
+// activatorStart is the activator's start sequence, assembled in runAgent
+// and run once by Run.
+//
+// On a claim box it is Start alone: every write to a host's installation
+// runs under the claim's guard, and the claim's launch source mints the
+// instance key there before every cold admission (claim_snapshot.go
+// EnsureClaimAdminToken), so a claim box never backfills (instance-key plan
+// ruling 7).
+//
+// On a legacy box it is the sweep, then layout recovery (design §8.2,
+// "Recovery is the journal": every journal a previous agent left is
+// completed and the host converged to the fleet's intent), then the
+// instance-key backfill (L21), then the pass's publication, then Start. The
+// backfill runs after recovery has settled every journal and before the
+// pass is published or the activator wakes anything, so nothing moves a
+// file under it; the pass is published only after recovery, so the serial
+// leg never runs beside it.
+type activatorStart struct {
+	Claims  bool                                     // claims.Writes.Enabled: a claim box
+	Sweep   func(context.Context) error              // the instance-unit sweep
+	Recover func(context.Context, bool) *layout.Pass // builds the pass and recovers under it; the bool is whether the sweep succeeded
+	Routes  func() ([]registry.Route, error)         // the registry's List
+	Keys    instanceKeyBackfiller                    // the exec backend
+	Publish func(*layout.Pass)                       // armedLayoutPass.Store
+	Start   func()                                   // the service's Start
+}
+
+func (s activatorStart) Run(ctx context.Context) {
+	if s.Claims {
+		s.Start()
+		return
+	}
+	startActivator(ctx, s.Sweep, func(ctx context.Context, swept bool) {
+		pass := s.Recover(ctx, swept)
+		if routes, err := s.Routes(); err != nil {
+			log.Printf("agent: instance keys: list routes: %v (each host's next start mints its key)", err)
+		} else {
+			backfillInstanceKeys(ctx, routes, s.Keys)
+		}
+		s.Publish(pass)
+	}, s.Start)
+}
+
 // layoutIntentTimeout bounds the one intent read at startup, which the
 // activator's start waits on.
 const layoutIntentTimeout = 30 * time.Second

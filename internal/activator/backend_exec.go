@@ -24,6 +24,7 @@ import (
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/instancekey"
 	"github.com/carlosframework/platform/internal/instanceupdates"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
@@ -96,6 +97,27 @@ type ExecBackend struct {
 	// STRIPPED when the agent knows nothing — a tenant's config env must not
 	// be able to tell an app it runs somewhere it does not.
 	Region string
+	// ReplicaHomeKeys answers, for a replica row's host, the SHA-256 of its
+	// home's effective CARLOS_INSTANCE_KEY (instance-key plan rulings 26 and
+	// 30). O8 will supply it from the home's published env item; until then
+	// the agent reads the box's list (/etc/carlos/replica-home-keys), which
+	// only the pre-roll check writes, again at every call. Nil, or false for
+	// a host, means the home key cannot be verified, and a replica launch
+	// that would be handed a key is refused (replicaKeyGate).
+	ReplicaHomeKeys func(host string) (sha256 string, ok bool)
+	// ConfiguredKey reads rt's configuration from the bucket now and
+	// returns the SHA-256 of the CARLOS_INSTANCE_KEY it renders, "" for
+	// none (appconfig.ConfiguredKeyDigest). Two readers ask it. The mint
+	// asks before it mints, so a key the configuration sets is never
+	// shadowed by one minted while that configuration was still on its
+	// way to the box (ensureInstanceKey; ruling 5): a key the bucket sets
+	// and the box has not delivered defers the launch, and nil is a box
+	// with no configuration source, where nothing is on its way. The
+	// replica gate asks at every launch whose key is configured, and
+	// refuses a replica whose configured key is not that digest: a
+	// configuration change is in flight (ruling 27); there nil refuses
+	// every configured key.
+	ConfiguredKey func(ctx context.Context, rt registry.Route) (sha256 string, err error)
 	// Cache, when non-nil, adds the purge verb to each spawned instance's
 	// control socket so it can invalidate its own cached responses right
 	// after a write. Nil disables that ONE verb, not the socket: the control
@@ -835,8 +857,18 @@ func (b *ExecBackend) seedChild(ctx context.Context, rt registry.Route) error {
 	if err := EnsureAdminToken(paths.envFile); err != nil {
 		return fmt.Errorf("admin token for %s: %w", host, err)
 	}
-	fileEnv, err := b.instanceEnv(rt)
+	// The instance key, before the env is read for the same reason: a seed
+	// is usually the first process of a fresh instance (L21).
+	if _, err := b.ensureInstanceKeyFor(ctx, rt, paths); err != nil {
+		return fmt.Errorf("instance key for %s: %w", host, err)
+	}
+	fileEnv, keyLayer, err := b.instanceEnvLayer(rt)
 	if err != nil {
+		return err
+	}
+	// A seed has no control socket, so a replica's seed is gated as a
+	// launch without one (ruling 26), on the layer this same read found.
+	if err := b.replicaKeyGate(rt, fileEnv, keyLayer, false); err != nil {
 		return err
 	}
 	dbPath := paths.dbPath
@@ -1373,8 +1405,17 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 	if err := EnsureAdminToken(paths.envFile); err != nil {
 		return nil, "", fmt.Errorf("admin token for %s: %w", host, err)
 	}
+	// The instance key is minted here for the same reason and fails the
+	// wake the same way: an app that takes its key from the platform
+	// refuses to start without one (L21). It returns only once the key is
+	// durable, so no child starts with a key a power cut could take back.
+	if _, err := b.ensureInstanceKeyFor(ctx, rt, paths); err != nil {
+		return nil, "", fmt.Errorf("instance key for %s: %w", host, err)
+	}
 
-	fileEnv, err := b.instanceEnv(rt)
+	// One read gives the env and the layer its CARLOS_INSTANCE_KEY came
+	// from, for the replica gate below (ruling 29).
+	fileEnv, keyLayer, err := b.instanceEnvLayer(rt)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1424,6 +1465,14 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 	if err != nil {
 		log.Printf("activator: control listener for %s: %v (continuing without it)", rt.Host, err)
 		ctl = nil
+	}
+	// A replica is started only with its home's key, verified, or with
+	// none and a control socket its helper can refuse on (ruling 26).
+	if err := b.replicaKeyGate(rt, fileEnv, keyLayer, ctl != nil); err != nil {
+		if ctl != nil {
+			ctl.Close()
+		}
+		return nil, "", err
 	}
 	// Both control-channel vars are AGENT-OWNED in BOTH directions: set when the
 	// channel exists, and REMOVED when it does not. The removal half is not
@@ -1881,7 +1930,9 @@ func (b *ExecBackend) instanceEnvParts(rt registry.Route) (cfgEnv, ownEnv map[st
 // shadowed is the sorted names present in both the rendered configuration
 // file and the instance's own <host>.env: the override mergeEnv applies
 // (moves spec §7.3 T3 reports it), collected here because this is the only
-// layer that sees both files. The move's launch report (§7.3, codex R2-8)
+// layer that sees both files. The one exception is mergeEnv's: an empty
+// CARLOS_INSTANCE_KEY in the own file overrides nothing, so it is not
+// listed. The move's launch report (§7.3, codex R2-8)
 // is computed over exactly this env, so a target compares what would run,
 // not a reconstruction of it. The values are raw: the caller HMACs them
 // and must never log or return them.
@@ -1893,6 +1944,9 @@ func (b *ExecBackend) LaunchEnvironment(rt registry.Route) (map[string]string, [
 	var shadowed []string
 	for k := range ownEnv {
 		if _, rendered := cfgEnv[k]; rendered {
+			if k == instancekey.Var && ownEnv[k] == "" {
+				continue // an empty own key shadows nothing (mergeEnv)
+			}
 			shadowed = append(shadowed, k)
 		}
 	}
@@ -1982,10 +2036,12 @@ func withoutVars(env map[string]string, keys ...string) map[string]string {
 
 // mergeEnv composes the child's env-file layers: base (the sync-owned
 // <host>.config.env, bucket-derived) under overlay (the instance's own
-// <host>.env). The overlay wins every conflict — CARLOS_ADMIN_TOKEN
+// <host>.env). The overlay wins every conflict but one — CARLOS_ADMIN_TOKEN
 // lives only in the instance file and must never be clobberable from
 // the bucket, and a box-local override deliberately beats central
-// config. Returns a fresh map; inputs are never mutated.
+// config. The exception: an empty CARLOS_INSTANCE_KEY in the overlay
+// supplies no key, so a non-empty one in base stands (instancekey.Effective).
+// Returns a fresh map; inputs are never mutated.
 func mergeEnv(base, overlay map[string]string) map[string]string {
 	out := make(map[string]string, len(base)+len(overlay))
 	for k, v := range base {
@@ -1993,6 +2049,13 @@ func mergeEnv(base, overlay map[string]string) map[string]string {
 	}
 	for k, v := range overlay {
 		out[k] = v
+	}
+	// An empty CARLOS_INSTANCE_KEY in the instance's own file supplies no
+	// key, so it never shadows a configured one: the child is never handed
+	// an empty key while a non-empty one exists (instance-key plan ruling
+	// 13). instancekey.Effective is the rule the key's mint decides by.
+	if key, _ := instancekey.Effective(base, overlay); key != "" {
+		out[instancekey.Var] = key
 	}
 	return out
 }
@@ -2050,6 +2113,12 @@ func (b *ExecBackend) startSidecarChildFrom(_ context.Context, rt registry.Route
 	fileEnv, err := readEnvFile(b.pathsFor(rt).sidecarEnv)
 	if err != nil {
 		return nil, fmt.Errorf("read sidecar env: %w", err)
+	}
+	// The sidecar runs the app binary with no control socket, so on a
+	// replica host it is gated as the worker is (ruling 26): its home's key,
+	// verified, or nothing runs. A key in its own file is checked too.
+	if err := b.replicaKeyGate(rt, fileEnv, sidecarKeyLayer(fileEnv), false); err != nil {
+		return nil, err
 	}
 	child, _, err := b.placeFor(spawnSidecar, 0)
 	if err != nil {
@@ -2110,6 +2179,10 @@ func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra 
 // Between resolving that identity and the exec it runs ctx's before-exec hook
 // (runBeforeExec), through which the activator publishes the build first; a
 // hook error means nothing runs (ruling R19 item 3).
+//
+// A worker on a replica row passes replicaKeyGate as a seed does, with no
+// control socket, before that hook: its home's key, verified, or nothing
+// runs (instance-key plan ruling 26). A worker never mints a key.
 func (b *ExecBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, extra map[string]string, onto *release.StagedIdentity) (Proc, release.StagedIdentity, error) {
 	var argv []string
 	if err := json.Unmarshal([]byte(rt.Args), &argv); err != nil || len(argv) == 0 {
@@ -2132,12 +2205,26 @@ func (b *ExecBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, 
 		id = *onto
 	}
 
-	fileEnv, err := b.instanceEnv(rt)
+	// One read gives the env and the layer its CARLOS_INSTANCE_KEY came
+	// from, for the replica gate below (ruling 29). A worker never mints
+	// (ruling 12): the key is whatever the env files already deliver.
+	fileEnv, keyLayer, err := b.instanceEnvLayer(rt)
 	if err != nil {
 		return nil, release.StagedIdentity{}, err
 	}
 	for k, v := range extra {
 		fileEnv = withVar(fileEnv, k, v)
+	}
+	// A worker has no control socket, so a replica row's worker is gated as
+	// its seed is (ruling 26): its home's key, verified, or refused. extra is
+	// agent-issued and has no business carrying a key; one that did would
+	// not be the key the layer describes, so it is refused as of unknown
+	// origin.
+	if _, ok := extra[instancekey.Var]; ok {
+		keyLayer = instancekey.LayerNone
+	}
+	if err := b.replicaKeyGate(rt, fileEnv, keyLayer, false); err != nil {
+		return nil, release.StagedIdentity{}, err
 	}
 
 	// The identity is resolved and nothing has run: the activator publishes

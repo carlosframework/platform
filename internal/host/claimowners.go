@@ -133,6 +133,19 @@ type ClaimMarkerStore interface {
 // region. Missing or malformed data is an error, never an empty-files
 // bootstrap; only an empty bootstrap (in.Empty, after EmptyAuthority) starts
 // from no manifest.
+//
+// The instance key (L21, plan 2026-10-10-instance-key-provision.md
+// obligation O1'): the launch source has already minted
+// CARLOS_INSTANCE_KEY into the host's own <host>.env, durably, when
+// Establish runs, and the app executes only after it returns. So the
+// manifest Establish leaves must carry the env file (region HA §5.6's
+// always-continuous platform item) with exactly the bytes on disk when it
+// runs, staged and committed before it returns. A new admission starts
+// with no adoption record: the manifest carries no instancekey.AdoptionItem
+// (StagePlatformDelete), and the local <host>.instance-key-adoption.json is
+// removed under work. An error, a bucket that cannot be reached included,
+// fails the wake and the app does not start. Establish never writes the env
+// file on disk.
 type ClaimFilesManifest interface {
 	Establish(ctx context.Context, o hostclaim.Observed, in ClaimLaunchInputs, work hostwrite.Work) error
 }
