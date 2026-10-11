@@ -19,6 +19,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
+	"github.com/carlosframework/platform/internal/instanceupdates"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -141,9 +142,14 @@ func (b *ExecBackend) listenControl(rt registry.Route, control, envPath string, 
 		return env["CARLOS_ADMIN_TOKEN"], nil
 	}
 	var mount func(*http.ServeMux)
-	if b.Timers != nil {
+	if b.Timers != nil || b.UpdatesReader != nil {
 		mount = func(mux *http.ServeMux) {
-			schedule.MountGated(mux, rt.Host, b.Timers, tokenReader, time.Now, b.writeFence(rt.Host, gen))
+			if b.Timers != nil {
+				schedule.MountGated(mux, rt.Host, b.Timers, tokenReader, time.Now, b.writeFence(rt.Host, gen))
+			}
+			if b.UpdatesReader != nil {
+				instanceupdates.Mount(mux, rt.Host, tokenReader, b.UpdatesReader)
+			}
 		}
 	}
 	ctl, err := edge.ListenControl(control, rt.Host, b.Cache, mount)

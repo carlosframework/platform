@@ -422,7 +422,7 @@ func (cfg ReconcileConfig) inScope(region, pool string, everywhere bool) bool {
 // move a flat row to. Only the mint branch passes true, from
 // ReconcileConfig.Layout; the drift and adoption comparisons derive flat
 // and judge a nested row by NestedPaths.
-func routeFor(rec Record, dataDir, seed string, nested bool) registry.Route {
+func routeFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolicy) registry.Route {
 	rt := registry.Route{
 		Host: rec.Host, Slug: rec.Slug, Kind: rec.KindOrDefault(), Unit: rec.Unit,
 		App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
@@ -433,6 +433,10 @@ func routeFor(rec Record, dataDir, seed string, nested bool) registry.Route {
 		Replica:     rec.Role == "replica",
 		Gate:        rec.Gate,
 		Provisioned: true, Seed: seed, Status: "ready",
+		// The record's own settings over the app's policy (settings spec
+		// §3.2); "" for default settings, so an untouched fleet mints the
+		// row it always did.
+		UpdateSettings: EffectiveUpdates(rec, policy).Column(),
 	}
 	if rec.DerivesPaths() {
 		rt.Socket = DefaultSocket(rec.Host)
@@ -687,7 +691,7 @@ func shapeMismatch(existing, want registry.Route) string {
 // one of the two callers is exactly the single-unguarded-write failure mode
 // the pass exists to prevent (design §4.3). Guarding here means both call
 // sites are safe by construction, not by each one remembering to check.
-func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, dryRun bool) {
+func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, policy *UpdatePolicy, policyKnown bool, dryRun bool) {
 	if rec.Channel != "" && existing.Channel != rec.Channel {
 		if dryRun {
 			log.Printf("provision: dry-run: would converge %s channel %s -> %s", rec.Host, existing.Channel, rec.Channel)
@@ -772,6 +776,20 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 			log.Printf("provision: converge replica mark on %s: %v", rec.Host, err)
 		} else {
 			log.Printf("provision: converged %s replica mark %v -> %v", rec.Host, existing.Replica, want)
+		}
+	}
+	// Update settings (settings spec §4): the record over the app policy,
+	// both directions, including back to "". Left alone when the policy
+	// could not be read this pass.
+	if policyKnown {
+		if want := EffectiveUpdates(rec, policy).Column(); existing.UpdateSettings != want {
+			if dryRun {
+				log.Printf("provision: dry-run: would converge %s update settings %q -> %q", rec.Host, existing.UpdateSettings, want)
+			} else if err := reg.SetUpdateSettings(rec.Host, want); err != nil {
+				log.Printf("provision: converge update settings on %s: %v", rec.Host, err)
+			} else {
+				log.Printf("provision: converged %s update settings %q -> %q", rec.Host, existing.UpdateSettings, want)
+			}
 		}
 	}
 }
@@ -928,8 +946,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// The manifest is kept only as the seed it renders to, never whole: the
 	// lookup below has always reduced it to that at once.
 	type manifestRead struct {
-		seed string
-		err  error
+		seed   string
+		policy *UpdatePolicy
+		err    error
 	}
 	type tombRead struct {
 		tomb *release.AppTombstone
@@ -965,6 +984,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		r := manifestRead{err: merr}
 		if merr == nil {
 			r.seed = seedJSON(m)
+			r.policy = m.Updates
 		}
 		prefetchMu.Lock()
 		manifests[k] = r
@@ -1005,6 +1025,29 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		}
 		seedCache[k], seedKnown[k] = rendered, true
 		return seedCache[k], seedKnown[k]
+	}
+
+	// policyFor is the app's update policy for this pass (settings spec
+	// §3.2). known is false when the manifest could not be read: the caller
+	// then leaves every row's update_settings as it is, because a read
+	// failure is not evidence the policy went away. An absent manifest is
+	// known: no policy.
+	policyFor := func(acct, app string) (*UpdatePolicy, bool) {
+		k := acctApp{acct, app}
+		if r, ok := manifests[k]; ok {
+			if r.err != nil {
+				return nil, errors.Is(r.err, os.ErrNotExist)
+			}
+			return r.policy, true
+		}
+		m, err := GetManifest(ctx, s, acct, app)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			return nil, true
+		case err != nil:
+			return nil, false
+		}
+		return m.Updates, true
 	}
 
 	// --- trash cache, per (acct, app), lazily ---------------------------------
@@ -1089,7 +1132,8 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		if cfg.Hold != nil {
 			if status, op, held := cfg.Hold(rec); held {
 				if !ok {
-					mintHeld(ctx, reg, cfg, rec, seed, status, op)
+					p, known := policyFor(rec.Account, rec.App)
+					mintHeld(ctx, reg, cfg, rec, seed, status, op, p, known)
 					continue
 				}
 				holdExisting(ctx, s, reg, cfg, rec, existing, status, op)
@@ -1137,7 +1181,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// exact route this branch hardcoded before they existed — that is
 		// the additivity rule, pinned by TestRecordWireShapeIsAdditive and
 		// TestReconcileMints.
-		nr := routeFor(rec, cfg.DataDir, seed, nested)
+		p, pKnown := policyFor(rec.Account, rec.App)
+		if !ok && !pKnown {
+			// A read failure is not "no policy": minting now would mint an
+			// instance that inherits manual as auto, and root would adopt
+			// the head over its data's build. Absent is known.
+			log.Printf("provision: %s: not minted this pass: the app's update policy could not be read", rec.Host)
+			continue
+		}
+		nr := routeFor(rec, cfg.DataDir, seed, nested, p)
 		// A box that cannot provide this instance's config must not
 		// admit it: it would start without its secrets, and a keyed
 		// sibling would be left with a route that lost the race to one
@@ -1181,7 +1233,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				// deploy's SetVersions or the activator's SetNextDue would
 				// clobber those, and Upsert cannot express "clear Environment"
 				// at all (it preserves a non-empty value by design).
-				convergeOwned(reg, existing, rec, cfg.DryRun)
+				convergeOwned(reg, existing, rec, p, pKnown, cfg.DryRun)
 				// Absent means "this record does not speak to hibernation" —
 				// never a derivation stamped over an operator's own setting.
 				//
@@ -1255,7 +1307,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				// by design (the layout pass moved them), so when that is the
 				// only difference the line says so, rather than pointing an
 				// operator at `carlos remove`.
-				want := routeFor(rec, cfg.DataDir, seed, false)
+				want := routeFor(rec, cfg.DataDir, seed, false, p)
 				unitDrift := rec.Unit != "" && want.Unit != existing.Unit
 				if want.Kind != existing.Kind || unitDrift ||
 					want.Socket != existing.Socket || want.DBPath != existing.DBPath {
@@ -1282,7 +1334,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				// A hand-added row on a nested box (`carlos add` there mints
 				// nested too) matches the record at the nested paths; the row's
 				// own shape says which derivation to compare against.
-				want := routeFor(rec, cfg.DataDir, seed, NestedPaths(cfg.DataDir, existing))
+				want := routeFor(rec, cfg.DataDir, seed, NestedPaths(cfg.DataDir, existing), p)
 				if reason := shapeMismatch(existing, want); reason != "" {
 					log.Printf("provision: %s exists but is not the route this record describes (%s) — leaving it alone",
 						rec.Host, reason)
@@ -1299,7 +1351,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 					// already on the record's channel. Every write inside
 					// convergeOwned is dry-run guarded there, so this call
 					// writes nothing.
-					convergeOwned(reg, existing, rec, true)
+					convergeOwned(reg, existing, rec, p, pKnown, true)
 					return nil
 				}
 				if err := reg.SetProvisioned(rec.Host, true); err != nil {
@@ -1314,7 +1366,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				// live process is allowed to sleep. It converges on the next
 				// pass through the owned branch above, by which point the
 				// adoption is already visible in the log.
-				convergeOwned(reg, existing, rec, cfg.DryRun)
+				convergeOwned(reg, existing, rec, p, pKnown, cfg.DryRun)
 			}
 			return nil
 		}); err != nil {
@@ -1440,7 +1492,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 // a mint that is going to land. With claims off the hook is a pass-through.
 // A status that is not a hold, or an empty op, mints nothing: a
 // participant's row is never minted ready.
-func mintHeld(ctx context.Context, reg *registry.Registry, cfg ReconcileConfig, rec Record, seed, status, op string) {
+func mintHeld(ctx context.Context, reg *registry.Registry, cfg ReconcileConfig, rec Record, seed, status, op string, policy *UpdatePolicy, policyKnown bool) {
 	if !registry.IsHold(status) || op == "" {
 		log.Printf("provision: %s: not minting: the move's hold %q by %q is not a hold", rec.Host, status, op)
 		return
@@ -1450,7 +1502,13 @@ func mintHeld(ctx context.Context, reg *registry.Registry, cfg ReconcileConfig, 
 			"CARLOS_INBOUND=none (no-inbound) and cannot serve routed instance traffic", rec.Host, rec.App, rec.Account)
 		return
 	}
-	nr := routeFor(rec, cfg.DataDir, seed, false)
+	if !policyKnown {
+		// The same wait as the ordinary mint: an instance that inherits
+		// manual from its app must not land held as auto.
+		log.Printf("provision: %s: not minted this pass: the app's update policy could not be read", rec.Host)
+		return
+	}
+	nr := routeFor(rec, cfg.DataDir, seed, false, policy)
 	nr.Status, nr.HoldOp = status, op
 	if cfg.ConfigGate != nil {
 		if err := cfg.ConfigGate(ctx, nr); err != nil {

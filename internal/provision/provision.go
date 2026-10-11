@@ -191,6 +191,21 @@ type Record struct {
 	// steering converger — and never read by the edge's own dispatch,
 	// which never hairpins a replica.
 	Replicas []string `json:"replicas,omitempty"`
+
+	// --- update settings (instance update settings spec §3.1, §4.2) -----
+	// Every one is omitempty with "never set" as its zero value, so a record
+	// written before them decodes with none and reconcile resolves it to
+	// auto: today's adoption. Set only through the console's /updates doors.
+
+	// Updates is "auto", "manual", or "" (never set: the app default).
+	Updates string `json:"updates,omitempty"`
+	// Major holds the instance on one semver major of stable. nil: never set.
+	Major *int `json:"major,omitempty"`
+	// Pin is the exact build to run. It must have a promotion record.
+	Pin string `json:"pin,omitempty"`
+	// InstallRequest is "Update now": an id that only ever increases. Root
+	// resolves and completes it (plan 4); the console never chooses a build.
+	InstallRequest *InstallRequest `json:"install_request,omitempty"`
 }
 
 // Health is the per-route probe config (HA spec Part II). Zero value =
@@ -265,6 +280,11 @@ type Manifest struct {
 	// Moves is the app's move declaration (move-any-app design §7.3 S1):
 	// the readiness path a probe requests. Absent means "/".
 	Moves *MovesManifest `json:"moves,omitempty"`
+
+	// Updates is the app's instance update policy (spec §3.2). nil: no
+	// instance may change anything itself, and the defaults are auto, this
+	// manifest's Channel, and no major hold.
+	Updates *UpdatePolicy `json:"updates,omitempty"`
 }
 
 type MovesManifest struct {

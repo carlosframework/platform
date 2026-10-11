@@ -48,6 +48,9 @@ import (
 // which domain, pool, regions and channel an app may ever be brought up on.
 // A credential the app itself holds must not rewrite the bounds it runs
 // inside, which is a fact about the door's subject and not about any role.
+// /{app}/updates is the same manifest's update policy (settings spec §3.2),
+// including which settings an instance may change itself: the bound on the
+// instance credential, which that credential must never widen.
 //
 // The email family adds one entry to each list, and both are facts about the
 // door's subject rather than about any role:
@@ -75,7 +78,7 @@ import (
 var (
 	mintDoors   = []string{"/instance-token", "/door-keys", "/api/cli/services/", "/email/credentials"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
-	policyDoors = []string{"/instances-manifest", "/{app}/routes", "/email/pause", "/build-probe"}
+	policyDoors = []string{"/instances-manifest", "/{app}/updates", "/{app}/routes", "/email/pause", "/build-probe"}
 	systemDoors = []string{"/api/cli/system/"}
 )
 
@@ -118,6 +121,12 @@ var closedDoors = []string{
 	// the registration says so where the role table can be read.
 	"GET /api/cli/apps/{account}/{app}/routes",
 	"PUT /api/cli/apps/{account}/{app}/instances-manifest",
+	// The app's instance update policy (settings spec §3.2) is written onto
+	// that same manifest: which settings an instance may change itself, and
+	// the defaults new and existing instances follow. Shut for the manifest
+	// door's reason, and the instance-bound credential (#155 step 6) does not
+	// open it either: an instance must not widen its own control.
+	"PUT /api/cli/apps/{account}/{app}/updates",
 	// The fleet-wide live tenancy read (discussion #11). Shut to every
 	// credential for a reason that is about the door's SUBJECT rather than
 	// any role: the answer names every account's instances on every box.
@@ -179,6 +188,15 @@ var closedDoors = []string{
 	// whose rules it never met. Shut for the same reason the manifest door
 	// is — an app may not rewrite the bounds it runs inside.
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/channel",
+	// Instance update settings (settings spec §3.3): a member's preference
+	// about which authorized build an instance runs. svcrole.Instance is
+	// app-wide, so it would let one instance's code pin a sibling; the
+	// instance-bound credential that may reach these is #155 step 6.
+	"GET /api/cli/apps/{account}/{app}/instances/{host}/updates",
+	"PUT /api/cli/apps/{account}/{app}/instances/{host}/updates",
+	// "Update now" (settings plan 3 Task 7) asks root to move this instance:
+	// the same app-wide reason, and fast_track is an account owner's alone.
+	"POST /api/cli/apps/{account}/{app}/instances/{host}/updates/install",
 	// The `carlos db` replica door (apidb.go) serves the whole customer
 	// database, file by file. No credential the app holds needs it: the app
 	// reads its own database live, and CI has no business pulling
@@ -917,8 +935,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 48 {
-		t.Errorf("walked %d closed doors, want all %d (and 48 today: instance-token, three door-key doors, the routes door, instances-manifest, sidecars-manifest, the route-channel move, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, the layout read, the activation-cancel door, seven system doors, two deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, and four store-entitlement doors)",
+	if seen != len(closedDoors) || seen != 52 {
+		t.Errorf("walked %d closed doors, want all %d (and 52 today: instance-token, three door-key doors, the routes door, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, six fleets, four services, two email credentials, email pause, the build probe, the live tenancy read, the layout read, the activation-cancel door, seven system doors, two deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the channel resign, two release authorize doors, and four store-entitlement doors)",
 			seen, len(closedDoors))
 	}
 }

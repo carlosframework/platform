@@ -443,6 +443,12 @@ type BoxMetrics struct {
 	// spec §5.5); its absence is how the rollout verdict tells an older
 	// binary, which does not strip forged geo headers.
 	GeoIP *GeoIPState `json:"geoip,omitempty"`
+	// UpdateSettings is the instance-update-settings protocol this binary
+	// implements: it applies pin, manual and major, and its retention
+	// protects the builds they name (settings spec §4.4). Absent (0) is a
+	// binary that ignores them; the console refuses those settings until
+	// every box reports UpdateSettingsProtocol.
+	UpdateSettings int `json:"update_settings,omitempty"`
 	// RouteVersions is host -> registry.Route.Version for every non-platform
 	// route this box carries with a Version the adopt pass has stamped
 	// (issue #78's staged_version chip) — a hostname-keyed map, which is
@@ -524,6 +530,10 @@ type BoxMetrics struct {
 	// fixed phrase, never a value from the environment.
 	ConfigGuard string `json:"config_guard,omitempty"`
 }
+
+// UpdateSettingsProtocol is the BoxMetrics.UpdateSettings a binary reports
+// once it applies update settings and protects the builds they name.
+const UpdateSettingsProtocol = 1
 
 // AliasReading is one alias hostname's status as CollectBox saw it this
 // tick: Route is the route it points at (registry.RouteAlias.Host), DNSStatus

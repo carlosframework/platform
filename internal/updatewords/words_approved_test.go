@@ -8,53 +8,100 @@ import (
 	"testing"
 )
 
-// The settings-2 copy Paul approved (2026-10-09). The record must name exactly
-// the IDs of All(), each text must be what Text returns byte for byte, and the
-// CLI docs page must carry the authorize paragraph verbatim.
-func TestApprovedCopyIsApplied(t *testing.T) {
-	raw, err := os.ReadFile("../../docs/superpowers/plans/2026-10-07-instance-settings-2-copy.json")
+type approvedEntry struct{ ID, File, Text string }
+
+type approvedRecord struct {
+	ApprovedBy string `json:"approved_by"`
+	ApprovedOn string `json:"approved_on"`
+	Entries    []approvedEntry
+}
+
+func loadApproved(t *testing.T, path string) approvedRecord {
+	t.Helper()
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var rec struct {
-		ApprovedBy string `json:"approved_by"`
-		ApprovedOn string `json:"approved_on"`
-		Entries    []struct{ ID, File, Text string }
-	}
+	var rec approvedRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		t.Fatal(err)
 	}
-	if rec.ApprovedBy == "" || rec.ApprovedOn == "" {
-		t.Fatal("the record has no approval")
+	return rec
+}
+
+// The copy Paul approved lives in two records: plan 2's (2026-10-09, the
+// authorize strings) and plan 3's (2026-10-11, the settings.console.*
+// strings). Each record must name exactly its own IDs, each text must be what
+// Text returns byte for byte, each entry must name the file that holds it, and
+// together the two records must name exactly the IDs of All(), so a new draft
+// with no approved record fails.
+func TestApprovedCopyIsApplied(t *testing.T) {
+	const console = "settings.console."
+	records := []struct {
+		path string
+		file string
+		in   func(id string) bool
+	}{
+		{"../../docs/superpowers/plans/2026-10-07-instance-settings-2-copy.json",
+			"internal/updatewords/words_authorize.go",
+			func(id string) bool { return !strings.HasPrefix(id, console) }},
+		{"../../docs/superpowers/plans/2026-10-07-instance-settings-3-copy.json",
+			"internal/updatewords/words_console.go",
+			func(id string) bool { return strings.HasPrefix(id, console) }},
 	}
-	var got, want []string
+	var union []string
 	docs := ""
-	for _, e := range rec.Entries {
-		got = append(got, e.ID)
-		if e.Text == "" {
-			t.Errorf("%s: the approved text is empty", e.ID)
-			continue
+	for _, r := range records {
+		rec := loadApproved(t, r.path)
+		if rec.ApprovedBy == "" || rec.ApprovedOn == "" {
+			t.Fatalf("%s: the record has no approval", r.path)
 		}
-		if e.File != "internal/updatewords/words_authorize.go" {
-			t.Errorf("%s: unexpected file %s", e.ID, e.File)
+		var got, want []string
+		seen := map[string]bool{}
+		for _, e := range rec.Entries {
+			got = append(got, e.ID)
+			if seen[e.ID] {
+				t.Errorf("%s: %s appears twice", r.path, e.ID)
+			}
+			seen[e.ID] = true
+			if e.Text == "" {
+				t.Errorf("%s: the approved text is empty", e.ID)
+				continue
+			}
+			if e.File != r.file {
+				t.Errorf("%s: unexpected file %s, want %s", e.ID, e.File, r.file)
+			}
+			if e.ID == "settings.authorize.docs" {
+				docs = e.Text
+			}
+			if !has(e.ID) {
+				continue // reported by the ID comparison below
+			}
+			if txt := Text(e.ID); txt != e.Text {
+				t.Errorf("%s: text is %q, approved %q", e.ID, txt, e.Text)
+			}
 		}
-		if e.ID == "settings.authorize.docs" {
-			docs = e.Text
+		for _, d := range All() {
+			if r.in(d.ID) {
+				want = append(want, d.ID)
+			}
 		}
-		if !has(e.ID) {
-			continue // reported by the ID comparison below
+		sort.Strings(got)
+		sort.Strings(want)
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Errorf("%s: record IDs %v, want %v", r.path, got, want)
 		}
-		if txt := Text(e.ID); txt != e.Text {
-			t.Errorf("%s: text is %q, approved %q", e.ID, txt, e.Text)
-		}
+		union = append(union, got...)
 	}
+
+	var all []string
 	for _, d := range All() {
-		want = append(want, d.ID)
+		all = append(all, d.ID)
 	}
-	sort.Strings(got)
-	sort.Strings(want)
-	if strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Errorf("record IDs %v, want the IDs of All() %v", got, want)
+	sort.Strings(union)
+	sort.Strings(all)
+	if strings.Join(union, "\n") != strings.Join(all, "\n") {
+		t.Errorf("the approved records name %v, want exactly the IDs of All() %v", union, all)
 	}
 
 	if docs == "" {

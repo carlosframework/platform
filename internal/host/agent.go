@@ -185,6 +185,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
+	"github.com/carlosframework/platform/internal/instanceupdates"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
@@ -364,6 +365,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			// so the row is due-indexed by the next tick with nothing in
 			// between. reg satisfies schedule.TimerStore directly.
 			Timers: reg,
+			// The control socket's read-only GET /updates answers from the
+			// same registry copy (instance update settings spec §5.1).
+			UpdatesReader: instanceupdates.RegistryReader(reg),
 			// Asked inside Acquire, before the lease (amadan #213).
 			ConfigGate: configGate(),
 		}

@@ -292,6 +292,13 @@ type Route struct {
 	// different questions (SnapshotFingerprint's own doc comment).
 	Steering string
 
+	// UpdateSettings is the instance's effective update settings
+	// (release.UpdateSettings' canonical JSON, "" = today's adoption),
+	// converged by provision.Reconcile from the record and the app policy.
+	// Root reads it (plan 4). Deliberately NOT in Fingerprint(): it
+	// changes what root installs, not what the edge serves.
+	UpdateSettings string
+
 	// Replicas is the account's replica placements, comma-joined placement
 	// codes in canonical (sorted, deduplicated) order — the registry half of
 	// #162. "" on every row that predates the column = no replicas =
@@ -574,6 +581,7 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN good_digest TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN good_demand TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN serving_version TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN update_settings TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -851,7 +859,7 @@ replication, next_due, backing, status_named, platform, dns_status,
 dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
 provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op,
-good_version, good_digest, good_demand, serving_version`
+good_version, good_digest, good_demand, serving_version, update_settings`
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
@@ -863,7 +871,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.Unit, &t.FleetBox,
 		&t.Addrs, &t.Health, &t.Steering, &t.Gate, &t.CreatedAt,
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp,
-		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion)
+		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -1020,8 +1028,8 @@ func (r *Registry) Delete(host string) error {
 // SetEnvironment (`carlos route -environment -`), SetCaps (`carlos route
 // -revoke`), SetTunnel (`carlos route -tunnel -`), SetUnit (`carlos route
 // -unit -`), SetReplication (`carlos route -replication -`), SetSeed,
-// SetFleetBox, SetArgs, SetWorkerLimits, and for `provisioned` the row's
-// own deletion.
+// SetFleetBox, SetArgs, SetWorkerLimits, SetUpdateSettings, and for
+// `provisioned` the row's own deletion.
 //
 // `replication` is the one column with a SECOND clearing door, and it is not
 // an operator's: SetHibernate clears it when a route stops hibernating,
@@ -1109,7 +1117,7 @@ func (r *Registry) Upsert(t Route) error {
 	}
 	res, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr,
@@ -1137,7 +1145,8 @@ ON CONFLICT(host) DO UPDATE SET
   gate=CASE WHEN excluded.gate = '' THEN routes.gate ELSE excluded.gate END,
   args=CASE WHEN excluded.args = '' THEN routes.args ELSE excluded.args END,
   idle_seconds=CASE WHEN excluded.idle_seconds = 0 THEN routes.idle_seconds ELSE excluded.idle_seconds END,
-  max_run_seconds=CASE WHEN excluded.max_run_seconds = 0 THEN routes.max_run_seconds ELSE excluded.max_run_seconds END
+  max_run_seconds=CASE WHEN excluded.max_run_seconds = 0 THEN routes.max_run_seconds ELSE excluded.max_run_seconds END,
+  update_settings=CASE WHEN excluded.update_settings = '' THEN routes.update_settings ELSE excluded.update_settings END
 WHERE routes.claim_incarnation=excluded.claim_incarnation AND routes.claim_stamp=excluded.claim_stamp
 AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.claim_row_id`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
@@ -1148,7 +1157,7 @@ AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.cla
 		b2i(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health,
 		t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds,
 		t.Replicas, b2i(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp,
-		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion)
+		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings)
 	if err != nil {
 		return err
 	}
@@ -1823,6 +1832,30 @@ func (r *Registry) SetSteering(host, steering string) error {
 	}
 
 	res, err := r.sql.Exec(`UPDATE routes SET steering = ? WHERE host = ?`, steering, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetUpdateSettings repoints a route's effective update settings as a narrow
+// UPDATE: reconcile converges it from the record every pass, in both
+// directions, including down to "". Errors on an unmatched host, like
+// SetSteering.
+func (r *Registry) SetUpdateSettings(host, col string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetUpdateSettings", Host: host, UpdateSettings: col}, nil)
+		return err
+	}
+
+	res, err := r.sql.Exec(`UPDATE routes SET update_settings = ? WHERE host = ?`, col, host)
 	if err != nil {
 		return err
 	}
@@ -3108,15 +3141,17 @@ var snapshotClaimCols = map[string]bool{
 	"claim_row_id":      true,
 }
 
-// snapshotWhenSetCols are the good-build columns (zero-downtime spec §8.5).
-// A restore has to reproduce them, so they are hashed, but only when set and
-// tagged, on the hold_op rule: a registry that has never recorded a good
-// build digests exactly as it did before the columns existed, so upgrading
-// does not force a snapshot on every box.
+// snapshotWhenSetCols are the good-build columns (zero-downtime spec §8.5)
+// and the update-settings column. A restore has to reproduce them, so they
+// are hashed, but only when set and tagged, on the hold_op rule: a registry
+// that has never recorded a good build or set update settings digests exactly
+// as it did before the columns existed, so upgrading does not force a snapshot
+// on every box.
 var snapshotWhenSetCols = map[string]bool{
-	"good_version": true,
-	"good_digest":  true,
-	"good_demand":  true,
+	"good_version":    true,
+	"good_digest":     true,
+	"good_demand":     true,
+	"update_settings": true,
 }
 
 func (r *Registry) SnapshotFingerprint() (string, error) {

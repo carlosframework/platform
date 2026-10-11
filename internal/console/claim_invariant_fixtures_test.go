@@ -792,6 +792,10 @@ var claimFixtures = map[string]claimFixture{
 		},
 	}},
 
+	// The update settings read (settings plan 3), apart so its long pattern
+	// leaves the block above aligned as it was.
+	"route GET /api/cli/apps/{account}/{app}/instances/{host}/updates": claimRead("reads one instance record, the app manifest and the box heartbeats"),
+
 	// ---- PATCH ----
 	"route PATCH /api/cli/apps/{account}/{app}/instances/{host}": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
@@ -1208,6 +1212,11 @@ var claimFixtures = map[string]claimFixture{
 		status: http.StatusConflict,
 		msg:    claimMoveUnsupportedMsg,
 	}},
+	"route POST /api/cli/apps/{account}/{app}/instances/{host}/updates/install": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: claimWorldInstance,
+		do:    claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/updates/install", `{}`),
+	}},
 	"route POST /api/cli/apps/{account}/{app}/keep": {door: &claimDoor{
 		apps:  claimRefs("bab/tmp-claim-keep"),
 		setup: func(t *testing.T, cx *claimCase) { cx.temporary(t, "tmp-claim-keep") },
@@ -1451,6 +1460,11 @@ var claimFixtures = map[string]claimFixture{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/instances-manifest", `{}`),
 	}},
+	"route PUT /api/cli/apps/{account}/{app}/instances/{host}/updates": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: claimWorldInstance,
+		do:    claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/instances/acme.go.tito.io/updates", `{"updates":"auto"}`),
+	}},
 	"route PUT /api/cli/apps/{account}/{app}/pipeline": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/pipeline", `{"channels":[{"name":"edge"}]}`),
@@ -1462,6 +1476,28 @@ var claimFixtures = map[string]claimFixture{
 	"route PUT /api/cli/apps/{account}/{app}/telemetry": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/telemetry", `{"errors":{"log_level":"warn"}}`),
+	}},
+	// The app's instance update policy (settings plan 3 Task 8) writes the
+	// instances manifest, as the instances-manifest door does.
+	"route PUT /api/cli/apps/{account}/{app}/updates": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			t.Helper()
+			cx.instanceWorld(t)
+		},
+		do: claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/updates", `{"default_channel":"beta","instance_control":["updates"]}`),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			m, err := provision.GetManifest(context.Background(), cx.rel, "bab", "titogo")
+			switch {
+			case err != nil:
+				return err.Error()
+			case open && (m.Channel != "beta" || m.Updates == nil):
+				return "the titogo manifest carries no new policy after the open run: the handler never reached its write"
+			case !open && (m.Channel != "stable" || m.Updates != nil):
+				return "the titogo manifest's policy changed while titogo was closed under a foreign exclusive operation"
+			}
+			return ""
+		},
 	}},
 	"route PUT /api/cli/apps/{account}/{app}/version-target": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),

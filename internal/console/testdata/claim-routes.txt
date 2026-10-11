@@ -173,8 +173,11 @@ route POST /api/cli/apps/{account}/{app}/features
 route POST /api/cli/apps/{account}/{app}/instance-token
 route POST /api/cli/apps/{account}/{app}/instances
 route POST /api/cli/apps/{account}/{app}/instances/{host}/channel
+route GET /api/cli/apps/{account}/{app}/instances/{host}/updates
+route PUT /api/cli/apps/{account}/{app}/instances/{host}/updates
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move
 route POST /api/cli/apps/{account}/{app}/instances/{host}/move/cut
+route POST /api/cli/apps/{account}/{app}/instances/{host}/updates/install
 route POST /api/cli/apps/{account}/{app}/keep
 route POST /api/cli/apps/{account}/{app}/ledgers/publish
 route POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/append
@@ -243,6 +246,7 @@ route PUT /api/cli/apps/{account}/{app}/instances-manifest
 route PUT /api/cli/apps/{account}/{app}/pipeline
 route PUT /api/cli/apps/{account}/{app}/sidecars-manifest
 route PUT /api/cli/apps/{account}/{app}/telemetry
+route PUT /api/cli/apps/{account}/{app}/updates
 route PUT /api/cli/apps/{account}/{app}/version-target
 route PUT /api/cli/system/geoip
 route PUT /api/cli/system/upload

@@ -83,6 +83,7 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		CreatedAt:   1700000000,
 		GoodVersion: "good789", GoodDigest: "sha256:good", GoodDemand: "swap-demand",
 		ServingVersion: "serve012",
+		UpdateSettings: `{"updates":"manual","channel":"stable"}`,
 	}
 	if err := reg.Upsert(want); err != nil {
 		t.Fatal(err)

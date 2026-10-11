@@ -203,11 +203,20 @@ func (k geoipBoxKey) String() string {
 // be read: informational only, because an expected box whose record was
 // unreadable is missing from boxes and blocks as "no heartbeat" on its own
 // (codex R9 on R1-16).
+//
+// fleetsListed is true only once the fleet registry was opened and its
+// fleets listed; fleetsUnread says why not, for the operator log. The GeoIP
+// verdict never reads it: it treats an unset or absent registry as a
+// platform-only deployment, as it always has. The update settings gate
+// (updatesEnforced) does read it, because a fleet list it never saw is not
+// evidence that there are no fleet boxes to wait for (spec §4.4).
 type geoipInventoryRead struct {
 	expected           map[geoipBoxKey]bool
 	boxes              map[geoipBoxKey]status.Box
 	expectedComplete   bool
 	heartbeatsComplete bool
+	fleetsListed       bool
+	fleetsUnread       string
 }
 
 // geoipWantState is what the published pointer asks of every mirror.
@@ -256,21 +265,26 @@ func (s *Server) geoipInventory(ctx context.Context) (geoipInventoryRead, error)
 		return inv, err
 	}
 	if s.cfg.Registry == "" {
+		inv.fleetsUnread = "no registry path is configured"
 		return inv, nil
 	}
 	reg, err := s.openPassRegistry()
 	switch {
 	case errors.Is(err, os.ErrNotExist):
+		inv.fleetsUnread = err.Error()
 		return inv, nil
 	case err != nil:
 		inv.expectedComplete = false
+		inv.fleetsUnread = err.Error()
 		return inv, nil
 	}
 	fleets, err := reg.ListFleets()
 	if err != nil {
 		inv.expectedComplete = false
+		inv.fleetsUnread = "listing fleets: " + err.Error()
 		return inv, nil
 	}
+	inv.fleetsListed = true
 	for _, f := range fleets {
 		fbs, err := reg.ListFleetBoxes(f.Name)
 		if err != nil {

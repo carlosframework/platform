@@ -643,6 +643,18 @@ func (s *Server) registerCLIRoutes() {
 	// onto a channel whose rules it never met. Widening it later is easy;
 	// narrowing an authority already granted is not.
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/channel", svcrole.Set{}, s.handleAPIInstanceChannel)
+	// Update settings (instance update settings spec §5.1). Person-only until
+	// #155 step 6 adds an instance-bound credential: svcrole.Instance is
+	// app-wide, so it would let one instance's code set a sibling's pin.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/instances/{host}/updates", svcrole.Set{}, s.handleAPIUpdatesGet)
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/instances/{host}/updates", svcrole.Set{}, s.handleAPIUpdatesPut)
+	// "Update now" asks root for the newest build the settings allow; the
+	// same people-only gate, and fast_track only for an account owner.
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/updates/install", svcrole.Set{}, s.handleAPIUpdatesInstall)
+	// The app's instance update policy (spec §3.2) lives on the instances
+	// manifest, so it is closed for the manifest door's reason: a credential
+	// the app holds must not rewrite the bounds its instances run inside.
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/updates", svcrole.Set{}, s.handleAPIUpdatesPolicy)
 	// The logs read (`carlos logs`, apilogs.go) — same gate, same 404
 	// discipline, and an app token may read its own app's logs.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/logs", svcrole.Allow(svcrole.Instance, svcrole.Operate), s.handleAPILogs)

@@ -24,6 +24,7 @@ import (
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/instanceupdates"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
@@ -136,6 +137,9 @@ type ExecBackend struct {
 	// feature — binds the control socket without those verbs, so an app that
 	// asks gets 404 rather than a socket that isn't there.
 	Timers schedule.TimerStore
+	// UpdatesReader answers the control socket's read-only GET /updates
+	// (instance update settings spec §5.1); nil mounts nothing.
+	UpdatesReader func(host string) (instanceupdates.Report, error)
 	// LayoutFacts supplies the box facts the classification of §8.1 needs
 	// beyond the row: journals and peers. Zero value: never fenced, never
 	// conflict. Named apart from the Layout method (the Classifier
@@ -1406,9 +1410,14 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 		return env["CARLOS_ADMIN_TOKEN"], nil
 	}
 	var mount func(*http.ServeMux)
-	if b.Timers != nil {
+	if b.Timers != nil || b.UpdatesReader != nil {
 		mount = func(mux *http.ServeMux) {
-			schedule.MountGated(mux, rt.Host, b.Timers, tokenReader, time.Now, b.writeFence(rt.Host, n))
+			if b.Timers != nil {
+				schedule.MountGated(mux, rt.Host, b.Timers, tokenReader, time.Now, b.writeFence(rt.Host, n))
+			}
+			if b.UpdatesReader != nil {
+				instanceupdates.Mount(mux, rt.Host, tokenReader, b.UpdatesReader)
+			}
 		}
 	}
 	ctl, err := edge.ListenControl(controlSocket, rt.Host, b.Cache, mount)
