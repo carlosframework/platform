@@ -206,3 +206,36 @@ func TestParseTopicARN(t *testing.T) {
 		}
 	}
 }
+
+// FromEnv is the console's sinks (moves Plan 5 Task 7, delta M14): the
+// agent's two variables, the webhook through PostJSON and the topic's own
+// region for SNS. A topic that does not parse, or whose client cannot be
+// built, leaves SNS off and the webhook on; nothing set is no sink.
+func TestFromEnvBuildsTheConsoleSinks(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	var asked []string
+	client := func(_ context.Context, region string) (Publisher, error) {
+		asked = append(asked, region)
+		return &fakeSNS{}, nil
+	}
+	s := FromEnv(context.Background(), env(map[string]string{"CARLOS_ALERT_WEBHOOK": " http://example.test/hook ", "CARLOS_ALERT_SNS_TOPIC_ARN": testTopicARN}), client)
+	if !s.HasWebhook() || s.WebhookURL != "http://example.test/hook" || !s.HasSNS() || s.TopicARN != testTopicARN {
+		t.Fatalf("both sinks: %+v", s)
+	}
+	if len(asked) != 1 || asked[0] != "eu-west-1" {
+		t.Fatalf("the SNS client was built for %v, want the topic's region", asked)
+	}
+	buf := captureLog(t)
+	s = FromEnv(context.Background(), env(map[string]string{"CARLOS_ALERT_WEBHOOK": "http://example.test/hook", "CARLOS_ALERT_SNS_TOPIC_ARN": "arn:aws:sns:eu-west-1:1:x:sub"}), client)
+	if !s.HasWebhook() || s.HasSNS() || !strings.Contains(buf.String(), "SNS sink off") {
+		t.Fatalf("a bad topic: %+v (log %q)", s, buf.String())
+	}
+	s = FromEnv(context.Background(), env(map[string]string{"CARLOS_ALERT_SNS_TOPIC_ARN": testTopicARN}), func(context.Context, string) (Publisher, error) { return nil, errors.New("no credentials") })
+	if s.HasWebhook() || s.HasSNS() {
+		t.Fatalf("a client that cannot be built: %+v", s)
+	}
+	s = FromEnv(context.Background(), env(nil), client)
+	if s == nil || s.HasWebhook() || s.HasSNS() {
+		t.Fatalf("nothing set: %+v", s)
+	}
+}

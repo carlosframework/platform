@@ -187,6 +187,38 @@ func Page(ctx context.Context, level, subject, body string) error {
 	return s.Page(ctx, level, subject, body)
 }
 
+// FromEnv builds a process's sinks from the agent's two variables,
+// CARLOS_ALERT_WEBHOOK (posted through PostJSON) and
+// CARLOS_ALERT_SNS_TOPIC_ARN (published from the topic's own region through
+// newClient, NewSNSClient when nil). The console arms these for its move
+// pass (moves Plan 5 Task 7). A topic that does not parse, or whose client
+// cannot be built, leaves SNS off and says so; the webhook is unaffected.
+// It never returns nil: with neither set, Page logs that no sink is
+// configured.
+func FromEnv(ctx context.Context, getenv func(string) string, newClient func(context.Context, string) (Publisher, error)) *Sinks {
+	if newClient == nil {
+		newClient = NewSNSClient
+	}
+	s := &Sinks{}
+	if url := strings.TrimSpace(getenv("CARLOS_ALERT_WEBHOOK")); url != "" {
+		s.WebhookURL, s.Post = url, PostJSON
+	}
+	if topic := strings.TrimSpace(getenv("CARLOS_ALERT_SNS_TOPIC_ARN")); topic != "" {
+		region, err := ParseTopicARN(topic)
+		if err != nil {
+			log.Printf("alerting: CARLOS_ALERT_SNS_TOPIC_ARN is not usable, SNS sink off: %v", err)
+			return s
+		}
+		pub, err := newClient(ctx, region)
+		if err != nil {
+			log.Printf("alerting: build the SNS client, SNS sink off: %v", err)
+			return s
+		}
+		s.TopicARN, s.Pub = topic, pub
+	}
+	return s
+}
+
 // PostJSON is the production webhook post: a 5 second POST with a JSON
 // content type. Any non-2xx status is an error.
 func PostJSON(url string, body []byte) error {

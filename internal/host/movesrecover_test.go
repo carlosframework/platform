@@ -612,10 +612,11 @@ func TestSourceRecoveryNeverReverifiesAfterProbing(t *testing.T) {
 
 // TestRolledBackFinalizationReleasesTheClaim (§7.8 rolled_back): once the
 // source has opened and the target has parked, and no obligation of the op
-// remains, the source writes the terminal event, releases the claim to
-// serving and closes the record with the rolled_back outcome. Until every
-// chore is acknowledged it waits; a crash between the claim's release and
-// the record's close is finished by the next pass.
+// remains, the source writes the terminal event, closes the record with the
+// rolled_back outcome and releases the claim to serving, in that order
+// (ruling M4). Until every chore is acknowledged it waits; a crash between
+// the record's close and the release is the console's to finish
+// (TestBoxClosesAreRecordFirst).
 func TestRolledBackFinalizationReleasesTheClaim(t *testing.T) {
 	ctx := context.Background()
 	h := newRecoverHarness(t, false)
@@ -655,11 +656,7 @@ func TestRolledBackFinalizationReleasesTheClaim(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	h.rcAt = "after-release-move"
 	h.srcPass(t)
-	if !h.rcDone {
-		t.Fatalf("never reached the claim's release (%v)", h.rcHits)
-	}
 	c := h.claim(t)
 	if c.Op.Kind != hostclaim.KindServing || c.Op.Exec != "ie-box" {
 		t.Fatalf("the claim was not released: %+v", c.Op)
@@ -667,8 +664,6 @@ func TestRolledBackFinalizationReleasesTheClaim(t *testing.T) {
 	if err := hostclaim.RequireReleasedMove(p1ID)(c); err != nil {
 		t.Fatal(err)
 	}
-	h.sourceAt(t, provision.RbSourceOpened)
-	h.srcPass(t)
 	rec := h.read(t, p1Host)
 	if rec.Move != nil || rec.LastMove == nil || rec.LastMove.ID != p1ID || rec.LastMove.Outcome != "rolled_back" || rec.Region != "ie" {
 		t.Fatalf("not closed: region %s move %+v last %+v", rec.Region, rec.Move, rec.LastMove)

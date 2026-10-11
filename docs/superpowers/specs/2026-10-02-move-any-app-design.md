@@ -1,8 +1,32 @@
 # Move any app or instance to another region: Phase 1, a safe single-instance move
 
 **Date:** 2026-10-06
-**Revision:** 7.22.
+**Revision:** 7.23.
 
+- **Rev 7.23** records Paul's ruling M4 (2026-10-10, moves Plan 5 delta
+  pre-flight after claim Plan 10): **every close is record first, then
+  the claim's release.** Rev 7.22 released the claim to `serving` first
+  and cleared `move` second (§7.5, §19 K8). Claim Plan 10's move-recovery
+  grant closes the record first, and a serving claim with a live move
+  record can never acquire that grant, so the two orders could not both
+  stand. Each close (the commit's, a rollback's, a revert's, an abort's)
+  now checks that no obligation of the op remains, CAS-clears `move` into
+  `last_move`, and then releases. A crash between the halves leaves the
+  record at rest and the claim still under the op with nothing owed; the
+  box passes are driven by records with a live move and do not come
+  back, so the console's recovery pass releases from `last_move`.
+  Amended: §7.5, §7.8 finalization, §7.9 step 5, §7.11, the `reverting`
+  table's `opened` row, §14.2.2's model row and §19 K8. **The model**
+  (`internal/sim/hostlife`, moves Plan 5 Task 7 fix round 1) closes the
+  same way: a box's close CASes the record (`last_move`), and on every
+  third step stops before the release; the recovery pass releases from
+  `last_move` (`fixRecord`). A new invariant, K8, fails any move's release
+  whose record still carries the move, and a new rule,
+  `record-first-close`, whose mutation is rev 7.22's claim-first close, is
+  caught by it (1,060 / 3,000 seeds, first seed 1; no witness). The
+  3,000-seed sweep of every rule otherwise matches its expected outcomes. The `claim-cas-opid` witness is
+  restaged: its stalled goroutine is now the source between the record's
+  close and its release (§14.2.5).
 - **Rev 7.22** answers **joint round 19** (`CODEX-FINDINGS-JOINT-R19.md`,
   "R19-1", the round's one finding, P2) and fixes the install
   manifest's keys. **R19-1:** rev 7.21 bound the prepared files manifest
@@ -2607,7 +2631,7 @@ itself as execution holder, holds the row as `restoring` with
 | `verify` | entered from `stopped`, `staged` or `archived`: check files and timers against the digests recorded at `stopped` | replayable **until `probing` is journaled** |
 | `probing` | render held config and materialize the release (§7.7), then probe | restarts only the probe. **Never re-runs `verify`**: the probe's process may have written, and those writes are now the authoritative state (INV-2) |
 | `probed` | conditional open on `hold_op = move id` | replayable |
-| `opened` | the claim waits for the staging obligation (§7.11), then releases to `serving` | |
+| `opened` | the claim waits for the staging obligation (§7.11); then the record clears (`last_move` = `rolled_back`) and the claim releases to `serving` (record first, §7.5) | |
 
 Rev 3 compared digests again on re-entry, so a crash after the recovery
 probe had written left the move stuck on a "mismatch" that was really the
@@ -2657,11 +2681,19 @@ with crashes, console loss and the recovery pass between them (§14.2.2).
 The source row stays held (`moving`); reconcile keeps it because the claim
 names this box as a participant (§9.6).
 
-**The close is the other way round.** Releasing to `serving` is a claim
-CAS first (§19 K8), then the record CAS that clears `move` and names the
-executor's region; the recovery pass finishes the second half after a
-crash. Until it lands, the record still carries a finished `move`, which
-admits nothing.
+**The close is record first too (rev 7.23, Paul's ruling M4).** The
+actor that closes first checks that no obligation this op created
+remains, then CASes the record: `move` is cleared and `last_move` names
+the move and its outcome (`done`, `rolled_back` or `aborted`). The claim's
+release to `serving` (§19 K8) is the second CAS, determined by
+`last_move`: the op id, its kind and phase, and the executor the outcome
+names. Until it lands, the claim still holds the op, so nothing else
+starts on the host. After a crash between the two, no box revisits the
+host (the box passes are driven by records with a live move), and the
+console's recovery pass writes the release from `last_move`. Rev 7.22
+had this the other way round, claim first; claim Plan 10's recovery
+grant can act only while the claim holds the move op, so a claim
+released over a live `move` could never be finished by it.
 
 **Late record writes.** Every move write to the record is a conditional
 CAS. One that completes after its client gave up either still matches,
@@ -2873,9 +2905,9 @@ install supersedes. These are the claim spec's durable chores (§2 there);
 **Finalization:** when `recovered_at`, `opened_at` and `target_parked_at`
 are all stamped, and no obligation this op created remains, whichever
 actor stamps last writes the terminal log event (`rolled_back`, with every
-timing, digest and reason), releases the claim to `serving` (§19 K8), and
-CAS-clears `move`. Until then `move` and the claim stay, so nothing else
-can start on the host (codex 6). The source serves from `opened` on; the
+timing, digest and reason), CAS-clears `move`, and then releases the
+claim to `serving` (§19 K8; record first, §7.5). Until then `move` and
+the claim stay, so nothing else can start on the host (codex 6). The source serves from `opened` on; the
 held claim blocks only other operations.
 
 Nine failed recovery probe attempts (three times the landing's budget of
@@ -2917,8 +2949,9 @@ runs anywhere. It converges when the target returns (INV-3).
    `moves/<host>/`): `moves/<host>/<move id>/` into
    `superseded/<move id>/<host>/`; remove its obligation.
 5. **Close** (when both obligations are gone): terminal log event `done`;
-   release the claim to `serving` with the target as execution holder
-   (§19 K8); CAS-clear `move`.
+   CAS-clear `move` (`last_move` = `done`); then release the claim to
+   `serving` with the target as execution holder (§19 K8; record first,
+   §7.5).
 
 ### 7.10 Stuck and declare-lost (M16)
 
@@ -3068,7 +3101,8 @@ source retires them from its own bucket, every version of
 `move-snapshots/<host>/<op>/` through `DeleteVersion`; that prefix is outside
 the park scope grammar, and F3's retention of snapshots covers completed
 moves only.) The claim stays `moving` until every obligation
-has acknowledged, then releases to `serving`. The model gives the source
+has acknowledged; then the record clears (`last_move` = `aborted`) and
+the claim releases to `serving` (record first, §7.5). The model gives the source
 the target's park and records an IAM violation on every abort.
 
 ### 7.12 Deletes and parks under the claim
@@ -3824,7 +3858,7 @@ the text. What changed, and what did not:
 |---|---|
 | restore stronger than the spec (an exact base pointer, historical lineage selection) | restore reads `holder.location` and `holder.generation` and replays every object of that generation (§5.1). The mutation restores the newest object under the location |
 | the start check stronger than the spec (compared with the committed lineage) | the start check compares the box's own three markers with each other and, as a separate rule, with the claim's generation (§5.1); rev 5's check is the mutation |
-| claim transitions followed by an atomic record write | record-first flip, commit and rollback, then the claim half as a separate step, written by the actor, the other participant or the recovery pass; the close the other way round (§7.5) |
+| claim transitions followed by an atomic record write | record-first flip, commit and rollback, then the claim half as a separate step, written by the actor, the other participant or the recovery pass; the close record first too, then the claim's release, which the recovery pass finishes from `last_move` after a crash (§7.5, rev 7.23) |
 | every request completes by `issue + H` | one long-tail request in 20 completes up to 11 `H` late, after publication and after retirement; the restore contract keeps them out of data, the sweep retires them (§5.1, §6.4) |
 | check and sign, check and local write, atomic | staging writers sign at the check and may then pause, a frozen box without bound (§7.3); host-guard writers are independent processes (`carlos-config-sync`, `carlos-adopt`) that survive an agent crash, pause before the guard and re-validate under it (claim §6.4); door listings read O1, pause, select, read O2 (claim §6.5) |
 | atomic `localPark` | one artifact per step, the retired marker first |
@@ -5914,7 +5948,7 @@ witness to hold there; each witness violates with the failure it names.
 | `staging-quiet` (J-N2) | a staging round completes after the landing's staging park acknowledged, before the release | **violated**: INV-10 at the release | | 1 / 3,000 |
 | `dirty-return` (INV-2) | the target writes during its probe and replicates; the rollback is dirty and the return lane carries the write | **violated**: treated as clean with the source's replica covering the stop, the return is covered `clean-return`, nothing is declared and the serving database lacks the target's write (INV-2 local at the final recovery; rev 7.11 saw INV-15 at the declaration) | | 1 / 3,000 |
 | `commit-before-open` (INV-5; R3-5) | a public request reaches the target's edge while its probe runs | **violated**: INV-5 | | 3 / 3,000 |
-| `claim-cas-opid` (C2) | a stalled source goroutine with the rollback's last read resumes after a purge claimed the host | held | with `revalidate-before-effect`: **violated**, the store is torn down under a serving host | 0 / 3,000 |
+| `claim-cas-opid` (C2) | the source closes a rollback's record and its goroutine stalls before the release, holding the rollback's last read (rev 7.23: before it, a goroutine stalled before a claim-first release); the recovery pass releases from `last_move`, a purge claims the host, and the goroutine resumes into its release | held | with `revalidate-before-effect`: **violated**, the store is torn down under a serving host | 0 / 3,000 |
 | `exec-admission`, `hold-op-open`, `start-check-claim-gen`, `exec-writer` (J2-R2-8; claim rev 6.8.1) | a paused open from an earlier operation lands after the commit while the source's row is still held; a request wakes the source | held, each, and under every proper subset | all four: **violated**, INV-1 (the non-exec source is admitted cold into a fresh generation restored from its own region's old files and serves beside the target) | 0 / 3,000 |
 | `start-check` (INV-4) | the same, dropping the whole start check | retired in rev 7.10: with every restore from the box's own region, the stale source finds nothing of the target's generation to restore and cannot start; subsumed (`expected-outcomes.txt`) | | 0 |
 | `strict-spawn` (J-D3) | the source runs a main process and a descendant placed as its parent was; the move cuts | held | with `evidence-whole-tree`: **violated**, INV-1 | 13 / 3,000 |
@@ -6350,7 +6384,7 @@ The db door refuses on every move kind (claim spec §8).
 | **K5 Revalidation** | Before each destructive step the actor re-reads the claim and requires op id, kind, phase and `exec` to be what the step expects (claim spec C3); it holds the lease of every location it writes, acting before `SafeUntil`, with the exception in §19.3 D4. A staging writer checks `SafeUntil` immediately before it signs each request, after any pause (§7.3, model 14). |
 | **K6 Wake admission** | `doWake` reads the claim fresh (claim spec §8) and applies K1. A box that reads a claim whose `exec` does not name it kills that host's process tree (§5.3 step 1) before anything else. |
 | **K7 Other operations** | Delete, purge, park and push start only from `serving` (claim spec §4); while a move op holds the claim they are refused. Create requires free or absent. |
-| **K8 Release** | Only the move releases to `serving`, naming `exec` (target after `done`; source after `rolled_back` or `aborted`), and only when every obligation this op created is gone (§7.8, §7.9). |
+| **K8 Release** | Only the move releases to `serving`, naming `exec` (target after `done`; source after `rolled_back` or `aborted`), and only when every obligation this op created is gone (§7.8, §7.9). The release follows the record's close: the closing actor checks that nothing is owed under the op, CAS-clears `move` into `last_move`, then releases; the console's recovery pass finishes the release from `last_move` after a crash (§7.5; rev 7.23, Paul's ruling M4). |
 | **K9 Other passes while a move op holds the claim** | Reconcile mints participant rows held and never `ready`, and never removes or orphan-retires a participant row; the schedule converger neither upserts nor prunes the host's timers; `SyncExec` and release adoption skip the held rows (they already skip non-`ready`). |
 | **K10 Version floor** | The claim spec's floor (§9 there) and `moves_protocol` (§11) are one object and one check. |
 | **K11 Declare-lost** | §7.10; §19.3 D6. |

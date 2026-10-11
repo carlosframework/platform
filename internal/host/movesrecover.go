@@ -82,10 +82,11 @@ import (
 //   - opened: the finalization. Once recovered_at, opened_at and
 //     target_parked_at are stamped and no obligation of the op remains in
 //     the claim, the terminal event (LogEvent, Plan 6's moves.LogEvent),
-//     the claim's release to serving (ReleaseMove) and the record's close
-//     (MoveRolledBackClose). Whichever actor stamps last tries; the
-//     source's next pass, and Plan 5's console pass, finish what a crash
-//     leaves.
+//     the record's close (MoveRolledBackClose) and then the claim's
+//     release to serving (ReleaseMove): record first, ruling M4. Whichever
+//     actor stamps last tries; a crash before the record's close is the
+//     source's next pass, and one after it the console's recovery pass
+//     (Plan 5 Task 7), which releases from LastMove.
 //
 // Every record write goes through a provision transition (the record_seq
 // rule); every claim write through a hostclaim transition.
@@ -768,9 +769,12 @@ func (r *recoverRun) open(ctx context.Context) (bool, error) {
 
 // finalize (§7.8 rolled_back): with the source opened and recovered and the
 // target parked, and no obligation of the op left in the claim, the
-// terminal event, the claim's release to serving and the record's close. A
-// claim already released by this move (a crash before the close) only
-// closes.
+// terminal event, the record's close, then the claim's release to serving:
+// record first (§7.5 and §19 K8 as Paul's ruling M4 amends them). A crash
+// between the halves leaves the record at rest and the claim
+// restoring/opened with nothing owed; the console's recovery pass releases
+// from LastMove. A claim already released by this move (a binary that
+// closed claim first) only closes.
 func (r *recoverRun) finalize(ctx context.Context) (bool, error) {
 	cfg := r.cfg()
 	host, id, rb := r.rec.Host, r.g.ID, r.rollback()
@@ -785,31 +789,21 @@ func (r *recoverRun) finalize(ctx context.Context) (bool, error) {
 	if obs.Absent {
 		return false, fmt.Errorf("move %s has no host claim", id)
 	}
-	if hostclaim.RequireReleasedMove(id)(obs.Claim) != nil {
+	released := hostclaim.RequireReleasedMove(id)(obs.Claim) == nil
+	if !released {
 		if err := r.ours(obs.Claim); err != nil {
 			return false, fmt.Errorf("move %s: %w", id, err)
 		}
 		if err := r.executing(obs.Claim, hostclaim.PhaseOpened); err != nil {
 			return false, err
 		}
-		owed := 0
-		for _, o := range obs.Claim.Obligations {
-			if o.Op == id {
-				owed++
-			}
-		}
-		if owed > 0 {
+		// Nothing owed under the op, checked before the record's close
+		// (M4), as the console's grant checks it.
+		if owed := owedUnder(obs.Claim, id); owed > 0 {
 			r.w.notice(host+"#rc-final", "moves: %s: rollback %s waits for %d chore(s) of the move to be acknowledged before it closes", host, r.rb, owed)
 			return false, nil
 		}
 		r.w.logEvent(ctx, r.rec, "rolled_back")
-		if _, err := hostclaim.Update(ctx, r.s, obs, hostclaim.ReleaseMove(id, cfg.Box)); err != nil {
-			return false, fmt.Errorf("release the claim: %w", err)
-		}
-		log.Printf("moves: %s: the claim is serving again after rollback %s", host, r.rb)
-		if err := r.fault("after-release-move"); err != nil {
-			return false, err
-		}
 	}
 	if _, err := provision.SetRecordMove(ctx, r.s, r.rec.Account, r.rec.App, host, provision.MoveRolledBackClose(r.g, r.now())); err != nil {
 		if errors.Is(err, provision.ErrMoveConflict) {
@@ -820,6 +814,18 @@ func (r *recoverRun) finalize(ctx context.Context) (bool, error) {
 	}
 	log.Printf("moves: %s: move %s is rolled back and closed", host, id)
 	nudgeSerial(ctx, r.s)
+	if !released {
+		if err := r.fault("after-close-record"); err != nil {
+			return true, err
+		}
+		if err := releaseAfterClose(ctx, r.s, host, id, hostclaim.ReleaseMove(id, cfg.Box)); err != nil {
+			return true, err
+		}
+		log.Printf("moves: %s: the claim is serving again after rollback %s", host, r.rb)
+		if err := r.fault("after-release-move"); err != nil {
+			return true, err
+		}
+	}
 	if err := r.fault("after-close"); err != nil {
 		return true, err
 	}

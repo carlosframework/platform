@@ -26,6 +26,9 @@ func claimAuthoritySites(t *testing.T) []string {
 		"ResumeExclusive": true, "RegisterStart": true, "FinishWakeRetryReset": true, "ReservePurge": true,
 		"ConsoleMove": true, "InspectMoveLoss": true, "DeclareMoveLoss": true,
 		"RunRecovery": true, "runMoveRecovery": true, "captureMoveStartBase": true, "resolveUncertain": true, "ConvertMovingToRelocating": true,
+		// The console's move pass (moves Plan 5 Task 7): every write of the
+		// move-recovery grant, and the lost target's stamp.
+		"ResolveStart": true, "Convert": true, "Claim": true, "Record": true, "StampLostMoveTargetParked": true, "stampLostMoveTarget": true,
 		"BeginPurge": true, "SavePurgeJournal": true, "RemovePurgeJournal": true,
 		"AcquireMailGate": true, "ReleaseMailGate": true, "EnrollNewApp": true,
 		"EnrollBackfillApp": true, "OpenGated": true, "WithAppMutation": true,

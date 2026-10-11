@@ -271,6 +271,21 @@ Columns: id, file, text, status.
 | MV-N313 | internal/host/movesrollback.go | carlos move stuck: <host> | pending |
 | MV-N314 | internal/host/movesrollback.go | The move <id> of <host> stopped for an operator on <box>, its <role>: <reason>. Run carlos move resolve --host <host> --retry once the cause is fixed. | pending |
 
+Task 7's pages, the console's move pass (`internal/console/movesrecovery.go`, §13). MV-N319 to MV-N324 are Plan 6 Task 2's.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N325 | internal/console/movesrecovery.go | carlos move waiting for <to> to release: <host> | pending |
+| MV-N326 | internal/console/movesrecovery.go | The move <id> of <host> is rolling back, and <to> has not released it by its deadline. <host> stays offline until a box in <to> confirms it has stopped, or that box is declared lost. | pending |
+| MV-N327 | internal/console/movesrecovery.go | carlos move preparing for over an hour: <host> | pending |
+| MV-N328 | internal/console/movesrecovery.go | The move <id> of <host> to <to> has been preparing for over an hour. It aborts itself six hours after the request if <to> is still not ready. | pending |
+| MV-N329 | internal/console/movesrecovery.go | carlos move without a record: <host> | pending |
+| MV-N330 | internal/console/movesrecovery.go | The host claim of <host> is held by the move <id>, and the instance record carries no move. Nothing releases it on its own. An operator must check the record. | pending |
+| MV-N331 | internal/console/movesrecovery.go | carlos move close overdue: <host> | pending |
+| MV-N332 | internal/console/movesrecovery.go | The move <id> of <host> was ready to close for more than 10 minutes and no box closed it. The console has closed it. | pending |
+| MV-N333 | internal/console/movesrecovery.go | carlos move abort not closed: <host> | pending |
+| MV-N334 | internal/console/movesrecovery.go | The abort of the move <id> of <host> has nothing left to park in <to>, and <box> has not closed it. <box> closes it once it has removed the move's snapshots from its own bucket. Check <box>. | pending |
+
 ## Floor gate fix (#267 review)
 
 (root's floor gate for the system units, `carlos system floor-allows-prev`; its stderr reaches the unit's journal)

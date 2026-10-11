@@ -49,13 +49,16 @@ import (
 //     release, and is a no-op once everything is gone: nothing infers from
 //     a missing journal that it already ran, and any error (a listing, a
 //     delete, the journal directory) ends the pass unreleased;
-//  5. it waits until no obligation under the op remains, then releases with
-//     hostclaim.ReleaseAbort (K7: from moving/aborting only, so never before
-//     the lane park was queued), and last clears the record with
-//     provision.MoveGuardedAbortComplete (§7.5: the claim releases first,
-//     the record clears second). A round that finds the claim already
-//     serving and recording this move's release completes the record; any
-//     other serving claim is left alone.
+//  5. it waits until no obligation under the op remains, then clears the
+//     record with provision.MoveGuardedAbortComplete, and last releases
+//     with hostclaim.ReleaseAbort (K7: from moving/aborting only, so never
+//     before the lane park was queued). Record first, then the claim's
+//     release (§7.5 and §19 K8 as Paul's ruling M4 amends them): a crash
+//     between leaves the record at rest and the claim moving/aborting with
+//     nothing owed, and the console's recovery pass releases from LastMove
+//     (Plan 5 Task 7). A round that finds the claim already serving and
+//     recording this move's release (a binary that closed claim first)
+//     completes the record; any other serving claim is left alone.
 //
 // The target region's box, for a record aborting whose To is its region:
 // movesParticipantRecord answers it as the target on the state alone (the
@@ -105,6 +108,7 @@ func (w *movesWorker) abortSource(ctx context.Context, s release.Store, rec prov
 	}
 	op := obs.Claim.Op
 	mine := op.Kind == hostclaim.KindMoving && op.ID == id
+	releaseAfter := false
 	switch {
 	case mine && op.Exec != cfg.Box:
 		w.notice(rec.Host+"#abort", "moves: %s: aborting move %s: the claim's executor is %q, not this box; left for the console pass", rec.Host, id, op.Exec)
@@ -122,19 +126,23 @@ func (w *movesWorker) abortSource(ctx context.Context, s release.Store, rec prov
 		}
 		fallthrough
 	case mine && op.Phase == hostclaim.PhaseAborting:
-		// Every pass, before the release: the retirement is idempotent, and
-		// a release never follows from inferring that it already ran (fix
+		// Every pass, before the close: the retirement is idempotent, and
+		// a close never follows from inferring that it already ran (fix
 		// round 1). Any error, the journal directory's included, ends the
-		// pass with the claim still aborting.
+		// pass with the record and the claim still aborting.
 		if err := w.retireOwnMoveState(ctx, rec); err != nil {
 			return err
 		}
-		if released, err := w.releaseAbort(ctx, s, rec, obs); err != nil || !released {
-			return err
+		// Nothing owed under the op, checked before the record's close
+		// (ruling M4), as the console's grant checks it.
+		if w.abortOwes(rec, obs) {
+			return nil
 		}
+		releaseAfter = true
 	case hostclaim.RequireReleasedMove(id)(obs.Claim) == nil:
-		// This abort released the claim before a crash: finish. The own
-		// state went before the release; retiring it again is a no-op.
+		// A binary that closed claim first released before a crash:
+		// finish the record. The own state went before the release;
+		// retiring it again is a no-op.
 		if err := w.retireOwnMoveState(ctx, rec); err != nil {
 			return err
 		}
@@ -152,7 +160,13 @@ func (w *movesWorker) abortSource(ctx context.Context, s release.Store, rec prov
 	}
 	nudgeSerial(ctx, s)
 	log.Printf("moves: %s: move %s aborted; the instance stays in %q", rec.Host, id, rec.Region)
-	return nil
+	if !releaseAfter {
+		return nil
+	}
+	if err := w.abFault("after-abort-record"); err != nil {
+		return err
+	}
+	return w.releaseAbort(ctx, s, rec)
 }
 
 // abortClaim is steps 1 to 3: the staging lease, the journalled bound and
@@ -225,23 +239,27 @@ func (w *movesWorker) abortClaim(ctx context.Context, s release.Store, rec provi
 	return true, nil
 }
 
-// releaseAbort is step 5: the release once no obligation of the op remains.
-// released is false while the lane park is still owed.
-func (w *movesWorker) releaseAbort(ctx context.Context, s release.Store, rec provision.Record, obs hostclaim.Observed) (bool, error) {
+// abortOwes is step 5's wait: true, with a notice, while an obligation of
+// the op remains (the lane park the target region has not acknowledged).
+func (w *movesWorker) abortOwes(rec provision.Record, obs hostclaim.Observed) bool {
 	id := rec.Move.ID
 	for _, o := range obs.Claim.Obligations {
 		if o.Op == id {
 			w.notice(rec.Host+"#abort-wait", "moves: %s: aborting move %s waits for %s to park the staging lane (%s %s)", rec.Host, id, rec.Move.To, o.Kind, o.Region+o.Box)
-			return false, nil
+			return true
 		}
 	}
-	if _, err := hostclaim.Update(ctx, s, obs, hostclaim.ReleaseAbort(id, w.cfg.Box)); err != nil {
-		return false, fmt.Errorf("release the host claim: %w", err)
+	return false
+}
+
+// releaseAbort is step 5's second half: the record already says aborted, so
+// hostclaim.ReleaseAbort from a fresh read. A failure is left to the
+// console's recovery pass, which releases from LastMove.
+func (w *movesWorker) releaseAbort(ctx context.Context, s release.Store, rec provision.Record) error {
+	if err := releaseAfterClose(ctx, s, rec.Host, rec.Move.ID, hostclaim.ReleaseAbort(rec.Move.ID, w.cfg.Box)); err != nil {
+		return err
 	}
-	if err := w.abFault("after-release-abort"); err != nil {
-		return false, err
-	}
-	return true, nil
+	return w.abFault("after-release-abort")
 }
 
 // retireOwnMoveState is step 4: the move's snapshots in this box's own

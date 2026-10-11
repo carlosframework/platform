@@ -828,9 +828,18 @@ type Server struct {
 	claimBackendObserver   func(backendEvent)          // fixture recorder only
 	claimEntries           claimInventory
 	claimWorkers           map[string]func(context.Context)
-	dbHandleKey            []byte
-	cfg                    Config
-	store                  *Store
+	// The console's move pass (movesrecovery.go): its clock (nil is
+	// time.Now; a TEST SEAM) and when each close was first seen due.
+	movesClock    func() time.Time
+	moveCloseMu   sync.Mutex
+	moveCloseSeen map[string]time.Time
+	// stampLostMoveTarget is hostops.StampLostMoveTargetParked over the
+	// conditional record store, bound by ConfigureClaimRuntime with the
+	// moves switch on; nil otherwise.
+	stampLostMoveTarget func(ctx context.Context, host string, now time.Time) error
+	dbHandleKey         []byte
+	cfg                 Config
+	store               *Store
 	// appRegionOf and beforeClaimInsert are TEST SEAMS (nil in
 	// production): a store failure on the app-region read (C20), and a
 	// competing insert landing after the region was resolved.

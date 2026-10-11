@@ -508,6 +508,19 @@ func (w *world) canStart(e *box, c *claim) string {
 	return ""
 }
 
+// finalFreed is the end state of a freed host: no record, and no box holds
+// local state for it.
+func (w *world) finalFreed() {
+	if w.rec != nil {
+		w.violate("claim/record: claim free but record inc %d exists", w.rec.Inc)
+	}
+	for _, b := range w.liveBoxes() {
+		if b.DB != nil || b.Files != nil {
+			w.violate("INV-10: box %d still holds local state for a freed host", b.ID)
+		}
+	}
+}
+
 func (w *world) final() {
 	if !w.quiescent() {
 		if len(w.pending) == 0 && len(w.console) == 0 && w.atRest() {
@@ -519,14 +532,7 @@ func (w *world) final() {
 	}
 	c := w.claim
 	if c == nil || c.Holder == nil {
-		if w.rec != nil {
-			w.violate("claim/record: claim free but record inc %d exists", w.rec.Inc)
-		}
-		for _, b := range w.liveBoxes() {
-			if b.DB != nil || b.Files != nil {
-				w.violate("INV-10: box %d still holds local state for a freed host", b.ID)
-			}
-		}
+		w.finalFreed()
 		return
 	}
 	e := w.execBox(c)
@@ -556,7 +562,17 @@ func (w *world) final() {
 			}
 		}
 		c = w.claim
+		if c == nil || c.Holder == nil {
+			// the final drive ran the console too: a purge may have freed
+			// the host (seed 2547 / 3,000 under admission-registration)
+			w.finalFreed()
+			return
+		}
 		e = w.execBox(c)
+	}
+	if e == nil || w.rec == nil {
+		w.violate("claim/record: the claim's holder has no record or no executing box at the end: %s", w.state())
+		return
 	}
 	if w.rec.Region != e.Region {
 		w.violate("claim/record: record region %d, claim serves from box %d in region %d", w.rec.Region, e.ID, e.Region)

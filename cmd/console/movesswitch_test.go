@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"testing"
 
+	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/moves"
 )
@@ -97,4 +99,59 @@ func TestServeAppliesTheMovesSwitchFromTheEnvironment(t *testing.T) {
 func isIdent(e ast.Expr, name string) bool {
 	id, ok := e.(*ast.Ident)
 	return ok && id.Name == name
+}
+
+// The console pages from its move pass (moves Plan 5 Task 7, delta M14):
+// armMovesPaging arms alerting's sinks from the agent's variables on a
+// host-claim console with the moves switch on, and nowhere else; serve()
+// calls it with os.Getenv before ConfigureClaimRuntime, so the recovery
+// pass never runs unarmed.
+func TestArmMovesPagingOnlyWithBothSwitches(t *testing.T) {
+	env := func(k string) string {
+		if k == "CARLOS_ALERT_WEBHOOK" {
+			return "http://example.test/hook"
+		}
+		return ""
+	}
+	for _, tc := range []struct{ claim, moves, want bool }{{false, false, false}, {true, false, false}, {false, true, false}, {true, true, true}} {
+		cfg := console.Config{HostClaim: tc.claim, MovesEnabled: tc.moves}
+		if got := armMovesPaging(context.Background(), cfg, env); got != tc.want {
+			t.Errorf("claim %v moves %v: armed %v, want %v", tc.claim, tc.moves, got, tc.want)
+		}
+	}
+	t.Cleanup(func() { alerting.Arm(nil) })
+
+	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var armed, configured token.Pos
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "serve" {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			switch fun := call.Fun.(type) {
+			case *ast.Ident:
+				if fun.Name == "armMovesPaging" && len(call.Args) == 3 {
+					if sel, ok := call.Args[2].(*ast.SelectorExpr); ok && isIdent(sel.X, "os") && sel.Sel.Name == "Getenv" {
+						armed = call.Pos()
+					}
+				}
+			case *ast.SelectorExpr:
+				if fun.Sel.Name == "ConfigureClaimRuntime" {
+					configured = call.Pos()
+				}
+			}
+			return true
+		})
+	}
+	if armed == 0 || configured == 0 || armed > configured {
+		t.Fatalf("serve() must call armMovesPaging(ctx, cfg, os.Getenv) before ConfigureClaimRuntime (armed %v, configured %v)", armed, configured)
+	}
 }

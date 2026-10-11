@@ -69,13 +69,15 @@ import (
 //   - opened: the claim waits for the lane's park the revert queued in the
 //     target region (§7.11), which the target region's box runs
 //     (laneParkTarget) and the park engine acknowledges after its horizon.
-//     Then ReleaseMove to serving under this box, and MoveRevertClose:
-//     LastMove rolled_back, offline from cut_at to the reopen. The source's
-//     journal of the op is parked in the same pass; a crash before that
-//     leaves it to the local journal sweep (sweepRevertJournal).
+//     Then MoveRevertClose (LastMove rolled_back, offline from cut_at to
+//     the reopen), and then ReleaseMove to serving under this box: record
+//     first, ruling M4; a crash between is finished by the console's
+//     recovery pass from LastMove. The source's journal of the op is parked
+//     in the same pass; a crash before that leaves it to the local journal
+//     sweep (sweepRevertJournal).
 //
-// A claim this move already released (RequireReleasedMove: a crash before the
-// record's close) only closes.
+// A claim this move already released (RequireReleasedMove: a binary that
+// closed claim first crashed before the record's close) only closes.
 //
 // The target region's half (laneParkTarget). A revert never flipped, so its
 // target box has neither the row nor a journal of the move; the participant
@@ -310,8 +312,9 @@ func (r *revertRun) step(ctx context.Context) (bool, error) {
 	}
 	c := obs.Claim
 	if hostclaim.RequireReleasedMove(id)(c) == nil {
-		// A crash between the claim's release and the record's close.
-		return r.close(ctx)
+		// A binary that closed claim first crashed between the claim's
+		// release and the record's close: only the record's half is left.
+		return r.close(ctx, false)
 	}
 	if c.Op.ID != id {
 		return false, fmt.Errorf("move %s: the claim names op %q", id, c.Op.ID)
@@ -688,38 +691,30 @@ func (r *revertRun) probed(ctx context.Context, obs hostclaim.Observed) (bool, e
 }
 
 // opened (§7.4 opened, §7.11): once no chore of the op is left in the claim
-// (the lane's park acknowledged), the claim's release to serving under this
-// box, then the record's close.
+// (the lane's park acknowledged), the record's close, then the claim's
+// release to serving under this box (record first, ruling M4).
 func (r *revertRun) opened(ctx context.Context, obs hostclaim.Observed) (bool, error) {
-	cfg := r.cfg()
 	host, id := r.rec.Host, r.g.ID
 	if r.rec.Move.ReopenedAt == nil {
 		return false, fmt.Errorf("move %s: the claim is opened and the record has no reopen", id)
 	}
-	owed := 0
-	for _, o := range obs.Claim.Obligations {
-		if o.Op == id {
-			owed++
-		}
-	}
-	if owed > 0 {
+	// Nothing owed under the op, checked before the record's close (M4), as
+	// the console's grant checks it.
+	if owed := owedUnder(obs.Claim, id); owed > 0 {
 		r.w.notice(host+"#rv-opened", "moves: %s: the revert of %s waits for %d chore(s) of the move, its lane's park, to be acknowledged", host, id, owed)
 		return false, nil
 	}
 	r.w.logEvent(ctx, r.rec, "rolled_back")
-	if err := r.update(ctx, obs, "release the claim", hostclaim.ReleaseMove(id, cfg.Box)); err != nil {
-		return false, err
-	}
-	log.Printf("moves: %s: the claim is serving again after the revert of %s", host, id)
-	if err := r.fault("after-release-move"); err != nil {
-		return false, err
-	}
-	return r.close(ctx)
+	return r.close(ctx, true)
 }
 
-// close is the record's close (MoveRevertClose), then the source's journal of
-// the op parked.
-func (r *revertRun) close(ctx context.Context) (bool, error) {
+// close is the record's close (MoveRevertClose), then, when releaseClaim is set,
+// the claim's release to serving under this box, then the source's journal
+// of the op parked. A crash between the record's close and the release
+// leaves the claim reverting/opened with nothing owed; the console's
+// recovery pass releases it from LastMove. releaseClaim is false only for a
+// claim a claim-first binary already released.
+func (r *revertRun) close(ctx context.Context, releaseClaim bool) (bool, error) {
 	cfg := r.cfg()
 	host, id := r.rec.Host, r.g.ID
 	ok, err := r.record(ctx, "the revert's close", provision.MoveRevertClose(r.g, r.now()))
@@ -728,6 +723,18 @@ func (r *revertRun) close(ctx context.Context) (bool, error) {
 	}
 	log.Printf("moves: %s: move %s is reverted and closed", host, id)
 	nudgeSerial(ctx, r.s)
+	if releaseClaim {
+		if err := r.fault("after-close-record"); err != nil {
+			return true, err
+		}
+		if err := releaseAfterClose(ctx, r.s, host, id, hostclaim.ReleaseMove(id, cfg.Box)); err != nil {
+			return true, err
+		}
+		log.Printf("moves: %s: the claim is serving again after the revert of %s", host, id)
+		if err := r.fault("after-release-move"); err != nil {
+			return true, err
+		}
+	}
 	if err := r.fault("after-close"); err != nil {
 		return true, err
 	}

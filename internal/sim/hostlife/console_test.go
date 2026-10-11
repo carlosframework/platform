@@ -56,11 +56,22 @@ func (w *world) execBox(c *claim) *box {
 
 // fixRecord is the recovery owner for the record halves of a move (claim
 // C2): the request's `move` field after the claim's intent; the claim half
-// of a record-first transition (followRecord); and, after a release, the
-// CAS that clears `move` and names the executor's region (§7.9 step 5).
+// of a record-first transition (followRecord); the claim's release after a
+// move's record-first close, from last_move (rev 7.23 §7.5, ruling M4: the
+// closing box may stop between the halves and never comes back); and, after
+// any other release (a push, a relocation, or rev 7.22's claim-first close
+// under its mutation), the CAS that clears `move` and names the executor's
+// region.
 func (w *world) fixRecord() {
 	c := w.claim
 	if c == nil || c.Holder == nil || w.rec == nil || w.rec.Inc != c.Holder.Inc {
+		return
+	}
+	if moveClose(c.Op) && w.rec.LastMove == c.Op.ID && w.rec.MoveID == "" {
+		if c.oblFor(c.Op.ID) == 0 {
+			w.stats["recovery: release from last_move"]++
+			w.release(c, closeExec(c.Op))
+		}
 		return
 	}
 	switch c.Op.Kind {

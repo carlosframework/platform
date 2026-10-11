@@ -351,6 +351,14 @@ func (s *Store) migrate() error {
   id      INTEGER PRIMARY KEY CHECK (id = 1),
   seen_at INTEGER NOT NULL
 );`,
+		// The console's move pass pages (movesrecovery.go): the last
+		// attempted page per finding, so a repeating page keeps a full
+		// hour between attempts across restarts, and a once-only page is
+		// never repeated.
+		`CREATE TABLE IF NOT EXISTS move_pages (
+  rule         TEXT PRIMARY KEY,
+  attempted_at INTEGER NOT NULL
+);`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return err
@@ -2179,6 +2187,29 @@ func (s *Store) SetAlertSeen(box, rule, address string, firing bool) error {
 	}
 	_, err := s.db.Exec(`INSERT INTO alert_seen (box, rule, address, firing) VALUES (?, ?, ?, ?)
 ON CONFLICT(box, rule, address) DO UPDATE SET firing = excluded.firing`, box, rule, address, v)
+	return err
+}
+
+// ---- move pass pages (movesrecovery.go) -------------------------------------
+
+// MovePageAttempt is when the move pass last attempted the page for rule,
+// to the second, and whether it ever did.
+func (s *Store) MovePageAttempt(rule string) (time.Time, bool, error) {
+	var at int64
+	err := s.db.QueryRow(`SELECT attempted_at FROM move_pages WHERE rule = ?`, rule).Scan(&at)
+	if err == sql.ErrNoRows {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return time.Unix(at, 0).UTC(), true, nil
+}
+
+// SetMovePageAttempt records an attempt at the page for rule at.
+func (s *Store) SetMovePageAttempt(rule string, at time.Time) error {
+	_, err := s.db.Exec(`INSERT INTO move_pages (rule, attempted_at) VALUES (?, ?)
+ON CONFLICT(rule) DO UPDATE SET attempted_at = excluded.attempted_at`, rule, at.Unix())
 	return err
 }
 

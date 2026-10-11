@@ -132,3 +132,22 @@ func TestClaimPublishMovesConsoleIsInertWithTheSwitchOff(t *testing.T) {
 		t.Fatalf("the worker wrote with the moves switch off: %v", events)
 	}
 }
+
+// TestClaimMovesConsoleBindsTheMovePass (moves Plan 5 Task 7): a moves-on
+// claim console binds its move pass as claim Plan 10's Recovery.Moves hook,
+// with the lost target's stamp; it adds no route and no worker (the pass runs
+// inside StartClaimRecoveryPass). A moves-off console binds neither, so the
+// recovery pass skips move claims as main does.
+func TestClaimMovesConsoleBindsTheMovePass(t *testing.T) {
+	off := newClaimCase(t).srv
+	if off.cfg.ClaimMoveRecovery != nil || off.cfg.HostClaimRecovery == nil || off.cfg.HostClaimRecovery.Moves != nil || off.stampLostMoveTarget != nil {
+		t.Fatal("a moves-off console bound the move pass")
+	}
+	on := newClaimCaseWith(t, claimMovesOn).srv
+	if on.cfg.ClaimMoveRecovery == nil || on.cfg.HostClaimRecovery == nil || on.cfg.HostClaimRecovery.Moves == nil || on.stampLostMoveTarget == nil {
+		t.Fatal("a moves-on console did not bind the move pass")
+	}
+	if on.cfg.HostClaimRecovery.MoveFenceAuthority == nil {
+		t.Fatal("the move pass has no fence authority for its conversions")
+	}
+}

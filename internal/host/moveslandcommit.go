@@ -97,8 +97,8 @@ func (w *movesWorker) committedTarget(ctx context.Context, s release.Store, rec 
 		return fmt.Errorf("read the host claim: %w", err)
 	}
 	if !obs.Absent && hostclaim.RequireReleasedMove(m.ID)(obs.Claim) == nil {
-		// The close released the claim and stopped before the record's
-		// half (§7.5): only that is left.
+		// A binary that closed claim first released the claim and stopped
+		// before the record's half: only that is left (closeMove).
 		return w.closeMove(ctx, s, rec, l.fault)
 	}
 	if err := l.commitClaim(ctx); err != nil {

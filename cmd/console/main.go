@@ -88,6 +88,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/dnsrec"
@@ -419,6 +420,9 @@ func serve() {
 	if os.Getenv("CARLOS_MAIL_LEGACY_SWEEP") == "1" {
 		go sweepLegacyMail(cfg.HostClaim, rel, st)
 	}
+	// The move pass's pages (moves Plan 5 Task 7): the console's alert sinks,
+	// armed before the claim runtime binds the pass, so no pass runs unarmed.
+	armMovesPaging(context.Background(), cfg, os.Getenv)
 	if err := srv.ConfigureClaimRuntime(context.Background()); err != nil {
 		log.Fatalf("console: claim recovery: %v", err)
 	}
@@ -1343,6 +1347,18 @@ func dbDoorWiring() (bucket, region, prefix, placement string) {
 // exactly as main does today.
 func applyMovesSwitch(cfg *console.Config, getenv func(string) string) {
 	cfg.MovesEnabled = moves.Enabled(getenv)
+}
+
+// armMovesPaging arms alerting's sinks from CARLOS_ALERT_WEBHOOK and
+// CARLOS_ALERT_SNS_TOPIC_ARN, the agent's variables, for the console's move
+// pass (moves Plan 5 Task 7, delta M14). Only a host-claim console with the
+// moves switch on runs that pass, so only it arms; it reports whether it did.
+func armMovesPaging(ctx context.Context, cfg console.Config, getenv func(string) string) bool {
+	if !cfg.HostClaim || !cfg.MovesEnabled {
+		return false
+	}
+	alerting.Arm(alerting.FromEnv(ctx, getenv, nil))
+	return true
 }
 
 func hostClaimEnabled(getenv func(string) string) bool {

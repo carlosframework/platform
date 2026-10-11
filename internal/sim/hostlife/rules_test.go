@@ -107,6 +107,7 @@ var allRules = []string{
 	"sweep-namespace",          // claim rev 6 §6.2a (R3-4): the sweep discovers locations from the namespace; the mutation reads the capped retired_incarnations
 	"live-set-region",          // claim rev 6.5 §6.2a (R4-3): the live set is {authoritative region, location, generation}; the mutation exempts matching keys in every region
 	// moves spec
+	"record-first-close",        // rev 7.23 §7.5, §19 K8 (ruling M4): a move's close CASes the record (move into last_move) before the claim's release, and the recovery pass releases from last_move; the mutation is rev 7.22's claim-first close, whose record half the recovery pass wrote after the release
 	"seal-by-version",           // J-N2: landing copies sealed versions
 	"staging-quiet",             // J-N2: staging retired after its writers' horizon
 	"commit-before-open",        // INV-5

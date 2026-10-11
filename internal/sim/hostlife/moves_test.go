@@ -544,7 +544,7 @@ func (w *world) moveSource(b *box, c *claim) {
 		}
 	case "aborting":
 		if c.oblFor(op.ID) == 0 {
-			w.release(c, op.Src)
+			w.closeMove(c, op.Src)
 		}
 	case "stopping":
 		if b.Row != nil {
@@ -938,7 +938,7 @@ func (w *world) revertSource(b *box, c *claim) {
 		}
 	case "opened":
 		if c.oblFor(op.ID) == 0 {
-			w.release(c, op.Src)
+			w.closeMove(c, op.Src)
 		}
 	}
 }
@@ -1258,7 +1258,7 @@ func (w *world) landTarget(b *box, c *claim) {
 			return
 		}
 		if c.oblFor(op.ID) == 0 {
-			w.release(c, op.Tgt)
+			w.closeMove(c, op.Tgt)
 		}
 	}
 }
@@ -1334,6 +1334,74 @@ func (w *world) installLocal(b *box, c *claim, gen string, seal ref, _ string, n
 	w.cas(c, func(n *claim) bool { next(n); return true })
 }
 
+// moveClose reports whether op is a move's close: a committed landing, an
+// opened rollback or revert, or an abort. Pushes and relocations release on
+// their own terms.
+func moveClose(op opState) bool {
+	switch op.Kind {
+	case "landing", "restoring", "reverting":
+		return true
+	case "moving":
+		return op.Phase == "aborting"
+	}
+	return false
+}
+
+// closeExec is the box a move's close releases to: the target after a
+// landing, the source otherwise (§19 K8).
+func closeExec(op opState) int {
+	if op.Kind == "landing" {
+		return op.Tgt
+	}
+	return op.Src
+}
+
+// closeMove is a move's close by the box that runs it, record first (moves
+// rev 7.23 §7.5 and §19 K8, Paul's ruling M4). With nothing owed under the
+// op, the record's CAS clears move into last_move and names the executor's
+// region; only then does the claim release. The box may stop between the
+// halves (every third step here, a deterministic schedule that draws
+// nothing from the seed's stream). It never comes back to a record without a
+// move, so a closed record whose claim still holds the op is the recovery
+// pass's to release, from last_move (fixRecord).
+func (w *world) closeMove(c *claim, execBox int) {
+	op := c.Op
+	if c.oblFor(op.ID) != 0 {
+		return
+	}
+	if !on("record-first-close") {
+		// rev 7.22: the claim first; the recovery pass wrote the record
+		// half after the release
+		w.release(c, execBox)
+		return
+	}
+	if !w.closeRecord(c, execBox) {
+		return // closed already (last_move): not the box's any more
+	}
+	if w.now%3 == 0 {
+		w.stats["close: stopped between the record and the release"]++
+		return
+	}
+	w.release(c, execBox)
+}
+
+// closeRecord is the close's record half: the CAS that clears move into
+// last_move and names the executor's region, conditional on the record still
+// carrying this move for the claim's incarnation.
+func (w *world) closeRecord(c *claim, execBox int) bool {
+	r, op := w.rec, c.Op
+	if r == nil || c.Holder == nil || r.Inc != c.Holder.Inc || r.MoveID != op.ID {
+		return false
+	}
+	if b := w.boxByID(execBox); b != nil {
+		r.Region = b.Region
+	}
+	r.MoveID, r.MoveState, r.RollbackID, r.LastMove = "", "", "", op.ID
+	r.Ver = w.newVer()
+	w.logf("close %s: record closed (last_move)", op.ID)
+	return true
+}
+
 func (w *world) release(c *claim, execBox int) {
 	op := c.Op
 	if w.cas(c, func(n *claim) bool {
@@ -1347,8 +1415,15 @@ func (w *world) release(c *claim, execBox int) {
 		return true
 	}) {
 		w.logf("released %s to serving on box %d", op.ID, execBox)
+		if moveClose(op) && (w.rec == nil || w.rec.LastMove != op.ID || w.rec.MoveID == op.ID) {
+			// K8 as rev 7.23 amends it: never a serving claim over a live
+			// move. Judged only for a release CAS that succeeded: one the
+			// op-id guard refused released nothing (fix round 2)
+			w.violate("K8: %s released the claim before its record closed (record first, rev 7.23)", op.ID)
+		}
 		w.opsDone++
-		// the record half (CAS-clear move) follows on a later step (§7.9)
+		// a move's record closed before this (closeMove, rev 7.23); a
+		// push's or a relocation's record half follows on a later step
 		w.checkDurable(w.claim, "at the release of "+op.ID)
 		if r := w.residueAtEnd(); len(r) > 0 {
 			w.violate("INV-10: %s ended with residue %v", op.ID, r)
@@ -1639,7 +1714,7 @@ func (w *world) recoverSource(b *box, c *claim) {
 		}
 	case "opened":
 		if c.oblFor(op.ID) == 0 {
-			w.release(c, op.Src)
+			w.closeMove(c, op.Src)
 		}
 	}
 }

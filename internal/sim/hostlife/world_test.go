@@ -937,6 +937,10 @@ type record struct {
 	MoveState  string
 	RollbackID string
 	Reason     string
+	// LastMove names the move whose close cleared MoveID: the close is record
+	// first (moves rev 7.23 §7.5, Paul's ruling M4), so a record can say a
+	// move is over while the claim still holds its op, until the release.
+	LastMove string
 }
 
 // ---------- the world ----------

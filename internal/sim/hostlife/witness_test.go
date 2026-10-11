@@ -66,7 +66,7 @@ var witnesses = []witness{
 	{"staging-quiet", "staging-quiet", "ended with residue",
 		"a staging round completes after the landing's staging park acknowledged; retired at the seal rather than after the writers' horizon, the round is residue at the release (INV-10)", wStagingQuiet},
 	{"claim-cas-opid", "claim-cas-opid,revalidate-before-effect", "store of app",
-		"redundant alone: a stalled source goroutine with the rollback's last read resumes after a purge claimed the host; revalidation stops it, and so does the op-id condition on its release CAS; with both gone the release overwrites the purge and the store is torn down under a serving host", wClaimCasOpID},
+		"redundant alone: the source closes the rollback's record and stalls before its release (rev 7.23, record first); the recovery pass releases from last_move, a purge claims the host, and the stalled goroutine resumes into its release with the rollback's last read; revalidation stops it, and so does the op-id condition on its release CAS; with both gone the release overwrites the purge and the store is torn down under a serving host", wClaimCasOpID},
 	{"dirty-return", "dirty-return", "INV-2",
 		"the target writes during its probe and replicates; the rollback is dirty and the return lane carries the write to the source; treated as clean with the source's replica covering the stop, the source's admission is covered clean-return, declares nothing, and the serving database lacks the target's write (INV-2 local at the final recovery, rev 7.12; rev 7.11 saw INV-15 at the declaration, rev 7.10 INV-2 on the serving database)", wDirtyReturn},
 	{"commit-before-open", "commit-before-open", "INV-5",
@@ -905,26 +905,45 @@ func wStagingQuiet(t *testing.T, w *world) {
 	w.finish(t)
 }
 
-// wClaimCasOpID (claim C2): a clean rollback; a second goroutine of the
-// source read the claim just before the release and stalls; the host is
-// released, a purge claims it, and the goroutine resumes.
+// wClaimCasOpID (claim C2): a clean rollback; the source's close writes the
+// record (record first, rev 7.23) and its goroutine stalls before the
+// release, holding the claim it read; the recovery pass releases from
+// last_move, a purge claims the host, and the goroutine resumes into its
+// release.
 func wClaimCasOpID(t *testing.T, w *world) {
 	src, tgt := w.boxes[0], w.boxes[1]
 	w.serve(src, 1, app0)
 	w.landProbed(t, src, tgt)
 	w.rollback(w.claim, "cut deadline")
-	w.reach(t, 1500, "source about to release", func() bool {
+	w.reach(t, 1500, "source about to close", func() bool {
 		c := w.claim
 		return c.Op.Kind == "restoring" && c.Op.SrcPhase == "opened" && c.oblFor(c.Op.ID) == 0
 	}, w.act(src, tgt), w.recoveryPass)
 	old := w.claim.clone() // the stalled goroutine's read
-	w.reach(t, 50, "released", func() bool { return w.claim.Op.Kind == "serving" }, w.act(src, tgt), w.recoveryPass)
+	if !w.closeRecord(old, src.ID) {
+		t.Fatalf("witness: the record did not close: %s", w.state())
+	}
+	w.reach(t, 50, "released from last_move", func() bool { return w.claim.Op.Kind == "serving" }, w.recoveryPass)
 	pg := &consolePlan{Kind: "purge", App: app0}
 	w.reach(t, 20, "purge claimed the host", func() bool { return w.claim.Op.Kind == "purging" }, func() { w.runPlan(pg) })
-	w.resumeStale(src, old) // the goroutine wakes with the rollback's last read
+	w.resumeStaleRelease(src, old) // the goroutine wakes into its release
 	w.tick()
 	w.tick(func() { w.runPlan(pg) }) // the purge tears the store down
 	w.tick(func() { w.runPlan(pg) })
+}
+
+// resumeStaleRelease is a close's goroutine that stalled between the
+// record's close and the claim's release, resuming with the claim it read:
+// it revalidates (claim C3), then writes the release half.
+func (w *world) resumeStaleRelease(b *box, old *claim) {
+	c, ok := w.readClaim(b)
+	if !ok {
+		return
+	}
+	if on("revalidate-before-effect") && !sameStep(old, c) {
+		return
+	}
+	w.release(old, closeExec(old.Op))
 }
 
 // wDirtyReturn (INV-2; also commit-before-open's witness): the target
@@ -3550,5 +3569,44 @@ func TestProbeWindow(t *testing.T) {
 			t.Fatalf("k=%d: %s", k, w.violations[0])
 		}
 		t.Logf("k=%d: accepted=%v tries=%d probe start %d ready %d (failed before the start %d, at the deadline unready %d)", k, accepted, tries, p.startedAt, p.readyAt, beforeStart, atEnv)
+	}
+}
+
+// TestK8JudgesOnlyASucceededRelease (Task 7 fix round 2): the K8 oracle
+// judges a release CAS that succeeded, never one the op-id guard refused.
+// The source closes a clean rollback's record and its goroutine stalls
+// before the release; the recovery pass releases from last_move; a purge
+// runs to the end and removes the record; the stalled release resumes with
+// only revalidate-before-effect dropped. Its CAS is conditional on the
+// rollback's op, which the claim no longer holds: refused, the claim is
+// untouched, and nothing is violated.
+func TestK8JudgesOnlyASucceededRelease(t *testing.T) {
+	saved := mutated
+	mutated = "revalidate-before-effect"
+	defer func() { mutated = saved }()
+	w := newWitness()
+	src, tgt := w.boxes[0], w.boxes[1]
+	w.serve(src, 1, app0)
+	w.landProbed(t, src, tgt)
+	w.rollback(w.claim, "cut deadline")
+	w.reach(t, 1500, "source about to close", func() bool {
+		c := w.claim
+		return c.Op.Kind == "restoring" && c.Op.SrcPhase == "opened" && c.oblFor(c.Op.ID) == 0
+	}, w.act(src, tgt), w.recoveryPass)
+	old := w.claim.clone() // the stalled goroutine's read
+	if !w.closeRecord(old, src.ID) {
+		t.Fatalf("the record did not close: %s", w.state())
+	}
+	w.reach(t, 50, "released from last_move", func() bool { return w.claim.Op.Kind == "serving" }, w.recoveryPass)
+	pg := &consolePlan{Kind: "purge", App: app0}
+	w.reach(t, 2000, "the purge removed the record", func() bool { return w.rec == nil }, func() { w.runPlan(pg) }, w.actAll(), w.recoveryPass)
+	before := w.claim.clone()
+	w.resumeStaleRelease(src, old)
+	if len(w.violations) > 0 {
+		dump(t, w)
+		t.Fatalf("a refused stale release was judged: %v", w.violations)
+	}
+	if w.claim.Ver != before.Ver || w.claim.Op.Kind == "serving" && w.claim.Op.Exec == src.ID && w.claim.Holder != nil {
+		t.Fatalf("the stale release was not refused: before %s after %s", before.Op.Kind, w.state())
 	}
 }

@@ -109,6 +109,21 @@ func (s *Server) ConfigureClaimRuntime(ctx context.Context) error {
 	s.cfg.ClaimPlacement = placement
 	s.claimOwner = owner
 	s.claimRuntimeConfigured = true
+	if s.cfg.MovesEnabled && s.cfg.ClaimMoveRecovery == nil {
+		// The console's move pass (moves Plan 5 Task 7): the moves body of
+		// claim Plan 10's Recovery.Moves hook, bound only with the moves
+		// switch on, and only now that every box close is record first
+		// (ruling M4, P3-6; TestClaimMoveRecoveryWiringWaitsForRecordFirstOwners).
+		s.cfg.ClaimMoveRecovery = s.movesRecovery
+		// The lost target's target_parked_at (p10 Task G) is written
+		// outside the grant by the lifecycle record writer, which the
+		// conditional record store carries and the data boundary (an app
+		// permit's) does not. The pass gets this one transition, never
+		// the store.
+		s.stampLostMoveTarget = func(ctx context.Context, host string, now time.Time) error {
+			return hostops.StampLostMoveTargetParked(ctx, records, host, now)
+		}
+	}
 	s.cfg.HostClaimRecovery = &hostops.Recovery{
 		Moves:              s.cfg.ClaimMoveRecovery,
 		MoveFenceAuthority: hostfence.ClaimFenceAuthority{Directory: a.Directory, Now: c.Now},

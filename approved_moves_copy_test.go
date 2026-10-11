@@ -75,6 +75,7 @@ var movesCopyIDs = []string{
 	"MV-N307", "MV-N308", "MV-N309", "MV-N310", "MV-N311", "MV-N312",
 	"MV-N313", "MV-N314",
 	"MV-N315", "MV-N316", "MV-N317", "MV-N318",
+	"MV-N325", "MV-N326", "MV-N327", "MV-N328", "MV-N329", "MV-N330", "MV-N331", "MV-N332", "MV-N333", "MV-N334",
 }
 
 // copyRow is one row of the record. The File cell is the file the sentence is
@@ -543,6 +544,9 @@ func TestMovesTextAppliedPlaceholders(t *testing.T) {
 // copy" task appends the files it touched; TestMovesScanFilesCoverTheDiff
 // fails when the list falls behind.
 var movesScanFiles = []string{
+	"internal/console/movesrecovery.go",
+	"internal/console/claim_runtime.go",
+	"internal/alerting/alerting.go",
 	"internal/hostops/move_recovery_grant.go",
 	"internal/hostops/move_loss_owner.go",
 	"internal/host/movesrecoveryprobe.go",
@@ -746,6 +750,8 @@ var movesReturnedSentences = map[string]map[string]bool{
 	"internal/host/movesreport.go": {"t1Below": true, "t3Differs": true, "t3Shadowed": true, "t4Failed": true,
 		"t6NoRoom": true, "t8Count": true, "t12NotQuiet": true, "replicaReason": true},
 	"internal/host/movesrollback.go": {"stuckPage": true},
+	// The console's move pass pages (Plan 5 Task 7, MV-N325 to MV-N334).
+	"internal/console/movesrecovery.go": {"moveWaitingPage": true, "movePreparingPageText": true, "moveOrphanPage": true, "moveCloseOverduePage": true, "moveAbortOverduePage": true},
 }
 
 // movesLiteralFuncs are functions whose every string literal is a sentence

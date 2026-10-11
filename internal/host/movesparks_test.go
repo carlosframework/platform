@@ -222,11 +222,15 @@ func TestCloseWaitsForBothObligations(t *testing.T) {
 	}
 }
 
-// TestCloseIsRecordLast (§7.5, §19 K8): the close releases the claim before
-// it clears the record. A crash between leaves a finished move on the
-// record, which admits nothing (no new move starts over it), and the next
-// pass clears it without writing the claim again.
-func TestCloseIsRecordLast(t *testing.T) {
+// TestCloseIsRecordFirst (§7.5, §19 K8 as Paul's ruling M4 amends them):
+// the close clears the record before it releases the claim. A crash between
+// leaves the record at rest with LastMove done and the claim
+// landing/committed with nothing owed; no new move can start (the claim is
+// not serving), and no box pass writes the claim again: the release is the
+// console's recovery pass (TestBoxClosesAreRecordFirst; the console's
+// TestRecordFirstCloseCrashIsFinishedByThePass). Without a crash the same
+// pass releases.
+func TestCloseIsRecordFirst(t *testing.T) {
 	h := newCloseHarness(t)
 	h.land(t)
 	h.sourcePass(t)
@@ -234,26 +238,36 @@ func TestCloseIsRecordLast(t *testing.T) {
 	if err := h.regionalAck(t, h.chore(t, "ie", false)); err != nil {
 		t.Fatal(err)
 	}
-	h.landAt = "after-close-release"
+	h.landAt = "after-close-record"
 	h.crashLand(t)
 	rec := h.read(t, p1Host)
-	if rec.Move == nil || rec.Move.State != provision.MoveCommitted || rec.LastMove != nil {
-		t.Fatalf("the record cleared before the claim released: %+v %+v", rec.Move, rec.LastMove)
+	if rec.Move != nil || rec.LastMove == nil || rec.LastMove.Outcome != "done" {
+		t.Fatalf("the record did not close first: %+v %+v", rec.Move, rec.LastMove)
 	}
 	c := h.claim(t)
-	if c.Op.Kind != hostclaim.KindServing || c.Op.Exec != "uk-box" || hostclaim.RequireReleasedMove(p1ID)(c) != nil {
+	if c.Op.Kind != hostclaim.KindLanding || c.Op.Phase != hostclaim.PhaseCommitted || c.Op.ID != p1ID {
 		t.Fatalf("the claim at the crash point: %+v", c.Op)
 	}
-	if _, err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", p1Host, provision.MoveRequest("ie", h.clock.Now())); !errors.Is(err, provision.ErrMoveConflict) {
-		t.Fatalf("a new move started over the finished one: %v", err)
+	if err := hostclaim.StartGuard(c, []string{"uk"}, []string{"uk-box"}); err == nil {
+		t.Fatal("a new operation could start over the unreleased claim")
 	}
 	gen := c.Gen
 	h.freshTarget()
 	h.land(t)
-	h.done(t)
 	if after := h.claim(t).Gen; after != gen {
-		t.Fatalf("the record's close wrote the claim again (%d to %d)", gen, after)
+		t.Fatalf("a box pass after the record's close wrote the claim (%d to %d)", gen, after)
 	}
+
+	// Without the crash, the pass that closes the record releases.
+	h2 := newCloseHarness(t)
+	h2.land(t)
+	h2.sourcePass(t)
+	h2.clock.Advance(24 * time.Hour)
+	if err := h2.regionalAck(t, h2.chore(t, "ie", false)); err != nil {
+		t.Fatal(err)
+	}
+	h2.land(t)
+	h2.done(t)
 }
 
 // Any participant that sees both stamps and nothing owed closes (§7.9 step
@@ -262,8 +276,8 @@ func TestCloseIsRecordLast(t *testing.T) {
 func TestTheSourceClosesWhenItFinishesLast(t *testing.T) {
 	h := newCloseHarness(t)
 	h.landFault = func(point string) error {
-		if point == "after-close-release" {
-			t.Fatal("the target released before the source parked")
+		if point == "after-close-record" {
+			t.Fatal("the target closed before the source parked")
 		}
 		return nil
 	}

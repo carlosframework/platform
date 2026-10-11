@@ -209,6 +209,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"memberships":        {NonApp: "account membership, keyed by account and address; names no app"},
 	"invites":            {NonApp: "account invites, keyed by account and address; names no app"},
 	"alert_seen":         {NonApp: "operator alert memory, keyed by box, rule and address"},
+	"move_pages":         {NonApp: "the move pass's last page attempt per finding (rule names the host and the move); no app column"},
 	"edge_proof_seen":    {NonApp: "single-row edge proof marker"},
 	"cli_auth_requests":  {NonApp: "device-code logins in flight, keyed by code hash"},
 	"step_ups":           {NonApp: "passkey step-up marks, keyed by session hash"},
