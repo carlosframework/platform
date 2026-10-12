@@ -38,6 +38,8 @@ func ListClaims(ctx context.Context, s release.Store) ([]string, error) {
 }
 
 type Recovery struct {
+	// ScheduleLossPages triggers a separate worker after materialization.
+	ScheduleLossPages     func(context.Context)
 	ReportAutomaticLosses func(context.Context, string) error
 	MoveFenceAuthority    hostclaim.FenceAuthority
 	Moves                 func(context.Context, *MoveRecoveryGrant) error
@@ -120,6 +122,9 @@ func (r Recovery) Pass(ctx context.Context) error {
 		if err != nil && !errors.Is(err, ErrPending) {
 			all = append(all, err)
 		}
+	}
+	if r.ScheduleLossPages != nil {
+		r.ScheduleLossPages(ctx)
 	}
 	if r.MoveLogs != nil {
 		if err := runMoveLogDrain(ctx, r.MoveLogs); err != nil && !errors.Is(err, ErrPending) {

@@ -209,6 +209,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"memberships":        {NonApp: "account membership, keyed by account and address; names no app"},
 	"invites":            {NonApp: "account invites, keyed by account and address; names no app"},
 	"alert_seen":         {NonApp: "operator alert memory, keyed by box, rule and address"},
+	"claim_loss_pages":   {NonApp: "claim recovery page attempts per loss record and condition, and scan progress; no app state or lifecycle authority"},
 	"move_pages":         {NonApp: "the move pass's last page attempt per finding (rule names the host and the move); no app column"},
 	"move_log_outbox":    {NonApp: "a moves audit outbox that stores no app name: rows are keyed by host, move and entry and bound to an instance incarnation, verified against the host's claim and record at every write, written only by the moves recovery and log passes, and purged with the incarnation"},
 	"edge_proof_seen":    {NonApp: "single-row edge proof marker"},
@@ -1787,6 +1788,24 @@ func (s *Store) claimGated() bool { return s.gate != nil }
 func OpenGated(path string) (*Store, error) {
 	return openGated(path, path, claimSQLTables, func(s *Store) error {
 		if err := s.migrate(); err != nil {
+			return err
+		}
+		if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS claim_loss_pages (
+  rule TEXT PRIMARY KEY,
+  first_attempted_at INTEGER NOT NULL,
+  attempted_at INTEGER NOT NULL
+);`); err != nil {
+			return err
+		}
+		// The earlier journal retained only the last attempt. Preserve that
+		// durable time as the start for existing rows; record age is irrelevant.
+		if _, err := s.db.Exec(`ALTER TABLE claim_loss_pages ADD COLUMN first_attempted_at INTEGER`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+		if _, err := s.db.Exec(`UPDATE claim_loss_pages SET first_attempted_at = attempted_at WHERE first_attempted_at IS NULL`); err != nil {
+			return err
+		}
+		if _, err := s.db.Exec(`ALTER TABLE claim_loss_pages ADD COLUMN last_key TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
 		}
 		return s.migrateClaimAppIdentity()

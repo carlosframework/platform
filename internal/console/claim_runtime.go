@@ -127,6 +127,7 @@ func (s *Server) ConfigureClaimRuntime(ctx context.Context) error {
 		moveLogs = s.drainMoveLog
 	}
 	s.cfg.HostClaimRecovery = &hostops.Recovery{
+		ScheduleLossPages: s.scheduleClaimLossPages,
 		ReportAutomaticLosses: func(ctx context.Context, host string) error {
 			return a.Control.ReportAutomaticLosses(ctx, a.Signer, host)
 		},

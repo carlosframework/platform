@@ -103,17 +103,17 @@ func isIdent(e ast.Expr, name string) bool {
 
 // The console pages from its move pass (moves Plan 5 Task 7, delta M14):
 // armMovesPaging arms alerting's sinks from the agent's variables on a
-// host-claim console with the moves switch on, and nowhere else; serve()
+// host-claim console, with or without moves; serve()
 // calls it with os.Getenv before ConfigureClaimRuntime, so the recovery
 // pass never runs unarmed.
-func TestArmMovesPagingOnlyWithBothSwitches(t *testing.T) {
+func TestArmMovesPagingWithClaims(t *testing.T) {
 	env := func(k string) string {
 		if k == "CARLOS_ALERT_WEBHOOK" {
 			return "http://example.test/hook"
 		}
 		return ""
 	}
-	for _, tc := range []struct{ claim, moves, want bool }{{false, false, false}, {true, false, false}, {false, true, false}, {true, true, true}} {
+	for _, tc := range []struct{ claim, moves, want bool }{{false, false, false}, {true, false, true}, {false, true, false}, {true, true, true}} {
 		cfg := console.Config{HostClaim: tc.claim, MovesEnabled: tc.moves}
 		if got := armMovesPaging(context.Background(), cfg, env); got != tc.want {
 			t.Errorf("claim %v moves %v: armed %v, want %v", tc.claim, tc.moves, got, tc.want)

@@ -821,6 +821,8 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
+	claimLossPageMu   sync.Mutex
+	claimLossPageDone chan struct{}
 	// Enabled claim runtime (ConfigureClaimRuntime). Unset flag-off.
 	claimRuntimeConfigured bool
 	claimOwner             hostops.RegistrationOwner

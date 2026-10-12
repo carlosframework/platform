@@ -1350,11 +1350,10 @@ func applyMovesSwitch(cfg *console.Config, getenv func(string) string) {
 }
 
 // armMovesPaging arms alerting's sinks from CARLOS_ALERT_WEBHOOK and
-// CARLOS_ALERT_SNS_TOPIC_ARN, the agent's variables, for the console's move
-// pass (moves Plan 5 Task 7, delta M14). Only a host-claim console with the
-// moves switch on runs that pass, so only it arms; it reports whether it did.
+// CARLOS_ALERT_SNS_TOPIC_ARN for claim recovery and its optional move pass.
+// Claim loss pages run even when moves are disabled.
 func armMovesPaging(ctx context.Context, cfg console.Config, getenv func(string) string) bool {
-	if !cfg.HostClaim || !cfg.MovesEnabled {
+	if !cfg.HostClaim {
 		return false
 	}
 	alerting.Arm(alerting.FromEnv(ctx, getenv, nil))

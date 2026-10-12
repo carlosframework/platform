@@ -73,7 +73,11 @@ func claimAuthoritySites(t *testing.T) []string {
 					case *ast.Ident:
 						method = c.Name
 					}
-					if !selected[method] {
+					// Loss paging reads signed control evidence and writes only its
+					// NonApp delivery journal. Inventory those sites explicitly.
+					lossPageSite := e.Name() == "claim_loss_pages.go" && (method == "List" || method == "ReadLossRecord" || method == "Exec" || method == "ExecContext" || method == "QueryRowContext" || method == "ClaimLossPageAttempt")
+					lossPageSchema := e.Name() == "store_gate.go" && fn.Name.Name == "OpenGated" && method == "Exec"
+					if !selected[method] && !lossPageSite && !lossPageSchema {
 						return true
 					}
 					var b bytes.Buffer

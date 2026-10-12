@@ -41,6 +41,7 @@ const movesCopyRecordPath = "docs/superpowers/plans/2026-10-06-moves-phase1-copy
 var movesCopyIDs = []string{
 	"MV-N391",
 	"HC5-N1", "HC5-N2", "HC5-N3",
+	"HC5-N4", "HC5-N5", "HC5-N6", "HC5-N7",
 	"M-C1", "M-C2", "M-C3", "M-C4", "M-C5", "M-C6", "M-C7", "M-C8", "M-C9",
 	"M-C10", "M-C11", "M-C12", "M-C13", "M-C14", "M-C15", "M-C16", "M-C17",
 	"M-C18", "M-C19", "M-C20", "M-C21", "M-C22", "MV-N1", "MV-N2", "MV-N3",
@@ -1152,6 +1153,8 @@ func TestMovesTextAppliedPlaceholders(t *testing.T) {
 // copy" task appends the files it touched; TestMovesScanFilesCoverTheDiff
 // fails when the list falls behind.
 var movesScanFiles = []string{
+	// Claim-owned pages share the alert transport; keep their drafts in the copy census.
+	"internal/console/claim_loss_pages.go",
 	"internal/host/claimhandover_crossbox.go",
 	"internal/host/claimhandover_recovery.go",
 	"internal/host/claimretire_local.go",
