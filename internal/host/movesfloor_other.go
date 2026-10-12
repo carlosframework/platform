@@ -22,6 +22,8 @@ func (d *movesDir) Lock() error { return errSystemUnsupported }
 
 func (d *movesDir) lockNamed(string, time.Duration, error) error { return errSystemUnsupported }
 
+func (d *movesDir) unlockRemoving() error { return errSystemUnsupported }
+
 func (d *movesDir) WriteDurable(name string, data []byte, mode os.FileMode) error {
 	return errSystemUnsupported
 }
