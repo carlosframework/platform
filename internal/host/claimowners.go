@@ -39,13 +39,15 @@ func (o ClaimKindOwners) complete() bool {
 // with CARLOS_MOVES_PHASE1 on. ProbeReady replaces the claim's probe
 // readiness check when set.
 type ClaimMovesOwners struct {
+	LossRecovery hostclaim.LossRecoveryOwner
+	LossSources  hostbox.LossAdmissionSources
 	ClaimKindOwners
 	Operations OperationAttempts
 	ProbeReady ClaimProbeReadiness
 }
 
 func (m ClaimMovesOwners) zero() bool {
-	return m.Inputs == nil && m.AdmissionEvidence == nil && m.PublicationEvidence == nil && m.Operations == nil && m.ProbeReady == nil
+	return m.LossRecovery == nil && m.LossSources == nil && m.Inputs == nil && m.AdmissionEvidence == nil && m.PublicationEvidence == nil && m.Operations == nil && m.ProbeReady == nil
 }
 
 // ClaimRelocationOwners is region HA's owner set for the relocating kind

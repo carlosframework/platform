@@ -1,6 +1,9 @@
 package registry
 
-import "context"
+import (
+	"context"
+	"encoding/json"
+)
 
 type remoteRequest struct {
 	Method         string
@@ -134,6 +137,24 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.SetTimerStatusRegistration(q.Host, q.Name, q.Registration, q.Status)
 	case "FireTimerNowRegistration":
 		err = r.FireTimerNowRegistration(q.Host, q.Name, q.Registration, q.Now)
+	case "ReviseRecoveryHandover":
+		err = r.ReviseRecoveryHandover(ctx, q.Id, q.Expected, q.Journal)
+	case "PendingRecoveryHandovers":
+		var bodies map[string]string
+		bodies, err = r.PendingRecoveryHandovers(ctx)
+		if err == nil {
+			var raw []byte
+			raw, err = json.Marshal(bodies)
+			out.Text = string(raw)
+		}
+	case "BeginRecoveryHandover":
+		err = r.BeginRecoveryHandover(ctx, q.Id, q.Journal)
+	case "PendingRecoveryHandover":
+		out.Text, err = r.PendingRecoveryHandover(ctx, q.Id)
+	case "CompleteRecoveryHandover":
+		err = r.CompleteRecoveryHandover(ctx, q.Id, q.Journal)
+	case "RebindClaimRows":
+		err = r.RebindClaimRows(ctx, q.Old, q.NextValue)
 	case "RestoreClaimRows":
 		err = r.RestoreClaimRows(ctx, q.Id, q.Retirement, q.Old, q.NextValue)
 	case "UpsertFleet":

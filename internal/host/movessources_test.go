@@ -330,8 +330,13 @@ func (p *fakePlan12) AuthorizeLocal(context.Context, *hostclaim.Claim, hostclaim
 func TestArmMovesPassRefusesAMismatchedBucketOrRegion(t *testing.T) {
 	view := func(context.Context, hostclaim.Observed) (park.View, error) { return park.View{}, nil }
 	auth := func(context.Context, hostclaim.Observed, hostclaim.Obligation) error { return nil }
+	locals := 0
 	providers := func(bucket, region string) ClaimProviders {
 		return ClaimProviders{moveParks: &claimMoveParks{
+			local: func(context.Context, *hostclaim.Claim, hostclaim.Obligation) error {
+				locals++
+				return nil
+			},
 			engine: park.Engine{Bucket: bucket, Region: region, Leases: &fakeParkLeases{}, View: view, Authorize: auth},
 			leases: movesLeaseSet(bucket), check: func(context.Context) error { return nil }}}
 	}
@@ -381,7 +386,7 @@ func TestArmMovesPassRefusesAMismatchedBucketOrRegion(t *testing.T) {
 		if c.ParkLeases == nil || c.ParkView == nil || c.ParkAuthorize == nil || c.ParkRunHeld == nil || c.ParkLocalAuthorize == nil {
 			t.Fatalf("hooks unset: %+v", c)
 		}
-		if err := c.ParkLocalAuthorize(t.Context(), nil, hostclaim.Obligation{}); err != nil || plan12.locals != 1 {
+		if err := c.ParkLocalAuthorize(t.Context(), nil, hostclaim.Obligation{}); err != nil || locals != 1 || plan12.locals != 0 {
 			t.Fatal("the local authorizer is not claim Plan 12's")
 		}
 	})
@@ -436,7 +441,7 @@ func TestMovesParksRefuseUntilClaimPlan12(t *testing.T) {
 	if err := registerMovesParks(src); err != nil {
 		t.Fatal(err)
 	}
-	if p := claimMoveSources.Parks; p == nil || p.View == nil || p.Leases == nil || p.Evidence == nil {
+	if p := claimMoveSources.Parks; p == nil || p.View == nil || p.Evidence == nil {
 		t.Fatalf("registered %+v", p)
 	}
 	if err := registerMovesParks(src); !errors.Is(err, hostwrite.ErrUnavailable) {
@@ -568,6 +573,7 @@ func TestHomeBoxArms(t *testing.T) {
 	}
 	auth := func(context.Context, hostclaim.Observed, hostclaim.Obligation) error { return nil }
 	providers := ClaimProviders{moveParks: &claimMoveParks{
+		local:  func(context.Context, *hostclaim.Claim, hostclaim.Obligation) error { return nil },
 		engine: park.Engine{Bucket: "data-home", Region: "", Leases: &fakeParkLeases{}, View: view, Authorize: auth},
 		leases: movesLeaseSet("data-home"), check: func(context.Context) error { return nil }}}
 	c := moveCfg{OwnBucket: "data-home", Region: ""}

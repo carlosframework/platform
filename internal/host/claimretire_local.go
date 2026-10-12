@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/moves"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -13,21 +15,12 @@ import (
 	"github.com/carlosframework/platform/internal/park"
 )
 
-// claimArtifactRetirement is the production ColdRestore retirement hook for a
-// landing writer (claim Plan 9 D4, moves ruling H15). ColdRestore calls it
-// when the local .gen names another generation: a restarted probe over the
-// landing's prepared database or an earlier probe's, or a cold wake after the
-// open over the probe's generation. It is retire-artifacts(S) of claim §6.4
-// and needs no chore (AdmitWriter queues none, and none is invented): it
-// parks only the database and its marker, both tagged with the stamp S of the
-// superseded local installation, through park.Local under the admitted
-// installation's guard, and moves no stamp. The files directory and
-// <host>.env stay where the landing placed them. Root's completed full stop
-// of the one writer session that ran S on this box must already be journalled
-// (the writer-session receipt the wake's Stop collected before admission).
-// Serving and every other kind keep main's refusal: their predecessor
-// installation is retired by the cold handover before restore. Continue is
-// bound only with the moves C1 integration; nil refuses.
+// claimArtifactRetirement parks a superseded database and marker under the
+// admitted installation's descriptor guard. Landing probes, restoring and
+// reverting share the same exact inventory checks. Initial source recovery
+// uses the source cut's journal and report; later sessions require root's
+// completed writer-stop receipt. Files and environment paths are unaffected.
+// Continue is bound only by the moves C1 integration; nil refuses.
 type claimArtifactRetirement struct {
 	Local    park.Local
 	Continue func(kind, from, to string) bool
@@ -35,7 +28,7 @@ type claimArtifactRetirement struct {
 
 func (r claimArtifactRetirement) Retire(ctx context.Context, admitted hostclaim.Observed, in ClaimLaunchInputs, generation string) error {
 	box := r.Local.Box
-	if r.Continue == nil || r.Local.Claims == nil || box == "" || !filepath.IsAbs(r.Local.DataDir) || admitted.Claim == nil || admitted.Claim.Holder == nil || admitted.Claim.Op.Kind != hostclaim.KindLanding {
+	if r.Continue == nil || r.Local.Claims == nil || box == "" || !filepath.IsAbs(r.Local.DataDir) || admitted.Claim == nil || admitted.Claim.Holder == nil || !claimArtifactKind(admitted.Claim.Op.Kind) {
 		return hostbox.ErrChanged
 	}
 	h := admitted.Claim.Holder
@@ -59,13 +52,16 @@ func (r claimArtifactRetirement) Retire(ctx context.Context, admitted hostclaim.
 		return hostbox.ErrChanged
 	}
 	c := fresh.Claim
-	if _, ok := hostguard.LandingWriter(c, box); !ok {
+	if _, ok := claimArtifactWriter(c, box); !ok {
 		return hostbox.ErrChanged
 	}
 	// The superseded database is this op's: its prepared generation, named by
 	// the op id, or a generation an earlier session on this box was admitted
 	// into under it.
-	known := generation == c.Op.ID
+	known := c.Op.Kind == hostclaim.KindLanding && generation == c.Op.ID
+	if claimRecoveryKind(c.Op.Kind) && generation == c.Op.Journal[hostclaim.JournalSrcGen] {
+		known = true
+	}
 	for _, a := range c.Holder.Admissions {
 		if a.Generation == generation && a.Box == box && a.Session < c.Holder.Session {
 			known = true
@@ -79,14 +75,14 @@ func (r claimArtifactRetirement) Retire(ctx context.Context, admitted hostclaim.
 	if stamp == 0 || stamp >= c.Holder.Stamp || paths[database] != stamp {
 		return hostbox.ErrChanged
 	}
-	if err := r.stoppedAt(ctx, admitted.Host, c, box, stamp); err != nil {
+	if err := r.artifactsStopped(ctx, admitted.Host, c, box, stamp, generation); err != nil {
 		return err
 	}
 	check := func(now *hostclaim.Claim) error {
 		if !claimSameWriter(fresh, hostclaim.Observed{Host: admitted.Host, Claim: now}, r.Continue) {
 			return hostbox.ErrChanged
 		}
-		if _, ok := hostguard.LandingWriter(now, box); !ok {
+		if _, ok := claimArtifactWriter(now, box); !ok {
 			return hostbox.ErrChanged
 		}
 		return nil
@@ -132,7 +128,7 @@ func (r claimArtifactRetirement) Recover(ctx context.Context, admitted hostclaim
 	if r.Continue == nil || r.Local.Claims == nil || admitted.Claim == nil || admitted.Claim.Holder == nil || !filepath.IsAbs(in.DBPath) {
 		return hostbox.ErrChanged
 	}
-	if admitted.Claim.Op.Kind != hostclaim.KindLanding {
+	if !claimArtifactKind(admitted.Claim.Op.Kind) {
 		return nil
 	}
 	if _, err := os.Lstat(in.DBPath + ".gen"); err == nil {
@@ -148,7 +144,7 @@ func (r claimArtifactRetirement) Recover(ctx context.Context, admitted hostclaim
 		return hostbox.ErrChanged
 	}
 	c, box := fresh.Claim, r.Local.Box
-	if _, ok := hostguard.LandingWriter(c, box); !ok {
+	if _, ok := claimArtifactWriter(c, box); !ok {
 		return hostbox.ErrChanged
 	}
 	db, err := filepath.Rel(r.Local.DataDir, in.DBPath)
@@ -167,6 +163,12 @@ func (r claimArtifactRetirement) Recover(ctx context.Context, admitted hostclaim
 	if stamp > c.Holder.Stamp {
 		return hostbox.ErrChanged
 	}
+	if claimRecoveryKind(c.Op.Kind) {
+		sourceStamp, e := strconv.ParseUint(c.Op.Journal[hostclaim.JournalSourceStamp], 10, 64)
+		if e == nil && stamp == sourceStamp {
+			return r.Retire(ctx, admitted, in, c.Op.Journal[hostclaim.JournalSrcGen])
+		}
+	}
 	receipts, err := r.Local.Guard.CompletedWriterStops(ctx, admitted.Host, hostguard.Captured{Incarnation: c.Holder.Incarnation, Stamp: stamp}, c.Op.ID, box)
 	if err != nil {
 		return err
@@ -183,4 +185,39 @@ func (r claimArtifactRetirement) Recover(ctx context.Context, admitted hostclaim
 		}
 	}
 	return hostbox.ErrChanged
+}
+
+func claimArtifactKind(kind string) bool {
+	return kind == hostclaim.KindLanding || claimRecoveryKind(kind)
+}
+func claimArtifactWriter(c *hostclaim.Claim, box string) (hostclaim.AdmissionRecord, bool) {
+	if c != nil && claimRecoveryKind(c.Op.Kind) {
+		return hostguard.RecoveryWriter(c, box)
+	}
+	return hostguard.LandingWriter(c, box)
+}
+func (r claimArtifactRetirement) artifactsStopped(ctx context.Context, host string, c *hostclaim.Claim, box string, stamp uint64, generation string) error {
+	sourceStamp, err := strconv.ParseUint(c.Op.Journal[hostclaim.JournalSourceStamp], 10, 64)
+	if !claimRecoveryKind(c.Op.Kind) || err != nil || stamp != sourceStamp {
+		return r.stoppedAt(ctx, host, c, box, stamp)
+	}
+	if c.Op.Intent["source"] != box || generation != c.Op.Journal[hostclaim.JournalSrcGen] {
+		return hostbox.ErrChanged
+	}
+	session, err := strconv.ParseUint(c.Op.Journal[hostclaim.JournalCutSession], 10, 64)
+	if err != nil || session >= c.Holder.Session {
+		return hostbox.ErrChanged
+	}
+	key := moves.StoppedKey(moves.ReportPrefix(c.Holder.Account, c.Holder.App, host, c.Op.ID), "source")
+	if c.Op.Journal[hostclaim.JournalEvidenceSource] != key {
+		return hostbox.ErrChanged
+	}
+	report, err := readStoppedReport(ctx, r.Local.Claims, key)
+	if err != nil {
+		return err
+	}
+	if report.Box != box || report.Role != "source" || report.Host != host || report.OpID != c.Op.ID || report.Incarnation != c.Holder.Incarnation {
+		return hostbox.ErrChanged
+	}
+	return nil
 }

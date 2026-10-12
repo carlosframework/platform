@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"slices"
 	"time"
 
 	"github.com/carlosframework/platform/internal/alerting"
@@ -52,8 +51,8 @@ import (
 //  5. The deadline: a landing past the earlier of its cut and landing
 //     deadlines is rolled back by the record (J11, J9's recorded reason).
 //  6. A lost target released with nothing of its box or region owed:
-//     target_parked_at, through hostops.StampLostMoveTargetParked over the
-//     conditional record store (stampLostMoveTarget), outside the grant
+//     target_parked_at, through the
+//     record-sequenced recovery grant (StampLostMoveTargetParked)
 //     (p10 Task G).
 //  7. A close whose stamps are in and whose op owes nothing: the record's
 //     close (close, rolled-back-close or revert-close). The boxes close on
@@ -198,11 +197,7 @@ func decideMoveRecovery(in moveRecoveryInput) moveRecoveryDecision {
 	case m.State == provision.MoveLanding && op.Kind == hostclaim.KindLanding && op.Phase != hostclaim.PhaseCommitted && moveDeadlinePassed(m, in.Now):
 		d.Action, d.Record = moveActRecord, hostops.RecoveryMoveDeadlineRollback
 	case m.State == provision.MoveRollingBack && rb != nil && rb.TargetPhase == provision.RbTargetReleased && !rb.Dirty && rb.TargetParkedAt == nil &&
-		(op.Kind == hostclaim.KindRestoring || op.Kind == hostclaim.KindLanding) && m.To != "" && op.Intent["target"] != "" && slices.Contains(c.Lost, op.Intent["target"]) &&
-		owedUnderOp(c, op.ID, func(o hostclaim.Obligation) bool {
-			t := op.Intent["target"]
-			return o.Box == t || o.Owner == "box:"+t || o.Region == m.To || o.Owner == "region:"+m.To
-		}) == 0:
+		hostclaim.LostMoveTargetParked(c, m.To):
 		d.Action = moveActStampLost
 	case owed > 0:
 	case m.State == provision.MoveCommitted && m.OpenedAt != nil && m.SourceParkedAt != nil && rec.Region == m.To && op.Kind == hostclaim.KindLanding && op.Phase == hostclaim.PhaseCommitted:
@@ -355,10 +350,7 @@ func (s *Server) movesRecovery(ctx context.Context, g *hostops.MoveRecoveryGrant
 		}
 		return nil
 	case moveActStampLost:
-		if s.stampLostMoveTarget == nil {
-			return hostops.ErrContract
-		}
-		return s.stampLostMoveTarget(ctx, o.Host, now)
+		return g.StampLostMoveTargetParked(ctx)
 	case moveActClose:
 		if !s.moveCloseOverdue(o, d.Record, now) {
 			return nil

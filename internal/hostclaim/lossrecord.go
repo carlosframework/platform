@@ -95,6 +95,8 @@ type ArchivedAdmissionLoss struct {
 }
 
 type LossRecord struct {
+	AlertsPending           bool                    `json:"alerts_pending,omitempty"`
+	Automatic               *AutomaticLoss          `json:"automatic,omitempty"`
 	V                       int                     `json:"v"`
 	ID                      string                  `json:"id"`
 	State                   string                  `json:"state"` // prepared | committed | conflicted
@@ -147,6 +149,9 @@ func safeLossID(id string) bool {
 }
 
 func (r LossRecord) Validate() error {
+	if r.Automatic != nil {
+		return r.validateAutomatic()
+	}
 	if r.V != lossRecordVersion || !safeLossID(r.ID) || (r.State != "prepared" && r.State != "committed" && r.State != "conflicted") ||
 		r.Actor == "" || r.AcceptedAt.IsZero() || r.Host == "" || !isHex64(r.HolderIncarnation) || r.HolderStamp == 0 || r.ExpectedClaimGen == 0 ||
 		r.ExpectedClaimETag == "" || !knownKinds[r.OpKind] || r.Box == "" || r.Enrollment == "" ||
@@ -389,6 +394,25 @@ func IsDestroyedLocalOnly(c LossConsequences) bool { return destroyedLocalOnly(c
 // signed bytes directly, without passing through ReplaceLossRecord.
 func ValidateLossRecordReplacement(before ObservedLossRecord, next LossRecord) error {
 	if before.ETag == "" || before.Record.Validate() != nil || next.Validate() != nil || !immutableLossFieldsEqual(before.Record, next) || !validLossProgression(before.Record, next) {
+		return ErrLossRecord
+	}
+	return nil
+}
+
+// Automatic records retain the exact claim evidence, without fabricating operator authority.
+func (r LossRecord) validateAutomatic() error {
+	l := r.Automatic
+	if l == nil || l.Reported || !r.AlertsPending || r.V != lossRecordVersion || r.Actor != "automatic" || r.ID != l.ID || r.Host == "" || r.HolderIncarnation != l.Incarnation || r.HolderStamp != l.Stamp || r.HolderSession != l.Session || r.OpID != l.Op || r.OpKind != l.Kind || r.OpPhase != l.Phase || r.Box != l.Box || r.Enrollment != l.Enrollment || r.QuarantineRevision != 0 || r.ExpectedClaimGen == 0 || r.ExpectedClaimETag == "" || (r.State != "prepared" && r.State != "committed") || (r.State == "prepared" && r.ResultClaimGen != 0) || (r.State == "committed" && r.ResultClaimGen == 0) {
+		return ErrLossRecord
+	}
+	at, err := time.Parse(time.RFC3339Nano, l.ObservedAt)
+	if err != nil || !r.AcceptedAt.Equal(at) || !r.FencedAt.Equal(at) || r.OperatorAttestation.MaintainComputeFence || r.OperatorAttestation.ColdQuarantineStartOnly || len(r.OperatorAttestation.DestroyedStorage) != 0 || r.CloudObservation != (LossCloudObservation{}) || r.Timers.Knowledge != l.Timers || r.Timers.Source != nil || len(r.Timers.Entries) != 0 || len(r.WriteSources) != 0 {
+		return ErrLossRecord
+	}
+	if _, err = Key(r.Host); err != nil {
+		return ErrLossRecord
+	}
+	if err = validateAutomaticLosses(&Claim{EvidenceRefs: []AutomaticLoss{*l}}, map[string]bool{l.ID: true}); err != nil {
 		return ErrLossRecord
 	}
 	return nil

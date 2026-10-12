@@ -21,6 +21,7 @@ import (
 type ClaimRoleAssembly struct {
 	// Root is the reservation-bearing isolated root launch protocol (claim
 	// Plan 11, R10). Nil keeps every claimed launch refused at Preflight.
+	prepareGroup         func(string, cgroup.Limit) (*cgroup.Prepared, hostbox.LaunchGroup, error)
 	Root                 activator.RootRoleLauncher
 	Manager              *cgroup.Manager
 	Journal              *hostbox.LaunchJournal

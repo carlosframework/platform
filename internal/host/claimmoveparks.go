@@ -16,21 +16,17 @@ import (
 type claimMoveParkSources struct {
 	View     func(context.Context, hostclaim.Observed) (park.View, error)
 	Evidence hostbox.RegionalEvidence
-	Leases   hostbox.LeaseSet
 }
 
 // RegisterProductionClaimMoveParks installs the regional contracts independently
 // of the wake owners and C8 files manifest. Registration is atomic and one-shot.
-func RegisterProductionClaimMoveParks(view func(context.Context, hostclaim.Observed) (park.View, error), retirementEvidence hostbox.RegionalEvidence, leases hostbox.LeaseSet) error {
+func RegisterProductionClaimMoveParks(view func(context.Context, hostclaim.Observed) (park.View, error), retirementEvidence hostbox.RegionalEvidence) error {
 	var missing []string
 	if view == nil {
 		missing = append(missing, "moves Plan 5 exact-version generation and files-manifest view")
 	}
 	if retirementEvidence == nil {
-		missing = append(missing, "moves Plan 5 archived-incarnation regional evidence")
-	}
-	if leases == nil {
-		missing = append(missing, "moves Plan 5 complete replica and staging lease inventory")
+		missing = append(missing, "moves Plan 5 retired-move regional evidence")
 	}
 	if len(missing) != 0 {
 		return &ClaimDependencyError{Contracts: missing}
@@ -40,7 +36,7 @@ func RegisterProductionClaimMoveParks(view func(context.Context, hostclaim.Obser
 	if claimMoveSources.Parks != nil {
 		return hostwrite.ErrUnavailable
 	}
-	claimMoveSources.Parks = &claimMoveParkSources{View: view, Evidence: retirementEvidence, Leases: leases}
+	claimMoveSources.Parks = &claimMoveParkSources{View: view, Evidence: retirementEvidence}
 	return nil
 }
 
@@ -87,25 +83,38 @@ func claimBoundIdentity(verify func(context.Context) (hostbox.Actor, error), exp
 	}
 }
 
+// ClaimLocalParkAuthorizer is the owner's local check before park.Local effects.
+type ClaimLocalParkAuthorizer func(context.Context, *hostclaim.Claim, hostclaim.Obligation) error
+
 type claimMoveParks struct {
+	local  ClaimLocalParkAuthorizer
 	engine park.Engine
 	leases hostbox.LeaseSet
 	check  func(context.Context) error
 }
 
-// MoveParks returns the assembly's regional engine and complete lease inventory.
+// MoveParks returns the regional engine, lease inventory and local authorizer.
 // Only Build can populate this capability, after Identity.Verify succeeds.
-func (p ClaimProviders) MoveParks(ctx context.Context) (park.Engine, hostbox.LeaseSet, error) {
+func (p ClaimProviders) MoveParks(ctx context.Context) (park.Engine, hostbox.LeaseSet, ClaimLocalParkAuthorizer, error) {
 	if p.moveParks == nil || p.moveParks.check == nil || p.moveParks.leases == nil {
-		return park.Engine{}, nil, hostwrite.ErrUnavailable
+		return park.Engine{}, nil, nil, hostwrite.ErrUnavailable
 	}
 	if err := p.moveParks.check(ctx); err != nil {
-		return park.Engine{}, nil, err
+		return park.Engine{}, nil, nil, err
 	}
-	return p.moveParks.engine, p.moveParks.leases, nil
+	if p.moveParks.local == nil {
+		return park.Engine{}, nil, nil, hostwrite.ErrUnavailable
+	}
+	return p.moveParks.engine, p.moveParks.leases, p.moveParks.local, nil
 }
 
 func (p productionClaimRegional) VerifyMovesSweep(ctx context.Context, o hostclaim.Observed, versions []lease.ObjectVersion) (park.MoveSweepProof, error) {
+	if _, err := p.Identity.Verify(ctx); err != nil {
+		return park.MoveSweepProof{}, err
+	}
+	if o.Claim != nil && o.Claim.Free() {
+		return claimFreeMoveProof(o)
+	}
 	if p.Parks == nil {
 		return park.MoveSweepProof{}, &ClaimDependencyError{Contracts: []string{"moves Plan 5 newest retired move fence or release evidence"}}
 	}

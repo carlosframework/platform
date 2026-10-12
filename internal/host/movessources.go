@@ -570,7 +570,7 @@ func newMovesParkSources(records MovesRecordReader, data genselect.Reader, bucke
 // registerMovesParks registers the moves park providers with the claim
 // (RegisterProductionClaimMoveParks), at agent start before newClaimWiring.
 func registerMovesParks(src movesParkSources) error {
-	return RegisterProductionClaimMoveParks(src.View, src.Evidence, src.Leases)
+	return RegisterProductionClaimMoveParks(src.View, src.Evidence)
 }
 
 // armMovesParks sets the moves arms' park hooks from the claim's MoveParks
@@ -582,7 +582,7 @@ func armMovesParks(ctx context.Context, cfg *moveCfg, providers ClaimProviders, 
 	if ctx == nil || cfg == nil || plan12 == nil {
 		return hostwrite.ErrUnavailable
 	}
-	engine, _, err := providers.MoveParks(ctx)
+	engine, _, local, err := providers.MoveParks(ctx)
 	if err != nil {
 		return fmt.Errorf("the claim's MoveParks: %w", err)
 	}
@@ -600,7 +600,10 @@ func armMovesParks(ctx context.Context, cfg *moveCfg, providers ClaimProviders, 
 		return &ClaimDependencyError{Contracts: movesPlan12Contracts}
 	}
 	cfg.ParkLeases, cfg.ParkView, cfg.ParkAuthorize = engine.Leases, engine.View, engine.Authorize
-	cfg.ParkRunHeld, cfg.ParkLocalAuthorize = p12.RunHeld, p12.AuthorizeLocal
+	cfg.ParkRunHeld = func(ctx context.Context, e park.Engine, w park.Work, held park.HeldLease) error {
+		return e.RunHeld(ctx, w, held)
+	}
+	cfg.ParkLocalAuthorize = local
 	return nil
 }
 

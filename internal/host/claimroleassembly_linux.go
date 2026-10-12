@@ -51,21 +51,19 @@ func (a *ClaimRoleAssembly) Prelaunch(ctx context.Context, o hostclaim.Observed,
 		return nil, err
 	}
 	parentName := claimContainmentName(target)
-	parentPath, err := filepath.Rel("/sys/fs/cgroup", filepath.Join(a.Manager.Root(), cgroup.ExecName(parentName)))
-	if err != nil || !filepath.IsLocal(parentPath) {
-		return nil, hostwrite.ErrUnavailable
-	}
 	var parent *cgroup.Prepared
+	var group hostbox.LaunchGroup
 	err = work.With(ctx, in.Identity, func() error {
 		var e error
-		if parent, e = a.Manager.PrepareStrict(parentName, in.Limit); e != nil {
-			return e
+		prepare := a.prepareGroup
+		if prepare == nil {
+			prepare = a.preparePrelaunchGroup
 		}
-		id, e := parent.Identity()
+		parent, group, e = prepare(parentName, in.Limit)
 		if e != nil {
 			return e
 		}
-		return a.Journal.Prelaunch(ctx, hostbox.LaunchInventory{ControllerPID: os.Getpid(), ProcessStart: start, Target: target, Groups: []hostbox.LaunchGroup{{RelativePath: parentPath, Device: id.Device, Inode: id.Inode}}, NoState: true})
+		return a.Journal.Prelaunch(ctx, hostbox.LaunchInventory{ControllerPID: os.Getpid(), ProcessStart: start, Target: target, Groups: []hostbox.LaunchGroup{group}, NoState: true})
 	})
 	if err != nil {
 		if parent != nil {
@@ -73,7 +71,7 @@ func (a *ClaimRoleAssembly) Prelaunch(ctx context.Context, o hostclaim.Observed,
 		}
 		return nil, err
 	}
-	return &activator.RoleLaunch{Parent: parent, ParentPath: parentPath, CgroupRoot: "/sys/fs/cgroup", Target: target, Work: work, Identity: in.Identity, Journal: a.Journal}, nil
+	return &activator.RoleLaunch{Parent: parent, ParentPath: group.RelativePath, CgroupRoot: "/sys/fs/cgroup", Target: target, Work: work, Identity: in.Identity, Journal: a.Journal}, nil
 }
 
 // Launch completes the pre-launch record after restore and materialization.
@@ -376,4 +374,21 @@ func (a *ClaimRoleAssembly) PrepareState(ctx context.Context, o hostclaim.Observ
 		entry.Materialization = "materialized"
 		return a.Inventory.WriteStopInventory(ctx, inventory)
 	})
+}
+
+func (a *ClaimRoleAssembly) preparePrelaunchGroup(name string, limit cgroup.Limit) (*cgroup.Prepared, hostbox.LaunchGroup, error) {
+	path, err := filepath.Rel("/sys/fs/cgroup", filepath.Join(a.Manager.Root(), cgroup.ExecName(name)))
+	if err != nil || !filepath.IsLocal(path) {
+		return nil, hostbox.LaunchGroup{}, hostwrite.ErrUnavailable
+	}
+	parent, err := a.Manager.PrepareStrict(name, limit)
+	if err != nil {
+		return nil, hostbox.LaunchGroup{}, err
+	}
+	id, err := parent.Identity()
+	if err != nil {
+		parent.Close()
+		return nil, hostbox.LaunchGroup{}, err
+	}
+	return parent, hostbox.LaunchGroup{RelativePath: path, Device: id.Device, Inode: id.Inode}, nil
 }

@@ -303,7 +303,7 @@ func TestPlan10J2AdmissionFailureReleasesTheRecoveryLease(t *testing.T) {
 // The recovery's local artifact retirement stays fail-closed: the landing's
 // retire-artifacts is bound to the landing writer (hostguard.LandingWriter),
 // and a recovery op is not one. Recover has nothing to re-drive for it.
-func TestPlan10J2ArtifactRetirementStaysLandingOnly(t *testing.T) {
+func TestPlan10J2ArtifactRetirementRefusesUnadmittedRecovery(t *testing.T) {
 	f := newRecoveryFixture(t)
 	dataDir := f.guard.DataDir
 	r := claimArtifactRetirement{Local: park.Local{Claims: f.claims, Box: "box-1", DataDir: dataDir}, Continue: hostclaim.SessionContinues}
@@ -314,38 +314,8 @@ func TestPlan10J2ArtifactRetirementStaysLandingOnly(t *testing.T) {
 		if err := r.Retire(t.Context(), o, in, "m1"); !errors.Is(err, hostbox.ErrChanged) {
 			t.Fatalf("%s retire: %v", kind, err)
 		}
-		if err := r.Recover(t.Context(), o, in); err != nil {
+		if err := r.Recover(t.Context(), o, in); !errors.Is(err, hostbox.ErrChanged) {
 			t.Fatalf("%s recover: %v", kind, err)
-		}
-	}
-}
-
-// Cross-box handover and predecessor evidence stay landing-only: a recovery
-// op whose previous writer ran on another box goes to the local path, which
-// needs this box's own completed fence receipt.
-func TestPlan10J2CrossBoxCodeStaysLandingOnly(t *testing.T) {
-	var calls []string
-	local := func(context.Context, hostclaim.Observed, hostclaim.Observed) error {
-		calls = append(calls, "local")
-		return nil
-	}
-	cross := func(context.Context, hostclaim.Observed, hostclaim.Observed) error {
-		calls = append(calls, "cross")
-		return nil
-	}
-	hook := claimAdmissionHandover("box-1", local, cross)
-	for _, kind := range []string{hostclaim.KindRestoring, hostclaim.KindReverting} {
-		calls = nil
-		prior := plan10J2Observed(kind, "probing", "box-1")
-		prior.Claim.Holder.WriterBox = "box-2"
-		if err := hook(t.Context(), prior, hostclaim.Observed{}); err != nil || len(calls) != 1 || calls[0] != "local" {
-			t.Fatalf("%s admission went to %v (%v)", kind, calls, err)
-		}
-		localStops, remote := 0, 0
-		w := &ClaimWakeAssembly{Stop: func(context.Context, hostclaim.Observed) error { localStops++; return nil }}
-		w.BeforeAdmission = claimPredecessorStop(w, "box-1", func(context.Context, hostclaim.Observed) error { remote++; return nil })
-		if err := w.stopPredecessor(t.Context(), prior); err != nil || localStops != 1 || remote != 0 {
-			t.Fatalf("%s predecessor stop: local=%d remote=%d %v", kind, localStops, remote, err)
 		}
 	}
 }

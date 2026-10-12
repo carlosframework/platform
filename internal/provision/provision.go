@@ -1903,6 +1903,9 @@ func MoveClose(g MoveGuard, now time.Time) func(*Record) error {
 	}
 }
 
+// RollbackTargetFenced is the recorded reason for a verified target fence.
+const RollbackTargetFenced = "target fenced"
+
 // RollbackDeclaredLost is the rollback reason the declare-lost door
 // records (§7.10): the target box was declared lost before the move
 // committed. A recorded sentence, so it names no box; the box is in the
@@ -2037,6 +2040,8 @@ func MoveRollBack(g MoveGuard, rbID, reason string, now time.Time) func(*Record)
 			rb.Reason = RollbackCommitDeadline
 		case RollbackProbeUnpriced:
 			rb.Reason = RollbackProbeUnpriced
+		case RollbackTargetFenced:
+			rb.Reason = RollbackTargetFenced
 		case RollbackDeclaredLost:
 			rb.Reason = RollbackDeclaredLost
 		default:
@@ -2056,7 +2061,7 @@ func MoveRollBack(g MoveGuard, rbID, reason string, now time.Time) func(*Record)
 func recordedRollbackReason(r string) bool {
 	switch r {
 	case RollbackConfigChanged, RollbackLandingDeadline, RollbackClaimWired, RollbackLandingLayout, RollbackInstallMismatch,
-		RollbackFilesOccupied, RollbackProbeAttempts, RollbackCommitDeadline, RollbackDeclaredLost, RollbackProbeUnpriced:
+		RollbackFilesOccupied, RollbackProbeAttempts, RollbackCommitDeadline, RollbackDeclaredLost, RollbackTargetFenced, RollbackProbeUnpriced:
 		return true
 	}
 	return false

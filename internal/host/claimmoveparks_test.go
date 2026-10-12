@@ -56,8 +56,8 @@ func TestMoveParksRegistrationIndependentAndAtomic(t *testing.T) {
 		claimMoveSources.Parks = oldParks
 		claimMoveSources.Unlock()
 	})
-	err := RegisterProductionClaimMoveParks(nil, nil, nil)
-	for _, name := range []string{"view", "regional evidence", "lease inventory"} {
+	err := RegisterProductionClaimMoveParks(nil, nil)
+	for _, name := range []string{"view", "regional evidence"} {
 		if err == nil || !strings.Contains(err.Error(), name) {
 			t.Fatalf("missing %s: %v", name, err)
 		}
@@ -66,13 +66,13 @@ func TestMoveParksRegistrationIndependentAndAtomic(t *testing.T) {
 		t.Fatal("partial registration")
 	}
 	source := &parkRegistrationWake{}
-	if err := RegisterProductionClaimMoveParks(source.View, source, source.LeaseSet); err != nil {
+	if err := RegisterProductionClaimMoveParks(source.View, source); err != nil {
 		t.Fatal(err)
 	}
 	if source.opens != 0 || claimMoveSources.Source != nil {
 		t.Fatal("parks opened or registered wake")
 	}
-	if err := RegisterProductionClaimMoveParks(source.View, source, source.LeaseSet); !errors.Is(err, hostwrite.ErrUnavailable) {
+	if err := RegisterProductionClaimMoveParks(source.View, source); !errors.Is(err, hostwrite.ErrUnavailable) {
 		t.Fatalf("replacement: %v", err)
 	}
 	parks := claimMoveSources.Parks
@@ -115,8 +115,8 @@ func TestMoveParksVerifiedIdentityAndRealEngine(t *testing.T) {
 	sentinel := errors.New("real view")
 	calls := 0
 	engine := park.Engine{Bucket: actor.Bucket, Region: actor.Region, View: func(context.Context, hostclaim.Observed) (park.View, error) { calls++; return park.View{}, sentinel }}
-	providers := ClaimProviders{moveParks: &claimMoveParks{engine: engine, check: check, leases: func(context.Context, string, string) ([]string, error) { return []string{"real lease"}, nil }}}
-	got, leases, err := providers.MoveParks(t.Context())
+	providers := ClaimProviders{moveParks: &claimMoveParks{local: func(context.Context, *hostclaim.Claim, hostclaim.Obligation) error { return nil }, engine: engine, check: check, leases: func(context.Context, string, string) ([]string, error) { return []string{"real lease"}, nil }}}
+	got, leases, _, err := providers.MoveParks(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,12 +132,12 @@ func TestMoveParksVerifiedIdentityAndRealEngine(t *testing.T) {
 			changed := actor
 			mutate(&changed)
 			providers.moveParks.check = claimBoundIdentity(func(context.Context) (hostbox.Actor, error) { return changed, nil }, actor)
-			if _, _, err := providers.MoveParks(t.Context()); !errors.Is(err, hostbox.ErrChanged) {
+			if _, _, _, err := providers.MoveParks(t.Context()); !errors.Is(err, hostbox.ErrChanged) {
 				t.Fatalf("identity change accepted: %v", err)
 			}
 		})
 	}
-	if _, _, err := (ClaimProviders{}).MoveParks(t.Context()); !errors.Is(err, hostwrite.ErrUnavailable) {
+	if _, _, _, err := (ClaimProviders{}).MoveParks(t.Context()); !errors.Is(err, hostwrite.ErrUnavailable) {
 		t.Fatal("unbuilt accessor accepted")
 	}
 }
@@ -187,7 +187,13 @@ func TestMoveParksBuildWithFailedWakeUsesRegionalEngine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine, leases, err := providers.MoveParks(ctx)
+	engine, leases, local, err := providers.MoveParks(ctx)
+	if local == nil {
+		t.Fatal("missing local authorizer")
+	}
+	if err := local(ctx, &hostclaim.Claim{Host: "app.example"}, hostclaim.Obligation{Kind: "park-local"}); err != nil {
+		t.Fatal("local authorizer went through VerifyBound", err)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

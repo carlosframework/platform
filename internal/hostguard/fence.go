@@ -268,6 +268,9 @@ func StopAuthorityMatches(c *hostclaim.Claim, t FenceTarget) bool {
 		// landing's own current writer on this box (claim Plan 9 D4).
 		if writerStop(t.ObligationID) {
 			id, ok := LandingWriterStop(c, t.Box, t.Region)
+			if c.Op.Kind == hostclaim.KindRestoring || c.Op.Kind == hostclaim.KindReverting {
+				id, ok = RecoveryWriterStop(c, t.Box, t.Region)
+			}
 			if c.Op.Kind == hostclaim.KindRelocating {
 				id, ok = RelocationWriterStop(c, t.Box, t.Region)
 			}

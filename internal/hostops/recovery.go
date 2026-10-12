@@ -3,6 +3,8 @@ package hostops
 import (
 	"context"
 	"errors"
+	"fmt"
+	"github.com/carlosframework/platform/internal/alerting"
 	"os"
 	"strings"
 	"time"
@@ -36,8 +38,9 @@ func ListClaims(ctx context.Context, s release.Store) ([]string, error) {
 }
 
 type Recovery struct {
-	MoveFenceAuthority hostclaim.FenceAuthority
-	Moves              func(context.Context, *MoveRecoveryGrant) error
+	ReportAutomaticLosses func(context.Context, string) error
+	MoveFenceAuthority    hostclaim.FenceAuthority
+	Moves                 func(context.Context, *MoveRecoveryGrant) error
 	// MoveLogs, when set, runs once a pass, after every claim: the console's
 	// delivery of the move log entries its move pass queued, through the
 	// pass's MoveLogWriter (move_log_writer.go).
@@ -74,6 +77,22 @@ func (r Recovery) Pass(ctx context.Context) error {
 			continue
 		}
 		if obs.Absent {
+			continue
+		}
+		if r.ReportAutomaticLosses != nil && len(obs.Claim.EvidenceRefs) > 0 {
+			if err := r.ReportAutomaticLosses(ctx, host); err != nil {
+				all = append(all, err)
+				if pageErr := alerting.Page(ctx, alerting.LevelWarning, hostclaim.ErrLossRecord.Error(), fmt.Sprintf("%s: %v", host, err)); pageErr != nil {
+					all = append(all, pageErr)
+				}
+			}
+			obs, err = hostclaim.Read(ctx, c.Store, host)
+			if err != nil {
+				all = append(all, err)
+				continue
+			}
+		}
+		if obs.Absent || obs.Claim == nil {
 			continue
 		}
 		op := obs.Claim.Op

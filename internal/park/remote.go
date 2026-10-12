@@ -385,7 +385,18 @@ func (e Engine) selected(ctx context.Context, w Work, o hostclaim.Obligation, he
 
 // Run performs one resumable event. ErrPending is a scheduler retry, never an
 // acknowledgement. A newly rotated event is persisted before returning it.
-func (e Engine) Run(ctx context.Context, w Work) error {
+func (e Engine) Run(ctx context.Context, w Work) error { return e.run(ctx, w, nil) }
+
+// RunHeld borrows an exact location lease. The caller retains its renewal and
+// release duties through publication. Only the configured lease resolver may
+// borrow it; the same authorizer, census and engine effects still run.
+func (e Engine) RunHeld(ctx context.Context, w Work, held HeldLease) error {
+	if held == nil {
+		return ErrUnsafe
+	}
+	return e.run(ctx, w, held)
+}
+func (e Engine) run(ctx context.Context, w Work, own HeldLease) error {
 	if e.Store == nil || e.Claims == nil || e.Leases == nil || e.Now == nil || e.NewID == nil || e.View == nil || e.Authorize == nil || e.Bucket == "" || e.Region == "" {
 		return ErrUnsafe
 	}
@@ -406,9 +417,23 @@ func (e Engine) Run(ctx context.Context, w Work) error {
 	if o.Region != e.Region {
 		return ErrUnsafe
 	}
-	held, err := e.Leases.Acquire(ctx, e.Bucket, o.Park.Location)
+	var held HeldLease
+	if own == nil {
+		held, err = e.Leases.Acquire(ctx, e.Bucket, o.Park.Location)
+	} else {
+		resolver, ok := e.Leases.(interface {
+			AcquireHeld(context.Context, string, string, HeldLease) (HeldLease, error)
+		})
+		if !ok {
+			return ErrUnsafe
+		}
+		held, err = resolver.AcquireHeld(ctx, e.Bucket, o.Park.Location, own)
+	}
 	if err != nil {
 		return err
+	}
+	if held == nil {
+		return ErrUnsafe
 	}
 	defer held.Close()
 	if bound, ok := held.(interface {

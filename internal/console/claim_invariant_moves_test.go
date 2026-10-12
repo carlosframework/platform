@@ -140,11 +140,11 @@ func TestClaimPublishMovesConsoleIsInertWithTheSwitchOff(t *testing.T) {
 // recovery pass skips move claims as main does.
 func TestClaimMovesConsoleBindsTheMovePass(t *testing.T) {
 	off := newClaimCase(t).srv
-	if off.cfg.ClaimMoveRecovery != nil || off.cfg.HostClaimRecovery == nil || off.cfg.HostClaimRecovery.Moves != nil || off.stampLostMoveTarget != nil {
+	if off.cfg.ClaimMoveRecovery != nil || off.cfg.HostClaimRecovery == nil || off.cfg.HostClaimRecovery.Moves != nil {
 		t.Fatal("a moves-off console bound the move pass")
 	}
 	on := newClaimCaseWith(t, claimMovesOn).srv
-	if on.cfg.ClaimMoveRecovery == nil || on.cfg.HostClaimRecovery == nil || on.cfg.HostClaimRecovery.Moves == nil || on.stampLostMoveTarget == nil {
+	if on.cfg.ClaimMoveRecovery == nil || on.cfg.HostClaimRecovery == nil || on.cfg.HostClaimRecovery.Moves == nil {
 		t.Fatal("a moves-on console did not bind the move pass")
 	}
 	if on.cfg.HostClaimRecovery.MoveFenceAuthority == nil {

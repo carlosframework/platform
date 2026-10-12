@@ -37,7 +37,6 @@ type ClaimProductionMoveSources interface {
 	Open(context.Context, release.Store, lease.VersionedStore, hostbox.Actor, ClaimMoveReadAccess) (ClaimMovesOwners, ClaimFilesManifest, error)
 	View(context.Context, hostclaim.Observed) (park.View, error)
 	VerifyRetirement(context.Context, hostclaim.Observed, []lease.ObjectVersion) (string, time.Time, error)
-	LeaseSet(context.Context, string, string) ([]string, error)
 	Close(context.Context) error
 }
 
@@ -54,7 +53,7 @@ func RegisterProductionClaimMoveSources(s ClaimProductionMoveSources) error {
 		return hostwrite.ErrUnavailable
 	}
 	if claimMoveSources.Parks == nil {
-		claimMoveSources.Parks = &claimMoveParkSources{View: s.View, Evidence: s, Leases: s.LeaseSet}
+		claimMoveSources.Parks = &claimMoveParkSources{View: s.View, Evidence: s}
 	}
 	claimMoveSources.Source = s
 	return nil
@@ -346,6 +345,7 @@ func (p productionClaimRoster) Actor(ctx context.Context, box string) (hostbox.A
 }
 
 type productionClaimRegional struct {
+	Now      func() time.Time
 	Identity hostbox.IdentityProvider
 	Parks    *claimMoveParkSources
 	Local    *productionClaimLocal
@@ -358,12 +358,21 @@ func (p productionClaimRegional) View(ctx context.Context, o hostclaim.Observed)
 	if _, err := p.Identity.Verify(ctx); err != nil {
 		return park.View{}, err
 	}
-	return p.Parks.View(ctx, o)
+	v, err := p.Parks.View(ctx, o)
+	if err != nil {
+		return park.View{}, err
+	}
+	v.ArchivedIncarnations = claimArchivedLocations(o.Claim)
+	v.RefusedLocations = map[string]error{}
+	if _, err := claimLegacyIncarnation(o.Claim); err != nil {
+		v.RefusedLocations["instances/"+o.Host] = err
+	}
+	if o.Claim.Holder == nil && len(o.Claim.RetiredIncarnations) == 0 {
+		v.RefusedLocations["moves/"+o.Host] = claimRetirementDependency()
+	}
+	return v, nil
 }
 func (p productionClaimRegional) LeaseSet(ctx context.Context, bucket, scope string) ([]string, error) {
-	if p.Parks == nil || p.Parks.Leases == nil {
-		return nil, &ClaimDependencyError{Contracts: []string{"moves Plan 5 complete replica and staging lease inventory"}}
-	}
 	a, err := p.Identity.Verify(ctx)
 	if err != nil {
 		return nil, err
@@ -371,16 +380,13 @@ func (p productionClaimRegional) LeaseSet(ctx context.Context, bucket, scope str
 	if a.Bucket != bucket {
 		return nil, hostbox.ErrChanged
 	}
-	return p.Parks.Leases(ctx, bucket, scope)
+	return hostbox.ReplicaParkLeaseSet(ctx, bucket, scope)
 }
 func (p productionClaimRegional) VerifyRetirement(ctx context.Context, o hostclaim.Observed, v []lease.ObjectVersion) (string, time.Time, error) {
-	if p.Parks == nil || p.Parks.Evidence == nil {
-		return "", time.Time{}, &ClaimDependencyError{Contracts: []string{"moves Plan 5 archived-incarnation regional evidence"}}
-	}
 	if _, err := p.Identity.Verify(ctx); err != nil {
 		return "", time.Time{}, err
 	}
-	return p.Parks.Evidence.VerifyRetirement(ctx, o, v)
+	return p.retirement(ctx, o, v)
 }
 func (p productionClaimRegional) Authorize(ctx context.Context, o hostclaim.Observed, ob hostclaim.Obligation) error {
 	a, err := p.Identity.Verify(ctx)

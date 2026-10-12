@@ -833,10 +833,6 @@ type Server struct {
 	movesClock    func() time.Time
 	moveCloseMu   sync.Mutex
 	moveCloseSeen map[string]time.Time
-	// stampLostMoveTarget is hostops.StampLostMoveTargetParked over the
-	// conditional record store, bound by ConfigureClaimRuntime with the
-	// moves switch on; nil otherwise.
-	stampLostMoveTarget func(ctx context.Context, host string, now time.Time) error
 	// moveReleaseFault, when set, fails the pass's claim release just before
 	// it is made (a TEST SEAM: a release that fails after its log entry is
 	// queued, movesrecovery.go).

@@ -416,6 +416,8 @@ func Revert(opID, sourceBox, targetRegion string, stagingScope *ParkScope, newID
 		if stagingScope.Location != "moves/"+c.Host+"/"+opID || stagingScope.Incarnation != c.Holder.Incarnation {
 			return fmt.Errorf("%w: the revert's park must be this move's own lane and this holder's incarnation", ErrMalformed)
 		}
+		setJournal(c, JournalSourceStamp, strconv.FormatUint(c.Holder.Stamp, 10))
+		setJournal(c, JournalSrcGen, c.Holder.Generation)
 		c.Op.Kind, c.Op.Exec = KindReverting, sourceBox
 		if c.Op.Journal[JournalRevPhase] == "" {
 			setJournal(c, JournalRevPhase, RevPhaseEvidence)
@@ -890,6 +892,9 @@ func RollBackFlipped(opID, rbID, targetBox string, sourceStamp uint64, srcGen st
 // A replay that finds the release written with the same evidence (released
 // or any later phase) is a no-op and queues nothing, even after a chore has
 // completed. A refused release leaves the claim as found.
+const JournalTargetSession = "target_session"
+const JournalTargetGeneration = "target_generation"
+
 func TargetReleased(opID, targetBox, targetRegion, evidenceKey string, scope ParkScope, newID func() string) func(*Claim) error {
 	return func(c *Claim) error {
 		if err := RequireOp(opID)(c); err != nil {
@@ -921,6 +926,13 @@ func TargetReleased(opID, targetBox, targetRegion, evidenceKey string, scope Par
 			parkBox = targetBox
 		}
 		return inOneWrite(c,
+			func(c *Claim) error {
+				if c.Holder != nil && c.Holder.WriterBox == targetBox {
+					setJournal(c, JournalTargetSession, strconv.FormatUint(c.Holder.Session, 10))
+					setJournal(c, JournalTargetGeneration, c.Holder.Generation)
+				}
+				return nil
+			},
 			ExecToNone(opID, targetBox, evidenceKey, JournalEvidenceTarget),
 			func(c *Claim) error { c.Op.Phase = PhaseReleased; return nil },
 			QueueLocationPark(opID, targetRegion, parkBox, scope, newID),
@@ -933,7 +945,7 @@ func TargetReleased(opID, targetBox, targetRegion, evidenceKey string, scope Par
 // verified before Update (VerifyReturnFence, J5): the op, the box and the
 // exact fence.<box> journal entry it verified. The zero value vouches for
 // nothing.
-type ReturnFence struct{ op, box, ref string }
+type ReturnFence struct{ op, box, ref, observedAt string }
 
 // VerifyReturnFence re-reads and verifies the fence the op journals for box
 // (VerifyOperationFence) and returns what ReturnToSource checks inside its
@@ -959,6 +971,9 @@ func targetGaveUp(c *Claim, opID string, fence ReturnFence) bool {
 		return true
 	}
 	if !stringPresent(c.Op.Participants, target) {
+		if _, consumed := ConsumedMoveTargetFence(c); consumed {
+			return true
+		}
 		for _, id := range c.LossRefs {
 			if _, ok := c.Op.Journal["loss."+id]; ok {
 				return true

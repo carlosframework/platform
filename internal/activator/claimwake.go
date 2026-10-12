@@ -66,6 +66,9 @@ type startPolicy = StartPolicy
 // Admit reserves the first serving attempt and binds its resulting cold session.
 // Prepared probes instead consume the moves owner's single-use admission.
 type ClaimRuntime struct {
+	// ResumedAdmission verifies a journalled recovery that persisted prelaunch
+	// under the existing session during this admission call.
+	ResumedAdmission      func(context.Context, hostclaim.Observed, hostclaim.Observed) error
 	RecoveryAttemptsReady func() bool
 	FailedAdmission       func(context.Context, hostclaim.Observed, error) error
 	Box                   string
@@ -301,8 +304,16 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 	if err != nil {
 		return nil, err
 	}
-	if admitted.Claim == nil || admitted.Claim.Holder == nil || observed.Claim.Holder == nil || admitted.Claim.Holder.Incarnation != observed.Claim.Holder.Incarnation || admitted.Claim.Holder.Session <= observed.Claim.Holder.Session || admitted.Claim.Holder.Generation == observed.Claim.Holder.Generation {
+	if admitted.Claim == nil || admitted.Claim.Holder == nil || observed.Claim.Holder == nil || admitted.Claim.Holder.Incarnation != observed.Claim.Holder.Incarnation {
 		return nil, hostbox.ErrChanged
+	}
+	if admitted.Claim.Holder.Session <= observed.Claim.Holder.Session || admitted.Claim.Holder.Generation == observed.Claim.Holder.Generation {
+		if !recoveryProbeKind(observed.Claim.Op.Kind) || !hostclaim.SameWriterIdentity(observed, admitted) || r.ResumedAdmission == nil {
+			return nil, hostbox.ErrChanged
+		}
+		if err := r.ResumedAdmission(ctx, observed, admitted); err != nil {
+			return nil, err
+		}
 	}
 	e.route = rt
 	if e.recoveryPolicy != nil {
@@ -349,7 +360,7 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 	if err != nil {
 		return err
 	}
-	if fresh.ETag != admitted.ETag {
+	if fresh.ETag != admitted.ETag && !(recoveryProbeKind(admitted.Claim.Op.Kind) && hostclaim.SameWriterIdentity(fresh, admitted)) {
 		return hostbox.ErrChanged
 	}
 	s, err := r.Prepare(ctx, e.route, admitted, policy)

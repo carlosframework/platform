@@ -7,6 +7,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/hostbox"
+	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/schedule"
@@ -19,14 +20,15 @@ type RegionalLoop interface {
 }
 
 type ClaimProviders struct {
-	moveParks *claimMoveParks
-	Delivery  schedule.DeliveryAdmission
-	Selector  hostwrite.Selector
-	Wake      *activator.ClaimRuntime
-	Regional  RegionalLoop
-	Stop      *ClaimStopCoordinator
-	Provision func(*provision.ReconcileConfig)
-	Close     func(context.Context) error
+	moveTargetFence func(context.Context, hostclaim.Observed) (hostclaim.ReturnFence, error)
+	moveParks       *claimMoveParks
+	Delivery        schedule.DeliveryAdmission
+	Selector        hostwrite.Selector
+	Wake            *activator.ClaimRuntime
+	Regional        RegionalLoop
+	Stop            *ClaimStopCoordinator
+	Provision       func(*provision.ReconcileConfig)
+	Close           func(context.Context) error
 }
 type ClaimFactory func(context.Context) (ClaimProviders, error)
 

@@ -175,6 +175,11 @@ func (a ClaimAssembly) stopCapturedSession(ctx context.Context, captured hostcla
 	if err != nil {
 		return err
 	}
+	if a.stopReaches() != nil && claimInitialSourceRecovery(captured, local.Actor.Box) {
+		if err := (claimCrossBoxHandover{Guard: a.Guard, Evidence: a.Claims, Box: local.Actor.Box}).sourceRecoveryEvidence(ctx, captured); err != nil {
+			return err
+		}
+	}
 	if h.Session == 0 {
 		// No writer was ever admitted, so nothing was launched or journaled.
 		// Root's positive no-process witness (R4) is the stop: this
@@ -276,7 +281,7 @@ func (a ClaimAssembly) collectCapturedStop(ctx context.Context, captured hostcla
 	actor := local.Actor
 	claim, holder := observed.Claim, observed.Claim.Holder
 	obligation := ""
-	if id, ok := a.operationWriterStop(claim, actor); writerSession && ok {
+	if id, ok := a.operationWriterStop(claim, actor); (writerSession || zero) && ok {
 		obligation = id
 	} else if claim.Op.Kind != hostclaim.KindServing {
 		for _, ob := range claim.Obligations {
@@ -364,6 +369,9 @@ func (a ClaimAssembly) operationWriterStop(c *hostclaim.Claim, actor hostbox.Act
 	}
 	if c != nil && c.Op.Kind == hostclaim.KindRelocating {
 		return hostguard.RelocationWriterStop(c, actor.Box, actor.Region)
+	}
+	if c != nil && claimRecoveryKind(c.Op.Kind) {
+		return hostguard.RecoveryWriterStop(c, actor.Box, actor.Region)
 	}
 	return hostguard.LandingWriterStop(c, actor.Box, actor.Region)
 }

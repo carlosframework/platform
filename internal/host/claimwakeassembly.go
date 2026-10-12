@@ -90,18 +90,21 @@ type claimSyncer interface {
 // ClaimWakeAssembly owns cold restore, lease transfer and failure cleanup.
 // Root supplies Stop and Launch; moves supplies only its input/publication API.
 type ClaimWakeAssembly struct {
-	retained         []*retainedClaimWork
-	AfterAdmission   func(context.Context, hostclaim.Observed, hostclaim.Observed) error
-	BeforeAdmission  func(context.Context, hostclaim.Observed) error
-	Roles            *ClaimRoleAssembly
-	LeaseRegion      string
-	Producers        func(context.Context, hostclaim.Observed) (*ClaimProducers, error)
-	Inputs           ClaimWakeInputs
-	Manager          *cgroup.Manager
-	Retries          activator.ServingRetries
-	Stop             func(context.Context, hostclaim.Observed) error
-	RetireArtifacts  func(context.Context, hostclaim.Observed, ClaimLaunchInputs, string) error
-	RecoverArtifacts func(context.Context, hostclaim.Observed, ClaimLaunchInputs) error
+	recoveryIntent      func(context.Context, hostclaim.Observed, hostclaim.Admission) (hostclaim.Admission, error)
+	recoveryPrior       func(context.Context, hostclaim.Observed) (hostclaim.Observed, bool, error)
+	recoveryPrelaunched func(context.Context, hostclaim.Observed) error
+	retained            []*retainedClaimWork
+	AfterAdmission      func(context.Context, hostclaim.Observed, hostclaim.Observed) error
+	BeforeAdmission     func(context.Context, hostclaim.Observed) error
+	Roles               *ClaimRoleAssembly
+	LeaseRegion         string
+	Producers           func(context.Context, hostclaim.Observed) (*ClaimProducers, error)
+	Inputs              ClaimWakeInputs
+	Manager             *cgroup.Manager
+	Retries             activator.ServingRetries
+	Stop                func(context.Context, hostclaim.Observed) error
+	RetireArtifacts     func(context.Context, hostclaim.Observed, ClaimLaunchInputs, string) error
+	RecoverArtifacts    func(context.Context, hostclaim.Observed, ClaimLaunchInputs) error
 	// Prelaunch journals the admitted session's recoverable record before
 	// restore or materialization; Launch later completes that same record.
 	PrepareState func(context.Context, hostclaim.Observed, hostwrite.Work, ClaimLaunchInputs) error
@@ -125,17 +128,18 @@ type ClaimWakeAssembly struct {
 	pending     map[string]*claimWakeAttempt
 }
 type claimWakeAttempt struct {
-	releaseMu sync.Mutex
-	prelaunch *activator.RoleLaunch
-	launch    *activator.RoleLaunch
-	repDone   chan struct{}
-	repErr    error
-	released  bool
-	observed  hostclaim.Observed
-	inputs    ClaimLaunchInputs
-	held      claimHeldLease
-	rep       *lease.Replicator
-	syncer    claimSyncer
+	resumedAdmission bool
+	releaseMu        sync.Mutex
+	prelaunch        *activator.RoleLaunch
+	launch           *activator.RoleLaunch
+	repDone          chan struct{}
+	repErr           error
+	released         bool
+	observed         hostclaim.Observed
+	inputs           ClaimLaunchInputs
+	held             claimHeldLease
+	rep              *lease.Replicator
+	syncer           claimSyncer
 	// started is the attempt the latest operation start passed to Start.
 	started *hostclaim.WakeRetryAttempt
 	// publisher closes when the fenced publisher has joined; receipt and
@@ -202,6 +206,23 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		return hostclaim.Read(ctx, writer.Claims, h)
 	}
 	runtime := &activator.ClaimRuntime{Box: writer.Box, Read: read, RecoveryAttemptsReady: w.recoveryAttemptsReady}
+	runtime.ResumedAdmission = func(call context.Context, prior, admitted hostclaim.Observed) error {
+		a := w.get(admitted.Host)
+		if a == nil || !hostclaim.SameWriterIdentity(prior, admitted) {
+			return hostbox.ErrChanged
+		}
+		current, err := read(call, admitted.Host)
+		if err != nil {
+			return err
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if !a.resumedAdmission || !hostclaim.SameWriterIdentity(a.observed, admitted) || !hostclaim.SameWriterIdentity(current, admitted) {
+			return hostbox.ErrChanged
+		}
+		a.resumedAdmission = false
+		return nil
+	}
 	runtime.StopForeign = func(ctx context.Context, h string) error {
 		o, err := read(ctx, h)
 		if err != nil {
@@ -225,7 +246,11 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		if rt.Seed != "" || rt.Backing != "" || rt.Unit != "" || rt.IsSidecar() || rt.Tunnel != "" {
 			return hostbox.ErrUnsupported
 		}
-		in, err := w.Inputs.Select(call, rt, o, p)
+		prior, _, err := w.pendingRecovery(call, o)
+		if err != nil {
+			return err
+		}
+		in, err := w.Inputs.Select(call, rt, prior, p)
 		if err != nil {
 			return err
 		}
@@ -304,18 +329,33 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		}
 		// The retry reservation changed the ETag. Re-select the typed provider
 		// against that observation; never re-use authorization from the old read.
-		in, err := w.Inputs.Select(call, rt, o, p)
+		prior, resuming, err := w.pendingRecovery(call, o)
 		if err != nil {
 			return hostclaim.Observed{}, err
 		}
-		admitted, err := writer.Admit(call, o, in.Admission, in.Baseline)
+		in, err := w.Inputs.Select(call, rt, prior, p)
+		if err != nil {
+			return hostclaim.Observed{}, err
+		}
+		admitted := o
+		if !resuming {
+			if w.recoveryIntent != nil {
+				in.Admission, err = w.recoveryIntent(call, o, in.Admission)
+				if err != nil {
+					return admitted, err
+				}
+			}
+			admitted, err = writer.Admit(call, o, in.Admission, in.Baseline)
+		} else {
+			in.Admission.NewGeneration = o.Claim.Holder.Generation
+		}
 		if err != nil {
 			return admitted, err
 		}
 		a.mu.Lock()
 		a.observed, a.inputs = admitted, in
 		a.mu.Unlock()
-		if err := w.AfterAdmission(call, o, admitted); err != nil {
+		if err := w.AfterAdmission(call, prior, admitted); err != nil {
 			return admitted, err
 		}
 		if err := source.Guard.Activate(call, rt.Host, writer.Box, nil); err != nil {
@@ -326,6 +366,14 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		if err := w.persistPrelaunch(call, a, source, admitted, in); err != nil {
 			return admitted, err
 		}
+		if w.recoveryPrelaunched != nil {
+			if err := w.recoveryPrelaunched(call, admitted); err != nil {
+				return admitted, err
+			}
+		}
+		a.mu.Lock()
+		a.resumedAdmission = resuming
+		a.mu.Unlock()
 		return admitted, nil
 	}
 	runtime.Prepare = func(call context.Context, rt registry.Route, o hostclaim.Observed, p activator.StartPolicy) (activator.ClaimStart, error) {
@@ -1009,7 +1057,20 @@ func (w *ClaimWakeAssembly) exactHealth(ctx context.Context, cmd *exec.Cmd, atte
 
 // stopPredecessor uses sealed cross-box evidence only when production wired
 // that path. The ordinary local stop remains the default.
+func (w *ClaimWakeAssembly) pendingRecovery(ctx context.Context, o hostclaim.Observed) (hostclaim.Observed, bool, error) {
+	if w.recoveryPrior == nil {
+		return o, false, nil
+	}
+	return w.recoveryPrior(ctx, o)
+}
 func (w *ClaimWakeAssembly) stopPredecessor(ctx context.Context, o hostclaim.Observed) error {
+	prior, pending, err := w.pendingRecovery(ctx, o)
+	if err != nil {
+		return err
+	}
+	if pending {
+		return w.AfterAdmission(ctx, prior, o)
+	}
 	if w.BeforeAdmission != nil {
 		return w.BeforeAdmission(ctx, o)
 	}

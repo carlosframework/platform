@@ -457,44 +457,34 @@ func TestC7RecoveryRefusesBeforeAnyWrite(t *testing.T) {
 }
 
 func TestC7TargetParkedAtWaitsForRegionAndBoxChores(t *testing.T) {
-	ctx := context.Background()
-	now := time.Now().UTC()
-	for _, kind := range []string{"none", "box", "region"} {
+	for _, kind := range []string{"none", "box", "region", "participant", "executor", "region-mismatch"} {
 		t.Run(kind, func(t *testing.T) {
-			s := release.NewDirStore(t.TempDir())
-			host := "shop.example.com"
-			inc, err := hostclaim.Incarnation("bab", "jam", host, now)
-			if err != nil {
-				t.Fatal(err)
+			w := newC7World(t, func(c *hostclaim.Claim, r *provision.Record, _ *AppAdmission) {
+				c.Op.Kind, c.Op.Phase, c.Op.Exec = hostclaim.KindRestoring, hostclaim.PhaseReleased, "none"
+				c.Op.Participants = []string{"source"}
+				c.Lost = []string{"target"}
+				c.Obligations = nil
+				switch kind {
+				case "box":
+					c.Obligations = []hostclaim.Obligation{{ID: "local", Op: "move", Kind: "park-local", Box: "target", Owner: "box:target", Retirement: "r"}}
+				case "region":
+					c.Obligations = []hostclaim.Obligation{{ID: "region", Op: "move", Kind: "park-replica", Region: "uk", Owner: "region:uk", Retirement: "r"}}
+				case "participant":
+					c.Op.Participants = append(c.Op.Participants, "target")
+				case "executor":
+					c.Op.Exec = "target"
+				case "region-mismatch":
+					c.Op.Intent["to"] = "ie"
+				}
+				r.Move.State = provision.MoveRollingBack
+				r.Move.Rollback = &provision.MoveRollback{ID: "rb_abcdefghijklmnopqrstuvwxyz", TargetPhase: provision.RbTargetReleased}
+			})
+			stamp := func() error {
+				return w.control.RunRecovery(t.Context(), func(ctx context.Context) error {
+					return runMoveRecovery(ctx, w.claim(t), func(ctx context.Context, g *MoveRecoveryGrant) error { return g.StampLostMoveTargetParked(ctx) })
+				})
 			}
-			c := hostclaim.Claim{V: 2, Host: host, Gen: 1, Holder: &hostclaim.Holder{Family: "instance", Account: "bab", App: "jam", Key: provision.RecordKey("bab", "jam", host), Incarnation: inc, CreatedAt: now, Location: "instances/" + host},
-				Op: hostclaim.Op{Kind: hostclaim.KindRestoring, ID: "move-1", Intent: map[string]string{"target": "target", "app_id": "canonical", "admission_id": "move-1"}}, Lost: []string{"target"}}
-			switch kind {
-			case "box":
-				c.Obligations = []hostclaim.Obligation{{ID: "local", Op: "move-1", Kind: "park-local", Box: "target", Owner: "box:target", Retirement: "r"}}
-			case "region":
-				c.Obligations = []hostclaim.Obligation{{ID: "region", Op: "move-1", Kind: "park-replica", Region: "uk", Owner: "region:uk", Retirement: "r"}}
-			}
-			if err := c.Validate(); err != nil {
-				t.Fatal(err)
-			}
-			raw, _ := json.Marshal(c)
-			key, _ := hostclaim.Key(host)
-			if _, err = s.Put(ctx, key, raw, ""); err != nil {
-				t.Fatal(err)
-			}
-			rec := provision.Record{Schema: 1, Host: host, Slug: "jam", Account: "bab", App: "jam", Channel: "edge", Region: "ie", CreatedAt: now, Move: &provision.MoveState{ID: "move-1", Incarnation: inc, From: "ie", To: "uk", State: provision.MoveRollingBack, Rollback: &provision.MoveRollback{ID: "rb-1", TargetPhase: provision.RbTargetReleased}}}
-			rb, _ := json.Marshal(rec)
-			if _, err = s.Put(ctx, provision.RecordKey("bab", "jam", host), rb, ""); err != nil {
-				t.Fatal(err)
-			}
-			admission := AppAdmission{V: 1, AppID: "canonical", Revision: 1, Epoch: 1, State: "open", Registrations: map[string]Registration{"move-1": {Kind: RegistrationMove, AppID: "canonical", Epoch: 1, Host: host, Incarnation: inc}}, Effects: map[string]Effect{}}
-			admissionBody, _ := json.Marshal(admission)
-			if _, err = s.Put(ctx, "apps/bab/jam/admission.json", admissionBody, ""); err != nil {
-				t.Fatal(err)
-			}
-			wrapped := conditionalRecordStore{raw: s}
-			err = StampLostMoveTargetParked(ctx, wrapped, host, now)
+			err := stamp()
 			if kind != "none" {
 				if !errors.Is(err, ErrPending) {
 					t.Fatalf("pending: %v", err)
@@ -502,7 +492,7 @@ func TestC7TargetParkedAtWaitsForRegionAndBoxChores(t *testing.T) {
 			} else if err != nil {
 				t.Fatal(err)
 			}
-			after, err := provision.GetRecord(ctx, s, "bab", "jam", host)
+			after, err := provision.GetRecord(t.Context(), w.raw, "bab", "app", w.host)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -510,11 +500,12 @@ func TestC7TargetParkedAtWaitsForRegionAndBoxChores(t *testing.T) {
 				t.Fatal("wrong park stamp")
 			}
 			if kind == "none" {
-				if err := StampLostMoveTargetParked(ctx, wrapped, host, now.Add(time.Hour)); err != nil {
+				tag := w.recordTag(t)
+				w.clock = w.now.Add(time.Hour)
+				if err := stamp(); err != nil {
 					t.Fatal(err)
 				}
-				after, _ = provision.GetRecord(ctx, s, "bab", "jam", host)
-				if !after.Move.Rollback.TargetParkedAt.Equal(now) {
+				if w.recordTag(t) != tag {
 					t.Fatal("changed original park time")
 				}
 			}

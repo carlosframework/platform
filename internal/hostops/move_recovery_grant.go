@@ -18,9 +18,8 @@ import (
 // MoveRecoveryGrant is one callback's authority over an exact move and record.
 // It exposes no store or arbitrary transition. Mutations consume the observation;
 // another action requires another pass. The grant expires when the hook returns.
-// Plan 5 must align its owners to close the record before releasing the claim
-// before wiring this hook. Existing release-first owners must finish their own
-// closes: a serving claim with a live move record cannot acquire this grant.
+// Record-first owners close before releasing the claim; LastMove repairs a
+// crash between those writes on the next pass.
 type MoveRecoveryGrant struct {
 	state     *moveRecoveryGrantState
 	w         *ControlWriter
@@ -145,7 +144,6 @@ const (
 	RecoveryMoveClose            MoveRecoveryRecordAction = "close"
 	RecoveryMoveRolledBackClose  MoveRecoveryRecordAction = "rolled-back-close"
 	RecoveryMoveRevertClose      MoveRecoveryRecordAction = "revert-close"
-	RecoveryMoveAbortComplete    MoveRecoveryRecordAction = "abort-complete"
 	RecoveryMoveDeadlineRollback MoveRecoveryRecordAction = "deadline-rollback"
 )
 
@@ -164,7 +162,7 @@ func (g *MoveRecoveryGrant) Record(ctx context.Context, action MoveRecoveryRecor
 		return ErrIdentity
 	}
 	switch action {
-	case RecoveryMoveClose, RecoveryMoveRolledBackClose, RecoveryMoveRevertClose, RecoveryMoveAbortComplete:
+	case RecoveryMoveClose, RecoveryMoveRolledBackClose, RecoveryMoveRevertClose:
 		for _, chore := range o.Claim.Obligations {
 			if chore.Op == g.o.OpID {
 				return ErrPending
@@ -189,11 +187,6 @@ func (g *MoveRecoveryGrant) Record(ctx context.Context, action MoveRecoveryRecor
 			return ErrPending
 		}
 		mutate = provision.MoveRevertClose(guard, now)
-	case RecoveryMoveAbortComplete:
-		if o.Claim.Op.Kind != hostclaim.KindMoving || o.Claim.Op.Phase != hostclaim.PhaseAborting || len(o.Claim.Obligations) != 0 {
-			return ErrPending
-		}
-		mutate = provision.MoveGuardedAbortComplete(guard, now)
 	case RecoveryMoveDeadlineRollback:
 		if o.Claim.Op.Kind != hostclaim.KindLanding && !(o.Claim.Op.Kind == hostclaim.KindMoving && o.Claim.Op.Phase == hostclaim.PhaseSealed) {
 			return ErrPending

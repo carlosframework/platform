@@ -108,6 +108,37 @@ func TestJ4DestroyedLocalOnlyAlreadyDeclaredTarget(t *testing.T) {
 	}
 }
 
+func TestJ4DestroyedLocalOnlyKeepsOperationLossGate(t *testing.T) {
+	w := newLossWorld(t, "landing", func(c *hostclaim.Claim, _ *provision.Record, _ *AppAdmission) {
+		c.Inventory = map[string]hostclaim.InventoryEntry{"uk-box": {Paths: map[string]uint64{"root": 21}}}
+	})
+	first := w.inspect(t, "uk-label")
+	before, err := w.declare(w.submission(first))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, err := hostclaim.OperationLossID(before.Claim); err != nil || id != first.Details.ID {
+		t.Fatalf("target loss gate = %q, %v", id, err)
+	}
+	local := w.inspect(t, "uk-label")
+	sub := w.submission(local)
+	for _, step := range []string{"discharge", "replay"} {
+		got, err := w.declare(sub)
+		if err != nil {
+			t.Fatal(step, err)
+		}
+		if id, err := hostclaim.OperationLossID(got.Claim); err != nil || id != first.Details.ID {
+			t.Fatalf("%s changed target loss gate: %q, %v", step, id, err)
+		}
+		if !reflect.DeepEqual(before.Claim.Lost, got.Claim.Lost) || !reflect.DeepEqual(before.Claim.Op, got.Claim.Op) {
+			t.Fatal(step, "added loss or changed operation")
+		}
+		if _, exists := got.Claim.Op.Journal["loss."+local.Details.ID]; exists {
+			t.Fatal("local-only declaration added recovery loss")
+		}
+	}
+}
+
 func TestJ4DestroyedLocalOnlyRequiresExactAttestation(t *testing.T) {
 	for _, which := range []string{"missing", "wrong-retirement", "terminated-only", "stale-claim", "stale-record"} {
 		t.Run(which, func(t *testing.T) {

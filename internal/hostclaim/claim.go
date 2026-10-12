@@ -155,6 +155,7 @@ type CancelledCreate struct {
 }
 
 type Claim struct {
+	RetiredLocations    map[string]string         `json:"retired_locations,omitempty"`
 	EvidenceRefs        []AutomaticLoss           `json:"evidence_refs,omitempty"`
 	V                   int                       `json:"v"`
 	Host                string                    `json:"host"`
@@ -296,6 +297,11 @@ func (c *Claim) Validate() error {
 	}
 	if err := validateAutomaticLosses(c, seenLossRefs); err != nil {
 		return err
+	}
+	for inc, location := range c.RetiredLocations {
+		if !isHex64(inc) || !stringPresent(c.RetiredIncarnations, inc) || (location != "instances/"+c.Host && location != "instances/"+c.Host+"/"+inc) {
+			return ErrMalformed
+		}
 	}
 	if len(c.RetiredIncarnations) > retiredCap {
 		return fmt.Errorf("%w: retired_incarnations over cap", ErrMalformed)

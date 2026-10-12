@@ -38,7 +38,7 @@ var mvT0 = time.Date(2026, 10, 10, 12, 0, 0, 0, time.UTC)
 func mvClaim(kind, phase string, mut ...func(*hostclaim.Claim)) *hostclaim.Claim {
 	c := &hostclaim.Claim{Holder: &hostclaim.Holder{Incarnation: "inc"},
 		Op: hostclaim.Op{Kind: kind, Phase: phase, ID: "mv", Exec: "ie-box", Participants: []string{"ie-box", "uk-box"}, StartedAt: mvT0,
-			Intent: map[string]string{"source": "ie-box", "target": "uk-box"}}}
+			Intent: map[string]string{"source": "ie-box", "target": "uk-box", "to": "uk"}}}
 	for _, m := range mut {
 		m(c)
 	}
@@ -125,7 +125,7 @@ func TestRecoveryPassOneActionPerObservation(t *testing.T) {
 		t.Fatalf("the cut deadline: %+v", d)
 	}
 	// A lost, released target: the stamp, never the close it enables.
-	lost := func(c *hostclaim.Claim) { c.Lost = []string{"uk-box"} }
+	lost := func(c *hostclaim.Claim) { c.Lost = []string{"uk-box"}; c.Op.Participants = []string{"ie-box"} }
 	rb := func(r *provision.Record) {
 		r.Move.Rollback.TargetPhase, r.Move.Rollback.SourcePhase = provision.RbTargetReleased, provision.RbSourceOpened
 		r.Move.Rollback.RecoveredAt, r.Move.Rollback.OpenedAt = mvAt(0), mvAt(0)
@@ -201,15 +201,6 @@ func newMovePassWorld(t *testing.T, fx *consoleFixture, id string) *movePassWorl
 	t.Helper()
 	w := &movePassWorld{fx: fx, id: id, clock: time.Now().UTC()}
 	fx.srv.movesClock = func() time.Time { w.mu.Lock(); defer w.mu.Unlock(); return w.clock }
-	// As ConfigureClaimRuntime binds it: the lost target's stamp over the
-	// conditional record store under the fixture's data boundary.
-	records, err := hostops.NewConditionalRecordStore(fx.rel, fx.pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fx.srv.stampLostMoveTarget = func(ctx context.Context, host string, now time.Time) error {
-		return hostops.StampLostMoveTargetParked(ctx, records, host, now)
-	}
 	alerting.Arm(&alerting.Sinks{WebhookURL: "http://pages.test/hook", Post: func(_ string, body []byte) error {
 		var p pagePayload
 		if err := json.Unmarshal(body, &p); err != nil {
@@ -465,6 +456,8 @@ func lostTargetRollback(t *testing.T, w *movePassWorld) {
 	w.setClaim(t, func(c *hostclaim.Claim) {
 		c.Op.Kind, c.Op.Phase, c.Op.Exec = hostclaim.KindRestoring, hostclaim.PhaseOpened, "ie-box"
 		c.Lost = []string{"uk-box"}
+		c.Op.Participants = []string{"ie-box"}
+		c.Op.Intent["to"] = "uk"
 		c.Obligations = nil
 	})
 	rb, at := newRollbackID(t), time.Now().UTC().Add(-time.Hour)
@@ -479,7 +472,7 @@ func lostTargetRollback(t *testing.T, w *movePassWorld) {
 
 // TestRecoveryPassStampsALostTargetThenCloses (p10 Task G): with the target
 // lost and released and nothing of its box or region owed, the pass stamps
-// target_parked_at outside the grant; the close follows once overdue, then
+// target_parked_at through the grant; the close follows once overdue, then
 // the release.
 func TestRecoveryPassStampsALostTargetThenCloses(t *testing.T) {
 	w := landingMovePass(t, "code-mvpass-lost")

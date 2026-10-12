@@ -3,6 +3,7 @@ package hostclaim
 import (
 	"fmt"
 	"reflect"
+	"strconv"
 )
 
 const RootGeneration = "@root"
@@ -23,6 +24,7 @@ type Admission struct {
 	AdditionalWritesLost        []WritesLost
 	LossID                      string
 	lossVerified                bool
+	fenceVerified               bool
 }
 
 // AdmitWriter is §6.4a's writer admission CAS within the current operation.
@@ -47,6 +49,20 @@ func AdmitWriter(in Admission) func(*Claim) error {
 			if err := relocatingAdmission(c, in); err != nil {
 				return err
 			}
+		}
+		id, err := OperationLossID(c)
+		if err != nil {
+			return err
+		}
+		if id != "" && (in.Coverage != "" || (!OperationLossConsumed(c, id) && (!in.lossVerified || in.LossID != id))) {
+			return ErrLossRecord
+		}
+
+		if c.Op.Kind == KindRestoring && c.Op.Journal["fence."+c.Op.Intent["target"]] != "" && in.Coverage != "" {
+			return ErrFence
+		}
+		if _, pending := PendingMoveFenceLoss(c); pending && !in.fenceVerified {
+			return ErrFence
 		}
 		h := c.Holder
 		if in.LossID != "" && !in.lossVerified {
@@ -151,6 +167,9 @@ func AdmitWriter(in Admission) func(*Claim) error {
 			h.Admissions = h.Admissions[1:]
 		}
 		h.Session, h.Generation, h.WriterBox = entry.Session, entry.Generation, in.Box
+		if in.lossVerified && id != "" {
+			setJournal(c, "loss_admitted."+id, strconv.FormatUint(entry.Session, 10))
+		}
 		return nil
 	}
 }
@@ -171,6 +190,7 @@ func PublishGeneration(observedOpID, observedPhase string, observedSession uint6
 				return ErrWrongState
 			}
 		}
+
 		h := c.Holder
 		admitted := false
 		for _, record := range h.Admissions {

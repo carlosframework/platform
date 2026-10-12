@@ -65,10 +65,12 @@ func (recoveryInputs) Publish(context.Context, hostclaim.Observed, ClaimLaunchIn
 }
 
 type recoveryKernel struct {
-	journal   *hostbox.LaunchJournal
-	alive     bool
-	verified  []hostguard.FenceTarget
-	recovered []hostguard.FenceTarget
+	noProcess      bool
+	noProcessCalls int
+	journal        *hostbox.LaunchJournal
+	alive          bool
+	verified       []hostguard.FenceTarget
+	recovered      []hostguard.FenceTarget
 }
 
 func (k *recoveryKernel) evidence(inv StopInventory, j hostbox.StopKernelJournal) StopKernelEvidence {
@@ -109,6 +111,8 @@ func (k *recoveryKernel) RecoverStopped(ctx context.Context, t hostguard.FenceTa
 }
 
 type recoveryFixture struct {
+	data            genselect.Reader
+	bucket          string
 	t               *testing.T
 	claims          release.Store
 	evidence        release.Store
@@ -256,7 +260,7 @@ func (f *recoveryFixture) controller(boot, controller string, pid int, start str
 	}
 	a.bindClaimWakeStop()
 	source := hostbox.WorkSource{Guard: f.guard, Box: "box-1", Region: "ie", Now: func() time.Time { return f.now }, Policy: func(context.Context, *hostclaim.Claim, hostbox.Selection, hostwrite.Identity) error { return nil }, Local: func(context.Context, *hostclaim.Claim, hostbox.Selection) error { return nil }}
-	writer := hostbox.Writer{Claims: f.claims, Box: "box-1", Region: "ie", AdmissionEvidence: func(context.Context, hostclaim.Observed, hostclaim.Admission, *genselect.Plan) error { return nil }}
+	writer := hostbox.Writer{Data: f.data, Bucket: f.bucket, Claims: f.claims, Box: "box-1", Region: "ie", AdmissionEvidence: func(context.Context, hostclaim.Observed, hostclaim.Admission, *genselect.Plan) error { return nil }}
 	runtime, err := w.Build(t.Context(), source, writer)
 	if err != nil {
 		t.Fatal(err)
@@ -621,4 +625,16 @@ func TestClaimRetryRecoveryRetainsRecordedDirectoryRevision(t *testing.T) {
 	if retry := f.retry(); retry.State != "open" || retry.Attempt != nil || retry.AttemptsReserved != 1 {
 		t.Fatalf("retry = %+v", retry)
 	}
+}
+
+func (k *recoveryKernel) VerifyNoProcess(ctx context.Context, target hostguard.FenceTarget, inv StopInventory) (StopKernelEvidence, error) {
+	k.noProcessCalls++
+	if !k.noProcess {
+		return StopKernelEvidence{}, ErrClaimStopInventory
+	}
+	has, err := k.journal.HasHost(ctx, target.Host)
+	if err != nil || has {
+		return StopKernelEvidence{}, ErrClaimStopInventory
+	}
+	return StopKernelEvidence{InventorySHA256: digestStop(inv), LocalJournalSHA256: strings.Repeat("c", 64), CgroupIdentities: []string{"absent:carlos-exec@shop.example"}, UnitInvocationIDs: []string{}}, nil
 }

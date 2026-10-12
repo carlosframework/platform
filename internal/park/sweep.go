@@ -18,6 +18,10 @@ import (
 // Pinned includes the exact noncurrent versions needed by the installed root.
 // MarkerKnown means its read succeeded; an absent marker may denote @root.
 type View struct {
+	// ArchivedIncarnations labels proven retired locations independently of
+	// the moves-sweep proof's incarnation. Missing entries never invent labels.
+	ArchivedIncarnations                   map[string]string
+	RefusedLocations                       map[string]error
 	ClaimETag, Region, AuthoritativeRegion string
 	MarkerKnown                            bool
 	MarkerGeneration                       string
@@ -146,6 +150,7 @@ func Decide(obs hostclaim.Observed, v View, versions []lease.ObjectVersion, lega
 		d.Alerts = append(d.Alerts, Alert{c.Holder.Location, "marker does not match the claim or an unfinished admission run"})
 	}
 	groups := map[Candidate]bool{}
+	refused := map[string]bool{}
 	seen := map[Ref]bool{}
 	for _, x := range versions {
 		loc, err := locationOf(c.Host, x.Key)
@@ -156,11 +161,21 @@ func Decide(obs hostclaim.Observed, v View, versions []lease.ObjectVersion, lega
 		if isLock(c.Host, loc, x.Key) {
 			continue
 		}
+		if refusal := v.RefusedLocations[loc]; refusal != nil && !(c.Holder != nil && loc == c.Holder.Location && v.Region == v.AuthoritativeRegion) {
+			if !refused[loc] {
+				d.Alerts = append(d.Alerts, Alert{loc, refusal.Error()})
+				refused[loc] = true
+			}
+			continue
+		}
 		candidate := Candidate{Location: loc}
 		if tail := strings.TrimPrefix(loc, "instances/"+c.Host+"/"); tail != loc {
 			candidate.Incarnation = tail
 		} else {
 			candidate.Incarnation = legacyIncarnation
+			if loc == "instances/"+c.Host && v.ArchivedIncarnations[loc] != "" {
+				candidate.Incarnation = v.ArchivedIncarnations[loc]
+			}
 		}
 		if c.Holder != nil && loc == c.Holder.Location && v.Region == v.AuthoritativeRegion {
 			if liveErr != nil {
@@ -416,4 +431,24 @@ func (e Engine) sweep(ctx context.Context, expected hostclaim.Observed, expected
 		}
 	}
 	return d, nil
+}
+
+// ResidueLocations uses the same namespace and lock classifier as Decide.
+func ResidueLocations(host string, versions []lease.ObjectVersion) ([]string, error) {
+	seen := map[string]bool{}
+	for _, v := range versions {
+		loc, err := locationOf(host, v.Key)
+		if err != nil || v.VersionID == "" {
+			return nil, ErrUnsafe
+		}
+		if !isLock(host, loc, v.Key) {
+			seen[loc] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for loc := range seen {
+		out = append(out, loc)
+	}
+	sort.Strings(out)
+	return out, nil
 }

@@ -2,12 +2,15 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"strconv"
 
+	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -39,12 +42,23 @@ func claimAdmissionHandover(box string, local, crossBox func(context.Context, ho
 // installation stamp (item 4), so the local record this box initialized for
 // the landing installation is the one the session runs under.
 type claimCrossBoxHandover struct {
-	Guard    hostguard.Guard
-	Evidence release.Store
-	Box      string
+	Launches          *hostbox.LaunchJournal
+	afterRecoveryRows func() error
+	PublicKey         ed25519.PublicKey
+	FenceAuthority    hostclaim.FenceAuthority
+	Directory         hostactors.Directory
+	Guard             hostguard.Guard
+	Evidence          release.Store
+	Inventory         *hostbox.StopInventoryDB
+	Registry          *registry.Registry
+	Identity          hostbox.IdentityProvider
+	Box               string
 }
 
 func (h claimCrossBoxHandover) After(ctx context.Context, prior, admitted hostclaim.Observed) error {
+	if claimRecoveryObservation(prior) {
+		return h.afterRecovery(ctx, prior, admitted)
+	}
 	if h.Evidence == nil || h.Box == "" || prior.Claim == nil || prior.Claim.Holder == nil || admitted.Claim == nil || admitted.Claim.Holder == nil || prior.Host != admitted.Host || prior.Absent || admitted.Absent {
 		return hostbox.ErrChanged
 	}
@@ -115,6 +129,9 @@ func (h claimCrossBoxHandover) sourceEvidence(ctx context.Context, prior hostcla
 }
 
 func (h claimCrossBoxHandover) Before(ctx context.Context, prior hostclaim.Observed) error {
+	if claimRecoveryObservation(prior) {
+		return h.beforeRecovery(ctx, prior)
+	}
 	if _, err := h.sourceEvidence(ctx, prior); err != nil {
 		return err
 	}
@@ -163,13 +180,21 @@ func wireClaimAdmission(w *ClaimWakeAssembly, box string, local func(context.Con
 			return relocation.AfterAdmission(ctx, prior, admitted)
 		}
 	}
+	w.recoveryIntent = landing.prepareRecovery
+	w.recoveryPrior = landing.pendingRecovery
+	w.recoveryPrelaunched = landing.completeRecovery
 	w.BeforeAdmission = claimPredecessorStop(w, box, before)
-	w.AfterAdmission = claimAdmissionHandover(box, local, after)
+	w.AfterAdmission = claimAdmissionHandover(box, func(ctx context.Context, prior, admitted hostclaim.Observed) error {
+		if claimInitialSourceRecovery(prior, box) {
+			return landing.afterRecovery(ctx, prior, admitted)
+		}
+		return local(ctx, prior, admitted)
+	}, after)
 }
 
 func claimRemotePredecessor(prior hostclaim.Observed, box string) bool {
 	if prior.Claim == nil || prior.Claim.Holder == nil || prior.Claim.Holder.WriterBox == box {
 		return false
 	}
-	return prior.Claim.Op.Kind == hostclaim.KindRelocating || (prior.Claim.Op.Kind == hostclaim.KindLanding && prior.Claim.Holder.WriterBox != "")
+	return (prior.Claim.Op.Kind == hostclaim.KindRestoring && prior.Claim.Holder.WriterBox != "" && prior.Claim.Holder.WriterBox == prior.Claim.Op.Intent["target"]) || prior.Claim.Op.Kind == hostclaim.KindRelocating || (prior.Claim.Op.Kind == hostclaim.KindLanding && prior.Claim.Holder.WriterBox != "")
 }

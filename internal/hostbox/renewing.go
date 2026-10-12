@@ -37,7 +37,7 @@ func (l RenewingLeases) Acquire(ctx context.Context, bucket, scope string) (park
 		return nil, ErrUnsupported
 	}
 	cctx, stop := context.WithCancel(ctx)
-	held := &renewingHeld{h: h, ctx: cctx, cancel: stop, done: make(chan struct{})}
+	held := &renewingHeld{bucket: bucket, scope: scope, h: h, ctx: cctx, cancel: stop, done: make(chan struct{})}
 	go func() {
 		defer close(held.done)
 		select {
@@ -54,12 +54,13 @@ func (l RenewingLeases) Acquire(ctx context.Context, bucket, scope string) (park
 }
 
 type renewingHeld struct {
-	h          Renewable
-	ctx        context.Context
-	cancel     context.CancelFunc
-	done       chan struct{}
-	once       sync.Once
-	releaseErr error
+	bucket, scope string
+	h             Renewable
+	ctx           context.Context
+	cancel        context.CancelFunc
+	done          chan struct{}
+	once          sync.Once
+	releaseErr    error
 }
 
 func (h *renewingHeld) Check(ctx context.Context) error {
@@ -108,3 +109,5 @@ func LeasedCheck(ctx context.Context, health func() error, authority func(contex
 	}
 	return errors.Join(ctx.Err(), health(), authority(ctx))
 }
+
+func (h *renewingHeld) LeaseScope() (string, string) { return h.bucket, h.scope }

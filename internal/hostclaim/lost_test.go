@@ -238,6 +238,10 @@ func TestDeclareLostNewerRevisionAppliesSecondConsequences(t *testing.T) {
 	if len(stopped.Claim.Obligations) != 1 {
 		t.Fatal("compute stop discharged local storage")
 	}
+	stopped, err = Update(ctx, s, stopped, func(c *Claim) error { c.Op.ID = "delete-second"; c.Op.Journal = nil; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
 	second := lossForObservation(t, stopped, "destroyed", 10, "box-a", LossConsequences{
 		DischargeLocal:   []ObligationRef{{ID: "local", Op: "delete", Retirement: "ret"}},
 		DestroyedStorage: []string{"delete/local/ret"}, RecoveryIntent: []byte(`{"kind":"destroyed-storage"}`),

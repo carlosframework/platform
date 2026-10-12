@@ -25,10 +25,10 @@ func claimAuthoritySites(t *testing.T) []string {
 		"NewClamAVScanner": true, "NewRoute53Writer": true, "BeginExclusive": true,
 		"ResumeExclusive": true, "RegisterStart": true, "FinishWakeRetryReset": true, "ReservePurge": true,
 		"ConsoleMove": true, "InspectMoveLoss": true, "DeclareMoveLoss": true,
-		"RunRecovery": true, "runMoveRecovery": true, "captureMoveStartBase": true, "resolveUncertain": true, "ConvertMovingToRelocating": true,
+		"RunRecovery": true, "runMoveRecovery": true, "captureMoveStartBase": true, "resolveUncertain": true, "ConvertMovingToRelocating": true, "ReleaseFencedTarget": true, "VerifyMoveTargetFence": true, "ReportAutomaticLosses": true,
 		// The console's move pass (moves Plan 5 Task 7): every write of the
 		// move-recovery grant, and the lost target's stamp.
-		"ResolveStart": true, "Convert": true, "Claim": true, "Record": true, "StampLostMoveTargetParked": true, "stampLostMoveTarget": true,
+		"ResolveStart": true, "Convert": true, "Claim": true, "Record": true, "StampLostMoveTargetParked": true,
 		// The recovery pass's move log writer (Plan 6 Task 3, fix round 3
 		// ruling 1): minted inside RunRecovery for the console's outbox
 		// drainer; one create-only entry per call, under the entry's own

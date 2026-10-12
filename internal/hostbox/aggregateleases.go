@@ -8,9 +8,11 @@ import (
 	"github.com/carlosframework/platform/internal/park"
 )
 
-// LeaseSet resolves every lock which can write a retirement scope. Production
-// must include the replica location and any moves staging location able to
-// write it; returning an empty set is a refusal, not permission.
+// LeaseSet names locks in the engine's data bucket. A moves/<host>[/<op>]
+// scope needs its own lock; staging writers are bounded by Park.EvidenceAt.
+// An instances/<host>[/<inc>] scope needs its replica lease and scope lock
+// (the same location, deduplicated). Deployment-bucket staging leases must
+// never be expressed as data-bucket names. An empty set refuses.
 type LeaseSet func(context.Context, string, string) ([]string, error)
 
 // AggregateLeases adapts a renewing lease implementation to park.Leases.
@@ -22,6 +24,23 @@ type AggregateLeases struct {
 }
 
 func (a AggregateLeases) Acquire(ctx context.Context, bucket, scope string) (park.HeldLease, error) {
+	return a.acquire(ctx, bucket, scope, nil)
+}
+func (a AggregateLeases) AcquireHeld(ctx context.Context, bucket, scope string, own park.HeldLease) (park.HeldLease, error) {
+	bound, ok := own.(interface{ LeaseScope() (string, string) })
+	if !ok || own == nil {
+		return nil, ErrUnsupported
+	}
+	b, s := bound.LeaseScope()
+	if b != bucket || s != scope {
+		return nil, ErrChanged
+	}
+	if err := own.Check(ctx); err != nil {
+		return nil, err
+	}
+	return a.acquire(ctx, bucket, scope, own)
+}
+func (a AggregateLeases) acquire(ctx context.Context, bucket, scope string, own park.HeldLease) (park.HeldLease, error) {
 	if ctx == nil || a.Leases == nil || a.Resolve == nil || bucket == "" || scope == "" {
 		return nil, ErrUnsupported
 	}
@@ -29,6 +48,7 @@ func (a AggregateLeases) Acquire(ctx context.Context, bucket, scope string) (par
 	if err != nil {
 		return nil, err
 	}
+	names = append([]string(nil), names...)
 	sort.Strings(names)
 	uniq := names[:0]
 	hasScope := false
@@ -46,9 +66,15 @@ func (a AggregateLeases) Acquire(ctx context.Context, bucket, scope string) (par
 	if len(uniq) == 0 || !hasScope {
 		return nil, ErrUnsupported
 	}
-	held := &aggregateHeld{}
+	held := &aggregateHeld{bucket: bucket, scope: scope}
 	for _, name := range uniq {
-		h, acquireErr := a.Leases.Acquire(ctx, bucket, name)
+		var h park.HeldLease
+		var acquireErr error
+		if own != nil && name == scope {
+			h = borrowedLease{own}
+		} else {
+			h, acquireErr = a.Leases.Acquire(ctx, bucket, name)
+		}
 		if acquireErr != nil {
 			return nil, errors.Join(acquireErr, held.releaseAndClose(ctx))
 		}
@@ -61,8 +87,9 @@ func (a AggregateLeases) Acquire(ctx context.Context, bucket, scope string) (par
 }
 
 type aggregateHeld struct {
-	leases []park.HeldLease
-	closed bool
+	bucket, scope string
+	leases        []park.HeldLease
+	closed        bool
 }
 
 func (h *aggregateHeld) Check(ctx context.Context) error {
@@ -105,4 +132,19 @@ func (h *aggregateHeld) releaseAndClose(ctx context.Context) error {
 	}
 	h.closed = true
 	return errors.Join(errs...)
+}
+
+func (h *aggregateHeld) LeaseScope() (string, string) { return h.bucket, h.scope }
+
+type borrowedLease struct{ park.HeldLease }
+
+func (b borrowedLease) Release(ctx context.Context) error { return b.Check(ctx) }
+func (b borrowedLease) Close()                            {}
+func (b borrowedLease) Context(ctx context.Context) context.Context {
+	if bound, ok := b.HeldLease.(interface {
+		Context(context.Context) context.Context
+	}); ok {
+		return bound.Context(ctx)
+	}
+	return ctx
 }

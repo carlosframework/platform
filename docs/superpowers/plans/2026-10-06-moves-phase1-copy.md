@@ -329,7 +329,7 @@ Completed by Plan 6 Task 7.
 - Task 3 took MV-N380 (the member line for stuck, preflight L9) and MV-N381 (the name a member line gives the home region, which a box knows only as the record's empty region; fix round 1, ruling 4). Its fix round 1 (ruling 6, preflight L12) moved M-C1 and M-C5 to M-C9 into shared templates in internal/moves/operatorcopy.go, which both move.go and the member stream (internal/host/movesevents.go) call, so their File cells, and MV-N380's, name that file. Their text is unchanged.
 - Task 4 adds no sentence: the detail answer's timings reuse MV-N319 when their read fails.
 - Task 5 took MV-N385 to MV-N390, the box's pages (internal/host/movespaging.go, preflight L8), and speaks M-C20 verbatim from movespaging.go when the cut's stop evidence finds a stray process, so M-C20 is approved. Its fix round 1 (ruling 1) keeps M-C20 to operators, as the stray page's body and the agent's log line, never the app's members, so MV-N388, the body it replaced, is withdrawn.
-- MV-N382 to MV-N384 and MV-N391 to MV-N399 were never used. Plan 5 owns MV-N325 to MV-N349.
+- MV-N382 to MV-N384 and MV-N392 to MV-N399 were never used (claim Plan 12 took MV-N391). Plan 5 owns MV-N325 to MV-N349.
 - Task 7's audit: MV-N363 is the `move` line of the usage. It is now one literal in main.go (`moveUsageLine`), still printed wrapped after `abort |`, so the gate can pass it once it is approved.
 
 | id | file | text | status |
@@ -397,6 +397,14 @@ Built, but the gate could not read the row (3). Paul adopted three notation rule
 The 16 rows added after that review (MV-N184 to MV-N186, MV-N300 to MV-N312) were approved by Paul on 2026-10-09 with no edits.
 
 The 58 rows that were still pending on 2026-10-11 (MV-N187, MV-N313 to MV-N337, MV-N319, MV-N350 to MV-N381 and MV-N385 to MV-N390, without the withdrawn MV-N388) were approved by Paul on 2026-10-11 with no edits.
+
+## Claim Plan 12 rev 3
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N391 | internal/provision/provision.go | target fenced | approved |
+
+MV-N391 was approved by Paul on 2026-10-12 with no edits, with claim Plan 12's two box-log strings.
 
 ## Moves cut guard
 

@@ -414,55 +414,6 @@ func TestMoveRecoveryPassUsesTypedHookOnlyInsideRunRecovery(t *testing.T) {
 	}
 }
 
-func TestMoveRecoveryAbortCloseFreshGrantThenRelease(t *testing.T) {
-	w := newC7World(t, func(c *hostclaim.Claim, r *provision.Record, _ *AppAdmission) {
-		c.Op.Kind, c.Op.Phase, c.Op.Exec = hostclaim.KindMoving, hostclaim.PhaseAborting, "source"
-		c.Obligations = nil
-		r.Move.State = provision.MoveAborting
-	})
-	ctx := context.Background()
-	run := func(action func(context.Context, *MoveRecoveryGrant) error) error {
-		return w.control.RunRecovery(ctx, func(ctx context.Context) error { return runMoveRecovery(ctx, w.claim(t), action) })
-	}
-	before := *w.claim(t).Claim.Holder
-	if err := run(func(ctx context.Context, g *MoveRecoveryGrant) error {
-		if err := g.Record(ctx, RecoveryMoveAbortComplete); err != nil {
-			return err
-		}
-		// Closing spends the grant and advances record_seq. A new grant is required.
-		if err := g.Claim(ctx, RecoveryMoveRelease); !errors.Is(err, ErrPending) {
-			t.Fatalf("spent close grant = %v", err)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	rec, err := provision.GetRecord(ctx, w.raw, "bab", "app", w.host)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rec.Move != nil || rec.LastMove == nil || rec.LastMove.ID != "move" || rec.LastMove.Outcome != "aborted" {
-		t.Fatalf("abort not closed: %+v", rec)
-	}
-	if c := w.claim(t).Claim; c.Op.Kind != hostclaim.KindMoving || c.Op.Phase != hostclaim.PhaseAborting {
-		t.Fatal("close released claim")
-	}
-	// A later recovery pass mints a new grant over the closed record.
-	if err := run(func(ctx context.Context, g *MoveRecoveryGrant) error { return g.Claim(ctx, RecoveryMoveRelease) }); err != nil {
-		t.Fatal(err)
-	}
-	c := w.claim(t).Claim
-	if c.Op.Kind != hostclaim.KindServing || c.Op.Exec != "source" {
-		t.Fatalf("abort not released: %+v", c.Op)
-	}
-	if c.Holder.Incarnation != before.Incarnation || c.Holder.Stamp != before.Stamp || c.Holder.Session != before.Session || c.Holder.Generation != before.Generation {
-		t.Fatal("release changed writer identity")
-	}
-	if err := hostclaim.RequireReleasedMove("move")(c); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestMoveRecoveryReleaseRequiresMatchingOutcomeAndExecutor(t *testing.T) {
 	for _, kind := range []string{hostclaim.KindLanding, hostclaim.KindRestoring, hostclaim.KindReverting, hostclaim.KindMoving} {
 		for _, outcome := range []string{"done", "rolled_back", "aborted"} {

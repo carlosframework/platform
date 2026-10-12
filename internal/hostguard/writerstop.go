@@ -110,3 +110,29 @@ func (g Guard) CompletedWriterStops(ctx context.Context, host string, captured C
 	})
 	return out, err
 }
+
+func RecoveryWriter(c *hostclaim.Claim, box string) (hostclaim.AdmissionRecord, bool) {
+	if c == nil || (c.Op.Kind != hostclaim.KindRestoring && c.Op.Kind != hostclaim.KindReverting) || c.Op.Intent["source"] != box {
+		return hostclaim.AdmissionRecord{}, false
+	}
+	return operationWriter(c, box, c.Op.Kind)
+}
+func RecoveryWriterStop(c *hostclaim.Claim, box, region string) (string, bool) {
+	if c != nil && c.Holder != nil && region != "" && box != "" && (c.Op.Kind == hostclaim.KindRestoring || c.Op.Kind == hostclaim.KindReverting) && c.Op.ID != "" && c.Op.Phase == hostclaim.PhaseProbing && c.Op.Exec == box && c.Op.Intent["source"] == box {
+		h := c.Holder
+		stamp, err := strconv.ParseUint(c.Op.Journal[hostclaim.JournalSourceStamp], 10, 64)
+		if err == nil && stamp > 0 && h.Stamp == stamp && h.Session == 0 && h.Generation == "" && h.WriterBox == "" && len(h.Admissions) == 0 && c.Op.Journal[hostclaim.JournalCutSession] == "0" && c.Op.Journal[hostclaim.JournalSrcGen] == "" {
+			id := WriterStopObligation(0)
+			for _, ob := range c.Obligations {
+				if ob.ID == id {
+					return "", false
+				}
+			}
+			return id, true
+		}
+	}
+	if _, ok := RecoveryWriter(c, box); !ok {
+		return "", false
+	}
+	return operationWriterStop(c, box, region, c.Op.Kind)
+}

@@ -68,88 +68,7 @@ func ReleaseLostTarget(r LostTargetRelease) func(*Claim) error {
 			stringPresent(c.Op.Participants, r.Target) || c.Op.Exec == r.Target {
 			return fmt.Errorf("%w: %q is not this move's declared-lost target", ErrWrongState, r.Target)
 		}
-		location := r.Location
-		if err := location.Validate(c.Host); err != nil {
-			return err
-		}
-		lane, err := parkQueueGuard(c, r.OpID, r.TargetRegion, r.Lane, r.NewID)
-		if err != nil {
-			return err
-		}
-		// The location park's scope is checked against holder.location by
-		// QueueLocationPark; the lane is this move's own.
-		if err := requireHolderLocation(c, r.Location); err != nil {
-			return err
-		}
-		if lane.Location != "moves/"+c.Host+"/"+r.OpID {
-			return fmt.Errorf("%w: a lost target's lane park is the move's own lane", ErrMalformed)
-		}
-		var returnLane *ParkScope
-		if r.ReturnLane != nil {
-			s, err := parkQueueGuard(c, r.OpID, r.SourceRegion, *r.ReturnLane, r.NewID)
-			if err != nil {
-				return err
-			}
-			returnLane = &s
-			if s.Location != "moves/"+c.Host+"/"+r.RollbackID {
-				return fmt.Errorf("%w: the return lane is this rollback's own lane", ErrMalformed)
-			}
-		}
-		steps := []func(*Claim) error{}
-		switch {
-		case c.Op.Kind == KindLanding && c.Op.Phase != PhaseCommitted:
-			steps = append(steps, RollBack(r.OpID, r.RollbackID))
-		case c.Op.Kind == KindRestoring && c.Op.Intent["rollback"] == r.RollbackID:
-		default:
-			return fmt.Errorf("%w: op is %s/%q, a lost target is released from a landing before its commit or from its own rollback", ErrWrongState, c.Op.Kind, c.Op.Phase)
-		}
-		steps = append(steps, func(c *Claim) error {
-			switch c.Op.Phase {
-			case PhaseReleasing:
-				if c.Op.Exec != "" && c.Op.Exec != "none" {
-					return fmt.Errorf("%w: exec is %q", ErrWrongState, c.Op.Exec)
-				}
-				c.Op.Phase = PhaseReleased
-				parkBox := ""
-				if stamp, err := strconv.ParseUint(c.Op.Journal[JournalTargetStamp], 10, 64); err == nil && InventoryHasStamp(c, r.Target, stamp) {
-					parkBox = r.Target
-				}
-				if err := QueueLocationPark(r.OpID, r.TargetRegion, parkBox, r.Location, r.NewID)(c); err != nil {
-					return err
-				}
-				return CoverRegionPredecessors(r.OpID, PhaseReleased, r.TargetRegion)(c)
-			case PhaseReleased:
-				// The target released itself before it was lost: its release
-				// queued the location park and covered the region.
-				if c.Op.Journal[JournalEvidenceTarget] == "" {
-					return fmt.Errorf("%w: released without the target's evidence", ErrWrongState)
-				}
-				if returnLane == nil {
-					return fmt.Errorf("%w: a dirty release that died before its return owes the return lane's park", ErrMalformed)
-				}
-				return nil
-			}
-			return fmt.Errorf("%w: op is restoring/%q, the lost target's release precedes the source's claim", ErrWrongState, c.Op.Phase)
-		}, func(c *Claim) error {
-			if owesStagingPark(c, r.OpID, r.TargetRegion) {
-				return nil
-			}
-			_, err := queueReplicaPark(c, r.OpID, r.TargetRegion, lane, r.NewID)
-			return err
-		}, func(c *Claim) error {
-			if returnLane == nil {
-				return nil
-			}
-			if _, err := queueReplicaPark(c, r.OpID, r.SourceRegion, *returnLane, r.NewID); err != nil {
-				return err
-			}
-			setJournal(c, journalReturnLane, returnLane.Location)
-			return nil
-		}, func(c *Claim) error {
-			setJournal(c, journalLostTargetReleased, r.LossID)
-			return nil
-		})
-		return inOneWrite(c, steps...)
+		return inOneWrite(c, func(c *Claim) error { return releaseTargetParks(c, r) }, func(c *Claim) error { setJournal(c, journalLostTargetReleased, r.LossID); return nil })
 	}
 }
 
@@ -170,4 +89,86 @@ func owesStagingPark(c *Claim, opID, region string) bool {
 // Update, so a replay issues no write at all.
 func LostTargetReleased(c *Claim, lossID string) bool {
 	return c != nil && lossID != "" && c.Op.Kind == KindRestoring && c.Op.Journal[journalLostTargetReleased] == lossID
+}
+
+func releaseTargetParks(c *Claim, r LostTargetRelease) error {
+	location := r.Location
+	if err := location.Validate(c.Host); err != nil {
+		return err
+	}
+	lane, err := parkQueueGuard(c, r.OpID, r.TargetRegion, r.Lane, r.NewID)
+	if err != nil {
+		return err
+	}
+	// The location park's scope is checked against holder.location by
+	// QueueLocationPark; the lane is this move's own.
+	if err := requireHolderLocation(c, r.Location); err != nil {
+		return err
+	}
+	if lane.Location != "moves/"+c.Host+"/"+r.OpID {
+		return fmt.Errorf("%w: a lost target's lane park is the move's own lane", ErrMalformed)
+	}
+	var returnLane *ParkScope
+	if r.ReturnLane != nil {
+		s, err := parkQueueGuard(c, r.OpID, r.SourceRegion, *r.ReturnLane, r.NewID)
+		if err != nil {
+			return err
+		}
+		returnLane = &s
+		if s.Location != "moves/"+c.Host+"/"+r.RollbackID {
+			return fmt.Errorf("%w: the return lane is this rollback's own lane", ErrMalformed)
+		}
+	}
+	steps := []func(*Claim) error{}
+	switch {
+	case c.Op.Kind == KindLanding && c.Op.Phase != PhaseCommitted:
+		steps = append(steps, RollBack(r.OpID, r.RollbackID))
+	case c.Op.Kind == KindRestoring && c.Op.Intent["rollback"] == r.RollbackID:
+	default:
+		return fmt.Errorf("%w: op is %s/%q, a lost target is released from a landing before its commit or from its own rollback", ErrWrongState, c.Op.Kind, c.Op.Phase)
+	}
+	steps = append(steps, func(c *Claim) error {
+		switch c.Op.Phase {
+		case PhaseReleasing:
+			if c.Op.Exec != "" && c.Op.Exec != "none" {
+				return fmt.Errorf("%w: exec is %q", ErrWrongState, c.Op.Exec)
+			}
+			c.Op.Phase = PhaseReleased
+			parkBox := ""
+			if stamp, err := strconv.ParseUint(c.Op.Journal[JournalTargetStamp], 10, 64); err == nil && InventoryHasStamp(c, r.Target, stamp) {
+				parkBox = r.Target
+			}
+			if err := QueueLocationPark(r.OpID, r.TargetRegion, parkBox, r.Location, r.NewID)(c); err != nil {
+				return err
+			}
+			return CoverRegionPredecessors(r.OpID, PhaseReleased, r.TargetRegion)(c)
+		case PhaseReleased:
+			// The target released itself before it was lost: its release
+			// queued the location park and covered the region.
+			if c.Op.Journal[JournalEvidenceTarget] == "" {
+				return fmt.Errorf("%w: released without the target's evidence", ErrWrongState)
+			}
+			if returnLane == nil {
+				return fmt.Errorf("%w: a dirty release that died before its return owes the return lane's park", ErrMalformed)
+			}
+			return nil
+		}
+		return fmt.Errorf("%w: op is restoring/%q, the lost target's release precedes the source's claim", ErrWrongState, c.Op.Phase)
+	}, func(c *Claim) error {
+		if owesStagingPark(c, r.OpID, r.TargetRegion) {
+			return nil
+		}
+		_, err := queueReplicaPark(c, r.OpID, r.TargetRegion, lane, r.NewID)
+		return err
+	}, func(c *Claim) error {
+		if returnLane == nil {
+			return nil
+		}
+		if _, err := queueReplicaPark(c, r.OpID, r.SourceRegion, *returnLane, r.NewID); err != nil {
+			return err
+		}
+		setJournal(c, journalReturnLane, returnLane.Location)
+		return nil
+	})
+	return inOneWrite(c, steps...)
 }

@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"slices"
 	"strconv"
 	"time"
 
@@ -302,38 +301,5 @@ func RecoverTerminatedMovingHost(ctx context.Context, s release.Store, mh *Start
 		return hostclaim.ErrConflict
 	}
 	_, err = hostclaim.ConvertMovingToRelocating(mh.Lifecycle(ctx), s, fresh, c.Op.ID, ref, authority, guard)
-	return err
-}
-
-// StampLostMoveTargetParked completes the missing console half for a lost
-// target. It neither acknowledges chores nor treats termination as disk loss.
-func StampLostMoveTargetParked(ctx context.Context, s release.Store, host string, now time.Time) error {
-	o, err := hostclaim.Read(ctx, s, host)
-	if err != nil {
-		return err
-	}
-	if o.Absent || o.Claim.Holder == nil {
-		return ErrIdentity
-	}
-	h := o.Claim.Holder
-	_, err = setLifecycleRecordMove(ctx, s, o, func(rec *provision.Record) error {
-		c, err := hostclaim.Read(ctx, s, host)
-		if err != nil {
-			return err
-		}
-		if c.Absent || c.Claim.Holder == nil || c.ETag != o.ETag || rec.Move == nil || rec.Move.Rollback == nil || c.Claim.Holder.Incarnation != h.Incarnation || rec.Move.Incarnation != h.Incarnation || rec.Move.ID != c.Claim.Op.ID || (c.Claim.Op.Kind != hostclaim.KindRestoring && c.Claim.Op.Kind != hostclaim.KindLanding) {
-			return ErrIdentity
-		}
-		target := c.Claim.Op.Intent["target"]
-		if target == "" || !slices.Contains(c.Claim.Lost, target) || rec.Move.To == "" {
-			return ErrIdentity
-		}
-		for _, chore := range c.Claim.Obligations {
-			if chore.Op == c.Claim.Op.ID && (chore.Box == target || chore.Owner == "box:"+target || chore.Region == rec.Move.To || chore.Owner == "region:"+rec.Move.To) {
-				return ErrPending
-			}
-		}
-		return provision.MoveLostTargetParked(provision.MoveGuard{ID: c.Claim.Op.ID, Incarnation: h.Incarnation}, rec.Move.Rollback.ID, now)(rec)
-	})
 	return err
 }

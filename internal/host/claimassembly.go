@@ -91,6 +91,7 @@ func WithClaimAssembly(ctx context.Context, a *ClaimAssembly) context.Context {
 // ClaimAssembly owns the concrete wiring. Dependencies retain their contract
 // names so a missing implementation cannot silently become permissive policy.
 type ClaimAssembly struct {
+	LossAdmission       *hostbox.LossAdmission
 	moveRead            *claimMoveReadAccess
 	wakeUnavailable     error
 	Journals            *hostbox.JournalService
@@ -176,7 +177,7 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 	a.Provision = a.Reconcile.Configure
 	check := claimBoundIdentity(a.Identity.Verify, actor)
 	data := hostbox.RequestStore{Store: a.Data, Check: check}
-	writer := hostbox.Writer{Claims: a.Claims, Data: data, Bucket: actor.Bucket, Region: actor.Region, Box: actor.Box, AdmissionEvidence: a.AdmissionEvidence, PublicationEvidence: a.PublicationEvidence, NewID: a.NewID}
+	writer := hostbox.Writer{Loss: a.LossAdmission, Claims: a.Claims, Data: data, Bucket: actor.Bucket, Region: actor.Region, Box: actor.Box, AdmissionEvidence: a.AdmissionEvidence, PublicationEvidence: a.PublicationEvidence, NewID: a.NewID}
 	a.bindClaimWakeStop()
 	if local, ok := a.Local.(*productionClaimLocal); ok {
 		if err := local.bind(ctx, &a); err != nil {
@@ -250,7 +251,7 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 	if err := a.startWakeResetWorker(ctx); err != nil {
 		return ClaimProviders{}, err
 	}
-	return ClaimProviders{moveParks: &claimMoveParks{engine: regional.Regional.Engine, leases: leases, check: check}, Delivery: ClaimTimerDelivery(a.Producers, a.NewID), Selector: source, Wake: wake, Regional: regional, Stop: a.Stop, Provision: a.Provision, Close: a.Close}, nil
+	return ClaimProviders{moveTargetFence: claimBoxFenceVerifier(check, a.Claims, a.RetirementAuthority), moveParks: &claimMoveParks{local: claimMoveLocalAuthorizer(check, a.Authorize), engine: regional.Regional.Engine, leases: leases, check: check}, Delivery: ClaimTimerDelivery(a.Producers, a.NewID), Selector: source, Wake: wake, Regional: regional, Stop: a.Stop, Provision: a.Provision, Close: a.Close}, nil
 }
 
 type claimRegionalEnrollment struct {
@@ -346,4 +347,17 @@ func NewProductionRootClaimStop(ctx context.Context) (http.Handler, error) {
 	reconcile := *assembly.Reconcile
 	reconcile.Box, reconcile.Enrollment = actor.Box, actor.Enrollment
 	return ClaimRootHTTP{Journals: assembly.Journals, RequireNewWork: func(ctx context.Context) error { _, err := assembly.Identity.Verify(ctx); return err }, Launches: assembly.Launches, Stop: stop, Reconcile: reconcile, Roots: assembly.ManagedRoots}, nil
+}
+
+func claimMoveLocalAuthorizer(check func(context.Context) error, owner func(context.Context, hostclaim.Observed, hostclaim.Obligation) error) ClaimLocalParkAuthorizer {
+	return func(ctx context.Context, c *hostclaim.Claim, ob hostclaim.Obligation) error {
+		if check == nil || owner == nil || c == nil || ob.Kind != "park-local" {
+			return hostwrite.ErrUnavailable
+		}
+		if err := check(ctx); err != nil {
+			return err
+		}
+		// Preserve the unwrapped owner used by the assembly's own park.Local.
+		return owner(ctx, hostclaim.Observed{Host: c.Host, Claim: c}, ob)
+	}
 }

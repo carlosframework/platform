@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 )
 
@@ -42,9 +43,20 @@ func recordMatches(nh NewHolder, body []byte) bool {
 }
 
 func retire(c *Claim, inc string) {
+	if os.Getenv("CARLOS_HOST_CLAIM_RETIRED_LOCATIONS") == "1" && c.Holder != nil && c.Holder.Incarnation == inc && isHex64(inc) {
+		if c.RetiredLocations == nil {
+			c.RetiredLocations = map[string]string{}
+		}
+		c.RetiredLocations[inc] = c.Holder.Location
+	}
 	c.RetiredIncarnations = append([]string{inc}, c.RetiredIncarnations...)
 	if len(c.RetiredIncarnations) > retiredCap {
 		c.RetiredIncarnations = c.RetiredIncarnations[:retiredCap]
+		for retired := range c.RetiredLocations {
+			if !stringPresent(c.RetiredIncarnations, retired) {
+				delete(c.RetiredLocations, retired)
+			}
+		}
 	}
 }
 

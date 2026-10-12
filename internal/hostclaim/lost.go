@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -152,14 +153,17 @@ func AdmitWriterWithLoss(ctx context.Context, s release.Store, pub ed25519.Publi
 		want[key] = source
 	}
 	targetKey := fmt.Sprintf("%s\x00%s\x00%d", predecessor.Box, predecessor.Generation, predecessor.Session)
-	if want[targetKey].Reason != "target" {
+	if len(want) != 0 && want[targetKey].Reason != "target" && want[targetKey].Reason != "source-cut" {
 		return Observed{}, fmt.Errorf("%w: predecessor is not the declared lost target", ErrLossRecord)
 	}
 	primary := WritesLost{Box: predecessor.Box, Generation: predecessor.Generation, Session: predecessor.Session, RemoteMaxTXID: in.RemoteMaxTXID}
-	if !validWriteLosses(&primary, in.AdditionalWritesLost) {
+	if len(want) != 0 && !validWriteLosses(&primary, in.AdditionalWritesLost) {
 		return Observed{}, ErrLossRecord
 	}
-	declared := map[string]WritesLost{targetKey: primary}
+	declared := map[string]WritesLost{}
+	if len(want) != 0 {
+		declared[targetKey] = primary
+	}
 	for _, additional := range in.AdditionalWritesLost {
 		key := fmt.Sprintf("%s\x00%s\x00%d", additional.Box, additional.Generation, additional.Session)
 		if _, ok := want[key]; !ok {
@@ -238,6 +242,11 @@ func declareLostTransition(in LostDeclaration, owner LossOperationOwner) func(*C
 		if lossRefPresent(c, in.LossID) {
 			return ErrLossAlreadyApplied
 		}
+		for key := range c.Op.Journal {
+			if strings.HasPrefix(key, "loss.") && !(destroyedLocalOnly(in.Consequences) && stringPresent(c.Lost, in.Box)) {
+				return ErrWrongState
+			}
+		}
 		copy, err := cloneClaim(c)
 		if err != nil {
 			return err
@@ -295,6 +304,11 @@ func declareLostTransition(in LostDeclaration, owner LossOperationOwner) func(*C
 		// Recovery intent is recorded before any authority or chore effects in
 		// this transition. Update makes the entire sequence one claim CAS.
 		c.Op.Journal[journalKey] = intent
+		gate, err := json.Marshal(operationLossGate{Box: in.Box, RevokeExecution: in.Consequences.RevokeExecution})
+		if err != nil {
+			return err
+		}
+		c.Op.Journal["loss_gate."+in.LossID] = string(gate)
 
 		if isExec {
 			c.Op.Exec = "none"

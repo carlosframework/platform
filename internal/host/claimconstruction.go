@@ -22,6 +22,7 @@ import (
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/hostfence"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/hostwrite"
@@ -282,7 +283,12 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	wake.AfterAdmission = coldAdmissionHook(guard, owners.Identity, controlsock.Path)
 	wake.RetireArtifacts = func(context.Context, hostclaim.Observed, ClaimLaunchInputs, string) error { return hostbox.ErrChanged }
 	if movesC1 {
-		handover := claimCrossBoxHandover{Guard: guard, Evidence: store, Box: actor.Box}
+		handover := claimCrossBoxHandover{Guard: guard, Evidence: store, Box: actor.Box, Inventory: inventory, Identity: owners.Identity, Registry: r.Registry, Launches: launches}
+		if owners.RetirementAuthority != nil {
+			handover.PublicKey = owners.RetirementAuthority.Directory.PublicKey
+			handover.Directory = owners.RetirementAuthority.Directory
+			handover.FenceAuthority = hostfence.ClaimFenceAuthority{Directory: owners.RetirementAuthority.Directory, Now: time.Now}
+		}
 		var relocation *ClaimRelocationOwners
 		if groupD.Dispatch.Relocation != nil {
 			relocation = &owners.Relocation
@@ -331,6 +337,9 @@ func OpenProductionClaimAssembly(ctx context.Context, store release.Store, r Cla
 	stop.Inventory = inventory
 	stop.NewID = newID
 	assembly := &ClaimAssembly{moveRead: owners.moveRead, wakeUnavailable: owners.wakeUnavailable, Journals: journals, cleanupEnrollment: owners.cleanupEnrollment, RetirementAuthority: owners.RetirementAuthority, SharedPaths: claimGlobalSharedPaths(r), Mode: r.Mode, Producers: producers, Launches: launches, ManagedRoots: roots, Reconcile: reconcile, RootJournal: launches, Controllers: owners.Controllers, Claims: store, Guard: guard, Identity: owners.Identity, Local: owners.Local, Policy: hostbox.Policy{Inputs: owners.InputPolicy, Moves: owners.MovesPolicy, Relocation: groupD.Relocation, Held: hostbox.RegistryHoldPolicy(r.Registry)}.WithRefusals(owners.PolicyRefusals...), Data: owners.Data, Wake: wake, Stop: stop, Evidence: owners.Evidence, LeaseSet: owners.LeaseSet, View: owners.View, Authorize: owners.Authorize, AdmissionEvidence: admissionEvidence, PublicationEvidence: publicationEvidence, NewID: newID}
+	if movesC1 && owners.RetirementAuthority != nil {
+		assembly.LossAdmission = &hostbox.LossAdmission{PublicKey: owners.RetirementAuthority.Directory.PublicKey, Owner: owners.Moves.LossRecovery, Sources: owners.Moves.LossSources}
+	}
 	var closeMu sync.Mutex
 	closed := false
 	assembly.Close = func(ctx context.Context) error {

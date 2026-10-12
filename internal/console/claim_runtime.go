@@ -115,14 +115,7 @@ func (s *Server) ConfigureClaimRuntime(ctx context.Context) error {
 		// switch on, and only now that every box close is record first
 		// (ruling M4, P3-6; TestClaimMoveRecoveryWiringWaitsForRecordFirstOwners).
 		s.cfg.ClaimMoveRecovery = s.movesRecovery
-		// The lost target's target_parked_at (p10 Task G) is written
-		// outside the grant by the lifecycle record writer, which the
-		// conditional record store carries and the data boundary (an app
-		// permit's) does not. The pass gets this one transition, never
-		// the store.
-		s.stampLostMoveTarget = func(ctx context.Context, host string, now time.Time) error {
-			return hostops.StampLostMoveTargetParked(ctx, records, host, now)
-		}
+
 	}
 	var moveLogs func(context.Context, *hostops.MoveLogWriter) error
 	if s.cfg.MovesEnabled {
@@ -131,6 +124,9 @@ func (s *Server) ConfigureClaimRuntime(ctx context.Context) error {
 		moveLogs = s.drainMoveLog
 	}
 	s.cfg.HostClaimRecovery = &hostops.Recovery{
+		ReportAutomaticLosses: func(ctx context.Context, host string) error {
+			return a.Control.ReportAutomaticLosses(ctx, a.Signer, host)
+		},
 		Moves:              s.cfg.ClaimMoveRecovery,
 		MoveLogs:           moveLogs,
 		MoveFenceAuthority: hostfence.ClaimFenceAuthority{Directory: a.Directory, Now: c.Now},

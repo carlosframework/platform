@@ -12,6 +12,7 @@ import (
 
 // Writer supplies transition adapters, not stop, certificate or marker evidence.
 type Writer struct {
+	Loss                *LossAdmission
 	Claims              release.Store
 	Data                genselect.Reader
 	Bucket, Region, Box string
@@ -33,6 +34,22 @@ func (w Writer) Admit(ctx context.Context, observed hostclaim.Observed, in hostc
 	}
 	if w.Claims == nil || w.AdmissionEvidence == nil || w.Box == "" || w.Region == "" || observed.Absent || observed.Claim == nil || observed.Claim.Holder == nil || in.Box != w.Box || in.Region != w.Region {
 		return hostclaim.Observed{}, ErrUnsupported
+	}
+	if record, pending := hostclaim.PendingMoveFenceLoss(observed.Claim); pending {
+		return w.admitFencedLoss(ctx, observed, in, baseline, record)
+	}
+	lossID, err := hostclaim.OperationLossID(observed.Claim)
+	if err != nil {
+		return hostclaim.Observed{}, err
+	}
+	if lossID != "" && !hostclaim.OperationLossConsumed(observed.Claim, lossID) {
+		return w.admitLoss(ctx, observed, in, baseline, lossID)
+	}
+	if in.LossID != "" {
+		if lossID == "" || in.LossID != lossID || !hostclaim.OperationLossConsumed(observed.Claim, lossID) {
+			return hostclaim.Observed{}, hostclaim.ErrLossRecord
+		}
+		in.LossID = ""
 	}
 	if baseline != nil && baseline.MaxTXID != in.RemoteMaxTXID {
 		return hostclaim.Observed{}, ErrChanged
