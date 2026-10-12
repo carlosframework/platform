@@ -387,12 +387,12 @@ func (f *sourceFinal) engine(vs lease.VersionedStore) park.Engine {
 		if err := f.sourceOf(obs); err != nil {
 			return err
 		}
-		if o.Op != f.g.ID || o.Region != cfg.Region {
+		if o.Op != f.g.ID || o.Region != cfg.parkRegion() {
 			return fmt.Errorf("%w: not this finalization's chore", park.ErrUnsafe)
 		}
 		return nil
 	}
-	return park.Engine{Store: vs, Claims: f.s, Bucket: cfg.OwnBucket, Region: cfg.Region, Leases: cfg.ParkLeases,
+	return park.Engine{Store: vs, Claims: f.s, Bucket: cfg.OwnBucket, Region: cfg.parkRegion(), Leases: cfg.ParkLeases,
 		Now: f.now, NewID: obligationID, View: cfg.ParkView, Authorize: movesArmAuthorize(cfg.ParkAuthorize, own), After: cfg.parkFault}
 }
 
@@ -406,7 +406,7 @@ func (f *sourceFinal) remote(ctx context.Context, obs hostclaim.Observed) (bool,
 	var chore *hostclaim.Obligation
 	for i := range obs.Claim.Obligations {
 		o := &obs.Claim.Obligations[i]
-		if o.Op == id && o.Kind == "park-replica" && o.Region == cfg.Region && o.Park != nil && !isStagingLocation(o.Park.Location) {
+		if o.Op == id && o.Kind == "park-replica" && o.Region == cfg.parkRegion() && o.Park != nil && !isStagingLocation(o.Park.Location) {
 			chore = o
 		}
 	}

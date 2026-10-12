@@ -17,6 +17,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostfence"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/provision"
 )
 
@@ -197,7 +198,7 @@ func decideMoveRecovery(in moveRecoveryInput) moveRecoveryDecision {
 	case m.State == provision.MoveLanding && op.Kind == hostclaim.KindLanding && op.Phase != hostclaim.PhaseCommitted && moveDeadlinePassed(m, in.Now):
 		d.Action, d.Record = moveActRecord, hostops.RecoveryMoveDeadlineRollback
 	case m.State == provision.MoveRollingBack && rb != nil && rb.TargetPhase == provision.RbTargetReleased && !rb.Dirty && rb.TargetParkedAt == nil &&
-		hostclaim.LostMoveTargetParked(c, m.To):
+		hostclaim.LostMoveTargetParked(c, park.PlacementRegion(m.To)):
 		d.Action = moveActStampLost
 	case owed > 0:
 	case m.State == provision.MoveCommitted && m.OpenedAt != nil && m.SourceParkedAt != nil && rec.Region == m.To && op.Kind == hostclaim.KindLanding && op.Phase == hostclaim.PhaseCommitted:
@@ -365,7 +366,7 @@ func (s *Server) movesRecovery(ctx context.Context, g *hostops.MoveRecoveryGrant
 		s.pageMove(ctx, movePageCloseOverdue, o, c, rec, now)
 		return nil
 	case moveActAbortOverdue:
-		if s.moveAbortOverdue(o, c.QuietAfter[rec.Move.To], now) {
+		if s.moveAbortOverdue(o, c.QuietAfter[park.PlacementRegion(rec.Move.To)], now) {
 			s.pageMove(ctx, movePageAbortOverdue, o, c, rec, now)
 		}
 		return nil

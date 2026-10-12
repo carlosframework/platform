@@ -8,6 +8,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -162,7 +163,7 @@ func (l *landingRun) commitClaim(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, err := hostclaim.Update(ctx, l.s, obs, hostclaim.KeepWriterSession(id, hostclaim.Commit(id, l.rec.Move.From, obs.Claim.Op.Intent["source"], cfg.Region, source, staging, obligationID))); err != nil {
+	if _, err := hostclaim.Update(ctx, l.s, obs, hostclaim.KeepWriterSession(id, hostclaim.Commit(id, park.PlacementRegion(l.rec.Move.From), obs.Claim.Op.Intent["source"], cfg.parkRegion(), source, staging, obligationID))); err != nil {
 		return fmt.Errorf("move %s: the claim's commit: %w", id, err)
 	}
 	log.Printf("moves: %s: the claim of landing %s is committed", l.rec.Host, id)

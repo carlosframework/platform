@@ -19,6 +19,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -329,11 +330,26 @@ type phase1Harness struct {
 	// worker1 is the source box's worker and worker2 the target's, each
 	// kept across passes as one agent keeps its own.
 	worker1, worker2 *movesWorker
+	// src is the source box's placement code: "ie", or the home's "" for a
+	// move out of home (fromHome).
+	src string
 }
 
-func newPhase1Harness(t *testing.T) *phase1Harness {
+// p1Option adjusts a Phase 1 harness before it is built.
+type p1Option func(*phase1Harness)
+
+// fromHome builds the harness for a move out of the home placement: the
+// source box, its record and its move name the home's code, "" (home-region
+// parks, part 1). The source box keeps its name and bucket.
+func fromHome(h *phase1Harness) { h.src = "" }
+
+func newPhase1Harness(t *testing.T, opts ...p1Option) *phase1Harness {
 	t.Helper()
-	h := &phase1Harness{moveHarness: newMoveHarness(t), lease: &fakeStagingLease{}, clock: &stepClock{now: time.Date(2026, 10, 7, 9, 0, 0, 0, time.UTC)}}
+	h := &phase1Harness{moveHarness: newMoveHarness(t), lease: &fakeStagingLease{}, clock: &stepClock{now: time.Date(2026, 10, 7, 9, 0, 0, 0, time.UTC)}, src: "ie"}
+	for _, o := range opts {
+		o(h)
+	}
+	h.cfg.Region = h.src
 	h.vs = &fakeVersioned{f: h.f}
 	h.lease.until = h.clock.now.Add(moves.StagingLeaseTTL)
 	inc, err := hostclaim.Incarnation("bab", "app", p1Host, p1Created)
@@ -352,7 +368,7 @@ func newPhase1Harness(t *testing.T) *phase1Harness {
 	h.optDir = t.TempDir()
 	h.route = registry.Route{Host: p1Host, Kind: "instance", App: "app", Account: "bab", Hibernate: true, Status: "ready",
 		Socket: provision.DefaultSocket(p1Host), DBPath: provision.DefaultDBPath(h.cfg.DataDir, p1Host), Provisioned: true}
-	h.env = map[string]string{"CARLOS_REGION": "ie", "CARLOS_CONTROL_SOCKET": "/run/carlos/" + p1Host + ".sock.control", "APP_MODE": "prod"}
+	h.env = map[string]string{"CARLOS_REGION": h.src, "CARLOS_CONTROL_SOCKET": "/run/carlos/" + p1Host + ".sock.control", "APP_MODE": "prod"}
 	h.probe, h.strict = moves.Check{OK: true}, moves.Check{OK: true}
 	ctx := context.Background()
 
@@ -417,7 +433,7 @@ func newPhase1Harness(t *testing.T) *phase1Harness {
 
 	// The source's edges file: ie publishes its data bucket too (T10).
 	if _, err := h.s.Put(ctx, "control/edges/ie-box.json",
-		[]byte(`{"v":1,"box":"ie-box","eip":"1.2.3.5","placement":"ie","data_bucket":"data-ie","data_bucket_region":"eu-west-1","hosts":{}}`), ""); err != nil {
+		[]byte(`{"v":1,"box":"ie-box","eip":"1.2.3.5","placement":"`+h.src+`","data_bucket":"data-ie","data_bucket_region":"eu-west-1","hosts":{}}`), ""); err != nil {
 		t.Fatal(err)
 	}
 	// The app's instances manifest: it declares no readiness path.
@@ -455,19 +471,19 @@ func pointLiveForTest(t *testing.T, optDir, host, v string) {
 func (h *phase1Harness) start(t *testing.T, cut string) provision.Record {
 	t.Helper()
 	ctx := context.Background()
-	rec := provision.Record{Schema: 1, Host: p1Host, Slug: "s", App: "app", Account: "bab", Region: "ie", Channel: "stable", CreatedAt: p1Created}
+	rec := provision.Record{Schema: 1, Host: p1Host, Slug: "s", App: "app", Account: "bab", Region: h.src, Channel: "stable", CreatedAt: p1Created}
 	if err := provision.CreateRecord(ctx, h.s, rec); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := provision.SetRecordMove(ctx, h.s, "bab", "app", p1Host, provision.MoveStartTransition(provision.MoveStart{
-		ID: p1ID, Incarnation: h.inc, From: "ie", To: "uk", Cut: cut, By: "op", Now: h.clock.Now()})); err != nil {
+		ID: p1ID, Incarnation: h.inc, From: h.src, To: "uk", Cut: cut, By: "op", Now: h.clock.Now()})); err != nil {
 		t.Fatal(err)
 	}
 	obs, err := hostclaim.Update(ctx, h.s, hostclaim.Observed{Host: p1Host, Absent: true}, func(c *hostclaim.Claim) error {
 		c.Holder = &hostclaim.Holder{Family: "instance", Key: provision.RecordKey("bab", "app", p1Host), Account: "bab", App: "app",
 			Incarnation: h.inc, CreatedAt: p1Created, Location: "instances/" + p1Host + "/" + h.inc, Generation: "cur", Stamp: 1}
 		c.Op = hostclaim.Op{Kind: hostclaim.KindServing, Exec: "ie-box"}
-		c.Touched = hostclaim.Touched{Complete: true, Regions: []string{"ie"}, Boxes: []string{"ie-box"}}
+		c.Touched = hostclaim.Touched{Complete: true, Regions: []string{park.PlacementRegion(h.src)}, Boxes: []string{"ie-box"}}
 		return nil
 	})
 	if err != nil {

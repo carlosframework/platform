@@ -53,7 +53,8 @@ func (p *probeLog) wake(ctx context.Context, cfg activator.ProbeConfig) (activat
 	if p.before != nil {
 		p.before(n)
 	}
-	k := p.h.read(p.t, p1Host).Move.Landing.Attempts
+	m := p.h.read(p.t, p1Host).Move
+	k := m.Landing.Attempts
 	obs, err := hostclaim.Read(ctx, p.h.s, p1Host)
 	if err != nil {
 		return activator.ProbeResult{}, err
@@ -63,10 +64,9 @@ func (p *probeLog) wake(ctx context.Context, cfg activator.ProbeConfig) (activat
 	if h.WriterBox == "uk-box" {
 		gen = "fresh" + strconv.Itoa(n)
 	}
-	from := "ie"
-	if len(h.Admissions) > 0 {
-		from = h.Admissions[len(h.Admissions)-1].Region
-	}
+	// The predecessor's region is the probe owners' own rule: the last
+	// admission's region, or the move's source's engine region.
+	from := predecessorRegion(h, m.From)
 	admitted, err := hostclaim.Update(ctx, p.h.s, obs, hostclaim.AdmitWriter(hostclaim.Admission{ObservedOpID: p1ID, ObservedPhase: provision.LandProbing,
 		ObservedSession: h.Session, ObservedGeneration: h.Generation, Box: "uk-box", Mode: "cold", NewGeneration: gen, KeepStamp: h.Stamp > h.Session, Region: "uk", PredecessorRegion: from}))
 	if err != nil {

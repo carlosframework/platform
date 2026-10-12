@@ -29,9 +29,9 @@ func standInView(region, role string, m *provision.MoveState) func(context.Conte
 		var authoritative string
 		switch role {
 		case roleTarget:
-			authoritative = m.From
+			authoritative = park.PlacementRegion(m.From)
 		case roleSource:
-			authoritative = m.To
+			authoritative = park.PlacementRegion(m.To)
 		default:
 			return park.View{}, park.ErrUnsafe
 		}

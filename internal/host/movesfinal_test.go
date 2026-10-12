@@ -45,9 +45,9 @@ type finalHarness struct {
 	deletes   int             // DeleteHeld calls that deleted
 }
 
-func newFinalHarness(t *testing.T) *finalHarness {
+func newFinalHarness(t *testing.T, opts ...p1Option) *finalHarness {
 	t.Helper()
-	h := &finalHarness{landingHarness: newLandingHarness(t)}
+	h := &finalHarness{landingHarness: newLandingHarness(t, opts...)}
 	h.flip(t)
 	h.land(t)
 	h.installed(t)

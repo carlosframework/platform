@@ -26,6 +26,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/moves/archive"
+	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -389,6 +390,15 @@ func (m *movesProbeOwners) descendsFromMove(h *hostclaim.Holder, g, op string) b
 func predecessorRegion(h *hostclaim.Holder, from string) string {
 	if n := len(h.Admissions); n > 0 {
 		return h.Admissions[n-1].Region
+	}
+	// from is the move's source placement code. Its engine region is the
+	// predecessor's (park.HomeRegion for the home's ""): the claim reads a
+	// predecessor region of "" as holding nothing anywhere and covers it
+	// with no chore, which a home generation does not (home-region parks,
+	// part 1). A code that is no placement is kept as it is: it names no
+	// region, so nothing covers it by mistake.
+	if r := park.PlacementRegion(from); r != "" {
+		return r
 	}
 	return from
 }

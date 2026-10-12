@@ -283,6 +283,20 @@ func movesDataDir(dd string) string {
 	return abs
 }
 
+// stagingLeaseKey is the staging lease of a lane in targetRegion, the
+// lane's placement code (the record's To, or its From for a return lane):
+// moves.StagingLeasePrefix keyed by the lane's engine region, so a lane in
+// home is park.HomeRegion and never an empty segment
+// (control/staging-leases//<host>; home-region parks, part 1). Named codes
+// keep their keys. A code that is no placement refuses.
+func stagingLeaseKey(targetRegion, host string) (string, error) {
+	r := park.PlacementRegion(targetRegion)
+	if r == "" {
+		return "", fmt.Errorf("%w: %q is not a placement code", park.ErrUnsafe, targetRegion)
+	}
+	return moves.StagingLeasePrefix(r, host), nil
+}
+
 // armPhase1 wires the Phase 1 hooks (moves design §7.3). Only with the
 // switch on: off, none is set and eb.Strict stays nil. writes is the
 // agent's host-write configuration (the claim wiring's): the landing's
@@ -295,7 +309,11 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 		cfg.DeployBucketRegion = edgesFileRegion(getenv, readPlacementRegion())
 		bucket, region := cfg.DeployBucket, cfg.DeployBucketRegion
 		cfg.StagingLease = func(ctx context.Context, targetRegion, host string) (moves.SafeUntilGuard, func(context.Context) error, error) {
-			h, err := lease.AcquireTTL(ctx, bucket, moves.StagingLeasePrefix(targetRegion, host), region, moves.StagingLeaseTTL)
+			key, err := stagingLeaseKey(targetRegion, host)
+			if err != nil {
+				return nil, nil, err
+			}
+			h, err := lease.AcquireTTL(ctx, bucket, key, region, moves.StagingLeaseTTL)
 			if err != nil {
 				return nil, nil, err
 			}

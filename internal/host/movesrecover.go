@@ -672,7 +672,7 @@ func (r *recoverRun) probed(ctx context.Context) (bool, error) {
 			return false, err
 		}
 		scope := moves.ReturnLaneScope(host, r.rb, obs.Claim.Holder.Incarnation, seal.Bound())
-		lane = hostclaim.QueueReturnLanePark(id, cfg.Region, scope, obligationID)
+		lane = hostclaim.QueueReturnLanePark(id, cfg.parkRegion(), scope, obligationID)
 	}
 	switch obs.Claim.Op.Phase {
 	case hostclaim.PhaseProbing:

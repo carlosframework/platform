@@ -550,3 +550,78 @@ func TestMoveDoorHostClaimRetryAfterAFailedRecordStart(t *testing.T) {
 		t.Fatal("the failed attempt's registration is still held")
 	}
 }
+
+// Home-region parks, part 1 (Paul's ruling on concern 2): the host-claim
+// door places a move out of home. The record names home "" and the roster
+// names the home box by the home's name (CONSOLE_HOME_REGION, "ie" here:
+// the roster refuses an empty region); the door compares them through
+// homeRegionIn, the one translation between the two, so the roster check
+// passes and the move registers. It then fails closed, writing nothing to
+// the claim or the record, at hostops.BeginClaimMove's own roster check,
+// which compares the record's "" with the roster's "ie" literally (claim
+// side, platform-1e, #236).
+func TestMoveDoorHostClaimPlacesAHomeSource(t *testing.T) {
+	ctx := context.Background()
+	fx, token := operatorInstanceFixture(t, "code-inst-move-home")
+	fx.srv.cfg.HomeRegion = "ie"
+	m := titoManifest()
+	m.Regions = nil
+	m.Pool = ""
+	enableInstances(t, fx, "titogo", m)
+	u := instancesURL(fx, "bab", "titogo")
+	if c, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"acme.go.tito.io","region":"ie"}`); c != http.StatusCreated {
+		t.Fatalf("create = %d %s", c, out)
+	}
+	armMoveFleet(t, fx, ieBox("ie-box"), ukBox("uk-box"))
+	claimFor(t, fx, "acme.go.tito.io", "ie-box", "ie")
+	if rec, err := provision.GetRecord(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io"); err != nil || rec.Region != "" {
+		t.Fatalf("fixture: the record is not home's: %+v %v", rec, err)
+	}
+	armClaimMoves(t, fx, true, true, nil)
+	claim := claimBytes(t, fx, "acme.go.tito.io")
+	code, _, out := rawReq(t, http.MethodPost, u+"/acme.go.tito.io/move", token, `{"region":"uk"}`)
+	if msg := errorText(out); strings.HasPrefix(msg, "the host roster does not allow this move") {
+		t.Fatalf("the door's roster check refused a home source: %d %s", code, out)
+	}
+	if code != http.StatusConflict || errorText(out) != "the instance or its boxes changed under this request. read its state and try again" {
+		t.Fatalf("request = %d %s, want BeginClaimMove's fail-closed refusal", code, out)
+	}
+	a, err := hostops.ReadAdmission(ctx, fx.rel, "bab", "titogo", claimMoveAppID)
+	if err != nil || len(a.Value.Registrations) != 1 {
+		t.Fatalf("the move did not register past the door's roster check: %+v %v", a.Value.Registrations, err)
+	}
+	if claimBytes(t, fx, "acme.go.tito.io") != claim {
+		t.Fatal("the refused move wrote the claim")
+	}
+	if rec, err := provision.GetRecord(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io"); err != nil || rec.Move != nil {
+		t.Fatalf("the refused move journaled a move: %+v %v", rec, err)
+	}
+}
+
+// claimMoveRosterPlaces reads roster regions through the console's home
+// translation (homePlacementCode, homeRegionIn's rule): the home's name is
+// the record's "", a named region is itself, and with no home named
+// nothing is home.
+func TestClaimMoveRosterPlacesTranslatesHome(t *testing.T) {
+	box := func(b fleetBox) hostactors.Box { return moveRosterBox(b) }
+	r := hostactors.Roster{Boxes: map[string]hostactors.Box{"ie-box": box(ieBox("ie-box")), "uk-box": box(ukBox("uk-box"))}}
+	home, unnamed := "ie", ""
+	for _, tc := range []struct {
+		name      string
+		in        string
+		recRegion string
+		to        string
+		ok        bool
+	}{
+		{"home source, home named", home, "", "uk", true},
+		{"home source, no home named", unnamed, "", "uk", false},
+		{"named source, home named elsewhere", "de", "ie", "uk", true},
+		{"named source, no home named", unnamed, "ie", "uk", true},
+		{"the record says ie but ie is home", home, "ie", "uk", false},
+		{"target in the source's region", home, "", "", false},
+	} {
+		if got := claimMoveRosterPlaces(r, "ie-box", "uk-box", tc.recRegion, tc.to, tc.in); got != tc.ok {
+			t.Fatalf("%s: %v, want %v", tc.name, got, tc.ok)
+		}
+	}
+}

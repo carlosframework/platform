@@ -26,9 +26,9 @@ import (
 // source region's acknowledgement yet (C4's regional runner), so
 // regionalAck stands in for it.
 
-func newCloseHarness(t *testing.T) *finalHarness {
+func newCloseHarness(t *testing.T, opts ...p1Option) *finalHarness {
 	t.Helper()
-	h := newFinalHarness(t)
+	h := newFinalHarness(t, opts...)
 	if _, err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", p1Host, func(rec *provision.Record) error {
 		rec.Move.CutAttempts = 2
 		return nil

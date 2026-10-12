@@ -91,9 +91,9 @@ var _ lease.FilePutIfAbsent = (*fakeVersioned)(nil)
 
 const lastTXKey = "0000/0000000000000003-0000000000000003.ltx"
 
-func newCutHarness(t *testing.T) *cutHarness {
+func newCutHarness(t *testing.T, opts ...p1Option) *cutHarness {
 	t.Helper()
-	h := &cutHarness{phase1Harness: newPhase1Harness(t), ev: &fakeEvidence{stopped: true}, localPos: 3,
+	h := &cutHarness{phase1Harness: newPhase1Harness(t, opts...), ev: &fakeEvidence{stopped: true}, localPos: 3,
 		bundle: map[string]string{"default": "e1", "environment": ""}}
 	h.timers = []registry.Timer{{Host: p1Host, Name: "nightly", Kind: "cron", Spec: "0 3 * * *", NextAt: 1000}}
 	last := ltxForTest(t, 4096, 4, 3, 3)

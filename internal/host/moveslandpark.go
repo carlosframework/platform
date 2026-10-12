@@ -135,7 +135,7 @@ func isHexString(s string) bool {
 // check (the arming requires all three).
 func (ir *installRun) engine(vs lease.VersionedStore) park.Engine {
 	cfg := ir.cfg()
-	return park.Engine{Store: vs, Claims: ir.s, Bucket: cfg.OwnBucket, Region: cfg.Region, Leases: cfg.ParkLeases,
+	return park.Engine{Store: vs, Claims: ir.s, Bucket: cfg.OwnBucket, Region: cfg.parkRegion(), Leases: cfg.ParkLeases,
 		Now: cfg.Now, NewID: obligationID, View: cfg.ParkView, Authorize: movesArmAuthorize(cfg.ParkAuthorize, ir.authorizeObligation), After: cfg.parkFault}
 }
 

@@ -556,7 +556,7 @@ func (r *rollbackRun) claimReleased(ctx context.Context, evidence string) error 
 	}
 	holder := obs.Claim.Holder
 	scope := moves.TargetLocationScope(*holder, report.CheckedAt)
-	if _, err := hostclaim.Update(ctx, r.s, obs, hostclaim.TargetReleased(r.g.ID, cfg.Box, cfg.Region, evidence, scope, obligationID)); err != nil {
+	if _, err := hostclaim.Update(ctx, r.s, obs, hostclaim.TargetReleased(r.g.ID, cfg.Box, cfg.parkRegion(), evidence, scope, obligationID)); err != nil {
 		return fmt.Errorf("the claim half of the release: %w", err)
 	}
 	log.Printf("moves: %s: the target gave execution up for rollback %s, citing %s", r.rec.Host, r.rb, evidence)
@@ -1103,7 +1103,7 @@ func (r *rollbackRun) remote(ctx context.Context, obs hostclaim.Observed, j *mov
 			return false, err
 		}
 		scope := moves.StagingScope(host, id, obs.Claim.Holder.Incarnation, staged.Bound())
-		if _, err := hostclaim.Update(ctx, r.s, obs, hostclaim.QueueStagingPark(id, cfg.Region, scope, obligationID)); err != nil {
+		if _, err := hostclaim.Update(ctx, r.s, obs, hostclaim.QueueStagingPark(id, cfg.parkRegion(), scope, obligationID)); err != nil {
 			return false, fmt.Errorf("queue the move's lane park: %w", err)
 		}
 		if err := mark(rbStepLaneQueued, ""); err != nil {
@@ -1121,7 +1121,7 @@ func (r *rollbackRun) remote(ctx context.Context, obs hostclaim.Observed, j *mov
 	e := r.engine(vs)
 	waiting := 0
 	for _, o := range obs.Claim.Obligations {
-		if o.Op != id || o.Kind != "park-replica" || o.Region != cfg.Region || o.Park == nil {
+		if o.Op != id || o.Kind != "park-replica" || o.Region != cfg.parkRegion() || o.Park == nil {
 			continue
 		}
 		work := park.Work{Host: host, ID: o.ID, Op: id}
@@ -1158,7 +1158,7 @@ func (r *rollbackRun) engine(vs lease.VersionedStore) park.Engine {
 		}
 		return r.authorizeChore(obs.Claim, o)
 	}
-	return park.Engine{Store: vs, Claims: r.s, Bucket: cfg.OwnBucket, Region: cfg.Region, Leases: cfg.ParkLeases,
+	return park.Engine{Store: vs, Claims: r.s, Bucket: cfg.OwnBucket, Region: cfg.parkRegion(), Leases: cfg.ParkLeases,
 		Now: r.now, NewID: obligationID, View: cfg.ParkView, Authorize: movesArmAuthorize(cfg.ParkAuthorize, own), After: cfg.parkFault}
 }
 
@@ -1173,7 +1173,7 @@ func (r *rollbackRun) authorizeChore(c *hostclaim.Claim, o hostclaim.Obligation)
 		return fmt.Errorf("%w: not this rollback's chore", park.ErrUnsafe)
 	}
 	switch {
-	case o.Kind == "park-replica" && o.Region == cfg.Region:
+	case o.Kind == "park-replica" && o.Region == cfg.parkRegion():
 	case o.Kind == "park-local" && o.Box == cfg.Box:
 	default:
 		return fmt.Errorf("%w: not this target's chore", park.ErrUnsafe)

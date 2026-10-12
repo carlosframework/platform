@@ -558,30 +558,48 @@ func TestRegisterProductionMovesParksNeedsBothSwitches(t *testing.T) {
 	}
 }
 
-// TestHomeBoxArms (fix round 1, region source): the home region, "", is a
-// region like any other. A home box's view is seen from "" and its arms take
-// an engine whose region is "".
+// TestHomeBoxArms (fix round 1, region source; home-region parks, part 1):
+// a home box, whose placement code is "", is seen from park.HomeRegion and
+// its arms take an engine whose region is park.HomeRegion. An engine region
+// of "" (unset) never arms, and neither does a box whose code is no
+// placement, even when the engine's region spells the same string.
 func TestHomeBoxArms(t *testing.T) {
 	f := newVwFixture(t)
 	f.rec.Region = ""
-	view := movesParkViewAt(f.records(), f.bucket, "data", fixedRegion(""))
+	view := movesParkViewAt(f.records(), f.bucket, "data", fixedRegion(park.HomeRegion))
 	obs := vwObs(&hostclaim.Claim{Holder: f.holder(""), Op: hostclaim.Op{Kind: hostclaim.KindMoving, ID: vwMove, Phase: hostclaim.PhaseMoving, Exec: "box"}})
 	f.rec.Move = &provision.MoveState{ID: vwMove, Incarnation: f.inc, From: "", To: "uk", State: provision.MoveCutting}
 	v, err := view(t.Context(), obs)
-	if err != nil || v.Region != "" || v.AuthoritativeRegion != "" || !v.MarkerKnown {
+	if err != nil || v.Region != park.HomeRegion || v.AuthoritativeRegion != park.HomeRegion || !v.MarkerKnown {
 		t.Fatalf("the home view %+v, %v", v, err)
 	}
 	auth := func(context.Context, hostclaim.Observed, hostclaim.Obligation) error { return nil }
-	providers := ClaimProviders{moveParks: &claimMoveParks{
-		local:  func(context.Context, *hostclaim.Claim, hostclaim.Obligation) error { return nil },
-		engine: park.Engine{Bucket: "data-home", Region: "", Leases: &fakeParkLeases{}, View: view, Authorize: auth},
-		leases: movesLeaseSet("data-home"), check: func(context.Context) error { return nil }}}
-	c := moveCfg{OwnBucket: "data-home", Region: ""}
-	if err := armMovesParks(t.Context(), &c, providers, func() (movesClaimPlan12, error) { return &fakePlan12{}, nil }); err != nil {
+	arm := func(engineRegion, placement string) (moveCfg, error) {
+		providers := ClaimProviders{moveParks: &claimMoveParks{
+			local:  func(context.Context, *hostclaim.Claim, hostclaim.Obligation) error { return nil },
+			engine: park.Engine{Bucket: "data-home", Region: engineRegion, Leases: &fakeParkLeases{}, View: view, Authorize: auth},
+			leases: movesLeaseSet("data-home"), check: func(context.Context) error { return nil }}}
+		c := moveCfg{OwnBucket: "data-home", Region: placement}
+		err := armMovesParks(t.Context(), &c, providers, func() (movesClaimPlan12, error) { return &fakePlan12{}, nil })
+		return c, err
+	}
+	c, err := arm(park.HomeRegion, "")
+	if err != nil {
 		t.Fatalf("a home box did not arm: %v", err)
 	}
 	if !parkHooksArmed(c) {
 		t.Fatal("hooks unset")
+	}
+	if c, err := arm("uk", "uk"); err != nil || !parkHooksArmed(c) {
+		t.Fatalf("a named box did not arm: %v", err)
+	}
+	for _, tc := range [][2]string{{"", ""}, {"ie", ""}, {"home", ""}, {park.HomeRegion, "home"}, {park.HomeRegion, park.HomeRegion}, {"IE", "IE"}, {"", "uk"}} {
+		if c, err := arm(tc[0], tc[1]); !errors.Is(err, hostbox.ErrChanged) || parkHooksArmed(c) {
+			t.Fatalf("engine in %q, placement %q: armed (%v)", tc[0], tc[1], err)
+		}
+	}
+	if provision.ValidRegion(movesNoLiveRegion) || movesNoLiveRegion == park.HomeRegion {
+		t.Fatalf("the no-live sentinel %q can be a box's region", movesNoLiveRegion)
 	}
 }
 

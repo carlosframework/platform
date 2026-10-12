@@ -57,9 +57,43 @@ import (
 
 // movesNoLiveRegion is the authoritative region the view names when the
 // spec's table says none: a claim with no holder, or a creating, deleting,
-// parking or purging op. No region code is "none", so the engine protects
+// parking or purging op. The "@" keeps it outside the placement-code
+// alphabet (provision.ValidRegion; "none" itself is a valid code) and apart
+// from park.HomeRegion, so no box's region is ever it and the engine protects
 // nothing in any region, which is what "nothing is live" means.
-const movesNoLiveRegion = "none"
+const movesNoLiveRegion = "@none"
+
+// parkRegion is this box's engine region: its placement code through
+// park.PlacementRegion, so the home's "" is park.HomeRegion (home-region
+// parks, part 1). Every park engine a moves arm builds, every chore it looks
+// for or queues in its own region, and the region its claim's engine must
+// have go through it. An invalid code maps to "", which arms nothing and
+// which every engine entry refuses.
+func (c moveCfg) parkRegion() string { return park.PlacementRegion(c.Region) }
+
+// movesBoxRegion is the park view's region resolver in production: this box's
+// region as the claim knows it (resolve, the verified roster row), accepted
+// only when it is the engine region of this box's own placement code. A home
+// box (placement "") whose claim names it anything but park.HomeRegion, the
+// roster's own name for home among them, refuses: the view would otherwise
+// read a home record's "" as HomeRegion while this box's engine runs under
+// another name, and protect nothing of home's live set here.
+func movesBoxRegion(placement string, resolve func(context.Context) (string, error)) func(context.Context) (string, error) {
+	return func(ctx context.Context) (string, error) {
+		want := park.PlacementRegion(placement)
+		if want == "" {
+			return "", fmt.Errorf("%w: this box's placement %q is not a placement code", park.ErrUnsafe, placement)
+		}
+		got, err := resolve(ctx)
+		if err != nil {
+			return "", err
+		}
+		if got != want {
+			return "", fmt.Errorf("%w: the claim names this box's region %q, its placement's engine region is %q", park.ErrUnsafe, got, want)
+		}
+		return got, nil
+	}
+}
 
 // movesClaimPlan12 is what claim Plan 12 adds to the MoveParks capability.
 // Nothing on main implements it.
@@ -141,8 +175,11 @@ func cachedRegion(resolve func(context.Context) (string, error)) func(context.Co
 // movesParkViewAt is movesParkView seen from the region regionOf answers.
 // Production's is the claim's verified roster row's region
 // (productionRosterRegion), the region the claim's engine runs in, so the
-// view's region is the claim's by construction (M17; fix round 1). The home
-// region, "", is a region like any other.
+// view's region is the claim's by construction (M17; fix round 1), held to
+// this box's placement by movesBoxRegion. Every region it names is an engine
+// region: the home is park.HomeRegion, never "", and a region of "" (unset)
+// refuses. The record's placement codes are mapped once, in
+// movesAuthoritative.
 func movesParkViewAt(records MovesRecordReader, data genselect.Reader, bucket string, regionOf func(context.Context) (string, error)) func(context.Context, hostclaim.Observed) (park.View, error) {
 	return func(ctx context.Context, obs hostclaim.Observed) (park.View, error) {
 		if ctx == nil || records == nil || data == nil || bucket == "" || regionOf == nil {
@@ -154,6 +191,9 @@ func movesParkViewAt(records MovesRecordReader, data genselect.Reader, bucket st
 		region, err := regionOf(ctx)
 		if err != nil {
 			return park.View{}, fmt.Errorf("this box's region: %w", err)
+		}
+		if region == "" {
+			return park.View{}, fmt.Errorf("%w: this box's region is unset", park.ErrUnsafe)
 		}
 		auth, err := movesAuthoritative(ctx, records, obs, region)
 		if err != nil {
@@ -365,6 +405,14 @@ func readMarker(ctx context.Context, data genselect.Reader, bucket, host, locati
 // (the record-first close, M4), when the newest admission decides alone. A
 // region the claim's history contradicts refuses. So does any other kind
 // (placing, relocating): it has no row in the table.
+//
+// The move's From and To are placement codes; they are compared and
+// answered as engine regions (park.PlacementRegion), so a move out of home
+// names park.HomeRegion, which no named region equals, and a code that is no
+// placement refuses. region is already an engine region. A serving holder
+// with no admission still takes the record's region as it is, and a record
+// with the home's "" there still refuses: that row is the claim's sweep of
+// every legacy home host, not a move's, and is left as it was.
 func movesAuthoritative(ctx context.Context, records MovesRecordReader, obs hostclaim.Observed, region string) (string, error) {
 	c := obs.Claim
 	h := c.Holder
@@ -404,6 +452,10 @@ func movesAuthoritative(ctx context.Context, records MovesRecordReader, obs host
 		}
 		return "", fmt.Errorf("%w: the record does not carry move %s", park.ErrUnsafe, c.Op.ID)
 	}
+	from, to := park.PlacementRegion(m.From), park.PlacementRegion(m.To)
+	if from == "" || to == "" {
+		return "", fmt.Errorf("%w: move %s names %q and %q, which are not both placement codes", park.ErrUnsafe, m.ID, m.From, m.To)
+	}
 	contradicts := func(want ...string) error {
 		if !known {
 			return nil
@@ -417,38 +469,38 @@ func movesAuthoritative(ctx context.Context, records MovesRecordReader, obs host
 	}
 	switch c.Op.Kind {
 	case hostclaim.KindMoving, hostclaim.KindReverting:
-		if err := contradicts(m.From); err != nil {
+		if err := contradicts(from); err != nil {
 			return "", err
 		}
-		return m.From, nil
+		return from, nil
 	case hostclaim.KindLanding:
-		if err := contradicts(m.From, m.To); err != nil {
+		if err := contradicts(from, to); err != nil {
 			return "", err
 		}
-		if known && admitted == m.To {
-			if region == m.From && c.Op.Phase != hostclaim.PhaseCommitted && m.State != provision.MoveCommitted {
+		if known && admitted == to {
+			if region == from && c.Op.Phase != hostclaim.PhaseCommitted && m.State != provision.MoveCommitted {
 				// J2/F4 (Paul's #236 ruling): the source's live set, its
 				// files live set among it, stays protected on the source
 				// until the record commits. Seen from the source's region the
 				// source stays authoritative, so the engine protects there
 				// too (and refuses a park of the location, whose current
 				// generation the source's marker does not name).
-				return m.From, nil
+				return from, nil
 			}
-			return m.To, nil
+			return to, nil
 		}
 		if c.Op.Phase == hostclaim.PhaseCommitted || m.State == provision.MoveCommitted {
-			return "", fmt.Errorf("%w: move %s committed with no admission in %s", park.ErrUnsafe, m.ID, m.To)
+			return "", fmt.Errorf("%w: move %s committed with no admission in %s", park.ErrUnsafe, m.ID, to)
 		}
-		return m.From, nil
+		return from, nil
 	default: // restoring
-		if err := contradicts(m.From, m.To); err != nil {
+		if err := contradicts(from, to); err != nil {
 			return "", err
 		}
 		if known {
 			return admitted, nil
 		}
-		return m.From, nil
+		return from, nil
 	}
 }
 
@@ -575,9 +627,11 @@ func registerMovesParks(src movesParkSources) error {
 
 // armMovesParks sets the moves arms' park hooks from the claim's MoveParks
 // capability (M17): its engine's leases, view and authorizer, only when the
-// engine's bucket and region are this box's own bucket and placement
-// region, and claim Plan 12's RunHeld and local authorizer (M5, M9). Any
-// refusal leaves every hook unset, so every arm stays unarmed.
+// engine's bucket and region are this box's own bucket and its placement's
+// engine region (parkRegion: park.HomeRegion for the home's ""), and claim
+// Plan 12's RunHeld and local authorizer (M5, M9). An engine region of ""
+// never arms. Any refusal leaves every hook unset, so every arm stays
+// unarmed.
 func armMovesParks(ctx context.Context, cfg *moveCfg, providers ClaimProviders, plan12 func() (movesClaimPlan12, error)) error {
 	if ctx == nil || cfg == nil || plan12 == nil {
 		return hostwrite.ErrUnavailable
@@ -586,8 +640,8 @@ func armMovesParks(ctx context.Context, cfg *moveCfg, providers ClaimProviders, 
 	if err != nil {
 		return fmt.Errorf("the claim's MoveParks: %w", err)
 	}
-	if engine.Bucket != cfg.OwnBucket || engine.Region != cfg.Region {
-		return fmt.Errorf("%w: the claim's park engine is %s in %q, this box's moves use %s in %q", hostbox.ErrChanged, engine.Bucket, engine.Region, cfg.OwnBucket, cfg.Region)
+	if want := cfg.parkRegion(); want == "" || engine.Bucket != cfg.OwnBucket || engine.Region != want {
+		return fmt.Errorf("%w: the claim's park engine is %s in %q, this box's moves use %s in %q (placement %q)", hostbox.ErrChanged, engine.Bucket, engine.Region, cfg.OwnBucket, want, cfg.Region)
 	}
 	if engine.Leases == nil || engine.View == nil || engine.Authorize == nil {
 		return errors.Join(hostwrite.ErrUnavailable, errors.New("the claim's park engine lacks its leases, view or authorizer"))
@@ -612,10 +666,14 @@ func armMovesParks(ctx context.Context, cfg *moveCfg, providers ClaimProviders, 
 // on (ruling H1), over the deployment store's records, this box's data
 // bucket read by exact version (lease.NewVersionedS3, through rootaws), and
 // the region regionOf answers, behind the claim Plan 12 guard. Production's
-// regionOf is productionRosterRegion: the claim's verified roster row, the
-// home region "" included (fix round 1). Off, it registers nothing and the
-// claim keeps its named refusals. Task 5's evidence goes through refusals,
-// which pages its anomalies once (movesrefusals.go).
+// regionOf is productionRosterRegion: the claim's verified roster row (fix
+// round 1), held by movesBoxRegion to the engine region of this box's own
+// placement, CARLOS_REGION. The roster refuses a row with region "", so on
+// a home box it names home otherwise than park.HomeRegion, and the view
+// refuses there until the claim names home as the engine does (home-region
+// parks, part 1). Off, it registers nothing and the claim keeps its named
+// refusals. Task 5's evidence goes through refusals, which pages its
+// anomalies once (movesrefusals.go).
 func registerProductionMovesParks(ctx context.Context, getenv func(string) string, store release.Store, hib activator.Config, regionOf func(context.Context) (string, error), refusals *movesRefusals) error {
 	if !hostwrite.Enabled(getenv) || !moves.Enabled(getenv) {
 		return nil
@@ -629,7 +687,8 @@ func registerProductionMovesParks(ctx context.Context, getenv func(string) strin
 	}
 	records := MovesRecordsFrom(store)
 	evidence := refusals.evidence(movesRetirementEvidence{Records: records, Now: time.Now})
-	src, err := newMovesParkSources(records, data, hib.Bucket, cachedRegion(regionOf), evidence, movesPlan12Parks)
+	region := movesBoxRegion(strings.TrimSpace(getenv("CARLOS_REGION")), cachedRegion(regionOf))
+	src, err := newMovesParkSources(records, data, hib.Bucket, region, evidence, movesPlan12Parks)
 	if err != nil {
 		return err
 	}

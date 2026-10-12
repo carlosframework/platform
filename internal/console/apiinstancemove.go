@@ -250,7 +250,15 @@ func stagingCodes(caps map[string]placementCapability) string {
 // record's "" (the unconstrained value the fleet's reconcile has always
 // scoped by). The record NEVER stores the code; the API never shows "".
 func (s *Server) homeRegionIn(region string) string {
-	if s.cfg.HomeRegion != "" && region == s.cfg.HomeRegion {
+	return homePlacementCode(s.cfg.HomeRegion, region)
+}
+
+// homePlacementCode is homeRegionIn's rule for a given home name: the
+// home's name is the record's "", any other region is itself, and with no
+// home named nothing is the home. claimMoveRosterPlaces reads roster
+// regions through it too, so the door and the API translate home one way.
+func homePlacementCode(home, region string) string {
+	if home != "" && region == home {
 		return ""
 	}
 	return region
@@ -761,7 +769,7 @@ func (s *Server) startClaimModeMove(w http.ResponseWriter, r *http.Request, acct
 	ctx := r.Context()
 	a := s.cfg.ClaimAuthority
 	to := ms.To
-	if !claimMoveRosterPlaces(roster.Roster, obs.Claim.Op.Exec, target, recRegion, to) {
+	if !claimMoveRosterPlaces(roster.Roster, obs.Claim.Op.Exec, target, recRegion, to, s.cfg.HomeRegion) {
 		jsonError(w, http.StatusConflict, "the host roster does not allow this move. the source and target must be active boxes in "+from+" and "+to)
 		return
 	}
@@ -1252,11 +1260,24 @@ func phase1Conflict(err error) string {
 // the door's own observation: both boxes have active, enrolled entries
 // under their box references, they differ, the source is in the record's
 // region and the target in to, which is not the source's region.
-func claimMoveRosterPlaces(r hostactors.Roster, source, target, recRegion, to string) bool {
+//
+// The roster and the record name regions differently for one region, the
+// home: the roster refuses an empty region, so a home box is enrolled under
+// the home's name (CONSOLE_HOME_REGION, as boxchoice reads it), while the
+// record keeps "". Both boxes' roster regions are read as record codes
+// through homePlacementCode with home, the deployment's home name (the rule
+// homeRegionIn applies), so a move out of home is placed and a named region
+// is compared as it is. With no home named nothing translates, and a home
+// source is refused as before (home-region parks, part 1).
+func claimMoveRosterPlaces(r hostactors.Roster, source, target, recRegion, to, home string) bool {
 	src, sourceOK := r.Boxes[source]
 	dst, targetOK := r.Boxes[target]
-	return sourceOK && targetOK && source != target && src.State == "active" && dst.State == "active" && src.Enrollment != "" && dst.Enrollment != "" &&
-		src.Region != "" && src.Region == recRegion && dst.Region == to && src.Region != to
+	if !sourceOK || !targetOK {
+		return false
+	}
+	from, into := homePlacementCode(home, src.Region), homePlacementCode(home, dst.Region)
+	return source != target && src.State == "active" && dst.State == "active" && src.Enrollment != "" && dst.Enrollment != "" &&
+		src.Region != "" && dst.Region != "" && from == recRegion && into == to && from != to
 }
 
 // sourceEnrollment is the enrollment of the box that executes the claim, and

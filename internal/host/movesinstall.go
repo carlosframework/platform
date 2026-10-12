@@ -479,7 +479,7 @@ func (ir *installRun) parking(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	scope := moves.ResidueScope(holder, *ir.rec.Move.FlippedAt)
-	if obs, err = hostclaim.Update(ctx, ir.s, obs, hostclaim.QueueResidueParks(id, cfg.Region, scope, gens, obligationID)); err != nil {
+	if obs, err = hostclaim.Update(ctx, ir.s, obs, hostclaim.QueueResidueParks(id, cfg.parkRegion(), scope, gens, obligationID)); err != nil {
 		return false, fmt.Errorf("queue the residue parks: %w", err)
 	}
 	if err := ir.fault("after-residue-queued"); err != nil {
@@ -488,7 +488,7 @@ func (ir *installRun) parking(ctx context.Context) (bool, error) {
 	eng := ir.engine(vs)
 	pending := 0
 	for _, o := range obs.Claim.Obligations {
-		if o.Op != id || o.Kind != "park-generation" || o.Region != cfg.Region {
+		if o.Op != id || o.Kind != "park-generation" || o.Region != cfg.parkRegion() {
 			continue
 		}
 		w := park.Work{Host: host, ID: o.ID, Op: id}

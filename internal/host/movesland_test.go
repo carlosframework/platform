@@ -273,9 +273,9 @@ func countRowsForTest(t *testing.T, path string) int {
 	return n
 }
 
-func newLandingHarness(t *testing.T) *landingHarness {
+func newLandingHarness(t *testing.T, opts ...p1Option) *landingHarness {
 	t.Helper()
-	h := &landingHarness{cutHarness: newCutHarness(t), leases: &fakeParkLeases{}, release: moves.Check{OK: true}}
+	h := &landingHarness{cutHarness: newCutHarness(t, opts...), leases: &fakeParkLeases{}, release: moves.Check{OK: true}}
 	// The real replica replaces the harness's fake level files under the
 	// source's lineage; the final checkpoint adds nothing (the database is
 	// quiet at N).
