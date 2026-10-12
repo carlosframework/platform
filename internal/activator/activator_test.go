@@ -134,13 +134,19 @@ type fakeProc struct {
 	// window) by the observation's own polling, with no sleep.
 	polls  int
 	exitAt int
+	// onStopEnter, when set, runs as Stop is entered, before the gate: a
+	// test records what was already true when the stop began.
+	onStopEnter func()
 }
 
 func (p *fakeProc) Stop(context.Context) error {
 	p.mu.Lock()
 	p.stopEnters++
-	gate := p.stopGate
+	gate, enter := p.stopGate, p.onStopEnter
 	p.mu.Unlock()
+	if enter != nil {
+		enter()
+	}
 	if gate != nil {
 		<-gate
 	}

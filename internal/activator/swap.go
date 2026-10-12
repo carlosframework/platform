@@ -92,6 +92,14 @@ type SwapResult struct {
 	// it; every other result leaves it false, and each of those returns
 	// before anything of the build could start.
 	Executed bool
+	// CleanExit is set by ReplaceWorker on a SwapDone whose replacement's
+	// build ran to a clean exit inside the settle window: a one-shot's
+	// success (spec §6.5). It has no generation the activator will go on
+	// serving, so nothing acknowledges it afterwards; the scheduler records
+	// it as the good build from this result (spec §8.5, Astra R3 flag
+	// triage T9). A replacement still running at the end of the window is
+	// SwapDone with CleanExit false.
+	CleanExit bool
 }
 
 var (
@@ -167,7 +175,7 @@ const (
 // verdictOf types an attempt-gate error. An error that is not the gate's
 // (a failure of the build) is gateProceed: the gate did not refuse.
 //
-// Besides the gate's own refusals, three kinds of refusal that stop a spawn
+// Besides the gate's own refusals, six kinds of refusal that stop a spawn
 // before anything of the build runs are NoOwnership, so the one classifier
 // reads them as abandonment, never as a failed build:
 //   - plan 2's strict-host gate on placed spawns (index P2-8):
@@ -177,6 +185,14 @@ const (
 //     so it is named here;
 //   - a row that cannot run a staged generation at all: errUnitNoGens,
 //     errSwapNoGens;
+//   - the cgroup manager refusing a generation start because the host's
+//     parent cgroup holds a process directly (cgroup.ErrLegacyParentPopulated,
+//     amadan #272): it checks before it creates the child or execs, and the
+//     condition is the box's, not the build's;
+//   - the cgroup manager refusing a start because the cgroup it would spawn
+//     into took cgroup.kill and could not be made fresh
+//     (cgroup.ErrKilledCgroupKept, amadan #272, Task 19): it refuses before
+//     it builds the command, so nothing ran, and the condition is the box's;
 //   - root refusing the nested staged executable (instancectl.ErrStagedExe,
 //     Task 9): it validates before it mounts or starts anything.
 //
@@ -199,7 +215,8 @@ func verdictOf(err error) gateVerdict {
 		errors.Is(err, hostguard.ErrNoHolder), errors.Is(err, hostguard.ErrMalformedClaim),
 		errors.Is(err, hostbox.ErrChanged), errors.Is(err, errClaimsAdmission),
 		errors.Is(err, ErrStrictRequired), errors.Is(err, ErrStrictGroupInUse), errors.Is(err, ErrStrictCleanupPending),
-		errors.Is(err, ErrClaimIsolationUnavailable),
+		errors.Is(err, ErrClaimIsolationUnavailable), errors.Is(err, cgroup.ErrLegacyParentPopulated),
+		errors.Is(err, cgroup.ErrKilledCgroupKept),
 		errors.Is(err, errUnitNoGens), errors.Is(err, errSwapNoGens), errors.Is(err, instancectl.ErrStagedExe):
 		return gateNoOwnership
 	}
@@ -280,6 +297,19 @@ func (a *Service) Swap(ctx context.Context, at Attempt, newest func(host string)
 		return res
 	}
 	return abandon(errSwapMode)
+}
+
+// EffectiveMode is the mode Swap runs an attempt of mode m on host in: an
+// overlap on a foreign-layout row runs as a hold (foreignRow, spec §2.9),
+// anything else as given. The scheduler writes it into the attempt's
+// write-ahead intent before calling Swap (rollout Task 5, plan review
+// finding 2), so an agent that crashes mid-swap reopens its failure book
+// with the hold it was running. Called without a.mu held.
+func (a *Service) EffectiveMode(host string, m SwapMode) SwapMode {
+	if m == ModeOverlap && a.foreignRow(host) {
+		return ModeHold
+	}
+	return m
 }
 
 // attemptCtx is the attempt's own lifetime. It ends with the caller's ctx,

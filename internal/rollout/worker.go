@@ -14,6 +14,11 @@ import (
 // build, by its retained identity, goes with it as the fallback for a failed
 // adoption in overlap mode; the activator decides whether it applies.
 //
+// While a hold-ran marker of the app stands on the host, the replacement
+// carries no fallback (Astra R3 N5, spec §6.4): a hold build ran there
+// without passing and may have migrated the database, so a failed
+// replacement must not start the good build against it.
+//
 // An abandoned result (a staging refusal, a busy entry, a re-check that
 // refused) is deferred by done(), as a refused swap is: while the attempt is
 // still the host's newest it waits abandonDeferral, and one superseded by a
@@ -21,9 +26,12 @@ import (
 func (s *scheduler) executeWorker(ctx context.Context, rt registry.Route, a activator.Attempt) activator.SwapResult {
 	m := s.m
 	var fallback *release.StagedIdentity
-	if g := rt.Good(); g.Version != "" && g.Digest != "" && g.Version != a.Build {
-		fallback = &release.StagedIdentity{Version: g.Version, Digest: g.Digest, Demand: g.Demand,
-			StagedPath: release.VersionPath(m.d.OptDir, release.RouteAccount(rt), g.Version, rt.App)}
+	acct := release.RouteAccount(rt)
+	if _, marked := holdRanFor(m.d.Book, acct, rt.App, rt.Host); !marked {
+		if g := rt.Good(); g.Version != "" && g.Digest != "" && g.Version != a.Build {
+			fallback = &release.StagedIdentity{Version: g.Version, Digest: g.Digest, Demand: g.Demand,
+				StagedPath: release.VersionPath(m.d.OptDir, acct, g.Version, rt.App)}
+		}
 	}
 	m.emit(rt, EvSwapping, "info", textSwapping(a.Build, a.Cause))
 	return m.d.Act.ReplaceWorker(ctx, a, fallback, s.newest)
@@ -56,7 +64,8 @@ func (q *appQueue) admitOne(host string, now time.Time) (dispatch, bool) {
 // order, and the attempt it admits runs on its own goroutine. True means an
 // attempt makes the spawn and the recycle is skipped: one admitted now, or
 // one already running for the host (ReplaceWorker respawns that child
-// itself, and its observation reads a crash as the build's).
+// itself, and its observation reads a crash as the build's). Once Close has
+// begun it is also true, with nothing admitted.
 func (m *Manager) CoalesceRecycle(host string) bool {
 	s := m.schedulerOf(host)
 	if s == nil {
@@ -67,11 +76,25 @@ func (m *Manager) CoalesceRecycle(host string) bool {
 		s.mu.Unlock()
 		return true
 	}
+	// Counted before it is admitted, as the scheduler loop counts its
+	// admissions, so Close joins its done() (spec §8.6, Task 11 fix round
+	// 1). joinMu is a leaf, so it may be taken here under activator.Service.mu
+	// and s.mu. Once Close has begun nothing is admitted and the recycle is
+	// skipped: the agent is stopping, and the child goes with it.
+	if !m.enter(true) {
+		s.mu.Unlock()
+		return true
+	}
 	d, ok := s.q.admitOne(host, m.d.Now())
-	s.mu.Unlock()
 	if !ok {
+		m.leave()
+		s.mu.Unlock()
 		return false
 	}
-	go s.execute(m.ctx, d)
+	s.mu.Unlock()
+	go func() {
+		defer m.leave()
+		s.execute(m.ctx, d)
+	}()
 	return true
 }

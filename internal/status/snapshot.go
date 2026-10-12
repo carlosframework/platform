@@ -259,13 +259,14 @@ type RolloutReport struct {
 	// Unavailable, when set, is a reason code (not member-facing text) for
 	// why CARLOS_SWAP=overlap is on but the scheduler could not arm. Either
 	// the box cannot contain generations ("no-cgroup-delegation",
-	// "no-generation-control", "generations-off"), and stays on today's
+	// "no-generation-control", "generations-off") or has host claims on
+	// ("host-claims-on"), and stays on today's
 	// paths, or its required state is unavailable ("no-deploy-store",
 	// "no-release-key", "failure-book-unreadable"), and every managed start
 	// is refused meanwhile (Task 14, internal/host's swapArming and
 	// refuseManaged). The rest of the report is then empty. Plan 6 words it.
 	Unavailable string `json:"unavailable,omitempty"`
-	// FailureBook is set only beside one of the first three codes: what a
+	// FailureBook is set only beside a decline code (the first four): what a
 	// box that cannot contain generations does with the failure records an
 	// earlier armed run left (final review F6). "honoured": a managed wake,
 	// or a bounce, onto a build they hold for that instance is refused.
@@ -291,6 +292,25 @@ type HostRollout struct {
 	ConfigPending bool   `json:"config_pending,omitempty"`
 	// ConfigError is a reason word (Reason*), never raw error text.
 	ConfigError string `json:"config_error,omitempty"`
+	// HeldEpoch is the epoch of HeldBy's restriction of this instance
+	// (rollout.FailureBook.RestrictionEpoch): the console signs it into a
+	// `carlos instances retry` grant, which the box honours only while the
+	// restriction is unchanged. Absent from an older box, which is 0.
+	HeldEpoch uint64 `json:"held_epoch,omitempty"`
+	// HeldBook is the identity of the failure book HeldEpoch counts in
+	// (rollout.FailureBook.ID): epochs are a counter every book starts
+	// alike, so the console signs both into its grant and the box clears
+	// only for its own book (final review round 1, finding 3). Absent from
+	// an older box: a grant signed without it clears nothing.
+	HeldBook string `json:"held_book,omitempty"`
+	// Transient is set when the activator owns the host's process but has no
+	// current generation for it: the process is starting or stopping, so the
+	// instance is neither asleep nor awake and no serving build is reported.
+	// The deploy watch keeps such a host pending (Astra R3 section 5 item 10).
+	// Absent from an older box, which is false. A reader that ignores the
+	// field sees a transient host as Serving "" and Awake false, that is,
+	// asleep.
+	Transient bool `json:"transient,omitempty"`
 }
 
 // AppRollout counts one app's attempts. Settling is canary settles and

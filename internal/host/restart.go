@@ -849,15 +849,30 @@ func restartRequestLeg(ctx context.Context, routes []registry.Route, store relea
 		// the first error the cause — they are the same cause in practice.
 		log.Printf("agent: restart check: %d apps unreadable: %v", len(readErrs), readErrs[0])
 	}
-	for _, host := range retryRequests(routes, scoped) {
+	// A retry clears a hold only on the console's root-signed grant for this
+	// entry (spec §11, Astra impl-6 finding 5): every box can write the log,
+	// so an unsigned or foreign entry is dropped here, before anything is
+	// cleared. The grant's epoch is checked against the book where the
+	// clear is (rollout.Manager.RetryHost, or failureHolds.retryHost on a
+	// box that declined the flag but honours its book).
+	for _, rq := range retryRequests(routes, scoped) {
 		if mem.retryHost == nil {
-			log.Printf("agent: retry requested for %s, dropped: rollout manager not armed on this box, so nothing is held to clear", host)
+			log.Printf("agent: retry requested for %s, dropped: rollout manager not armed on this box, so nothing is held to clear", rq.host)
 			continue
 		}
-		if mem.retryHost(host) {
-			log.Printf("agent: retry requested for %s: its failure hold is cleared and its next attempt runs as a canary", host)
+		g, why := verifyRetry(mem.pub, rq, time.Now())
+		if why != "" {
+			log.Printf("agent: retry requested for %s, dropped: %s", rq.host, why)
+			continue
+		}
+		if mem.retryHost(rq.host, g.Build, g.Book, g.Epoch) {
+			next := "its next attempt runs as a canary"
+			if armedRollout() == nil {
+				next = "it starts the build as today" // a declined box runs no canary
+			}
+			log.Printf("agent: retry requested for %s: its failure hold on %s is cleared and %s", rq.host, g.Build, next)
 		} else {
-			log.Printf("agent: retry for %s: nothing held to clear", host)
+			log.Printf("agent: retry for %s: nothing held to clear for %s at epoch %d of book %q (cleared already, a newer failure since the grant, or another book's grant)", rq.host, g.Build, g.Epoch, g.Book)
 		}
 	}
 	scoped = withoutRetries(scoped)

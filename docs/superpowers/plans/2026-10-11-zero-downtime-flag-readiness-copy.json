@@ -1,0 +1,9 @@
+{
+  "approved_by": "Paul",
+  "approved_on": "2026-10-12",
+  "entries": [
+    {"id": "zdd-readiness.retry-no-key.api", "file": "internal/console/apiretry.go", "text": "no signing key on this host. this console cannot request a retry"},
+    {"id": "zdd-readiness.retry-no-key.browser-title", "file": "internal/console/browserretry.go", "text": "Retry unavailable"},
+    {"id": "zdd-readiness.retry-no-key.browser-body", "file": "internal/console/browserretry.go", "text": "No signing key on this host, so this console cannot request a retry."}
+  ]
+}

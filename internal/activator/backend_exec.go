@@ -196,6 +196,21 @@ type ExecBackend struct {
 	// the refusal; this backend only honours the answer. Nil: no gate (every
 	// unit test, and a box with no deploy store to read config from).
 	ConfigGate func(ctx context.Context, rt registry.Route) error
+	// LiveExecGate answers whether rt may start build, the build a start
+	// from the live link is about to run: nil means yes, an error refuses
+	// the start and comes back as it is. Only a box that declined
+	// CARLOS_SWAP=overlap and honours failure records or hold-ran markers
+	// from an earlier armed run sets it (internal/host, through
+	// Service.SetLiveExecGate, before Start), so the plan-time refusal is
+	// repeated at the real launch with the build actually being started
+	// (Astra R1 #6, the R2/R3 declined residuals). It is asked by a flat
+	// instance's live-link spawn (which then execs the staged path it
+	// resolved, not the link), a nested instance's live-link start, and a
+	// worker's spawn from the live link. Nil, on every other box: each of
+	// those spawns is exactly as it was. It reads only memory, the row it
+	// is handed and the live link, and writes nothing: the activator asks
+	// it under its own lock too (convergeWorkerLocked).
+	LiveExecGate func(rt registry.Route, build string) error
 	// ObservePoll is how often the exit observer (unitproc.go) and a
 	// seed's cgroup-empty wait re-check unit state. 0: one second. A field
 	// so tests can shrink the wait without a package-global var shared
@@ -1348,7 +1363,13 @@ func (b *ExecBackend) startChildAt(ctx context.Context, rt registry.Route, sock 
 				return p, "", fmt.Errorf("%w; %w: kill generation %d after a failed health wait: %v", err, errGenUnproven, n, kerr)
 			}
 		}
-		return nil, "", err
+		// The handle goes back with the health error, as startUnitAt's does
+		// (P2-13). The leader's exit is not the end of what it started: with
+		// no g<n>, a process it forked lives on in carlos-exec@<host>, and
+		// the caller's failed-wake cleanup proves that cgroup empty before
+		// the lease goes (Task 15 fix round 1, ruling a; Astra IMPL-3 F6).
+		// The leader is already stopped, so the cleanup's Stop is a no-op.
+		return p, "", err
 	}
 	b.normalizeSocketMode(rt, sock, p)
 	return p, spawnVer, nil
@@ -1518,8 +1539,30 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 	// A staged spawn names its build from the attempt; the caller fills
 	// Gen.Build. Reading the live link here would name whatever root
 	// installed, not what this process runs.
+	//
+	// With LiveExecGate set (a declined box that honours failure records or
+	// hold-ran markers, Task 9), the live link is resolved ONCE here, path
+	// only, with no hash (release.ResolveLivePath, fix round 1 ruling 4b),
+	// the gate is asked about that build at the
+	// launch, and the staged file the link named is what is exec'd, not the
+	// link. So the build the gate passed is the build that runs: a repoint
+	// between the gate and the exec changes nothing, where exec'ing the link
+	// would run whatever it named by then (plan review #6). A link that
+	// cannot be resolved fails the wake, as a missing one does. With the gate
+	// nil this is today's read and today's exec of the link.
 	spawnVer := ""
-	if exe == "" {
+	var liveGate func() error
+	if exe == "" && b.LiveExecGate != nil {
+		id, err := release.ResolveLivePath(b.OptDir, host)
+		if err != nil {
+			if ctl != nil {
+				ctl.Close()
+			}
+			return nil, "", fmt.Errorf("%s: %w", host, err)
+		}
+		bin, spawnVer = id.StagedPath, id.Version
+		liveGate = func() error { return b.LiveExecGate(rt, id.Version) }
+	} else if exe == "" {
 		spawnVer, _ = b.LiveVersion(host)
 	}
 	// Spawned through the cgroup manager (nil-tolerant: no delegation means
@@ -1536,7 +1579,9 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 	// change during any of it. A refusal starts nothing; the manager drops
 	// the child cgroup and the error path below unbinds the listener, as for
 	// a failed spawn. With no gate on ctx (every live-link spawn) there is no
-	// hook and the spawn is exactly as it was.
+	// hook and the spawn is exactly as it was, unless LiveExecGate is set:
+	// then its check of the resolved build (liveGate) is the hook, asked at
+	// the same point.
 	cmd, settle, err := b.spawnInCgroupAtTier(rt, child, ownTier, tier, func() *exec.Cmd {
 		cmd := exec.Command(bin, "--socket", sock, "--db", dbPath)
 		cmd.Env = childEnv(childVars)
@@ -1547,7 +1592,7 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 		// that piping entails.
 		b.teeStd(cmd, rt)
 		return cmd
-	}, b.launchGate(ctx, host))
+	}, b.launchGateWith(ctx, host, liveGate))
 	if err != nil {
 		// The listener was bound before the spawn; nothing will ever answer on
 		// it now, so unbind it rather than leaving a live socket for a process
@@ -1728,7 +1773,22 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 	if b.launchHook != nil {
 		b.launchHook(rt.Host)
 	}
-	if err := runExecGate(ctx); err != nil {
+	err = runExecGate(ctx)
+	if err == nil && exe == nil && b.LiveExecGate != nil {
+		// A declined box that honours failure records or hold-ran markers
+		// (Task 9) asks about the build the live link names now, the one
+		// spawnVer read immediately above: the plan read the link before the
+		// lease and the restore, and root may have repointed it at a held
+		// build since.
+		//
+		// Accepted residual (Task 9 fix round 1, ruling 3; ledgered): the
+		// gate checks the version read above, before root's trampoline
+		// execs the link, and a repoint landing in between escapes it (the
+		// flat spawn execs the path it resolved instead). Closing it needs
+		// an expected identity on Control.Start, owed on #272.
+		err = b.LiveExecGate(rt, spawnVer)
+	}
+	if err != nil {
 		if gen != 0 {
 			_ = os.Remove(filepath.Join(p.dataDir, instancectl.GenLaunchFileName(gen)))
 		}
@@ -1753,7 +1813,9 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 	}
 	if gen != 0 && (err != nil || inv == "") {
 		if err == nil {
-			err = fmt.Errorf("%s exited before it was observed", unitName(instancectl.RoleRun, rt.Host, gen))
+			// The unit ran and exited before root observed it: the build
+			// crashed at its start (errStartedThenExited, ruling 206).
+			err = exitedUnobserved{unit: unitName(instancectl.RoleRun, rt.Host, gen)}
 		}
 		if kerr := b.killFailedGen(ctx, rt, gen); kerr != nil {
 			// Nothing is released: the generation may still be running.
@@ -1769,7 +1831,7 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 		// The server read the invocation after the start and found none:
 		// the unit already exited (plan 2 final review). Nothing is
 		// running, so there is nothing to stop; the wake failed.
-		return fail(markStartUncertain(fmt.Errorf("%s: %s exited before it was observed", rt.Host, unitName(instancectl.RoleRun, rt.Host, gen))))
+		return fail(markStartUncertain(fmt.Errorf("%s: %w", rt.Host, exitedUnobserved{unit: unitName(instancectl.RoleRun, rt.Host, gen)})))
 	}
 	started := tier
 	if started == (cgroup.Limit{}) {
@@ -2099,8 +2161,28 @@ func (b *ExecBackend) StartSidecar(ctx context.Context, rt registry.Route) (Proc
 //
 // This arm serves the LEGACY co-spawn only (see HasSidecar) — StartWorker is
 // the native spawn path for a standalone registry.Route.IsSidecar row.
+//
+// With LiveExecGate set (a declined box that honours failure records or
+// hold-ran markers; Task 9 fix round 1, ruling 1), the link is resolved once,
+// without hashing (release.ResolveLivePath), the gate is asked about that
+// build, and the file it resolved is exec'd, not the link. The legs leave a
+// held instance running on its old build while root repoints the link, and
+// every respawn of its sidecar (the wake tail, late attachment, the sweep's
+// supervision) comes through here: exec'ing the link would run the held
+// build beside it. A refusal starts nothing, and the supervisor's backoff
+// keeps the sidecar down. With the gate nil it is today's exec of the link.
 func (b *ExecBackend) startSidecarChild(ctx context.Context, rt registry.Route) (Proc, error) {
-	return b.startSidecarChildFrom(ctx, rt, b.liveLink(rt.Host))
+	if b.LiveExecGate == nil {
+		return b.startSidecarChildFrom(ctx, rt, b.liveLink(rt.Host))
+	}
+	id, err := release.ResolveLivePath(b.OptDir, rt.Host)
+	if err != nil {
+		return nil, fmt.Errorf("%s: sidecar: %w", rt.Host, err)
+	}
+	if err := b.LiveExecGate(rt, id.Version); err != nil {
+		return nil, err
+	}
+	return b.startSidecarChildFrom(ctx, rt, id.StagedPath)
 }
 
 // startSidecarChildFrom is startSidecarChild with the binary named. That is
@@ -2167,7 +2249,8 @@ func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra 
 // What it execs is a staged build BY PATH, never live/<host> (zero-downtime
 // deploys spec §7.9):
 //   - onto == nil (a wake, or a converge onto a new build): the live link is
-//     ensured, read ONCE, and the file it names is hashed and exec'd;
+//     ensured, read ONCE, and the file it names is hashed and exec'd, once
+//     LiveExecGate (when set) has passed its build;
 //   - onto != nil (a crash or max_run recycle): onto.StagedPath is checked
 //     against onto.Digest (release.VerifyStaged) and exec'd. A copy that has
 //     changed is refused with release.ErrStagedCopyChanged and nothing runs.
@@ -2178,7 +2261,11 @@ func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra 
 //
 // Between resolving that identity and the exec it runs ctx's before-exec hook
 // (runBeforeExec), through which the activator publishes the build first; a
-// hook error means nothing runs (ruling R19 item 3).
+// hook error means nothing runs (ruling R19 item 3). ctx's exec gate
+// (withExecGate), the caller's ownership check, is the cgroup manager's
+// before-start hook (launchGate), as a flat instance spawn's is: asked after
+// the cgroup's preparation and before each start attempt, and its refusal
+// starts nothing and comes back as it is (Astra R3 §5 item 4).
 //
 // A worker on a replica row passes replicaKeyGate as a seed does, with no
 // control socket, before that hook: its home's key, verified, or nothing
@@ -2198,6 +2285,17 @@ func (b *ExecBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, 
 			return nil, release.StagedIdentity{}, fmt.Errorf("worker %s: %w", rt.Host, err)
 		}
 		id = got
+		// A declined box that honours failure records or hold-ran markers
+		// (Task 9) asks about the build just resolved, which is the build
+		// exec'd (by its staged path), before it is published or anything is
+		// prepared. A refusal runs nothing and comes back as it is. A recycle
+		// onto the captured build (onto set) is no move onto the live link,
+		// and is not asked.
+		if b.LiveExecGate != nil {
+			if err := b.LiveExecGate(rt, id.Version); err != nil {
+				return nil, release.StagedIdentity{}, err
+			}
+		}
 	} else {
 		if err := release.VerifyStaged(*onto); err != nil {
 			return nil, release.StagedIdentity{}, fmt.Errorf("worker %s: not recycled onto %s: %w", rt.Host, onto.Version, err)
@@ -2239,12 +2337,18 @@ func (b *ExecBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, 
 	// of a tenant's app like any other. Bypassing it compiles and silently
 	// ships an uncapped process — the exact failure spawnInCgroup's own
 	// comment names.
-	cmd, settle, err := b.spawnInCgroup(rt, func() *exec.Cmd {
+	//
+	// Gated (spawnInCgroupGated): ownership can be lost while the cgroup is
+	// prepared or between a failed clone3 start and its PID-move retry, so
+	// the caller's gate is asked at each start, not once before all of it.
+	// With no gate on ctx (an unplanned wake's spawn passes none) launchGate
+	// is nil and this is spawnInCgroup exactly.
+	cmd, settle, err := b.spawnInCgroupGated(rt, func() *exec.Cmd {
 		cmd := exec.Command(id.StagedPath, argv...)
 		cmd.Env = childEnv(fileEnv)
 		b.teeStd(cmd, rt)
 		return cmd
-	})
+	}, b.launchGate(ctx, rt.Host))
 	if err != nil {
 		return nil, release.StagedIdentity{}, err
 	}
@@ -2311,6 +2415,18 @@ func (b *ExecBackend) startSidecarUnitFrom(ctx context.Context, rt registry.Rout
 		}
 		inv, err = gc.StartSidecarExe(ctx, rt.Host, tier.MemoryMax, *exe)
 	} else {
+		if b.LiveExecGate != nil {
+			// A declined box that honours failure records or hold-ran
+			// markers (Task 9 fix round 1, ruling 1): the build the live link
+			// names, asked right before root is asked to start the sidecar,
+			// as the nested instance start asks it (spawnUnitFrom), with the
+			// same residual: root's trampoline execs the link itself.
+			ver, _ := b.LiveVersion(rt.Host)
+			if gerr := b.LiveExecGate(rt, ver); gerr != nil {
+				logs.Close()
+				return nil, gerr
+			}
+		}
 		inv, err = b.Control.Start(ctx, rt.Host, instancectl.RoleSidecar, b.tier(rt).MemoryMax)
 	}
 	if err != nil {

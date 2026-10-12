@@ -20,6 +20,7 @@ import (
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rolloutwords"
@@ -1327,5 +1328,100 @@ func TestAFirstWakeWithTimeForAVerdictStillExecsB(t *testing.T) {
 	}
 	if ev := evs.wait(t, GenFellBack); ev.Failed.Version != "v2" || ev.Gen.Build != "v1" {
 		t.Fatalf("fallback event = %+v", ev)
+	}
+}
+
+// Astra R3 ruling 206 and plan review finding 9 (zdd-readiness Task 6): a
+// planned first wake whose nested start root accepted, with an uncertain
+// outcome, may have run its build. In hold mode that is always a failure of
+// the build (GenFailed, under the outcome fence), never a cancellation the
+// scheduler could boot the build again after. In overlap only a unit that
+// exited before it was observed (errStartedThenExited) is a proven crash at
+// the start, so it fails the build, and the good build boots in its place
+// only when the backend's kill proved the generation gone; unproven, the
+// wake serves nothing. Any other uncertain overlap start keeps its
+// GenCancelled with Executed and boots nothing. Each wake sends its token
+// exactly one terminal event. Before the fix both hold cases sent
+// GenCancelled and the proven overlap crash served nothing.
+func TestAPlannedWakeWhoseNestedStartIsUncertain(t *testing.T) {
+	unitFailed := errors.New("the unit failed to start")
+	// B (v2) is answered as the case says; the good build (v1) starts.
+	bAnswers := func(inv string, err error) func(instancectl.StagedExe) (string, error) {
+		return func(x instancectl.StagedExe) (string, error) {
+			if x.Version == "v2" {
+				return inv, err
+			}
+			return "inv-7", nil
+		}
+	}
+	unproven := errors.New("stop timed out")
+	for _, tc := range []struct {
+		name      string
+		mode      SwapMode
+		answer    func(instancectl.StagedExe) (string, error)
+		stopErr   error
+		want      GenEventKind
+		executed  bool // GenCancelled only
+		goodAsked bool // root was asked to start the good build, which serves
+	}{
+		{"hold, the unit exited before it was observed", ModeHold, bAnswers("", nil), nil, GenFailed, false, false},
+		{"hold, root's start failed", ModeHold, bAnswers("", unitFailed), nil, GenFailed, false, false},
+		{"overlap, the unit exited before it was observed, kill proven", ModeOverlap, bAnswers("", nil), nil, GenFellBack, false, true},
+		{"overlap, the unit exited before it was observed, kill unproven", ModeOverlap, bAnswers("", nil), unproven, GenFailed, false, false},
+		{"overlap, root's start failed, kill proven", ModeOverlap, bAnswers("", unitFailed), nil, GenCancelled, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newLaunchBackend(t, "nested", &fakeSwapBackend{fakeBackend: &fakeBackend{}})
+			b.ctl.exeAnswer, b.ctl.stopGenErr = tc.answer, tc.stopErr
+			dir := t.TempDir()
+			next := markerScript(t, dir, "v2", filepath.Join(t.TempDir(), "v2.ran"))
+			good := markerScript(t, dir, "v1", filepath.Join(t.TempDir(), "v1.ran"))
+			plan := WakePlan{Boot: next, Mode: tc.mode, FirstWake: true, Token: 7}
+			if tc.mode == ModeOverlap {
+				plan.Fallback = &good
+			}
+			a, evs := launchActivator(t, b, plan)
+			done, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
+			if tc.goodAsked {
+				if err != nil {
+					t.Fatalf("wake = %v, want the good build serving", err)
+				}
+				done()
+			} else if err == nil {
+				done()
+				t.Fatal("the wake served, want it failed with nothing serving")
+			}
+			ev := evs.wait(t, tc.want)
+			if ev.Token != 7 {
+				t.Fatalf("%s event = %+v, want the plan's token", tc.want, ev)
+			}
+			switch tc.want {
+			case GenFailed:
+				if ev.Failed.Version != "v2" {
+					t.Fatalf("failure event = %+v, want v2 failed", ev)
+				}
+			case GenFellBack:
+				if ev.Failed.Version != "v2" || ev.Gen.Build != "v1" {
+					t.Fatalf("fallback event = %+v, want v2 failed and v1 serving", ev)
+				}
+			case GenCancelled:
+				if ev.Executed != tc.executed {
+					t.Fatalf("cancellation = %+v, want Executed %v", ev, tc.executed)
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+			if k := evs.kinds(); len(k) != 1 {
+				t.Fatalf("events %v, want exactly one terminal event for the token", k)
+			}
+			b.ctl.mu.Lock()
+			var asked []string
+			for _, x := range b.ctl.got {
+				asked = append(asked, x.Version)
+			}
+			b.ctl.mu.Unlock()
+			if want := map[bool]int{true: 2, false: 1}[tc.goodAsked]; len(asked) != want || asked[0] != "v2" {
+				t.Fatalf("root was asked to start %v, want v2 first and %d start(s) in all", asked, want)
+			}
+		})
 	}
 }

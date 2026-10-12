@@ -163,6 +163,12 @@ func claimMoveLaunchSource(backend *activator.ExecBackend) func(context.Context,
 		if err != nil {
 			return ClaimServingLaunch{}, moves.EnvReport{}, err
 		}
+		// A declined box's launch gate, as for a claims-backed wake (Task 9
+		// fix round 1, ruling 4c): a moves launch execs the snapshot's bytes
+		// too. Nil, and nothing read, on every other box.
+		if err := declinedClaimGate(backend.OptDir, rt, snapshot); err != nil {
+			return ClaimServingLaunch{}, moves.EnvReport{}, err
+		}
 		env, _, err := backend.LaunchEnvironment(rt)
 		if err != nil {
 			return ClaimServingLaunch{}, moves.EnvReport{}, err

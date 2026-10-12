@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -40,6 +41,32 @@ func ExecName(host string) string { return execPrefix + host }
 // exec cgroups: the carlos-exec@ prefix with a non-empty host after it.
 func IsExecName(name string) bool {
 	return strings.HasPrefix(name, execPrefix) && len(name) > len(execPrefix)
+}
+
+// The claim containment groups' host names: claim-<id>.local, where id is
+// the hex digest internal/host derives from the claim's fence target. This
+// is the ONE definition of the format (final review round 1, merge item 8):
+// internal/host builds names with ClaimContainmentName, and the retaining
+// setup (SetupRetaining), which runs flag off too, recognises them with
+// IsClaimContainment, so the two cannot drift apart.
+const (
+	claimContainmentPrefix = "claim-"
+	claimContainmentSuffix = ".local"
+)
+
+// ClaimContainmentName is the containment group host name for a claim whose
+// identity digest is id (hex).
+func ClaimContainmentName(id string) string {
+	return claimContainmentPrefix + id + claimContainmentSuffix
+}
+
+// IsClaimContainment reports whether name is a claim containment group's:
+// its host name (ClaimContainmentName) or its exec cgroup's directory name
+// (ExecName of one).
+func IsClaimContainment(name string) bool {
+	host := strings.TrimPrefix(name, execPrefix)
+	return strings.HasPrefix(host, claimContainmentPrefix) && strings.HasSuffix(host, claimContainmentSuffix) &&
+		len(host) > len(claimContainmentPrefix)+len(claimContainmentSuffix)
 }
 
 // Limit is what Start writes into a host's cgroup before the child lands
@@ -147,6 +174,28 @@ type Manager struct {
 	// started normally then moved by PID. A filter is static for the life of
 	// the process, so retrying the syscall on every spawn buys nothing.
 	fallback atomic.Bool
+	// locks holds each host's start lock (hostLock), made on first use.
+	locksMu sync.Mutex
+	locks   map[string]*sync.Mutex
+}
+
+// hostLock is host's start lock. A start holds it while it checks for, and
+// removes, a cgroup of the host that took cgroup.kill (freshen, amadan
+// #272), so two starts of one host never both remove one. It is the
+// innermost lock: nothing is taken while it is held, and it is never held
+// across a before-start hook or a clone3.
+func (m *Manager) hostLock(host string) *sync.Mutex {
+	m.locksMu.Lock()
+	defer m.locksMu.Unlock()
+	if m.locks == nil {
+		m.locks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := m.locks[host]
+	if !ok {
+		mu = &sync.Mutex{}
+		m.locks[host] = mu
+	}
+	return mu
 }
 
 // Root is the delegated subtree's path — the sampler's third scan root.
@@ -226,8 +275,13 @@ func setupAt(root string, logf func(string, ...any), retain bool) (*Manager, err
 	// 4. Sweep per-host dirs a previous agent left behind — empty after a
 	// restart killed their members. rmdir refuses a non-empty dir, which is
 	// exactly the tolerance we want.
+	// A retaining setup keeps them, and marks the empty ones instead, so a
+	// cgroup an earlier run killed and kept is made fresh before anything
+	// spawns into it (amadan #272, seedKilled).
 	if !retain {
 		m.sweepStale()
+	} else {
+		m.seedKilled()
 	}
 	return m, nil
 }
@@ -262,6 +316,12 @@ func (m *Manager) sweepStale() {
 		}
 	}
 }
+
+// ErrKilledCgroupKept is a start refused because the cgroup it would spawn
+// into took cgroup.kill and could not be removed and made fresh first
+// (amadan #272). Spawning into it anyway would have the kernel SIGKILL the
+// child at once, so nothing is started.
+var ErrKilledCgroupKept = errors.New("cgroup: a cgroup that took cgroup.kill could not be made fresh before a spawn")
 
 // startCmd is Start's spawn seam — a package var so the clone3 refusal
 // path is testable without a seccomp filter in the loop.
@@ -304,9 +364,17 @@ func (m *Manager) Start(host string, limit Limit, build func() *exec.Cmd) (*exec
 // preparation as a failed start does (the cgroup dir this spawn would have
 // used is removed if empty), and comes back as before's own error, never
 // joined with an earlier start's. A nil before is Start exactly.
+//
+// A host cgroup that took cgroup.kill (KillHost keeps it) is removed and
+// made again before anything is spawned into it, and a start whose killed
+// cgroup will not go is refused with ErrKilledCgroupKept, never run
+// unaccounted (amadan #272, freshen).
 func (m *Manager) StartGated(host string, limit Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, error) {
 	if m == nil {
 		return startPlain(build, before)
+	}
+	if err := m.freshen(host, m.hostDir(host)); err != nil {
+		return nil, err
 	}
 	return m.startIn(host, m.hostDir(host), limit, build, before)
 }
@@ -508,5 +576,5 @@ func (m *Manager) CleanupHost(host string) {
 	if m == nil {
 		return
 	}
-	_ = os.Remove(m.hostDir(host))
+	_ = removeEmptyDir(m.hostDir(host))
 }

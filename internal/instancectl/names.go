@@ -127,7 +127,13 @@ func ParseGenInstance(s string) (iid string, n uint64, ok bool) {
 
 // GenUnitName is carlos-instance-gen@<Escape(GenInstance(host, n))>.service.
 func GenUnitName(host string, n uint64) string {
-	return UnitPrefixGen + Escape(GenInstance(host, n)) + ".service"
+	return GenUnitNameOf(provision.InstanceID(host), n)
+}
+
+// GenUnitNameOf is GenUnitName keyed by the instance ID, for a name read
+// back from a generation's files (ParseGenKey), where no host is known.
+func GenUnitNameOf(iid string, n uint64) string {
+	return UnitPrefixGen + Escape(iid+":"+strconv.FormatUint(n, 10)) + ".service"
 }
 
 // ParseGenUnitName recognises a generation unit and returns its ESCAPED
@@ -151,6 +157,18 @@ func ParseGenUnitName(unit string) (esc string, n uint64, ok bool) {
 func GenKeyOf(iid string, n uint64) string { return iid + "@" + strconv.FormatUint(n, 10) }
 
 func GenKey(host string, n uint64) string { return GenKeyOf(provision.InstanceID(host), n) }
+
+// ParseGenKey is GenKeyOf's inverse, under ParseGenInstance's rules: n is
+// canonical decimal and never 0, and iid is non-empty and holds no '@',
+// ':', '/' or NUL. A host's own directory under the exe root has no '@',
+// so it is never a generation key.
+func ParseGenKey(key string) (iid string, n uint64, ok bool) {
+	i := strings.LastIndexByte(key, '@')
+	if i <= 0 || strings.ContainsRune(key[:i], '@') {
+		return "", 0, false
+	}
+	return ParseGenInstance(key[:i] + ":" + key[i+1:])
+}
 
 // GenLogSocket is the generation's run log socket:
 // /run/carlos/logs/<GenKey>.run.sock.

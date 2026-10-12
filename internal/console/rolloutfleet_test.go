@@ -190,6 +190,54 @@ func TestAnUnrelatedUnreadableFleetDoesNotMakeTheListIncomplete(t *testing.T) {
 	}
 }
 
+// Astra plan 6 R3: an unreadable record must never drop its fleet from the
+// completeness check. The record's host sits on fleet/pi, whose only
+// snapshot is unreadable too. The readable record is on the platform, so
+// without the fix no fleet is relevant and the list would claim to be
+// complete, sending the deploy watch to poll URLs it must not poll.
+func TestAnUnreadableRecordKeepsEveryFleetInTheCompletenessCheck(t *testing.T) {
+	fx := newConsoleFixture(t)
+	const piHost = "pi-host.example.test"
+	placedRecord(t, fx, "kass", heldHost, "ie")
+	placedRecord(t, fx, "kass", piHost, registry.PlacementTarget("pi"))
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	if err := reg.UpsertFleet(registry.Fleet{Name: "pi", Account: fx.sqid, Bucket: "pi-bucket"}); err != nil {
+		t.Fatal(err)
+	}
+	box := status.CollectBox(nil, status.Probes{MachineID: "box1"}, time.Now())
+	box.Metrics = &status.BoxMetrics{RouteVersions: map[string]string{heldHost: "v1"}}
+	if err := status.WriteBox(context.Background(), fx.rel, box); err != nil {
+		t.Fatal(err)
+	}
+	token := cliToken(t, fx, "paul@keymail.dev", "code-unreadable-record")
+
+	// Both readable and complete first: the platform record's fleet set is
+	// empty, but the pi record is placed on pi, whose snapshot is fine.
+	if _, incomplete := listRollout(t, fx, token, "kass", heldHost); incomplete {
+		t.Fatal("a healthy app was reported incomplete before anything was broken")
+	}
+
+	// Now the pi record and the pi snapshot both go unreadable.
+	key := provision.RecordKey(release.OpsAccount, "kass", piHost)
+	_, etag, err := fx.rel.Get(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(), key, []byte("{not json"), etag); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(), "fleets/pi/status/boxes/broken.json", []byte("{not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, incomplete := listRollout(t, fx, token, "kass", heldHost); !incomplete {
+		t.Fatal("an unreadable record dropped its fleet from the completeness check")
+	}
+}
+
 // The fleets that could hold an app's reports: where its records are placed,
 // and both ends of a move in flight. A platform region names none.
 func TestRecordFleetsNamesPlacementsAndMoveEnds(t *testing.T) {

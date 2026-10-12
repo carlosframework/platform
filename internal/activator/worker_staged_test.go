@@ -58,6 +58,11 @@ func (b *stagedFake) StartWorkerStaged(ctx context.Context, rt registry.Route, e
 	if err := runBeforeExec(ctx, id); err != nil {
 		return nil, release.StagedIdentity{}, err
 	}
+	// And the caller's exec gate at the start, after the publication (Astra
+	// R3 §5 item 4): ExecBackend asks it at the cgroup manager's start.
+	if err := runExecGate(ctx); err != nil {
+		return nil, release.StagedIdentity{}, err
+	}
 	p, ver, err := b.fakeBackend.StartWorker(ctx, rt, env)
 	if err != nil {
 		return p, release.StagedIdentity{}, err

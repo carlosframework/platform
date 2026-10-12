@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -422,6 +424,121 @@ func TestSweepRemovesTheFilesOfAnInactiveGeneration(t *testing.T) {
 	}
 	if dropIn, exe := genFilesPresent(t, s, dropins); dropIn || exe {
 		t.Errorf("leftovers of an inactive generation survived the sweep: drop-in %v exe %v", dropIn, exe)
+	}
+}
+
+// Task 15 (Astra IMPL-2-R2 residual 4): a generation can leave only its
+// executable directory under ExeRoot, when its drop-in went and the exe's
+// removal failed (removeGenFiles ignores errors). The sweep listed only
+// DropInDir, so that leftover stayed in /run for good. It now walks
+// ExeRoot too, with the same checks: the unit inactive or failed, its
+// cgroup empty, and no start of it under way. A host's own directory (no
+// '@') and a name that is not a generation key are never touched.
+func TestSweepRemovesAnExeOnlyGenerationLeftover(t *testing.T) {
+	ctl := genCtl()
+	s, sock, dropins := genServer(t, ctl)
+	if err := s.ensureGenExe(genHost, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ensureHostExe(genHost); err != nil {
+		t.Fatal(err)
+	}
+	odd := []string{genHost + "@0", genHost + "@x", "@7", genHost + "@07"}
+	for _, name := range odd {
+		if err := os.Mkdir(filepath.Join(s.ExeRoot, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := NewClient(sock).Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ctl.joined(), "show -p ActiveState --value "+genUnit) {
+		t.Errorf("the exe-only leftover's unit state was not checked:\n%s", ctl.joined())
+	}
+	if dropIn, exe := genFilesPresent(t, s, dropins); dropIn || exe {
+		t.Errorf("an exe-only leftover of an inactive generation survived the sweep: drop-in %v exe %v", dropIn, exe)
+	}
+	if _, err := os.Stat(filepath.Join(s.ExeRoot, GenKey(genHost, 7))); err == nil {
+		t.Error("the generation's exe directory is still there")
+	}
+	if _, err := os.Lstat(filepath.Join(s.ExeRoot, genHost, "app")); err != nil {
+		t.Errorf("the host's own exe directory was touched: %v", err)
+	}
+	for _, name := range odd {
+		if _, err := os.Stat(filepath.Join(s.ExeRoot, name)); err != nil {
+			t.Errorf("%s, not a generation key, was removed: %v", name, err)
+		}
+	}
+}
+
+// Task 15 fix round 1 (d): a leftover the sweep cannot remove is logged as
+// not removed, with the removal's error. removeGenFiles dropped every
+// error, so the sweep logged "removed the files of" over an exe directory
+// still on disk.
+func TestSweepLogsAnExeLeftoverItCouldNotRemove(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root removes from a read-only directory")
+	}
+	var (
+		mu     sync.Mutex
+		logged []string
+	)
+	ctl := genCtl()
+	exe := t.TempDir()
+	s, _ := serveOnSocket(t, ctl, func(s *Server) {
+		s.DropInDir, s.ExeRoot = t.TempDir(), exe
+		s.Logf = func(f string, a ...any) {
+			mu.Lock()
+			logged = append(logged, fmt.Sprintf(f, a...))
+			mu.Unlock()
+		}
+	})
+	if err := s.ensureGenExe(genHost, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(exe, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(exe, 0o755) })
+	s.sweepGenLeftovers(context.Background(), nil)
+	if _, err := os.Stat(filepath.Join(exe, GenKey(genHost, 7))); err != nil {
+		t.Fatalf("the fixture's exe directory went after all: %v", err)
+	}
+	mu.Lock()
+	all := strings.Join(logged, "\n")
+	mu.Unlock()
+	if strings.Contains(all, "removed the files of "+genUnit) {
+		t.Errorf("the sweep logged a removal that failed:\n%s", all)
+	}
+	if !strings.Contains(all, "could not remove the files of "+genUnit) || !strings.Contains(all, "permission denied") {
+		t.Errorf("the sweep did not log the failed removal and its error:\n%s", all)
+	}
+}
+
+// An exe-only leftover is kept while its unit is not proven gone (active,
+// or its cgroup populated) and while a start of that unit is preparing it:
+// the start lays the exe out before it writes the drop-in, so for a moment
+// a live start looks exactly like an exe-only leftover.
+func TestSweepKeepsAnExeOnlyGenerationNotProvenGone(t *testing.T) {
+	for name, setup := range map[string]func(*fakeCtl, *Server){
+		"active":    func(c *fakeCtl, _ *Server) { c.answers["show -p ActiveState --value"] = "active\n" },
+		"populated": func(_ *fakeCtl, s *Server) { populateGenCgroup(t, s) },
+		"starting":  func(_ *fakeCtl, s *Server) { s.markGenStarting(genUnit, true) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctl := genCtl()
+			s, sock, _ := genServer(t, ctl)
+			setup(ctl, s)
+			if err := s.ensureGenExe(genHost, 7); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := NewClient(sock).Sweep(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(s.ExeRoot, GenKey(genHost, 7))); err != nil {
+				t.Errorf("the exe of a generation not proven gone was removed: %v", err)
+			}
+		})
 	}
 }
 

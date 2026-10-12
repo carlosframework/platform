@@ -3,9 +3,11 @@ package rollout
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,7 +32,10 @@ import (
 // runs the real scheduler.execute and scheduler.done on a goroutine of its
 // own, handed off so that exactly one goroutine runs at any moment: a seed is
 // one deterministic interleaving, and every invariant check sees a state no
-// transition is halfway through.
+// transition is halfway through. An ordinary wake's healthy event may reach
+// the agent some steps after its generation serves (sim.late), and one seed
+// in four keeps its failure book on disk, where windows of failing saves
+// open and close (sim.fault).
 //
 // The invariants, checked against the model's own ground truth (what it
 // promoted, what failed, what it retried), never against the book:
@@ -44,8 +49,11 @@ import (
 //     the one refusal it allows, and spec §8.5's bootstrap rule exempts an
 //     instance with no good build. An instance where a hold build ran
 //     without passing (the hold-ran marker, final review wave 2, N2) is
-//     restricted, not failed: its wakes may boot that build whatever record
-//     blocks it, may be refused, and carry no fallback (I5 is its rule).
+//     restricted, not failed: its wakes carry no fallback, and may be
+//     refused for a build a record holds for it (the marked build included:
+//     the marker lifts no record, Astra R3 N7) or for its installed good
+//     build until a signed rollback lifts the marker (ruling 205). I5 is the
+//     restriction's own rule.
 //   - I2: swap_concurrency is never exceeded.
 //   - I3: a failure record never blocks an instance already serving that
 //     build. With capacity free, its restart and config attempts onto that
@@ -60,7 +68,32 @@ import (
 //     first wake ended with no verdict after its exec), no wake of that
 //     instance boots its good build in place of another installed build,
 //     as a recovery or a fallback, until the instance records a good build
-//     or a host retry names it (spec §6.4).
+//     from an execution that began after the hold build ran (Astra R3 N6)
+//     or a host retry names it (spec §6.4). A Pass may also lift the
+//     restriction, but only on rollback evidence (ruling 205): the
+//     instance's installed build is its good build, and its channel's
+//     pointer names that build signed after the execution that ran the hold
+//     build started (its dispatch, or its wake's plan). A marker the Pass
+//     cleared without it is an I5 violation. (The book is read here only to
+//     see what the Pass cleared; the evidence is the model's.) When the
+//     marked build is itself the installed good build, it boots under the
+//     marked-build rule, and I1 requires its wake to boot. A good write
+//     that clears a marker the model's restriction still stands for (one
+//     set after the write's execution began) is an I5 violation at the
+//     write (goodWrite).
+//   - I6: every execution's intent (Task 5) ends with its outcome: once the
+//     run has drained, an intent stands only for a first wake still in
+//     flight, and it is that wake's.
+//   - I7: a retry is never undone by an outcome that began before it
+//     (ruling 191, plan review finding 3): a host's `carlos instances
+//     retry` stands in the record until that host fails the build again in
+//     a later execution, and a record a re-signed pointer cleared is
+//     neither written again nor its adoption cohort halted again but by a
+//     failure of an execution that began after the clear.
+//   - I8: a failure outlives an agent restart even when no save of the book
+//     lands (Task 5, F5): at every failure, before the code records it, an
+//     agent opening the book from disk holds the build for the instance,
+//     and holds it down when the failure does.
 //
 // Seeds: ROLLOUT_SIM_SEEDS (default 200; the per-revision sweep is 3000).
 // ROLLOUT_SIM_SEED=<n> replays one seed. The production code iterates some
@@ -83,11 +116,11 @@ func TestSimInvariants(t *testing.T) {
 		}
 		first, last = n, n+1
 	}
-	opt := t.TempDir()
+	opt, books := t.TempDir(), t.TempDir()
 	staged := map[string]bool{}
 	failed := 0
 	for seed := first; seed < last; seed++ {
-		v := runSimSeed(seed, opt, staged, simSteps)
+		v := runSimSeed(seed, opt, books, staged, simSteps)
 		if v == nil {
 			continue
 		}
@@ -126,9 +159,15 @@ type simFailure struct {
 	trace []string
 }
 
-func runSimSeed(seed int64, opt string, staged map[string]bool, steps int) (out *simFailure) {
+func runSimSeed(seed int64, opt, books string, staged map[string]bool, steps int) (out *simFailure) {
 	var s *sim
 	defer func() {
+		if s != nil && s.dir != "" {
+			// Writable again, so the seed's book can go (and t.TempDir's
+			// own cleanup never meets a read-only directory).
+			os.Chmod(s.dir, 0o700)
+			os.RemoveAll(s.dir)
+		}
 		r := recover()
 		if r == nil {
 			return
@@ -146,7 +185,7 @@ func runSimSeed(seed int64, opt string, staged map[string]bool, steps int) (out 
 			out = &simFailure{line: fmt.Sprintf("crash at seed %d step %d: %v\n%s", seed, step, r, debug.Stack()), trace: trace}
 		}
 	}()
-	s = newSim(seed, opt, staged)
+	s = newSim(seed, opt, books, staged)
 	s.run(steps)
 	return nil
 }
@@ -180,6 +219,10 @@ type simHost struct {
 	plan      activator.WakePlan
 	planRoute registry.Route
 	wakeStart time.Time
+	// planAt is when the plan the wake runs was made (the first plan, or
+	// its replan at the exec): the start of its execution, which a hold-ran
+	// marker the wake leaves is stamped with (ruling 205).
+	planAt    time.Time
 	stamp     time.Time
 	failLater bool // observing: the build exits inside its observation
 	// underMark: the wake's plan was made while a hold-ran restriction
@@ -202,10 +245,21 @@ type simSwap struct {
 	newest  func(string) uint64
 	release chan struct{}
 	stamp   time.Time // the FailedUnder the model expects
+	// started is when the attempt was dispatched (scheduler.execute's
+	// d.Started): the At of a hold-ran marker it leaves (ruling 205).
+	started time.Time
 	// Set by finishSwap for the I3 record check: whether the instance
 	// serves the attempt's build, and the book's record for it beforehand.
 	serves bool
 	before string
+}
+
+// simLate is a healthy event on its way (sim.late): the event, and the
+// start of the wake's execution (its plan), which the model's good write
+// is ordered by.
+type simLate struct {
+	ev    activator.GenEvent
+	start time.Time
 }
 
 type simEvent struct {
@@ -252,23 +306,75 @@ type sim struct {
 	exempt     map[string]map[string]bool
 	heldDown   map[string]map[string]bool
 	// holdRan is the hold-ran restriction per host: the hold build that ran
-	// there without passing, until the host records a good build (goodAt)
-	// or a host retry names it.
-	holdRan map[string]string
+	// there without passing, until the host records a good build (goodAt),
+	// a host retry names it, or a Pass lifts it on rollback evidence.
+	// holdRanAt is the start of the execution that set it (an attempt's
+	// dispatch, a planned wake's plan; Task 3 fix round 1), which a rollback
+	// pointer must be newer than.
+	holdRan   map[string]string
+	holdRanAt map[string]time.Time
+	// holdRanSet is when the restriction was last set (the step), which a
+	// good write must come after the start of: a good build whose execution
+	// began before a hold build ran on the host never lifts the restriction
+	// (Astra R3 N6).
+	holdRanSet map[string]time.Time
+	// Retry ordering (ruling 191). retryAt is each host's latest `carlos
+	// instances retry` of a build, clearedAt the latest Pass that cleared a
+	// build's record on a `carlos promote --retry` pointer. A failure of an
+	// execution that started before either is stale: it changes nothing a
+	// retry cleared and holds nothing down.
+	retryAt   map[string]map[string]time.Time
+	clearedAt map[string]time.Time
+	// failedAt is when each build last failed in an execution that began
+	// after every retry of it (a failure the retry ordering lets stand): I7
+	// reads it against clearedAt.
+	failedAt map[string]time.Time
+
+	// The book on disk (I8): one seed in four keeps the failure book in a
+	// directory of its own, and fault makes that directory read-only for
+	// a while, so every save fails as a full or broken disk would. fr draws
+	// the fault windows, apart from r, so the seeds that keep their book in
+	// memory run exactly the schedules they ran before I8 existed.
+	dir   string
+	fault bool
+	fr    *rand.Rand
+
+	// late holds an ordinary wake's healthy event (GenHealthy, not a first
+	// wake) that the activator has not yet delivered, per host: its
+	// generation serves, and its good write waits for the event (Astra R3
+	// N6). Such a wake has no intent, so an adoption may run on the host
+	// meanwhile; a hold one that fails leaves a marker the late write must
+	// not clear (I5).
+	late map[string]simLate
 
 	swaps    map[string]*simSwap
 	events   chan simEvent
 	draining bool
 }
 
-func newSim(seed int64, opt string, staged map[string]bool) *sim {
+func newSim(seed int64, opt, books string, staged map[string]bool) *sim {
 	s := &sim{r: rand.New(rand.NewSource(seed)), seed: seed, now: t0, opt: opt, staged: staged,
 		book: &FailureBook{}, rows: &fakeRoutes{rows: map[string]registry.Route{}},
 		byName: map[string]*simHost{}, channels: [2]string{"", "beta"},
 		pointers: map[string]release.ChannelPointer{}, builds: map[string]*simBuild{},
 		lastStamp: map[string]time.Time{}, lastSigned: map[string]time.Time{}, failedEver: map[string]bool{},
 		exempt: map[string]map[string]bool{}, heldDown: map[string]map[string]bool{}, holdRan: map[string]string{},
-		swaps: map[string]*simSwap{}, events: make(chan simEvent)}
+		holdRanAt: map[string]time.Time{}, holdRanSet: map[string]time.Time{}, retryAt: map[string]map[string]time.Time{},
+		clearedAt: map[string]time.Time{}, failedAt: map[string]time.Time{}, late: map[string]simLate{}, swaps: map[string]*simSwap{},
+		events: make(chan simEvent)}
+	if seed%4 == 3 && os.Geteuid() != 0 {
+		// Root writes into a read-only directory, so it gets no faults.
+		dir, err := os.MkdirTemp(books, "book")
+		if err != nil {
+			panic(simCrash{msg: "make the book's directory: " + err.Error()})
+		}
+		s.dir = dir
+		if s.book, err = OpenFailureBook(dir); err != nil {
+			panic(simCrash{msg: "open the book: " + err.Error()})
+		}
+		s.fr = rand.New(rand.NewSource(seed*7919 + 1))
+	}
+	s.book.now = func() time.Time { return s.now }
 	s.hold = s.r.Intn(4) == 0
 	s.concurrency = 1 + s.r.Intn(3)
 	s.addBuild("b0", &simBuild{})
@@ -393,12 +499,27 @@ func (s *sim) expectHold(build string) bool {
 	return s.hold || s.builds[build].holdDemand
 }
 
-// failure is the ground truth of a build that ran and failed on host.
-func (s *sim) failure(build, host string, stamp time.Time, heldDown bool) {
+// failure is the ground truth of a build that ran and failed on host, in the
+// execution that started at start. One that started before a retry of the
+// build since (the host's, or a Pass's clear on a re-signed pointer) is
+// stale (ruling 191): it stands for nothing the retry cleared, and a
+// hold-down it would have made leaves the hold-ran restriction instead (the
+// hold build ran against the database; Task 4 fix round 1). A restriction a
+// run leaves without a hold-down is the caller's, as for any run.
+func (s *sim) failure(build, host string, stamp time.Time, heldDown bool, start time.Time) {
+	if !start.IsZero() && (start.Before(s.retryAt[host][build]) || start.Before(s.clearedAt[build])) {
+		s.logf("ground truth: %s failed on %s in an execution started at %s, before a retry of it: stale", build, host, start.Sub(t0))
+		if heldDown {
+			s.holdRanOn(s.byName[host], build, start)
+		}
+		return
+	}
+	s.checkI8(build, host, heldDown)
 	if stamp.IsZero() {
 		stamp = s.now
 	}
 	s.failedEver[build] = true
+	s.failedAt[build] = s.now
 	if stamp.After(s.lastStamp[build]) {
 		s.lastStamp[build] = stamp
 	}
@@ -410,6 +531,87 @@ func (s *sim) failure(build, host string, stamp time.Time, heldDown bool) {
 		s.heldDown[host][build] = true
 	}
 	s.logf("ground truth: %s failed on %s (stamp %s, held down %v)", build, host, stamp.Sub(t0), heldDown)
+}
+
+// diskFault opens or closes a window in which every save of the book fails
+// (I8), for a seed whose book is on disk: its directory is made read-only,
+// so WriteFileAtomic cannot create its temp file there.
+func (s *sim) diskFault() {
+	if s.dir == "" {
+		return
+	}
+	switch {
+	case !s.fault && s.fr.Intn(10) == 0:
+		s.fault = true
+	case s.fault && s.fr.Intn(4) == 0:
+		s.fault = false
+	default:
+		return
+	}
+	mode := os.FileMode(0o700)
+	if s.fault {
+		mode = 0o500
+	}
+	if err := os.Chmod(s.dir, mode); err != nil {
+		panic(simCrash{msg: "the book's directory: " + err.Error()})
+	}
+	s.logf("disk: saves of the failure book now fail: %v", s.fault)
+}
+
+// checkI8 is I8 at a failure of build on host, called before the code has
+// written it: an agent restarting now must still find it. The restart is
+// simulated by a second book opened from the disk as the agent opens it at
+// startup (OpenFailureBook, which turns intents into records). It must hold
+// build for host, and hold host down when the failure does. Only the
+// execution's intent, saved before the build ran (Task 5, F5), can carry
+// that across a window in which every save fails.
+func (s *sim) checkI8(build, host string, heldDown bool) {
+	if s.dir == "" {
+		return
+	}
+	b, err := OpenFailureBook(s.dir)
+	if err != nil {
+		panic(simCrash{msg: "reopen the book: " + err.Error()})
+	}
+	if !b.Blocks("bab", "blog", build, host, false) || (heldDown && !b.HeldDown("bab", "blog", build, host)) {
+		violate("I8", "%s failed on %s (held down %v), and an agent restarting now would not hold it there (saves failing: %v)", build, host, heldDown, s.fault)
+	}
+}
+
+// checkI7 is I7 after every step, against the model's retries: a failure of
+// an execution that began before a retry never takes the retry back.
+//   - A `carlos instances retry` of host for build b (exempt) stands until
+//     host fails b again in an execution that began after it (failure
+//     deletes exempt) or b's record goes: the record still lists host as
+//     retried.
+//   - A record a re-signed pointer cleared (clearedAt) is written again, and
+//     b's adoption cohort is halted again, only by a failure of an execution
+//     that began after the clear (failedAt). A stale one's halt is caught
+//     here before the next Pass's liftClearedHalts could hide it.
+func (s *sim) checkI7() {
+	for _, b := range sortedKeys(s.clearedAt) {
+		if !s.failedAt[b].Before(s.clearedAt[b]) {
+			continue
+		}
+		if r, ok := s.book.Lookup("bab", "blog", b); ok {
+			violate("I7", "%s's record, cleared by a re-signed pointer at %s, stands again with no failure begun after the clear: %+v",
+				b, s.clearedAt[b].Sub(t0), r)
+		}
+		s.sched.mu.Lock()
+		c := s.sched.q.cohorts[cohortKey(b, classAdopt)]
+		halted := c != nil && c.halted
+		s.sched.mu.Unlock()
+		if halted {
+			violate("I7", "%s's cohort, reopened by a re-signed pointer at %s, is halted again with no failure begun after the clear", b, s.clearedAt[b].Sub(t0))
+		}
+	}
+	for _, host := range sortedKeys(s.exempt) {
+		for _, b := range sortedKeys(s.exempt[host]) {
+			if r, ok := s.book.Lookup("bab", "blog", b); ok && !slices.Contains(r.Retried, host) {
+				violate("I7", "%s's retry of %s was taken back with no failure there begun after it: %+v", host, b, r)
+			}
+		}
+	}
 }
 
 func (s *sim) stands(build string) bool {
@@ -456,6 +658,9 @@ func (f simAct) ReplaceWorker(context.Context, activator.Attempt, *release.Stage
 
 func (f simAct) PublishHeldServing(string) {}
 
+// EffectiveMode: the simulation has no foreign-layout rows.
+func (f simAct) EffectiveMode(_ string, m activator.SwapMode) activator.SwapMode { return m }
+
 // finishSwap is the modelled Swap's end (plan 3), run on the attempt's
 // goroutine while the simulation waits: the re-check against newest, then
 // the build's health, then the switch. It is one transition: nothing else
@@ -478,7 +683,7 @@ func (s *sim) finishSwap(sw *simSwap) activator.SwapResult {
 			if a.Mode == activator.ModeHold {
 				h.phase, h.gen = simAsleep, activator.Gen{}
 				if !sw.serves {
-					s.holdRanOn(h, a.Build)
+					s.holdRanOn(h, a.Build, sw.started)
 				}
 			}
 		}
@@ -506,11 +711,11 @@ func (s *sim) finishSwap(sw *simSwap) activator.SwapResult {
 		}
 		s.logf("swap %s %s %s (%s): %s", a.Host, a.Cause, a.Build, a.Mode, res.Outcome)
 		if fresh {
-			s.failure(a.Build, a.Host, sw.stamp, res.Outcome == activator.SwapDown)
+			s.failure(a.Build, a.Host, sw.stamp, res.Outcome == activator.SwapDown, sw.started)
 		}
 		if res.Outcome == activator.SwapFailed && a.Mode == activator.ModeHold && !sw.serves {
 			// A hold adoption that ran, failed and was not held down.
-			s.holdRanOn(h, a.Build)
+			s.holdRanOn(h, a.Build, sw.started)
 		}
 		return res
 	}
@@ -524,7 +729,7 @@ func (s *sim) finishSwap(sw *simSwap) activator.SwapResult {
 	}
 	g := s.newGen(release.StagedIdentity{Version: a.Build, StagedPath: a.StagedPath, Digest: a.Digest, Demand: a.Demand})
 	h.phase, h.gen = simAwake, g
-	s.goodAt(h, a.Build)
+	s.goodAt(h, a.Build, sw.started)
 	h.served[a.Build] = true
 	res.Outcome, res.Gen = activator.SwapDone, g
 	s.logf("swap %s %s %s (%s): done", a.Host, a.Cause, a.Build, a.Mode)
@@ -571,6 +776,8 @@ func (s *sim) launch(d dispatch) {
 		return
 	}
 	ev.swap.stamp = stamp
+	// execute ran up to Swap within this step, so its dispatch time is now.
+	ev.swap.started = s.now
 	s.swaps[d.ID.Host] = ev.swap
 	s.logf("launch %s %s %s rev %d canary %v class %d", d.ID.Host, d.ID.Cause, d.ID.Build, d.SchedRev, d.Canary, d.Class)
 }
@@ -578,6 +785,10 @@ func (s *sim) launch(d dispatch) {
 func (s *sim) run(steps int) {
 	for s.step = 0; s.step < steps; s.step++ {
 		s.now = s.now.Add(time.Duration(1+s.r.Intn(3)) * time.Second)
+		s.diskFault()
+		if hosts := sortedKeys(s.late); len(hosts) > 0 && s.r.Intn(12) == 0 {
+			s.deliverLate(hosts[s.r.Intn(len(hosts))])
+		}
 		switch k := s.r.Intn(26); {
 		case k < 2:
 			s.promote()
@@ -609,6 +820,7 @@ func (s *sim) run(steps int) {
 			s.restage()
 		}
 		s.checkI2()
+		s.checkI7()
 	}
 	s.draining = true
 	for _, host := range sortedKeys(s.swaps) {
@@ -617,6 +829,10 @@ func (s *sim) run(steps int) {
 		close(sw.release)
 		s.await()
 	}
+	for _, host := range sortedKeys(s.late) {
+		s.deliverLate(host)
+	}
+	s.checkIntents()
 }
 
 func sortedKeys[V any](m map[string]V) []string {
@@ -641,10 +857,87 @@ func (s *sim) pick(ok func(h *simHost) bool) *simHost {
 	return c[s.r.Intn(len(c))]
 }
 
-// pass is the agent pass (Manager.Pass) over every row.
+// pass is the agent pass (Manager.Pass) over every row. The only marker a
+// Pass may clear is one a signed rollback lifts (applyPointers, ruling 205),
+// so each marker it cleared is checked against the model's evidence, then
+// lifted in the model too.
+//
+// A record the Pass cleared while a row still installs its build was cleared
+// by a re-signed pointer (a prune drops only builds no row installs): that
+// is the retry ordering's app-wide clear (ruling 191), noted as clearedAt.
+// (Read from the book like the markers; the model's stands rule already
+// says whether it may go.)
 func (s *sim) pass() {
+	marked := map[string]bool{}
+	for _, h := range s.hosts {
+		if _, ok := s.book.HoldRanOn(h.name); ok {
+			marked[h.name] = true
+		}
+	}
+	recorded := map[string]bool{}
+	for _, r := range s.book.List() {
+		recorded[r.Build] = true
+	}
 	rs, _ := s.rows.List()
 	s.m.Pass(rs)
+	installed := map[string]bool{}
+	for _, r := range rs {
+		installed[r.Version] = true
+	}
+	still := map[string]bool{}
+	for _, r := range s.book.List() {
+		still[r.Build] = true
+	}
+	for _, b := range sortedKeys(recorded) {
+		if still[b] {
+			continue
+		}
+		// The record is gone, cleared or pruned, and with it every host
+		// retry's exemption from it: the build's next failure writes a new
+		// record, which holds every host (spec §8.4).
+		for _, host := range sortedKeys(s.exempt) {
+			delete(s.exempt[host], b)
+		}
+		if installed[b] {
+			s.clearedAt[b] = s.now
+			s.logf("ground truth: a pass cleared %s's record on a re-signed pointer", b)
+		}
+	}
+	// The Pass's prune drops the retry clears of builds no row installs and
+	// no planned first wake still carries (the hosts waking on a first-wake
+	// plan: Manager.planned, once a pass has let go of the unowned ones). A
+	// failure arriving after is fresh again (Task 4 fix round 1).
+	for _, h := range s.hosts {
+		if h.phase == simWaking && h.plan.FirstWake {
+			installed[h.plan.Boot.Version] = true
+		}
+	}
+	for _, b := range sortedKeys(s.clearedAt) {
+		if !installed[b] {
+			delete(s.clearedAt, b)
+		}
+	}
+	for _, host := range sortedKeys(s.retryAt) {
+		for _, b := range sortedKeys(s.retryAt[host]) {
+			if !installed[b] {
+				delete(s.retryAt[host], b)
+			}
+		}
+	}
+	for _, h := range s.hosts {
+		if _, still := s.book.HoldRanOn(h.name); !marked[h.name] || still {
+			continue
+		}
+		if mark := s.holdRan[h.name]; mark != "" {
+			p, ok := s.pointers[s.channels[h.ch]]
+			if h.good == "" || s.installed[h.ch] != h.good || !ok || p.Version != h.good || !p.PromotedAt.After(s.holdRanAt[h.name]) {
+				violate("I5", "a pass cleared %s's hold-ran restriction (hold build %s ran at %s) with no signed rollback onto its good build %q (installed %s, pointer %+v)",
+					h.name, mark, s.holdRanAt[h.name].Sub(t0), h.good, s.installed[h.ch], p)
+			}
+			delete(s.holdRan, h.name)
+			s.logf("ground truth: a signed rollback onto %s lifted %s's hold-ran restriction (%s)", h.good, h.name, mark)
+		}
+	}
 }
 
 // promote is a promotion and root's install onto one channel's hosts, then
@@ -765,23 +1058,42 @@ func (s *sim) heldDownOn(host, build string) bool {
 }
 
 // holdRanOn is the ground truth of a hold build that ran on h without
-// passing or being held down there (N2).
-func (s *sim) holdRanOn(h *simHost, build string) {
+// passing or being held down there (N2), in the execution that started at
+// start. Each execution renews the restriction (plan review finding 4): its
+// stamp is the latest start of the runs since it was last lifted, whatever
+// their builds (Task 4 fix round 1), so a rollback signed between two runs
+// lifts nothing, and it is set again now, so a good write decided before now
+// lifts nothing either.
+func (s *sim) holdRanOn(h *simHost, build string, start time.Time) {
+	if s.holdRan[h.name] == "" || start.After(s.holdRanAt[h.name]) {
+		s.holdRanAt[h.name] = start
+	}
 	s.holdRan[h.name] = build
+	s.holdRanSet[h.name] = s.now
 	s.logf("ground truth: hold build %s ran on %s without a verdict", build, h.name)
 }
 
 // goodAt is h recording build as its good build (the code's good-build
-// write), which lifts any hold-ran restriction.
-func (s *sim) goodAt(h *simHost, build string) {
+// write) for the execution that started at start. It lifts a hold-ran
+// restriction set before that start, and only such a one (Astra R3 N6): a
+// hold build that ran on the host after the passing execution began is not
+// one the instance has passed over.
+func (s *sim) goodAt(h *simHost, build string, start time.Time) {
 	h.good = build
-	delete(s.holdRan, h.name)
+	if s.holdRanSet[h.name].Before(start) {
+		delete(s.holdRan, h.name)
+	}
 }
 
 // checkI5 is I5 at the exec of build on h, for a wake planned against rt.
+// The installed good build is barred too (ruling 205): root's sibling
+// repoint installs it without any rollback, and only a Pass that saw a
+// signed one lifts the restriction. The marked build itself is exempt even
+// when it is the good build (Task 3 fix round 1): booting it is the
+// marked-build rule, not a boot of the good build in its place.
 func (s *sim) checkI5(h *simHost, rt registry.Route, build string) {
-	if mark := s.holdRan[h.name]; mark != "" && build == h.good && build != rt.Version {
-		violate("I5", "%s boots its good build %s in place of the installed %s after hold build %s ran there", h.name, build, rt.Version, mark)
+	if mark := s.holdRan[h.name]; mark != "" && build == h.good && build != mark {
+		violate("I5", "%s boots its good build %s (installed %s) after hold build %s ran there, with no signed rollback since", h.name, build, rt.Version, mark)
 	}
 }
 
@@ -801,6 +1113,11 @@ func (s *sim) wakeBegin() {
 	if h == nil {
 		return
 	}
+	// The activator's outcome fence (awaitOutcomes): an earlier wake's
+	// events reach the agent before the host plans again.
+	if _, ok := s.late[h.name]; ok {
+		s.deliverLate(h.name)
+	}
 	row := s.rows.get(h.name)
 	h.phase = simWaking
 	plan := s.m.Plan(context.Background(), row)
@@ -810,24 +1127,42 @@ func (s *sim) wakeBegin() {
 		s.checkWakeRefused(h, row.Version, "its plan refused: "+plan.Refuse)
 		return
 	}
-	h.plan, h.planRoute, h.wakeStart, h.stamp = plan, row, s.now, s.stampFor(h, plan.Boot.Version)
+	h.plan, h.planRoute, h.wakeStart, h.planAt, h.stamp = plan, row, s.now, s.now, s.stampFor(h, plan.Boot.Version)
 	h.underMark = s.holdRan[h.name] != ""
 	s.logf("wake %s planned: boot %s first %v fallback %v mode %s", h.name, plan.Boot.Version, plan.FirstWake, plan.Fallback != nil, plan.Mode)
+	s.checkPlanned(h, plan.Boot.Version)
 }
 
 func (s *sim) checkWakeRefused(h *simHost, installed, why string) {
 	if h.good == "" || s.heldDownOn(h.name, installed) {
 		return
 	}
+	if s.fault && strings.Contains(why, BookUnreadableRefusal) {
+		// A first wake whose intent could not be saved boots nothing (Task 5):
+		// its failure could not outlive a restart (I8).
+		return
+	}
 	if mark := s.holdRan[h.name]; mark != "" {
-		// Restricted (N2): refused only for another installed build held for
-		// the instance, or one not staged correctly. The marked build itself
-		// boots, whatever record blocks it. "Held" is read loosely here (a
+		if installed == mark && installed == h.good {
+			// The marked build is the installed good build (Task 3 fix round
+			// 1): it boots under the marked-build rule. A record does not
+			// hold a build the instance served, and the hold-down returned
+			// above, so only a staging refusal may refuse it.
+			if s.builds[installed].misstaged {
+				return
+			}
+			violate("I1", "%s has its good build %s installed, the hold build that ran there, but its wake boots nothing: %s", h.name, installed, why)
+		}
+		// Restricted (N2): refused for an installed build held for the
+		// instance, the marked build included (Astra R3 N7: the marker lifts
+		// no record), for its installed good build until a signed rollback
+		// lifts the restriction (ruling 205; pass checks the lifting), or for
+		// a build not staged correctly. "Held" is read loosely here (a
 		// failure of it was recorded at some point and no host retry exempts
 		// the instance): the book clears a record only at its next due
 		// pointer read, after the model's re-sign.
 		held := s.failedEver[installed] && !s.exempt[h.name][installed]
-		if (installed != mark && held) || s.builds[installed].misstaged {
+		if held || installed == h.good || s.builds[installed].misstaged {
 			return
 		}
 		violate("I1", "%s (good build %s, hold build %s ran there) has %s installed but its wake boots nothing: %s", h.name, h.good, mark, installed, why)
@@ -835,10 +1170,23 @@ func (s *sim) checkWakeRefused(h *simHost, installed, why string) {
 	violate("I1", "%s has good build %s but its wake boots nothing: %s", h.name, h.good, why)
 }
 
-// checkBoot is I1 at the exec of build on h.
+// checkBoot is I1 at the exec of build on h. A hold-ran restriction exempts
+// nothing (Astra R3 N7): spec §8.4 exempts an instance that served the
+// build, not one where it merely ran.
 func (s *sim) checkBoot(h *simHost, build string) {
-	if h.good != "" && build != h.good && !h.served[build] && s.blockedFor(h.name, build) && build != s.holdRan[h.name] {
+	if h.good != "" && build != h.good && !h.served[build] && s.blockedFor(h.name, build) {
 		violate("I1", "%s (good build %s) boots %s, whose failure on this box stands", h.name, h.good, build)
+	}
+}
+
+// checkPlanned is I1 at a wake's plan, its first gate: the planner never
+// names a build whose failure on this box stands for an instance with a
+// good build (decideWake, and decideHoldRan for the marked build, Astra R3
+// N7). The plan's Check at the exec is the second gate, for records written
+// since the plan, and is not what keeps a held build out of a plan.
+func (s *sim) checkPlanned(h *simHost, build string) {
+	if h.good != "" && build != h.good && !h.served[build] && s.blockedFor(h.name, build) {
+		violate("I1", "%s (good build %s) plans a wake of %s, whose failure on this box stands", h.name, h.good, build)
 	}
 }
 
@@ -853,12 +1201,12 @@ func (s *sim) wakeExec() {
 	rt, plan := h.planRoute, h.plan
 	if s.r.Intn(20) == 0 {
 		// The lease was refused (a previous incarnation still holds it): the
-		// wake ends before any exec and reports no outcome, so only a Pass
-		// that finds the activator no longer owns the host lets go of the
-		// build its plan carried (Manager.planned). Not a build failure, so
-		// no I1 check.
+		// wake ends before any exec. The activator reports it as cancelled
+		// with nothing run (Task 5), which ends the plan's registration and
+		// its intent. Not a build failure, so no I1 check.
 		h.phase = simAsleep
-		s.logf("wake %s: refused at its lease, no outcome reported", h.name)
+		s.logf("wake %s: refused at its lease, cancelled with nothing run", h.name)
+		s.cancelUnrun(rt, plan)
 		return
 	}
 	if plan.Check != nil && plan.Check(plan.Boot.Version) != nil {
@@ -866,13 +1214,22 @@ func (s *sim) wakeExec() {
 		if next.Refuse != "" || next.Boot.StagedPath == "" || (next.Check != nil && next.Check(next.Boot.Version) != nil) {
 			h.phase = simAsleep
 			s.logf("wake %s: abandoned at exec (plan stale, replan %q)", h.name, next.Refuse)
+			// The activator's checkPlan cancels a replan its own check
+			// refused, then afterWake the wake's plan (Task 5): neither ran.
+			if next.Refuse == "" && next.Boot.StagedPath != "" {
+				s.cancelUnrun(rt, next)
+			}
+			s.cancelUnrun(rt, plan)
 			// The replan read the row afresh (Plan replans a moved row).
-			s.checkWakeRefused(h, s.rows.get(h.name).Version, "the plan went stale and the replan refused")
+			s.checkWakeRefused(h, s.rows.get(h.name).Version, "the plan went stale and the replan refused: "+next.Refuse)
 			return
 		}
-		plan, h.plan, h.stamp = next, next, s.stampFor(h, next.Boot.Version)
+		// The replan replaces the plan, which checkPlan cancels: it never ran.
+		s.cancelUnrun(rt, plan)
+		plan, h.plan, h.planAt, h.stamp = next, next, s.now, s.stampFor(h, next.Boot.Version)
 		h.underMark = s.holdRan[h.name] != ""
 		s.logf("wake %s replanned: boot %s first %v", h.name, plan.Boot.Version, plan.FirstWake)
+		s.checkPlanned(h, plan.Boot.Version)
 	}
 	canFall := plan.FirstWake && plan.Fallback != nil && plan.Mode == activator.ModeOverlap
 	if left := h.wakeStart.Add(simHealthWindow).Sub(s.now); canFall && left < simMinVerdict {
@@ -885,6 +1242,7 @@ func (s *sim) wakeExec() {
 			// The good build's own gate refused it at the exec: nothing ran.
 			h.phase = simAsleep
 			s.logf("wake %s: %s untried, and the good build %s was refused at its exec: %v", h.name, plan.Boot.Version, good.Version, err)
+			s.cancelUnrun(rt, plan)
 			s.checkWakeRefused(h, rt.Version, "the untried first wake's good build was refused at its exec")
 			return
 		}
@@ -892,9 +1250,9 @@ func (s *sim) wakeExec() {
 		s.checkI5(h, rt, good.Version)
 		h.phase, h.gen = simAwake, s.newGen(good)
 		h.served[good.Version] = true
-		s.goodAt(h, good.Version) // served: the good build is written again
 		s.logf("wake %s: %s untried, booted the good build %s", h.name, plan.Boot.Version, good.Version)
-		s.m.OnGen(activator.GenEvent{Kind: activator.GenHealthy, Route: rt, Gen: h.gen, Mode: plan.Mode, At: s.now, Token: plan.Token, ConfigRev: plan.ConfigRev})
+		// served: the good build is written again, when the event lands.
+		s.healthy(h, activator.GenEvent{Kind: activator.GenHealthy, Route: rt, Gen: h.gen, Mode: plan.Mode, At: s.now, Token: plan.Token, ConfigRev: plan.ConfigRev})
 		return
 	}
 	boot := plan.Boot
@@ -906,24 +1264,24 @@ func (s *sim) wakeExec() {
 	}
 	if !plan.FirstWake {
 		h.phase, h.gen = simAwake, s.newGen(boot)
-		s.goodAt(h, boot.Version)
 		h.served[boot.Version] = true
 		s.logf("wake %s: booted %s", h.name, boot.Version)
-		s.m.OnGen(activator.GenEvent{Kind: activator.GenHealthy, Route: rt, Gen: h.gen, Mode: plan.Mode, At: s.now, Token: plan.Token, ConfigRev: plan.ConfigRev})
+		s.healthy(h, activator.GenEvent{Kind: activator.GenHealthy, Route: rt, Gen: h.gen, Mode: plan.Mode, At: s.now, Token: plan.Token, ConfigRev: plan.ConfigRev})
 		return
 	}
 	if s.r.Intn(12) == 0 {
 		// The wake's lifecycle ended it after the build's exec (a stop, a
 		// fence, a step after the spawn): no verdict. The activator reports
-		// a hold first wake's run (GenCancelled, Executed); an overlap one
-		// reports nothing, as before (N2).
+		// it as cancelled after a run (GenCancelled, Executed): a hold one
+		// leaves the hold-ran restriction (N2), an overlap one only ends the
+		// wake (Task 5).
 		h.phase, h.gen = simAsleep, activator.Gen{}
 		s.logf("wake %s: first wake of %s ended after its exec, no verdict (mode %s)", h.name, boot.Version, plan.Mode)
 		if plan.Mode == activator.ModeHold {
-			s.holdRanOn(h, boot.Version)
-			s.m.OnGen(activator.GenEvent{Kind: activator.GenCancelled, Route: rt, Gen: activator.Gen{Build: boot.Version}, Mode: plan.Mode,
-				FirstWake: true, At: s.now, Token: plan.Token, ConfigRev: plan.ConfigRev, Executed: true})
+			s.holdRanOn(h, boot.Version, h.planAt)
 		}
+		s.m.OnGen(activator.GenEvent{Kind: activator.GenCancelled, Route: rt, Gen: activator.Gen{Build: boot.Version}, Mode: plan.Mode,
+			FirstWake: true, At: s.now, Token: plan.Token, ConfigRev: plan.ConfigRev, Executed: true})
 		return
 	}
 	b := s.builds[boot.Version]
@@ -942,7 +1300,7 @@ func (s *sim) wakeExec() {
 	case canFall && bootable(plan, plan.Fallback.Version) != nil:
 		// B failed, and its fallback's own gate refused the good build at
 		// its exec: B's failure is recorded, nothing fell back.
-		s.failure(boot.Version, h.name, h.stamp, false)
+		s.failure(boot.Version, h.name, h.stamp, false, h.planAt)
 		h.phase, h.gen = simAsleep, activator.Gen{}
 		s.logf("wake %s: first wake of %s failed, its fallback %s refused at its exec", h.name, boot.Version, plan.Fallback.Version)
 		s.m.OnGen(activator.GenEvent{Kind: activator.GenFailed, Route: rt, Failed: boot, Mode: plan.Mode,
@@ -952,20 +1310,99 @@ func (s *sim) wakeExec() {
 		}
 	case canFall:
 		s.checkI5(h, rt, plan.Fallback.Version)
-		s.failure(boot.Version, h.name, h.stamp, false)
+		s.failure(boot.Version, h.name, h.stamp, false, h.planAt)
 		h.phase, h.gen = simAwake, s.newGen(*plan.Fallback)
 		s.logf("wake %s: first wake of %s failed, fell back to %s", h.name, boot.Version, plan.Fallback.Version)
 		s.m.OnGen(activator.GenEvent{Kind: activator.GenFellBack, Route: rt, Gen: h.gen, Failed: boot, Mode: plan.Mode,
 			FirstWake: true, Reason: "health check failed", At: s.now, FailedUnder: plan.FailedUnder, Token: plan.Token, ConfigRev: plan.ConfigRev})
 	default:
 		hold := plan.Mode == activator.ModeHold
-		s.failure(boot.Version, h.name, h.stamp, hold)
+		s.failure(boot.Version, h.name, h.stamp, hold, h.planAt)
 		h.phase, h.gen = simAsleep, activator.Gen{}
 		s.logf("wake %s: first wake of %s failed, nothing fell back (mode %s)", h.name, boot.Version, plan.Mode)
 		s.m.OnGen(activator.GenEvent{Kind: activator.GenFailed, Route: rt, Failed: boot, Mode: plan.Mode,
 			FirstWake: true, Reason: "health check failed", At: s.now, FailedUnder: plan.FailedUnder, Token: plan.Token, ConfigRev: plan.ConfigRev})
 		if h.good != "" && !hold && !marked {
 			violate("I1", "%s (good build %s) failed a first wake of %s in overlap mode and nothing fell back", h.name, h.good, boot.Version)
+		}
+	}
+}
+
+// cancelUnrun is the activator's report of a planned wake that ended before
+// its build ran (Task 5): refused at its lease or its exec, or replaced by a
+// replan. It records nothing, and ends the plan's registration and intent.
+func (s *sim) cancelUnrun(rt registry.Route, plan activator.WakePlan) {
+	s.m.OnGen(activator.GenEvent{Kind: activator.GenCancelled, Route: rt, Mode: plan.Mode, FirstWake: plan.FirstWake, At: s.now,
+		Token: plan.Token, ConfigRev: plan.ConfigRev})
+}
+
+// healthy reports an ordinary wake's healthy event (not a first wake's),
+// which writes the good build (served). Half of them are delivered late
+// (sim.late): the activator serves the generation at once, but its event,
+// and with it the good write, reaches the agent some steps later (OnGen
+// takes a late event as a matter of course). The good write is then
+// decided by a wake whose execution began before whatever ran on the host
+// meanwhile: an adoption, admitted because the generation serves, whose
+// hold build ran and failed leaves a marker the write must not clear (Astra
+// R3 N6, ClearHoldRanBefore).
+func (s *sim) healthy(h *simHost, ev activator.GenEvent) {
+	s.late[h.name] = simLate{ev: ev, start: h.planAt}
+	if s.r.Intn(2) == 0 {
+		s.logf("wake %s: its healthy event is late", h.name)
+		return
+	}
+	s.deliverLate(h.name)
+}
+
+// deliverLate delivers host's healthy event. The good write follows only
+// while the event's generation is the one serving (Manager.acknowledged),
+// and it lifts only a restriction set before the wake's execution began
+// (goodAt).
+func (s *sim) deliverLate(host string) {
+	l, ok := s.late[host]
+	if !ok {
+		return
+	}
+	delete(s.late, host)
+	h := s.byName[host]
+	s.logf("wake %s: healthy event of %s delivered", host, l.ev.Gen.Build)
+	s.goodWrite(h, l.ev.Gen.Build, l.start, h.phase == simAwake && h.gen.N == l.ev.Gen.N, func() { s.m.OnGen(l.ev) })
+}
+
+// goodWrite is a good-build write of build on h by an execution that began
+// at start (when acked: the code writes only while the generation serves),
+// made by deliver, the real event. It is I5 at the write: a write may lift
+// only a restriction set before its execution began (goodAt), so a marker
+// that stood in the book before the event and is gone after it, while the
+// model's restriction stands, was cleared by a write decided before its
+// hold build ran (Astra R3 N6). The book is read only to see what the write
+// cleared, as pass reads it for a Pass.
+func (s *sim) goodWrite(h *simHost, build string, start time.Time, acked bool, deliver func()) {
+	_, had := s.book.HoldRanOn(h.name)
+	if acked {
+		s.goodAt(h, build, start)
+	}
+	deliver()
+	if _, still := s.book.HoldRanOn(h.name); had && !still && s.holdRan[h.name] != "" {
+		violate("I5", "%s's good write of %s, by an execution begun at %s, cleared the hold-ran restriction of %s, set at %s after it began",
+			h.name, build, start.Sub(t0), s.holdRan[h.name], s.holdRanSet[h.name].Sub(t0))
+	}
+}
+
+// checkIntents is I6 once the run has drained (Task 5): every execution's
+// intent ends with its outcome, so the only intents left are those of first
+// wakes still in flight (planned or under observation), each the host's
+// current plan's. A leaked intent would refuse the host's adoptions, and an
+// agent restart would turn it into a failure nothing failed.
+func (s *sim) checkIntents() {
+	s.book.mu.Lock()
+	intents := maps.Clone(s.book.intents)
+	s.book.mu.Unlock()
+	for _, host := range sortedKeys(intents) {
+		in, h := intents[host], s.byName[host]
+		inFlight := h != nil && (h.phase == simWaking || h.phase == simObserving) && h.plan.FirstWake && in.ID == s.m.wakeExecID(h.plan.Token)
+		if !inFlight {
+			violate("I6", "%s's intent %+v outlived its execution", host, in)
 		}
 	}
 }
@@ -978,7 +1415,7 @@ func (s *sim) observeEnd() {
 	}
 	rt, plan := h.planRoute, h.plan
 	if h.failLater {
-		s.failure(plan.Boot.Version, h.name, h.stamp, plan.Mode == activator.ModeHold)
+		s.failure(plan.Boot.Version, h.name, h.stamp, plan.Mode == activator.ModeHold, h.planAt)
 		h.phase, h.gen = simAsleep, activator.Gen{}
 		s.logf("wake %s: %s exited inside its observation", h.name, plan.Boot.Version)
 		s.m.OnGen(activator.GenEvent{Kind: activator.GenFailed, Route: rt, Failed: plan.Boot, Mode: plan.Mode, FirstWake: true,
@@ -986,10 +1423,11 @@ func (s *sim) observeEnd() {
 		return
 	}
 	h.phase = simAwake
-	s.goodAt(h, h.gen.Build)
 	h.served[h.gen.Build] = true
 	s.logf("wake %s: %s settled", h.name, h.gen.Build)
-	s.m.OnGen(activator.GenEvent{Kind: activator.GenSettled, Route: rt, Gen: h.gen, Mode: plan.Mode, FirstWake: true, At: s.now, Token: plan.Token, ConfigRev: plan.ConfigRev})
+	s.goodWrite(h, h.gen.Build, h.planAt, true, func() {
+		s.m.OnGen(activator.GenEvent{Kind: activator.GenSettled, Route: rt, Gen: h.gen, Mode: plan.Mode, FirstWake: true, At: s.now, Token: plan.Token, ConfigRev: plan.ConfigRev})
+	})
 }
 
 // sleep hibernates an instance with no attempt in Swap: at once, or through a
@@ -1013,7 +1451,7 @@ func (s *sim) sleep() {
 		// The observed build was healthy, so it ran: a hold one leaves the
 		// hold-ran restriction (N2).
 		if h.plan.Mode == activator.ModeHold {
-			s.holdRanOn(h, g.Build)
+			s.holdRanOn(h, g.Build, h.planAt)
 		}
 		s.m.OnGen(activator.GenEvent{Kind: activator.GenCancelled, Route: h.planRoute, Gen: g, Mode: h.plan.Mode, FirstWake: true, At: s.now,
 			Token: h.plan.Token, ConfigRev: h.plan.ConfigRev, Executed: true})
@@ -1063,13 +1501,37 @@ func (s *sim) hostRetry() {
 	if !s.stands(b) {
 		return
 	}
-	ok := s.m.RetryHost(h.name)
-	if s.exempt[h.name] == nil {
-		s.exempt[h.name] = map[string]bool{}
+	// The retry orders later failures only when it un-retries the host (Task
+	// 4 fix round 1): a record of b stands and does not already exempt h.
+	// Whether the code's record still lists h as retried is read from the
+	// book, like the clears pass() sees: the model's exempt outlives a record
+	// that was cleared and written again.
+	rec, recorded := s.book.Lookup("bab", "blog", b)
+	clears := recorded && !slices.Contains(rec.Retried, h.name)
+	// The console's grant names the build and the epoch the box reports
+	// for it (Task 8); the sim reads the epoch just as the console would.
+	ok := s.m.RetryHost(h.name, b, s.book.ID(), s.book.RestrictionEpoch("bab", "blog", b, h.name))
+	// The retry exempts h from the record that stands now, and from no
+	// record written after that one goes (pass): with no record there is
+	// nothing to exempt it from.
+	if recorded {
+		if s.exempt[h.name] == nil {
+			s.exempt[h.name] = map[string]bool{}
+		}
+		s.exempt[h.name][b] = true
 	}
-	s.exempt[h.name][b] = true
+	if clears {
+		if s.retryAt[h.name] == nil {
+			s.retryAt[h.name] = map[string]time.Time{}
+		}
+		s.retryAt[h.name][b] = s.now
+	}
 	delete(s.heldDown[h.name], b)
-	delete(s.holdRan, h.name)
+	// A grant lifts the marker only when the marker names its build (plan
+	// review finding 5).
+	if s.holdRan[h.name] == b {
+		delete(s.holdRan, h.name)
+	}
 	s.logf("instances retry %s onto %s: %v", h.name, b, ok)
 }
 

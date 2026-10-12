@@ -2698,13 +2698,23 @@ func GetRecordETag(ctx context.Context, s release.Store, acct, app, host string)
 // truncated when any keys exist, the same "cap decided on key count" rule
 // applied at its floor.
 func ListRecords(ctx context.Context, s release.Store, acct, app string, max int) (recs []Record, truncated bool, err error) {
+	recs, truncated, _, err = ListRecordsComplete(ctx, s, acct, app, max)
+	return recs, truncated, err
+}
+
+// ListRecordsComplete is ListRecords that also names each host whose record
+// could not be read (a store error, a malformed body, a body that disagrees
+// with its path). A caller that must know whether the list is the whole app
+// (the deploy watch's completeness check, Astra plan 6 R3) reads skipped.
+// Hosts cut by the cap are not skipped; truncated reports those.
+func ListRecordsComplete(ctx context.Context, s release.Store, acct, app string, max int) (recs []Record, truncated bool, skipped []string, err error) {
 	if max < 0 {
 		max = 0
 	}
 	prefix := RecordsPrefix(acct, app)
 	keys, err := s.List(ctx, prefix)
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	var hosts []string
 	for _, key := range keys {
@@ -2726,11 +2736,12 @@ func ListRecords(ctx context.Context, s release.Store, acct, app string, max int
 	for _, host := range hosts {
 		rec, err := GetRecord(ctx, s, acct, app, host)
 		if err != nil {
+			skipped = append(skipped, host)
 			continue
 		}
 		recs = append(recs, *rec)
 	}
-	return recs, truncated, nil
+	return recs, truncated, skipped, nil
 }
 
 // SocketDir is where a hibernating instance's control socket lives — the

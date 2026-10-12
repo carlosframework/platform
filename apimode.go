@@ -3321,7 +3321,10 @@ type apiRollout struct {
 	HeldBy        string `json:"held_by"`
 	Reason        string `json:"reason"`
 	ConfigPending bool   `json:"config_pending"`
-	SchedulerIdle bool   `json:"scheduler_idle"`
+	// Transient: the box's process for this host is starting or stopping, so
+	// it is neither asleep nor swapped and the deploy watch keeps it pending.
+	Transient     bool `json:"transient,omitempty"`
+	SchedulerIdle bool `json:"scheduler_idle"`
 	// Unavailable is the box's reason code for being unable to arm its
 	// rollout scheduler. When set the box reports no per-host state: awake
 	// and scheduler_idle are meaningless false.

@@ -66,8 +66,55 @@ func (f *fakeAct) PublishHeldServing(host string) {
 	}
 }
 
+// EffectiveMode is the mode Swap will run m in: mode when a test set it (the
+// foreign-layout override it models), m otherwise.
+func (f *fakeAct) EffectiveMode(_ string, m activator.SwapMode) activator.SwapMode {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mode != "" {
+		return f.mode
+	}
+	return m
+}
+
 func newFakeAct() *fakeAct {
 	return &fakeAct{gens: map[string]activator.Gen{}, owned: map[string]bool{}, gates: map[string]chan struct{}{}}
+}
+
+// probeAct is the Activator the harness hands its manager: the fake, with
+// a hook a test may install at any moment, run before every Owns and
+// Current. It is wired in at harness build, before any scheduler starts,
+// and the hook is swapped atomically (final review round 1, finding 7,
+// Astra): a test that replaced Deps.Act after a Pass raced the scheduler
+// goroutines that read it.
+type probeAct struct {
+	*fakeAct
+	hook atomic.Pointer[func(method, host string)]
+}
+
+// onAsk installs f as the hook; nil removes it.
+func (p *probeAct) onAsk(f func(method, host string)) {
+	if f == nil {
+		p.hook.Store(nil)
+		return
+	}
+	p.hook.Store(&f)
+}
+
+func (p *probeAct) ask(method, host string) {
+	if f := p.hook.Load(); f != nil {
+		(*f)(method, host)
+	}
+}
+
+func (p *probeAct) Owns(host string) bool {
+	p.ask("Owns", host)
+	return p.fakeAct.Owns(host)
+}
+
+func (p *probeAct) Current(host string) (activator.Gen, bool) {
+	p.ask("Current", host)
+	return p.fakeAct.Current(host)
 }
 
 func (f *fakeAct) Current(host string) (activator.Gen, bool) {
@@ -155,6 +202,12 @@ func (f *fakeAct) ReplaceWorker(_ context.Context, a activator.Attempt, fallback
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch {
+	case res.Outcome == activator.SwapDone && res.CleanExit:
+		// A one-shot's child exited: the result names its generation, but
+		// the activator serves nothing for the host afterwards.
+		f.n++
+		res.Gen = activator.Gen{N: f.n, Build: a.Build, StagedPath: a.StagedPath, Digest: a.Digest, Demand: a.Demand}
+		delete(f.gens, a.Host)
 	case res.Outcome == activator.SwapDone:
 		f.n++
 		res.Gen = activator.Gen{N: f.n, Build: a.Build, StagedPath: a.StagedPath, Digest: a.Digest, Demand: a.Demand}
@@ -296,11 +349,25 @@ func (e *eventLog) has(substr string) bool {
 	return false
 }
 
+// count is how many logged lines contain substr.
+func (e *eventLog) count(substr string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for _, l := range e.lines {
+		if strings.Contains(l, substr) {
+			n++
+		}
+	}
+	return n
+}
+
 // harness is a manager over the fakes, for app "blog" of account "bab",
 // every host awake on v1, its good build.
 type harness struct {
 	t           *testing.T
 	act         *fakeAct
+	probe       *probeAct // the manager's Activator: act behind a test hook
 	rows        *fakeRoutes
 	book        *FailureBook
 	m           *Manager
@@ -322,6 +389,9 @@ type harness struct {
 	// demandHook, when set, runs at the start of every demand read, with no
 	// lock held: a test's window into the planner's slow store read.
 	demandHook func(ver string)
+	// policyHook, when set, runs at the start of every policy load, with no
+	// lock held: a test's window into the planner's policy read.
+	policyHook func()
 }
 
 func newHarness(t *testing.T, hosts ...string) *harness {
@@ -331,6 +401,8 @@ func newHarness(t *testing.T, hosts ...string) *harness {
 		demands: map[string]string{}, mismatch: map[string]bool{}, demandErr: map[string]error{}, noDigest: map[string]bool{},
 		pointers: map[string]release.ChannelPointer{},
 		events:   &eventLog{}}
+	h.book.now = h.clock // a marker's At follows the harness clock
+	h.probe = &probeAct{fakeAct: h.act}
 	h.stage("v1")
 	for _, host := range hosts {
 		h.rows.put(registry.Route{Host: host, Kind: "instance", App: "blog", Account: "bab", Status: "ready",
@@ -340,7 +412,7 @@ func newHarness(t *testing.T, hosts ...string) *harness {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	h.m = NewManager(ctx, Deps{
-		Act: h.act, Routes: h.rows, Book: h.book, OptDir: h.opt, DataDir: h.data, Box: "box-1",
+		Act: h.probe, Routes: h.rows, Book: h.book, OptDir: h.opt, DataDir: h.data, Box: "box-1",
 		Demand: h.demand, Policy: h.policy, Pointer: h.pointerFor, Events: h.events,
 		Touch: func() { h.touched.Add(1) }, Now: h.clock, Logf: func(string, ...any) {},
 	})
@@ -418,6 +490,12 @@ func (h *harness) demand(_ context.Context, _, _, ver, _ string) (string, string
 
 func (h *harness) policy(context.Context, string, string) (*appconfig.Manifest, error) {
 	h.mu.Lock()
+	hook := h.policyHook
+	h.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	h.mu.Lock()
 	defer h.mu.Unlock()
 	return &appconfig.Manifest{Schema: 1, App: "blog", Swap: h.swap, SwapConcurrency: h.concurrency}, nil
 }
@@ -442,6 +520,14 @@ func (h *harness) servingAll(build string, hosts ...string) bool {
 		}
 	}
 	return true
+}
+
+// flushAcks waits until the manager's ack writer has written every ack
+// handed to it so far. Acks are written off the path that releases them
+// (Task 11), so a test reads what was written only after this.
+func (h *harness) flushAcks() {
+	h.t.Helper()
+	waitFor(h.t, "the ack writer to finish", h.m.acks.idle)
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {

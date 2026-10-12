@@ -189,7 +189,10 @@ func (a *Service) ReplaceWorker(ctx context.Context, at Attempt, fallback *relea
 		}
 		g := a.workerResultGen(e, onto)
 		a.mu.Unlock()
-		return SwapResult{Outcome: SwapDone, Gen: g, Drain: drain}
+		// A clean exit inside the window is a one-shot's success (spec
+		// §6.5): nothing keeps running to be acknowledged later, so the
+		// result says so and the scheduler records the build good from it.
+		return SwapResult{Outcome: SwapDone, Gen: g, Drain: drain, CleanExit: r == settleExited}
 	}
 	if r == settleCancelled && !unexpected {
 		// An intentional stop cancels the observation and records nothing

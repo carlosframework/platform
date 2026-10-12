@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -35,6 +36,24 @@ func TestSwapResultReportsWhetherTheAttemptsBuildExecuted(t *testing.T) {
 		{"overlap, the spawn fails", ModeOverlap, func(f *swapFixture) {
 			f.b.genErr = errors.New("exec format error")
 		}, SwapFailed, false},
+		// Amadan #272: a parent that holds a legacy process directly refuses
+		// the generation start before any exec. That is the box's condition,
+		// not a failure of the build, so the attempt is abandoned unspent.
+		{"overlap, the host's parent holds a process", ModeOverlap, func(f *swapFixture) {
+			f.b.genErr = fmt.Errorf("h.example.com: %w: holds 1 process(es)", cgroup.ErrLegacyParentPopulated)
+		}, SwapAbandoned, false},
+		{"hold, the host's parent holds a process", ModeHold, func(f *swapFixture) {
+			f.b.genErr = fmt.Errorf("h.example.com: %w: holds 1 process(es)", cgroup.ErrLegacyParentPopulated)
+		}, SwapAbandoned, false},
+		// Amadan #272, Task 19: the cgroup the successor would spawn into
+		// took cgroup.kill and could not be made fresh. The manager refuses
+		// before it builds the command: the box's condition, nothing ran.
+		{"overlap, a killed cgroup would not go", ModeOverlap, func(f *swapFixture) {
+			f.b.genErr = fmt.Errorf("%w: carlos-exec@h.example.com/g2: device or resource busy", cgroup.ErrKilledCgroupKept)
+		}, SwapAbandoned, false},
+		{"hold, a killed cgroup would not go", ModeHold, func(f *swapFixture) {
+			f.b.genErr = fmt.Errorf("%w: carlos-exec@h.example.com: device or resource busy", cgroup.ErrKilledCgroupKept)
+		}, SwapAbandoned, false},
 		{"overlap, superseded at the switch", ModeOverlap, func(f *swapFixture) {
 			f.a.genHealth = func(context.Context, Gen) error { f.rev.Add(1); return nil }
 		}, SwapAbandoned, true},
@@ -174,6 +193,58 @@ func TestASwapWhoseNestedStartIsUncertainReportsExecution(t *testing.T) {
 			}
 			if res.Executed != tc.executed {
 				t.Fatalf("Swap = %+v: Executed %v, want %v", res, res.Executed, tc.executed)
+			}
+		})
+	}
+}
+
+// Astra R3 ruling 206 (zdd-readiness Task 6): a hold's nested start that
+// root accepted and whose outcome is uncertain may have run its build, so
+// the hold is down (SwapDown: done() holds the build down and halts the
+// cohort), never an abandonment with Executed, whose deferral would let the
+// scheduler run the build again. That holds for a unit that exited before
+// it was observed (errStartedThenExited) and for any other uncertain start,
+// whether the backend's kill proved the generation gone or not. Only root's
+// refusal of the staged build before it started anything is still an
+// abandonment, with nothing executed. Before the fix the kill-proven cases
+// were abandoned with Executed true.
+func TestAHoldWhoseNestedStartIsUncertainIsDown(t *testing.T) {
+	unitFailed := errors.New("the unit failed to start")
+	exitedUnobserved := func(instancectl.StagedExe) (string, error) { return "", nil }
+	rootFailed := func(instancectl.StagedExe) (string, error) { return "", unitFailed }
+	rootRefused := func(instancectl.StagedExe) (string, error) {
+		return "", fmt.Errorf("%w: digest mismatch", instancectl.ErrStagedExe)
+	}
+	for _, tc := range []struct {
+		name     string
+		answer   func(instancectl.StagedExe) (string, error)
+		stopErr  error
+		outcome  SwapOutcome
+		executed bool
+	}{
+		{"the unit exited before it was observed, kill proven", exitedUnobserved, nil, SwapDown, true},
+		{"the unit exited before it was observed, kill unproven", exitedUnobserved, errors.New("stop timed out"), SwapDown, true},
+		{"root's start failed, kill proven", rootFailed, nil, SwapDown, true},
+		{"root's start failed, kill unproven", rootFailed, errors.New("stop timed out"), SwapDown, true},
+		{"root refused the staged build", rootRefused, nil, SwapAbandoned, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSwapFixture(t)
+			b := newLaunchBackend(t, "nested", f.b)
+			b.ctl.exeAnswer, b.ctl.stopGenErr = tc.answer, tc.stopErr
+			f.a.backend = b
+			id := markerScript(t, t.TempDir(), "v2", filepath.Join(t.TempDir(), "v2.ran"))
+			at := f.attempt(ModeHold)
+			at.StagedPath, at.Digest = id.StagedPath, id.Digest
+			res := f.a.Swap(context.Background(), at, f.newest)
+			if res.Outcome != tc.outcome || res.Executed != tc.executed {
+				t.Fatalf("Swap = %+v, want %s with Executed %v", res, tc.outcome, tc.executed)
+			}
+			b.ctl.mu.Lock()
+			asked := len(b.ctl.got)
+			b.ctl.mu.Unlock()
+			if asked != 1 {
+				t.Fatalf("root was asked to start %d units, want 1", asked)
 			}
 		})
 	}

@@ -110,7 +110,22 @@ func TestEveryGenEventCarriesItsWakesToken(t *testing.T) {
 			}
 			mustServe(t, a)
 			evs.wait(t, GenHealthy)
-			return evs.all()
+			// The replaced plan's own cancellation (Task 5) carries its own
+			// token; every other event is the replan's.
+			var out []GenEvent
+			for _, ev := range evs.all() {
+				if ev.Token == token-1 {
+					if ev.Kind != GenCancelled || ev.Executed || ev.ConfigRev != "cfg-6" {
+						t.Fatalf("replaced plan's event %+v: want GenCancelled, not executed, with its own token and config", ev)
+					}
+					continue
+				}
+				out = append(out, ev)
+			}
+			if len(out) == len(evs.all()) {
+				t.Fatalf("events %+v: the replaced plan was not cancelled", evs.all())
+			}
+			return out
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

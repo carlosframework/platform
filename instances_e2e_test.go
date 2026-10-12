@@ -293,7 +293,7 @@ func TestE2EInstancesThroughConsole(t *testing.T) {
 	box := status.CollectBox(nil, status.Probes{MachineID: "e2e-box"}, time.Now())
 	box.Metrics = &status.BoxMetrics{Rollout: &status.RolloutReport{Hosts: map[string]status.HostRollout{
 		haHost: {Account: release.OpsAccount, App: "titogo", Installed: "v2", Serving: "v1", Good: "v1",
-			Awake: true, HeldBy: "v2", Reason: status.ReasonHealth},
+			Awake: true, HeldBy: "v2", HeldEpoch: 9, HeldBook: "e2e-book", Reason: status.ReasonHealth},
 	}}}
 	if err := status.WriteBox(context.Background(), relStore, box); err != nil {
 		t.Fatal(err)
@@ -307,8 +307,15 @@ func TestE2EInstancesThroughConsole(t *testing.T) {
 	if err != nil || !found || len(scopes.Requests) == 0 {
 		t.Fatalf("restart scopes = %+v, %v, %v", scopes, found, err)
 	}
-	if last := scopes.Requests[len(scopes.Requests)-1]; last.Scope.Kind != release.RestartScopeRetry || last.Scope.Value != haHost {
+	last := scopes.Requests[len(scopes.Requests)-1]
+	if last.Scope.Kind != release.RestartScopeRetry || last.Scope.Value != haHost {
 		t.Fatalf("last request = %+v", last)
+	}
+	// The entry carries the console's root-signed grant for the held build
+	// at the epoch and book the box reported (Task 8, spec §11; final review
+	// round 1, finding 3): the box clears nothing on an entry without one.
+	if g, err := release.VerifyHostRetry(pub, last.Scope.Signed, release.OpsAccount, "titogo", haHost, time.Now()); err != nil || g.Build != "v2" || g.Epoch != 9 || g.Book != "e2e-book" {
+		t.Fatalf("signed grant = %+v, %v; want v2 at epoch 9 of book e2e-book", g, err)
 	}
 
 	// The whole flow ran through the console: nothing here may have touched

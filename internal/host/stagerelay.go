@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,6 +12,15 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rollout"
 )
+
+// relayGiveUp is how long the relay asks about one head. Root can fail to
+// answer for good (its unit is broken, or the head is one it will never
+// stage and never refuse), and without a bound the agent would touch the
+// marker every stageRequestEvery for as long as the head stayed on the
+// channel, each touch starting a root pass. After an hour it stops and says
+// so; the next blocked pass that still finds the head unstaged notes it
+// again, which starts a fresh hour (Astra R1 T15).
+const relayGiveUp = time.Hour
 
 // stageRelay retransmits the stage request (spec §7.7). carlos-stage.path
 // does not act on a change made while carlos-stage.service is running, so a
@@ -25,6 +35,25 @@ type stageRelay struct {
 	// over the data dir): nil when there is none.
 	refused func(host string) (*release.Refusal, error)
 	touch   func()
+	// now and logf are the clock and the log line; nil is time.Now and
+	// log.Printf. They are seams for the give-up.
+	now  func() time.Time
+	logf func(format string, args ...any)
+}
+
+func (r *stageRelay) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+func (r *stageRelay) log(format string, args ...any) {
+	if r.logf != nil {
+		r.logf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
 }
 
 // pendingHead is a head the relay is asking root to stage, with the version
@@ -36,6 +65,9 @@ type pendingHead struct {
 	ver     string
 	base    string
 	baseSet bool // false while the row could not be read at note time
+	// since is when the relay first noted this head: relayGiveUp counts
+	// from it. A head noted again keeps it; a newer head starts its own.
+	since time.Time
 }
 
 // installed is the host's installed Version as of now: ok is false when the
@@ -67,7 +99,7 @@ func (r *stageRelay) note(host, ver string) {
 		}
 		return
 	}
-	r.pending[host] = pendingHead{ver: ver, base: base, baseSet: ok}
+	r.pending[host] = pendingHead{ver: ver, base: base, baseSet: ok, since: r.clock()}
 }
 
 // tick touches the marker once if any head is still outstanding. A head is
@@ -77,7 +109,9 @@ func (r *stageRelay) note(host, ver string) {
 // record names it, or when the route is gone. Without the baseline rule a
 // head that was overtaken would be asked for every stageRequestEvery, each
 // touch starting a root pass, until the route went. A row or a record that
-// cannot be read is no outcome, so it keeps the head pending.
+// cannot be read is no outcome, so it keeps the head pending, until
+// relayGiveUp has passed since it was first noted: then it is dropped with a
+// log line, and a later blocked pass notes it afresh.
 func (r *stageRelay) tick() bool {
 	r.mu.Lock()
 	snap := make(map[string]pendingHead, len(r.pending))
@@ -87,6 +121,19 @@ func (r *stageRelay) tick() bool {
 	r.mu.Unlock()
 	outstanding := false
 	for host, p := range snap {
+		if waited := r.clock().Sub(p.since); waited >= relayGiveUp {
+			r.mu.Lock()
+			cur, have := r.pending[host]
+			gone := have && cur.ver == p.ver && cur.since.Equal(p.since) // a newer head noted meanwhile stays
+			if gone {
+				delete(r.pending, host)
+			}
+			r.mu.Unlock()
+			if gone {
+				r.log("host: stage relay: giving up on %s for %s after %v: root has neither installed nor refused it; the next blocked pass will ask again", p.ver, host, waited.Round(time.Second))
+			}
+			continue
+		}
 		rt, err := r.get(host)
 		if err != nil {
 			outstanding = true

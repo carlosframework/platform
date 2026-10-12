@@ -79,22 +79,25 @@ func (s *Server) ensureGenExe(host string, n uint64) error {
 
 // removeGenFiles removes a generation unit's drop-in and executable layout,
 // by the unit's name as systemd reports it. Best-effort: a leftover is a
-// few bytes in /run, never a running unit.
-func (s *Server) removeGenFiles(unit string) {
+// few bytes in /run, never a running unit, so most callers drop the error.
+// The sweep logs it, so a leftover it cannot remove says why (Task 15).
+func (s *Server) removeGenFiles(unit string) error {
 	esc, n, ok := ParseGenUnitName(unit)
 	if !ok {
-		return
+		return nil
 	}
+	var errs []error
 	if s.DropInDir != "" {
-		_ = os.RemoveAll(filepath.Join(s.DropInDir, unit+".d"))
+		errs = append(errs, os.RemoveAll(filepath.Join(s.DropInDir, unit+".d")))
 	}
 	iid, ok := Unescape(esc)
 	if !ok || iid == "" || strings.ContainsAny(iid, "/\x00") || iid == "." || iid == ".." {
-		return
+		return errors.Join(errs...)
 	}
 	if s.ExeRoot != "" {
-		_ = os.RemoveAll(filepath.Join(s.ExeRoot, GenKeyOf(iid, n)))
+		errs = append(errs, os.RemoveAll(filepath.Join(s.ExeRoot, GenKeyOf(iid, n))))
 	}
+	return errors.Join(errs...)
 }
 
 // slicePopulated reports whether anything runs in host's slice. Absent is
@@ -256,18 +259,25 @@ func (s *Server) markGenStarting(unit string, on bool) {
 // inactive or failed AND their cgroup is empty. No daemon-reload follows:
 // stopGen removes files the same way, and a generation's name is never
 // started again.
+//
+// Each generation executable directory under ExeRoot (<iid>@<n>) is
+// checked the same way, so a generation that kept only its exe layout is
+// found too: its drop-in went and the exe's removal failed, which
+// removeGenFiles ignores (Task 15, Astra IMPL-2-R2 residual 4). A host's
+// own directory (<iid>, no '@') is never a generation key and is never
+// touched. On a box that never ran generations, ExeRoot holds only host
+// directories and this finds nothing.
 func (s *Server) sweepGenLeftovers(ctx context.Context, failed map[string]string) {
-	if s.DropInDir == "" {
-		return
-	}
-	entries, err := os.ReadDir(s.DropInDir)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			s.logf("instance-control: sweep: %s: %v", s.DropInDir, err)
+	var units []string
+	seen := map[string]bool{}
+	add := func(unit string) {
+		if _, stuck := failed[unit]; stuck || seen[unit] {
+			return
 		}
-		return
+		seen[unit] = true
+		units = append(units, unit)
 	}
-	for _, e := range entries {
+	for _, e := range s.readSweepDir(s.DropInDir) {
 		unit, ok := strings.CutSuffix(e.Name(), ".d")
 		if !ok || !e.IsDir() {
 			continue
@@ -275,11 +285,51 @@ func (s *Server) sweepGenLeftovers(ctx context.Context, failed map[string]string
 		if _, _, ok := ParseGenUnitName(unit); !ok {
 			continue
 		}
-		if _, stuck := failed[unit]; stuck {
+		add(unit)
+	}
+	for _, e := range s.readSweepDir(s.ExeRoot) {
+		if !e.IsDir() {
 			continue
 		}
+		if unit, ok := genUnitOfExeKey(e.Name()); ok {
+			add(unit)
+		}
+	}
+	for _, unit := range units {
 		s.sweepGenLeftover(ctx, unit)
 	}
+}
+
+// readSweepDir lists dir for sweepGenLeftovers. An unset or absent
+// directory has nothing to sweep; any other failure is logged.
+func (s *Server) readSweepDir(dir string) []os.DirEntry {
+	if dir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.logf("instance-control: sweep: %s: %v", dir, err)
+	}
+	return entries
+}
+
+// genUnitOfExeKey names the generation unit whose executable directory is
+// key. It answers only when removeGenFiles, given that unit, removes
+// exactly key, so the sweep can never remove some other directory.
+func genUnitOfExeKey(key string) (string, bool) {
+	iid, n, ok := ParseGenKey(key)
+	if !ok {
+		return "", false
+	}
+	unit := GenUnitNameOf(iid, n)
+	esc, m, ok := ParseGenUnitName(unit)
+	if !ok || m != n {
+		return "", false
+	}
+	if back, ok := Unescape(esc); !ok || GenKeyOf(back, n) != key {
+		return "", false
+	}
+	return unit, true
 }
 
 func (s *Server) sweepGenLeftover(ctx context.Context, unit string) {
@@ -300,7 +350,10 @@ func (s *Server) sweepGenLeftover(ctx context.Context, unit string) {
 	if err := WaitCgroupEmpty(wctx, s.CgroupRoot, "carlos-instances-"+esc+".slice", unit, time.Millisecond); err != nil {
 		return
 	}
-	s.removeGenFiles(unit)
+	if err := s.removeGenFiles(unit); err != nil {
+		s.logf("instance-control: sweep: could not remove the files of %s: %v", unit, err)
+		return
+	}
 	s.logf("instance-control: sweep: removed the files of %s", unit)
 }
 

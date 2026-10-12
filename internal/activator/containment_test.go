@@ -280,3 +280,61 @@ func TestSpawnInCgroupAtRefusesAStrictHost(t *testing.T) {
 		t.Errorf("a refused spawn made a child cgroup: %v", err)
 	}
 }
+
+// Amadan #272: a host whose parent cgroup still holds a process directly
+// (a legacy flat start) gets no generation, in any child shape. The refusal
+// comes back before the exec, leaves no child, and reads as nothing of the
+// build having run, so no swap or wake counts it as "may have run" or as a
+// failure of the build.
+func TestSpawnInCgroupAtRefusesAPopulatedLegacyParent(t *testing.T) {
+	const host = "h.example.com"
+	b, parent := delegatedBackend(t, host)
+	b.GenContainment = true
+	if err := os.WriteFile(filepath.Join(parent, "cgroup.procs"), []byte("4242\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ran := false
+	build := func() *exec.Cmd { ran = true; return exec.Command("/bin/true") }
+	for _, child := range []string{"g7", "role-seed", "role-sidecar"} {
+		cmd, _, err := b.spawnInCgroupAt(registry.Route{Host: host}, child, child == "g7", build)
+		if !errors.Is(err, cgroup.ErrLegacyParentPopulated) || cmd != nil {
+			t.Fatalf("%s under a populated parent: %v, %v", child, cmd, err)
+		}
+		if startMayHaveRun(nil, err) {
+			t.Errorf("%s: the refusal reads as a start that may have run", child)
+		}
+		if verdictOf(err) != gateNoOwnership {
+			t.Errorf("%s: the refusal is not an abandonment", child)
+		}
+		if _, serr := os.Stat(filepath.Join(parent, child)); !os.IsNotExist(serr) {
+			t.Errorf("%s: a refused spawn made a child cgroup: %v", child, serr)
+		}
+	}
+	if ran {
+		t.Error("the build was prepared for exec under a populated parent")
+	}
+}
+
+// zdd-readiness Task 6: errStartedThenExited is found through every wrap
+// spawnUnitFrom gives it (the uncertain mark, and beside errGenUnproven when
+// the kill is unproven), and the text is the one it always was: a flag-off
+// nested wake fails with it, and the member reads it.
+func TestStartedThenExitedIsUncertainAndKeepsItsText(t *testing.T) {
+	unit := exitedUnobserved{unit: "carlos-instance-gen@h.example.com:7.service"}
+	proven := markStartUncertain(fmt.Errorf("%s: start unit: %w", "h.example.com", unit))
+	unproven := markStartUncertain(fmt.Errorf("%s: start unit: %w; %w: %v", "h.example.com", unit, errGenUnproven, errors.New("stop timed out")))
+	for _, err := range []error{proven, unproven} {
+		if !errors.Is(err, errStartedThenExited) || !startMayHaveRun(nil, err) {
+			t.Fatalf("%v: errStartedThenExited %v, may have run %v; want both", err, errors.Is(err, errStartedThenExited), startMayHaveRun(nil, err))
+		}
+	}
+	if want := "h.example.com: start unit: carlos-instance-gen@h.example.com:7.service exited before it was observed"; proven.Error() != want {
+		t.Fatalf("text %q, want %q", proven.Error(), want)
+	}
+	if !genStartUnproven(unproven) || genStartUnproven(proven) {
+		t.Fatal("only the unproven kill carries errGenUnproven")
+	}
+	if errors.Is(markStartUncertain(errors.New("the unit failed to start")), errStartedThenExited) {
+		t.Fatal("another uncertain start reads as a crash at the start")
+	}
+}

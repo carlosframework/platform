@@ -62,19 +62,21 @@ type SwapBackend interface {
 	GenSwitched(rt registry.Route, g Gen, p Proc) error
 }
 
-// execGateKey carries a staged instance spawn's exec gate on its context
+// execGateKey carries a staged spawn's exec gate on its context
 // (withExecGate).
 type execGateKey struct{}
 
 // withExecGate returns ctx carrying gate, the caller's composed ownership
-// and attempt checks for a staged instance spawn (final review F1): a
-// planned wake's B or its fallback, a hold's pinned build, an overlap
-// successor. The backend asks it at the very end of its preparation, right
-// before the exec (flat) or the root start call (nested), so a lease lost,
-// a fence set or an attempt superseded while the backend read config,
-// bound sockets or wrote launch files execs nothing. It rides on the
-// context, as withBeforeExec does for workers, so StartStaged's signature
-// and every forwarding backend (SplitBackend) stay as they are.
+// and attempt checks for a staged spawn (final review F1): a planned wake's
+// B or its fallback, a hold's pinned build, an overlap successor, and every
+// worker start that has a gate (startWorker; Astra R3 §5 item 4). The
+// backend asks it at the very end of its preparation, right before the exec
+// (flat, and a worker) or the root start call (nested), so a lease lost, a
+// fence set or an attempt superseded while the backend read config, bound
+// sockets, wrote launch files or prepared the cgroup execs nothing. It rides
+// on the context, as withBeforeExec does, so StartStaged's and
+// StartWorkerStaged's signatures and every forwarding backend
+// (SplitBackend) stay as they are.
 func withExecGate(ctx context.Context, gate func() error) context.Context {
 	if gate == nil {
 		return ctx
@@ -97,20 +99,77 @@ func runExecGate(ctx context.Context) error {
 	return gate()
 }
 
-// launchGate is a flat staged spawn's before-start hook for the cgroup
+// launchGate is a flat staged spawn's (an instance generation's or a
+// worker's) before-start hook for the cgroup
 // manager (final review F1): launchHook (the test seam), then ctx's exec
 // gate, asked immediately before each start attempt, after the cgroup's
 // preparation. Nil when ctx carries no gate and no test seam is set, so a
 // live-link spawn hands the manager no hook and starts exactly as it did.
 func (b *ExecBackend) launchGate(ctx context.Context, host string) func() error {
-	if _, ok := ctx.Value(execGateKey{}).(func() error); !ok && b.launchHook == nil {
+	return b.launchGateWith(ctx, host, nil)
+}
+
+// launchGateWith is launchGate with live, a live-link spawn's LiveExecGate
+// check for the build it resolved (Task 9), asked after ctx's exec gate at
+// the same point. A nil live is launchGate exactly, so a spawn on a box with
+// no LiveExecGate hands the manager the hook it always did.
+func (b *ExecBackend) launchGateWith(ctx context.Context, host string, live func() error) func() error {
+	if _, ok := ctx.Value(execGateKey{}).(func() error); !ok && b.launchHook == nil && live == nil {
 		return nil
 	}
 	return func() error {
 		if b.launchHook != nil {
 			b.launchHook(host)
 		}
-		return runExecGate(ctx)
+		if err := runExecGate(ctx); err != nil {
+			return err
+		}
+		if live != nil {
+			return live()
+		}
+		return nil
+	}
+}
+
+// liveExecGateSetter is a backend that honours a live-link exec gate
+// (ExecBackend.LiveExecGate), or forwards it to one that does
+// (SplitBackend).
+type liveExecGateSetter interface {
+	SetLiveExecGate(gate func(rt registry.Route, build string) error)
+}
+
+var (
+	_ liveExecGateSetter = (*ExecBackend)(nil)
+	_ liveExecGateSetter = (*SplitBackend)(nil)
+)
+
+// SetLiveExecGate sets LiveExecGate. Call it before the backend spawns
+// anything, as Service.SetLiveExecGate does.
+func (b *ExecBackend) SetLiveExecGate(gate func(rt registry.Route, build string) error) {
+	b.LiveExecGate = gate
+}
+
+// SetLiveExecGate forwards to the exec half: unit-backed routes belong to
+// systemd, and the rollout never holds them (rollout.Managed).
+func (b *SplitBackend) SetLiveExecGate(gate func(rt registry.Route, build string) error) {
+	if s, ok := b.Exec.(liveExecGateSetter); ok {
+		s.SetLiveExecGate(gate)
+	}
+}
+
+// SetLiveExecGate installs gate as the backend's LiveExecGate and as the
+// activator's own check at a worker's converge and recycle, which stop the
+// old child before the backend's spawn could refuse the new one. Only a box
+// that declined CARLOS_SWAP=overlap and honours failure records or hold-ran
+// markers calls it (internal/host, honourDeclinedFailures), and before
+// Start, like Planner. gate is asked under a.mu, so it must answer from
+// memory, the row and the live link, and never call back into Service.
+func (a *Service) SetLiveExecGate(gate func(rt registry.Route, build string) error) {
+	a.mu.Lock()
+	a.liveExecGate = gate
+	a.mu.Unlock()
+	if s, ok := a.backend.(liveExecGateSetter); ok {
+		s.SetLiveExecGate(gate)
 	}
 }
 
@@ -337,6 +396,10 @@ func (b *SplitBackend) StartSidecarGen(ctx context.Context, rt registry.Route, g
 // to whatever SIGTERM left). Without containment the sidecar shares the
 // host cgroup with the instance, and the terminal stop's evidence on that
 // cgroup is the proof (errNoGenContainment, as KillGen answers).
+//
+// The role child is kept after the kill, and a clone3 into a cgroup that
+// took cgroup.kill is SIGKILLed at once (amadan #272), so the next sidecar
+// start (StartChildGated) removes it and makes it fresh first, or refuses.
 func (b *ExecBackend) KillSidecar(ctx context.Context, rt registry.Route) error {
 	switch p := b.pathsFor(rt); p.layout {
 	case LayoutNested:
@@ -428,6 +491,11 @@ func (b *SplitBackend) GenPaths(rt registry.Route, n uint64) (Gen, bool) {
 // through spawnInCgroup into carlos-exec@<host>, whatever the layout says,
 // so a nested-looking worker is proven there too. An absent cgroup is
 // empty. No cgroup delegation at all is an unproven kill.
+//
+// The host cgroup is kept after the kill, and a clone3 into a cgroup that
+// took cgroup.kill is SIGKILLed at once (amadan #272), so the worker's next
+// start (StartGated) removes it and makes it fresh first, or refuses. That
+// holds with the flag off too, where only Task 15's F6 path reaches here.
 func (b *ExecBackend) KillHost(ctx context.Context, rt registry.Route) error {
 	if b.Cgroups == nil {
 		return cgroup.ErrNoDelegation

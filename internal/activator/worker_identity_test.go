@@ -3,7 +3,10 @@ package activator
 import (
 	"errors"
 	"fmt"
+	"log"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -429,6 +432,76 @@ func TestWorkerRecycleNeverConvergesWhenTheSchedulerIsPresent(t *testing.T) {
 	if got := a.entryStaleSince(host); !got.Equal(seen) {
 		t.Fatalf("drift clock = %v after the recycle; want its age kept (%v)", got, seen)
 	}
+}
+
+// Astra R3 §5 item 4: on a box whose scheduler (or its refusal) owns
+// recycles (CoalesceRecycle set), a worker with no captured build is never
+// respawned from the live link, which names whatever root installed last:
+// a build no admission chose. A live child whose max_run falls due keeps
+// running; a crashed one stays down, and the agent says so once for the
+// host, not at every backoff. A release attempt (ReplaceWorker) or a wake
+// is what starts it. Before the fix both respawned from live/<host>.
+func TestAnArmedBoxNeverRecyclesAnUncapturedWorkerFromTheLiveLink(t *testing.T) {
+	const said = "has no captured build, and the release scheduler owns its recycles"
+	capture := func(t *testing.T) *syncLog {
+		logs := &syncLog{}
+		flags := log.Flags()
+		log.SetOutput(logs)
+		t.Cleanup(func() { log.SetOutput(os.Stderr); log.SetFlags(flags) })
+		return logs
+	}
+	t.Run("crashed", func(t *testing.T) {
+		a, b, clk, _ := testActivator(t, time.Hour) // no staged capability: nothing is captured
+		host := "bot.x.internal"
+		a.CoalesceRecycle = func(string) bool { return false }
+		if err := a.WakeWorker(alwaysOnWorkerRoute(host)); err != nil {
+			t.Fatalf("WakeWorker: %v", err)
+		}
+		if got := a.entryServing(host); got.StagedPath != "" {
+			t.Fatalf("serving %+v, want no captured build", got)
+		}
+		logs := capture(t)
+		b.lastWorker().kill()
+		for range 3 {
+			a.sweepOnce()
+			clk.advance(sidecarRestartMax + time.Second)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if n := b.workerStarts(); n != 1 || a.entryRespawning(host) {
+			t.Fatalf("workerStarts = %d (respawning %v): an uncaptured worker was respawned from the live link", n, a.entryRespawning(host))
+		}
+		if !a.Owns(host) {
+			t.Fatal("the entry went: it stays, down, for a release attempt or a wake to start")
+		}
+		if n := strings.Count(logs.String(), said); n != 1 {
+			t.Fatalf("said so %d times in %q, want once for the host", n, logs.String())
+		}
+	})
+	t.Run("max_run", func(t *testing.T) {
+		a, b, clk, _ := testActivator(t, time.Hour)
+		host := "bot.x.internal"
+		a.CoalesceRecycle = func(string) bool { return false }
+		rt := alwaysOnWorkerRoute(host)
+		rt.MaxRunSeconds = 30
+		if err := a.WakeWorker(rt); err != nil {
+			t.Fatalf("WakeWorker: %v", err)
+		}
+		logs := capture(t)
+		for range 3 {
+			clk.advance(31 * time.Second)
+			a.sweepOnce()
+		}
+		time.Sleep(100 * time.Millisecond)
+		if n := b.workerStarts(); n != 1 || a.entryRespawning(host) {
+			t.Fatalf("workerStarts = %d (respawning %v): an uncaptured worker was recycled from the live link", n, a.entryRespawning(host))
+		}
+		if b.lastWorker().Exited() {
+			t.Fatal("the running child was stopped by a recycle that could not respawn it")
+		}
+		if n := strings.Count(logs.String(), said); n != 1 {
+			t.Fatalf("said so %d times in %q, want once for the host", n, logs.String())
+		}
+	})
 }
 
 // Ruling R13: an exited worker skips the sweep's drift check, so the crash

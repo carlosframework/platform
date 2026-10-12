@@ -1,6 +1,7 @@
 package rollout
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -18,7 +19,7 @@ func TestConfigBackoffRunsFromOneMinuteToThirty(t *testing.T) {
 
 func TestAnAckWaitsForItsRevisionToBeActive(t *testing.T) {
 	var wrote []string
-	write := func(a appconfig.ConfigAck) { wrote = append(wrote, a.Host) }
+	write := func(_ context.Context, a appconfig.ConfigAck) { wrote = append(wrote, a.Host) }
 	tr := &configTrack{delivered: "c2", active: "c1"}
 	if now := tr.deferAck(appconfig.ConfigAck{Host: "a"}, write); now != nil {
 		t.Fatal("acknowledged a delivered revision that is not active")
@@ -30,7 +31,7 @@ func TestAnAckWaitsForItsRevisionToBeActive(t *testing.T) {
 	if !ok {
 		t.Fatal("the ack for c2 did not come back when c2 became active")
 	}
-	run()
+	run(context.Background())
 	if len(wrote) != 1 {
 		t.Fatalf("wrote %v", wrote)
 	}
@@ -48,11 +49,11 @@ func TestAnAckWaitsForItsRevisionToBeActive(t *testing.T) {
 func TestASleepersAckGoesOutAtDeliveryAsHibernating(t *testing.T) {
 	var got []appconfig.ConfigAck
 	tr := &configTrack{delivered: "c2", active: "c2", sleeping: true}
-	run := tr.deferAck(appconfig.ConfigAck{Host: "a", Restarted: true}, func(a appconfig.ConfigAck) { got = append(got, a) })
+	run := tr.deferAck(appconfig.ConfigAck{Host: "a", Restarted: true}, func(_ context.Context, a appconfig.ConfigAck) { got = append(got, a) })
 	if run == nil {
 		t.Fatal("a sleeper's ack waited for a wake")
 	}
-	run()
+	run(context.Background())
 	if len(got) != 1 || !got[0].Hibernating || got[0].Restarted {
 		t.Fatalf("ack = %+v, want Hibernating and not Restarted", got)
 	}
@@ -64,7 +65,7 @@ func TestASleepersAckGoesOutAtDeliveryAsHibernating(t *testing.T) {
 func TestANewerAckSupersedesTheHeldOne(t *testing.T) {
 	t.Run("revert to the active revision", func(t *testing.T) {
 		var wrote []string
-		write := func(a appconfig.ConfigAck) { wrote = append(wrote, a.Host) }
+		write := func(_ context.Context, a appconfig.ConfigAck) { wrote = append(wrote, a.Host) }
 		tr := &configTrack{delivered: "c2", active: "c1"}
 		if now := tr.deferAck(appconfig.ConfigAck{Host: "held-c2"}, write); now != nil {
 			t.Fatal("c2's ack was not held while c1 is active")
@@ -75,7 +76,7 @@ func TestANewerAckSupersedesTheHeldOne(t *testing.T) {
 		if now == nil {
 			t.Fatal("c1's ack waited though c1 is active")
 		}
-		now()
+		now(context.Background())
 		// The in-flight generation finishes on c2.
 		if run, ok := tr.activate("c2"); run != nil || ok {
 			t.Fatal("the stale c2 ack was released after a newer ack went out")
@@ -86,7 +87,7 @@ func TestANewerAckSupersedesTheHeldOne(t *testing.T) {
 	})
 	t.Run("sleep then hibernating ack", func(t *testing.T) {
 		var wrote []string
-		write := func(a appconfig.ConfigAck) { wrote = append(wrote, a.Host) }
+		write := func(_ context.Context, a appconfig.ConfigAck) { wrote = append(wrote, a.Host) }
 		tr := &configTrack{delivered: "c2", active: "c1"}
 		if now := tr.deferAck(appconfig.ConfigAck{Host: "held-c2"}, write); now != nil {
 			t.Fatal("c2's ack was not held while c1 is active")
@@ -97,7 +98,7 @@ func TestANewerAckSupersedesTheHeldOne(t *testing.T) {
 		if now == nil {
 			t.Fatal("a sleeper's ack waited")
 		}
-		now()
+		now(context.Background())
 		if run, ok := tr.activate("c2"); run != nil || ok {
 			t.Fatal("the stale c2 ack was released after the Hibernating ack went out")
 		}
@@ -111,7 +112,7 @@ func TestANewerAckSupersedesTheHeldOne(t *testing.T) {
 // when delivered moved on without another ack arriving.
 func TestAHeldAckIsNotReleasedForARevisionNoLongerDelivered(t *testing.T) {
 	tr := &configTrack{delivered: "c2", active: "c1"}
-	tr.deferAck(appconfig.ConfigAck{Host: "a"}, func(appconfig.ConfigAck) { t.Fatal("wrote a stale ack") })
+	tr.deferAck(appconfig.ConfigAck{Host: "a"}, func(context.Context, appconfig.ConfigAck) { t.Fatal("wrote a stale ack") })
 	tr.delivered = "c3"
 	if run, ok := tr.activate("c2"); run != nil || ok {
 		t.Fatal("released an ack for c2 while c3 is delivered")

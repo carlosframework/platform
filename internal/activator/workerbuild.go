@@ -18,6 +18,10 @@ import (
 // captured identity to recycle onto. An implementation runs ctx's
 // before-exec hook (runBeforeExec) once it has resolved the identity and
 // before it execs, and does not exec when the hook fails (ruling R19 item 3).
+// It asks ctx's exec gate (withExecGate) as StartStaged does: after all of
+// its preparation, the cgroup's included, immediately before each start
+// attempt, and when the gate refuses starts nothing and returns its error
+// (Astra R3 §5 item 4).
 type stagedWorkerStarter interface {
 	StartWorkerStaged(ctx context.Context, rt registry.Route, env map[string]string, onto *release.StagedIdentity) (Proc, release.StagedIdentity, error)
 }
@@ -56,14 +60,20 @@ type beforeExecKey struct{}
 // between resolving the identity it will exec and the exec itself (ruling R19
 // item 3). It rides on the context so StartWorkerStaged's signature, and the
 // stagedWorkerStarter interface, stay as they are.
+//
+// The hook is the build's publication only. The caller's ownership gate is
+// not in it: it rides the context as an instance spawn's does
+// (withExecGate), because the hook runs before the cgroup's preparation and
+// once, where ownership has to be asked after that preparation and before
+// every start attempt (Astra R3 §5 item 4, ruling 206).
 func withBeforeExec(ctx context.Context, f func(release.StagedIdentity) error) context.Context {
 	return context.WithValue(ctx, beforeExecKey{}, f)
 }
 
 // runBeforeExec runs ctx's before-exec hook, if any, with the identity about
 // to be exec'd. A backend that implements stagedWorkerStarter calls it after
-// resolving that identity and before the exec, and does not exec when it
-// returns an error.
+// resolving that identity and before its spawn's preparation, and does not
+// exec when it returns an error.
 func runBeforeExec(ctx context.Context, id release.StagedIdentity) error {
 	if f, ok := ctx.Value(beforeExecKey{}).(func(release.StagedIdentity) error); ok && f != nil {
 		return f(id)
@@ -84,11 +94,16 @@ func runBeforeExec(ctx context.Context, id release.StagedIdentity) error {
 // identity, or after shedding the child, and then publishes again.
 //
 // gate, when set, is the caller's ownership check at the exec (final review
-// F1): composed into the before-exec hook after the publication, so it is
-// asked once the preparation (materialization, the publication) is done
-// and immediately before the exec, or, on a backend without the staged
-// capability, immediately before StartWorker. Its refusal execs nothing
-// and is returned as is.
+// F1). Through the staged capability it rides the context as the exec gate
+// (withExecGate), and the backend asks it as an instance spawn's: after the
+// materialization, the publication and the cgroup's preparation, and before
+// EACH start attempt, the PID-move retry after a failed clone3 start
+// included (Astra R3 §5 item 4, ruling 206). In the before-exec hook, as it
+// was, it was asked once and before the cgroup was prepared, so ownership
+// lost during that preparation, or between a failed start and its retry,
+// still started the worker. On a backend without the staged capability it
+// is asked immediately before StartWorker. Its refusal execs nothing and is
+// returned as is.
 func (a *Service) startWorker(ctx context.Context, rt registry.Route, env map[string]string, onto *release.StagedIdentity, gate func() error) (Proc, release.StagedIdentity, pendingGeneration, error) {
 	s, ok := a.backend.(stagedWorkerStarter)
 	if !ok {
@@ -112,12 +127,9 @@ func (a *Service) startWorker(ctx context.Context, rt registry.Route, env map[st
 			log.Printf("activator: worker %s not spawned: the build it would exec (%s %s) could not be published first: %v", rt.Host, id.Version, id.StagedPath, err)
 			return fmt.Errorf("%w: %v", ErrBuildNotPublished, err)
 		}
-		if gate != nil {
-			return gate()
-		}
 		return nil
 	}
-	p, id, err := s.StartWorkerStaged(withBeforeExec(ctx, hook), rt, env, onto)
+	p, id, err := s.StartWorkerStaged(withBeforeExec(withExecGate(ctx, gate), hook), rt, env, onto)
 	if err != nil && pend != 0 {
 		a.mu.Lock()
 		a.dropPendingGenerationLocked(pend)
@@ -137,7 +149,13 @@ func (a *Service) startWorker(ctx context.Context, rt registry.Route, env map[st
 // CoalesceRecycle is asked first. When it says a queued release attempt is
 // admissible now, that attempt makes the one spawn and the recycle is
 // skipped. A worker spawned by a backend without the staged capability has
-// no captured build, and keeps today's respawn from the live link.
+// no captured build. With no scheduler (CoalesceRecycle nil) it keeps
+// today's respawn from the live link. With one, armed or refusing, it never
+// does (Astra R3 §5 item 4): the live link names whatever root installed
+// last, a build no admission chose, and on a refusing box possibly one the
+// unreadable failure book holds down. So a live child (stopOld, a max_run
+// recycle) is left running, and a dead one stays down until a release
+// attempt or a wake starts it. The agent says so once per host.
 //
 // Then the drift (ruling R13). Until plan 5 queues it as a release attempt,
 // the converge is the one path that moves a worker onto an installed build,
@@ -157,6 +175,13 @@ func (a *Service) startWorker(ctx context.Context, rt registry.Route, env map[st
 // coalesce never converges. Either way, a converge that is not admitted
 // recycles the captured build, and the drift keeps its age for a later
 // sweep.
+//
+// On a box that declined CARLOS_SWAP=overlap and honours failure records or
+// hold-ran markers, a move onto the live link is also asked of the live
+// exec gate first (SetLiveExecGate, Task 9), before anything is stopped: a
+// converge it refuses recycles the captured build instead, and a worker
+// with no captured build is not respawned from the link, so a live child
+// keeps running and a dead one stays down until a wake starts it.
 func (a *Service) recycleWorkerLocked(e *actEntry, stopOld Proc, why string) {
 	if hook := a.CoalesceRecycle; hook != nil && hook(e.host) {
 		log.Printf("activator: worker %s %s; a queued release attempt makes the spawn instead of a recycle", e.host, why)
@@ -173,6 +198,10 @@ func (a *Service) recycleWorkerLocked(e *actEntry, stopOld Proc, why string) {
 			log.Printf("activator: worker %s %s; live/%s names %s, but the release scheduler owns build changes, so it recycles its captured build %s", e.host, why, e.host, cur, e.spawnVersion)
 		case a.convergeBudget <= 0:
 			log.Printf("activator: worker %s %s; live/%s names %s, but this sweep's converge budget is spent, so it recycles its captured build %s and converges on a later sweep", e.host, why, e.host, cur, e.spawnVersion)
+		case a.liveGateRefusesLocked(e, cur, "it recycles its captured build "+e.spawnVersion):
+			// A declined box that honours a record or marker holding cur
+			// (Task 9): the captured build is recycled, as for a converge
+			// not admitted, and the drift keeps its age.
 		default:
 			a.convergeBudget--
 			log.Printf("activator: worker %s %s; it serves %s but live/%s has named %s for at least %s, so it converges onto the new build instead of recycling", e.host, why, e.spawnVersion, e.host, cur, ConvergeGrace)
@@ -181,10 +210,49 @@ func (a *Service) recycleWorkerLocked(e *actEntry, stopOld Proc, why string) {
 		}
 		id := e.workerServing
 		onto = &id
+	} else if a.CoalesceRecycle != nil {
+		if !a.uncapturedSaid[e.host] {
+			if a.uncapturedSaid == nil {
+				a.uncapturedSaid = map[string]bool{}
+			}
+			a.uncapturedSaid[e.host] = true
+			left := uncapturedLeft(stopOld)
+			log.Printf("activator: worker %s %s; it has no captured build, and the release scheduler owns its recycles, so it is not respawned from live/%s: %s", e.host, why, e.host, left)
+		}
+		return
+	} else if a.liveLinkRefusedLocked(e, uncapturedLeft(stopOld)) {
+		// No captured build, and the build the live link names is one this
+		// declined box will not start (Task 9): asked before anything is
+		// stopped, so a live child keeps running and a dead one stays down
+		// until a wake starts it, as on an armed box.
+		return
 	} else {
 		log.Printf("activator: worker %s %s; no captured build to recycle onto, so it respawns from live/%s", e.host, why, e.host)
 	}
 	a.respawnWorkerLocked(e, stopOld, why, onto)
+}
+
+// liveLinkRefusedLocked is liveGateRefusesLocked for the build live/<host>
+// names now. With no live exec gate (every box but a declined one that
+// honours something) it reads nothing and refuses nothing, so the recycle is
+// today's. A link that cannot be read is left to the spawn's own gate
+// (StartWorkerStaged). The caller holds a.mu.
+func (a *Service) liveLinkRefusedLocked(e *actEntry, left string) bool {
+	if a.liveExecGate == nil {
+		return false
+	}
+	cur, err := a.liveVer(e.host)
+	return err == nil && a.liveGateRefusesLocked(e, cur, left)
+}
+
+// uncapturedLeft is what becomes of a worker with no captured build whose
+// recycle is not made: a live child (stopOld) keeps running, a dead one
+// stays down.
+func uncapturedLeft(stopOld Proc) string {
+	if stopOld == nil {
+		return "it stays down until a release attempt or a wake starts it"
+	}
+	return "the running child keeps running"
 }
 
 // WorkerReportedVersion is what host's worker last said it runs, over the

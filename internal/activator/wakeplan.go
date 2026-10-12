@@ -92,12 +92,25 @@ func (a *Service) checkPlan(ctx context.Context, e *actEntry, rt registry.Route,
 	}
 	if next.Check != nil {
 		if nerr := next.Check(next.Boot.Version); nerr != nil {
+			// The replan never becomes the wake's plan, so afterWake will
+			// report only the first plan: the replan's own terminal event
+			// is sent here (rollout Task 5). Nothing of it ran. A planner
+			// that handed out the same token again gets one event for it.
+			if next.Token != plan.Token {
+				a.cancelPlanned(rt, next, false)
+			}
 			return plan, fmt.Errorf("%w: %v", errPlanStale, nerr)
 		}
 	}
 	a.mu.Lock()
 	e.plan, e.firstWake = next, next.FirstWake
 	a.mu.Unlock()
+	// The replaced plan's build never ran (its check refused it before the
+	// exec), and afterWake now reports the replan: the replaced plan's
+	// terminal event is sent here (rollout Task 5).
+	if plan.Token != next.Token {
+		a.cancelPlanned(rt, plan, false)
+	}
 	// The replanned build (and its fallback) is published before it execs
 	// (spec §4.2, §8.5). A failed write execs neither: the wake fails with
 	// errStagedBuildNotPublished, which is abandonment, never a failure.
@@ -378,8 +391,20 @@ func (a *Service) spawnPlanned(ctx context.Context, e *actEntry, rt registry.Rou
 	if err == nil {
 		return proc, ver, withIdentity(g, boot), nil
 	}
+	// A nested start root accepted whose outcome is uncertain, with no
+	// process back, may have run B (Astra R3 ruling 206, zdd-readiness
+	// Task 6). In hold mode that is always B's failure: nothing falls back
+	// from a hold, and a wake reported as cancelled would leave the build
+	// free to boot again. In overlap mode only a unit that exited before it
+	// was observed (errStartedThenExited) is a proven crash at the start and
+	// fails B; any other uncertain overlap start stays "may have run"
+	// (afterWake's GenCancelled with Executed), unless its kill is
+	// unproven, which fails B below as before.
+	uncertain := proc == nil && startMayHaveRun(nil, err)
+	crashed := uncertain && errors.Is(err, errStartedThenExited)
+	uncertainFailure := uncertain && (plan.Mode == ModeHold || crashed)
 	executed := proc != nil || genStartUnproven(err)
-	if !executed || classifyStep(ctx, err) != stepFailed || errors.Is(err, errPinMismatch) {
+	if !uncertainFailure && (!executed || classifyStep(ctx, err) != stepFailed || errors.Is(err, errPinMismatch)) {
 		// Nothing of the build ran, or the wake's lifecycle ended it
 		// (maintenance, Shutdown, a stop), or its gate refused, or the
 		// backend ran something else: no failure of the build (spec §6.4,
@@ -390,10 +415,21 @@ func (a *Service) spawnPlanned(ctx context.Context, e *actEntry, rt registry.Rou
 	if plan.FirstWake {
 		w.failed, w.failReason = &boot, err.Error()
 	}
-	if !canFall || proc == nil {
+	if !canFall {
 		return proc, ver, g, err
 	}
-	if kerr := a.killFailed(rt, g, proc, false); kerr != nil {
+	if proc == nil {
+		// No handle to kill. The good build starts only beside a B whose
+		// end is proven (plan review finding 9): a crash at the start that
+		// the backend's own kill proved gone (no errGenUnproven in the
+		// chain). Every other overlap start that reaches here with no
+		// process carries errGenUnproven: its end is unproven, so nothing
+		// more starts, the wake serves nothing, and doWake keeps the lease
+		// and the generation as an unproven wake.
+		if !crashed || genStartUnproven(err) {
+			return proc, ver, g, err
+		}
+	} else if kerr := a.killFailed(rt, g, proc, false); kerr != nil {
 		return proc, ver, g, fmt.Errorf("%w; its end was not proven, so the good build was not started: %v", err, kerr)
 	}
 	good := *plan.Fallback
@@ -646,11 +682,46 @@ func (a *Service) emitGen(ev GenEvent) {
 	}
 }
 
+// cancelPlanned reports that a planned wake of plan ended with no verdict
+// on its build and nothing owed to the outcome fence (rollout Task 5, plan
+// review #1): refused at its lease, its exec or its check, replaced by a
+// replan, or (ran true) an overlap or ordinary wake its lifecycle ended
+// after the exec. It records nothing; it is the wake's terminal event, which
+// ends the scheduler's write-ahead intent for it. Only a plan with a token
+// is reported, and only to an OnGen that is set, so a box with the flag off
+// hears nothing. Never called with a.mu held (emitGen's rule).
+func (a *Service) cancelPlanned(rt registry.Route, plan WakePlan, ran bool) {
+	if a.OnGen == nil || plan.Token == 0 || !plan.planned() {
+		return
+	}
+	ev := GenEvent{Kind: GenCancelled, Route: rt, Mode: plan.Mode, FirstWake: plan.FirstWake, At: time.Now(), Executed: ran}
+	if ran {
+		ev.Gen = genOf(plan.Boot)
+	}
+	a.emitPlanned(plan, ev)
+}
+
 // afterWake reports a planned wake's outcome. wake() calls it after
 // e.ready has closed, without a.mu (emitGen's rule).
+//
+// Every planned wake with a token ends with exactly one terminal event for
+// it (rollout Task 5): its failure, its fallback, its verdict or its
+// cancellation here, or the first-wake observer's. A failed wake that owed
+// nothing to the outcome fence (outcomeOwedLocked) reports its cancellation
+// (cancelPlanned) after its entry is gone and admission has reopened; that
+// is safe because the event records nothing, and a newer wake's intent
+// replaces this one's, so its late arrival ends nothing it should not.
 func (a *Service) afterWake(e *actEntry, w *wokenInstance, err error) {
 	plan := e.plan // written only by this wake's own goroutine
-	if a.OnGen == nil || w == nil || !plan.planned() {
+	if a.OnGen == nil || !plan.planned() {
+		return
+	}
+	if w == nil {
+		// No result at all (a worker's token not minted, a claimed wake that
+		// ran nothing of the planned build): nothing of it ran.
+		if err != nil {
+			a.cancelPlanned(e.route, plan, false)
+		}
 		return
 	}
 	now := time.Now()
@@ -661,6 +732,10 @@ func (a *Service) afterWake(e *actEntry, w *wokenInstance, err error) {
 			a.emitPlanned(plan, GenEvent{Kind: GenFailed, Route: e.route, Failed: *w.failed, Mode: plan.Mode, FirstWake: true, Reason: w.failReason, At: now, FailedUnder: plan.FailedUnder})
 		case w.holdRanUnjudged(plan):
 			a.emitPlanned(plan, GenEvent{Kind: GenCancelled, Route: e.route, Gen: genOf(plan.Boot), Mode: plan.Mode, FirstWake: true, At: now, Executed: true})
+		default:
+			// Refused before the exec (its lease, a fence, its check), or an
+			// overlap or ordinary wake ended after the exec with no verdict.
+			a.cancelPlanned(e.route, plan, w.bootRan)
 		}
 	case w.fellBack:
 		a.emitPlanned(plan, GenEvent{Kind: GenFellBack, Route: e.route, Gen: w.planned, Failed: *w.failed, Mode: plan.Mode, FirstWake: true, Reason: w.failReason, At: now, FailedUnder: plan.FailedUnder})

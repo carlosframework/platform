@@ -97,8 +97,28 @@ func TestBrowserRetryConfirmsThenWrites(t *testing.T) {
 	if code != http.StatusSeeOther || loc != fx.path("/apps/kass/instances/"+heldHost) {
 		t.Fatalf("retry = %d -> %q", code, loc)
 	}
-	if r := lastScoped(t, fx, "kass"); r.Scope.Kind != release.RestartScopeRetry || r.Scope.Value != heldHost {
+	r := lastScoped(t, fx, "kass")
+	if r.Scope.Kind != release.RestartScopeRetry || r.Scope.Value != heldHost {
 		t.Fatalf("stored = %+v", r)
+	}
+	g, err := release.VerifyHostRetry(fx.pub, r.Scope.Signed, fx.sqid, "kass", heldHost, time.Now())
+	if err != nil || g.Build != "v2" || g.Epoch != heldEpoch || g.Book != heldBook {
+		t.Fatalf("signed grant = %+v, %v; want v2 at epoch %d of book %s", g, err, heldEpoch, heldBook)
+	}
+}
+
+// The browser twin of TestAPIInstanceRetryWithNoKeyWritesNothing.
+func TestBrowserRetryWithNoKeyWritesNothing(t *testing.T) {
+	fx := heldFixture(t)
+	fx.srv.cfg.Key = nil
+	c := signInPaul(t, fx)
+	csrf := sessionToken(t, fx, c)
+	code, _, body := postGated(t, fx, c, fx.u("/apps/kass/instances/"+heldHost+"/retry"), url.Values{"csrf": {csrf}, "confirmed": {"1"}})
+	if code != http.StatusServiceUnavailable || !strings.Contains(body, browserRetryNoKey) {
+		t.Fatalf("no key = %d, want 503 naming the missing key", code)
+	}
+	if g, found, _ := release.LoadRestartScopes(context.Background(), fx.rel, fx.sqid, "kass"); found && len(g.Requests) != 0 {
+		t.Fatalf("a console with no key wrote %+v", g.Requests)
 	}
 }
 

@@ -28,6 +28,11 @@ const (
 	rolloutNoDelegation   = "no-cgroup-delegation"
 	rolloutNoGenControl   = "no-generation-control"
 	rolloutGenerationsOff = "generations-off"
+	// The flag is on but host claims are on: claims-backed launches cannot
+	// yet carry a swap's recovery choice, its execution evidence, the
+	// generations file or the good build (#272, "claims-on swaps"), so the
+	// box declines and stays on today's paths.
+	rolloutHostClaims = "host-claims-on"
 	// The flag is on and generations are on, but the scheduler's required
 	// state is unavailable, so every managed start is refused
 	// (refuseManaged).
@@ -38,11 +43,13 @@ const (
 
 // refuseTexts is the wake refusal each refuseManaged code carries. It reaches
 // a member through the activator's "wake failed:" event, so it names the
-// missing fact and never the raw error, which goes to the agent's log.
+// missing fact and never the raw error, which goes to the agent's log. The
+// unreadable book's text is the scheduler's own (rollout Task 5 refuses a
+// wake whose intent it cannot write with it), shared rather than copied.
 var refuseTexts = map[string]string{
 	rolloutNoStore:        "this box cannot start instances right now: the deploy store is unavailable",
 	rolloutNoReleaseKey:   "this box cannot start instances right now: the release key is unavailable",
-	rolloutBookUnreadable: "this box cannot start instances right now: its record of failed builds cannot be read",
+	rolloutBookUnreadable: rollout.BookUnreadableRefusal,
 }
 
 var rolloutMgr atomic.Pointer[rollout.Manager]
@@ -134,13 +141,21 @@ func swapDelegation(eb *activator.ExecBackend) string {
 // swapArming decides, before the activator exists, whether CARLOS_SWAP=overlap
 // turns generations on (spec §15; plan 3's review: missing delegation must
 // fail closed, CODEX-FINDINGS-ZDD-IMPL-3.md:138). With the flag off it is
-// false and says nothing. With the flag on but no usable containment it is
-// false too: generations, generation containment and the scheduler all stay
+// false and says nothing. With the flag on but host claims on, or no usable
+// containment, it is false too (claims-on boxes get no swaps, the owner's
+// ruling, #272): generations, generation containment and the scheduler all stay
 // off, every leg keeps today's paths but for the failure records armRollout
 // honours (honourDeclinedFailures), and the refusal is logged loudly and
 // published as a reason code in the box's status (rolloutStatusProbe).
 func swapArming(getenv func(string) string, eb *activator.ExecBackend) bool {
 	if !rollout.Enabled(getenv) {
+		return false
+	}
+	if eb != nil && eb.Cfg.HostWrites.Enabled {
+		log.Printf("agent: REFUSING %s=overlap (%s): host claims are on, and claims-backed launches cannot yet keep a swap's "+
+			"recovery choice, execution evidence, generations file or good build, so this box stays on today's stop-then-wake paths",
+			rollout.SwapEnv, rolloutHostClaims)
+		declineRollout(rolloutHostClaims)
 		return false
 	}
 	if why := swapDelegation(eb); why != "" {
@@ -318,6 +333,25 @@ func armRollout(ctx context.Context, getenv func(string) string, svc *activator.
 		refuseManaged(svc, rolloutBookUnreadable)
 		return nil
 	}
+	if n := book.Reconciled(); n > 0 {
+		// Executions an earlier agent began and never saw recorded (Task 5,
+		// spec §8.4): their intents are failure records now, saved before
+		// anything runs (the Flush below). A box that cannot save them must
+		// not run either: its next restart would find the intents again, and
+		// nothing it recorded meanwhile would be kept.
+		log.Printf("agent: %s=overlap: %d execution(s) an earlier agent left unrecorded are now failure records", rollout.SwapEnv, n)
+	}
+	// Every open owes a save before anything runs (final review round 1,
+	// finding 3): the open moved the book's sequence past every epoch an
+	// earlier run may have handed out unsaved, and gave a new book its
+	// identity. Unsaved, a crash would hand those epochs out again, so a
+	// grant signed for one restriction could clear another; a box that
+	// cannot save refuses managed starts, as it does for reconciliation.
+	if err := book.Flush(); err != nil {
+		log.Printf("agent: %s=overlap: save the failure book after opening it: %v", rollout.SwapEnv, err)
+		refuseManaged(svc, rolloutBookUnreadable)
+		return nil
+	}
 	platform := runtime.GOOS + "-" + runtime.GOARCH
 	m := rollout.NewManager(ctx, rollout.Deps{
 		Act: svc, Routes: reg, Book: book, OptDir: release.OptDir(), DataDir: dd, Box: BoxLabel(),
@@ -407,7 +441,7 @@ func rolloutConfigCallbacks(ctx context.Context, store release.Store, legs confi
 		return appconfig.Callbacks{
 			Restart:   func(string) error { return nil },
 			Delivered: m.ConfigDelivered,
-			Ack:       m.DeferAck(configAckFunc(ctx, store, "agent")),
+			Ack:       m.DeferAck(configAckWriter(store, "agent")),
 			Managed:   rollout.Managed,
 			Unmanaged: legs.restart,
 		}, true
@@ -477,14 +511,18 @@ type configLegs struct {
 // flag is on but the scheduler is not armed (refusing, or declined). A
 // declined box's report keeps the decline code and says what it does with
 // the failure records (FailureBook): honoured, unreadable (every managed
-// start refused), or nothing when there are none.
+// start refused), or nothing when there are none. Honoured, it also names
+// each instance the book holds, with the build holding it and that
+// restriction's epoch (failureHolds.report; Task 10, plan review #5), so
+// the console can sign a retry for it.
 func rolloutStatusProbe() *status.RolloutReport {
 	m := armedRollout()
 	if m == nil {
 		if why := rolloutUnarmed(); why != "" {
 			r := &status.RolloutReport{Unavailable: why, FailureBook: rolloutUnavailable()}
-			if heldHolds() != nil {
+			if h := heldHolds(); h != nil {
 				r.FailureBook = rolloutBookHonoured
+				r.Hosts = h.report()
 			}
 			return r
 		}

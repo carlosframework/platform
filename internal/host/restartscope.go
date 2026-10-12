@@ -28,9 +28,11 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"fmt"
 	"log"
 	"sort"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -51,10 +53,19 @@ type restartMemory struct {
 	gen   map[[2]string]string // app -> restart-gen.json etag, or genAbsent
 	scope map[[2]string]string // app -> last applied request id, or release.RestartScopeNone
 
-	// retryHost clears one host's failure hold (rollout.Manager.RetryHost),
-	// for a RestartScopeRetry request. nil while the rollout manager is not
-	// armed: there is no hold to clear, and the request is dropped.
-	retryHost func(host string) bool
+	// retryHost clears one host's failure hold, for a RestartScopeRetry
+	// request whose root-signed grant verified: the grant's build, and the
+	// restriction's book and epoch it was issued for (rolloutRetryHost;
+	// final review round 1, finding 3). It is the
+	// rollout manager's (rollout.Manager.RetryHost) when armed, and a
+	// declined box's that honours its failure book (failureHolds.retryHost,
+	// Task 10). nil otherwise: there is no hold to clear, and the request is
+	// dropped.
+	retryHost func(host, build, book string, epoch uint64) bool
+	// pub is the deployment root's public key (CARLOS_RELEASE_PUBKEY), which
+	// every retry's grant is verified against (spec §11). Nil drops every
+	// retry: a box that cannot tell a grant from a forgery clears nothing.
+	pub ed25519.PublicKey
 }
 
 func newRestartMemory() *restartMemory {
@@ -173,28 +184,55 @@ func scopedHosts(routes []registry.Route, app [2]string, requests []release.Rest
 	return out
 }
 
-// retryRequests is the host-retry half of the narrowed log: the hosts of
-// this box's routes, in the requesting app, that outstanding retry requests
-// name. A host on another box names nothing here.
-func retryRequests(routes []registry.Route, work []scopedRestart) []string {
-	seen := map[string]bool{}
-	var out []string
+// retryRequest is one outstanding retry entry naming a host this box
+// serves: the entry's account and app (the log's own), its host, and the
+// grant it carries, unverified.
+type retryRequest struct {
+	acct, app, host string
+	signed          string
+}
+
+// retryRequests is the host-retry half of the narrowed log: the entries,
+// oldest first, whose host is one of this box's routes in the requesting
+// app. A host on another box names nothing here. Entries are not merged by
+// host: each carries its own grant, and the box verifies each (a forged
+// entry must not hide a real one behind it). A grant spent by an earlier
+// entry moves its restriction's epoch, so a second one for the same failure
+// clears nothing.
+func retryRequests(routes []registry.Route, work []scopedRestart) []retryRequest {
+	var out []retryRequest
 	for _, w := range work {
 		for _, req := range w.requests {
-			if req.Scope.Kind != release.RestartScopeRetry || seen[req.Scope.Value] {
+			if req.Scope.Kind != release.RestartScopeRetry {
 				continue
 			}
 			for _, rt := range routes {
 				if rt.Host == req.Scope.Value && rt.App == w.app[1] && release.RouteAccount(rt) == w.app[0] {
-					seen[rt.Host] = true
-					out = append(out, rt.Host)
+					out = append(out, retryRequest{acct: w.app[0], app: w.app[1], host: rt.Host, signed: req.Scope.Signed})
 					break
 				}
 			}
 		}
 	}
-	sort.Strings(out)
 	return out
+}
+
+// verifyRetry is the box's check of one retry entry (spec §11, Paul's
+// ruling on plan 6 Q4): the grant must verify against the root key and
+// name this entry's account, app and host, within its window
+// (release.VerifyHostRetry). The reason it gives is an operator's log line.
+func verifyRetry(pub ed25519.PublicKey, rq retryRequest, now time.Time) (release.HostRetryGrant, string) {
+	switch {
+	case len(pub) == 0:
+		return release.HostRetryGrant{}, "this box has no root public key to verify the grant with"
+	case rq.signed == "":
+		return release.HostRetryGrant{}, "unsigned (only a console's signed grant clears a hold)"
+	}
+	g, err := release.VerifyHostRetry(pub, rq.signed, rq.acct, rq.app, rq.host, now)
+	if err != nil {
+		return release.HostRetryGrant{}, fmt.Sprintf("the grant did not verify for this entry: %v", err)
+	}
+	return g, ""
 }
 
 // withoutRetries drops retry requests, and apps left with none, so a serial

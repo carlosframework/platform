@@ -211,3 +211,54 @@ func TestAPIInstanceListSaysWhenTheRolloutJoinIsIncomplete(t *testing.T) {
 		t.Fatal("a join that skipped an unreadable box snapshot does not say rollout_incomplete")
 	}
 }
+
+// A box's transient word reaches the member as "transient": true, and an
+// ordinary host carries no such key.
+func TestAPIInstanceListCarriesATransientHost(t *testing.T) {
+	fx, token := instanceFixture(t, "code-inst-transient")
+	enableInstances(t, fx, "titogo", titoManifest())
+	u := instancesURL(fx, "bab", "titogo")
+	for _, h := range []string{"acme.go.tito.io", "beta.go.tito.io"} {
+		if code, _, out := rawReq(t, http.MethodPost, u, token, fmt.Sprintf(`{"host":%q,"region":"ie"}`, h)); code != http.StatusCreated {
+			t.Fatalf("create %s = %d %s", h, code, out)
+		}
+	}
+	box := status.CollectBox(nil, status.Probes{MachineID: "box1"}, time.Now())
+	box.Metrics = &status.BoxMetrics{Rollout: &status.RolloutReport{
+		Hosts: map[string]status.HostRollout{
+			"acme.go.tito.io": {Account: "bab", App: "titogo", Installed: "v2", Good: "v1", Transient: true},
+			"beta.go.tito.io": {Account: "bab", App: "titogo", Installed: "v2", Serving: "v2", Good: "v2", Awake: true},
+		},
+		Apps: map[string]status.AppRollout{"bab/titogo": {}},
+	}}
+	if err := status.WriteBox(context.Background(), fx.rel, box); err != nil {
+		t.Fatal(err)
+	}
+	code, _, out := rawReq(t, http.MethodGet, u, token, "")
+	if code != http.StatusOK {
+		t.Fatalf("list = %d %s", code, out)
+	}
+	var list struct {
+		Instances []struct {
+			Host    string          `json:"host"`
+			Rollout json.RawMessage `json:"rollout"`
+		} `json:"instances"`
+	}
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]map[string]any{}
+	for _, r := range list.Instances {
+		var m map[string]any
+		if err := json.Unmarshal(r.Rollout, &m); err != nil {
+			t.Fatalf("%s rollout: %v", r.Host, err)
+		}
+		got[r.Host] = m
+	}
+	if got["acme.go.tito.io"]["transient"] != true {
+		t.Fatalf("acme rollout = %v, want transient true", got["acme.go.tito.io"])
+	}
+	if _, has := got["beta.go.tito.io"]["transient"]; has {
+		t.Fatalf("beta rollout = %v, want no transient key", got["beta.go.tito.io"])
+	}
+}

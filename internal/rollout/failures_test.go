@@ -21,7 +21,7 @@ func rec(build, host string) FailureRecord {
 func TestFailureRecordBlocksOnlyInstancesThatHaveNotServedTheBuild(t *testing.T) {
 	b := &FailureBook{}
 	added, err := b.Record(rec("v2", "a.example.com"))
-	if err != nil || !added {
+	if err != nil || added != Recorded {
 		t.Fatalf("Record = %v, %v", added, err)
 	}
 	if !b.Blocks("bab", "blog", "v2", "b.example.com", false) {
@@ -36,7 +36,7 @@ func TestFailureRecordBlocksOnlyInstancesThatHaveNotServedTheBuild(t *testing.T)
 	if b.Blocks("bab", "other", "v2", "b.example.com", false) {
 		t.Fatal("the scope is (app, build, box), not the build name alone")
 	}
-	if added, _ := b.Record(rec("v2", "b.example.com")); added {
+	if added, _ := b.Record(rec("v2", "b.example.com")); added == Recorded {
 		t.Fatal("the first failure stands; a second is not a second record")
 	}
 }
@@ -222,8 +222,8 @@ func TestFailedSaveIsRetriedByTheNextRecord(t *testing.T) {
 		t.Fatal("the first Record must report the failed save")
 	}
 	heal()
-	if added, err := b.Record(rec("v2", "a.example.com")); err != nil || added {
-		t.Fatalf("the repeat Record = %v, %v; want false, nil", added, err)
+	if added, err := b.Record(rec("v2", "a.example.com")); err != nil || added != Unchanged {
+		t.Fatalf("the repeat Record = %v, %v; want unchanged, nil", added, err)
 	}
 	again, err := OpenFailureBook(dir)
 	if err != nil {

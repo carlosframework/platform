@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -657,8 +659,11 @@ func (g *execGenBackend) firstGen() uint64 {
 // the process goes back with an error wrapping errGenUnproven and the wake
 // keeps its lease until the sweep proves the child empty. When it
 // succeeds, nothing is left and the lease goes back at once. With
-// containment off nothing is placed, no kill is made, and the lease goes
-// back as before.
+// containment off nothing is placed and startChildAt makes no kill. Its
+// handle now comes back with the health error (Task 15 fix round 1, ruling
+// a), so the failed-wake cleanup's proof asks KillGen once, which answers
+// errNoGenContainment as ExecBackend's does with containment off; this
+// backend has no host kill, so the lease goes back.
 func TestAPlacedSpawnWithAFailedHealthWaitProvesItsChild(t *testing.T) {
 	old := spawnHealthTimeout
 	spawnHealthTimeout = 300 * time.Millisecond
@@ -671,7 +676,7 @@ func TestAPlacedSpawnWithAFailedHealthWaitProvesItsChild(t *testing.T) {
 	}{
 		{"placed, kill fails", true, errors.New("g still holds a process"), true},
 		{"placed, kill proves the child empty", true, nil, false},
-		{"containment off", false, nil, false},
+		{"containment off", false, errNoGenContainment, false},
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
@@ -700,8 +705,8 @@ func TestAPlacedSpawnWithAFailedHealthWaitProvesItsChild(t *testing.T) {
 				t.Fatalf("retained = %v, want %v (err %v)", kept, row.wantKept, err)
 			}
 			if !row.containment {
-				if k := kb.killed(); len(k) != 0 {
-					t.Fatalf("KillGen calls = %v with containment off, want none", k)
+				if k := kb.killed(); !slices.Equal(k, []uint64{n}) {
+					t.Fatalf("KillGen calls = %v with containment off, want only the cleanup's proof of generation %d", k, n)
 				}
 				if got := b.releaseCount(); got != 1 {
 					t.Fatalf("lease releases = %d, want 1", got)
@@ -1110,6 +1115,325 @@ func TestSwapWitnessAFencedWakeKeepsItsLeaseWhileItsProcessRuns(t *testing.T) {
 			waitFor(t, "the lease release", func() bool { return b.releaseCount() == 1 })
 			waitFor(t, "the retained wake dropped", func() bool { return !retained() })
 			a.LiftFence(host, 1)
+		})
+	}
+}
+
+// uncontainedStartBackend is the flag-off exec backend's shape for a
+// retained failed wake (Task 15, Astra IMPL-3 F6): KillGen answers
+// errNoGenContainment, as ExecBackend's does with GenContainment off, and
+// KillHost proves carlos-exec@<host> empty, failing while populated.
+type uncontainedStartBackend struct {
+	*unprovenStartBackend
+	hmu       sync.Mutex
+	populated bool
+	err       error // when set, every KillHost answers it
+	hostKills int
+}
+
+func (h *uncontainedStartBackend) KillHost(context.Context, registry.Route) error {
+	h.hmu.Lock()
+	defer h.hmu.Unlock()
+	h.hostKills++
+	if h.err != nil {
+		return h.err
+	}
+	if h.populated {
+		return errors.New("carlos-exec@<host> still holds a process")
+	}
+	return nil
+}
+
+func (h *uncontainedStartBackend) setPopulated(on bool) {
+	h.hmu.Lock()
+	h.populated = on
+	h.hmu.Unlock()
+}
+
+func (h *uncontainedStartBackend) hostKillCount() int {
+	h.hmu.Lock()
+	defer h.hmu.Unlock()
+	return h.hostKills
+}
+
+var _ hostKiller = (*uncontainedStartBackend)(nil)
+
+// Task 15, Astra IMPL-3 F6: with the flag off a retained failed wake was
+// proven stopped by its leader's exit alone. KillGen answers
+// errNoGenContainment (there is no g<n>), and genChildEmpty took that as
+// proof, so the lease went back while a process the leader forked could
+// still run in carlos-exec@<host>. The proof now also asks KillHost to
+// empty the host cgroup: while it cannot, the wake stays retained with its
+// lease, and once it can the lease goes back.
+func TestARetainedFlagOffWakeProvesItsHostCgroupEmpty(t *testing.T) {
+	a, b, _, _ := testActivator(t, time.Hour)
+	a.gens = false
+	leader := &sigtermIgnorer{}
+	kb := &killGenBackend{fakeBackend: b, err: errNoGenContainment}
+	ub := &unprovenStartBackend{killGenBackend: kb, fail: func(uint64) (Proc, error) {
+		return leader, errors.New("health: no answer within 30s")
+	}}
+	hb := &uncontainedStartBackend{unprovenStartBackend: ub, populated: true}
+	a.backend = hb
+	host := "forked.example.com"
+	rt := testRoute(host)
+	retained := func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.unprovenWakes[host] != nil
+	}
+	settled := func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		u := a.unprovenWakes[host]
+		return u == nil || !u.busy
+	}
+	if _, err := a.beginRequest(context.Background(), rt); err == nil {
+		t.Fatal("the wake should have failed")
+	}
+	if !retained() || b.releaseCount() != 0 {
+		t.Fatalf("retained %v, lease releases %d: want the wake whose leader lives retained with its lease", retained(), b.releaseCount())
+	}
+
+	// The leader exits, but a descendant it forked is still in the host
+	// cgroup: the lease stays and the wake stays retained.
+	leader.exited.Store(true)
+	a.sweepOnce()
+	waitFor(t, "the retained wake's retry", settled)
+	if got := b.releaseCount(); got != 0 || !retained() {
+		t.Fatalf("lease releases = %d with the leader gone and carlos-exec@<host> populated, want 0 and the wake retained", got)
+	}
+	if hb.hostKillCount() == 0 {
+		t.Fatal("the proof never asked KillHost about the host cgroup")
+	}
+	if k := kb.killed(); !slices.Contains(k, ub.firstGen()) {
+		t.Fatalf("KillGen calls = %v, want generation %d's (answered errNoGenContainment)", k, ub.firstGen())
+	}
+	if _, err := a.beginRequest(context.Background(), rt); !errors.Is(err, errWakeUnproven) {
+		t.Fatalf("second wake: err = %v, want errWakeUnproven while the host cgroup is unproven", err)
+	}
+
+	// The host cgroup empties: the next sweep proves the wake stopped.
+	hb.setPopulated(false)
+	a.sweepOnce()
+	waitFor(t, "the lease release", func() bool { return b.releaseCount() == 1 })
+	waitFor(t, "the retained wake dropped", func() bool { return !retained() })
+}
+
+// The same proof for a flag-off worker's failed wake: it is never numbered
+// with generations off (Gen{}), so genChildEmpty's "no number, nothing to
+// prove" answered for it. A worker runs in carlos-exec@<host> as well, so
+// its leader's exit is not enough either. A backend with no host kill and
+// a contained generation are as before, and so is a box with no delegated
+// cgroup, where the wake ran unaccounted and nothing could be proven.
+func TestFailedWakeStoppedProvesTheHostCgroupWithoutContainment(t *testing.T) {
+	exited := &sigtermIgnorer{}
+	exited.exited.Store(true)
+	for _, row := range []struct {
+		name      string
+		gen       Gen
+		killGen   error // nil: a contained generation whose child KillGen proved empty
+		hostKill  bool  // the backend has KillHost
+		populated bool
+		hostErr   error // what KillHost answers, when set
+		want      bool
+		wantHost  bool // KillHost asked
+	}{
+		{"uncontained instance, host populated", Gen{N: 4}, errNoGenContainment, true, true, nil, false, true},
+		{"uncontained instance, host empty", Gen{N: 4}, errNoGenContainment, true, false, nil, true, true},
+		{"flag-off worker, host populated", Gen{}, errNoGenContainment, true, true, nil, false, true},
+		{"flag-off worker, host empty", Gen{}, errNoGenContainment, true, false, nil, true, true},
+		{"contained generation", Gen{N: 4}, nil, true, true, nil, true, false},
+		{"no host kill", Gen{N: 4}, errNoGenContainment, false, false, nil, true, false},
+		{"no delegated cgroup", Gen{N: 4}, errNoGenContainment, true, false, cgroup.ErrNoDelegation, true, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			a, b, _, _ := testActivator(t, time.Hour)
+			kb := &killGenBackend{fakeBackend: b, err: row.killGen}
+			ub := &unprovenStartBackend{killGenBackend: kb}
+			hb := &uncontainedStartBackend{unprovenStartBackend: ub, populated: row.populated, err: row.hostErr}
+			if row.hostKill {
+				a.backend = hb
+			} else {
+				a.backend = ub
+			}
+			if got := a.failedWakeStopped(testRoute("f6.example.com"), row.gen, exited, ""); got != row.want {
+				t.Fatalf("failedWakeStopped = %v, want %v", got, row.want)
+			}
+			if asked := hb.hostKillCount() > 0; asked != row.wantHost {
+				t.Fatalf("KillHost asked = %v, want %v", asked, row.wantHost)
+			}
+		})
+	}
+}
+
+// realFlatBackend is fakeBackend's lease, restore and replica with a real
+// flag-off ExecBackend's spawn (StartGen, startChildAt and its health
+// wait), its KillGen (errNoGenContainment) and its layout. Only KillHost
+// is a fake, since the test box has no delegated cgroup v2: it fails while
+// populated, as a host cgroup that still holds a process does.
+type realFlatBackend struct {
+	*fakeBackend
+	exec      *ExecBackend
+	hmu       sync.Mutex
+	populated bool
+	hostKills int
+}
+
+func (r *realFlatBackend) StartGen(ctx context.Context, rt registry.Route, n uint64, perGen bool) (Proc, Gen, error) {
+	return r.exec.StartGen(ctx, rt, n, perGen)
+}
+
+func (r *realFlatBackend) NextDueVia(ctx context.Context, rt registry.Route, _ string) (int64, error) {
+	return r.fakeBackend.NextDue(ctx, rt)
+}
+
+func (r *realFlatBackend) KillGen(ctx context.Context, rt registry.Route, n uint64) error {
+	return r.exec.KillGen(ctx, rt, n)
+}
+
+func (r *realFlatBackend) Layout(rt registry.Route) (Layout, string) { return r.exec.Layout(rt) }
+
+func (r *realFlatBackend) KillHost(context.Context, registry.Route) error {
+	r.hmu.Lock()
+	defer r.hmu.Unlock()
+	r.hostKills++
+	if r.populated {
+		return errors.New("carlos-exec@<host> still holds a process")
+	}
+	return nil
+}
+
+func (r *realFlatBackend) setPopulated(on bool) {
+	r.hmu.Lock()
+	r.populated = on
+	r.hmu.Unlock()
+}
+
+func (r *realFlatBackend) hostKillCount() int {
+	r.hmu.Lock()
+	defer r.hmu.Unlock()
+	return r.hostKills
+}
+
+var (
+	_ GenBackend = (*realFlatBackend)(nil)
+	_ genKiller  = (*realFlatBackend)(nil)
+	_ hostKiller = (*realFlatBackend)(nil)
+	_ Classifier = (*realFlatBackend)(nil)
+)
+
+// Task 15 fix round 1 (rulings a and b), F6 in the shape it really takes:
+// a flat exec child whose health wait times out. startChildAt stopped the
+// leader and returned no handle, so doWake gave the lease back at once,
+// with nothing asked of carlos-exec@<host>, where whatever the app forked
+// still ran. The handle now comes back with the health error, and the
+// failed-wake cleanup proves the host cgroup empty before any release:
+// populated, the wake is retained with its lease; emptied, the sweep gives
+// the lease back.
+func TestARealFlatHealthFailedWakeProvesItsHostCgroup(t *testing.T) {
+	requireUnixSockets(t)
+	old := spawnHealthTimeout
+	spawnHealthTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { spawnHealthTimeout = old })
+	a, b, _, _ := testActivator(t, time.Hour)
+	a.gens = false
+	exec := testExecBackend(t)
+	host := "unhealthy-f6.example.com"
+	stageServingLive(t, exec, host)
+	t.Setenv("ACTIVATOR_FAKE_APP_UNHEALTHY", "1")
+	rb := &realFlatBackend{fakeBackend: b, exec: exec, populated: true}
+	a.backend = rb
+	rt := registry.Route{Host: host, Kind: "instance", Socket: tmpSock(t), DBPath: filepath.Join(t.TempDir(), host+".db"), Hibernate: true}
+	if l, _ := exec.Layout(rt); l != LayoutFlat && l != LayoutForeign {
+		t.Fatalf("layout = %s, want an exec child's (flat or foreign)", l)
+	}
+	retained := func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.unprovenWakes[host] != nil
+	}
+	settled := func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		u := a.unprovenWakes[host]
+		return u == nil || !u.busy
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := a.beginRequest(ctx, rt); err == nil {
+		t.Fatal("a never-healthy app woke")
+	}
+	if got := b.releaseCount(); got != 0 || !retained() {
+		t.Fatalf("lease releases = %d, retained %v after a health failure with carlos-exec@<host> populated; want 0 and retained", got, retained())
+	}
+	if rb.hostKillCount() == 0 {
+		t.Fatal("the failed wake's cleanup never asked KillHost")
+	}
+	a.sweepOnce()
+	waitFor(t, "the retained wake's retry", settled)
+	if got := b.releaseCount(); got != 0 || !retained() {
+		t.Fatalf("lease releases = %d after a sweep with the host cgroup still populated, want 0", got)
+	}
+	rb.setPopulated(false)
+	a.sweepOnce()
+	waitFor(t, "the lease release", func() bool { return b.releaseCount() == 1 })
+	waitFor(t, "the retained wake dropped", func() bool { return !retained() })
+}
+
+// Ruling b with childProc's semantics and no live leader: a flag-off failed
+// wake whose leader stopped (Stop nil, Exited true, as childProc always
+// answers) still proves the host cgroup before its lease goes. Before, the
+// proof ran only for a leader that lived, so this released at once.
+// Ruling c: a nested row and a unit-backed row have their own proof and are
+// never KillHost'd; their failed wake releases as before.
+func TestAFlagOffFailedWakeProvesTheHostCgroupOnlyForAnExecChild(t *testing.T) {
+	for _, row := range []struct {
+		name     string
+		layout   Layout
+		backing  string
+		retained bool // populated host cgroup: the wake is kept
+		killHost bool
+	}{
+		{"flat", LayoutFlat, "", true, true},
+		{"foreign", LayoutForeign, "", true, true},
+		{"nested", LayoutNested, "", false, false},
+		{"unit-backed", LayoutFlat, registry.BackingUnit, false, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			a, b, _, _ := testActivator(t, time.Hour)
+			a.gens = false
+			b.layoutFn = func(registry.Route) (Layout, string) { return row.layout, "" }
+			leader := &sigtermIgnorer{}
+			leader.exited.Store(true)
+			kb := &killGenBackend{fakeBackend: b, err: errNoGenContainment}
+			ub := &unprovenStartBackend{killGenBackend: kb, fail: func(uint64) (Proc, error) {
+				return leader, errors.New("health: no answer within 30s")
+			}}
+			hb := &uncontainedStartBackend{unprovenStartBackend: ub, populated: true}
+			a.backend = hb
+			host := "exited-" + row.name + ".example.com"
+			rt := testRoute(host)
+			rt.Backing = row.backing
+			if _, err := a.beginRequest(context.Background(), rt); err == nil {
+				t.Fatal("the wake should have failed")
+			}
+			a.mu.Lock()
+			_, retained := a.unprovenWakes[host]
+			a.mu.Unlock()
+			if retained != row.retained {
+				t.Fatalf("retained = %v, want %v", retained, row.retained)
+			}
+			wantReleases := 1
+			if row.retained {
+				wantReleases = 0
+			}
+			if got := b.releaseCount(); got != wantReleases {
+				t.Fatalf("lease releases = %d, want %d", got, wantReleases)
+			}
+			if asked := hb.hostKillCount() > 0; asked != row.killHost {
+				t.Fatalf("KillHost asked = %v, want %v", asked, row.killHost)
+			}
 		})
 	}
 }

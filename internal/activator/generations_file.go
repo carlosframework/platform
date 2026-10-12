@@ -41,6 +41,15 @@ import (
 // recorded as a pending build: that state already lives as long as the
 // spawn's process may, so nothing has to be dropped when the spawn installs.
 //
+// A hold is the exception (zdd-readiness Task 13, Astra R1 T12, R3 §5 item
+// 9). It stops its incumbent before its pinned entry exists, and from that
+// stop until the pinned wake publishes nothing serves and nothing names the
+// hold's build, so root could sweep or restage it under the wake about to
+// run it. swapHold records the build as a pending generation and writes the
+// file BEFORE the stop, and drops the record when it returns: by then the
+// pinned entry, or a retained failed wake, names the build for as long as a
+// process of it may run.
+//
 // The file is written at Start, and before the first worker spawn (so it exists, even
 // empty, before any worker runs), before every staged spawn's exec, naming
 // the build about to run (startWorker's before-exec hook, ruling R19 item 3),
@@ -67,6 +76,13 @@ type pendingBuild struct {
 func (a *Service) addPendingGeneration(host string, id release.StagedIdentity) pendingGeneration {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.addPendingGenerationLocked(host, id)
+}
+
+// addPendingGenerationLocked is addPendingGeneration for a caller that holds
+// a.mu: a hold registers its build in the same critical section as its
+// admission (swapHold).
+func (a *Service) addPendingGenerationLocked(host string, id release.StagedIdentity) pendingGeneration {
 	if a.genPending == nil {
 		a.genPending = map[pendingGeneration]pendingBuild{}
 	}

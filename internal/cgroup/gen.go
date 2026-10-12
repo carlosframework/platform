@@ -118,30 +118,71 @@ func parentPopulated(dir string) bool {
 	return !strings.Contains(string(b), "populated 0")
 }
 
-// ensureParent makes carlos-exec@<host> a generation parent. When nothing
-// is alive under it (a cold wake), it delegates the controllers and writes
-// the tier with memory.oom.group=0. With a live generation under it, the
-// parent is left as it is, because a swap raised it on purpose. Best-effort,
-// like the rest of the accounting path: a failure is one logged line and
-// children that run without their limits, never a refused spawn.
-func (m *Manager) ensureParent(host string, tier Limit) {
+// ErrLegacyParentPopulated is a generation start refused because the host's
+// parent cgroup holds a process directly. A cgroup with processes of its own
+// cannot delegate the memory controller to children (cgroup v2's
+// no-internal-process rule), so a generation started under it would run with
+// no memory limit at all, silently (amadan #272, real-unit check (d), kernel
+// 6.12, systemd 257). An older agent's flat start is the usual way a parent
+// gets one. The start fails closed instead: nothing is created and nothing
+// is exec'd, and it is no fault of the build.
+var ErrLegacyParentPopulated = errors.New("cgroup: the host's parent cgroup holds a process directly")
+
+// parentProcs counts the processes dir holds directly: its own cgroup.procs,
+// not cgroup.events, whose "populated" also counts every descendant. An
+// absent file is a directory nothing has run in. A file that cannot be read
+// is an error, so the caller never takes it for empty.
+func parentProcs(dir string) (int, error) {
+	b, err := os.ReadFile(filepath.Join(dir, "cgroup.procs"))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return len(strings.Fields(string(b))), nil
+}
+
+// ensureParent makes carlos-exec@<host> a generation parent. It first
+// refuses a parent that holds a process directly, whatever children it has
+// (plan review #12): a stale empty g<n> beside a legacy process does not make
+// the parent one. Then, when nothing is alive under it (a cold wake), it
+// delegates the controllers and writes the tier with memory.oom.group=0. With
+// a live generation under it, the parent is left as it is, because a swap
+// raised it on purpose. The refusal is the one failure that is not
+// best-effort: the rest of the accounting path logs a line and runs children
+// without their limits, but a refusal-free start here would run a generation
+// uncapped with nothing to say so. The error is ErrLegacyParentPopulated,
+// and an unreadable cgroup.procs is refused as the same (unknown is not
+// empty).
+func (m *Manager) ensureParent(host string, tier Limit) error {
 	dir := m.hostDir(host)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		m.logf("cgroup: %s: create parent cgroup: %v (children run unaccounted)", host, err)
-		return
+		return nil
+	}
+	n, err := parentProcs(dir)
+	if err != nil {
+		m.logf("cgroup: %s: generation start refused: cannot read the parent's cgroup.procs: %v", host, err)
+		return fmt.Errorf("%w (cgroup.procs unreadable, treated as populated): %v", ErrLegacyParentPopulated, err)
+	}
+	if n > 0 {
+		m.logf("cgroup: %s: generation start refused: the parent cgroup holds %d process(es) directly, so no memory limit could apply to a generation under it; stop them or let them exit", host, n)
+		return fmt.Errorf("%w: %s holds %d process(es)", ErrLegacyParentPopulated, host, n)
 	}
 	if parentPopulated(dir) {
-		return
+		return nil
 	}
 	if err := enableChildren(dir); err != nil {
 		m.logf("cgroup: %s: delegate controllers to generations: %v (children run uncapped)", host, err)
-		return
+		return nil
 	}
 	if tier.MemoryMax > 0 {
 		if err := m.SetParentLimit(host, tier); err != nil {
 			m.logf("cgroup: %s: parent limit: %v", host, err)
 		}
 	}
+	return nil
 }
 
 // StartChild is Start for the generation layout: the child lands in
@@ -157,7 +198,9 @@ func (m *Manager) StartChild(host, child string, parent, own Limit, build func()
 // immediately before each start attempt, after the parent and the child
 // are prepared. A refusal starts nothing, leaves the child removed (if
 // empty) and the parent as a failed start leaves it, and comes back as
-// before's own error. A nil before is StartChild exactly.
+// before's own error. A nil before is StartChild exactly. A parent that
+// holds a process directly refuses the start with ErrLegacyParentPopulated
+// before anything is created or exec'd (ensureParent).
 func (m *Manager) StartChildGated(host, child string, parent, own Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, error) {
 	if !isChildName(child) {
 		return nil, fmt.Errorf("cgroup: %s: %q is not a child cgroup name", host, child)
@@ -165,7 +208,15 @@ func (m *Manager) StartChildGated(host, child string, parent, own Limit, build f
 	if m == nil {
 		return startPlain(build, before)
 	}
-	m.ensureParent(host, parent)
+	// A parent or child that took cgroup.kill is removed and made again
+	// first (amadan #272): KillSidecar keeps role-sidecar, and KillHost keeps
+	// the parent. ensureParent and startIn then build them as on a cold start.
+	if err := m.freshen(host, filepath.Join(m.hostDir(host), child)); err != nil {
+		return nil, err
+	}
+	if err := m.ensureParent(host, parent); err != nil {
+		return nil, err
+	}
 	return m.startIn(host, filepath.Join(m.hostDir(host), child), own, build, before)
 }
 
@@ -204,5 +255,5 @@ func (m *Manager) RemoveChild(host, child string) {
 	if m == nil || !isChildName(child) {
 		return
 	}
-	_ = os.Remove(filepath.Join(m.hostDir(host), child))
+	_ = removeEmptyDir(filepath.Join(m.hostDir(host), child))
 }

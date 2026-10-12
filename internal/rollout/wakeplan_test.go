@@ -117,6 +117,60 @@ func TestAFellBackWakeRecordsTheFailureAndKeepsTheGoodBuild(t *testing.T) {
 	}
 }
 
+// Spec §8.1, §9.4 (Astra R3 flag triage T11): a first wake that fails on a
+// host whose app has no scheduler yet still halts the cohort and says so,
+// once, when the record is new. The same failure delivered again (the record
+// stands) is not announced twice, and a failure of an execution that began
+// before a retry of the build (a pre-retry record) is never announced as a
+// halt.
+func TestAFirstWakeFailureWithNoSchedulerAnnouncesTheHalt(t *testing.T) {
+	h := newHarness(t, "a")
+	h.stage("v2")
+	h.install("v2", "a") // no pass: the manager has no scheduler for the host
+	if h.m.schedulerOf("a") != nil {
+		t.Fatal("the harness already has a scheduler for the host")
+	}
+	halted := textCohortHalted("v2", h.m.d.Box, status.ReasonHealth)
+	ev := activator.GenEvent{Kind: activator.GenFailed, Route: h.rows.get("a"), FirstWake: true, Mode: activator.ModeOverlap,
+		Failed: release.StagedIdentity{Version: "v2"}, Reason: "GET / answered 500"}
+	h.m.OnGen(ev)
+	if _, ok := h.book.Lookup("bab", "blog", "v2"); !ok {
+		t.Fatal("no failure record")
+	}
+	if n := h.events.count(halted); n != 1 {
+		t.Fatalf("%d cohort-halted event(s) after a new record, want 1", n)
+	}
+	h.m.OnGen(ev)
+	if n := h.events.count(halted); n != 1 {
+		t.Fatalf("%d cohort-halted event(s) after the same failure again, want still 1", n)
+	}
+
+	// A wake planned before a retry of its build fails stale: PreRetry.
+	p := newHarness(t, "a")
+	p.stage("v2")
+	p.install("v2", "a")
+	p.wakeHost("a")
+	plan := p.m.Plan(context.Background(), p.rows.get("a"))
+	if !plan.FirstWake || plan.Boot.Version != "v2" {
+		t.Fatalf("plan %+v: want a first wake of v2", plan)
+	}
+	if p.m.schedulerOf("a") != nil {
+		t.Fatal("the harness has a scheduler for the host")
+	}
+	p.book.Record(FailureRecord{Account: "bab", App: "blog", Build: "v2", Host: "s", PromotedAt: t0, At: t0})
+	if ok, err := p.book.RetryHost("bab", "blog", "v2", "a"); !ok || err != nil {
+		t.Fatalf("RetryHost = %v, %v: cleared nothing", ok, err)
+	}
+	p.m.OnGen(activator.GenEvent{Kind: activator.GenFailed, Route: p.rows.get("a"), Failed: plan.Boot, Mode: plan.Mode,
+		FirstWake: true, Reason: "health check failed", Token: plan.Token, ConfigRev: plan.ConfigRev})
+	if n := p.events.count(halted); n != 0 {
+		t.Fatalf("%d cohort-halted event(s) for a failure that began before a retry", n)
+	}
+	if p.book.Blocks("bab", "blog", "v2", "a", false) {
+		t.Fatal("the stale failure halted the retried host")
+	}
+}
+
 // Spec §8.1: a fallback publishes the failure hold before the serving build
 // and the active config. Writing the serving build first showed the good
 // build serving with no hold on the failed one, a window in which a wake or
@@ -211,7 +265,7 @@ func TestTheSchedulerLeavesAWorkersServingVersionAlone(t *testing.T) {
 	h.act.serve("a", "v2")
 	g, _ := h.act.Current("a")
 	g.Worker = true
-	h.m.served("a", g)
+	h.m.served("a", g, 0)
 	if r := h.rows.get("a"); r.ServingVersion != "" || r.GoodVersion != "v2" {
 		t.Fatalf("row = %+v: want the good build recorded and the serving build left to the activator", r)
 	}
@@ -228,8 +282,8 @@ func TestAStaleSuccessNeverOverwritesANewerBuild(t *testing.T) {
 	older, _ := h.act.Current("a")
 	h.act.serve("a", "v3") // a newer generation took over
 	newer, _ := h.act.Current("a")
-	h.m.served("a", newer)
-	h.m.served("a", older) // the older one's completion arrives late
+	h.m.served("a", newer, 0)
+	h.m.served("a", older, 0) // the older one's completion arrives late
 	h.m.OnGen(activator.GenEvent{Kind: activator.GenSettled, Route: h.rows.get("a"), Gen: older, FirstWake: true})
 	if r := h.rows.get("a"); r.GoodVersion != "v3" || r.ServingVersion != "v3" {
 		t.Fatalf("row = %+v: an older generation overwrote the newer good and serving build", r)
@@ -263,9 +317,10 @@ func TestAWakeActivatesTheConfigItStartedWith(t *testing.T) {
 	h.act.owned["a"] = true // waking: a process, not yet current
 	h.act.mu.Unlock()
 	var acks int
-	ack := h.m.DeferAck(func(appconfig.ConfigAck) { acks++ })
+	ack := h.m.DeferAck(func(context.Context, appconfig.ConfigAck) { acks++ })
 	h.m.ConfigDelivered("a", "sha256:c1")
 	ack(appconfig.ConfigAck{Host: "a"})
+	h.flushAcks()
 	if acks != 0 {
 		t.Fatal("acknowledged before any generation started with the config")
 	}
@@ -274,6 +329,7 @@ func TestAWakeActivatesTheConfigItStartedWith(t *testing.T) {
 	// The activator carries the plan's token and revision onto the event.
 	h.m.OnGen(activator.GenEvent{Kind: activator.GenHealthy, Route: rt, Gen: activator.Gen{Build: "v1", Digest: "sha-v1"},
 		Token: p.Token, ConfigRev: p.ConfigRev})
+	h.flushAcks()
 	if acks != 1 {
 		t.Fatalf("acks = %d after the wake, want 1", acks)
 	}
@@ -289,9 +345,10 @@ func TestASleepersConfigNeedsNoAttempt(t *testing.T) {
 	delete(h.act.gens, "a") // asleep: no process at all
 	h.act.mu.Unlock()
 	var acks []appconfig.ConfigAck
-	ack := h.m.DeferAck(func(a appconfig.ConfigAck) { acks = append(acks, a) })
+	ack := h.m.DeferAck(func(_ context.Context, a appconfig.ConfigAck) { acks = append(acks, a) })
 	h.m.ConfigDelivered("a", "sha256:c1")
 	ack(appconfig.ConfigAck{Host: "a", Restarted: true})
+	h.flushAcks()
 	if len(acks) != 1 || !acks[0].Hibernating || acks[0].Restarted {
 		t.Fatalf("acks = %+v, want one at delivery, Hibernating", acks)
 	}

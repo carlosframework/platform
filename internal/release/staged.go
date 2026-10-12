@@ -128,6 +128,19 @@ func ResolveLive(optDir, host string) (StagedIdentity, error) {
 	return StagedIdentity{Version: versionOfTarget(optDir, raw), StagedPath: path, Digest: sum}, nil
 }
 
+// ResolveLivePath is ResolveLive without the hash: one read of host's live
+// link, the file at the end of its chain (linkChain) and the link's version,
+// with Digest empty. It is for a start that needs only to exec exactly the
+// build it named (the activator's live exec gate, Task 9), where hashing a
+// build of up to a hundred megabytes at every wake would buy nothing.
+func ResolveLivePath(optDir, host string) (StagedIdentity, error) {
+	raw, hops, _, err := linkChain(LiveLink(optDir, host))
+	if err != nil {
+		return StagedIdentity{}, err
+	}
+	return StagedIdentity{Version: versionOfTarget(optDir, raw), StagedPath: hops[len(hops)-1]}, nil
+}
+
 // VerifyStaged checks the file at id.StagedPath against id.Digest, the digest
 // retained when the build was exec'd (spec §4.2's recovery check). It never
 // consults the canonical manifest: a later re-ship of the same name must not

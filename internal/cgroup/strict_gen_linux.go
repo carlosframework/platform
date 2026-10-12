@@ -42,8 +42,15 @@ func pinChild(parent *Prepared, name string, beforeMkdir func() error, allowExis
 			return nil, err
 		}
 	}
-	if err := unix.Mkdirat(int(parent.dir.Fd()), name, 0755); err != nil && (!allowExisting || !errors.Is(err, unix.EEXIST)) {
-		return nil, ErrStrictRefused
+	if err := unix.Mkdirat(int(parent.dir.Fd()), name, 0755); err != nil {
+		if !allowExisting || !errors.Is(err, unix.EEXIST) {
+			return nil, ErrStrictRefused
+		}
+		// An existing child that took cgroup.kill is never reused (amadan
+		// #272). The caller holds the parent's mu.
+		if err := refuseKilledChild(parent, name); err != nil {
+			return nil, err
+		}
 	}
 	child := &Prepared{strictPreparedState: &strictPreparedState{parent: parent, host: parent.host, limits: map[string]*os.File{}, expected: map[string]string{}, entryName: name, start: func(cmd *exec.Cmd) error { return cmd.Start() }}}
 

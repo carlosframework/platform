@@ -62,7 +62,10 @@ func (a *Service) lifeDone() <-chan struct{} {
 //
 // A row that cannot run the staged build at all is refused before
 // anything stops: a stop-then-start whose start cannot happen would only
-// cost the instance its running process.
+// cost the instance its running process. So is a hold whose build cannot be
+// published in the generations file first (zdd-readiness Task 13): the
+// admission registers the build as a pending generation, the file is written
+// off a.mu, and the admission runs again before the stop begins.
 //
 // The caller waits for the stop for at most wakeWaitBound, and no longer
 // than its own context or the agent's life. Any of the three withdraws the
@@ -100,29 +103,69 @@ func (a *Service) swapHold(ctx context.Context, at Attempt, newest func(string) 
 		h.settleCancel = scancel
 	}
 	var (
-		held   *actEntry // the entry whose stop the hold waits on
-		stopAt time.Time // wall clock: the old generation's stop, for the drain time (spec §9.4)
+		held     *actEntry // the entry whose stop the hold waits on
+		stopAt   time.Time // wall clock: the old generation's stop, for the drain time (spec §9.4)
+		admitted *actEntry // the entry the first admission registered the build against
+		pend     pendingGeneration
 	)
+	// The hold's build is published BEFORE the incumbent stops
+	// (zdd-readiness Task 13, Astra R1 T12, R3 §5 item 9). From the stop
+	// until the pinned wake's own publication nothing serves and, without
+	// this, nothing names the build, so root could sweep or restage it under
+	// the wake about to run it. The record is dropped when swapHold returns,
+	// whatever the outcome: a withdrawn hold ran nothing, and a taken one is
+	// named by its pinned entry (or a retained failed wake) from then on.
+	defer func() {
+		if pend == 0 {
+			return
+		}
+		a.mu.Lock()
+		a.dropPendingGenerationLocked(pend)
+		a.mu.Unlock()
+		_ = a.persistGenerations()
+	}()
+	// Admission, then the registration in the same critical section.
 	err = a.admit(ctx, work, func() error {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		e := a.entries[at.Host]
-		if err := a.swapChecksLocked(e, at, newest); err != nil {
+		if err := a.holdAdmitLocked(e, at, newest); err != nil {
 			return err
 		}
-		if e.worker || e.route.Kind != "instance" || e.route.Backing == registry.BackingUnit {
-			return errSwapKind
+		admitted = e
+		if id, ok := a.genIdentity(h.gen); ok {
+			pend = a.addPendingGenerationLocked(at.Host, id)
 		}
-		// The layouts that can run a staged generation: flat, foreign on its
-		// canonical socket, and nested (root mounts the staged build,
-		// Task 9).
-		if c, ok := a.backend.(Classifier); ok {
-			if l, _ := c.Layout(e.route); l != LayoutFlat && l != LayoutForeign && l != LayoutNested {
-				return errSwapLayout
-			}
+		return nil
+	})
+	if err != nil {
+		return abandon(err)
+	}
+	// persistGenerations takes genMu and then a.mu, so it runs here, between
+	// the two critical sections, never inside the admission. A write that
+	// fails stops nothing: the incumbent keeps serving and the attempt is
+	// abandoned with nothing of its build run (errStagedBuildNotPublished,
+	// which is never a failure of the build).
+	if err := a.publishBeforeExec(); err != nil {
+		return abandon(err)
+	}
+	// The admission once more, with a.mu re-taken: anything the first one
+	// checked may have changed while the file was written (plan review #10).
+	// The same entry, still awake and owned, the attempt still the newest,
+	// and every gate of the first admission. A refusal withdraws the pending
+	// build (the deferred drop) and stops nothing.
+	err = a.admit(ctx, work, func() error {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		e := a.entries[at.Host]
+		if err := a.holdAdmitLocked(e, at, newest); err != nil {
+			return err
 		}
-		if len(e.ops.members) > 0 {
-			return errSwapBusy
+		if e != admitted {
+			// The entry the build was admitted against has gone (a sleep and
+			// a fresh wake in the window). The checks pass on its successor,
+			// but this attempt was never admitted there.
+			return errSwapNotAwake
 		}
 		e.holdNext = h
 		held, stopAt = e, time.Now()
@@ -157,6 +200,31 @@ func (a *Service) swapHold(ctx context.Context, at Attempt, newest func(string) 
 	return a.holdResult(sctx, at, newest, hw, time.Since(stopAt)) // finishStop answers once the old generation is proven gone
 }
 
+// holdAdmitLocked is a hold's admission (spec §7.4, §7.8): the attempt's
+// checks on e, then the gates that refuse a row before anything stops (the
+// kind, the layout, an operation already under way). swapHold asks it twice,
+// before the build's publication and again after it, with a.mu re-taken.
+// The caller holds a.mu.
+func (a *Service) holdAdmitLocked(e *actEntry, at Attempt, newest func(string) uint64) error {
+	if err := a.swapChecksLocked(e, at, newest); err != nil {
+		return err
+	}
+	if e.worker || e.route.Kind != "instance" || e.route.Backing == registry.BackingUnit {
+		return errSwapKind
+	}
+	// The layouts that can run a staged generation: flat, foreign on its
+	// canonical socket, and nested (root mounts the staged build, Task 9).
+	if c, ok := a.backend.(Classifier); ok {
+		if l, _ := c.Layout(e.route); l != LayoutFlat && l != LayoutForeign && l != LayoutNested {
+			return errSwapLayout
+		}
+	}
+	if len(e.ops.members) > 0 {
+		return errSwapBusy
+	}
+	return nil
+}
+
 // withdrawHold clears h from e while the stop has not taken it, and reports
 // whether it did. False means finishStop already took the hold and answered
 // on h.woke in the same critical section.
@@ -184,8 +252,7 @@ func (a *Service) withdrawOrTake(e *actEntry, h *holdSpec, why error) (holdWoke,
 // a wake that came up healthy ran the build: SwapResult.Executed (final
 // review F8). A pinned start handed to root whose outcome is uncertain
 // (startUncertain) is executed-or-unknown too (final review wave 2, N4),
-// though without a process or an unproven kill it is still abandoned
-// rather than read as the build's failure.
+// and it is the build's failure: the hold is down (Astra R3 ruling 206).
 func (a *Service) holdResult(sctx context.Context, at Attempt, newest func(string) uint64, hw holdWoke, drain time.Duration) (out SwapResult) {
 	if hw.err != nil {
 		return abandon(hw.err)
@@ -196,13 +263,20 @@ func (a *Service) holdResult(sctx context.Context, at Attempt, newest func(strin
 	a.mu.Unlock()
 	defer func() { out.Executed = execed || werr == nil || startMayHaveRun(nil, werr) }()
 	switch {
+	case werr != nil && proc == nil && startMayHaveRun(nil, werr):
+		// A nested start root accepted whose outcome is uncertain (it
+		// exited before it was observed, root's start call failed, or its
+		// kill is unproven) may have run the build against the database
+		// (Astra R3 ruling 206, zdd-readiness Task 6). It is a failure of
+		// the build whatever ended the wake: down, so done() holds the build
+		// down and halts the cohort. An abandonment with Executed would be
+		// deferred and could run the build again.
+		return SwapResult{Outcome: SwapDown, Gen: g, Reason: werr.Error(), Drain: drain}
 	case werr != nil && !execed:
 		// The pinned wake failed before its build's exec: the lease, the
 		// restore, the row, the staged bytes, the claims admission. Nothing
 		// of the build ran, so this is no failure of it and nothing is held
-		// down (spec §6.4, §8.3; index P5/P6). The attempt is abandoned. (A
-		// nested start root answered with an uncertain outcome lands here
-		// too, reported Executed: see above.)
+		// down (spec §6.4, §8.3; index P5/P6). The attempt is abandoned.
 		return abandon(werr)
 	case werr == nil:
 		if at.Canary {

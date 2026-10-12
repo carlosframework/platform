@@ -3,8 +3,10 @@ package host
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -269,5 +271,100 @@ func TestTheFlagOffLeavesTheStageRelayUnarmed(t *testing.T) {
 	}
 	if armedStageRelay.Load() != nil {
 		t.Fatal("CARLOS_SWAP unset armed the stage relay")
+	}
+}
+
+// Astra R1 T15: root can fail to answer for good, and the relay must not
+// touch the marker for as long as the head stays on the channel. After
+// relayGiveUp with neither an install nor a refusal it drops the head with a
+// log line and stops touching; the next blocked pass notes it again, which
+// asks for another relayGiveUp.
+func TestTheRelayGivesUpOnAHeadRootNeverAnswersAndNotesItAgain(t *testing.T) {
+	rows := map[string]*registry.Route{"a": {Host: "a", Version: "v1"}}
+	now := time.Date(2026, 10, 12, 9, 0, 0, 0, time.UTC)
+	touches := 0
+	var lines []string
+	r := &stageRelay{pending: map[string]pendingHead{},
+		get:     func(h string) (*registry.Route, error) { return rows[h], nil },
+		refused: noRefusal,
+		touch:   func() { touches++ },
+		now:     func() time.Time { return now },
+		logf:    func(f string, a ...any) { lines = append(lines, fmt.Sprintf(f, a...)) }}
+	r.note("a", "v2")
+	now = now.Add(relayGiveUp - time.Second)
+	if !r.tick() || touches != 1 {
+		t.Fatalf("just under the give-up: outstanding or touches wrong (touches %d)", touches)
+	}
+	if len(lines) != 0 {
+		t.Fatalf("logged before the give-up: %q", lines)
+	}
+	now = now.Add(time.Second)
+	if r.tick() || touches != 1 {
+		t.Fatalf("at the give-up the relay still asked (touches %d)", touches)
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "v2") || !strings.Contains(lines[0], "a") {
+		t.Fatalf("give-up log = %q, want one line naming the head and the host", lines)
+	}
+	if len(r.pending) != 0 {
+		t.Fatalf("the dropped head is still pending: %v", r.pending)
+	}
+	if r.tick() || touches != 1 || len(lines) != 1 {
+		t.Fatalf("a tick after the drop touched or logged again (touches %d, lines %q)", touches, lines)
+	}
+	r.note("a", "v2") // the next blocked pass
+	if !r.tick() || touches != 2 {
+		t.Fatalf("the head noted again was not asked for (touches %d)", touches)
+	}
+	now = now.Add(relayGiveUp - time.Second)
+	if !r.tick() {
+		t.Fatal("the fresh hour ended early: a re-noted head must count from the new note")
+	}
+}
+
+// The hour counts from the first note of a head, not from each note: a
+// blocked pass every few seconds re-notes the same head, and that must not
+// keep it alive for ever. A newer head is a different request and starts its
+// own hour.
+func TestTheRelayCountsTheHourFromTheFirstNoteOfAHead(t *testing.T) {
+	now := time.Date(2026, 10, 12, 9, 0, 0, 0, time.UTC)
+	touches := 0
+	r := &stageRelay{pending: map[string]pendingHead{},
+		get:     func(h string) (*registry.Route, error) { return &registry.Route{Host: h, Version: "v1"}, nil },
+		refused: noRefusal,
+		touch:   func() { touches++ },
+		now:     func() time.Time { return now },
+		logf:    func(string, ...any) {}}
+	r.note("a", "v2")
+	for range 4 {
+		now = now.Add(15 * time.Minute)
+		r.note("a", "v2")
+	}
+	if r.tick() {
+		t.Fatal("re-noting the same head kept it past the hour")
+	}
+	r.note("a", "v3")
+	now = now.Add(relayGiveUp - time.Minute)
+	if !r.tick() {
+		t.Fatal("a newer head did not get its own hour")
+	}
+}
+
+// Root's outcome still wins over the clock: a head installed or refused
+// inside the hour is dropped quietly, with no give-up line.
+func TestTheRelayLogsNoGiveUpForAnAnsweredHead(t *testing.T) {
+	rows := map[string]*registry.Route{"a": {Host: "a", Version: "v1"}}
+	now := time.Date(2026, 10, 12, 9, 0, 0, 0, time.UTC)
+	var lines []string
+	r := &stageRelay{pending: map[string]pendingHead{},
+		get:     func(h string) (*registry.Route, error) { return rows[h], nil },
+		refused: noRefusal,
+		touch:   func() {},
+		now:     func() time.Time { return now },
+		logf:    func(f string, a ...any) { lines = append(lines, fmt.Sprintf(f, a...)) }}
+	r.note("a", "v2")
+	now = now.Add(time.Minute)
+	rows["a"].Version = "v2"
+	if r.tick() || len(lines) != 0 {
+		t.Fatalf("an installed head: outstanding or logged %q", lines)
 	}
 }

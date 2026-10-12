@@ -84,6 +84,7 @@ var unavailablePhrases = map[string]string{
 	"no-cgroup-delegation":    unavailableDeclined,
 	"no-generation-control":   unavailableDeclined,
 	"generations-off":         unavailableDeclined,
+	"host-claims-on":          unavailableDeclined,
 	"no-deploy-store":         "its box cannot start instances: the deploy store is unavailable",
 	"no-release-key":          "its box cannot start instances: the release key is unavailable",
 	"failure-book-unreadable": "its box cannot start instances: its record of failed builds cannot be read",
@@ -107,7 +108,7 @@ func Unavailable(code string) string {
 // are safe to wake.
 func UnavailableDeclines(code string) bool {
 	switch code {
-	case "no-cgroup-delegation", "no-generation-control", "generations-off":
+	case "no-cgroup-delegation", "no-generation-control", "generations-off", "host-claims-on":
 		return true
 	default:
 		return false

@@ -39,7 +39,7 @@ func claimContainmentName(target hostguard.FenceTarget) string {
 	}{target.Host, target.Incarnation, target.Stamp, target.Session, target.Box, target.Enrollment, target.BootID, target.ControllerID}
 	raw, _ := json.Marshal(identity)
 	sum := sha256.Sum256(raw)
-	return "claim-" + hex.EncodeToString(sum[:24]) + ".local"
+	return cgroup.ClaimContainmentName(hex.EncodeToString(sum[:24])) // the one format (merge item 8)
 }
 
 // launchTarget binds the observed session to this controller's verified tuple.

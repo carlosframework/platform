@@ -6,12 +6,14 @@ import (
 	"log"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rollout"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // rolloutBookHonoured is RolloutReport.FailureBook's code for a box that
@@ -31,17 +33,26 @@ const refuseNoSwaps = "this box cannot run two builds side by side, which this i
 // migration failed must not run again on the live link. So, with generations
 // off and no scheduler, the box keeps today's paths except that a managed
 // wake onto a build the book holds for that instance is refused (Planner),
-// and the converge leg, the adopt bounce, the restart leg and config sync's
-// restart leave such an instance running rather than stop it into a refused
-// wake.
+// and refused again at the real launch, against the build that launch runs
+// (gate, Task 9); and the converge leg, the adopt bounce, the restart leg and
+// config sync's restart leave such an instance running rather than stop it
+// into a refused wake. The book holds records and hold-ran markers.
 //
-// The book is read once, at arming, and never written: nothing on a declined
-// box records, retries or prunes, so what was read stays the truth until the
-// agent restarts.
+// The book is read once, at arming, and nothing on a declined box records a
+// failure or a marker, or prunes (Astra R2 ruling 194, "startup-only
+// records"). But it is cleared while the agent runs, as an armed box's is
+// (Task 10): a verified signed `carlos instances retry` (retryHost), a
+// `carlos promote --retry` pointer and a signed rollback pointer
+// (applyPointers) each clear in this one book and save it. The planner, the
+// launch gate and the legs read it live, so a clear lets the instance start
+// at once, with no agent restart. It is also written once at arming when an
+// armed run left intents in it (honourDeclinedFailures).
 type failureHolds struct {
 	book *rollout.FailureBook
 	// get reads a route by host, for the legs that are handed only a host.
 	get func(host string) (*registry.Route, error)
+	// list reads every route, for the box's status report.
+	list func() ([]registry.Route, error)
 	// optDir is where the live links are: a wake execs the build
 	// live/<host> names, which root repoints before it stamps the row.
 	optDir string
@@ -51,9 +62,9 @@ type failureHolds struct {
 }
 
 // declinedHolds is set by honourDeclinedFailures, before any leg is built,
-// and only when the book holds at least one record. Nil: the flag is off,
-// armed, refusing, or declined with no records, and every leg is as its own
-// branch says.
+// and only when the book holds at least one record or hold-ran marker. Nil:
+// the flag is off, armed, refusing, or declined with an empty book, and
+// every leg is as its own branch says.
 var declinedHolds atomic.Pointer[failureHolds]
 
 // heldHolds is declinedHolds' value.
@@ -61,10 +72,11 @@ func heldHolds() *failureHolds { return declinedHolds.Load() }
 
 // honourDeclinedFailures is armRollout's branch for a box that declined the
 // flag (spec §§6.4, 8.4; final review F6). An absent book, or one with no
-// records, leaves everything exactly as today: no hook, no leg changed. An
-// unreadable one fails closed as refuseManaged does for an armed box, since
-// any record in it could be a hold-down. A readable one with records is
-// honoured, read-only, through the Planner and the legs (failureHolds).
+// records and no hold-ran markers, leaves everything exactly as today: no
+// hook, no leg changed, LiveExecGate nil. An unreadable one fails closed as
+// refuseManaged does for an armed box, since any record in it could be a
+// hold-down. A readable one with records or markers is honoured, read-only,
+// through the Planner, the launch gate and the legs (failureHolds).
 func honourDeclinedFailures(svc *activator.Service, reg *registry.Registry, dd, optDir string) {
 	book, err := rollout.OpenFailureBook(dd)
 	if err != nil {
@@ -72,54 +84,143 @@ func honourDeclinedFailures(svc *activator.Service, reg *registry.Registry, dd, 
 		refuseManaged(svc, rolloutBookUnreadable)
 		return
 	}
-	recs := book.List()
-	if len(recs) == 0 {
+	if n := book.Reconciled(); n > 0 {
+		// An armed run's executions left unrecorded (Task 5): their records
+		// are honoured below whether or not this save lands, since the book
+		// in memory holds them either way, and the next restart reconciles
+		// the intents again if it did not.
+		log.Printf("agent: %s=overlap declined: %d execution(s) an armed run left unrecorded are now failure records", rollout.SwapEnv, n)
+		if err := book.Flush(); err != nil {
+			log.Printf("agent: %s=overlap declined: save the failure book after reconciling it: %v", rollout.SwapEnv, err)
+		}
+	}
+	// Records or hold-ran markers (Task 9): a marker alone still bars the good
+	// build from an instance whose database a hold build may have migrated.
+	recs, marks := len(book.List()), book.HoldRanCount()
+	if recs == 0 && marks == 0 {
 		return
 	}
-	h := &failureHolds{book: book, get: reg.Get, optDir: optDir}
+	// The open moved the book's sequence past every epoch an armed run may
+	// have handed out unsaved (final review round 1, finding 3). A declined
+	// box does not save that here, unlike an armed one: it never writes its
+	// book except to apply a retry or a pointer (bookSnapshot in its
+	// tests), and the values those take are clears, never a restriction's
+	// epoch that status publishes; the only restrictions it makes are
+	// reconciliation's, saved above. Its first such save carries the
+	// advance.
+	h := &failureHolds{book: book, get: reg.Get, list: reg.List, optDir: optDir}
 	declinedHolds.Store(h)
 	svc.Planner = h.plan
-	log.Printf("agent: %s=overlap declined, but %d failure record(s) from an armed run are honoured: "+
-		"no managed instance wakes, or is stopped, onto a build they hold for it", rollout.SwapEnv, len(recs))
+	// And at the real launch, with the build actually started (Task 9): the
+	// plan reads the live link before the lease and the restore, and root
+	// can repoint it at a held build in between.
+	svc.SetLiveExecGate(h.gate)
+	log.Printf("agent: %s=overlap declined, but %d failure record(s) and %d hold-ran marker(s) from an armed run are honoured: "+
+		"no managed instance wakes, starts, or is stopped, onto a build they hold for it", rollout.SwapEnv, recs, marks)
 }
 
-// heldBuild is the build a failure record holds rt off, and whether that
-// instance is held down after a failed hold attempt; "" when nothing holds
-// it. Only a managed route can be held: the scheduler records nothing else.
-// Both the installed build (root's stamp) and the build live/<host> names
-// are asked, because a wake execs the live link and root repoints it before
-// it stamps the row; an unreadable link is left to the stamp.
+// refusal is the wake refusal for starting build on rt, "" when it may
+// start. Only a managed route can be held: the scheduler records nothing
+// else.
 //
-// The rule is the armed planner's (rollout.decideWake, spec §8.5), with the
-// one difference that a declined box cannot boot the good build instead, so
-// it refuses where the armed box would recover. A hold-down holds whatever
-// the instance served. A plain record holds a build only when the instance
-// has a good build to fall back to (a build it has served is never held by a
-// record alone); an instance with none boots its installed build as today,
-// because refusing it would turn one sibling's failure into an outage for
-// every sleeping sibling.
-func (h *failureHolds) heldBuild(rt registry.Route) (build string, heldDown bool) {
-	if !rollout.Managed(rt) {
-		return "", false
+// The rule is the armed planner's (rollout.decideWake and decideHoldRan,
+// spec §8.5, §6.4), with the one difference that a declined box cannot boot
+// the good build instead, so it refuses where the armed box would recover.
+// A hold-down holds whatever the instance served, in that build's words.
+// Then, with a hold-ran marker of rt's app standing for the instance (Task
+// 9; Astra R3 N5/N7, ruling 205):
+//   - the marked build may start, unless the instance has a good build and
+//     a record holds the marked build for it. A record never holds a build
+//     the instance served, so a marker naming the good build itself lets it
+//     start (the marked-build rule), whether the stamp or the live link
+//     names it: unlike the armed planner, a declined box never boots the
+//     good build as a recovery, so the build being started is always the
+//     installed one, stamped or linked (fix round 1, ruling 4a);
+//   - otherwise the good build is refused: an installed good build is no
+//     proof of a signed rollback, since root's automatic sibling repoint
+//     installs it too, and only the pointer pass clears the marker on one
+//     (Task 10);
+//   - any other build a record holds for the instance is refused.
+//
+// All three refuse in HeldDownRefusal's words for the marked build, as the
+// armed planner does, so "roll back or retry" stays true here. Without a
+// marker, a plain record holds a build only when the instance has a good
+// build to fall back to (a build it has served is never held by a record
+// alone); an instance with none boots its installed build as today, because
+// refusing it would turn one sibling's failure into an outage for every
+// sleeping sibling. It reads only memory, so the activator may ask it under
+// its own lock (gate).
+func (h *failureHolds) refusal(rt registry.Route, build string) string {
+	return h.holdOf(rt, build).refuse
+}
+
+// hold is why the book holds an instance off one build: the wake refusal,
+// the build whose restriction refuses it (by), which is what a retry of
+// the instance must name (RetryHostAt), and whether the instance stays down
+// for it (a hold-down, or a hold-ran marker) rather than on what it runs.
+type hold struct {
+	refuse, by string
+	down       bool
+}
+
+// holdOf is refusal with the build it holds by: the hold-down's build, the
+// marker's build when the marker refuses the marked build or the good
+// build, and otherwise the build a record holds, which a marker may refuse
+// in its own words while only that record's retry lifts it.
+//
+// Eligibility is rollout.Restrictable, not Managed (final review round 1,
+// finding 2): a row a move holds (landing, restoring) is the row a moves
+// probe or landing launches, and the book's restriction of the instance
+// applies there as on its ready row.
+func (h *failureHolds) holdOf(rt registry.Route, build string) hold {
+	if !rollout.Restrictable(rt) || build == "" {
+		return hold{}
+	}
+	acct, app, host := release.RouteAccount(rt), rt.App, rt.Host
+	hasGood := rt.GoodVersion != ""
+	if h.book.HeldDown(acct, app, build, host) {
+		return hold{rollout.HeldDownRefusal(build), build, true}
+	}
+	if mark, ok := h.book.HoldRanOn(host); ok && mark.Account == acct && mark.App == app {
+		isGood := hasGood && build == rt.GoodVersion
+		switch {
+		case build == mark.Build:
+			if hasGood && h.book.Blocks(acct, app, build, host, isGood) {
+				return hold{rollout.HeldDownRefusal(mark.Build), mark.Build, true}
+			}
+			return hold{}
+		case isGood:
+			return hold{rollout.HeldDownRefusal(mark.Build), mark.Build, true}
+		case hasGood && h.book.Blocks(acct, app, build, host, false):
+			return hold{rollout.HeldDownRefusal(mark.Build), build, true}
+		}
+		return hold{}
+	}
+	if hasGood && h.book.Blocks(acct, app, build, host, build == rt.GoodVersion) {
+		return hold{refuseNoSwaps, build, false}
+	}
+	return hold{}
+}
+
+// heldBuild is the build the book holds rt off and its hold (holdOf), ""
+// when nothing holds it. Both the installed build (root's stamp) and the
+// build live/<host> names are asked, because a wake execs the live link and
+// root repoints it before it stamps the row; an unreadable link is left to
+// the stamp.
+func (h *failureHolds) heldBuild(rt registry.Route) (string, hold) {
+	if !rollout.Restrictable(rt) {
+		return "", hold{}
 	}
 	builds := []string{rt.Version}
 	if live, err := release.LiveVersion(h.optDir, rt.Host); err == nil && live != "" && live != rt.Version {
 		builds = append(builds, live)
 	}
-	acct := release.RouteAccount(rt)
-	hasGood := rt.GoodVersion != ""
 	for _, b := range builds {
-		if b == "" {
-			continue
-		}
-		if h.book.HeldDown(acct, rt.App, b, rt.Host) {
-			return b, true
-		}
-		if hasGood && h.book.Blocks(acct, rt.App, b, rt.Host, b == rt.GoodVersion) {
-			return b, false
+		if hd := h.holdOf(rt, b); hd.refuse != "" {
+			return b, hd
 		}
 	}
-	return "", false
+	return "", hold{}
 }
 
 // plan is the declined box's Planner: a managed wake onto a held build is
@@ -127,15 +228,137 @@ func (h *failureHolds) heldBuild(rt registry.Route) (build string, heldDown bool
 // other wake gets the zero plan, which is today's wake from the live link.
 // rt is the row doWake has just re-read (Service.Routes).
 func (h *failureHolds) plan(_ context.Context, rt registry.Route) activator.WakePlan {
-	build, heldDown := h.heldBuild(rt)
-	switch {
-	case build == "":
-		return activator.WakePlan{}
-	case heldDown:
-		return activator.WakePlan{Refuse: rollout.HeldDownRefusal(build)}
-	default:
-		return activator.WakePlan{Refuse: refuseNoSwaps}
+	_, hd := h.heldBuild(rt)
+	return activator.WakePlan{Refuse: hd.refuse}
+}
+
+// report is the declined box's per-host rollout status (Task 10, plan
+// review #5): each managed instance the book holds, with the build that
+// holds it (HeldBy) and that restriction's epoch (HeldEpoch), which the
+// console's retry doors sign into their grant, attempt down when it stays
+// down for the hold and failed otherwise. Nil when nothing is held or the
+// routes cannot be read. A declined box runs no scheduler, so it reports no
+// serving build and no attempt in progress.
+func (h *failureHolds) report() map[string]status.HostRollout {
+	routes, err := h.list()
+	if err != nil {
+		return nil
 	}
+	var out map[string]status.HostRollout
+	for _, rt := range routes {
+		build, hd := h.heldBuild(rt)
+		if build == "" {
+			continue
+		}
+		acct := release.RouteAccount(rt)
+		attempt := status.AttemptFailed
+		if hd.down {
+			attempt = status.AttemptDown
+		}
+		if out == nil {
+			out = map[string]status.HostRollout{}
+		}
+		out[rt.Host] = status.HostRollout{Account: acct, App: rt.App, Installed: rt.Version, Good: rt.GoodVersion,
+			Attempt: attempt, AttemptBuild: hd.by, HeldBy: hd.by, HeldEpoch: h.book.RestrictionEpoch(acct, rt.App, hd.by, rt.Host),
+			HeldBook: h.book.ID()} // the book the epoch counts in (final review round 1, finding 3)
+	}
+	return out
+}
+
+// retryHost is restartMemory.retryHost on a declined box (Task 10, ruling
+// 194): a `carlos instances retry` whose root-signed grant the restart leg
+// has verified, applied to this box's book exactly as the armed box applies
+// it (RetryHostAt): while build's restriction of host is still at epoch, in
+// this box's book (book, final review round 1, finding 3), it
+// clears build's record for host and host's marker when the marker names
+// build, and saves. A grant for another build, or from before the
+// restriction last changed, clears nothing. There is no scheduler to run a
+// canary: the next wake, or the converge leg, starts the build as today.
+func (h *failureHolds) retryHost(host, build, book string, epoch uint64) bool {
+	rt, err := h.get(host)
+	// Restrictable, not Managed (finding 2): a grant that arrives while a
+	// move holds the row (draining, moving, landing) is applied, not read
+	// once by the restart leg and dropped.
+	if err != nil || rt == nil || !rollout.Restrictable(*rt) || build == "" {
+		return false
+	}
+	acct := release.RouteAccount(*rt)
+	rec, mark, now, err := h.book.RetryHostAt(acct, rt.App, build, host, book, epoch)
+	if err != nil {
+		log.Printf("agent: retry %s on %s: save the failure book: %v (cleared in memory)", build, host, err)
+	}
+	if !rec && !mark && now != epoch {
+		log.Printf("agent: retry %s on %s: the grant is for epoch %d, the restriction's is %d, so nothing was cleared", build, host, epoch, now)
+	} else if !rec && !mark && book != h.book.ID() {
+		log.Printf("agent: retry %s on %s: the grant is for book %q, not this box's, so nothing was cleared", build, host, book)
+	}
+	if rec || mark {
+		nudgeStatus()
+	}
+	return rec || mark
+}
+
+// applyPointers is the declined box's pointer pass (Task 10, ruling 194;
+// Correction 3): the armed box's two pointer rules (rollout.ApplyPointers)
+// on this box's book, for every app with a record or a marker a signed
+// rollback could clear. read is release.Channel with the agent's store and
+// root key. The caller paces it (pointerLoop).
+func (h *failureHolds) applyPointers(ctx context.Context, read rollout.PointerRead, routes []registry.Route) {
+	if rollout.ApplyPointers(ctx, h.book, read, routes, log.Printf) {
+		nudgeStatus()
+	}
+}
+
+// pointerLoop runs applyPointers over the registry's routes, at most every
+// rollout.PointerReadEvery, for the life of the agent. An app with nothing
+// the pass could clear costs no read.
+func (h *failureHolds) pointerLoop(ctx context.Context, read rollout.PointerRead) {
+	for {
+		if routes, err := h.list(); err != nil {
+			log.Printf("agent: declined pointer pass: list routes: %v", err)
+		} else {
+			h.applyPointers(ctx, read, routes)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(rollout.PointerReadEvery):
+		}
+	}
+}
+
+// rolloutRetryHost is restartMemory.retryHost for this box: the armed
+// manager's, a declined box's that honours its book (failureHolds.retryHost,
+// Task 10), or nil, which drops every retry because nothing is held.
+func rolloutRetryHost() func(host, build, book string, epoch uint64) bool {
+	if m := armedRollout(); m != nil {
+		return m.RetryHost
+	}
+	if h := heldHolds(); h != nil {
+		return h.retryHost
+	}
+	return nil
+}
+
+// gate is the declined box's LiveExecGate (Task 9; Astra R1 #6, the R2/R3
+// declined residuals): the plan's refusal asked again at the real launch,
+// about the build that launch is about to run, which root may have
+// repointed the live link to since the plan. The backend asks it at a flat
+// or nested instance's live-link start and a worker's spawn from the live
+// link, the activator before a worker's converge or a recycle's move onto
+// the live link, and a claims-backed wake once its snapshot has resolved the
+// link (claimServingLaunchSource). An empty build (a link outside the
+// version store, or one that could not be read) is left to the stamp, as
+// heldBuild leaves it. It reads only memory and rt, and writes nothing: the
+// activator asks it under its own lock.
+func (h *failureHolds) gate(rt registry.Route, build string) error {
+	if build == "" {
+		build = rt.Version
+	}
+	if r := h.refusal(rt, build); r != "" {
+		return errors.New(r)
+	}
+	return nil
 }
 
 // heldRoute reports whether rt is held, logging it once per leg and build.
@@ -145,7 +368,7 @@ func (h *failureHolds) heldRoute(leg string, rt registry.Route) bool {
 		return false
 	}
 	if _, said := h.said.LoadOrStore(leg+"\x00"+rt.Host+"\x00"+build, true); !said {
-		log.Printf("agent: %s: leaving %s running: a failure record from an armed run holds build %s for it, and %s=overlap is declined on this box",
+		log.Printf("agent: %s: leaving %s running: a failure record or hold-ran marker from an armed run holds build %s for it, and %s=overlap is declined on this box",
 			leg, rt.Host, build, rollout.SwapEnv)
 	}
 	return true
@@ -223,4 +446,17 @@ func (h *failureHolds) configCallbacks(ack func(appconfig.ConfigAck), legs confi
 		return legs.restart(host)
 	}
 	return appconfig.Callbacks{Restart: restart, Ack: ack}
+}
+
+// declinedHoldsStay is fastConvergeLoop's one line, at arming, when a box
+// that honours its failure book has no deploy store or no release key (Task
+// 10 rule 2): with neither a pointer can be read nor a retry's grant
+// verified, so no pointer pass runs and no retry is read, and what the book
+// holds stays held until the agent restarts with both.
+func declinedHoldsStay(why string) {
+	if heldHolds() == nil {
+		return
+	}
+	log.Printf("agent: %s=overlap declined: %s, so no signed retry or channel pointer can clear the failure records and hold-ran markers honoured here",
+		rollout.SwapEnv, why)
 }

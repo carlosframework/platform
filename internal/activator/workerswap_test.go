@@ -197,8 +197,87 @@ func TestReplaceWorkerOneShotCleanExitIsReady(t *testing.T) {
 		waitForWorkerStarts(t, b, 2)
 		b.lastWorker().exit()
 	}()
-	if res := a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), nil, one); res.Outcome != SwapDone {
+	res := a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), nil, one)
+	if res.Outcome != SwapDone {
 		t.Fatalf("ReplaceWorker = %+v, want done", res)
+	}
+	if !res.CleanExit {
+		t.Fatalf("ReplaceWorker = %+v: a one-shot that exited cleanly must say so, so the scheduler records its build good (spec 6.5, 8.5)", res)
+	}
+}
+
+// Spec §6.5, §8.5: only a build that exited cleanly is a one-shot's success.
+// One still running after the settle window is up and serving (done, but
+// the scheduler records it good when the activator acknowledges it, not
+// here), and a crash is a failure.
+func TestReplaceWorkerRunningChildIsNotACleanExit(t *testing.T) {
+	shrinkFirstWake(t, 55*time.Second, 25*time.Second, 100*time.Millisecond)
+	a, _, _, _, _ := stagedActivator(t)
+	if err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal")); err != nil {
+		t.Fatal(err)
+	}
+	res := a.ReplaceWorker(context.Background(), workerAttempt(CauseRelease, ModeOverlap, fakeIdentity("v2")), nil, one)
+	if res.Outcome != SwapDone || res.CleanExit {
+		t.Fatalf("ReplaceWorker = %+v, want done and not a clean exit", res)
+	}
+}
+
+// Astra R3 flag triage T10: a first-wake worker whose build fails and whose
+// fallback boots only after the ordinary wake bound is a success for
+// WakeWorker, as it is for a request: the wait extends once to arrival +
+// firstWakeBudget (spec 8.2). Without the extension the caller was told
+// "timed out" for a wake that went on to succeed. A wake that is not a
+// first wake still gives up at the ordinary bound.
+func TestWakeWorkerWaitsOutAFirstWakeFallback(t *testing.T) {
+	old := wakeWaitBound
+	wakeWaitBound = 100 * time.Millisecond
+	t.Cleanup(func() { wakeWaitBound = old })
+	for _, tc := range []struct {
+		name      string
+		firstWake bool
+		wantErr   bool
+	}{
+		{"first wake", true, false},
+		{"not a first wake", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shrinkFirstWake(t, 900*time.Millisecond, 200*time.Millisecond, 50*time.Millisecond)
+			a, b, _, _, _ := stagedActivator(t)
+			a.gens = true
+			a.backend = &plannedHostKill{stagedFake: b} // the failed child's host cgroup proves empty
+			dir := t.TempDir()
+			good, next := stagedID(t, dir, "v1"), stagedID(t, dir, "v2")
+			var starts atomic.Int32
+			a.Planner = func(context.Context, registry.Route) WakePlan {
+				if !tc.firstWake {
+					// An ordinary wake of the good build; its start is slow.
+					return WakePlan{Boot: good, Mode: ModeOverlap}
+				}
+				return WakePlan{Boot: next, Mode: ModeOverlap, FirstWake: true, Fallback: &good}
+			}
+			b.mu.Lock()
+			b.workerStartHook = func(registry.Route) {
+				n := starts.Add(1)
+				switch {
+				case tc.firstWake && n == 1:
+					// The failing build dies inside its settle window.
+					time.AfterFunc(20*time.Millisecond, func() { b.lastWorker().crash() })
+				case tc.firstWake && n == 2, !tc.firstWake && n == 1:
+					time.Sleep(250 * time.Millisecond) // the good build boots slowly
+				}
+			}
+			b.mu.Unlock()
+			err := a.WakeWorker(alwaysOnWorkerRoute("bot.x.internal"))
+			if tc.wantErr {
+				if !errors.Is(err, errWakeTimeout) {
+					t.Fatalf("WakeWorker = %v, want errWakeTimeout at the ordinary bound", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("WakeWorker = %v: a first wake's successful fallback was reported as a failure", err)
+			}
+		})
 	}
 }
 

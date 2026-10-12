@@ -385,10 +385,16 @@ func (b *SplitBackend) StartWorker(ctx context.Context, rt registry.Route, env m
 // StartWorkerStaged forwards spec §7.9's staged spawn to the backend the
 // route picks. One without the capability (UnitBackend, which refuses
 // workers anyway) gets today's StartWorker, and its identity is the version
-// alone, which no recycle can be verified against.
+// alone, which no recycle can be verified against. That one cannot ask ctx's
+// exec gate at its start, so it is asked here, immediately before
+// StartWorker, as startWorker asks it for a backend without the capability
+// (Astra R3 §5 item 4).
 func (b *SplitBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, env map[string]string, onto *release.StagedIdentity) (Proc, release.StagedIdentity, error) {
 	if s, ok := b.pick(rt).(stagedWorkerStarter); ok {
 		return s.StartWorkerStaged(ctx, rt, env, onto)
+	}
+	if err := runExecGate(ctx); err != nil {
+		return nil, release.StagedIdentity{}, err
 	}
 	p, ver, err := b.pick(rt).StartWorker(ctx, rt, env)
 	return p, release.StagedIdentity{Version: ver}, err

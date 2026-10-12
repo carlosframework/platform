@@ -53,8 +53,16 @@ func TestParseSelfCgroup(t *testing.T) {
 // control files systemd chowns to the unit's user when Delegate= is set.
 // Everything the dance does is plain file I/O, so a temp dir is a faithful
 // fixture — the same seam listCarlosUnits uses in internal/host.
+// forgetKills clears the process-wide kill marks (Linux builds set it). The
+// marks are keyed by (device, inode), so a mark an earlier test left would
+// name a fresh test directory on a filesystem that reuses inodes (ext4,
+// xfs), and the start would remove a cgroup that never took a kill.
+// cgroupfs does not reuse cgroup inode ids; a temp dir can.
+var forgetKills = func() {}
+
 func newDelegatedRoot(t *testing.T) string {
 	t.Helper()
+	forgetKills()
 	root := t.TempDir()
 	for _, f := range []string{"cgroup.procs", "cgroup.subtree_control"} {
 		if err := os.WriteFile(filepath.Join(root, f), nil, 0o644); err != nil {

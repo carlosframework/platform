@@ -291,6 +291,12 @@ func TestClassifyStep(t *testing.T) {
 		{"a closed claims launch", live, fmt.Errorf("launch: %w", ErrClaimIsolationUnavailable), stepStale},
 		// A row that cannot run a staged generation at all.
 		{"a unit row", live, errUnitNoGens, stepStale},
+		// Amadan #272: the generation start refused before any exec because
+		// the host's parent holds a process directly.
+		{"a populated legacy parent", live, fmt.Errorf("h: %w: holds 1 process(es)", cgroup.ErrLegacyParentPopulated), stepStale},
+		// Task 19: the start's killed cgroup could not be made fresh, so the
+		// manager refused before any exec.
+		{"a killed cgroup that would not go", live, fmt.Errorf("%w: carlos-exec@h/g2: device or resource busy", cgroup.ErrKilledCgroupKept), stepStale},
 		// Root refused the nested staged executable before it mounted or
 		// started anything (Task 9): an abandonment, not a failed build.
 		{"root refused the staged exe", live, fmt.Errorf("start unit: %w: not blog's staged v2", instancectl.ErrStagedExe), stepStale},
@@ -341,6 +347,13 @@ func TestVerdictOf(t *testing.T) {
 		{ErrClaimIsolationUnavailable, gateNoOwnership},
 		{fmt.Errorf("start: %w", ErrClaimIsolationUnavailable), gateNoOwnership},
 		{claimAdmission(ErrClaimIsolationUnavailable, false), gateNoOwnership},
+		// Amadan #272: a populated legacy parent refuses the start before any
+		// exec, and no build is at fault.
+		{fmt.Errorf("h: %w: holds 1 process(es)", cgroup.ErrLegacyParentPopulated), gateNoOwnership},
+		// Task 19: a start whose killed cgroup could not be made fresh is
+		// refused before the command is built; no build is at fault.
+		{cgroup.ErrKilledCgroupKept, gateNoOwnership},
+		{fmt.Errorf("%w: carlos-exec@h/role-sidecar: device or resource busy", cgroup.ErrKilledCgroupKept), gateNoOwnership},
 		// A row that cannot run a staged generation: nothing staged spawns.
 		{errUnitNoGens, gateNoOwnership},
 		{instancectl.ErrStagedExe, gateNoOwnership},

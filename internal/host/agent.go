@@ -736,6 +736,14 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		svc.Shutdown(ctx)
+		// Then the scheduler, under the same budget (spec §8.6, Task 11): an
+		// attempt whose swap Shutdown just cancelled finishes its done(), its
+		// outcome and the end of its intent on disk, and so does a wake event
+		// under way, before this process exits. A planned restart mid-swap so
+		// leaves nothing for the next agent to reconcile.
+		if m := armedRollout(); m != nil {
+			m.Close(ctx)
+		}
 		// The agent socket's own defer (above, at its construction) stops it
 		// once this function returns — after Shutdown, per the LIFO ordering
 		// explained there. That gap is real, not zero-width: svc.Shutdown
@@ -1172,6 +1180,21 @@ func syncExecSerialized(ctx context.Context, reg *registry.Registry, store relea
 func configAckFunc(ctx context.Context, store release.Store, logPrefix string) func(appconfig.ConfigAck) {
 	box := BoxLabel()
 	return func(a appconfig.ConfigAck) {
+		a.Box = box
+		if err := appconfig.WriteConfigAck(ctx, store, a); err != nil {
+			log.Printf("%s: config ack %s: %v", logPrefix, a.Host, err)
+		}
+	}
+}
+
+// configAckWriter is configAckFunc for the armed scheduler's ack writer
+// (rollout.Manager.DeferAck): the same stamp and write, under the context
+// the writer hands each write, which bounds it (Task 11, Astra R1 Flag
+// triage T8). configAckFunc itself stays as it is, unbounded, for flag-off
+// sync and the root pass (plan review #11).
+func configAckWriter(store release.Store, logPrefix string) func(context.Context, appconfig.ConfigAck) {
+	box := BoxLabel()
+	return func(ctx context.Context, a appconfig.ConfigAck) {
 		a.Box = box
 		if err := appconfig.WriteConfigAck(ctx, store, a); err != nil {
 			log.Printf("%s: config ack %s: %v", logPrefix, a.Host, err)
@@ -2263,10 +2286,12 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
+		declinedHoldsStay("no deploy store")
 		return // adoptLoop already logged this
 	}
 	pub, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
 	if err != nil {
+		declinedHoldsStay("no release key")
 		return // ditto
 	}
 	var priv *ecdh.PrivateKey
@@ -2305,9 +2330,20 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// first request to establish itself.
 	restartMem := newRestartMemory()
 	// `carlos instances retry` (zero-downtime spec §8.4) reaches the rollout
-	// manager through the narrowed-restart log; nil while it is not armed.
-	if m := armedRollout(); m != nil {
-		restartMem.retryHost = m.RetryHost
+	// manager through the narrowed-restart log, or, on a box that declined
+	// the flag but honours its failure book, that book (Task 10); nil
+	// otherwise. Each entry's grant is verified against the root key first
+	// (spec §11).
+	restartMem.pub = pub
+	restartMem.retryHost = rolloutRetryHost()
+	// The declined box's pointer pass (Task 10, ruling 194): `carlos promote
+	// --retry` clears a record, a signed rollback a marker, read through
+	// the same verified pointer read the armed scheduler uses, at most
+	// every rollout.PointerReadEvery.
+	if h := heldHolds(); h != nil {
+		go h.pointerLoop(ctx, func(ctx context.Context, acct, app, channel string) (*release.ChannelPointer, error) {
+			return release.Channel(ctx, store, pub, acct, app, channel)
+		})
 	}
 	restartSeed(ctx, reg, store, dd, restartMem)
 	restartBounce := bounceFn(svc)

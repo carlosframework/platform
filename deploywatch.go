@@ -160,6 +160,10 @@ func attemptOpen(a string) bool {
 //     held_by, which that host carries too.
 //   - Held by ver, with no failure of its own: a sibling's failure record
 //     holds it on its good build.
+//   - A transient host (its process is starting or stopping) is pending: it
+//     is neither asleep nor swapped, and its serving build says nothing
+//     settled (Astra R3 section 5 item 10). A failure or a hold it already
+//     carries still stands, as above.
 //   - An attempt in progress is pending whether or not the instance is awake
 //     (R8): a canary serving ver has not swapped until its settle closes, and
 //     an asleep instance whose first wake is under observation is not asleep.
@@ -175,6 +179,8 @@ func classifyRollout(r *apiRollout, ver string) rolloutState {
 		return rolloutFailed
 	case r.HeldBy == ver:
 		return rolloutHeld
+	case r.Transient:
+		return rolloutPending
 	case attemptOpen(r.Attempt):
 		return rolloutPending
 	case r.Serving == ver:
@@ -216,6 +222,11 @@ type watchedHost struct {
 	// unread is set while the host is undecided because the console's
 	// rollout join was incomplete, not because the list was cut short.
 	unread bool
+	// absent is set while the latest answered list does not carry the host
+	// at all: cut short, or a record the console could not read (Astra plan
+	// 6 R3). An absent host is never polled by URL, even if it was being
+	// polled before; it is cleared the next time the host is listed.
+	absent bool
 	state  rolloutState
 	// fin is the report the host went final on. A final state survives
 	// missing observations, and later reports that agree the build is
@@ -225,6 +236,12 @@ type watchedHost struct {
 	urlLive bool
 	urlDiag string
 	printed bool
+}
+
+// urlPolling is whether this sweep requests the host's URL: it is watched by
+// URL, is not yet live, and the console still lists it.
+func (h *watchedHost) urlPolling() bool {
+	return h.mode == modeURL && !h.urlLive && !h.absent
 }
 
 func (h *watchedHost) done() bool {
@@ -302,7 +319,7 @@ func (rw rolloutWatch) run(targets []watchTarget) error {
 	for {
 		urlPending := false
 		for _, h := range hosts {
-			if h.mode == modeURL && !h.urlLive {
+			if h.urlPolling() {
 				urlPending = true
 			}
 		}
@@ -314,7 +331,7 @@ func (rw rolloutWatch) run(targets []watchTarget) error {
 		}
 		var wg sync.WaitGroup
 		for _, h := range hosts {
-			if h.mode != modeURL || h.urlLive {
+			if !h.urlPolling() {
 				continue
 			}
 			n++
@@ -374,7 +391,7 @@ func (rw rolloutWatch) wait(hosts []*watchedHost, lastList, deadline time.Time) 
 	d := rw.interval
 	urlPending := false
 	for _, h := range hosts {
-		urlPending = urlPending || (h.mode == modeURL && !h.urlLive)
+		urlPending = urlPending || h.urlPolling()
 	}
 	if !urlPending {
 		d = max(d, time.Until(lastList.Add(rw.listEvery)))
@@ -434,9 +451,11 @@ func (rw rolloutWatch) listFailed(err error) error {
 //     host back to pending, named by what is installed (pendingDetail): the
 //     watched build no longer runs there, and Review Focus 4 forbids success
 //     for a replaced build. A failure stays failed: the build did fail.
-//   - A host missing from a truncated list keeps its mode and state (R3):
-//     the cap cut it off, nothing about it changed, and switching it to URL
-//     polling would wake it if it is asleep.
+//   - A host missing from the list keeps its mode and state (R3), whether
+//     the cap cut it off or the console could not read its record: nothing
+//     says it uses the old path, and switching it to URL polling would wake
+//     it if it is asleep. It is also no longer polled if it was (absent),
+//     until it is listed again (Astra plan 6 R3).
 //   - A host with no followed report on a list whose rollout join was
 //     incomplete keeps its mode and state too: its box's report may be the
 //     one the console could not read (Astra plan 6 R1 #4). An undecided host
@@ -451,6 +470,7 @@ func (rw rolloutWatch) apply(hosts []*watchedHost, l watchList) {
 	}
 	for _, h := range hosts {
 		ro, ok := listed[h.t.Host]
+		h.absent = !ok
 		switch {
 		case follows(ro):
 			if h.mode != modeRollout {
@@ -471,8 +491,14 @@ func (rw rolloutWatch) apply(hosts []*watchedHost, l watchList) {
 			case h.state != rolloutFailed && ro.Installed != rw.ver:
 				h.state, h.fin, h.printed = rolloutPending, nil, false
 			}
-		case !ok && l.truncated:
-			h.unread = false
+		case !ok:
+			// Absent from this list: cut short, or a record the console could
+			// not read. Neither says the host uses the old path, so it keeps
+			// its mode and state and is never moved to URL watching here
+			// (Astra plan 6 R3). On an untruncated list the console left it
+			// out because it could not read something, which is what
+			// watchPendingUnread says.
+			h.unread = !l.truncated
 		case h.mode == modeURL && h.urlLive:
 			// Live by URL is final too, until a report says otherwise.
 		case l.incomplete:
@@ -588,6 +614,12 @@ func (rw rolloutWatch) pendingDetail(h *watchedHost) string {
 	case h.mode == modeUnknown && h.unread:
 		return watchPendingUnread
 	case h.mode == modeUnknown:
+		return watchPendingUnlisted
+	case h.mode == modeURL && h.absent && h.urlDiag == "":
+		// Dropped off the list before any poll said anything.
+		if h.unread {
+			return watchPendingUnread
+		}
 		return watchPendingUnlisted
 	case h.mode == modeURL:
 		return h.urlDiag

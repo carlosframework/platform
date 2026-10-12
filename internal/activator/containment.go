@@ -37,6 +37,23 @@ func (e startUncertain) Unwrap() error { return e.err }
 // markStartUncertain wraps err as startUncertain.
 func markStartUncertain(err error) error { return startUncertain{err: err} }
 
+// errStartedThenExited is the one uncertain start whose outcome is known to
+// be a crash at the start: root started the unit and it had exited before
+// root read its invocation (Astra R3 ruling 206, zdd-readiness Task 6). The
+// build ran and died on its own, so a planned wake fails the build in
+// overlap mode too, where any other uncertain start is only "may have run".
+// It is wrapped by markStartUncertain, so startMayHaveRun still reads it.
+var errStartedThenExited = errors.New("generation exited before it was observed")
+
+// exitedUnobserved is errStartedThenExited in the unit's own words. Its
+// text is exactly the one spawnUnitFrom always wrote, because a flag-off
+// nested wake fails with it and memberSafeWakeReason passes it to the
+// member; only errors.Is learns the sentinel.
+type exitedUnobserved struct{ unit string }
+
+func (e exitedUnobserved) Error() string        { return e.unit + " exited before it was observed" }
+func (e exitedUnobserved) Is(target error) bool { return target == errStartedThenExited }
+
 // startMayHaveRun is a spawn's execution evidence, tri-state collapsed to
 // what an attempt may rely on (final review wave 2, N4): false only when it
 // is PROVEN that nothing of the build ran (no process came back, and the

@@ -30,6 +30,10 @@ func TestClassifyRollout(t *testing.T) {
 		{"idle scheduler, B not installed", apiRollout{Installed: "b1", Good: "b1", SchedulerIdle: true}, rolloutPending},
 		{"swapped", apiRollout{Installed: B, Serving: B, Awake: true}, rolloutSwapped},
 		{"asleep with B installed", apiRollout{Installed: B, Good: "b1"}, rolloutAsleep},
+		// A process starting or stopping is neither asleep nor swapped.
+		{"transient, idle, no serving build", apiRollout{Installed: B, Good: "b1", Transient: true, SchedulerIdle: true}, rolloutPending},
+		{"transient with B recorded as serving", apiRollout{Installed: B, Serving: B, Awake: true, Transient: true, SchedulerIdle: true}, rolloutPending},
+		{"transient but failed on B", apiRollout{Installed: B, Attempt: status.AttemptDown, AttemptBuild: B, HeldBy: B, Transient: true}, rolloutFailed},
 		{"queued", apiRollout{Installed: B, Serving: "b1", Awake: true, Attempt: status.AttemptQueued, AttemptBuild: B}, rolloutPending},
 		{"canary settling", apiRollout{Installed: B, Serving: "b1", Awake: true, Attempt: status.AttemptSettling, AttemptBuild: B}, rolloutPending},
 		{"failed here", apiRollout{Installed: B, Serving: "b1", Awake: true, Attempt: status.AttemptFailed, AttemptBuild: B, HeldBy: B, Reason: status.ReasonHealth}, rolloutFailed},
@@ -165,6 +169,38 @@ func TestWatchRolloutFollowsTheBoxToDone(t *testing.T) {
 	}
 	if calls.Load() < 3 {
 		t.Errorf("done after %d sweeps: an open settle must hold the box", calls.Load())
+	}
+}
+
+// A host whose process is starting or stopping stays pending through a sweep,
+// idle scheduler or not, and completes once it reports asleep or swapped.
+func TestWatchRolloutATransientHostStaysPendingUntilItSettles(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		final apiRollout
+		want  string
+	}{
+		{"asleep", apiRollout{Box: "x1", Installed: B, Good: "b1", SchedulerIdle: true}, watchWordInstalled + " https://a.test (" + watchAsleepTail + ")"},
+		{"swapped", apiRollout{Box: "x1", Installed: B, Serving: B, Awake: true, SchedulerIdle: true}, watchWordSwapped + " https://a.test"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			var calls atomic.Int64
+			list := sweeps(&calls,
+				[]apiInstanceRecord{rec("a.test", &apiRollout{Box: "x1", Installed: B, Good: "b1", Transient: true, SchedulerIdle: true})},
+				[]apiInstanceRecord{rec("a.test", &apiRollout{Box: "x1", Installed: B, Good: "b1", Transient: true, SchedulerIdle: true})},
+				[]apiInstanceRecord{rec("a.test", &tc.final)},
+			)
+			if err := testWatch(&out, list, noURL(t)).run(targetsFor("a.test")); err != nil {
+				t.Fatalf("watch: %v\n%s", err, out.String())
+			}
+			if calls.Load() < 3 {
+				t.Fatalf("done after %d sweeps, while the host was still starting or stopping", calls.Load())
+			}
+			if !strings.Contains(out.String(), tc.want) {
+				t.Errorf("output lacks %q:\n%s", tc.want, out.String())
+			}
+		})
 	}
 }
 
@@ -557,6 +593,8 @@ func TestWatchRolloutWithNoReportsTimesOutAsTheOldWatch(t *testing.T) {
 		"flag off": {rec("x.test", nil), rec("y.test", nil)},
 		// R6: every box declined overlap.
 		"declined": {rec("x.test", &apiRollout{Box: "x1", Installed: B, Unavailable: "no-cgroup-delegation"}), rec("y.test", nil)},
+		// A claims-on box declines overlap too (#272): URL-watched like any declined box.
+		"claims-on": {rec("x.test", &apiRollout{Box: "x1", Installed: B, Unavailable: "host-claims-on"}), rec("y.test", nil)},
 		// A report on an instance the deploy does not target is not one.
 		"untargeted report": {rec("x.test", nil), rec("y.test", nil), rec("z.test", &apiRollout{Box: "x1", Installed: B, Serving: B, Awake: true})},
 	} {
@@ -873,5 +911,56 @@ func TestWatchRolloutUnknownUnavailableCodeIsNeverPolled(t *testing.T) {
 	err := testWatch(io.Discard, list, noURL(t)).run([]watchTarget{{Host: "a.test", Origin: origin}})
 	if hits.Load() != 0 || err == nil || !strings.Contains(err.Error(), "a.test: "+rolloutwords.Unavailable("future-code")) {
 		t.Fatalf("%d HTTP polls, err = %v", hits.Load(), err)
+	}
+}
+
+// Astra plan 6 R3: a target missing from a complete, untruncated list is not
+// evidence that it uses the old path (the console may simply not have been
+// able to read its record). It is never polled, and the timeout names it.
+func TestWatchRolloutNeverPollsATargetMissingFromACompleteList(t *testing.T) {
+	var calls atomic.Int64
+	settling := &apiRollout{Box: "x1", Installed: B, Serving: "b1", Awake: true, Attempt: status.AttemptSettling, AttemptBuild: B}
+	list := scripted(&calls, sweep{recs: []apiInstanceRecord{rec("a.test", settling)}})
+	rw := testWatch(io.Discard, list, noURL(t))
+	onURL := 0
+	rw.onURL = func() { onURL++ }
+	err := rw.run(targetsFor("a.test", "b.test"))
+	if onURL != 0 {
+		t.Fatalf("onURL ran %d times: a missing host was watched by URL", onURL)
+	}
+	if err == nil || !strings.Contains(err.Error(), "\n  b.test: "+watchPendingUnread) {
+		t.Fatalf("err = %v, want a timeout naming b.test", err)
+	}
+}
+
+// A host first listed with no report on a complete join is URL-watched. If it
+// then drops off the list (its record became unreadable), the watch must stop
+// requesting it: the request would wake it if it is asleep.
+func TestWatchRolloutStopsPollingAURLHostThatDropsOffTheList(t *testing.T) {
+	var calls, polls, atDrop atomic.Int64
+	settling := &apiRollout{Box: "x1", Installed: B, Serving: "b1", Awake: true, Attempt: status.AttemptSettling, AttemptBuild: B}
+	list := func(time.Time) (watchList, error) {
+		if calls.Add(1) == 1 {
+			return watchList{recs: []apiInstanceRecord{rec("a.test", settling), rec("b.test", nil)}}, nil
+		}
+		atDrop.CompareAndSwap(0, polls.Load()+1) // +1 so a snapshot of zero polls is not mistaken for unset
+		return watchList{recs: []apiInstanceRecord{rec("a.test", settling)}}, nil
+	}
+	check := func(tg watchTarget, _ int64) (bool, string) {
+		if tg.Host != "b.test" {
+			t.Errorf("%s was polled over HTTP", tg.Host)
+		}
+		polls.Add(1)
+		return false, "not yet"
+	}
+	err := testWatch(io.Discard, list, check).run(targetsFor("a.test", "b.test"))
+	if err == nil {
+		t.Fatal("the watch succeeded; a was never final")
+	}
+	if atDrop.Load() < 2 {
+		t.Fatalf("b was never polled before it dropped off the list (snapshot %d)", atDrop.Load())
+	}
+	if got, want := polls.Load(), atDrop.Load()-1; got != want {
+		t.Fatalf("%d polls, %d when b dropped off the list: b was polled after it was gone", got, want)
 	}
 }

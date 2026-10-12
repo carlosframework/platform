@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/registry"
@@ -47,6 +48,12 @@ func HeldDownRefusal(build string) string {
 	return fmt.Sprintf("build %s failed in hold mode on this instance, so it stays down until you roll back or retry the build", build)
 }
 
+// BookUnreadableRefusal is the wake refusal when this box's failure records
+// cannot be read or written: an unreadable book at arming (internal/host's
+// refuseTexts), or a planned first wake whose intent could not be saved
+// (Task 5). Approved text, shared rather than copied.
+const BookUnreadableRefusal = "this box cannot start instances right now: its record of failed builds cannot be read"
+
 // decideWake is spec §8.2's "when the wake picks a build", as a pure
 // function. The installed build (root's stamp) boots unless a failure record
 // holds it for this instance, in which case the good build boots from its
@@ -74,7 +81,7 @@ func decideWake(in wakeInputs) (activator.WakePlan, error) {
 		return activator.WakePlan{Refuse: HeldDownRefusal(installed)}, nil
 	}
 	if mark, ok := holdRanFor(in.Book, acct, app, host); ok {
-		return decideHoldRan(in, mark, hasGood, recovery)
+		return decideHoldRan(in, mark, hasGood)
 	}
 	if hasGood && installed == rt.GoodVersion {
 		return recovery, nil
@@ -110,29 +117,46 @@ func decideWake(in wakeInputs) (activator.WakePlan, error) {
 // decideHoldRan is decideWake for an instance with a hold-ran marker (final
 // review wave 2, N2; spec §6.4: once a hold build has executed against an
 // instance's database, nothing falls back automatically on that instance).
-// The good build never boots in place of the installed build, as a
-// recovery or as a fallback:
+// The good build never boots in place of the marked build, as a recovery
+// or as a fallback, and the marker never lifts a failure record.
 //   - the installed build is the marked build: it boots, in hold mode with
-//     no fallback, even when a sibling's failure record blocks it for the
-//     instance's siblings, and its failure here is a hold-down;
-//   - the installed build is the good build (an explicit rollback): it is
-//     what was installed, not a fallback, so it boots as an ordinary wake;
-//   - the installed build is another build held for the instance (a record
-//     that would send the wake to the good build): the wake is refused, and
-//     the instance stays down until a retry or a newer build;
-//   - any other installed build boots as a first wake with no fallback.
+//     no fallback, unless a failure record holds it for the instance (Astra
+//     R3 N7: spec §8.4 exempts an instance that passed on the build, not one
+//     where it merely ran). That holds even when the marked build is also
+//     the good build (Task 3 fix round 1): the instance has served it, so a
+//     sibling's record does not hold it (Blocks with served), and booting
+//     it is the marked-build rule, not a fallback.
+//
+// With a good build, for any other installed build:
+//   - the installed build is the good build: refused. An installed good
+//     build is no proof of an explicit rollback, because root's automatic
+//     sibling repoint installs it too (ruling 205, Astra R3). The proof is
+//     a signed pointer naming the good build, newer than the marker, and the
+//     pointer pass (applyPointers) clears the marker when it sees one; the
+//     next wake then boots the good build as an ordinary wake. The planner
+//     itself reads no pointer.
+//   - the installed build is held for the instance by a failure record:
+//     refused. With the good build barred as well, the instance stays down
+//     until a retry or a newer build.
+//
+// Otherwise the installed build boots as a first wake with no fallback: the
+// marked build in hold mode, whose failure here is a hold-down, any other
+// build in its own mode. With no good build a record alone refuses nothing
+// (spec §8.5), so the marked build boots even when a record blocks it.
 //
 // The hold-down refusal above this call still comes first. The refusal
 // words are HeldDownRefusal's for the marked build: no new member text.
-func decideHoldRan(in wakeInputs, mark HoldRan, hasGood bool, recovery activator.WakePlan) (activator.WakePlan, error) {
+func decideHoldRan(in wakeInputs, mark HoldRan, hasGood bool) (activator.WakePlan, error) {
 	rt := in.Route
 	acct, app, host := release.RouteAccount(rt), rt.App, rt.Host
 	installed := rt.Version
 	switch {
 	case installed == mark.Build:
-		// Planned below, whatever record blocks it for the siblings.
+		if hasGood && in.Book.Blocks(acct, app, installed, host, installed == rt.GoodVersion) { // rolloutsim:M7
+			return activator.WakePlan{Refuse: HeldDownRefusal(mark.Build)}, nil
+		}
 	case hasGood && installed == rt.GoodVersion:
-		return recovery, nil
+		return activator.WakePlan{Refuse: HeldDownRefusal(mark.Build)}, nil
 	case hasGood && in.Book.Blocks(acct, app, installed, host, false):
 		return activator.WakePlan{Refuse: HeldDownRefusal(mark.Build)}, nil
 	}
@@ -187,17 +211,39 @@ func (m *Manager) Plan(ctx context.Context, rt registry.Route) (plan activator.W
 	if !Managed(rt) {
 		return activator.WakePlan{}
 	}
-	tok := m.newWakeToken(rt.Host)
+	// Joined by Close for its whole length (spec §8.6, Task 11 fix round 1):
+	// a plan under way may still write its wake's intent. Deferred first, so
+	// it is given back last, after beginWake below has counted the wake
+	// whose intent it wrote: the count never touches zero in between.
+	m.enter(false)
+	defer m.leave()
+	tok, planAt := m.newWakeToken(rt.Host)
 	defer func() {
 		plan.Token = tok
+		// Write-ahead (Task 5, Astra R1 #5): a first wake's intent is on disk
+		// before the activator takes the lease, with no activator lock held
+		// here. It ends on the wake's terminal event (OnGen). A plan whose
+		// intent could not be written boots nothing, with the approved
+		// refusal for a failure book this box cannot keep, and is
+		// registered as the refusal it now is.
+		plan = m.beginWake(rt, plan, tok, planAt)
 		m.notePlanned(rt, plan, tok)
+		// The book's snapshot is taken here, at the plan's end, after every
+		// book read the planner made (decideWake, the replan): the wake's
+		// failure is stale only after a retry the plan could not have seen
+		// (ruling 191, Task 4 fix round 1). A retry landing during the slow
+		// reads (Materialize, the policy load) let this plan boot the build,
+		// so the build's failure in it is a real one. Its good write clears
+		// only markers set before here (Astra R3 N6): the exec follows the
+		// plan, and the plan's check re-reads the marker there.
+		m.noteWakeStart(rt.Host, tok, planAt, m.d.Book.Snapshot(), plan)
 	}()
 	if m.attemptRunning(rt.Host) {
 		// The instance's attempt has not reported yet (spec §6.4, §8.1): a
 		// hold that went down, or a swap whose entry stopped under it, is
 		// recorded by done() before anything wakes the instance, so no wake
 		// can boot the good build ahead of a hold-down record.
-		return activator.WakePlan{Refuse: "this instance is still moving to another build"}
+		return activator.WakePlan{Refuse: movingRefusal}
 	}
 	if rt.Version == "" {
 		// A cold managed host (spec §6.4, §8.4): its build is installed and
@@ -245,6 +291,41 @@ func (m *Manager) Plan(ctx context.Context, rt registry.Route) (plan activator.W
 	}
 }
 
+// movingRefusal is a wake's refusal while the instance's attempt has not
+// reported (Plan's attemptRunning check, and beginWake meeting the
+// attempt's intent between its slot freeing and its End).
+const movingRefusal = "this instance is still moving to another build"
+
+// beginWake writes the intent of plan, a first wake planned with token tok
+// at planAt (Task 5 rule 1), and returns the plan to hand the activator:
+// plan itself, or a refusal when the intent could not be written. Any
+// other plan writes nothing. The intent's mode is the plan's: the activator
+// runs a planned wake in the mode it was planned in (a foreign-layout row
+// gets one generation at a time, so no override applies; its events carry
+// plan.Mode), and that is the mode a failure of the wake records.
+func (m *Manager) beginWake(rt registry.Route, plan activator.WakePlan, tok uint64, planAt time.Time) activator.WakePlan {
+	if !plan.FirstWake || plan.Boot.Version == "" || plan.Refuse != "" {
+		return plan
+	}
+	in := Intent{Account: release.RouteAccount(rt), App: rt.App, Build: plan.Boot.Version, Mode: string(plan.Mode),
+		ID: m.wakeExecID(tok), Start: planAt}
+	err := m.d.Book.Begin(rt.Host, in)
+	if err == nil {
+		// The intent is on disk: Close now waits for the terminal event
+		// that ends it (OnGen, leaveWake). A refused plan, and a Begin that
+		// failed, wrote nothing and is never counted.
+		m.enterWake(tok)
+		return plan
+	}
+	m.d.Logf("rollout: %s: write the intent of its first wake of %s: %v; refusing the wake", rt.Host, plan.Boot.Version, err)
+	if errors.Is(err, ErrIntentStands) {
+		// The instance's attempt finished and has not yet ended its intent:
+		// it is still, for a moment, moving. Not a book fault.
+		return activator.WakePlan{Refuse: movingRefusal, Token: tok}
+	}
+	return activator.WakePlan{Refuse: BookUnreadableRefusal, Token: tok}
+}
+
 // planRow is one plan against rt (Plan's body, after the cold install), for
 // the plan whose token is tok. It registers rt's installed build as the
 // host's in-flight planned build before any slow read (the policy, the
@@ -274,7 +355,7 @@ func (m *Manager) planRow(ctx context.Context, rt registry.Route, tok uint64) ac
 	if plan.FirstWake && plan.Boot.Version != "" {
 		// Read now, before the wake runs, so a failure of the build is
 		// published with no blocking read (buildFailed, spec §8.1).
-		plan.FailedUnder = m.failedUnder(rt, plan.Boot.Version)
+		plan.FailedUnder = m.failedUnder(ctx, rt, plan.Boot.Version)
 	}
 	if plan.Boot.StagedPath != "" {
 		plan.Check = m.planCheck(rt, plan)
@@ -292,10 +373,19 @@ func (m *Manager) planRow(ctx context.Context, rt registry.Route, tok uint64) ac
 // until it first serves (spec §8.5), so refusing it would be an outage.
 //
 // A hold-ran marker (final review wave 2, N2), set since the plan or
-// before it, applies decideHoldRan's rule at the exec: the marked build may
-// boot unless it is held down there, whatever record blocks it for the
-// siblings, and the good build may not boot in place of another installed
-// build, as a recovery, a fallback or an untried first wake's stand-in.
+// before it, applies decideHoldRan's rule at the exec:
+//   - the marked build may not boot while it is held down there or, with a
+//     good build, while a failure record holds it for the instance (Astra
+//     R3 N7: the marker lifts no record). When it is also the good build it
+//     is under this rule only as the installed build (Task 3 fix round 1),
+//     and a record does not hold a build the instance served;
+//   - otherwise the good build may not boot, whatever the route installs:
+//     as a recovery, a fallback, an untried first wake's stand-in, or the
+//     installed build itself (ruling 205: only the pointer pass's clearing
+//     of the marker on a signed rollback lets it boot again, and the check
+//     reads no pointer);
+//   - any other build is checked as without a marker.
+//
 // The book is in memory; nothing here blocks.
 func (m *Manager) planCheck(rt registry.Route, plan activator.WakePlan) func(build string) error {
 	acct, app, host := release.RouteAccount(rt), rt.App, rt.Host
@@ -308,13 +398,14 @@ func (m *Manager) planCheck(rt registry.Route, plan activator.WakePlan) func(bui
 	}
 	return func(build string) error {
 		if mark, ok := holdRanFor(m.d.Book, acct, app, host); ok {
+			isGood := hasGood && build == rt.GoodVersion
 			switch {
-			case build == mark.Build:
-				if m.d.Book.HeldDown(acct, app, build, host) {
+			case build == mark.Build && (!isGood || rt.Version == mark.Build):
+				if m.d.Book.HeldDown(acct, app, build, host) || (hasGood && m.d.Book.Blocks(acct, app, build, host, isGood)) {
 					return held(build)
 				}
 				return nil
-			case hasGood && build == rt.GoodVersion && rt.Version != rt.GoodVersion:
+			case isGood:
 				return errors.New(HeldDownRefusal(mark.Build))
 			}
 		}
@@ -360,7 +451,19 @@ func (m *Manager) attemptRunning(host string) bool {
 // good build is published only while its generation is the one the
 // activator serves (acknowledged). A token of zero matches nothing.
 func (m *Manager) OnGen(ev activator.GenEvent) {
+	// Joined by Close (spec §8.6): a wake's terminal event writes its outcome
+	// and ends its intent, which must be on disk before the agent exits.
+	m.enter(false)
+	defer m.leave()
 	rt := ev.Route
+	// The wake's start, its plan: a hold-ran marker it leaves carries the
+	// plan time (ruling 205), and its good write and its failure are ordered
+	// against the book by the plan's snapshot (Astra R3 N6, ruling 191).
+	// Every kind but a first wake's healthy is the wake's last event, which
+	// lets the entry go: an ordinary wake (an untried first wake's good
+	// build included) reports healthy once and nothing after.
+	ended := ev.Kind != activator.GenHealthy || !ev.FirstWake
+	started := m.wakeStarted(rt.Host, ev.Token, ended)
 	m.mu.Lock()
 	newest := ev.Token != 0 && m.wakeTok[rt.Host] == ev.Token
 	// The wake has an outcome: its build is no longer only planned, so its
@@ -391,23 +494,23 @@ func (m *Manager) OnGen(ev activator.GenEvent) {
 		// untried under Task 9's verdict floor: an ordinary wake of the good
 		// build, recorded as served, with nothing against the build it skipped.
 		if !ev.FirstWake {
-			m.served(rt.Host, ev.Gen)
+			m.served(rt.Host, ev.Gen, started.snap)
 		}
 		// A first wake is published when it settles: until then the
 		// activator hides it (Current), so it is not yet acknowledged.
 		m.wakeConfigActivated(rt.Host, ev.Token, ev.ConfigRev)
 	case activator.GenSettled:
-		m.served(rt.Host, ev.Gen)
+		m.served(rt.Host, ev.Gen, started.snap)
 	case activator.GenFellBack:
 		// The failure hold first (spec §8.1): nothing that reads the
 		// serving build or the active config may see the fallback before the
 		// failed build is held.
-		m.buildFailed(rt, ev)
+		m.buildFailed(rt, ev, started)
 		m.publishServing(rt.Host, ev.Gen)
 		m.wakeConfigActivated(rt.Host, ev.Token, ev.ConfigRev)
 		m.emit(rt, EvFallbackServed, "warn", textFallback(ev.Failed.Version, ev.Gen.Build))
 	case activator.GenFailed:
-		m.buildFailed(rt, ev)
+		m.buildFailed(rt, ev, started)
 	case activator.GenCancelled:
 		// An intentional stop ended the first wake's observation, or the
 		// wake's lifecycle ended it after its build ran (spec §6.4): no
@@ -417,11 +520,38 @@ func (m *Manager) OnGen(ev activator.GenEvent) {
 		// must not boot the good build. A fact about the instance, like a
 		// failure, so it is not token-scoped.
 		if ev.Executed && ev.FirstWake && ev.Mode == activator.ModeHold && ev.Gen.Build != "" {
-			mark := HoldRan{Account: release.RouteAccount(rt), App: rt.App, Build: ev.Gen.Build}
+			// At is the wake's plan time, its execution's start (ruling 205):
+			// a rollback signed while the wake ran is newer than the marker.
+			if started.at.IsZero() {
+				m.d.Logf("rollout: %s: the start of the wake that ran %s is not known; its hold-ran marker is stamped now", rt.Host, ev.Gen.Build)
+			}
+			mark := HoldRan{Account: release.RouteAccount(rt), App: rt.App, Build: ev.Gen.Build, Exec: m.wakeExecID(ev.Token), At: started.at}
 			if err := m.d.Book.MarkHoldRan(rt.Host, mark); err != nil {
 				m.d.Logf("rollout: %s: write hold-ran marker for %s: %v (held in memory)", rt.Host, mark.Build, err)
 			}
+			m.pointerReadDue(appKey{mark.Account, mark.App})
 		}
+	}
+	// The wake's intent ends with the first event that settles its planned
+	// build's fate (Task 5 rule 2, plan review #1), after that event's own
+	// book write above (buildFailed's record, the hold-ran marker): settled,
+	// failed, fell back, cancelled (with or without a run), and healthy when
+	// it is not a first wake's, which is the good build booted under the
+	// verdict floor with the planned build never run. A first wake's healthy
+	// event opens its observation and is not the end. An older wake's event
+	// carries its own token, so it never ends a newer wake's intent. Not
+	// under activator.Service.mu (emitGen's rule).
+	if ended {
+		if err := m.d.Book.End(rt.Host, m.wakeExecID(ev.Token)); err != nil {
+			m.d.Logf("rollout: %s: end the intent of its wake: %v (it stays on disk until a save lands)", rt.Host, err)
+		}
+		// The wake's count in Close's join goes with the End (beginWake
+		// took it). This call is itself counted until it returns, so the
+		// join cannot see zero before the End above is written. A wake
+		// replaced by a newer plan has its intent replaced on disk, but its
+		// own terminal event still ends its count here: the activator sends
+		// exactly one per planned wake (afterWake, cancelPlanned).
+		m.leaveWake(ev.Token)
 	}
 }
 
@@ -443,18 +573,24 @@ func (m *Manager) wakeConfigActivated(host string, tok uint64, rev string) {
 		return
 	}
 	write, _ := m.track(host).activate(rev)
+	ack := m.ackLocked(write)
 	m.mu.Unlock()
-	m.activationDone(host, rev, write)
+	m.activationDone(host, rev, ack)
 }
 
 // buildFailed is a failed first wake's cohort-failure transition (spec
-// §8.1, §8.2 step 4).
-func (m *Manager) buildFailed(rt registry.Route, ev activator.GenEvent) {
+// §8.1, §8.2 step 4). started is the wake's start (wakeStarted): a wake
+// planned before a retry of its build fails stale (ruling 191), and runs
+// none of the transition.
+func (m *Manager) buildFailed(rt registry.Route, ev activator.GenEvent, started wakeStart) {
 	// No blocking read before the record (spec §8.1): the failing pointer's
 	// PromotedAt was read when the wake was planned (WakePlan.FailedUnder).
 	rec := FailureRecord{Account: release.RouteAccount(rt), App: rt.App, Build: ev.Failed.Version, Host: rt.Host,
 		Cause: string(activator.CauseRelease), Mode: string(ev.Mode), Reason: ev.Reason,
-		PromotedAt: ev.FailedUnder, At: m.d.Now()}
+		PromotedAt: ev.FailedUnder, At: m.d.Now(),
+		// The wake's start for a stale failure's marker: Record sets one in
+		// place of a hold-down when the failure is pre-retry (ruling 191).
+		Seq: started.snap, HoldRanAt: started.at, HoldRanExec: m.wakeExecID(ev.Token)}
 	if rec.PromotedAt.IsZero() {
 		// No pointer named the build when the wake was planned: the
 		// failure's own time, so only a pointer signed after it clears the
@@ -468,8 +604,19 @@ func (m *Manager) buildFailed(rt registry.Route, ev activator.GenEvent) {
 	}
 	s := m.schedulerOf(rt.Host)
 	if s == nil {
-		if _, err := m.d.Book.Record(rec); err != nil {
+		// No scheduler for the host's app: the record still halts the
+		// cohort, and the halt is still announced, on the same condition
+		// cohortFailed announces it (a newly recorded failure, never a
+		// pre-retry one or one merged into a record that stands). Without
+		// it a member whose first wake failed here saw the fallback event
+		// and never the halt (Astra R3 flag triage T11).
+		res, err := m.d.Book.Record(rec)
+		if err != nil {
 			m.d.Logf("rollout: write failure record %s: %v (held in memory)", rec.Build, err)
+		}
+		if res == Recorded {
+			m.d.Logf("rollout: %s/%s build %s failed on %s: %s", rec.Account, rec.App, rec.Build, rec.Host, rec.Reason)
+			m.emit(rt, EvCohortHalted, "warn", textCohortHalted(rec.Build, m.d.Box, reasonWord(rec.Reason)))
 		}
 		return
 	}

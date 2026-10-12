@@ -956,6 +956,22 @@ type Service struct {
 	// converges (recycleWorkerLocked), so the two share one pace. Under a.mu.
 	convergeBudget int
 
+	// uncapturedSaid is the hosts whose uncaptured worker a recycle has
+	// declined to respawn from the live link (recycleWorkerLocked), so the
+	// agent says so once per host and not at every backoff or sweep. Under
+	// a.mu.
+	uncapturedSaid map[string]bool
+
+	// liveExecGate is the backend's LiveExecGate as SetLiveExecGate set it:
+	// nil on every box but one that declined CARLOS_SWAP=overlap and honours
+	// failure records or hold-ran markers. The worker converge and recycle
+	// ask it under a.mu before they stop anything (convergeWorkerLocked,
+	// recycleWorkerLocked). liveGateSaid is the (host, build) a refusal there
+	// was last logged for, so a drift the sweep sees every pass is said once.
+	// Under a.mu.
+	liveExecGate func(rt registry.Route, build string) error
+	liveGateSaid map[string]string
+
 	fences            map[string]uint64
 	tokenPreparations map[string]chan struct{}
 	stopHistory       map[string]*stopObservation
@@ -1629,6 +1645,13 @@ type wokenInstance struct {
 	// kill was not proven (genStartUnproven). cleanupFailedWake keeps the
 	// lease until the sweep proves it, whatever a.gens says.
 	genUnproven bool
+	// launchLayout is the layout the row read immediately before this
+	// wake's launch (final review round 1, finding 6, Astra): the failed
+	// wake's cleanup decides from it, not from the layout at cleanup time,
+	// whether the host cgroup must be proven empty (hostCgroupIsTheWakes).
+	// "" when the backend cannot say (no Classifier), which requires the
+	// proof.
+	launchLayout Layout
 	// spawnTook is how long Backend.Start took: exec to the socket accepting,
 	// which is the instance's OWN boot and nothing of the platform's. wakeTook
 	// is the whole wake around it, filled in by wake() rather than here
@@ -1861,6 +1884,12 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	}
 	w.stopOutcome.uncertain = true
 	spawnStart := a.now()
+	// The layout this launch uses, read on the row it launches, right
+	// before it (finding 6): a layout that moves before a failed wake's
+	// cleanup must not move where its descendants are looked for.
+	if c, ok := a.backend.(Classifier); ok {
+		w.launchLayout, _ = c.Layout(rt)
+	}
 	if e.worker {
 		// Mint this wake's token here — under the lease, after the restore,
 		// immediately before the spawn (design §7.2's order). A mint failure
@@ -2483,6 +2512,8 @@ func (a *Service) awaitWorkerSettle(ctx context.Context, e *actEntry, proc Proc)
 func (a *Service) WakeWorker(rt registry.Route) error {
 	deadline := time.NewTimer(wakeWaitBound)
 	defer deadline.Stop()
+	arrival := time.Now()
+	extended := false
 	for {
 		a.mu.Lock()
 		// Refused once a shutdown has announced itself. Shutdown sets the flag
@@ -2549,6 +2580,20 @@ func (a *Service) WakeWorker(rt registry.Route) error {
 				// rule, for the same reason).
 				return e.err
 			case <-deadline.C:
+				// A first wake onto a new build gives its waiters arrival +
+				// firstWakeBudget (spec §8.2), a worker's caller as much as
+				// a request: B's health window, B's kill and the good
+				// build's boot. Without it a fallback that succeeds after
+				// the ordinary bound was reported as a timeout (Astra R3
+				// flag triage T10).
+				a.mu.Lock()
+				fw := e.firstWake
+				a.mu.Unlock()
+				if fw && !extended {
+					extended = true
+					deadline.Reset(time.Until(arrival.Add(firstWakeBudget)))
+					continue
+				}
 				return errWakeTimeout
 			}
 
@@ -2638,8 +2683,46 @@ func (a *Service) restartWorkerLocked(e *actEntry, now time.Time) {
 // nil: a converge execs what live/<host> names now. Until plan 5 queues it as
 // a paced release attempt, this is the one path that moves a worker to a
 // different installed build.
-func (a *Service) convergeWorkerLocked(e *actEntry) {
+//
+// build is the build live/<host> names, as the sweep just read it. On a box
+// that declined CARLOS_SWAP=overlap and honours failure records or hold-ran
+// markers, the live exec gate is asked about it first (Task 9): the old
+// child is retired before the spawn, so a refusal at the spawn would leave
+// the worker down. Refused, nothing is stopped, the worker keeps running its
+// current build, and it reports false: no converge happened, and none of the
+// sweep's budget is spent.
+func (a *Service) convergeWorkerLocked(e *actEntry, build string) bool {
+	if a.liveGateRefusesLocked(e, build, "it keeps running "+e.spawnVersion) {
+		return false
+	}
+	log.Printf("activator: worker %s serving %s but live symlink is now %s — respawning onto the new build", e.host, e.spawnVersion, build)
 	a.respawnWorkerLocked(e, e.proc, "converging onto a new build", nil)
+	return true
+}
+
+// liveGateRefusesLocked asks the live exec gate (SetLiveExecGate) whether
+// e may move onto build (a worker's converge or recycle, or the sweep's
+// cycle of an instance or hibernating worker), the build live/<host> names,
+// and reports a refusal, which it logs once per host and build. No gate
+// (every box but a declined one that honours something) refuses nothing.
+// The gate reads only memory and the row. The caller holds a.mu.
+func (a *Service) liveGateRefusesLocked(e *actEntry, build, left string) bool {
+	if a.liveExecGate == nil {
+		return false
+	}
+	err := a.liveExecGate(e.route, build)
+	if err == nil {
+		delete(a.liveGateSaid, e.host)
+		return false
+	}
+	if a.liveGateSaid[e.host] != build {
+		if a.liveGateSaid == nil {
+			a.liveGateSaid = map[string]string{}
+		}
+		a.liveGateSaid[e.host] = build
+		log.Printf("activator: %s: live/%s names %s, which this box will not start (%v), so it does not move onto it: %s", e.host, e.host, build, err, left)
+	}
+	return true
 }
 
 // workerSpawnTimeout bounds a supervised respawn's exec. It is generous
@@ -2819,10 +2902,11 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 			// F1): the config admission, the materialization and the
 			// build's publication all come between the check above and the
 			// exec, and the lease can be lost, a fence set or the entry
-			// stopped in that time. startWorker composes it into the
-			// before-exec hook, after the publication. An attempt's checks
-			// ride on it (check): a supersession in that time refuses the
-			// exec too.
+			// stopped in that time. startWorker hands it to the backend as
+			// the exec gate, asked after the publication and the cgroup's
+			// preparation and before each start attempt (Astra R3 §5 item
+			// 4). An attempt's checks ride on it (check): a supersession in
+			// that time refuses the exec too.
 			gate := func() error {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -3834,16 +3918,27 @@ func (a *Service) sweepOnce() {
 			// runs once the drift has persisted past ConvergeGrace, and it
 			// consumes the same one-per-sweep budget, so a bad build cannot
 			// respawn the fleet at once.
+			//
+			// A converge the live exec gate refuses (a declined box that
+			// honours a record or marker holding cur, Task 9) stops nothing
+			// and spends no budget: the worker carries on to supervision
+			// below, running its current build.
+			//
+			// So is the cycle of an instance or a hibernating worker (fix
+			// round 1, ruling 2): its next wake would be refused, so stopping
+			// it now turns a held build into an outage. A refusal keeps it
+			// running on its current build.
 			if e.worker && !e.route.Hibernate {
-				log.Printf("activator: worker %s serving %s but live symlink is now %s — respawning onto the new build", e.host, e.spawnVersion, cur)
-				a.convergeWorkerLocked(e)
+				if a.convergeWorkerLocked(e, cur) {
+					a.convergeBudget--
+					continue
+				}
+			} else if !a.liveGateRefusesLocked(e, cur, "it keeps running "+e.spawnVersion) {
+				log.Printf("activator: %s serving %s but live symlink is now %s — cycling onto the new build", e.host, e.spawnVersion, cur)
+				a.beginStopLocked(e)
 				a.convergeBudget--
 				continue
 			}
-			log.Printf("activator: %s serving %s but live symlink is now %s — cycling onto the new build", e.host, e.spawnVersion, cur)
-			a.beginStopLocked(e)
-			a.convergeBudget--
-			continue
 		}
 		// Sidecar supervision — Restart=always, sweep-driven, no supervisor
 		// goroutine: a sidecar that died (or failed to spawn at wake) while

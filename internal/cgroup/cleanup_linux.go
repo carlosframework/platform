@@ -313,6 +313,10 @@ func (c *Cleanup) KillAndEmpty(ctx context.Context) error {
 	if err := p.identityOK(); err != nil {
 		return err
 	}
+	// Marked first: the next start into this cgroup makes it fresh, since
+	// the kernel kills anything cloned into one that took cgroup.kill
+	// (amadan #272, recreate_linux.go).
+	markKilled(p.identity)
 	if err := strictWrite(p.kill, "1"); err != nil {
 		return err
 	}

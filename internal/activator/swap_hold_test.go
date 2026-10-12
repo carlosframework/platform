@@ -3,6 +3,7 @@ package activator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // A hold is stop-then-start through the barrier (spec §7.8). A request that
@@ -707,6 +709,24 @@ func TestSwapOverlapOnAForeignRowRunsAsAHold(t *testing.T) {
 	}
 }
 
+// Task 5, plan review #2: the scheduler writes an attempt's intent in the
+// mode Swap will run it in, which EffectiveMode answers with Swap's own
+// override: an overlap on a foreign row is a hold, anything else is as given.
+func TestEffectiveModeIsTheModeSwapRuns(t *testing.T) {
+	f := newSwapFixture(t)
+	host := f.attempt(ModeOverlap).Host
+	if m := f.a.EffectiveMode(host, ModeOverlap); m != ModeOverlap {
+		t.Fatalf("flat row: %s, want overlap", m)
+	}
+	f.b.layoutFn = func(registry.Route) (Layout, string) { return LayoutForeign, "hand-set socket" }
+	if m := f.a.EffectiveMode(host, ModeOverlap); m != ModeHold {
+		t.Fatalf("foreign row: %s, want hold", m)
+	}
+	if m := f.a.EffectiveMode(host, ModeHold); m != ModeHold {
+		t.Fatalf("foreign row, hold: %s", m)
+	}
+}
+
 // A nested row can hold-swap now that root mounts the staged build (Task 9):
 // the refusal Task 6 made for it is gone, and the hold runs to SwapDone.
 func TestSwapHoldAcceptsANestedRow(t *testing.T) {
@@ -715,5 +735,116 @@ func TestSwapHoldAcceptsANestedRow(t *testing.T) {
 	res := f.a.Swap(context.Background(), f.attempt(ModeHold), f.newest)
 	if res.Outcome != SwapDone || res.Gen.StagedPath != f.staged {
 		t.Fatalf("Swap = %+v, want a done hold on the staged build", res)
+	}
+}
+
+// zdd-readiness Task 13 (Astra R1 T12, R3 §5 item 9): a hold stops its
+// incumbent before its own build execs, so the build has to be in the
+// generations file before that stop begins. Published only at the pinned
+// wake's exec, root could sweep or restage the staged build in the window
+// where nothing serves at all.
+
+// The generations file names the hold's build when the incumbent's stop
+// begins. The fake records what the file said at that moment, before the
+// stop's own gate.
+func TestSwapHoldPublishesItsBuildBeforeTheIncumbentStops(t *testing.T) {
+	f := newSwapFixture(t)
+	f.a.GenerationsFile = release.GenerationsPath(t.TempDir())
+	incumbent := f.b.lastProc()
+	incumbent.mu.Lock()
+	incumbent.onStopEnter = func() {
+		f.b.record(fmt.Sprintf("stop-begins:file=%s", strings.Join(hostsOf(f.a.GenerationsFile)[f.host], ",")))
+	}
+	incumbent.mu.Unlock()
+	res := f.a.Swap(context.Background(), f.attempt(ModeHold), f.newest)
+	if res.Outcome != SwapDone || res.Gen.StagedPath != f.staged {
+		t.Fatalf("Swap = %+v, want a done hold on the staged build", res)
+	}
+	evs := f.b.events()
+	began := slices.IndexFunc(evs, func(ev string) bool { return strings.HasPrefix(ev, "stop-begins:") })
+	if began < 0 {
+		t.Fatalf("events %q: the incumbent's stop never began", evs)
+	}
+	if evs[began] != "stop-begins:file=v1,v2" {
+		t.Fatalf("when the incumbent's stop began the file named %q, want the hold's build v2 beside v1", evs[began])
+	}
+	if i := slices.Index(evs, "startGen:"+f.staged); i < began {
+		t.Fatalf("events %q: the hold's exec at %d, before its incumbent's stop at %d", evs, i, began)
+	}
+	// The pending registration went with the swap: the file names what runs.
+	waitForGenerations(t, f.a.GenerationsFile, map[string][]string{f.host: {"v2"}})
+	f.a.mu.Lock()
+	pending := len(f.a.genPending)
+	f.a.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("%d pending generations left after the hold finished", pending)
+	}
+}
+
+// A hold whose build cannot be published stops nothing: the incumbent keeps
+// serving and the attempt is abandoned with nothing executed.
+func TestSwapHoldUnpublishedLeavesTheIncumbentServing(t *testing.T) {
+	f := newSwapFixture(t)
+	f.a.GenerationsFile = unwritableGenerationsFile(t)
+	incumbent := f.b.lastProc()
+	res := f.a.Swap(context.Background(), f.attempt(ModeHold), f.newest)
+	if res.Outcome != SwapAbandoned || res.Executed || !strings.Contains(res.Reason, errStagedBuildNotPublished.Error()) {
+		t.Fatalf("Swap = %+v, want abandoned, not executed: unpublished", res)
+	}
+	if n := incumbent.stopEntered(); n != 0 || incumbent.isStopped() {
+		t.Fatalf("the incumbent's stop was entered %d times for a hold whose build was never published", n)
+	}
+	f.a.mu.Lock()
+	e := f.a.entries[f.host]
+	awake := e != nil && e.state == actAwake && e.gen.N == f.incumbent.N && e.holdNext == nil
+	pending := len(f.a.genPending)
+	f.a.mu.Unlock()
+	if !awake {
+		t.Fatal("want the incumbent's entry still awake on its generation, with no hold on it")
+	}
+	if pending != 0 {
+		t.Fatalf("%d pending generations left by an abandoned hold", pending)
+	}
+	if gens, _, _ := f.b.calls(); gens != 0 {
+		t.Fatalf("StartGen calls = %d, want 0", gens)
+	}
+}
+
+// The publication runs off a.mu, so the admission is asked again once it is
+// written. An attempt superseded while the file was written withdraws its
+// pending build and stops nothing.
+func TestSwapHoldReadmitsAfterThePublication(t *testing.T) {
+	f := newSwapFixture(t)
+	f.a.GenerationsFile = release.GenerationsPath(t.TempDir())
+	incumbent := f.b.lastProc()
+	at := f.attempt(ModeHold)
+	// newest is asked under a.mu at each admission. The newer attempt
+	// arrives exactly when the hold's build is in the file: after the
+	// first admission, before the second.
+	newest := func(host string) uint64 {
+		if slices.Contains(hostsOf(f.a.GenerationsFile)[host], "v2") {
+			return at.SchedRev + 1
+		}
+		return at.SchedRev
+	}
+	res := f.a.Swap(context.Background(), at, newest)
+	if res.Outcome != SwapAbandoned || res.Executed || !strings.Contains(res.Reason, errSwapSuperseded.Error()) {
+		t.Fatalf("Swap = %+v, want abandoned, not executed: superseded", res)
+	}
+	if n := incumbent.stopEntered(); n != 0 {
+		t.Fatalf("the incumbent's stop was entered %d times for a superseded hold", n)
+	}
+	f.a.mu.Lock()
+	e := f.a.entries[f.host]
+	awake := e != nil && e.state == actAwake && e.holdNext == nil
+	pending := len(f.a.genPending)
+	f.a.mu.Unlock()
+	if !awake || pending != 0 {
+		t.Fatalf("awake with no hold = %v, pending generations = %d", awake, pending)
+	}
+	// The withdrawn build is no longer published.
+	waitForGenerations(t, f.a.GenerationsFile, map[string][]string{f.host: {"v1"}})
+	if gens, _, _ := f.b.calls(); gens != 0 {
+		t.Fatalf("StartGen calls = %d, want 0", gens)
 	}
 }

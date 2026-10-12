@@ -259,26 +259,28 @@ func maintenanceResponse(w http.ResponseWriter, r *http.Request) {
 // §7.4) whenever that proof is asked for: with generations on, when the
 // start's own error said its kill was unproven (w.genUnproven, which only
 // GenContainment produces and which can be on with generations off), or,
-// whatever the switch, when the process did not stop (leaderLives below).
-// Unproven, ownership and the lease are kept in unprovenWakes, the sweep
-// retries the stop and the proof (reapUnprovenWakesLocked), and no new wake
-// of the host starts until it holds.
+// whatever the switch, when the wake left a process (below). Unproven,
+// ownership and the lease are kept in unprovenWakes, the sweep retries the
+// stop and the proof (reapUnprovenWakesLocked), and no new wake of the host
+// starts until it holds.
 func (a *Service) cleanupFailedWake(ctx context.Context, rt registry.Route, w *wokenInstance, lease Lease) {
 	stopCtx, cancel := context.WithTimeout(context.Background(), actStopTimeout)
 	defer cancel()
-	// leaderLives: the wake's process did not stop when asked (Stop answered
-	// ErrStillRunning) or is still alive. Its lease is kept whatever the
-	// switch says, with generations off too: a fail-closed exception to
-	// dormancy (zero-downtime plan 3, task 2 fix), because giving the lease
-	// back would let another box wake the host while this process still
-	// writes. Every other flag-off failed wake is unchanged.
-	leaderLives := false
+	// A wake that left a process is proven stopped before its lease goes,
+	// whatever the switch says: two fail-closed exceptions to dormancy.
+	// One is a leader that did not stop when asked (ErrStillRunning) or is
+	// still alive (zero-downtime plan 3, task 2 fix): giving the lease back
+	// would let another box wake the host while it still writes. The other
+	// is an exec child whose leader did stop: with the flag off it ran in
+	// carlos-exec@<host> with no g<n>, and what it forked may still run
+	// there, so that cgroup is proven empty too (failedWakeStopped's
+	// uncontainedHostEmpty; Task 15 fix round 1, ruling b; Astra IMPL-3
+	// F6). A nested or unit-backed row's own proof is unchanged.
 	if w.proc != nil {
 		err := w.proc.Stop(stopCtx)
 		w.stopOutcome.mainStop, w.stopOutcome.mainExited = err == nil, w.proc.Exited()
-		leaderLives = errors.Is(err, ErrStillRunning) || !w.stopOutcome.mainExited
 	}
-	if (a.gens || w.genUnproven || leaderLives) && !a.failedWakeStopped(rt, w.gen, w.proc) {
+	if (a.gens || w.genUnproven || w.proc != nil) && !a.failedWakeStopped(rt, w.gen, w.proc, w.launchLayout) {
 		// Its leader did not exit (ErrStillRunning, a failed kill) or its
 		// child is not proven empty.
 		w.stopOutcome.mainExited = false
@@ -291,7 +293,8 @@ func (a *Service) cleanupFailedWake(ctx context.Context, rt registry.Route, w *w
 		// A worker's staged identity moves with it (final review F12): the
 		// failed wake's entry is about to go, and the generations file must
 		// keep naming the build its retained process may still run.
-		a.unprovenWakes[rt.Host] = &unprovenWake{rt: rt, gen: w.gen, proc: w.proc, lease: lease, rep: w.rep, build: w.spawnIdentity}
+		a.unprovenWakes[rt.Host] = &unprovenWake{rt: rt, gen: w.gen, proc: w.proc, lease: lease, rep: w.rep, build: w.spawnIdentity,
+			layout: w.launchLayout}
 		a.mu.Unlock()
 		return
 	}

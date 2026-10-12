@@ -205,9 +205,18 @@ func TestGenerationKillAndEmptyTouchesOnlyItsChild(t *testing.T) {
 	if _, err := g2.Populated(); !errors.Is(err, ErrStrictState) {
 		t.Fatalf("handle still open after CloseRemove: %v", err)
 	}
-	again, err := p.PrepareGen(2, TierDefault)
-	if err != nil {
-		t.Fatalf("reservation not released by CloseRemove: %v", err)
+	strictReservations.Lock()
+	held := strictReservations.held[g2.identity]
+	strictReservations.Unlock()
+	if held {
+		t.Fatal("reservation not released by CloseRemove")
 	}
-	again.Close()
+	// The directory survived its failed rmdir, but it took cgroup.kill, so
+	// it is never pinned for a spawn again (amadan #272).
+	if again, err := p.PrepareGen(2, TierDefault); !errors.Is(err, ErrStrictRefused) {
+		if again != nil {
+			again.Close()
+		}
+		t.Fatalf("re-pin of a killed generation child: %v, want ErrStrictRefused", err)
+	}
 }

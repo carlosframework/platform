@@ -76,7 +76,10 @@ const (
 	// §8.4): Value is the host whose failure hold to clear. It is NOT a
 	// restart. Selects does not understand it, so a box built before it
 	// steps over it, and a box built after it hands it to the rollout manager
-	// instead of cycling anything (internal/host/restartscope.go).
+	// instead of cycling anything (internal/host/restartscope.go). Unlike a
+	// restart, a retry lifts a restriction, so the file header's narrowing
+	// argument does not cover it: it acts only on a root-signed grant in
+	// Signed (HostRetryGrant, spec §11), and a box drops one without.
 	RestartScopeRetry = "retry"
 )
 
@@ -107,6 +110,13 @@ const RestartScopeNone = "\x00none"
 type RestartScope struct {
 	Kind  string `json:"kind"`
 	Value string `json:"value"`
+	// Signed is a retry's root-signed grant (HostRetryGrant, spec §11): a
+	// box clears a hold only on a grant that verifies against this entry's
+	// account, app and host, so a box that can write this log cannot forge
+	// a retry (Astra impl-6 finding 5). Only a retry may carry it. It is
+	// additive: an older box's lax parse steps over it, and an older
+	// console's unsigned retry is dropped by every box that checks.
+	Signed string `json:"signed,omitempty"`
 }
 
 // RestartRequest is one recorded request. ID is what a box remembers; nothing
@@ -169,6 +179,12 @@ func ValidRestartScope(sc RestartScope) error {
 	}
 	if len(sc.Value) > 253 || strings.ContainsAny(sc.Value, "\x00\n\r") {
 		return fmt.Errorf("restart scope: %s value is not usable", sc.Kind)
+	}
+	if sc.Signed != "" && sc.Kind != RestartScopeRetry {
+		return fmt.Errorf("restart scope: %s carries a signature, which only a retry may", sc.Kind)
+	}
+	if len(sc.Signed) > MaxRootEnvelopeBytes {
+		return fmt.Errorf("restart scope: %s signature is too large", sc.Kind)
 	}
 	return nil
 }

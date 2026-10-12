@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -495,7 +496,8 @@ func (t claimAdminTokens) With(ctx context.Context, host string, effect func() e
 
 // claimServingLaunchSource is the production serving launch source: the
 // authorized token initialization, then the read-only snapshot with the
-// replica gate (SelectClaimLaunch).
+// replica gate (SelectClaimLaunch), then a declined box's launch gate
+// (declinedClaimGate).
 func claimServingLaunchSource(backend *activator.ExecBackend, tokens claimAdminTokens) func(context.Context, registry.Route) (ClaimServingLaunch, error) {
 	return func(ctx context.Context, rt registry.Route) (ClaimServingLaunch, error) {
 		if err := backend.EnsureClaimAdminToken(ctx, rt, func(ctx context.Context, effect func() error) error { return tokens.With(ctx, rt.Host, effect) }); err != nil {
@@ -506,6 +508,35 @@ func claimServingLaunchSource(backend *activator.ExecBackend, tokens claimAdminT
 		// until O6 threads them to the launch's adoption verb (plan ruling
 		// 23; O6's obligation): a claim launch binds no control socket yet,
 		// so nothing can report against them.
+		if err == nil {
+			err = declinedClaimGate(backend.OptDir, rt, snapshot)
+		}
 		return ClaimServingLaunch{Identity: snapshot.Identity, Executable: snapshot.Executable, ExecutableSHA256: snapshot.SHA256, Args: snapshot.Args, Env: snapshot.Env, Roles: snapshot.Roles, Version: snapshot.Version, Limit: snapshot.Limit}, err
 	}
+}
+
+// declinedClaimGate is a declined box's launch gate (failureHolds.gate) for
+// a claims-backed wake (Task 9, plan review #6). Task 1 makes a claims-on
+// box decline CARLOS_SWAP=overlap, so this is a declined box's wake, and its
+// launch runs the bytes the snapshot hashed from the live link (the launch
+// hashes the executable again before it execs). The snapshot names the
+// version from a second read of the link, so the link is resolved once more
+// here (release.ResolveLive, one read of the link and a hash of the file it
+// names): only a version whose bytes are the snapshot's is gated, and a
+// repoint between the snapshot's two reads is a changed claim
+// (hostbox.ErrChanged), never a start. With nothing honoured (every box but
+// a declined one with records or markers) it is nil and reads nothing.
+func declinedClaimGate(optDir string, rt registry.Route, s activator.ClaimLaunchSnapshot) error {
+	h := heldHolds()
+	if h == nil {
+		return nil
+	}
+	id, err := release.ResolveLive(optDir, rt.Host)
+	if err != nil {
+		return err
+	}
+	if id.Version != s.Version || !strings.EqualFold(id.Digest, s.SHA256) {
+		return hostbox.ErrChanged
+	}
+	return h.gate(rt, s.Version)
 }

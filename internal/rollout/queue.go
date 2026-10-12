@@ -43,10 +43,27 @@ type dispatch struct {
 	// (spec §8.1, §8.4). Zero: the failure's own time stands in.
 	FailedUnder time.Time
 	// Forced: the attempt is the adoption a `carlos instances retry`
-	// allowance (hostSlot.forceBuild) let through, spent when it started.
+	// allowance (hostSlot.forceBuilds) let through, spent when it started.
 	// An attempt that ends with nothing of its build run gets it back
 	// (rearmRetry; final review F8).
 	Forced bool
+	// Started is when execute handed the attempt to the activator (Swap or
+	// ReplaceWorker): its execution's start, the At of a hold-ran marker it
+	// leaves (ruling 205, Task 3 fix round 1). Zero until then.
+	Started time.Time
+	// BookSeq is the failure book's snapshot (FailureBook.Snapshot), taken
+	// with Started: the order of this execution's start against the book's
+	// markers and retry clears. Its good write clears only a marker set
+	// before it (Astra R3 N6), and its failure is stale after a retry since
+	// (ruling 191). Zero until then.
+	BookSeq uint64
+	// ExecID is this execution's identity, "a<incarnation>-<n>" from a
+	// Manager-wide counter (Manager.nextExecID), set with Started. The
+	// incarnation keeps it unique across agent restarts (final review round
+	// 1, finding 1). A hold-ran marker it leaves
+	// carries it (HoldRan.Exec). SchedRev cannot serve: an abandoned
+	// attempt is derived again with the same revision.
+	ExecID string
 }
 
 // hostSlot is one instance's desired state. The attempt to run is derived
@@ -65,9 +82,20 @@ type hostSlot struct {
 	configAfter time.Time // a failed config attempt's backoff (spec §8.1)
 	notBefore   time.Time // a staging refusal's wait (spec §4.2)
 
-	running    *dispatch
-	buildRev   uint64 // newest(host): moved only by a change of desired build
-	forceBuild string // `carlos instances retry`: lets the adoption onto this build through a halt
+	running  *dispatch
+	buildRev uint64 // newest(host): moved only by a change of desired build
+	// forceBuilds are `carlos instances retry`'s canary entitlements, one per
+	// retried build: each lets the adoption onto its build through a halt,
+	// as a canary. Each is its build's, whatever the slot wants when the
+	// retry lands, and is spent only by that adoption, never by an attempt
+	// onto another build or a restart or config attempt (final review round
+	// 1, finding 5). They are kept per build because a retry of one build
+	// must not take away another's (final review round 2, finding 5,
+	// Astra): the book lists the host as retried for the first build, so a
+	// second retry of it clears nothing and could not give the entitlement
+	// back. dropRetries removes the ones the book no longer lists, so the
+	// set holds at most one entry per record that lists the host.
+	forceBuilds map[string]bool
 }
 
 // cohort is one app's attempts on this box onto one build, of one class
@@ -325,7 +353,7 @@ func (q *appQueue) gate(h *hostSlot, now time.Time) (dispatch, bool) {
 	// The flag is tied to the build it was set for, so a retry on a host with
 	// nothing pending cannot lift a later cohort's halt or turn an unrelated
 	// attempt into a canary.
-	forced := d.Class == classAdopt && h.forceBuild != "" && h.forceBuild == d.ID.Build
+	forced := d.Class == classAdopt && h.forceBuilds[d.ID.Build]
 	switch {
 	case forced:
 		// The next attempt after a retry is a canary (spec §8.4) whether or
@@ -355,7 +383,13 @@ func (q *appQueue) start(h *hostSlot, d dispatch) {
 		c := q.cohortFor(d.Cohort)
 		c.canary, c.settled = h.host, false
 	}
-	h.forceBuild = ""
+	if d.Forced {
+		// Only the adoption the entitlement let through spends it (final
+		// review round 1, finding 5): a restart, a config attempt or an
+		// adoption onto another build starting first leaves it for later,
+		// and the other builds' entitlements stay (round 2, finding 5).
+		delete(h.forceBuilds, d.ID.Build)
+	}
 	h.running = &d
 	q.running++
 }
@@ -433,13 +467,46 @@ func (q *appQueue) unhalt(build string) {
 	}
 }
 
-// retryHost is `carlos instances retry <host>`: if the host is waiting on a
-// build, that adoption runs as a canary even through a halt. The flag is
-// bound to the build the host wants now, so a retry with nothing pending, or
-// a later change of desire, leaves nothing behind that gating could honour.
-func (q *appQueue) retryHost(host string) {
-	if h := q.hosts[host]; h != nil {
-		h.forceBuild = h.wantBuild
+// retryHost is `carlos instances retry <host>` naming build: the host's
+// adoption onto build runs as a canary even through a halt, now if the slot
+// wants build, or whenever it comes to want it (final review round 1,
+// finding 5, Astra: a retry of a build the slot did not want yet used to
+// leave the host exempt in the book but with no admission through the
+// halt, and no later retry could give it one). The entitlement is bound to
+// build: it never lets an adoption onto another build through, and a
+// retry of another build leaves it standing (final review round 2, finding
+// 5).
+func (q *appQueue) retryHost(host, build string) {
+	if h := q.hosts[host]; h != nil && build != "" {
+		h.arm(build)
+	}
+}
+
+// arm binds a retry entitlement for build to h.
+func (h *hostSlot) arm(build string) {
+	if h.forceBuilds == nil {
+		h.forceBuilds = map[string]bool{}
+	}
+	h.forceBuilds[build] = true
+}
+
+// dropRetries drops every entitlement whose build the failure book no
+// longer lists the host as retried for (retried false): the record was
+// cleared by a signed pointer or pruned, or a later failure of the host
+// spent the retry. Such an entitlement could only make a later record of
+// the build, one no retry has touched, admit the host through its halt
+// (final review round 2, finding 5). The caller holds the scheduler's
+// lock; retried may take the book's, which comes after it.
+func (q *appQueue) dropRetries(retried func(build, host string) bool) {
+	for _, h := range q.hosts {
+		for build := range h.forceBuilds {
+			if !retried(build, h.host) {
+				delete(h.forceBuilds, build)
+			}
+		}
+		if len(h.forceBuilds) == 0 {
+			h.forceBuilds = nil
+		}
 	}
 }
 
@@ -447,17 +514,20 @@ func (q *appQueue) retryHost(host string) {
 // start (final review F8), for an attempt that ended with nothing of its
 // build run: abandoned before its exec, or refused as a staging error. Spec
 // §8.4 promises the retried host's next adoption runs as a canary, and that
-// adoption has not happened yet. The allowance stays bound to the build:
-// a host that now wants another build, or holds a newer allowance, gets
-// nothing back. An attempt whose build ran spent the allowance for good,
-// whatever its outcome. The caller holds the scheduler's lock, in the step
-// that frees the attempt's slot.
+// adoption has not happened yet. The allowance stays bound to the build,
+// and comes back even when the host now wants another build, as a retry
+// for a build not yet wanted keeps it (finding 5). Other builds'
+// allowances are untouched (round 2, finding 5). If the book has stopped
+// listing the host as retried for the build meanwhile, the next pass drops
+// it again (dropRetries). An attempt whose build ran spent the allowance
+// for good, whatever its outcome. The caller holds the scheduler's lock,
+// in the step that frees the attempt's slot.
 func (q *appQueue) rearmRetry(d dispatch) {
 	h := q.hosts[d.ID.Host]
-	if !d.Forced || h == nil || h.forceBuild != "" || h.wantBuild != d.ID.Build {
+	if !d.Forced || h == nil {
 		return
 	}
-	h.forceBuild = d.ID.Build
+	h.arm(d.ID.Build)
 }
 
 // nextDue is the earliest moment a deferred attempt becomes admissible, so the
@@ -481,7 +551,7 @@ func (q *appQueue) nextDue(now time.Time) time.Time {
 // recorder is the failure book's write half, an interface so a test can
 // watch the transition's order.
 type recorder interface {
-	Record(FailureRecord) (bool, error)
+	Record(FailureRecord) (RecordResult, error)
 }
 
 // failCohort is the cohort-failure transition of spec §8.1, in its order:
@@ -494,8 +564,19 @@ type recorder interface {
 // holds the scheduler's lock for q, so the record, the halt and the freed
 // slot (finish) are one critical section. A failed file write still returns
 // the record held in memory, so the transition never stops halfway.
-func failCohort(book recorder, q *appQueue, rec FailureRecord) (added bool, superseded []string, err error) {
-	added, err = book.Record(rec) // rolloutsim:M3
+//
+// A failure the book reports PreRetry began before a retry that has since
+// cleared its build (ruling 191): it is stale, and none of the transition
+// runs (plan review finding 3). Halting would stop the cohort the retry
+// reopened and supersede attempts the retry let start, though the record
+// that would justify it was never written. Every other result halts, an
+// Unchanged one included: the record it found still holds the build, and a
+// halt lives in memory beside it (an agent restart loses it).
+func failCohort(book recorder, q *appQueue, rec FailureRecord) (res RecordResult, superseded []string, err error) {
+	res, err = book.Record(rec) // rolloutsim:M3
+	if res == PreRetry {        // rolloutsim:M11
+		return res, nil, err
+	}
 	superseded = q.halt(rec.Build, rec.Reason)
-	return added, superseded, err
+	return res, superseded, err
 }

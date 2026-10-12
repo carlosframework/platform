@@ -5,6 +5,13 @@
 # runs TestSimInvariants against it. A clean baseline run of the unmutated
 # copy comes first: a kill means nothing if the simulation fails anyway.
 #
+# A mutant whose invariant the simulation cannot reach names a unit test
+# instead (its third field "test:TestName"; zero-downtime flag readiness,
+# task 16 rule 2). Its run is that one test (-run '^TestName$'), and the
+# test gets a clean baseline run of its own on the unmutated copy too. Such
+# a mutant is the exception: each says in the list below why the simulation
+# cannot catch it.
+#
 #   internal/rollout/testdata/rolloutsim/mutate.sh          # 200 seeds
 #   internal/rollout/testdata/rolloutsim/mutate.sh 300      # 300 seeds
 #   internal/rollout/testdata/rolloutsim/mutate.sh 200 M3   # only M3
@@ -14,21 +21,26 @@
 # budget on shared boxes).
 #
 # Execution integrity is recorded apart from detection. A run must build,
-# start, and end in its own --- PASS or --- FAIL line for TestSimInvariants,
-# with no panic, no timeout and no "rolloutsim: crash at seed" line (a panic
-# of the simulation or of the code under test, which the test recovers and
-# reports apart from violations). A run that breaks integrity fails the
-# mutant's gate even when it also reported the expected violation; that kill
-# is still printed, as a diagnostic.
+# start, and end in its own --- PASS or --- FAIL line for the test it ran
+# (TestSimInvariants, or a unit-test mutant's own test), with no panic, no
+# timeout and no "rolloutsim: crash at seed" line (a panic of the simulation
+# or of the code under test, which the test recovers and reports apart from
+# violations). A run that breaks integrity fails the mutant's gate even when
+# it also reported the expected violation; that kill is still printed, as a
+# diagnostic.
 #
 # Verdicts:
 #   CAUGHT    the run executed intact and reported a violation of the
-#             mutant's own invariant ("rolloutsim: I2 violated at seed")
+#             mutant's own invariant ("rolloutsim: I2 violated at seed",
+#             any of I1 to I8), or, for a unit-test mutant, its own test
+#             ended in --- FAIL
 #   BROKEN    the run panicked, timed out, crashed or never ran
 #   MISSED    the run passed, or reported only other invariants' violations
 #   ERROR     the marker is not on exactly one line, the substitution did not
 #             apply, or the copy did not build
-# The baseline is PASSED or, like a mutant, BROKEN or FAILED. Exit 1 on
+# Each baseline (the simulation's, and one per unit test a selected mutant
+# names) is PASSED or, like a mutant, BROKEN or FAILED. The simulation's
+# baseline runs only when a selected mutant runs the simulation. Exit 1 on
 # anything but a PASSED baseline and CAUGHT for every mutant.
 #
 # A mutant named on the command line that is not in the list below is an
@@ -52,15 +64,43 @@ SEEDS=${1:-200}
 shift $(($# > 0 ? 1 : 0))
 ONLY=" $* "
 
-# name|file|invariant|perl substitution applied to the marked line only. The
-# marker match is anchored (\b), so rolloutsim:M1 never matches
-# rolloutsim:M10. The substitution is the last field, so it may contain "|".
+# name|file|check|perl substitution applied to the marked line only. check
+# is the simulation invariant that must catch the mutant (I1 to I8), or
+# test:TestName for a unit-test mutant. The marker match is anchored (\b),
+# so rolloutsim:M1 never matches rolloutsim:M10. The substitution is the
+# last field, so it may contain "|".
+#
+# M7 to M12 are zero-downtime flag readiness task 16's:
+#   M7   decideHoldRan's Blocks check on the marked build (Astra R3 N7): I1.
+#   M8   ClearHoldRanBefore's sequence test (Astra R3 N6): I5, at a good
+#        write delivered late, after a hold adoption failed on the host.
+#   M9   preRetryLocked never reports a failure stale (ruling 191): I7.
+#   M10  a Begin whose save failed runs the attempt anyway (F5): I8, on a
+#        seed whose book is on disk, across a read-only window.
+#   M11  failCohort halts the cohort on a PreRetry failure (plan review
+#        finding 3): I7's cohort check.
+#   M12  markLocked keeps the marker's Seq for another execution of the
+#        same build (plan review finding 4). A unit test, by rule 2: the
+#        simulation cannot reach it. The kill needs a good write whose
+#        execution began while a marker of build X stood, then a second
+#        execution of X marking the host before that write lands. A wake
+#        planned under X's marker boots X as a first wake, whose intent
+#        refuses every adoption of the host until it settles, so no second
+#        run of X can start inside that window; only an ordinary wake of a
+#        build the host served before, under another build's marker, leaves
+#        it open, and that needs X installed again and adopted on a hold.
 MUTANTS='M1|queue.go|I2|s/if q\.running >= q\.concurrency \{/if false \&\& q.running >= q.concurrency {/
 M2|queue.go|I3|s/class := classRecover/class := classAdopt/
-M3|queue.go|I1|s/added, err = book\.Record\(rec\)/added, err = true, nil/
+M3|queue.go|I1|s/res, err = book\.Record\(rec\)/res, err = Recorded, nil/
 M4|queue.go|I4|s/h\.buildRev = q\.nextRev\(\)/_ = q.nextRev()/
 M5|wakeplan.go|I1|s/if hasGood \&\& in\.Book\.Blocks\(/if false \&\& in.Book.Blocks(/
-M6|wakeplan.go|I1|s/plan\.Fallback = \&good/plan.Fallback = nil/'
+M6|wakeplan.go|I1|s/plan\.Fallback = \&good/plan.Fallback = nil/
+M7|wakeplan.go|I1|s/if hasGood \&\& in\.Book\.Blocks\(/if false \&\& hasGood \&\& in.Book.Blocks(/
+M8|failures.go|I5|s/cur\.Seq >= snap \{/cur.Seq > ^uint64(0) {/
+M9|failures.go|I7|s/if r\.Seq == 0 \{/if true {/
+M10|scheduler.go|I8|s/; err != nil \{/; errors.Is(err, ErrIntentStands) {/
+M11|queue.go|I7|s/if res == PreRetry \{/if false \&\& res == PreRetry {/
+M12|failures.go|test:TestAnotherExecutionOfTheMarkedBuildRenewsTheMarker|s/h\.Seq = b\.bumpLocked\(\)/if ok \&\& cur.Build == h.Build { h.Seq = cur.Seq } else { h.Seq = b.bumpLocked() }/'
 
 # Every name selected must be a mutant in the list, checked before any work.
 KNOWN=" $(printf '%s\n' "$MUTANTS" | cut -d'|' -f1 | tr '\n' ' ')"
@@ -104,14 +144,23 @@ git -C "$ROOT" archive HEAD | tar -x -C "$SCRATCH/tree" || exit 2
 echo "tree: $(git -C "$ROOT" rev-parse --short HEAD)"
 cp -a "$SCRATCH/tree/$P/." "$SCRATCH/orig/" || exit 2
 
-# run LOG: one go test call against the scratch tree, verbose so that the
-# test prints its --- PASS or --- FAIL line.
-run() {
-	(cd "$SCRATCH/tree" && ROLLOUT_SIM_SEEDS="$SEEDS" go test -v -p 1 -count=1 -timeout 20m \
-		-run '^TestSimInvariants$' ./$P/) >"$1" 2>&1
+# testOf CHECK: the test a mutant's run executes.
+testOf() {
+	case "$1" in
+	test:*) echo "${1#test:}" ;;
+	*) echo TestSimInvariants ;;
+	esac
 }
 
-# integrity LOG: empty when the run executed intact, else what broke it.
+# run LOG TEST: one go test call of TEST against the scratch tree, verbose
+# so that the test prints its --- PASS or --- FAIL line.
+run() {
+	(cd "$SCRATCH/tree" && ROLLOUT_SIM_SEEDS="$SEEDS" go test -v -p 1 -count=1 -timeout 20m \
+		-run "^$2\$" ./$P/) >"$1" 2>&1
+}
+
+# integrity LOG TEST: empty when the run of TEST executed intact, else what
+# broke it.
 integrity() {
 	if grep -q '\[build failed\]\|\[setup failed\]' "$1"; then
 		echo BUILD
@@ -121,33 +170,47 @@ integrity() {
 		echo PANIC
 	elif grep -q 'rolloutsim: crash at seed' "$1"; then
 		echo CRASH
-	elif ! grep -qE -- '--- (PASS|FAIL): TestSimInvariants' "$1"; then
+	elif ! grep -qE -- "--- (PASS|FAIL): $2 \(" "$1"; then
 		echo NOT-RUN
 	fi
 }
 
 # found LOG: the invariants the run reported violated, e.g. "I1 I3".
 found() {
-	grep -oE 'rolloutsim: I[1-4] violated at seed' "$1" | awk '{print $2}' | sort -u | tr '\n' ' ' | sed 's/ $//'
+	grep -oE 'rolloutsim: I[0-9]+ violated at seed' "$1" | awk '{print $2}' | sort -u | tr '\n' ' ' | sed 's/ $//'
 }
 
-blog="$SCRATCH/logs/baseline.log"
-run "$blog"
-broke=$(integrity "$blog")
-if [ -n "$broke" ]; then
-	echo "BROKEN    baseline: $broke; see $blog"
-	fail=1
-elif grep -q -- '--- FAIL: TestSimInvariants' "$blog"; then
-	echo "FAILED    baseline: violations of $(found "$blog") on the unmutated tree; see $blog"
-	fail=1
-else
-	echo "PASSED    baseline: $SEEDS seeds"
-fi
+selected() {
+	[ "$ONLY" = "  " ] || [[ "$ONLY" == *" $1 "* ]]
+}
+
+# The baselines: the simulation's when a selected mutant runs it, and each
+# unit test a selected mutant names, once.
+tests=$(while IFS='|' read -r name _ check _; do
+	selected "$name" && testOf "$check"
+done <<<"$MUTANTS" | awk '!seen[$0]++')
+for t in $tests; do
+	blog="$SCRATCH/logs/baseline-$t.log"
+	what="$t"
+	[ "$t" = TestSimInvariants ] && what="$SEEDS seeds"
+	run "$blog" "$t"
+	broke=$(integrity "$blog" "$t")
+	if [ -n "$broke" ]; then
+		echo "BROKEN    baseline: $t: $broke; see $blog"
+		fail=1
+	elif grep -qF -- "--- FAIL: $t (" "$blog"; then
+		echo "FAILED    baseline: $t failed on the unmutated tree (violations: $(found "$blog")); see $blog"
+		fail=1
+	else
+		echo "PASSED    baseline: $what"
+	fi
+done
 
 while IFS='|' read -r name file inv sub; do
-	if [ "$ONLY" != "  " ] && [[ "$ONLY" != *" $name "* ]]; then
+	if ! selected "$name"; then
 		continue
 	fi
+	test=$(testOf "$inv")
 	marker="rolloutsim:$name"
 	src="$SCRATCH/tree/$P/$file"
 	# Each marker sits on exactly one line of the package's Go sources.
@@ -166,13 +229,19 @@ while IFS='|' read -r name file inv sub; do
 	fi
 	mutated=$(grep -E "$marker\\b" "$src" | sed 's/^[[:space:]]*//')
 	log="$SCRATCH/logs/$name.log"
-	run "$log"
+	run "$log" "$test"
 	cp "$SCRATCH/orig/$file" "$src"
-	broke=$(integrity "$log")
-	got=$(found "$log")
+	broke=$(integrity "$log" "$test")
 	caught=0
-	[[ " $got " == *" $inv "* ]] && caught=1
-	detail="expects $inv; reported: ${got:-none}; line: $mutated"
+	if [ "$test" = TestSimInvariants ]; then
+		got=$(found "$log")
+		[[ " $got " == *" $inv "* ]] && caught=1
+		detail="expects $inv; reported: ${got:-none}; line: $mutated"
+	else
+		got=passed
+		grep -qF -- "--- FAIL: $test (" "$log" && got=failed caught=1
+		detail="expects $test to fail; it $got; line: $mutated"
+	fi
 	if [ "$broke" = BUILD ]; then
 		echo "ERROR     $name: the mutant did not build; $detail; see $log"
 		fail=1

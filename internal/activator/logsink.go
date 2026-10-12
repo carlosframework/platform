@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -55,6 +56,23 @@ func memberSafeWakeReason(err error) string {
 		// retries it) and then it reopens by itself, which is the
 		// maintenance fence's existing wording; the write error is the
 		// operator's (persistGenerations logs it).
+		err = ErrFenced
+	}
+	if errors.Is(err, cgroup.ErrLegacyParentPopulated) {
+		// A generation start refused because the host's parent cgroup still
+		// holds a process directly (amadan #272). It is the box's state to
+		// clear, and the cgroup detail (the host, the count) is the
+		// operator's: the agent logs it. The member gets the maintenance
+		// fence's existing text, as for the other holds the platform lifts
+		// itself.
+		err = ErrFenced
+	}
+	if errors.Is(err, cgroup.ErrKilledCgroupKept) {
+		// A start refused because the cgroup it would spawn into took
+		// cgroup.kill and could not be made fresh (amadan #272, Task 19).
+		// Like the populated parent above it is the box's condition, and the
+		// cgroup detail is the operator's (the manager logs it), so the
+		// member gets the maintenance fence's existing text.
 		err = ErrFenced
 	}
 	if errors.Is(err, errWakeUnproven) || genStartUnproven(err) || errors.Is(err, errOutcomeUndelivered) {

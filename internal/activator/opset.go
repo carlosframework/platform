@@ -244,8 +244,21 @@ func (a *Service) genTerminated(rt registry.Route, g Gen, p Proc) bool {
 // errNoGenContainment, has no generation children: the generation ran in
 // the host cgroup, and the terminal stop's own stop evidence on that cgroup
 // is the proof (plan 2, "stop evidence on the parent"). Any other error is
-// an unproven termination.
+// an unproven termination. A retained failed wake has no such terminal stop
+// behind it, so failedWakeStopped asks for the host cgroup itself
+// (genChildProof's uncontained).
 func (a *Service) genChildEmpty(rt registry.Route, m *genMember) bool {
+	proven, _ := a.genChildProof(rt, m)
+	return proven
+}
+
+// genChildProof is genChildEmpty's proof. uncontained reports that it
+// proved nothing beyond the leader's exit, because the generation has no
+// child of its own: the backend has no generation kill, KillGen answered
+// errNoGenContainment (the flag-off ExecBackend), or it has no number (a
+// flag-off worker). Such a generation ran in carlos-exec@<host>, where a
+// process its leader forked can outlive it (Task 15, Astra IMPL-3 F6).
+func (a *Service) genChildProof(rt registry.Route, m *genMember) (proven, uncontained bool) {
 	if cp, ok := m.proc.(*claimProcess); ok {
 		// A claims-on generation (Task 10): its own Stop is the proof, and
 		// only a Stop that completed (KillAndEmpty, the exit, the settle and
@@ -253,35 +266,121 @@ func (a *Service) genChildEmpty(rt registry.Route, m *genMember) bool {
 		// is not terminated.
 		ctx, cancel := context.WithTimeout(context.Background(), instancectl.DeadlineControl)
 		defer cancel()
-		return cp.provenStopped(ctx)
+		return cp.provenStopped(ctx), false
 	}
 	if m.gen.Worker {
 		// A worker runs in its host cgroup (plan 2 D4): that cgroup, not a
 		// g<n> it never ran in, is what must be empty (spec §7.4, §7.9).
 		hk, ok := a.backend.(hostKiller)
 		if !ok {
-			return true // a backend with no host cgroup: the leader's exit is all there is
+			return true, false // a backend with no host cgroup: the leader's exit is all there is
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), instancectl.DeadlineControl)
 		defer cancel()
 		if err := hk.KillHost(ctx, rt); err != nil {
 			log.Printf("activator: %s: worker generation %d's host cgroup is not proven empty: %v", rt.Host, m.gen.N, err)
-			return false
+			return false, false
 		}
-		return true
+		return true, false
 	}
 	k, ok := a.backend.(genKiller)
 	if !ok || m.gen.N == 0 {
-		return true
+		return true, true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), instancectl.DeadlineControl)
 	defer cancel()
 	err := k.KillGen(ctx, rt, m.gen.N)
-	if err == nil || errors.Is(err, errNoGenContainment) {
-		return true
+	if err == nil {
+		return true, false
+	}
+	if errors.Is(err, errNoGenContainment) {
+		return true, true
 	}
 	log.Printf("activator: %s: generation %d's child is not proven empty: %v", rt.Host, m.gen.N, err)
+	return false, false
+}
+
+// uncontainedHostEmpty proves a failed wake's host cgroup empty when its
+// generation had no child of its own (Task 15, Astra IMPL-3 F6, flag off):
+// KillHost kills whatever is left in carlos-exec@<host> and waits it
+// empty, as the worker proof does. An absent cgroup is empty. Only an exec
+// child's wake ran there (hostCgroupIsTheWakes); a nested or unit-backed
+// row's proof is its own, and a cgroup that is not the row's is never
+// killed (fix round 1, ruling c).
+//
+// Killing is safe here because nothing of another entry can be in that
+// cgroup at this point. The failed wake still holds the host's lease, and
+// while it is retained the host's next wake, request or claim, is refused
+// (errWakeUnproven); the failed wake never reached the legacy sidecar's
+// co-spawn, which comes after every failure that reaches this cleanup;
+// sidecar and seed starts run only under the host's live entry; workers
+// and sidecar members are rows of their own, each with its own
+// carlos-exec@<host>. What can be there is the wake's own leftovers, or a
+// legacy sidecar of an earlier entry whose stop did not end it. With the
+// flag off such a sidecar is untracked (straySidecars is filled only with
+// generations on), and it is meant to be gone, so killing it is right. The
+// killed cgroup is recreated by the next start into it (Task 19).
+//
+// A box with no delegated cgroup (cgroup.ErrNoDelegation) ran the wake
+// unaccounted, with nothing that could reach a descendant: the leader's
+// exit is all there is, as before. Keeping the lease there would refuse
+// the host on this box until the agent restarts while proving nothing.
+// Any other failure keeps the wake retained, and the sweep asks again.
+func (a *Service) uncontainedHostEmpty(rt registry.Route, g Gen, launched Layout) bool {
+	if !a.hostCgroupIsTheWakes(rt, g, launched) {
+		return true // nested or unit-backed: its own proof already ran
+	}
+	hk, ok := a.backend.(hostKiller)
+	if !ok {
+		return true // a backend with no host cgroup: the leader's exit is all there is
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), instancectl.DeadlineControl)
+	defer cancel()
+	err := hk.KillHost(ctx, rt)
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, cgroup.ErrNoDelegation) {
+		log.Printf("activator: %s: failed wake's generation %d ran with no delegated cgroup; its leader's exit is the only proof there is", rt.Host, g.N)
+		return true
+	}
+	log.Printf("activator: %s: failed wake's generation %d had no cgroup of its own, and its host cgroup is not proven empty: %v", rt.Host, g.N, err)
 	return false
+}
+
+// hostCgroupIsTheWakes reports whether a failed wake of rt may have run in
+// carlos-exec@<host>, so that cgroup must be proven empty: an exec child,
+// that is, a flat or foreign row. A unit-backed row runs under systemd
+// (SplitBackend's unit side), and a nested row runs as a carlos-instance
+// unit in its host slice; both have their own proof. A worker spawns into
+// carlos-exec@<host> whatever its layout says (StartWorker), and a
+// flag-off worker's wake is the only one with no number (an instance wake
+// is always numbered, nextGen), so a number of 0 counts as an exec child.
+// rt is the row the wake launched against, so its backing is the launch's.
+//
+// The layout is the one the launch used (launched), not the one the row
+// reads now (final review round 1, finding 6, Astra): a flat wake whose
+// layout reads fenced or conflicting by cleanup time still ran in
+// carlos-exec@<host>. Only a launch that was nested skips the proof, and
+// only while the row still reads nested: a launch layout that is unknown
+// (a backend that cannot say, "" here), fenced or conflicting, or a
+// recorded and a derived layout that disagree, requires it.
+func (a *Service) hostCgroupIsTheWakes(rt registry.Route, g Gen, launched Layout) bool {
+	if rt.Backing == registry.BackingUnit {
+		return false
+	}
+	if g.N == 0 || g.Worker {
+		return true
+	}
+	if launched != LayoutNested {
+		return true
+	}
+	c, ok := a.backend.(Classifier)
+	if !ok {
+		return true
+	}
+	l, _ := c.Layout(rt)
+	return l != LayoutNested
 }
 
 // dropMember stops m and takes it out of e's set once its termination is
@@ -528,6 +627,10 @@ type unprovenWake struct {
 	// the generations file keeps listing it until the proof holds, since
 	// the retained process may still run those bytes.
 	build release.StagedIdentity
+	// layout is the layout the failed wake's launch used
+	// (wokenInstance.launchLayout), which every retry of the proof decides
+	// by (finding 6).
+	layout Layout
 }
 
 // errWakeUnproven refuses a wake while the host's last failed wake is not
@@ -550,15 +653,30 @@ func genStartUnproven(err error) bool {
 // generation's own child, proven empty through KillGen, and never the
 // missing handle: a retained wake with no number cannot be proven at all
 // and stays retained.
-func (a *Service) failedWakeStopped(rt registry.Route, g Gen, p Proc) bool {
-	if p != nil {
-		return a.genTerminated(rt, g, p)
-	}
-	if g.N == 0 {
+//
+// Either way, a generation with no child of its own (flag off) is proven
+// only once its host cgroup is empty too (uncontainedHostEmpty; Task 15,
+// Astra IMPL-3 F6). Its leader's exit, all genTerminated can see there,
+// leaves whatever the leader forked running in carlos-exec@<host>. launched
+// is the layout the wake's launch used (wokenInstance.launchLayout).
+func (a *Service) failedWakeStopped(rt registry.Route, g Gen, p Proc, launched Layout) bool {
+	if p == nil && g.N == 0 {
 		log.Printf("activator: %s: failed wake left no process handle and no generation number; it cannot be proven stopped, so its lease stays held", rt.Host)
 		return false
 	}
-	return a.handlelessGenEmpty(rt, g)
+	// genTerminated's proof (handlelessGenEmpty's without a process),
+	// spelled out so the proof can say whether it reached a child.
+	if p != nil && !p.Exited() {
+		return false
+	}
+	proven, uncontained := a.genChildProof(rt, &genMember{gen: g, proc: p})
+	if !proven {
+		return false
+	}
+	if uncontained {
+		return a.uncontainedHostEmpty(rt, g, launched)
+	}
+	return true
 }
 
 // reapUnprovenWakesLocked retries each unproven failed wake's proof and,
@@ -593,7 +711,7 @@ func (a *Service) reapUnprovenWake(host string, u *unprovenWake) {
 			log.Printf("activator: %s: retry stop of failed wake's generation %d: %v", host, u.gen.N, err)
 		}
 	}
-	if !a.failedWakeStopped(u.rt, u.gen, u.proc) {
+	if !a.failedWakeStopped(u.rt, u.gen, u.proc, u.layout) {
 		a.mu.Lock()
 		u.busy = false
 		a.mu.Unlock()

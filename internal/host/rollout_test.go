@@ -1,12 +1,16 @@
 package host
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +18,7 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -25,6 +30,12 @@ import (
 // New). The package's rollout state is reset when the test ends.
 func rolloutFixture(t *testing.T, gens bool) (*activator.Service, *registry.Registry, string) {
 	t.Helper()
+	return rolloutFixtureWith(t, gens, &activator.SplitBackend{})
+}
+
+// rolloutFixtureWith is rolloutFixture over backend.
+func rolloutFixtureWith(t *testing.T, gens bool, backend activator.Backend) (*activator.Service, *registry.Registry, string) {
+	t.Helper()
 	prev := activator.GenerationsEnabled()
 	activator.SetGenerations(gens)
 	t.Cleanup(func() { activator.SetGenerations(prev) })
@@ -35,7 +46,7 @@ func rolloutFixture(t *testing.T, gens bool) (*activator.Service, *registry.Regi
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { reg.Close() })
-	svc := activator.New(activator.Config{Bucket: "b", Idle: time.Hour}, &activator.SplitBackend{}, reg)
+	svc := activator.New(activator.Config{Bucket: "b", Idle: time.Hour}, backend, reg)
 	return svc, reg, dd
 }
 
@@ -289,6 +300,150 @@ func TestUnavailableStateRefusesManagedStarts(t *testing.T) {
 	}
 }
 
+// leaveIntent leaves in's intent for host in dd's failure book, as an agent
+// that died mid-execution would have.
+func leaveIntent(t *testing.T, dd, host string, in rollout.Intent) {
+	t.Helper()
+	b, err := rollout.OpenFailureBook(dd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Begin(host, in); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Task 5 rule 5: an armed box whose book holds an intent an earlier agent
+// left turns it into the failure it may have been, and saves that before
+// the scheduler runs: a reopen finds the record and no intent.
+func TestAnArmedBoxReconcilesAnIntentLeftInItsBook(t *testing.T) {
+	svc, reg, dd := rolloutFixture(t, true)
+	svc.GenerationsFile = release.GenerationsPath(dd)
+	_, pub, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "a.example.com", Kind: "instance", App: "blog", Account: "bab", Status: "ready",
+		Hibernate: true, Version: "v2", GoodVersion: "v1", GoodDigest: "sha256:v1"}); err != nil {
+		t.Fatal(err)
+	}
+	leaveIntent(t, dd, "a.example.com", rollout.Intent{Account: "bab", App: "blog", Build: "v2", Mode: "hold", ID: "a3"})
+	store := release.NewDirStore(t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	m := armRollout(ctx, overlapEnv(pub), svc, reg, dd, nil, func(context.Context) (release.Store, error) { return store, nil })
+	if m == nil || rolloutUnavailable() != "" {
+		t.Fatalf("not armed (%q)", rolloutUnavailable())
+	}
+	b, err := rollout.OpenFailureBook(dd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Reconciled() != 0 {
+		t.Fatal("the reconciled book was not saved: the intent is still on disk")
+	}
+	if !b.HeldDown("bab", "blog", "v2", "a.example.com") {
+		t.Fatal("the hold intent's failure was not kept")
+	}
+	if p := svc.Planner(ctx, *mustGet(t, reg, "a.example.com")); p.Refuse != rollout.HeldDownRefusal("v2") {
+		t.Fatalf("plan %+v: want the held-down refusal", p)
+	}
+}
+
+// Task 5 rule 5: a reconciled book the box cannot save refuses every
+// managed start, as an unreadable one does: the scheduler must not run while
+// a restart would find the intents again with no way to keep their records.
+func TestAnArmedBoxThatCannotSaveItsReconciledBookRefusesManagedStarts(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: a read-only directory does not fail a save")
+	}
+	svc, reg, dd := rolloutFixture(t, true)
+	_, pub, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaveIntent(t, dd, "a.example.com", rollout.Intent{Account: "bab", App: "blog", Build: "v2", Mode: "overlap", ID: "w4"})
+	if err := os.Chmod(dd, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dd, 0o700) })
+	m := armRollout(context.Background(), overlapEnv(pub), svc, reg, dd, nil,
+		func(context.Context) (release.Store, error) { return release.NewDirStore(t.TempDir()), nil })
+	if m != nil || armedRollout() != nil {
+		t.Fatal("armed over a book it could not save")
+	}
+	if rolloutUnavailable() != rolloutBookUnreadable {
+		t.Fatalf("unavailable %q, want %q", rolloutUnavailable(), rolloutBookUnreadable)
+	}
+	managed := registry.Route{Host: "a.example.com", Kind: "instance", App: "blog", Account: "bab", Status: "ready", Hibernate: true, Version: "v2"}
+	if p := svc.Planner(context.Background(), managed); p.Refuse != refuseTexts[rolloutBookUnreadable] {
+		t.Fatalf("plan %+v: want the unreadable-book refusal", p)
+	}
+}
+
+// Final review round 1, finding 3: every open of the book owes a save before
+// the scheduler arms, intents or none. The open moves the book's sequence
+// past every epoch an earlier run may have handed out unsaved; a box that
+// cannot save that could hand the same epochs out again after a crash, so
+// it refuses managed starts, as for an unsaved reconciliation. A box that
+// can save it arms, with the advance and the book's identity on disk.
+func TestAnArmedBoxSavesItsBookOnOpenOrRefusesManagedStarts(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: a read-only directory does not fail a save")
+	}
+	_, pub, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := func(context.Context) (release.Store, error) { return release.NewDirStore(t.TempDir()), nil }
+
+	svc, reg, dd := rolloutFixture(t, true)
+	if err := os.Chmod(dd, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	locked := dd
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	if m := armRollout(context.Background(), overlapEnv(pub), svc, reg, dd, nil, store); m != nil || armedRollout() != nil {
+		t.Fatal("armed over a book whose open it could not save")
+	}
+	if rolloutUnavailable() != rolloutBookUnreadable {
+		t.Fatalf("unavailable %q, want %q", rolloutUnavailable(), rolloutBookUnreadable)
+	}
+
+	svc, reg, dd = rolloutFixture(t, true)
+	if m := armRollout(context.Background(), overlapEnv(pub), svc, reg, dd, nil, store); m == nil {
+		t.Fatal("did not arm over a writable data dir")
+	}
+	raw, err := os.ReadFile(filepath.Join(dd, rollout.FailureFile))
+	if err != nil {
+		t.Fatalf("the open's advance was not saved before arming: %v", err)
+	}
+	var f struct {
+		Seq  uint64 `json:"seq"`
+		Book string `json:"book"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil || f.Seq == 0 || len(f.Book) != 32 {
+		t.Fatalf("saved book %s (%v): want the advanced sequence and a 16-byte identity", raw, err)
+	}
+}
+
+// The unreadable-book refusal is one approved text, shared with the
+// scheduler's refusal of a wake whose intent it could not write (Task 5).
+func TestTheUnreadableBookRefusalIsShared(t *testing.T) {
+	if refuseTexts[rolloutBookUnreadable] != rollout.BookUnreadableRefusal {
+		t.Fatalf("host %q, rollout %q", refuseTexts[rolloutBookUnreadable], rollout.BookUnreadableRefusal)
+	}
+}
+
+func mustGet(t *testing.T, reg *registry.Registry, host string) *registry.Route {
+	t.Helper()
+	rt, err := reg.Get(host)
+	if err != nil || rt == nil {
+		t.Fatalf("get %s: %v", host, err)
+	}
+	return rt
+}
+
 // PF15: with the flag on but no delegated cgroup subtree, the flag is
 // refused before the activator exists. Generations and containment stay
 // off, no manager is armed, no hook is set, every leg is today's, and the
@@ -359,6 +514,41 @@ func TestDelegationArmsTheFlag(t *testing.T) {
 	eb.Control = nil
 	if swapArming(overlapEnv(pub), eb) || rolloutUnarmed() != rolloutNoGenControl {
 		t.Fatalf("no generation control: armed, or declined with %q", rolloutUnarmed())
+	}
+}
+
+// A box with host claims on declines the swap flag (#272): claims-backed
+// launches cannot yet carry a swap's recovery choice, execution evidence,
+// generations file or good build. The claims check comes before delegation's,
+// so a box that has neither says claims.
+func TestSwapArmingDeclinesWhenHostClaimsAreOn(t *testing.T) {
+	resetRollout(t)
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	// No cgroups either: the claims check must come first, so the code
+	// says claims, not delegation.
+	eb := &activator.ExecBackend{Cfg: activator.Config{HostWrites: hostwrite.Config{Enabled: true}}}
+	if swapArming(overlapEnv(""), eb) {
+		t.Fatal("armed a box with host claims on")
+	}
+	if got := rolloutUnarmed(); got != rolloutHostClaims {
+		t.Fatalf("decline code %q, want %q", got, rolloutHostClaims)
+	}
+	if !strings.Contains(buf.String(), "REFUSING CARLOS_SWAP=overlap (host-claims-on)") {
+		t.Fatalf("no operator line naming the claims refusal: %q", buf.String())
+	}
+	r := rolloutStatusProbe()
+	if r == nil || r.Unavailable != rolloutHostClaims {
+		t.Fatalf("status %+v: want Unavailable %q", r, rolloutHostClaims)
+	}
+}
+
+func TestSwapArmingIgnoresClaimsWithTheFlagOff(t *testing.T) {
+	resetRollout(t)
+	eb := &activator.ExecBackend{Cfg: activator.Config{HostWrites: hostwrite.Config{Enabled: true}}}
+	if swapArming(noEnv, eb) || rolloutUnarmed() != "" {
+		t.Fatal("flag off: a claims box must say nothing")
 	}
 }
 
@@ -640,10 +830,13 @@ func TestArmedConfigSyncSplitsManagedFromUnmanaged(t *testing.T) {
 	report := cb.Delivered
 	cb.Delivered = func(h, rev string) { delivered = append(delivered, h); report(h, rev) }
 	acks := map[string]appconfig.ConfigAck{}
-	cb.Ack = m.DeferAck(func(a appconfig.ConfigAck) { acks[a.Host] = a })
+	cb.Ack = m.DeferAck(func(_ context.Context, a appconfig.ConfigAck) { acks[a.Host] = a })
 	if err := appconfig.SyncExecWithCallbacks(ctx, reg, store, priv, t.TempDir(), "", cb); err != nil {
 		t.Fatal(err)
 	}
+	// The manager's writer writes the acks (Task 11); Close writes what is
+	// still pending before it returns, so the map is complete after it.
+	m.Close(ctx)
 	slices.Sort(delivered)
 	if want := []string{bot.Host, managed.Host}; !slices.Equal(delivered, want) {
 		t.Fatalf("delivered %v, want %v: the managed sidecar's revision must reach the scheduler, the unmanaged route's must not", delivered, want)

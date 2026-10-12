@@ -71,3 +71,21 @@ func TestZeroDowntimeCopyIsApplied(t *testing.T) {
 	}
 	checkApprovedCopy(t, raw, ".", zddCopyIDs, zddCopyFragments)
 }
+
+// zddReadinessCopyIDs is the flag-readiness copy inventory: the three
+// no-signing-key retry strings Paul approved unchanged on 2026-10-12.
+var zddReadinessCopyIDs = []string{
+	"zdd-readiness.retry-no-key.api",
+	"zdd-readiness.retry-no-key.browser-title",
+	"zdd-readiness.retry-no-key.browser-body",
+}
+
+// Every string Paul approved in the flag-readiness copy review is present,
+// byte for byte, in the file the record names.
+func TestZeroDowntimeReadinessCopyIsApplied(t *testing.T) {
+	raw, err := os.ReadFile("docs/superpowers/plans/2026-10-11-zero-downtime-flag-readiness-copy.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkApprovedCopy(t, raw, ".", zddReadinessCopyIDs, nil)
+}

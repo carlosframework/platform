@@ -144,6 +144,59 @@ func TestRetentionPassResolvesEmptyAccountRoutesViaRouteAccount(t *testing.T) {
 	}
 }
 
+// The good build is the fallback a planned wake boots when the new build
+// fails (zero-downtime spec §8.5), so retention keeps it even when no
+// route installs it as Version or PrevVersion any more (zdd-readiness
+// Task 13, Astra R1 T12). Pruned, the fallback's artifact is gone exactly
+// when a failed release needs it.
+func TestRetentionPassKeepsTheGoodBuild(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s := release.NewDirStore(dir)
+	now := time.Now()
+	base := now.Add(-30 * 24 * time.Hour)
+	vname := func(i int) string { return "v" + string(rune('0'+i/10)) + string(rune('0'+i%10)) }
+	for i := 1; i <= 25; i++ {
+		stampKey(t, s, dir, release.ManifestKey("bab", "kass", vname(i)), base.Add(time.Duration(i)*time.Hour))
+		stampKey(t, s, dir, release.ArtifactKey("bab", "kass", vname(i), "linux-arm64"), base.Add(time.Duration(i)*time.Hour))
+	}
+	_, pub := retentionKeys(t)
+	if err := release.SetRetention(ctx, s, "bab", "kass", 20, "test", now); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	// Installed v03 over v02, but the last build that served healthily is
+	// v01: all three rank outside keep-20.
+	if err := reg.Upsert(registry.Route{
+		Host: "kass.example.com", Kind: "instance", App: "kass", Account: "bab",
+		Version: "v03", PrevVersion: "v02", GoodVersion: "v01", Status: "ready",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := retentionPass(ctx, s, pub, reg); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, kept := range []string{"v01", "v02", "v03"} {
+		if _, _, err := s.Get(ctx, release.ManifestKey("bab", "kass", kept)); err != nil {
+			t.Fatalf("%s pruned, want kept as a pin: %v", kept, err)
+		}
+	}
+	if _, _, err := s.Get(ctx, release.ArtifactKey("bab", "kass", "v01", "linux-arm64")); err != nil {
+		t.Fatalf("the good build's artifact was pruned: %v", err)
+	}
+	for _, gone := range []string{"v04", "v05"} {
+		if _, _, err := s.Get(ctx, release.ManifestKey("bab", "kass", gone)); err == nil {
+			t.Fatalf("%s still present, want pruned", gone)
+		}
+	}
+}
+
 func TestRetentionPassSkipsAppsWithoutAPolicy(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

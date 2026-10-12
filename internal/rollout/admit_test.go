@@ -116,7 +116,7 @@ type orderBook struct {
 	atRecord uint64
 }
 
-func (o *orderBook) Record(r FailureRecord) (bool, error) {
+func (o *orderBook) Record(r FailureRecord) (RecordResult, error) {
 	o.atRecord = o.q.newest(o.host)
 	return o.FailureBook.Record(r)
 }
@@ -178,7 +178,7 @@ func TestARetriedInstanceRunsAsACanaryThroughAHalt(t *testing.T) {
 	if ds := q.admit(currentView(q), t0); len(ds) != 0 {
 		t.Fatalf("admitted %+v from a halted cohort", ds)
 	}
-	q.retryHost("b")
+	q.retryHost("b", "v2")
 	ds := q.admit(currentView(q), t0)
 	if len(ds) != 1 || ds[0].ID.Host != "b" || !ds[0].Canary {
 		t.Fatalf("admitted %+v, want b alone, as a canary", ds)
@@ -252,7 +252,7 @@ func TestARetryThenAnUnhaltLeavesOneCanaryUntilItSettles(t *testing.T) {
 	q.concurrency = 2
 	releaseAll(q, "v2", "a", "b", "c")
 	q.halt("v2", "health check failed")
-	q.retryHost("b")
+	q.retryHost("b", "v2")
 	forced := q.admit(currentView(q), t0)
 	if len(forced) != 1 || forced[0].ID.Host != "b" || !forced[0].Canary {
 		t.Fatalf("admitted %+v, want b alone, as a canary", forced)
@@ -278,7 +278,7 @@ func TestARetriedInstanceWaitsForTheCohortsUnsettledCanary(t *testing.T) {
 	if len(first) != 1 || first[0].ID.Host != "a" || !first[0].Canary {
 		t.Fatalf("admitted %+v, want a as the canary", first)
 	}
-	q.retryHost("b")
+	q.retryHost("b", "v2")
 	if more := q.admit(currentView(q), t0); len(more) != 0 {
 		t.Fatalf("admitted %+v beside a's unsettled canary", more)
 	}
@@ -301,7 +301,7 @@ func TestARetriedInstanceIsACanaryInACohortThatIsNotHalted(t *testing.T) {
 		t.Fatalf("admitted %+v, want a as the canary", first)
 	}
 	q.finish(first[0], activator.SwapDone)
-	q.retryHost("b")
+	q.retryHost("b", "v2")
 	ds := q.admit(currentView(q), t0)
 	if len(ds) != 1 || ds[0].ID.Host != "b" || !ds[0].Canary {
 		t.Fatalf("admitted %+v, want b as a canary", ds)
@@ -320,7 +320,7 @@ func TestARetriedInstanceWaitsForARunningCanaryInAHaltedCohort(t *testing.T) {
 	releaseAll(q, "v2", "a", "b")
 	first := q.admit(currentView(q), t0)
 	q.halt("v2", "another host failed")
-	q.retryHost("b")
+	q.retryHost("b", "v2")
 	if more := q.admit(currentView(q), t0); len(more) != 0 {
 		t.Fatalf("admitted %+v beside a running canary", more)
 	}
@@ -331,13 +331,16 @@ func TestARetriedInstanceWaitsForARunningCanaryInAHaltedCohort(t *testing.T) {
 }
 
 // Final review F8: a forced attempt that ran nothing gets its allowance
-// back, bound to the build it was for. A host whose desire moved on to
-// another build, or an attempt that was never forced, gets nothing.
+// back, bound to the build it was for. Since final review round 1, finding
+// 5, that holds when the host's desire has moved on to another build too:
+// the allowance waits for the adoption onto its build, and never lets an
+// adoption onto the other build through. An attempt that was never forced
+// gets nothing.
 func TestARearmedRetryStaysBoundToItsBuild(t *testing.T) {
 	q := awakeQueue(noBlocks, "a", "b")
 	releaseAll(q, "v2", "a", "b")
 	q.halt("v2", "health check failed")
-	q.retryHost("b")
+	q.retryHost("b", "v2")
 	forced := q.admit(currentView(q), t0)
 	if len(forced) != 1 || forced[0].ID.Host != "b" || !forced[0].Forced {
 		t.Fatalf("admitted %+v, want b's forced canary", forced)
@@ -351,21 +354,26 @@ func TestARearmedRetryStaysBoundToItsBuild(t *testing.T) {
 	q.finish(again[0], activator.SwapAbandoned)
 	q.wantBuild("b", activator.CauseRelease, "v3", t0) // a newer build replaced the desire
 	q.rearmRetry(again[0])
-	if got := q.hosts["b"].forceBuild; got != "" {
-		t.Fatalf("forceBuild = %q: an allowance for v2 came back to a host that now wants v3", got)
+	if got := q.hosts["b"].forceBuilds; len(got) != 1 || !got["v2"] {
+		t.Fatalf("forceBuilds = %v: want the allowance for v2 back, waiting for v2", got)
+	}
+	q.halt("v3", "health check failed")
+	if ds := q.admit(currentView(q), t0); len(ds) != 0 {
+		t.Fatalf("admitted %+v: an allowance for v2 let an adoption onto v3 through v3's halt", ds)
 	}
 	q.rearmRetry(dispatch{ID: Identity{Host: "a", Build: "v2"}}) // never forced
-	if got := q.hosts["a"].forceBuild; got != "" {
-		t.Fatalf("forceBuild = %q: an attempt that was never forced armed a retry", got)
+	if got := q.hosts["a"].forceBuilds; len(got) != 0 {
+		t.Fatalf("forceBuilds = %v: an attempt that was never forced armed a retry", got)
 	}
 }
 
-// A retry on a host with nothing pending must not leave a flag that lets an
-// unrelated later attempt skip the settle, or a halt.
+// A retry of another build must not leave a flag that lets an unrelated
+// later attempt skip the settle, or a halt (the entitlement is its build's,
+// final review round 1, finding 5).
 func TestAStaleRetryDoesNotBypassTheSettleOrAHalt(t *testing.T) {
 	q := awakeQueue(noBlocks, "a", "b", "c")
 	q.concurrency = 3
-	q.retryHost("c") // c has no desired build: nothing to retry
+	q.retryHost("c", "v9") // a retry of a build c does not want: nothing for v2
 	releaseAll(q, "v2", "a", "b", "c")
 	first := q.admit(currentView(q), t0)
 	if len(first) != 1 || first[0].ID.Host != "a" {

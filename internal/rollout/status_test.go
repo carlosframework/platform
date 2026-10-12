@@ -2,8 +2,12 @@ package rollout
 
 import (
 	"context"
+	"runtime"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/release"
@@ -212,4 +216,153 @@ func TestPassForgetsHostsThatLeftTheBox(t *testing.T) {
 		_, ok := h.m.Status().Hosts["a"]
 		return !ok
 	})
+}
+
+// A host whose process is starting or stopping (the activator owns it and has
+// no current generation) is transient: no serving build and not awake, though
+// the last pass cached one. One that is awake or asleep is not (Astra R3
+// section 5 item 10). Nothing is installed, so no attempt runs: the harness's
+// swap goroutines would otherwise write the activator's generations under the
+// test.
+func TestStatusReportsAStartingOrStoppingHostAsTransient(t *testing.T) {
+	h := newHarness(t, "a", "b", "c")
+	h.pass()
+	if got := h.m.Status().Hosts["a"]; got.Transient || got.Installed != "v1" || got.Serving != "v1" || !got.Awake {
+		t.Fatalf("a before = %+v, want awake on v1 and not transient", got)
+	}
+	h.act.mu.Lock()
+	delete(h.act.gens, "a")
+	h.act.owned["a"] = true // stopping or waking: a process, no current generation
+	delete(h.act.gens, "b") // asleep: owned nowhere
+	h.act.mu.Unlock()
+	// The scheduler's cached serving build is deliberately not refreshed: the
+	// report must not repeat it for a host the activator says is mid-change.
+	r := h.m.Status()
+	a := r.Hosts["a"]
+	if !a.Transient || a.Serving != "" || a.Awake || a.Installed != "v1" {
+		t.Fatalf("a = %+v, want transient, not awake, no serving build", a)
+	}
+	if b := r.Hosts["b"]; b.Transient {
+		t.Fatalf("b = %+v: an asleep host is not transient", b)
+	}
+	if c := r.Hosts["c"]; c.Transient || c.Serving != "v1" || !c.Awake {
+		t.Fatalf("c = %+v: an awake host is not transient", c)
+	}
+}
+
+// Status asks the activator with no Manager or scheduler lock held (the lock
+// order on Manager), for both of its questions: Current for every host, and
+// Owns for one with no current generation (b, asleep here). The probe only
+// TryLocks, so a violation fails the test instead of deadlocking it. No
+// attempt runs (nothing is installed), so no other goroutine holds these
+// locks for long. The probe is the harness's (probeAct), wired in before
+// any scheduler started; its hook is installed atomically (final review
+// round 1, finding 7).
+func TestStatusAsksTheActivatorWithNoLockHeld(t *testing.T) {
+	h := newHarness(t, "a", "b")
+	h.pass()
+	h.m.mu.Lock()
+	scheds := make([]*scheduler, 0, len(h.m.apps))
+	for _, s := range h.m.apps {
+		scheds = append(scheds, s)
+	}
+	h.m.mu.Unlock()
+	if len(scheds) == 0 {
+		t.Fatal("the pass built no scheduler")
+	}
+	h.act.mu.Lock()
+	delete(h.act.gens, "b") // asleep: Status asks Owns about it
+	h.act.mu.Unlock()
+	lp := &lockProbe{m: h.m, scheds: scheds, t: t, asked: map[string]*atomic.Int64{"Owns": {}, "Current": {}}}
+	h.probe.onAsk(lp.check)
+	defer h.probe.onAsk(nil)
+	h.m.Status()
+	if lp.asked["Current"].Load() == 0 || lp.asked["Owns"].Load() == 0 {
+		t.Fatalf("Status asked Current %d and Owns %d time(s): want both asked", lp.asked["Current"].Load(), lp.asked["Owns"].Load())
+	}
+}
+
+// lockProbe fails the test when Owns or Current is asked by Status while the
+// Manager's or a scheduler's mutex is held.
+type lockProbe struct {
+	m      *Manager
+	scheds []*scheduler
+	t      *testing.T
+	asked  map[string]*atomic.Int64 // by method; built before the hook is installed, never written after
+}
+
+func (p *lockProbe) check(method, _ string) {
+	if !askedByStatus() {
+		return // the scheduler's own goroutine asks too; only Status is under test
+	}
+	p.asked[method].Add(1)
+	// A lock that Status holds stays held for the whole ask, while a
+	// scheduler goroutine's own hold is brief, so a violation is a lock that
+	// cannot be taken for a long while. TryLock, never Lock: a violation
+	// fails the test instead of deadlocking it.
+	free := func(mu *sync.Mutex) bool {
+		for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			if mu.TryLock() {
+				mu.Unlock()
+				return true
+			}
+		}
+		return false
+	}
+	if !free(&p.m.mu) {
+		p.t.Errorf("activator asked (%s) with Manager.mu held", method)
+	}
+	for _, s := range p.scheds {
+		if !free(&s.mu) {
+			p.t.Errorf("activator asked (%s) with a scheduler.mu held", method)
+		}
+	}
+}
+
+// askedByStatus reports whether the calling goroutine is inside
+// Manager.Status.
+func askedByStatus() bool {
+	pcs := make([]uintptr, 32)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+	for {
+		f, more := frames.Next()
+		if strings.HasSuffix(f.Function, "(*Manager).Status") {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
+// A host that joins a scheduler after Status read the names was never asked of
+// the activator, so nothing says it is settled: that report calls it
+// transient, and the next one asks.
+func TestStatusCallsAHostThatJoinedAfterTheNamesWereReadTransient(t *testing.T) {
+	h := newHarness(t, "a")
+	h.pass()
+	h.m.mu.Lock()
+	var s *scheduler
+	for _, s = range h.m.apps {
+	}
+	h.m.mu.Unlock()
+	var once atomic.Bool
+	h.probe.onAsk(func(method, _ string) {
+		if method != "Current" || !askedByStatus() { // not the scheduler's own goroutine
+			return
+		}
+		if once.CompareAndSwap(false, true) { // the names are read; now a host joins
+			s.mu.Lock()
+			s.q.hosts["late"] = &hostSlot{wantBuild: "v1", good: "v1", serving: "v1"}
+			s.mu.Unlock()
+		}
+	})
+	defer h.probe.onAsk(nil)
+	r := h.m.Status()
+	if late := r.Hosts["late"]; !late.Transient || late.Serving != "" || late.Awake {
+		t.Fatalf("late = %+v, want transient for the report that never asked", late)
+	}
+	if a := r.Hosts["a"]; a.Transient || a.Serving != "v1" {
+		t.Fatalf("a = %+v, want awake on v1", a)
+	}
 }

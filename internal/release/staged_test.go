@@ -74,6 +74,32 @@ func TestResolveLiveFollowsARelativeLink(t *testing.T) {
 	}
 }
 
+// Task 9 fix round 1: the path-only resolution names the same file and
+// version as ResolveLive, and hashes nothing.
+func TestResolveLivePathIsResolveLiveWithoutTheDigest(t *testing.T) {
+	opt := t.TempDir()
+	if err := StageArtifact(opt, "bab", "v1", "km", []byte("b")); err != nil {
+		t.Fatal(err)
+	}
+	if err := PointLive(opt, "h.example.com", "bab", "v1", "km"); err != nil {
+		t.Fatal(err)
+	}
+	full, err := ResolveLive(opt, "h.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ResolveLivePath(opt, "h.example.com")
+	if err != nil {
+		t.Fatalf("ResolveLivePath: %v", err)
+	}
+	if want := (StagedIdentity{Version: full.Version, StagedPath: full.StagedPath}); got != want || got.Version != "v1" {
+		t.Fatalf("ResolveLivePath = %+v, want %+v", got, want)
+	}
+	if _, err := ResolveLivePath(t.TempDir(), "h.example.com"); err == nil {
+		t.Fatal("ResolveLivePath with no live link returned no error")
+	}
+}
+
 func TestResolveLiveWithNoLinkIsAnError(t *testing.T) {
 	if _, err := ResolveLive(t.TempDir(), "h.example.com"); err == nil {
 		t.Fatal("ResolveLive with no live link returned no error")

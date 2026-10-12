@@ -2,10 +2,12 @@ package cgroup
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -325,5 +327,123 @@ func TestStartGatedWithNoManagerAsksBeforeThePlainStart(t *testing.T) {
 	}
 	if len(*calls) != 0 {
 		t.Fatalf("started %d times after the hook refused, want none", len(*calls))
+	}
+}
+
+// legacyParent is genManager over a manager whose log lines are kept, with
+// the parent's own cgroup.procs listing pids: the shape the dev box showed
+// (amadan #272, check (d)), a carlos-exec@<host> an older agent started a
+// process in directly.
+func legacyParent(t *testing.T, host, procs string) (*Manager, string, *[]string) {
+	t.Helper()
+	m, parent := genManager(t, host)
+	var lines []string
+	m.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	writeFixture(t, filepath.Join(parent, "cgroup.procs"), procs)
+	return m, parent, &lines
+}
+
+func noGenerationChild(t *testing.T, parent string) {
+	t.Helper()
+	ents, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if e.IsDir() {
+			t.Errorf("the refused start created %s under the parent", e.Name())
+		}
+	}
+}
+
+// Flag blocker (amadan #272): a generation started under a parent that
+// still holds a process directly runs with no memory limit, because a
+// cgroup with processes of its own cannot delegate the memory controller.
+// The start is refused, names the host and the count, and creates nothing.
+func TestAPopulatedLegacyParentIsRefusedBeforeAnyChildExists(t *testing.T) {
+	const host = "h.example.com"
+	m, parent, lines := legacyParent(t, host, "4242\n4243\n")
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	cmd, err := m.StartChild(host, GenChild(1), TierDefault, TierDefault, buildTrue)
+	if !errors.Is(err, ErrLegacyParentPopulated) || cmd != nil {
+		t.Fatalf("StartChild = %v, %v: want ErrLegacyParentPopulated and no command", cmd, err)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("started %d times under a populated parent", len(*calls))
+	}
+	noGenerationChild(t, parent)
+	if _, serr := os.Stat(filepath.Join(parent, "cgroup.subtree_control")); !os.IsNotExist(serr) {
+		t.Errorf("the refused start delegated controllers anyway (%v)", serr)
+	}
+	if len(*lines) != 1 || !strings.Contains((*lines)[0], host) || !strings.Contains((*lines)[0], "2 process") {
+		t.Errorf("log lines = %q, want one naming %s and 2 processes", *lines, host)
+	}
+}
+
+// A parent that holds a process directly is refused whatever children it
+// has (plan review #12): an empty g1 left from an earlier generation does
+// not make the parent a generation parent.
+func TestAPopulatedParentWithAStaleEmptyGenerationIsRefused(t *testing.T) {
+	const host = "h.example.com"
+	m, parent, _ := legacyParent(t, host, "4242\n")
+	if err := os.MkdirAll(filepath.Join(parent, "g1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, filepath.Join(parent, "g1", "cgroup.procs"), "")
+	writeFixture(t, filepath.Join(parent, "cgroup.events"), "populated 1\nfrozen 0\n")
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	if _, err := m.StartChild(host, GenChild(2), TierDefault, TierDefault, buildTrue); !errors.Is(err, ErrLegacyParentPopulated) {
+		t.Fatalf("StartChild = %v, want ErrLegacyParentPopulated", err)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("started %d times", len(*calls))
+	}
+	if _, serr := os.Stat(filepath.Join(parent, "g2")); !os.IsNotExist(serr) {
+		t.Errorf("the refused start created g2 (%v)", serr)
+	}
+}
+
+// The refusal is about direct members only. A parent whose processes all
+// live in generation children is the layout working: cgroup.procs is empty
+// and cgroup.events reports the descendants.
+func TestAnEmptyParentWithLiveGenerationsStillStartsASuccessor(t *testing.T) {
+	const host = "h.example.com"
+	m, parent, _ := legacyParent(t, host, "")
+	if err := os.MkdirAll(filepath.Join(parent, "g1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, filepath.Join(parent, "g1", "cgroup.procs"), "5151\n")
+	writeFixture(t, filepath.Join(parent, "cgroup.events"), "populated 1\nfrozen 0\n")
+	writeFixture(t, filepath.Join(parent, "memory.max"), "1073741824")
+	calls := fakeStart(t, func(*exec.Cmd) error { return nil })
+	if _, err := m.StartChild(host, GenChild(2), TierDefault, TierDefault, buildTrue); err != nil {
+		t.Fatalf("StartChild beside a live generation: %v", err)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("started %d times, want 1", len(*calls))
+	}
+	if got := readFixture(t, filepath.Join(parent, "memory.max")); got != "1073741824" {
+		t.Errorf("the successor's start lowered the raised parent to %q", got)
+	}
+}
+
+// A parent cgroup.procs that cannot be read is not known to be empty, so it
+// is refused as populated is (parentPopulated's rule: unreadable counts as
+// populated). A parent that has no cgroup.procs yet is a fresh directory.
+func TestAnUnreadableParentProcsFileIsRefusedAndAnAbsentOneIsNot(t *testing.T) {
+	const host = "h.example.com"
+	m, parent, _ := legacyParent(t, host, "")
+	if err := os.Remove(filepath.Join(parent, "cgroup.procs")); err != nil {
+		t.Fatal(err)
+	}
+	fakeStart(t, func(*exec.Cmd) error { return nil })
+	if _, err := m.StartChild(host, GenChild(1), TierDefault, TierDefault, buildTrue); err != nil {
+		t.Fatalf("a parent with no cgroup.procs file: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(parent, "cgroup.procs"), 0o755); err != nil { // reading a directory fails
+		t.Fatal(err)
+	}
+	if _, err := m.StartChild(host, GenChild(2), TierDefault, TierDefault, buildTrue); !errors.Is(err, ErrLegacyParentPopulated) {
+		t.Fatalf("StartChild over an unreadable cgroup.procs = %v, want ErrLegacyParentPopulated", err)
 	}
 }

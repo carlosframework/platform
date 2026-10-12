@@ -1,6 +1,7 @@
 package rollout
 
 import (
+	"context"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
@@ -21,7 +22,7 @@ type configTrack struct {
 
 	ack      *appconfig.ConfigAck
 	ackRev   string
-	ackWrite func(appconfig.ConfigAck)
+	ackWrite func(context.Context, appconfig.ConfigAck)
 }
 
 // configBackoff is the wait after the nth consecutive failed config attempt:
@@ -40,17 +41,17 @@ func configBackoff(n int) time.Duration {
 // restart) acknowledges at once, as before. So does a sleeping instance,
 // with today's hibernating acknowledgement: the config landed and nothing
 // woke to run it (ConfigAck.Hibernating, "delivered on wake").
-func (t *configTrack) deferAck(a appconfig.ConfigAck, write func(appconfig.ConfigAck)) func() {
+func (t *configTrack) deferAck(a appconfig.ConfigAck, write func(context.Context, appconfig.ConfigAck)) func(context.Context) {
 	// A newer delivery supersedes any ack still held for an older one, whether
 	// or not this one waits: releasing the old ack later would write it after
 	// the newer ack, with a revision that is no longer delivered (spec §8.1).
 	t.ack, t.ackWrite, t.ackRev = nil, nil, ""
 	if t.sleeping {
 		a.Hibernating, a.Restarted = true, false
-		return func() { write(a) }
+		return func(ctx context.Context) { write(ctx, a) }
 	}
 	if t.delivered == "" || t.active == t.delivered {
-		return func() { write(a) }
+		return func(ctx context.Context) { write(ctx, a) }
 	}
 	t.ack, t.ackRev, t.ackWrite = &a, t.delivered, write
 	return nil
@@ -58,7 +59,7 @@ func (t *configTrack) deferAck(a appconfig.ConfigAck, write func(appconfig.Confi
 
 // activate records rev as active and returns the held ack when it was
 // waiting for exactly rev and rev is still the delivered revision.
-func (t *configTrack) activate(rev string) (func(), bool) {
+func (t *configTrack) activate(rev string) (func(context.Context), bool) {
 	if rev == "" {
 		return nil, false
 	}
@@ -71,5 +72,5 @@ func (t *configTrack) activate(rev string) (func(), bool) {
 	}
 	a, write := *t.ack, t.ackWrite
 	t.ack, t.ackWrite, t.ackRev = nil, nil, ""
-	return func() { write(a) }, true
+	return func(ctx context.Context) { write(ctx, a) }, true
 }

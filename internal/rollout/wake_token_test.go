@@ -93,7 +93,7 @@ func TestAStaleOutcomeLeavesANewerWakesObservationAndConfig(t *testing.T) {
 	h.registerThenInstall("v2", "a")
 	h.wakeHost("a")
 	var acks []appconfig.ConfigAck
-	ack := h.m.DeferAck(func(a appconfig.ConfigAck) { acks = append(acks, a) })
+	ack := h.m.DeferAck(func(_ context.Context, a appconfig.ConfigAck) { acks = append(acks, a) })
 
 	h.m.ConfigDelivered("a", "sha256:c1")
 	old := h.m.Plan(ctx, h.rows.get("a"))
@@ -106,6 +106,7 @@ func TestAStaleOutcomeLeavesANewerWakesObservationAndConfig(t *testing.T) {
 	g := activator.Gen{N: 7, Build: "v2", Digest: "sha-v2"}
 	h.m.OnGen(activator.GenEvent{Kind: activator.GenHealthy, Route: h.rows.get("a"), Gen: g, FirstWake: true,
 		Token: old.Token, ConfigRev: old.ConfigRev})
+	h.flushAcks()
 	if len(acks) != 0 {
 		t.Fatalf("acks %+v: an older wake's late event acknowledged a revision", acks)
 	}
@@ -115,6 +116,7 @@ func TestAStaleOutcomeLeavesANewerWakesObservationAndConfig(t *testing.T) {
 
 	h.m.OnGen(activator.GenEvent{Kind: activator.GenHealthy, Route: h.rows.get("a"), Gen: g, FirstWake: true,
 		Token: cur.Token, ConfigRev: cur.ConfigRev})
+	h.flushAcks()
 	if len(acks) != 1 {
 		t.Fatalf("acks %+v after the current wake's healthy event, want c2's", acks)
 	}

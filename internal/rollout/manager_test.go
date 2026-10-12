@@ -1,7 +1,10 @@
 package rollout
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -344,7 +347,7 @@ func TestConfigDeliveredMidSwapIsAckedOnlyWhenActive(t *testing.T) {
 	waitFor(t, "the release swap to start", func() bool { _, s, _ := h.act.snapshot(); return len(s) == 1 })
 	// The ack is written from the scheduler's goroutine: counted atomically.
 	var acks atomic.Int32
-	ack := h.m.DeferAck(func(appconfig.ConfigAck) { acks.Add(1) })
+	ack := h.m.DeferAck(func(context.Context, appconfig.ConfigAck) { acks.Add(1) })
 	h.m.ConfigDelivered("a", "sha256:c1")
 	ack(appconfig.ConfigAck{Host: "a"})
 	if acks.Load() != 0 {
@@ -363,20 +366,23 @@ func TestConfigDeliveredMidSwapIsAckedOnlyWhenActive(t *testing.T) {
 // its slot frees, and with no registry read in front of it. Published after
 // the slot and the read, a newer config attempt could complete first and be
 // overwritten (active went back to the older revision), and an unreadable
-// row lost the activation, leaving delivered and active apart for good.
+// row lost the activation, leaving delivered and active apart for good. The
+// held ack is released (handed to the writer, its order fixed) in the same
+// step; the write itself is the writer's, after (Task 11).
 func TestConfigActivationIsPublishedBeforeTheSlotFrees(t *testing.T) {
 	h := newHarness(t, "a")
 	h.pass()
-	var acks, freed atomic.Int32
-	ack := h.m.DeferAck(func(appconfig.ConfigAck) {
-		acks.Add(1)
+	var acks, released, freed atomic.Int32
+	h.m.acks.onSubmit = func(host string) {
+		released.Add(1)
 		s := h.m.schedulerOf("a")
 		s.mu.Lock()
 		if hs := s.q.hosts["a"]; hs != nil && hs.running == nil {
 			freed.Add(1)
 		}
 		s.mu.Unlock()
-	})
+	}
+	ack := h.m.DeferAck(func(context.Context, appconfig.ConfigAck) { acks.Add(1) })
 	var swapped atomic.Bool
 	h.act.outcome = func(activator.Attempt) activator.SwapOutcome {
 		swapped.Store(true)
@@ -401,6 +407,9 @@ func TestConfigActivationIsPublishedBeforeTheSlotFrees(t *testing.T) {
 	}
 	close(gate)
 	waitFor(t, "the config activated and acknowledged", func() bool { return acks.Load() == 1 })
+	if released.Load() != 1 {
+		t.Fatalf("%d acks released, want 1", released.Load())
+	}
 	if n := freed.Load(); n != 0 {
 		t.Fatal("the activation was published after the attempt's slot was freed")
 	}
@@ -495,7 +504,7 @@ func TestRetryHostClearsOneInstance(t *testing.T) {
 	h.book.Record(FailureRecord{Account: "bab", App: "blog", Build: "v2", Host: "c", PromotedAt: promotedAt, At: t0})
 	h.install("v2", "a", "b")
 	h.pass()
-	if !h.m.RetryHost("b") {
+	if !h.retry("b", "v2") {
 		t.Fatal("RetryHost did not clear b")
 	}
 	waitFor(t, "b on v2", func() bool { return h.servingAll("v2", "b") })
@@ -708,7 +717,7 @@ func TestRetryHostRunsACanaryThroughAHalt(t *testing.T) {
 	h.pass()
 	waitFor(t, "a failure record", func() bool { _, ok := h.book.Lookup("bab", "blog", "v2"); return ok })
 	h.failing.Store(false)
-	if !h.m.RetryHost("b") {
+	if !h.retry("b", "v2") {
 		t.Fatal("RetryHost did not clear b")
 	}
 	waitFor(t, "b on v2", func() bool { return h.servingAll("v2", "b") })
@@ -794,7 +803,7 @@ func TestASleepersPendingConfigIsNoAttemptAfterItWakes(t *testing.T) {
 	h.pass()
 	var mu sync.Mutex
 	var acks []appconfig.ConfigAck
-	ack := h.m.DeferAck(func(a appconfig.ConfigAck) {
+	ack := h.m.DeferAck(func(_ context.Context, a appconfig.ConfigAck) {
 		mu.Lock()
 		defer mu.Unlock()
 		acks = append(acks, a)
@@ -935,6 +944,79 @@ func TestMemberEventsCarryOnlyTheReasonWord(t *testing.T) {
 	}
 }
 
+// Astra R3 §5 item 4 (execution admission): an attempt is admitted from the
+// pass's view of a row, and the row may change before the scheduler runs it.
+// execute revalidates the row it reads: a row that has become a named-unit
+// route, or that now belongs to another app, is no longer this scheduler's,
+// so the attempt ends abandoned with nothing run (no Swap, no ReplaceWorker,
+// no record). Before the fix the attempt went ahead on the changed row.
+func TestARowThatLeavesTheSchedulerBeforeDispatchIsAbandoned(t *testing.T) {
+	for _, worker := range []bool{false, true} {
+		for name, change := range map[string]func(*registry.Route){
+			"a named-unit route": func(r *registry.Route) { r.Unit = "blog.service" },
+			"another app":        func(r *registry.Route) { r.App = "shop" },
+		} {
+			kind := "socket instance"
+			if worker {
+				kind = "worker"
+			}
+			t.Run(kind+"/"+name, func(t *testing.T) {
+				var h *harness
+				if worker {
+					h = workerHarness(t, "h")
+				} else {
+					h = newHarness(t, "h")
+				}
+				var (
+					mu        sync.Mutex
+					abandoned []string
+				)
+				h.m.d.Logf = func(format string, args ...any) {
+					if line := fmt.Sprintf(format, args...); strings.Contains(line, "abandoned") {
+						mu.Lock()
+						abandoned = append(abandoned, line)
+						mu.Unlock()
+					}
+				}
+				h.stage("v2")
+				h.install("v2", "h")
+				// The row changes between the pass that queued the attempt and
+				// the scheduler's read of it.
+				h.rows.mu.Lock()
+				h.rows.getHook = func(host string) {
+					r := h.rows.get(host)
+					change(&r)
+					h.rows.put(r)
+				}
+				h.rows.mu.Unlock()
+				moves := func() int {
+					calls, _, _ := h.act.snapshot()
+					return len(calls) + len(h.act.replacements())
+				}
+				h.pass()
+				waitFor(t, "the attempt to end", func() bool {
+					mu.Lock()
+					n := len(abandoned)
+					mu.Unlock()
+					return (n > 0 || moves() > 0) && !h.m.attemptRunning("h")
+				})
+				if n := moves(); n != 0 {
+					t.Fatalf("%d Swap/ReplaceWorker calls on a row that left the scheduler, want none", n)
+				}
+				mu.Lock()
+				got := abandoned[0]
+				mu.Unlock()
+				if !strings.Contains(got, "route no longer managed") {
+					t.Fatalf("abandoned as %q, want the route no longer managed", got)
+				}
+				if recs := h.book.List(); len(recs) != 0 {
+					t.Fatalf("records %+v for an attempt that never ran", recs)
+				}
+			})
+		}
+	}
+}
+
 func TestReasonWords(t *testing.T) {
 	for text, want := range map[string]string{
 		"health check failed":                                               status.ReasonHealth,
@@ -954,3 +1036,450 @@ func TestReasonWords(t *testing.T) {
 // configPendingHead is the config-pending event up to its reason: the tests
 // that wait for it do not know the reason or the backoff.
 var configPendingHead = textHead(rolloutwords.EventConfigPending, "%s")
+
+// Task 11 rule 3 (Astra R1 Flag triage T8): the held ack an activation
+// releases is handed to the manager's writer, not written by done(). A store
+// write that never returns cannot keep the attempt's slot, so the host's
+// next attempt is admitted while the writer is still blocked.
+func TestABlockedAckWriterDoesNotHoldTheSlot(t *testing.T) {
+	h := newHarness(t, "a")
+	h.pass()
+	h.stage("v2")
+	entered, block := make(chan struct{}, 4), make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	ack := h.m.DeferAck(func(context.Context, appconfig.ConfigAck) {
+		entered <- struct{}{}
+		<-block
+	})
+	h.m.ConfigDelivered("a", "sha256:c1")
+	ack(appconfig.ConfigAck{Host: "a"})
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the config attempt's ack was never written")
+	}
+	h.install("v2", "a")
+	h.pass()
+	waitFor(t, "the release attempt, admitted while the ack writer blocks", func() bool { return h.servingAll("v2", "a") })
+}
+
+// Task 11 rule 2 (Astra R1 Flag triage T10): the failing pointer a wake's
+// plan reads runs under the wake's context. A store read that never answers
+// ends when the wake is cancelled, and the plan goes on with no PromotedAt
+// (the failure's own time stands in, the safe direction).
+func TestABlockedPointerReadEndsWithTheWake(t *testing.T) {
+	h := newHarness(t, "a")
+	h.stage("v2")
+	h.install("v2", "a")
+	reading := make(chan struct{})
+	var once sync.Once
+	h.m.d.Pointer = func(ctx context.Context, _, _, _ string) (*release.ChannelPointer, error) {
+		once.Do(func() { close(reading) })
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	plans := make(chan activator.WakePlan, 1)
+	go func() { plans <- h.m.Plan(ctx, h.rows.get("a")) }()
+	<-reading
+	cancel()
+	select {
+	case p := <-plans:
+		if !p.FirstWake || !p.FailedUnder.IsZero() {
+			t.Fatalf("plan %+v: want the first wake of v2 with no PromotedAt", p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the plan's pointer read outlived the wake's context")
+	}
+}
+
+// Task 11 Corrections (Task 5 review; spec §8.6): a planned agent restart
+// stops the activator first, which cancels a swap mid-flight, and then joins
+// the scheduler. Close returns only once that attempt's done() has written
+// its outcome (here the hold-ran marker of the hold build that ran) and
+// ended its intent, so the restart reconciles nothing. After Close no
+// attempt is admitted.
+func TestCloseJoinsAnAttemptCancelledByShutdown(t *testing.T) {
+	h := newHarness(t, "a")
+	dir := h.onDisk()
+	h.swap = "hold"
+	h.stage("v2", "v3")
+	gate := h.act.hold("a")
+	h.act.outcome = func(activator.Attempt) activator.SwapOutcome {
+		time.Sleep(200 * time.Millisecond) // the swap winding down after its entry stopped
+		return activator.SwapAbandoned
+	}
+	h.act.executed = func(activator.Attempt, activator.SwapOutcome) bool { return true } // the hold build ran
+	h.install("v2", "a")
+	h.pass()
+	waitFor(t, "the hold swap to start", func() bool { _, s, _ := h.act.snapshot(); return len(s) == 1 })
+	if n := len(fileOf(t, dir).Intents); n != 1 {
+		t.Fatalf("%d intents on disk while the swap runs, want 1", n)
+	}
+	close(gate) // svc.Shutdown stops the entry under the swap
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	h.m.Close(ctx)
+	f := fileOf(t, dir)
+	if len(f.Intents) != 0 {
+		t.Fatalf("intents %+v on disk after Close: a restart would reconcile the attempt as a failure", f.Intents)
+	}
+	if mk, ok := f.HoldRan["a"]; !ok || mk.Build != "v2" {
+		t.Fatalf("hold-ran markers %+v after Close, want a's for v2: the attempt's outcome", f.HoldRan)
+	}
+	h.advance(time.Hour)
+	h.install("v3", "a")
+	h.pass()
+	time.Sleep(100 * time.Millisecond)
+	if _, s, _ := h.act.snapshot(); len(s) != 1 {
+		t.Fatalf("swaps started %v: an attempt was admitted after Close", s)
+	}
+}
+
+// Task 10 review minor (1), restored in Task 11: the pointer pass requeues a
+// cleared build at once, before it reads the app's next channel, as the
+// armed pass did before the pointer work was shared (onCleared). Both
+// channels re-sign v2, so the second read always follows a clear.
+func TestAPointerClearRequeuesBeforeTheNextChannelIsRead(t *testing.T) {
+	h := newHarness(t, "a", "b")
+	h.stage("v2")
+	rb := h.rows.get("b")
+	rb.Channel = "beta"
+	h.rows.put(rb)
+	h.book.Record(FailureRecord{Account: "bab", App: "blog", Build: "v2", Host: "c", PromotedAt: promotedAt, At: t0})
+	h.install("v2", "a", "b")
+	h.pass()
+	h.pointer("stable", "v2", promotedAt.Add(time.Minute))
+	h.pointer("beta", "v2", promotedAt.Add(time.Minute))
+	var reads atomic.Int32
+	var requeuedLate atomic.Bool
+	h.mu.Lock()
+	h.pointerHook = func() {
+		if reads.Add(1) != 2 {
+			return
+		}
+		h.m.mu.Lock()
+		n := len(h.m.retried)
+		h.m.mu.Unlock()
+		if n == 0 {
+			requeuedLate.Store(true)
+		}
+	}
+	h.mu.Unlock()
+	h.advance(pointerReadEvery)
+	h.pass()
+	if reads.Load() != 2 {
+		t.Fatalf("%d pointer reads, want 2 (stable and beta)", reads.Load())
+	}
+	if requeuedLate.Load() {
+		t.Fatal("the cleared build was requeued only after every channel was read")
+	}
+	waitFor(t, "every host on v2", func() bool { return h.servingAll("v2", "a", "b") })
+}
+
+// Task 11 Corrections (plan review #10): acks are ordered at the transition.
+// The writer keeps one pending ack per host, the newest by sequence; an older
+// one is dropped, never written after a newer one; hosts are written in the
+// order they were first queued; each write is bounded by ackWriteBound.
+func TestAcksAreWrittenNewestLastPerHost(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := newAckWriter(ctx, func(string, ...any) {})
+	var mu sync.Mutex
+	var got []string
+	write := func(tag string) func(context.Context) {
+		return func(ctx context.Context) {
+			if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > ackWriteBound {
+				t.Errorf("ack %s written with deadline %v (%v), want at most ackWriteBound", tag, dl, ok)
+			}
+			mu.Lock()
+			got = append(got, tag)
+			mu.Unlock()
+		}
+	}
+	entered, block := make(chan struct{}), make(chan struct{})
+	first := write("a1")
+	w.submit("a", ackJob{seq: 1, write: func(ctx context.Context) { close(entered); <-block; first(ctx) }})
+	<-entered
+	w.submit("a", ackJob{seq: 3, write: write("a3")})
+	w.submit("a", ackJob{seq: 2, write: write("a2")}) // older than the pending a3
+	w.submit("b", ackJob{seq: 4, write: write("b4")})
+	w.submit("a", ackJob{seq: 5, write: write("a5")}) // replaces a3, keeps a's place
+	close(block)
+	waitFor(t, "three writes", func() bool { mu.Lock(); defer mu.Unlock(); return len(got) == 3 })
+	w.submit("a", ackJob{seq: 2, write: write("a2-late")}) // older than one written
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"a1", "a5", "b4"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("written %v, want %v", got, want)
+	}
+}
+
+// Task 11 Corrections (spec §8.6): Close also joins a wake event under way.
+// A terminal OnGen writes the wake's outcome and ends its intent; Close does
+// not return while it is still running.
+func TestCloseWaitsForAnOnGenUnderWay(t *testing.T) {
+	h := newHarness(t, "a")
+	h.pass()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	h.rows.mu.Lock()
+	h.rows.setServingHook = func(string) {
+		once.Do(func() { close(entered); <-release })
+	}
+	h.rows.mu.Unlock()
+	g, _ := h.act.Current("a")
+	go h.m.OnGen(activator.GenEvent{Kind: activator.GenSettled, Route: h.rows.get("a"), Gen: g, FirstWake: true})
+	<-entered
+	closed := make(chan struct{})
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		h.m.Close(ctx)
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while a wake event was still being recorded")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return once the wake event finished")
+	}
+}
+
+// Task 11 Corrections: closing the writer writes what is pending, each
+// write still bounded, and an ack submitted after it is dropped.
+func TestClosingTheAckWriterWritesWhatIsPending(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := newAckWriter(ctx, func(string, ...any) {})
+	var mu sync.Mutex
+	var got []string
+	write := func(tag string) func(context.Context) {
+		return func(context.Context) { mu.Lock(); got = append(got, tag); mu.Unlock() }
+	}
+	entered, block := make(chan struct{}), make(chan struct{})
+	w.submit("a", ackJob{seq: 1, write: func(context.Context) { close(entered); <-block }})
+	<-entered
+	w.submit("b", ackJob{seq: 2, write: write("b2")})
+	w.submit("c", ackJob{seq: 3, write: write("c3")})
+	go func() { time.Sleep(50 * time.Millisecond); close(block) }()
+	cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer ccancel()
+	w.close(cctx)
+	w.submit("d", ackJob{seq: 4, write: write("d4")})
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(got, ",") != "b2,c3" {
+		t.Fatalf("written %v, want b2 and c3 written before close returned, and nothing after", got)
+	}
+}
+
+// joinCount is Close's count of operations under way (test-only).
+func (m *Manager) joinCount() int {
+	m.joinMu.Lock()
+	defer m.joinMu.Unlock()
+	return m.inflight
+}
+
+// Task 11 fix round 1, review finding 1 (spec §8.6): a wake already past
+// doWake's context check when the activator's Shutdown begins can still plan
+// and write its intent. Its terminal event (afterWake's, here a refusal at
+// its lease: nothing ran) reaches OnGen only after svc.Shutdown has
+// returned, because Shutdown waits for e.ready and afterWake runs after it.
+// Close waits for that event, so the wake's End is on disk when Close
+// returns, and the next agent reconciles nothing.
+func TestCloseJoinsAPlannedWakeWhoseEventArrivesAfterShutdown(t *testing.T) {
+	h := newHarness(t, "a")
+	dir := h.onDisk()
+	h.stage("v2")
+	h.registerThenInstall("v2", "a")
+	h.wakeHost("a")
+	p := h.m.Plan(context.Background(), h.rows.get("a"))
+	if !p.FirstWake || p.Boot.Version != "v2" {
+		t.Fatalf("plan %+v: want a first wake of v2", p)
+	}
+	if _, ok := fileOf(t, dir).Intents["a"]; !ok {
+		t.Fatal("no intent on disk after the plan")
+	}
+	rt := h.rows.get("a")
+	go func() {
+		time.Sleep(200 * time.Millisecond) // afterWake, after Shutdown saw e.ready close
+		h.m.OnGen(activator.GenEvent{Kind: activator.GenCancelled, Route: rt, Mode: p.Mode, FirstWake: true,
+			Token: p.Token, ConfigRev: p.ConfigRev})
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	h.m.Close(ctx)
+	if f := fileOf(t, dir); len(f.Intents) != 0 {
+		t.Fatalf("intents %+v on disk after Close: a restart would reconcile the wake as a failure", f.Intents)
+	}
+}
+
+// Task 11 fix round 1, review finding 1: a planned wake is counted from the
+// intent its plan wrote until the one event that ends that intent, whatever
+// its kind; a plan that wrote no intent is never counted; and an event
+// delivered twice, or one for a wake that wrote nothing, never takes the
+// count below what is still under way.
+func TestAPlannedWakeIsCountedUntilItsIntentEnds(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (*harness, string, activator.WakePlan) {
+		h := newHarness(t, "a")
+		dir := h.onDisk()
+		h.stage("v2")
+		h.registerThenInstall("v2", "a")
+		h.wakeHost("a")
+		p := h.m.Plan(ctx, h.rows.get("a"))
+		if !p.FirstWake || p.Boot.Version != "v2" {
+			t.Fatalf("plan %+v: want a first wake of v2", p)
+		}
+		if n := h.m.joinCount(); n != 1 {
+			t.Fatalf("count %d after a plan that wrote its intent, want 1", n)
+		}
+		return h, dir, p
+	}
+	ev := func(p activator.WakePlan, h *harness, kind activator.GenEventKind, first, ran bool) activator.GenEvent {
+		e := activator.GenEvent{Kind: kind, Route: h.rows.get("a"), Gen: activator.Gen{N: 3, Build: "v2", Digest: "sha-v2"},
+			Mode: p.Mode, FirstWake: first, Token: p.Token, ConfigRev: p.ConfigRev, Executed: ran}
+		if kind == activator.GenFailed || kind == activator.GenFellBack {
+			e.Failed = p.Boot
+		}
+		if kind == activator.GenFellBack {
+			e.Gen = activator.Gen{N: 4, Build: "v1", Digest: "sha-v1"}
+		}
+		return e
+	}
+	type step struct {
+		kind  activator.GenEventKind
+		first bool
+		ran   bool
+		count int // the count once the event has returned
+	}
+	for _, tc := range []struct {
+		name  string
+		steps []step
+	}{
+		{"settled", []step{{activator.GenHealthy, true, false, 1}, {activator.GenSettled, true, false, 0}}},
+		{"failed", []step{{activator.GenFailed, true, false, 0}}},
+		{"fell back", []step{{activator.GenFellBack, true, false, 0}}},
+		{"refused at its lease", []step{{activator.GenCancelled, true, false, 0}}},
+		{"stopped in its observation", []step{{activator.GenHealthy, true, false, 1}, {activator.GenCancelled, true, true, 0}}},
+		{"the good build booted untried", []step{{activator.GenHealthy, false, false, 0}}},
+		{"its terminal event twice", []step{{activator.GenCancelled, true, false, 0}, {activator.GenCancelled, true, false, 0}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, dir, p := setup(t)
+			for i, s := range tc.steps {
+				h.m.OnGen(ev(p, h, s.kind, s.first, s.ran))
+				if n := h.m.joinCount(); n != s.count {
+					t.Fatalf("after event %d (%s): count %d, want %d", i, s.kind, n, s.count)
+				}
+			}
+			if _, stands := fileOf(t, dir).Intents["a"]; stands {
+				t.Fatal("the intent stands after its terminal event")
+			}
+		})
+	}
+	t.Run("a replaced wake and its replacement each end once", func(t *testing.T) {
+		h, _, old := setup(t)
+		cur := h.m.Plan(ctx, h.rows.get("a"))
+		if n := h.m.joinCount(); n != 2 {
+			t.Fatalf("count %d with two planned wakes, want 2", n)
+		}
+		h.m.OnGen(ev(old, h, activator.GenCancelled, true, false))
+		if n := h.m.joinCount(); n != 1 {
+			t.Fatalf("count %d after the replaced wake's event, want 1", n)
+		}
+		h.m.OnGen(ev(cur, h, activator.GenCancelled, true, false))
+		if n := h.m.joinCount(); n != 0 {
+			t.Fatalf("count %d after both events, want 0", n)
+		}
+	})
+	t.Run("a plan whose intent could not be written", func(t *testing.T) {
+		h := newHarness(t, "a")
+		dir := h.onDisk()
+		h.stage("v2")
+		h.registerThenInstall("v2", "a")
+		h.wakeHost("a")
+		readOnly(t, dir)
+		p := h.m.Plan(ctx, h.rows.get("a"))
+		if p.Refuse != BookUnreadableRefusal {
+			t.Fatalf("plan %+v: want the book refusal", p)
+		}
+		if n := h.m.joinCount(); n != 0 {
+			t.Fatalf("count %d after a plan that wrote nothing, want 0", n)
+		}
+		h.m.OnGen(activator.GenEvent{Kind: activator.GenCancelled, Route: h.rows.get("a"), FirstWake: true, Token: p.Token})
+		if n := h.m.joinCount(); n != 0 {
+			t.Fatalf("count %d after an event for a wake that wrote nothing, want 0", n)
+		}
+	})
+	t.Run("a plan refused while the attempt's intent stands", func(t *testing.T) {
+		h := newHarness(t, "a")
+		h.onDisk()
+		h.stage("v2")
+		h.registerThenInstall("v2", "a")
+		h.wakeHost("a")
+		if err := h.book.Begin("a", Intent{Account: "bab", App: "blog", Build: "v3", Mode: "hold", ID: "a1"}); err != nil {
+			t.Fatal(err)
+		}
+		if p := h.m.Plan(ctx, h.rows.get("a")); p.Refuse == "" {
+			t.Fatalf("plan %+v: want a refusal", p)
+		}
+		if n := h.m.joinCount(); n != 0 {
+			t.Fatalf("count %d after a refused plan, want 0", n)
+		}
+	})
+	t.Run("a plan under way", func(t *testing.T) {
+		h := newHarness(t, "a")
+		h.onDisk()
+		h.stage("v2")
+		h.registerThenInstall("v2", "a")
+		h.wakeHost("a")
+		entered, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		h.mu.Lock()
+		h.demandHook = func(ver string) {
+			if ver == "v2" {
+				once.Do(func() { close(entered); <-release })
+			}
+		}
+		h.mu.Unlock()
+		planned := make(chan activator.WakePlan, 1)
+		go func() { planned <- h.m.Plan(ctx, h.rows.get("a")) }()
+		<-entered
+		if n := h.m.joinCount(); n != 1 {
+			t.Fatalf("count %d while a plan reads the demand, want 1", n)
+		}
+		closed := make(chan struct{})
+		go func() {
+			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			h.m.Close(cctx)
+			close(closed)
+		}()
+		select {
+		case <-closed:
+			t.Fatal("Close returned while a plan was under way")
+		case <-time.After(100 * time.Millisecond):
+		}
+		close(release)
+		p := <-planned
+		if n := h.m.joinCount(); n != 1 || !p.FirstWake {
+			t.Fatalf("count %d once the plan (%+v) returned, want 1: its wake's", n, p)
+		}
+		h.m.OnGen(ev(p, h, activator.GenCancelled, true, false))
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close did not return once the wake ended")
+		}
+	})
+}

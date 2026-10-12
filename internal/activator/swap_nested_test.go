@@ -26,8 +26,12 @@ type exeControl struct {
 	tiers        []int64            // StartGenExe's memoryMax, per call
 	sidecarTiers []int64            // StartSidecarExe's memoryMax, per call
 	exeErr       error              // what StartGenExe answers, when set
-	stopGens     int                // StopGen calls
-	stopGenErr   error              // what StopGen answers
+	// exeAnswer, when set, is what StartGenExe answers for each staged exe
+	// (in place of exeErr): an empty invocation with no error is a unit
+	// that exited before root observed it.
+	exeAnswer  func(instancectl.StagedExe) (string, error)
+	stopGens   int   // StopGen calls
+	stopGenErr error // what StopGen answers
 }
 
 func (c *exeControl) Start(_ context.Context, _ string, role instancectl.Role, _ int64) (string, error) {
@@ -68,6 +72,9 @@ func (c *exeControl) StartGenExe(_ context.Context, _ string, _ uint64, memoryMa
 	defer c.mu.Unlock()
 	c.got = append(c.got, x)
 	c.tiers = append(c.tiers, memoryMax)
+	if c.exeAnswer != nil {
+		return c.exeAnswer(x)
+	}
 	if c.exeErr != nil {
 		return "", c.exeErr
 	}

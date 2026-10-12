@@ -21,10 +21,12 @@ func (h *harness) sleepHost(host string) {
 // first wake then fails v2, and the cohort-failure transition supersedes h's
 // attempt, which the activator abandons after v2 ran (Executed). Nothing is
 // held down on h: it was superseded, not seen to fail. h stops. Its next
-// wake must not boot v1: v2 may have migrated h's database (spec §6.4). The
-// sibling's record blocks v2 for h, so before the marker the planner sent
-// the wake to the good build. It boots v2 again instead, in hold mode, with
-// nothing behind it.
+// wake must not boot v1: v2 may have migrated h's database (spec §6.4). Nor
+// may it boot v2 (Astra R3 N7): the sibling's record holds v2 for h, which
+// only passed nothing, and the marker lifts no record (spec §8.4 exempts an
+// instance that passed on the build, not one that merely ran it). So h
+// stays down until a retry (`carlos instances retry`, `carlos promote
+// --retry`) or a newer build, and its plan's check refuses both builds.
 func TestASupersededHoldThatRanKeepsTheInstanceOffItsGoodBuild(t *testing.T) {
 	ctx := context.Background()
 	h := newHarness(t, "h", "s")
@@ -66,13 +68,17 @@ func TestASupersededHoldThatRanKeepsTheInstanceOffItsGoodBuild(t *testing.T) {
 	h.sleepHost("h")
 	h.wakeHost("h")
 	p := h.m.Plan(ctx, h.rows.get("h"))
-	if p.Refuse != "" || p.Boot.Version != "v2" || !p.FirstWake || p.Fallback != nil || p.Mode != activator.ModeHold {
-		t.Fatalf("h's plan %+v: want v2 again, a hold first wake with no fallback, never the good v1", p)
+	if p.Refuse != HeldDownRefusal("v2") || p.Boot.StagedPath != "" {
+		t.Fatalf("h's plan %+v: want the wake refused in the hold-down words, neither v2 nor the good v1", p)
 	}
-	if p.Check == nil || p.Check("v2") != nil {
-		t.Fatal("h's check refuses v2, the build its database may now need")
+	// The same rule at the exec, for a plan made before the record landed:
+	// sp's check is the sibling's, so build one for h from a plan that boots
+	// v2 under the marker with no record standing.
+	check := h.m.planCheck(h.rows.get("h"), activator.WakePlan{Boot: sp.Boot, Mode: activator.ModeHold, FirstWake: true})
+	if check("v2") == nil {
+		t.Fatal("h's check lets v2 boot while the sibling's record of it stands")
 	}
-	if p.Check("v1") == nil {
+	if check("v1") == nil {
 		t.Fatal("h's check lets the good v1 boot after the hold build ran")
 	}
 }

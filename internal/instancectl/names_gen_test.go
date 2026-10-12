@@ -121,3 +121,26 @@ func TestUnescapeInvertsEscape(t *testing.T) {
 		}
 	}
 }
+
+// ParseGenKey reads a generation's exe directory name back (Task 15's
+// sweep): it inverts GenKey, for a long host's hashed identifier too, and
+// refuses a host's own directory and every name GenKey never makes.
+func TestParseGenKeyInvertsGenKey(t *testing.T) {
+	for _, host := range []string{"bill-2.example.com", strings.Repeat("a", 60) + ".example.com"} {
+		iid, n, ok := ParseGenKey(GenKey(host, 7))
+		if !ok || iid != provision.InstanceID(host) || n != 7 {
+			t.Errorf("ParseGenKey(GenKey(%q, 7)) = %q, %d, %v", host, iid, n, ok)
+		}
+		if got := GenUnitNameOf(iid, n); got != GenUnitName(host, 7) {
+			t.Errorf("GenUnitNameOf = %q, want %q", got, GenUnitName(host, 7))
+		}
+		if unit, ok := genUnitOfExeKey(GenKey(host, 7)); !ok || unit != GenUnitName(host, 7) {
+			t.Errorf("genUnitOfExeKey(GenKey(%q, 7)) = %q, %v", host, unit, ok)
+		}
+	}
+	for _, bad := range []string{"bill-2.example.com", "@7", "a@0", "a@07", "a@x", "a@", "a@b@7", "a:b@7", "a@7:1", ".@7", "..@7"} {
+		if iid, n, ok := ParseGenKey(bad); ok {
+			t.Errorf("ParseGenKey(%q) = %q, %d, true; want refused", bad, iid, n)
+		}
+	}
+}

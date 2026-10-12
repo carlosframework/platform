@@ -3,6 +3,7 @@ package activator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -406,6 +407,104 @@ func gatedCgroups(t *testing.T, b *ExecBackend, host string, flip func()) string
 	return parent
 }
 
+// workerGateService is a Service over a REAL ExecBackend worker spawn
+// (realWorkerBackend) whose cgroup manager is gatedCgroups' temp-dir
+// subtree: a worker start runs the production preparation (the build's
+// publication, the cgroup and its limits) and its start attempts. It
+// returns the worker's row, the file its build writes its $0 to the moment
+// it runs, and the host's cgroup directory.
+func workerGateService(t *testing.T, flip func()) (*Service, *ExecBackend, registry.Route, string, string) {
+	t.Helper()
+	eb := testExecBackend(t)
+	host := "bot.example.com"
+	out := filepath.Join(t.TempDir(), "argv0")
+	stageArgv0Worker(t, eb, host, "v1", out)
+	dir := gatedCgroups(t, eb, host, flip)
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := New(Config{Bucket: "test-bucket", Idle: time.Hour}, &realWorkerBackend{fakeBackend: &fakeBackend{}, exec: eb}, reg)
+	a.GenerationsFile = release.GenerationsPath(t.TempDir())
+	t.Cleanup(func() { a.Shutdown(context.Background()) })
+	return a, eb, workerRoute(host), out, dir
+}
+
+// Astra R3 §5 item 4 (ruling 206, "park worker launch hook"): a worker
+// start's ownership gate is the cgroup manager's before-start hook, as an
+// instance's is, so it is asked AFTER the cgroup preparation (the host's
+// cgroup and its limits) and before the start. Ownership lost during that
+// preparation starts nothing: no process, no $0 written, nothing placed in
+// the cgroup, the gate's own error back, and the build's pending
+// publication dropped. Before the fix the gate rode the before-exec hook,
+// asked once before the cgroup preparation, and the worker started.
+func TestAWorkerStartIsGatedAfterItsCgroupPreparation(t *testing.T) {
+	var refuse atomic.Bool
+	a, _, rt, out, dir := workerGateService(t, func() { refuse.Store(true) })
+	lost := errors.New("lease renewal failed")
+	var asked atomic.Int32
+	gate := func() error {
+		asked.Add(1)
+		if refuse.Load() {
+			return lost
+		}
+		return nil
+	}
+	p, _, _, err := a.startWorker(context.Background(), rt, nil, nil, gate)
+	if p != nil {
+		_ = p.Stop(context.Background())
+	}
+	if !errors.Is(err, lost) || p != nil {
+		t.Fatalf("startWorker = %v, %v; want no process and the gate's refusal", p, err)
+	}
+	if !refuse.Load() || asked.Load() == 0 {
+		t.Fatalf("the cgroup preparation ran: %v; the gate was asked %d times", refuse.Load(), asked.Load())
+	}
+	time.Sleep(200 * time.Millisecond)
+	if _, err := os.Stat(out); err == nil {
+		t.Fatal("the worker ran after its ownership was lost during the cgroup preparation")
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "cgroup.procs")); err == nil && len(b) != 0 {
+		t.Fatalf("the worker's cgroup was given pid %s after a refusal at its start", b)
+	}
+	if got := readGenerations(t, a.GenerationsFile); len(got[rt.Host]) != 0 {
+		t.Fatalf("generations file %v names a build that never ran", got)
+	}
+}
+
+// The same gate is asked again before the PID-move retry that follows a
+// failed clone3 start (cgroup.StartGated's contract), so ownership lost
+// between the two starts the worker on neither. The temp-dir subtree is no
+// cgroupfs: the clone3-into-cgroup start fails and the manager retries.
+// Before the fix the worker's gate was never asked at a start attempt, and
+// the retry started it.
+func TestAWorkerStartRetryReasksTheGate(t *testing.T) {
+	a, eb, rt, out, _ := workerGateService(t, nil)
+	var asked atomic.Int32
+	eb.launchHook = func(string) { asked.Add(1) }
+	superseded := errors.New("the attempt was superseded")
+	gate := func() error {
+		if asked.Load() >= 2 {
+			return superseded
+		}
+		return nil
+	}
+	p, _, _, err := a.startWorker(context.Background(), rt, nil, nil, gate)
+	if p != nil {
+		_ = p.Stop(context.Background())
+	}
+	if n := asked.Load(); n != 2 {
+		t.Fatalf("the gate was asked %d times at the starts, want twice: the clone3 start and its retry", n)
+	}
+	if !errors.Is(err, superseded) || p != nil {
+		t.Fatalf("startWorker = %v, %v; want no process and the gate's refusal", p, err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if _, err := os.Stat(out); err == nil {
+		t.Fatal("the retry started the worker after its gate refused")
+	}
+}
+
 // Final review wave 2 (F1 completion, Astra round 2 finding 1): a flat
 // staged spawn's exec gate is the cgroup manager's before-start hook, so
 // it is asked AFTER the cgroup preparation (the parent's tier, the child
@@ -497,5 +596,443 @@ func TestTheExecGateIsAskedAtEachCgroupStart(t *testing.T) {
 			t.Fatal("the successor was launched by the retry after its attempt was superseded")
 		}
 		b.prepGone(t, b.gens()[0])
+	})
+}
+
+// liveGate is a LiveExecGate for tests: it records every build it is asked
+// about and refuses the builds in refuse, as a declined box's failure holds
+// would (internal/host).
+type liveGate struct {
+	mu     sync.Mutex
+	asked  []string
+	refuse map[string]bool
+}
+
+var errLiveHeld = errors.New("a failure record holds this build")
+
+func (g *liveGate) gate(_ registry.Route, build string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.asked = append(g.asked, build)
+	if g.refuse[build] {
+		return fmt.Errorf("%w: %s", errLiveHeld, build)
+	}
+	return nil
+}
+
+func (g *liveGate) builds() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.asked)
+}
+
+// repointLive points b's live/<host> at bin, as root's adopt pass does.
+func repointLive(t *testing.T, b *ExecBackend, host, bin string) {
+	t.Helper()
+	tmp := b.liveLink(host) + ".tmp"
+	os.Remove(tmp)
+	if err := os.Symlink(bin, tmp); err != nil {
+		t.Error(err)
+		return
+	}
+	if err := os.Rename(tmp, b.liveLink(host)); err != nil {
+		t.Error(err)
+	}
+}
+
+// flatLiveFixture is a flat row on a real ExecBackend whose live link names
+// v1, with v2 staged beside it. Each build writes its own $0 to out the
+// moment it runs, so a test can tell which bytes were exec'd and by which
+// path.
+func flatLiveFixture(t *testing.T) (b *ExecBackend, rt registry.Route, v1, v2, out string) {
+	t.Helper()
+	b = testExecBackend(t)
+	b.RunDirOverride = t.TempDir()
+	host := "live.example.com"
+	out = filepath.Join(t.TempDir(), "argv0")
+	v2 = stageArgv0Worker(t, b, host, "v2", out)
+	v1 = stageArgv0Worker(t, b, host, "v1", out)
+	rt = registry.Route{Host: host, Kind: "instance", Hibernate: true,
+		DBPath: filepath.Join(b.DataDir, host+".db"), Socket: filepath.Join(b.RunDirOverride, host+".sock")}
+	return b, rt, v1, v2, out
+}
+
+// Task 9 (Astra R1 #6, the R2/R3 declined residuals; plan review #6): on a
+// box that declined CARLOS_SWAP=overlap and honours failure records, the
+// flat live-link spawn resolves live/<host> ONCE, asks LiveExecGate about
+// that build at the launch (after the cgroup's preparation), and execs the
+// staged path it resolved, so a repoint landing between the gate and the
+// exec cannot start a build the gate never saw. A refusal starts nothing.
+// With the gate nil the spawn execs the live link exactly as before.
+func TestALiveExecGateGatesTheFlatLiveLinkSpawn(t *testing.T) {
+	t.Run("gated build is the exec'd build", func(t *testing.T) {
+		b, rt, v1, v2, out := flatLiveFixture(t)
+		g := &liveGate{refuse: map[string]bool{"v2": true}}
+		b.LiveExecGate = g.gate
+		// Root repoints at held v2 after the gate has been asked about v1 and
+		// before the exec.
+		b.launchHook = onCall(1, func() { repointLive(t, b, rt.Host, v2) })
+		p, ver, err := b.spawnChildFrom(context.Background(), rt, rt.Socket, 0, "", cgroup.Limit{})
+		if err != nil {
+			t.Fatalf("spawn = %v", err)
+		}
+		defer p.Stop(context.Background())
+		if got := strings.TrimSpace(waitForFile(t, out, 5*time.Second)); got != v1 {
+			t.Fatalf("$0 = %q, want the staged v1 the gate was asked about (%s)", got, v1)
+		}
+		if ver != "v1" || !slices.Equal(g.builds(), []string{"v1"}) {
+			t.Fatalf("spawn version %q, gate asked %v; want v1 and [v1]", ver, g.builds())
+		}
+	})
+	t.Run("a held build starts nothing", func(t *testing.T) {
+		b, rt, _, v2, out := flatLiveFixture(t)
+		repointLive(t, b, rt.Host, v2)
+		g := &liveGate{refuse: map[string]bool{"v2": true}}
+		b.LiveExecGate = g.gate
+		p, _, err := b.spawnChildFrom(context.Background(), rt, rt.Socket, 0, "", cgroup.Limit{})
+		if p != nil {
+			_ = p.Stop(context.Background())
+		}
+		if !errors.Is(err, errLiveHeld) || p != nil {
+			t.Fatalf("spawn = %v, %v; want no process and the gate's refusal", p, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		if _, err := os.Stat(out); err == nil {
+			t.Fatal("held v2 ran")
+		}
+		if _, err := os.Stat(rt.Socket + ".control"); !os.IsNotExist(err) {
+			t.Fatalf("control socket after a refusal: %v, want it unbound", err)
+		}
+		if !slices.Equal(g.builds(), []string{"v2"}) {
+			t.Fatalf("gate asked %v, want [v2]", g.builds())
+		}
+	})
+	t.Run("no gate is today's spawn", func(t *testing.T) {
+		b, rt, _, _, out := flatLiveFixture(t)
+		p, ver, err := b.spawnChildFrom(context.Background(), rt, rt.Socket, 0, "", cgroup.Limit{})
+		if err != nil {
+			t.Fatalf("spawn = %v", err)
+		}
+		defer p.Stop(context.Background())
+		if got := strings.TrimSpace(waitForFile(t, out, 5*time.Second)); got != b.liveLink(rt.Host) || ver != "v1" {
+			t.Fatalf("$0 = %q, version %q; want today's exec of %s, v1", got, ver, b.liveLink(rt.Host))
+		}
+	})
+}
+
+// Task 9: a nested live-link start asks LiveExecGate about the build the
+// live link names, right before root is asked to start the unit. A refusal
+// asks root for nothing.
+func TestALiveExecGateGatesTheNestedLiveLinkStart(t *testing.T) {
+	ctl := &fakeControl{inv: "inv1"}
+	b, rt := nestedBackend(t, ctl, &fakeUnit{})
+	g := &liveGate{refuse: map[string]bool{"v1": true}}
+	b.LiveExecGate = g.gate
+	_, _, err := b.Start(context.Background(), rt)
+	if !errors.Is(err, errLiveHeld) {
+		t.Fatalf("Start = %v, want the gate's refusal", err)
+	}
+	if strings.Contains(ctl.joined(), "start ") {
+		t.Fatalf("root was asked to start the unit after the gate refused: %q", ctl.joined())
+	}
+	if !slices.Equal(g.builds(), []string{"v1"}) {
+		t.Fatalf("gate asked %v, want [v1]", g.builds())
+	}
+	if _, err := os.Stat(rt.Socket + ".control"); !os.IsNotExist(err) {
+		t.Fatalf("control socket after a refusal: %v, want it unbound", err)
+	}
+}
+
+// Task 9: a worker spawned from the live link (onto nil) asks LiveExecGate
+// about the build it resolved, before its publication and its exec; a
+// refusal publishes and runs nothing. A recycle onto the captured build
+// (onto set) is not a move onto the live link, and is not asked.
+func TestALiveExecGateGatesAWorkerSpawnFromTheLiveLink(t *testing.T) {
+	b := testExecBackend(t)
+	host := "bot.example.com"
+	out := filepath.Join(t.TempDir(), "argv0")
+	v1 := stageArgv0Worker(t, b, host, "v1", out)
+	stageArgv0Worker(t, b, host, "v2", out)
+	g := &liveGate{refuse: map[string]bool{"v2": true}}
+	b.LiveExecGate = g.gate
+	published := 0
+	ctx := withBeforeExec(context.Background(), func(release.StagedIdentity) error { published++; return nil })
+	p, _, err := b.StartWorkerStaged(ctx, workerRoute(host), nil, nil)
+	if p != nil {
+		_ = p.Stop(context.Background())
+	}
+	if !errors.Is(err, errLiveHeld) || p != nil || published != 0 {
+		t.Fatalf("StartWorkerStaged = %v, %v (published %d); want the gate's refusal, nothing published or run", p, err, published)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if _, err := os.Stat(out); err == nil {
+		t.Fatal("held v2 ran as the worker")
+	}
+	sum, err := release.FileSHA256(v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	onto := release.StagedIdentity{Version: "v1", StagedPath: v1, Digest: sum}
+	p, id, err := b.StartWorkerStaged(ctx, workerRoute(host), nil, &onto)
+	if err != nil {
+		t.Fatalf("recycle onto the captured v1 = %v", err)
+	}
+	defer p.Stop(context.Background())
+	if id != onto || strings.TrimSpace(waitForFile(t, out, 5*time.Second)) != v1 {
+		t.Fatalf("recycled %+v, want the captured v1", id)
+	}
+	if !slices.Equal(g.builds(), []string{"v2"}) {
+		t.Fatalf("gate asked %v, want only the live-link spawn's [v2]", g.builds())
+	}
+}
+
+// Task 9 (brief (b)): a declined worker whose live link moves to a held
+// build is not stopped by the sweep's converge. The activator asks the gate
+// before it retires the old child, so a refusal leaves the worker running
+// its current build instead of stopping it into a refused spawn.
+func TestADeclinedWorkerIsNotConvergedOntoAHeldBuild(t *testing.T) {
+	a, b, clk, _, ver := stagedActivator(t)
+	g := &liveGate{refuse: map[string]bool{"v2": true}}
+	a.SetLiveExecGate(g.gate)
+	host := "bot.x.internal"
+	if err := a.WakeWorker(alwaysOnWorkerRoute(host)); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	ver.Store("v2")
+	a.sweepOnce()
+	clk.advance(ConvergeGrace + time.Minute)
+	a.sweepOnce()
+	a.sweepOnce()
+	time.Sleep(100 * time.Millisecond)
+	if calls := b.calls(); len(calls) != 1 || a.entryRespawning(host) {
+		t.Fatalf("spawns %v (respawning %v): the worker was converged onto held v2", calls, a.entryRespawning(host))
+	}
+	if b.lastWorker().Exited() {
+		t.Fatal("the converge stopped the worker serving v1")
+	}
+	if got := a.entrySpawnVersion(host); got != "v1" {
+		t.Fatalf("spawn version %q, want v1", got)
+	}
+	if !slices.Contains(g.builds(), "v2") {
+		t.Fatalf("gate asked %v, want v2 asked", g.builds())
+	}
+	// Once the link names a build the gate allows, the converge runs as
+	// before.
+	ver.Store("v3")
+	a.sweepOnce()
+	clk.advance(ConvergeGrace + time.Minute)
+	a.sweepOnce()
+	waitFor(t, "the converge onto v3", func() bool { return a.entrySpawnVersion(host) == "v3" && !a.entryRespawning(host) })
+}
+
+// Task 9 (brief (c)): a declined worker that crashes while its live link
+// names a held build respawns its captured build, however long the drift
+// lasts: the recycle's converge is refused before anything is stopped.
+func TestADeclinedWorkerCrashRecyclesItsCapturedBuildWhenTheLiveLinkIsHeld(t *testing.T) {
+	a, b, clk, _, ver := stagedActivator(t)
+	a.SetLiveExecGate((&liveGate{refuse: map[string]bool{"v2": true}}).gate)
+	host := "bot.x.internal"
+	if err := a.WakeWorker(alwaysOnWorkerRoute(host)); err != nil {
+		t.Fatalf("WakeWorker: %v", err)
+	}
+	ver.Store("v2")
+	for i := 1; i <= 5; i++ {
+		b.lastWorker().kill()
+		clk.advance(sidecarRestartMax + time.Second)
+		a.sweepOnce()
+		waitForRestart(t, a, b.fakeBackend, host, i+1)
+	}
+	for i, c := range b.calls()[1:] {
+		if c == nil || *c != fakeIdentity("v1") {
+			t.Fatalf("respawn %d asked for %v; want the captured v1 every time", i+1, c)
+		}
+	}
+	if got := a.entrySpawnVersion(host); got != "v1" {
+		t.Fatalf("spawn version %q, want v1", got)
+	}
+}
+
+// Task 9 (brief (c)): a worker with no captured build (a backend without
+// the staged capability) whose live link names a held build is not
+// respawned from it: a crashed one stays down until a wake starts it, and
+// one whose max_run falls due keeps running.
+func TestADeclinedUncapturedWorkerIsNotRespawnedOntoAHeldBuild(t *testing.T) {
+	t.Run("crashed", func(t *testing.T) {
+		a, b, clk, _ := testActivator(t, time.Hour)
+		a.liveVer = func(string) (string, error) { return "v2", nil }
+		a.SetLiveExecGate((&liveGate{refuse: map[string]bool{"v2": true}}).gate)
+		host := "bot.x.internal"
+		if err := a.WakeWorker(alwaysOnWorkerRoute(host)); err != nil {
+			t.Fatalf("WakeWorker: %v", err)
+		}
+		b.lastWorker().kill()
+		for range 3 {
+			a.sweepOnce()
+			clk.advance(sidecarRestartMax + time.Second)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if n := b.workerStarts(); n != 1 || a.entryRespawning(host) {
+			t.Fatalf("workerStarts = %d (respawning %v): respawned onto held v2", n, a.entryRespawning(host))
+		}
+		if !a.Owns(host) {
+			t.Fatal("the entry went: it stays, down, for a wake to start")
+		}
+	})
+	t.Run("max_run", func(t *testing.T) {
+		a, b, clk, _ := testActivator(t, time.Hour)
+		a.liveVer = func(string) (string, error) { return "v2", nil }
+		a.SetLiveExecGate((&liveGate{refuse: map[string]bool{"v2": true}}).gate)
+		host := "bot.x.internal"
+		rt := alwaysOnWorkerRoute(host)
+		rt.MaxRunSeconds = 30
+		if err := a.WakeWorker(rt); err != nil {
+			t.Fatalf("WakeWorker: %v", err)
+		}
+		for range 3 {
+			clk.advance(31 * time.Second)
+			a.sweepOnce()
+		}
+		time.Sleep(100 * time.Millisecond)
+		if n := b.workerStarts(); n != 1 || a.entryRespawning(host) {
+			t.Fatalf("workerStarts = %d (respawning %v): recycled onto held v2", n, a.entryRespawning(host))
+		}
+		if b.lastWorker().Exited() {
+			t.Fatal("the running child was stopped by a recycle the gate refused")
+		}
+	})
+}
+
+// Task 9 fix round 1 (ruling 1): the legacy co-spawned sidecar execs the
+// live link too, and its wake tail, late attachment and the sweep's
+// supervision respawn it while the instance keeps running. On a declined box
+// with the gate set, root's repoint of the link at a held build must not
+// start that build as the sidecar: the start resolves the link (no hash),
+// asks the gate about that build, and execs the path it resolved. A refusal
+// starts nothing (the supervisor's backoff keeps it down). With the gate nil
+// the sidecar execs the link, as before.
+func TestALiveExecGateGatesTheLegacySidecarStart(t *testing.T) {
+	sidecarEnv := func(t *testing.T, b *ExecBackend, rt registry.Route) {
+		t.Helper()
+		if err := os.WriteFile(b.pathsFor(rt).sidecarEnv, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("flat, gated build is the exec'd build", func(t *testing.T) {
+		b, rt, v1, _, out := flatLiveFixture(t)
+		sidecarEnv(t, b, rt)
+		g := &liveGate{refuse: map[string]bool{"v2": true}}
+		b.LiveExecGate = g.gate
+		p, err := b.StartSidecar(context.Background(), rt)
+		if err != nil {
+			t.Fatalf("StartSidecar = %v", err)
+		}
+		defer p.Stop(context.Background())
+		if got := strings.TrimSpace(waitForFile(t, out, 5*time.Second)); got != v1 {
+			t.Fatalf("sidecar $0 = %q, want the staged v1 the gate was asked about (%s)", got, v1)
+		}
+		if !slices.Equal(g.builds(), []string{"v1"}) {
+			t.Fatalf("gate asked %v, want [v1]", g.builds())
+		}
+	})
+	t.Run("flat, a held build starts nothing", func(t *testing.T) {
+		b, rt, _, v2, out := flatLiveFixture(t)
+		sidecarEnv(t, b, rt)
+		repointLive(t, b, rt.Host, v2)
+		b.LiveExecGate = (&liveGate{refuse: map[string]bool{"v2": true}}).gate
+		p, err := b.StartSidecar(context.Background(), rt)
+		if p != nil {
+			_ = p.Stop(context.Background())
+		}
+		if !errors.Is(err, errLiveHeld) || p != nil {
+			t.Fatalf("StartSidecar = %v, %v; want no process and the gate's refusal", p, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		if _, err := os.Stat(out); err == nil {
+			t.Fatal("held v2 ran as the sidecar")
+		}
+	})
+	t.Run("flat, no gate is today's", func(t *testing.T) {
+		b, rt, _, _, out := flatLiveFixture(t)
+		sidecarEnv(t, b, rt)
+		p, err := b.StartSidecar(context.Background(), rt)
+		if err != nil {
+			t.Fatalf("StartSidecar = %v", err)
+		}
+		defer p.Stop(context.Background())
+		if got := strings.TrimSpace(waitForFile(t, out, 5*time.Second)); got != b.liveLink(rt.Host) {
+			t.Fatalf("sidecar $0 = %q, want today's exec of %s", got, b.liveLink(rt.Host))
+		}
+	})
+	t.Run("nested, a held build asks root for nothing", func(t *testing.T) {
+		ctl := &fakeControl{inv: "inv1"}
+		b, rt := nestedBackend(t, ctl, &fakeUnit{})
+		g := &liveGate{refuse: map[string]bool{"v1": true}}
+		b.LiveExecGate = g.gate
+		p, err := b.StartSidecar(context.Background(), rt)
+		if !errors.Is(err, errLiveHeld) || p != nil {
+			t.Fatalf("StartSidecar = %v, %v; want the gate's refusal", p, err)
+		}
+		if strings.Contains(ctl.joined(), "start ") {
+			t.Fatalf("root was asked to start the sidecar after the gate refused: %q", ctl.joined())
+		}
+		if !slices.Equal(g.builds(), []string{"v1"}) {
+			t.Fatalf("gate asked %v, want [v1]", g.builds())
+		}
+	})
+}
+
+// Task 9 fix round 1 (ruling 2): the sweep's drift cycle of an awake
+// instance, or a hibernating worker, stops it so its next wake runs the new
+// build. On a declined box a held build's next wake is refused, so the gate
+// is asked first: a refusal keeps it running and spends no budget. A build
+// the gate allows cycles as before.
+func TestADeclinedSweepDoesNotCycleOntoAHeldBuild(t *testing.T) {
+	t.Run("instance", func(t *testing.T) {
+		a, b, clk, _ := testActivator(t, time.Hour)
+		var ver atomic.Value
+		ver.Store("v1")
+		a.liveVer = func(string) (string, error) { return ver.Load().(string), nil }
+		b.execVerFn = func() string { return ver.Load().(string) }
+		a.SetLiveExecGate((&liveGate{refuse: map[string]bool{"v2": true}}).gate)
+		release, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
+		if err != nil {
+			t.Fatalf("beginRequest: %v", err)
+		}
+		release()
+		ver.Store("v2")
+		a.sweepOnce()
+		clk.advance(ConvergeGrace + time.Second)
+		a.sweepOnce()
+		a.sweepOnce()
+		time.Sleep(50 * time.Millisecond)
+		if a.entryCount() != 1 || b.lastProc().isStopped() {
+			t.Fatal("the sweep stopped an instance serving v1 into a wake onto held v2")
+		}
+		ver.Store("v3")
+		a.sweepOnce()
+		clk.advance(ConvergeGrace + time.Second)
+		a.sweepOnce()
+		waitFor(t, "the cycle onto v3", func() bool { return a.entryCount() == 0 })
+	})
+	t.Run("hibernating worker", func(t *testing.T) {
+		a, b, clk, _ := testActivator(t, time.Hour)
+		var ver atomic.Value
+		ver.Store("v1")
+		a.liveVer = func(string) (string, error) { return ver.Load().(string), nil }
+		b.execVerFn = func() string { return ver.Load().(string) }
+		a.SetLiveExecGate((&liveGate{refuse: map[string]bool{"v2": true}}).gate)
+		host := "bot.x.internal"
+		if err := a.WakeWorker(testWorkerRoute(host)); err != nil {
+			t.Fatalf("WakeWorker: %v", err)
+		}
+		ver.Store("v2")
+		a.sweepOnce()
+		clk.advance(ConvergeGrace + time.Second)
+		a.sweepOnce()
+		a.sweepOnce()
+		time.Sleep(50 * time.Millisecond)
+		if !a.Owns(host) || b.lastWorker().Exited() {
+			t.Fatal("the sweep stopped a worker serving v1 into a wake onto held v2")
+		}
 	})
 }

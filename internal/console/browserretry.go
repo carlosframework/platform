@@ -13,11 +13,18 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 )
 
+// The browser door's answer on a read-only console (apiRetryNoKey's twin).
+const (
+	browserRetryNoKeyTitle = "Retry unavailable"
+	browserRetryNoKey      = "No signing key on this host, so this console cannot request a retry."
+)
+
 // handleInstanceRetry is the instance page's Retry (spec §9.2): the browser
 // twin of `carlos instances retry`, shaped like the restart action: session,
 // CSRF, the byte-identical 404, a confirmation page, then the write. It
 // reads and writes through the CLI door's helpers (retryHostBuild,
-// requestHostRetry), so the two cannot disagree about what is held.
+// requestHostRetry), so the two cannot disagree about what is held, and
+// both sign the same grant.
 func (s *Server) handleInstanceRetry(w http.ResponseWriter, r *http.Request) {
 	addr, raw, acct, role, ok := s.account(w, r)
 	if !ok {
@@ -38,6 +45,12 @@ func (s *Server) handleInstanceRetry(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if s.cfg.Key == nil {
+		// A retry is a grant the root key signs (spec §11): a read-only
+		// console asks nothing, not even the confirmation.
+		s.renderMessage(w, r, http.StatusServiceUnavailable, browserRetryNoKeyTitle, browserRetryNoKey)
+		return
+	}
 	back := "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app) + "/instances/" + url.PathEscape(host)
 	flash := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
@@ -45,7 +58,7 @@ func (s *Server) handleInstanceRetry(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	build, err := s.retryHostBuild(ctx, acct, app, host)
+	held, err := s.retryHostBuild(ctx, acct, app, host)
 	switch {
 	case errors.Is(err, errRetryNoRecord):
 		http.NotFound(w, r)
@@ -58,7 +71,7 @@ func (s *Server) handleInstanceRetry(w http.ResponseWriter, r *http.Request) {
 		flash("err", swapCopy.RetryFailed)
 		return
 	}
-	fill := strings.NewReplacer("{host}", host, "{build}", build)
+	fill := strings.NewReplacer("{host}", host, "{build}", held.build)
 	if !confirmed(r) {
 		s.renderConfirm(w, r, addr, raw, acct, role, app, &ConfirmView{
 			Action: r.URL.Path, Fields: [][2]string{{"csrf", raw}}, CancelURL: back,
@@ -71,7 +84,7 @@ func (s *Server) handleInstanceRetry(w http.ResponseWriter, r *http.Request) {
 		flash("err", swapCopy.RetryLimited)
 		return
 	}
-	if _, err := s.requestHostRetry(ctx, acct.Sqid, app, host); err != nil {
+	if _, err := s.requestHostRetry(ctx, acct.Sqid, app, host, held); err != nil {
 		log.Printf("console: browser retry %s/%s/%s: %v", acct.Sqid, app, host, err)
 		flash("err", swapCopy.RetryFailed)
 		return

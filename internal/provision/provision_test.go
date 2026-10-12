@@ -404,6 +404,30 @@ func TestManifestRoundTrip(t *testing.T) {
 	}
 }
 
+// Astra plan 6 R3: the deploy watch must know when the list it was handed is
+// not the whole app, so a record that cannot be read is named, not dropped
+// silently.
+func TestListRecordsCompleteNamesTheSkippedHost(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	rec := Record{Schema: 1, Host: "a.example.com", Slug: "a", App: "app", Account: "acct", Channel: "stable", CreatedAt: time.Now().UTC()}
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatalf("CreateRecord: %v", err)
+	}
+	if _, err := s.Put(ctx, RecordKey("acct", "app", "b.example.com"), []byte("not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+	recs, truncated, skipped, err := ListRecordsComplete(ctx, s, "acct", "app", 10)
+	if err != nil || truncated || len(recs) != 1 || len(skipped) != 1 || skipped[0] != "b.example.com" {
+		t.Fatalf("recs %d truncated %v skipped %v err %v", len(recs), truncated, skipped, err)
+	}
+	// ListRecords is the same list without the skipped names.
+	recs, truncated, err = ListRecords(ctx, s, "acct", "app", 10)
+	if err != nil || truncated || len(recs) != 1 {
+		t.Fatalf("ListRecords: recs %d truncated %v err %v", len(recs), truncated, err)
+	}
+}
+
 func TestListRecords(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())

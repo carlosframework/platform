@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"strings"
 	"testing"
@@ -193,5 +194,31 @@ func TestMemberSafeWakeReasonHidesTheClaimsAdmissionWrapper(t *testing.T) {
 		if strings.Contains(got, "claims admission") {
 			t.Errorf("%s: the admission wrapper reached a member: %q", tc.name, got)
 		}
+	}
+}
+
+// Amadan #272: a wake refused because the host's parent cgroup holds a
+// process directly reads to a member as the maintenance fence's approved
+// text, not as cgroup detail.
+func TestMemberSafeWakeReasonHidesALegacyParentRefusal(t *testing.T) {
+	err := fmt.Errorf("h.example.com: %w: h.example.com holds 2 process(es)", cgroup.ErrLegacyParentPopulated)
+	got := memberSafeWakeReason(err)
+	if got != memberSafeWakeReason(ErrFenced) || strings.Contains(got, "cgroup") || strings.Contains(got, "process") {
+		t.Errorf("member reason = %q, want the fence text alone", got)
+	}
+}
+
+// Amadan #272, Task 19: a wake refused because its cgroup took cgroup.kill
+// and could not be made fresh reads to a member as the maintenance fence's
+// approved text, not as cgroup detail. Nothing of the build ran, so the
+// wake is never one that may have started (startMayHaveRun).
+func TestMemberSafeWakeReasonHidesAKilledCgroupRefusal(t *testing.T) {
+	err := fmt.Errorf("%w: /sys/fs/cgroup/x/carlos-exec@h.example.com: device or resource busy", cgroup.ErrKilledCgroupKept)
+	got := memberSafeWakeReason(err)
+	if got != memberSafeWakeReason(ErrFenced) || strings.Contains(got, "cgroup") || strings.Contains(got, "busy") {
+		t.Errorf("member reason = %q, want the fence text alone", got)
+	}
+	if startMayHaveRun(nil, err) {
+		t.Error("a start refused for a killed cgroup counted as one that may have run")
 	}
 }

@@ -3,7 +3,7 @@
 // routes for, read the app's retention record from the bucket and delete
 // what release.PruneEligible says is safe — protecting, on top of the
 // bucket-derived safety list, the versions THIS box's registry still
-// records as adopted or previous. Boxes race each other harmlessly: every
+// records as adopted, previous or good (the fallback). Boxes race each other harmlessly: every
 // delete is idempotent by store contract.
 //
 // Hosted-apps-only is a ruling, not an accident: an app with routes on no
@@ -43,6 +43,16 @@ func retentionPass(ctx context.Context, store release.Store, pub ed25519.PublicK
 		}
 		if rt.PrevVersion != "" {
 			pins[k][rt.PrevVersion] = true
+		}
+		// The good build is a planned wake's fallback (zero-downtime spec
+		// §8.5), and it can be neither Version nor PrevVersion once two
+		// releases have failed in a row. Pruned, the fallback has no artifact
+		// exactly when a failed release needs it (zdd-readiness Task 13,
+		// Astra R1 T12). Pinned whatever CARLOS_SWAP says, the plan's
+		// authorized flag-off exception: keeping one more version is the
+		// cheap side of the trade.
+		if rt.GoodVersion != "" {
+			pins[k][rt.GoodVersion] = true
 		}
 	}
 	for k, protected := range pins {

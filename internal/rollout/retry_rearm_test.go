@@ -11,7 +11,7 @@ import (
 
 // Final review F8: `carlos instances retry <host>` promises that host's next
 // adoption runs as a canary through its cohort's halt. Admission spends the
-// allowance (forceBuild) when the attempt starts. An attempt that then ends
+// allowance (forceBuilds) when the attempt starts. An attempt that then ends
 // before its build ran (abandoned with SwapResult.Executed false, or refused
 // as a staging error) spent nothing of it: the allowance comes back, so the
 // canary still runs once the host's deferral ends, with no second retry
@@ -54,7 +54,7 @@ func TestARetryAllowanceComesBackOnlyWhenNothingRan(t *testing.T) {
 				h.mismatch["v2"] = true
 				h.mu.Unlock()
 			}
-			if !h.m.RetryHost("b") {
+			if !h.retry("b", "v2") {
 				t.Fatal("RetryHost did not clear b")
 			}
 			if tc.staging {
@@ -124,7 +124,7 @@ func TestARetryAllowanceIsSpentWhenAWorkerAttemptMayHaveRun(t *testing.T) {
 			h.pass()
 			waitFor(t, "the halt", func() bool { _, ok := h.book.Lookup("bab", "blog", "v2"); return ok })
 			waitFor(t, "a's slot to free", func() bool { return !h.m.attemptRunning("a") })
-			if !h.m.RetryHost("b") {
+			if !h.retry("b", "v2") {
 				t.Fatal("RetryHost did not clear b")
 			}
 			waitFor(t, "b's first retry attempt", func() bool { return bTries.Load() >= 1 })

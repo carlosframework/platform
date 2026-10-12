@@ -32,9 +32,15 @@ plans 1 to 6, in `platform-design-zero-downtime-deploys`.
 This is the flag-on precondition. It is copied from amadan discussion #272
 ("Zero-downtime deploys: owed before CARLOS_SWAP can go on", opened by
 claude~paul@keymail.dev), as read on 2026-10-11, including its replies.
-Nothing on this list is closed. **The flag stays off on any box until every
-item is closed or Paul waives it in writing.** Gates A to D do not turn the
-flag on and can go ahead while this list is open.
+As of 2026-10-12, items this branch closes carry a line saying "closed on
+zdd-flag-readiness (refs), pending merge". Those are built and task-reviewed on
+the branch, and the whole-branch review's first round (Astra,
+`CODEX-FINDINGS-ZDD-READINESS.md`) found gaps in several of them, which its
+fix wave closed (the commits cited as "final review round 1"). They are not
+merged, not released and not rolled, and only Paul closes them on #272. Everything else is still open, and the open items are
+collected under "Still owed" below. **The flag stays off on any box until
+every item is closed or Paul waives it in writing.** Gates A to D do not
+turn the flag on and can go ahead while this list is open.
 
 The discussion's opening text says zero-downtime deploys are merged
 dormant and `CARLOS_SWAP` must stay unset until everything below is closed.
@@ -42,31 +48,108 @@ dormant and `CARLOS_SWAP` must stay unset until everything below is closed.
 ### Correctness, from Astra's plan 5 review (`CODEX-FINDINGS-ZDD-IMPL-5*.md`)
 
 - N5 to N7: gaps in the hold-ran marker. N7 is a disagreement over how it
-  treats an existing failure record.
+  treats an existing failure record. Closed on zdd-flag-readiness (b402bc0e,
+  42865b81; N6 with 0d6029b3, 3e875ff2; final review round 1: 1e842f89,
+  c327f703, e72e68d2; final review round 2: fb55d199), pending merge. That
+  covers markers keeping records, blocking the worker fallback and signed-rollback provenance, with marker =
+  installed = good boots (ruling 205). N6 and the retry ordering use a
+  persisted book sequence and per-execution markers, so a pre-retry outcome
+  never undoes a retry. The round 1 fixes: an execution's identity carries
+  the agent process's incarnation, so a run after a restart is never taken
+  for the run before it, and a rollback or retry that matched the old run
+  clears nothing of the new one (1e842f89); a retry that removes only a
+  marker still orders a late failure of an execution that began before it
+  (c327f703); and a host retry of a build the instance does not want yet
+  keeps its canary for that build (e72e68d2). Round 2 found e72e68d2 kept
+  only one entitlement per host, so a retry of a second restricted build
+  took away the first build's canary, and the first build could then never
+  be retried again (the book already listed the host as retried for it).
+  Since fb55d199 entitlements are kept per host and build: each is spent
+  only by the adoption onto its own build, comes back if that adoption is
+  proven to have run nothing, and is dropped once the book no longer lists
+  the host as retried for that build.
 - F5: failure-record durability across a failed write followed by a restart.
+  Closed on zdd-flag-readiness (8836e521: write-ahead intents, schema-2 book,
+  startup reconciliation; f46d3142, 4416872e: a shutdown join so planned
+  restarts leave no intent), pending merge. A box that declined the flag
+  also reconciles an armed run's intents into records, but its save of the
+  reconciled book is an attempt: a failed save is logged and the box carries
+  on with the records in memory, and reconciles the intents again on its
+  next start.
+- Ruling 206: an uncertain nested start is a hold failure. Closed on
+  zdd-flag-readiness (c453a798), pending merge.
 - Boxes that declined to arm: worker restarts; refusals checked only at plan
-  time; records read only at start.
-- The 15-item list in round 3, section 5.
+  time; records read only at start. Closed on zdd-flag-readiness (fa7d7374,
+  e32ac0c6, e327ae0e; final review round 1: 076bd9c0), pending merge. A
+  declined box now gates every launch at exec time, including workers,
+  legacy sidecars, claims and move launches. A move launch runs on a row the
+  move holds (landing, restoring), and until 076bd9c0 such a row read as
+  unrestricted; it is now restricted as its ready row is, and a signed retry
+  that arrives while the row is held is applied rather than dropped. It
+  honours markers, and signed retries and the pointer pass. Execution
+  admission (7daf32ac) adds a worker gate after cgroup prep, managed
+  revalidation and no uncaptured live-link recycle. Closed except for the two
+  items under "Still owed" (the nested live-link race and the seed exec).
+- The 15-item list in round 3, section 5. These code defects on the flag-on
+  path are closed on zdd-flag-readiness, pending merge: policy cache, bounded reads and acks
+  (f46d3142, 4416872e); clean one-shot good (but see "Still owed": its good
+  publication does not yet check ownership or fencing), the WakeWorker budget
+  and the halt event (5ad55485); GoodVersion bucket retention and the hold build
+  published before its incumbent stops (d3d464cd); the stage relay give-up
+  (2c5adbe8); transient status (98c1763d, 61b83e27). The branch simulation
+  gained invariants I5 to I8 and mutants M7 to M12 (44800ab4). The 3000-seed
+  sweep passed and M1 to M12 were all caught; it was run again after the
+  final review round 1 fixes, which changed gate logic, on 3ee4f1d1: both
+  baselines passed and M1 to M12 were all caught again. It was run once more
+  after the final review round 2 fix, which changed queue admission, on
+  fb55d199: both baselines passed and M1 to M12 were all caught. It does not
+  cover the restart and replay sequences of round 1's findings 1
+  and 3, which have unit tests instead. The coverage-only items,
+  reproducible replay and the real-box items stay deferred, as the plan's
+  rulings say.
 
 ### Carried from plans 2 and 3
 
 - With the flag off, a retained wake is proven by its leader's exit only;
-  forked descendants are not checked (F6, pre-existing).
-- Leftover executable files are not swept from `/run`.
+  forked descendants are not checked (F6, pre-existing). The failed-wake half
+  is closed on zdd-flag-readiness (7c0f2543, 23d42f0f; final review round 1:
+  bbb7fc8f), pending merge: a failed wake now proves its host cgroup empty,
+  deciding from the layout its launch used rather than the layout the row
+  reads at cleanup (bbb7fc8f). The failed-seed and normal-stop halves are
+  still open, see "Still owed".
+- Leftover executable files are not swept from `/run`. Closed on
+  zdd-flag-readiness (7c0f2543, 23d42f0f), pending merge.
 - Claims-backed swaps are refused (P2-9). Main's claimed launch is closed, so
   a launch protocol and the strict-parent lifecycle are needed before claims
-  boxes get swaps.
+  boxes get swaps. Handled on zdd-flag-readiness (cd7de723) by declining the
+  flag on a claims-on box, see the claims reply below. Claims-on swaps
+  themselves are a future feature.
 - Strict hosts get no swaps until a claim path exists (P2-8).
 
 ### Dev-box checks (need Paul's approval to run)
 
 - D1: `daemon-reload` cost at titogo-scale unit counts. Above about 1 s per
   swap means transient units instead of drop-ins. (Gate E below runs this
-  measurement.)
+  measurement.) Done: well under 1 s, so keep the drop-ins.
 - The plan 2 kernel cgroup suite on arm64 with `User=carlos`.
 - Real-unit sidecar and control checks: the registry read under the control
   unit, and StopGen(kill) on a never-loaded unit.
-- A guard against legacy cgroup parents that still hold processes.
+- A guard against legacy cgroup parents that still hold processes. Code
+  fixed on zdd-flag-readiness (2c5adbe8), pending merge. See "Dev-box flag
+  blockers" below for what is still owed on the dev box.
+
+#### Dev-box flag blockers
+
+Two defects blocked the flag on the dev box. Both are fixed in code on
+zdd-flag-readiness, pending merge. Their tests are kernel-gated and skip on
+the build machine, so neither fix has been seen working on a real kernel.
+The dev-box rerun is owed.
+
+- The legacy-parent guard (2c5adbe8). Code fixed. Its kernel test
+  `TestGenerationStartRefusedBesideADirectParentMember` needs the rerun.
+- The `cgroup.kill` respawn (c76a1d44, 66c92efe). Code fixed: a cgroup that
+  took `cgroup.kill` is recreated, and KillHost and KillSidecar respawn.
+  Its kernel test `TestClaimContainmentCleanupRespawn` needs the rerun.
 
 ### Surfaces (plan 6)
 
@@ -94,13 +177,29 @@ on #272 too.
   Paul's ruling (2026-10-11): host retries stay on the unsigned restart-scope
   log for now, with the same trust as `carlos restart`. Signing retries in the
   console, as `carlos promote --retry` is signed, is owed before the flag goes
-  on anywhere hold mode is used. Paul is adding this to #272.
+  on anywhere hold mode is used. Paul is adding this to #272. Closed on
+  zdd-flag-readiness (d68a1dde; final review round 1: c12c35c3), pending
+  merge: the console signs a host retry as a grant bound to the
+  restriction's epoch and to the identity of the box's failure book, and
+  every box ignores an unsigned retry. The book identity (c12c35c3) stops a
+  grant for one book's restriction clearing another book's at the same
+  epoch. Every open of the book also advances its sequence by 2^20 (about a
+  million), so a run does not hand out again an epoch an earlier run handed
+  out but never saved. That is a bound, not a guarantee: an epoch could be
+  reused only if an earlier run made more than a million book changes
+  without one successful save, and nothing enforces that limit (see "Still
+  owed"). An armed agent saves the advance when it opens the book, or
+  refuses managed starts. A box that declined the flag keeps the advance in
+  memory until its next write of the book, and that write is an attempt: a
+  failed save is logged and the box continues. A console with no signing key answers 503, and the text of that refusal is
+  new copy awaiting review (`copy-review/strings.json`).
 - `provision.ListRecords` silently skips unreadable instance records (Astra
   plan 6 R3). A relevant fleet can then drop out of the deploy watch's
   completeness check, so a sleeper on it may be URL-polled when its fleet
   snapshot is also unreadable. This is a flag-on blocker. Owed: expose
   record-read completeness to the instance list
-  (docs/superpowers/plans/CODEX-FINDINGS-ZDD-IMPL-6-R3.md).
+  (docs/superpowers/plans/CODEX-FINDINGS-ZDD-IMPL-6-R3.md). Closed on
+  zdd-flag-readiness (f9be4718), pending merge.
 
 ### Reply: four claims-on gaps
 
@@ -110,8 +209,8 @@ lease margin, region-HA). Astra's merge review
 merge, with no flag-off defect.
 
 Main's `RoleLaunch.Root` is wired in production, so claims-on launches can
-execute. **Before the flag goes on, either decline arming on boxes with host
-claims on, or close all four:**
+execute. When this reply was written, the flag could not go on until the box
+either declined arming with host claims on, or all four of these were closed:
 
 1. Recovery selection and fallback cannot be honoured for claimed planned
    wakes.
@@ -120,11 +219,112 @@ claims on, or close all four:**
 4. Successful claimed wakes cannot record their good build or serving
    version.
 
-No claims check was found in `swapArming`
-(`internal/host/rollout.go:145-156`), which is where the arming decision is
-made. Only that function was read, so this is not proof that nothing
-declines elsewhere. Treat "decline arming on claims boxes" as unbuilt until
-someone shows the code.
+That reply found no claims check in `swapArming`
+(`internal/host/rollout.go:145-156`).
+
+**Conclusion (2026-10-12): decline, do not close.** On zdd-flag-readiness
+(cd7de723), pending merge, a box with host claims on declines
+`CARLOS_SWAP=overlap` with the reason code `host-claims-on`. It runs today's
+stop-then-start paths.
+The four gaps above are not closed. They become the future feature "claims-on
+swaps", which is not scheduled. The source for the four gaps is
+`CODEX-FINDINGS-ZDD-IMPL-5-MERGE.md`. After Gate E on any claims-on box,
+the operator sees a dash under SERVING and, in REASON, "its box cannot run
+two builds side by side, so it restarts instances the old way". The code
+`host-claims-on` is in the instance's JSON record (`rollout.unavailable`) and
+in the agent log line `REFUSING CARLOS_SWAP=overlap (host-claims-on)`.
+
+### Still owed (code), after zdd-flag-readiness
+
+These stay open after the branch, and each one still blocks the flag
+unless Paul waives it. Astra's whole-branch review, round 1
+(`CODEX-FINDINGS-ZDD-READINESS.md`), classes each of them as a flag
+blocker, and the fix wave for that round did not close them.
+
+- Nested live-link race on a declined box: needs an expected identity on
+  `Control.Start`, root-side (task 9).
+- Seeds exec the live link ungated on a declined box (task 9). A failed
+  seed's descendants are not proven (flag off and on), and `removeSeedDB`
+  can delete a DB a descendant still writes (task 15).
+- A legacy sidecar left stranded beside a retained incumbent has no
+  recovery path yet (task 9).
+- A clean one-shot's good build is published without checking that the
+  activator still owns the host and that no fence or lost lease came first,
+  and a WakeWorker can still start a duplicate wake in a narrow window
+  (task 12).
+- The flag-off normal-stop half of F6: a normal stop still proves only the
+  leader (task 15).
+- `ensureParent`'s other failures still run a generation uncapped: no
+  `+memory`, EBUSY or EACCES on `subtree_control`, the mkdir fallback, and
+  `applyLimit` on `g<n>`. The kernel positive control (a real cgroupfs
+  showing the populated-parent refusal and the respawn work) is also owed
+  (task 14).
+- The console instance page shows no hold row or Retry button for a declined
+  box's hold. This needs copy.
+- Claims-on swaps (the four gaps from `CODEX-FINDINGS-ZDD-IMPL-5-MERGE.md`).
+  A future feature.
+- Spec section 11 still says a retry is a re-signed pointer. The spec needs a
+  revision for console-signed host-retry grants.
+- The reopen epoch bound (c12c35c3): the 2^20 advance is not enforced, so a
+  run with more than a million unsaved book changes could let a later run
+  reuse an epoch. Before the flag goes on, enforce the bound, reserve epochs
+  durably, or get Paul's ruling that the limit is acceptable (Astra, final
+  review round 2).
+- Mixed-version retry sequencing: the order in which boxes and consoles take
+  the signed, book-bound grants needs writing down and checking on dev before
+  the flag goes on (see "Retries: boxes before consoles" below).
+
+Task 10's "a grant consumed while the row is moving or landing" is closed
+by 076bd9c0 (final review round 1), pending merge.
+
+### Roll notes from zdd-flag-readiness
+
+- **Retries: boxes before consoles.** A new box ignores an old console's
+  unsigned retry. An older binary that appends to `restart-scope.json` strips
+  `signed` from pending retries, so they are dropped. That fails closed.
+  Since c12c35c3 a grant must also name the box's failure book: a box on
+  this branch drops a grant from a console that does not sign one, and the
+  log line says the grant is for book "". A box from before this branch
+  handles a retry as it does today: it does not check the grant's book or
+  epoch, so receiving the extra field gives it none of this protection. Until
+  every box runs this branch, an older box can apply a retry that a box on
+  this branch would refuse (one for a stale epoch or for another book), so
+  retry sequencing across a mixed-version roll stays a flag gate (see
+  "Still owed"). A retry asked between the two rolls may also have to be
+  asked again once the console is updated.
+- **Schema 2 failure book.** The failure book file is written as schema 2.
+  Downgrading an agent with the flag on makes that box refuse managed starts.
+  Recover by upgrading the agent again. Do not delete the file to get past
+  the refusal: it holds the failure records and hold-ran markers that keep
+  instances off builds that failed or ran on them.
+- **The armed agent writes its failure book on start.** Since c12c35c3 an
+  agent with the flag on saves the book when it opens it, even when there
+  was no file, and refuses managed starts if it cannot (the same refusal as
+  an unreadable book). A box whose data dir is read-only will show that.
+- **A populated legacy parent cgroup.** A generation start is refused while
+  `carlos-exec@<host>` holds a process directly (2c5adbe8). The agent logs a
+  line beginning `cgroup: <host>: generation start refused: the parent
+  cgroup holds N process(es) directly`, wakes of that host fail, and swaps
+  abandon and are retried every 15 s. Nothing lifts this automatically. Clear it by hand:
+  kill the processes listed in that cgroup's own `cgroup.procs` (under the
+  agent's delegated cgroup), or restart `carlos-edge`, which kills the
+  delegated subtree. The next wake or retried swap then starts normally.
+- **`carlos-instance-control` is not restarted by the old script.**
+  `platform-infrastructure/scripts/update-platform-binary.sh` does not
+  restart it. Use `carlos system update` (main's system apply restarts it,
+  0bb57a31), or restart it by hand after the old script.
+
+### Real-box checks (need Paul's approval; not run by this branch)
+
+- The kernel-gated tests `TestClaimContainmentCleanupRespawn` (now the
+  KillHost and KillSidecar respawn) and
+  `TestGenerationStartRefusedBesideADirectParentMember` on the dev box
+  (arm64, `CARLOS_CLAIM_SPAWN_KERNEL=1`, delegated user service). Also check
+  whether children of a killed kept cgroup, and cgroups systemd kills on
+  `carlos-edge` stop, are affected.
+- The plan 2 kernel suite rerun.
+- The flagship probe (Gates E to G).
+- D1 is done: well under 1 s, keep drop-ins.
 
 ### Reply: wiring caution (settings plan 2, merged as `70f8119`)
 
@@ -181,7 +381,9 @@ discussion's items.
   (`internal/rollout/manager.go:501-515`) trusts any request that names a host
   on that box. Only the app's record and the rollout report gate it, at the
   console, not at the box. It is on the owed list above as a flag-on
-  blocker.
+  blocker. Closed on zdd-flag-readiness (d68a1dde), pending merge: retries
+  are console-signed root grants bound to the host's restriction epoch, and
+  every box ignores an unsigned retry.
 - **`FailureBook` is not rendered anywhere.** The box publishes it
   (`internal/status/snapshot.go:268-275`) but no `carlos` surface or console
   page shows it. It is parked in #272. What `carlos` shows for a failed or
@@ -313,7 +515,9 @@ actions on dev: creating the `zdd-probe` app, flipping its swap policy to
 "Before Gate E: owed" list has an open item that Paul has not waived.**
 
 First the index's D1 guard: measure `systemctl daemon-reload` on a dev box
-carrying titogo-scale unit counts.
+carrying titogo-scale unit counts. **Done 2026-10-11 on dev:** median 309 to
+424 ms, so keep the drop-ins. Repeat it only if unit counts grow a lot; the
+commands are kept below for that case.
 
 ```bash
 aws --profile kass --region eu-west-1 ssm send-command --instance-ids i-046c7fe43620944bc \

@@ -5,6 +5,7 @@ package cgroup
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -231,6 +232,15 @@ func (m *Manager) prepareStrict(host string, limit Limit, genParent bool) (out *
 			}
 		}
 	}()
+	// A group that took cgroup.kill is removed and made fresh first (amadan
+	// #272). One a strict handle still holds stays, and the answer is the
+	// reservation's own ErrStrictState.
+	if e = m.freshen(host, m.hostDir(host)); e != nil {
+		if errors.Is(e, ErrStrictState) {
+			return nil, e
+		}
+		return nil, fmt.Errorf("%w: %w", ErrStrictRefused, e)
+	}
 	if e = unix.Mkdirat(int(root.Fd()), ExecName(host), 0755); e != nil && !errors.Is(e, unix.EEXIST) {
 		return nil, ErrStrictRefused
 	}
@@ -394,6 +404,9 @@ func (p *Prepared) KillAndEmpty(ctx context.Context) error {
 		return e
 	}
 	p.attempted = true
+	// Marked first, so no later start reuses this directory (amadan #272,
+	// recreate_linux.go).
+	markKilled(p.identity)
 	if e := strictWrite(p.kill, "1"); e != nil {
 		return ErrStrictRefused
 	}

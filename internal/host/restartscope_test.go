@@ -8,17 +8,21 @@ package host
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/rollout"
 )
 
 // askScoped is a member's `carlos restart --host/--environment` landing in the
@@ -580,25 +584,185 @@ func saveMarks(t *testing.T, path string, m *restartMarks) {
 }
 
 // A retry request clears one host's hold through the rollout manager, cycles
-// nothing, and asks root for no restart pass.
+// nothing, and asks root for no restart pass. The grant's build, book and
+// epoch are what the manager is handed, once.
 func TestRestartLegHandsARetryToTheRolloutManager(t *testing.T) {
 	ctx, s := genKit(t)
 	dd := t.TempDir()
 	routes := []registry.Route{execRoute("a.example.com", "bab", "eleven"), execRoute("b.example.com", "bab", "eleven")}
-	mem := newRestartMemory()
+	mem, priv := retryMemory(t)
 	var retried []string
-	mem.retryHost = func(h string) bool { retried = append(retried, h); return true }
+	mem.retryHost = func(h, b, bk string, e uint64) bool {
+		retried = append(retried, fmt.Sprintf("%s %s %s %d", h, b, bk, e))
+		return true
+	}
 	bounce := func(h string) bool { t.Errorf("%s was bounced for a retry", h); return true }
 	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); asked {
 		t.Fatal("the baselining leg asked for a root pass")
 	}
-	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeRetry, "b.example.com")
-	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeRetry, "elsewhere.example.com")
+	askRetry(t, ctx, s, priv, "bab", "eleven", "b.example.com", "v2", "bk", 5)
+	askRetry(t, ctx, s, priv, "bab", "eleven", "elsewhere.example.com", "v2", "bk", 5)
 	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); asked {
 		t.Fatal("a retry-only move asked for a root restart pass")
 	}
-	if !slices.Equal(retried, []string{"b.example.com"}) {
-		t.Fatalf("retried %v, want only this box's b.example.com", retried)
+	if !slices.Equal(retried, []string{"b.example.com v2 bk 5"}) {
+		t.Fatalf("retried %v, want only this box's b.example.com, for v2 at epoch 5 of book bk", retried)
+	}
+}
+
+// retryMemory is a restart memory that verifies retries against a fresh
+// root key, returned for the test's console to sign with.
+func retryMemory(t *testing.T) (*restartMemory, ed25519.PrivateKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem := newRestartMemory()
+	mem.pub = pub
+	return mem, priv
+}
+
+// askRetry is the console's signed `carlos instances retry <host>` landing
+// in the bucket (internal/console requestHostRetry).
+func askRetry(t *testing.T, ctx context.Context, s release.Store, priv ed25519.PrivateKey, acct, app, host, build, book string, epoch uint64) string {
+	t.Helper()
+	wire, err := release.SignHostRetry(release.RootSigner(priv), acct, app, host, build, book, epoch, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	askSignedRetry(t, ctx, s, acct, app, host, wire)
+	return wire
+}
+
+func askSignedRetry(t *testing.T, ctx context.Context, s release.Store, acct, app, host, wire string) {
+	t.Helper()
+	if _, err := release.AppendRestartScope(ctx, s, acct, app, release.RestartScope{Kind: release.RestartScopeRetry, Value: host, Signed: wire}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Spec §11, Astra impl-6 finding 5: every box can write the restart-scope
+// log, so only a grant the root signed for this entry's account, app and
+// host reaches the manager. An unsigned entry (another box's, or an older
+// console's), one signed by another key, one whose grant names another host
+// or app than its entry, and any retry on a box with no root key are
+// dropped with a line saying why.
+func TestRestartLegDropsARetryThatIsNotTheRootsGrant(t *testing.T) {
+	ctx, s := genKit(t)
+	dd := t.TempDir()
+	routes := []registry.Route{execRoute("a.example.com", "bab", "eleven"), execRoute("b.example.com", "bab", "eleven")}
+	mem, priv := retryMemory(t)
+	_, other, _ := ed25519.GenerateKey(nil)
+	mem.retryHost = func(h, b, _ string, e uint64) bool {
+		t.Errorf("retryHost(%s, %s, %d) was called", h, b, e)
+		return true
+	}
+	bounce := func(h string) bool { t.Errorf("%s was bounced", h); return true }
+	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem) // baseline
+
+	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeRetry, "a.example.com")
+	askRetry(t, ctx, s, other, "bab", "eleven", "a.example.com", "v2", "bk", 5)
+	forB, _ := release.SignHostRetry(release.RootSigner(priv), "bab", "eleven", "b.example.com", "v2", "bk", 5, time.Now())
+	askSignedRetry(t, ctx, s, "bab", "eleven", "a.example.com", forB)
+	forShop, _ := release.SignHostRetry(release.RootSigner(priv), "bab", "shop", "a.example.com", "v2", "bk", 5, time.Now())
+	askSignedRetry(t, ctx, s, "bab", "eleven", "a.example.com", forShop)
+
+	var logbuf bytes.Buffer
+	log.SetOutput(&logbuf)
+	defer log.SetOutput(os.Stderr)
+	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
+	if n := strings.Count(logbuf.String(), "agent: retry requested for a.example.com, dropped:"); n != 4 {
+		t.Fatalf("log = %q, want four dropped retries", logbuf.String())
+	}
+	if !strings.Contains(logbuf.String(), "unsigned") {
+		t.Fatalf("log = %q, want the unsigned entry named as such", logbuf.String())
+	}
+
+	// A box with no root key cannot tell a grant from a forgery.
+	logbuf.Reset()
+	mem.pub = nil
+	askRetry(t, ctx, s, priv, "bab", "eleven", "a.example.com", "v2", "bk", 5)
+	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
+	if !strings.Contains(logbuf.String(), "agent: retry requested for a.example.com, dropped: this box has no root public key") {
+		t.Fatalf("log = %q, want the keyless drop named", logbuf.String())
+	}
+}
+
+// The grants against a real failure book (plan review findings 5 and 13): a
+// grant whose epoch predates a second failure of the same build on the same
+// host, a grant for another build, a grant for another book (final review
+// round 1, finding 3), and a used grant replayed after the book is reopened
+// each clear nothing; the grant for the current restriction clears it.
+func TestRestartLegRetryGrantsAgainstTheBook(t *testing.T) {
+	ctx, s := genKit(t)
+	dd, bookDir := t.TempDir(), t.TempDir()
+	const host = "a.example.com"
+	routes := []registry.Route{execRoute(host, "bab", "eleven")}
+	book, err := rollout.OpenFailureBook(bookDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem, priv := retryMemory(t)
+	var cleared int
+	mem.retryHost = func(h, b, bk string, e uint64) bool {
+		rec, mark, _, _ := book.RetryHostAt("bab", "eleven", b, h, bk, e)
+		if rec || mark {
+			cleared++
+		}
+		return rec || mark
+	}
+	bounce := func(h string) bool { t.Errorf("%s was bounced", h); return true }
+	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem) // baseline
+	held := func() bool { return book.Blocks("bab", "eleven", "v2", host, false) }
+
+	book.Record(rollout.FailureRecord{Account: "bab", App: "eleven", Build: "v2", Host: host})
+	first := book.RestrictionEpoch("bab", "eleven", "v2", host)
+	stale := askRetry(t, ctx, s, priv, "bab", "eleven", host, "v2", book.ID(), first)
+	// The same build fails again on the same host before the box reads it.
+	book.Record(rollout.FailureRecord{Account: "bab", App: "eleven", Build: "v2", Host: host, HeldDown: []string{host}})
+	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
+	if cleared != 0 || !held() {
+		t.Fatal("a grant predating the second failure cleared it")
+	}
+
+	now := book.RestrictionEpoch("bab", "eleven", "v2", host)
+	askRetry(t, ctx, s, priv, "bab", "eleven", host, "v9", book.ID(), now)
+	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
+	if cleared != 0 || !held() {
+		t.Fatal("a grant for another build cleared v2's hold")
+	}
+
+	// Final review round 1, finding 3: the current epoch signed for another
+	// book (another box's, or this host's before a relocation) clears
+	// nothing, and nor does one that names no book (an older console).
+	askRetry(t, ctx, s, priv, "bab", "eleven", host, "v2", "another-book", now)
+	askRetry(t, ctx, s, priv, "bab", "eleven", host, "v2", "", now)
+	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
+	if cleared != 0 || !held() {
+		t.Fatal("a grant at the current epoch for another book, or for none, cleared v2's hold")
+	}
+
+	used := askRetry(t, ctx, s, priv, "bab", "eleven", host, "v2", book.ID(), now)
+	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
+	if cleared != 1 || held() {
+		t.Fatalf("the current grant: %d clears, held %v; want one clear", cleared, held())
+	}
+
+	// The agent restarts; the retried canary fails again; the used grant
+	// and the stale one are replayed under new entry ids.
+	if book, err = rollout.OpenFailureBook(bookDir); err != nil {
+		t.Fatal(err)
+	}
+	book.Record(rollout.FailureRecord{Account: "bab", App: "eleven", Build: "v2", Host: host, HeldDown: []string{host}, Seq: book.Snapshot()})
+	if !held() {
+		t.Fatal("the failure after the retry did not hold the host")
+	}
+	askSignedRetry(t, ctx, s, "bab", "eleven", host, used)
+	askSignedRetry(t, ctx, s, "bab", "eleven", host, stale)
+	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
+	if cleared != 1 || !held() {
+		t.Fatal("a replayed grant cleared the failure that followed it")
 	}
 }
 
@@ -666,12 +830,12 @@ func TestRestartLegSeparatesARetryFromARestartInOneWindow(t *testing.T) {
 	ctx, s := genKit(t)
 	dd := t.TempDir()
 	routes := []registry.Route{execRoute("a.example.com", "bab", "eleven"), execRoute("b.example.com", "bab", "eleven")}
-	mem := newRestartMemory()
+	mem, priv := retryMemory(t)
 	var retried, bounced []string
-	mem.retryHost = func(h string) bool { retried = append(retried, h); return true }
+	mem.retryHost = func(h, _, _ string, _ uint64) bool { retried = append(retried, h); return true }
 	bounce := func(h string) bool { bounced = append(bounced, h); return true }
 	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem) // baseline
-	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeRetry, "a.example.com")
+	askRetry(t, ctx, s, priv, "bab", "eleven", "a.example.com", "v2", "bk", 5)
 	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeHost, "b.example.com")
 	if asked := restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem); !asked {
 		t.Fatal("the restart in the window did not ask for a root pass")
@@ -687,11 +851,11 @@ func TestRestartLegLogsARetryWithNothingHeld(t *testing.T) {
 	ctx, s := genKit(t)
 	dd := t.TempDir()
 	routes := []registry.Route{execRoute("a.example.com", "bab", "eleven")}
-	mem := newRestartMemory()
-	mem.retryHost = func(string) bool { return false }
+	mem, priv := retryMemory(t)
+	mem.retryHost = func(string, string, string, uint64) bool { return false }
 	bounce := func(h string) bool { t.Errorf("%s was bounced", h); return true }
 	restartRequestLeg(ctx, routes, s, dd, bounce, nil, mem)
-	askScoped(t, ctx, s, "bab", "eleven", release.RestartScopeRetry, "a.example.com")
+	askRetry(t, ctx, s, priv, "bab", "eleven", "a.example.com", "v2", "bk", 5)
 	var logbuf bytes.Buffer
 	log.SetOutput(&logbuf)
 	defer log.SetOutput(os.Stderr)

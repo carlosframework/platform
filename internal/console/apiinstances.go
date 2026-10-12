@@ -355,15 +355,27 @@ type rolloutView struct {
 	HeldBy        string `json:"held_by,omitempty"`
 	Reason        string `json:"reason,omitempty"`
 	ConfigPending bool   `json:"config_pending,omitempty"`
+	// Transient is the box's word that the host's process is starting or
+	// stopping (status.HostRollout.Transient): neither asleep nor awake.
+	Transient bool `json:"transient,omitempty"`
 	// SchedulerIdle is the box's scheduler for this app: nothing queued,
 	// running or settling, first-wake observations included (spec §9.1's
 	// "a box is done" half).
 	SchedulerIdle bool `json:"scheduler_idle"`
 	// Unavailable is the reason code a box gives for being unable to arm its
 	// rollout scheduler (RolloutReport.Unavailable). When set, the view is
-	// only Box, Installed and this: the box reports no per-host state.
+	// only Box, Installed and this: the box reports no per-host state. The
+	// one exception is a host a box that declined the flag reports held by
+	// the failure book it honours (Task 10), whose view also carries Good,
+	// the attempt, HeldBy and its epoch.
 	Unavailable  string `json:"unavailable,omitempty"`
 	account, app string
+	// heldEpoch is the box's epoch for HeldBy's restriction
+	// (status.HostRollout.HeldEpoch), and heldBook the failure book it
+	// counts in (HeldBook, final review round 1, finding 3). Neither is
+	// shown: the retry doors sign both into their grant (retryHostBuild).
+	heldEpoch uint64
+	heldBook  string
 	// refused marks a view built from an Unavailable box, which has no
 	// account or app to check (hosts are unique; the caller filtered by app).
 	refused bool
@@ -564,10 +576,21 @@ func (j *boxJoin) foldRollout(b status.Box, override bool) {
 		j.rollouts[host] = v
 	}
 	if ro.Unavailable != "" {
-		// The scheduler could not arm, so Hosts is empty. Say so for every
-		// host this box serves, from the version it reports for it.
+		// The scheduler could not arm. Say so for every host this box
+		// serves, from the version it reports for it. A box that declined
+		// the flag but honours its failure book also reports the hosts the
+		// book holds (Task 10, plan review #5): those keep the code, and
+		// carry the hold and its epoch so a retry can be signed for them
+		// (retryHostBuild), under the report's own account and app.
 		for host, v := range b.Metrics.RouteVersions {
+			if _, held := ro.Hosts[host]; held {
+				continue
+			}
 			put(host, rolloutView{Box: b.Label, Installed: v, Unavailable: ro.Unavailable, refused: true})
+		}
+		for host, hr := range ro.Hosts {
+			put(host, rolloutView{Box: b.Label, Installed: hr.Installed, Good: hr.Good, Attempt: hr.Attempt, AttemptBuild: hr.AttemptBuild,
+				HeldBy: hr.HeldBy, Reason: hr.Reason, Unavailable: ro.Unavailable, account: hr.Account, app: hr.App, heldEpoch: hr.HeldEpoch, heldBook: hr.HeldBook})
 		}
 		return
 	}
@@ -587,8 +610,8 @@ func (j *boxJoin) foldRollout(b status.Box, override bool) {
 		put(host, rolloutView{
 			Box: b.Label, Installed: hr.Installed, Serving: hr.Serving, Good: hr.Good, Awake: hr.Awake,
 			Attempt: hr.Attempt, AttemptBuild: hr.AttemptBuild, HeldBy: hr.HeldBy, Reason: hr.Reason,
-			ConfigPending: hr.ConfigPending, SchedulerIdle: a.Queued == 0 && a.Running == 0 && a.Settling == 0,
-			account: hr.Account, app: hr.App,
+			ConfigPending: hr.ConfigPending, Transient: hr.Transient, SchedulerIdle: a.Queued == 0 && a.Running == 0 && a.Settling == 0,
+			account: hr.Account, app: hr.App, heldEpoch: hr.HeldEpoch, heldBook: hr.HeldBook,
 		})
 	}
 }
@@ -627,13 +650,22 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	recs, truncated, err := provision.ListRecords(ctx, s.cfg.Releases, acct.Sqid, app, instanceListMax)
+	recs, truncated, skipped, err := provision.ListRecordsComplete(ctx, s.cfg.Releases, acct.Sqid, app, instanceListMax)
 	if err != nil {
 		log.Printf("console: api instances list %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not list instances")
 		return
 	}
-	join, joinComplete := s.loadRolloutJoin(ctx, acct.Sqid, time.Now(), recordFleets(recs))
+	relevant := recordFleets(recs)
+	if len(skipped) > 0 {
+		// A skipped record's placement is unknown, so every fleet the account
+		// has, and the platform, counts toward completeness (nil means all).
+		// Astra plan 6 R3: an unreadable record must not drop its fleet.
+		log.Printf("console: api instances list %s/%s: %d record(s) unreadable %v; every fleet counts toward the rollout join",
+			acct.Sqid, app, len(skipped), skipped)
+		relevant = nil
+	}
+	join, joinComplete := s.loadRolloutJoin(ctx, acct.Sqid, time.Now(), relevant)
 	served := loadEdgesJoin(ctx, s.cfg.Releases)
 	params := r.URL.Query()
 	q := parseInstanceQuery(params)
