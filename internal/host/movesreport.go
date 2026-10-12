@@ -24,7 +24,8 @@ import (
 	"github.com/superfly/ltx"
 )
 
-// The target's readiness report (moves spec §7.3, T1 to T12), behind
+// The target's readiness report (moves spec §7.3, T1 to T12, and the cut
+// guard's T13), behind
 // CARLOS_MOVES_PHASE1. The named target box (the claim's op.intent.target)
 // writes it every pass for every move into its placement that is preparing
 // or ready; no other box writes one. Each check is its own small function
@@ -56,6 +57,7 @@ const (
 	t10Failed         = "this box cannot write the return lane in the source's bucket"
 	t11NoReplica      = "no replica has been staged yet"
 	t11Unmeasured     = "the database size could not be measured" // MV-N69
+	t13NotArmed       = "this box cannot land the move or roll it back yet"
 )
 
 func t1Below(min int) string {
@@ -244,6 +246,7 @@ func (w *movesWorker) targetReport(ctx context.Context, s release.Store, rec pro
 	rep.Checks[moves.CheckClaim] = w.checkClaim(ctx, obs, rec)
 	rep.Checks[moves.CheckLane] = w.checkLane(ctx, rec, fleet)
 	rep.Checks[moves.CheckQuiet] = checkQuiet(obs, rec.Move.To, now)
+	rep.Checks[moves.CheckArmed] = checkArmed(cfg)
 
 	// T11 from measured rates: this box's own, and the source's cross rate.
 	m := w.measure(ctx, rec)
@@ -272,6 +275,19 @@ func (w *movesWorker) targetReport(ctx context.Context, s release.Store, rec pro
 		return err
 	}
 	return moves.PutReplace(ctx, s, moves.TargetReportKey(moves.ReportPrefix(rec.Account, rec.App, rec.Host, id)), body)
+}
+
+// checkArmed is T13, the cut guard's arming statement (Paul's ruling,
+// 2026-10-11): this box can land the move and roll it back, every hook of
+// both wired, judged as the report is written. The source refuses to start
+// a cut unless the target's latest report states it (cutRun.refuseUnarmed).
+// In production both stay unarmed until claim Plan 12 lands. Its reason is
+// copy record MV-N440.
+func checkArmed(cfg moveCfg) moves.Check {
+	if landingArmed(cfg) && rollbackTargetArmed(cfg) {
+		return moves.Check{OK: true}
+	}
+	return moves.Check{Reason: t13NotArmed}
 }
 
 // checkProtocol is T1 (§11): this box speaks at least the published floor

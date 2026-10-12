@@ -720,6 +720,19 @@ func (w *moveWatch) observe(a moveAnswer) int {
 			}
 		}
 	case "ready":
+		// A cut the source refused (the cut guard, a replica layout it
+		// cannot cut) is back at ready with the reason recorded, unpinned
+		// until the cause is gone and a repin clears the reason. Until then
+		// it is not ready to cut, so M-C12 is not said (fix round 1).
+		if j.Reason != "" {
+			if w.first("refused:" + j.Reason) {
+				moveSay(w.m.out, fmt.Sprintf("The cut did not start: %s.", j.Reason))
+			}
+			if j.Cut == "manual" {
+				return moveExitWaiting
+			}
+			break
+		}
 		if j.Cut == "manual" {
 			moveSay(w.m.out, fmt.Sprintf("Ready to cut. Run carlos move cut --host %s when you are ready.", host))
 			return moveExitWaiting

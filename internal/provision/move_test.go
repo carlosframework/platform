@@ -584,6 +584,41 @@ func TestBackToReadyRecordsARefusal(t *testing.T) {
 	}
 }
 
+// The cut guard (Paul's ruling, 2026-10-11): an unarmed target or an
+// unarmed source sends the cut back to ready from requested or admitted,
+// and each records its own sentence, not the replica layout's.
+func TestBackToReadyRecordsTheCutGuardRefusals(t *testing.T) {
+	g := cutTestGuard()
+	now := time.Now()
+	for _, reason := range []string{RefusedTargetUnarmed, RefusedSourceUnarmed} {
+		for _, phase := range []string{CutRequested, CutAdmitted} {
+			rec := &Record{Region: "ie", Move: &MoveState{ID: g.ID, Incarnation: g.Incarnation, From: "ie", To: "uk", State: MoveCutting, CutPhase: phase, CutAt: &now, CutBudgetS: 120, CutDeadline: &now, Inputs: &MoveInputs{Release: "v1"}}}
+			if err := MoveBackToReadyRefused(g, reason)(rec); err != nil || rec.Move.State != MoveReady || rec.Move.CutPhase != "" || rec.Move.Inputs != nil || rec.Move.Reason != reason {
+				t.Fatalf("%s at %s: %v %+v", reason, phase, err, rec.Move)
+			}
+		}
+	}
+	if RefusedTargetUnarmed == RefusedSourceUnarmed || RefusedTargetUnarmed == RefusedReplicaLayout || RefusedSourceUnarmed == RefusedReplicaLayout {
+		t.Fatal("the refusals do not each have their own sentence")
+	}
+}
+
+// Fix round 1: a repin clears a recorded refusal. A move is pinned again
+// only once the refusal's cause is gone (decideReady and T13), so from then
+// on it is ready to cut and `carlos move status` no longer says the cut did
+// not start.
+func TestRepinClearsARecordedRefusal(t *testing.T) {
+	g := cutTestGuard()
+	now := time.Now()
+	rec := &Record{Region: "ie", Move: &MoveState{ID: g.ID, Incarnation: g.Incarnation, From: "ie", To: "uk", State: MoveCutting, CutPhase: CutRequested, CutAt: &now, Inputs: &MoveInputs{Release: "v1"}}}
+	if err := MoveBackToReadyRefused(g, RefusedSourceUnarmed)(rec); err != nil || rec.Move.Reason != RefusedSourceUnarmed {
+		t.Fatalf("fixture: %v %+v", err, rec.Move)
+	}
+	if err := MoveGuardedRepin(g, MoveInputs{Release: "v2"})(rec); err != nil || rec.Move.Inputs == nil || rec.Move.Reason != "" {
+		t.Fatalf("the repin kept the refusal: %v %+v", err, rec.Move)
+	}
+}
+
 // The landing marks a rollback it cannot yet start (Plan 2 Task 10): the
 // reason is written on the landing record, the state and phase stay as they
 // are, and Plan 4's rollback transition is the one call site that replaces

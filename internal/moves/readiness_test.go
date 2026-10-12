@@ -323,12 +323,12 @@ func TestPassingNamesTheFirstFailureInIDOrder(t *testing.T) {
 	}
 }
 
-func TestAllChecksListsT1ToT12(t *testing.T) {
-	want := []string{"T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10", "T11", "T12"}
+func TestAllChecksListsT1ToT13(t *testing.T) {
+	want := []string{"T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "T10", "T11", "T12", "T13"}
 	if !reflect.DeepEqual(AllChecks, want) {
 		t.Fatalf("%v", AllChecks)
 	}
-	got := []string{CheckProtocol, CheckSecrets, CheckEnv, CheckStorage, CheckArchive, CheckDisk, CheckRelease, CheckOneOwner, CheckClaim, CheckLane, CheckBudget, CheckQuiet}
+	got := []string{CheckProtocol, CheckSecrets, CheckEnv, CheckStorage, CheckArchive, CheckDisk, CheckRelease, CheckOneOwner, CheckClaim, CheckLane, CheckBudget, CheckQuiet, CheckArmed}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("%v", got)
 	}
@@ -903,5 +903,42 @@ func TestReadyRefusesADatabaseGrownSinceTheTargetPriced(t *testing.T) {
 		if ok, why := Ready(0, 16<<20, target, s, now); !ok {
 			t.Errorf("size %d: not ready: %s", size, why)
 		}
+	}
+}
+
+// The cut guard (Paul's ruling, 2026-10-11): T13 is the target's statement
+// that it can land the move and roll it back. Only a report that states it
+// passing is armed: a nil report, an older box's report that has no T13,
+// and a failing T13 all read unarmed, and an older report is not ready.
+func TestTargetReportArmedFailsClosed(t *testing.T) {
+	now := time.Date(2026, 10, 6, 9, 0, 0, 0, time.UTC)
+	var none *TargetReport
+	if none.Armed() {
+		t.Fatal("a missing report is armed")
+	}
+	r := passingTarget(now)
+	if !r.Armed() {
+		t.Fatal("a report with a passing T13 is not armed")
+	}
+	r.Checks[CheckArmed] = Check{Reason: "not armed"}
+	if r.Armed() {
+		t.Fatal("a failing T13 is armed")
+	}
+	old := passingTarget(now)
+	delete(old.Checks, CheckArmed)
+	if old.Armed() {
+		t.Fatal("an older box's report, with no T13, is armed")
+	}
+	if ok, why := Ready(0, 16<<20, old, goodSource(now), now); ok || why != "T13 was not reported" {
+		t.Fatalf("an older box's report: ready %v (%q)", ok, why)
+	}
+	// The wire form: an older box's JSON has no T13 and reads unarmed.
+	body, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back TargetReport
+	if err := json.Unmarshal(body, &back); err != nil || back.Armed() {
+		t.Fatalf("round trip of an older report: armed %v, %v", back.Armed(), err)
 	}
 }

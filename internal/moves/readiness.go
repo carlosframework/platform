@@ -12,7 +12,8 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// The readiness checks of §7.3. The target box writes T1 to T12 into its
+// The readiness checks of §7.3. The target box writes T1 to T13 (T13 the cut
+// guard's, Paul's ruling of 2026-10-11) into its
 // report; the source box writes S1 and S2 into its own. Ready joins them.
 const (
 	CheckProtocol = "T1"
@@ -27,11 +28,17 @@ const (
 	CheckLane     = "T10"
 	CheckBudget   = "T11"
 	CheckQuiet    = "T12"
+	// CheckArmed is the cut guard's T13 (Paul's ruling, 2026-10-11): the
+	// target box can land the move and roll it back, every hook of both
+	// wired, judged when the report is written. It is the report's arming
+	// statement: the source refuses to start a cut unless the target's
+	// latest report states it passing (TargetReport.Armed).
+	CheckArmed = "T13"
 )
 
 // AllChecks lists the target's checks in id order. Passing walks it, so the
 // first failure it names is the lowest-numbered one.
-var AllChecks = []string{CheckProtocol, CheckSecrets, CheckEnv, CheckStorage, CheckArchive, CheckDisk, CheckRelease, CheckOneOwner, CheckClaim, CheckLane, CheckBudget, CheckQuiet}
+var AllChecks = []string{CheckProtocol, CheckSecrets, CheckEnv, CheckStorage, CheckArchive, CheckDisk, CheckRelease, CheckOneOwner, CheckClaim, CheckLane, CheckBudget, CheckQuiet, CheckArmed}
 
 // ReportFreshness bounds how old a report may be and still decide ready
 // (§7.3); the cut re-checks it at `admitted` (§7.4).
@@ -153,6 +160,17 @@ func (s *SourceReport) CrossMeasurement() MeasuredRate {
 		return MeasuredRate{}
 	}
 	return MeasuredRate{MiBPerS: s.CrossRate, At: s.CrossRateAt}
+}
+
+// Armed reports whether the report states that its box can land the move
+// and roll it back (CheckArmed). It fails closed: no report, a report from
+// an older box that has no T13, and a failing T13 are all unarmed.
+func (r *TargetReport) Armed() bool {
+	if r == nil {
+		return false
+	}
+	c, ok := r.Checks[CheckArmed]
+	return ok && c.OK
 }
 
 // Passing reports whether every check passed, naming the first that did not

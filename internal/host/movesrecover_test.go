@@ -298,8 +298,13 @@ func TestSourceWaitsForTargetEvidence(t *testing.T) {
 	t.Run("unarmed in production", func(t *testing.T) {
 		h := newRecoverHarness(t, false)
 		h.released(t)
-		// h.cfg is the source box as production wires it: no park
-		// engine leases (ruling G17), so the recovery waits for Plan 5.
+		// The source box as production wires it: no park engine leases
+		// (ruling G17), so the recovery waits for Plan 5. h.cfg was armed
+		// for the cut guard (armStandIns), so the leases are taken away.
+		h.cfg.ParkLeases = nil
+		if recoverySourceArmed(h.cfg) {
+			t.Fatal("fixture: the source's recovery is still armed")
+		}
 		h.pass(t)
 		untouched(t, h)
 	})

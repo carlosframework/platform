@@ -397,3 +397,14 @@ Built, but the gate could not read the row (3). Paul adopted three notation rule
 The 16 rows added after that review (MV-N184 to MV-N186, MV-N300 to MV-N312) were approved by Paul on 2026-10-09 with no edits.
 
 The 58 rows that were still pending on 2026-10-11 (MV-N187, MV-N313 to MV-N337, MV-N319, MV-N350 to MV-N381 and MV-N385 to MV-N390, without the withdrawn MV-N388) were approved by Paul on 2026-10-11 with no edits.
+
+## Moves cut guard
+
+Paul's ruling of 2026-10-11 (N1.3 in the Plan 7 preflight): the source refuses to start a cut unless the target's latest report states T13, that its box can land the move and roll it back, and unless the source can recover the move itself. MV-N440 is T13's reason, which `carlos move status` shows through M-C4 while the move is preparing. MV-N441 and MV-N442 are the refusals the cut records on the move (MoveBackToReadyRefused, like MV-N167). MV-N443 is the line `carlos move status` now prints for a ready move with a recorded refusal, MV-N167 included. MV-N444 to MV-N449 are not used.
+
+| id | file | text | status |
+|---|---|---|---|
+| MV-N440 | internal/host/movesreport.go | this box cannot land the move or roll it back yet | pending |
+| MV-N441 | internal/provision/provision.go | the target box cannot land the move or roll it back yet | pending |
+| MV-N442 | internal/provision/provision.go | the source box cannot recover the move if the cut fails | pending |
+| MV-N443 | move.go | The cut did not start: <reason>. | pending |

@@ -1362,6 +1362,10 @@ func MoveGuardedRepin(g MoveGuard, in MoveInputs) func(*Record) error {
 			return fmt.Errorf("%w: inputs are re-pinned only on a ready move that has none", ErrMoveConflict)
 		}
 		rec.Move.Inputs = pinInputs(in)
+		// A refusal MoveBackToReadyRefused recorded ends here (fix round
+		// 1): a move is pinned again only once its cause is gone, and from
+		// then on `carlos move status` says it is ready to cut.
+		rec.Move.Reason = ""
 		return nil
 	}
 }
@@ -1478,6 +1482,17 @@ func MoveAdmit(g MoveGuard, now time.Time, budgetS int, deadline time.Time, atte
 // recorded sentence (copy record MV-N167), like the Revert reasons.
 const RefusedReplicaLayout = "the instance keeps its data under a per-incarnation path, which moves cannot cut yet"
 
+// The cut guard's refusals (Paul's ruling, 2026-10-11), recorded by
+// MoveBackToReadyRefused before anything stops. RefusedTargetUnarmed: the
+// target's latest report does not state that its box can land the move and
+// roll it back (moves.TargetReport.Armed; a report from an older box never
+// does). RefusedSourceUnarmed: the source box cannot run the recovery a
+// failed cut would need. Recorded sentences (copy record MV-N441, MV-N442).
+const (
+	RefusedTargetUnarmed = "the target box cannot land the move or roll it back yet"
+	RefusedSourceUnarmed = "the source box cannot recover the move if the cut fails"
+)
+
 // MoveBackToReadyRefused is MoveBackToReady with the reason recorded on the
 // move, for a refusal that stands until something outside the move
 // changes (the operator reads it in `carlos move status`). reason must be
@@ -1485,14 +1500,23 @@ const RefusedReplicaLayout = "the instance keeps its data under a per-incarnatio
 func MoveBackToReadyRefused(g MoveGuard, reason string) func(*Record) error {
 	return func(rec *Record) error {
 		switch reason {
-		case RefusedReplicaLayout:
+		case RefusedReplicaLayout, RefusedTargetUnarmed, RefusedSourceUnarmed:
 		default:
 			return fmt.Errorf("provision: refusal reason %q has no recorded sentence", reason)
 		}
 		if err := MoveBackToReady(g)(rec); err != nil {
 			return err
 		}
-		rec.Move.Reason = RefusedReplicaLayout
+		// Each reason is written as its constant, so the copy gate reads
+		// the recorded sentence (as MoveRevert writes its reasons).
+		switch reason {
+		case RefusedTargetUnarmed:
+			rec.Move.Reason = RefusedTargetUnarmed
+		case RefusedSourceUnarmed:
+			rec.Move.Reason = RefusedSourceUnarmed
+		default:
+			rec.Move.Reason = RefusedReplicaLayout
+		}
 		return nil
 	}
 }

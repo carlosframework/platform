@@ -15,6 +15,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostfence"
 	"github.com/carlosframework/platform/internal/hostresolve"
+	"github.com/carlosframework/platform/internal/provision"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1069,4 +1070,27 @@ func TestMoveDeclareLost(t *testing.T) {
 		}
 		wantLines(t, out, "declare-lost is not enabled in this deployment yet")
 	})
+}
+
+// The cut guard (Paul's ruling, 2026-10-11): a cut the source refused goes
+// back to ready with the reason recorded on the move, and `carlos move
+// status` says it. While the refusal is recorded (until a repin clears it)
+// the move is not ready to cut, so M-C12 is not said (fix round 1). A ready
+// move with no reason says M-C12 alone.
+func TestMoveStatusSaysWhyTheCutDidNotStart(t *testing.T) {
+	for _, reason := range []string{provision.RefusedTargetUnarmed, provision.RefusedSourceUnarmed, provision.RefusedReplicaLayout} {
+		c := &fakeMoveConsole{frames: []frame{inFlight("ready", frame{"cut": "manual", "reason": reason}, nil)}}
+		code, out := runMoveAgainst(t, c, "status", "--host", tHost)
+		if code != moveExitWaiting {
+			t.Fatalf("exit %d:\n%s", code, out)
+		}
+		wantLines(t, out, "Move "+tMoveID+" of acme.go.tito.io is ready.", "The cut did not start: "+reason+".")
+		wantNoLine(t, out, mc12)
+	}
+	c := &fakeMoveConsole{frames: []frame{inFlight("ready", frame{"cut": "manual"}, nil)}}
+	code, out := runMoveAgainst(t, c, "status", "--host", tHost)
+	if code != moveExitWaiting || strings.Contains(out, "did not start") {
+		t.Fatalf("a ready move with no refusal = %d:\n%s", code, out)
+	}
+	wantLines(t, out, mc12)
 }

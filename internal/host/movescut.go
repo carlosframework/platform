@@ -217,6 +217,9 @@ func (c *cutRun) revert(ctx context.Context, reason string) (bool, error) {
 // round rewrites.
 func (c *cutRun) requested(ctx context.Context) (bool, error) {
 	cfg := c.cfg()
+	if refused, wrote, err := c.refuseUnarmed(ctx); refused || err != nil {
+		return wrote, err
+	}
 	sr, published, err := c.w.sourceRound(ctx, c.s, c.rec, c.fleet)
 	if err != nil || published == nil {
 		return false, err
@@ -237,8 +240,8 @@ func (c *cutRun) requested(ctx context.Context) (bool, error) {
 		}
 		return c.backToReady(ctx, "the inputs pinned at readiness have changed")
 	}
-	if refused, err := c.refuseHolder(ctx); refused || err != nil {
-		return refused, err
+	if refused, wrote, err := c.refuseHolder(ctx); refused || err != nil {
+		return wrote, err
 	}
 	now := cfg.Now()
 	budget := target.CutBudgetS
@@ -258,10 +261,59 @@ func (c *cutRun) admitted(ctx context.Context) (bool, error) {
 	if !same {
 		return c.backToReady(ctx, "the inputs pinned at readiness have changed")
 	}
-	if refused, err := c.refuseHolder(ctx); refused || err != nil {
-		return refused, err
+	if refused, wrote, err := c.refuseHolder(ctx); refused || err != nil {
+		return wrote, err
+	}
+	if refused, wrote, err := c.refuseUnarmed(ctx); refused || err != nil {
+		return wrote, err
 	}
 	return c.advance(ctx, provision.CutAdmitted, provision.CutStopping, nil)
+}
+
+// refuseUnarmed is the cut guard (Paul's ruling, 2026-10-11): a cut starts
+// only when the target's latest report states that its box can land the
+// move and roll it back (T13, moves.TargetReport.Armed) and this box can
+// recover the move if the cut fails (recoverySourceArmed). Otherwise the
+// cut goes back to ready with the reason recorded, before this box takes
+// the staging lease, holds or stops anything, or seals the claim: it runs
+// first at requested and last at admitted, the step before stopping. It
+// fails closed: no report, or an older box's report with no T13, is
+// unarmed. The refusal stands while the cause does: decideReady pins no
+// move again while this box cannot recover, and the target's failing T13
+// keeps Ready from pinning it (§7.3), so nothing loops and the operator
+// reads why in `carlos move status`.
+//
+// refused and wrote are apart (fix round 1): refused is the guard's
+// verdict, wrote whether the refusal's record write landed. A refused cut
+// ends the step either way. When another writer moved the record first
+// (ErrMoveConflict, which cutTransition logs and answers false) nothing
+// was written, the pass ends, and the next pass reads the record again;
+// the cut never carries on to the source's round or to stopping.
+func (c *cutRun) refuseUnarmed(ctx context.Context) (refused, wrote bool, err error) {
+	reason := ""
+	if !recoverySourceArmed(c.cfg()) {
+		reason = provision.RefusedSourceUnarmed
+	} else {
+		target, err := readTargetReport(ctx, c.s, c.rec)
+		if err != nil {
+			return false, false, err
+		}
+		if !target.Armed() {
+			reason = provision.RefusedTargetUnarmed
+		}
+	}
+	if reason == "" {
+		return false, false, nil
+	}
+	log.Printf("moves: %s: cut %s refused: %s", c.rec.Host, c.g.ID, reason)
+	if err := c.fault("refusal"); err != nil {
+		return true, false, err
+	}
+	wrote, err = c.cutTransition(ctx, "the refusal", provision.MoveBackToReadyRefused(c.g, reason))
+	if wrote {
+		nudgeSerial(ctx, c.s)
+	}
+	return true, wrote, err
 }
 
 // refuseHolder reads the claim fresh and, when its holder is not at the
@@ -269,20 +321,28 @@ func (c *cutRun) admitted(ctx context.Context) (bool, error) {
 // ready with RefusedReplicaLayout recorded (ruling T5-lease). The
 // refusal stands as long as the claim does: a passing round pins again,
 // the next cut is refused the same way, and the operator reads why.
-func (c *cutRun) refuseHolder(ctx context.Context) (bool, error) {
+//
+// refused and wrote are apart, as in refuseUnarmed (fix round 1): a
+// refused cut ends the step whether or not the refusal's record write
+// landed. A write another writer beat (ErrMoveConflict) writes nothing,
+// the pass ends, and the next pass reads the record again.
+func (c *cutRun) refuseHolder(ctx context.Context) (refused, wrote bool, err error) {
 	obs, err := c.claim(ctx)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if err := c.holderSupported(*obs.Claim.Holder); err != nil {
 		log.Printf("moves: %s: cut %s refused: %v", c.rec.Host, c.g.ID, err)
-		ok, err := c.cutTransition(ctx, "the refusal", provision.MoveBackToReadyRefused(c.g, provision.RefusedReplicaLayout))
-		if ok {
+		if err := c.fault("holder-refusal"); err != nil {
+			return true, false, err
+		}
+		wrote, err := c.cutTransition(ctx, "the refusal", provision.MoveBackToReadyRefused(c.g, provision.RefusedReplicaLayout))
+		if wrote {
 			nudgeSerial(ctx, c.s)
 		}
-		return ok, err
+		return true, wrote, err
 	}
-	return false, nil
+	return false, false, nil
 }
 
 // inputsHold compares the record's pin with the current inputs.

@@ -533,6 +533,9 @@ func (h *phase1Harness) targetCfg() moveCfg {
 		now := h.clock.Now()
 		return moves.MeasuredRate{MiBPerS: 500, At: now, Bytes: 128 << 20}, moves.FilesRate{PerS: 1600, At: now, Files: 512}, nil
 	}
+	// The cut guard's T13: the target states it can land and roll back,
+	// as every box will once claim Plan 12 lands (armStandIns).
+	armStandIns(&c, h.s, roleTarget)
 	return c
 }
 

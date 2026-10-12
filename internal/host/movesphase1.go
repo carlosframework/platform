@@ -885,6 +885,16 @@ func (w *movesWorker) decideReady(ctx context.Context, s release.Store, rec prov
 			return nil
 		}
 	}
+	// The cut guard (Paul's ruling, 2026-10-11): a cut this box refused
+	// because it cannot recover the move (cutRun.refuseUnarmed) is not
+	// pinned again while that holds, so an automatic cut does not loop
+	// through the refusal. The first cut is still requested, and its
+	// refusal records the reason the operator reads. A target that cannot
+	// land fails T13, so Ready below keeps it from pinning.
+	if repin && !recoverySourceArmed(cfg) {
+		w.notice(rec.Host+"#unarmed", "moves: %s: move %s is not pinned again: %s", rec.Host, g.ID, provision.RefusedSourceUnarmed)
+		return nil
+	}
 	if state == provision.MovePreparing || repin {
 		target, err := readTargetReport(ctx, s, rec)
 		if err != nil {
