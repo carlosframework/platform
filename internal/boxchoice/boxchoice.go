@@ -10,6 +10,7 @@ package boxchoice
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"github.com/carlosframework/platform/internal/regionname"
 	"slices"
 	"sort"
 
@@ -110,12 +111,7 @@ func Eligible(snap Snapshot, roster map[string]RosterBox, placement, awsRegion, 
 	if !snap.Complete || expectedFP == "" || awsRegion == "" {
 		return nil
 	}
-	home := func(code string) string {
-		if homeName != "" && code == homeName {
-			return ""
-		}
-		return code
-	}
+	home := func(code string) string { return regionname.HomePlacementCode(homeName, code) }
 	var out []Candidate
 	for _, f := range snap.Boxes {
 		want := home(placement)

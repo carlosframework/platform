@@ -3,6 +3,7 @@ package hostbox
 import (
 	"context"
 	"crypto/x509"
+	"github.com/carlosframework/platform/internal/park"
 
 	"github.com/carlosframework/platform/internal/boxid"
 	"github.com/carlosframework/platform/internal/hostclaim"
@@ -12,6 +13,8 @@ import (
 // Actor is the verified projection of the sole control/host-actors.json roster.
 // Roster authenticates that document and its revision before returning a row.
 type Actor struct {
+	FleetHomeRegion           string
+	HomeRegion                string
 	ControlBucket             string
 	Box, Enrollment           string
 	Revision                  uint64
@@ -31,6 +34,7 @@ type BoxEvidence interface {
 }
 
 type IdentityProvider struct {
+	HomeRegion                              string
 	AWSRegion                               string
 	Roster                                  Roster
 	Evidence                                BoxEvidence
@@ -67,6 +71,10 @@ func (p IdentityProvider) Verify(ctx context.Context) (Actor, error) {
 	if ev.Box != p.Box || ev.Cloud != cloud {
 		return Actor{}, ErrChanged
 	}
+	if p.HomeRegion != "" && (p.HomeRegion != a.FleetHomeRegion || p.HomeRegion != a.Region || park.PlacementRegion(p.HomeRegion) != p.HomeRegion) {
+		return Actor{}, ErrChanged
+	}
+	a.HomeRegion = p.HomeRegion
 	return a, nil
 }
 
@@ -90,7 +98,7 @@ func (p IdentityProvider) Local(authority LocalAuthority) func(context.Context, 
 		if err != nil {
 			return err
 		}
-		if s.Box != actor.Box || s.Region != actor.Region {
+		if s.Box != actor.Box || s.Region != actor.Region || s.HomeRegion != actor.HomeRegion || s.FleetHomeRegion != actor.FleetHomeRegion {
 			return ErrChanged
 		}
 		return authority.Check(ctx, actor, c, s)

@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"github.com/carlosframework/platform/internal/park"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -105,7 +106,7 @@ func (h *ClaimLaunchRoot) authorize(ctx context.Context, peer StopPeer, q hostbo
 	if err := h.Kernel.VerifyDigest(ctx, q.Executable, r.Executable, q.Spec.Digest); err != nil {
 		return err
 	}
-	selection := hostbox.Selection{Host: t.Host, Action: claimSpawnAction(c), Box: t.Box, Region: t.Region, Captured: hostguard.Captured{Incarnation: t.Incarnation, Stamp: t.Stamp}, Kind: c.Op.Kind, Op: c.Op.ID, Phase: c.Op.Phase, Generation: c.Holder.Generation, Session: t.Session}
+	selection := hostbox.Selection{HomeRegion: actor.HomeRegion, FleetHomeRegion: actor.FleetHomeRegion, Host: t.Host, Action: claimSpawnAction(c), Box: t.Box, Region: t.Region, Captured: hostguard.Captured{Incarnation: t.Incarnation, Stamp: t.Stamp}, Kind: c.Op.Kind, Op: c.Op.ID, Phase: c.Op.Phase, Generation: c.Holder.Generation, Session: t.Session}
 	if err := h.Local.Check(ctx, actor, c, selection); err != nil {
 		return err
 	}
@@ -135,7 +136,7 @@ func (h *ClaimLaunchRoot) authorize(ctx context.Context, peer StopPeer, q hostbo
 	if c.Op.Kind != hostclaim.KindServing && boot >= state.SafeUntil {
 		return execlease.ErrLost
 	}
-	if until, ok := c.QuietAfter[t.Region]; ok && !now.After(until) {
+	if until := park.QuietUntil(c.QuietAfter, actor.HomeRegion, t.Region); !until.IsZero() && !now.After(until) {
 		return hostbox.ErrChanged
 	}
 	return nil

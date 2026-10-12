@@ -64,6 +64,7 @@ func RegisterProductionClaimMoveSources(s ClaimProductionMoveSources) error {
 // and the directory's row for the box, whose enrollment and cloud instance
 // are the enrollment's.
 type productionRosterRow struct {
+	home       string
 	pub        ed25519.PublicKey
 	enrollment hostfloor.Enrollment
 	directory  hostactors.Directory
@@ -92,7 +93,7 @@ func readProductionRosterRow(ctx context.Context, store release.Store, getenv fu
 	if !ok || row.Enrollment != enrollment.Enrollment || row.Cloud.InstanceID != enrollment.InstanceID {
 		return rr, hostbox.ErrChanged
 	}
-	return productionRosterRow{pub: pub, enrollment: enrollment, directory: directory, row: row}, nil
+	return productionRosterRow{home: roster.Roster.HomeRegion, pub: pub, enrollment: enrollment, directory: directory, row: row}, nil
 }
 
 // ProductionClaimOwnerProvider constructs claim-owned authority directly. Only
@@ -118,7 +119,11 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 		return out, hostwrite.ErrUnavailable
 	}
 	authority := productionClaimRoster{Directory: directory, DataBucket: dataBucket, FloorDir: filepath.Join(r.OptDir, "system", "guard")}
-	out.Identity = hostbox.IdentityProvider{AWSRegion: row.Cloud.Region, Account: row.Cloud.Account, Box: row.BoxID, Region: row.Region, Bucket: dataBucket, Namespace: row.Namespace, Certs: certs, Roster: authority, Evidence: productionBoxEvidence{store}}
+	_, homeRegion, err := claimRegionBinding(row.Region, os.Getenv("CARLOS_REGION"), rr.home)
+	if err != nil {
+		return out, err
+	}
+	out.Identity = hostbox.IdentityProvider{HomeRegion: homeRegion, AWSRegion: row.Cloud.Region, Account: row.Cloud.Account, Box: row.BoxID, Region: row.Region, Bucket: dataBucket, Namespace: row.Namespace, Certs: certs, Roster: authority, Evidence: productionBoxEvidence{store}}
 	var actor hostbox.Actor
 	if r.Mode == "instance-control" {
 		out.cleanupEnrollment, err = verifyClaimCleanupEnrollment(ctx, out.Identity, directory)
@@ -341,7 +346,7 @@ func (p productionClaimRoster) Actor(ctx context.Context, box string) (hostbox.A
 	if local.Digest != remote.Digest || o.Roster.Publication != "published" || o.Roster.FloorSHA256 != remote.Digest {
 		return a, hostfloor.ErrFloor
 	}
-	return hostbox.Actor{ControlBucket: p.Directory.Bucket, Box: box, Enrollment: b.Enrollment, Revision: o.Roster.Revision, Region: b.Region, Bucket: p.DataBucket, Namespace: b.Namespace, Eligible: true, Cloud: hostbox.CloudIdentity{Provider: b.Cloud.Provider, Account: b.Cloud.Account, Region: b.Cloud.Region, InstanceID: b.Cloud.InstanceID}}, nil
+	return hostbox.Actor{FleetHomeRegion: o.Roster.HomeRegion, ControlBucket: p.Directory.Bucket, Box: box, Enrollment: b.Enrollment, Revision: o.Roster.Revision, Region: b.Region, Bucket: p.DataBucket, Namespace: b.Namespace, Eligible: true, Cloud: hostbox.CloudIdentity{Provider: b.Cloud.Provider, Account: b.Cloud.Account, Region: b.Cloud.Region, InstanceID: b.Cloud.InstanceID}}, nil
 }
 
 type productionClaimRegional struct {
@@ -355,13 +360,22 @@ func (p productionClaimRegional) View(ctx context.Context, o hostclaim.Observed)
 	if p.Parks == nil || p.Parks.View == nil {
 		return park.View{}, &ClaimDependencyError{Contracts: []string{"moves Plan 5 exact-version generation and files-manifest view"}}
 	}
-	if _, err := p.Identity.Verify(ctx); err != nil {
-		return park.View{}, err
-	}
-	v, err := p.Parks.View(ctx, o)
+	actor, err := p.Identity.Verify(ctx)
 	if err != nil {
 		return park.View{}, err
 	}
+	if o.Claim == nil {
+		return park.View{}, park.ErrUnsafe
+	}
+	home, err := park.VerifiedHome(actor.FleetHomeRegion, actor.HomeRegion, actor.Region, o.Claim.Op.Intent["home_region"])
+	if err != nil {
+		return park.View{}, err
+	}
+	v, err := p.Parks.View(ctx, park.HomeView(o, home))
+	if err != nil {
+		return park.View{}, err
+	}
+	v.HomeRegion = home
 	v.ArchivedIncarnations = claimArchivedLocations(o.Claim)
 	v.RefusedLocations = map[string]error{}
 	if _, err := claimLegacyIncarnation(o.Claim); err != nil {
@@ -393,7 +407,7 @@ func (p productionClaimRegional) Authorize(ctx context.Context, o hostclaim.Obse
 	if err != nil {
 		return err
 	}
-	if o.Claim == nil || ob.Op != o.Claim.Op.ID || (ob.Owner != "box:"+a.Box && ob.Owner != "region:"+a.Region) || (ob.Box != "" && ob.Box != a.Box) || (ob.Region != "" && ob.Region != a.Region) {
+	if o.Claim == nil || ob.Op != o.Claim.Op.ID || (ob.Owner != "box:"+a.Box && (ob.Owner != "region:"+ob.Region || !park.SameRegion(a.HomeRegion, ob.Region, a.Region))) || (ob.Box != "" && ob.Box != a.Box) || (ob.Region != "" && !park.SameRegion(a.HomeRegion, ob.Region, a.Region)) {
 		return hostbox.ErrChanged
 	}
 	found := false
@@ -445,12 +459,12 @@ func (t claimAdminTokens) With(ctx context.Context, host string, effect func() e
 		return err
 	}
 	c, h := o.Claim, o.Claim.Holder
-	sel := hostbox.Selection{Host: host, Action: "spawn", Box: actor.Box, Region: actor.Region, Captured: hostguard.Captured{Incarnation: h.Incarnation, Stamp: h.Stamp}, Kind: c.Op.Kind, Op: c.Op.ID, Phase: c.Op.Phase, Generation: h.Generation, Session: h.Session}
+	sel := hostbox.Selection{HomeRegion: actor.HomeRegion, FleetHomeRegion: actor.FleetHomeRegion, Host: host, Action: "spawn", Box: actor.Box, Region: actor.Region, Captured: hostguard.Captured{Incarnation: h.Incarnation, Stamp: h.Stamp}, Kind: c.Op.Kind, Op: c.Op.ID, Phase: c.Op.Phase, Generation: h.Generation, Session: h.Session}
 	check := func(c *hostclaim.Claim) error {
 		if c.Op.Kind != sel.Kind || c.Op.ID != sel.Op || c.Op.Phase != sel.Phase || c.Holder.Incarnation != sel.Captured.Incarnation || c.Holder.Stamp != sel.Captured.Stamp || c.Holder.Session != sel.Session || c.Holder.Generation != sel.Generation {
 			return hostbox.ErrChanged
 		}
-		if until, ok := c.QuietAfter[sel.Region]; ok && !t.Now().After(until) {
+		if until := park.QuietUntil(c.QuietAfter, actor.HomeRegion, sel.Region); !until.IsZero() && !t.Now().After(until) {
 			return hostbox.ErrChanged
 		}
 		if err := t.Local(ctx, c, sel); err != nil {

@@ -62,6 +62,9 @@ func (s *Server) ConfigureClaimRuntime(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if !roster.Roster.MatchesHome(s.cfg.dbClaimHomeRegion()) {
+		return hostops.ErrContract
+	}
 	self, ok := roster.Roster.Consoles[s.cfg.HostConsoleID]
 	if !ok || len(self.Namespaces) != 1 {
 		return hostops.ErrContract
@@ -69,7 +72,7 @@ func (s *Server) ConfigureClaimRuntime(ctx context.Context) error {
 	if err = s.store.migrateClaimAppIdentity(); err != nil {
 		return err
 	}
-	a := &hostops.ProductionAuthority{Store: data, Control: control, Directory: d, Now: time.Now, ConsoleID: s.cfg.HostConsoleID, Enrollment: self.Enrollment, Namespace: self.Namespaces[0], Signer: release.RootSigner(s.cfg.Key)}
+	a := &hostops.ProductionAuthority{HomeRegion: s.cfg.dbClaimHomeRegion(), Store: data, Control: control, Directory: d, Now: time.Now, ConsoleID: s.cfg.HostConsoleID, Enrollment: self.Enrollment, Namespace: self.Namespaces[0], Signer: release.RootSigner(s.cfg.Key)}
 	a.Backfill = &hostops.Backfill{Store: data, Directory: d}
 	a.Evidence = hostactors.ExactEvidence{PublicKey: s.cfg.ReleasePub, Store: data, Boxes: d.PrivateBoxReport, Self: s.localHostReport}
 	c := hostops.Controller{Store: data, Control: control, Authority: a, Now: time.Now, NewID: claimOperationID}

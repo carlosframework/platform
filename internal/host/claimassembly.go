@@ -156,12 +156,13 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 	}
 	a.Guard.Claims = hostguard.StoreReader{Store: a.Claims}
 	// Continue is the moves C1 session table, nil unless both flags are on (D1).
-	source := hostbox.WorkSource{Guard: a.Guard, Box: actor.Box, Region: actor.Region, Now: time.Now, Policy: a.Policy.Check, Local: a.Identity.Local(a.Local), Continue: a.Wake.Continue}
+	source := hostbox.WorkSource{FleetHomeRegion: actor.FleetHomeRegion, HomeRegion: actor.HomeRegion, Guard: a.Guard, Box: actor.Box, Region: park.PlacementRegion(actor.Region), Now: time.Now, Policy: a.Policy.Check, Local: a.Identity.Local(a.Local), Continue: a.Wake.Continue}
 	a.Reconcile.Reconciler.Claims = a.Claims
 	a.Reconcile.Reconciler.Guard = a.Guard
 	a.Reconcile.Reconciler.Writes = hostwrite.Config{Enabled: true, Selector: source}
 	a.Reconcile.Reconciler.Box = actor.Box
-	a.Reconcile.Reconciler.Region = actor.Region
+	a.Reconcile.Reconciler.Region = park.PlacementRegion(actor.Region)
+	a.Reconcile.Reconciler.HomeRegion = actor.HomeRegion
 	a.Reconcile.Reconciler.Now = time.Now
 	a.Reconcile.Reconciler.Local = park.Local{Guard: a.Guard, Claims: a.Claims, DataDir: a.Guard.DataDir, Box: actor.Box}
 	a.Reconcile.Box = actor.Box
@@ -177,7 +178,7 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 	a.Provision = a.Reconcile.Configure
 	check := claimBoundIdentity(a.Identity.Verify, actor)
 	data := hostbox.RequestStore{Store: a.Data, Check: check}
-	writer := hostbox.Writer{Loss: a.LossAdmission, Claims: a.Claims, Data: data, Bucket: actor.Bucket, Region: actor.Region, Box: actor.Box, AdmissionEvidence: a.AdmissionEvidence, PublicationEvidence: a.PublicationEvidence, NewID: a.NewID}
+	writer := hostbox.Writer{HomeRegion: actor.HomeRegion, Loss: a.LossAdmission, Claims: a.Claims, Data: data, Bucket: actor.Bucket, Region: park.PlacementRegion(actor.Region), Box: actor.Box, AdmissionEvidence: a.AdmissionEvidence, PublicationEvidence: a.PublicationEvidence, NewID: a.NewID}
 	a.bindClaimWakeStop()
 	if local, ok := a.Local.(*productionClaimLocal); ok {
 		if err := local.bind(ctx, &a); err != nil {
@@ -227,7 +228,7 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 		}
 		return a.View(ctx, o)
 	}
-	engine := park.Engine{Store: data, Claims: a.Claims, Bucket: actor.Bucket, Region: actor.Region, Leases: hostbox.AggregateLeases{Leases: hostbox.RenewingLeases{Region: actor.Cloud.Region}, Resolve: leases}, Now: time.Now, NewID: a.NewID, View: view, Authorize: authorize}
+	engine := park.Engine{HomeRegion: actor.HomeRegion, Store: data, Claims: a.Claims, Bucket: actor.Bucket, Region: park.PlacementRegion(actor.Region), Leases: hostbox.AggregateLeases{Leases: hostbox.RenewingLeases{Region: actor.Cloud.Region}, Resolve: leases}, Now: time.Now, NewID: a.NewID, View: view, Authorize: authorize}
 	engine.VerifyMovesSweep = func(ctx context.Context, o hostclaim.Observed, versions []lease.ObjectVersion) (park.MoveSweepProof, error) {
 		if err := check(ctx); err != nil {
 			return park.MoveSweepProof{}, err
@@ -267,7 +268,7 @@ func (e claimRegionalEnrollment) VerifyRegional(ctx context.Context, region, buc
 	if err != nil {
 		return err
 	}
-	if a != e.actor || a.Region != region || a.Bucket != bucket {
+	if a != e.actor || !park.SameRegion(a.HomeRegion, park.PlacementRegion(a.Region), region) || a.Bucket != bucket {
 		return hostbox.ErrChanged
 	}
 	return nil

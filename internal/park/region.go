@@ -1,6 +1,6 @@
 package park
 
-import "regexp"
+import "github.com/carlosframework/platform/internal/regionname"
 
 // HomeRegion is the engine region of the home placement (home-region parks,
 // part 1, Paul 2026-10-11). The home's placement code is "", and "" already
@@ -17,22 +17,10 @@ import "regexp"
 // staging lease (control/staging-leases/@home/<host>, keyed in the host's
 // wiring). It never reaches an archive path: the archive is
 // parked/<incarnation>/<host>/<retirement>/.
-const HomeRegion = "@home"
-
-// placementCode is a named placement code: provision.ValidRegion without the
-// empty code. TestHomeRegionIsReserved holds the two together.
-var placementCode = regexp.MustCompile(`^[a-z0-9-]{1,16}$`)
+const HomeRegion = regionname.HomeRegion
 
 // PlacementRegion is the engine region of a placement code: HomeRegion for
 // the home's "", a named code unchanged, and "" (unset, which every engine
 // entry refuses) for anything that is not a placement code, HomeRegion
 // itself included.
-func PlacementRegion(code string) string {
-	switch {
-	case code == "":
-		return HomeRegion
-	case placementCode.MatchString(code):
-		return code
-	}
-	return ""
-}
+func PlacementRegion(code string) string { return regionname.PlacementRegion(code) }

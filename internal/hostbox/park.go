@@ -41,7 +41,7 @@ func (r Regional) Run(ctx context.Context, work park.Work) error {
 		if ob.ID != work.ID || ob.Op != work.Op {
 			continue
 		}
-		if ob.Region != r.Engine.Region || ob.Owner != "region:"+r.Engine.Region || (ob.Kind != "park-replica" && ob.Kind != "park-generation") {
+		if !r.Engine.OwnsRegion(ob.Region) || ob.Owner != "region:"+ob.Region || (ob.Kind != "park-replica" && ob.Kind != "park-generation") {
 			return ErrUnsupported
 		}
 		return r.Engine.Run(ctx, work)

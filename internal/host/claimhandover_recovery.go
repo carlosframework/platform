@@ -12,6 +12,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/moves"
+	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/registry"
 	"strconv"
 )
@@ -72,7 +73,7 @@ func (h claimCrossBoxHandover) recoveryEvidence(ctx context.Context, o hostclaim
 		if err != nil {
 			return err
 		}
-		if verified.Box() != p.Box || verified.Region() != op.Intent["to"] {
+		if (op.Intent["home_region"] != "" && op.Intent["home_region"] != verified.FleetHomeRegion()) || verified.Box() != p.Box || !park.SameRegion(op.Intent["home_region"], verified.Region(), op.Intent["to"]) {
 			return hostclaim.ErrFence
 		}
 		return nil

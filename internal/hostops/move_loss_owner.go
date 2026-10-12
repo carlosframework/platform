@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/park"
 	"io"
 	"reflect"
 	"strconv"
@@ -313,13 +314,13 @@ func lossIntentAt(ctx context.Context, store release.Store, pub ed25519.PublicKe
 // rollback, phase, Dirty and return lane.
 func recordLossIntent(in *moveLossIntent, rec provision.Record, etag string, seq uint64, op hostclaim.Op, claimETag string, prior *supersededLoss) error {
 	m := rec.Move
-	if m == nil || m.ID != in.Move || m.Incarnation != in.Incarnation || m.To != in.TargetRegion || m.From == "" || m.From == m.To {
+	if m == nil || m.ID != in.Move || m.Incarnation != in.Incarnation || !park.PlacementMatches(op.Intent["home_region"], m.To, in.TargetRegion) || park.PlacementRegion(m.From) == "" || m.From == m.To {
 		return hostresolve.ErrResolve
 	}
 	if m.State == provision.MoveCommitted || m.CommittedAt != nil {
 		return moveLossRefusal(provision.RefusedCommitted)
 	}
-	in.SourceRegion, in.RecordETag, in.RecordSeq = m.From, etag, seq
+	in.SourceRegion, in.RecordETag, in.RecordSeq = park.PlacementRegion(m.From), etag, seq
 	switch m.State {
 	case provision.MoveLanding:
 		if op.Kind != hostclaim.KindLanding || m.Rollback != nil {

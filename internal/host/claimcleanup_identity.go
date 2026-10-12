@@ -35,11 +35,12 @@ func verifyClaimCleanupEnrollment(ctx context.Context, identity hostbox.Identity
 	if !ok || roster.Roster.RequestLimitNS != int64(hostbox.RequestLimit) {
 		return nil, ErrClaimStopIdentity
 	}
-	actor := hostbox.Actor{ControlBucket: directory.Bucket, Box: row.BoxID, Enrollment: row.Enrollment, Revision: roster.Roster.Revision, Region: row.Region, Bucket: identity.Bucket, Namespace: row.Namespace, Cloud: hostbox.CloudIdentity{Provider: row.Cloud.Provider, Account: row.Cloud.Account, Region: row.Cloud.Region, InstanceID: row.Cloud.InstanceID}}
+	actor := hostbox.Actor{FleetHomeRegion: roster.Roster.HomeRegion, ControlBucket: directory.Bucket, Box: row.BoxID, Enrollment: row.Enrollment, Revision: roster.Roster.Revision, Region: row.Region, Bucket: identity.Bucket, Namespace: row.Namespace, Cloud: hostbox.CloudIdentity{Provider: row.Cloud.Provider, Account: row.Cloud.Account, Region: row.Cloud.Region, InstanceID: row.Cloud.InstanceID}}
 	identity.Roster = cleanupCloudRoster{actor}
 	if _, err := identity.Verify(ctx); err != nil {
 		return nil, err
 	}
+	actor.HomeRegion = identity.HomeRegion
 	actor.Eligible, actor.Quarantined = false, true
 	return &claimCleanupEnrollment{actor: actor, directory: directory}, nil
 }

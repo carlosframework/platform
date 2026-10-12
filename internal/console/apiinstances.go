@@ -1395,10 +1395,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		claimRequest, createErr = s.beginClaimCreate(r.Context(), acct, app, host, principal, func(now time.Time, acquisition string) (hostops.Record, error) {
 			rec.CreatedAt = time.Time{}
 			rec.Acquisition = acquisition
-			region := s.cfg.dbClaimRegion()
-			if rec.Region != "" {
-				region = rec.Region
-			}
+			region := s.cfg.claimPlacementRegion(rec.Region)
 			prepared, err := hostops.PrepareInstance(rec, now, region)
 			if err == nil {
 				rec.CreatedAt = now

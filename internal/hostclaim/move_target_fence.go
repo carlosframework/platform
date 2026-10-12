@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/carlosframework/platform/internal/hostops/fencerelease"
+	"github.com/carlosframework/platform/internal/regionname"
 	"github.com/carlosframework/platform/internal/release"
+	"strings"
 	"time"
 )
 
@@ -156,7 +158,7 @@ func ConsumedMoveTargetFence(c *Claim) (FenceRef, bool) {
 
 // LostMoveTargetParked requires revocation and completion of every target chore.
 func LostMoveTargetParked(c *Claim, region string) bool {
-	if c == nil || c.Holder == nil || c.Op.Kind != KindRestoring || region == "" || region != c.Op.Intent["to"] {
+	if c == nil || c.Holder == nil || c.Op.Kind != KindRestoring || region == "" || !regionname.SameRegion(c.Op.Intent["home_region"], region, c.Op.Intent["to"]) {
 		return false
 	}
 	target := c.Op.Intent["target"]
@@ -164,7 +166,7 @@ func LostMoveTargetParked(c *Claim, region string) bool {
 		return false
 	}
 	for _, o := range c.Obligations {
-		if o.Op == c.Op.ID && (o.Box == target || o.Owner == "box:"+target || o.Region == region || o.Owner == "region:"+region) {
+		if o.Op == c.Op.ID && (o.Box == target || o.Owner == "box:"+target || regionname.SameRegion(c.Op.Intent["home_region"], o.Region, region) || (strings.HasPrefix(o.Owner, "region:") && regionname.SameRegion(c.Op.Intent["home_region"], strings.TrimPrefix(o.Owner, "region:"), region))) {
 			return false
 		}
 	}

@@ -623,11 +623,12 @@ type moveCfg struct {
 	// registry's; RemoveVerifyEntry is
 	// dbverify.RemoveHost; WriteGen is hostbox.WriteGenerationMarker, the
 	// one <dbPath>.gen writer (ruling G2).
-	Guard         hostguard.Guard
-	Local         park.Local
-	ParkLeases    park.Leases
-	ParkView      func(context.Context, hostclaim.Observed) (park.View, error)
-	ParkAuthorize func(context.Context, hostclaim.Observed, hostclaim.Obligation) error
+	Guard          hostguard.Guard
+	Local          park.Local
+	ParkHomeRegion string
+	ParkLeases     park.Leases
+	ParkView       func(context.Context, hostclaim.Observed) (park.View, error)
+	ParkAuthorize  func(context.Context, hostclaim.Observed, hostclaim.Obligation) error
 	// ParkRunHeld and ParkLocalAuthorize are claim Plan 12's pieces of the
 	// MoveParks capability (movesClaimPlan12, movessources.go): RunHeld runs
 	// a chore under a lease the caller holds (M5: the landing's residue park

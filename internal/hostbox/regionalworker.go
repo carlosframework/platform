@@ -102,7 +102,7 @@ func (w RegionalWorker) Census(ctx context.Context) ([]string, error) {
 			return nil, readErr
 		}
 		for _, o := range obs.Claim.Obligations {
-			if o.Region == w.Regional.Engine.Region && o.Owner == "region:"+w.Regional.Engine.Region {
+			if w.Regional.Engine.OwnsRegion(o.Region) && o.Owner == "region:"+o.Region {
 				hosts[host] = true
 				break
 			}
@@ -197,7 +197,7 @@ func (w RegionalWorker) runHost(ctx context.Context, host string) error {
 		if !found {
 			continue
 		}
-		if o.Owner != "region:"+w.Regional.Engine.Region || o.Region != w.Regional.Engine.Region {
+		if o.Owner != "region:"+o.Region || !w.Regional.Engine.OwnsRegion(o.Region) {
 			continue
 		}
 		if o.Kind != "park-replica" && o.Kind != "park-generation" {

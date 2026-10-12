@@ -2,6 +2,7 @@ package hostclaim
 
 import (
 	"fmt"
+	"github.com/carlosframework/platform/internal/regionname"
 	"reflect"
 	"strconv"
 )
@@ -114,7 +115,7 @@ func AdmitWriter(in Admission) func(*Claim) error {
 		if len(h.Admissions) > 0 {
 			predecessor = h.Admissions[len(h.Admissions)-1]
 		}
-		if in.Mode == "warm" && in.Region != predecessor.Region {
+		if in.Mode == "warm" && !regionname.SameRegion(c.Op.Intent["home_region"], in.Region, predecessor.Region) {
 			return fmt.Errorf("%w: a warm admission stays in its predecessor's region", ErrWrongState)
 		}
 		type writerSession struct {
@@ -144,7 +145,7 @@ func AdmitWriter(in Admission) func(*Claim) error {
 			// Only a park of the holder's whole location retires the
 			// predecessor; a scoped park of another location (an old
 			// incarnation's residue, a staging prefix) does not.
-			if ob.Kind == "park-replica" && ob.Region == entry.PredecessorRegion &&
+			if ob.Kind == "park-replica" && regionname.SameRegion(c.Op.Intent["home_region"], ob.Region, entry.PredecessorRegion) &&
 				(ob.Park == nil || ob.Park.Location == h.Location) {
 				entry.Covered = true
 				break
@@ -226,12 +227,12 @@ func PublishGeneration(observedOpID, observedPhase string, observedSession uint6
 				record.Covered = true
 				continue
 			}
-			if record.PredecessorRegion != region {
+			if !regionname.SameRegion(c.Op.Intent["home_region"], record.PredecessorRegion, region) {
 				continue
 			}
 			queued := false
 			for _, ob := range c.Obligations {
-				if ob.Kind == "park-generation" && ob.Region == region && ob.Generation == predecessor {
+				if ob.Kind == "park-generation" && regionname.SameRegion(c.Op.Intent["home_region"], ob.Region, region) && ob.Generation == predecessor {
 					queued = true
 					break
 				}
@@ -258,7 +259,7 @@ func CoverRegionPredecessors(observedOpID, observedPhase string, region string) 
 		}
 		for i := range c.Holder.Admissions {
 			record := &c.Holder.Admissions[i]
-			if !record.Covered && record.PredecessorRegion == region {
+			if !record.Covered && regionname.SameRegion(c.Op.Intent["home_region"], record.PredecessorRegion, region) {
 				record.Covered = true
 			}
 		}
@@ -284,7 +285,7 @@ func CoverParkedPredecessors(observedOpID, observedPhase string, region string, 
 			if predecessor == "" {
 				predecessor = RootGeneration
 			}
-			if !record.Covered && record.PredecessorRegion == region && parked[predecessor] {
+			if !record.Covered && regionname.SameRegion(c.Op.Intent["home_region"], record.PredecessorRegion, region) && parked[predecessor] {
 				record.Covered = true
 			}
 		}

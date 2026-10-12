@@ -66,7 +66,10 @@ func (p *probeLog) wake(ctx context.Context, cfg activator.ProbeConfig) (activat
 	}
 	// The predecessor's region is the probe owners' own rule: the last
 	// admission's region, or the move's source's engine region.
-	from := predecessorRegion(h, m.From)
+	from, err := predecessorRegion(h, m.From)
+	if err != nil {
+		return activator.ProbeResult{}, err
+	}
 	admitted, err := hostclaim.Update(ctx, p.h.s, obs, hostclaim.AdmitWriter(hostclaim.Admission{ObservedOpID: p1ID, ObservedPhase: provision.LandProbing,
 		ObservedSession: h.Session, ObservedGeneration: h.Generation, Box: "uk-box", Mode: "cold", NewGeneration: gen, KeepStamp: h.Stamp > h.Session, Region: "uk", PredecessorRegion: from}))
 	if err != nil {

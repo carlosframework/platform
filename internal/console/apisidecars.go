@@ -343,10 +343,7 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 		request, err := s.beginClaimCreate(r.Context(), acct, app, rec.Host, principal, func(now time.Time, acquisition string) (hostops.Record, error) {
 			rec.CreatedAt = time.Time{}
 			rec.Acquisition = acquisition
-			region := s.cfg.dbClaimRegion()
-			if rec.Region != "" {
-				region = rec.Region
-			}
+			region := s.cfg.claimPlacementRegion(rec.Region)
 			prepared, err := hostops.PrepareSidecar(rec, now, region)
 			if err == nil {
 				rec.CreatedAt = now

@@ -488,7 +488,7 @@ func (ir *installRun) parking(ctx context.Context) (bool, error) {
 	eng := ir.engine(vs)
 	pending := 0
 	for _, o := range obs.Claim.Obligations {
-		if o.Op != id || o.Kind != "park-generation" || o.Region != cfg.parkRegion() {
+		if o.Op != id || o.Kind != "park-generation" || !park.PlacementMatches(cfg.ParkHomeRegion, cfg.Region, o.Region) {
 			continue
 		}
 		w := park.Work{Host: host, ID: o.ID, Op: id}

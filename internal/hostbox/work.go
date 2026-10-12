@@ -3,6 +3,7 @@ package hostbox
 import (
 	"context"
 	"errors"
+	"github.com/carlosframework/platform/internal/park"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ var ErrChanged = errors.New("hostbox: selected authority changed")
 var ErrUnsupported = errors.New("hostbox: unresolved lifecycle contract")
 
 type Selection struct {
+	HomeRegion, FleetHomeRegion string
 	Host, Action, Box, Region   string
 	Captured                    hostguard.Captured
 	Kind, Op, Phase, Generation string
@@ -22,10 +24,12 @@ type Selection struct {
 }
 
 type WorkSource struct {
-	Prepare     func(context.Context, hostclaim.Observed) error
-	Guard       hostguard.Guard
-	Box, Region string
-	Now         func() time.Time
+	FleetHomeRegion string
+	HomeRegion      string
+	Prepare         func(context.Context, hostclaim.Observed) error
+	Guard           hostguard.Guard
+	Box, Region     string
+	Now             func() time.Time
 	// Policy checks the action's role/phase and the selected config/release.
 	Policy func(context.Context, *hostclaim.Claim, Selection, hostwrite.Identity) error
 	// Local checks quarantine, execution deadlines and failed cleanup under flock.
@@ -74,7 +78,7 @@ func (s WorkSource) Select(ctx context.Context, host, action string) (hostwrite.
 	if c.Holder.Incarnation != captured.Incarnation || c.Holder.Stamp != captured.Stamp || captured.Stamp == 0 {
 		return nil, ErrChanged
 	}
-	w := selectedWork{source: s, selection: Selection{Host: host, Action: action, Box: s.Box, Region: s.Region, Captured: captured, Kind: c.Op.Kind, Op: c.Op.ID, Phase: c.Op.Phase, Generation: c.Holder.Generation, Session: c.Holder.Session}, checked: &checkedPhase{phase: c.Op.Phase}}
+	w := selectedWork{source: s, selection: Selection{HomeRegion: s.HomeRegion, FleetHomeRegion: s.FleetHomeRegion, Host: host, Action: action, Box: s.Box, Region: s.Region, Captured: captured, Kind: c.Op.Kind, Op: c.Op.ID, Phase: c.Op.Phase, Generation: c.Holder.Generation, Session: c.Holder.Session}, checked: &checkedPhase{phase: c.Op.Phase}}
 	return w, nil
 }
 
@@ -86,7 +90,7 @@ func (w selectedWork) With(ctx context.Context, identity hostwrite.Identity, fn 
 		}
 		switch selected.Action {
 		case "install", "restore", "spawn", "seed", "writer", "probe":
-			if until, ok := c.QuietAfter[s.Region]; ok && !s.Now().After(until) {
+			if until := park.QuietUntil(c.QuietAfter, s.HomeRegion, s.Region); !until.IsZero() && !s.Now().After(until) {
 				return ErrChanged
 			}
 		}

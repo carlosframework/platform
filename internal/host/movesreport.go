@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/park"
 	"io"
 	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -242,10 +244,10 @@ func (w *movesWorker) targetReport(ctx context.Context, s release.Store, rec pro
 	}
 	rep.Checks[moves.CheckDisk] = w.checkDisk(max(staged, dbBytes), replicaErr, art)
 	rep.Checks[moves.CheckRelease] = w.checkRelease(ctx, s, rec, source)
-	rep.Checks[moves.CheckOneOwner] = checkOneOwner(fleet, rec.Move.To)
+	rep.Checks[moves.CheckOneOwner] = checkOneOwner(fleet, rec.Move.To, moveRegionName(obs.Claim, park.PlacementRegion(rec.Move.To)))
 	rep.Checks[moves.CheckClaim] = w.checkClaim(ctx, obs, rec)
 	rep.Checks[moves.CheckLane] = w.checkLane(ctx, rec, fleet)
-	rep.Checks[moves.CheckQuiet] = checkQuiet(obs, rec.Move.To, now)
+	rep.Checks[moves.CheckQuiet] = checkQuiet(obs, park.PlacementRegion(rec.Move.To), now)
 	rep.Checks[moves.CheckArmed] = checkArmed(cfg)
 
 	// T11 from measured rates: this box's own, and the source's cross rate.
@@ -704,9 +706,13 @@ func (w *movesWorker) checkRelease(ctx context.Context, s release.Store, rec pro
 
 // checkOneOwner is T8: exactly one hosting box publishes the target
 // placement.
-func checkOneOwner(fleet moveFleet, to string) moves.Check {
+func checkOneOwner(fleet moveFleet, to string, names ...string) moves.Check {
+	name := moves.RegionText(to)
+	if len(names) == 1 && names[0] != "" {
+		name = names[0]
+	}
 	if n := len(fleet.boxes[to]); n != 1 {
-		return moves.Check{Reason: t8Count(n, to)}
+		return moves.Check{Reason: t8Count(n, name)}
 	}
 	return moves.Check{OK: true}
 }
@@ -723,8 +729,10 @@ func (w *movesWorker) checkClaim(ctx context.Context, obs hostclaim.Observed, re
 	if c.Holder == nil || c.Holder.Incarnation != rec.Move.Incarnation {
 		return moves.Check{Reason: t9Incarnation}
 	}
-	if !containsString(c.Touched.Regions, rec.Move.To) {
-		return moves.Check{Reason: t9Untouched(rec.Move.To)}
+	if !slices.ContainsFunc(c.Touched.Regions, func(region string) bool {
+		return park.PlacementMatches(c.Op.Intent["home_region"], rec.Move.To, region)
+	}) {
+		return moves.Check{Reason: t9Untouched(moveRegionName(c, park.PlacementRegion(rec.Move.To)))}
 	}
 	if !containsString(c.Touched.Boxes, w.cfg.Box) {
 		return moves.Check{Reason: t9Untouched(w.cfg.Box)}
@@ -771,8 +779,8 @@ func (w *movesWorker) checkLane(ctx context.Context, rec provision.Record, fleet
 
 // checkQuiet is T12: the claim's quiet_after for the target region passed.
 func checkQuiet(obs hostclaim.Observed, region string, now time.Time) moves.Check {
-	if until, ok := obs.Claim.QuietAfter[region]; ok && now.Before(until) {
-		return moves.Check{Reason: t12NotQuiet(region, until)}
+	if until := park.QuietUntil(obs.Claim.QuietAfter, obs.Claim.Op.Intent["home_region"], region); !until.IsZero() && now.Before(until) {
+		return moves.Check{Reason: t12NotQuiet(moveRegionName(obs.Claim, region), until)}
 	}
 	return moves.Check{OK: true}
 }
@@ -809,4 +817,14 @@ func (w *movesWorker) measure(ctx context.Context, rec provision.Record) moves.M
 	w.measured = m
 	w.mu.Unlock()
 	return m
+}
+
+func moveRegionName(c *hostclaim.Claim, region string) string {
+	if park.SameRegion(c.Op.Intent["home_region"], region, park.HomeRegion) {
+		if home := c.Op.Intent["home_region"]; home != "" {
+			return home
+		}
+		return moves.HomeRegionText
+	}
+	return region
 }

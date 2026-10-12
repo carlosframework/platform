@@ -2,6 +2,7 @@ package hostops
 
 import (
 	"github.com/carlosframework/platform/internal/hostclaim"
+	"github.com/carlosframework/platform/internal/park"
 	"strconv"
 	"strings"
 )
@@ -41,7 +42,7 @@ func (m *moveLossOwner) ValidateLossRecovery(c hostclaim.Claim, loss hostclaim.L
 		c.Op.ID != in.Move || c.Op.Kind != hostclaim.KindRestoring || c.Op.Phase != hostclaim.PhaseProbing ||
 		c.Op.Intent["rollback"] != in.Rollback || c.Op.Exec != in.Source || c.Op.Intent["source"] != in.Source ||
 		c.Op.Intent["target"] != in.Target || c.Op.Intent["to"] != in.TargetRegion ||
-		!hostclaim.LostTargetReleased(&c, loss.ID) || a.Box != in.Source || a.Region != in.SourceRegion ||
+		!hostclaim.LostTargetReleased(&c, loss.ID) || a.Box != in.Source || !park.SameRegion(c.Op.Intent["home_region"], a.Region, in.SourceRegion) ||
 		a.Mode != "cold" || a.Coverage != "" || a.KeepStamp || a.PredecessorCertified {
 		return hostclaim.ErrLossRecord
 	}

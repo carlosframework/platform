@@ -54,6 +54,7 @@ type Leases interface {
 }
 
 type Engine struct {
+	HomeRegion     string
 	Store          lease.VersionedStore
 	Claims         release.Store
 	Bucket, Region string
@@ -325,9 +326,14 @@ func (e Engine) observe(ctx context.Context, w Work, held HeldLease, expected ho
 	if err != nil {
 		return obs, v, err
 	}
-	if v.ClaimETag != obs.ETag || v.Region != e.Region {
+	if v.ClaimETag != obs.ETag || !e.OwnsRegion(v.Region) {
 		return obs, v, ErrChanged
 	}
+	home, err := BoundHome(e.HomeRegion, obs.Claim.Op.Intent["home_region"])
+	if err != nil {
+		return obs, v, err
+	}
+	v.HomeRegion = home
 	return obs, v, nil
 }
 func (e Engine) selected(ctx context.Context, w Work, o hostclaim.Obligation, held HeldLease, vs []lease.ObjectVersion) (hostclaim.Observed, View, []lease.ObjectVersion, error) {
@@ -348,7 +354,7 @@ func (e Engine) selected(ctx context.Context, w Work, o hostclaim.Obligation, he
 		if isLock(w.Host, o.Park.Location, x.Key) {
 			return obs, v, nil, ErrUnsafe
 		}
-		if obs.Claim.Holder != nil && obs.Claim.Op.Kind != hostclaim.KindParking && o.Park.Location == obs.Claim.Holder.Location && v.Region == v.AuthoritativeRegion {
+		if obs.Claim.Holder != nil && obs.Claim.Op.Kind != hostclaim.KindParking && o.Park.Location == obs.Claim.Holder.Location && v.sameRegion(v.Region, v.AuthoritativeRegion) {
 			if x.Key == v.Marker.Key {
 				if o.Kind == "park-generation" {
 					continue
@@ -414,7 +420,7 @@ func (e Engine) run(ctx context.Context, w Work, own HeldLease) error {
 	if err := validateScope(w.Host, o); err != nil {
 		return err
 	}
-	if o.Region != e.Region {
+	if !e.OwnsRegion(o.Region) {
 		return ErrUnsafe
 	}
 	var held HeldLease
@@ -550,7 +556,17 @@ func (e Engine) run(ctx context.Context, w Work, own HeldLease) error {
 		if c.Holder == nil {
 			return nil
 		}
-		return hostclaim.CoverParkedPredecessors(obs.Claim.Op.ID, obs.Claim.Op.Phase, o.Region, generations)(c)
+		if err := hostclaim.CoverParkedPredecessors(obs.Claim.Op.ID, obs.Claim.Op.Phase, o.Region, generations)(c); err != nil {
+			return err
+		}
+		if e.HomeRegion != "" && e.OwnsRegion(HomeRegion) {
+			other := HomeRegion
+			if o.Region == HomeRegion {
+				other = e.HomeRegion
+			}
+			return hostclaim.CoverParkedPredecessors(obs.Claim.Op.ID, obs.Claim.Op.Phase, other, generations)(c)
+		}
+		return nil
 	}
 	if len(vs) > 0 {
 		next := e.NewID()

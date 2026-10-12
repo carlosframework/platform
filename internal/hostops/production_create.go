@@ -16,6 +16,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostactors"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostfloor"
+	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/provision"
 )
 
@@ -121,13 +122,16 @@ func (a ProductionAuthority) selectExecutor(ctx context.Context, r Record) (stri
 	if err != nil {
 		return "", "", "", err
 	}
+	if !roster.Roster.MatchesHome(a.HomeRegion) {
+		return "", "", "", ErrIdentity
+	}
 	candidates := map[string]*executorCandidate{}
 	servingScope := 0
 	for ref, b := range roster.Roster.Boxes {
 		if b.Namespace == a.Namespace && b.Pool == pool && b.State == "active" {
 			servingScope++
 		}
-		if b.Namespace != a.Namespace || b.Region != r.Holder.Region || b.Pool != pool || b.State != "active" {
+		if b.Namespace != a.Namespace || !park.SameRegion(a.HomeRegion, b.Region, r.Holder.Region) || b.Pool != pool || b.State != "active" {
 			continue
 		}
 		fenced, err := a.Directory.TerminationFence(ctx, roster, ref, a.Now())
@@ -201,7 +205,11 @@ func (a ProductionAuthority) StartCreate(ctx context.Context, before hostclaim.O
 	if err != nil {
 		return hostclaim.Observed{}, err
 	}
-	scope := hostactors.Scope{Namespace: a.Namespace, Regions: []string{r.Holder.Region}, Pools: []string{pool}, Participants: []string{box}, ConsoleID: a.ConsoleID}
+	region := r.Holder.Region
+	if region == park.HomeRegion {
+		region = a.HomeRegion
+	}
+	scope := hostactors.Scope{Namespace: a.Namespace, Regions: []string{region}, Pools: []string{pool}, Participants: []string{box}, ConsoleID: a.ConsoleID}
 	// Final admission check is after census/reservation, immediately before
 	// the one CAS against the observation saved before registration.
 	if err = a.Create(ctx, before, r, id); err != nil {

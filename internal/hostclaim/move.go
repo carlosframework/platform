@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/regionname"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -68,6 +69,7 @@ func BeginMove(opID, by, sourceBox, targetBox, targetRegion string, now time.Tim
 // holds the claim), and both boxes' enrollments from the signed roster.
 // hostclaim only records them; hostops.BeginClaimMove does the proving.
 type MoveAdmission struct {
+	HomeRegion                                             string
 	AppID, AdmissionID, SourceEnrollment, TargetEnrollment string
 }
 
@@ -81,8 +83,21 @@ func BeginAdmittedMove(opID, by, sourceBox, targetBox, targetRegion string, now 
 		if a.AppID == "" || a.AdmissionID == "" || a.AdmissionID != opID || !validEnrollment(a.SourceEnrollment) || !validEnrollment(a.TargetEnrollment) || a.SourceEnrollment == a.TargetEnrollment {
 			return fmt.Errorf("%w: an admitted move needs its app, its registration and both enrollments", ErrMalformed)
 		}
+		if a.HomeRegion != "" && regionname.PlacementRegion(a.HomeRegion) != a.HomeRegion {
+			return ErrMalformed
+		}
+		regions := []string{targetRegion}
+		if regionname.SameRegion(a.HomeRegion, targetRegion, regionname.HomeRegion) {
+			regions = append(regions, a.HomeRegion, regionname.HomeRegion)
+		}
+		if err := StartGuard(c, regions, []string{targetBox}); err != nil {
+			return err
+		}
 		if err := BeginMove(opID, by, sourceBox, targetBox, targetRegion, now)(c); err != nil {
 			return err
+		}
+		if a.HomeRegion != "" {
+			c.Op.Intent["home_region"] = a.HomeRegion
 		}
 		c.Op.Intent["app_id"] = a.AppID
 		c.Op.Intent["admission_id"] = a.AdmissionID

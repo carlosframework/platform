@@ -15,6 +15,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/boxid"
 	"github.com/carlosframework/platform/internal/hostquarantine"
+	"github.com/carlosframework/platform/internal/regionname"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -61,6 +62,7 @@ type Reservation struct {
 	Hashes            map[string][]string        `json:"hashes,omitempty"`
 }
 type Roster struct {
+	HomeRegion         string                       `json:"home_region,omitempty"`
 	RequestLimitNS     int64                        `json:"request_limit_ns,omitempty"`
 	EnrollmentAttempts map[string]EnrollmentAttempt `json:"enrollment_attempts,omitempty"`
 	Publication        string                       `json:"publication,omitempty"`
@@ -89,6 +91,9 @@ func segment(s string) bool {
 }
 func (r Roster) Validate(bucket string) error {
 	if r.V != 1 || bucket == "" || r.DeploymentBucket != bucket || r.Revision == 0 || r.Boxes == nil || r.Consoles == nil || r.Holds == nil || r.Activations == nil {
+		return ErrRoster
+	}
+	if r.HomeRegion != "" && regionname.PlacementRegion(r.HomeRegion) != r.HomeRegion {
 		return ErrRoster
 	}
 	if r.Publication != "" && r.Publication != "preparing" && r.Publication != "published" {
@@ -322,4 +327,8 @@ func (d Directory) Initialize(ctx context.Context, sg release.Signer) error {
 		return err
 	}
 	return release.CreateExact(ctx, d.Store, Key, wire)
+}
+
+func (r Roster) MatchesHome(home string) bool {
+	return home == r.HomeRegion && (home == "" || regionname.PlacementRegion(home) == home)
 }

@@ -22,13 +22,16 @@ import (
 	"time"
 )
 
-type plan12FenceAuthority struct{ reject bool }
+type plan12FenceAuthority struct {
+	reject bool
+	home   string
+}
 
 func (a plan12FenceAuthority) ValidateFence(context.Context, termfence.Record) (hostclaim.FenceBinding, error) {
 	if a.reject {
 		return hostclaim.FenceBinding{}, hostclaim.ErrFence
 	}
-	return hostclaim.FenceBinding{Region: "uk", RosterRevision: 1, RosterETag: "roster"}, nil
+	return hostclaim.FenceBinding{FleetHomeRegion: a.home, Region: "uk", RosterRevision: 1, RosterETag: "roster"}, nil
 }
 func plan12Handover(t *testing.T, kind, mode string) (*recoveryFixture, hostclaim.Observed, claimCrossBoxHandover) {
 	t.Helper()

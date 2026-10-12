@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/carlosframework/platform/internal/park"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -306,6 +307,7 @@ func (d ClaimOwnerDispatch) PublicationEvidence(ctx context.Context, o hostclaim
 // acknowledged (INV-11), and publication evidence binds the exact marker
 // version this process wrote and the exact root version it named.
 type claimServingOwners struct {
+	HomeRegion          string
 	Data                genselect.Reader
 	Bucket, Region, Box string
 	NewID               func() string
@@ -330,7 +332,7 @@ func (s *claimServingOwners) serving(o hostclaim.Observed) error {
 }
 
 func (s *claimServingOwners) baseline(ctx context.Context, o hostclaim.Observed) (*genselect.Plan, error) {
-	return genselect.Select(ctx, s.Data, genselect.Request{Bucket: s.Bucket, Region: s.Region, Host: o.Host, Holder: *o.Claim.Holder})
+	return genselect.Select(ctx, s.Data, genselect.Request{Bucket: s.Bucket, Region: s.Region, Host: o.Host, Holder: park.HolderRegionView(*o.Claim.Holder, s.HomeRegion, s.Region)})
 }
 
 // claimEmptyBootstrap: a created incarnation before its first writer.

@@ -92,6 +92,7 @@ import (
 // Production: nothing registers this owner set yet. The probe is unarmed in
 // production until Plan 5 Task 9 arms the parks; the tests use fakes.
 type movesProbeOwners struct {
+	HomeRegion, FleetHomeRegion string
 	// Claims is the claim store (the deployment store in production).
 	Claims  release.Store
 	Records MovesRecordReader
@@ -181,6 +182,7 @@ func (m *movesProbeOwners) valid() bool {
 
 // probeLanding is what one landing probe's checks read.
 type probeLanding struct {
+	homeRegion string
 	// committed is a landing wake after the commit (Plan 3 Task 7): the
 	// claim at landing/committed, the record committed.
 	committed bool
@@ -202,6 +204,11 @@ func (m *movesProbeOwners) landing(ctx context.Context, o hostclaim.Observed) (p
 		return v, hostbox.ErrUnsupported
 	}
 	c := o.Claim
+	var bindingErr error
+	v.homeRegion, bindingErr = park.VerifiedHome(m.FleetHomeRegion, m.HomeRegion, m.Region, c.Op.Intent["home_region"])
+	if bindingErr != nil {
+		return v, bindingErr
+	}
 	switch c.Op.Phase {
 	case hostclaim.PhaseLandingProbing:
 	case hostclaim.PhaseLandingCommitted:
@@ -210,7 +217,7 @@ func (m *movesProbeOwners) landing(ctx context.Context, o hostclaim.Observed) (p
 		return v, hostbox.ErrChanged
 	}
 	if c.Host != o.Host || c.Op.ID == "" || c.Op.Exec != m.Box || c.Op.Intent["target"] != m.Box ||
-		c.Op.Intent["source"] == m.Box || c.Op.Intent["to"] != m.Region || len(c.Op.Participants) != 2 || c.Op.Participants[1] != m.Box {
+		c.Op.Intent["source"] == m.Box || !park.SameRegion(m.HomeRegion, c.Op.Intent["to"], m.Region) || len(c.Op.Participants) != 2 || c.Op.Participants[1] != m.Box {
 		return v, hostbox.ErrChanged
 	}
 	for _, lost := range c.Lost {
@@ -227,7 +234,7 @@ func (m *movesProbeOwners) landing(ctx context.Context, o hostclaim.Observed) (p
 		return v, hostbox.ErrChanged
 	}
 	mv := rec.Move
-	if mv.ID != v.op || mv.Incarnation != v.holder.Incarnation || mv.To != m.Region || mv.Inputs == nil || mv.Inputs.Release == "" {
+	if park.PlacementRegion(mv.From) == "" || mv.ID != v.op || mv.Incarnation != v.holder.Incarnation || !park.PlacementMatches(m.HomeRegion, mv.To, m.Region) || mv.Inputs == nil || mv.Inputs.Release == "" {
 		return v, hostbox.ErrChanged
 	}
 	if v.committed {
@@ -364,7 +371,7 @@ func (m *movesProbeOwners) descendsFromMove(h *hostclaim.Holder, g, op string) b
 			if a.Generation != g || a.Mode != "cold" {
 				continue
 			}
-			if a.Box != m.Box || a.Region != m.Region {
+			if a.Box != m.Box || !park.SameRegion(m.HomeRegion, a.Region, m.Region) {
 				return false
 			}
 			g, found = a.Predecessor, true
@@ -378,7 +385,7 @@ func (m *movesProbeOwners) descendsFromMove(h *hostclaim.Holder, g, op string) b
 		return false
 	}
 	for _, a := range h.Admissions {
-		if a.Generation == op && a.Box == m.Box && a.Region == m.Region && a.Mode == "cold" {
+		if a.Generation == op && a.Box == m.Box && park.SameRegion(m.HomeRegion, a.Region, m.Region) && a.Mode == "cold" {
 			return true
 		}
 	}
@@ -387,24 +394,18 @@ func (m *movesProbeOwners) descendsFromMove(h *hostclaim.Holder, g, op string) b
 
 // predecessorRegion is AdmitWriter's predecessor region: the last
 // admission's, or the move's source region before any.
-func predecessorRegion(h *hostclaim.Holder, from string) string {
+func predecessorRegion(h *hostclaim.Holder, from string) (string, error) {
+	if !provision.ValidRegion(from) {
+		return "", hostbox.ErrChanged
+	}
 	if n := len(h.Admissions); n > 0 {
-		return h.Admissions[n-1].Region
+		return h.Admissions[n-1].Region, nil
 	}
-	// from is the move's source placement code. Its engine region is the
-	// predecessor's (park.HomeRegion for the home's ""): the claim reads a
-	// predecessor region of "" as holding nothing anywhere and covers it
-	// with no chore, which a home generation does not (home-region parks,
-	// part 1). A code that is no placement is kept as it is: it names no
-	// region, so nothing covers it by mistake.
-	if r := park.PlacementRegion(from); r != "" {
-		return r
-	}
-	return from
+	return park.PlacementRegion(from), nil
 }
 
 func (m *movesProbeOwners) request(host string, h *hostclaim.Holder) genselect.Request {
-	return genselect.Request{Bucket: m.Bucket, Region: m.Region, Host: host, Holder: *h}
+	return genselect.Request{Bucket: m.Bucket, Region: m.Region, Host: host, Holder: park.HolderRegionView(*h, m.HomeRegion, m.Region)}
 }
 
 func preparedPin(v probeLanding) genselect.PreparedPin {
@@ -532,8 +533,12 @@ func (m *movesProbeOwners) Select(ctx context.Context, rt registry.Route, o host
 	}
 	h := v.holder
 	prepared := firstAdmission(h, m.Box)
+	predecessor, err := predecessorRegion(h, v.rec.Move.From)
+	if err != nil {
+		return ClaimLaunchInputs{}, err
+	}
 	admission := hostclaim.Admission{ObservedOpID: v.op, ObservedPhase: o.Claim.Op.Phase, ObservedSession: h.Session, ObservedGeneration: h.Generation, Box: m.Box, Mode: "cold",
-		KeepStamp: h.Stamp > h.Session, Region: m.Region, PredecessorRegion: predecessorRegion(h, v.rec.Move.From)}
+		KeepStamp: h.Stamp > h.Session, Region: m.Region, PredecessorRegion: predecessor}
 	if prepared {
 		files, db, err := m.localMarkers(o.Host, rt.DBPath)
 		if err != nil {
@@ -595,9 +600,13 @@ func (m *movesProbeOwners) AdmissionEvidence(ctx context.Context, o hostclaim.Ob
 		return err
 	}
 	h := v.holder
-	if in.ObservedOpID != v.op || in.ObservedPhase != o.Claim.Op.Phase || in.ObservedSession != h.Session || in.ObservedGeneration != h.Generation || in.Box != m.Box || in.Region != m.Region ||
+	predecessor, err := predecessorRegion(h, v.rec.Move.From)
+	if err != nil {
+		return err
+	}
+	if in.ObservedOpID != v.op || in.ObservedPhase != o.Claim.Op.Phase || in.ObservedSession != h.Session || in.ObservedGeneration != h.Generation || in.Box != m.Box || !park.SameRegion(m.HomeRegion, in.Region, m.Region) ||
 		in.Mode != "cold" || in.PredecessorCertified || in.LossID != "" || len(in.AdditionalWritesLost) != 0 || in.KeepStamp != (h.Stamp > h.Session) ||
-		in.PredecessorRegion != predecessorRegion(h, v.rec.Move.From) || baseline == nil || in.RemoteMaxTXID != baseline.MaxTXID {
+		!park.SameRegion(v.homeRegion, in.PredecessorRegion, predecessor) || baseline == nil || in.RemoteMaxTXID != baseline.MaxTXID {
 		return hostbox.ErrChanged
 	}
 	prepared := firstAdmission(h, m.Box)
@@ -1284,10 +1293,14 @@ func withoutProbeVars(env []string) []string {
 	return out
 }
 
-func (m *movesProbeOwners) committedAdmission(o hostclaim.Observed, v probeLanding, gen string, plan *genselect.Plan) hostclaim.Admission {
+func (m *movesProbeOwners) committedAdmission(o hostclaim.Observed, v probeLanding, gen string, plan *genselect.Plan) (hostclaim.Admission, error) {
 	h := v.holder
+	predecessor, err := predecessorRegion(h, v.rec.Move.From)
+	if err != nil {
+		return hostclaim.Admission{}, err
+	}
 	return hostclaim.Admission{ObservedOpID: v.op, ObservedPhase: o.Claim.Op.Phase, ObservedSession: h.Session, ObservedGeneration: h.Generation, Box: m.Box, Mode: "cold",
-		NewGeneration: gen, KeepStamp: h.Stamp > h.Session, Region: m.Region, PredecessorRegion: predecessorRegion(h, v.rec.Move.From), RemoteMaxTXID: plan.MaxTXID}
+		NewGeneration: gen, KeepStamp: h.Stamp > h.Session, Region: m.Region, PredecessorRegion: predecessor, RemoteMaxTXID: plan.MaxTXID}, nil
 }
 
 func (m *movesProbeOwners) selectCommitted(ctx context.Context, rt registry.Route, o hostclaim.Observed, v probeLanding) (ClaimLaunchInputs, error) {
@@ -1320,7 +1333,11 @@ func (m *movesProbeOwners) selectCommitted(ctx context.Context, rt registry.Rout
 	if pins.EnvReport == "" || id != pinnedLaunchIdentity(pins) {
 		return ClaimLaunchInputs{}, fmt.Errorf("%w: the launch is not the move's pinned inputs", hostbox.ErrChanged)
 	}
-	return ClaimLaunchInputs{Roles: []string{"main"}, Identity: id, Baseline: plan, Admission: m.committedAdmission(o, v, gen, plan),
+	admission, err := m.committedAdmission(o, v, gen, plan)
+	if err != nil {
+		return ClaimLaunchInputs{}, err
+	}
+	return ClaimLaunchInputs{Roles: []string{"main"}, Identity: id, Baseline: plan, Admission: admission,
 		Executable: l.Executable, ExecutableSHA256: l.ExecutableSHA256, Args: append([]string(nil), l.Args...), Env: withoutProbeVars(l.Env),
 		DBPath: rt.DBPath, Version: l.Version, Limit: l.Limit}, nil
 }
@@ -1330,7 +1347,11 @@ func (m *movesProbeOwners) committedEvidence(ctx context.Context, o hostclaim.Ob
 	if baseline == nil || h.WriterBox != m.Box || in.NewGeneration == v.op || !claimFreshGeneration(h, in.NewGeneration) || in.PredecessorCertified || in.LossID != "" || len(in.AdditionalWritesLost) != 0 {
 		return hostbox.ErrChanged
 	}
-	if !reflect.DeepEqual(in, m.committedAdmission(o, v, in.NewGeneration, baseline)) {
+	want, err := m.committedAdmission(o, v, in.NewGeneration, baseline)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(in, want) {
 		return hostbox.ErrChanged
 	}
 	fresh, err := genselect.Select(ctx, m.Data, m.request(o.Host, h))
@@ -1507,7 +1528,7 @@ func (m *movesProbeOwners) unpublishedPath(h *hostclaim.Holder, from, to string)
 				break
 			}
 		}
-		if found == nil || found.Box != m.Box || found.Region != m.Region || found.Predecessor == "" {
+		if found == nil || found.Box != m.Box || !park.SameRegion(m.HomeRegion, found.Region, m.Region) || found.Predecessor == "" {
 			return nil, false
 		}
 		g = found.Predecessor

@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -551,15 +552,9 @@ func TestMoveDoorHostClaimRetryAfterAFailedRecordStart(t *testing.T) {
 	}
 }
 
-// Home-region parks, part 1 (Paul's ruling on concern 2): the host-claim
-// door places a move out of home. The record names home "" and the roster
-// names the home box by the home's name (CONSOLE_HOME_REGION, "ie" here:
-// the roster refuses an empty region); the door compares them through
-// homeRegionIn, the one translation between the two, so the roster check
-// passes and the move registers. It then fails closed, writing nothing to
-// the claim or the record, at hostops.BeginClaimMove's own roster check,
-// which compares the record's "" with the roster's "ie" literally (claim
-// side, platform-1e, #236).
+// The door and claim transition both resolve the record's empty home placement
+// against the roster's named home. The admitted operation retains that binding
+// while its move record keeps placement codes.
 func TestMoveDoorHostClaimPlacesAHomeSource(t *testing.T) {
 	ctx := context.Background()
 	fx, token := operatorInstanceFixture(t, "code-inst-move-home")
@@ -577,24 +572,34 @@ func TestMoveDoorHostClaimPlacesAHomeSource(t *testing.T) {
 	if rec, err := provision.GetRecord(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io"); err != nil || rec.Region != "" {
 		t.Fatalf("fixture: the record is not home's: %+v %v", rec, err)
 	}
-	armClaimMoves(t, fx, true, true, nil)
-	claim := claimBytes(t, fx, "acme.go.tito.io")
-	code, _, out := rawReq(t, http.MethodPost, u+"/acme.go.tito.io/move", token, `{"region":"uk"}`)
-	if msg := errorText(out); strings.HasPrefix(msg, "the host roster does not allow this move") {
-		t.Fatalf("the door's roster check refused a home source: %d %s", code, out)
+	d := hostactors.Directory{Store: fx.rel, PublicKey: fx.priv.Public().(ed25519.PublicKey), Bucket: moveTestBucket}
+	roster, err := d.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if code != http.StatusConflict || errorText(out) != "the instance or its boxes changed under this request. read its state and try again" {
-		t.Fatalf("request = %d %s, want BeginClaimMove's fail-closed refusal", code, out)
+	next := roster.Roster
+	next.HomeRegion = "ie"
+	if _, err := d.Replace(ctx, release.RootSigner(fx.priv), roster, next); err != nil {
+		t.Fatal(err)
+	}
+	armClaimMoves(t, fx, true, true, nil)
+	code, _, out := rawReq(t, http.MethodPost, u+"/acme.go.tito.io/move", token, `{"region":"uk"}`)
+	if code != http.StatusAccepted {
+		t.Fatalf("request = %d %s, want an admitted home-source move", code, out)
 	}
 	a, err := hostops.ReadAdmission(ctx, fx.rel, "bab", "titogo", claimMoveAppID)
 	if err != nil || len(a.Value.Registrations) != 1 {
-		t.Fatalf("the move did not register past the door's roster check: %+v %v", a.Value.Registrations, err)
+		t.Fatalf("the move did not register: %+v %v", a.Value.Registrations, err)
 	}
-	if claimBytes(t, fx, "acme.go.tito.io") != claim {
-		t.Fatal("the refused move wrote the claim")
+	o, err := hostclaim.Read(ctx, fx.rel, "acme.go.tito.io")
+	if err != nil || o.Absent || o.Claim == nil {
+		t.Fatalf("read admitted claim: %+v %v", o, err)
 	}
-	if rec, err := provision.GetRecord(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io"); err != nil || rec.Move != nil {
-		t.Fatalf("the refused move journaled a move: %+v %v", rec, err)
+	if o.Claim.Op.Kind != hostclaim.KindMoving || o.Claim.Op.Exec != "ie-box" || o.Claim.Op.Intent["to"] != "uk" || o.Claim.Op.Intent["home_region"] != "ie" {
+		t.Fatalf("admitted operation lost its home binding: %+v", o.Claim.Op)
+	}
+	if rec, err := provision.GetRecord(ctx, fx.rel, "bab", "titogo", "acme.go.tito.io"); err != nil || rec.Region != "" || rec.Move == nil || rec.Move.From != "" || rec.Move.To != "uk" || rec.Move.ID != o.Claim.Op.ID {
+		t.Fatalf("admitted move did not retain placement codes: %+v %v", rec, err)
 	}
 }
 

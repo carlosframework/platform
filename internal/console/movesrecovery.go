@@ -366,7 +366,7 @@ func (s *Server) movesRecovery(ctx context.Context, g *hostops.MoveRecoveryGrant
 		s.pageMove(ctx, movePageCloseOverdue, o, c, rec, now)
 		return nil
 	case moveActAbortOverdue:
-		if s.moveAbortOverdue(o, c.QuietAfter[park.PlacementRegion(rec.Move.To)], now) {
+		if s.moveAbortOverdue(o, park.QuietUntil(c.QuietAfter, s.cfg.dbClaimHomeRegion(), park.PlacementRegion(rec.Move.To)), now) {
 			s.pageMove(ctx, movePageAbortOverdue, o, c, rec, now)
 		}
 		return nil

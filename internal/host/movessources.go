@@ -71,13 +71,8 @@ const movesNoLiveRegion = "@none"
 // which every engine entry refuses.
 func (c moveCfg) parkRegion() string { return park.PlacementRegion(c.Region) }
 
-// movesBoxRegion is the park view's region resolver in production: this box's
-// region as the claim knows it (resolve, the verified roster row), accepted
-// only when it is the engine region of this box's own placement code. A home
-// box (placement "") whose claim names it anything but park.HomeRegion, the
-// roster's own name for home among them, refuses: the view would otherwise
-// read a home record's "" as HomeRegion while this box's engine runs under
-// another name, and protect nothing of home's live set here.
+// movesBoxRegion refuses a placement that disagrees with the verified roster.
+// productionRosterRegion maps home only after checking the signed designation.
 func movesBoxRegion(placement string, resolve func(context.Context) (string, error)) func(context.Context) (string, error) {
 	return func(ctx context.Context) (string, error) {
 		want := park.PlacementRegion(placement)
@@ -199,14 +194,14 @@ func movesParkViewAt(records MovesRecordReader, data genselect.Reader, bucket st
 		if err != nil {
 			return park.View{}, err
 		}
-		v := park.View{ClaimETag: obs.ETag, Region: region, AuthoritativeRegion: auth}
+		v := park.View{HomeRegion: obs.Claim.Op.Intent["home_region"], ClaimETag: obs.ETag, Region: region, AuthoritativeRegion: auth}
 		h := obs.Claim.Holder
 		if h == nil {
 			return v, nil
 		}
 		location := strings.TrimSuffix(h.Location, "/")
 		v.GenerationOf = func(r park.Ref) (string, bool) { return landingGenerationOf(location, r.Key) }
-		if auth != region {
+		if !park.SameRegion(v.HomeRegion, auth, region) {
 			return v, nil
 		}
 		listing, err := data.ListVersions(ctx, bucket, location+"/")
@@ -461,7 +456,7 @@ func movesAuthoritative(ctx context.Context, records MovesRecordReader, obs host
 			return nil
 		}
 		for _, w := range want {
-			if admitted == w {
+			if park.SameRegion(c.Op.Intent["home_region"], admitted, w) {
 				return nil
 			}
 		}
@@ -477,8 +472,8 @@ func movesAuthoritative(ctx context.Context, records MovesRecordReader, obs host
 		if err := contradicts(from, to); err != nil {
 			return "", err
 		}
-		if known && admitted == to {
-			if region == from && c.Op.Phase != hostclaim.PhaseCommitted && m.State != provision.MoveCommitted {
+		if known && park.SameRegion(c.Op.Intent["home_region"], admitted, to) {
+			if park.SameRegion(c.Op.Intent["home_region"], region, from) && c.Op.Phase != hostclaim.PhaseCommitted && m.State != provision.MoveCommitted {
 				// J2/F4 (Paul's #236 ruling): the source's live set, its
 				// files live set among it, stays protected on the source
 				// until the record commits. Seen from the source's region the
@@ -640,7 +635,7 @@ func armMovesParks(ctx context.Context, cfg *moveCfg, providers ClaimProviders, 
 	if err != nil {
 		return fmt.Errorf("the claim's MoveParks: %w", err)
 	}
-	if want := cfg.parkRegion(); want == "" || engine.Bucket != cfg.OwnBucket || engine.Region != want {
+	if want := cfg.parkRegion(); want == "" || engine.Bucket != cfg.OwnBucket || !engine.OwnsRegion(want) {
 		return fmt.Errorf("%w: the claim's park engine is %s in %q, this box's moves use %s in %q (placement %q)", hostbox.ErrChanged, engine.Bucket, engine.Region, cfg.OwnBucket, want, cfg.Region)
 	}
 	if engine.Leases == nil || engine.View == nil || engine.Authorize == nil {
@@ -653,6 +648,7 @@ func armMovesParks(ctx context.Context, cfg *moveCfg, providers ClaimProviders, 
 	if p12 == nil {
 		return &ClaimDependencyError{Contracts: movesPlan12Contracts}
 	}
+	cfg.ParkHomeRegion = engine.HomeRegion
 	cfg.ParkLeases, cfg.ParkView, cfg.ParkAuthorize = engine.Leases, engine.View, engine.Authorize
 	cfg.ParkRunHeld = func(ctx context.Context, e park.Engine, w park.Work, held park.HeldLease) error {
 		return e.RunHeld(ctx, w, held)
@@ -705,6 +701,10 @@ func productionRosterRegion(store release.Store, getenv func(string) string) fun
 		if err != nil {
 			return "", err
 		}
-		return rr.row.Region, nil
+		engine, home, err := claimRegionBinding(rr.row.Region, getenv("CARLOS_REGION"), rr.home)
+		if err != nil {
+			return "", err
+		}
+		return park.PlacementRegion(park.HomePlacementCode(home, engine)), nil
 	}
 }

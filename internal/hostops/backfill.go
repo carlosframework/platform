@@ -82,6 +82,7 @@ type Backfill struct {
 	Directory hostactors.Directory
 }
 type ProductionAuthority struct {
+	HomeRegion                       string
 	Store                            release.Store
 	Control                          *ControlWriter
 	Directory                        hostactors.Directory

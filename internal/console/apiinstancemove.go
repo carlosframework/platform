@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/park"
 	"log"
 	"net/http"
 	"os"
@@ -250,7 +251,11 @@ func stagingCodes(caps map[string]placementCapability) string {
 // record's "" (the unconstrained value the fleet's reconcile has always
 // scoped by). The record NEVER stores the code; the API never shows "".
 func (s *Server) homeRegionIn(region string) string {
-	return homePlacementCode(s.cfg.HomeRegion, region)
+	home := s.cfg.HomeRegion
+	if s.cfg.HostClaim {
+		home = s.cfg.dbClaimHomeRegion()
+	}
+	return homePlacementCode(home, region)
 }
 
 // homePlacementCode is homeRegionIn's rule for a given home name: the
@@ -258,14 +263,14 @@ func (s *Server) homeRegionIn(region string) string {
 // home named nothing is the home. claimMoveRosterPlaces reads roster
 // regions through it too, so the door and the API translate home one way.
 func homePlacementCode(home, region string) string {
-	if home != "" && region == home {
-		return ""
-	}
-	return region
+	return park.HomePlacementCode(home, region)
 }
 
 func (s *Server) homeRegionOut(region string) string {
 	if region == "" {
+		if s.cfg.HostClaim {
+			return s.cfg.dbClaimHomeRegion()
+		}
 		return s.cfg.HomeRegion
 	}
 	return region
@@ -769,7 +774,7 @@ func (s *Server) startClaimModeMove(w http.ResponseWriter, r *http.Request, acct
 	ctx := r.Context()
 	a := s.cfg.ClaimAuthority
 	to := ms.To
-	if !claimMoveRosterPlaces(roster.Roster, obs.Claim.Op.Exec, target, recRegion, to, s.cfg.HomeRegion) {
+	if !roster.Roster.MatchesHome(s.cfg.dbClaimHomeRegion()) || !claimMoveRosterPlaces(roster.Roster, obs.Claim.Op.Exec, target, recRegion, to, s.cfg.dbClaimHomeRegion()) {
 		jsonError(w, http.StatusConflict, "the host roster does not allow this move. the source and target must be active boxes in "+from+" and "+to)
 		return
 	}
@@ -806,7 +811,7 @@ func (s *Server) startClaimModeMove(w http.ResponseWriter, r *http.Request, acct
 		}
 		return
 	}
-	moving, err := hostops.BeginClaimMove(ctx, s.cfg.Releases, a.Directory, h, obs, ms.ID, ms.By, target, to, ms.Now)
+	moving, err := hostops.BeginClaimMove(ctx, s.cfg.Releases, a.Directory, h, obs, ms.ID, ms.By, target, to, ms.Now, s.cfg.dbClaimHomeRegion())
 	if err != nil {
 		switch {
 		case errors.Is(err, hostops.ErrIdentity), errors.Is(err, hostactors.ErrRoster):
@@ -1269,15 +1274,8 @@ func phase1Conflict(err error) string {
 // homeRegionIn applies), so a move out of home is placed and a named region
 // is compared as it is. With no home named nothing translates, and a home
 // source is refused as before (home-region parks, part 1).
-func claimMoveRosterPlaces(r hostactors.Roster, source, target, recRegion, to, home string) bool {
-	src, sourceOK := r.Boxes[source]
-	dst, targetOK := r.Boxes[target]
-	if !sourceOK || !targetOK {
-		return false
-	}
-	from, into := homePlacementCode(home, src.Region), homePlacementCode(home, dst.Region)
-	return source != target && src.State == "active" && dst.State == "active" && src.Enrollment != "" && dst.Enrollment != "" &&
-		src.Region != "" && dst.Region != "" && from == recRegion && into == to && from != to
+func claimMoveRosterPlaces(r hostactors.Roster, source, target, recRegion, to string, home ...string) bool {
+	return hostops.ClaimMoveRosterPlaces(r, source, target, recRegion, to, home...)
 }
 
 // sourceEnrollment is the enrollment of the box that executes the claim, and
@@ -1410,7 +1408,7 @@ func moveRelocationRegion(rec *provision.Record, obs hostclaim.Observed) (string
 // The door answers relocating for it.
 func moveConvertedAfterCommit(rec *provision.Record, obs hostclaim.Observed) bool {
 	region, ok := moveRelocationRegion(rec, obs)
-	return ok && rec.Move.State == provision.MoveCommitted && region == rec.Move.To
+	return ok && rec.Move.State == provision.MoveCommitted && park.PlacementMatches(obs.Claim.Op.Intent["home_region"], rec.Move.To, region)
 }
 
 // writeMoveDetail answers an operator's detail=1. The claim read and the
@@ -1486,9 +1484,13 @@ func (s *Server) writeMoveDetail(w http.ResponseWriter, r *http.Request, acct *A
 		// Any phase that runs on no box (starting, releasing and pinning
 		// today, hostclaim's validateRelocating) is waiting for one.
 		if region, ok := moveRelocationRegion(rec, obs); ok && obs.Claim.Op.Exec == "none" {
-			live, known := s.regionHasLiveBox(ctx, region)
+			code, valid := park.EnginePlacement(obs.Claim.Op.Intent["home_region"], region)
+			live, known := false, false
+			if valid {
+				live, known = s.regionHasLiveBox(ctx, code)
+			}
 			if known && !live {
-				out.Detail.WaitingForBox = s.homeRegionOut(region)
+				out.Detail.WaitingForBox = s.homeRegionOut(code)
 			}
 		}
 	}
@@ -1573,7 +1575,7 @@ func (s *Server) regionHasLiveBox(ctx context.Context, region string) (live, kno
 			aws = c.AWSRegion
 		}
 	}
-	return len(eligibleBoxes(snap, roster, region, aws, s.cfg.HomeRegion, s.expectedSecretsFP(), nil)) > 0, true
+	return len(eligibleBoxes(snap, roster, region, aws, s.cfg.dbClaimHomeRegion(), s.expectedSecretsFP(), nil)) > 0, true
 }
 
 // ---- the delete door during a move (Plan 6 Task 2b, preflight L6) ----

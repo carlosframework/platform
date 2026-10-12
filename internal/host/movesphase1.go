@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/park"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -318,12 +320,14 @@ func (w *movesWorker) sourceRound(ctx context.Context, s release.Store, rec prov
 	// K12 and T9: the target region and box are in touched before the
 	// first staging write.
 	targetBox := obs.Claim.Op.Intent["target"]
-	if !containsString(obs.Claim.Touched.Regions, rec.Move.To) || (targetBox != "" && !containsString(obs.Claim.Touched.Boxes, targetBox)) {
+	if !slices.ContainsFunc(obs.Claim.Touched.Regions, func(region string) bool {
+		return park.PlacementMatches(obs.Claim.Op.Intent["home_region"], rec.Move.To, region)
+	}) || (targetBox != "" && !containsString(obs.Claim.Touched.Boxes, targetBox)) {
 		var boxes []string
 		if targetBox != "" {
 			boxes = []string{targetBox}
 		}
-		if _, err := hostclaim.Update(ctx, s, obs, hostclaim.Touch(id, []string{rec.Move.To}, boxes)); err != nil {
+		if _, err := hostclaim.Update(ctx, s, obs, hostclaim.Touch(id, []string{park.PlacementRegion(rec.Move.To)}, boxes)); err != nil {
 			return nil, nil, fmt.Errorf("touch %s in the host claim: %w", rec.Move.To, err)
 		}
 	}

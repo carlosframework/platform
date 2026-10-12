@@ -297,7 +297,10 @@ func MovesClaimPolicyWithInputs(read MovesRecordReader, committed func(context.C
 		if len(c.Op.Participants) != 2 || c.Op.Participants[1] != s.Box || c.Op.Intent["target"] != s.Box || c.Op.Intent["source"] == s.Box {
 			return refuse("this box is not the move's target", nil)
 		}
-		if c.Op.Intent["to"] != s.Region {
+		if _, err := park.VerifiedHome(s.FleetHomeRegion, s.HomeRegion, s.Region, c.Op.Intent["home_region"]); err != nil {
+			return refuse("this region is not the move's target region", err)
+		}
+		if !park.SameRegion(s.HomeRegion, c.Op.Intent["to"], s.Region) {
 			return refuse("this region is not the move's target region", nil)
 		}
 		for _, lost := range c.Lost {
@@ -416,7 +419,10 @@ func movesRecoveryPolicy(ctx context.Context, read MovesRecordReader, c *hostcla
 	if len(c.Op.Participants) == 0 || c.Op.Participants[0] != s.Box || c.Op.Intent["source"] != s.Box || c.Op.Intent["target"] == s.Box {
 		return refuse("this box is not the move's source", nil)
 	}
-	if c.Op.Intent["to"] == s.Region {
+	if _, err := park.VerifiedHome(s.FleetHomeRegion, s.HomeRegion, s.Region, c.Op.Intent["home_region"]); err != nil {
+		return refuse("this region is the move's target region", err)
+	}
+	if park.SameRegion(s.HomeRegion, c.Op.Intent["to"], s.Region) {
 		return refuse("this region is the move's target region", nil)
 	}
 	for _, lost := range c.Lost {
@@ -437,7 +443,7 @@ func movesRecoveryPolicy(ctx context.Context, read MovesRecordReader, c *hostcla
 	if rec == nil || rec.Host != c.Host || rec.Move == nil || rec.Move.ID != s.Op || rec.Move.Incarnation != c.Holder.Incarnation {
 		return refuse("the record is not this move", nil)
 	}
-	if park.PlacementRegion(rec.Move.From) != s.Region {
+	if !park.PlacementMatches(s.HomeRegion, rec.Move.From, s.Region) {
 		return refuse("this region is not the move's source region", nil)
 	}
 	var (

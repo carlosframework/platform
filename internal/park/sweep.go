@@ -18,6 +18,7 @@ import (
 // Pinned includes the exact noncurrent versions needed by the installed root.
 // MarkerKnown means its read succeeded; an absent marker may denote @root.
 type View struct {
+	HomeRegion string
 	// ArchivedIncarnations labels proven retired locations independently of
 	// the moves-sweep proof's incarnation. Missing entries never invent labels.
 	ArchivedIncarnations                   map[string]string
@@ -51,7 +52,7 @@ func protected(c *hostclaim.Claim, v View, location string) (map[string]bool, er
 	if v.AuthoritativeRegion == "" {
 		return nil, ErrUnsafe
 	}
-	if v.Region != v.AuthoritativeRegion {
+	if !v.sameRegion(v.Region, v.AuthoritativeRegion) {
 		return live, nil
 	}
 	if !v.MarkerKnown || v.GenerationOf == nil {
@@ -82,7 +83,7 @@ func protected(c *hostclaim.Claim, v View, location string) (map[string]bool, er
 	want, region := current, v.AuthoritativeRegion
 	for i := len(h.Admissions) - 1; i >= 0; i-- {
 		a := h.Admissions[i]
-		if generation(a.Generation) != want || a.Region != region {
+		if generation(a.Generation) != want || !v.sameRegion(a.Region, region) {
 			continue
 		}
 		if a.Mode != "cold" {
@@ -94,14 +95,14 @@ func protected(c *hostclaim.Claim, v View, location string) (map[string]bool, er
 		}
 		want = pred
 		region = a.PredecessorRegion
-		if region == "" || region == v.AuthoritativeRegion {
+		if region == "" || v.sameRegion(region, v.AuthoritativeRegion) {
 			if a.Covered {
 				return nil, ErrUnsafe
 			}
 			live[want] = true
 		}
 		if want == marker {
-			if region != "" && region != v.AuthoritativeRegion {
+			if region != "" && !v.sameRegion(region, v.AuthoritativeRegion) {
 				return nil, ErrUnsafe
 			}
 			return live, nil
@@ -141,7 +142,7 @@ func Decide(obs hostclaim.Observed, v View, versions []lease.ObjectVersion, lega
 		return d, nil
 	}
 	for _, o := range c.Obligations {
-		if o.Region == v.Region {
+		if v.sameRegion(o.Region, v.Region) {
 			return d, nil
 		}
 	}
@@ -161,7 +162,7 @@ func Decide(obs hostclaim.Observed, v View, versions []lease.ObjectVersion, lega
 		if isLock(c.Host, loc, x.Key) {
 			continue
 		}
-		if refusal := v.RefusedLocations[loc]; refusal != nil && !(c.Holder != nil && loc == c.Holder.Location && v.Region == v.AuthoritativeRegion) {
+		if refusal := v.RefusedLocations[loc]; refusal != nil && !(c.Holder != nil && loc == c.Holder.Location && v.sameRegion(v.Region, v.AuthoritativeRegion)) {
 			if !refused[loc] {
 				d.Alerts = append(d.Alerts, Alert{loc, refusal.Error()})
 				refused[loc] = true
@@ -177,7 +178,7 @@ func Decide(obs hostclaim.Observed, v View, versions []lease.ObjectVersion, lega
 				candidate.Incarnation = v.ArchivedIncarnations[loc]
 			}
 		}
-		if c.Holder != nil && loc == c.Holder.Location && v.Region == v.AuthoritativeRegion {
+		if c.Holder != nil && loc == c.Holder.Location && v.sameRegion(v.Region, v.AuthoritativeRegion) {
 			if liveErr != nil {
 				continue
 			}
@@ -328,10 +329,18 @@ func (e Engine) sweep(ctx context.Context, expected hostclaim.Observed, expected
 	if bound && (obs.ETag != expected.ETag || !reflect.DeepEqual(obs.Claim, expected.Claim)) {
 		return empty, ErrChanged
 	}
+	if obs.Absent || obs.Claim == nil {
+		return empty, ErrUnsafe
+	}
 	v, err := e.View(ctx, obs)
 	if err != nil {
 		return empty, err
 	}
+	home, err := BoundHome(e.HomeRegion, obs.Claim.Op.Intent["home_region"])
+	if err != nil {
+		return empty, err
+	}
+	v.HomeRegion = home
 	listingStarted := e.Now()
 	vs, err := e.Discover(ctx, host)
 	listedAt := e.Now()

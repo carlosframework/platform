@@ -3,6 +3,7 @@ package hostops
 import (
 	"context"
 	"errors"
+	"github.com/carlosframework/platform/internal/park"
 	"sync/atomic"
 	"time"
 
@@ -59,8 +60,18 @@ func (a ProductionAuthority) RegisterMove(ctx context.Context, o hostclaim.Obser
 // the roster. The admission is reread inside the transition, so the last
 // admission read precedes the one claim CAS, which itself runs under h's
 // lifecycle grant (the data boundary rereads admission again at the Put).
-func BeginClaimMove(ctx context.Context, s release.Store, d hostactors.Directory, h *StartHandle, o hostclaim.Observed, id, by, target, to string, now time.Time) (hostclaim.Observed, error) {
+func BeginClaimMove(ctx context.Context, s release.Store, d hostactors.Directory, h *StartHandle, o hostclaim.Observed, id, by, target, to string, now time.Time, homeNames ...string) (hostclaim.Observed, error) {
 	if h == nil || h.w == nil || s == nil || o.Absent || o.Claim == nil || o.Claim.Holder == nil || o.ETag == "" || id == "" || id != h.id || now.IsZero() {
+		return hostclaim.Observed{}, ErrIdentity
+	}
+	home := ""
+	if len(homeNames) > 1 {
+		return hostclaim.Observed{}, ErrIdentity
+	}
+	if len(homeNames) == 1 {
+		home = homeNames[0]
+	}
+	if home != "" && park.PlacementRegion(home) != home {
 		return hostclaim.Observed{}, ErrIdentity
 	}
 	holder := o.Claim.Holder
@@ -72,9 +83,12 @@ func BeginClaimMove(ctx context.Context, s release.Store, d hostactors.Directory
 	if err != nil {
 		return hostclaim.Observed{}, err
 	}
+	if !roster.Roster.MatchesHome(home) {
+		return hostclaim.Observed{}, ErrIdentity
+	}
 	src, sourceOK := roster.Roster.Boxes[source]
 	dst, targetOK := roster.Roster.Boxes[target]
-	if !sourceOK || !targetOK || source == target || src.State != "active" || dst.State != "active" || src.Region == "" || dst.Region != to || src.Region == to {
+	if !sourceOK || !targetOK || source == target || src.State != "active" || dst.State != "active" || src.Region == "" || dst.Region == "" {
 		return hostclaim.Observed{}, ErrIdentity
 	}
 	// Lookup also refuses a box with a termination fence.
@@ -95,15 +109,21 @@ func BeginClaimMove(ctx context.Context, s release.Store, d hostactors.Directory
 		return hostclaim.Observed{}, err
 	}
 	inc, err := hostclaim.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
-	if err != nil || inc != holder.Incarnation || rec.Region != src.Region || rec.Move != nil {
+	if err != nil || inc != holder.Incarnation || !ClaimMoveRosterPlaces(roster.Roster, source, target, rec.Region, to, home) || rec.Move != nil {
 		return hostclaim.Observed{}, ErrIdentity
 	}
-	admitted := hostclaim.MoveAdmission{AppID: h.appID, AdmissionID: h.id, SourceEnrollment: src.Enrollment, TargetEnrollment: dst.Enrollment}
+	admitted := hostclaim.MoveAdmission{HomeRegion: home, AppID: h.appID, AdmissionID: h.id, SourceEnrollment: src.Enrollment, TargetEnrollment: dst.Enrollment}
 	return hostclaim.Update(h.Lifecycle(ctx), s, o, func(c *hostclaim.Claim) error {
 		if err := liveMoveRegistration(ctx, s, h, o); err != nil {
 			return err
 		}
-		return hostclaim.BeginAdmittedMove(id, by, source, target, to, now, admitted)(c)
+		if err := hostclaim.BeginAdmittedMove(id, by, source, target, park.PlacementRegion(to), now, admitted)(c); err != nil {
+			return err
+		}
+		if home != "" {
+			c.Op.Intent["home_region"] = home
+		}
+		return nil
 	})
 }
 
@@ -134,7 +154,7 @@ func StartClaimMoveRecord(ctx context.Context, s release.Store, h *StartHandle, 
 		return nil, ErrIdentity
 	}
 	c := moving.Claim
-	if c.Op.Kind != hostclaim.KindMoving || c.Op.Phase != hostclaim.PhaseMoving || p.ID != c.Op.ID || p.Incarnation != c.Holder.Incarnation || p.To != c.Op.Intent["to"] ||
+	if c.Op.Kind != hostclaim.KindMoving || c.Op.Phase != hostclaim.PhaseMoving || p.ID != c.Op.ID || p.Incarnation != c.Holder.Incarnation || !park.PlacementMatches(c.Op.Intent["home_region"], p.To, c.Op.Intent["to"]) ||
 		c.Op.Intent["admission_id"] != h.id || c.Op.Intent["app_id"] != h.appID {
 		return nil, ErrIdentity
 	}

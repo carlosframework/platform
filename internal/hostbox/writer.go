@@ -3,6 +3,7 @@ package hostbox
 import (
 	"context"
 	"fmt"
+	"github.com/carlosframework/platform/internal/park"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/genselect"
@@ -12,6 +13,7 @@ import (
 
 // Writer supplies transition adapters, not stop, certificate or marker evidence.
 type Writer struct {
+	HomeRegion          string
 	Loss                *LossAdmission
 	Claims              release.Store
 	Data                genselect.Reader
@@ -25,7 +27,7 @@ func (w Writer) Baseline(ctx context.Context, observed hostclaim.Observed) (*gen
 	if w.Data == nil || w.Bucket == "" || w.Region == "" || observed.Absent || observed.Claim == nil || observed.Claim.Holder == nil {
 		return nil, ErrUnsupported
 	}
-	return genselect.Select(ctx, w.Data, genselect.Request{Bucket: w.Bucket, Region: w.Region, Host: observed.Host, Holder: *observed.Claim.Holder})
+	return genselect.Select(ctx, w.Data, genselect.Request{Bucket: w.Bucket, Region: w.Region, Host: observed.Host, Holder: park.HolderRegionView(*observed.Claim.Holder, w.HomeRegion, w.Region)})
 }
 
 func (w Writer) Admit(ctx context.Context, observed hostclaim.Observed, in hostclaim.Admission, baseline *genselect.Plan) (hostclaim.Observed, error) {

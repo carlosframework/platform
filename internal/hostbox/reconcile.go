@@ -18,6 +18,7 @@ type RecordSelection struct {
 	DryRun                               bool
 }
 type Reconciler struct {
+	HomeRegion  string
 	Claims      release.Store
 	Guard       hostguard.Guard
 	Local       park.Local
@@ -60,7 +61,7 @@ func (r Reconciler) check(ctx context.Context, obs hostclaim.Observed, selected 
 	if err := Serving(obs.Claim, Selection{Box: r.Box}); err != nil {
 		return err
 	}
-	if until, ok := obs.Claim.QuietAfter[r.Region]; ok && !r.Now().After(until) {
+	if until := park.QuietUntil(obs.Claim.QuietAfter, r.HomeRegion, r.Region); !until.IsZero() && !r.Now().After(until) {
 		return ErrChanged
 	}
 	if err := r.CheckRecord(ctx, selected); err != nil {

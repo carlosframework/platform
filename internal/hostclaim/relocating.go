@@ -18,7 +18,8 @@ const KindRelocating = "relocating"
 // source and exact fence reference. A snapshot of an undecided record is not
 // an implementation of this interface. While the claim is moving the source
 // is its "source" and the region is the record's; once relocating they are
-// its "source_box" and "region". The returned region is the record's.
+// its "source_box" and "region". The returned region is the verified engine
+// identity of the record placement, never an empty placement code.
 type PreFlipGuard interface {
 	CheckMovingBeforeFlip(context.Context, Observed, string, FenceRef) (string, error)
 }

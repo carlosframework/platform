@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/carlosframework/platform/internal/park"
 	"strconv"
 	"time"
 
@@ -72,7 +73,9 @@ var _ hostclaim.PreFlipGuard = movingRecordDecision{}
 // CheckMovingBeforeFlip reads the move's own intent while the claim is
 // moving ("source", "to") and the conversion's once relocating
 // ("source_box", "region", "move_to_region"). The region it returns is the
-// record's; ConvertMovingToRelocating compares it with the fence binding.
+// verified roster identity for the record placement; the home code stays
+// empty in the decision. ConvertMovingToRelocating compares the returned
+// identity with the unmodified fence binding.
 // ConvertMovingToRelocating calls it again inside its transition, so the
 // admission reread here is the last read before the one claim CAS.
 func (g movingRecordDecision) CheckMovingBeforeFlip(ctx context.Context, o hostclaim.Observed, opID string, ref hostclaim.FenceRef) (string, error) {
@@ -105,7 +108,11 @@ func (g movingRecordDecision) CheckMovingBeforeFlip(ctx context.Context, o hostc
 		if d.MovingIdentity != moving || c.Gen < d.ClaimGen {
 			return "", hostclaim.ErrConflict
 		}
-		source, region, to = c.Op.Intent["source"], rec.Region, c.Op.Intent["to"]
+		region = park.PlacementRegion(rec.Region)
+		if rec.Region == "" && c.Op.Intent["home_region"] != "" {
+			region = c.Op.Intent["home_region"]
+		}
+		source, to = c.Op.Intent["source"], c.Op.Intent["to"]
 	case hostclaim.KindRelocating:
 		convertedGen, err := strconv.ParseUint(c.Op.Journal["conversion_claim_gen"], 10, 64)
 		raw, e := json.Marshal(d)
@@ -125,7 +132,7 @@ func (g movingRecordDecision) CheckMovingBeforeFlip(ctx context.Context, o hostc
 		return "", err
 	}
 	if source == "" || region == "" || d.DecidedAt.IsZero() || d.Fence != string(raw) || d.Enrollment != ref.Enrollment || d.Enrollment != c.Op.Intent["source_enrollment"] || d.SourceBox != source ||
-		d.Region != region || rec.Region != d.Region || rec.Move.From != d.Region || to == "" || rec.Move.To != to || rec.Move.FlippedAt != nil || rec.Move.CommittedAt != nil || rec.Move.Rollback != nil {
+		!park.PlacementMatches(c.Op.Intent["home_region"], d.Region, region) || rec.Region != d.Region || rec.Move.From != d.Region || !park.PlacementMatches(c.Op.Intent["home_region"], rec.Move.To, to) || rec.Move.FlippedAt != nil || rec.Move.CommittedAt != nil || rec.Move.Rollback != nil {
 		return "", ErrIdentity
 	}
 	switch d.PreviousState {
@@ -136,10 +143,10 @@ func (g movingRecordDecision) CheckMovingBeforeFlip(ctx context.Context, o hostc
 	if g.placement == nil {
 		return "", ErrContract
 	}
-	if err := g.placement.CheckOneBoxRegion(ctx, source, d.Region); err != nil {
+	if err := g.placement.CheckOneBoxRegion(ctx, source, region); err != nil {
 		return "", err
 	}
-	return d.Region, nil
+	return region, nil
 }
 
 // ConversionDecisionDigest binds the converted claim to the exact record
@@ -242,10 +249,10 @@ func RecoverTerminatedMovingHost(ctx context.Context, s release.Store, mh *Start
 		return err
 	}
 	region := rec.Region
-	if region == "" || region != fence.Region() || rec.Move == nil || rec.Move.From != region {
+	if !park.PlacementMatches(c.Op.Intent["home_region"], region, fence.Region()) || rec.Move == nil || rec.Move.From != region {
 		return hostclaim.ErrFence
 	}
-	if err := placement.CheckOneBoxRegion(ctx, source, region); err != nil {
+	if err := placement.CheckOneBoxRegion(ctx, source, fence.Region()); err != nil {
 		return err
 	}
 	raw, err := json.Marshal(ref)

@@ -20,6 +20,7 @@ import (
 )
 
 type c7ReplayAuthority struct {
+	home   string
 	record termfence.Record
 	region string
 }
@@ -35,7 +36,7 @@ func (a c7ReplayAuthority) ValidateFence(_ context.Context, f termfence.Record) 
 	if f != a.record {
 		return hostclaim.FenceBinding{}, hostclaim.ErrFence
 	}
-	return hostclaim.FenceBinding{Region: a.region, RosterRevision: 1, RosterETag: "roster"}, nil
+	return hostclaim.FenceBinding{FleetHomeRegion: a.home, Region: a.region, RosterRevision: 1, RosterETag: "roster"}, nil
 }
 
 type c7DecisionHook struct {

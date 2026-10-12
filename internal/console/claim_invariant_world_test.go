@@ -545,6 +545,18 @@ func newClaimCaseWith(t *testing.T, opts ...func(*Config)) *claimCase {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	if home := cfg.dbClaimHomeRegion(); home != "" {
+		d := hostactors.Directory{Store: rawStore, PublicKey: pub, Bucket: claimFxBucket}
+		o, e := d.Read(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		r := o.Roster
+		r.HomeRegion = home
+		if _, e = d.Replace(ctx, release.RootSigner(priv), o, r); e != nil {
+			t.Fatal(e)
+		}
+	}
 	srv, err = NewServer(cfg, st)
 	if err != nil {
 		t.Fatalf("NewServer with HostClaim: %v", err)

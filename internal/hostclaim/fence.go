@@ -21,9 +21,10 @@ type FenceRef struct {
 }
 
 type FenceBinding struct {
-	Region         string
-	RosterRevision uint64
-	RosterETag     string
+	FleetHomeRegion string
+	Region          string
+	RosterRevision  uint64
+	RosterETag      string
 }
 
 // FenceAuthority checks and identifies one authenticated roster observation.
@@ -107,3 +108,5 @@ func VerifyFenceForBox(ctx context.Context, s release.Store, authority FenceAuth
 	}
 	return nil
 }
+
+func (f VerifiedFence) FleetHomeRegion() string { return f.binding.FleetHomeRegion }

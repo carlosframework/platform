@@ -17,7 +17,7 @@ func (s *Server) attachClaimFirstRoute(ctx context.Context, acct *Account, app, 
 	}
 	request, err := s.beginClaimCreate(ctx, acct, app, host, principal, func(now time.Time, acquisition string) (hostops.Record, error) {
 		rec := provision.Record{Schema: 1, Host: host, App: app, Account: acct.Sqid, Channel: channel, Kind: "static", CreatedBy: principal, Acquisition: acquisition}
-		record, err := hostops.PrepareInstance(rec, now, s.cfg.dbClaimRegion())
+		record, err := hostops.PrepareInstance(rec, now, s.cfg.claimPlacementRegion(rec.Region))
 		record.VerifiedOwnership = true
 		return record, err
 	})

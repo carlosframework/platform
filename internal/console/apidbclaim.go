@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/park"
 	"io"
 	"net/http"
 	"os"
@@ -176,7 +177,34 @@ func (s *Server) dbClaimFailure(w http.ResponseWriter, r *http.Request, g dbRequ
 	}
 }
 
+func (cfg Config) claimPlacementRegion(code string) string {
+	region := park.PlacementRegion(code)
+	if region == park.HomeRegion && park.PlacementRegion(cfg.HomeRegion) == cfg.HomeRegion && cfg.HomeRegion != "" {
+		return cfg.HomeRegion
+	}
+	return region
+}
+
+// dbClaimHomeRegion binds the old fallback only for this configured home
+// bucket. Admission contents never choose the compatibility name.
+func (cfg Config) dbClaimHomeRegion() string {
+	if cfg.HomeRegion != "" {
+		return cfg.HomeRegion
+	}
+	legacy := strings.TrimSpace(cfg.HibernateRegion)
+	if cfg.HostClaim && cfg.Region == "" && cfg.HibernateBucket != "" && legacy != "" && park.PlacementRegion(legacy) == legacy {
+		return legacy
+	}
+	return ""
+}
+
 func (cfg Config) dbClaimRegion() string {
+	if cfg.HostClaim {
+		if cfg.Region == "" && cfg.HomeRegion == "" && strings.TrimSpace(cfg.HibernateRegion) == "" {
+			return ""
+		}
+		return cfg.claimPlacementRegion(cfg.Region)
+	}
 	for _, region := range []string{cfg.Region, cfg.HomeRegion, cfg.HibernateRegion} {
 		if region = strings.TrimSpace(region); region != "" {
 			return region
@@ -190,7 +218,7 @@ func (s *Server) listDBVersions(ctx context.Context, g dbRequest, level int) (db
 	out := dbdoor.ListResponse{Protocol: 2, Plan: true, Files: []dbdoor.LTXFile{}}
 	h := g.claim.Claim.Holder
 	plan, err := genselect.Select(ctx, s.cfg.DBVersions, genselect.Request{
-		Bucket: s.cfg.HibernateBucket, Region: s.cfg.dbClaimRegion(), Host: g.host, Holder: *h,
+		Bucket: s.cfg.HibernateBucket, Region: s.cfg.dbClaimRegion(), Host: g.host, Holder: park.HolderRegionView(*h, s.cfg.dbClaimHomeRegion(), s.cfg.dbClaimRegion()),
 	})
 	if err != nil {
 		return dbdoor.ListResponse{}, errDBClaimChanged
