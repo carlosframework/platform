@@ -248,7 +248,7 @@ Columns: id, file, text, status.
 | MV-N184 | internal/moves/startcheck.go | this box holds another generation of the instance | approved |
 | MV-N185 | internal/moves/startcheck.go | the instance's files belong to another generation | approved |
 | MV-N186 | internal/moves/startcheck.go | the instance's database belongs to another generation | approved |
-| MV-N187 | internal/provision/provision.go | the cut recorded no probe attempts for this landing | pending |
+| MV-N187 | internal/provision/provision.go | the cut recorded no probe attempts for this landing | approved |
 
 ## Plan 4
 
@@ -276,36 +276,36 @@ Columns: id, file, text, status.
 
 | id | file | text | status |
 |---|---|---|---|
-| MV-N313 | internal/host/movesrollback.go | carlos move stuck: <host> | pending |
-| MV-N314 | internal/host/movesrollback.go | The move <id> of <host> stopped for an operator on <box>, its <role>: <reason>. Run carlos move resolve --host <host> --retry once the cause is fixed. | pending |
+| MV-N313 | internal/host/movesrollback.go | carlos move stuck: <host> | approved |
+| MV-N314 | internal/host/movesrollback.go | The move <id> of <host> stopped for an operator on <box>, its <role>: <reason>. Run carlos move resolve --host <host> --retry once the cause is fixed. | approved |
 
 Task 7's pages, the console's move pass (`internal/console/movesrecovery.go`, §13). MV-N319 to MV-N324 are Plan 6 Task 2's.
 
 | id | file | text | status |
 |---|---|---|---|
-| MV-N325 | internal/console/movesrecovery.go | carlos move waiting for <to> to release: <host> | pending |
-| MV-N326 | internal/console/movesrecovery.go | The move <id> of <host> is rolling back, and <to> has not released it by its deadline. <host> stays offline until a box in <to> confirms it has stopped, or that box is declared lost. | pending |
-| MV-N327 | internal/console/movesrecovery.go | carlos move preparing for over an hour: <host> | pending |
-| MV-N328 | internal/console/movesrecovery.go | The move <id> of <host> to <to> has been preparing for over an hour. It aborts itself six hours after the request if <to> is still not ready. | pending |
-| MV-N329 | internal/console/movesrecovery.go | carlos move without a record: <host> | pending |
-| MV-N330 | internal/console/movesrecovery.go | The host claim of <host> is held by the move <id>, and the instance record carries no move. Nothing releases it on its own. An operator must check the record. | pending |
-| MV-N331 | internal/console/movesrecovery.go | carlos move close overdue: <host> | pending |
-| MV-N332 | internal/console/movesrecovery.go | The move <id> of <host> was ready to close for more than 10 minutes and no box closed it. The console has closed it. | pending |
-| MV-N333 | internal/console/movesrecovery.go | carlos move abort not closed: <host> | pending |
-| MV-N334 | internal/console/movesrecovery.go | The abort of the move <id> of <host> has nothing left to park in <to>, and <box> has not closed it. <box> closes it once it has removed the move's snapshots from its own bucket. Check <box>. | pending |
+| MV-N325 | internal/console/movesrecovery.go | carlos move waiting for <to> to release: <host> | approved |
+| MV-N326 | internal/console/movesrecovery.go | The move <id> of <host> is rolling back, and <to> has not released it by its deadline. <host> stays offline until a box in <to> confirms it has stopped, or that box is declared lost. | approved |
+| MV-N327 | internal/console/movesrecovery.go | carlos move preparing for over an hour: <host> | approved |
+| MV-N328 | internal/console/movesrecovery.go | The move <id> of <host> to <to> has been preparing for over an hour. It aborts itself six hours after the request if <to> is still not ready. | approved |
+| MV-N329 | internal/console/movesrecovery.go | carlos move without a record: <host> | approved |
+| MV-N330 | internal/console/movesrecovery.go | The host claim of <host> is held by the move <id>, and the instance record carries no move. Nothing releases it on its own. An operator must check the record. | approved |
+| MV-N331 | internal/console/movesrecovery.go | carlos move close overdue: <host> | approved |
+| MV-N332 | internal/console/movesrecovery.go | The move <id> of <host> was ready to close for more than 10 minutes and no box closed it. The console has closed it. | approved |
+| MV-N333 | internal/console/movesrecovery.go | carlos move abort not closed: <host> | approved |
+| MV-N334 | internal/console/movesrecovery.go | The abort of the move <id> of <host> has nothing left to park in <to>, and <box> has not closed it. <box> closes it once it has removed the move's snapshots from its own bucket. Check <box>. | approved |
 
 Task 9a's rows (the production park wiring). MV-N335 is the stuck reason a rollback records when the target's files cannot be archived at its release; it reaches `carlos move status` through Move.StuckReason and the stuck page (MV-N314).
 
 | id | file | text | status |
 |---|---|---|---|
-| MV-N335 | internal/provision/provision.go | the target's files cannot be archived now that it has stopped | pending |
+| MV-N335 | internal/provision/provision.go | the target's files cannot be archived now that it has stopped | approved |
 
 The anomaly page (Task 9a's quiet refusals, `internal/host/movesrefusals.go`): a box pages once when the moves evidence for a host's at-rest cleanup contradicts itself. A warning; the reason stays in the agent's log.
 
 | id | file | text | status |
 |---|---|---|---|
-| MV-N336 | internal/host/movesrefusals.go | carlos move cleanup refused: <host> | pending |
-| MV-N337 | internal/host/movesrefusals.go | The cleanup of <host> on <box> stopped: its move history does not add up, or something wrote where no move could. Nothing of <host> is cleaned up in this region until an operator checks the agent's log on <box>. | pending |
+| MV-N336 | internal/host/movesrefusals.go | carlos move cleanup refused: <host> | approved |
+| MV-N337 | internal/host/movesrefusals.go | The cleanup of <host> on <box> stopped: its move history does not add up, or something wrote where no move could. Nothing of <host> is cleaned up in this region until an operator checks the agent's log on <box>. | approved |
 
 ## Floor gate fix (#267 review)
 
@@ -313,10 +313,10 @@ The anomaly page (Task 9a's quiet refusals, `internal/host/movesrefusals.go`): a
 
 | id | file | text | status |
 |---|---|---|---|
-| MV-N315 | internal/host/movesfloorgate.go | moves protocol floor: carlos.prev may not run: <error> | pending |
-| MV-N316 | internal/host/movesfloorgate.go | the verdict on carlos.prev does not name the floor on this box | pending |
-| MV-N317 | internal/host/movesfloorgate.go | <path> is not a regular file with one link, at most 256 bytes, owned by an expected account | pending |
-| MV-N318 | internal/host/movesfloorgate.go | floor-allows-prev takes two absolute paths: the floor file and the verdict file | pending |
+| MV-N315 | internal/host/movesfloorgate.go | moves protocol floor: carlos.prev may not run: <error> | approved |
+| MV-N316 | internal/host/movesfloorgate.go | the verdict on carlos.prev does not name the floor on this box | approved |
+| MV-N317 | internal/host/movesfloorgate.go | <path> is not a regular file with one link, at most 256 bytes, owned by an expected account | approved |
+| MV-N318 | internal/host/movesfloorgate.go | floor-allows-prev takes two absolute paths: the floor file and the verdict file | approved |
 
 Plan 6 Task 7's audit: MV-N317 used to be said in two parts, the path from `movesfloorgate_linux.go` in front of a sentinel error in `movesfloorgate.go`. It is now one format in `movesfloorgate.go` (`floorGateUnsafe`), which still wraps the sentinel for `errors.Is` and prints the same text, so the gate can pass it once it is approved.
 
@@ -334,44 +334,44 @@ Completed by Plan 6 Task 7.
 
 | id | file | text | status |
 |---|---|---|---|
-| MV-N319 | internal/console/apiinstancemove.go | could not read the move's reports. try again | pending |
-| MV-N350 | move.go | Moves are not enabled on this console. | pending |
-| MV-N351 | move.go | carlos move needs --app: name the app the instance belongs to. | pending |
-| MV-N352 | move.go | Run carlos move as yourself, not as root. It uses your own credentials. | pending |
-| MV-N353 | move.go | carlos move works through a console. Unset CARLOS_DEPLOYMENT_BUCKET and CARLOS_DEPLOYMENT_DIR and run carlos auth login. | pending |
-| MV-N354 | move.go | This move's outcome is not recorded. | pending |
-| MV-N355 | move.go | The console is limiting requests. Checking every 10 seconds. | pending |
-| MV-N356 | move.go | carlos move needs --host <host>. | pending |
-| MV-N357 | move.go | carlos move needs --to <region>. | pending |
-| MV-N358 | move.go | carlos move resolve needs --retry or --declare-lost <box>. | pending |
-| MV-N359 | move.go | No move is in flight for <host>. | pending |
-| MV-N360 | move.go | Move <id> of <host> is <state>. | pending |
-| MV-N361 | move.go | The move was aborted. <host> stays in <from>. | pending |
-| MV-N362 | move.go | <host> is relocating after its box was terminated. This move will not finish. | pending |
-| MV-N363 | main.go | move an instance to another region: status | cut | abort | resolve --retry (operators; off unless the console enables it) | pending |
-| MV-N364 | move.go (M-C10's <box> when the claim names none) | the target box | pending |
-| MV-N365 | move.go | Could not reach the console. Check the connection and try again. | pending |
-| MV-N366 | move.go | The console's answer could not be read. | pending |
-| MV-N367 | move.go | Not found. Check --account and --app, and that you are a member of the instance's account. | pending |
-| MV-N368 | move.go | The console answered <status> and gave no reason. | pending |
-| MV-N369 | move.go | carlos move could not sign in to a console. Run carlos auth login, or check --console, CARLOS_CONSOLE and CARLOS_SERVICE_TOKEN. | pending |
-| MV-N370 | move.go | This console has moved to <url>. Run carlos auth login --console <url>, then run the command again. | pending |
-| MV-N371 | move.go | Stopped waiting. | pending |
-| MV-N372 | move.go | This records that <box> is gone with its disks. <host> keeps nothing there that it still needs. Type the host name to confirm. | pending |
-| MV-N373 | move.go | That is not <host>. Nothing was declared. | pending |
-| MV-N374 | move.go | declare-lost needs your AWS credentials to confirm the box is stopped or terminated. | pending |
-| MV-N375 | move.go | AWS does not show <box> stopped or terminated, so it cannot be declared lost. | pending |
-| MV-N376 | move.go | The move's flip time could not be read, so its target cannot be declared lost from here. | pending |
-| MV-N377 | move.go | The console asks to confirm a loss carlos move does not know. Use carlos ops host resolve. | pending |
-| MV-N378 | move.go | carlos move resolve takes --retry or --declare-lost, not both. | pending |
-| MV-N379 | move.go | The move changed since it was read. Nothing was declared. Run the command again. | pending |
-| MV-N380 | internal/moves/operatorcopy.go | <host> could not start in <to> or in <from>. It is offline. An operator has been paged. | pending |
-| MV-N381 | internal/moves/operatorcopy.go | the home region | pending |
-| MV-N385 | internal/host/movespaging.go | carlos move rolled back: <host> | pending |
-| MV-N386 | internal/host/movespaging.go | The move <id> of <host> rolled back, and <host> is serving on <box> again. | pending |
-| MV-N387 | internal/host/movespaging.go | carlos move stray process: <host> | pending |
-| MV-N389 | internal/host/movespaging.go | carlos move start refused: <host> | pending |
-| MV-N390 | internal/host/movespaging.go | <box> refused to start <host> for the move <id>: what it holds of <host> is not the generation the host claim names. Nothing was started. | pending |
+| MV-N319 | internal/console/apiinstancemove.go | could not read the move's reports. try again | approved |
+| MV-N350 | move.go | Moves are not enabled on this console. | approved |
+| MV-N351 | move.go | carlos move needs --app: name the app the instance belongs to. | approved |
+| MV-N352 | move.go | Run carlos move as yourself, not as root. It uses your own credentials. | approved |
+| MV-N353 | move.go | carlos move works through a console. Unset CARLOS_DEPLOYMENT_BUCKET and CARLOS_DEPLOYMENT_DIR and run carlos auth login. | approved |
+| MV-N354 | move.go | This move's outcome is not recorded. | approved |
+| MV-N355 | move.go | The console is limiting requests. Checking every 10 seconds. | approved |
+| MV-N356 | move.go | carlos move needs --host <host>. | approved |
+| MV-N357 | move.go | carlos move needs --to <region>. | approved |
+| MV-N358 | move.go | carlos move resolve needs --retry or --declare-lost <box>. | approved |
+| MV-N359 | move.go | No move is in flight for <host>. | approved |
+| MV-N360 | move.go | Move <id> of <host> is <state>. | approved |
+| MV-N361 | move.go | The move was aborted. <host> stays in <from>. | approved |
+| MV-N362 | move.go | <host> is relocating after its box was terminated. This move will not finish. | approved |
+| MV-N363 | main.go | move an instance to another region: status | cut | abort | resolve --retry (operators; off unless the console enables it) | approved |
+| MV-N364 | move.go (M-C10's <box> when the claim names none) | the target box | approved |
+| MV-N365 | move.go | Could not reach the console. Check the connection and try again. | approved |
+| MV-N366 | move.go | The console's answer could not be read. | approved |
+| MV-N367 | move.go | Not found. Check --account and --app, and that you are a member of the instance's account. | approved |
+| MV-N368 | move.go | The console answered <status> and gave no reason. | approved |
+| MV-N369 | move.go | carlos move could not sign in to a console. Run carlos auth login, or check --console, CARLOS_CONSOLE and CARLOS_SERVICE_TOKEN. | approved |
+| MV-N370 | move.go | This console has moved to <url>. Run carlos auth login --console <url>, then run the command again. | approved |
+| MV-N371 | move.go | Stopped waiting. | approved |
+| MV-N372 | move.go | This records that <box> is gone with its disks. <host> keeps nothing there that it still needs. Type the host name to confirm. | approved |
+| MV-N373 | move.go | That is not <host>. Nothing was declared. | approved |
+| MV-N374 | move.go | declare-lost needs your AWS credentials to confirm the box is stopped or terminated. | approved |
+| MV-N375 | move.go | AWS does not show <box> stopped or terminated, so it cannot be declared lost. | approved |
+| MV-N376 | move.go | The move's flip time could not be read, so its target cannot be declared lost from here. | approved |
+| MV-N377 | move.go | The console asks to confirm a loss carlos move does not know. Use carlos ops host resolve. | approved |
+| MV-N378 | move.go | carlos move resolve takes --retry or --declare-lost, not both. | approved |
+| MV-N379 | move.go | The move changed since it was read. Nothing was declared. Run the command again. | approved |
+| MV-N380 | internal/moves/operatorcopy.go | <host> could not start in <to> or in <from>. It is offline. An operator has been paged. | approved |
+| MV-N381 | internal/moves/operatorcopy.go | the home region | approved |
+| MV-N385 | internal/host/movespaging.go | carlos move rolled back: <host> | approved |
+| MV-N386 | internal/host/movespaging.go | The move <id> of <host> rolled back, and <host> is serving on <box> again. | approved |
+| MV-N387 | internal/host/movespaging.go | carlos move stray process: <host> | approved |
+| MV-N389 | internal/host/movespaging.go | carlos move start refused: <host> | approved |
+| MV-N390 | internal/host/movespaging.go | <box> refused to start <host> for the move <id>: what it holds of <host> is not the generation the host claim names. Nothing was started. | approved |
 
 ## Review of 2026-10-09
 
@@ -395,3 +395,5 @@ Built, but the gate could not read the row (3). Paul adopted three notation rule
 - MV-N146: the note moved from the Text cell to the File cell (`internal/moves/readiness.go (the <which> of MV-N68)`), and the text is the fill-in `the disk's per-file sync`, which `readiness.go` says as one literal.
 
 The 16 rows added after that review (MV-N184 to MV-N186, MV-N300 to MV-N312) were approved by Paul on 2026-10-09 with no edits.
+
+The 58 rows that were still pending on 2026-10-11 (MV-N187, MV-N313 to MV-N337, MV-N319, MV-N350 to MV-N381 and MV-N385 to MV-N390, without the withdrawn MV-N388) were approved by Paul on 2026-10-11 with no edits.

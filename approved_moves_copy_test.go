@@ -1874,7 +1874,9 @@ func TestMovesGateBitesOnTheRealRecord(t *testing.T) {
 		t.Errorf("an approved row whose text is in its file: problems = %q", got)
 	}
 
-	if got := checkPendingKeepsSwitchOff(rows, true); len(got) == 0 {
+	// The real record may have no pending rows left once Paul approves them
+	// all, so the switch check bites on the record plus one pending row.
+	if got := checkPendingKeepsSwitchOff(extra, true); len(got) == 0 {
 		t.Error("a default that is on beside pending rows must fail")
 	}
 }
