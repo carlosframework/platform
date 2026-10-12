@@ -21,8 +21,9 @@ type effectPermit struct{ Resource string }
 // and preserves identity. Authority (which app, which permit) is the
 // boundary's job, not this layer's. Named private fields; no embedding.
 type conditionalRecordStore struct {
-	raw release.Store
-	pub ed25519.PublicKey
+	homeRegion string
+	raw        release.Store
+	pub        ed25519.PublicKey
 }
 
 var (
@@ -35,11 +36,15 @@ var (
 	_ release.BucketListDirs     = conditionalRecordStore{}
 )
 
-func NewConditionalRecordStore(raw release.Store, pub ed25519.PublicKey) (release.Store, error) {
+func NewConditionalRecordStore(raw release.Store, pub ed25519.PublicKey, homeRegion ...string) (release.Store, error) {
 	if raw == nil || len(pub) != ed25519.PublicKeySize {
 		return nil, ErrContract
 	}
-	return conditionalRecordStore{raw: raw, pub: pub}, nil
+	home, err := consoleHomeRegion(homeRegion)
+	if err != nil {
+		return nil, err
+	}
+	return conditionalRecordStore{raw: raw, pub: pub, homeRegion: home}, nil
 }
 
 func provisioningKey(key string) bool {

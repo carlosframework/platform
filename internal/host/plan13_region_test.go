@@ -76,3 +76,23 @@ func TestPlan13NamedBoxCannotAcknowledgeHomeDelete(t *testing.T) {
 		}
 	}
 }
+
+func TestPlan13MissingDesignationRunsNamedOnly(t *testing.T) {
+	for _, name := range []string{"ie", "ca"} {
+		for _, code := range []string{"", name} {
+			engine, home, err := claimRegionBinding(name, code, "")
+			if err != nil || engine != name || home != "" {
+				t.Fatalf("%q/%q: %q %q %v", name, code, engine, home, err)
+			}
+			p := park.Engine{Region: engine, HomeRegion: home}
+			if !p.OwnsRegion(name) || p.OwnsRegion(park.HomeRegion) {
+				t.Fatal("degraded ownership", p)
+			}
+			identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box", Enrollment: "enrolled", Region: name, Revision: 1})
+			identity.HomeRegion = home
+			if _, err := identity.Verify(t.Context()); err != nil {
+				t.Fatal("named runtime identity", err)
+			}
+		}
+	}
+}

@@ -147,7 +147,9 @@ func armClaimMoves(t *testing.T, fx *consoleFixture, bind, admission bool, raw r
 	if raw == nil {
 		raw = fx.rel
 	}
-	control, err := hostops.NewControlWriter(fx.rel, fx.pub, time.Now)
+	cfg := fx.srv.cfg
+	cfg.HostClaim = true
+	control, err := hostops.NewControlWriter(fx.rel, fx.pub, time.Now, cfg.dbClaimHomeRegion())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +157,7 @@ func armClaimMoves(t *testing.T, fx *consoleFixture, bind, admission bool, raw r
 	if err != nil {
 		t.Fatal(err)
 	}
-	records, err := hostops.NewConditionalRecordStore(raw, fx.pub)
+	records, err := hostops.NewConditionalRecordStore(raw, fx.pub, cfg.dbClaimHomeRegion())
 	if err != nil {
 		t.Fatal(err)
 	}

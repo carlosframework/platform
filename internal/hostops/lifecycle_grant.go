@@ -173,7 +173,7 @@ func authorizeClaimWrite(ctx context.Context, raw release.Store, host string, t 
 		return ErrIdentity
 	}
 	for _, g := range grants {
-		if g.w == nil {
+		if g.w == nil || !operationHomeMatches(g.w.homeRegion, old) || !operationHomeMatches(g.w.homeRegion, next) {
 			continue
 		}
 		switch g.kind {

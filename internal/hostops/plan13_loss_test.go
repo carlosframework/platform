@@ -41,6 +41,7 @@ func TestPlan13HomeLossDeclarationKeepsPlacement(t *testing.T) {
 		r.Move.From = ""
 		c.Op.Intent["home_region"] = "ie"
 	})
+	w.control.homeRegion = "ie"
 	inspect := w.inspect(t, "uk-label")
 	after, err := w.declare(w.submission(inspect))
 	if err != nil {

@@ -30,6 +30,9 @@ func (s conditionalRecordStore) putLifecycle(ctx context.Context, key string, bo
 	if o.Absent || o.Claim == nil || o.Claim.Holder == nil || o.ETag == "" || etag == "" || key != o.Claim.Holder.Key {
 		return "", ErrIdentity
 	}
+	if !operationHomeMatches(s.homeRegion, o.Claim) {
+		return "", ErrIdentity
+	}
 	switch o.Claim.Op.Kind {
 	case hostclaim.KindMoving, hostclaim.KindLanding, hostclaim.KindRestoring, hostclaim.KindReverting, hostclaim.KindRelocating:
 	default:

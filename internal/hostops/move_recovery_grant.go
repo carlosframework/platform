@@ -71,6 +71,9 @@ func runMoveRecovery(ctx context.Context, obs hostclaim.Observed, hook func(cont
 		return ErrIdentity
 	}
 	h, c := obs.Claim.Holder, obs.Claim
+	if !operationHomeMatches(w.homeRegion, c) {
+		return ErrIdentity
+	}
 	if err := moveAdmission(ctx, w.raw, obs.Host, c); err != nil {
 		return err
 	}
@@ -473,7 +476,7 @@ func (g *MoveRecoveryGrant) Convert(ctx context.Context, ref hostclaim.FenceRef)
 	if !ok {
 		return ErrContract
 	}
-	guard := recoveryMovingDecision{movingRecordDecision: movingRecordDecision{store: g.w.raw, placement: placement}, observation: g.o}
+	guard := recoveryMovingDecision{movingRecordDecision: movingRecordDecision{store: g.w.raw, placement: placement, homeRegion: g.w.homeRegion}, observation: g.o}
 	c, h := o.Claim, o.Claim.Holder
 	if c.Op.Kind == hostclaim.KindRelocating {
 		if _, err := guard.CheckMovingBeforeFlip(ctx, o, c.Op.ID, ref); err != nil {

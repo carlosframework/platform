@@ -193,14 +193,19 @@ func (d Directory) Lookup(ctx context.Context, box string) (hostquarantine.Actor
 	return hostquarantine.Actor{Enrollment: b.Enrollment, State: b.State, QuarantineRevision: b.QuarantineRevision}, nil
 }
 func (d Directory) Replace(ctx context.Context, sg release.Signer, before Observed, next Roster) (Observed, error) {
-	if before.ETag == "" || before.Roster.Revision == math.MaxUint64 {
+	// The home designation is write-once only with host claims on: claim
+	// operations bind it, so changing it mid-flight would re-point their
+	// alias. With claims off the roster behaves exactly as it always did.
+	claimsOn := strings.TrimSpace(os.Getenv("CARLOS_HOST_CLAIM")) != ""
+	if before.ETag == "" || before.Roster.Revision == math.MaxUint64 ||
+		claimsOn && before.Roster.HomeRegion != "" && next.HomeRegion != before.Roster.HomeRegion {
 		return Observed{}, ErrRoster
 	}
 	// Assign new enrollment times inside the signed roster CAS. Older entries
 	// keep an unknown time; replacing it with today's time would fabricate evidence.
 	next = Clone(next)
 	var now time.Time
-	if strings.TrimSpace(os.Getenv("CARLOS_HOST_CLAIM")) != "" {
+	if claimsOn {
 		now = time.Now().UTC()
 	}
 	for ref, b := range next.Boxes {

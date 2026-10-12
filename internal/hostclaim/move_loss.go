@@ -3,6 +3,8 @@ package hostclaim
 import (
 	"fmt"
 	"strconv"
+
+	"github.com/carlosframework/platform/internal/regionname"
 )
 
 // journalLostTargetReleased marks the console's release of a declared-lost
@@ -77,7 +79,7 @@ func ReleaseLostTarget(r LostTargetRelease) func(*Claim) error {
 // release of the same loss.
 func owesStagingPark(c *Claim, opID, region string) bool {
 	for _, o := range c.Obligations {
-		if o.Op == opID && o.Kind == "park-replica" && o.Region == region && o.Park != nil && isStagingLocation(o.Park.Location) {
+		if o.Op == opID && o.Kind == "park-replica" && regionname.SameRegion(c.Op.Intent["home_region"], o.Region, region) && o.Park != nil && isStagingLocation(o.Park.Location) {
 			return true
 		}
 	}

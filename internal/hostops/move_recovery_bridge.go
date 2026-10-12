@@ -64,8 +64,9 @@ type oneBoxRegionAuthority interface {
 }
 
 type movingRecordDecision struct {
-	placement oneBoxRegionAuthority
-	store     release.Store
+	homeRegion string
+	placement  oneBoxRegionAuthority
+	store      release.Store
 }
 
 var _ hostclaim.PreFlipGuard = movingRecordDecision{}
@@ -83,6 +84,9 @@ func (g movingRecordDecision) CheckMovingBeforeFlip(ctx context.Context, o hostc
 		return "", ErrIdentity
 	}
 	c, h := o.Claim, o.Claim.Holder
+	if !operationHomeMatches(g.homeRegion, c) {
+		return "", ErrIdentity
+	}
 	if err := moveAdmission(ctx, g.store, o.Host, c); err != nil {
 		return "", err
 	}
@@ -226,7 +230,10 @@ func RecoverTerminatedMovingHost(ctx context.Context, s release.Store, mh *Start
 	if !ok {
 		return ErrContract
 	}
-	guard := movingRecordDecision{store: s, placement: placement}
+	if !operationHomeMatches(mh.w.homeRegion, c) {
+		return ErrIdentity
+	}
+	guard := movingRecordDecision{store: s, placement: placement, homeRegion: mh.w.homeRegion}
 	if c.Op.Kind == hostclaim.KindRelocating {
 		source := c.Op.Intent["source_box"]
 		if fence.Box() != source || fence.Region() != c.Op.Intent["region"] {

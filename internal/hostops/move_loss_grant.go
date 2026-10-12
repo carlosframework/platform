@@ -72,6 +72,9 @@ func (w *ControlWriter) moveLossClaim(ctx context.Context, account, app, host st
 		return hostclaim.Observed{}, hostresolve.ErrResolve
 	}
 	h := o.Claim.Holder
+	if !operationHomeMatches(w.homeRegion, o.Claim) {
+		return hostclaim.Observed{}, ErrIdentity
+	}
 	if h.Family != "instance" || h.Account != account || h.App != app || h.Key != provision.RecordKey(account, app, host) {
 		return hostclaim.Observed{}, ErrIdentity
 	}
@@ -135,7 +138,7 @@ func (w *ControlWriter) DeclareMoveLoss(ctx context.Context, signer release.Sign
 		return hostclaim.Observed{}, hostresolve.ErrResolve
 	}
 	b := lossBinding{bucket: bucket, lossID: c.ID, host: host, opID: c.Op.ID, kind: c.Op.Kind, box: c.Box, claimETag: c.ClaimETag, incarnation: c.HolderIncarnation, account: account, app: app}
-	scoped := &lossScopedStore{raw: w.raw, pub: w.pub, now: w.now, b: b}
+	scoped := &lossScopedStore{raw: w.raw, pub: w.pub, now: w.now, b: b, homeRegion: w.homeRegion}
 	if _, err := moveLossService(scoped, w.pub, signer, bucket, w.now).Declare(ctx, actor, host, in); err != nil {
 		return hostclaim.Observed{}, err
 	}
@@ -162,10 +165,11 @@ func (readOnlyStore) Delete(context.Context, string) error { return errMoveLossS
 
 // lossScopedStore is one declaration's private store (see above).
 type lossScopedStore struct {
-	raw release.Store
-	pub ed25519.PublicKey
-	now func() time.Time
-	b   lossBinding
+	homeRegion string
+	raw        release.Store
+	pub        ed25519.PublicKey
+	now        func() time.Time
+	b          lossBinding
 }
 
 func (s *lossScopedStore) Get(ctx context.Context, key string) ([]byte, string, error) {
@@ -229,6 +233,9 @@ func (s *lossScopedStore) registered(ctx context.Context) (hostclaim.Observed, e
 		return hostclaim.Observed{}, ErrIdentity
 	}
 	h := o.Claim.Holder
+	if !operationHomeMatches(s.homeRegion, o.Claim) {
+		return hostclaim.Observed{}, ErrIdentity
+	}
 	if h.Account != s.b.account || h.App != s.b.app || h.Incarnation != s.b.incarnation || o.Claim.Op.ID != s.b.opID {
 		return hostclaim.Observed{}, ErrIdentity
 	}

@@ -143,7 +143,7 @@ func (w *c7World) claim(t *testing.T) hostclaim.Observed {
 // hook on it), checked by the production checker with the real ControlWriter.
 func (w *c7World) productionData(t *testing.T, under release.Store) release.Store {
 	t.Helper()
-	records, err := NewConditionalRecordStore(under, w.pub)
+	records, err := NewConditionalRecordStore(under, w.pub, w.control.homeRegion)
 	if err != nil {
 		t.Fatal(err)
 	}

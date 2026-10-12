@@ -36,9 +36,11 @@ func TestPlan13FenceRecoveryHomeAndNamed(t *testing.T) {
 			})
 			if which == "source-home" {
 				w.authority.home = "uk"
+				w.control.homeRegion = "uk"
 			}
 			if which == "target-home" {
 				w.authority.home = "ie"
+				w.control.homeRegion = "ie"
 			}
 			run := func() error {
 				return w.control.RunRecovery(t.Context(), func(ctx context.Context) error {

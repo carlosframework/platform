@@ -51,18 +51,23 @@ func IsControlOnlyKey(key string) bool {
 // no mutate callback. Every exported method is one typed transition that
 // validates its own precondition against a fresh read.
 type ControlWriter struct {
-	raw release.Store
-	pub ed25519.PublicKey
-	now func() time.Time
+	homeRegion string
+	raw        release.Store
+	pub        ed25519.PublicKey
+	now        func() time.Time
 }
 
 // NewControlWriter is called once, by ConfigureClaimRuntime. A source census
 // (TestClaimConsoleMutationInvariant step 5) rejects any other caller.
-func NewControlWriter(raw release.Store, pub ed25519.PublicKey, now func() time.Time) (*ControlWriter, error) {
+func NewControlWriter(raw release.Store, pub ed25519.PublicKey, now func() time.Time, homeRegion ...string) (*ControlWriter, error) {
 	if raw == nil || len(pub) != ed25519.PublicKeySize || now == nil {
 		return nil, ErrContract
 	}
-	return &ControlWriter{raw: raw, pub: pub, now: now}, nil
+	home, err := consoleHomeRegion(homeRegion)
+	if err != nil {
+		return nil, err
+	}
+	return &ControlWriter{raw: raw, pub: pub, now: now, homeRegion: home}, nil
 }
 
 func (w *ControlWriter) ready() error {

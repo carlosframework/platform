@@ -13,7 +13,7 @@ import (
 )
 
 func TestLifecycleRecordProductionWrapper(t *testing.T) {
-	for _, mode := range []string{"moving", "restoring", "flip", "wrong-op", "wrong-region", "absent", "stale-claim", "metadata", "wrong-kind", "admission-not-op", "unarchived", "restore-region", "restore-stale-source-region", "restore-elsewhere", "restore-no-journal", "restore-committed"} {
+	for _, mode := range []string{"moving", "restoring", "flip", "foreign-home", "matched-home", "changed-home", "missing-home", "wrong-op", "wrong-region", "absent", "stale-claim", "metadata", "wrong-kind", "admission-not-op", "unarchived", "restore-region", "restore-stale-source-region", "restore-elsewhere", "restore-no-journal", "restore-committed"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			raw := release.NewDirStore(t.TempDir())
@@ -29,6 +29,8 @@ func TestLifecycleRecordProductionWrapper(t *testing.T) {
 			// returns to the record's original Move.From.
 			regID := "move"
 			switch mode {
+			case "foreign-home", "matched-home", "changed-home":
+				claim.Op.Intent["home_region"] = "ie"
 			case "admission-not-op":
 				// A move registration under another id is drainable.
 				regID = "registration"
@@ -117,9 +119,17 @@ func TestLifecycleRecordProductionWrapper(t *testing.T) {
 			}
 			body, _ = json.Marshal(rec)
 			wrapped := conditionalRecordStore{raw: raw}
+			if mode == "matched-home" || mode == "missing-home" {
+				wrapped.homeRegion = "ie"
+			}
+			if mode == "changed-home" {
+				wrapped.homeRegion = "uk"
+			}
 			permitted := context.WithValue(ctx, lifecycleRecordKey{}, lifecycleRecordPermit{o})
 			_, err = wrapped.Put(permitted, key, body, tag)
-			allowed := mode == "moving" || mode == "restoring" || mode == "flip" || mode == "restore-region" || mode == "restore-stale-source-region"
+			// missing-home is an operation that started before any designation was
+			// published: it stays alias-free and is not stranded by a later one.
+			allowed := mode == "matched-home" || mode == "missing-home" || mode == "moving" || mode == "restoring" || mode == "flip" || mode == "restore-region" || mode == "restore-stale-source-region"
 			if (err == nil) != allowed {
 				t.Fatalf("allowed=%v err=%v", allowed, err)
 			}

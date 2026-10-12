@@ -5,6 +5,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -39,6 +40,8 @@ type ClaimProductionMoveSources interface {
 	VerifyRetirement(context.Context, hostclaim.Observed, []lease.ObjectVersion) (string, time.Time, error)
 	Close(context.Context) error
 }
+
+var claimMissingHomeLog sync.Once
 
 var claimMoveSources struct {
 	sync.Mutex
@@ -122,6 +125,11 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 	_, homeRegion, err := claimRegionBinding(row.Region, os.Getenv("CARLOS_REGION"), rr.home)
 	if err != nil {
 		return out, err
+	}
+	if rr.home == "" {
+		claimMissingHomeLog.Do(func() {
+			log.Printf("host claim: signed roster has no home region; running with region %q and no home alias", row.Region)
+		})
 	}
 	out.Identity = hostbox.IdentityProvider{HomeRegion: homeRegion, AWSRegion: row.Cloud.Region, Account: row.Cloud.Account, Box: row.BoxID, Region: row.Region, Bucket: dataBucket, Namespace: row.Namespace, Certs: certs, Roster: authority, Evidence: productionBoxEvidence{store}}
 	var actor hostbox.Actor

@@ -13,6 +13,8 @@ import (
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostguard"
 	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/park"
+	"github.com/carlosframework/platform/internal/regionname"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -280,13 +282,17 @@ func (a ClaimAssembly) collectCapturedStop(ctx context.Context, captured hostcla
 	}
 	actor := local.Actor
 	claim, holder := observed.Claim, observed.Claim.Holder
+	home, err := park.VerifiedHome(actor.FleetHomeRegion, actor.HomeRegion, actor.Region, claim.Op.Intent["home_region"])
+	if err != nil {
+		return StopResult{}, hostbox.ErrChanged
+	}
 	obligation := ""
 	if id, ok := a.operationWriterStop(claim, actor); (writerSession || zero) && ok {
 		obligation = id
 	} else if claim.Op.Kind != hostclaim.KindServing {
 		for _, ob := range claim.Obligations {
 			park := ob.Kind == "park-local" && ob.Owner == "box:"+actor.Box
-			release := ob.Kind == "relocation-release" && ob.ID == "relocation-release" && ob.Park == nil && ob.Region == actor.Region && ob.Owner == "region:"+actor.Region
+			release := ob.Kind == "relocation-release" && ob.ID == "relocation-release" && ob.Park == nil && regionname.SameRegion(home, ob.Region, actor.Region) && strings.HasPrefix(ob.Owner, "region:") && regionname.SameRegion(home, strings.TrimPrefix(ob.Owner, "region:"), actor.Region)
 			if (park || release) && ob.Box == actor.Box && ob.Op == claim.Op.ID {
 				if obligation != "" {
 					return StopResult{}, hostbox.ErrChanged

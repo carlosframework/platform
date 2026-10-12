@@ -126,6 +126,9 @@ func (w *ControlWriter) consoleMoveClaim(ctx context.Context, o ConsoleMoveObser
 		return hostclaim.Observed{}, ErrIdentity
 	}
 	c, h := obs.Claim, obs.Claim.Holder
+	if !operationHomeMatches(w.homeRegion, c) {
+		return hostclaim.Observed{}, ErrIdentity
+	}
 	if h.Family != "instance" || h.Key != provision.RecordKey(o.Account, o.App, o.Host) || h.Account != o.Account || h.App != o.App || h.Incarnation != o.Incarnation || c.Op.ID != o.OpID ||
 		c.Op.Intent["admission_id"] != o.OpID || c.Op.Intent["app_id"] != o.AppID {
 		return hostclaim.Observed{}, ErrIdentity

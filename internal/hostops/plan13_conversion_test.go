@@ -23,6 +23,12 @@ func TestPlan13PreFlipHomeConversion(t *testing.T) {
 						c.Op.Intent["home_region"] = "uk"
 					}
 				})
+				if direction == "source-home" {
+					w.control.homeRegion = "ie"
+				}
+				if direction == "target-home" {
+					w.control.homeRegion = "uk"
+				}
 				run := func() error {
 					if route == "held" {
 						return RecoverTerminatedMovingHost(t.Context(), w.productionData(t, w.raw), w.mh, w.authority, w.host, w.ref, w.now)

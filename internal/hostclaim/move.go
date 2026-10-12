@@ -227,7 +227,7 @@ func Abort(opID, targetRegion string, scope ParkScope, newID func() string) func
 		}
 		if c.Op.Phase == PhaseAborting {
 			for _, o := range c.Obligations {
-				if o.Op == opID && o.Kind == "park-replica" && o.Region == targetRegion && o.Park != nil && isStagingLocation(o.Park.Location) && !sameParkScope(*o.Park, scope) {
+				if o.Op == opID && o.Kind == "park-replica" && regionname.SameRegion(c.Op.Intent["home_region"], o.Region, targetRegion) && o.Park != nil && isStagingLocation(o.Park.Location) && !sameParkScope(*o.Park, scope) {
 					return fmt.Errorf("%w: %s already owes its lane park in %s with another scope", ErrWrongState, opID, targetRegion)
 				}
 			}
@@ -406,7 +406,7 @@ func Revert(opID, sourceBox, targetRegion string, stagingScope *ParkScope, newID
 				c.Op.Journal[JournalEvidenceSource] != "" && c.Op.Journal[JournalRevPhase] == RevPhaseEvidence &&
 				targetRegion != "" && c.Op.Intent["to"] == targetRegion && stagingScope != nil {
 				for _, o := range c.Obligations {
-					if o.Op == opID && o.Kind == "park-replica" && o.Region == targetRegion && o.Park != nil && sameParkScope(*o.Park, *stagingScope) {
+					if o.Op == opID && o.Kind == "park-replica" && regionname.SameRegion(c.Op.Intent["home_region"], o.Region, targetRegion) && o.Park != nil && sameParkScope(*o.Park, *stagingScope) {
 						return nil
 					}
 				}
@@ -438,7 +438,7 @@ func Revert(opID, sourceBox, targetRegion string, stagingScope *ParkScope, newID
 			setJournal(c, JournalRevPhase, RevPhaseEvidence)
 		}
 		for _, o := range c.Obligations {
-			if o.Op == opID && o.Kind == "park-replica" && o.Region == targetRegion {
+			if o.Op == opID && o.Kind == "park-replica" && regionname.SameRegion(c.Op.Intent["home_region"], o.Region, targetRegion) {
 				return nil
 			}
 		}
@@ -508,7 +508,7 @@ func isStagingLocation(location string) bool { return strings.HasPrefix(location
 // reports whether it appended.
 func queueReplicaPark(c *Claim, opID, region string, scope ParkScope, newID func() string) (bool, error) {
 	for _, o := range c.Obligations {
-		if o.Op == opID && o.Kind == "park-replica" && o.Region == region && o.Park != nil && isStagingLocation(o.Park.Location) == isStagingLocation(scope.Location) {
+		if o.Op == opID && o.Kind == "park-replica" && regionname.SameRegion(c.Op.Intent["home_region"], o.Region, region) && o.Park != nil && isStagingLocation(o.Park.Location) == isStagingLocation(scope.Location) {
 			if !sameParkScope(*o.Park, scope) {
 				return false, fmt.Errorf("%w: %s already owes a park in %s with another scope", ErrWrongState, opID, region)
 			}
@@ -747,7 +747,7 @@ func QueueResidueParks(opID, region string, location ParkScope, generations []st
 		}
 		queued := map[string]bool{}
 		for _, o := range c.Obligations {
-			if o.Op == opID && o.Kind == "park-generation" && o.Region == region {
+			if o.Op == opID && o.Kind == "park-generation" && regionname.SameRegion(c.Op.Intent["home_region"], o.Region, region) {
 				if o.Park == nil || !sameParkScope(*o.Park, location) {
 					for _, g := range generations {
 						if g == o.Generation {
@@ -1138,7 +1138,7 @@ func QueueReturnLanePark(opID, sourceRegion string, scope ParkScope, newID func(
 		}
 		owed := false
 		for _, o := range c.Obligations {
-			if o.Op == opID && o.Kind == "park-replica" && o.Region == sourceRegion && o.Park != nil && isStagingLocation(o.Park.Location) {
+			if o.Op == opID && o.Kind == "park-replica" && regionname.SameRegion(c.Op.Intent["home_region"], o.Region, sourceRegion) && o.Park != nil && isStagingLocation(o.Park.Location) {
 				owed = true
 			}
 		}

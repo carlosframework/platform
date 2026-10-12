@@ -13,8 +13,8 @@ func claimRegionBinding(roster, code, fleetHome string) (engine, home string, er
 	if roster == "" || engine == "" || placement == "" || (code != "" && engine != placement) {
 		return "", "", hostbox.ErrChanged
 	}
-	if code == "" {
-		if fleetHome == "" || roster != fleetHome {
+	if code == "" && fleetHome != "" {
+		if roster != fleetHome {
 			return "", "", hostbox.ErrChanged
 		}
 		home = engine

@@ -31,7 +31,7 @@ func (s *Server) ConfigureClaimRuntime(ctx context.Context) error {
 		return hostops.ErrContract
 	}
 	raw := s.cfg.Releases
-	control, err := hostops.NewControlWriter(raw, s.cfg.ReleasePub, time.Now)
+	control, err := hostops.NewControlWriter(raw, s.cfg.ReleasePub, time.Now, s.cfg.dbClaimHomeRegion())
 	if err != nil {
 		return err
 	}
@@ -39,7 +39,7 @@ func (s *Server) ConfigureClaimRuntime(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	records, err := hostops.NewConditionalRecordStore(raw, s.cfg.ReleasePub)
+	records, err := hostops.NewConditionalRecordStore(raw, s.cfg.ReleasePub, s.cfg.dbClaimHomeRegion())
 	if err != nil {
 		return err
 	}
