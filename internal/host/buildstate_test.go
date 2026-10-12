@@ -661,9 +661,15 @@ func TestClaimsOnRegistersOnlyTheClaimBucket(t *testing.T) {
 
 // --- the pre-exec write (Service.BeforeExec, settings spec §4.2) ---
 
+// writeConsumed writes root's consumed file for the test host. An untagged
+// c is tagged with the route's tenant, as root writes every file since
+// ruling R22. Tests of an untagged or foreign file use writeConsumedAsIs.
 func writeConsumed(t *testing.T, b *buildStates, c release.Consumed) {
 	t.Helper()
 	c.Host = "a.example.com"
+	if rt, err := b.reg.Get(c.Host); err == nil && rt != nil && c.Account == "" && c.App == "" {
+		c.Account, c.App = release.RouteAccount(*rt), rt.App
+	}
 	if err := release.WriteConsumed(b.optDir, c); err != nil {
 		t.Fatal(err)
 	}

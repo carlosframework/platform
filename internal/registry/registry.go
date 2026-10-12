@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"modernc.org/sqlite"
+
+	"github.com/carlosframework/platform/internal/controlname"
 )
 
 type Registry struct {
@@ -1084,11 +1086,55 @@ func (r *Registry) Delete(host string) error {
 // steering housekeeper duty (Task 6) is armed would silently clear a route's
 // Route53 latency records — a real incident this repo caught in review before
 // it shipped, not a hypothetical.
+// `update_settings` and `build_state` keep an existing value only while the
+// row's tenant (effective account, app) stays the same. An Upsert that moves
+// the hostname to another tenant takes the incoming values, empty included:
+// one tenant's manual or major hold, or its build state, is never another
+// tenant's (settings-5 task 8). The account compared is the effective one
+// (EffectiveAccount, as release.RouteAccount reads it), so a legacy row's
+// empty account re-added as the ops account is the same tenant and keeps
+// both (Astra r4 finding 2). SQLite evaluates every SET expression against
+// the row as it was, so `routes.account` and `routes.app` there are still
+// the old tenant's.
 // `good_version`, `good_digest`, `good_demand` and `serving_version`
 // (zero-downtime spec §8.5) are absent from the ON CONFLICT clause on
 // purpose: an existing row keeps them whatever the incoming Route carries.
 // They have one writer each (SetGoodBuild, SetServingVersion), and no
 // full-row caller knows what an instance last served.
+// opsAccount is the ops account's sqid: account #1, pinned by migrate. It is
+// release.OpsAccount (release cannot be imported here; a test in release
+// pins the two together through EffectiveAccount).
+const opsAccount = "bab"
+
+// EffectiveAccount is the account a route's stored account names: itself
+// when it is a valid account sqid (controlname.ValidAccount), else the ops
+// account. It is release.RouteAccount on the account alone, which root and
+// the agent use for a route's tenant; Upsert compares tenants by it.
+func EffectiveAccount(account string) string {
+	if controlname.ValidAccount(account) {
+		return account
+	}
+	return opsAccount
+}
+
+// effectiveAccountSQL is EffectiveAccount as a SQLite expression over col.
+// controlname.ValidAccount is ^[a-z]{3,16}$: three to sixteen characters,
+// none outside a-z. SQLite's length and GLOB both stop at an embedded NUL,
+// so the NUL is rejected explicitly (instr compares the whole value);
+// without that "abc\x00x" would read as the valid "abc" while Go rejects it.
+// TestEffectiveAccountSQLIsEffectiveAccount pins the two together.
+func effectiveAccountSQL(col string) string {
+	return `(CASE WHEN length(` + col + `) BETWEEN 3 AND 16 AND instr(` + col + `, char(0)) = 0 AND ` + col +
+		` NOT GLOB '*[^a-z]*' THEN ` + col +
+		` ELSE '` + opsAccount + `' END)`
+}
+
+// tenantChangedSQL is true in Upsert's ON CONFLICT clause when the incoming
+// row names another tenant than the stored one: another effective account
+// or another app.
+var tenantChangedSQL = effectiveAccountSQL("routes.account") + ` != ` + effectiveAccountSQL("excluded.account") +
+	` OR routes.app != excluded.app`
+
 func (r *Registry) Upsert(t Route) error {
 	if r.remote != nil {
 		_, err := r.remote.call(nil, remoteRequest{Method: "Upsert", TValue: t}, nil)
@@ -1159,8 +1205,10 @@ ON CONFLICT(host) DO UPDATE SET
   args=CASE WHEN excluded.args = '' THEN routes.args ELSE excluded.args END,
   idle_seconds=CASE WHEN excluded.idle_seconds = 0 THEN routes.idle_seconds ELSE excluded.idle_seconds END,
   max_run_seconds=CASE WHEN excluded.max_run_seconds = 0 THEN routes.max_run_seconds ELSE excluded.max_run_seconds END,
-  update_settings=CASE WHEN excluded.update_settings = '' THEN routes.update_settings ELSE excluded.update_settings END,
-  build_state=CASE WHEN excluded.build_state = '' THEN routes.build_state ELSE excluded.build_state END
+  update_settings=CASE WHEN `+tenantChangedSQL+` THEN excluded.update_settings
+    WHEN excluded.update_settings = '' THEN routes.update_settings ELSE excluded.update_settings END,
+  build_state=CASE WHEN `+tenantChangedSQL+` THEN excluded.build_state
+    WHEN excluded.build_state = '' THEN routes.build_state ELSE excluded.build_state END
 WHERE routes.claim_incarnation=excluded.claim_incarnation AND routes.claim_stamp=excluded.claim_stamp
 AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.claim_row_id`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,

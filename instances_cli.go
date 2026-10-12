@@ -37,6 +37,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rolloutwords"
+	"github.com/carlosframework/platform/internal/updatewords"
 )
 
 const instancesEnableUsage = `usage: carlos instances enable --app <a> [flags]
@@ -209,7 +210,7 @@ func instancesEnable(ctx context.Context, s release.Store, acct, app string, m p
 	return provision.PutManifest(ctx, s, acct, app, m)
 }
 
-const instancesRecordsUsage = `usage: carlos instances create --app <a> --host <h> [--region <r>] [--channel <c>]
+var instancesRecordsUsage = `usage: carlos instances create --app <a> --host <h> [--region <r>] [--channel <c>]
                                 [--kind instance|service|static] [--environment <e>]
                                 [--addr <a:p,...>] [--health-path <p>] [--health-status <n>]
        carlos instances list            --app <a> [--match <substr>] [--health <slug>]
@@ -219,6 +220,7 @@ const instancesRecordsUsage = `usage: carlos instances create --app <a> --host <
        carlos instances set-channel     --app <a> --host <h> --channel <c>
        carlos instances set-environment --app <a> --host <h> --environment <e>
        carlos instances retry           --app <a> <host>
+` + updatewords.Text("settings.cli.instances-usage-lines") + `
 
 Signed-in only (carlos auth login): instance records are console-authorized
 writes — the console checks the host against the app's manifest and the
@@ -240,6 +242,8 @@ pipeline gates is proposed and finished in the console, like a promote.
 retry clears the failure hold on one instance: the build that failed on its
 box is tried again there, as a canary. "carlos promote --retry <version>
 <channel>" does the same on every box.
+
+` + updatewords.Text("settings.cli.instances-usage-para") + `
 
 --environment binds a route to one of the app's named config bundles
 ("carlos env environments" lists them; "carlos env --environment <e>" writes
@@ -473,6 +477,54 @@ func rolloutReason(r *apiRollout) string {
 	return ""
 }
 
+// updatesReason is the settings half of REASON (spec §5): the EFFECTIVE
+// reason the instance's box reports (Astra I1 #12), whether the record or the
+// app's default set it: manual, pinned, held at major N (the number from the
+// report), and the other reasons root reports, with a request waiting on bake
+// named beside the reason, never instead of it. A reason word from a newer box
+// renders nothing: updatewords.Text panics on an id nobody registered.
+func updatesReason(u *apiUpdatesJoin, settingsDefault bool) string {
+	if u == nil {
+		return ""
+	}
+	if !u.Enforced {
+		if settingsDefault {
+			return ""
+		}
+		return updatewords.Text("settings.cli.not-enforced-reason")
+	}
+	var r string
+	switch u.Reason {
+	case "major":
+		n := 0
+		if u.Major != nil {
+			n = *u.Major
+		}
+		r = fmt.Sprintf(updatewords.Text("settings.box.reason.major"), n, u.Detail)
+	case "unknown", "new":
+		r = updatewords.Text("settings.box.reason." + u.Reason)
+	case "pin", "request", "manual", "failed":
+		r = fmt.Sprintf(updatewords.Text("settings.box.reason."+u.Reason), u.Detail)
+	}
+	if u.Baking != "" {
+		b := fmt.Sprintf(updatewords.Text("settings.box.reason.baking"), u.Baking)
+		if r == "" {
+			return b
+		}
+		return r + "; " + b
+	}
+	return r
+}
+
+// reasonCell is the REASON column: a rollout reason first (a failure hold
+// outranks a preference), else the settings reason.
+func reasonCell(r apiInstanceRecord) string {
+	if s := rolloutReason(r.Rollout); s != "" {
+		return s
+	}
+	return updatesReason(r.Updates, r.SettingsDefault)
+}
+
 func anyHeld(recs []apiInstanceRecord) bool {
 	for _, r := range recs {
 		if r.Rollout != nil && r.Rollout.HeldBy != "" {
@@ -508,7 +560,7 @@ func runInstancesList(args []string) {
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Host, r.Region, r.Channel, r.Pool,
 			installedCell(r), servingCell(r), rowHealth, upstreamsCell(r.Upstreams), humanBytes(r.DBBytes),
-			r.CreatedAt, r.CreatedBy, rolloutReason(r.Rollout))
+			r.CreatedAt, r.CreatedBy, reasonCell(r))
 	}
 	w.Flush()
 	// Spec §8.4: a held build is retried everywhere by `promote --retry`, or
@@ -746,23 +798,30 @@ func runInstancesSetChannel(args []string) {
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 	app2 := resolvedApp(sess, acct, *app, instancesRecordsUsage)
-	rec, err := sess.instanceSetChannel(context.Background(), acct, app2,
-		strings.TrimSpace(*host), strings.TrimSpace(*channel))
+	if err := setInstanceChannel(context.Background(), sess, acct, app2, *host, *channel); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// setInstanceChannel is the channel move both `carlos instances set-channel`
+// and `carlos instances set --channel` make, through the one door. A gated
+// move is not a failure: the change is recorded and waiting for people, so it
+// returns nil after naming where to finish, the shape `carlos deploy` uses
+// for a proposed promote. Any other refusal comes back as the error to print.
+func setInstanceChannel(ctx context.Context, sess *apiSession, acct apiAcct, app2, host, channel string) error {
+	host, channel = strings.TrimSpace(host), strings.TrimSpace(channel)
+	rec, err := sess.instanceSetChannel(ctx, acct, app2, host, channel)
 	if err != nil {
-		// A gated move is not a failure: the change is recorded and waiting
-		// for people, so this exits 0 naming where to finish — the shape
-		// `carlos deploy` uses for a proposed promote.
 		var prop *apiProposedError
 		if errors.As(err, &prop) {
 			fmt.Fprintf(stdout, "moving %s to %s is proposed and needs %d confirmation(s) at %s\n",
-				strings.TrimSpace(*host), strings.TrimSpace(*channel), prop.Needed, prop.ConsoleURL)
-			return
+				host, channel, prop.Needed, prop.ConsoleURL)
+			return nil
 		}
-		ch := strings.TrimSpace(*channel)
-		err = recordNotFound(context.Background(), sess, acct, app2, strings.TrimSpace(*host), err, func(h string) string {
-			return fmt.Sprintf("%s is a box route with no instance record, so the console has nothing to move. until it is adopted as an instance, move it on its box: carlos route --host %s --channel %s", h, h, ch)
+		err = recordNotFound(ctx, sess, acct, app2, host, err, func(h string) string {
+			return fmt.Sprintf("%s is a box route with no instance record, so the console has nothing to move. until it is adopted as an instance, move it on its box: carlos route --host %s --channel %s", h, h, channel)
 		})
-		log.Fatalf("instances set-channel: %v", err)
+		return fmt.Errorf("instances set-channel: %v", err)
 	}
 	fmt.Fprintf(stdout, "%s %s to %s\n", colorFor(stdout).ok("moved"), rec.Host, rec.Channel)
 	if rec.Kind == "static" {
@@ -774,6 +833,7 @@ func runInstancesSetChannel(args []string) {
 	} else {
 		mutedf(stdout, "  the change lands on its box within seconds of the next converge tick")
 	}
+	return nil
 }
 
 // recordNotFound narrows the membership 404 a record write answers when its

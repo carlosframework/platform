@@ -211,6 +211,13 @@ type HostUpdates struct {
 	Pending         uint64 `json:"pending,omitempty"`
 	Completed       uint64 `json:"completed,omitempty"`
 	CompletedFailed bool   `json:"completed_failed,omitempty"`
+	// Account and App are the instance's tenant as the box's route names it
+	// (HostRollout.Account and .App's rule), so the console can join the
+	// report to a tenant without the rollout report (Astra r1, R18). Absent
+	// from a box that predates them: the console then joins only whether the
+	// box enforces settings, nothing the report says about the instance.
+	Account string `json:"account,omitempty"`
+	App     string `json:"app,omitempty"`
 }
 
 // RowLayout is one instance-kind route's layout, as the box's layout pass

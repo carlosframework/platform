@@ -507,7 +507,8 @@ func (b *buildStates) write(ctx context.Context, host string, merge func(cur *re
 // The one exception is the zero-downtime planner's checked selection of
 // build in place of that target, which the activator carries on ctx for this
 // exec only (activator.PlannedSelection; ruling R-PLANNED-RECOVERY): it is
-// admitted, and still recorded.
+// admitted, and still recorded. A consumed file another tenant of the
+// hostname left (Consumed.ForeignTo) is read as none (ruling R26).
 func (b *buildStates) beforeExec(ctx context.Context, host, build string) error {
 	if build == "" {
 		return fmt.Errorf("no build to record for %s", host)
@@ -518,8 +519,21 @@ func (b *buildStates) beforeExec(ctx context.Context, host, build string) error 
 	}
 	// The held target is revalidated against the state read under the lease
 	// (Astra round 1 finding 1): a wake that decided on a stale copy is
-	// refused here, before anything is written or run.
-	rt, _ := b.reg.Get(host)
+	// refused here, before anything is written or run. A route that does
+	// not read refuses the exec before any write (Astra r4 finding 3): the
+	// tenant check below needs it, and an unread tenant must not merge a
+	// hostname-keyed file into the state. A route that is absent (nil, no
+	// error) is read as before.
+	rt, err := b.reg.Get(host)
+	if err != nil {
+		return fmt.Errorf("read the route of %s: %w", host, err)
+	}
+	// A file root wrote for another tenant of this hostname carries nothing
+	// into this tenant's state (ruling R26). An untagged one is read as the
+	// route's own, as before.
+	if rt != nil && consumed.ForeignTo(*rt) {
+		consumed = nil
+	}
 	held := rt != nil && settingsApply(*rt)
 	inPlaceOf := ""
 	if sel, ok := activator.PlannedSelectionFrom(ctx); ok && sel.Build == build {
@@ -540,7 +554,8 @@ func (b *buildStates) beforeExec(ctx context.Context, host, build string) error 
 // finding 3): before a cut seals host's build state at bucket/prefix (the
 // lease's location: the hibernate prefix for a legacy cut, the claim
 // holder's location for a Phase 1 cut or a return), root's consumed record
-// on this box is merged into it with release.CarryRequest: a resolution and
+// on this box for the route's tenant (not one Consumed.ForeignTo it, ruling
+// R26) is merged into it with release.CarryRequest: a resolution and
 // a failed completion, never a successful completion, never last_executed.
 // The object is written only when that changes its request state, under the
 // host's lock and against the etag it read (write), so it never overwrites a
@@ -573,7 +588,9 @@ func (b *buildStates) carryRequest(ctx context.Context, host, bucket, prefix str
 	if err != nil {
 		return fmt.Errorf("read root's consumed file for %s: %w", host, err)
 	}
-	if consumed == nil {
+	// Another tenant's file is no request record of this route's (ruling
+	// R26): nothing to carry. An untagged one is carried as before.
+	if consumed == nil || (rt != nil && consumed.ForeignTo(*rt)) {
 		return nil
 	}
 	ctx = activator.WithBuildStateLocation(ctx, activator.BuildStateLocation{Bucket: bucket, Prefix: prefix})
@@ -651,10 +668,19 @@ func (b *buildStates) heldTarget(host string) activator.HeldWake {
 // heldWakeInput reads DecideHeldWake's input for rt. state, when set, is
 // the build state just read under the lease (beforeExec's revalidation), in
 // place of the registry copy. A consumed file or refusal record that does
-// not read is no word from root (nil); a copy that does not parse is unread.
+// not read is no word from root (nil), and so is a consumed file tagged for
+// another tenant (Consumed.ForeignTo); a copy that does not parse is unread.
 func (b *buildStates) heldWakeInput(rt registry.Route, state *release.BuildState) release.HeldWakeInput {
 	in := release.HeldWakeInput{Settings: rt.UpdateSettings}
-	in.Consumed, _ = release.ReadConsumed(b.optDir, rt.Host)
+	// Another tenant's file is no word from root for this route (ruling
+	// R26), so a wake that could be held holds and asks root. An untagged
+	// file, from before ruling R22, is read as before, as every other read
+	// of it is (ruling R28): ignoring its failed decision would let a wake
+	// whose target is already live run a build root reports failed, as
+	// awaitRootDecision does not wait when the live link names the target.
+	if c, _ := release.ReadConsumed(b.optDir, rt.Host); !c.ForeignTo(rt) {
+		in.Consumed = c
+	}
 	in.Refusal, _ = release.ReadRefusal(b.bakeDir, rt.Host)
 	in.Installed, _ = release.LiveVersion(b.optDir, rt.Host)
 	if state != nil {

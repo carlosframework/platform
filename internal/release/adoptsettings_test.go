@@ -653,6 +653,9 @@ func TestNextConsumed(t *testing.T) {
 			tc.in.Route = registry.Route{Host: "a.example.com", UpdateSettings: tc.in.Settings.Column()}
 			// Every decision names the column it was made for (R-HELD-PURE).
 			tc.want.Settings = SettingsDigest(tc.in.Settings.Column())
+			// And the route's tenant (R22): a route with no account of its
+			// own is the platform's.
+			tc.want.Account = OpsAccount
 			var before *Consumed
 			if tc.in.Consumed != nil {
 				cp := *tc.in.Consumed
@@ -939,4 +942,71 @@ func TestNextConsumedRecordsTheSettingsItDecidedFor(t *testing.T) {
 	if other := (UpdateSettings{Updates: UpdatesAuto, Channel: "stable", Major: &two}).Column(); SettingsDigest(other) == got.Settings {
 		t.Fatal("two columns share a digest")
 	}
+}
+
+// Astra r2 N1 (ruling R22): root's consumed file names the tenant it decided
+// for, at both of the pass's write sites (the decision, and the unreadable
+// column's reason unknown), and a hostname that moves to another tenant is
+// rewritten naming the new one, never keeping the old file's tenant.
+func TestRootsConsumedFileNamesTheRoutesTenant(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	priv, pub := testKeys(t)
+	opt, reg := t.TempDir(), testRegistry(t)
+	const host = "a.example.com"
+	for _, ta := range [][2]string{{"cdf", "km"}, {"dee", "blog"}} {
+		shipRelease(t, s, ta[0], ta[1], "v1", adoptPlatform, []byte("v1"))
+		if err := Promote(ctx, s, priv, ta[0], ta[1], "canary/x", "v1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	route := func(account, app string) {
+		t.Helper()
+		if err := reg.Upsert(registry.Route{Host: host, Kind: "instance", Account: account, App: app, Channel: "canary/x", Hibernate: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.SetUpdateSettings(host, UpdateSettings{Updates: UpdatesManual, Channel: "canary/x"}.Column()); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.SetBuildState(host, BuildStateCopy{Known: true, Replica: true}.Column()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(when, account, app string) {
+		t.Helper()
+		c, err := ReadConsumed(opt, host)
+		if err != nil || c == nil {
+			t.Fatalf("%s: consumed = %+v, %v", when, c, err)
+		}
+		if c.Account != account || c.App != app || c.Reason != string(ReasonUnknown) {
+			t.Fatalf("%s: consumed names %q/%q (reason %q), want %s/%s", when, c.Account, c.App, c.Reason, account, app)
+		}
+	}
+	route("cdf", "km")
+	passWithSettings(t, reg, s, pub, opt)
+	check("tenant A's decision", "cdf", "km")
+	// Claims off: the row is retired by deletion, and B's arrives on the same
+	// hostname. Root's next pass reads A's file and writes over it.
+	if err := reg.Delete(host); err != nil {
+		t.Fatal(err)
+	}
+	route("dee", "blog")
+	passWithSettings(t, reg, s, pub, opt)
+	check("tenant B's decision over A's file", "dee", "blog")
+	// The other write site: a column that does not parse is recorded as
+	// reason unknown, for the route's tenant too (A's again, over B's file).
+	if err := reg.Delete(host); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: host, Kind: "instance", Account: "cdf", App: "km", Channel: "canary/x", Hibernate: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetUpdateSettings(host, "{not json"); err != nil {
+		t.Fatal(err)
+	}
+	out := passWithSettings(t, reg, s, pub, opt)
+	if !strings.Contains(out, "update settings unreadable") {
+		t.Fatalf("the pass did not take the unreadable-column path:\n%s", out)
+	}
+	check("an unreadable column", "cdf", "km")
 }

@@ -1694,7 +1694,8 @@ func TestCollectBoxCarriesTheUpdateSettingsProtocolAndDecisions(t *testing.T) {
 
 	two := 2
 	ups := map[string]status.HostUpdates{
-		"decided-secret.example.com": {Desired: "v-secret-desired", Reason: "major", Detail: "v1", Baking: "v-secret-baking", Major: &two, Pending: 3, Completed: 2, CompletedFailed: true},
+		"decided-secret.example.com": {Desired: "v-secret-desired", Reason: "major", Detail: "v1", Baking: "v-secret-baking", Major: &two, Pending: 3, Completed: 2, CompletedFailed: true,
+			Account: "acct-secret-tenant", App: "app-secret-tenant"},
 	}
 	b := status.CollectBox(routes, status.Probes{MachineID: "m", Updates: ups}, time.Now())
 	if b.Metrics == nil || !reflect.DeepEqual(b.Metrics.Updates, ups) {
@@ -1714,7 +1715,7 @@ func TestCollectBoxCarriesTheUpdateSettingsProtocolAndDecisions(t *testing.T) {
 		t.Fatal(err)
 	}
 	fj, _ := json.Marshal(f)
-	for _, needle := range []string{"decided-secret.example.com", "v-secret-desired", "v-secret-baking", `"updates"`, "update_settings"} {
+	for _, needle := range []string{"decided-secret.example.com", "v-secret-desired", "v-secret-baking", "acct-secret-tenant", "app-secret-tenant", `"updates"`, "update_settings"} {
 		if strings.Contains(string(fj), needle) {
 			t.Errorf("fleet.json leaked %q: %s", needle, fj)
 		}

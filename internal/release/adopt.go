@@ -2160,7 +2160,9 @@ func backfillManifestDigest(ctx context.Context, s Store, optDir, acct, app, ver
 // A route with default settings and no consumed file is today's adoption:
 // the head, with bake, on the pointer's evidence, and no book, no Target and
 // no consumed write. Only an unreadable failure book on a managed route
-// changes that (the zero-downtime plans' refuseManaged posture).
+// changes that (the zero-downtime plans' refuseManaged posture). A consumed
+// file another tenant of the hostname left (Consumed.ForeignTo) is read as
+// none, and root's write replaces it (ruling R26).
 func settingsTarget(ctx context.Context, optDir string, bake *FirstSeen, rt registry.Route, ptr *ChannelPointer, cur string, now time.Time,
 	cfg passConfig, holds map[string]time.Duration, ignore bool) (string, TargetDecision, bool) {
 	stop := func(dec TargetDecision) (string, TargetDecision, bool) {
@@ -2172,7 +2174,17 @@ func settingsTarget(ctx context.Context, optDir string, bake *FirstSeen, rt regi
 	plain := uerr == nil && u.Default()
 	managed := cfg.managed != nil && cfg.managed(rt)
 	consumed, cerr := ReadConsumed(optDir, rt.Host)
-	if plain && consumed == nil && (cerr == nil || !controlname.ValidHostShape(rt.Host)) {
+	// A file root wrote for another tenant of this hostname is no record of
+	// this route's (ruling R26): every rule below decides as if there were
+	// none, and NextConsumed starts the route's record empty. A default route
+	// still takes the Target path over one, so root's write replaces the old
+	// tenant's file with this route's own (the decision is today's adoption
+	// either way). An untagged file is read as the route's own, as before.
+	foreign := consumed.ForeignTo(rt)
+	if foreign {
+		consumed = nil
+	}
+	if plain && consumed == nil && !foreign && (cerr == nil || !controlname.ValidHostShape(rt.Host)) {
 		if ptr == nil {
 			return "", TargetDecision{}, true // today's quiet skip
 		}

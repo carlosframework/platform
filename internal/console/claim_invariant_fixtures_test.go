@@ -958,6 +958,54 @@ var claimFixtures = map[string]claimFixture{
 			return ""
 		},
 	}},
+	// The instance page's Updates section (settings plan 5 Task 5): Save and
+	// Update now, the browser twins of plan 3's PUT …/updates and POST
+	// …/updates/install. Save sends only what changed, so the world has a box
+	// that applies update settings and the form switches auto off (manual).
+	"route POST /a/{sqid}/apps/{app}/instances/{host}/updates": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		setup: func(t *testing.T, cx *claimCase) {
+			t.Helper()
+			claimWorldInstance(t, cx)
+			box := status.CollectBox(nil, status.Probes{MachineID: "claim-box"}, time.Now())
+			box.Metrics = &status.BoxMetrics{UpdateSettings: status.UpdateSettingsProtocol}
+			if err := status.WriteBox(context.Background(), cx.rel, box); err != nil {
+				t.Fatal(err)
+			}
+		},
+		do: claimForm("/a/bab/apps/titogo/instances/acme.go.tito.io/updates", "form", "updates", "was_auto", "1"),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			rec, err := provision.GetRecord(context.Background(), cx.rel, "bab", "titogo", "acme.go.tito.io")
+			if err != nil {
+				return err.Error()
+			}
+			switch manual := rec.Updates == release.UpdatesManual; {
+			case open && !manual:
+				return "the settings were not written: the handler never reached the narrowed log"
+			case !open && manual:
+				return "settings were written while the app was closed under a foreign exclusive operation"
+			}
+			return ""
+		},
+	}},
+	"route POST /a/{sqid}/apps/{app}/instances/{host}/updates/install": {door: &claimDoor{
+		apps:  claimRefs("bab/titogo"),
+		setup: claimWorldInstance,
+		do:    claimForm("/a/bab/apps/titogo/instances/acme.go.tito.io/updates/install"),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			rec, err := provision.GetRecord(context.Background(), cx.rel, "bab", "titogo", "acme.go.tito.io")
+			if err != nil {
+				return err.Error()
+			}
+			switch asked := rec.InstallRequest != nil; {
+			case open && !asked:
+				return "the install request was not written: the handler never reached the narrowed log"
+			case !open && asked:
+				return "an install request was written while the app was closed under a foreign exclusive operation"
+			}
+			return ""
+		},
+	}},
 	"route POST /a/{sqid}/apps/{app}/keep": {door: &claimDoor{
 		apps:  claimRefs("bab/tmp-claim-keep"),
 		setup: func(t *testing.T, cx *claimCase) { cx.temporary(t, "tmp-claim-keep") },

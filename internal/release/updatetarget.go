@@ -216,7 +216,9 @@ func tagInMajor(tag string, major int) bool {
 // NextConsumed is root's consumed-file update for one decision (settings
 // spec §4.3 rule 2; ruling R-MERGE): in is what Target decided on, and
 // in.Consumed the file as read. root's pass writes the result before it
-// stages anything; the simulation calls the same function.
+// stages anything; the simulation calls the same function. A file
+// ForeignTo in.Route (another tenant's) is not carried: the record starts
+// empty (ruling R26).
 //
 //   - dec.Fail completes that request as failed: above the file's watermark
 //     it becomes the new watermark; equal to it (T failed after it first
@@ -232,10 +234,13 @@ func tagInMajor(tag string, major int) bool {
 //     (in.Build.Read()), as Target does no request bookkeeping without it.
 //   - Desired, Reason and Detail are the decision; Settings names the
 //     update_settings column it was made for (in.Route.UpdateSettings,
-//     ruling R-HELD-PURE); At is the writer's.
+//     ruling R-HELD-PURE); Account and App name the route's tenant (ruling
+//     R22); At is the writer's.
 func NextConsumed(in TargetInput, dec TargetDecision) Consumed {
 	next := Consumed{Host: in.Route.Host}
-	if in.Consumed != nil {
+	// Another tenant's file passes on nothing (ruling R26): the record starts
+	// empty, whatever the caller read. An untagged file is carried as today.
+	if in.Consumed != nil && !in.Consumed.ForeignTo(in.Route) {
 		next = *in.Consumed
 		next.Host = in.Route.Host
 		next.Resolved = copyResolved(in.Consumed.Resolved)
@@ -267,5 +272,9 @@ func NextConsumed(in TargetInput, dec TargetDecision) Consumed {
 	// The column this decision was made for (ruling R-HELD-PURE): the held
 	// wake check reads Reason only while the column is still this one.
 	next.Settings = SettingsDigest(in.Route.UpdateSettings)
+	// The tenant it was made for (Astra r2 N1, ruling R22), always the
+	// route's: a file read from a previous occupant of this hostname never
+	// passes its tenant on.
+	next.Account, next.App = RouteAccount(in.Route), in.Route.App
 	return next
 }

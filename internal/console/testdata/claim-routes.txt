@@ -122,6 +122,8 @@ route POST /a/{sqid}/apps/{app}/fasttrack
 route POST /a/{sqid}/apps/{app}/gate
 route POST /a/{sqid}/apps/{app}/instances/{host}/restart
 route POST /a/{sqid}/apps/{app}/instances/{host}/retry
+route POST /a/{sqid}/apps/{app}/instances/{host}/updates
+route POST /a/{sqid}/apps/{app}/instances/{host}/updates/install
 route POST /a/{sqid}/apps/{app}/keep
 route POST /a/{sqid}/apps/{app}/move
 route POST /a/{sqid}/apps/{app}/pending/{id}/confirm

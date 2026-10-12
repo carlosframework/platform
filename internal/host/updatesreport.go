@@ -40,7 +40,7 @@ func fillUpdateProbes(p *status.Probes, reg *registry.Registry, optDir string) {
 }
 
 // updatesReport is root's last decision per host with settings or a decision,
-// for the console's list and instance page. The column is read as root reads
+// for the console's list and instance page, each naming the host's tenant. The column is read as root reads
 // it (ParseUpdateSettingsLenient): a Control name a newer console added must
 // not blank the report. A column that does not parse even then still reports
 // root's decision (its reason is unknown).
@@ -53,6 +53,15 @@ func updatesReport(reg *registry.Registry, optDir string) map[string]status.Host
 	for _, rt := range routes {
 		u, perr := release.ParseUpdateSettingsLenient(rt.UpdateSettings)
 		c, _ := release.ReadConsumed(optDir, rt.Host)
+		// The consumed file is keyed by hostname only. One that does not name
+		// this route's tenant (a previous occupant's, or one from before root
+		// named the tenant) is no decision for this route: the entry carries
+		// the route's own column and nothing that came from the file or the
+		// build state's watermark (Astra r2 N1, ruling R22).
+		foreign := c != nil && !c.DecidedFor(rt)
+		if foreign {
+			c = nil
+		}
 		if perr == nil && u.Default() && c == nil {
 			continue
 		}
@@ -60,9 +69,20 @@ func updatesReport(reg *registry.Registry, optDir string) map[string]status.Host
 			continue
 		}
 		bs, _ := release.ParseBuildStateCopy(rt.BuildState)
-		h := status.HostUpdates{}
+		// The tenant is the route's, by the rollout report's rule
+		// (HostRollout.Account and .App), so the console can attribute the
+		// report without a rollout report (Astra r1, R18).
+		h := status.HostUpdates{Account: release.RouteAccount(rt), App: rt.App}
 		if perr == nil {
-			h.Major = u.Major
+			h.Major = u.Major // the route's own column: its tenant's
+		}
+		if foreign {
+			// Completed and Pending read the watermark, which root takes
+			// from the file and the build state together (Watermark); with
+			// the file not this tenant's, neither is reported until root
+			// decides for this route.
+			out[rt.Host] = h
+			continue
 		}
 		if c != nil {
 			h.Desired, h.Reason, h.Detail, h.Baking = c.Desired, c.Reason, c.Detail, c.Baking
@@ -93,7 +113,9 @@ func updatesReport(reg *registry.Registry, optDir string) map[string]status.Host
 
 // updatesReader is the control socket's reader (plan 3's RegistryReader,
 // which keeps the channel fallback, plus root's decision and the serving
-// build).
+// build). Root's decision is added only when it names the route's tenant,
+// as in updatesReport (ruling R22): an instance never reads a previous
+// occupant's decision for its hostname.
 func updatesReader(reg *registry.Registry, optDir string) func(string) (instanceupdates.Report, error) {
 	base := instanceupdates.RegistryReader(reg)
 	return func(host string) (instanceupdates.Report, error) {
@@ -101,7 +123,11 @@ func updatesReader(reg *registry.Registry, optDir string) func(string) (instance
 		if err != nil {
 			return rep, err
 		}
-		if c, _ := release.ReadConsumed(optDir, host); c != nil {
+		rt, err := reg.Get(host)
+		if err != nil || rt == nil {
+			return rep, nil // the base report stands; no decision is added
+		}
+		if c, _ := release.ReadConsumed(optDir, host); c.DecidedFor(*rt) {
 			rep.Desired, rep.Reason = c.Desired, c.Reason
 		}
 		return rep, nil

@@ -908,8 +908,11 @@ func TestAPIInstanceListHealthAndFilters(t *testing.T) {
 		// "gated" joined health and staged_version when the gate landed: the
 		// hash itself is shadowed out of the wire (recordView), so what a
 		// list gains is the one bit a member may know.
-		if !slices.Equal(extra, []string{"gated", "health", "staged_version"}) {
-			t.Errorf("%s carries extra keys %v, want exactly gated, health and staged_version", rec.Host, extra)
+		// "settings_default" joined them with the update settings (plan 5):
+		// the one bit the CLI needs to tell an instance on a box that ignores
+		// settings from one that never asked for any.
+		if !slices.Equal(extra, []string{"gated", "health", "settings_default", "staged_version"}) {
+			t.Errorf("%s carries extra keys %v, want exactly gated, health, settings_default and staged_version", rec.Host, extra)
 		}
 	}
 }

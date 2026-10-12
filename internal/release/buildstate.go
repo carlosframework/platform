@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/controlname"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // ResolvedRequest is an install request R resolved to a build T (settings
@@ -102,8 +103,38 @@ type Consumed struct {
 	// only for the column it was decided for: after a member's change, a
 	// missing or stale decision never makes a wake unheld. Empty in a file
 	// from before this field: no decision for any column.
-	Settings string    `json:"settings,omitempty"`
-	At       time.Time `json:"at"`
+	Settings string `json:"settings,omitempty"`
+	// Account and App name the tenant this decision was made for: the
+	// route's (RouteAccount, Route.App) when root wrote it (Astra r2 N1,
+	// ruling R22). The file is keyed by hostname only, and a hostname can
+	// move between tenants on one box, so a report shows the decision only
+	// to the route it names (DecidedFor). Empty in a file from before these
+	// fields: decided for no tenant.
+	Account string    `json:"account,omitempty"`
+	App     string    `json:"app,omitempty"`
+	At      time.Time `json:"at"`
+}
+
+// DecidedFor is whether c is root's decision for rt's tenant: c names an
+// account and an app, and they are rt's (RouteAccount, rt.App). A file with
+// no tenant (from before ruling R22) or another tenant's is decided for no
+// one here, and a report shows none of it.
+func (c *Consumed) DecidedFor(rt registry.Route) bool {
+	return c != nil && c.Account != "" && c.App != "" && c.Account == RouteAccount(rt) && c.App == rt.App
+}
+
+// ForeignTo is whether c was decided for another tenant than rt's: it names
+// a tenant (Account or App set) and that tenant is not (RouteAccount(rt),
+// rt.App). A hostname can move between tenants on one box, and the file is
+// keyed by hostname, so root and the agent treat a foreign file as absent
+// wherever they decide from it (ruling R26): the adoption read, NextConsumed,
+// the pre-exec write, a move's carry and the held wake check. An untagged
+// file (from before ruling R22) is not foreign: those readers take it as the
+// route's own, so a completion, resolution or failure only it holds still
+// counts (ruling R28). The update report is stricter and shows only a file
+// DecidedFor the route.
+func (c *Consumed) ForeignTo(rt registry.Route) bool {
+	return c != nil && (c.Account != "" || c.App != "") && (c.Account != RouteAccount(rt) || c.App != rt.App)
 }
 
 // SettingsDigest names one update_settings column exactly (the registry's

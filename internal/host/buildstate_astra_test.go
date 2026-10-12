@@ -83,19 +83,34 @@ func TestAMajorHoldIsNotBypassedBeforeRootDecidesForTheSettings(t *testing.T) {
 // build state read and absent, T installed, and root's decision that T
 // failed. The installed-build fallback is failure-checked like
 // last_executed: held on T and failed, never "not held" (which ran T).
+//
+// It runs twice: with root's file tagged for the route's tenant, as root
+// writes it now, and with the file left untagged, as a settings-4 build
+// wrote it (ruling R28: an untagged file is read as before task 8).
 func TestAFailedInstalledBuildWithNoBuildStateIsHeldFailed(t *testing.T) {
-	b, _, reg := testBuildStates(t)
-	installLive(t, b, "T")
-	setSettings(t, reg, release.UpdateSettings{Updates: release.UpdatesManual, Channel: "stable"})
-	setCopy(t, reg, release.BuildStateCopy{Known: true, Replica: true})
-	decided(t, b, release.Consumed{Reason: string(release.ReasonFailed), Detail: "T"})
-	if h := b.heldTarget(astraHost); !h.Held || !h.Failed || h.Target != "T" || h.Staged != nil {
-		t.Fatalf("heldTarget = %+v; want T held and failed", h)
-	}
-	// Not failed: held on the installed build, as root's Target holds it.
-	decided(t, b, release.Consumed{Reason: string(release.ReasonManual), Desired: "T", Detail: "T"})
-	if h := b.heldTarget(astraHost); !h.Held || h.Failed || h.Target != "T" {
-		t.Fatalf("heldTarget = %+v; want held on the installed T", h)
+	for _, untagged := range []bool{false, true} {
+		b, _, reg := testBuildStates(t)
+		installLive(t, b, "T")
+		setSettings(t, reg, release.UpdateSettings{Updates: release.UpdatesManual, Channel: "stable"})
+		setCopy(t, reg, release.BuildStateCopy{Known: true, Replica: true})
+		write := func(c release.Consumed) {
+			if !untagged {
+				decided(t, b, c)
+				return
+			}
+			rt, _ := reg.Get(astraHost)
+			c.Settings = release.SettingsDigest(rt.UpdateSettings)
+			writeConsumedAsIs(t, b, c)
+		}
+		write(release.Consumed{Reason: string(release.ReasonFailed), Detail: "T"})
+		if h := b.heldTarget(astraHost); !h.Held || !h.Failed || h.Target != "T" || h.Staged != nil {
+			t.Fatalf("untagged %v: heldTarget = %+v; want T held and failed", untagged, h)
+		}
+		// Not failed: held on the installed build, as root's Target holds it.
+		write(release.Consumed{Reason: string(release.ReasonManual), Desired: "T", Detail: "T"})
+		if h := b.heldTarget(astraHost); !h.Held || h.Failed || h.Target != "T" {
+			t.Fatalf("untagged %v: heldTarget = %+v; want held on the installed T", untagged, h)
+		}
 	}
 }
 

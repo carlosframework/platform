@@ -199,6 +199,14 @@ box, after the first one has stayed up for ten seconds; it starts at 1. Any
 member of the app can change both, here or on the app's settings page in the
 console.
 
+`carlos apps set` also controls the update settings an instance may change:
+
+```sh
+carlos apps set shop --instance-control updates,pin --default-updates manual
+```
+
+--instance-control names the settings an instance may change itself once instances can act for themselves. --default-updates and --default-major apply wherever an instance has not chosen; --default-channel is the channel new instances are created on.
+
 ### carlos ship
 
 Publishes a release. The artifact is hashed, stored under its content
@@ -858,6 +866,22 @@ Typed on a box with no sub-verb, `carlos instances` does something different:
 it lists that box's own registry routes, backing and owning unit included.
 Off the box, [carlos routes](/docs/cli#carlos-routes) answers the same
 question through the console.
+
+### carlos instances set
+
+Sets how one instance takes new builds: auto or manual updates, the channel, a major version to stay on (stable only), or an exact build to pin. An empty value clears a setting, so the app's default applies again.
+
+```sh
+carlos instances set a.shop.example.com --updates manual
+```
+
+### carlos instances update
+
+Asks the instance's box to install the newest build it considers ready, even with manual updates. The box chooses the build, and it runs on the next start. --fast-track skips the safety delay; only account owners can use it.
+
+```sh
+carlos instances update a.shop.example.com
+```
 
 ### carlos sidecars
 

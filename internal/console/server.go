@@ -1369,6 +1369,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("POST /a/{sqid}/apps/{app}/restart", s.handleAppRestart)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/instances/{host}/restart", s.handleInstanceRestart)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/instances/{host}/retry", s.handleInstanceRetry)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/instances/{host}/updates", s.handleBrowserUpdates)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/instances/{host}/updates/install", s.handleBrowserUpdateNow)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/logs", s.handleAppLogs)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/logs/data", s.handleAppLogsData)
 	// The Errors tab and its two setting doors (errorsview.go): the tab is

@@ -200,6 +200,16 @@ type instanceListRecord struct {
 	// Absent when no fresh box reports one: a box from before plan 5, one
 	// with CARLOS_SWAP off, or one gone dark. The deploy watch reads it.
 	Rollout *rolloutView `json:"rollout,omitempty"`
+	// UpdateReport is this host's update report as its box last gave it
+	// (status.BoxMetrics.Updates and UpdateSettings), joined under the same
+	// staleness and tenant rules as Rollout. It is named update_report
+	// because the embedded record already owns "updates" (its own setting).
+	UpdateReport *updatesJoinView `json:"update_report,omitempty"`
+	// SettingsDefault says the record and the app's policy together ask for
+	// today's behaviour (provision.EffectiveUpdates(...).Default()), so the
+	// CLI can tell an instance on a box that ignores settings from one that
+	// never asked for any.
+	SettingsDefault bool `json:"settings_default"`
 }
 
 // instanceHealth computes each record host's health word the same way the
@@ -340,6 +350,52 @@ type boxJoin struct {
 	upstreams map[string][]status.UpstreamState
 	dbBytes   map[string]int64
 	rollouts  map[string]rolloutView
+	updates   map[string]updatesJoinView
+}
+
+// updatesJoinView is one host's update report as a member sees it. account
+// and app are the report's tenant: the entry's own (status.HostUpdates.Account
+// and .App) when it names one, else the one the SAME box's rollout report
+// gives for the host (status.HostRollout.Account and .App), else none. They
+// decide whether the report may be joined (update).
+type updatesJoinView struct {
+	Desired         string `json:"desired,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+	Detail          string `json:"detail,omitempty"`
+	Baking          string `json:"baking,omitempty"`
+	Major           *int   `json:"major,omitempty"`
+	Pending         uint64 `json:"pending,omitempty"`
+	Completed       uint64 `json:"completed,omitempty"`
+	CompletedFailed bool   `json:"completed_failed,omitempty"`
+	// Enforced says the box applies update settings at all
+	// (status.BoxMetrics.UpdateSettings); a box from before them reports
+	// nothing, and an empty view must not read as "following its channel".
+	Enforced     bool `json:"enforced"`
+	account, app string
+}
+
+// update is the join's answer for host, or nil when the box has nothing on
+// it or names another tenant for it. The cross-tenant rule is rollout's: a
+// box's report about a host never surfaces on another tenant's list or page.
+// A report is this account's and this app's only when its tenant is known
+// and is this one (Astra r1, R18). Owning the hostname now is not enough: a
+// snapshot stays fresh for minutes, and the host may have been another
+// tenant's when the box wrote it, on a platform box as on a fleet box. A
+// report with no known tenant yields whether the box enforces settings and
+// nothing else, so an old box still reads "settings not enforced" and nothing
+// about any instance crosses.
+func (j boxJoin) update(host, acct, app string) *updatesJoinView {
+	v, ok := j.updates[host]
+	if !ok {
+		return nil
+	}
+	if v.account == "" && v.app == "" {
+		return &updatesJoinView{Enforced: v.Enforced}
+	}
+	if v.account != acct || v.app != app {
+		return nil
+	}
+	return &v
 }
 
 // rolloutView is one host's rollout as a member sees it. account and app are
@@ -554,8 +610,48 @@ func joinBoxes(boxes []status.Box, now time.Time) boxJoin {
 			j.dbBytes[host] = n
 		}
 		j.foldRollout(b, true)
+		j.foldUpdates(b, true)
 	}
 	return j
+}
+
+// foldUpdates adds box b's update report to the join, under foldRollout's
+// override rule (a fleet box never replaces a host a platform box already
+// reported). Every host the box serves gets a view saying whether the box
+// enforces settings; the hosts it reports on carry the report. The tenant is
+// the report's own, else whatever the same box's rollout report names for
+// the host (updatesJoinView).
+func (j *boxJoin) foldUpdates(b status.Box, override bool) {
+	m := b.Metrics
+	enforced := m.UpdateSettings >= status.UpdateSettingsProtocol
+	if j.updates == nil {
+		j.updates = map[string]updatesJoinView{}
+	}
+	put := func(host string) {
+		if _, had := j.updates[host]; had && !override {
+			return
+		}
+		v := updatesJoinView{Enforced: enforced}
+		if m.Rollout != nil {
+			if hr, ok := m.Rollout.Hosts[host]; ok {
+				v.account, v.app = hr.Account, hr.App
+			}
+		}
+		if u, ok := m.Updates[host]; ok {
+			v.Desired, v.Reason, v.Detail, v.Baking, v.Major = u.Desired, u.Reason, u.Detail, u.Baking, u.Major
+			v.Pending, v.Completed, v.CompletedFailed = u.Pending, u.Completed, u.CompletedFailed
+			if u.Account != "" || u.App != "" {
+				v.account, v.app = u.Account, u.App
+			}
+		}
+		j.updates[host] = v
+	}
+	for host := range m.RouteVersions {
+		put(host)
+	}
+	for host := range m.Updates {
+		put(host)
+	}
 }
 
 // foldRollout adds box b's rollout report to the join. override false keeps
@@ -627,6 +723,7 @@ func (j *boxJoin) joinFleetRollouts(boxes []status.Box, now time.Time) {
 			continue
 		}
 		j.foldRollout(b, false)
+		j.foldUpdates(b, false)
 	}
 }
 
@@ -667,6 +764,15 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 	}
 	join, joinComplete := s.loadRolloutJoin(ctx, acct.Sqid, time.Now(), relevant)
 	served := loadEdgesJoin(ctx, s.cfg.Releases)
+	// The app's update policy, read once: an absent manifest is no policy,
+	// and a read error is logged and treated the same. The list never fails
+	// for it; SettingsDefault is then computed from the record alone.
+	var policy *provision.UpdatePolicy
+	if m, err := provision.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app); err == nil {
+		policy = m.Updates
+	} else if !errors.Is(err, os.ErrNotExist) {
+		log.Printf("console: api instances list %s/%s: update policy: %v; settings_default computed from the records alone", acct.Sqid, app, err)
+	}
 	params := r.URL.Query()
 	q := parseInstanceQuery(params)
 	// The default stays the whole cap, so a client that sends no limit gets
@@ -697,7 +803,9 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		matched = append(matched, instanceListRecord{Record: rec,
 			StagedVersion: join.versions[rec.Host], Health: h, Upstreams: join.upstreams[rec.Host],
 			ServedBy: served[rec.Host], Gated: rec.Gate != "", DBBytes: join.dbSize(rec.Host),
-			Rollout: join.rollout(rec.Host, acct.Sqid, app)})
+			Rollout:         join.rollout(rec.Host, acct.Sqid, app),
+			UpdateReport:    join.update(rec.Host, acct.Sqid, app),
+			SettingsDefault: provision.EffectiveUpdates(rec, policy).Default()})
 	}
 	total := len(matched)
 	// provision.ListRecords returns records host-sorted and nothing above

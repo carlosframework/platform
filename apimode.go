@@ -3307,6 +3307,28 @@ type apiInstanceRecord struct {
 	// for a host whose box reports none (CARLOS_SWAP off, or a dark box):
 	// the deploy watch then watches the URL as it always did.
 	Rollout *apiRollout `json:"rollout"`
+	// Updates is the box's update report for the instance (the console's
+	// update_report join); UpdatesSetting is the record's own "updates"
+	// setting. The two keys differ because the list record already owns
+	// "updates". SettingsDefault says the record and the app's policy ask
+	// for today's behaviour, so a box that ignores settings is only worth a
+	// word when something was asked for.
+	Updates         *apiUpdatesJoin `json:"update_report"`
+	UpdatesSetting  string          `json:"updates"`
+	SettingsDefault bool            `json:"settings_default"`
+}
+
+// apiUpdatesJoin mirrors the console's updatesJoinView
+// (internal/console/apiinstances.go).
+type apiUpdatesJoin struct {
+	Desired         string `json:"desired"`
+	Reason          string `json:"reason"`
+	Detail          string `json:"detail"`
+	Major           *int   `json:"major"`
+	Baking          string `json:"baking"`
+	Pending         uint64 `json:"pending"`
+	CompletedFailed bool   `json:"completed_failed"`
+	Enforced        bool   `json:"enforced"`
 }
 
 // apiRollout mirrors the console's rolloutView (internal/console/apiinstances.go).

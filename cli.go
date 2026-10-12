@@ -382,6 +382,12 @@ func runInstances(args []string) {
 		case "door-key":
 			runInstancesDoorKey(args[1:])
 			return
+		case "set":
+			runInstancesSet(args[1:])
+			return
+		case "update":
+			runInstancesUpdate(args[1:])
+			return
 		case "set-upstreams":
 			runInstancesSetUpstreams(args[1:])
 			return

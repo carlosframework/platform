@@ -22,7 +22,6 @@ package console
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -32,7 +31,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"time"
 	"unicode"
 
 	"github.com/carlosframework/platform/internal/provision"
@@ -62,8 +60,15 @@ type updatesView struct {
 }
 
 func (s *Server) updatesViewOf(ctx context.Context, rec provision.Record, policy *provision.UpdatePolicy) updatesView {
+	v := updatesViewFor(rec, policy)
+	v.Enforced, _, _ = s.updatesEnforced(ctx)
+	return v
+}
+
+// updatesViewFor is updatesViewOf without Enforced, which reads every box's
+// heartbeat: for a caller that needs only the settings (the page's Save).
+func updatesViewFor(rec provision.Record, policy *provision.UpdatePolicy) updatesView {
 	eff := provision.EffectiveUpdates(rec, policy)
-	ok, _, _ := s.updatesEnforced(ctx)
 	return updatesView{
 		Host:           rec.Host,
 		Settings:       updatesSettings{Updates: eff.Updates, Channel: eff.Channel, Major: eff.Major, Pin: eff.Pin},
@@ -71,7 +76,6 @@ func (s *Server) updatesViewOf(ctx context.Context, rec provision.Record, policy
 		Effective:      eff,
 		Control:        append([]string{}, eff.Control...),
 		InstallRequest: rec.InstallRequest,
-		Enforced:       ok,
 		MajorIgnored:   rec.Major != nil && eff.Major == nil,
 	}
 }
@@ -80,42 +84,12 @@ func (s *Server) updatesViewOf(ctx context.Context, rec provision.Record, policy
 // answering the family's 404 for a host with no record. ok=false means a
 // response has been written.
 func (s *Server) updatesTarget(w http.ResponseWriter, r *http.Request, ctx context.Context, acct *Account, app string) (*provision.Record, string, *provision.UpdatePolicy, bool) {
-	host := r.PathValue("host")
-	rec, etag, err := provision.GetRecordETag(ctx, s.cfg.Releases, acct.Sqid, app, host)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		http.NotFound(w, r)
+	rec, etag, policy, st, msg := s.readUpdatesTarget(ctx, acct, app, r.PathValue("host"))
+	if st != 0 {
+		answerUpdates(w, r, st, msg)
 		return nil, "", nil, false
-	case err != nil:
-		log.Printf("console: api updates %s/%s/%s: %v", acct.Sqid, app, host, err)
-		jsonError(w, http.StatusBadGateway, updatewords.Text("settings.console.read-failed"))
-		return nil, "", nil, false
-	}
-	m, err := provision.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("console: api updates %s/%s: manifest: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusBadGateway, updatewords.Text("settings.console.policy-read-failed"))
-		return nil, "", nil, false
-	}
-	var policy *provision.UpdatePolicy
-	if m != nil {
-		policy = m.Updates
 	}
 	return rec, etag, policy, true
-}
-
-// refuseShape answers §4.5's refusals: a named-unit route keeps today's
-// adoption, and only instances have update settings.
-func refuseShape(w http.ResponseWriter, rec *provision.Record) bool {
-	switch {
-	case rec.Unit != "":
-		jsonError(w, http.StatusConflict, fmt.Sprintf(updatewords.Text("settings.console.named-unit"), rec.Host))
-		return true
-	case rec.KindOrDefault() != "instance":
-		jsonError(w, http.StatusConflict, fmt.Sprintf(updatewords.Text("settings.console.not-instance"), rec.Host, rec.KindOrDefault()))
-		return true
-	}
-	return false
 }
 
 // handleAPIUpdatesGet is GET …/instances/{host}/updates (spec §5.1).
@@ -153,109 +127,15 @@ func (s *Server) handleAPIUpdatesPut(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
 	rec, etag, policy, ok := s.updatesTarget(w, r, ctx, acct, app)
-	if !ok || refuseShape(w, rec) {
+	if !ok {
 		return
 	}
-	next := *rec
-	// majorSet: this request sets major to a number the record does not
-	// already hold. A major re-sent unchanged (a form that sends its full
-	// state) is not a new major, so it is not refused off stable either.
-	majorSet := false
-	if v, has := req["updates"]; has {
-		str, ok := updatesValue(v)
-		if !ok {
-			jsonError(w, http.StatusBadRequest, updatewords.Text("settings.console.bad-updates"))
-			return
-		}
-		next.Updates = str
-	}
-	if v, has := req["major"]; has {
-		major, ok := majorValue(v)
-		if !ok {
-			jsonError(w, http.StatusBadRequest, updatewords.Text("settings.console.bad-major"))
-			return
-		}
-		next.Major, majorSet = major, major != nil && !sameMajor(rec.Major, major)
-	}
-	if v, has := req["pin"]; has {
-		var str string
-		switch p := v.(type) {
-		case nil:
-		case string:
-			str = p
-		default:
-			raw, _ := json.Marshal(v)
-			jsonError(w, http.StatusBadRequest, fmt.Sprintf(updatewords.Text("settings.console.bad-pin"), shownValue(string(raw))))
-			return
-		}
-		if str != "" && (!release.ValidVersion(str) || str == "dev") {
-			jsonError(w, http.StatusBadRequest, fmt.Sprintf(updatewords.Text("settings.console.bad-pin"), shownValue(str)))
-			return
-		}
-		next.Pin = str
-	}
-	// Only a major THIS request sets or changes is refused off stable. A
-	// major left by a channel move is ignored by reconcile (and shown as
-	// major_ignored); it neither blocks an unrelated change, nor a clear sent
-	// beside it unchanged, nor is it silently cleared by one (R4). Validation
-	// below runs with it masked.
-	if majorSet && next.Channel != "stable" {
-		jsonError(w, http.StatusBadRequest, fmt.Sprintf(updatewords.Text("settings.console.major-off-stable"), rec.Host, next.Channel))
+	view, st, msg := s.applyUpdates(ctx, acct, app, principal, rec, etag, policy, req)
+	if st != http.StatusOK {
+		answerUpdates(w, r, st, msg)
 		return
 	}
-	check := next
-	if !majorSet && check.Channel != "stable" {
-		check.Major = nil
-	}
-	if err := provision.ValidateUpdates(check); err != nil {
-		// Every shape ValidateUpdates refuses is refused above with reviewed
-		// words; reaching this is a new shape, and its plain text is API detail.
-		jsonError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	changes := updatesChanges(*rec, next)
-	if len(changes) == 0 {
-		// Nothing changed: no write, no serial bump, no audit line, and
-		// nothing to refuse.
-		writeJSON(w, http.StatusOK, s.updatesViewOf(ctx, *rec, policy))
-		return
-	}
-	if next.Pin != "" && next.Pin != rec.Pin {
-		if _, err := release.ReadPromotionRecord(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app, next.Pin); err != nil {
-			if errors.Is(err, release.ErrNoPromotionRecord) || errors.Is(err, os.ErrNotExist) {
-				jsonError(w, http.StatusConflict, fmt.Sprintf(updatewords.Text("settings.console.pin-unpromoted"), next.Pin))
-				return
-			}
-			log.Printf("console: api updates %s/%s/%s: promotion record %s: %v", acct.Sqid, app, rec.Host, next.Pin, err)
-			jsonError(w, http.StatusBadGateway, fmt.Sprintf(updatewords.Text("settings.console.pin-check-failed"), next.Pin))
-			return
-		}
-	}
-	// Only a change that turns a setting ON waits for the fleet: manual newly
-	// set, a different pin, or a new major. A value re-sent unchanged beside
-	// a clear (a form that sends its full state) is not an enable, so the
-	// clear is never refused (§4.4).
-	enabling := (next.Updates == release.UpdatesManual && rec.Updates != release.UpdatesManual) ||
-		(next.Pin != "" && next.Pin != rec.Pin) ||
-		(next.Major != nil && !sameMajor(rec.Major, next.Major))
-	if enabling && !s.enableAllowed(ctx, w, acct.Sqid+"/"+app+"/"+rec.Host) {
-		return
-	}
-	if err := provision.UpdateRecord(ctx, s.cfg.Releases, next, etag); err != nil {
-		if errors.Is(err, release.ErrCASConflict) {
-			jsonError(w, http.StatusConflict, updatewords.Text("settings.console.changed"))
-			return
-		}
-		log.Printf("console: api updates %s/%s/%s: %v", acct.Sqid, app, rec.Host, err)
-		jsonError(w, http.StatusBadGateway, updatewords.Text("settings.console.store-failed"))
-		return
-	}
-	s.auditActivity(acct, app, principal, Activity{Action: "instance-updates", TargetType: "instance", Target: rec.Host,
-		Detail: fmt.Sprintf(updatewords.Text("settings.console.audit-set"), rec.Host, strings.Join(changes, ", "))})
-	// A box-consumed write: reconcile resolves the settings into the
-	// registry from this record, so announcing it is what makes it prompt.
-	s.bumpSerial(ctx)
-	writeJSON(w, http.StatusOK, s.updatesViewOf(ctx, next, policy))
+	writeJSON(w, http.StatusOK, view)
 }
 
 // enableAllowed is the §4.4 gate both settings doors put in front of a change
@@ -264,15 +144,8 @@ func (s *Server) handleAPIUpdatesPut(w http.ResponseWriter, r *http.Request) {
 // told how many boxes are not ready (R3); which boxes is operator detail,
 // logged with what (the target the log line names) and never shown.
 func (s *Server) enableAllowed(ctx context.Context, w http.ResponseWriter, what string) bool {
-	ok, blocking, err := s.updatesEnforced(ctx)
-	switch {
-	case err != nil:
-		log.Printf("console: api updates %s: enable refused, the box inventory could not be read: %v", what, err)
-		jsonError(w, http.StatusBadGateway, updatewords.Text("settings.console.enforcement-unknown"))
-		return false
-	case !ok:
-		log.Printf("console: api updates %s: enable refused, not every box applies update settings: %s", what, strings.Join(blocking, "; "))
-		jsonError(w, http.StatusConflict, fmt.Sprintf(updatewords.Text("settings.console.not-enforced"), len(blocking)))
+	if st, msg := s.enableRefusal(ctx, what); st != 0 {
+		jsonError(w, st, msg)
 		return false
 	}
 	return true
@@ -393,38 +266,12 @@ func (s *Server) handleAPIUpdatesInstall(w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	for attempt := 0; attempt < 5; attempt++ {
-		rec, etag, _, ok := s.updatesTarget(w, r, ctx, acct, app)
-		if !ok || refuseShape(w, rec) {
-			return
-		}
-		if rec.Pin != "" {
-			jsonError(w, http.StatusConflict, fmt.Sprintf(updatewords.Text("settings.console.pinned"), rec.Host, rec.Pin))
-			return
-		}
-		var id uint64 = 1
-		if rec.InstallRequest != nil {
-			id = rec.InstallRequest.ID + 1
-		}
-		next := *rec
-		next.InstallRequest = &provision.InstallRequest{ID: id, FastTrack: req.FastTrack, At: time.Now().UTC().Truncate(time.Second), By: principal}
-		err := provision.UpdateRecord(ctx, s.cfg.Releases, next, etag)
-		if errors.Is(err, release.ErrCASConflict) {
-			continue // another writer moved the record: read it again
-		}
-		if err != nil {
-			log.Printf("console: api updates install %s/%s/%s: %v", acct.Sqid, app, rec.Host, err)
-			jsonError(w, http.StatusBadGateway, updatewords.Text("settings.console.store-failed"))
-			return
-		}
-		s.auditActivity(acct, app, principal, Activity{Action: "instance-update-now", TargetType: "instance", Target: rec.Host,
-			Detail: fmt.Sprintf(updatewords.Text("settings.console.audit-install"), rec.Host, id)})
-		// Box-consumed: root resolves the request on its next pass.
-		s.bumpSerial(ctx)
-		writeJSON(w, http.StatusOK, map[string]uint64{"request": id})
+	id, st, msg := s.requestInstall(ctx, acct, app, principal, r.PathValue("host"), req.FastTrack)
+	if st != http.StatusOK {
+		answerUpdates(w, r, st, msg)
 		return
 	}
-	jsonError(w, http.StatusConflict, updatewords.Text("settings.console.changed"))
+	writeJSON(w, http.StatusOK, map[string]uint64{"request": id})
 }
 
 // handleAPIUpdatesPolicy is PUT /api/cli/apps/{account}/{app}/updates: the

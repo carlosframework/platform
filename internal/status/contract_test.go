@@ -107,8 +107,10 @@ var allowedBoxKeys = map[string][]string{
 	"metrics.build_states.*": {"account", "app", "builds", "complete"},
 	// updates (settings spec §4.3) is host -> root's last decision for that
 	// host, in the private block only; the values are pinned to the field level.
+	// account and app are the host's tenant (Astra r1, R18), as build_states
+	// carries it.
 	"metrics.updates":   {wildcardAnyKey},
-	"metrics.updates.*": {"desired", "reason", "detail", "baking", "major", "pending", "completed", "completed_failed"},
+	"metrics.updates.*": {"desired", "reason", "detail", "baking", "major", "pending", "completed", "completed_failed", "account", "app"},
 }
 
 // allowedFleetKeys are THE schema for Fleet's JSON output. Same friction as
@@ -364,7 +366,7 @@ func fixtureProbes() status.Probes {
 		// allowlist walk too.
 		UpdateSettings: status.UpdateSettingsProtocol,
 		Updates: map[string]status.HostUpdates{
-			"contract-decided.internal": {Desired: "v2", Reason: "major", Detail: "v2", Baking: "v3", Major: &contractMajor, Pending: 4, Completed: 3, CompletedFailed: true},
+			"contract-decided.internal": {Desired: "v2", Reason: "major", Detail: "v2", Baking: "v3", Major: &contractMajor, Pending: 4, Completed: 3, CompletedFailed: true, Account: "bab", App: "km"},
 		},
 		ConfigGuard:   "bypassed (CARLOS_NO_SEALED_CONFIG)",
 		MemFrac:       &memFrac,

@@ -29,6 +29,9 @@ type instanceDetail struct {
 	// App and Channel name the `promote --retry` the hold suggests.
 	Rollout      *rolloutView
 	App, Channel string
+	// Updates is the instance's update settings section (settings spec §5);
+	// nil when the host has no instance record or it could not be read.
+	Updates *updatesPageView
 }
 
 // HoldText is the Failure hold row (spec §9.2), or "" when nothing holds
@@ -243,6 +246,9 @@ func (s *Server) handleAppInstance(w http.ResponseWriter, r *http.Request) {
 		// not from systemBoxes, which reads every account's fleets.
 		join, _ := s.loadRolloutJoin(r.Context(), acct.Sqid, time.Now(), nil)
 		detail.Rollout = join.rollout(host, acct.Sqid, p.AppName)
+		// The Updates section reads the same join, so its status line and
+		// the Installed and Serving facts above come from one reading.
+		detail.Updates = s.updatesPage(r.Context(), acct, p.AppName, host, detail, join.update(host, acct.Sqid, p.AppName), p.Role == RoleOwner)
 	}
 	if reg, err := openRegistry(s.cfg.Registry); err == nil {
 		if aliases, err := reg.ListAliases(); err == nil {

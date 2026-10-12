@@ -13,6 +13,8 @@ import (
 	"log"
 	"net/http"
 	"strings"
+
+	"github.com/carlosframework/platform/internal/updatewords"
 )
 
 const appsSetUsage = `usage: carlos apps set <app> [--swap overlap|hold] [--swap-concurrency <n>] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>]
@@ -129,8 +131,12 @@ func runAppsSet(args []string) {
 	concurrency := fs.Int("swap-concurrency", 0, appsSetFlagConcurrency)
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	control := fs.String("instance-control", "", updatewords.Text("settings.cli.apps-set-flag-control"))
+	defUpdates := fs.String("default-updates", "", updatewords.Text("settings.cli.apps-set-flag-updates"))
+	defChannel := fs.String("default-channel", "", updatewords.Text("settings.cli.apps-set-flag-channel"))
+	defMajor := fs.String("default-major", "", updatewords.Text("settings.cli.apps-set-flag-major"))
 	consoleFlag := consoleOption(fs, "console to act through (default: the only logged-in one)")
-	fs.Usage = flagUsage(fs, appsSetUsage)
+	fs.Usage = flagUsage(fs, appsSetUsage+"\n\n"+updatewords.Text("settings.cli.apps-set-usage"))
 	fs.Parse(args)
 	app, err := appsSetApp(lead, *appF, fs.Args())
 	if err != nil {
@@ -139,9 +145,20 @@ func runAppsSet(args []string) {
 	if err := validAppName(app); err != nil {
 		log.Fatalf(appsSetError, err)
 	}
-	req, err := appsSetRequest(*swap, *concurrency, flagWasSet(fs, "swap"), flagWasSet(fs, "swap-concurrency"))
+	var swapReq *swapPolicyReq
+	if flagWasSet(fs, "swap") || flagWasSet(fs, "swap-concurrency") {
+		r, err := appsSetRequest(*swap, *concurrency, flagWasSet(fs, "swap"), flagWasSet(fs, "swap-concurrency"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		swapReq = &r
+	}
+	policy, err := updatePolicyRequest(fs, *control, *defUpdates, *defChannel, *defMajor)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if swapReq == nil && policy == nil {
+		log.Fatal(appsSetNothing)
 	}
 	sess, err := resolveMode(*consoleFlag)
 	if err != nil {
@@ -151,18 +168,8 @@ func runAppsSet(args []string) {
 		log.Fatal(appsSetDirectMode)
 	}
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-	got, err := sess.setSwapPolicy(context.Background(), acct, app, req)
-	if err != nil {
-		log.Fatalf(appsSetError, err)
-	}
-	if err := appsSetStuck(req, got); err != nil {
+	if err := appsSetRun(context.Background(), sess, acct, app, swapReq, policy); err != nil {
 		log.Fatal(err)
-	}
-	fmt.Fprintf(stdout, appsSetDone+"\n", app, got.Swap, got.Concurrency)
-	if got.Swap == "hold" {
-		mutedf(stdout, appsSetHoldNote)
-	} else {
-		mutedf(stdout, appsSetOverlapNote)
 	}
 }
 
