@@ -979,9 +979,14 @@ func TestSetRecordMoveTransitions(t *testing.T) {
 
 // Abort names the states it may leave, so a state a newer box writes is
 // refused here rather than aborted (G16): "landing" is the target restoring
-// from the staging an abort would delete.
+// from the staging an abort would delete. The Phase 1 states past the cut
+// (committed, rolling_back, reverting, stuck) are refused the same way. This
+// is the real function, not a copy: v0.22.2's MoveAbort
+// (internal/provision/provision.go:1022-1039 at that tag) allows exactly the
+// same cases, preparing and ready, so a v0.22 console refuses all of them too
+// (§14.3).
 func TestMoveAbortRefusesStatesItDoesNotKnow(t *testing.T) {
-	for _, state := range []string{"landing", "freezing", "done", ""} {
+	for _, state := range []string{MoveLanding, MoveCommitted, MoveRollingBack, MoveReverting, MoveStuck, "freezing", "done", ""} {
 		rec := &Record{Move: &MoveState{To: "uk", State: state}}
 		if err := MoveAbort()(rec); !errors.Is(err, ErrMoveConflict) {
 			t.Errorf("abort from %q = %v, want ErrMoveConflict", state, err)

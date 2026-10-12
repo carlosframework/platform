@@ -471,6 +471,10 @@ func TestMoveDoorRefusesTheFleet(t *testing.T) {
 	unarmed.FloorUnarmed = true
 	unverified := ukBox("uk-box")
 	unverified.Unverified = true
+	// A box from before moves: its edges file has no moves_protocol, which
+	// decodes as 0, the same as an explicit 0 (§14.3).
+	preProtocol := ukBox("uk-box")
+	preProtocol.NoProtocol = true
 	for _, c := range []struct {
 		name, floor string
 		boxes       []fleetBox
@@ -481,6 +485,8 @@ func TestMoveDoorRefusesTheFleet(t *testing.T) {
 		{"two boxes in the target", "", []fleetBox{ieBox("ie-box"), ukBox("uk-a"), ukBox("uk-b")}, "",
 			http.StatusBadRequest, "uk has more than one box. Moves between regions with several boxes are not supported yet."},
 		{"a box that has not armed the floor", floor, []fleetBox{ieBox("ie-box"), unarmed}, "",
+			http.StatusConflict, "a box in ie or uk is below the moves protocol floor. roll the platform first"},
+		{"a pre-protocol box, no floor published", "", []fleetBox{ieBox("ie-box"), preProtocol}, "",
 			http.StatusConflict, "a box in ie or uk is below the moves protocol floor. roll the platform first"},
 		{"no verified box in the target", "", []fleetBox{ieBox("ie-box"), unverified}, "",
 			http.StatusBadRequest, "no box in uk publishes an edges file yet"},

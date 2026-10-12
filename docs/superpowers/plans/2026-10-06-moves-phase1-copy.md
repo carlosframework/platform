@@ -412,7 +412,7 @@ Paul's ruling of 2026-10-11 (N1.3 in the Plan 7 preflight): the source refuses t
 
 | id | file | text | status |
 |---|---|---|---|
-| MV-N440 | internal/host/movesreport.go | this box cannot land the move or roll it back yet | pending |
-| MV-N441 | internal/provision/provision.go | the target box cannot land the move or roll it back yet | pending |
-| MV-N442 | internal/provision/provision.go | the source box cannot recover the move if the cut fails | pending |
-| MV-N443 | move.go | The cut did not start: <reason>. | pending |
+| MV-N440 | internal/host/movesreport.go | this box cannot land the move or roll it back yet | approved |
+| MV-N441 | internal/provision/provision.go | the target box cannot land the move or roll it back yet | approved |
+| MV-N442 | internal/provision/provision.go | the source box cannot recover the move if the cut fails | approved |
+| MV-N443 | move.go | The cut did not start: <reason>. | approved |
