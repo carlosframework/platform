@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"reflect"
 	"strings"
 	"time"
 
@@ -169,7 +170,9 @@ func authorizeClaimWrite(ctx context.Context, raw release.Store, host string, t 
 	if err != nil || next == nil {
 		return ErrIdentity
 	}
-	if !claimTransitionShape(host, old, next) {
+	if !claimTransitionShape(host, old, next) ||
+		(old == nil && next.Origins != nil) ||
+		(old != nil && !reflect.DeepEqual(old.Origins, next.Origins)) {
 		return ErrIdentity
 	}
 	for _, g := range grants {

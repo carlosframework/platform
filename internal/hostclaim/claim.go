@@ -155,6 +155,9 @@ type CancelledCreate struct {
 }
 
 type Claim struct {
+	Origins         *OriginHead `json:"admitted_origins,omitempty"`
+	originAdmission *originTuple
+
 	RetiredLocations    map[string]string         `json:"retired_locations,omitempty"`
 	EvidenceRefs        []AutomaticLoss           `json:"evidence_refs,omitempty"`
 	V                   int                       `json:"v"`
@@ -225,6 +228,9 @@ func isHex64(s string) bool {
 }
 
 func (c *Claim) Validate() error {
+	if c != nil && !originHeadValid(c.Origins) {
+		return ErrMalformed
+	}
 	if c == nil || c.V != schemaVersion || !controlname.ValidHostShape(c.Host) || c.Gen == 0 {
 		return fmt.Errorf("%w: header", ErrMalformed)
 	}

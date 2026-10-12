@@ -163,6 +163,9 @@ func AdmitWriter(in Admission) func(*Claim) error {
 				entry.WritesLost = &WritesLost{Box: predecessor.Box, Generation: predecessor.Generation, Session: predecessor.Session, RemoteMaxTXID: in.RemoteMaxTXID}
 			}
 		}
+		if err := pendingOrigin(c, entry); err != nil {
+			return err
+		}
 		h.Admissions = append(h.Admissions, entry)
 		for len(h.Admissions) > 8 && h.Admissions[0].Covered && admissionLossArchived(h.Admissions[0]) {
 			h.Admissions = h.Admissions[1:]

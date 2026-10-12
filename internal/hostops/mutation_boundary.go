@@ -72,6 +72,12 @@ func NewObservedMutationBoundary(enabled bool, raw release.Store, check Mutation
 // structuralRefusal runs before the checker and cannot be bypassed by any
 // context value: canonical control objects and malformed app shapes.
 func structuralRefusal(key string) error {
+	// The console never admits writers and has no origin-candidate write grant.
+	// Refuse before Put's read so a planted candidate cannot trigger buffering.
+	if strings.HasPrefix(key, "control/host-origins/") {
+		return ErrUnclassified
+	}
+
 	if IsControlOnlyKey(key) {
 		return ErrControlKey
 	}

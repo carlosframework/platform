@@ -281,10 +281,21 @@ func PutObjectFrom(ctx context.Context, s Store, key string, body io.ReadSeeker,
 	return s.Put(ctx, key, b, ifMatch)
 }
 
+type streamingReadKey struct{}
+
+// OpenObjectStreaming refuses Get fallbacks, including inside wrappers that
+// forward this context through OpenObject. Callers must still bound their reads.
+func OpenObjectStreaming(ctx context.Context, s Store, key string) (io.ReadCloser, string, error) {
+	return OpenObject(context.WithValue(ctx, streamingReadKey{}, true), s, key)
+}
+
 // OpenObject streams key from s, buffering through Get when s cannot stream.
 func OpenObject(ctx context.Context, s Store, key string) (io.ReadCloser, string, error) {
 	if o, ok := s.(Opener); ok {
 		return o.Open(ctx, key)
+	}
+	if required, _ := ctx.Value(streamingReadKey{}).(bool); required {
+		return nil, "", errors.ErrUnsupported
 	}
 	b, etag, err := s.Get(ctx, key)
 	if err != nil {

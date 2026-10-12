@@ -84,6 +84,15 @@ func Update(ctx context.Context, s release.Store, obs Observed, tr func(*Claim) 
 			return Observed{}, err
 		}
 		oldGen = obs.Claim.Gen
+		if obs.Claim.Origins != nil || originEnabled() {
+			fresh, err := Read(ctx, s, obs.Host)
+			if err != nil {
+				return Observed{}, err
+			}
+			if fresh.Absent || fresh.ETag != obs.ETag || !sameOriginHead(fresh.Claim.Origins, obs.Claim.Origins) {
+				return Observed{}, ErrConflict
+			}
+		}
 	}
 	if err := tr(next); err != nil {
 		return Observed{}, err
@@ -96,6 +105,9 @@ func Update(ctx context.Context, s release.Store, obs Observed, tr func(*Claim) 
 	}
 	next.Gen = oldGen + 1
 	if err := next.Validate(); err != nil {
+		return Observed{}, err
+	}
+	if err := commitOrigins(ctx, s, obs, next); err != nil {
 		return Observed{}, err
 	}
 	body, err := json.Marshal(next)
