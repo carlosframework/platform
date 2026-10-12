@@ -395,6 +395,12 @@ func readMarker(ctx context.Context, data genselect.Reader, bucket, host, locati
 //     the source's or the target's (a clean return's CAS names the source's
 //     generation again, a dirty return keeps the target's until the source's
 //     probe is admitted); no admission is the source's pre-move generation.
+//     Seen from the source's own region, the source stays authoritative
+//     while the target releases (releasing, released), until the source's
+//     return (J2/F4, L18 finding 1: a clean return restores the source's
+//     retained generation, so its files live set stays protected there).
+//     A dirty return's install parks the pre-move generations (D6), so
+//     from its return CAS on the newest admission decides again.
 //
 // For a move kind the record must carry the op's move, or have closed it
 // (the record-first close, M4), when the newest admission decides alone. A
@@ -493,6 +499,21 @@ func movesAuthoritative(ctx context.Context, records MovesRecordReader, obs host
 			return "", err
 		}
 		if known {
+			returned := c.Op.Phase != hostclaim.PhaseReleasing && c.Op.Phase != hostclaim.PhaseReleased
+			if park.SameRegion(c.Op.Intent["home_region"], admitted, to) && park.SameRegion(c.Op.Intent["home_region"], region, from) && !returned {
+				// J2/F4 (Paul's #236 ruling; L18 finding 1): the
+				// newest admission is still the target's, but until
+				// the source takes the host back a clean return may
+				// name the source's retained generation again (a
+				// dirty release declared lost becomes clean,
+				// MoveRollbackLossCommitted), so seen from the
+				// source's region the source stays authoritative, as
+				// at landing before the commit. Once the return is
+				// written, a clean one is admitted in the source
+				// already, and a dirty one's install parks the
+				// pre-move generations (D6).
+				return from, nil
+			}
 			return admitted, nil
 		}
 		return from, nil
