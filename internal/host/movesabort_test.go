@@ -175,7 +175,7 @@ func (h *abortHarness) closed(t *testing.T) {
 func (h *abortHarness) ownStateGone(t *testing.T) {
 	t.Helper()
 	for k := range h.f.buckets["data-ie"] {
-		if strings.HasPrefix(k, moves.SnapshotsPrefix(p1Host, p1ID)) || k == moves.ReceiptsKey(p1Host, p1ID) || k == moves.LedgerKey(p1Host, p1ID) {
+		if strings.HasPrefix(k, moves.SnapshotsPrefix(p1Host, p1ID)) || k == moves.ReceiptsKey(p1Host, p1ID) || k == moves.BuildStateReceiptsKey(p1Host, p1ID) || k == moves.LedgerKey(p1Host, p1ID) {
 			t.Fatalf("%s survived the abort", k)
 		}
 	}

@@ -8,12 +8,14 @@ package activator
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/updatewords"
 )
 
 // EventSink is where the activator publishes member-visible log lines.
@@ -49,6 +51,21 @@ var absPathToken = regexp.MustCompile(`(^|[\s"(=])(/[\w@.\-/]+)`)
 // text itself originates in our own code (backends, materialize, lease) —
 // this is a rendering pass, not a secrecy boundary.
 func memberSafeWakeReason(err error) string {
+	// The held wake check's refusals (settings spec §4.3 rule 3; ruling
+	// R-WAKEWORDS). Unknown and failed need the member's action, so they get
+	// the settings words (approved copy, settings plan 4). A wait
+	// for root that ran out, or a repoint after it, is the platform's own
+	// work and reopens by itself: the fence's existing wording.
+	if errors.Is(err, errBuildUnknown) {
+		return updatewords.Text("settings.box.reason.unknown")
+	}
+	var failed *targetFailedError
+	if errors.As(err, &failed) {
+		return fmt.Sprintf(updatewords.Text("settings.box.reason.failed"), failed.build)
+	}
+	if errors.Is(err, errStaleLink) {
+		err = ErrFenced
+	}
 	if errors.Is(err, errStagedBuildNotPublished) {
 		// A staged instance wake refused because its build could not be
 		// published first (final review F9, flag on only). The platform
@@ -56,6 +73,13 @@ func memberSafeWakeReason(err error) string {
 		// retries it) and then it reopens by itself, which is the
 		// maintenance fence's existing wording; the write error is the
 		// operator's (persistGenerations logs it).
+		err = ErrFenced
+	}
+	if errors.Is(err, errBuildStateUnwritten) {
+		// A spawn refused because its build state could not be written
+		// first (settings spec §4.2; ruling R-WAKEWORDS): the platform holds
+		// the host until its own write succeeds, the fence's existing
+		// wording. The write error is the operator's (recordBuild logs it).
 		err = ErrFenced
 	}
 	if errors.Is(err, cgroup.ErrLegacyParentPopulated) {

@@ -185,7 +185,6 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
-	"github.com/carlosframework/platform/internal/instanceupdates"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
@@ -294,6 +293,22 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	if err := configureWakeClaims(claims, cfg); err != nil {
 		log.Fatalf("agent: host claims: %v", err)
 	}
+	// The build-state store (settings spec §4.2), built once after the claim
+	// wiring so it locates claimed hosts through cfg.Claims. nil, nil on a box
+	// with no replica bucket. The activator's BeforeExec hook comes from bs
+	// (buildStateHook, below): a failure here is one operator line, the
+	// agent keeps running, and every spawn that records its build is refused
+	// until it is fixed: every exec-backed wake, worker, sidecar, swap and
+	// claimed start (Tasks 5a-5d). A unit-backed row is started by systemd
+	// on its live link and records nothing (activator identityFor is nil
+	// for it), so it still starts.
+	bs, bsErr := newBuildStates(cfg, reg, release.OptDir())
+	// The status report says this box enforces update settings only while
+	// the build-state store is up (settings spec §4.2; Astra I3 #1).
+	noteBuildStatesInit(bsErr)
+	if bsErr != nil {
+		log.Printf("agent: build state store unavailable: %v. every exec-backed instance, worker and sidecar spawn is refused until it is fixed and the agent restarted (unit-backed rows still start)", bsErr)
+	}
 
 	// Fleet box identity (customer-fleets plan, Task 6 fix round — controller
 	// ruling): resolved ONCE, here, before the activator is even constructed.
@@ -367,7 +382,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			Timers: reg,
 			// The control socket's read-only GET /updates answers from the
 			// same registry copy (instance update settings spec §5.1).
-			UpdatesReader: instanceupdates.RegistryReader(reg),
+			UpdatesReader: updatesReader(reg, release.OptDir()),
 			// Asked inside Acquire, before the lease (amadan #213).
 			ConfigGate: configGate(),
 		}
@@ -429,6 +444,36 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// (design §6.8). The registry satisfies RouteLookup with its own
 		// Get, exactly as DueStore above.
 		svc.Routes = reg
+		// Settings spec §4.2: before any process runs a build against an
+		// instance's database, the build state names it, under the lease. A
+		// store that failed to start refuses every spawn (never "run
+		// unrecorded"). Set before Start, like Routes.
+		svc.BeforeExec = buildStateHook(bs, bsErr)
+		// The held wake check (settings spec §4.3 rule 3): a held instance
+		// never wakes on an installed build other than its target. The copy
+		// is refreshed before every wake that could be held (wakeTarget), and
+		// a target not installed is asked of root through the stage relay,
+		// one throttled requester for every wake. As every stage relay, not
+		// in host-writes mode (ruling R-AGENT-RELAY; release's OnStageBlocked
+		// callers): there a held wake waits for root's own pass. A box with
+		// no build-state store keeps today's wake.
+		if bs != nil {
+			svc.HeldTarget = func(h string) activator.HeldWake { return bs.wakeTarget(context.Background(), h) }
+			if !cfg.HostWrites.Enabled {
+				askStage := stageRequester(dataDir())
+				// A wake waiting for root's decision on new settings names
+				// no build (ruling R-HELD-PURE): one marker for a root pass,
+				// nothing the relay would keep asking for.
+				askPass := stageMarkerRequester(dataDir())
+				svc.RequestStage = func(host, build string) {
+					if build == "" {
+						askPass(host, build, nil)
+						return
+					}
+					askStage(host, build, nil)
+				}
+			}
+		}
 		// Every worker's captured serving build, published for root's pin
 		// set (zero-downtime deploys spec §4.2, ruling R17), whatever
 		// CARLOS_SWAP says. dd is dataDir(), the same data dir root's
@@ -468,7 +513,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		} else {
 			eb.Mirror = m
 		}
-		armMovesPass(*cfg, dd, reg, svc, eb, claims.Writes, claims.Providers, rolloutSink)
+		armMovesPass(*cfg, dd, reg, svc, eb, claims.Writes, claims.Providers, rolloutSink, moveCarry(bs, bsErr))
 		// The startup sweep (design §6.7): a leftover instance unit from a
 		// previous agent process, one this box's registry no longer holds
 		// a live wake for, is stopped before this process starts spawning
@@ -615,26 +660,31 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	}()
 
 	go adoptLoop(reg, svc, sd, claims.Writes)
-	go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, claims.Providers.Provision)
+	go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, bs, claims.Providers.Provision)
 	if logSink != nil {
 		go logshipLoop(logSink, status.Label(readMachineID()))
 	}
 	if errSink != nil {
 		go errshipLoop(errSink, status.Label(readMachineID()))
 	}
-	go statusLoop(reg, svc)
+	// The build-state report (settings spec rev 11 §4.4) names the rows
+	// keepsBuildState selects, with host claims as the build-state store
+	// sees them (cfg.HostWrites.Enabled, set by configureWakeClaims).
+	buildStateClaims := cfg != nil && cfg.HostWrites.Enabled
+	collectBuildStates := func() (map[string]status.BuildStatePins, error) { return buildStatePins(reg, buildStateClaims) }
+	go statusLoop(reg, svc, collectBuildStates)
 	// The memory early-warning (memory-pressure spec §2.4): per box, gated
 	// by CARLOS_HOST_METRICS — one log line and nothing else where unset.
 	go memwatchLoop()
 	go domainsLoop(reg, peekAcmeCache(args), claims.Writes.Enabled)
-	go instancesLoop(reg, claims.Writes, claims.Providers.Provision)
+	go instancesLoop(reg, claims.Writes, bs, claims.Providers.Provision)
 	// The deployment-global election, armed BEFORE the loops it gates so a
 	// single-box deployment is holding well before their first tick (a
 	// minute away) — see housekeeper.go. Not a `go` of its own: it publishes
 	// the process's housekeeper and spawns its loop itself. Its stand-down
 	// runs in the post-drain block at the end of this function.
 	stopHousekeeper := startHousekeeper()
-	go retentionLoop(reg)
+	go retentionLoop(reg, collectBuildStates)
 	go registrySnapshotLoop(reg)
 	go edgesFileLoop(reg)
 	// Region HA enrollment evidence (spec 1 §5.1): once, at start, and only
@@ -1002,7 +1052,8 @@ func materializeHook(reg *registry.Registry, dd string) func(context.Context, st
 		// adopt an unproven build of a listed app.
 		return release.MaterializeHost(ctx, reg, store, pub, optDir, dd, host,
 			release.OnStageBlocked(stageReq), release.WithProofGate(agentProofGate()),
-			release.WithDigestRatchet(pointerRatchet(false, optDir, dd, os.Getenv)))
+			release.WithDigestRatchet(pointerRatchet(false, optDir, dd, os.Getenv)),
+			updatesPassOption(dd, false))
 	}
 }
 
@@ -1085,7 +1136,8 @@ func adoptLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps,
 			release.WithStartUnit(makeStartRoute(reg, systemctlStartUnit)),
 			release.WithRollbackRestart(rollbackUnitRestart(reg, systemdUnits{}, optDir, os.Getenv)),
 			release.WithProofGate(agentProofGate()), release.WithHostWrites(writes),
-			release.WithDigestRatchet(pointerRatchet(false, optDir, dataDir(), os.Getenv))); err != nil {
+			release.WithDigestRatchet(pointerRatchet(false, optDir, dataDir(), os.Getenv)),
+			updatesPassOption(dataDir(), false)); err != nil {
 			log.Printf("agent: adopt pass: %v", err)
 		}
 		// The schedule converge's hourly floor (schedule spec §6.2), AFTER the
@@ -1500,7 +1552,11 @@ func stageMarkerRequester(dd string) func(host, ver string, err error) {
 			log.Printf("agent: cannot request root stage for %s %s: %v", host, ver, err)
 			return
 		}
-		log.Printf("agent: %s needs %s staged and this process cannot write the version store — asked for a root pass", host, ver)
+		// One line for every cause the marker relays (Task 12a): a build
+		// this process cannot stage, an install request only root
+		// resolves (ErrInstallRequestNeedsRoot), and a held wake's target
+		// only root installs. The throttle does not carry the cause.
+		log.Printf("agent: %s needs a root pass for %s (a build only root can stage or install, or an install request only root resolves); asked for one", host, ver)
 	})
 }
 
@@ -1798,6 +1854,10 @@ func fastPassOpts(dd string, stageReq func(host, ver string, err error), restart
 		release.RestartHibernating(restart),
 		release.WithStartUnit(start),
 		release.WithDigestRatchet(pointerRatchet(false, release.OptDir(), dd, os.Getenv)),
+		// Settings spec §4: the agent applies root's decisions, never
+		// resolves. The book is opened per pass, not here: these options are
+		// built once per agent run.
+		updatesPassOption(dd, false),
 	}
 }
 
@@ -2282,7 +2342,7 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 //
 // Thin and untested by convention, like adoptLoop/statusLoop — the tick's
 // whole decision lives in fastTick/fastMembers, which are tested.
-func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps, writes hostwrite.Config, serialNotify chan<- struct{}, configure ...func(*provision.ReconcileConfig)) {
+func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *scheduleDeps, writes hostwrite.Config, serialNotify chan<- struct{}, bs *buildStates, configure ...func(*provision.ReconcileConfig)) {
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
@@ -2398,6 +2458,13 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 			log.Printf("agent: fast converge reconcile: %v", err)
 		}
 		mark("reconcile")
+		// The registry's build-state copies, refreshed at every reconcile
+		// (settings spec §4.2), before adopt reads them; refreshAll keeps
+		// to its own budget, and the stage is timed apart from reconcile.
+		if bs != nil {
+			bs.refreshAll(ctx)
+			mark("build states")
+		}
 		telemetryPass(ctx, store, reg)
 		mark("telemetry")
 		runMovesPass(ctx, store)
@@ -2945,7 +3012,7 @@ func domainsDuty(pass func(context.Context) error) housekeeperDuty {
 // already had a store+reg in scope) — that coupled binding materialization
 // to PLATFORM_APPS_DOMAIN being set, which has nothing to do with fleets;
 // this loop has no such gate and shares the same store already opened above.
-func instancesLoop(reg *registry.Registry, writes hostwrite.Config, configure ...func(*provision.ReconcileConfig)) {
+func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildStates, configure ...func(*provision.ReconcileConfig)) {
 	ctx := context.Background()
 	store, err := openDeployStore(ctx)
 	if err != nil {
@@ -2973,6 +3040,12 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, configure ..
 		if err := reconcileSerialized(ctx, store, reg, cfg); err != nil {
 			log.Printf("agent: instances pass: %v", err)
 		}
+		// Every reconcile refreshes the build-state copies (settings spec
+		// §4.2), this 5-minute one too: the fast leg above runs only on a
+		// serial move.
+		if bs != nil {
+			bs.refreshAll(ctx)
+		}
 		telemetryPass(ctx, store, reg)
 		runMovesPass(ctx, store)
 		deploymentRoutes := edgesfile.DeploymentRoutes(ctx, store, time.Now())
@@ -2993,9 +3066,12 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, configure ..
 // within minutes, which is the promise the CLI makes ("boxes prune within
 // ~10 minutes"). Thin and untested by convention (like domainsLoop /
 // instancesLoop); everything with behavior lives in retentionPass. Missing
-// deployment config or a missing/unparseable release pubkey disables the
+// deployment config, a missing/unparseable release pubkey, or no box
+// reports to read (retentionReports: the status store, or on a sole
+// housekeeper with none this box's own build-state report) disables the
 // loop with one log line — fail closed, domainsLoop's auto-purge shape: a
-// box that cannot verify pointers must not delete anything.
+// box that cannot verify pointers, or cannot learn which builds the build
+// states name (settings spec rev 11 §4.4), must not delete anything.
 //
 // Since the multi-region writer map (spec
 // 2026-08-20-multi-region-ingress-design.md, Part 1) the pass itself is a
@@ -3006,7 +3082,7 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, configure ..
 // silently, until the day it wins the lease (housekeeper.go). On a
 // single-box deployment the holder is always this box, so the behaviour is
 // unchanged.
-func retentionLoop(reg *registry.Registry) {
+func retentionLoop(reg *registry.Registry, buildStates func() (map[string]status.BuildStatePins, error)) {
 	ctx := context.Background()
 	// Platform boxes only (spec F6). Retention prunes the PLATFORM's release
 	// objects — a customer's box scheduling deletes of them was already wrong
@@ -3036,12 +3112,25 @@ func retentionLoop(reg *registry.Registry) {
 		log.Printf("agent: retention loop disabled: %v — retention policies will not be enforced by this box", err)
 		return
 	}
+	// The box reports (settings spec rev 11 §4.4: the build-state builds
+	// every box names) live in the status store, which is not always the
+	// deployment store above (CARLOS_STATUS_BUCKET wins); a sole
+	// housekeeper with none reads its own (retentionReports). Without them
+	// no app can be pruned safely, so the loop does not arm.
+	reports, err := retentionReports(ctx, os.Getenv, store, buildStates)
+	if err != nil {
+		log.Printf("agent: retention loop disabled: the box reports cannot be read (%v). retention policies will not be enforced by this box", err)
+		return
+	}
+	if reports.local != nil {
+		log.Printf("agent: retention: no status store; as the sole housekeeper this box reads its own build-state report")
+	}
 	log.Printf("agent: retention loop armed (5min + jitter) — prunes only while this box holds the housekeeper lease")
 	// The pass runs under the HOLDING's context, not this loop's: a sweep
 	// that is halfway through its deletes when renewal fails must stop, not
 	// finish against a lock another box now owns (housekeeper.go).
 	prune := housekeeperDuty{"retention pass", func(ctx context.Context) error {
-		return retentionPass(ctx, store, pub, reg)
+		return retentionPass(ctx, store, reports, pub, reg)
 	}}
 	delay := time.Minute
 	for {
@@ -3227,7 +3316,7 @@ func upstreamStates() map[string][]status.UpstreamState {
 // logging that every 5 minutes forever would bury the log in noise. Any
 // OTHER acquire error (a real S3/credential problem) is logged, same as any
 // other tick failure.
-func statusLoop(reg *registry.Registry, svc *activator.Service) {
+func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func() (map[string]status.BuildStatePins, error)) {
 	ctx := context.Background()
 	// bucket is read for the lease key alone (lease.Acquire below), which a
 	// fleet box never reaches: shouldSkipPublisherElection short-circuits the
@@ -3419,6 +3508,19 @@ func statusLoop(reg *registry.Registry, svc *activator.Service) {
 		p.Rollout = rolloutStatusProbe()
 		// Hosts held for a dev proof (D3): private Metrics only.
 		p.ProofWaits = proofWaitProbe()
+		// The build-state builds of the instances this box hosts (settings
+		// spec rev 11 §4.4), for the housekeeper's retention. A failed
+		// collection is reported as such: the housekeeper prunes nothing
+		// while it is fresh. Private Metrics only: hosts.
+		if pins, err := buildStates(); err != nil {
+			log.Printf("agent: status tick: build states: %v", err)
+			p.BuildStatesErr = err.Error()
+		} else {
+			p.BuildStates = pins
+		}
+		// The update-settings protocol this box enforces, and root's last
+		// decision per instance (settings spec §4.3). Private Metrics only.
+		fillUpdateProbes(&p, reg, release.OptDir())
 
 		// A fleet box (CARLOS_FLEET set) never gets here as a contender: it
 		// self-reports only, never attempting the election at all — no
@@ -4327,7 +4429,10 @@ func runAdoptWithEnsureSystemUnits(args []string, buildClaims ClaimFactory, ensu
 		// at the start of this pass (BeginPass) like every other. Its bake
 		// directory is BakeDir's above: the healthy history it reads is the
 		// one this pass and recordSettled write.
-		release.WithProofGate(release.NewProofGate(release.ProofPolicyPath, dataDir()))}
+		release.WithProofGate(release.NewProofGate(release.ProofPolicyPath, dataDir())),
+		// Settings spec §4.3: root alone resolves install requests and
+		// writes /opt/carlos/consumed/<host>, before it stages.
+		updatesPassOption(dataDir(), true)}
 	if !*stageOnly {
 		passOpts = append(passOpts, release.NagExpiredCanaries(os.Stdout))
 	}

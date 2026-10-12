@@ -272,7 +272,7 @@ func (ir *installRun) seal(c *hostclaim.Claim) (moves.Seal, error) {
 	if err != nil {
 		return seal, err
 	}
-	for _, class := range [][]moves.SealedObject{seal.Replica, seal.Files, seal.Timers} {
+	for _, class := range [][]moves.SealedObject{seal.Replica, seal.Files, seal.Timers, seal.State} {
 		for _, o := range class {
 			if !strings.HasPrefix(o.Key, ir.src.Lane) {
 				return seal, fmt.Errorf("%w: %s is not in the %s's lane %s", moves.ErrBadSeal, o.Key, ir.src.Name, ir.src.Lane)
@@ -435,6 +435,12 @@ func (ir *installRun) parking(ctx context.Context) (bool, error) {
 			if o.Key == location+"/lock.json" {
 				continue
 			}
+			if movesHolderBuildState(location, o.Key) {
+				// The build state beside the lease is the marker's twin
+				// (ruling R-PARK): no generation's, never residue here.
+				// The build places the moved state over it.
+				continue
+			}
 			g, ok := landingGenerationOf(location, o.Key)
 			if !ok {
 				return false, fmt.Errorf("%s is not an object of a generation this %s can classify", o.Key, ir.src.Name)
@@ -580,6 +586,9 @@ func (ir *installRun) building(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("build the generation: %w", err)
 	}
+	if err := ir.placeBuildState(leaseContext(ctx, held), leasedStore{VersionedStore: vs, check: held.Check}, seal, holder); err != nil {
+		return false, err
+	}
 	if err := held.Check(ctx); err != nil {
 		return false, fmt.Errorf("the location's lease after the build: %w", err)
 	}
@@ -601,6 +610,50 @@ func (ir *installRun) building(ctx context.Context) (bool, error) {
 	}
 	log.Printf("moves: %s: generation %s built at TXID %d", host, gen, m.N)
 	return ir.advance(ctx, phase, next, installStamp{})
+}
+
+// placeBuildState copies the sealed build state (the seal's State class,
+// the lane's state/ key) beside the location's lease,
+// holder.Location/build-state.json in this box's own bucket (settings spec
+// rev 11 §4.3a, ruling R-LANDING). building calls it under the location's
+// lease, so it lands before the probe and the first wake: their record
+// merges onto the moved state, and a held instance never reads as new
+// here. It copies exactly the sealed version (ruling R-SEAL-STATE): a
+// request a stale round signed can land a newer version in the lane until
+// the seal's bound, and that version is never placed. A seal with no state
+// (the source had none, or a seal from before the class existed) places
+// nothing, and removes every version of a build state an earlier stay left
+// at the location (Task 12a): it is the marker's twin, so the landing's park
+// passes it over, and otherwise that stay's state would read as this
+// instance's. A replay copies, or removes, again.
+func (ir *installRun) placeBuildState(ctx context.Context, vs lease.VersionedStore, seal moves.Seal, holder hostclaim.Holder) error {
+	bucket := ir.cfg().OwnBucket
+	dst := release.BuildStateKey(strings.TrimSuffix(holder.Location, "/"))
+	if len(seal.State) == 0 {
+		vers, err := vs.ListVersions(ctx, bucket, dst)
+		if err != nil {
+			return fmt.Errorf("list a leftover build state at %s: %w", dst, err)
+		}
+		for _, v := range vers {
+			if v.Key != dst {
+				continue
+			}
+			if err := vs.DeleteVersion(ctx, bucket, dst, v.VersionID); err != nil {
+				return fmt.Errorf("remove a leftover build state at %s (version %s): %w", dst, v.VersionID, err)
+			}
+			log.Printf("moves: %s: the %s carries no build state; removed version %s of an earlier stay's at %s", ir.rec.Host, ir.src.Name, v.VersionID, dst)
+		}
+		return nil
+	}
+	o := seal.State[0]
+	if o.Key != ir.src.Lane+moves.BuildStateSuffix {
+		return fmt.Errorf("%w: the sealed build state %s is not the %s's lane key", moves.ErrBadSeal, o.Key, ir.src.Name)
+	}
+	if _, _, err := vs.CopyVersion(ctx, bucket, o.Key, o.VersionID, bucket, dst, false); err != nil {
+		return fmt.Errorf("place the build state at %s: %w", dst, err)
+	}
+	log.Printf("moves: %s: the %s placed the moved build state at %s", ir.rec.Host, ir.src.Name, dst)
+	return nil
 }
 
 // published (§7.6): the build is complete and recorded; generation.json is

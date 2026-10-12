@@ -47,7 +47,14 @@ type finalHarness struct {
 
 func newFinalHarness(t *testing.T, opts ...p1Option) *finalHarness {
 	t.Helper()
-	h := &finalHarness{landingHarness: newLandingHarness(t, opts...)}
+	return newFinalHarnessFrom(t, newLandingHarness(t, opts...))
+}
+
+// newFinalHarnessFrom is newFinalHarness over a landing harness the caller
+// prepared before the flip.
+func newFinalHarnessFrom(t *testing.T, lh *landingHarness) *finalHarness {
+	t.Helper()
+	h := &finalHarness{landingHarness: lh}
 	h.flip(t)
 	h.land(t)
 	h.installed(t)

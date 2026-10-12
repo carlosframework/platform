@@ -115,8 +115,9 @@ func (b *ExecBackend) spawnInCgroupAt(rt registry.Route, child string, ownTier b
 // spawnInCgroupAtTier is spawnInCgroup for a placed child, with the
 // artifact's tier named: the generation child's own limit, and the parent's
 // floor for StartChild (which never lowers a parent a swap has raised). Zero
-// tier is b.tier(rt). With no child it IS spawnInCgroup, so a flag-off spawn
-// is byte for byte today's.
+// tier is b.tier(rt). With no child it IS spawnInCgroup at that tier, so a
+// flag-off spawn with a zero tier is byte for byte today's, and a recorded
+// build's (ruling R-TIER) caps the host cgroup at its own tier.
 //
 // A placed spawn is never strict: strict containment of a generation layout
 // is the claim path's (PrepareStrictParent, plan 5). It still honours the
@@ -132,7 +133,7 @@ func (b *ExecBackend) spawnInCgroupAt(rt registry.Route, child string, ownTier b
 // own error. Nil is the spawn exactly as it was.
 func (b *ExecBackend) spawnInCgroupAtTier(rt registry.Route, child string, ownTier bool, tier cgroup.Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, func(), error) {
 	if child == "" {
-		return b.spawnInCgroupGated(rt, build, before)
+		return b.spawnInCgroupGated(rt, tier, build, before)
 	}
 	start := func() (*exec.Cmd, func(), error) {
 		t := tier
@@ -181,6 +182,24 @@ func (b *ExecBackend) genControl() (GenControl, error) {
 	return gc, nil
 }
 
+// errNoStagedExeControl refuses a start or seed of an original template
+// that names a staged build when the control channel cannot name one.
+// Binding the live link instead would run a build nobody recorded.
+var errNoStagedExeControl = errors.New("activator: the instance control channel cannot name an executable for this unit")
+
+// stagedExeControl is Control's original-template executable half, or
+// errNoStagedExeControl.
+func (b *ExecBackend) stagedExeControl() (StagedExeControl, error) {
+	if b.Control == nil {
+		return nil, errNoStagedExeControl
+	}
+	xc, ok := b.Control.(StagedExeControl)
+	if !ok {
+		return nil, errNoStagedExeControl
+	}
+	return xc, nil
+}
+
 // unitGen is the generation a nested run unit is started as: 0 (the
 // original template) while GenContainment is off, n otherwise. n of 0
 // with containment on is refused.
@@ -196,11 +215,26 @@ func (b *ExecBackend) unitGen(n uint64) (uint64, error) {
 
 // startRole starts one role's unit and returns its invocation: the
 // original template through Control, a generation through GenControl. exe
-// names a staged build for a generation (nil: the live link, plan 2's
-// StartGen), and tier is the generation's own (zero: b.tier(rt)).
+// names a staged build (nil: the live link, plan 2's StartGen), and tier
+// is that build's own (zero: b.tier(rt)).
+//
+// At generation 0 a named exe is the build a cold wake recorded (settings
+// spec §4.2), started through StagedExeControl. A channel without it
+// refuses the start: dropping exe would bind the live link, a build
+// nobody recorded.
 func (b *ExecBackend) startRole(ctx context.Context, rt registry.Route, role instancectl.Role, gen uint64, exe *instancectl.StagedExe, tier cgroup.Limit) (string, error) {
 	if gen == 0 {
-		return b.Control.Start(ctx, rt.Host, role, b.tier(rt).MemoryMax)
+		if exe == nil {
+			return b.Control.Start(ctx, rt.Host, role, b.tier(rt).MemoryMax)
+		}
+		xc, err := b.stagedExeControl()
+		if err != nil {
+			return "", fmt.Errorf("%s: not started on %s: %w", rt.Host, exe.Version, err)
+		}
+		if tier == (cgroup.Limit{}) {
+			tier = b.tier(rt)
+		}
+		return xc.StartExe(ctx, rt.Host, role, tier.MemoryMax, *exe)
 	}
 	gc, err := b.genControl()
 	if err != nil {

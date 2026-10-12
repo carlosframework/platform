@@ -19,9 +19,11 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/caps"
+	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/safefile"
+	"github.com/carlosframework/platform/internal/updatewords"
 )
 
 // adoptPlatform picks which manifest artifact a box installs — a var so
@@ -98,7 +100,41 @@ type passConfig struct {
 	// stage is what ensureStagedChecked needs to judge a staged copy it is
 	// about to reuse (spec §4.2). PassFilter sets it once per pass.
 	stage stageCheck
+
+	// settings arms the instance update settings (settings spec §4,
+	// WithUpdateSettings): adoptHost asks Target which build to install for
+	// each exec instance. resolve is root's alone: only root writes the
+	// consumed file. openFailed opens the zero-downtime failure book;
+	// PassFilter calls it once per pass into failed (or failedErr), so a
+	// long-lived option never reads a stale book. managed is
+	// rollout.Managed: an unreadable book holds those routes too.
+	settings   bool
+	resolve    bool
+	openFailed func() (FailedBuild, error)
+	managed    func(registry.Route) bool
+	failed     FailedBuild
+	failedErr  error
+	// route reads one registry row now, for root's re-check under the carry
+	// fence (publishConsumed, ruling R-CARRY-FENCE); PassFilter sets it.
+	route func(host string) (*registry.Route, error)
+	// pub verifies promotion records (§4.1 evidence); PassFilter sets it.
+	pub ed25519.PublicKey
+	// tags is "<acct>/<app>" -> release version -> its newest semver tag, read
+	// once per pass for apps with a route under a major setting.
+	tags map[string]map[string]string
 }
+
+// FailedBuild reports whether host may not be moved onto build: the
+// zero-downtime failure book (rollout.FailureBook), taken as a func because
+// rollout imports this package. served is build == the route's GoodVersion.
+type FailedBuild func(acct, app, build, host string, served bool) bool
+
+// ErrInstallRequestNeedsRoot is what an agent pass hands OnStageBlocked's
+// callback when it stops for an install request only root may resolve
+// (settings spec §4.3 rule 2; ruling R-AGENT-RELAY). Nothing failed: the
+// callback only asks for root's pass, and the version is the request's T as
+// this pass sees it. Never shown to members.
+var ErrInstallRequestNeedsRoot = errors.New("release: an install request waits for root's pass to resolve it")
 
 // NagExpiredCanaries opts a Pass/PassFilter call into spec §5's nag: one
 // line per expired canary/* route the call sees, written to w.
@@ -301,6 +337,24 @@ func WithDigestRatchet(r *DigestRatchet) PassOption {
 	return func(c *passConfig) { c.ratchet = r }
 }
 
+// WithUpdateSettings arms settings spec §4 for this pass: each exec
+// instance installs what Target decides, with §4.1's evidence. book opens
+// the failure book; it is called at the start of every pass, so pass the
+// opener, never a book read once (nil: no failure records). managed is
+// rollout.Managed (nil: none). resolve is set on root's pass only: root
+// alone resolves install requests and writes the consumed file (§4.3 rule
+// 2); the agent's passes apply the same decisions and write nothing.
+//
+// A route with default settings and no consumed file takes today's
+// adoption unchanged and never consults the book. An unreadable book holds
+// every route with settings and every managed route (the zero-downtime
+// plans' refuseManaged posture).
+func WithUpdateSettings(book func() (FailedBuild, error), managed func(registry.Route) bool, resolve bool) PassOption {
+	return func(c *passConfig) {
+		c.settings, c.openFailed, c.managed, c.resolve = true, book, managed, resolve
+	}
+}
+
 // WithPinSource adds src's references to the pin set a reused staged copy is
 // checked against (spec §4.2), on top of the live links, the registry rows
 // and the generations file, which every pass with a data dir reads itself.
@@ -372,6 +426,16 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	cfg.pub = pub
+	cfg.route = reg.Get
+	// Settings spec §4.3: the failure book is read fresh for every pass, so a
+	// record the agent persisted since the last one counts now.
+	if cfg.settings && cfg.openFailed != nil {
+		cfg.failed, cfg.failedErr = cfg.openFailed()
+		if cfg.failedErr != nil && cfg.resolve {
+			fmt.Printf("  failure book unreadable (%v): routes with update settings and managed routes install nothing this pass\n", cfg.failedErr)
+		}
+	}
 	// D3: re-read the proof policy at the start of every pass, so an edit
 	// reaches the agent and root alike without a restart (spec §4.5).
 	cfg.proof.BeginPass()
@@ -406,9 +470,13 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			if err != nil {
 				return nil, fmt.Errorf("list routes: %w", err)
 			}
-			pins, err := BoxPins(optDir, rows)
-			if err != nil {
-				return nil, err
+			// An app whose settings references are incomplete comes back
+			// with the pins (*IncompleteRefsError); stageFrom refuses that
+			// app's restage only.
+			pins, incomplete := BoxPins(optDir, rows)
+			var inc *IncompleteRefsError
+			if incomplete != nil && (pins == nil || !errors.As(incomplete, &inc)) {
+				return nil, incomplete
 			}
 			// Live and pending generations, from the file the agent's
 			// activator writes into the data dir (index amendments; its
@@ -433,6 +501,9 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 				for p := range more {
 					pins.add(p)
 				}
+			}
+			if inc != nil {
+				return pins, inc
 			}
 			return pins, nil
 		},
@@ -519,6 +590,36 @@ func PassFilter(ctx context.Context, reg *registry.Registry, s Store, pub ed2551
 			continue
 		}
 		pointers[k] = ptr
+	}
+
+	// Settings spec §3.1: a major setting holds a head whose semver tag is
+	// absent or in another major. Tags are read once per app that has a route
+	// under one. ListTags is semver-descending, so the first tag seen for a
+	// release is its newest. An unreadable list leaves the app's map empty:
+	// every head reads as untagged, so a major-held instance stays held.
+	if cfg.settings {
+		cfg.tags = map[string]map[string]string{}
+		for _, rt := range routes {
+			u, err := ParseUpdateSettingsLenient(rt.UpdateSettings)
+			if err != nil || u.Major == nil || !adopts(rt) {
+				continue
+			}
+			k := RouteAccount(rt) + "/" + rt.App
+			if _, done := cfg.tags[k]; done {
+				continue
+			}
+			m := map[string]string{}
+			tags, err := ListTags(ctx, s, RouteAccount(rt), rt.App)
+			if err != nil {
+				fmt.Printf("  %s: tags unreadable (%v): every head reads as untagged\n", k, err)
+			}
+			for _, tg := range tags {
+				if _, seen := m[tg.Release]; !seen {
+					m[tg.Release] = tg.Version
+				}
+			}
+			cfg.tags[k] = m
+		}
 	}
 
 	// Resolve each app's pipeline once per pass — for every app with a
@@ -1061,7 +1162,11 @@ func RouteAccount(rt registry.Route) string {
 // this box (not declared production, or declared off and past the ratchet);
 // the caller computes it once per route from the flag it read this pass.
 func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry, s Store, optDir string, bake *FirstSeen, poisoned map[string]bool, rt registry.Route, ptr *ChannelPointer, restart func(host string) error, now time.Time, cfg passConfig, holds map[string]time.Duration, ignore bool) {
-	if ptr == nil {
+	// settings: this route's build is the instance update settings' decision
+	// (settings spec §4.3). Rules 1-3 need no channel head, so a route with
+	// settings is not skipped when the pointer is unreadable (Astra I1 #9).
+	settings := cfg.settings && rt.Kind == "instance" && rt.Unit == ""
+	if ptr == nil && !settings {
 		return
 	}
 	nag := cfg.nag
@@ -1075,7 +1180,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	// must stay silent on the 2-3-second canary fast loop and speak only on
 	// the hourly root adopt pass, or an expired canary sitting still would
 	// nag every few seconds forever instead of once an hour.
-	if nag != nil && CanaryExpired(ptr, now) {
+	if nag != nil && ptr != nil && CanaryExpired(ptr, now) {
 		// FormatCanaryAge(CanaryAge(...)), NOT a raw now.Sub(ptr.PromotedAt):
 		// that would print the pointer's TOTAL age (CanaryAge + CanaryTTL),
 		// overstating how long it's been expired by exactly one lease length
@@ -1088,7 +1193,10 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 			rt.Host, ptr.Channel, ptr.Version, FormatCanaryAge(CanaryAge(ptr, now)))
 	}
 	channel := routeChannel(rt)
-	ver := ptr.Version
+	ver := ""
+	if ptr != nil {
+		ver = ptr.Version
+	}
 	cur, err := LiveVersion(optDir, rt.Host)
 	if err != nil {
 		fmt.Printf("  %s: read live link: %v — skipped\n", rt.Host, err)
@@ -1103,11 +1211,34 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	// be stuck missing forever for exactly the version actually running.
 	// This call never fails the pass: an absent or unreadable sibling is the
 	// safe leave-alone state, so a repeated failure here is only a log line.
-	if cur != "" {
+	if cur != "" && ptr != nil {
 		backfillManifestDigest(ctx, s, optDir, RouteAccount(rt), rt.App, cur, rt.Host, ptr.DigestOf(cur))
 	}
+	// Instance update settings (settings spec §4): one decision per route.
+	// Everything below (bake for the decisions that take it, the proof gate,
+	// refusals, D2, caps, restart) applies to whatever it chooses. A route
+	// with default settings and no consumed file gets today's head.
+	var dec TargetDecision
+	if settings {
+		var stop bool
+		ver, dec, stop = settingsTarget(ctx, optDir, bake, rt, ptr, cur, now, cfg, holds, ignore)
+		if stop {
+			return
+		}
+	}
+	// sel is the build this pass installs, as the gates below read it (Astra
+	// I2 #8): the head itself when the decision is the head, else a pointer
+	// naming only the selected build, the way heldProofAdmit's stand-in does
+	// (materializeheld.go). The bake waiver, the proof gate (admit and bind),
+	// D1, D2 and the refusal records judge the build that would run, never a
+	// head the decision passed over. ptr stays the real head, nil or not, for
+	// the staging digest below.
+	sel := ptr
+	if ptr == nil || ver != ptr.Version {
+		sel = &ChannelPointer{Channel: channel, Version: ver}
+	}
 	if cur == ver {
-		cfg.proof.clear(rt.Host) // live on its head: nothing left to wait for
+		cfg.proof.clear(rt.Host) // live on its target: nothing left to wait for
 		// A refusal that no longer blocks the pointer is stale even though
 		// nothing moves: v2 was refused and rolled back to v1, then the
 		// channel went back to v1. Without this every later pass returns
@@ -1116,9 +1247,12 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 		// agent cannot remove root's file, so its failure is ignored and the
 		// next root pass retries. A record that still blocks stays: the link
 		// is on the refused build only when its rollback failed, and that is
-		// worth showing.
+		// worth showing. The record is judged against the build this route
+		// selected (sel) and against the head (ptr): under a pin or a hold
+		// a refusal of the head that is still current stays, so an unpin
+		// does not retry a promotion this box already refused (Task 12a).
 		if cfg.bakeDir != "" {
-			if r, err := ReadRefusal(cfg.bakeDir, rt.Host); err == nil && r != nil && !r.Blocks(ptr) {
+			if r, err := ReadRefusal(cfg.bakeDir, rt.Host); err == nil && r != nil && !r.Blocks(sel) && !r.Blocks(ptr) {
 				_ = ClearRefusal(cfg.bakeDir, rt.Host)
 			}
 		}
@@ -1136,10 +1270,16 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	// (cfg.proof.clear). A wait left behind for a head the channel has moved
 	// off would stay due for ever, and the fast loop would sweep the host
 	// every tick for the whole hold (plan 3 ruling 5).
-	if hold := Hold(bake, RouteAccount(rt), rt.App, channel, ver, holds, ignore || ptr.FastTrack, now); hold != "" {
-		fmt.Printf("  %s: %s (%s) is %s\n", rt.Host, ver, channel, hold)
-		cfg.proof.clear(rt.Host)
-		return
+	//
+	// Under settings only rule 4 and a new held instance's first head bake
+	// (dec.Bake): a pin, a resolved T and a recovery waive it (§4.3). Both
+	// baking decisions name the head, so sel is ptr there.
+	if !settings || dec.Bake {
+		if hold := Hold(bake, RouteAccount(rt), rt.App, channel, ver, holds, ignore || sel.FastTrack, now); hold != "" {
+			fmt.Printf("  %s: %s (%s) is %s\n", rt.Host, ver, channel, hold)
+			cfg.proof.clear(rt.Host)
+			return
+		}
 	}
 	if poisoned[ver] {
 		fmt.Printf("  %s: skipping %s (failed on another host this pass)\n", rt.Host, ver)
@@ -1160,7 +1300,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	// records never depend on the policy.
 	if cfg.bakeDir != "" {
 		r, err := ReadRefusal(cfg.bakeDir, rt.Host)
-		if err == nil && r.Blocks(ptr) && r.Kind == RefusalNotProven {
+		if err == nil && r.Blocks(sel) && r.Kind == RefusalNotProven {
 			if required, _ := cfg.proof.Requires(rt.App); !required {
 				if ClearRefusal(cfg.bakeDir, rt.Host) == nil {
 					fmt.Printf("  %s: cleared the not-proven refusal of %s: this box no longer requires a proof for %s\n", rt.Host, ver, rt.App)
@@ -1170,7 +1310,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 		}
 		if err != nil {
 			fmt.Printf("  %s: reading refusal record: %v\n", rt.Host, err)
-		} else if r.Blocks(ptr) {
+		} else if r.Blocks(sel) {
 			switch r.Kind {
 			case RefusalWrongProgram:
 				// --retry would re-stage the same bytes and be refused again,
@@ -1194,11 +1334,33 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 	}
 	// D3's cheap gate (proofgate.go, spec §4.5 check 1): before ensureStaged,
 	// so an unproven build is neither downloaded nor relayed to root.
-	verdict, admitted := cfg.proof.admit(ctx, s, optDir, rt, ptr, cur)
+	verdict, admitted := cfg.proof.admit(ctx, s, optDir, rt, sel, cur)
 	if !admitted {
 		return
 	}
-	m, err := ensureStagedDigest(ctx, s, optDir, RouteAccount(rt), rt.App, ver, rt.Host, ptr.DigestOf(ver), cfg.stage)
+	// The evidence that authorizes ver (settings spec §4.1). Only today's
+	// adoption of the head, and a request whose T is still the head, rest on
+	// the signed pointer and its digest; everything else needs a promotion
+	// record with a matching manifest digest (stageAuthorized). The pointer
+	// branch is refused for any build but the head itself: a non-head build
+	// has no pointer digest, and staging it unbound on a digested channel is
+	// the #253 replay (invariant 3).
+	var m *Manifest
+	switch {
+	case !settings || dec.Evidence == EvidencePointer:
+		if ptr == nil || ver != ptr.Version {
+			fmt.Printf("  %s: %s: not the signed head, and the decision named no other evidence; not staged\n", rt.Host, ver)
+			cfg.proof.clear(rt.Host)
+			return
+		}
+		m, err = ensureStagedDigest(ctx, s, optDir, RouteAccount(rt), rt.App, ver, rt.Host, ptr.DigestOf(ver), cfg.stage)
+	case dec.Evidence == EvidenceRecord:
+		m, err = stageAuthorized(ctx, s, cfg.pub, optDir, RouteAccount(rt), rt.App, ver, rt.Host, cfg.stage)
+	default:
+		fmt.Printf("  %s: %s: no evidence this pass can check; not staged\n", rt.Host, ver)
+		cfg.proof.clear(rt.Host)
+		return
+	}
 	if err != nil {
 		fmt.Printf("  %s: %v\n", rt.Host, err)
 		// A version this uid cannot write is the one staging failure a
@@ -1252,7 +1414,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 			sha := m.Artifacts[adoptPlatform].SHA256
 			// Nothing was restarted, so the box is still on its old build.
 			if err := WriteRefusal(cfg.bakeDir, Refusal{Host: rt.Host, App: rt.App, Version: ver, SHA256: sha,
-				Platform: adoptPlatform, PointerPromotedAt: ptr.PromotedAt, RefusedAt: now.UTC(),
+				Platform: adoptPlatform, PointerPromotedAt: sel.PromotedAt, RefusedAt: now.UTC(),
 				Reason: "wrong program: " + newProg,
 				Kind:   RefusalWrongProgram, Recovered: true, RestoredVersion: cur}); err != nil {
 				fmt.Printf("  %s: writing refusal record: %v\n", rt.Host, err)
@@ -1263,7 +1425,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 
 	// D3's binding check (spec §4.5 check 2): the staged bytes themselves
 	// must be the proven ones, or a build this box has run well.
-	if !cfg.proof.bind(optDir, rt, ptr, verdict, cur, now) {
+	if !cfg.proof.bind(optDir, rt, sel, verdict, cur, now) {
 		return
 	}
 
@@ -1600,7 +1762,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 				if m != nil {
 					sha = m.Artifacts[adoptPlatform].SHA256
 				}
-				writeGroupRefusals(cfg, group, rt.App, ptr, ver, sha, adoptPlatform, notUp, rec, now)
+				writeGroupRefusals(cfg, group, rt.App, sel, ver, sha, adoptPlatform, notUp, rec, now)
 			}
 			return
 		}
@@ -1835,6 +1997,12 @@ func stageFrom(ctx context.Context, s Store, optDir, acct, app, ver, host string
 			return nil, fmt.Errorf("%s/%s: the staged copy differs from the release and what refers to it is unknown, so it was not restaged", app, ver)
 		}
 		pins, perr := chk.refs()
+		// References another app could not complete (an unread build state
+		// of one of its held instances) do not stop this one; this app's
+		// do (Astra round 1 finding 2).
+		if inc := (*IncompleteRefsError)(nil); errors.As(perr, &inc) && pins != nil && !inc.Covers(acct, app) {
+			perr = nil
+		}
 		if perr != nil {
 			return nil, fmt.Errorf("%s/%s: the staged copy differs from the release and what refers to it is unknown (%v), so it was not restaged", app, ver, perr)
 		}
@@ -1980,4 +2148,150 @@ func backfillManifestDigest(ctx context.Context, s Store, optDir, acct, app, ver
 	if err := StageManifest(optDir, acct, ver, app, raw); err != nil {
 		fmt.Printf("  %s: stage manifest sibling for %s: %v\n", host, ver, err)
 	}
+}
+
+// settingsTarget runs Target for one exec instance (settings spec §4.3) and
+// does what the decision needs before staging: on root's pass, write the
+// consumed file (a resolution BEFORE staging); refuse what installs nothing.
+// It returns the version to install, the decision, and stop: nothing is
+// installed this pass. Every stop takes the host off the proof waiting list,
+// as each of adoptHost's pre-admit returns does (plan 3 ruling 5).
+//
+// A route with default settings and no consumed file is today's adoption:
+// the head, with bake, on the pointer's evidence, and no book, no Target and
+// no consumed write. Only an unreadable failure book on a managed route
+// changes that (the zero-downtime plans' refuseManaged posture).
+func settingsTarget(ctx context.Context, optDir string, bake *FirstSeen, rt registry.Route, ptr *ChannelPointer, cur string, now time.Time,
+	cfg passConfig, holds map[string]time.Duration, ignore bool) (string, TargetDecision, bool) {
+	stop := func(dec TargetDecision) (string, TargetDecision, bool) {
+		cfg.proof.clear(rt.Host)
+		return "", dec, true
+	}
+	acct, channel := RouteAccount(rt), routeChannel(rt)
+	u, uerr := ParseUpdateSettingsLenient(rt.UpdateSettings)
+	plain := uerr == nil && u.Default()
+	managed := cfg.managed != nil && cfg.managed(rt)
+	consumed, cerr := ReadConsumed(optDir, rt.Host)
+	if plain && consumed == nil && (cerr == nil || !controlname.ValidHostShape(rt.Host)) {
+		if ptr == nil {
+			return "", TargetDecision{}, true // today's quiet skip
+		}
+		if managed && cfg.failedErr != nil {
+			return stop(TargetDecision{})
+		}
+		return ptr.Version, TargetDecision{Version: ptr.Version, Reason: ReasonAdopt, Evidence: EvidencePointer, Bake: true, Detail: ptr.Version}, false
+	}
+	if cerr != nil {
+		fmt.Printf("  %s: consumed file unreadable (%v): nothing installed\n", rt.Host, cerr)
+		return stop(TargetDecision{})
+	}
+	// A column that does not parse even leniently is held where it is, never
+	// read as auto (ruling R-SETTINGS-UNREADABLE): it may carry a hold this
+	// binary cannot see. Root records reason unknown, so the wake check holds
+	// too; nothing is installed and the live link stays.
+	if uerr != nil {
+		dec := TargetDecision{Reason: ReasonUnknown, Detail: uerr.Error()}
+		if cfg.resolve {
+			fmt.Printf("  %s: update settings unreadable (%v): held, nothing installed\n", rt.Host, uerr)
+			in := TargetInput{Route: rt, Pointer: ptr, Consumed: consumed, Installed: cur}
+			if err := publishConsumed(ctx, optDir, cfg.route, NextConsumed(in, dec)); err != nil {
+				fmt.Printf("  %s: recording the update decision: %v\n", rt.Host, err)
+			}
+		}
+		return stop(dec)
+	}
+	if cfg.failedErr != nil && (!plain || managed) {
+		return stop(TargetDecision{}) // PassFilter said why, once
+	}
+	bs, berr := ParseBuildStateCopy(rt.BuildState)
+	if berr != nil {
+		if cfg.resolve {
+			fmt.Printf("  %s: %v: read as unknown\n", rt.Host, berr)
+		}
+		bs = BuildStateCopy{}
+	}
+	in := TargetInput{Route: rt, Pointer: ptr, Settings: u, Build: bs, Consumed: consumed, Installed: cur}
+	if ptr != nil {
+		in.HeadHeld = Hold(bake, acct, rt.App, channel, ptr.Version, holds, ignore || ptr.FastTrack, now)
+		in.HeadTag = cfg.tags[acct+"/"+rt.App][ptr.Version]
+	}
+	// The failure records outrank every rule for a route with settings
+	// (§4.3). A route with default settings keeps today's adoption, which
+	// never read the book.
+	if !plain && cfg.failed != nil {
+		in.Failed = func(v string) bool { return cfg.failed(acct, rt.App, v, rt.Host, v == rt.GoodVersion) }
+	}
+	dec := Target(in)
+	if cfg.resolve {
+		// Under the carry fence (ruling R-CARRY-FENCE): a route a move has
+		// held since this pass listed it gets no record, and nothing is
+		// installed for it on this pass.
+		if err := publishConsumed(ctx, optDir, cfg.route, NextConsumed(in, dec)); err != nil {
+			fmt.Printf("  %s: recording the update decision: %v; nothing installed\n", rt.Host, err)
+			return stop(dec)
+		}
+	} else if dec.Resolve != nil && dec.Reason == ReasonRequest {
+		// Only root resolves (§4.3 rule 2), and only root's write makes T
+		// the request's: the next root pass does both. A decision that
+		// carries a Resolve for another reason (a pin, a hold, a failure:
+		// R-TARGET-FAILEDHEAD) does not depend on it, so it goes ahead.
+		// The stop asks root for a pass through the stage relay (ruling
+		// R-AGENT-RELAY), the way a stage this process cannot write does, so
+		// a cold wake waits on root's resolution rather than an hour.
+		if cfg.stageBlocked != nil && !cfg.hostWrites.Enabled {
+			cfg.stageBlocked(rt.Host, dec.Version, ErrInstallRequestNeedsRoot)
+		}
+		return stop(dec)
+	}
+	if dec.Version == "" {
+		if cfg.resolve && dec.Reason != "" {
+			fmt.Printf("  %s: %s%s: nothing installed\n", rt.Host, dec.Reason, orDetail(dec.Detail))
+		}
+		return stop(dec)
+	}
+	return dec.Version, dec, false
+}
+
+// orDetail renders a decision's detail after its reason, or nothing.
+func orDetail(d string) string {
+	if d == "" {
+		return ""
+	}
+	return " (" + d + ")"
+}
+
+// stageAuthorized stages a build settings spec §4.1 authorizes by its
+// promotion record: the record's digest binds the manifest before anything
+// is downloaded or replaced (ensureStagedDigest). This box's own staged copy
+// is evidence on its own (§4.1's retained identity; Astra round 1 finding
+// 7): when its bytes still hash to the artifact digest in the copy's
+// sibling, the manifest it was verified against when it was staged, it is
+// recovered whatever the remote side says: no record (promoted before
+// records existed), a record or manifest that cannot be read now, or a
+// staging the record path refused. Without such a copy the build is
+// refused, and nothing is downloaded on anything weaker than the record's
+// digest. A failure to read the record is never read as "no record".
+// Nothing is backfilled.
+func stageAuthorized(ctx context.Context, s Store, pub ed25519.PublicKey, optDir, acct, app, ver, host string, chk stageCheck) (*Manifest, error) {
+	rec, err := ReadPromotionRecord(ctx, s, pub, acct, app, ver)
+	var refused error
+	switch {
+	case err == nil && rec.ManifestDigest == "":
+		refused = fmt.Errorf("%s: promotion record carries no manifest digest", ver)
+	case err == nil:
+		m, serr := ensureStagedDigest(ctx, s, optDir, acct, app, ver, host, rec.ManifestDigest, chk)
+		if serr == nil {
+			return m, nil
+		}
+		refused = serr
+	case errors.Is(err, ErrNoPromotionRecord):
+		refused = fmt.Errorf("%s: %s", ver, updatewords.Text("settings.evidence.no-record"))
+	default:
+		refused = fmt.Errorf("%s: promotion record: %w", ver, err)
+	}
+	if id, m := RetainedStaged(optDir, acct, app, ver); id != nil {
+		fmt.Printf("  %s: %s recovered from this box's verified staged copy (%v)\n", host, ver, refused)
+		return m, nil
+	}
+	return nil, refused
 }

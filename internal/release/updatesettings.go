@@ -87,3 +87,33 @@ func ValidControl(names []string) bool {
 	}
 	return true
 }
+
+// ParseUpdateSettingsLenient is the box's read of the column (root's pass,
+// the agent's passes and the held wake check): ParseUpdateSettings with
+// Control names this binary does not know, and repeats, dropped first.
+// Control is the console's business (who may change what); the box never
+// acts on it, so a name a newer console or policy added must not make the
+// whole column unreadable and drop the hold it carries (ruling
+// R-SETTINGS-UNREADABLE). Every other field is validated as strictly as
+// ParseUpdateSettings does; the console keeps the strict parse.
+func ParseUpdateSettingsLenient(col string) (UpdateSettings, error) {
+	if col == "" {
+		return ParseUpdateSettings(col)
+	}
+	var u UpdateSettings
+	if err := json.Unmarshal([]byte(col), &u); err != nil {
+		return UpdateSettings{}, fmt.Errorf("update settings: %v", err)
+	}
+	var known []string
+	for _, n := range u.Control {
+		if ValidControl([]string{n}) && !slices.Contains(known, n) {
+			known = append(known, n)
+		}
+	}
+	u.Control = known
+	b, err := json.Marshal(u)
+	if err != nil {
+		return UpdateSettings{}, fmt.Errorf("update settings: %v", err)
+	}
+	return ParseUpdateSettings(string(b))
+}

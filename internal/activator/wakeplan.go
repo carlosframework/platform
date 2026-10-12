@@ -370,7 +370,11 @@ func (a *Service) spawnPlanned(ctx context.Context, e *actEntry, rt registry.Rou
 		healthBy = e.wakeStart.Add(firstWakeBudget - firstWakeKillReserve)
 		gate = verdictFloorGate(gate, healthBy, &left)
 	}
-	proc, ver, g, err := a.startPinnedAt(ctx, rt, genOf(boot), gate, healthBy)
+	// Every exec here that runs the good build in another build's place is
+	// recorded with the planner's selection (ruling R-PLANNED-RECOVERY): a
+	// recovery boot (normally recorded at step 2b already), the good build
+	// booted untried and the fallback. Each exec's own context only.
+	proc, ver, g, err := a.startPinnedAt(withRecoverySelection(ctx, plan, rt, boot.Version), rt, genOf(boot), gate, healthBy)
 	w.bootRan = err == nil || startMayHaveRun(proc, err)
 	if proc == nil && errors.Is(err, errNoTimeForVerdict) {
 		// B never ran: too little of its window was left for a verdict at
@@ -382,7 +386,8 @@ func (a *Service) spawnPlanned(ctx context.Context, e *actEntry, rt registry.Rou
 		log.Printf("activator: %s: first wake of %s had %v of its health window left at the exec, under the %v floor; booting the good build %s without trying it",
 			rt.Host, boot.Version, left.Round(time.Millisecond), firstWakeMinVerdict, good.Version)
 		w.untried = true
-		gproc, gver, gg, gerr := a.startPinnedAt(ctx, rt, genOf(good), a.planGate(ctx, e, lease, plan, good.Version), time.Time{})
+		gctx := WithPlannedSelection(ctx, PlannedSelection{Build: good.Version, InPlaceOf: boot.Version})
+		gproc, gver, gg, gerr := a.startPinnedAt(gctx, rt, genOf(good), a.planGate(ctx, e, lease, plan, good.Version), time.Time{})
 		if gerr != nil {
 			return gproc, gver, gg, fmt.Errorf("the good build %s, booted without trying %s: %w", good.Version, boot.Version, gerr)
 		}
@@ -433,7 +438,8 @@ func (a *Service) spawnPlanned(ctx context.Context, e *actEntry, rt registry.Rou
 		return proc, ver, g, fmt.Errorf("%w; its end was not proven, so the good build was not started: %v", err, kerr)
 	}
 	good := *plan.Fallback
-	fproc, fver, fg, ferr := a.startPinnedAt(ctx, rt, genOf(good), a.planGate(ctx, e, lease, plan, good.Version), time.Time{})
+	fctx := WithPlannedSelection(ctx, PlannedSelection{Build: good.Version, InPlaceOf: boot.Version})
+	fproc, fver, fg, ferr := a.startPinnedAt(fctx, rt, genOf(good), a.planGate(ctx, e, lease, plan, good.Version), time.Time{})
 	if ferr != nil {
 		if fproc == nil && !genStartUnproven(ferr) {
 			// Nothing of the good build ran (its gate refused: a fence, a
@@ -493,8 +499,8 @@ func (a *Service) spawnPlannedWorker(ctx context.Context, e *actEntry, rt regist
 	if err != nil {
 		return nil, release.StagedIdentity{}, err
 	}
-	start := func(id release.StagedIdentity) (Proc, release.StagedIdentity, error) {
-		p, got, pend, err := a.startWorker(ctx, rt, env, &id, a.planGate(ctx, e, lease, plan, id.Version))
+	start := func(sctx context.Context, id release.StagedIdentity) (Proc, release.StagedIdentity, error) {
+		p, got, pend, err := a.startWorker(sctx, rt, env, &id, a.planGate(ctx, e, lease, plan, id.Version))
 		if err != nil {
 			return p, got, err
 		}
@@ -510,7 +516,7 @@ func (a *Service) spawnPlannedWorker(ctx context.Context, e *actEntry, rt regist
 	}
 	canFall := plan.FirstWake && plan.Fallback != nil && plan.Mode == ModeOverlap
 	boot := plan.Boot
-	proc, id, err := start(boot)
+	proc, id, err := start(withRecoverySelection(ctx, plan, rt, boot.Version), boot)
 	w.bootRan = err == nil || startMayHaveRun(proc, err)
 	if err == nil || proc == nil {
 		// Ready, or nothing of the build ran: a refusal at the gate, an
@@ -532,7 +538,9 @@ func (a *Service) spawnPlannedWorker(ctx context.Context, e *actEntry, rt regist
 	if kerr := a.killFailed(rt, Gen{Build: id.Version}, proc, true); kerr != nil {
 		return proc, id, fmt.Errorf("%w; its end was not proven, so the good build was not started: %v", err, kerr)
 	}
-	fproc, fid, ferr := start(*plan.Fallback)
+	// The fallback is recorded with the planner's selection (ruling
+	// R-PLANNED-RECOVERY), as spawnPlanned's is.
+	fproc, fid, ferr := start(WithPlannedSelection(ctx, PlannedSelection{Build: plan.Fallback.Version, InPlaceOf: boot.Version}), *plan.Fallback)
 	if ferr != nil {
 		if fproc == nil {
 			// Nothing of the good build ran: B's failure is still recorded,

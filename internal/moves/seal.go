@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/lease"
@@ -14,7 +15,7 @@ import (
 )
 
 // The seal (§7.3 "seal by version", §7.4 staged): the exact versions of the
-// staging lane's replica/, files/ and timers/ objects the cut wrote, the
+// staging lane's replica/, files/, timers/ and state/ objects the cut wrote, the
 // required final TXID N, and the two facts a recovery reads, in the claim's
 // op journal under hostclaim.JournalSeal. Landing copies these versions and
 // nothing else, so a stale round's later write (a newer version, or a
@@ -30,6 +31,11 @@ type Seal struct {
 	Replica []SealedObject `json:"replica"`
 	Files   []SealedObject `json:"files,omitempty"`
 	Timers  []SealedObject `json:"timers,omitempty"`
+	// State is the lane's copy of the instance's build state (settings spec
+	// rev 11 §4.3a), at most one object at the lane's state/ key: the
+	// version the round that wrote this seal copied. Absent when the source
+	// had none; a seal written before this field existed decodes with none.
+	State []SealedObject `json:"state,omitempty"`
 	// SrcCovered is whether the source's own replica of holder.generation
 	// reached the stopped database's position with no pending write (§7.4,
 	// rev 7.11): it decides a rollback's clean return (§7.8).
@@ -91,7 +97,10 @@ func (s Seal) Validate() error {
 		return fmt.Errorf("%w: no seal time or no writers' bound", ErrBadSeal)
 	}
 	seen := map[string]bool{}
-	for _, class := range [][]SealedObject{s.Replica, s.Files, s.Timers} {
+	if len(s.State) > 1 || (len(s.State) == 1 && !strings.HasSuffix(s.State[0].Key, BuildStateSuffix)) {
+		return fmt.Errorf("%w: the state class names %d objects, want one at %s", ErrBadSeal, len(s.State), BuildStateSuffix)
+	}
+	for _, class := range [][]SealedObject{s.Replica, s.Files, s.Timers, s.State} {
 		for _, o := range class {
 			if o.Key == "" || !lease.UsableVersionID(o.VersionID) || o.Size < 0 || seen[o.Key] {
 				return fmt.Errorf("%w: object %q version %q size %d", ErrBadSeal, o.Key, o.VersionID, o.Size)
@@ -120,7 +129,7 @@ func sortObjects(objs []SealedObject) []SealedObject {
 // object list sorted by key, so one seal always encodes to one string.
 func (s Seal) Encode() string {
 	c := s
-	c.Replica, c.Files, c.Timers = sortObjects(s.Replica), sortObjects(s.Files), sortObjects(s.Timers)
+	c.Replica, c.Files, c.Timers, c.State = sortObjects(s.Replica), sortObjects(s.Files), sortObjects(s.Timers), sortObjects(s.State)
 	c.SealedAt, c.LeaseUntil = s.SealedAt.UTC(), s.LeaseUntil.UTC()
 	b, err := json.Marshal(c)
 	if err != nil {
@@ -145,6 +154,6 @@ func DecodeSeal(raw string) (Seal, error) {
 	if err := s.Validate(); err != nil {
 		return Seal{}, err
 	}
-	s.Replica, s.Files, s.Timers = sortObjects(s.Replica), sortObjects(s.Files), sortObjects(s.Timers)
+	s.Replica, s.Files, s.Timers, s.State = sortObjects(s.Replica), sortObjects(s.Files), sortObjects(s.Timers), sortObjects(s.State)
 	return s, nil
 }

@@ -1196,6 +1196,7 @@ var movesScanFiles = []string{
 	"internal/edge/edge.go",
 	"internal/genselect/select.go",
 	"internal/host/agent.go",
+	"internal/host/buildstate.go",
 	"internal/host/edgesfile.go",
 	"internal/host/heldstage.go",
 	"internal/host/movesfloor.go",

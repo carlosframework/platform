@@ -29,14 +29,17 @@ func loadApproved(t *testing.T, path string) approvedRecord {
 	return rec
 }
 
-// The copy Paul approved lives in two records: plan 2's (2026-10-09, the
-// authorize strings) and plan 3's (2026-10-11, the settings.console.*
-// strings). Each record must name exactly its own IDs, each text must be what
-// Text returns byte for byte, each entry must name the file that holds it, and
-// together the two records must name exactly the IDs of All(), so a new draft
-// with no approved record fails.
+// The copy Paul approved lives in three records: plan 2's (2026-10-09, the
+// authorize strings), plan 3's (2026-10-11, the settings.console.* strings)
+// and plan 4's (the settings.box.* strings; the record is written only after
+// Paul approves them, so this test fails with the file missing until then).
+// Each record must name exactly its own IDs, each text must be what Text
+// returns byte for byte, each entry must name the file that holds it, and
+// together the three records must name exactly the IDs of All(), so a new
+// draft with no approved record fails.
 func TestApprovedCopyIsApplied(t *testing.T) {
 	const console = "settings.console."
+	const box = "settings.box."
 	records := []struct {
 		path string
 		file string
@@ -44,10 +47,13 @@ func TestApprovedCopyIsApplied(t *testing.T) {
 	}{
 		{"../../docs/superpowers/plans/2026-10-07-instance-settings-2-copy.json",
 			"internal/updatewords/words_authorize.go",
-			func(id string) bool { return !strings.HasPrefix(id, console) }},
+			func(id string) bool { return !strings.HasPrefix(id, console) && !strings.HasPrefix(id, box) }},
 		{"../../docs/superpowers/plans/2026-10-07-instance-settings-3-copy.json",
 			"internal/updatewords/words_console.go",
 			func(id string) bool { return strings.HasPrefix(id, console) }},
+		{"../../docs/superpowers/plans/2026-10-07-instance-settings-4-copy.json",
+			"internal/updatewords/words_box.go",
+			func(id string) bool { return strings.HasPrefix(id, box) }},
 	}
 	var union []string
 	docs := ""

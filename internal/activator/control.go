@@ -42,6 +42,21 @@ type GenControl interface {
 
 var _ GenControl = (*instancectl.Client)(nil)
 
+// StagedExeControl is the original templates' half of naming an
+// executable (settings spec §4.2): the run unit at generation 0 and the
+// seed unit, started on a staged build root validates and binds in place
+// of the live link. A cold wake runs the build it recorded through it,
+// with generations on or off. It is separate from Control and GenControl
+// so a Control without it (a fake, an older client) still satisfies both;
+// the backend asks for it only when it has a file to name, and refuses
+// the start without it (stagedExeControl), never binding the link instead.
+type StagedExeControl interface {
+	StartExe(ctx context.Context, host string, role instancectl.Role, memoryMax int64, x instancectl.StagedExe) (string, error)
+	SeedExe(ctx context.Context, host string, memoryMax int64, x instancectl.StagedExe) (instancectl.SeedResponse, error)
+}
+
+var _ StagedExeControl = (*instancectl.Client)(nil)
+
 // UnitState answers `systemctl show -p ActiveState,InvocationID <unit>`,
 // which needs no privilege. An unloaded unit answers inactive with an
 // empty invocation.

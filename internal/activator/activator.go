@@ -69,6 +69,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostwrite"
@@ -1050,6 +1051,27 @@ type Service struct {
 	// Service. Set before Start, like OnWake. Plan 5's scheduler fills it.
 	CoalesceRecycle func(host string) bool
 
+	// BeforeExec records, under the instance's lease, that build is about
+	// to run against host's database (settings spec §4.2), before every
+	// spawn (recordBuild). The context names the lease's location
+	// (BuildStateLocationFrom). A non-nil error refuses the spawn, and is
+	// never a failure of the build. nil records nothing: a box with no
+	// replica bucket. Set before Start, like OnWake.
+	BeforeExec func(ctx context.Context, host, build string) error
+
+	// HeldTarget, when set, is the agent's answer for a held instance's wake
+	// (settings spec §4.3 rule 3): the build it must run, in root's rule
+	// order, or Held false for an instance root follows the channel for. The
+	// wake asks it before planning and before the lease (wakeCheck), never
+	// for a hold swap's pinned wake or a moves probe. It runs off a.mu and
+	// may read the bucket. nil checks nothing: today's wake. Set before
+	// Start, like OnWake.
+	HeldTarget func(host string) HeldWake
+	// RequestStage, when set, asks root to install build for host (the
+	// stage relay), for a held wake whose target is not installed. It must
+	// not block: the wake waits for the install itself. Set before Start.
+	RequestStage func(host, build string)
+
 	// OnWorkerServing, when set, hears a worker's captured serving identity
 	// each time a wake or a respawn installs a child (zero-downtime spec
 	// §7.9), an empty version included. It runs with no lock held, through
@@ -1503,7 +1525,14 @@ func (a *Service) wake(e *actEntry) {
 		// own.
 		e.gen = w.gen
 		if e.gen.N == 0 && !e.worker {
+			ran := e.gen
 			e.gen = canonicalGen(e.route, nextGen(), w.spawnVersion)
+			if ran.StagedPath != "" && ran.Build == w.spawnVersion {
+				// A claimed start with no number names the file it ran
+				// (startAdmitted): the handle keeps it, so a legacy
+				// sidecar restart runs that file too (Task 5d).
+				e.gen.StagedPath, e.gen.Digest, e.gen.Demand = ran.StagedPath, ran.Digest, ran.Demand
+			}
 		}
 		if a.gens && e.worker && e.gen.N == 0 {
 			// A worker woken some way that carried no number (doWake gives
@@ -1557,6 +1586,14 @@ func (a *Service) wake(e *actEntry) {
 			rt := e.route
 			go a.OnWake(rt)
 		}
+	}
+	if w != nil && w.pend != 0 {
+		// The cold wake's pending build (step 2b): the generation installed
+		// above, or the failed wake retained as unproven, now names it
+		// itself, or nothing of it ran. Dropped in the same critical
+		// section, so no snapshot sees neither.
+		a.dropPendingGenerationLocked(w.pend)
+		republish = true
 	}
 	a.mu.Unlock()
 	close(e.ready)
@@ -1645,6 +1682,12 @@ type wokenInstance struct {
 	// kill was not proven (genStartUnproven). cleanupFailedWake keeps the
 	// lease until the sweep proves it, whatever a.gens says.
 	genUnproven bool
+	// pend is the build a cold wake captured and published as pending at
+	// step 2b (settleWakeIdentity; ruling R-COLDPUBLISH). wake() drops it in
+	// the critical section that ends the wake: by then the entry's
+	// generation (or a retained unproven wake's) names the build, or
+	// nothing of it ran.
+	pend pendingGeneration
 	// launchLayout is the layout the row read immediately before this
 	// wake's launch (final review round 1, finding 6, Astra): the failed
 	// wake's cleanup decides from it, not from the layout at cleanup time,
@@ -1754,6 +1797,41 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		return w, fmt.Errorf("%s: refusing to wake: %w", host, errWakeUnproven)
 	}
 
+	// 0.65. The held wake check (settings spec §4.3 rule 3): a held
+	// instance never wakes on an installed build other than its target
+	// (wakeCheck). Before planning and before the lease, so a refusal or a
+	// wait for root holds nothing. Not for a hold swap's pinned wake: the
+	// swap chose e.pin from root's install. A route whose backend can exec a
+	// named file (identityFor) may run a retained copy of the target
+	// directly; any other waits for root. After a wait the row is re-read
+	// as step 0 reads it, so the planner sees the build root just installed.
+	var (
+		held   string
+		heldID *release.StagedIdentity
+	)
+	if e.pin == nil {
+		var err error
+		held, heldID, err = a.wakeCheck(ctx, host, identityFor(a.backend, rt) != nil)
+		if err != nil {
+			return w, fmt.Errorf("%s: %w", host, err)
+		}
+		if held != "" && heldID == nil && a.Routes != nil {
+			fresh, err := a.Routes.Get(host)
+			if err != nil {
+				return w, fmt.Errorf("%s: route lookup: %w", host, err)
+			}
+			if fresh == nil {
+				return w, fmt.Errorf("%s: no route", host)
+			}
+			rt = *fresh
+			a.mu.Lock()
+			if e := a.entries[rt.Host]; e != nil {
+				e.route = rt
+			}
+			a.mu.Unlock()
+		}
+	}
+
 	// 0.7. Which build this wake boots (zero-downtime spec §8.2). A hold
 	// swap's pinned wake (e.pin) already knows; everything else asks the
 	// planner, off a.mu, before the lease: a refused plan takes no lease.
@@ -1822,6 +1900,60 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
 		return w, fmt.Errorf("restore %s: %w", host, err)
 	}
+	if ctx.Err() != nil || !a.wakeAllowed(host) {
+		w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+		return w, ErrFenced
+	}
+
+	// 2b. One executable identity for this wake (settings spec §4.2, Astra
+	// I1 #5): chosen now, recorded now, under the lease taken in step 1 and
+	// before the seed and the spawn, and the only file this wake runs, its
+	// seed included (settleWakeIdentity). A route whose backend cannot pin
+	// an executable (identityFor nil: a unit-backed row, which systemd execs
+	// from the live link itself) keeps today's calls and records nothing.
+	// Any refusal here has run nothing: the lease goes back and the wake
+	// fails, never blaming the build.
+	//
+	// A planned wake asks its selection gate first (checkPlan, ruling
+	// R-REPLAN), so a replan lands before the identity is chosen and the
+	// seed and the boot run one build. spawnPlanned asks again at the exec,
+	// and startPinnedAt records again if that later replan changes the
+	// build.
+	if plan.planned() {
+		next, err := a.checkPlan(ctx, e, rt, plan)
+		if err != nil {
+			w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+			return w, fmt.Errorf("start %s: %w", host, err)
+		}
+		plan = next
+	}
+	ib := identityFor(a.backend, rt)
+	var id release.StagedIdentity
+	if ib == nil && held != "" && !plan.planned() {
+		// A held route whose backend cannot pin an executable (a unit row:
+		// systemd execs the live link itself): nothing here can capture the
+		// file, so the link is read once more just before the start. It
+		// narrows a repoint after the wait; it cannot close it.
+		if v := a.liveVersion(host); v != held {
+			w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+			return w, fmt.Errorf("start %s: %w: %s is on %q, wants %s", host, errStaleLink, host, v, held)
+		}
+	}
+	if ib != nil {
+		var idErr error
+		id, w.pend, idErr = a.settleWakeIdentity(ctx, ib, e, rt, held, heldID)
+		if idErr != nil {
+			w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+			return w, fmt.Errorf("start %s: %w", host, idErr)
+		}
+		if id.StagedPath == "" {
+			// A live link outside the version store with no hook (ruling
+			// R-EXEC-NOVERSION-2): today's live-link wake, nothing recorded.
+			ib = nil
+		} else {
+			ctx = withRecordedBuild(ctx, id.Version)
+		}
+	}
 
 	// 3. First-boot seed, strictly between the restore and the spawn — so it
 	// runs before Start's first health probe, and a brand-new instance is born
@@ -1831,13 +1963,16 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// can never run over recovered data. A seed that fails fails the WHOLE
 	// wake (the Start-failure precedent: release the lease, surface the
 	// error) — a half-seeded instance must not serve.
-	if ctx.Err() != nil || !a.wakeAllowed(host) {
-		w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
-		return w, ErrFenced
-	}
+	//
+	// The seed runs the wake's recorded identity (SeedExe) on every wake
+	// kind, planned and pinned included.
 	if fresh && rt.Seed != "" {
 		w.stopOutcome.uncertain = true
-		if err := a.backend.Seed(ctx, rt); err != nil {
+		seed := func() error { return a.backend.Seed(ctx, rt) }
+		if ib != nil {
+			seed = func() error { return ib.SeedExe(ctx, rt, id) }
+		}
+		if err := seed(); err != nil {
 			if errors.Is(err, ErrSeedUnproven) {
 				// A SIGKILL survivor of the seed may still be writing the
 				// database: releasing the lease here would be exactly the
@@ -1896,8 +2031,10 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		// is a wake failure like any other: release and report.
 		token, err = newWorkerToken()
 		if err != nil {
-			_ = releaseLease(ctx, lease)
-			return nil, fmt.Errorf("start %s: %w", host, err)
+			// w goes back with the error, so wake() drops step 2b's
+			// pending build (w.pend) and records this stop's outcome.
+			w.stopOutcome.leaseReleased = releaseLease(ctx, lease) == nil
+			return w, fmt.Errorf("start %s: %w", host, err)
 		}
 		// Published onto the entry NOW, not at the awake transition: the
 		// child's first act is to call /v1/ready over the agent socket, which
@@ -1930,8 +2067,17 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 			}
 		} else {
 			// startWorker publishes the build before its exec (ruling R19
-			// item 3), and refuses the spawn when it cannot.
-			proc, ident, pend, err = a.startWorker(ctx, rt, env, nil, nil)
+			// item 3), and refuses the spawn when it cannot. With an
+			// identity settled at step 2b it execs exactly that file
+			// (onto): its hook publishes and gates it again, and skips the
+			// record the wake already wrote. The second pending record of
+			// the same build is harmless (the file lists each build once)
+			// and is dropped as the wake's own is.
+			var onto *release.StagedIdentity
+			if ib != nil {
+				onto = &id
+			}
+			proc, ident, pend, err = a.startWorker(ctx, rt, env, onto, nil)
 		}
 		spawnVer, w.spawnIdentity = ident.Version, ident
 		if err == nil && !plan.planned() {
@@ -1967,6 +2113,14 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		var g Gen
 		proc, spawnVer, g, err = a.startPinnedChecked(ctx, e, rt, *e.pin, lease)
 		w.gen = g
+	} else if ib != nil {
+		// The identity step 2b recorded, as the next generation, exactly
+		// where startGen would put it: the canonical socket (and, nested,
+		// the original run unit) with the flag off, generation n's own
+		// socket and unit with it on (startGenExe).
+		var g Gen
+		proc, g, err = a.startGenExe(ctx, ib, rt, id)
+		spawnVer, w.gen = g.Build, g
 	} else {
 		var g Gen
 		proc, g, err = a.startGen(ctx, rt)
@@ -2176,9 +2330,18 @@ func (a *Service) bounceLocked(e *actEntry) bool {
 
 // startSidecar is every legacy co-spawned sidecar spawn: the wake tail,
 // late attachment and the supervisor (sweepOnce), and a swap's replacement
-// (zero-downtime spec §7.5). With swaps on and a generation whose staged
-// path is known, it execs that path. Otherwise it is today's StartSidecar,
-// live link and all.
+// (zero-downtime spec §7.5). It runs its generation's recorded file by
+// path whatever CARLOS_SWAP says (ruling R-EXEC-SIDECAR): a flag-off
+// sidecar started from the live link could run a different build than its
+// instance, and a nested one would rebind the host's shared app mount to
+// the link. A generation that names no staged file (an instance woken
+// before this binary) has the live link resolved once, and that file run
+// by path. Each exec is recorded first (settings spec §4.2): the wake's
+// co-spawn skips the build its wake already recorded, while a restart or
+// a replacement writes it. A refused record starts nothing and is
+// returned like any start failure, which never fails a wake. Only a route
+// no backend can pin a file for (a unit row) keeps today's StartSidecar,
+// live link and all, recording nothing.
 //
 // Immediately before the spawn it asks the gate's ownership check (spec
 // §7.4): e must still be the host's, unfenced, with no shutdown, and (awake)
@@ -2186,23 +2349,68 @@ func (a *Service) bounceLocked(e *actEntry) bool {
 // The check runs whatever the switch says (an accepted dormancy exception,
 // recorded with the controller's rulings for Task 7): a host that does not
 // own itself gets no co-spawned sidecar. While a stray sidecar of the host
-// is tracked (its termination unproven) nothing starts beside it.
+// is tracked (its termination unproven) nothing starts beside it. The
+// check is asked again after the record and before the exec, as
+// startPinnedAt's gate is: a lease lost or a fence raised while the build
+// state was written execs nothing.
+//
+// A resolved live link outside the version store with no BeforeExec set
+// keeps today's live-link start, as the wake does (ruling
+// R-EXEC-NOVERSION-2); with one set the record refuses it.
 func (a *Service) startSidecar(ctx context.Context, e *actEntry, rt registry.Route, g Gen, waking bool) (Proc, error) {
-	a.mu.Lock()
-	err := a.ownedLocked(e, waking)
-	if err == nil && len(a.straySidecars[rt.Host]) > 0 {
-		err = errSidecarUnproven
+	owned := func() error {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		err := a.ownedLocked(e, waking)
+		if err == nil && len(a.straySidecars[rt.Host]) > 0 {
+			err = errSidecarUnproven
+		}
+		return err
 	}
-	a.mu.Unlock()
-	if err != nil {
+	if err := owned(); err != nil {
 		return nil, err
 	}
-	if a.gens && g.StagedPath != "" {
-		if s, ok := a.backend.(SidecarGenStarter); ok {
-			return s.StartSidecarGen(ctx, rt, g)
+	s, ok := a.backend.(SidecarGenStarter)
+	if !ok {
+		return a.backend.StartSidecar(ctx, rt)
+	}
+	if g.StagedPath == "" {
+		ib := identityFor(a.backend, rt)
+		if ib == nil {
+			return a.backend.StartSidecar(ctx, rt)
+		}
+		id, err := ib.LiveIdentity(ctx, rt)
+		if err != nil {
+			return nil, err
+		}
+		if id.Version == "" && a.BeforeExec == nil {
+			return a.backend.StartSidecar(ctx, rt)
+		}
+		// The resolved file runs by path, past the backend's live-link
+		// check (startSidecarChild), so a declined box's live exec gate is
+		// asked here, before the record (askLiveExecGate). A refusal starts
+		// nothing, as the backend's would, and the supervisor backs off.
+		if id.Version != "" {
+			if err := a.askLiveExecGate(rt, id.Version); err != nil {
+				return nil, err
+			}
+		}
+		g.Build, g.StagedPath, g.Digest, g.Demand = id.Version, id.StagedPath, id.Digest, id.Demand
+		// The resolved build's own tier (ruling R-TIER), never the live
+		// tier read later.
+		if gt, ok := a.backend.(interface {
+			GenTier(rt registry.Route, build string) cgroup.Limit
+		}); ok {
+			g.Tier = gt.GenTier(rt, id.Version)
 		}
 	}
-	return a.backend.StartSidecar(ctx, rt)
+	if err := a.recordBuild(ctx, rt.Host, g.Build); err != nil {
+		return nil, err
+	}
+	if err := owned(); err != nil {
+		return nil, err
+	}
+	return s.StartSidecarGen(ctx, rt, g)
 }
 
 // replaceSidecar is §7.5 step 8: a legacy co-spawned sidecar is restarted,

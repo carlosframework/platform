@@ -116,16 +116,51 @@ func linkChain(link string) (raw string, hops, aliases []string, err error) {
 // outside the version store; the path and digest identify the bytes either
 // way. Demand is left empty: only CanonicalDemand can vouch for it.
 func ResolveLive(optDir, host string) (StagedIdentity, error) {
+	id, err := ResolveLiveLink(optDir, host)
+	if err != nil {
+		return StagedIdentity{}, err
+	}
+	sum, err := FileSHA256(id.StagedPath)
+	if err != nil {
+		return StagedIdentity{}, fmt.Errorf("hash %s: %w", id.StagedPath, err)
+	}
+	id.Digest = sum
+	return id, nil
+}
+
+// ResolveLiveLink is ResolveLive without the hash: the file at the end of
+// the live link's chain and the version that same reading of the link names,
+// for a caller that opens and hashes the file itself (the claimed launch
+// snapshot). Digest is left empty.
+func ResolveLiveLink(optDir, host string) (StagedIdentity, error) {
 	raw, hops, _, err := linkChain(LiveLink(optDir, host))
 	if err != nil {
 		return StagedIdentity{}, err
 	}
-	path := hops[len(hops)-1]
-	sum, err := FileSHA256(path)
-	if err != nil {
-		return StagedIdentity{}, fmt.Errorf("hash %s: %w", path, err)
+	return StagedIdentity{Version: versionOfTarget(optDir, raw), StagedPath: hops[len(hops)-1]}, nil
+}
+
+// RetainedStaged is ver's staged executable of app on this box, when its
+// bytes still hash to this platform's artifact digest in its staged manifest
+// sibling: the manifest the copy was verified against when it was staged
+// (settings spec §4.1's recovery check; root's stageAuthorized and the held
+// wake check both use it). nil when the sibling is absent or unreadable,
+// names no artifact for this platform, or the bytes differ. Demand is left
+// empty, as ResolveLive leaves it: only CanonicalDemand can vouch for it.
+func RetainedStaged(optDir, acct, app, ver string) (*StagedIdentity, *Manifest) {
+	m, err := ReadStagedManifest(optDir, acct, ver, app)
+	if err != nil || m == nil {
+		return nil, nil
 	}
-	return StagedIdentity{Version: versionOfTarget(optDir, raw), StagedPath: path, Digest: sum}, nil
+	a, ok := m.Artifacts[adoptPlatform]
+	if !ok {
+		return nil, nil
+	}
+	id := StagedIdentity{Version: ver, StagedPath: VersionPath(optDir, acct, ver, app), Digest: strings.ToLower(a.SHA256)}
+	if VerifyStaged(id) != nil {
+		return nil, nil
+	}
+	return &id, m
 }
 
 // ResolveLivePath is ResolveLive without the hash: one read of host's live

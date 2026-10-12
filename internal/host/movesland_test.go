@@ -53,6 +53,9 @@ import (
 
 type landingHarness struct {
 	*cutHarness
+	// carry is the target's moveCfg.CarryRequest (nil: none), for the return
+	// lane's request carry (buildstate_carry_test.go).
+	carry    func(ctx context.Context, host, bucket, prefix string) error
 	tdir     string // the target's data directory
 	leases   *fakeParkLeases
 	lw       *movesWorker
@@ -337,6 +340,7 @@ func (h *landingHarness) landingCfg(t *testing.T) moveCfg {
 	t.Helper()
 	c := h.target()
 	c.DataDir = h.tdir
+	c.CarryRequest = h.carry
 	c.OwnsRoute = func(host string) bool { return host == p1Host }
 	c.Route = func(host string) (*registry.Route, error) {
 		if host != p1Host {

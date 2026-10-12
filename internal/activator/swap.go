@@ -143,13 +143,20 @@ func classifyStep(lifecycle context.Context, err error) stepOutcome {
 		// or as a claims validation inside the work at the exec. Nothing of
 		// the build ran because of it (spec §7.4).
 		return stepStale
-	case errors.Is(err, ErrBuildNotPublished), errors.Is(err, errStagedBuildNotPublished):
+	case errors.Is(err, ErrBuildNotPublished), errors.Is(err, errStagedBuildNotPublished),
+		errors.Is(err, errBuildStateUnwritten), errors.Is(err, errStaleLink):
 		// A spawn refused because its build could not be published before
 		// the exec (ruling R19 item 3; the worker and the staged instance
 		// sentinels, final review F9): nothing of the build ran, so it is
 		// abandonment, never a failure of the build. Classified here and not
 		// in verdictOf, which main's flag-off respawn reads; every caller of
 		// classifyStep is flag-on (swaps, holds, planned wakes).
+		// errBuildStateUnwritten (settings spec §4.2) is the same kind of
+		// refusal; verdictOf also names it, so it is stale through either
+		// arm, and named here beside its kin. errStaleLink (settings spec
+		// §4.3 rule 3) is a held wake refusing, before its record and its
+		// exec, an identity that is not its target: a planned wake's boot
+		// never ran either.
 		return stepStale
 	}
 	return stepFailed
@@ -194,7 +201,15 @@ const (
 //     (cgroup.ErrKilledCgroupKept, amadan #272, Task 19): it refuses before
 //     it builds the command, so nothing ran, and the condition is the box's;
 //   - root refusing the nested staged executable (instancectl.ErrStagedExe,
-//     Task 9): it validates before it mounts or starts anything.
+//     Task 9): it validates before it mounts or starts anything;
+//   - a build state that could not be written before the exec
+//     (errBuildStateUnwritten, settings spec §4.2). Unlike
+//     ErrBuildNotPublished it is a new sentinel, so naming it here changes
+//     nothing main did: a worker respawn it refuses logs a refusal, not
+//     "failed to respawn" and a member error event, and the sweep asks
+//     again; a ReplaceWorker attempt it refuses is abandoned and restores
+//     the build it replaced at once (its veto switch names this sentinel
+//     before the NoOwnership case), since nothing of the attempt ran.
 //
 // errSwapStopped (the barrier's cancel, from memberCurrentLocked) is
 // NoOwnership too: the entry is stopping, so nothing may spawn for it.
@@ -217,7 +232,8 @@ func verdictOf(err error) gateVerdict {
 		errors.Is(err, ErrStrictRequired), errors.Is(err, ErrStrictGroupInUse), errors.Is(err, ErrStrictCleanupPending),
 		errors.Is(err, ErrClaimIsolationUnavailable), errors.Is(err, cgroup.ErrLegacyParentPopulated),
 		errors.Is(err, cgroup.ErrKilledCgroupKept),
-		errors.Is(err, errUnitNoGens), errors.Is(err, errSwapNoGens), errors.Is(err, instancectl.ErrStagedExe):
+		errors.Is(err, errUnitNoGens), errors.Is(err, errSwapNoGens), errors.Is(err, instancectl.ErrStagedExe),
+		errors.Is(err, errBuildStateUnwritten):
 		return gateNoOwnership
 	}
 	return gateProceed
@@ -358,6 +374,12 @@ func (a *Service) genHealthy(ctx context.Context, g Gen) error {
 func (a *Service) spawnSuccessor(ctx context.Context, gb SwapBackend, e *actEntry, rt registry.Route, work hostwrite.Work, g Gen, gate func() error) (Gen, Proc, error) {
 	if hostwrite.Legacy(work) {
 		if err := gate(); err != nil {
+			return g, nil, err
+		}
+		// Settings spec §4.2: the successor's build is recorded before it
+		// runs against the data, under the incumbent's lease. A refusal is
+		// abandonment (classifyStep), never the build's failure.
+		if err := a.recordBuild(ctx, rt.Host, g.Build); err != nil {
 			return g, nil, err
 		}
 		return gb.StartStaged(withExecGate(ctx, gate), rt, g)

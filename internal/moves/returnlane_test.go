@@ -41,7 +41,7 @@ func TestReturnSealOfTheStoppedSnapshot(t *testing.T) {
 	until := at.Add(40 * time.Minute)
 	snap := SealedObject{Key: ReturnLane(rlHost, rlRB) + "replica/0009/" + ltx.FormatFilename(1, 9), VersionID: "v1", Size: ltx.HeaderSize + 4096}
 	files, timers := returnFiles()
-	s := ReturnSeal(9, []SealedObject{snap}, files, timers, at, until)
+	s := ReturnSeal(9, []SealedObject{snap}, files, timers, nil, at, until)
 	if s.V != SealVersion || s.N != 9 || !s.FromDB || !s.SrcCovered || !s.SealedAt.Equal(at) || !s.Bound().Equal(until) {
 		t.Fatalf("seal %+v", s)
 	}
@@ -70,7 +70,7 @@ func TestReturnSealAsGivenTakesManyReplicaObjects(t *testing.T) {
 		{Key: lane + "replica/0009/" + ltx.FormatFilename(1, 2), VersionID: "v5", Size: ltx.HeaderSize + 10},
 	}
 	files, timers := returnFiles()
-	s := ReturnSeal(3, replica, files, timers, at, at.Add(time.Hour))
+	s := ReturnSeal(3, replica, files, timers, nil, at, at.Add(time.Hour))
 	if err := s.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestReturnSealAsGivenTakesManyReplicaObjects(t *testing.T) {
 		t.Fatalf("ReturnSeal sorted the caller's slice: %+v", replica)
 	}
 	// A bound before the seal pins nothing: Validate refuses it.
-	if err := ReturnSeal(3, replica, files, timers, at, at.Add(-time.Second)).Validate(); !errors.Is(err, ErrBadSeal) {
+	if err := ReturnSeal(3, replica, files, timers, nil, at, at.Add(-time.Second)).Validate(); !errors.Is(err, ErrBadSeal) {
 		t.Fatalf("a bound before the seal: %v", err)
 	}
 }

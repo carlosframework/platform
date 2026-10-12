@@ -56,6 +56,7 @@ type remoteRequest struct {
 	Health         string
 	Steering       string
 	UpdateSettings string
+	BuildState     string
 	Replicas       string
 	Replica        bool
 	Hash           string
@@ -233,6 +234,8 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.SetSteering(q.Host, q.Steering)
 	case "SetUpdateSettings":
 		err = r.SetUpdateSettings(q.Host, q.UpdateSettings)
+	case "SetBuildState":
+		err = r.SetBuildState(q.Host, q.BuildState)
 	case "SetReplicas":
 		err = r.SetReplicas(q.Host, q.Replicas)
 	case "SetReplica":

@@ -1615,3 +1615,108 @@ func TestCollectBoxCarriesTheConfigGuardBypass(t *testing.T) {
 		t.Errorf("a box in the normal mode attached metrics: %+v", quiet.Metrics)
 	}
 }
+
+// TestCollectBoxCarriesBuildStates (settings spec rev 11 §4.4): a box names
+// the build-state builds of the instances it hosts in its private Metrics
+// block, so the housekeeper can protect them. The hostnames and builds never
+// reach the public fleet.json, and a box with none carries no key at all.
+func TestCollectBoxCarriesBuildStates(t *testing.T) {
+	pins := map[string]status.BuildStatePins{
+		"held-secret.example.com": {Account: "bab", App: "km", Builds: []string{"v1-secret-build", "v2-secret-build"}, Complete: true},
+	}
+	routes := []registry.Route{{Host: "held-secret.example.com", Kind: "instance", Hibernate: true}}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m", BuildStates: pins}, time.Now())
+	if b.Metrics == nil {
+		t.Fatal("metrics block missing: build states alone should attach it")
+	}
+	if got := b.Metrics.BuildStates; !reflect.DeepEqual(got, pins) {
+		t.Fatalf("build_states = %+v, want %+v", got, pins)
+	}
+
+	s := teststore(t)
+	ctx := context.Background()
+	if err := status.WriteBox(ctx, s, b); err != nil {
+		t.Fatal(err)
+	}
+	boxes, complete, err := status.LoadBoxesComplete(ctx, s)
+	if err != nil || !complete || len(boxes) != 1 || boxes[0].Metrics == nil || !reflect.DeepEqual(boxes[0].Metrics.BuildStates, pins) {
+		t.Fatalf("read back %+v, %v, %v; want the build states", boxes, complete, err)
+	}
+	f, err := status.BuildFleet(ctx, s, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fj, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, needle := range []string{"held-secret.example.com", "v1-secret-build", "build_states"} {
+		if strings.Contains(string(fj), needle) {
+			t.Errorf("fleet.json leaked %q: %s", needle, fj)
+		}
+	}
+
+	raw, _ := json.Marshal(status.CollectBox(routes, status.Probes{MachineID: "m", MemTotalBytes: new(int64)}, time.Now()))
+	if strings.Contains(string(raw), "build_states") {
+		t.Errorf("a box with no build states publishes build_states: %s", raw)
+	}
+}
+
+// A box that could not collect its build states says so (Astra I2 #5): the
+// error alone attaches the Metrics block, so the housekeeper reads "could not
+// collect", never an absent map it might take for "nothing to protect".
+func TestCollectBoxCarriesABuildStatesFailure(t *testing.T) {
+	b := status.CollectBox(nil, status.Probes{MachineID: "m", BuildStatesErr: "listing routes for build states: database is locked"}, time.Now())
+	if b.Metrics == nil || b.Metrics.BuildStatesErr != "listing routes for build states: database is locked" {
+		t.Fatalf("metrics = %+v, want the collection failure", b.Metrics)
+	}
+	raw, _ := json.Marshal(b)
+	if !strings.Contains(string(raw), `"build_states_err"`) {
+		t.Fatalf("the failure is not published: %s", raw)
+	}
+}
+
+// TestCollectBoxCarriesTheUpdateSettingsProtocolAndDecisions (settings spec
+// §4.3, §4.4): a box that enforces update settings says so, and names root's
+// last decision per instance in the private Metrics block. The protocol alone
+// attaches the block (the console reads it to lift its refusal); the hosts
+// and builds never reach the public fleet.json.
+func TestCollectBoxCarriesTheUpdateSettingsProtocolAndDecisions(t *testing.T) {
+	routes := []registry.Route{{Host: "decided-secret.example.com", Kind: "instance", Hibernate: true}}
+	only := status.CollectBox(routes, status.Probes{MachineID: "m", UpdateSettings: status.UpdateSettingsProtocol}, time.Now())
+	if only.Metrics == nil || only.Metrics.UpdateSettings != status.UpdateSettingsProtocol {
+		t.Fatalf("metrics = %+v, want the protocol alone to attach the block", only.Metrics)
+	}
+	raw, _ := json.Marshal(only)
+	if strings.Contains(string(raw), `"updates"`) {
+		t.Errorf("a box with no decisions publishes updates: %s", raw)
+	}
+
+	two := 2
+	ups := map[string]status.HostUpdates{
+		"decided-secret.example.com": {Desired: "v-secret-desired", Reason: "major", Detail: "v1", Baking: "v-secret-baking", Major: &two, Pending: 3, Completed: 2, CompletedFailed: true},
+	}
+	b := status.CollectBox(routes, status.Probes{MachineID: "m", Updates: ups}, time.Now())
+	if b.Metrics == nil || !reflect.DeepEqual(b.Metrics.Updates, ups) {
+		t.Fatalf("updates = %+v, want %+v", b.Metrics, ups)
+	}
+	s := teststore(t)
+	ctx := context.Background()
+	if err := status.WriteBox(ctx, s, b); err != nil {
+		t.Fatal(err)
+	}
+	boxes, complete, err := status.LoadBoxesComplete(ctx, s)
+	if err != nil || !complete || len(boxes) != 1 || boxes[0].Metrics == nil || !reflect.DeepEqual(boxes[0].Metrics.Updates, ups) {
+		t.Fatalf("read back %+v, %v, %v; want the decisions", boxes, complete, err)
+	}
+	f, err := status.BuildFleet(ctx, s, routes, time.Now(), 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fj, _ := json.Marshal(f)
+	for _, needle := range []string{"decided-secret.example.com", "v-secret-desired", "v-secret-baking", `"updates"`, "update_settings"} {
+		if strings.Contains(string(fj), needle) {
+			t.Errorf("fleet.json leaked %q: %s", needle, fj)
+		}
+	}
+}

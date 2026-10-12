@@ -270,3 +270,126 @@ func TestSweepStagedVersionsKeepsTheGoodBuild(t *testing.T) {
 		t.Error("gone survived; nothing names it and it is older than the grace")
 	}
 }
+
+// settingsRow is an activator-managed instance with the given build-state
+// copy and update-settings columns.
+func settingsRow(host, buildState, settings string) registry.Route {
+	return registry.Route{Host: host, Kind: "instance", App: "blog", Account: "acct1", Hibernate: true, Socket: "/run/carlos/" + host + ".sock",
+		Version: "v9", BuildState: buildState, UpdateSettings: settings}
+}
+
+// Ruling R-T9-STORE: the box-local sweep keeps every build a build state
+// names (last_executed and a resolved request's T) and every pin, so a held
+// instance's staged recovery copy (EvidenceStaged) is never evicted.
+func TestSweepStagedVersionsKeepsBuildStateBuildsAndPins(t *testing.T) {
+	opt := t.TempDir()
+	for _, v := range []string{"v1", "v2", "v3", "v4", "v9"} {
+		stageSweepVersion(t, opt, "acct1", v, "blog", 48*time.Hour)
+	}
+	copyCol := release.BuildStateCopy{Known: true, Replica: true,
+		State: &release.BuildState{LastExecuted: "v1", Resolved: &release.ResolvedRequest{ID: 2, Target: "v2"}}}.Column()
+	reg := fakeLister{routes: []registry.Route{
+		settingsRow("a.example.com", copyCol, release.UpdateSettings{Updates: release.UpdatesManual, Channel: "stable"}.Column()),
+		settingsRow("b.example.com", release.BuildStateCopy{Known: true}.Column(), release.UpdateSettings{Updates: release.UpdatesAuto, Channel: "stable", Pin: "v3"}.Column()),
+	}}
+	sweepStagedVersions(reg, opt, noGenerations(t), 6*time.Hour, time.Now())
+	for _, v := range []string{"v1", "v2", "v3", "v9"} {
+		if !staged(t, opt, v) {
+			t.Errorf("%s was removed", v)
+		}
+	}
+	if staged(t, opt, "v4") {
+		t.Error("v4 survived; nothing names it")
+	}
+}
+
+// A copy that keeps its last known state after a failed refresh still pins
+// it: the build it names did not stop being the instance's.
+func TestSweepStagedVersionsKeepsALastKnownState(t *testing.T) {
+	opt := t.TempDir()
+	stageSweepVersion(t, opt, "acct1", "v1", "blog", 48*time.Hour)
+	col := release.BuildStateCopy{Known: true, ReadErr: "timeout", State: &release.BuildState{LastExecuted: "v1"}}.Column()
+	sweepStagedVersions(fakeLister{routes: []registry.Route{settingsRow("a.example.com", col, "")}}, opt, noGenerations(t), 6*time.Hour, time.Now())
+	if !staged(t, opt, "v1") {
+		t.Error("the last known last_executed was removed after a failed refresh")
+	}
+}
+
+// Astra round 1 finding 6: a held instance's copy that kept A after a failed
+// refresh is not a complete pin set. The durable state may name B since (a
+// recovery onto B on another box, then a return), and B's staged copy here is
+// its only recovery copy, named by no live link, column or generation. The
+// sweep deletes nothing, and so keeps A too. A default-settings row's failed
+// refresh holds nothing on its last_executed, so it does not stop the sweep.
+func TestSweepStagedVersionsRefusesAHeldCopyWithAReadError(t *testing.T) {
+	opt := t.TempDir()
+	for _, v := range []string{"A", "B", "v9"} {
+		stageSweepVersion(t, opt, "acct1", v, "blog", 48*time.Hour)
+	}
+	manual := release.UpdateSettings{Updates: release.UpdatesManual, Channel: "stable"}.Column()
+	col := release.BuildStateCopy{Known: true, Replica: true, ReadErr: "s3: timeout", State: &release.BuildState{LastExecuted: "A"}}.Column()
+	sweepStagedVersions(fakeLister{routes: []registry.Route{settingsRow("a.example.com", col, manual)}}, opt, noGenerations(t), 6*time.Hour, time.Now())
+	for _, v := range []string{"A", "B"} {
+		if !staged(t, opt, v) {
+			t.Errorf("%s was removed: the sweep ran on a held copy whose last refresh failed", v)
+		}
+	}
+	opt = t.TempDir()
+	for _, v := range []string{"A", "B", "v9"} {
+		stageSweepVersion(t, opt, "acct1", v, "blog", 48*time.Hour)
+	}
+	sweepStagedVersions(fakeLister{routes: []registry.Route{settingsRow("a.example.com", col, "")}}, opt, noGenerations(t), 6*time.Hour, time.Now())
+	if !staged(t, opt, "A") || staged(t, opt, "B") {
+		t.Errorf("default settings: A staged %v, B staged %v; want A kept (named) and B swept", staged(t, opt, "A"), staged(t, opt, "B"))
+	}
+}
+
+// Any column the sweep cannot read is an incomplete pin set: an unparseable
+// build-state copy or update-settings column, or a held instance whose build
+// state is not read yet (its last_executed is unknown). Delete nothing.
+func TestSweepStagedVersionsDeletesNothingWhenSettingsPinsAreUnknown(t *testing.T) {
+	manual := release.UpdateSettings{Updates: release.UpdatesManual, Channel: "stable"}.Column()
+	cases := map[string]registry.Route{
+		"unparseable build state":     settingsRow("a.example.com", "{", ""),
+		"unparseable update settings": settingsRow("a.example.com", "", "{"),
+		"held, build state unread":    settingsRow("a.example.com", "", manual),
+		"pinned, build state unread":  settingsRow("a.example.com", "", release.UpdateSettings{Updates: release.UpdatesAuto, Channel: "stable", Pin: "v1"}.Column()),
+	}
+	for name, rt := range cases {
+		t.Run(name, func(t *testing.T) {
+			opt := t.TempDir()
+			stageSweepVersion(t, opt, "acct1", "v1", "blog", 48*time.Hour)
+			sweepStagedVersions(fakeLister{routes: []registry.Route{rt}}, opt, noGenerations(t), 6*time.Hour, time.Now())
+			if !staged(t, opt, "v1") {
+				t.Error("swept with a pin set it could not complete")
+			}
+		})
+	}
+	// Rows whose unread copy says nothing the sweep needs: default settings
+	// (nothing is held on its last_executed), and rows keepsBuildState never
+	// refreshes, a named unit or the platform's own row, whatever settings
+	// an app policy gives them (their copy stays unread forever). The sweep
+	// goes on.
+	unit := settingsRow("u.example.com", "", manual)
+	unit.Unit = "blog.service"
+	platform := settingsRow("p.example.com", "", manual)
+	platform.Platform = true
+	worker := settingsRow("w.example.com", "", manual)
+	worker.Kind, worker.Hibernate = "sidecar", false
+	goesOn := map[string]registry.Route{
+		"worker, settings set": worker,
+		"default settings":     settingsRow("a.example.com", "", ""),
+		"named unit, held":     unit,
+		"platform row, held":   platform,
+	}
+	for name, rt := range goesOn {
+		t.Run(name, func(t *testing.T) {
+			opt := t.TempDir()
+			stageSweepVersion(t, opt, "acct1", "v1", "blog", 48*time.Hour)
+			sweepStagedVersions(fakeLister{routes: []registry.Route{rt}}, opt, noGenerations(t), 6*time.Hour, time.Now())
+			if staged(t, opt, "v1") {
+				t.Error("a row whose unread copy pins nothing stopped the sweep")
+			}
+		})
+	}
+}

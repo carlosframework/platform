@@ -93,6 +93,21 @@ func (f *fakeMoveMirror) setVersion(bucket, key, ver string) {
 		f.vers = map[string]string{}
 	}
 	f.vers[bucket+"/"+key] = ver
+	if f.keepHistory {
+		if f.history == nil {
+			f.history = map[string]fakeMoveObject{}
+		}
+		f.history[bucket+"/"+key+"@"+ver] = f.buckets[bucket][key]
+	}
+}
+
+// older is a non-current version of bucket/key the fake kept (keepHistory),
+// as a versioned bucket keeps every version a later write superseded.
+func (f *fakeMoveMirror) older(bucket, key, ver string) (fakeMoveObject, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	o, ok := f.history[bucket+"/"+key+"@"+ver]
+	return o, ok && f.keepHistory
 }
 
 func (f *fakeMoveMirror) versionOf(bucket, key string) string {
@@ -192,6 +207,9 @@ func (v *fakeVersioned) GetVersion(_ context.Context, bucket, key, versionID str
 	}
 	o, ok := v.f.buckets[bucket][key]
 	if !ok || versionID == "" || v.versionID(bucket, key) != versionID {
+		if old, kept := v.f.older(bucket, key, versionID); kept && versionID != "" {
+			return []byte(old.body), nil
+		}
 		return nil, lease.ErrMirrorNotFound
 	}
 	return []byte(o.body), nil
@@ -214,7 +232,11 @@ func (v *fakeVersioned) CopyVersion(_ context.Context, srcBucket, srcKey, srcVer
 	}
 	o, ok := v.f.buckets[srcBucket][srcKey]
 	if !ok || srcVersionID == "" || v.versionID(srcBucket, srcKey) != srcVersionID {
-		return "", "", lease.ErrMirrorNotFound
+		old, kept := v.f.older(srcBucket, srcKey, srcVersionID)
+		if !kept || srcVersionID == "" {
+			return "", "", lease.ErrMirrorNotFound
+		}
+		o = old
 	}
 	if _, exists := v.f.buckets[dstBucket][dstKey]; exists && createOnly {
 		return "", "", lease.ErrDestinationExists

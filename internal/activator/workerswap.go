@@ -121,6 +121,16 @@ func (a *Service) ReplaceWorker(ctx context.Context, at Attempt, fallback *relea
 		// spawns, a restore included, and the entry stops through the
 		// sweep's lease-loss path.
 		switch {
+		case errors.Is(veto, errBuildStateUnwritten) && !executed:
+			// The attempt's build state could not be written, so its
+			// exec was refused (settings spec §4.2): nothing of it ran,
+			// and ownership is intact. verdictOf reads it as NoOwnership
+			// (so a plain respawn logs a refusal), but here the replaced
+			// build comes back at once, as for an unpublished build (the
+			// incarnation-unchanged arm below). Its restore records its
+			// own build first, and a refusal there leaves the dead child
+			// to the sweep's crash restart.
+			a.restoreLocked(e, prev)
 		case verdictOf(veto) != gateSuperseded:
 		case executed && at.Mode == ModeHold:
 			// A hold build that was exec'd may have migrated the database,

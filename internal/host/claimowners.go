@@ -20,6 +20,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // ClaimKindOwners is one family of op kinds' input, admission and
@@ -107,7 +108,11 @@ type ClaimServingLaunch struct {
 	ExecutableSHA256 string
 	Args, Env        []string
 	Version          string
-	Limit            cgroup.Limit
+	// Staged is the file ExecutableSHA256 hashes and the version it is
+	// staged under, from one resolution of the live link
+	// (activator.ClaimLaunchSnapshot.Staged).
+	Staged release.StagedIdentity
+	Limit  cgroup.Limit
 	// Roles are the processes the real start spawns: "main", plus "seed"
 	// and "sidecar" when the route carries them. Nil means main alone.
 	Roles []string
@@ -413,7 +418,7 @@ func (s *claimServingOwners) Select(ctx context.Context, rt registry.Route, o ho
 	if len(roles) == 0 {
 		roles = []string{"main"}
 	}
-	in := ClaimLaunchInputs{Roles: roles, Identity: l.Identity, Executable: l.Executable, ExecutableSHA256: l.ExecutableSHA256, Args: append([]string(nil), l.Args...), Env: append([]string(nil), l.Env...), DBPath: rt.DBPath, Version: l.Version, Limit: l.Limit,
+	in := ClaimLaunchInputs{Roles: roles, Identity: l.Identity, Executable: l.Executable, ExecutableSHA256: l.ExecutableSHA256, Args: append([]string(nil), l.Args...), Env: append([]string(nil), l.Env...), DBPath: rt.DBPath, Version: l.Version, Staged: l.Staged, Limit: l.Limit,
 		Admission: hostclaim.Admission{ObservedSession: h.Session, ObservedGeneration: h.Generation, Box: s.Box, Mode: "cold", NewGeneration: generation, Region: s.Region}}
 	if claimEmptyBootstrap(h) {
 		in.Empty = true

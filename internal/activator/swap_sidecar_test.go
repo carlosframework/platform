@@ -50,8 +50,12 @@ func (f *swapFixture) generationSwitched() bool {
 	return g.N != f.incumbent.N
 }
 
-// Flag off: every legacy sidecar spawn (the wake tail and the supervisor)
-// goes through StartSidecar and the live link, as today.
+// Flag off, on a backend that cannot pin an executable (the fixture never
+// opts into the identity capability, as a unit row's backend has none): a
+// generation with no staged file starts its legacy sidecar (the wake tail
+// and the supervisor) through StartSidecar and the live link, as before.
+// A generation that names its file runs it whatever the flag (ruling
+// R-EXEC-SIDECAR; TestLegacySidecarOwnershipCheckRunsWithSwapOff).
 func TestLegacySidecarUsesTheLiveLinkWithSwapOff(t *testing.T) {
 	f := newSwapFixture(t)
 	f.a.gens = false
@@ -76,8 +80,9 @@ func TestLegacySidecarUsesTheLiveLinkWithSwapOff(t *testing.T) {
 // changes against today, called directly so no earlier sweep check masks it:
 // a host that does not own itself (fenced, shutting down, lease lost, no
 // longer the host's entry) gets NO co-spawned sidecar, where today's
-// StartSidecar would have spawned one. A host that owns itself gets the
-// live-link sidecar exactly as before, and StartSidecarGen is never used.
+// StartSidecar would have spawned one. A host that owns itself gets its
+// sidecar on the generation's own staged file, with the flag off too
+// (ruling R-EXEC-SIDECAR, settings Task 5c), never the live link.
 func TestLegacySidecarOwnershipCheckRunsWithSwapOff(t *testing.T) {
 	f := newSwapFixture(t)
 	f.a.gens = false
@@ -88,16 +93,16 @@ func TestLegacySidecarOwnershipCheckRunsWithSwapOff(t *testing.T) {
 	f.a.mu.Unlock()
 	rep := f.b.lastRep()
 
-	// Owned: today's spawn, through the live link.
+	// Owned: the generation's recorded file, by path.
 	sc, err := f.a.startSidecar(context.Background(), e, rt, f.incumbent, false)
 	if err != nil || sc == nil {
-		t.Fatalf("an owned host's sidecar = %v, %v; want the live-link spawn", sc, err)
+		t.Fatalf("an owned host's sidecar = %v, %v; want the generation's spawn", sc, err)
 	}
-	if got := f.b.sidecarStartCount(); got != 1 {
-		t.Fatalf("StartSidecar calls = %d, want 1", got)
+	if paths := f.b.sidecarGenPaths(); len(paths) != 1 || paths[0] != f.incumbent.StagedPath {
+		t.Fatalf("StartSidecarGen paths = %v, want the generation's %q", paths, f.incumbent.StagedPath)
 	}
-	if paths := f.b.sidecarGenPaths(); len(paths) != 0 {
-		t.Fatalf("StartSidecarGen ran with swaps off: %v", paths)
+	if got := f.b.sidecarStartCount(); got != 0 {
+		t.Fatalf("StartSidecar (live link) calls = %d, want none", got)
 	}
 
 	refused := func(name string, arm, disarm func(), want error) {
@@ -108,8 +113,8 @@ func TestLegacySidecarOwnershipCheckRunsWithSwapOff(t *testing.T) {
 		if !errors.Is(err, want) || sc != nil {
 			t.Fatalf("%s: startSidecar = %v, %v; want %v and no process", name, sc, err, want)
 		}
-		if got := f.b.sidecarStartCount(); got != 1 {
-			t.Fatalf("%s: StartSidecar calls = %d, want 1 (none beside a host that does not own itself)", name, got)
+		if got := len(f.b.sidecarGenPaths()); got != 1 || f.b.sidecarStartCount() != 0 {
+			t.Fatalf("%s: sidecar spawns = %d (live link %d), want 1 (none beside a host that does not own itself)", name, got, f.b.sidecarStartCount())
 		}
 	}
 	refused("fenced",
@@ -129,8 +134,8 @@ func TestLegacySidecarOwnershipCheckRunsWithSwapOff(t *testing.T) {
 	if _, err := f.a.startSidecar(context.Background(), e, rt, f.incumbent, false); err != nil {
 		t.Fatalf("owned again: %v", err)
 	}
-	if got := f.b.sidecarStartCount(); got != 2 {
-		t.Fatalf("StartSidecar calls = %d, want 2", got)
+	if got := len(f.b.sidecarGenPaths()); got != 2 {
+		t.Fatalf("StartSidecarGen calls = %d, want 2", got)
 	}
 }
 

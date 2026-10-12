@@ -206,6 +206,9 @@ func (a ClaimAssembly) Build(ctx context.Context) (ClaimProviders, error) {
 	if wake == nil || wake.Read == nil || wake.Prerequisites == nil || wake.Admit == nil || wake.Prepare == nil || wake.StopForeign == nil || wake.FailedAdmission == nil {
 		return ClaimProviders{}, hostwrite.ErrUnavailable
 	}
+	// Where claimed wakes lease (writer.Bucket, a.Wake.LeaseRegion above):
+	// the agent's build-state store reads and writes beside that lease.
+	wake.Bucket, wake.LeaseRegion = actor.Bucket, actor.Cloud.Region
 	enrollment := claimRegionalEnrollment{identity: a.Identity, actor: actor}
 	authorize := func(ctx context.Context, o hostclaim.Observed, ob hostclaim.Obligation) error {
 		if err := enrollment.VerifyRegional(ctx, actor.Region, actor.Bucket, hostbox.RequestLimit); err != nil {

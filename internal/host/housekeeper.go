@@ -141,7 +141,10 @@ const (
 	// housekeeperSole: a CARLOS_DEPLOYMENT_DIR deployment. There is no
 	// bucket to hold a lock in, and a directory store is one box by
 	// construction, so this box IS the housekeeper — anything else would
-	// silently stop dev/test deployments pruning at all.
+	// silently stop dev/test deployments pruning at all. Such a deployment
+	// publishes no status, so retention reads this box's own build-state
+	// report in its place (settings spec rev 11 §4.4, ruling R-T9-SOLE):
+	// one box, so its own report is every box's.
 	housekeeperSole
 	// housekeeperElect: a bucket-backed platform box. Contend.
 	housekeeperElect

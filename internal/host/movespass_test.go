@@ -37,6 +37,12 @@ type fakeMoveMirror struct {
 	failGet  func(bucket, key string) error // a plain read that fails (the ledger, movescut_test.go)
 	versions int
 	vers     map[string]string
+	// keepHistory makes the fake keep every version a later write
+	// superseded, readable and copyable by its id, as a versioned bucket
+	// does (off by default: the fake's older tests read the current
+	// version only).
+	keepHistory bool
+	history     map[string]fakeMoveObject
 }
 
 type fakeMoveObject struct {
@@ -926,7 +932,7 @@ func TestArmMovesPassReadsTheReadyDelta(t *testing.T) {
 		{"lots", defaultMoveReadyDelta},
 	} {
 		t.Setenv("CARLOS_MOVE_READY_DELTA_BYTES", tc.raw)
-		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil, hostwrite.Config{}, ClaimProviders{}, nil)
+		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil, hostwrite.Config{}, ClaimProviders{}, nil, nil)
 		if got := armedMovesWorker.Load().cfg.ReadyDelta; got != tc.want {
 			t.Errorf("CARLOS_MOVE_READY_DELTA_BYTES=%q armed a bar of %d, want %d", tc.raw, got, tc.want)
 		}
@@ -945,7 +951,7 @@ func TestArmMovesPassReadsTheSwitch(t *testing.T) {
 		{"", false}, {"on", true}, {"1", true}, {"true", true}, {"off", false}, {"yes", false},
 	} {
 		t.Setenv(moves.SwitchEnv, tc.raw)
-		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil, hostwrite.Config{}, ClaimProviders{}, nil)
+		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, nil, hostwrite.Config{}, ClaimProviders{}, nil, nil)
 		if got := armedMovesWorker.Load().cfg.Enabled; got != tc.want {
 			t.Errorf("%s=%q armed Enabled=%v, want %v", moves.SwitchEnv, tc.raw, got, tc.want)
 		}

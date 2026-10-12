@@ -305,7 +305,10 @@ type verbShape struct {
 	tier  bool
 	gen   bool
 	kill  bool
-	exe   bool // a start verb: a generation's, or the legacy sidecar's, staged build
+	exe   bool // a start or seed verb: the staged build its unit binds
+	// seed is the /seed verb, which names no role: its unit is the seed
+	// unit, which may bind a staged build (settings spec §4.2).
+	seed bool
 }
 
 func parseRequest(r *http.Request, v verbShape) (request, error) {
@@ -366,11 +369,14 @@ func parseRequest(r *http.Request, v verbShape) (request, error) {
 			return request{}, errors.New("this verb takes no staged executable")
 		}
 		if x := q.Get("exe"); x != "" {
-			// A generation start, or the legacy sidecar (zero-downtime spec
-			// §7.5: it runs its instance's serving artifact). The original
-			// template's run unit keeps the live link.
-			if req.gen == 0 && req.role != RoleSidecar {
-				return request{}, errors.New("exe is only for a generation start or a sidecar")
+			// A generation start; the legacy sidecar (zero-downtime spec
+			// §7.5: it runs its instance's serving artifact); or the
+			// original template's run unit and the seed unit, which run
+			// the build a cold wake recorded (settings spec §4.2). Every
+			// one is validated before anything is laid out
+			// (refuseStagedExe).
+			if req.gen == 0 && !v.seed && req.role != RoleRun && req.role != RoleSidecar {
+				return request{}, errors.New("exe is only for a run, seed or sidecar unit, or a generation start")
 			}
 			req.exe = StagedExe{Path: x, Version: q.Get("version"), Digest: q.Get("digest")}
 		} else {
@@ -417,8 +423,9 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	unit := UnitName(req.role, req.host)
-	// A sidecar naming its generation's staged build is validated before
-	// anything is laid out, under the run unit's rule (validateStagedExe).
+	// A sidecar naming its generation's staged build, or a run unit naming
+	// the build its cold wake recorded, is validated before anything is
+	// laid out, under the generation rule (validateStagedExe).
 	if s.refuseStagedExe(w, req, unit) {
 		return
 	}
@@ -431,14 +438,19 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	if s.refuseStart(w, req.host, unit, func() error { return s.ensureHostExeAt(req.host, req.exe) }) {
 		return
 	}
-	// A sidecar start that names a staged build comes from a box with
-	// generations on, where the host slice is the generation parent (spec
-	// §7.3). A swap may have raised it to two tiers, and lowering it here
-	// would put both generations under one tier's limit. Its restore is the
-	// swap owner's, so a populated slice is left alone, exactly as startGen
-	// does; a cold slice still gets the tier. A start without exe (flag
-	// off) sets the tier as today.
-	if req.exe.Path != "" && s.slicePopulated(req.host) {
+	// A sidecar start names its instance's staged build with generations
+	// on or off (settings ruling R-EXEC-SIDECAR). With them on, the host
+	// slice is the generation parent (spec §7.3): a swap may have raised it
+	// to two tiers, and lowering it here would put both generations under
+	// one tier's limit. Its restore is the swap owner's, so a populated
+	// slice is left alone, exactly as startGen does; a cold slice still gets
+	// the tier. With them off, a populated slice was tiered by the
+	// instance's own run start of that same recorded build, so leaving it
+	// alone keeps the right tier too. A start without exe (a live-link
+	// sidecar) sets the tier as before. The exemption is the sidecar's
+	// alone: a run unit naming its recorded build starts a cold instance,
+	// and sets its tier as a run start always has.
+	if req.role == RoleSidecar && req.exe.Path != "" && s.slicePopulated(req.host) {
 		s.logf("instance-control: %s: slice populated, leaving its limit to the generation owner", req.host)
 	} else if err := s.setTier(ctx, req.host, req.tier); err != nil {
 		http.Error(w, "set-property: "+err.Error(), http.StatusBadGateway)
@@ -490,15 +502,23 @@ func parseShow(out string) map[string]string {
 // fields RemainAfterExit retains), then stop, then wait for the cgroup
 // to empty: a populated cgroup after the wait is still reported as a 502
 // naming the unit.
+//
+// A seed may name its executable (settings spec §4.2): the staged build
+// the wake recorded. Root validates it as it does a generation's (403 on
+// a refusal, before anything is laid out or started) and binds the host's
+// app mount to it. Without one the mount is the live link, as before.
 func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
-	req, err := parseRequest(r, verbShape{tier: true})
+	req, err := parseRequest(r, verbShape{tier: true, exe: true, seed: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	ctx := r.Context()
 	unit := UnitName(RoleSeed, req.host)
-	if s.refuseStart(w, req.host, unit, func() error { return s.ensureHostExe(req.host) }) {
+	if s.refuseStagedExe(w, req, unit) {
+		return
+	}
+	if s.refuseStart(w, req.host, unit, func() error { return s.ensureHostExeAt(req.host, req.exe) }) {
 		return
 	}
 	if err := s.setTier(ctx, req.host, req.tier); err != nil {

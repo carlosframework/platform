@@ -74,6 +74,18 @@ func sweepStagedVersions(reg routeLister, optDir, genPath string, grace time.Dur
 			pinned[r.GoodVersion] = true
 		}
 	}
+	// The builds the instances' settings and build states name (ruling
+	// R-T9-STORE): a held instance's recovery onto last_executed runs its
+	// staged copy here (EvidenceStaged), so that copy is spoken for however
+	// long ago it last ran.
+	settings, err := settingsPins(routes)
+	if err != nil {
+		log.Printf("adopt: staged-version sweep skipped: %v", err)
+		return
+	}
+	for v := range settings {
+		pinned[v] = true
+	}
 	// Every live or pending generation the agent published (spec §8.5,
 	// ruling R19 item 1): a worker's captured build stays pinned after the
 	// live link and the row have both moved on. Neither file present is no
@@ -111,4 +123,31 @@ func sweepStagedVersions(reg routeLister, optDir, genPath string, grace time.Dur
 // environment, the clock from the wall.
 func sweepStagedVersionsPass(reg routeLister) {
 	sweepStagedVersions(reg, release.OptDir(), release.GenerationsPath(dataDir()), versionSweepGrace(os.Getenv), time.Now())
+}
+
+// settingsPins is every build the rows' update settings and build-state
+// copies name: a pin, last_executed and a resolved request's T
+// (release.SettingsRefs, the reading the restaging pin set uses too). A copy
+// that kept its last known state after a failed refresh still names it. Any
+// row whose references are incomplete makes the whole set incomplete, so the
+// sweep deletes nothing: a column that does not parse, or a held instance
+// (settings other than default) whose build state is not read yet or whose
+// last refresh failed (ReadErr; Astra round 1 finding 6), whose
+// last_executed may name a build only its staged copy here still holds.
+// Version trees hold every app, so this refusal is box-wide. Only a row
+// whose copy the agent refreshes counts (release.BuildStateKept): one
+// keepsBuildState never selects (a named unit, the platform's own row)
+// stays unread forever and must not stop the sweep for good.
+func settingsPins(routes []registry.Route) (map[string]bool, error) {
+	out := map[string]bool{}
+	for _, r := range routes {
+		refs, err := release.SettingsRefs(r)
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range refs {
+			out[v] = true
+		}
+	}
+	return out, nil
 }

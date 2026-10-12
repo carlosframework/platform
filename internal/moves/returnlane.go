@@ -42,9 +42,10 @@ func ReturnLane(host, rbID string) string { return StagingPrefix(host, rbID) }
 // or every level file of the staged seal copied as given (J22). The lane is
 // built from the target's stopped state and covers it exactly, so FromDB
 // and SrcCovered are both true. leaseUntil is the staging lease's bound
-// when the last lane object was written. The caller's slices are copied.
-func ReturnSeal(n uint64, replicas []SealedObject, files, timers []SealedObject, now time.Time, leaseUntil time.Time) Seal {
-	return Seal{V: SealVersion, N: n, Replica: sortObjects(replicas), Files: sortObjects(files), Timers: sortObjects(timers),
+// when the last lane object was written. state is the lane's build state,
+// nil when the target had none. The caller's slices are copied.
+func ReturnSeal(n uint64, replicas []SealedObject, files, timers, state []SealedObject, now time.Time, leaseUntil time.Time) Seal {
+	return Seal{V: SealVersion, N: n, Replica: sortObjects(replicas), Files: sortObjects(files), Timers: sortObjects(timers), State: sortObjects(state),
 		SrcCovered: true, FromDB: true, SealedAt: now.UTC(), LeaseUntil: leaseUntil.UTC()}
 }
 

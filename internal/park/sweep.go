@@ -182,7 +182,7 @@ func Decide(obs hostclaim.Observed, v View, versions []lease.ObjectVersion, lega
 			if liveErr != nil {
 				continue
 			}
-			if x.Key == v.Marker.Key || v.Pinned[ref(x)] {
+			if x.Key == v.Marker.Key || isBuildState(c.Holder.Location, x.Key) || v.Pinned[ref(x)] {
 				continue
 			}
 			g, ok := v.GenerationOf(ref(x))
@@ -239,7 +239,10 @@ func parkedGenerations(c *hostclaim.Claim, v View, chores []hostclaim.Obligation
 			continue
 		}
 		for _, x := range versions {
-			if !strings.HasPrefix(x.Key, c.Holder.Location+"/") || isLock(c.Host, o.Park.Location, x.Key) || x.Key == v.Marker.Key {
+			// The holder location's build state belongs to no generation
+			// (ruling R-PARK), so it names none parked, whichever region
+			// parked it.
+			if !strings.HasPrefix(x.Key, c.Holder.Location+"/") || isLock(c.Host, o.Park.Location, x.Key) || x.Key == v.Marker.Key || isBuildState(c.Holder.Location, x.Key) {
 				continue
 			}
 			inScope, err := scopeContains(c.Host, o.Park.Location, x.Key)

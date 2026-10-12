@@ -84,8 +84,9 @@ func (s *Server) ValidateStagedExe(host string, x StagedExe) error {
 
 // refuseStagedExe answers 403 for a start whose staged executable root
 // cannot vouch for, and reports whether it did. A request that names none
-// is not refused here. It is the one place both start paths (a generation's
-// and the legacy sidecar's) validate, before anything is laid out.
+// is not refused here. It is the one place every path that binds a staged
+// build validates (a generation's start; the original run, seed and
+// sidecar units), before anything is laid out.
 func (s *Server) refuseStagedExe(w http.ResponseWriter, req request, unit string) bool {
 	if req.exe.Path == "" {
 		return false
@@ -110,8 +111,9 @@ func (s *Server) ensureGenExeAt(host string, n uint64, x StagedExe) error {
 
 // ensureHostExeAt lays out the host's own executable mount (the one the
 // original templates bind: <ExeRoot>/<id>/app). It points at a validated
-// staged build when x names one, which only a legacy sidecar's start does,
-// and at the live link otherwise (ensureHostExe).
+// staged build when x names one (a legacy sidecar's start, or a run or seed
+// unit running the build its cold wake recorded), and at the live link
+// otherwise (ensureHostExe).
 func (s *Server) ensureHostExeAt(host string, x StagedExe) error {
 	if x.Path == "" {
 		return s.ensureHostExe(host)

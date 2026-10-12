@@ -13,6 +13,7 @@ import (
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/park"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // The installer's park and lease adapters (moves spec §6.4, §7.6), shared by
@@ -119,6 +120,18 @@ func landingGenerationOf(location, key string) (string, bool) {
 		return "", true
 	}
 	return "", false
+}
+
+// movesHolderBuildState reports whether key is the build state beside the
+// lease at the live holder location (release.BuildStateKey; ruling
+// R-PARK): the marker's twin, live state that belongs to no generation.
+// A caller passes it over exactly where it passes over the marker at that
+// location, before classifying (landingGenerationOf stays strict). The
+// same file name anywhere else (a retired location, a moves lane, under a
+// generation) is not it. TestMovesHolderBuildStateMatchesTheEngine keeps
+// it in step with the park engine.
+func movesHolderBuildState(location, key string) bool {
+	return key == release.BuildStateKey(strings.TrimSuffix(location, "/"))
 }
 
 func isHexString(s string) bool {

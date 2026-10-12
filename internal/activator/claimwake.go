@@ -18,6 +18,7 @@ import (
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 var ErrAttemptOver = moves.ErrAttemptOver
@@ -44,7 +45,9 @@ type StartPolicy struct {
 	// Fallback is a first wake's good build (zero-downtime spec §8.2), set
 	// only beside Pin, by plan 5's planner. It is honoured once the isolated
 	// launch opens; on this base the launch refuses before anything runs
-	// (stepStale), so there is nothing to fall back from.
+	// (stepStale), so there is nothing to fall back from. Any fallback arm
+	// added later must record its build first (recordBuild, settings spec
+	// §4.2; ruling R-EXEC-CLAIMFALLBACK).
 	Fallback *Gen
 	// HealthBy, when set, caps the pinned start's Ready window: a first
 	// wake's health check ends at the earlier of Window and HealthBy (spec
@@ -59,6 +62,12 @@ type StartPolicy struct {
 	// WakePlan.Check) for the pin about to exec. startAdmitted runs it
 	// beside Gate, at every exec.
 	PinCheck func(pin Gen) error
+	// Held is a held instance's target (settings spec §4.3 rule 3), "" when
+	// the wake is not held. startAdmitted's before hook refuses a start
+	// whose hashed build is neither the target nor a planned wake's
+	// recovery boot (heldIdentityOK), before the record and the exec. The
+	// activator sets it; providers ignore it.
+	Held string
 }
 type startPolicy = StartPolicy
 
@@ -72,11 +81,16 @@ type ClaimRuntime struct {
 	RecoveryAttemptsReady func() bool
 	FailedAdmission       func(context.Context, hostclaim.Observed, error) error
 	Box                   string
-	Read                  func(context.Context, string) (hostclaim.Observed, error)
-	StopForeign           func(context.Context, string) error
-	Prerequisites         func(context.Context, registry.Route, hostclaim.Observed, startPolicy) error
-	Admit                 func(context.Context, registry.Route, hostclaim.Observed, startPolicy) (hostclaim.Observed, error)
-	Prepare               func(context.Context, registry.Route, hostclaim.Observed, startPolicy) (ClaimStart, error)
+	// Bucket and LeaseRegion are the claim actor's bucket and the region its
+	// leases sign for: a claimed wake leases Holder.Location there, and the
+	// instance's build-state.json sits beside that lease (settings spec
+	// §4.2, ruling R-CLAIMPREFIX).
+	Bucket, LeaseRegion string
+	Read                func(context.Context, string) (hostclaim.Observed, error)
+	StopForeign         func(context.Context, string) error
+	Prerequisites       func(context.Context, registry.Route, hostclaim.Observed, startPolicy) error
+	Admit               func(context.Context, registry.Route, hostclaim.Observed, startPolicy) (hostclaim.Observed, error)
+	Prepare             func(context.Context, registry.Route, hostclaim.Observed, startPolicy) (ClaimStart, error)
 	// Pins reports that Prepare honours StartPolicy.Pin. A hold swap is
 	// refused on a claims-on box whose runtime does not, before anything
 	// stops.
@@ -118,6 +132,14 @@ type ClaimStart struct {
 	// Retain owns uncertain process or replica cleanup until it can be proved.
 	Retain  func(Proc, Rep, error)
 	Version string
+	// Staged is the file the launch hashed, from one resolution of the
+	// host's live link (SnapshotClaimLaunch): the version it is staged
+	// under, its path and its digest (ExecutableSHA256). Version is a
+	// separate read of the link, so a repoint between the two can make them
+	// disagree; startAdmitted records Staged.Version, and refuses a start
+	// whose Staged.Version is not Version (settings spec §4.2, ruling
+	// R-EXEC-CLAIMVERSION).
+	Staged release.StagedIdentity
 	// Gen is what the provider bound. startAdmitted refuses a start whose
 	// number, socket or control socket is not StartPolicy.Gen's.
 	Gen Gen
@@ -198,6 +220,33 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 		}
 		rt = *fresh
 	}
+	// The held wake check (settings spec §4.3 rule 3), as doWake's step
+	// 0.65, before planning and before the admission. Never for a hold's
+	// pinned wake (e.pinCheck: the swap chose its build; planned claimed
+	// wakes set e.pin too, below, so e.pin alone does not say "hold"), and
+	// never for a moves probe, which runs the landing's prepared build under
+	// its own policy. The launcher execs the claim inputs' file, so a
+	// retained copy cannot be injected here (direct false): a target not
+	// installed is asked of root and waited for, and the row re-read. The
+	// launch's before hook refuses a hashed build that is not the target
+	// (StartPolicy.Held).
+	var held string
+	if e.pinCheck == nil && probe == nil && e.recoveryPolicy == nil {
+		held, _, err = a.wakeCheck(ctx, rt.Host, false)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", rt.Host, err)
+		}
+		if held != "" && a.Routes != nil {
+			fresh, err := a.Routes.Get(e.host)
+			if err != nil {
+				return nil, err
+			}
+			if fresh == nil {
+				return nil, hostbox.ErrChanged
+			}
+			rt = *fresh
+		}
+	}
 	// Claimed wakes run plan 3's pinned start (StartPolicy.Pin) and get the
 	// same first-wake budget and fallback as an unclaimed wake (zero-downtime
 	// spec §8.2): firstWake extends the waiters' deadline in begin, and the
@@ -237,7 +286,7 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 			return nil, fmt.Errorf("%s: refusing to wake: %w", rt.Host, err)
 		}
 	}
-	policy := startPolicy{MaxStarts: 5, Window: 30 * time.Second, Pin: e.pin}
+	policy := startPolicy{MaxStarts: 5, Window: 30 * time.Second, Pin: e.pin, Held: held}
 	if e.recoveryPolicy != nil {
 		policy = *e.recoveryPolicy
 	} else if probe != nil {
@@ -376,6 +425,12 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 		// refused before Restore touches the database.
 		return hostwrite.ErrUnavailable
 	}
+	if err := a.claimedBuild(e.host, s); err != nil {
+		// The bytes the snapshot hashed are not the build the start names:
+		// nothing could record the build that would run. Refused before
+		// Restore touches the database, and no failed attempt of the build.
+		return err
+	}
 	if policy.Gen.N != 0 && !genMatches(policy.Gen, s.Gen) {
 		// The provider bound something other than the generation the
 		// activator chose: its handle would name a socket nobody serves.
@@ -435,6 +490,7 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 		// This hook runs after strict preparation and immediately before Start.
 		// Restore and materialization consume only the separate cut deadline.
 		reached := false // the exec hook ran: an error before it is the admission's (claimAdmission)
+		unrecorded := false
 		beforeStart := func() error {
 			reached = true
 			if policy.Gate != nil {
@@ -448,6 +504,50 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 				// The planner's selection gate for the build about to exec
 				// (plan 5): a failure recorded since planning holds it.
 				if err := policy.PinCheck(*policy.Pin); err != nil {
+					return err
+				}
+			}
+			// The build state names the build before it runs against the
+			// database (settings spec §4.2), beside the claimed lease's
+			// lock.json: the claim actor's bucket at Holder.Location, never
+			// the session's g-<gen>/ prefix (ruling R-CLAIMPREFIX). The file
+			// is already open and verified against its digest here
+			// (RoleLaunch.Start). Every exec records, a retry's included;
+			// the same build makes the write idempotent. Moves probes come
+			// through here too (ruling R-EXEC-PROBES).
+			//
+			// A held wake first checks the build the snapshot hashed
+			// (s.Staged, the version of the bytes opened; Task 5d) against
+			// its target (settings spec §4.3 rule 3, Astra I2 #4): root may
+			// have repointed between the wait and the snapshot. A refusal
+			// records nothing, and like a refused record it is terminal for
+			// this loop: no failed attempt, no retry (unrecorded).
+			if policy.Held != "" {
+				a.mu.Lock()
+				plan, route := e.plan, e.route
+				a.mu.Unlock()
+				if !heldIdentityOK(policy.Held, s.Staged, plan, route) {
+					unrecorded = true
+					log.Printf("activator: %s not started: it is held on %s, and the launch hashed %q (the live link moved after the check); the next wake checks again", e.host, policy.Held, s.Staged.Version)
+					return fmt.Errorf("%w: %s would run %q, wants %s", errStaleLink, e.host, s.Staged.Version, policy.Held)
+				}
+			}
+			at := WithBuildStateLocation(ctx, BuildStateLocation{Bucket: r.Bucket, Prefix: admitted.Claim.Holder.Location})
+			// A planned recovery boot records with the planner's selection
+			// (ruling R-PLANNED-RECOVERY), as doWake's step 2b does.
+			a.mu.Lock()
+			plan, route := e.plan, e.route
+			a.mu.Unlock()
+			at = withRecoverySelection(at, plan, route, s.Staged.Version)
+			if err := a.recordBuild(at, e.host, s.Staged.Version); err != nil {
+				unrecorded = true
+				return err
+			}
+			if policy.Gate != nil {
+				// Asked again after the record, as startSidecar does: a
+				// fence raised or a lease lost while the build state was
+				// written (the PUT) execs nothing (Task 12a).
+				if err := policy.Gate(); err != nil {
 					return err
 				}
 			}
@@ -470,6 +570,21 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 		p := newClaimProcessFor(cmd, prepared, s.RoleLauncher.Root != nil)
 		p.settle = settled
 		p.bindProducer(producer)
+		if unrecorded {
+			// A refused record, or a held wake's refused identity, ran
+			// nothing of the build (ruling R-EXEC-CLAIMRETRY): no failed
+			// attempt is written (s.Failed), and the loop does not retry it.
+			// The wake fails as fenced (memberSafeWakeReason).
+			cleanup, cancelCleanup := context.WithTimeout(context.Background(), 10*time.Second)
+			cleanErr := p.Stop(cleanup)
+			cancelCleanup()
+			if cleanErr != nil {
+				s.Retain(p, rep, errors.Join(startErr, cleanErr))
+				retained = true
+				return errors.Join(startErr, cleanErr)
+			}
+			return startErr
+		}
 		if startErr == nil {
 			deadline := time.Now().Add(policy.Window)
 			if policy.Probe {
@@ -520,6 +635,20 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 				g.Build = s.Version
 				if policy.Pin != nil {
 					g.StagedPath, g.Digest, g.Demand = policy.Pin.StagedPath, policy.Pin.Digest, policy.Pin.Demand
+				}
+			}
+			if (policy.Pin == nil || g.N == 0) && s.Staged.StagedPath != "" && s.Staged.Digest != "" && s.Staged.Version == s.Version {
+				// The file this start ran (the hashed resolution of the
+				// live link), so a legacy sidecar restart runs that file
+				// by path, never whatever the link names by then (Task
+				// 5d; ruling R-EXEC-SIDECAR). With no number, wake()
+				// keeps it on the canonical handle it gives this start.
+				// A pinned start with no number takes the same file: its
+				// version was checked against Pin.Build above, and
+				// s.Staged is what ran; the demand is the pin's (Task 12a).
+				g.Build, g.StagedPath, g.Digest = s.Version, s.Staged.StagedPath, s.Staged.Digest
+				if policy.Pin != nil {
+					g.Demand = policy.Pin.Demand
 				}
 			}
 			e.claimResult = &wokenInstance{proc: p, rep: rep, spawnVersion: s.Version, gen: g, stopOutcome: &stopObservation{}}

@@ -178,6 +178,39 @@ type Probes struct {
 	// ConfigGuard is "" in the normal mode and a words-only note when the
 	// config guard's explicit bypass is in effect on this box (amadan #213).
 	ConfigGuard string
+	// BuildStates is the build-state builds of the instances this box hosts
+	// (settings spec rev 11 §4.4), and BuildStatesErr says the box could not
+	// collect them. Private Metrics only: they name hosts.
+	BuildStates    map[string]BuildStatePins
+	BuildStatesErr string
+	// UpdateSettings is the update-settings protocol this box enforces
+	// (BoxMetrics.UpdateSettings): UpdateSettingsProtocol, or 0 when the box
+	// cannot honour pin, manual and major. Updates is root's last decision per
+	// host. Private Metrics only: Updates names hosts and builds.
+	UpdateSettings int
+	Updates        map[string]HostUpdates
+}
+
+// HostUpdates is root's last update decision for one instance, for the
+// console's list and instance page (settings spec §4.3). Everything is
+// omitempty: a field root has nothing to say about is absent.
+type HostUpdates struct {
+	// Desired is the build root last chose for the instance, and Reason why
+	// it differs from the channel head (a release.TargetReason word). Detail
+	// is a build version when root names one (the major hold's head).
+	Desired string `json:"desired,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	Detail  string `json:"detail,omitempty"`
+	// Baking is the head a pending request waits on, reported beside Reason.
+	Baking string `json:"baking,omitempty"`
+	// Major is the instance's effective major hold, so a list can name one
+	// the instance inherits.
+	Major *int `json:"major,omitempty"`
+	// Pending is the install request not yet completed; Completed is the
+	// highest completed request; CompletedFailed says that one failed.
+	Pending         uint64 `json:"pending,omitempty"`
+	Completed       uint64 `json:"completed,omitempty"`
+	CompletedFailed bool   `json:"completed_failed,omitempty"`
 }
 
 // RowLayout is one instance-kind route's layout, as the box's layout pass
@@ -469,6 +502,23 @@ type BoxMetrics struct {
 	// binary that ignores them; the console refuses those settings until
 	// every box reports UpdateSettingsProtocol.
 	UpdateSettings int `json:"update_settings,omitempty"`
+	// BuildStates is, per instance this box hosts that keeps a build state,
+	// the builds that build state names: last_executed and a resolved
+	// request's target (settings spec rev 11 §4.4). The housekeeper protects
+	// them, because it cannot read the regional data buckets the objects
+	// live in. Host-keyed and private like RouteVersions; omitted when empty.
+	BuildStates map[string]BuildStatePins `json:"build_states,omitempty"`
+	// BuildStatesErr is set when this box could not collect BuildStates at
+	// all (its registry list failed). The housekeeper prunes nothing while a
+	// fresh report says so (Astra I2 #5): an absent map is never "nothing to
+	// protect".
+	BuildStatesErr string `json:"build_states_err,omitempty"`
+	// Updates is, per instance this box hosts that has non-default settings
+	// or a decision of root's, root's last decision (settings spec §4.3).
+	// Host-keyed and private like RouteVersions: it names hosts and builds,
+	// so it lives in this block and never reaches the public feed. Omitted
+	// when empty.
+	Updates map[string]HostUpdates `json:"updates,omitempty"`
 	// RouteVersions is host -> registry.Route.Version for every non-platform
 	// route this box carries with a Version the adopt pass has stamped
 	// (issue #78's staged_version chip) — a hostname-keyed map, which is
@@ -560,6 +610,17 @@ type BoxMetrics struct {
 // UpdateSettingsProtocol is the BoxMetrics.UpdateSettings a binary reports
 // once it applies update settings and protects the builds they name.
 const UpdateSettingsProtocol = 1
+
+// BuildStatePins is one instance's build-state builds in a box report.
+// Complete is false when this box could not read the instance's build state
+// (never read, a failed refresh, an unparseable copy): the housekeeper then
+// prunes nothing for the app (Astra I1 #6).
+type BuildStatePins struct {
+	Account  string   `json:"account"`
+	App      string   `json:"app"`
+	Builds   []string `json:"builds"`
+	Complete bool     `json:"complete"`
+}
 
 // AliasReading is one alias hostname's status as CollectBox saw it this
 // tick: Route is the route it points at (registry.RouteAlias.Host), DNSStatus
@@ -962,7 +1023,8 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
 		len(routeVersions) > 0 || len(routeServing) > 0 || len(aliasReadings) > 0 || len(p.Upstreams) > 0 ||
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
-		p.Alerts != nil || p.GeoIP != nil {
+		p.Alerts != nil || p.GeoIP != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
+		p.UpdateSettings != 0 || len(p.Updates) > 0 {
 		box.Metrics = &BoxMetrics{
 			ConsoleProcesses: p.ConsoleProcesses,
 			ActivationID:     p.ActivationID, ActivationComplete: p.ActivationComplete,
@@ -1000,6 +1062,11 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			ProofWaits:          append([]ProofWait(nil), p.ProofWaits...),
 			Rollout:             p.Rollout,
 			ConfigGuard:         p.ConfigGuard,
+			// The caller builds a fresh map every tick.
+			BuildStates:    p.BuildStates,
+			BuildStatesErr: p.BuildStatesErr,
+			UpdateSettings: p.UpdateSettings,
+			Updates:        p.Updates,
 		}
 	}
 

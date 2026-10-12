@@ -294,7 +294,7 @@ func (w *movesWorker) retireOwnMoveState(ctx context.Context, rec provision.Reco
 	if err != nil {
 		return err
 	}
-	keys := []string{moves.ReceiptsKey(rec.Host, rec.Move.ID), moves.LedgerKey(rec.Host, rec.Move.ID)}
+	keys := []string{moves.ReceiptsKey(rec.Host, rec.Move.ID), moves.BuildStateReceiptsKey(rec.Host, rec.Move.ID), moves.LedgerKey(rec.Host, rec.Move.ID)}
 	sort.Strings(keys)
 	for _, k := range keys {
 		if err := own.Delete(ctx, cfg.OwnBucket, k); err != nil && !errors.Is(err, lease.ErrMirrorNotFound) {

@@ -388,6 +388,10 @@ type fakeBackend struct {
 	// LayoutFlat, "": every test that never sets this field gets the
 	// behavior it always had, since a flat layout never fences a wake.
 	layoutFn func(rt registry.Route) (Layout, string)
+
+	// ident is the identity capability (settings spec §4.2, Task 5c),
+	// opted into per test (wakeidentity_test.go). Guarded by mu.
+	ident identityFake
 }
 
 // Layout is fakeBackend's Classifier implementation, always present so

@@ -153,11 +153,36 @@ func (c *Client) Start(ctx context.Context, host string, role Role, memoryMax in
 
 // Seed runs the seed unit to completion and returns its retained result.
 func (c *Client) Seed(ctx context.Context, host string, memoryMax int64) (SeedResponse, error) {
+	return c.seedQuery(ctx, host, memoryMax, nil)
+}
+
+// SeedExe is Seed with the seed's executable named: the staged build the
+// wake recorded (settings spec §4.2), which root validates and binds in
+// place of the live link. A 403 is root's refusal, reported as
+// ErrStagedExe: nothing was laid out or run.
+func (c *Client) SeedExe(ctx context.Context, host string, memoryMax int64, x StagedExe) (SeedResponse, error) {
+	return c.seedQuery(ctx, host, memoryMax, &x)
+}
+
+func (c *Client) seedQuery(ctx context.Context, host string, memoryMax int64, x *StagedExe) (SeedResponse, error) {
 	q := hostRole(host, "")
 	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
+	if x != nil {
+		setStagedExe(q, *x)
+	}
 	var out SeedResponse
-	_, _, err := c.do(ctx, DeadlineSeed, http.MethodPost, "/seed", q, &out)
+	status, _, err := c.do(ctx, DeadlineSeed, http.MethodPost, "/seed", q, &out)
+	if err != nil && status == http.StatusForbidden && x != nil {
+		return out, fmt.Errorf("%w: %v", ErrStagedExe, err)
+	}
 	return out, err
+}
+
+// setStagedExe puts x on a start or seed query.
+func setStagedExe(q url.Values, x StagedExe) {
+	q.Set("exe", x.Path)
+	q.Set("version", x.Version)
+	q.Set("digest", x.Digest)
 }
 
 func (c *Client) Stop(ctx context.Context, host string, role Role) error {
@@ -191,12 +216,19 @@ func (c *Client) StartGenExe(ctx context.Context, host string, n uint64, memoryM
 	return c.startUnitQuery(ctx, genValues(host, n), memoryMax, &x)
 }
 
-// StartSidecarExe is Start for the legacy sidecar role with its executable
-// named: the serving generation's staged build, which root validates and
-// mounts in place of the live link (zero-downtime spec §7.5). A 403 is
-// root's refusal, reported as ErrStagedExe.
+// StartExe is Start with the unit's executable named: a staged build root
+// validates and mounts in place of the live link, for the original
+// template's run unit (the build a cold wake recorded, settings spec §4.2)
+// or the legacy sidecar. A 403 is root's refusal, reported as
+// ErrStagedExe.
+func (c *Client) StartExe(ctx context.Context, host string, role Role, memoryMax int64, x StagedExe) (string, error) {
+	return c.startUnitQuery(ctx, hostRole(host, role), memoryMax, &x)
+}
+
+// StartSidecarExe is StartExe for the legacy sidecar role: the serving
+// generation's staged build (zero-downtime spec §7.5).
 func (c *Client) StartSidecarExe(ctx context.Context, host string, memoryMax int64, x StagedExe) (string, error) {
-	return c.startUnitQuery(ctx, hostRole(host, RoleSidecar), memoryMax, &x)
+	return c.StartExe(ctx, host, RoleSidecar, memoryMax, x)
 }
 
 // startUnitQuery is /start for a generation or the sidecar, optionally with
@@ -206,9 +238,7 @@ func (c *Client) StartSidecarExe(ctx context.Context, host string, memoryMax int
 func (c *Client) startUnitQuery(ctx context.Context, q url.Values, memoryMax int64, x *StagedExe) (string, error) {
 	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
 	if x != nil {
-		q.Set("exe", x.Path)
-		q.Set("version", x.Version)
-		q.Set("digest", x.Digest)
+		setStagedExe(q, *x)
 	}
 	var out StartResponse
 	status, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/start", q, &out)

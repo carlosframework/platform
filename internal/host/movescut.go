@@ -980,6 +980,24 @@ func (c *cutRun) finalRound(ctx context.Context, holder hostclaim.Holder, report
 	if err != nil {
 		return false, fmt.Errorf("final round: %w", err)
 	}
+	// The build state of the stopped instance, so the lane carries the
+	// final state and not a round-old one (settings spec rev 11 §4.3a). A
+	// state that changed under the copy is not final: the pass retries.
+	// The seal names the version this round copied (ruling R-SEAL-STATE).
+	// This box's request record goes into it first (ruling R-SPEC-43A-2):
+	// execution is given up, so no wake writes it now.
+	if cfg.CarryRequest != nil {
+		if err := cfg.CarryRequest(ctx, host, cfg.OwnBucket, strings.TrimSuffix(holder.Location, "/")); err != nil {
+			return false, fmt.Errorf("final round: carry the request record into the build state: %w", err)
+		}
+	}
+	stRound, stateObj, err := mirrorBuildState(ctx, c.gm, cfg.OwnBucket, holder.Location, dst, host, id)
+	if err != nil {
+		return false, fmt.Errorf("final round: build state lane: %w", err)
+	}
+	if stRound.Deferred > 0 {
+		return false, fmt.Errorf("final round: the build state changed during the copy; retrying the cut")
+	}
 	if err := c.fault("after-final-round"); err != nil {
 		return false, err
 	}
@@ -1021,6 +1039,14 @@ func (c *cutRun) finalRound(ctx context.Context, holder hostclaim.Holder, report
 		}
 		replica = append(replica, moves.SealedObject{Key: dstPrefix + rel, VersionID: ver, Size: o.Size})
 	}
+	var state []moves.SealedObject
+	if stateObj != nil {
+		if !lease.UsableVersionID(stateObj.VersionID) {
+			c.w.notice(host+"#seal", "moves: %s: the final round has no usable version for the build state; another round", host)
+			return false, nil
+		}
+		state = []moves.SealedObject{*stateObj}
+	}
 	// Coverage starts false (ruling 3): a database still here is asked for
 	// its position against N; one that is gone is covered only if the
 	// checkpoint journalled that it was, at this N (giveUpExecution).
@@ -1049,6 +1075,7 @@ func (c *cutRun) finalRound(ctx context.Context, holder hostclaim.Holder, report
 	now := cfg.Now().UTC()
 	seal := moves.Seal{V: moves.SealVersion, N: report.FinalTXID, Replica: replica,
 		Timers:     []moves.SealedObject{{Key: stagedTimers, VersionID: tver, Size: int64(len(timersBody))}},
+		State:      state,
 		SrcCovered: covered, FromDB: fromDB, SealedAt: now}
 	seal.LeaseUntil = c.bound(now)
 	if err := seal.Validate(); err != nil {

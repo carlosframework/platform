@@ -144,8 +144,10 @@ func TestExecBackendStartChildHandsTheHost(t *testing.T) {
 }
 
 // The staging fallback (issue #331): a host whose ordinary prefix is empty
-// restores from a move's staged copy — promoted server-side, dropped after
-// a clean restore — and the ordinary prefix ALWAYS wins when it exists.
+// restores from a move's staged copy, promoted server-side and dropped
+// after a clean restore. A staged copy present beside an own lineage wins:
+// it is promoted over the ordinary prefix (the boomerang case below;
+// ruling R-STAGEDREAD-2).
 func TestRestoreStagingFallback(t *testing.T) {
 	ctx := context.Background()
 	b := testExecBackend(t)

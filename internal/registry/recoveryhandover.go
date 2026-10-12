@@ -31,7 +31,7 @@ func (r *Registry) RebindClaimRows(ctx context.Context, old, next ColdRows) erro
 	recorded := err == nil
 	if recorded {
 		var rows struct{ Old, Next ColdRows }
-		if json.Unmarshal(saved, &rows) != nil || rows.Old.Route != old.Route || !reflect.DeepEqual(rows.Next, next) {
+		if json.Unmarshal(saved, &rows) != nil || withoutBuildStateCopy(rows.Old.Route) != withoutBuildStateCopy(old.Route) || !reflect.DeepEqual(coldRowsWithoutBuildStateCopy(rows.Next), coldRowsWithoutBuildStateCopy(next)) {
 			return ErrClaimOwnership
 		}
 		old = rows.Old
@@ -41,7 +41,7 @@ func (r *Registry) RebindClaimRows(ctx context.Context, old, next ColdRows) erro
 	if !old.Route.ClaimOwnership.Valid() || !next.Route.ClaimOwnership.Valid() || old.Route.Host != next.Route.Host || old.Route.ClaimIncarnation != next.Route.ClaimIncarnation || next.Route.ClaimStamp <= old.Route.ClaimStamp || len(old.Timers) != len(next.Timers) {
 		return ErrClaimOwnership
 	}
-	a, b := old.Route, next.Route
+	a, b := withoutBuildStateCopy(old.Route), withoutBuildStateCopy(next.Route)
 	a.ClaimOwnership, b.ClaimOwnership = ClaimOwnership{}, ClaimOwnership{}
 	if a != b {
 		return ErrClaimOwnership
@@ -61,8 +61,9 @@ func (r *Registry) RebindClaimRows(ctx context.Context, old, next ColdRows) erro
 	if err != nil {
 		return err
 	}
-	replay := row == next.Route
-	if !replay && row != old.Route {
+	row = withoutBuildStateCopy(row)
+	replay := row == withoutBuildStateCopy(next.Route)
+	if !replay && row != withoutBuildStateCopy(old.Route) {
 		return ErrClaimOwnership
 	}
 	rows, err := tx.conn.QueryContext(ctx, `SELECT `+timerCols+` FROM timers WHERE host=? ORDER BY name`, old.Route.Host)

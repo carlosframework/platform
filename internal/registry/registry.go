@@ -299,6 +299,14 @@ type Route struct {
 	// changes what root installs, not what the edge serves.
 	UpdateSettings string
 
+	// BuildState is the agent's copy of the build-state object (JSON of
+	// release.BuildStateCopy; "" = never read), refreshed at reconcile and
+	// before every wake. Root reads it. Deliberately NOT in Fingerprint():
+	// it changes what root decides, not what the edge serves. The registry
+	// holds it as an opaque string (release imports registry, not the other
+	// way round).
+	BuildState string
+
 	// Replicas is the account's replica placements, comma-joined placement
 	// codes in canonical (sorted, deduplicated) order — the registry half of
 	// #162. "" on every row that predates the column = no replicas =
@@ -582,6 +590,7 @@ CREATE TABLE IF NOT EXISTS routes (
 		`ALTER TABLE routes ADD COLUMN good_demand TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN serving_version TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE routes ADD COLUMN update_settings TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE routes ADD COLUMN build_state TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := r.sql.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -848,18 +857,22 @@ func (r *Registry) Accounts() ([]Account, error) {
 }
 
 // routeCols is the column list every route read and the one route write
-// share — 51 names, in this exact order. scanRoute's destinations, Upsert's
-// placeholder row and Upsert's argument list all count from here: adding a
-// column means adding it in FOUR places, and a miscount is a silent column
-// shift rather than an error (TestUpsertRoundTripsAllColumns is what catches
-// one).
+// share, 53 names, in this exact order. scanRoute's destinations, Upsert's
+// placeholder row and Upsert's argument list all count from here, as does
+// coldhandover.go's positional values list; adding a column means adding it
+// in SIX places: the Route struct, the migration list, routeCols with
+// scanRoute, Upsert (placeholders, CASE arm and arguments),
+// coldhandover.go's values, and remote_dispatch.go's remoteRequest and
+// dispatch case for its narrow setter. A miscount is a silent column shift
+// rather than an error (TestUpsertRoundTripsAllColumns is what catches one;
+// a missing cold-handover value fails the INSERT on column count).
 const routeCols = `host, slug, kind, socket, addr, status, last_error, db_path,
 version, prev_version, app, pool, region, channel, hibernate, canary,
 replication, next_due, backing, status_named, platform, dns_status,
 dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
 provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op,
-good_version, good_digest, good_demand, serving_version, update_settings`
+good_version, good_digest, good_demand, serving_version, update_settings, build_state`
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
@@ -871,7 +884,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Environment, &t.Caps, &t.Tunnel, &prov, &t.Seed, &t.Unit, &t.FleetBox,
 		&t.Addrs, &t.Health, &t.Steering, &t.Gate, &t.CreatedAt,
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp,
-		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings)
+		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState)
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -1028,7 +1041,7 @@ func (r *Registry) Delete(host string) error {
 // SetEnvironment (`carlos route -environment -`), SetCaps (`carlos route
 // -revoke`), SetTunnel (`carlos route -tunnel -`), SetUnit (`carlos route
 // -unit -`), SetReplication (`carlos route -replication -`), SetSeed,
-// SetFleetBox, SetArgs, SetWorkerLimits, SetUpdateSettings, and for
+// SetFleetBox, SetArgs, SetWorkerLimits, SetUpdateSettings, SetBuildState, and for
 // `provisioned` the row's own deletion.
 //
 // `replication` is the one column with a SECOND clearing door, and it is not
@@ -1117,7 +1130,7 @@ func (r *Registry) Upsert(t Route) error {
 	}
 	res, err := r.sql.Exec(`
 INSERT INTO routes (`+routeCols+`)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(host) DO UPDATE SET
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr,
@@ -1146,7 +1159,8 @@ ON CONFLICT(host) DO UPDATE SET
   args=CASE WHEN excluded.args = '' THEN routes.args ELSE excluded.args END,
   idle_seconds=CASE WHEN excluded.idle_seconds = 0 THEN routes.idle_seconds ELSE excluded.idle_seconds END,
   max_run_seconds=CASE WHEN excluded.max_run_seconds = 0 THEN routes.max_run_seconds ELSE excluded.max_run_seconds END,
-  update_settings=CASE WHEN excluded.update_settings = '' THEN routes.update_settings ELSE excluded.update_settings END
+  update_settings=CASE WHEN excluded.update_settings = '' THEN routes.update_settings ELSE excluded.update_settings END,
+  build_state=CASE WHEN excluded.build_state = '' THEN routes.build_state ELSE excluded.build_state END
 WHERE routes.claim_incarnation=excluded.claim_incarnation AND routes.claim_stamp=excluded.claim_stamp
 AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.claim_row_id`,
 		t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError,
@@ -1157,7 +1171,7 @@ AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.cla
 		b2i(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health,
 		t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds,
 		t.Replicas, b2i(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp,
-		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings)
+		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState)
 	if err != nil {
 		return err
 	}
@@ -1856,6 +1870,29 @@ func (r *Registry) SetUpdateSettings(host, col string) error {
 	}
 
 	res, err := r.sql.Exec(`UPDATE routes SET update_settings = ? WHERE host = ?`, col, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no route for host %q", host)
+	}
+	return nil
+}
+
+// SetBuildState stores the agent's copy of a route's build-state object as a
+// narrow UPDATE: reconcile and the wake path refresh it, in both directions,
+// including down to "". Errors on an unmatched host, like SetUpdateSettings.
+func (r *Registry) SetBuildState(host, col string) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetBuildState", Host: host, BuildState: col}, nil)
+		return err
+	}
+
+	res, err := r.sql.Exec(`UPDATE routes SET build_state = ? WHERE host = ?`, col, host)
 	if err != nil {
 		return err
 	}
@@ -3102,14 +3139,17 @@ FROM route_paths ORDER BY host, prefix`)
 // values are scanned generically and written in column order, which is why
 // this needs no per-column typing the way Fingerprint does.
 //
-// "Every column" has exactly three exceptions, snapshotChurnCols: the
-// scheduling stamps (and the serving_version rollout stamp) the box rewrites
-// on its own clock with no operator change behind them. Hashing those made the gate never hold (#207 — both
-// production boxes wrote a generation on essentially every 5-minute tick,
-// so the 8-generation history was ~40 minutes deep, not 8 changes deep).
-// They are still IN the snapshot; only the decision to take one ignores
-// them. A restore therefore loses up to one tick of those stamps, which the
-// activator and DNS sweeps re-derive on their first pass anyway.
+// "Every column" has exactly four exceptions, snapshotChurnCols: the
+// scheduling stamps (next_due, dns_checked_at), the serving_version rollout
+// stamp, and build_state, the agent's copy of each instance's build state
+// (its ReadAt moves on every refresh). The box rewrites them on its own
+// clock with no operator change behind them. Hashing those made the gate
+// never hold (#207: both production boxes wrote a generation on
+// essentially every 5-minute tick, so the 8-generation history was ~40
+// minutes deep, not 8 changes deep). They are still IN the snapshot; only
+// the decision to take one ignores them. A restore therefore loses up to
+// one tick of those stamps, which the activator and DNS sweeps and the
+// build-state refresh re-derive on their first pass anyway.
 //
 // route_aliases and wildcard_domains are not hashed either: both are
 // pass-owned materializations of domain claims (domains.Reconcile rebuilds
@@ -3131,6 +3171,7 @@ var snapshotChurnCols = map[string]bool{
 	"next_due":        true, // activator scheduling (SetNextDue, every pass)
 	"dns_checked_at":  true, // DNS sweep stamp (SetDNSStatus, every sweep)
 	"serving_version": true, // rollout stamp (SetServingVersion, every wake and swap)
+	"build_state":     true, // the agent's build-state copy (SetBuildState, ReadAt moves every refresh)
 }
 
 // snapshotClaimCols are the ownership columns, hashed only when non-default.

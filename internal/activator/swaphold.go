@@ -448,6 +448,16 @@ func (a *Service) startPinnedAt(ctx context.Context, rt registry.Route, pin Gen,
 			return nil, "", pin, err
 		}
 	}
+	// Settings spec §4.2: the build state names pin.Build before it runs
+	// against the data. Every staged instance exec funnels through here: a
+	// hold's pinned wake, a planned boot, the good build booted untried and
+	// a planned fallback (a different build touching the data, so it
+	// records again). A refusal returns no process: nothing ran. If the
+	// backend's own exec gate then refuses, the state names a build about to
+	// run that did not, which the spec allows ("or one about to").
+	if err := a.recordBuild(ctx, rt.Host, pin.Build); err != nil {
+		return nil, "", pin, err
+	}
 	g, proc, err := gb.StartStaged(withExecGate(ctx, gate), rt, pin)
 	if err != nil {
 		return proc, "", pin, err

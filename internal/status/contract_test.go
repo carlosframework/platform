@@ -82,7 +82,7 @@ var allowedBoxKeys = map[string][]string{
 	"":                       {"generated_at", "label", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries", "metrics"},
 	"routes":                 {"static", "resident", "hibernating", "awake", "asleep"},
 	"replication":            {"healthy", "lag_seconds"},
-	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "release_refusals", "proof_waits", "config_guard"},
+	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "release_refusals", "proof_waits", "config_guard", "build_states", "build_states_err", "update_settings", "updates"},
 	"metrics.route_versions": {wildcardAnyKey},
 	"metrics.upstreams":      {wildcardAnyKey},
 	"metrics.upstreams.*[]":  {"addr", "up", "since", "fails", "last_error"},
@@ -99,6 +99,16 @@ var allowedBoxKeys = map[string][]string{
 	// proof_waits (D3) names the host and build the box is holding for a dev
 	// proof, in the private block only, pinned to the field level too.
 	"metrics.proof_waits[]": {"host", "version", "sha256", "prover", "reason", "since"},
+	// build_states (settings spec rev 11 §4.4) is host -> the builds that
+	// host's build state names, in the private block only, for the
+	// housekeeper's retention. Keys are hostnames; the values are pinned to
+	// the field level.
+	"metrics.build_states":   {wildcardAnyKey},
+	"metrics.build_states.*": {"account", "app", "builds", "complete"},
+	// updates (settings spec §4.3) is host -> root's last decision for that
+	// host, in the private block only; the values are pinned to the field level.
+	"metrics.updates":   {wildcardAnyKey},
+	"metrics.updates.*": {"desired", "reason", "detail", "baking", "major", "pending", "completed", "completed_failed"},
 }
 
 // allowedFleetKeys are THE schema for Fleet's JSON output. Same friction as
@@ -281,6 +291,7 @@ func fixtureProbes() status.Probes {
 	diskFrac := 0.80      // Between 0.70 and 0.90 -> "getting-full"
 	lagSecs := int64(300) // 5 minutes, healthy (< 15 min)
 	adopting := true      // a real reading, so the field is scanned with a value in it
+	contractMajor := 2
 
 	memTotal := int64(8123456789) // distinct from dryrun.go's 4242424242
 	memAvail := int64(3123456789) // distinct from dryrun.go's 4242424241
@@ -343,6 +354,17 @@ func fixtureProbes() status.Probes {
 		ProofWaits: []status.ProofWait{
 			{Host: "contract-proof-wait.internal", Version: "v3", SHA256: "e47fcc1e0123456789abcdef", Prover: "dev",
 				Reason: "no proof from dev", Since: time.Now().Add(-time.Hour)},
+		},
+		// One host's build-state builds, so metrics.build_states is exercised
+		// by the allowlist walk too.
+		BuildStates: map[string]status.BuildStatePins{
+			"contract-held.internal": {Account: "bab", App: "km", Builds: []string{"v1", "v2"}, Complete: true},
+		},
+		// One host's update decision, so metrics.updates is exercised by the
+		// allowlist walk too.
+		UpdateSettings: status.UpdateSettingsProtocol,
+		Updates: map[string]status.HostUpdates{
+			"contract-decided.internal": {Desired: "v2", Reason: "major", Detail: "v2", Baking: "v3", Major: &contractMajor, Pending: 4, Completed: 3, CompletedFailed: true},
 		},
 		ConfigGuard:   "bypassed (CARLOS_NO_SEALED_CONFIG)",
 		MemFrac:       &memFrac,

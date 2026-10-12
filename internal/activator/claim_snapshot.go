@@ -15,6 +15,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancekey"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // ClaimLaunchSnapshot is read-only launch selection. The actual launch still
@@ -29,9 +30,14 @@ import (
 type ClaimLaunchSnapshot struct {
 	Identity                    hostwrite.Identity
 	Executable, SHA256, Version string
-	Args, Env                   []string
-	Roles                       []string
-	Limit                       cgroup.Limit
+	// Staged is the file SHA256 hashes, from one resolution of the live
+	// link (release.ResolveLiveLink): the version it is staged under, its path
+	// and that digest. Version is a separate read of the link; the claimed
+	// start refuses when the two disagree (ClaimStart.Staged).
+	Staged    release.StagedIdentity
+	Args, Env []string
+	Roles     []string
+	Limit     cgroup.Limit
 	// InstanceKeySHA256 and InstanceKeySource name the CARLOS_INSTANCE_KEY
 	// Env delivers (its digest) and the file that supplied it
 	// (instancekey.SourcePlatform or SourceConfig); both empty when Env
@@ -176,7 +182,15 @@ func (b *ExecBackend) snapshotClaimLaunch(ctx context.Context, rt registry.Route
 		out.InstanceKeySHA256, out.InstanceKeySource = instancekey.Digest(key), instancekey.SourceOf(layer)
 	}
 	out.Executable = b.liveLink(rt.Host)
-	f, err := os.Open(out.Executable)
+	// One resolution of the live link names both the file hashed below and
+	// the version it is staged under (settings spec §4.2, ruling
+	// R-EXEC-CLAIMVERSION): opening the link itself would hash whatever it
+	// named at that moment, with no way to say which build that was.
+	out.Staged, err = release.ResolveLiveLink(b.OptDir, rt.Host)
+	if err != nil {
+		return out, nil, instancekey.LayerNone, err
+	}
+	f, err := os.Open(out.Staged.StagedPath)
 	if err != nil {
 		return out, nil, instancekey.LayerNone, err
 	}
@@ -195,6 +209,7 @@ func (b *ExecBackend) snapshotClaimLaunch(ctx context.Context, rt registry.Route
 		return out, nil, instancekey.LayerNone, closeErr
 	}
 	out.SHA256 = hex.EncodeToString(digest.Sum(nil))
+	out.Staged.Digest = out.SHA256
 	out.Version, err = b.LiveVersion(rt.Host)
 	if err != nil || out.Version == "" {
 		return out, nil, instancekey.LayerNone, hostwrite.ErrUnavailable

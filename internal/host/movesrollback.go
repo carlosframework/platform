@@ -589,7 +589,10 @@ func (r *rollbackRun) toCleaning(ctx context.Context, from string) (bool, error)
 type returnedLane struct {
 	n                      uint64
 	replica, files, timers []moves.SealedObject
-	baseline               provision.MoveSource
+	// state is the returned build state (settings spec rev 11 §4.3a), nil
+	// when there is none.
+	state    []moves.SealedObject
+	baseline provision.MoveSource
 }
 
 // returning (§7.8 target returning): the return lane under the source's
@@ -661,6 +664,9 @@ func (r *rollbackRun) returning(ctx context.Context) (bool, error) {
 	} else {
 		lane, err = r.snapshotStopped(ctx, gm, report)
 	}
+	if err == nil {
+		lane.state, err = r.returnState(ctx, gm, obs.Claim.Holder, staged)
+	}
 	var refused *returnRefusal
 	if errors.As(err, &refused) {
 		return r.stuck(ctx, refused)
@@ -674,7 +680,7 @@ func (r *rollbackRun) returning(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("the staging lease's bound: %w", err)
 	}
-	seal := moves.ReturnSeal(lane.n, lane.replica, lane.files, lane.timers, r.now(), bound)
+	seal := moves.ReturnSeal(lane.n, lane.replica, lane.files, lane.timers, lane.state, r.now(), bound)
 	if err := seal.Validate(); err != nil {
 		return false, err
 	}
@@ -801,6 +807,97 @@ func (r *rollbackRun) copyAsGiven(ctx context.Context, gm *guardedMirror, staged
 	out.n, out.baseline = staged.N, *m.Source
 	out.baseline.Files, out.baseline.Evidence = &files, r.rollback().Evidence
 	return out, nil
+}
+
+// returnState is a dirty return's build state (settings spec rev 11
+// §4.3a), through the return lane's state/ key and sealed by the version
+// written there. Once the target's install has built (its landing journal
+// records the install), or the landing reached probing (reachedProbing,
+// the predicate the return's lane choice uses: a writer may have run, and
+// a journal that lost the install step is rebuilt by installManifest,
+// which never places the build state again), the state beside the
+// target's lease at the holder's location is the instance's: the moved
+// state the install placed, with whatever the probe and the target's
+// wakes recorded over it. Before both the target's location holds no
+// state of this move that differs from the seal's (a return before the
+// building step, or before any writer ran over the placed copy), so the
+// forward lane's sealed state goes back as given: read at the move's own
+// lane key by its exact version and its sealed size, as copyAsGiven reads
+// the other classes. Neither holds one: none goes back.
+func (r *rollbackRun) returnState(ctx context.Context, gm *guardedMirror, h *hostclaim.Holder, staged moves.Seal) ([]moves.SealedObject, error) {
+	cfg := r.cfg()
+	host := r.rec.Host
+	j, err := r.journal()
+	if err != nil {
+		return nil, err
+	}
+	if !j.Done(landStepInstall) && !r.reachedProbing() {
+		if len(staged.State) == 0 {
+			// A lane object an earlier attempt left is not sealed, so the
+			// source's install never places it.
+			return nil, nil
+		}
+		o := staged.State[0]
+		if want := moves.BuildStateKey(host, r.g.ID); o.Key != want {
+			return nil, fmt.Errorf("%w: the sealed build state %s is not the move's lane key %s", moves.ErrBadSeal, o.Key, want)
+		}
+		vs, err := cfg.Versioned(ctx, cfg.OwnBucket, cfg.OwnBucketRegion)
+		if err != nil {
+			return nil, err
+		}
+		body, err := readExact(ctx, vs, cfg.OwnBucket, o.Key, o.VersionID, o.Size)
+		if err != nil {
+			return nil, fmt.Errorf("read the sealed build state %s: %w", o.Key, err)
+		}
+		key := moves.BuildStateKey(host, r.rb)
+		ver, err := gm.PutVersioned(ctx, gm.dst, key, body)
+		if err != nil {
+			return nil, fmt.Errorf("return the build state: %w", err)
+		}
+		if !lease.UsableVersionID(ver) {
+			return nil, fmt.Errorf("the returned build state has no usable version id %q", ver)
+		}
+		return []moves.SealedObject{{Key: key, VersionID: ver, Size: int64(len(body))}}, nil
+	}
+	if h == nil {
+		return nil, fmt.Errorf("move %s: the claim has no holder to return the build state from", r.g.ID)
+	}
+	// This box's request record goes back too (ruling R-SPEC-43A-2): a
+	// request the target closed as failed stays closed on the source.
+	if cfg.CarryRequest != nil {
+		if err := cfg.CarryRequest(ctx, host, cfg.OwnBucket, strings.TrimSuffix(h.Location, "/")); err != nil {
+			return nil, fmt.Errorf("carry the request record into the returned build state: %w", err)
+		}
+	}
+	_, o, err := mirrorBuildState(ctx, gm, cfg.OwnBucket, h.Location, gm.dst, host, r.rb)
+	if err != nil {
+		return nil, fmt.Errorf("return the build state: %w", err)
+	}
+	if o == nil {
+		return nil, nil
+	}
+	if !lease.UsableVersionID(o.VersionID) {
+		return nil, fmt.Errorf("the returned build state has no usable version id %q", o.VersionID)
+	}
+	return []moves.SealedObject{*o}, nil
+}
+
+// readExact reads one exact version of size bytes into memory, as
+// downloadExact does into a file: a version of any other size refuses.
+func readExact(ctx context.Context, vs lease.VersionedStore, bucket, key, version string, size int64) ([]byte, error) {
+	rc, err := vs.OpenVersion(ctx, bucket, key, version)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	body, err := io.ReadAll(io.LimitReader(rc, size+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) != size {
+		return nil, fmt.Errorf("the version is %d bytes, sealed as %d", len(body), size)
+	}
+	return body, nil
 }
 
 // downloadExact reads one exact version of size bytes into path.

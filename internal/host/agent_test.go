@@ -26,6 +26,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // genKit is the shared setup for the generation-poll tests: a directory
@@ -1875,7 +1876,7 @@ func TestRetentionLoopIsAPlatformBoxJob(t *testing.T) {
 		t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
 		t.Setenv("CARLOS_DEPLOYMENT_DIR", "")
 
-		retentionLoop(testRegistry(t)) // must return; a fleet box never reaches the loop
+		retentionLoop(testRegistry(t), noBuildStates) // must return; a fleet box never reaches the loop
 
 		if got := logs(); !strings.Contains(got, skipLine) {
 			t.Fatalf("log = %q, want the F6 skip line verbatim", got)
@@ -1894,6 +1895,10 @@ func TestRetentionLoopIsAPlatformBoxJob(t *testing.T) {
 		t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
 		t.Setenv("CARLOS_DEPLOYMENT_DIR", t.TempDir())
 		t.Setenv("CARLOS_RELEASE_PUBKEY", base64.StdEncoding.EncodeToString(pub))
+		// A directory-backed deployment publishes no status: it is its own
+		// sole housekeeper and reads this box's own build-state report
+		// (ruling R-T9-SOLE), so it still arms.
+		t.Setenv("CARLOS_STATUS_BUCKET", "")
 
 		// retentionLoop never returns once armed, so the arming log line is
 		// what proves it: run it in its own goroutine (it parks in a
@@ -1914,7 +1919,7 @@ func TestRetentionLoopIsAPlatformBoxJob(t *testing.T) {
 		// runs retentionPass a minute from now, which lists routes — nil
 		// would panic the whole test binary long after the test that started
 		// it has passed.
-		go retentionLoop(testRegistry(t))
+		go retentionLoop(testRegistry(t), noBuildStates)
 
 		deadline := time.Now().Add(5 * time.Second)
 		for {
@@ -1934,6 +1939,9 @@ func TestRetentionLoopIsAPlatformBoxJob(t *testing.T) {
 		}
 	})
 }
+
+// noBuildStates is a build-state collector with nothing to report.
+func noBuildStates() (map[string]status.BuildStatePins, error) { return nil, nil }
 
 // writerFunc adapts a func to io.Writer — the log sink above needs its own
 // mutex because the loop under test keeps running (and may keep logging)

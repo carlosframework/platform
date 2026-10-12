@@ -396,6 +396,10 @@ func (w *movesWorker) sourceRound(ctx context.Context, s release.Store, rec prov
 	if err != nil {
 		return nil, nil, fmt.Errorf("replica lane: %w", err)
 	}
+	// The build state travels with the replica, in every round.
+	if _, _, err := mirrorBuildState(ctx, gm, cfg.OwnBucket, obs.Claim.Holder.Location, tgt.DataBucket, rec.Host, id); err != nil {
+		return nil, nil, fmt.Errorf("build state lane: %w", err)
+	}
 	if round.BytesCopied >= crossMinBytes {
 		ledger.LastRoundBytes, ledger.LastRoundSeconds, ledger.LastRoundAt = round.BytesCopied, cfg.Now().Sub(start).Seconds(), cfg.Now().UTC()
 	} else if _, at := ledger.crossRate(); at.IsZero() || cfg.Now().Sub(at) > crossRefreshAfter {
@@ -432,6 +436,42 @@ func (w *movesWorker) sourceRound(ctx context.Context, s release.Store, rec prov
 	}
 	sr.ledger = ledger
 	return report(sr)
+}
+
+// buildStateName is the build-state object's name beside a lease
+// (release.BuildStateKey) and in a lane's state/ prefix.
+const buildStateName = "build-state.json"
+
+// mirrorBuildState is the build-state lane (settings spec rev 11 §4.3a):
+// the instance's build-state.json, beside the lease at location in
+// srcBucket, mirrored to opID's lane state/ prefix in dstBucket, and
+// nothing else. The destination must know which build last ran against
+// this data. A source with no build state leaves none in the lane (the
+// mirror deletes a stale copy) and answers a nil object. The preparing
+// rounds, the cut's final round and a rollback's return lane all call it.
+// Receipts live in srcBucket beside the replica lane's, under their own
+// key. The object it answers is the lane copy by the version this round
+// copied or vouched for (round.Versions, a versioned mirror only), for the
+// seal: a later write by a stale round is never what a seal names (ruling
+// R-SEAL-STATE). Its VersionID is "" on a mirror that records none.
+func mirrorBuildState(ctx context.Context, m lease.MirrorStore, srcBucket, location, dstBucket, host, opID string) (lease.MirrorRound, *moves.SealedObject, error) {
+	src := strings.TrimSuffix(location, "/") + "/"
+	dst := moves.BuildStateKey(host, opID)
+	keep := func(rel string) bool { return rel == buildStateName }
+	round, err := lease.MirrorPrefixKeep(ctx, m, srcBucket, src, dstBucket, strings.TrimSuffix(dst, buildStateName),
+		lease.Receipts{Bucket: srcBucket, Key: moves.BuildStateReceiptsKey(host, opID)}, keep)
+	if err != nil {
+		return round, nil, err
+	}
+	listed, err := m.List(ctx, srcBucket, src+buildStateName)
+	if err != nil {
+		return round, nil, fmt.Errorf("list the build state: %w", err)
+	}
+	o, ok := listed[src+buildStateName]
+	if !ok {
+		return round, nil, nil
+	}
+	return round, &moves.SealedObject{Key: dst, VersionID: round.Versions[buildStateName], Size: o.Size}, nil
 }
 
 // oneBoxRefusal is the one-box rule (D15), re-checked from the edges

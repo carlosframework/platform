@@ -162,6 +162,29 @@ const dryRunRolloutHost = "rollout-host.internal"
 
 var dryRunRolloutNeedles = []string{dryRunRolloutHost}
 
+// dryRunBuildStateHost and dryRunBuildStateBuild are the build-state needles
+// (settings spec rev 11 §4.4): Box.Metrics.BuildStates names the hosts this
+// box runs and the builds their build states name, so the same scope split
+// applies. REQUIRED in status/boxes/*.json and BANNED in every other
+// published object.
+const (
+	dryRunBuildStateHost  = "build-state-host.internal"
+	dryRunBuildStateBuild = "v-dryrun-build-state"
+)
+
+var dryRunBuildStateNeedles = []string{dryRunBuildStateHost, dryRunBuildStateBuild}
+
+// dryRunUpdatesHost and dryRunUpdatesBuild are the update-decision needles
+// (settings spec §4.3): Box.Metrics.Updates names the hosts this box runs and
+// the builds root chose for them, so the same scope split applies. REQUIRED in
+// status/boxes/*.json and BANNED in every other published object.
+const (
+	dryRunUpdatesHost  = "updates-host.internal"
+	dryRunUpdatesBuild = "v-dryrun-updates"
+)
+
+var dryRunUpdatesNeedles = []string{dryRunUpdatesHost, dryRunUpdatesBuild}
+
 // ScanForLeaks reports which of banned's strings appear anywhere in j. It is
 // the single implementation both DryRun's self-check and
 // contract_test.go's scanForLeaks test helper run — the test package can't
@@ -275,6 +298,15 @@ func dryRunFixtures() ([]registry.Route, Probes) {
 			Failures: []RolloutFailure{
 				{Account: "dryrun", App: "app", Build: "v-dryrun", Host: dryRunRolloutHost, Mode: "overlap", Reason: ReasonHealth, PromotedAt: time.Now(), At: time.Now()},
 			},
+		},
+		// One host's build-state builds, for the build_states scope check.
+		BuildStates: map[string]BuildStatePins{
+			dryRunBuildStateHost: {Account: "dryrun", App: "app", Builds: []string{dryRunBuildStateBuild}, Complete: true},
+		},
+		// One host's update decision, for the updates scope check.
+		UpdateSettings: UpdateSettingsProtocol,
+		Updates: map[string]HostUpdates{
+			dryRunUpdatesHost: {Desired: dryRunUpdatesBuild, Reason: "manual", Completed: 1},
 		},
 		// The probe table, keyed by a route host and carrying a backend
 		// address — see dryRunUpstreamNeedles. One up and one down upstream,
@@ -444,6 +476,12 @@ func DryRun(dir string, out io.Writer) error {
 	// rolloutKeySeen is the same positive half for the rollout report
 	// (dryRunRolloutNeedles).
 	rolloutKeySeen := false
+	// buildStateKeySeen is the same positive half for the build-state report
+	// (dryRunBuildStateNeedles).
+	buildStateKeySeen := false
+	// updatesKeySeen is the same positive half for the update decisions
+	// (dryRunUpdatesNeedles).
+	updatesKeySeen := false
 
 	for _, key := range keys {
 		body, _, err := s.Get(ctx, key)
@@ -560,6 +598,28 @@ func DryRun(dir string, out io.Writer) error {
 			return fmt.Errorf("dry run: %s leaked a rollout fixture %v — Rollout must never reach the public feed", key, leaks)
 		}
 
+		// dryRunBuildStateNeedles: the eighth scope split, on the same
+		// pattern. The build-state report names hosts and builds.
+		if strings.HasPrefix(key, "status/boxes/") {
+			if leaks := ScanForLeaks(body, dryRunBuildStateNeedles); len(leaks) == 0 {
+				return fmt.Errorf("dry run: %s: expected build_states fixtures %v, found none. BuildStates not attached?", key, dryRunBuildStateNeedles)
+			}
+			buildStateKeySeen = true
+		} else if leaks := ScanForLeaks(body, dryRunBuildStateNeedles); len(leaks) > 0 {
+			return fmt.Errorf("dry run: %s leaked a build_states fixture %v. BuildStates must never reach the public feed", key, leaks)
+		}
+
+		// dryRunUpdatesNeedles: the ninth scope split, on the same pattern.
+		// The update decisions name hosts and builds.
+		if strings.HasPrefix(key, "status/boxes/") {
+			if leaks := ScanForLeaks(body, dryRunUpdatesNeedles); len(leaks) == 0 {
+				return fmt.Errorf("dry run: %s: expected updates fixtures %v, found none. Updates not attached?", key, dryRunUpdatesNeedles)
+			}
+			updatesKeySeen = true
+		} else if leaks := ScanForLeaks(body, dryRunUpdatesNeedles); len(leaks) > 0 {
+			return fmt.Errorf("dry run: %s leaked an updates fixture %v. Updates must never reach the public feed", key, leaks)
+		}
+
 		// Page assets (index.html, status.css) aren't JSON and simply fail
 		// to decode here — silently skipped, since the band-digit check
 		// only means anything for objects that actually carry Load/Capacity
@@ -598,6 +658,13 @@ func DryRun(dir string, out io.Writer) error {
 	}
 	if !rolloutKeySeen {
 		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned — rollout scope check never ran")
+	}
+	if !buildStateKeySeen {
+		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned. The build_states scope check never ran")
+	}
+
+	if !updatesKeySeen {
+		return fmt.Errorf("dry run: no status/boxes/*.json object was scanned. The updates scope check never ran")
 	}
 
 	fmt.Fprintln(out, "dry-run: no leaks")

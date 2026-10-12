@@ -1,0 +1,16 @@
+{
+  "approved_by": "Paul",
+  "approved_on": "2026-10-12",
+  "entries": [
+    {"id": "settings.box.reason.adopt", "file": "internal/updatewords/words_box.go", "text": "following its channel"},
+    {"id": "settings.box.reason.pin", "file": "internal/updatewords/words_box.go", "text": "pinned to %s"},
+    {"id": "settings.box.reason.request", "file": "internal/updatewords/words_box.go", "text": "updating to %s (Update now)"},
+    {"id": "settings.box.reason.manual", "file": "internal/updatewords/words_box.go", "text": "manual updates: stays on %s"},
+    {"id": "settings.box.reason.major", "file": "internal/updatewords/words_box.go", "text": "held at major %d: stays on %s"},
+    {"id": "settings.box.reason.unknown", "file": "internal/updatewords/words_box.go", "text": "build unknown: use Update now or set a pin"},
+    {"id": "settings.box.reason.new", "file": "internal/updatewords/words_box.go", "text": "new instance: takes the channel's build"},
+    {"id": "settings.box.reason.baking", "file": "internal/updatewords/words_box.go", "text": "Update now waits for %s to finish its safety delay on this box"},
+    {"id": "settings.box.reason.failed", "file": "internal/updatewords/words_box.go", "text": "%s failed on this box, so it is not installed"},
+    {"id": "settings.box.request-failed", "file": "internal/updatewords/words_box.go", "text": "Update now to %s failed: the instance stayed on its previous build"}
+  ]
+}

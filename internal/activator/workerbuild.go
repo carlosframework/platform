@@ -61,8 +61,10 @@ type beforeExecKey struct{}
 // item 3). It rides on the context so StartWorkerStaged's signature, and the
 // stagedWorkerStarter interface, stay as they are.
 //
-// The hook is the build's publication only. The caller's ownership gate is
-// not in it: it rides the context as an instance spawn's does
+// The hook is the build's publication, then the build-state record (settings
+// spec §4.2) behind one ask of the caller's gate, as an instance's record
+// sits behind its gate in startPinnedAt. That ask is not the exec-time
+// check: the gate also rides the context as an instance spawn's does
 // (withExecGate), because the hook runs before the cgroup's preparation and
 // once, where ownership has to be asked after that preparation and before
 // every start attempt (Astra R3 §5 item 4, ruling 206).
@@ -107,6 +109,12 @@ func runBeforeExec(ctx context.Context, id release.StagedIdentity) error {
 func (a *Service) startWorker(ctx context.Context, rt registry.Route, env map[string]string, onto *release.StagedIdentity, gate func() error) (Proc, release.StagedIdentity, pendingGeneration, error) {
 	s, ok := a.backend.(stagedWorkerStarter)
 	if !ok {
+		// No staged capability: no identity is captured, so no build state
+		// is recorded. Production's SplitBackend always has the capability;
+		// it sends a unit-backed row (which UnitBackend refuses as a worker,
+		// and which holds no real lease) to StartWorker without the hook.
+		// So this arm, and that one, record nothing: settings spec §4.2
+		// covers the rows that run under a lease in the replica bucket.
 		if gate != nil {
 			if err := gate(); err != nil {
 				return nil, release.StagedIdentity{}, 0, err
@@ -127,7 +135,23 @@ func (a *Service) startWorker(ctx context.Context, rt registry.Route, env map[st
 			log.Printf("activator: worker %s not spawned: the build it would exec (%s %s) could not be published first: %v", rt.Host, id.Version, id.StagedPath, err)
 			return fmt.Errorf("%w: %v", ErrBuildNotPublished, err)
 		}
-		return nil
+		// Settings spec §4.2: the build state names the exact identity
+		// about to be exec'd, under the worker's lease, after its
+		// publication. Every worker spawn passes here: a wake (planned or
+		// not, boot and fallback), a crash restart, a max_run recycle, a
+		// converge and ReplaceWorker. The caller's gate is asked first, as
+		// startPinnedAt and spawnSuccessor ask theirs before their record,
+		// so a worker whose ownership is already gone records nothing. The
+		// backend asks it again on the context (withExecGate) after the
+		// cgroup's preparation and before each start attempt; a refusal
+		// there leaves the state naming a build about to run that did not,
+		// which the spec allows ("or one about to").
+		if gate != nil {
+			if err := gate(); err != nil {
+				return err
+			}
+		}
+		return a.recordBuild(ctx, rt.Host, id.Version)
 	}
 	p, id, err := s.StartWorkerStaged(withBeforeExec(withExecGate(ctx, gate), hook), rt, env, onto)
 	if err != nil && pend != 0 {

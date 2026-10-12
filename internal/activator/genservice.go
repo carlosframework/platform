@@ -6,6 +6,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // The Service's generation surface (zero-downtime spec §7.1). AppSocket is
@@ -29,6 +30,21 @@ func (a *Service) startGen(ctx context.Context, rt registry.Route) (Proc, Gen, e
 	// have left its process running, and the failed-wake cleanup proves it
 	// stopped by the generation it names.
 	return proc, canonicalGen(rt, n, ver), err
+}
+
+// startGenExe is startGen on the identity a wake recorded (settings spec
+// §4.2): the same next number and the same socket choice (perGen is the
+// switch), but the process runs id's file by path, never the live link.
+// A failed start's handle names id too when it is a handle at all (a
+// refusal answers none): a process it may have left running is retained by
+// that handle (P2-13), and the generations file must keep naming the file
+// that process runs (genIdentity lists a staged path whatever the switch).
+func (a *Service) startGenExe(ctx context.Context, ib identityBackend, rt registry.Route, id release.StagedIdentity) (Proc, Gen, error) {
+	proc, g, err := ib.StartGenExe(ctx, rt, nextGen(), a.gens, id)
+	if err != nil && g.N != 0 {
+		g.Build, g.StagedPath, g.Digest, g.Demand = id.Version, id.StagedPath, id.Digest, id.Demand
+	}
+	return proc, g, err
 }
 
 // AppSocket names host's CURRENT generation's socket, for traffic: the edge

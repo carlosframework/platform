@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -90,8 +91,18 @@ func (f PinSourceFunc) StagedPins(ctx context.Context, optDir string) (StagedPat
 // first wake falls back to, spec §8.5). routes is every registry row, unfiltered: a hibernating route,
 // an expired canary and a mid-provision row all still refer to their builds.
 //
+// It also holds every build a row's update settings and build-state copy
+// name (SettingsRefs: a pin, last_executed, a resolved request's T), under
+// the row's own account and app (settings spec §4.1 retained identity;
+// Astra round 1 finding 2): a sleeper whose build state alone names a build
+// keeps that copy, executable and sibling, when another instance adopts a
+// reuse of its name.
+//
 // An entry that cannot be read is an error, never a skipped entry: a pin set
-// that quietly narrowed is how a running build's bytes get replaced.
+// that quietly narrowed is how a running build's bytes get replaced. A row
+// whose settings references cannot be read completely is reported apart, as
+// an *IncompleteRefsError returned WITH the pins: it refuses a restage of its
+// own app only, so one app's unread build state does not stop another's.
 func BoxPins(optDir string, routes []registry.Route) (StagedPaths, error) {
 	pins := StagedPaths{}
 	dir := liveDir(optDir)
@@ -117,17 +128,112 @@ func BoxPins(optDir string, routes []registry.Route) (StagedPaths, error) {
 			return nil, fmt.Errorf("live link %s: %w", filepath.Join(dir, e.Name()), err)
 		}
 	}
+	var incomplete *IncompleteRefsError
 	for _, rt := range routes {
 		if rt.App == "" {
 			continue
 		}
-		for _, v := range []string{rt.Version, rt.PrevVersion, rt.GoodVersion} {
+		acct := RouteAccount(rt)
+		refs, rerr := SettingsRefs(rt)
+		for _, v := range append([]string{rt.Version, rt.PrevVersion, rt.GoodVersion}, refs...) {
 			if ValidVersion(v) {
-				pins.add(VersionPath(optDir, RouteAccount(rt), v, rt.App))
+				pins.add(VersionPath(optDir, acct, v, rt.App))
 			}
 		}
+		if rerr != nil {
+			if incomplete == nil {
+				incomplete = &IncompleteRefsError{apps: map[string]string{}}
+			}
+			incomplete.apps[acct+"/"+rt.App] = rerr.Error()
+		}
+	}
+	if incomplete != nil {
+		return pins, incomplete
 	}
 	return pins, nil
+}
+
+// IncompleteRefsError is BoxPins' report of apps whose settings references
+// (SettingsRefs) could not be read completely. BoxPins returns it together
+// with the pins it did read: a restage of a copy of a named app is refused,
+// because a held instance's last_executed may be the very name being reused;
+// any other app restages on the pins as usual.
+type IncompleteRefsError struct {
+	apps map[string]string // "<account>/<app>" -> why
+}
+
+func (e *IncompleteRefsError) Error() string {
+	keys := make([]string, 0, len(e.apps))
+	for k := range e.apps {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+": "+e.apps[k])
+	}
+	return "settings references incomplete for " + strings.Join(parts, "; ")
+}
+
+// Covers reports whether acct/app's references are incomplete.
+func (e *IncompleteRefsError) Covers(acct, app string) bool {
+	_, ok := e.apps[acct+"/"+app]
+	return ok
+}
+
+// SettingsRefs is every build a row's update settings and build-state copy
+// name (settings spec §4.4, §4.1): its pin, last_executed and a resolved
+// request's T, read as root reads the columns (ParseUpdateSettingsLenient,
+// ParseBuildStateCopy). A copy that kept its last known state after a failed
+// refresh still names it.
+//
+// The error says the list is incomplete, and comes with what could be read:
+// a column that does not parse; or a row settings hold (non-default settings
+// on a row whose build state the agent refreshes, BuildStateKept) whose copy
+// is not read yet, or whose latest refresh failed (ReadErr; Astra round 1
+// finding 6): its last_executed may name another build by now. A row the
+// agent never refreshes (a named unit, the platform's own row, a worker)
+// stays unread forever, and must not make every set incomplete for good.
+func SettingsRefs(rt registry.Route) ([]string, error) {
+	var out []string
+	u, uerr := ParseUpdateSettingsLenient(rt.UpdateSettings)
+	if uerr == nil && u.Pin != "" {
+		out = append(out, u.Pin)
+	}
+	c, cerr := ParseBuildStateCopy(rt.BuildState)
+	if cerr == nil && c.State != nil {
+		if c.State.LastExecuted != "" {
+			out = append(out, c.State.LastExecuted)
+		}
+		if r := c.State.Resolved; r != nil && r.Target != "" {
+			out = append(out, r.Target)
+		}
+	}
+	switch {
+	case uerr != nil:
+		return out, fmt.Errorf("update settings of %s: %w", rt.Host, uerr)
+	case cerr != nil:
+		return out, fmt.Errorf("build state of %s: %w", rt.Host, cerr)
+	case u.Default() || !BuildStateKept(rt):
+		return out, nil
+	case !c.Known:
+		return out, fmt.Errorf("the build state of held %s is not read yet", rt.Host)
+	case c.ReadErr != "":
+		return out, fmt.Errorf("the build state of held %s could not be read at its last refresh (%s)", rt.Host, c.ReadErr)
+	}
+	return out, nil
+}
+
+// BuildStateKept is a row update settings can hold whose build state the
+// agent keeps and refreshes at every reconcile: an activator-managed exec
+// instance (Kind instance, hibernating, a socket, no Backing, no Tunnel), not
+// a named unit and not the platform's own row. It is the host's
+// keepsBuildState less workers, which settings never apply to; this package
+// cannot import the activator, so the condition is spelled out here and the
+// host's sweep uses this one.
+func BuildStateKept(rt registry.Route) bool {
+	return rt.Kind == "instance" && rt.Unit == "" && !rt.Platform &&
+		rt.Hibernate && rt.Socket != "" && rt.Backing == "" && rt.Tunnel == ""
 }
 
 // Generations is the generations file: for each host with a live or pending

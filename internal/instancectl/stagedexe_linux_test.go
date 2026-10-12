@@ -158,14 +158,128 @@ func TestSidecarStartMountsTheValidatedStagedExe(t *testing.T) {
 	if !ctlCalled(ctl, "set-property --runtime "+SliceName(genHost)) {
 		t.Fatal("a flag-off sidecar start no longer sets the tier")
 	}
-	// A run-role start on the original template names no executable.
+	// A run-role start on the original template may name an executable now
+	// (settings spec §4.2: the cold wake runs the build it recorded), and
+	// root still refuses one that is not the host's own validated build.
 	q := hostRole(genHost, RoleRun)
 	q.Set("memory_max", strconv.FormatInt(cgroup.TierDefault.MemoryMax, 10))
 	q.Set("exe", staged)
 	q.Set("version", "v2")
-	q.Set("digest", digest)
-	if code, _, _ := c.do(context.Background(), DeadlineControl, http.MethodPost, "/start", q, nil); code != http.StatusBadRequest {
-		t.Errorf("a run-role start with exe answered %d, want 400", code)
+	q.Set("digest", strings.Repeat("0", 64))
+	if code, _, _ := c.do(context.Background(), DeadlineControl, http.MethodPost, "/start", q, nil); code != http.StatusForbidden {
+		t.Errorf("a run-role start with a wrong digest answered %d, want 403", code)
+	}
+}
+
+// originalTemplateServer serves root's control channel over a version store
+// holding the host's own staged v2 and v3, with the live link on v2. It
+// returns the client, the systemctl fake, v2 as the exe root must accept,
+// the host's app mount and the opt dir.
+func originalTemplateServer(t *testing.T) (*Client, *fakeCtl, StagedExe, string, string) {
+	t.Helper()
+	opt, exeRoot := t.TempDir(), t.TempDir()
+	staged := release.VersionPath(opt, release.OpsAccount, "v2", "blog")
+	digest := writeStaged(t, staged, "build v2")
+	writeStaged(t, release.VersionPath(opt, release.OpsAccount, "v3", "blog"), "build v3")
+	repointLiveLink(t, opt, genHost, staged)
+	ctl := &fakeCtl{answers: map[string]string{
+		"show -p InvocationID,Result,ExecMainStatus,ExecMainCode": "InvocationID=feed\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n",
+	}}
+	_, sock := serveOnSocket(t, ctl, func(s *Server) {
+		s.DropInDir, s.ExeRoot, s.OptDir = t.TempDir(), exeRoot, opt
+		s.HostApp = func(string) (string, string, error) { return release.OpsAccount, "blog", nil }
+	})
+	app := filepath.Join(exeRoot, provision.InstanceID(genHost), "app")
+	return NewClient(sock), ctl, StagedExe{Path: staged, Version: "v2", Digest: digest}, app, opt
+}
+
+// repointLiveLink is the agent's repoint of <opt>/live/<host>.
+func repointLiveLink(t *testing.T, opt, host, target string) {
+	t.Helper()
+	link := release.LiveLink(opt, host)
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(link)
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Settings spec §4.2: the original run unit (generation 0) binds the
+// recorded staged file, validated under zdd-3's rule, and a repoint of the
+// live link after the start does not move it. A wrong digest is 403
+// (ErrStagedExe) before systemd or the mount is touched. A start that
+// names no executable binds the live link, as today.
+func TestTheRunUnitBindsAValidatedStagedExe(t *testing.T) {
+	c, ctl, x, app, opt := originalTemplateServer(t)
+	if _, err := c.StartExe(context.Background(), genHost, RoleRun, cgroup.TierDefault.MemoryMax, x); err != nil {
+		t.Fatalf("the host's own staged build was refused for its run unit: %v", err)
+	}
+	if !ctlCalled(ctl, "start "+UnitName(RoleRun, genHost)) {
+		t.Fatalf("the run unit was not started:\n%s", ctl.joined())
+	}
+	repointLiveLink(t, opt, genHost, release.VersionPath(opt, release.OpsAccount, "v3", "blog"))
+	if got, err := os.Readlink(app); err != nil || got != x.Path {
+		t.Fatalf("the run unit's app mount = %q (%v), want the recorded %q", got, err, x.Path)
+	}
+
+	ctl.reset()
+	bad := x
+	bad.Digest = strings.Repeat("0", 64)
+	if _, err := c.StartExe(context.Background(), genHost, RoleRun, cgroup.TierDefault.MemoryMax, bad); !errors.Is(err, ErrStagedExe) {
+		t.Fatalf("a wrong digest = %v, want ErrStagedExe", err)
+	}
+	if ctl.joined() != "" {
+		t.Fatalf("a refused start reached systemctl:\n%s", ctl.joined())
+	}
+	if got, _ := os.Readlink(app); got != x.Path {
+		t.Fatalf("a refused start moved the mount to %q", got)
+	}
+
+	if _, err := c.Start(context.Background(), genHost, RoleRun, cgroup.TierDefault.MemoryMax); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.Readlink(app); got != filepath.Join(LiveDir, genHost) {
+		t.Fatalf("a run start with no executable bound %q, want the live link", got)
+	}
+}
+
+// The seed unit binds the recorded staged file the same way, through
+// /seed, which names no role. A wrong digest is 403 before anything runs,
+// and a seed that names no executable binds the live link, as today.
+func TestTheSeedUnitBindsAValidatedStagedExe(t *testing.T) {
+	c, ctl, x, app, opt := originalTemplateServer(t)
+	res, err := c.SeedExe(context.Background(), genHost, cgroup.TierDefault.MemoryMax, x)
+	if err != nil || res.Result != "success" {
+		t.Fatalf("the host's own staged build was refused for its seed: %+v, %v", res, err)
+	}
+	if !ctlCalled(ctl, "start "+UnitName(RoleSeed, genHost)) {
+		t.Fatalf("the seed unit was not started:\n%s", ctl.joined())
+	}
+	repointLiveLink(t, opt, genHost, release.VersionPath(opt, release.OpsAccount, "v3", "blog"))
+	if got, err := os.Readlink(app); err != nil || got != x.Path {
+		t.Fatalf("the seed unit's app mount = %q (%v), want the recorded %q", got, err, x.Path)
+	}
+
+	ctl.reset()
+	bad := x
+	bad.Digest = strings.Repeat("0", 64)
+	if _, err := c.SeedExe(context.Background(), genHost, cgroup.TierDefault.MemoryMax, bad); !errors.Is(err, ErrStagedExe) {
+		t.Fatalf("a wrong digest = %v, want ErrStagedExe", err)
+	}
+	if ctl.joined() != "" {
+		t.Fatalf("a refused seed reached systemctl:\n%s", ctl.joined())
+	}
+	if got, _ := os.Readlink(app); got != x.Path {
+		t.Fatalf("a refused seed moved the mount to %q", got)
+	}
+
+	if _, err := c.Seed(context.Background(), genHost, cgroup.TierDefault.MemoryMax); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.Readlink(app); got != filepath.Join(LiveDir, genHost) {
+		t.Fatalf("a seed with no executable bound %q, want the live link", got)
 	}
 }
 
@@ -226,7 +340,9 @@ func TestGenStartExeKeepsTheUnprovenAnswer(t *testing.T) {
 	}
 }
 
-// exe, version and digest belong to the start verbs only.
+// exe, version and digest belong to the start and seed verbs only. On
+// those, an executable root cannot vouch for is refused (403) before
+// systemd is asked anything.
 func TestStagedExeParametersRefusedWhereTheyDoNotBelong(t *testing.T) {
 	ctl := genCtl()
 	_, c := newServer(t, ctl, func(s *Server) { s.DropInDir = t.TempDir() })
@@ -234,12 +350,21 @@ func TestStagedExeParametersRefusedWhereTheyDoNotBelong(t *testing.T) {
 		"/stop?host=" + genHost + "&role=run&gen=7&exe=/x",
 		"/stop?host=" + genHost + "&role=sidecar&exe=/x",
 		"/reset?host=" + genHost + "&role=sidecar&version=v2",
-		"/seed?host=" + genHost + "&memory_max=536870912&exe=/x",
-		"/start?host=" + genHost + "&role=run&memory_max=536870912&exe=/x&version=v2&digest=d",
+		"/seed?host=" + genHost + "&memory_max=536870912&version=v2",
 		"/start?host=" + genHost + "&role=run&memory_max=536870912&gen=7&version=v2",
 	} {
 		if resp := post(t, c, path); resp.StatusCode != 400 {
 			t.Errorf("%s: status %d, want 400", path, resp.StatusCode)
+		}
+	}
+	// Settings spec §4.2: the original run unit and the seed unit may name
+	// an executable; this one is not the host's own validated build.
+	for _, path := range []string{
+		"/seed?host=" + genHost + "&memory_max=536870912&exe=/x",
+		"/start?host=" + genHost + "&role=run&memory_max=536870912&exe=/x&version=v2&digest=d",
+	} {
+		if resp := post(t, c, path); resp.StatusCode != http.StatusForbidden {
+			t.Errorf("%s: status %d, want 403", path, resp.StatusCode)
 		}
 	}
 	if ctl.joined() != "" {

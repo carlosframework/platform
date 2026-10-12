@@ -159,7 +159,9 @@ func (e movesRetirementEvidence) VerifyRetirement(ctx context.Context, o hostcla
 // leaves no such admission, so no generation is vouched for. Objects are
 // classified as the landing's view classifies them (landingGenerationOf),
 // after the lock objects the engine itself skips (movesParkLock, fix round
-// 2): the writer's lease stands at every live location.
+// 2): the writer's lease stands at every live location. The build state
+// beside it (movesHolderBuildState, ruling R-PARK) is the location's own,
+// the marker's twin, and needs no vouching either.
 func (r movesRetired) retiredGenerations(versions []lease.ObjectVersion) error {
 	h := r.holder
 	refuse := func(gen, format string, args ...any) error {
@@ -179,7 +181,7 @@ func (r movesRetired) retiredGenerations(versions []lease.ObjectVersion) error {
 		}
 	}
 	for _, v := range versions {
-		if loc, ok := movesInstancesLocation(r.host, v.Key); !ok || loc != r.location || movesParkLock(r.host, v.Key) {
+		if loc, ok := movesInstancesLocation(r.host, v.Key); !ok || loc != r.location || movesParkLock(r.host, v.Key) || movesHolderBuildState(r.location, v.Key) {
 			continue
 		}
 		gen, ok := landingGenerationOf(r.location, v.Key)

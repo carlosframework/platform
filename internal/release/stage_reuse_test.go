@@ -352,3 +352,77 @@ func TestStaleCopyTwoRelativeHopsUnderASymlinkedOptDirNameIsNotOverwritten(t *te
 	f.opt = real
 	f.assertRefused(t, err.Error(), "record bake clock")
 }
+
+// sleeperRow is a held sleeper of app the pass does not adopt (mid
+// provision), whose only reference to its builds is its settings and build
+// state copy: no Version, PrevVersion, GoodVersion, live link or generation.
+func (f reuseFixture) sleeperRow(t *testing.T, host, app string, u UpdateSettings, bs BuildStateCopy) {
+	t.Helper()
+	if err := f.reg.Upsert(registry.Route{Host: host, Kind: "instance", App: app, Channel: "canary/x", Status: "creating",
+		Hibernate: true, Socket: "/run/carlos/" + host + ".sock"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.reg.SetUpdateSettings(host, u.Column()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.reg.SetBuildState(host, bs.Column()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Astra round 1 finding 2 (§4.1 retained identity): a sleeper last ran v2,
+// then received cold installs of later builds, so only its build state names
+// v2. Another instance adopting a promoted reuse of the name v2 must not
+// replace that copy (executable and sibling): the restaging pin set holds
+// every build a settings pin, a last_executed or a resolved T names.
+func TestStaleCopyABuildStateOrPinNamesIsNotOverwritten(t *testing.T) {
+	manual := UpdateSettings{Updates: UpdatesManual, Channel: "canary/x"}
+	pinned := UpdateSettings{Updates: UpdatesAuto, Channel: "canary/x", Pin: "v2"}
+	for name, c := range map[string]struct {
+		u  UpdateSettings
+		bs BuildStateCopy
+	}{
+		"last_executed": {manual, BuildStateCopy{Known: true, Replica: true, State: &BuildState{LastExecuted: "v2"}}},
+		"resolved T":    {manual, BuildStateCopy{Known: true, Replica: true, State: &BuildState{LastExecuted: "v1", Resolved: &ResolvedRequest{ID: 3, Target: "v2"}}}},
+		"pin":           {pinned, BuildStateCopy{Known: true, Replica: true, State: &BuildState{LastExecuted: "v1"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReuseFixture(t)
+			sib, err := os.ReadFile(StagedManifestPath(f.opt, "bab", "v2", "myapp"))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			f.sleeperRow(t, "h2.example.com", "myapp", c.u, c.bs)
+			f.assertRefused(t, f.pass(t), ErrVersionReused.Error())
+			if now, _ := os.ReadFile(StagedManifestPath(f.opt, "bab", "v2", "myapp")); !bytes.Equal(now, sib) {
+				t.Fatalf("the referenced copy's sibling was replaced: %q, was %q", now, sib)
+			}
+		})
+	}
+}
+
+// Finding 2's completeness half: a held row of the same app whose copy cannot
+// be read completely (never read, or its last refresh failed) refuses the
+// restage, since its last_executed may be the reused name. A row of another
+// app with the same problem does not block this one.
+func TestAnIncompleteBuildStateRefusesARestageOnlyForItsApp(t *testing.T) {
+	manual := UpdateSettings{Updates: UpdatesManual, Channel: "canary/x"}
+	for name, bs := range map[string]BuildStateCopy{
+		"never read":     {},
+		"refresh failed": {Known: true, Replica: true, ReadErr: "s3: timeout", State: &BuildState{LastExecuted: "v1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReuseFixture(t)
+			f.sleeperRow(t, "h2.example.com", "myapp", manual, bs)
+			f.assertRefused(t, f.pass(t), "what refers to it is unknown")
+		})
+		t.Run(name+", another app", func(t *testing.T) {
+			f := newReuseFixture(t)
+			f.sleeperRow(t, "h3.example.com", "otherapp", manual, bs)
+			f.pass(t)
+			if got := f.stagedV2(t); got != "new v2" {
+				t.Fatalf("staged v2 = %q: another app's unreadable build state blocked this app's restage", got)
+			}
+		})
+	}
+}

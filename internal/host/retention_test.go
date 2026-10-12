@@ -70,7 +70,7 @@ func TestRetentionPassPrunesEligibleAndProtectsBoxPins(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := retentionPass(ctx, s, pub, reg); err != nil {
+	if err := retentionPass(ctx, s, &boxReports{status: release.NewDirStore(t.TempDir())}, pub, reg); err != nil {
 		t.Fatal(err)
 	}
 
@@ -123,7 +123,7 @@ func TestRetentionPassResolvesEmptyAccountRoutesViaRouteAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := retentionPass(ctx, s, pub, reg); err != nil {
+	if err := retentionPass(ctx, s, &boxReports{status: release.NewDirStore(t.TempDir())}, pub, reg); err != nil {
 		t.Fatal(err)
 	}
 
@@ -178,7 +178,7 @@ func TestRetentionPassKeepsTheGoodBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := retentionPass(ctx, s, pub, reg); err != nil {
+	if err := retentionPass(ctx, s, &boxReports{status: release.NewDirStore(t.TempDir())}, pub, reg); err != nil {
 		t.Fatal(err)
 	}
 
@@ -217,7 +217,7 @@ func TestRetentionPassSkipsAppsWithoutAPolicy(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := retentionPass(ctx, s, pub, reg); err != nil {
+	if err := retentionPass(ctx, s, &boxReports{status: release.NewDirStore(t.TempDir())}, pub, reg); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := s.Get(ctx, release.ManifestKey("bab", "kass", "v01")); err != nil {

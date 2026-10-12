@@ -66,7 +66,7 @@ var errNoRoute = errors.New("instanceupdates: no route for host")
 // RegistryReader answers from the box's registry copy: the settings column
 // (with the route's channel when the column names none), the installed
 // build and the serving build. Root's desired build and reason
-// are added by plan 4's reader, which wraps this one.
+// are added by the host's reader, which wraps this one.
 func RegistryReader(reg interface {
 	Get(host string) (*registry.Route, error)
 }) func(string) (Report, error) {
@@ -78,7 +78,9 @@ func RegistryReader(reg interface {
 		if rt == nil {
 			return Report{}, errNoRoute
 		}
-		u, err := release.ParseUpdateSettings(rt.UpdateSettings)
+		// Lenient, as the box's passes read the column: a Control name a newer
+		// console added must not make the whole report unavailable.
+		u, err := release.ParseUpdateSettingsLenient(rt.UpdateSettings)
 		if err != nil {
 			return Report{}, err
 		}

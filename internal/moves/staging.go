@@ -9,6 +9,18 @@ func FilesPrefix(host, opID string) string   { return StagingPrefix(host, opID) 
 func TimersPrefix(host, opID string) string  { return StagingPrefix(host, opID) + "timers/" }
 func MoveJSONKey(host, opID string) string   { return StagingPrefix(host, opID) + "move.json" }
 
+// BuildStateKey is the lane's copy of the instance's build-state.json
+// (settings spec rev 11 §4.3a): the source mirrors it from beside the
+// claim holder's lease in every round and in the cut's final round, and
+// the installer places it beside the destination's lease before the probe.
+// It is the only object under the lane's state/ prefix.
+func BuildStateKey(host, opID string) string {
+	return StagingPrefix(host, opID) + BuildStateSuffix
+}
+
+// BuildStateSuffix is BuildStateKey relative to the lane.
+const BuildStateSuffix = "state/build-state.json"
+
 // ScopeLocation is the lane as a park scope location: no trailing slash
 // (claim rev 6.23 §2 grammar, INV-23).
 func ScopeLocation(host, opID string) string { return "moves/" + host + "/" + opID }
@@ -29,6 +41,10 @@ func LaneKey(opID string) string { return "moves/_lane/" + opID }
 // Source-bucket keys: receipts and sealed snapshots, per operation (§6.3).
 func ReceiptsKey(host, opID string) string     { return "move-receipts/" + host + "/" + opID + ".json" }
 func SnapshotsPrefix(host, opID string) string { return "move-snapshots/" + host + "/" + opID + "/" }
+
+// BuildStateReceiptsKey is the build-state lane's own copy receipts, beside
+// the replica lane's (settings spec rev 11 §4.3a).
+func BuildStateReceiptsKey(host, opID string) string { return ReceiptsKey(host, opID+"-state") }
 
 // LedgerKey is the per-operation ledger (the move_json_version and archive
 // seal facts the rounds record), beside the copy receipts and a different

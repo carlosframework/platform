@@ -190,6 +190,17 @@ func scopeContains(host, location, key string) (bool, error) {
 	loc, err := locationOf(host, key)
 	return loc == location, err
 }
+
+// isBuildState reports whether key is the build state beside the lease at
+// location (release.BuildStateKey; ruling R-PARK). At the live holder
+// location it is the marker's twin: live state that belongs to no
+// generation, passed over wherever the marker key is, and a whole-location
+// park there refuses because of it as it refuses because of the marker.
+// Callers ask it only of the holder's location; at a retired location, or
+// in a moves lane, the same file name is residue like any other object.
+func isBuildState(location, key string) bool {
+	return key == release.BuildStateKey(location)
+}
 func isLock(host, location, key string) bool {
 	for _, p := range prefixes(location) {
 		if key == p+"lock.json" {
@@ -355,7 +366,7 @@ func (e Engine) selected(ctx context.Context, w Work, o hostclaim.Obligation, he
 			return obs, v, nil, ErrUnsafe
 		}
 		if obs.Claim.Holder != nil && obs.Claim.Op.Kind != hostclaim.KindParking && o.Park.Location == obs.Claim.Holder.Location && v.sameRegion(v.Region, v.AuthoritativeRegion) {
-			if x.Key == v.Marker.Key {
+			if x.Key == v.Marker.Key || isBuildState(obs.Claim.Holder.Location, x.Key) {
 				if o.Kind == "park-generation" {
 					continue
 				}
@@ -373,6 +384,11 @@ func (e Engine) selected(ctx context.Context, w Work, o hostclaim.Obligation, he
 				return obs, v, nil, ErrUnsafe
 			}
 		} else if o.Kind == "park-generation" {
+			// The holder location's build state is no generation's, as the
+			// view's classifier answers for its marker: never this chore's.
+			if obs.Claim.Holder != nil && isBuildState(obs.Claim.Holder.Location, x.Key) {
+				continue
+			}
 			if v.GenerationOf == nil {
 				return obs, v, nil, ErrUnsafe
 			}

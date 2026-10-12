@@ -30,6 +30,27 @@ func canonicalJSON[T any](stored []byte) ([]byte, error) {
 	return json.Marshal(v)
 }
 
+// withoutBuildStateCopy is rt with its build_state column cleared, for the
+// claim handovers' row-identity checks (RestoreClaimRows' replay,
+// RebindClaimRows). The column is the agent's copy of the bucket's
+// build-state object, rewritten at every reconcile refresh even while the
+// instance is stopped (its read_at moves; snapshotChurnCols). A refresh
+// between a handover's read and its transaction, or before its replay, is
+// not a change to the installation, and refusing on it would leave a
+// handover that lost its reply unable ever to replay. Neither check writes
+// the column from the caller's copy on those paths.
+func withoutBuildStateCopy(rt Route) Route {
+	rt.BuildState = ""
+	return rt
+}
+
+// coldRowsWithoutBuildStateCopy is c with its route's build_state cleared
+// (withoutBuildStateCopy).
+func coldRowsWithoutBuildStateCopy(c ColdRows) ColdRows {
+	c.Route = withoutBuildStateCopy(c.Route)
+	return c
+}
+
 func (r *Registry) RestoreClaimRows(ctx context.Context, id, retirement string, old ColdRows, next ColdRows) error {
 	if r.remote != nil {
 		_, err := r.remote.call(ctx, remoteRequest{Method: "RestoreClaimRows", Id: id, Retirement: retirement, Old: old, NextValue: next}, nil)
@@ -76,7 +97,7 @@ func (r *Registry) RestoreClaimRows(ctx context.Context, id, retirement string, 
 			return ErrClaimOwnership
 		}
 		current, e := scanRoute(tx.QueryRowContext(ctx, `SELECT `+routeCols+` FROM routes WHERE host=?`, next.Route.Host).Scan)
-		if e != nil || current != next.Route {
+		if e != nil || withoutBuildStateCopy(current) != withoutBuildStateCopy(next.Route) {
 			return ErrClaimOwnership
 		}
 		for _, want := range next.Timers {
@@ -135,7 +156,7 @@ func (r *Registry) RestoreClaimRows(ctx context.Context, id, retirement string, 
 		return ErrClaimOwnership
 	}
 	t := next.Route
-	values := []any{t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError, t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel, b2iDB(t.Hibernate), b2iDB(t.Canary), t.Replication, t.NextDue, t.Backing, b2iDB(t.StatusNamed), b2iDB(t.Platform), t.DNSStatus, t.DNSCheckedAt, t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel, b2iDB(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health, t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds, t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp, t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings}
+	values := []any{t.Host, t.Slug, t.Kind, t.Socket, t.Addr, t.Status, t.LastError, t.DBPath, t.Version, t.PrevVersion, t.App, t.Pool, t.Region, t.Channel, b2iDB(t.Hibernate), b2iDB(t.Canary), t.Replication, t.NextDue, t.Backing, b2iDB(t.StatusNamed), b2iDB(t.Platform), t.DNSStatus, t.DNSCheckedAt, t.CertExpiresAt, t.Account, t.Environment, t.Caps, t.Tunnel, b2iDB(t.Provisioned), t.Seed, t.Unit, t.FleetBox, t.Addrs, t.Health, t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds, t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp, t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO routes (`+routeCols+`) VALUES (`+strings.TrimSuffix(strings.Repeat("?,", len(values)), ",")+`)`, values...); err != nil {
 		return err
 	}

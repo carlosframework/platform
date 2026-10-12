@@ -189,7 +189,7 @@ func claimMoveLaunchSource(backend *activator.ExecBackend) func(context.Context,
 		}
 		digest := sha256.Sum256(raw)
 		snapshot.Identity.Config = hex.EncodeToString(digest[:])
-		return ClaimServingLaunch{Identity: snapshot.Identity, Executable: snapshot.Executable, ExecutableSHA256: snapshot.SHA256, Args: snapshot.Args, Env: entries, Version: snapshot.Version, Limit: snapshot.Limit}, moves.ReportEnv(key, env), nil
+		return ClaimServingLaunch{Identity: snapshot.Identity, Executable: snapshot.Executable, ExecutableSHA256: snapshot.SHA256, Args: snapshot.Args, Env: entries, Version: snapshot.Version, Staged: snapshot.Staged, Limit: snapshot.Limit}, moves.ReportEnv(key, env), nil
 	}
 }
 

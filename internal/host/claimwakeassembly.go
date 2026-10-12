@@ -20,6 +20,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/stopevidence"
 )
 
@@ -34,9 +35,13 @@ type ClaimLaunchInputs struct {
 	ExecutableSHA256 string
 	Args, Env        []string
 	DBPath, Version  string
-	Limit            cgroup.Limit
-	Empty            bool
-	Prepared         bool
+	// Staged is the file ExecutableSHA256 hashes and the version it is
+	// staged under (ClaimServingLaunch.Staged); Prepare hands it to the
+	// start, which records it before the exec (settings spec §4.2).
+	Staged   release.StagedIdentity
+	Limit    cgroup.Limit
+	Empty    bool
+	Prepared bool
 	// ReadyPath is the probe's declared readiness path (moves §7.7,
 	// moves.ready_path). Serving and committed wakes ignore it.
 	ReadyPath string
@@ -401,7 +406,7 @@ func (w *ClaimWakeAssembly) Build(ctx context.Context, source hostbox.WorkSource
 		_, in := a.snapshot()
 		selected = claimLeaseWork{Work: selected, Alive: a.ctx, Check: a.leaseErr}
 		restore := hostbox.ColdRestore{Reader: writer.Data, Bucket: writer.Bucket, Generation: o.Claim.Holder.Generation, Work: selected, Identity: in.Identity, RetireArtifacts: func(ctx context.Context, g string) error { return w.RetireArtifacts(ctx, o, in, g) }}
-		s := activator.ClaimStart{Live: a.ctx, Work: selected, Identity: in.Identity, Manager: w.Manager, Host: rt.Host, Limit: in.Limit, Version: in.Version}
+		s := activator.ClaimStart{Live: a.ctx, Work: selected, Identity: in.Identity, Manager: w.Manager, Host: rt.Host, Limit: in.Limit, Version: in.Version, Staged: in.Staged}
 		s.Restore = func(call context.Context) error {
 			if err := a.admitsWriters(); err != nil {
 				return err

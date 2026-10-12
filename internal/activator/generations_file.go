@@ -27,10 +27,18 @@ import (
 // §8.5: current, successor, retiring, spawning): the current generation, a
 // hold's pinned one, a planned wake's build and its fallback, every
 // operation-set member, a failed wake retained until its end is proven, and
-// a socketless attempt's builds. With generations off an instance runs from
-// the live link, which root pins already, so an instance generation is
-// listed only with generations on or when it was exec'd from a staged path
-// (genIdentity); a flag-off file says exactly what plan 4's said.
+// a socketless attempt's builds. An instance generation is listed with
+// generations on, or whenever it was exec'd from a staged path
+// (genIdentity). Since settings Task 5c every exec-backed wake runs its
+// recorded file by path, flag off included, so a flag-off file names those
+// instances' files too; only a generation started from the live link (a
+// backend that cannot pin a file) stays unlisted, the link being root's
+// pin already.
+//
+// A cold wake (no plan, no pin) captures the live link once after its
+// restore and publishes it as a pending build before it records it
+// (settleWakeIdentity, ruling R-COLDPUBLISH); wake() drops that pending
+// build once the entry's generation names the file.
 //
 // Every staged instance spawn (a planned wake and its fallback, a hold's
 // pinned wake, an overlap successor) publishes the entry state that names

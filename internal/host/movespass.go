@@ -196,7 +196,7 @@ func (w *movesWorker) mirror(ctx context.Context, dstRegion string) (lease.Mirro
 // Plan 5 Task 9a), behind the claim Plan 12 guard. events is the agent's
 // rollout sink, which the move log tells the app's members through (Plan 6
 // Task 3).
-func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config, providers ClaimProviders, events activator.EventSink) {
+func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, svc *activator.Service, eb *activator.ExecBackend, writes hostwrite.Config, providers ClaimProviders, events activator.EventSink, carry func(ctx context.Context, host, bucket, prefix string) error) {
 	dataDir = movesDataDir(dataDir)
 	readyDelta, ok := moveReadyDeltaFromEnv(os.Getenv)
 	if !ok {
@@ -224,8 +224,9 @@ func armMovesPass(hib activator.Config, dataDir string, reg *registry.Registry, 
 			}
 			return nil
 		},
-		LiftFence: svc.LiftFence,
-		SetStatus: reg.SetStatus,
+		LiftFence:    svc.LiftFence,
+		SetStatus:    reg.SetStatus,
+		CarryRequest: carry,
 		OwnsRoute: func(host string) bool {
 			rt, err := reg.Get(host)
 			return err == nil && rt != nil && rt.Provisioned
@@ -529,6 +530,17 @@ type moveCfg struct {
 	// Enabled is the Phase 1 moves switch (moves.Enabled, set in
 	// armMovesPass). Off, the worker runs the legacy protocol only.
 	Enabled bool
+
+	// CarryRequest merges this box's consumed request record for host into
+	// the build state at bucket/prefix (release.CarryRequest: root's
+	// resolution and a failed completion; never a successful completion,
+	// never last_executed), under the cut's fence or lease, before a cut's
+	// final round copies the state for the seal: the legacy cut, the Phase 1
+	// cut's final round and a dirty return's lane (ruling R-SPEC-43A-2; Astra
+	// round 1 finding 3). A request this box closed as failed then stays
+	// closed on the destination. Nil carries nothing (a box with no
+	// build-state store, tests).
+	CarryRequest func(ctx context.Context, host, bucket, prefix string) error
 
 	// Phase 1 (moves design §7.3), wired by armMovesPass only with the
 	// switch on. A nil hook refuses its step, never falls back.
@@ -1154,6 +1166,15 @@ func legacyMoveRound(ctx context.Context, s release.Store, w *movesWorker, rec p
 				if err := cfg.Checkpoint(ctx, dbPath); err != nil {
 					return fmt.Errorf("final checkpoint: %w", err)
 				}
+			}
+		}
+		// Step 3b: this box's request record into the build state, so the
+		// final round carries a request it closed as failed (ruling
+		// R-SPEC-43A-2). The instance is quiesced and fenced: no wake writes
+		// the state now.
+		if cfg.CarryRequest != nil {
+			if err := cfg.CarryRequest(ctx, rec.Host, cfg.OwnBucket, srcPrefix); err != nil {
+				return fmt.Errorf("carry the request record into the build state: %w", err)
 			}
 		}
 		// Step 4: the byte-final mirror round.
